@@ -60,7 +60,7 @@ describe("Clinical Records provider search route", () => {
     expect(mocks.bearer).toHaveBeenCalledWith(request);
     expect(mocks.assertHostedOnboardingMutationOrigin).not.toHaveBeenCalled();
     expect(mocks.searchClinicalProviderDirectory).toHaveBeenCalledExactlyOnceWith({ query, includeDistance: true }, "member_clinical_1",
-      ["epic-fhir", "cerner-fhir"]);
+      ["epic-fhir", "cerner-fhir", "athena-fhir"]);
     const urlOnly = new Request(request.url, { method: "POST", body: "{}" });
     expect((await POST(urlOnly)).status).toBe(400);
     expect(mocks.searchClinicalProviderDirectory).toHaveBeenCalledOnce();

@@ -13,7 +13,7 @@ export const POST = withClinicalJsonError(async (request: Request) => {
   if (typeof query !== "string" || query.length > 120) throw new RequestInputError("Invalid provider search.");
   // The app projection carries no vendor field, so it accepts every server-enabled source.
   const { providers } = await searchClinicalProviderDirectory({ query, near: readLocationCell(near), includeDistance: true },
-    auth.member.id, CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS);
+    auth.member.id, [...CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS, "athena-fhir"]);
   return clinicalJsonOk({ providers: providers.map(provider => ({
     id: provider.id, name: provider.brandName, place: clinicalProviderPlaceLabels(provider).join(" · "),
     matchedFacility: provider.matchedFacility, sharedPlaces: provider.sharedPlaces,

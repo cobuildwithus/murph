@@ -1,3 +1,5 @@
+import { ATHENA_ENDPOINT_TRUST, resolveAthenaAuth } from "./athena-integration";
+import { clinicalGrantProfileSchema, isAthenaProfile, isOracleProfile, type ClinicalGrantProfile } from "./grant-profile";
 import "server-only";
 
 import { randomUUID } from "node:crypto";
@@ -11,11 +13,8 @@ import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root
 import { clinicalRecordsError, isClinicalRecordsControlPlaneError } from "./errors";
 import { resolveSavedEpicAuth } from "./epic-import-config";
 import {
-  clinicalGrantProfileSchema,
-  isOracleProfile,
   requireOracleSmartEndpoint,
   resolveOracleClientAuth,
-  type ClinicalGrantProfile,
 } from "./oracle-integration";
 import { openClinicalConnectionFhirBaseUrl, openClinicalConnectionSecret, sealClinicalConnectionSecret } from "./secrets";
 import { requirePinnedEndpoint, refreshSmartAccessToken, type SmartTokenResponse } from "./smart";
@@ -97,7 +96,7 @@ export async function renewClinicalAccess(input: {
       const base = await openClinicalConnectionFhirBaseUrl({ ...identity, encrypted: current.fhirBaseUrlEncrypted });
       const auth = resolveRefreshAuth(current, payload, new URL(base));
       if (auth.method === "public") throw new Error("Refresh client unavailable.");
-      const token = await refreshSmartAccessToken({ ...payload, auth,
+      const token = await refreshSmartAccessToken({ ...payload, auth, sendGrantedScopes: isAthenaProfile(payload.profile),
         fetchImpl: (url, init) => {
           exchangeAttempted = true;
           return (input.fetchImpl ?? fetch)(url, init);
@@ -144,18 +143,23 @@ export async function renewClinicalAccess(input: {
   });
 }
 
-/** The row's vendor and the saved profile must agree; Oracle grants always carry a profile. */
+/** The row's vendor and the saved profile must agree; signed vendor grants always carry a profile. */
 function resolveRefreshAuth(
   current: { providerDirectoryEntryId: string; sourceSystem: string },
   payload: z.infer<typeof refreshPayloadSchema>,
   fhirBase: URL,
 ) {
   const stored = { clientId: payload.clientId, grant: "refresh" as const };
+  if (current.sourceSystem === "athena-fhir" && isAthenaProfile(payload.profile)) {
+    ATHENA_ENDPOINT_TRUST.token(payload.tokenEndpoint, fhirBase);
+    return resolveAthenaAuth(payload.profile, { id: current.providerDirectoryEntryId, fhirBaseUrl: fhirBase.href }, stored);
+  }
   if (current.sourceSystem === "cerner-fhir" && isOracleProfile(payload.profile)) {
     requireOracleSmartEndpoint("token", payload.tokenEndpoint, fhirBase);
     return resolveOracleClientAuth(payload.profile, { id: current.providerDirectoryEntryId, fhirBaseUrl: fhirBase.href }, stored);
   }
-  if (current.sourceSystem !== "epic-fhir" || current.providerDirectoryEntryId.startsWith("oracle-") || isOracleProfile(payload.profile)) throw authorizationRequired();
+  if (current.sourceSystem !== "epic-fhir" || current.providerDirectoryEntryId.startsWith("oracle-") || current.providerDirectoryEntryId.startsWith("athena-")
+    || isOracleProfile(payload.profile) || isAthenaProfile(payload.profile)) throw authorizationRequired();
   requirePinnedEndpoint(payload.tokenEndpoint, fhirBase, "token endpoint");
   return resolveSavedEpicAuth(current.providerDirectoryEntryId, stored, payload.profile);
 }

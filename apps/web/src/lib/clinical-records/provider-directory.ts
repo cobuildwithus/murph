@@ -94,7 +94,7 @@ function readQueryZip(text: string): string | null {
   return tokens[at]!;
 }
 
-function searchSelectors(input: DirectorySearchInput) {
+export function searchSelectors(input: DirectorySearchInput) {
   const text = input.query?.slice(0, MAX_SEARCH_TEXT_LENGTH) ?? "";
   const zip = input.postalCentroid ? readQueryZip(text) : null;
   const zipPoint = zip ? input.postalCentroid!(zip) : null;

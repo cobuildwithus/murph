@@ -266,6 +266,58 @@ and import-again actions follow the same launcher and bounded lifecycle below.
   page exists only in the signed web response and the active encrypted-vault
   import path.
 
+## athenahealth patient portal
+
+Native Medical Records looks up practices in the published athenaOne directory.
+Each practice, brand and chart-sharing-group endpoint identifies a distinct
+source. A member can connect more than one provider. The selected endpoint
+is also the audience for authorization and the base for retrieval.
+A native start requires current processor approvals, grant-profile writes and
+an exact member in `CLINICAL_RECORDS_ATHENA_MEMBER_IDS`. Production search and
+starts additionally require `CLINICAL_RECORDS_ATHENA_STARTS=1`. A lone `*`
+in the allowlist admits all members to production. Preview always requires an exact member
+and the hidden `athena-preview` entry. Empty settings leave starts off.
+
+A short-lived, state-bound page presents the vendor’s standard login button.
+PKCE S256, the fixed SMART endpoints, signed OpenID token and nonce, registration fingerprint, RS384 public
+key, FHIR audience and callback are bound to each environment. Production uses
+`ATHENA_SMART_CLIENT_ID` and `ATHENA_SMART_PRIVATE_KEY_PEM`. Preview uses
+`ATHENA_PREVIEW_SMART_CLIENT_ID` and `ATHENA_PREVIEW_SMART_PRIVATE_KEY_PEM`.
+The matching public keys live in `apps/web/public/.well-known/athena/`.
+Register the Preview callback at
+`https://127.0.0.1:8443/api/clinical-records/oauth/callback` and production
+at `https://www.withmurph.ai/api/clinical-records/oauth/callback`.
+Change the Preview registration independently when qualifying its signer.
+
+The production directory is generated from the vendor’s published [FHIR R4
+service-base bundle](https://service-base-urls.api.fhir.athena.io/athena-fhir-service-base-urls.json).
+Use `pnpm exec tsx --tsconfig apps/web/tsconfig.json
+apps/web/scripts/import-athena-clinical-provider-directory.ts <downloaded-bundle>
+apps/web/src/lib/clinical-records/athena-directory.v1.json` to update the
+snapshot. It retains the published organizations and practice locations.
+A practice’s endpoint hash is stable across name or address changes.
+
+The connector requests patient read scopes for Patient, Encounter, Condition,
+AllergyIntolerance, Immunization, Procedure, MedicationRequest, and Observation.
+Prescription searches specify order intent. Lab and vital sign searches use
+separate categories. The initial import and daily reread use only granted
+families, a patient-bound search, and up to 100 resources per page. Daily
+work needs an offline grant. Existing page, byte, time, and patient-binding
+checks also apply. Setting `CLINICAL_RECORDS_ATHENA_DISABLED=1` pauses
+starts, token exchange, refresh and data retrieval. Removing a member from the
+start allowlist preserves the member’s existing grant. Release requires
+qualification with a synthetic Preview chart. The registered Preview app completed
+consent, signed exchange, vault import, offline refresh, daily import and
+disconnect on 2026-11-28 using practice 80000, brand 0, chart-sharing group 1. Run `pnpm --dir apps/web
+athena:preview:offline <test-member> <loopback-cert> <loopback-key>` with
+Preview configuration set. It opens the standard login button, checks the
+published Preview patient binding, renews the grant and exercises each
+granted query using the renewed access token.
+
+The service endpoints and login button follow the [athenahealth authorization
+guide](https://docs.athenahealth.com/api/guides/authorize-endpoint) and its
+[token guide](https://docs.athenahealth.com/api/guides/token-endpoint).
+
 ## Provider directory
 
 `provider-directory.v2.json` is a committed, versioned build artifact generated
@@ -1101,9 +1153,7 @@ client id fails closed before redirect.
 - TEFCA/QHIN participation, CLEAR-style identity proofing, record-locator
   services, and automatic nationwide provider discovery.
 - Email scanning for portal/provider inference.
-- Provider-specific adapters beyond Epic SMART. The Oracle Health writer and secure sandbox
-  registration are disabled by default. Production directory rollout and member
-  copy are pending.
+- Additional vendor adapters beyond Epic, Oracle Health and athenaOne. The latter two have separate rollout controls and require vendor qualification.
 - Runtime requests to refresh public directories and provider-specific data erasure.
 - Claims-based matching or promises that the result is a complete legal
   medical record.

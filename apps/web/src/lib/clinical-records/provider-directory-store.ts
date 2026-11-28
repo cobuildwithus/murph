@@ -16,10 +16,15 @@ import {
   type ClinicalProviderSourceSystem,
 } from "./provider-directory";
 
+import { findAthenaDirectoryEntry, searchAthenaDirectoryCandidates } from "./athena-directory";
+import { ATHENA_PREVIEW_ENTRY, athenaStartsEnabled } from "./athena-integration";
+
 let clinicalProviderDirectory: ClinicalProviderDirectory | null = null;
 
 export function readClinicalProviderDirectory(): ClinicalProviderDirectory {
-  clinicalProviderDirectory ??= parseClinicalProviderDirectory(directoryArtifact);
+  if (!clinicalProviderDirectory) {
+    clinicalProviderDirectory = parseClinicalProviderDirectory(directoryArtifact);
+  }
   return clinicalProviderDirectory;
 }
 
@@ -30,7 +35,13 @@ export function resolveClinicalProviderDirectoryEntry(
   if (normalizedId === ORACLE_SANDBOX_ENTRY.id) {
     return memberId && oracleSandboxEnabledFor(memberId) ? ORACLE_SANDBOX_ENTRY : null;
   }
+  if (normalizedId === ATHENA_PREVIEW_ENTRY.id) {
+    return memberId && athenaStartsEnabled(memberId, true) ? ATHENA_PREVIEW_ENTRY : null;
+  }
   if (!normalizedId) return null;
+  if (/^athena-[0-9a-f]{20}$/u.test(normalizedId)) {
+    return memberId && athenaStartsEnabled(memberId) ? findAthenaDirectoryEntry(normalizedId) : null;
+  }
   return readClinicalProviderDirectory().entries.find((entry) => entry.id === normalizedId) ?? null;
 }
 
@@ -42,17 +53,22 @@ export async function searchClinicalProviderDirectory(input: {
   state?: string | null;
 }, memberId?: string, readerSources: readonly ClinicalProviderSourceSystem[] = ["epic-fhir"]) {
   const directory = readClinicalProviderDirectory();
-  const sourceSystems = readerSources.filter((source) => source !== "cerner-fhir" || oracleSearchEnabled());
+  const sourceSystems = readerSources.filter(source => {
+    if (source === "athena-fhir") return memberId !== undefined && athenaStartsEnabled(memberId);
+    return source !== "cerner-fhir" || oracleSearchEnabled();
+  });
   // Loaded on the first search, so routes that only resolve an entry never parse the ZIP table.
   const { postalCentroid } = await import("./postal-centroids");
-  const result = searchClinicalProviderDirectorySnapshot(directory, {
+  const selected = sourceSystems.includes("athena-fhir")
+    ? { ...directory, entries: [...directory.entries, ...searchAthenaDirectoryCandidates({ ...input, postalCentroid })] } : directory;
+  const result = searchClinicalProviderDirectorySnapshot(selected, {
     ...input, postalCentroid, grouped: memberId !== undefined, accessRank: epicPortalAccessRank, sourceSystems,
   });
   if (memberId === undefined || !result.providers.length) return result;
-  const hashes = result.providers.map(provider => {
-    const entry = resolveClinicalProviderDirectoryEntry(provider.id)!;
-    return createHash("sha256").update(entry.fhirBaseUrl).digest("hex");
-  });
+  const matchingIds = new Set(result.providers.map(provider => provider.id));
+  const hashesById = new Map(selected.entries.filter(entry => matchingIds.has(entry.id))
+    .map(entry => [entry.id, createHash("sha256").update(entry.fhirBaseUrl).digest("hex")]));
+  const hashes = result.providers.map(provider => hashesById.get(provider.id)!);
   const connections = await getPrisma().clinicalRecordConnection.findMany({
     where: { ...countedSourceFilter(memberId), fhirBaseHash: { in: hashes } },
     select: { fhirBaseHash: true, displayName: true },

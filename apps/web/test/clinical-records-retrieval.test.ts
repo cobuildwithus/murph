@@ -1,3 +1,5 @@
+import { ATHENA_PREVIEW_ENTRY } from "@/src/lib/clinical-records/athena-integration";
+import { buildAthenaRetrievalPlan } from "@/src/lib/clinical-records/athena-policy";
 import * as clinicalErrors from "@/src/lib/clinical-records/errors";
 import * as clinicalDocuments from "@/src/lib/clinical-records/documents";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
@@ -1678,6 +1680,84 @@ describe("Clinical Records retrieval control plane", () => {
       },
     })).rejects.toMatchObject({ code: "CLINICAL_RECORD_RUN_STALE" });
     expect(preempted.state.run.status).toBe("canceled");
+  });
+});
+
+describe("athenahealth patient-bound page transport", () => {
+  it("imports the published patient and encounter pages into the vault and records completion", async () => {
+    vi.clearAllMocks();
+    mocks.readClinicalTransportAccess.mockResolvedValue(true);
+    const h = createHarness(["Patient"]);
+    const { fhirBaseUrl, id } = ATHENA_PREVIEW_ENTRY;
+    const scopes = ["patient/Patient.read", "patient/Encounter.read"];
+    Object.assign(h.state.run.connection, { sourceSystem: "athena-fhir", providerDirectoryEntryId: id,
+      fhirBaseHash: sha256Hex(fhirBaseUrl), requestedScopesJson: scopes });
+    h.state.run.retrievalPlanJson = buildAthenaRetrievalPlan(["Patient", "Encounter"]);
+    h.state.run.grantedScopesJson = scopes;
+    mocks.openClinicalConnectionFhirBaseUrl.mockResolvedValue(fhirBaseUrl);
+    const descriptor = await readClinicalRetrievalRun({ memberId: MEMBER_ID, generation: 1, runId: RUN_ID });
+    if (descriptor.status !== "ready") throw new Error("Expected an athenahealth retrieval run.");
+    expect(descriptor.run.sourceSystem).toBe("athena-fhir");
+    const pages: ClinicalFhirSnapshotPage[] = [];
+    for (const slice of descriptor.run.retrievalSlices) {
+      const page = await fetchClinicalRetrievalPage({ memberId: MEMBER_ID, request: { cursor: null, generation: 1,
+        requestId: "fixture-" + slice.queryScopeId, retrievalProtocol: "query-slices-v2", resourceType: slice.resourceType,
+        queryScopeId: slice.queryScopeId, queryFingerprint: slice.queryFingerprint, sliceId: slice.sliceId, runId: RUN_ID },
+        fetchImpl: async url => new URL(String(url)).pathname.endsWith("/Encounter")
+          ? fhirResponse({ resourceType: "Bundle", type: "searchset", entry: [{ resource: { resourceType: "Encounter", id: "synthetic-visit",
+              status: "finished", class: { code: "AMB" }, subject: { reference: "Patient/patient-1" }, period: { start: "2026-05-04" } } }] })
+          : fhirResponse({ resourceType: "Patient", id: "patient-1" }) });
+      if (page.status !== "page") throw new Error("Expected an athenahealth chart page.");
+      pages.push({ content: page.body, resourceType: slice.resourceType, queryScopeId: slice.queryScopeId,
+          sliceId: slice.sliceId, ...(page.pageUrlHash ? { pageUrlHash: page.pageUrlHash } : {}) });
+    }
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "clinical-athena-fixture-"));
+    const completedRetrievalSlices = descriptor.run.retrievalSlices.map(({ queryScopeId, sliceId }) => ({ queryScopeId, sliceId }));
+    try {
+      await initializeVault({ vaultRoot, timezone: "UTC" });
+      const result = await importClinicalFhirSnapshot({ ...descriptor.run, pages, completedRetrievalSlices, vaultRoot });
+      expect(result.rawFileCount).toBeGreaterThan(0);
+      await recordClinicalRetrievalOutcome({ memberId: MEMBER_ID, request: parseHostedClinicalRecordsRecordOutcomeRequest({
+        generation: 1, runId: RUN_ID, status: "completed", retrievalProtocol: "query-slices-v2", retrievalSlices: completedRetrievalSlices,
+        counts: { ...outcomeCounts(), fetchedPageCount: pages.length },
+      }) });
+      expect(h.state.run.status).toBe("complete");
+    } finally { await rm(vaultRoot, { recursive: true, force: true }); }
+  });
+
+  it("reads the frozen laboratory family, rejects off-host pagination and honors the traffic pause before egress", async () => {
+    vi.clearAllMocks();
+    mocks.readClinicalTransportAccess.mockResolvedValue(true);
+    const h = createHarness(["Patient"]);
+    const { fhirBaseUrl, id } = ATHENA_PREVIEW_ENTRY;
+    const plan = buildAthenaRetrievalPlan(["Patient", "Observation"]);
+    const scopes = ["patient/Patient.read", "patient/Observation.read"];
+    Object.assign(h.state.run.connection, { sourceSystem: "athena-fhir", providerDirectoryEntryId: id,
+      fhirBaseHash: sha256Hex(fhirBaseUrl), requestedScopesJson: scopes });
+    h.state.run.retrievalPlanJson = plan;
+    h.state.run.grantedScopesJson = scopes;
+    mocks.openClinicalConnectionFhirBaseUrl.mockResolvedValue(fhirBaseUrl);
+    const slice = plan.slices.find(family => family.queryScopeId === "labs")!;
+    const request = { cursor: null, generation: 1, requestId: "sample-labs", resourceType: slice.resourceType, runId: RUN_ID,
+      retrievalProtocol: "query-slices-v2" as const, queryScopeId: slice.queryScopeId,
+      queryFingerprint: slice.queryFingerprint, sliceId: slice.sliceId };
+    const fetchImpl = vi.fn<typeof fetch>(async () => fhirResponse({ resourceType: "Bundle", type: "searchset", entry: [] }));
+    vi.stubEnv("CLINICAL_RECORDS_ATHENA_DISABLED", "1");
+    try {
+      await expect(fetchClinicalRetrievalPage({ memberId: MEMBER_ID, fetchImpl, request })).resolves.toMatchObject({
+        errorCode: "integration-disabled", retryable: true,
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      vi.stubEnv("CLINICAL_RECORDS_ATHENA_DISABLED", "0");
+      await expect(fetchClinicalRetrievalPage({ memberId: MEMBER_ID, fetchImpl, request })).resolves.toMatchObject({ status: "page" });
+      const url = new URL(String(fetchImpl.mock.calls[0]![0]));
+      expect(url.origin + url.pathname).toBe(fhirBaseUrl + "/Observation");
+      expect(Object.fromEntries(url.searchParams)).toEqual({ patient: "Patient/patient-1", _count: "100", category: "laboratory" });
+      fetchImpl.mockResolvedValueOnce(fhirResponse({ resourceType: "Bundle", type: "searchset", entry: [],
+        link: [{ relation: "next", url: "https://unregistered.example.test/fhir/r4/Observation" }] }));
+      const refused = await fetchClinicalRetrievalPage({ memberId: MEMBER_ID, fetchImpl, request: { ...request, requestId: "another-lab-read" } });
+      expect(refused.status).toBe("unavailable");
+    } finally { vi.unstubAllEnvs(); }
   });
 });
 

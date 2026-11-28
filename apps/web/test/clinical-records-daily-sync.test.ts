@@ -1,3 +1,8 @@
+import { ATHENA_PREVIEW_ENTRY, resolveAthenaStart } from "@/src/lib/clinical-records/athena-integration";
+import { buildAthenaRetrievalPlan } from "@/src/lib/clinical-records/athena-policy";
+vi.mock("../public/.well-known/athena/preview.jwks.json", async () => ({
+  default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
+}));
 import * as hostedControl from "@/src/lib/hosted-execution/control";
 import { createCloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
 import { signerPem } from "./clinical-records-synthetic-signer";
@@ -256,6 +261,43 @@ describe("rotating clinical refresh lease", () => {
     await expect(renewClinicalAccess({ connectionId: f.row.id, memberId: f.row.memberId, generation: 1,
       now: new Date(now.getTime() + 60_001), fetchImpl: replay })).rejects.toMatchObject({ code: "CLINICAL_RECORD_SMART_REAUTH_REQUIRED" });
     expect(replay).not.toHaveBeenCalled();
+  });
+});
+
+describe("athenahealth saved grants", () => {
+  it("renews after starts close, rejects a changed registration, and queues only the original daily queries", async () => {
+    const f = fixture();
+    const base = ATHENA_PREVIEW_ENTRY.fhirBaseUrl;
+    const endpoint = new URL("/oauth2/v1/token", base).href;
+    const scopes = ["patient/Patient.read", "patient/Observation.read", "offline_access"];
+    Object.assign(f.row, { sourceSystem: "athena-fhir", providerDirectoryEntryId: ATHENA_PREVIEW_ENTRY.id });
+    const plan = buildAthenaRetrievalPlan(["Patient", "Observation"]);
+    f.row.retrievalRuns[0]!.retrievalPlanJson = plan;
+    f.row.retrievalRuns[0]!.grantedScopesJson = scopes;
+    vi.stubEnv("CLINICAL_RECORDS_WRITE_GRANT_PROFILES", "1");
+    vi.stubEnv("CLINICAL_RECORDS_ATHENA_MEMBER_IDS", f.row.memberId);
+    vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "example-preview-client");
+    vi.stubEnv("ATHENA_PREVIEW_SMART_PRIVATE_KEY_PEM", signerPem);
+    const { profile } = resolveAthenaStart(ATHENA_PREVIEW_ENTRY, f.row.memberId, "https://127.0.0.1:8443/api/clinical-records/oauth/callback", true);
+    vi.stubEnv("CLINICAL_RECORDS_ATHENA_MEMBER_IDS", "");
+    vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "changed-preview-client");
+    mocks.base.mockResolvedValue(base);
+    mocks.open.mockImplementation(async ({ field }: { field: string }) => field === "refreshToken" ? JSON.stringify({ schemaVersion: 1,
+      profile, clientId: "athena-phr-r4", tokenEndpoint: endpoint, refreshToken: "fixture-grant", grantedScopes: scopes }) : "existing-access");
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe(endpoint);
+      const body = new URLSearchParams(String(init?.body));
+      expect(decodeJwt(body.get("client_assertion")!)).toMatchObject({ aud: endpoint, iss: "example-preview-client" });
+      expect(body.get("scope")).toBe(scopes.join(" "));
+      return Response.json({ access_token: "fixture-renewed", token_type: "Bearer", expires_in: 900 });
+    });
+    const renew = () => renewClinicalAccess({ memberId: f.row.memberId, connectionId: f.row.id, generation: 1, now, fetchImpl });
+    await expect(renew()).rejects.toMatchObject({ code: "CLINICAL_RECORD_REFRESH_PREPARATION_FAILED" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "example-preview-client");
+    await expect(renew()).resolves.toBe("fixture-renewed");
+    expect(await admitClinicalDailySync({ memberId: f.row.memberId, connectionId: f.row.id, now })).toBe(true);
+    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ retrievalPlanJson: plan }) }));
   });
 });
 

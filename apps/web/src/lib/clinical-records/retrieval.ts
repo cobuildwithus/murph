@@ -12,6 +12,8 @@ import { publishClinicalChangeTx } from "./notification";
 import { closeClinicalRunTx } from "./run-lifecycle";
 import { CLINICAL_RECORD_OPEN_RUN_STATUSES, CLINICAL_RECORD_TERMINAL_RUN_STATUSES } from "./client-contracts";
 import { epicImportQueryEnabled } from "./epic-import-config";
+import { athenaTrafficPaused, isAthenaProviderBinding } from "./athena-integration";
+import { buildAthenaPageUrl, isAthenaQuery } from "./athena-policy";
 import { readOracleQueryGate } from "./oracle-integration";
 import { buildOracleInitialFhirPageUrl } from "./oracle-policy";
 
@@ -194,6 +196,12 @@ export async function readClinicalRetrievalRun(input: {
   };
 }
 
+function assertClinicalFhirBaseBinding(connection: { sourceSystem: string; providerDirectoryEntryId: string }, fhirBaseUrl: string): void {
+  if (connection.sourceSystem === "athena-fhir" && !isAthenaProviderBinding({ id: connection.providerDirectoryEntryId, fhirBaseUrl })) {
+    throw new TypeError("Invalid athenahealth practice binding.");
+  }
+}
+
 export async function fetchClinicalRetrievalPage(input: {
   oracleLifetimeSearch?: boolean;
   fetchImpl?: typeof fetch;
@@ -248,6 +256,7 @@ export async function fetchClinicalRetrievalPage(input: {
     : null;
   let pageUrl: ValidatedFhirPageUrl;
   try {
+    assertClinicalFhirBaseBinding(run.connection, fhirBaseUrl);
     const patientId = requireFhirPatientId(openedPatientId);
     pageUrl = openedCursor
       ? parsePageCursor(
@@ -886,6 +895,9 @@ function readClinicalQueryGate(
     case "epic-fhir":
       return epicImportQueryEnabled(connection.providerDirectoryEntryId, queryScopeId)
         ? null : { code: "hospital-approval-required", retryable: false };
+    case "athena-fhir":
+      if (athenaTrafficPaused()) return { code: "integration-disabled", retryable: true };
+      return isAthenaQuery(queryScopeId) ? null : { code: "query-unavailable", retryable: false };
     case "cerner-fhir":
       return readOracleQueryGate(queryScopeId);
     default:
@@ -900,6 +912,9 @@ function buildInitialFhirPageUrl(input: {
   retrievalSlice: ClinicalFhirRetrievalSlice;
   sourceSystem: ClinicalSourceSystem;
 }): URL {
+  if (input.sourceSystem === "athena-fhir") {
+    return buildAthenaPageUrl(input);
+  }
   if (input.sourceSystem === "cerner-fhir") return buildOracleInitialFhirPageUrl(input);
   if (input.sourceSystem !== "epic-fhir") throw new TypeError("Unsupported clinical source system.");
   return buildEpicBetaInitialFhirPageUrl({

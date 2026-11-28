@@ -1,6 +1,9 @@
 import { clinicalProcessors, clinicalProcessorScope } from "@/src/lib/clinical-records/processor-registry";
 import { signerPem } from "./clinical-records-synthetic-signer";
 
+vi.mock("../public/.well-known/athena/preview.jwks.json", async () => ({
+  default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
+}));
 vi.mock("../public/.well-known/epic/sandbox.jwks.json", async () => ({
   default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
 }));
@@ -86,6 +89,8 @@ vi.mock("@/src/lib/clinical-records/retrieval", () => ({
   signalClinicalRetrievalWake: mocks.signalClinicalRetrievalWake,
 }));
 
+import { ATHENA_PREVIEW_ENTRY, ATHENA_ENDPOINT_TRUST } from "@/src/lib/clinical-records/athena-integration";
+import { GET as athenaLogin } from "../app/api/clinical-records/athena/login/route";
 import { POST as nativeComplete } from "../app/api/clinical-records/companion/complete/route";
 import { POST as nativeStart } from "../app/api/clinical-records/companion/start/route";
 import { buildHostedDeviceSyncAppCompletionProof } from "@/src/lib/device-sync/browser-callback-proof";
@@ -1344,6 +1349,60 @@ describe("Clinical Records authorization persistence", () => {
       expect(h.connectIntentUpdateMany).not.toHaveBeenCalled();
       expect(mocks.exchangeSmartAuthorizationCode).not.toHaveBeenCalled();
     });
+
+  it("uses the branded Preview login, binds the grant and queues patient-scoped retrieval from the phone", async () => {
+    const h = createHarness(null, nativeRow);
+    mocks.getPrisma.mockReturnValue(h.prisma);
+    mocks.bearer.mockResolvedValue(nativeAuth);
+    mocks.createSmartState.mockReturnValue({ state: nativeState, stateHash: "state-hash" });
+    mocks.resolveClinicalProviderDirectoryEntry.mockReturnValue(ATHENA_PREVIEW_ENTRY);
+    const scopes = ["openid", "launch/patient", "offline_access", "patient/Patient.read", "patient/Observation.read"];
+    const origin = new URL(ATHENA_PREVIEW_ENTRY.fhirBaseUrl).origin;
+    const tokenEndpoint = origin + "/oauth2/v1/token";
+    mocks.discoverSmartConfiguration.mockResolvedValue({ authorizationEndpoint: origin + "/oauth2/v1/authorize", tokenEndpoint, requestedScopes: scopes });
+    const callbackOrigin = "https://127.0.0.1:8443";
+    vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", callbackOrigin);
+    vi.stubEnv("CLINICAL_RECORDS_WRITE_GRANT_PROFILES", "1");
+    vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "preview-registered-fixture");
+    vi.stubEnv("ATHENA_PREVIEW_SMART_PRIVATE_KEY_PEM", signerPem);
+    const start = () => nativeStart(post({ providerId: ATHENA_PREVIEW_ENTRY.id, appReturn: "ios-dev" }));
+    expect((await (await start()).json()).error.code).toBe("CLINICAL_RECORD_PROVIDER_NOT_CONFIGURED");
+    vi.stubEnv("CLINICAL_RECORDS_ATHENA_MEMBER_IDS", MEMBER_ID);
+    h.prisma.hostedConsentGrant.findMany.mockResolvedValueOnce([]);
+    expect((await (await start()).json()).error.code).toBe("CLINICAL_RECORD_PROCESSOR_APPROVAL_REQUIRED");
+    expect(mocks.discoverSmartConfiguration).not.toHaveBeenCalled();
+    const started = await (await start()).json();
+    expect(started.authorizationUrl).toBe(callbackOrigin + "/api/clinical-records/athena/login?state=" + nativeState);
+    expect(mocks.discoverSmartConfiguration).toHaveBeenCalledWith(expect.objectContaining({ endpointTrust: ATHENA_ENDPOINT_TRUST, permissionVersion: "v1" }));
+    const stored = h.oauthSessionCreate.mock.lastCall![0].data;
+    const binding = mocks.sealClinicalOauthVerifier.mock.lastCall![0].value;
+    expect(JSON.parse(binding).profile).toMatchObject({ integration: "athena-phr-r4", environment: "preview", method: "private_key_jwt" });
+    expect(stored).toMatchObject({ clientId: "athena-phr-r4", tokenEndpoint, requestedScopesJson: scopes });
+    const session = { ...oauthSession(), ...stored, consumedAt: null };
+    h.oauthSessionFindUnique.mockResolvedValueOnce(session);
+    mocks.openClinicalOauthVerifier.mockResolvedValue(binding);
+    mocks.buildSmartAuthorizationUrl.mockReturnValueOnce(origin + "/oauth2/v1/authorize?state=a&aud=b");
+    const page = await athenaLogin(new Request(started.authorizationUrl));
+    expect(await page.text()).toContain(origin + "/oauth2/v1/authorize?state=a&amp;aud=b");
+    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(mocks.buildSmartAuthorizationUrl).toHaveBeenCalledWith(expect.objectContaining({
+      authorizationEndpoint: origin + "/oauth2/v1/authorize", audience: ATHENA_PREVIEW_ENTRY.fhirBaseUrl,
+      clientId: "preview-registered-fixture", state: nativeState, requestedScopes: scopes, nonce: expect.stringMatching(/^[a-zA-Z0-9_-]{43}$/u),
+      challenge: createHash("sha256").update("pkce-verifier").digest("base64url"),
+    }));
+    h.oauthSessionFindUnique.mockResolvedValueOnce({ ...session, consumedAt: new Date() });
+    expect((await athenaLogin(new Request(started.authorizationUrl))).status).toBe(400);
+    vi.stubEnv("CLINICAL_RECORDS_ATHENA_MEMBER_IDS", "");
+    h.oauthSessionFindUnique.mockResolvedValueOnce(session);
+    mocks.exchangeSmartAuthorizationCode.mockResolvedValueOnce({ accessToken: "fixture-access", refreshToken: "fixture-refresh",
+      expiresInSeconds: 900, grantedScopes: scopes, patientId: "a-80000.E-731" });
+    const result = await nativeComplete(post({ query: `state=${nativeState}&code=synthetic`, completionProof: started.completionProof }));
+    expect(await result.json()).toMatchObject({ outcome: "connected" });
+    expect(h.durableConnections).toMatchObject([{ sourceSystem: "athena-fhir", requiresProcessorApprovals: true }]);
+    const refresh = mocks.sealClinicalConnectionSecret.mock.calls.find(([item]) => item.field === "refreshToken")![0];
+    expect(JSON.parse(refresh.value)).toMatchObject({ clientId: "athena-phr-r4", tokenEndpoint, profile: JSON.parse(binding).profile });
+    expect(h.retrievalRunCreate).toHaveBeenCalledOnce();
+  });
 
   it("starts without an intent and completes with the pinned redirect and current native authority", async () => {
     const h = createHarness(null, nativeRow);

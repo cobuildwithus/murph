@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:https";
 import { readClinicalResponseBytes } from "../src/lib/clinical-records/response-bytes";
@@ -23,7 +24,7 @@ export async function readJson(url: string, headers?: HeadersInit) {
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-export async function receiveCode(redirect: URL, tls: { cert: Buffer; key: Buffer }, authorizationUrl: string, state: string) {
+export async function receiveCode(redirect: URL, tls: { cert: Buffer; key: Buffer }, authorizationUrl: string, state: string, loginPage?: (destination: string) => Response) {
   const server = createServer(tls);
   const launch = new URL(`/start/${randomUUID()}`, redirect.origin);
   let launched = false;
@@ -32,7 +33,7 @@ export async function receiveCode(redirect: URL, tls: { cert: Buffer; key: Buffe
       const timer = setTimeout(() => reject(new Error("Consent timed out")), 600_000);
       server.once("close", () => clearTimeout(timer));
       server.once("error", reject);
-      server.on("request", (req, res) => {
+      server.on("request", async (req, res) => {
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("Referrer-Policy", "no-referrer");
         const url = URL.parse(req.url ?? "/", redirect.origin);
@@ -40,9 +41,22 @@ export async function receiveCode(redirect: URL, tls: { cert: Buffer; key: Buffe
           res.writeHead(404).end();
           return;
         }
+        if (loginPage && url.pathname.startsWith("/athena-login/")) {
+          const types: Record<string, string> = { "button.css": "text/css", "logo.svg": "image/svg+xml", "font.woff": "font/woff" };
+          const name = url.pathname.slice("/athena-login/".length);
+          if (!Object.hasOwn(types, name)) { res.writeHead(404).end(); return; }
+          try {
+            const bytes = await readFile(new URL("../public/athena-login/" + name, import.meta.url));
+            res.writeHead(200, { "Content-Type": types[name]! }).end(bytes);
+          } catch { res.writeHead(404).end(); }
+          return;
+        }
         if (!launched && url.href === launch.href) {
           launched = true;
-          res.writeHead(302, { Location: authorizationUrl }).end();
+          if (loginPage) {
+            const page = loginPage(authorizationUrl);
+            res.writeHead(page.status, Object.fromEntries(page.headers)).end(await page.text());
+          } else res.writeHead(302, { Location: authorizationUrl }).end();
           return;
         }
         if (url.pathname !== redirect.pathname) {
