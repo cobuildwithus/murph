@@ -4,6 +4,9 @@ import { signerPem } from "./clinical-records-synthetic-signer";
 vi.mock("../public/.well-known/epic/sandbox.jwks.json", async () => ({
   default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
 }));
+vi.mock("../public/.well-known/epic/production.jwks.json", async () => ({
+  default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
+}));
 vi.mock("../public/.well-known/oracle/sandbox.jwks.json", async () => ({
   default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
 }));
@@ -437,6 +440,36 @@ describe("Clinical Records authorization persistence", () => {
       ),
     })).rejects.toMatchObject({ code: "CLINICAL_RECORD_PROVIDER_NOT_CONFIGURED" });
     expect(mocks.discoverSmartConfiguration).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["listed", "signed"],
+    ["unlisted", "epic-client-id"],
+    ["basic", "brand-basic"],
+    ["hospital-approved", "approved-client"],
+    ["sandbox", "sandbox-public"],
+  ])("selects the production registration for a %s start", async (kind, expected) => {
+    const baseHash = createHash("sha256").update(provider.fhirBaseUrl).digest("base64url");
+    vi.stubEnv("EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES", baseHash);
+    if (kind === "unlisted") provider = { ...provider, fhirBaseUrl: provider.fhirBaseUrl + "/other" };
+    vi.stubEnv("EPIC_SMART_ASYMMETRIC_CLIENT_ID", "signed");
+    vi.stubEnv("EPIC_SMART_PRIVATE_KEY_PEM", signerPem);
+    if (kind === "basic") vi.stubEnv("EPIC_SMART_PERSISTENT_CREDENTIALS", JSON.stringify({
+      [PROVIDER_ID]: { clientId: "brand-basic", clientSecret: "fixture" },
+    }));
+    if (kind === "hospital-approved") {
+      vi.stubEnv("EPIC_SMART_HOSPITAL_APPROVED_PROVIDER_IDS", PROVIDER_ID);
+      vi.stubEnv("EPIC_SMART_HOSPITAL_APPROVED_CLIENT_ID", "approved-client");
+    }
+    if (kind === "sandbox") {
+      provider = { ...productionProvider, clientIdEnvironmentKey: "EPIC_SMART_NON_PRODUCTION_CLIENT_ID" };
+      vi.stubEnv("EPIC_SMART_NON_PRODUCTION_CLIENT_ID", "sandbox-public");
+    }
+    const harness = createHarness(null);
+    mocks.getPrisma.mockReturnValue(harness.prisma);
+    await startClinicalRecordConnection({ claim: CONNECT_CLAIM, providerDirectoryEntryId: PROVIDER_ID,
+      request: new Request("https://app.example.test/start", { method: "POST" }) });
+    expect(harness.oauthSessionCreate.mock.calls[0]?.[0]?.data.clientId).toBe(expected);
   });
 
   function selectSignedClient() {
