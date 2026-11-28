@@ -7,7 +7,7 @@ import { isDeviceSyncAppConnectReturn, type DeviceSyncAppConnectReturn } from "@
 import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertActiveHostedMemberAccessAllowed } from "../hosted-onboarding/member-access";
 import { buildHostedDeviceSyncAppCompletionProof, readHostedDeviceSyncAppCompletionProofError } from "../device-sync/browser-callback-proof";
-import { isClinicalRecordsControlPlaneError } from "./errors";
+import { clinicalOAuthErrorName, isClinicalRecordsControlPlaneError } from "./errors";
 import { CLINICAL_CODE_LIMIT } from "./return-query";
 import { hasImportCapacity, countedSourceFilter } from "./source-state";
 import { prepareClinicalPersistentAccess } from "./persistent-access";
@@ -262,6 +262,12 @@ export async function completeNativeAuthorization(auth: HostedNativeMemberAuth, 
     return "connected" as const;
   } catch (error) {
     if (!isClinicalRecordsControlPlaneError(error)) throw error;
+    if (error.code !== "CLINICAL_RECORD_AUTHORIZATION_DECLINED" && error.code !== "CLINICAL_RECORD_OAUTH_STATE_REPLAYED") {
+      console.warn("Native clinical authorization did not complete.", {
+        eventCode: "clinical_native_completion_failed", errorCode: error.code,
+        ...(query.has("error") && { oauthError: clinicalOAuthErrorName(query.get("error")) }),
+      });
+    }
     switch (error.code) {
       case "CLINICAL_RECORD_OAUTH_STATE_REPLAYED": return null;
       case "CLINICAL_RECORD_AUTHORIZATION_FAILED": return query.get("error") === "login_required" ? "sign_in_required" as const : "failed" as const;
