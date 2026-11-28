@@ -19,6 +19,8 @@ import { readHostedConsentStatus } from "../legal/consent";
 import { getPrisma } from "../prisma";
 import { CLEAR_CLINICAL_PERSISTENT_ACCESS } from "./persistent-access";
 import { buildEpicDailyRetrievalPlan } from "./epic-policy";
+import { athenaTrafficPaused } from "./athena-integration";
+import { buildAthenaDailyRetrievalPlan } from "./athena-policy";
 import { oracleEgressDisabled } from "./oracle-integration";
 import { buildOracleDailyRetrievalPlan } from "./oracle-policy";
 import { appendClinicalRetrievalWakeTx, endUnusableRunTx, signalClinicalRetrievalWake } from "./retrieval";
@@ -249,11 +251,13 @@ async function admitClinicalRun(input: DailyAdmission, readLockedSample: () => C
 
 /** Each vendor's frozen slices resolve only inside its own catalog. */
 function buildClinicalDailyPlan(sourceSystem: string, input: Parameters<typeof buildEpicDailyRetrievalPlan>[0]) {
+  if (sourceSystem === "athena-fhir") return buildAthenaDailyRetrievalPlan(input.previous);
   return sourceSystem === "cerner-fhir" ? buildOracleDailyRetrievalPlan(input) : buildEpicDailyRetrievalPlan(input);
 }
 
-// While the Oracle kill switch is on, its grants stay saved and back off a day without a run.
+// Paused integrations retain the saved grant and do not start another run.
 function dailyChecksEnabled(sourceSystem: string) {
+  if (sourceSystem === "athena-fhir") return !athenaTrafficPaused();
   return sourceSystem !== "cerner-fhir" || !oracleEgressDisabled();
 }
 

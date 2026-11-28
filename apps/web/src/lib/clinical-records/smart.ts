@@ -177,6 +177,7 @@ export function buildSmartAuthorizationUrl(input: {
   clientId: string;
   redirectUri: string;
   requestedScopes: readonly string[];
+  nonce?: string;
   state: string;
 }): string {
   const url = new URL(input.authorizationEndpoint);
@@ -185,6 +186,7 @@ export function buildSmartAuthorizationUrl(input: {
     client_id: input.clientId,
     code_challenge: input.challenge,
     code_challenge_method: "S256",
+    ...(input.nonce ? { nonce: input.nonce } : {}),
     redirect_uri: input.redirectUri,
     response_type: "code",
     scope: input.requestedScopes.join(" "),
@@ -200,6 +202,7 @@ export async function exchangeSmartAuthorizationCode(input: {
   redirectUri: string;
   requestedScopes: readonly string[];
   tokenEndpoint: string;
+  validateIdToken?: (value: unknown) => Promise<void>;
   verifier: string;
 }): Promise<SmartTokenResponse> {
   const request = await epicTokenRequest(input.auth, input.tokenEndpoint, {
@@ -216,6 +219,7 @@ export async function exchangeSmartAuthorizationCode(input: {
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED", "The provider did not complete authorization.");
   }
   const body = requireRecord(await readBoundedJson(response), "SMART token response");
+  if (input.validateIdToken) await input.validateIdToken(body.id_token);
   const tokenType = requireBoundedString(body.token_type, "SMART token type", 40);
   if (tokenType.toLowerCase() !== "bearer") {
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_INVALID", "The provider returned an unsupported token type.");
@@ -243,11 +247,13 @@ export async function refreshSmartAccessToken(input: {
   auth: Exclude<EpicClientAuth, { method: "public" }>;
   refreshToken: string;
   tokenEndpoint: string;
+  sendGrantedScopes?: boolean;
   grantedScopes: readonly string[];
   fetchImpl?: typeof fetch;
 }): Promise<{ accessToken: string; successorReturned: boolean; refreshToken: string; expiresInSeconds: number; grantedScopes: readonly string[]; patientId?: string }> {
   const request = await epicTokenRequest(input.auth, input.tokenEndpoint, {
     grant_type: "refresh_token", refresh_token: input.refreshToken,
+    ...(input.sendGrantedScopes && { scope: input.grantedScopes.join(" ") }),
   });
   const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
     SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_REFRESH_FAILED");

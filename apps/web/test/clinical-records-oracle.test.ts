@@ -11,9 +11,8 @@ vi.mock("../public/.well-known/oracle/production.jwks.json", async () => ({
 
 import { epicTokenRequest } from "@/src/lib/clinical-records/epic-client-auth";
 import { buildEpicBetaRetrievalPlan } from "@/src/lib/clinical-records/epic-policy";
+import { clinicalGrantProfileSchema, isOracleProfile } from "@/src/lib/clinical-records/grant-profile";
 import {
-  clinicalGrantProfileSchema,
-  isOracleProfile,
   oracleEgressDisabled,
   oracleSearchEnabled,
   oracleSandboxEnabledFor,

@@ -15,6 +15,7 @@ import { HostedLaunchConsentPrompt } from "@/src/components/legal/hosted-legal-c
 import { LINK_PAGE_NIGHT_TOKENS } from "@/src/components/link-page/link-page-shell";
 import type { ClinicalRecordConnectionContract } from "@/src/lib/clinical-records/client-contracts";
 
+import { athenaLoginHtml } from "@/src/lib/clinical-records/athena-login-page";
 import { LinkPageStudyState } from "./link-page-study-state";
 
 const savedSource: ClinicalRecordConnectionContract = {
@@ -88,6 +89,9 @@ export function ClinicalRecordsConnectLauncherStudy() {
           />
         </div>
       </LinkPageStudyState>
+      <div id="athena-patient-login">
+        <iframe title="athenahealth patient login" height="360" width="100%" sandbox="allow-same-origin" srcDoc={athenaLoginHtml("#")} />
+      </div>
       <LinkPageStudyState label="Search">
         <ProviderSearchView {...searchPreview} query="" providers={[]} hasSearched={false} />
       </LinkPageStudyState>

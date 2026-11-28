@@ -14,7 +14,7 @@ const MAX_DIRECTORY_LOCATIONS_PER_ENTRY = 10_000;
 const MAX_DIRECTORY_LOCATIONS_TOTAL = 250_000;
 const NO_STRINGS: readonly string[] = Object.freeze([]);
 
-export type ClinicalProviderSourceSystem = (typeof EPIC_ACQUISITION_POLICY | typeof ORACLE_ACQUISITION_POLICY)["sourceSystem"];
+export type ClinicalProviderSourceSystem = "athena-fhir" | (typeof EPIC_ACQUISITION_POLICY | typeof ORACLE_ACQUISITION_POLICY)["sourceSystem"];
 export type ClinicalProviderClientIdEnvironmentKey =
   | "EPIC_SMART_CLIENT_ID"
   | "EPIC_SMART_NON_PRODUCTION_CLIENT_ID";
@@ -45,7 +45,11 @@ export interface OracleProviderDirectoryEntry extends ClinicalProviderDirectoryE
   sourceSystem: "cerner-fhir";
 }
 
-export type ClinicalProviderDirectoryEntry = EpicProviderDirectoryEntry | OracleProviderDirectoryEntry;
+export interface AthenaProviderDirectoryEntry extends ClinicalProviderDirectoryEntryBase {
+  sourceSystem: "athena-fhir";
+}
+
+export type ClinicalProviderDirectoryEntry = EpicProviderDirectoryEntry | OracleProviderDirectoryEntry | AthenaProviderDirectoryEntry;
 
 // Match exactly the patient tenant grammar supported by the SMART registration.
 export function oracleFhirTenant(base: string): string | undefined {

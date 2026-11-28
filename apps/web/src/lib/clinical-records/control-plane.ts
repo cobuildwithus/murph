@@ -1,3 +1,7 @@
+import { athenaNonce, verifyAthenaIdToken } from "./athena-oidc";
+import { clinicalGrantProfileSchema, isAthenaProfile, isOracleProfile, type ClinicalGrantProfile } from "./grant-profile";
+import { ATHENA_INTEGRATION, ATHENA_ENDPOINT_TRUST, athenaPatientMatchesPractice, isAthenaBase, resolveAthenaStart, resolveAthenaAuth } from "./athena-integration";
+import { buildAthenaRetrievalPlan } from "./athena-policy";
 import { classifyClinicalRun, closeClinicalRunTx, lifecycleRunSelect } from "./run-lifecycle";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
@@ -15,14 +19,10 @@ import { prepareClinicalPersistentAccess } from "./persistent-access";
 import * as z from "@murphai/contracts/zod-runtime";
 import { resolveSavedEpicAuth, resolveEpicClient } from "./epic-import-config";
 import {
-  clinicalGrantProfileSchema,
   isOracleFhirBaseUrl,
-  isOracleProfile,
   requireOracleSmartEndpoint,
   resolveOracleClientAuth,
   resolveOracleStart,
-  ORACLE_STORED_CLIENT_REFERENCE,
-  type ClinicalGrantProfile,
 } from "./oracle-integration";
 import { buildOracleRetrievalPlan } from "./oracle-policy";
 
@@ -146,7 +146,9 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
   const redirectUri = new URL(callbackPath, `${publicBaseUrl}/`).toString();
   const configuration = provider.sourceSystem === "cerner-fhir"
     ? resolveOracleStart(provider, auth.member.id, redirectUri)
-    : resolveEpicClient(provider, input.appReturn === null ? "browser-start" : "native-start");
+    : provider.sourceSystem === "athena-fhir"
+      ? resolveAthenaStart(provider, auth.member.id, redirectUri, input.appReturn !== null)
+      : resolveEpicClient(provider, input.appReturn === null ? "browser-start" : "native-start");
   const { clientId } = configuration.auth;
   if (configuration.auth.method === "private_key_jwt") await assertClinicalProcessorAdmission(auth.member.id, prisma);
   const intent = input.claim === null ? null : await claimClinicalRecordConnectIntentForStart({
@@ -171,15 +173,15 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
     const codeVerifierEncrypted = await sealClinicalOauthVerifier({
       memberId: auth.member.id,
       stateHash: state.stateHash,
-      // The Oracle binding is intrinsic to an Oracle start, not only implied by its flag gate.
-      value: isOracleProfile(configuration.profile) || process.env.CLINICAL_RECORDS_WRITE_GRANT_PROFILES === "1"
+      // Vendor profiles bind the exact environment and registration through callback and refresh.
+      value: "integration" in configuration.profile || process.env.CLINICAL_RECORDS_WRITE_GRANT_PROFILES === "1"
         ? JSON.stringify({ version: 1, verifier: pkce.verifier, profile: configuration.profile,
           brandName: provider.brandName, fhirBaseUrl: provider.fhirBaseUrl, resourceTypes: configuration.resourceTypes })
         : pkce.verifier,
     });
 
     const data = {
-      clientId: isOracleProfile(configuration.profile) ? ORACLE_STORED_CLIENT_REFERENCE : clientId,
+      clientId: "integration" in configuration.profile ? configuration.profile.integration : clientId,
       codeVerifierEncrypted,
       appReturn: input.appReturn,
       connectIntentClaimHash: intent?.claimHash ?? null,
@@ -205,7 +207,9 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
     }
 
     return {
-      authorizationUrl: buildSmartAuthorizationUrl({
+      authorizationUrl: provider.sourceSystem === "athena-fhir"
+        ? new URL(`/api/clinical-records/athena/login?state=${encodeURIComponent(state.state)}`, redirectUri).href
+        : buildSmartAuthorizationUrl({
         authorizationEndpoint: smart.authorizationEndpoint,
         audience: provider.fhirBaseUrl,
         challenge: pkce.challenge,
@@ -225,6 +229,29 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
     });
     throw error;
   }
+}
+
+/** Opens the login button only for an active, native athenahealth authorization. */
+export async function readAthenaLoginDestination(state: string): Promise<string | null> {
+  const stateHash = normalizeSmartStateHash(state);
+  if (!stateHash) return null;
+  const session = await getPrisma().clinicalRecordOauthSession.findUnique({
+    where: { stateHash },
+    select: { appReturn: true, clientId: true, codeVerifierEncrypted: true, consumedAt: true, expiresAt: true,
+      fhirBaseHash: true, memberId: true, providerDirectoryEntryId: true, redirectUri: true, requestedScopesJson: true },
+  });
+  if (!session?.appReturn || session.clientId !== ATHENA_INTEGRATION || session.consumedAt || session.expiresAt <= new Date()) return null;
+  const opened = await openClinicalOauthVerifier({ encrypted: session.codeVerifierEncrypted, memberId: session.memberId, stateHash });
+  const saved = authorizationBinding.parse(JSON.parse(opened));
+  if (!isAthenaProfile(saved.profile) || hashClinicalFhirBaseUrl(saved.fhirBaseUrl) !== session.fhirBaseHash) return null;
+  const provider = { id: session.providerDirectoryEntryId, fhirBaseUrl: saved.fhirBaseUrl };
+  const auth = resolveAthenaAuth(saved.profile, provider, session);
+  return buildSmartAuthorizationUrl({
+    authorizationEndpoint: new URL("/oauth2/v1/authorize", saved.fhirBaseUrl).href,
+    audience: saved.fhirBaseUrl, clientId: auth.clientId, redirectUri: session.redirectUri, state,
+    challenge: createHash("sha256").update(saved.verifier).digest("base64url"), nonce: athenaNonce(saved.verifier),
+    requestedScopes: parseStoredStringArray(session.requestedScopesJson, "requested SMART scopes"),
+  });
 }
 
 export async function finishClinicalRecordAuthorization(input: {
@@ -329,11 +356,15 @@ async function finishAuthorization(input: {
       }
       const provider = { id: session.providerDirectoryEntryId, brandName: saved.brandName, fhirBaseUrl: saved.fhirBaseUrl };
       // The saved profile, not the current directory, selects the integration.
+      if (isAthenaProfile(saved.profile)) {
+        return { auth: resolveAthenaAuth(saved.profile, provider, { ...stored, redirectUri: session.redirectUri }), resourceTypes: saved.resourceTypes,
+          hospitalApprovedImports: false, provider: { ...provider, sourceSystem: "athena-fhir" as const } };
+      }
       if (isOracleProfile(saved.profile)) {
         return { auth: resolveOracleClientAuth(saved.profile, provider, { ...stored, redirectUri: session.redirectUri }), resourceTypes: saved.resourceTypes,
           hospitalApprovedImports: false, provider: { ...provider, sourceSystem: "cerner-fhir" as const } };
       }
-      if (provider.id.startsWith("oracle-")) throw providerConfigurationChangedError();
+      if (provider.id.startsWith("oracle-") || provider.id.startsWith("athena-")) throw providerConfigurationChangedError();
       return { auth: resolveSavedEpicAuth(session.providerDirectoryEntryId, stored, saved.profile),
         resourceTypes: saved.resourceTypes, hospitalApprovedImports: saved.profile.hospitalApproved,
         provider: { ...provider, sourceSystem: "epic-fhir" as const } };
@@ -344,10 +375,14 @@ async function finishAuthorization(input: {
   if (hashClinicalFhirBaseUrl(provider.fhirBaseUrl) !== session.fhirBaseHash) throw providerConfigurationChangedError();
   const fhirBase = new URL(provider.fhirBaseUrl);
   if (provider.sourceSystem === "cerner-fhir") requireOracleSmartEndpoint("token", session.tokenEndpoint, fhirBase);
+  else if (provider.sourceSystem === "athena-fhir") ATHENA_ENDPOINT_TRUST.token(session.tokenEndpoint, fhirBase);
   else requirePinnedEndpoint(session.tokenEndpoint, fhirBase, "token endpoint");
   if (configuration.auth.method === "private_key_jwt") await assertClinicalProcessorAdmission(auth.member.id, getPrisma());
   const requestedScopes = parseStoredStringArray(session.requestedScopesJson, "requested SMART scopes");
   const token = await exchangeSmartAuthorizationCode({
+    ...(provider.sourceSystem === "athena-fhir" && { validateIdToken: (value: unknown) =>
+      verifyAthenaIdToken({ value, base: provider.fhirBaseUrl, nonce: athenaNonce(verifier),
+        clientId: configuration.auth.clientId, fetchImpl: input.fetchImpl }) }),
     auth: configuration.auth,
     code: normalizeAuthorizationCode(input.code),
     fetchImpl: input.fetchImpl,
@@ -356,6 +391,10 @@ async function finishAuthorization(input: {
     tokenEndpoint: session.tokenEndpoint,
     verifier,
   });
+  if (provider.sourceSystem === "athena-fhir" && !athenaPatientMatchesPractice(provider.fhirBaseUrl, token.patientId)) {
+    throw clinicalRecordsError({ code: "CLINICAL_RECORD_SMART_TOKEN_INVALID", httpStatus: 502,
+      message: "The provider returned a patient from a different practice." });
+  }
   const resourceTypes = readGrantedSmartResourceTypes(token.grantedScopes, configuration.resourceTypes);
   if (!resourceTypes.includes("Patient") || resourceTypes.length < 2) {
     throw clinicalRecordsError({
@@ -561,7 +600,7 @@ async function persistClinicalConnection(input: {
     grantedScopesJson: toClinicalJsonArray(input.token.grantedScopes),
     retrievalPlanJson: input.provider.sourceSystem === "cerner-fhir"
       ? buildOracleRetrievalPlan({ resourceTypes: input.resourceTypes })
-      : buildEpicBetaRetrievalPlan({
+      : input.provider.sourceSystem === "athena-fhir" ? buildAthenaRetrievalPlan(input.resourceTypes) : buildEpicBetaRetrievalPlan({
           hospitalApprovedImports: input.hospitalApprovedImports,
           frozenAt: input.now,
           pageCount: EPIC_BETA_FHIR_PAGE_COUNT,
@@ -735,7 +774,8 @@ async function withPinnedEndpoint<Entry extends ClinicalProviderDirectoryEntry>(
   const fhirBaseUrl = await openClinicalConnectionFhirBaseUrl({
     connectionId: source.id, encrypted: source.fhirBaseUrlEncrypted, memberId,
   });
-  const trusted = entry.sourceSystem === "cerner-fhir" ? isOracleFhirBaseUrl(fhirBaseUrl) : isCanonicalPublicHttpsUrl(fhirBaseUrl);
+  const trusted = entry.sourceSystem === "cerner-fhir" ? isOracleFhirBaseUrl(fhirBaseUrl)
+    : entry.sourceSystem === "athena-fhir" ? isAthenaBase(fhirBaseUrl) : isCanonicalPublicHttpsUrl(fhirBaseUrl);
   if (!trusted || hashClinicalFhirBaseUrl(fhirBaseUrl) !== source.fhirBaseHash) {
     throw clinicalRecordsError({
       code: "CLINICAL_RECORD_PINNED_ENDPOINT_UNTRUSTED",

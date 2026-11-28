@@ -70,7 +70,7 @@ export interface ClinicalProviderSearchResultContract {
   brandName: string;
   facilities: readonly ClinicalProviderFacilityContract[];
   id: string;
-  sourceSystem: ClinicalProviderSearchSourceSystem;
+  sourceSystem: ClinicalProviderSearchSourceSystem | "athena-fhir";
 }
 
 export function clinicalProviderPlaceLabels(provider: ClinicalProviderSearchResultContract): string[] {

@@ -7,7 +7,6 @@ import productionSet from "../../../public/.well-known/oracle/production.jwks.js
 import sandboxSet from "../../../public/.well-known/oracle/sandbox.jwks.json";
 import type { OracleProviderDirectoryEntry } from "./provider-directory";
 import { epicAssertionSigner, type EpicClientAuth } from "./epic-client-auth";
-import { epicProfileSchema } from "./epic-import-config";
 import { clinicalRecordsError } from "./errors";
 import { isOracleQuery, ORACLE_INTEGRATION_ID, ORACLE_ACQUISITION_POLICY_ID, ORACLE_RESOURCE_TYPES, ORACLE_REQUESTED_BASE_SCOPES } from "./oracle-policy";
 import type { SmartEndpointTrust } from "./smart";
@@ -34,14 +33,6 @@ export const oracleProfileSchema = z.object({
   method: z.literal("private_key_jwt"),
 }).strict();
 export type OracleProfile = z.infer<typeof oracleProfileSchema>;
-
-/** Saved in the encrypted callback binding and refresh payload; bare Epic profiles keep parsing. */
-export const clinicalGrantProfileSchema = z.union([epicProfileSchema, oracleProfileSchema]);
-export type ClinicalGrantProfile = z.infer<typeof clinicalGrantProfileSchema>;
-
-export function isOracleProfile(profile: ClinicalGrantProfile | undefined): profile is OracleProfile {
-  return profile !== undefined && "integration" in profile;
-}
 
 /**
  * The only stop for traffic on existing Oracle grants, so it reads broadly: any
