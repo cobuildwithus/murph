@@ -444,6 +444,7 @@ describe("Clinical Records authorization persistence", () => {
 
   it.each([
     ["listed", "signed"],
+    ["browser", "epic-client-id"],
     ["unlisted", "epic-client-id"],
     ["basic", "brand-basic"],
     ["hospital-approved", "approved-client"],
@@ -467,8 +468,21 @@ describe("Clinical Records authorization persistence", () => {
     }
     const harness = createHarness(null);
     mocks.getPrisma.mockReturnValue(harness.prisma);
-    await startClinicalRecordConnection({ claim: CONNECT_CLAIM, providerDirectoryEntryId: PROVIDER_ID,
-      request: new Request("https://app.example.test/start", { method: "POST" }) });
+    if (kind === "browser") {
+      harness.prisma.hostedConsentGrant.findMany.mockResolvedValue([]);
+      await startClinicalRecordConnection({ claim: CONNECT_CLAIM, providerDirectoryEntryId: PROVIDER_ID,
+        request: new Request("https://app.example.test/start", { method: "POST" }) });
+    } else {
+      mocks.bearer.mockResolvedValue(nativeAuth);
+      mocks.createSmartState.mockReturnValue({ state: nativeState, stateHash: "state-hash" });
+      const start = () => nativeStart(post({ providerId: PROVIDER_ID, appReturn: "ios-dev" }));
+      if (kind === "listed") {
+        harness.prisma.hostedConsentGrant.findMany.mockResolvedValueOnce([]);
+        expect((await (await start()).json()).error.code).toBe("CLINICAL_RECORD_PROCESSOR_APPROVAL_REQUIRED");
+        expect(mocks.discoverSmartConfiguration).not.toHaveBeenCalled();
+      }
+      expect((await start()).status).toBe(200);
+    }
     expect(harness.oauthSessionCreate.mock.calls[0]?.[0]?.data.clientId).toBe(expected);
   });
 

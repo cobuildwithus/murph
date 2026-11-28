@@ -104,9 +104,13 @@ function basicCredentialSha256(auth: Extract<EpicClientAuth, { method: "basic" }
   return createHash("sha256").update(JSON.stringify([auth.clientId, auth.clientSecret])).digest("hex");
 }
 
-export function resolveEpicClient(provider: EpicProviderDirectoryEntry, stored?: StoredRegistration) {
+export function resolveEpicClient(
+  provider: EpicProviderDirectoryEntry,
+  selection: StoredRegistration | "native-start" | "browser-start" = "browser-start",
+) {
   const registrations = readRegistrations(provider);
-  const auth = resolveAuth(registrations, stored, provider.fhirBaseUrl);
+  const stored = typeof selection === "string" ? undefined : selection;
+  const auth = resolveAuth(registrations, stored, selection === "native-start" ? provider.fhirBaseUrl : undefined);
   const hospitalApprovedImports = registrations.approved && auth.clientId === registrations.approvedId;
   const profile: EpicProfile = { environment: registrations.production ? "production" : "sandbox",
     method: auth.method, hospitalApproved: hospitalApprovedImports,

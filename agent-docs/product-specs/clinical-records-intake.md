@@ -861,8 +861,9 @@ For a phased production rollout, leave the global start selector on the public I
 Set `EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES` to the comma-separated SHA-256
 digests (unpadded base64url, no spaces) of the exact FHIR base URLs that recognize
 the replacement app. The effective base includes any pin on an existing connection.
-New automatic starts at those bases use the configured asymmetric registration
-and its processor approval checks. Per-organization Basic and hospital-approved
+Native automatic starts at those bases use the configured asymmetric registration
+and collect any missing processor approval before SMART discovery. Browser
+starts keep the global selector because processor approval requires a native bearer. Per-organization Basic and hospital-approved
 registrations retain precedence. Removing a digest restores the global selector for
 new starts. Keep the signer and ID pins available for saved callbacks and grants.
 
