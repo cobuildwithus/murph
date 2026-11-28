@@ -17,7 +17,7 @@ import {
   type Rows,
   type Sex,
 } from "./model";
-import { factor, updateLevel, visibleRevisions } from "./daily";
+import { factor, releasedGroups, updateLevel, visibleRevisions } from "./daily";
 import { restrictions } from "./observations";
 
 const config = model.daily;
@@ -87,16 +87,33 @@ function sessionFactor(key: string, value: number, mult: number) {
 }
 function workoutDoses(data: MemberEvidence, at: string, age: number, sex: Sex, core: Rows) {
   const streams = new Map<string, Map<string, number>>();
-  for (const row of data.workouts ?? []) {
-    if (!eligible(row, at)) continue;
-    const dose = sessionDose(row, age, sex, core);
-    if (!dose) continue;
+  const groups = releasedGroups(data.workouts ?? [], at, (row) => {
+    const id = row.id === "" || row.id == null ? row.start : row.id;
+    return (typeof id === "string" && id !== "") || Number.isInteger(id)
+      ? ["identified", String(row.source || row.provider || ""), String(id)]
+      : ["anonymous", row];
+  });
+  for (const group of groups) {
+    if (!group.every((r) => eligible(r, at) && !r.partial && !r.off_body)) continue;
+    const row = group[0],
+      dose = sessionDose(row, age, sex, core);
+    if (!dose || !group.slice(1).every((r) => {
+      const other = sessionDose(r, age, sex, core);
+      return other?.[0] === dose[0] && other[1] === dose[1];
+    })) continue;
     const [key, v] = dose;
     const days = streams.get(key) ?? new Map();
     days.set(rowDay(row), Math.max(v, days.get(rowDay(row)) ?? 0));
     streams.set(key, days);
   }
   return streams;
+}
+// A repeated four-week dose pattern provides no new directional weekly evidence.
+function repeatedAerobicDose(days: Map<string, number>, at: string) {
+  for (let lag = 0; lag < 28; lag++) {
+    if (days.get(offset(at, -lag)) !== days.get(offset(at, -lag - 28))) return false;
+  }
+  return true;
 }
 export function workoutFactors(
   data: MemberEvidence,
@@ -135,8 +152,10 @@ export function workoutFactors(
       if (level === null) start = date;
       level = updateLevel(level, rec.years);
     }
-    if (rec && level !== null)
+    if (rec && level !== null) {
       result[key] = { ...rec, years: level, level, confidence: 1, series: JSON.stringify([key, start]) };
+      if (key === "aerobic" && repeatedAerobicDose(days, at)) result[key].session_pace = 0;
+    }
   }
   return result;
 }

@@ -34,7 +34,32 @@ function compare(actual: unknown, expected: unknown, path: string) {
     for (const [k, v] of Object.entries(expected)) compare(actual[k], v, path + "." + k);
   } else expect(actual, path).toEqual(expected);
 }
-describe("round 17 scorer parity", () => {
+describe("research scorer parity", () => {
+  it("requires a past quit at the time of the disclosure and within the person's lifetime", () => {
+    const profile = { sex: "male", birth_date: "1958-04-07" };
+    const former = { date: "2030-03-01", smoking: "former" };
+    const read = (at: string, extra: Observation[] = []) =>
+      fromRaw({ profile, checkins: [former, ...extra] }, at);
+    const planned = { date: "2030-03-04", quit_date: "2030-03-10" };
+    expect(read("2030-03-18", [planned])).toEqual(read("2030-03-18"));
+    const confirmed = { date: "2030-03-16", quit_date: planned.quit_date };
+    expect(read("2030-03-25", [planned, confirmed])).toEqual(read("2030-03-25", [confirmed]));
+    expect(read("2030-03-25", [confirmed]).biological_age).not.toBe(read("2030-03-25").biological_age);
+    const impossible = { date: "2030-03-10", quit_date: "1958-04-06" };
+    expect(read("2030-03-25", [impossible])).toEqual(read("2030-03-25"));
+  });
+
+  it.each(["current", "never"])("uses the interval when the earlier %s status was effective", (previous) => {
+    const at = "2030-04-23", profile = { age: 70, sex: "female" };
+    const prior = { date: "2030-02-12", smoking: previous };
+    const former = { date: "2030-03-22", smoking: "former" };
+    const quit = { date: "2030-03-24", quit_date: "2025-09-01" };
+    const read = (checkins: Observation[]) => fromRaw({ profile, checkins }, at);
+    expect(read([prior, former, quit])).toEqual(read([prior, former]));
+    const corrected = { ...prior, superseded_on: prior.date };
+    expect(read([corrected, former, quit])).toEqual(read([former, quit]));
+  });
+
   it("contains the entire synthetic release", () => expect(new Set(cases.map((r) => r.case)).size).toBe(1071));
   for (const row of cases)
     it(row.case, () => {
@@ -72,6 +97,21 @@ describe("round 17 scorer parity", () => {
       ).toBeUndefined();
     },
   );
+  it("keeps the low-BMI comparison continuous as BMI approaches the study reference", () => {
+    const date = "2032-02-12";
+    const scoreBmi = (bmi: number) => score({
+      profile: { age: 55, sex: "female" },
+      body: [{ date, bmi }],
+      checkins: [{ date, smoking: "never" }],
+    }, date)!;
+    const below = scoreBmi(19.99999);
+    const above = scoreBmi(20.00001);
+    expect(above.value).toBe(below.value);
+    expect(above.rows.bmi.years).toBeLessThanOrEqual(below.rows.bmi.years);
+    expect(scoreBmi(19.25).rows.bmi.years).toBeGreaterThan(above.rows.bmi.years);
+    expect(above.rows.bmi.years).toBeGreaterThan(scoreBmi(21.25).rows.bmi.years);
+  });
+
   it("uses daily fibre grams on confirmed days with consistent meal energy", () => {
     const at = "2034-08-19";
     const dates = Array.from({ length: 9 }, (_, i) => offset(at, -i));
@@ -98,6 +138,64 @@ describe("round 17 scorer parity", () => {
       score({ ...data, meals: data.meals.map((m) => ({ ...m, calories: 1800 })) }, at)?.rows.meal_fibre,
     ).toBeUndefined();
   });
+  it.each([
+    ["alt", 22, "U/L"],
+    ["bun", 14, "mg/dL"],
+    ["co2", 25, "mmol/L"],
+    ["bilirubin_total", 0.8, "mg/dL"],
+  ] as const)("keeps standalone RDW and pressure comparisons when %s has no scoring pathway", (marker, value, unit) => {
+    const date = "2030-05-19";
+    const profile = { age: 55, sex: "female" };
+    const rdw = { date, marker: "rdw", value: 13.4, unit: "%" };
+    const companion = { date, marker, value, unit };
+    const alone = score({ profile, labs: [rdw] }, date)!;
+    const paired = score({ profile, labs: [rdw, companion] }, date)!;
+    expect(paired.rows[marker]?.years).toBe(0);
+    expect(paired.rows.rdw.reference).toBe(alone.rows.rdw.reference);
+    expect(paired.value).toBe(alone.value);
+
+    const bp = [-5, -2].flatMap((d) => {
+      const day = offset(date, d);
+      return ["T08:00", "T08:04"].map((time) => ({
+        date: day, measured_at: day + time, setting: "office", systolic: 128, diastolic: 78,
+      }));
+    });
+    const pressure = score({ profile, bp }, date)!.rows.sbp;
+    expect(pressure.centering_reference).toBeDefined();
+    expect(score({ profile, bp, labs: [companion] }, date)!.rows.sbp.years).toBe(pressure.years);
+
+  });
+
+  it("keeps short unverified step histories neutral and preserves established trends", () => {
+    const at = "2031-10-15";
+    const profile = { age: 62, sex: "male" };
+    function week(confirmed: boolean, decrease: number, length = 84) {
+      const daily = Array.from({ length }, (_, i) => ({
+        date: offset(at, i + 1 - length),
+        source: "garmin",
+        series_method: "device",
+        ...(confirmed && { wear_complete: true }),
+        steps: 5700 - (i >= length - Math.min(14, Math.floor(length / 2)) ? decrease : 0),
+      }));
+      return score({ profile, joined: daily[0].date, daily }, at)!.days!;
+    }
+    expect(week(false, 3000) - week(false, 0)).toBeGreaterThanOrEqual(0.05);
+    expect(week(false, 3000, 18)).toBe(week(false, 0, 18));
+    expect(week(true, 3000) - week(true, 0)).toBeGreaterThanOrEqual(0.05);
+  });
+
+  it.each(["swim_participation", "racquet_sport", "aerobics_participation"])(
+    "only applies the %s questionnaire when its study included the member's age",
+    (topic) => {
+      const date = "2030-05-19";
+      const checkins = [{ date, form: "murph-habits-v1", topic, answer: "Yes" }];
+      function result(age: number) {
+        return fromRaw({ age, sex: "female", checkins }, date).coverage;
+      }
+      expect(result(29)).not.toContain(topic);
+      expect(result(30)).toContain(topic);
+    },
+  );
   it("centers an absent lab at its age and sex expectation", () => {
     const date = "2024-02-11",
       profile = { age: 44, sex: "female" };

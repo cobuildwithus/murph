@@ -1,15 +1,18 @@
+import { normalizeStrictIsoTimestamp } from "@murphai/contracts/time";
 import { number, rowDay, type Observation } from "./model";
 
-export function specimen(row: Observation) {
-  return String(row.panel_id || row.draw_id || row.collected_at || "");
+function labStamp(value: unknown) {
+  const stamp = String(value ?? "");
+  return stamp.includes("T") ? (normalizeStrictIsoTimestamp(stamp) ?? stamp) : stamp;
 }
 
 export function labDraw(row: Observation, value: number | null) {
+  const collected = labStamp(row.collected_at);
   return {
     date: rowDay(row),
-    collected: String(row.collected_at ?? ""),
-    specimen: specimen(row),
-    reported: String(row.report_timestamp ?? row.reported_at ?? ""),
+    collected,
+    specimen: String(row.panel_id || row.draw_id || collected),
+    reported: labStamp(row.report_timestamp ?? row.reported_at),
     revision: number(row.revision) ?? 0,
     value,
   };

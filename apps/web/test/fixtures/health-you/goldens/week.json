@@ -48,7 +48,7 @@
     },
     {
       "key": "steps",
-      "label": "Daily steps",
+      "label": "Recorded steps (wear time unknown)",
       "icon": "steps",
       "days": 0.19
     },

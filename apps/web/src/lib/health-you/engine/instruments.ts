@@ -1,5 +1,6 @@
 import {
   between,
+  calendarAge,
   day,
   distance,
   interp,
@@ -325,7 +326,7 @@ export function studyFactors(
     birth = day(p.birth_date),
     anchor = day(p.age_as_of) || at;
   const candidate = birth
-    ? distance(at, birth) / YEAR
+    ? calendarAge(birth, at).age
     : typeof p.age === "number"
       ? p.age + distance(at, anchor) / YEAR
       : age;
@@ -382,6 +383,13 @@ export function studyFactors(
     };
   }
   resolveExclusiveStudies(terms, groups, reasons);
+  const covered = Object.keys(terms).filter((key) =>
+    lookup(evidence.factors, key)!.suppress.some((owner) => terms[owner]),
+  );
+  for (const key of covered) {
+    delete terms[key];
+    reasons[key] = "An existing factor owns the comparison.";
+  }
   constrainFamilies(terms, evidence.families, rows, scale);
   const used = sumYears(evidence.coverage_keys.map((k) => Math.abs(rows[k]?.years ?? 0))) / scale;
   constrain(terms, Object.keys(terms), Math.max(0, evidence.joint_log_cap - used));

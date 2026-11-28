@@ -1,5 +1,5 @@
 {
-  "version": "r17.0",
+  "version": "r20.0",
   "asOf": "2025-03-29",
   "state": "ready",
   "profile": {
@@ -16,7 +16,7 @@
   "week": {
     "daysAged": 8.01,
     "saved": -1.01,
-    "partial": false,
+    "partial": true,
     "basis": "observed"
   },
   "thisWeek": [

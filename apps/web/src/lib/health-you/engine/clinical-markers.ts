@@ -118,13 +118,15 @@ function latestLabValues(data: MemberEvidence, at: string) {
   }
   const values: Record<string, number> = {},
     draws: Record<string, string> = {};
+  let creatinineYear: number | undefined;
   for (const [key, group] of groups) {
     const row = latestDraw(group, true);
     if (!row || row.value === null) continue;
     values[key] = row.value;
+    if (key === "creatinine") creatinineYear = Number(row.date.slice(0, 4));
     if (row.specimen) draws[key] = JSON.stringify([row.date, row.specimen]);
   }
-  return { values, draws };
+  return { values, draws, creatinineYear };
 }
 function bodyRatios(data: MemberEvidence, at: string) {
   const values: Record<string, number> = {};
@@ -157,7 +159,7 @@ function bodyRatios(data: MemberEvidence, at: string) {
   return values;
 }
 function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null) {
-  const { values, draws } = latestLabValues(data, at);
+  const { values, draws, creatinineYear } = latestLabValues(data, at);
   if (nonHdl != null) values.non_hdl = nonHdl;
   if (values.glucose !== undefined) {
     values.fasting_glucose = values.glucose;
@@ -169,14 +171,16 @@ function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl
     )
       values.homa_ir = (values.glucose * values.insulin) / 405;
   }
-  const egfr = filtration(
-    age,
-    sex,
-    values.creatinine,
-    draws.creatinine && draws.creatinine === draws.cystatin_c ? values.cystatin_c : undefined,
-  );
-  if (values.egfr === undefined && egfr !== null) values.egfr = egfr;
-  return { ...values, ...bodyRatios(data, at) };
+  let egfrCreatinineYear: number | undefined;
+  if (values.egfr === undefined) {
+    const cystatin = draws.creatinine && draws.creatinine === draws.cystatin_c ? values.cystatin_c : undefined;
+    const egfr = filtration(age, sex, values.creatinine, cystatin);
+    if (egfr !== null) {
+      values.egfr = egfr;
+      if (cystatin === undefined) egfrCreatinineYear = creatinineYear;
+    }
+  }
+  return { values: { ...values, ...bodyRatios(data, at) }, egfrCreatinineYear };
 }
 function leanChange(data: MemberEvidence, at: string) {
   if (restrictions(data.profile).body) return null;
@@ -219,7 +223,7 @@ export function clinicalMarkers(
   nonHdl: number | null,
   legacy = false,
 ) {
-  const vals = collect(data, at, age, sex, nonHdl);
+  const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl);
   const trend = leanChange(data, at);
   if (trend !== null)
     core.lean_change = factor(
@@ -324,4 +328,5 @@ export function clinicalMarkers(
     capFamily(added, keys, Math.max(0, mult * budget - used));
   }
   Object.assign(core, added);
+  return egfrCreatinineYear;
 }

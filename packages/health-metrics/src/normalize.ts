@@ -56,7 +56,7 @@ const METRIC_VALUE_NORMALIZERS = new Map<string, MetricValueNormalizer>([
   ["bilirubin-total", normalizeBilirubin],
   ["total-bilirubin", normalizeBilirubin],
   ["apob", normalizeApoB],
-  ["white-blood-cell-count", normalizeCellCount],
+  ["white-blood-cell-count", normalizeWhiteBloodCellCount],
   ["deep-sleep-minutes", normalizeDurationMinutes],
   ["rem-sleep-minutes", normalizeDurationMinutes],
   ["sleep-duration-variability-minutes", normalizeDurationMinutes],
@@ -361,6 +361,22 @@ function normalizeCommonCustomValue(
     return normalizeCellCount(value, unit, "Lab result");
   }
   return null;
+}
+
+const bloodSpecimens = new Set([
+  "blood", "whole blood", "venous blood", "capillary blood", "blood venous", "arterial blood",
+  "peripheral blood", "venous whole blood", "edta whole blood", "whole blood edta", "bld", "wb",
+]);
+export function isWholeBloodSpecimen(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  return bloodSpecimens.has(value.toLowerCase().replace(/[\s_,()-]+/g, " ").trim());
+}
+
+function normalizeWhiteBloodCellCount(value: number, unit: string | null, label: string): MetricValueNormalization {
+  const token = unit?.toLowerCase().replace(/[µμ]/g, "u").replaceAll(" ", "");
+  if (token === "10*9/l") return normalizeCellCount(value, "10^3/uL", label);
+  if (token === "{cells}/ul" || token === "/ul") return normalizeCellCount(value, "cells/uL", label);
+  return normalizeCellCount(value, unit, label);
 }
 
 function normalizeCellCount(

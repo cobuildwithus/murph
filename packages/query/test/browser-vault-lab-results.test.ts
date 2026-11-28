@@ -276,6 +276,39 @@ test("lab result projection exposes only an allowlisted fallback specimen kind",
   assert.equal(client.labResults.list({ metricKey: "white-blood-cell-count" })[0]?.specimenKind, "whole_blood");
 });
 
+test("publishes only comparable circulating WBC while preserving the source results", async () => {
+  const count = (unit: string, value: number) => ({ analyte: "White blood cells", unit, value });
+  const tests = [
+    createLabTest("evt_count_blood", "2030-01-01T09:00:00Z", [count("10*9/L", 6.2)], "venous blood"),
+    createLabTest("evt_count_none", "2030-02-01T09:00:00Z", [count("{cells}/µL", 6200)], null),
+    createLabTest("evt_count_cap", "2030-03-01T09:00:00Z", [count("/µL", 6200)], "capillary blood"),
+    createLabTest("evt_count_serum", "2030-04-01T09:00:00Z", [count("10^3/uL", 7)], "serum"),
+    createLabTest("evt_count_urine", "2030-05-01T09:00:00Z", [
+      count("cells/uL", 8400),
+      { analyte: "Urinary sediment white cells", unit: "/HPF", value: 12 },
+    ], "urine"),
+  ];
+  const vault = createVaultReadModel({ entities: tests, metadata: null, vaultRoot: "browser://vault" });
+  const replica = await createBrowserVaultReplica({
+    generatedAt: "2030-06-01T12:00:00Z", metricPoints: buildMetricProjection(vault).metricPoints,
+    sourceBundleHash: "5".repeat(64), vault,
+  });
+  const labs = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).labResults;
+  const counts = labs.list({ metricKey: "white-blood-cell-count" });
+  assert.deepEqual(counts.map(row => [row.specimenKind, row.normalizedValue, row.normalizedUnit]), [
+    ["whole_blood", 6.2, "10^3/uL"], [null, 6.2, "10^3/uL"], ["whole_blood", 6.2, "10^3/uL"],
+    ["serum", null, null], [null, null, null],
+  ]);
+  assert.deepEqual(counts.map(row => [row.value, row.unit]), [
+    [6.2, "10*9/L"], [6200, "{cells}/µL"], [6200, "/µL"], [7, "10^3/uL"], [8400, "cells/uL"],
+  ]);
+  const sediment = labs.list().find(row => row.analyte === "Urinary sediment white cells");
+  assert.equal(sediment?.value, 12);
+  assert.equal(sediment?.unit, "/HPF");
+  assert.equal(sediment?.normalizedValue, 12);
+  assert.doesNotMatch(JSON.stringify(counts), /venous blood|capillary blood|specimenType|urine/u);
+});
+
 test("lab-only aliases preserve manual metric selection and goal authority", async () => {
   const vault = createVaultReadModel({
     entities: [

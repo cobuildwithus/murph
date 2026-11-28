@@ -176,7 +176,7 @@ function paired(samples: Sample[], baseline: ReturnType<typeof weekdayBaseline>)
     return prior === null ? [] : [{ value, prior }];
   });
 }
-export function weekComparison(history: Sample[], at: string, steps: boolean) {
+export function weekComparison(history: Sample[], at: string, matchWeekdays: boolean) {
   const weeks = weeksEnding(history, at);
   const current = weeks[0],
     baseWeeks = weeks.slice(2).filter((w) => w.length >= 3),
@@ -186,7 +186,7 @@ export function weekComparison(history: Sample[], at: string, steps: boolean) {
   const pairs = paired(current, days);
   const counts = days.map((d) => d.count).filter((count) => count > 0);
   if (
-    steps &&
+    matchWeekdays &&
     baseWeeks.length >= 2 &&
     (pairs.length < current.length ||
       (current.length === 7 && Math.max(...counts) - Math.min(...counts) >= 2))
