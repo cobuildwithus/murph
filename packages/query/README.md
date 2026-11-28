@@ -325,6 +325,13 @@ unrelated malformed families no longer force an unrelated global read. A later
 explicit global query still performs its necessary validation/publication work.
 Generic entity queries and other health collections keep their original policy.
 
+Browser Vault lab rows retain the reported value and unit for each assay.
+For total white-blood-cell count, the comparable fields hold thousands of cells
+per microlitre. A whole-blood specimen or an omitted specimen is eligible.
+When an explicit specimen is incompatible or unrecognized, the comparable
+value and unit are null. The closed specimen category contains no source text.
+Older publications can have a null category for an unrecognized specimen.
+
 Browser Vault builds one default-visible wearable bundle for source health and
 the assistant summary. `buildWearableAssistantSummaryFromBundle()`
 expects an already-filtered normal bundle; the existing public vault wrapper

@@ -1,5 +1,6 @@
 import { BLOOD_TEST_FASTING_STATUSES, TEST_RESULT_STATUSES } from "@murphai/contracts/constants";
 import {
+  isWholeBloodSpecimen,
   normalizeMetricKey,
   normalizeUnit,
   resolveLabResultMetricDefinition,
@@ -53,18 +54,6 @@ export function toBrowserVaultLabResultRows(input: {
     const test = testsById.get(point.source.recordId) ?? null;
     if (!test) continue;
     const result = readRecord(readArray(test.attributes.results)[resultIndex]);
-    const definition = resolveLabResultMetricDefinition(point.metricKey);
-    const canonicalValue = readFiniteNumber(point.canonicalValue);
-    const canUseRawComparableValue = definition === null || definition.canonicalUnit === null;
-    const comparableValue =
-      value === null ? null : (canonicalValue ?? (canUseRawComparableValue ? value : null));
-    const comparableUnit =
-      comparableValue === null
-        ? null
-        : (readOptionalString(point.canonicalUnit) ??
-          (canUseRawComparableValue ? normalizeUnit(point.unit) : null));
-    const normalizedValue = comparableUnit === null ? null : comparableValue;
-    const normalizedUnit = normalizedValue === null ? null : comparableUnit;
     const row: BrowserVaultLabResultRow = {
       ...labTimestamps(test.attributes.collectedAt, point.reportedAt),
       analyte: readOptionalString(result?.analyte) ?? point.metricKey,
@@ -77,14 +66,12 @@ export function toBrowserVaultLabResultRows(input: {
       id: `lab-result-row:${point.id}`,
       labName: readOptionalString(point.provenance.labName) ?? readOptionalString(test.attributes.labName),
       metricKey: point.metricKey,
-      normalizedUnit,
-      normalizedValue,
+      ...comparableLabResult(point, value, test.attributes.specimenType),
       observedAt: point.observedAt,
       parentResultStatus: labParentResultStatus(test.attributes.resultStatus),
       referenceRange: readReferenceRange(point.context.referenceRange),
       rowSchema: BROWSER_VAULT_LAB_RESULT_ROW_SCHEMA,
       sourceLabel: readOptionalString(point.provenance.sourceLabel),
-      specimenKind: readLabSpecimenKind(test.attributes.specimenType),
       textValue,
       unit: readOptionalString(point.unit),
       value,
@@ -93,6 +80,26 @@ export function toBrowserVaultLabResultRows(input: {
   }
 
   return sortBrowserVaultLabResultRows([...rowsById.values()]);
+}
+
+function comparableLabResult(point: MetricPoint, value: number | null, specimen: unknown) {
+  const definition = resolveLabResultMetricDefinition(point.metricKey);
+  const canonicalValue = readFiniteNumber(point.canonicalValue);
+  const canUseRawComparableValue = definition === null || definition.canonicalUnit === null;
+  const comparableValue =
+    value === null ? null : (canonicalValue ?? (canUseRawComparableValue ? value : null));
+  const comparableUnit =
+    comparableValue === null
+      ? null
+      : (readOptionalString(point.canonicalUnit) ??
+        (canUseRawComparableValue ? normalizeUnit(point.unit) : null));
+  const bloodCount = definition?.key === "white-blood-cell-count";
+  const specimenKind = bloodCount && isWholeBloodSpecimen(specimen) ? "whole_blood" : readLabSpecimenKind(specimen);
+  // Keep the reported value available even when it cannot be compared as a circulating cell count.
+  const incompatibleCount = bloodCount && specimen != null && specimenKind !== "whole_blood";
+  const normalizedValue = comparableUnit === null || incompatibleCount ? null : comparableValue;
+  const normalizedUnit = normalizedValue === null ? null : comparableUnit;
+  return { normalizedUnit, normalizedValue, specimenKind };
 }
 
 function readLabSpecimenKind(value: unknown): BrowserVaultLabSpecimenKind | null {

@@ -433,6 +433,7 @@ function labObservation(
     date: row.date,
     marker,
     value: row.normalizedValue,
+    ...(marker === "wbc" && row.specimenKind && { specimen: row.specimenKind }),
     unit: researchUnit && normalizeUnit(researchUnit) === unit ? researchUnit : unit,
     draw_id: row.drawId,
     collected_at: row.collectedAt,
@@ -505,7 +506,8 @@ function readLabs(
     if (!released(observation, asOf)) continue;
     labRows.push(observation);
     const modelKey = labFactorKey(marker, unit, row);
-    const reading = displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
+    const incompatibleCount = marker === "wbc" && row.specimenKind != null && row.specimenKind !== "whole_blood";
+    const reading = incompatibleCount ? null : displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
     const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
     const group = byMarker.get(def.key) ?? [];
     group.push(draw);

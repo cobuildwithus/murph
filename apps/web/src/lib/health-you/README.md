@@ -1,6 +1,6 @@
 # Private You views
 
-The seven gated GET handlers under `health/you` serve the authenticated member. The TypeScript engine uses the frozen r18.0 research age comparison. The precise estimate includes an interval for missing-panel spread. A probability is available in the research parity interface only.
+The seven gated GET handlers under `health/you` serve the authenticated member. The TypeScript engine uses the frozen r19.0 research age comparison. The precise estimate includes an interval for missing-panel spread. A probability is available in the research parity interface only.
 
 RDW and systolic pressure keep their standalone references when the only accompanying labs are zero-weight ALT, blood urea nitrogen, bicarbonate or total bilirubin. Swimming, racquet sport and aerobics questionnaires use the study's lower age of 30. A lower recorded step count with unknown wearing time contributes zero adverse weekly movement.
 
@@ -44,6 +44,10 @@ Each historical point uses dated evidence available by the evaluation day. Compa
 
 One sealed row per member holds the view bundle. Its dependency binds the member, model and schema versions, immutable publication, data version, verified game inputs, local date and zone. Conditional publication protects against stale writers. The next replica publication makes canonical check-ins visible. Private read authority is checked before and after serving the response. The challenge list and working-on rows load separately.
 
+Exact birth dates use the fraction of the year between consecutive birthdays. Numeric ages keep their stated reference date. A documented quit must have occurred during the person's lifetime and by the day it was reported. A contradictory later smoking history can supersede an earlier quit date.
+
+The scorer orders timestamped lab draws by instant and combines cholesterol components from the same specimen. For filtration estimated from creatinine alone, the specimen collection year selects the reference. Direct filtration measurements and paired creatinine–cystatin estimates retain their own comparisons. The BMI display curve interpolates between its weighted category midpoints. When sleep or resting pulse is available on different weekdays, the weekly comparison matches the observation schedule. A disclosed change of measuring device starts a separate series.
+
 ## Reproduction
 
-Run `python3 -B apps/web/scripts/health-you/reference.py <R18-directory>` to import the frozen aggregates and all 1,071 invented research cases with history. The colocated parity suite compares complete outputs. The research Node verifier accepts an ES module exporting `fromRaw` from the same engine. Its strict comparison also checks unrounded projection and contribution intermediates for bit equality. The TypeScript suite allows up to 16 scaled machine epsilons for those fields across Python and JavaScript. Displayed ages, intervals, weekly days and every integer must match exactly. Run `pnpm exec tsx apps/web/scripts/health-you/views.ts` to regenerate the six synthetic main states and six companion details in `apps/web/test/fixtures/health-you/goldens/`.
+Run `python3 -B apps/web/scripts/health-you/reference.py <R19-directory>` to import the frozen aggregates and all 1,071 invented research cases with history. The colocated parity suite compares complete outputs. The research Node verifier accepts an ES module exporting `fromRaw` from the same engine. Its strict comparison also checks unrounded projection and contribution intermediates for bit equality. The TypeScript suite allows up to 16 scaled machine epsilons for those fields across Python and JavaScript. Displayed ages, intervals, weekly days and every integer must match exactly. Run `pnpm exec tsx apps/web/scripts/health-you/views.ts` to regenerate the six synthetic main states and six companion details in `apps/web/test/fixtures/health-you/goldens/`.

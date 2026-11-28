@@ -234,6 +234,27 @@ describe("dated private replica projections", () => {
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!]).toBeUndefined();
   });
+  it("reads comparable whole-blood counts and respects the specimen stored on historical replicas", () => {
+    const r = replica();
+    const key = "white-blood-cell-count";
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "cell-count", date: today,
+      observedAt: today + "T11:30:00Z", metricKey: key, biomarkerKey: null, analyte: "White blood cells",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-c",
+      fastingStatus: "unknown", parentResultStatus: "normal", referenceRange: null, flag: null,
+      unit: "/µL", value: 6200, normalizedUnit: "10^3/uL", normalizedValue: 6.2, specimenKind: "whole_blood",
+    };
+    for (const specimenKind of ["whole_blood", null, "serum", "plasma"] as const) {
+      r.labResultRows = [{ ...row, specimenKind }];
+      const input = read(r);
+      const expected = specimenKind === null || specimenKind === "whole_blood" ? 6.2 : undefined;
+      expect(score(input.evidence, today)?.rows.wbc?.value).toBe(expected);
+      expect(buildViews(input).markers[key]?.value).toBe(expected);
+    }
+    r.labResultRows = [{ ...row, specimenKind: null, normalizedValue: null, normalizedUnit: null }];
+    expect(score(read(r).evidence, today)?.rows.wbc).toBeUndefined();
+    expect(buildViews(read(r)).markers[key]).toBeUndefined();
+  });
   it("derives insulin resistance only from explicitly fasting results with the same draw", () => {
     const r = replica();
     const base = {
@@ -797,7 +818,8 @@ describe("private age views", () => {
     const r = replica();
     for (const row of r.metricRows) row.value = row.date > offset(today, -7) ? 400 : 390;
     const input = read(r);
-    expect(score(input.evidence, today)?.changes.sleep).toBeCloseTo(-0.00000349048, 10);
+    // The age-scaled sleep effect uses the fraction of the current birthday year.
+    expect(score(input.evidence, today)?.changes.sleep).toBeCloseTo(-0.000003484875726544878, 10);
     expect(buildViews(input).you.week).toMatchObject({ daysAged: 7, basis: "observed" });
   });
   it.each([-1, 1])("omits tiny observed weekly movements in direction %i", direction => {

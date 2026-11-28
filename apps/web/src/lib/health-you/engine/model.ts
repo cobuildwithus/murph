@@ -110,6 +110,20 @@ export function distance(to: string, from: string) {
 export function offset(date: string, days: number) {
   return new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
 }
+/** Fraction of the current birthday-to-birthday year, measured in UTC calendar days. */
+export function calendarAge(birth: string, at: string) {
+  const year = Number(at.slice(0, 4));
+  const anniversaryYear = year - Number(at.slice(5, 10) < birth.slice(5, 10));
+  const whole = anniversaryYear - Number(birth.slice(0, 4));
+
+  // The 400-year cycle also covers anniversaries just outside the four-digit date range.
+  const cycleYear = 2000 + (anniversaryYear % 400);
+  const birthday = (y: number) => offset(`${y}-${birth.slice(5, 7)}-01`, Number(birth.slice(8, 10)) - 1);
+  // Counting from the first of the month makes a leap-day birthday March 1 in common years.
+  const previous = birthday(cycleYear);
+  const today = `${cycleYear + (year - anniversaryYear)}${at.slice(4, 10)}`;
+  return { age: whole + distance(today, previous) / distance(birthday(cycleYear + 1), previous), whole };
+}
 export function rowDay(r: Observation) {
   return day(r.date ?? r.timestamp ?? r.end ?? r.datetime ?? r.end_at ?? r.collected_at);
 }
@@ -255,15 +269,14 @@ export function dose(key: DoseKey, value: number) {
   );
 }
 function nativeLog(key: string, value: number) {
-  if (key === "bmi")
-    return (
-      (value < 20 ? 0.3 : 0.85) *
-      interp(
-        value,
-        [16.75, 19.25, 21.25, 23.75, 26.25, 28.75, 32.5, 37.5, 42.5],
-        model.dose_curves.bmi.rows.map((r) => Math.log(r.ratio)),
-      )
+  if (key === "bmi") {
+    // Retain each category's evidence fraction before interpolating its midpoint.
+    const midpoints = [16.75, 19.25, 21.25, 23.75, 26.25, 28.75, 32.5, 37.5, 42.5];
+    const logRisks = model.dose_curves.bmi.rows.map((row) =>
+      (Number(row.value) < 20 ? 0.3 : 0.85) * Math.log(row.ratio)
     );
+    return interp(value, midpoints, logRisks);
+  }
   if (key === "sbp") return (0.85 * -Math.log(0.87) * (Math.min(180, Math.max(110, value)) - 120)) / 10;
   if (key === "waist") return (0.4 * Math.log(1.07) * (Math.min(140, Math.max(65, value)) - 85)) / 5;
   if (key === "a1c") return 0.38 * dose("hba1c", value);

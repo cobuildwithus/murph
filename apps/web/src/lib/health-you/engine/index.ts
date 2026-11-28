@@ -11,6 +11,7 @@ import { finishFactors, missingEvidence, absoluteRisk } from "./report";
 import { adapt } from "./feeds";
 import { published } from "./extensions";
 import {
+  calendarAge,
   coef,
   native,
   sumYears,
@@ -38,14 +39,9 @@ export { MODEL_VERSION } from "./model";
 export type { MemberEvidence } from "./model";
 
 export function ageAt(data: MemberEvidence, date: string, anchor: string) {
-  const p = data.profile,
-    year = Number(date.slice(0, 4)),
-    birth = day(p.birth_date);
-  if (birth)
-    return {
-      age: distance(date, birth) / YEAR,
-      whole: year - Number(birth.slice(0, 4)) - Number(date.slice(5) < birth.slice(5)),
-    };
+  const p = data.profile;
+  const birth = day(p.birth_date);
+  if (birth) return calendarAge(birth, date);
   const n = number(p.age);
   const age = n === null ? NaN : n + distance(date, day(p.age_as_of) || anchor) / YEAR;
   return { age, whole: Math.floor(age + 1e-8) };
@@ -166,11 +162,11 @@ export function snapshot(
       ],
       mult * (legacy ? caps.conditioning.max_abs_log : 0.9),
     );
-  clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy);
+  const egfrCreatinineYear = clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy);
   if (!legacy) {
     const year = Number(at.slice(0, 4));
     centerStandaloneWaist(result, year, age, sex);
-    centerClinical(result, age, sex, mult);
+    centerClinical(result, age, sex, mult, egfrCreatinineYear);
     studyFactors(data, at, result, age, sex, reasons);
     if (inventory) return result;
     Object.assign(result, tapeFactors(data, at, age, sex, result, mult));

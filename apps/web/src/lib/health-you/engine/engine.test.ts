@@ -35,6 +35,31 @@ function compare(actual: unknown, expected: unknown, path: string) {
   } else expect(actual, path).toEqual(expected);
 }
 describe("research scorer parity", () => {
+  it("requires a past quit at the time of the disclosure and within the person's lifetime", () => {
+    const profile = { sex: "male", birth_date: "1958-04-07" };
+    const former = { date: "2030-03-01", smoking: "former" };
+    const read = (at: string, extra: Observation[] = []) =>
+      fromRaw({ profile, checkins: [former, ...extra] }, at);
+    const planned = { date: "2030-03-04", quit_date: "2030-03-10" };
+    expect(read("2030-03-18", [planned])).toEqual(read("2030-03-18"));
+    const confirmed = { date: "2030-03-16", quit_date: planned.quit_date };
+    expect(read("2030-03-25", [planned, confirmed])).toEqual(read("2030-03-25", [confirmed]));
+    expect(read("2030-03-25", [confirmed]).biological_age).not.toBe(read("2030-03-25").biological_age);
+    const impossible = { date: "2030-03-10", quit_date: "1958-04-06" };
+    expect(read("2030-03-25", [impossible])).toEqual(read("2030-03-25"));
+  });
+
+  it.each(["current", "never"])("uses the interval when the earlier %s status was effective", (previous) => {
+    const at = "2030-04-23", profile = { age: 70, sex: "female" };
+    const prior = { date: "2030-02-12", smoking: previous };
+    const former = { date: "2030-03-22", smoking: "former" };
+    const quit = { date: "2030-03-24", quit_date: "2025-09-01" };
+    const read = (checkins: Observation[]) => fromRaw({ profile, checkins }, at);
+    expect(read([prior, former, quit])).toEqual(read([prior, former]));
+    const corrected = { ...prior, superseded_on: prior.date };
+    expect(read([corrected, former, quit])).toEqual(read([former, quit]));
+  });
+
   it("contains the entire synthetic release", () => expect(new Set(cases.map((r) => r.case)).size).toBe(1071));
   for (const row of cases)
     it(row.case, () => {
@@ -72,6 +97,21 @@ describe("research scorer parity", () => {
       ).toBeUndefined();
     },
   );
+  it("keeps the low-BMI comparison continuous as BMI approaches the study reference", () => {
+    const date = "2032-02-12";
+    const scoreBmi = (bmi: number) => score({
+      profile: { age: 55, sex: "female" },
+      body: [{ date, bmi }],
+      checkins: [{ date, smoking: "never" }],
+    }, date)!;
+    const below = scoreBmi(19.99999);
+    const above = scoreBmi(20.00001);
+    expect(above.value).toBe(below.value);
+    expect(above.rows.bmi.years).toBeLessThanOrEqual(below.rows.bmi.years);
+    expect(scoreBmi(19.25).rows.bmi.years).toBeGreaterThan(above.rows.bmi.years);
+    expect(above.rows.bmi.years).toBeGreaterThan(scoreBmi(21.25).rows.bmi.years);
+  });
+
   it("uses daily fibre grams on confirmed days with consistent meal energy", () => {
     const at = "2034-08-19";
     const dates = Array.from({ length: 9 }, (_, i) => offset(at, -i));

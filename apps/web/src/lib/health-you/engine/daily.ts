@@ -113,8 +113,15 @@ function summary(window: Samples, timing: boolean) {
   const mean = sumYears(times) / times.length;
   return Math.sqrt(sumYears(times.map((t) => (t - mean) ** 2)) / (times.length - 1));
 }
-export function chooseSource(sources: Map<string, Set<number>>, preferred: unknown, previous: string) {
+export function chooseSource(
+  sources: Map<string, Set<number>>,
+  preferred: unknown,
+  previous: string,
+  retainPreferredInstrument = false,
+) {
   const good = [...sources.keys()].filter((k) => sources.get(k)!.size === 1).sort();
+  if (retainPreferredInstrument && good.includes(previous) && previous.split("|")[0] === preferred)
+    return previous;
   return good.find((k) => k.split("|")[0] === preferred) ?? (good.includes(previous) ? previous : good[0]);
 }
 function replayResult(
@@ -239,7 +246,7 @@ function updateWearComparison(
   make: (value: number) => Contribution | null,
 ) {
   const steps = key === "steps" || key === "step_proxy";
-  const original = key === "onset_sd" ? null : weekComparison(history, date, steps);
+  const original = key === "onset_sd" ? null : weekComparison(history, date, steps || key === "sleep" || key === "pulse");
   const { comparison, rematched } = comparableWear(history, date, minutes?.get(source), original);
   if (original && !comparison) {
     rec.wear_comparison_deferred = true;
@@ -283,7 +290,12 @@ export function replay(
   const timing = key === "onset_sd";
   for (const date of [...dates.keys()].sort()) {
     const sources = dates.get(date)!;
-    const next = chooseSource(sources, preferred, source);
+    const next = chooseSource(
+      sources,
+      preferred,
+      source,
+      wearable && ["pulse", "sleep", "hrv", "onset_sd"].includes(key),
+    );
     if (!next) continue;
     if (next !== source || distance(date, last) > freshness) {
       level = rec = null;

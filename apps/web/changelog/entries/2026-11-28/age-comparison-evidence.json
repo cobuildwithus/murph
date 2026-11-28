@@ -1,0 +1,17 @@
+{
+  "publishedOn": "2026-11-28",
+  "order": 116,
+  "item": {
+    "id": "age-comparison-evidence",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Smoother age estimates near a BMI of 20",
+    "summary": "A small weight change around a BMI of 20 now produces a gradual change in your age estimate.",
+    "details": "When you have two cholesterol tests on the same day, Murph uses the latest eligible draw and pairs results from the same sample.",
+    "relevanceTags": [
+      "health",
+      "measurements"
+    ],
+    "sourcePullRequests": []
+  }
+}

@@ -1,3 +1,4 @@
+import { isWholeBloodSpecimen } from "@murphai/health-metrics";
 import { completeWear, durations, stepWear, type WearBySource, type WearDates } from "./wear-days";
 import { labDraw, latestDraw, resolvedDraws, type LabDraw as Candidate } from "./lab-draws";
 import {
@@ -16,6 +17,7 @@ import {
   model,
   native,
   number,
+  offset,
   pick,
   released,
   rowDay,
@@ -117,6 +119,15 @@ function recordDailyMetrics(
   if (limit.rate || !completeWear(r)) return;
   recordIntensity(r, source, add);
 }
+// Separate hardware without allowing delimiters inside a measurement protocol to change its meaning.
+function physiologyStream(vendor: string, method: unknown, deviceId: unknown) {
+  return [
+    vendor.replaceAll("%", "%25").replaceAll("|", "%7C"),
+    String(method || "").replaceAll("%", "%25").replaceAll("|", "%7C"),
+    typeof deviceId === "string" ? deviceId : "",
+  ].join("|");
+}
+
 function observedStreams(
   data: MemberEvidence,
   at: string,
@@ -144,7 +155,14 @@ function observedStreams(
         ["partial", "off_body", "unfinished", "nap", "is_nap"].some((k) => r[k])
       )
         continue;
-      function add(key: Stream, value: number | null, lo: number, hi: number, stream = source) {
+      const physiologySource = legacy ? source : physiologyStream(vendor, r.series_method, r.device_id);
+      function add(
+        key: Stream,
+        value: number | null,
+        lo: number,
+        hi: number,
+        stream = ["pulse", "sleep", "hrv", "onset_sd"].includes(key) ? physiologySource : source,
+      ) {
         if (!between(value, lo, hi)) return;
         const dates = streams.get(key) ?? new Map<string, Map<string, Set<number>>>();
         const sources = dates.get(date) ?? new Map<string, Set<number>>();
@@ -173,7 +191,7 @@ export function recentSleepNights(data: MemberEvidence, at: string) {
     source = "",
     count = 0;
   for (const date of [...dates.keys()].filter((date) => distance(at, date) < model.daily.window).sort()) {
-    const next = chooseSource(dates.get(date)!, String(data.profile.preferred_source), source);
+    const next = chooseSource(dates.get(date)!, String(data.profile.preferred_source), source, true);
     if (!next) continue;
     count = source !== next || distance(date, last) > model.daily.fresh ? 1 : count + 1;
     last = date;
@@ -290,16 +308,23 @@ function validLabValue(key: string, v: number, profile: Observation) {
   if (["ldl", "lpa"].includes(key)) return v <= model.policy.protocol.max_lipid;
   return !(key === "a1c" && profile.unreliable_a1c);
 }
+function labMeasurement(row: Observation, key: string, expected: string): number | null {
+  const value = number(row.value);
+  const reported = unit(row.unit);
+  if (key !== "wbc") return reported === unit(expected) ? value : null;
+  if (row.specimen != null && !isWholeBloodSpecimen(row.specimen)) return null;
+  if (["cells/ul", "{cells}/ul", "/ul"].includes(reported)) return value === null ? null : value / 1_000;
+  if (reported === unit(expected) || ["10^3/ul", "10*3/ul", "k/ul", "10^9/l", "10*9/l"].includes(reported))
+    return value;
+  return null;
+}
 function labCandidate(r: Observation, key: string, expected: string, data: MemberEvidence, at: string) {
-  const v = number(r.value),
-    f = fields[key],
-    u = unit(r.unit);
-  const validUnit = u === unit(expected) || (key === "wbc" && ["10^3/ul", "k/ul", "10^9/l"].includes(u));
+  const v = labMeasurement(r, key, expected);
+  const f = fields[key];
   const valid =
     eligible(r, at) &&
     !r.comparator &&
     ["final", "corrected", "amended"].includes(String(r.status ?? "final")) &&
-    validUnit &&
     between(v, f?.min ?? 0, f?.max ?? 799.999) &&
     validLabValue(key, v, data.profile);
   return labDraw(r, valid ? v : null);
@@ -307,10 +332,13 @@ function labCandidate(r: Observation, key: string, expected: string, data: Membe
 function lipidPairs(draws: Map<string, Map<string, Candidate[]>>, labs: Map<string, Candidate[]>) {
   for (const draw of draws.values()) {
     if (draw.has("non_hdl") || !draw.has("hdl") || !draw.has("total_cholesterol")) continue;
-    const hdl = last(draw.get("hdl")!),
-      tc = last(draw.get("total_cholesterol")!);
-    if (hdl === null || tc === null || !between(tc - hdl, fields.non_hdl.min, fields.non_hdl.max)) continue;
-    const candidate = { ...draw.get("hdl")![0], collected: "", reported: "", revision: -1, value: tc - hdl };
+    const hdl = latestDraw(draw.get("hdl")!),
+      tc = latestDraw(draw.get("total_cholesterol")!);
+    if (!hdl || hdl.value === null || !tc || tc.value === null) continue;
+    if (hdl.collected && tc.collected && hdl.collected !== tc.collected) continue;
+    const value = tc.value - hdl.value;
+    if (!between(value, fields.non_hdl.min, fields.non_hdl.max)) continue;
+    const candidate = { ...hdl, collected: hdl.collected || tc.collected, reported: "", revision: -1, value };
     labs.set("non_hdl", [...(labs.get("non_hdl") ?? []), candidate]);
   }
 }
@@ -329,7 +357,7 @@ export function labValues(data: MemberEvidence, at: string) {
     const rows = labs.get(key) ?? [];
     rows.push(candidate);
     labs.set(key, rows);
-    const panel = r.panel_id ?? r.collected_at;
+    const panel = candidate.specimen;
     if (panel && ["hdl", "total_cholesterol", "non_hdl"].includes(key)) {
       const id = JSON.stringify([date, panel]),
         draw = draws.get(id) ?? new Map<string, Candidate[]>();
@@ -477,9 +505,27 @@ function bodyFactors(data: MemberEvidence, at: string, add: AddClinical) {
     }
   }
 }
+function earliestPossibleBirth(profile: Observation, at: string, age: number) {
+  const birth = day(profile.birth_date);
+  if (birth) return profile.approximate_birth_date ? birth.slice(0, 4) + "-01-01" : birth;
+  // An integer age permits a full year of possible birthdays.
+  return offset(at, -Math.ceil((age + 1) * YEAR) - 1);
+}
+
+function confirmedQuit(ci: Observation[], history: Observation[], earliestBirth: string) {
+  const answer = pick(ci, "quit_date"), quit = day(answer);
+  if (!quit || quit < earliestBirth) return "";
+  if (!ci.some((r) => r.quit_date === answer && rowDay(r) >= quit)) return "";
+  const interrupted = history.some((r) =>
+    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > quit && effectiveAnswer(r, rowDay(r)),
+  );
+  return interrupted ? "" : quit;
+}
+
 function smokingFactor(
   ci: Observation[],
   history: Observation[],
+  earliestBirth: string,
   at: string,
   add: AddClinical,
   result: Rows,
@@ -490,18 +536,8 @@ function smokingFactor(
   );
   add("smoking", smoking === "never" ? 0 : smoking === "former" ? 0.4 : smoking === "current" ? 1 : null);
   if (smoking === "former") {
-    const prior = history
-      .filter((r) => r.smoking === "current")
-      .map(rowDay)
-      .sort()
-      .at(-1)!;
-    const quit = day(
-      pick(
-        ci.filter((r) => !prior || rowDay(r) >= prior),
-        "quit_date",
-      ),
-    );
-    if (quit && quit <= at && (!prior || quit >= prior)) {
+    const quit = confirmedQuit(ci, history, earliestBirth);
+    if (quit) {
       const f = catalog.smoking,
         log = logTable(f, distance(at, quit) / YEAR);
       if (log !== null) {
@@ -609,7 +645,7 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
   bodyFactors(data, at, add);
   const bp = bpValue(data, at);
   if (bp) add("sbp", bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
-  smokingFactor(ci, history, at, add, result);
+  smokingFactor(ci, history, earliestPossibleBirth(data.profile, at, age), at, add, result);
   for (const [k, field] of Object.entries({
     disease: "serious_disease",
     diabetes: "diabetes",

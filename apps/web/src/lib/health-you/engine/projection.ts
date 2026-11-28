@@ -16,6 +16,7 @@ import {
 import { capFamily, filtration } from "./clinical-markers";
 import { clamp } from "./daily";
 
+
 const fit = model.landmark,
   policy = model.projection;
 export const projectionWeight = (age: number) => interp(age, policy.blend_age, policy.blend_weight);
@@ -128,7 +129,24 @@ function capClinicalFamilies(rows: Rows, mult: number) {
       );
 }
 
-export function centerClinical(rows: Rows, age: number, sex: Sex, mult: number) {
+function creatinineReference(age: number, sex: Sex, measured: number, frozen: number) {
+  const renalReference = model.creatinine_reference;
+  const band = renalReference.reference[sex];
+  const low = Math.min(frozen, interp(age, renalReference.ages, band.low));
+  const high = Math.max(frozen, interp(age, renalReference.ages, band.high));
+  const edge = clamp(measured, low, high);
+  if (measured === edge || high <= low) return edge;
+  const weight = Math.max(0, 1 - Math.abs(measured - edge) / (2 * (high - low)));
+  return frozen + weight * (edge - frozen);
+}
+
+export function centerClinical(
+  rows: Rows,
+  age: number,
+  sex: Sex,
+  mult: number,
+  egfrCreatinineYear: number | undefined,
+) {
   if (rows.bmi) for (const k of ["waist", "whtr"]) if (rows[k]) rows[k].years = 0;
   for (const [k, row] of Object.entries(rows)) {
     if (k === "whtr" || k === "weight_loss") continue;
@@ -154,8 +172,13 @@ export function centerClinical(rows: Rows, age: number, sex: Sex, mult: number) 
     } else {
       if (k === "egfr" && rows.creatinine) {
         rows.creatinine.years = 0;
-        if (filtration(age, sex, Number(rows.creatinine.value)) === v)
-          center = filtration(age, sex, curveAt(age, refs.creatinine.ref[sex], (r) => [r.q[2]])![0])!;
+        if (egfrCreatinineYear !== undefined) {
+          const frozen = curveAt(age, refs.creatinine.ref[sex], (r) => [r.q[2]])![0];
+          const reference = egfrCreatinineYear >= 2015
+            ? creatinineReference(age, sex, Number(rows.creatinine.value), frozen)
+            : frozen;
+          center = filtration(age, sex, reference)!;
+        }
       }
       log -= clinicalLog(k, center)!;
       if (k === "fasting_glucose" && rows.a1c) log *= 0.25;
