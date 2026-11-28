@@ -8,6 +8,7 @@ type Artifact = typeof import("./athena-directory.v1.json");
 
 export function readAthenaDirectoryArtifact(): Artifact {
   // Keep the published directory out of the default-off path. The literal request is statically traceable by the Web bundler.
+  // oxlint-disable-next-line typescript/no-require-imports -- synchronous directory lookups require a lazy, statically traceable asset.
   return require("./athena-directory.v1.json") as Artifact;
 }
 
