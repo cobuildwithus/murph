@@ -144,6 +144,24 @@ describe("Clinical Records SMART negotiation", () => {
     }).scopes).not.toContain("patient/Binary.r");
   });
 
+  it.each([["invalid_client", "invalid_client"], ["unexpected-provider-text", "other"]])(
+    "classifies a token rejection without logging provider payloads (%s)", async (value, expected) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(exchangeSmartAuthorizationCode({
+          auth: { method: "public", clientId: "fixture" }, code: "single-use-fixture", verifier: "fixture-verifier",
+          redirectUri: "https://app.example.test/return", tokenEndpoint: "https://portal.example.test/token",
+          requestedScopes: [], fetchImpl: async () => Response.json({ error: value, error_description: "private fixture" }, { status: 401 }),
+        })).rejects.toMatchObject({ code: "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED" });
+        expect(warn.mock.calls).toEqual([["Clinical token exchange rejected.", {
+          eventCode: "clinical_token_exchange_rejected", providerStatus: 401, oauthError: expected,
+        }]]);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it("normalizes a FHIR Patient reference and rejects invalid patient launch context", async () => {
     const tokenResponse = (patient: string) => jsonResponse({
       access_token: "access-token",

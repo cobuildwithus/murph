@@ -5,7 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { normalizeClinicalFhirPatientId } from "@murphai/clinical-records";
 
-import { clinicalRecordsError } from "./errors";
+import { clinicalOAuthErrorName, clinicalRecordsError } from "./errors";
 import {
   buildEpicBetaSmartResourceScope,
   buildEpicBinarySmartResourceScope,
@@ -208,6 +208,11 @@ export async function exchangeSmartAuthorizationCode(input: {
   const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
     SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED");
   if (!response.ok) {
+    const body = await readBoundedJson(response).catch(() => null);
+    const oauthError = body && typeof body === "object" ? Reflect.get(body, "error") : null;
+    console.warn("Clinical token exchange rejected.", {
+      eventCode: "clinical_token_exchange_rejected", providerStatus: response.status, oauthError: clinicalOAuthErrorName(oauthError),
+    });
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED", "The provider did not complete authorization.");
   }
   const body = requireRecord(await readBoundedJson(response), "SMART token response");

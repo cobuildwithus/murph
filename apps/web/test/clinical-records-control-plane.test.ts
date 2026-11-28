@@ -1334,6 +1334,21 @@ describe("Clinical Records authorization persistence", () => {
     expect(mocks.signalClinicalRetrievalWake).toHaveBeenCalledOnce();
   });
 
+  it("logs a classified native callback failure without echoing the return query", async () => {
+    const h = createHarness(null, nativeRow);
+    mocks.getPrisma.mockReturnValue(h.prisma);
+    mocks.bearer.mockResolvedValue(nativeAuth);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect((await (await nativeComplete(nativeReturn("error=private-fixture"))).json()).outcome).toBe("failed");
+      expect(warn.mock.calls).toEqual([["Native clinical authorization did not complete.", {
+        eventCode: "clinical_native_completion_failed", errorCode: "CLINICAL_RECORD_AUTHORIZATION_FAILED", oauthError: "other",
+      }]]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it.each([["access_denied", "canceled"], ["login_required", "sign_in_required"], ["server_error", "failed"]])(
     "consumes a proven native denial %s without exchange or browser intent", async (error, outcome) => {
       const h = createHarness(null, nativeRow);
