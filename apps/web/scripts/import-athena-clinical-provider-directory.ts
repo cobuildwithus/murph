@@ -28,15 +28,20 @@ function siteFor(address: unknown): AthenaSite {
 
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
-/** Import only FHIR Endpoint addresses explicitly referenced by the published Organizations. */
-export function buildAthenaDirectoryArtifact(bytes: Buffer) {
+type Resource = Record<string, unknown>;
+type OrganizationsByBase = Map<string, Map<string, Set<string>>>;
+
+function readBundle(bytes: Buffer) {
   if (!bytes.length || bytes.length > MAX_BYTES) throw new Error("athenahealth directory exceeds input bounds.");
   const bundle = record(JSON.parse(bytes.toString("utf8")));
   if (bundle.resourceType !== "Bundle" || bundle.type !== "collection" || !Array.isArray(bundle.entry)
     || bundle.entry.length > 300_000 || typeof bundle.timestamp !== "string" || !Number.isFinite(Date.parse(bundle.timestamp))) {
     throw new Error("Invalid athenahealth service base URL bundle.");
   }
-  const resources = bundle.entry.map(e => record(record(e).resource));
+  return { resources: bundle.entry.map(e => record(record(e).resource)), publishedAt: bundle.timestamp };
+}
+
+function endpointDirectory(resources: readonly Resource[]) {
   const endpoints = new Map<string, string | null>();
   for (const r of resources) {
     if (r.resourceType !== "Endpoint") continue;
@@ -48,40 +53,56 @@ export function buildAthenaDirectoryArtifact(bytes: Buffer) {
     }
     endpoints.set(r.id, address);
   }
+  return endpoints;
+}
 
-  const portals = new Map<string, Map<string, Set<string>>>();
-  for (const r of resources) {
-    if (r.resourceType !== "Organization" || r.active === false) continue;
-    const name = display(r.name, 160);
-    if (!name || !Array.isArray(r.endpoint)) throw new Error("Invalid athenahealth directory organization.");
-    for (const e of r.endpoint) {
-      const reference = record(e).reference;
-      const id = typeof reference === "string" && /^Endpoint\/[^/]+$/u.test(reference) ? reference.slice(9) : "";
-      const base = endpoints.get(id);
-      if (base === undefined) throw new Error("Unresolved athenahealth endpoint reference.");
-      if (!base) continue;
-      const orgs = portals.get(base) ?? new Map<string, Set<string>>();
-      const sites = orgs.get(name) ?? new Set<string>();
-      if (Array.isArray(r.address)) for (const a of r.address) {
-        const site = siteFor(a);
-        if (site[0] || site[1] || site[2] || site[3].length) sites.add(JSON.stringify(site));
-      }
-      orgs.set(name, sites);
-      portals.set(base, orgs);
-    }
+function addSites(sites: Set<string>, addresses: unknown) {
+  if (!Array.isArray(addresses)) return;
+  for (const address of addresses) {
+    const site = siteFor(address);
+    if (site[0] || site[1] || site[2] || site[3].length) sites.add(JSON.stringify(site));
   }
+}
 
-  const rows: AthenaDirectoryRow[] = [];
-  for (const [base, organizations] of [...portals].sort(([a], [b]) => compare(a, b))) {
+function addOrganization(portals: OrganizationsByBase, r: Resource, endpoints: ReadonlyMap<string, string | null>) {
+  const name = display(r.name, 160);
+  if (!name || !Array.isArray(r.endpoint)) throw new Error("Invalid athenahealth directory organization.");
+  for (const e of r.endpoint) {
+    const reference = record(e).reference;
+    const id = typeof reference === "string" && /^Endpoint\/[^/]+$/u.test(reference) ? reference.slice(9) : "";
+    const base = endpoints.get(id);
+    if (base === undefined) throw new Error("Unresolved athenahealth endpoint reference.");
+    if (!base) continue;
+    const orgs = portals.get(base) ?? new Map<string, Set<string>>();
+    const sites = orgs.get(name) ?? new Set<string>();
+    addSites(sites, r.address);
+    orgs.set(name, sites);
+    portals.set(base, orgs);
+  }
+}
+
+function directoryRows(resources: readonly Resource[]): AthenaDirectoryRow[] {
+  const endpoints = endpointDirectory(resources);
+  const portals: OrganizationsByBase = new Map();
+  for (const r of resources) {
+    if (r.resourceType === "Organization" && r.active !== false) addOrganization(portals, r, endpoints);
+  }
+  return [...portals].sort(([a], [b]) => compare(a, b)).map(([base, organizations]) => {
     // Use the organization with the broadest published site coverage as the default display name.
     const sorted = [...organizations].sort(([a, as], [b, bs]) => bs.size - as.size || compare(a, b));
-    rows.push([base, sorted.map(([name, sites]) => [name, [...sites].sort(compare).map(s => JSON.parse(s) as AthenaSite)])]);
-  }
+    return [base, sorted.map(([name, sites]) => [name, [...sites].sort(compare).map(s => JSON.parse(s) as AthenaSite)])];
+  });
+}
+
+/** Import only FHIR Endpoint addresses explicitly referenced by the published Organizations. */
+export function buildAthenaDirectoryArtifact(bytes: Buffer) {
+  const { publishedAt, resources } = readBundle(bytes);
+  const rows = directoryRows(resources);
   if (!rows.length) throw new Error("No practice-specific athenahealth endpoints found.");
   return {
     schema: "murph.athena-directory.v1",
     sourceUrl: SOURCE_URL,
-    publishedAt: bundle.timestamp,
+    publishedAt,
     sourceSha256: createHash("sha256").update(bytes).digest("hex"),
     entryCount: rows.length,
     rowsGzip: gzipSync(JSON.stringify(rows), { level: 9 }).toString("base64"),

@@ -84,36 +84,56 @@ function compareMatch(a: Match, b: Match) {
   return b.score - a.score || a.miles - b.miles || a.org.brandName.localeCompare(b.org.brandName) || a.org.org[0].localeCompare(b.org.org[0]) || a.org.base.localeCompare(b.org.base);
 }
 
-export function searchAthenaDirectoryCandidates(input: SearchInput): readonly AthenaProviderDirectoryEntry[] {
-  const { origin, query, city, state, hasText } = searchSelectors(input);
-  const tokens = query.split(" ").filter(Boolean);
-  const winners = new Map<string, Match>();
+type Selectors = ReturnType<typeof searchSelectors>;
+
+function locationScore(site: AthenaSite, city: string, state: string) {
+  const cityScore = city && normalize(site[0]) === city ? 25 : 0;
+  const stateScore = state && normalize(site[1]) === state ? 15 : 0;
+  return cityScore + stateScore;
+}
+
+function matchOrganization(
+  org: SearchOrg, tokens: readonly string[], selectors: Selectors, distanceFor: (zip: string) => number,
+): Match | null {
+  const { query, city, state, hasText, origin } = selectors;
+  const absent = tokens.filter(t => !hasToken(org.name, t));
+  const nameScore = query && !absent.length ? matchedNameScore(org.name, query) : 0;
+  let score = nameScore;
+  let distance = Infinity;
+  for (const [i, site] of org.org[1].entries()) {
+    const text = org.places[i]!;
+    const addressScore = absent.length && absent.every(t => hasToken(text, t)) ? 55 : 0;
+    const relevance = Math.max(nameScore, addressScore) + locationScore(site, city, state);
+    if (relevance < score || (hasText && !relevance)) continue;
+    const siteMiles = distanceFor(site[2]);
+    distance = relevance > score ? siteMiles : Math.min(distance, siteMiles);
+    score = relevance;
+  }
+  if ((hasText && !score) || (!hasText && origin && distance > 50)) return null;
+  return { org, score, miles: distance };
+}
+
+function distancesFrom(origin: DirectoryPoint | null, centroid?: PostalCentroidLookup) {
+  if (!origin || !centroid) return () => Infinity;
   const distances = new Map<string, number>();
-  function miles(zip: string, from: DirectoryPoint) {
+  return (zip: string) => {
     const cached = distances.get(zip);
     if (cached !== undefined) return cached;
-    const point = input.postalCentroid?.(zip);
-    const distance = point ? milesBetween(from, point) : Infinity;
+    const point = centroid(zip);
+    const distance = point ? milesBetween(origin, point) : Infinity;
     distances.set(zip, distance);
     return distance;
-  }
+  };
+}
+
+export function searchAthenaDirectoryCandidates(input: SearchInput): readonly AthenaProviderDirectoryEntry[] {
+  const selectors = searchSelectors(input);
+  const tokens = selectors.query.split(" ").filter(Boolean);
+  const distanceFor = distancesFrom(selectors.origin, input.postalCentroid);
+  const winners = new Map<string, Match>();
   for (const org of searchOrganizations()) {
-    const absent = tokens.filter(t => !hasToken(org.name, t));
-    const nameScore = query && !absent.length ? matchedNameScore(org.name, query) : 0;
-    let score = nameScore;
-    let distance = Infinity;
-    for (const [i, site] of org.org[1].entries()) {
-      const text = org.places[i]!;
-      const addressScore = absent.length && absent.every(t => hasToken(text, t)) ? 55 : 0;
-      const local = (city && normalize(site[0]) === city ? 25 : 0) + (state && normalize(site[1]) === state ? 15 : 0);
-      const relevance = Math.max(nameScore, addressScore) + local;
-      if (relevance < score || (hasText && !relevance)) continue;
-      const siteMiles = origin ? miles(site[2], origin) : Infinity;
-      distance = relevance > score ? siteMiles : Math.min(distance, siteMiles);
-      score = relevance;
-    }
-    if ((hasText && !score) || (!hasText && origin && distance > 50)) continue;
-    const match = { org, score, miles: distance };
+    const match = matchOrganization(org, tokens, selectors, distanceFor);
+    if (!match) continue;
     const previous = winners.get(org.base);
     if (!previous || compareMatch(match, previous) < 0) winners.set(org.base, match);
   }
