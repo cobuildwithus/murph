@@ -108,6 +108,13 @@ function workoutDoses(data: MemberEvidence, at: string, age: number, sex: Sex, c
   }
   return streams;
 }
+// A repeated four-week dose pattern provides no new directional weekly evidence.
+function repeatedAerobicDose(days: Map<string, number>, at: string) {
+  for (let lag = 0; lag < 28; lag++) {
+    if (days.get(offset(at, -lag)) !== days.get(offset(at, -lag - 28))) return false;
+  }
+  return true;
+}
 export function workoutFactors(
   data: MemberEvidence,
   at: string,
@@ -145,8 +152,10 @@ export function workoutFactors(
       if (level === null) start = date;
       level = updateLevel(level, rec.years);
     }
-    if (rec && level !== null)
+    if (rec && level !== null) {
       result[key] = { ...rec, years: level, level, confidence: 1, series: JSON.stringify([key, start]) };
+      if (key === "aerobic" && repeatedAerobicDose(days, at)) result[key].session_pace = 0;
+    }
   }
   return result;
 }

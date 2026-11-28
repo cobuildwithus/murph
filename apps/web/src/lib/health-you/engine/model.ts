@@ -99,10 +99,10 @@ export function between(n: number | null, lo: number, hi: number): n is number {
 export function day(v: unknown): string {
   if (typeof v !== "string") return "";
   const s = v.slice(0, 10);
-  const ms = Date.parse(s);
-  return /^\d{4}-\d\d-\d\d$/.test(s) && Number.isFinite(ms) && new Date(ms).toISOString().startsWith(s)
-    ? s
-    : "";
+  if (!/^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/.test(s)) return "";
+  const monthDay = Number(s.slice(8));
+  // Every month contains the first 28 days. Check longer dates for rollover.
+  return monthDay <= 28 || new Date(s).getUTCDate() === monthDay ? s : "";
 }
 export function distance(to: string, from: string) {
   return (Date.parse(to) - Date.parse(from)) / 86400000;

@@ -166,7 +166,7 @@ describe("research scorer parity", () => {
 
   });
 
-  it("uses confirmed wear to distinguish an activity decrease from fewer recorded steps", () => {
+  it("keeps short unverified step histories neutral and preserves established trends", () => {
     const at = "2031-10-15";
     const profile = { age: 62, sex: "male" };
     function week(confirmed: boolean, decrease: number, length = 84) {
@@ -179,7 +179,7 @@ describe("research scorer parity", () => {
       }));
       return score({ profile, joined: daily[0].date, daily }, at)!.days!;
     }
-    expect(week(false, 3000)).toBe(week(false, 0));
+    expect(week(false, 3000) - week(false, 0)).toBeGreaterThanOrEqual(0.05);
     expect(week(false, 3000, 18)).toBe(week(false, 0, 18));
     expect(week(true, 3000) - week(true, 0)).toBeGreaterThanOrEqual(0.05);
   });

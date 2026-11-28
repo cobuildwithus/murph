@@ -7,8 +7,8 @@
     "priority": 2,
     "title": "Steadier age comparisons when a lab result arrives",
     "summary": "An ALT liver test can now appear alongside your red cell distribution width (RDW) result without changing how Murph interprets the same RDW reading.",
-    "details": "Your weekly walking score also holds steady when fewer recorded steps could be explained by shorter watch wear.",
+    "details": "A short step history with unknown watch wear can now hold your weekly walking score steady until enough comparable readings arrive. For longer histories, the weekly view flags when a change in recorded steps comes from a watch with unknown wear time.",
     "relevanceTags": ["health", "measurements"],
-    "sourcePullRequests": [5467]
+    "sourcePullRequests": [5467, 5469]
   }
 }

@@ -3,7 +3,7 @@ import { combineContext, tapeFactors } from "./combine";
 import { workoutZones } from "./workout-zones";
 import { studyFactors } from "./instruments";
 import { centerPanel, comparisonValue, isolatedRdw } from "./panel";
-import { clinical, habits, labValues, rdwDisclosure } from "./observations";
+import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure } from "./observations";
 import { foodFactors } from "./food";
 import { capFamily, clinicalMarkers } from "./clinical-markers";
 import { workoutFactors, verifiedHabits } from "./workouts";
@@ -325,6 +325,7 @@ export function score(data: MemberEvidence, at: string, period = 7) {
   let days: number | null = null;
   let residual: number | null = null;
   let changes: Record<string, number> = {};
+  let weeklyStepsWearUnknown = false;
   let reassessment: number | null = null;
   if (!pauseReason(data, cutoff, at)) {
     const observedFixed = snapshot(data, cutoff, age, sex);
@@ -333,6 +334,7 @@ export function score(data: MemberEvidence, at: string, period = 7) {
     const fixed = timely === data ? observedFixed : snapshot(timely, cutoff, age, sex);
     const movement = comparableMovement(tracking, fixed, period);
     changes = movement.changes;
+    weeklyStepsWearUnknown = hasUnknownStepWear(tracking);
     const wearable = [...new Set([...Object.keys(rows), ...Object.keys(observedFixed)])].filter(
       (k) => rows[k]?.wear_confidence !== undefined || observedFixed[k]?.wear_confidence !== undefined,
     );
@@ -402,6 +404,7 @@ export function score(data: MemberEvidence, at: string, period = 7) {
     rows,
     days,
     changes,
+    weeklyStepsWearUnknown,
   };
 }
 

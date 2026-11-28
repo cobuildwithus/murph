@@ -80,7 +80,7 @@
   "weeks": [
     {
       "weekStart": "2025-01-05",
-      "daysAged": 7,
+      "daysAged": 7.01,
       "basis": "observed"
     },
     {
@@ -90,7 +90,7 @@
     },
     {
       "weekStart": "2025-01-19",
-      "daysAged": 7,
+      "daysAged": 7.01,
       "basis": "observed"
     },
     {
@@ -115,12 +115,12 @@
     },
     {
       "weekStart": "2025-02-23",
-      "daysAged": 8.45,
+      "daysAged": 8.98,
       "basis": "observed"
     },
     {
       "weekStart": "2025-03-02",
-      "daysAged": 7.92,
+      "daysAged": 8.01,
       "basis": "observed"
     },
     {
@@ -130,12 +130,12 @@
     },
     {
       "weekStart": "2025-03-16",
-      "daysAged": 7.28,
+      "daysAged": 7.8,
       "basis": "observed"
     },
     {
       "weekStart": "2025-03-23",
-      "daysAged": 7.92,
+      "daysAged": 8.01,
       "basis": "observed"
     }
   ],

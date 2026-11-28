@@ -53,6 +53,12 @@ export function restrictions(p: Observation) {
   };
 }
 
+const UNKNOWN_STEP_WEAR_REFERENCE = "recorded wrist steps, wear unknown";
+
+export function hasUnknownStepWear(rows: Rows) {
+  return rows.steps?.reference === UNKNOWN_STEP_WEAR_REFERENCE;
+}
+
 type Stream = "steps" | "step_proxy" | "sleep" | "pulse" | "hip_minutes" | "activity" | "onset_sd" | "hrv";
 type AddSample = (key: Stream, value: number | null, min: number, max: number, stream?: string) => void;
 function recordIntensity(r: Observation, source: string, add: AddSample) {
@@ -216,7 +222,7 @@ function wearableFactor(key: Stream, value: number, source: string, age: number,
     if (!rec) return null;
     if (key === "step_proxy") {
       rec.years = Math.min(0, rec.years);
-      rec.reference = "recorded wrist steps, wear unknown";
+      rec.reference = UNKNOWN_STEP_WEAR_REFERENCE;
     }
     if (!["apple", "garmin", "whoop", "fitbit", "oura", "research_hip"].includes(vendor)) {
       rec.years *= d.unknown_watch_quality;

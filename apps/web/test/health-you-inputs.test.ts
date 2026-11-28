@@ -814,6 +814,49 @@ describe("private age views", () => {
     for (const key of ["fried_chicken", "fried_seafood", "widespread_pain", "chewing_change"])
       expect(female.has(key)).toBe(false);
   });
+  it("discloses unknown watch wear on visible weekly step changes", () => {
+    function week(knownWear: boolean, recentChange: number, lateVerified = false) {
+      const input = read(replica());
+      input.evidence.daily = Array.from({ length: 84 }, (_, i) => ({
+        date: offset(today, i - 83),
+        source: "garmin",
+        series_method: "device",
+        steps: 5700 + (i >= 70 ? recentChange : 0),
+        ...(knownWear && { wear_complete: true }),
+      }));
+      if (lateVerified) {
+        for (let i = 2; i <= 6; i++) {
+          input.evidence.daily.push({
+            date: offset(today, -i), source: "apple", series_method: "device",
+            steps: 8300, wear_complete: true, received_at: today,
+          });
+        }
+      }
+      const expected = score(input.evidence, today)!;
+      const views = buildViews(input);
+      const row = [...views.week!.cost, ...views.week!.helped].find((r) => r.key === "steps");
+      expect(views.you.week!.daysAged).toBe(expected.days);
+      if (row) expect(row.days).toBe(Math.round(expected.changes.steps * YEAR * 100) / 100);
+      return { row, week: views.you.week!, displayedSteps: expected.rows.steps };
+    }
+    for (const change of [-3000, 3500]) {
+      const unknown = week(false, change);
+      expect(unknown.row?.label).toBe("Recorded steps (wear time unknown)");
+      expect(unknown.week).toMatchObject({ partial: true, basis: "observed" });
+      const verified = week(true, change);
+      expect(verified.row?.label).toBe("Daily steps");
+      expect(verified.week).toMatchObject({ partial: false, basis: "observed" });
+    }
+    const level = week(false, 0);
+    expect(level.row).toBeUndefined();
+    expect(level.week.partial).toBe(false);
+
+    const backfill = week(false, -3000, true);
+    expect(backfill.displayedSteps.value).toBe(8300);
+    expect(backfill.row?.label).toBe("Recorded steps (wear time unknown)");
+    expect(backfill.week.partial).toBe(true);
+  });
+
   it("gives a small sustained sleep change a small weekly effect", () => {
     const r = replica();
     for (const row of r.metricRows) row.value = row.date > offset(today, -7) ? 400 : 390;

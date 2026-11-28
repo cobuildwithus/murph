@@ -677,7 +677,8 @@ function weekView(
       const days = v * YEAR;
       if (Math.abs(days) < 0.05) return [];
       const f = factorFor(k, rows[k], 0, input, current.real);
-      return [{ key: f.key, label: f.label, icon: f.icon, days: Math.round(days * 100) / 100 }];
+      const label = k === "steps" && current.weeklyStepsWearUnknown ? "Recorded steps (wear time unknown)" : f.label;
+      return [{ key: f.key, label, icon: f.icon, days: Math.round(days * 100) / 100 }];
     });
     const saved = Math.round((7 - current.days) * 100) / 100;
     const observedDays = new Set(
@@ -694,7 +695,10 @@ function weekView(
     you.week = {
       daysAged: current.days,
       saved,
-      partial: !Object.keys(current.changes).length || observedDays.size < 7,
+      partial:
+        !Object.keys(current.changes).length ||
+        observedDays.size < 7 ||
+        (current.weeklyStepsWearUnknown && delta.some((row) => row.key === "steps")),
       basis: Object.keys(current.changes).length ? "observed" : "referenceOnly",
     };
     return {

@@ -219,8 +219,6 @@ function wearSignal(
           Math.tanh(Math.abs(change) / tolerance) *
           slope;
         if (!steps) pace *= Math.min(1, Math.abs(change) / tolerance);
-        // Fewer recorded steps can reflect shorter wear.
-        if (key === "step_proxy" && change < 0) pace = 0;
         if (
           key === "step_proxy" &&
           change > 0 &&

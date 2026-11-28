@@ -1,9 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { ageAt } from "./index";
 import { studyFactors } from "./instruments";
-import { model, YEAR, type MemberEvidence, type Rows } from "./model";
+import { day, model, YEAR, type MemberEvidence, type Rows } from "./model";
 
 describe("attained calendar age", () => {
+  it.each([
+    ["2032-02-29T10:00:00Z", "2032-02-29"],
+    ["2031-02-29", ""],
+    ["2031-06-31", ""],
+    ["2031-06-30", "2031-06-30"],
+    ["2031-13-15", ""],
+  ])("validates the calendar prefix of %s", (value, expected) => {
+    expect(day(value)).toBe(expected);
+  });
+
   it.each([
     ["1999-06-16", "2024-06-15", 24, 365 / 366],
     ["1999-06-16", "2024-06-16", 25, 0],

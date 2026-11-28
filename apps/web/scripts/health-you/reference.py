@@ -1,4 +1,4 @@
-"""Import only frozen aggregate parameters and invented parity cases from the R19 release."""
+"""Import only frozen aggregate parameters and invented parity cases from the R20 release."""
 import json
 import sys
 from pathlib import Path
@@ -50,6 +50,6 @@ end = source.index("// END generated version-one habit questions", start)
 choices = json.dumps(age.evidence_inputs.QUESTIONS, ensure_ascii=False, indent=2)
 action_contract.write_text(source[:start] + "export const habitQuestionsV1 = " + choices + " as const;\n" + source[end:])
 cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
-assert model["version"] == "r19.0" and all(row["history"] for row in cases)
+assert model["version"] == "r20.0" and all(row["history"] for row in cases)
 assert len({row["case"] for row in cases}) == len(cases) == 1071
 write(web / "test/fixtures/health-you/reference.json", cases)
