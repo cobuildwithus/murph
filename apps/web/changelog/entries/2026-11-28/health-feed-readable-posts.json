@@ -1,0 +1,13 @@
+{
+  "publishedOn": "2026-11-28",
+  "order": 110,
+  "item": {
+    "id": "health-feed-readable-posts",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Keep scrolling past an unreadable health post",
+    "summary": "Home and profiles continue to show other posts when one has a damaged caption or card.",
+    "relevanceTags": ["health"],
+    "sourcePullRequests": []
+  }
+}

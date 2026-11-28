@@ -1111,6 +1111,8 @@ describe.skipIf(!enabled)("group privacy projections", () => {
     await ok(c.id, { type: "setProfile", firstName: "Casey" });
     await db.gameProfile.update({ where: { memberId: b.id }, data: { photoKey: photos[0] } });
     await db.gameProfile.update({ where: { memberId: c.id }, data: { photoKey: photos[1] } });
+    expect(await authorizeMediaRead(a.id, photos[0], false)).toBe(false);
+    expect(await authorizeMediaRead(a.id, photos[0], true)).toBe(true);
     await entry(game.id, a.id, 0); await entry(game.id, a.id, 1);
     const peerEntries: Array<{ id: string; mediaKeys: string[] }> = [];
     for (const person of [b, c]) {

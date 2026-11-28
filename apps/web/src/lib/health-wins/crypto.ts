@@ -33,17 +33,25 @@ export async function sealHealthTexts(entries: readonly HealthTextEntry[], signa
   });
 }
 
-/** Feed pages may span several authors. The secure-box batch opener groups the key unwraps. */
-export async function openHealthTexts(entries: readonly HealthTextEntry[], signal?: AbortSignal): Promise<string[]> {
-  if (!entries.length) return [];
-  const values = await openHostedUserSecureBoxStrings({
-    lane, signal,
+function openFields(entries: readonly HealthTextEntry[], signal?: AbortSignal, invalidValue?: "return-null") {
+  return openHostedUserSecureBoxStrings({
+    lane, signal, invalidValue,
     entries: entries.map(entry => ({ aad: aad(entry), scope, userId: entry.memberId, value: entry.value })),
   });
+}
+
+export async function openHealthTexts(entries: readonly HealthTextEntry[], signal?: AbortSignal): Promise<string[]> {
+  if (!entries.length) return [];
+  const values = await openFields(entries, signal);
   return values.map(value => {
     if (value === null) throw new Error("Missing sealed health content.");
     return value;
   });
+}
+
+/** The list reader omits the entire post if any field is unreadable. */
+export async function openHealthPostPageTexts(entries: readonly HealthTextEntry[]) {
+  return entries.length ? openFields(entries, undefined, "return-null") : [];
 }
 
 function photoBinding(memberId: string, id: string) {

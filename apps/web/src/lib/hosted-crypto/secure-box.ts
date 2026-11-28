@@ -592,6 +592,8 @@ export async function openHostedUserSecureBoxStrings(input: {
   lane: HostedCryptoLane;
   prisma?: HostedSecureBoxPrismaClient;
   retainFailureInScopedCache?: boolean;
+  /** Isolate invalid stored values while still failing the batch on a root or provider error. */
+  invalidValue?: "return-null";
   signal?: AbortSignal;
 }): Promise<Array<string | null>> {
   const testCodec = prepareHostedSecureBoxBatchOpen(input);
@@ -618,6 +620,7 @@ export async function openHostedUserSecureBoxStrings(input: {
     lane: input.lane,
     parsedEntries,
     roots,
+    invalidValue: input.invalidValue,
   });
 }
 
@@ -654,49 +657,52 @@ function prepareHostedSecureBoxBatchOpen(input: {
   return getHostedSecureBoxStringTestCodecForTests();
 }
 
+function readStoredValue<T>(invalidValue: "return-null" | undefined, read: () => T): T | null {
+  try {
+    return read();
+  } catch (error) {
+    if (invalidValue === "return-null") return null;
+    throw error;
+  }
+}
+
 function openHostedSecureBoxStringsWithTestCodec(
   input: {
     entries: readonly HostedSecureBoxStringEntry[];
     lane: HostedCryptoLane;
+    invalidValue?: "return-null";
   },
   testCodec: HostedSecureBoxStringTestCodec,
 ): Array<string | null> {
-  return input.entries.map((entry) =>
-    entry.value === null
-    || entry.value === undefined
-    || entry.value.trim().length === 0
-      ? null
-      : testCodec.decrypt({
-          aad: entry.aad,
-          lane: input.lane,
-          scope: entry.scope,
-          userId: entry.userId,
-          value: entry.value,
-        })
-  );
+  return input.entries.map((entry) => {
+    const value = entry.value;
+    if (!value?.trim()) return null;
+    return readStoredValue(input.invalidValue, () => testCodec.decrypt({
+      aad: entry.aad, lane: input.lane, scope: entry.scope, userId: entry.userId, value,
+    }));
+  });
 }
 
 function parseHostedSecureBoxStringEntries(input: {
   entries: readonly HostedSecureBoxStringEntry[];
   lane: HostedCryptoLane;
+  invalidValue?: "return-null";
 }): {
   domain: ReturnType<typeof getHostedCryptoDomainForLane>;
   parsedEntries: ParsedHostedSecureBoxStringEntry[];
 } {
   const domain = getHostedCryptoDomainForLane(input.lane);
   const parsedEntries = input.entries.map((entry) => {
-    if (
-      entry.value === null
-      || entry.value === undefined
-      || entry.value.trim().length === 0
-    ) {
-      return null;
-    }
-    const envelope = parseSerializedHostedSecureBoxEnvelope(entry.value);
-    if (envelope.domain !== domain) {
-      throw new Error(`Hosted secure-box envelope domain mismatch for lane ${input.lane}.`);
-    }
-    return { entry, envelope };
+    const value = entry.value;
+    if (!value?.trim()) return null;
+    return readStoredValue(input.invalidValue, () => {
+      const envelope = parseSerializedHostedSecureBoxEnvelope(value);
+      if (envelope.domain !== domain) {
+        throw new Error(`Hosted secure-box envelope domain mismatch for lane ${input.lane}.`);
+      }
+      if (input.invalidValue && (envelope.lane !== input.lane || envelope.scope !== entry.scope)) return null;
+      return { entry, envelope };
+    });
   });
   return { domain, parsedEntries };
 }
@@ -717,6 +723,7 @@ function buildHostedSecureBoxRootReferences(input: {
 }
 
 async function openParsedHostedSecureBoxStrings(input: {
+  invalidValue?: "return-null";
   domain: ReturnType<typeof getHostedCryptoDomainForLane>;
   lane: HostedCryptoLane;
   parsedEntries: readonly ParsedHostedSecureBoxStringEntry[];
@@ -761,6 +768,11 @@ async function openParsedHostedSecureBoxStrings(input: {
             serializedEnvelope: parsed.envelope,
             userId: parsed.entry.userId,
           });
+        } catch (error) {
+          // The stored ciphertext has invalid encoding or fails authentication for this binding.
+          if (input.invalidValue && typeof error === "object" && error !== null && "name" in error
+              && (error.name === "InvalidCharacterError" || error.name === "OperationError")) return null;
+          throw error;
         } finally {
           rootKey.fill(0);
         }
