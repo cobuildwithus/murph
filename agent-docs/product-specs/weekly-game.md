@@ -285,7 +285,9 @@ the shared default `task` and `prize` from the latest round's final terms at gro
 level. The task is the same for every viewer, including players with a seat override.
 It returns at most twenty groups with the twenty-five most recent rounds each. Pair history independently
 retains its fifty-people/fifty-round limits. Each record counts the returned
-rounds, following existing pair semantics. Selection limits precede hydration.
+rounds. Each returned person also has an `allTimeRecord` across all eligible
+settled pair rounds. Perfect rounds and equal scores count as ties. Older
+rounds contribute only their frozen outcomes. Selection limits precede hydration.
 
 Home keeps fifty games. Its wallet includes every open, unexpired ticket and the
 two hundred newest redeemed or expired tickets, ordered by creation time. Group cards retain every

@@ -3629,11 +3629,14 @@ export async function readHome(memberId: string, multiplayer = false, auth?: Hos
  */
 export async function readHistory(memberId: string, multiplayer = false): Promise<GameHistoryView> {
   const prisma = getPrisma();
-  const candidates = await prisma.$queryRaw<Array<{ gameId: string; maxPlayers: number }>>(Prisma.sql`
+  type PairRecord = GameHistoryView["people"][number]["record"];
+  const candidates = await prisma.$queryRaw<Array<{
+    gameId: string; maxPlayers: number; opponentId: string; olderRecord: PairRecord | null;
+  }>>(Prisma.sql`
     WITH settled_games AS (
       SELECT game.id AS game_id, game.max_players,
         CASE WHEN game.max_players = 10 THEN game.audience_key ELSE opponent.member_id END AS opponent_id,
-        game.settled_at AS settled_at,
+        game.settled_at AS settled_at, viewer.day_one AS viewer_day_one,
         ROW_NUMBER() OVER (
           PARTITION BY game.max_players, CASE WHEN game.max_players = 10 THEN game.audience_key ELSE opponent.member_id END
           ORDER BY game.settled_at DESC, game.id DESC
@@ -3659,10 +3662,33 @@ export async function readHistory(memberId: string, multiplayer = false): Promis
         ROW_NUMBER() OVER (PARTITION BY max_players ORDER BY max(settled_at) DESC, opponent_id) AS audience_rank
       FROM settled_games
       GROUP BY max_players, opponent_id
+    ), older_pair_outcomes AS (
+      -- Only rounds beyond the recap window need an additional count. Inspect
+      -- their frozen pair scores in the database without loading posts or terms.
+      SELECT s.opponent_id, s.game_id,
+        CASE WHEN bool_and(score.misses = 0) THEN 0
+          ELSE max(score.score) FILTER (WHERE score."memberId" = ${memberId})
+             - max(score.score) FILTER (WHERE score."memberId" = s.opponent_id)
+        END AS margin
+      FROM settled_games s
+      JOIN recent_audiences a USING (max_players, opponent_id)
+      JOIN game g ON g.id = s.game_id
+      CROSS JOIN LATERAL jsonb_to_recordset(g.result->'scores') AS score("memberId" text, score int, misses int)
+      WHERE s.max_players = 2 AND a.audience_rank <= ${HISTORY_PEOPLE_LIMIT}::int
+        AND s.game_rank > ${HISTORY_GAMES_PER_PERSON_LIMIT}::int AND s.viewer_day_one IS NOT NULL
+      GROUP BY s.opponent_id, s.game_id
+    ), older_pair_records AS (
+      SELECT opponent_id, jsonb_build_object(
+        'won', count(*) FILTER (WHERE margin > 0),
+        'lost', count(*) FILTER (WHERE margin < 0),
+        'tied', count(*) FILTER (WHERE margin = 0)
+      ) AS record FROM older_pair_outcomes GROUP BY opponent_id
     )
-    SELECT settled_games.game_id AS "gameId", settled_games.max_players AS "maxPlayers"
+    SELECT settled_games.game_id AS "gameId", settled_games.max_players AS "maxPlayers",
+      settled_games.opponent_id AS "opponentId", older_pair_records.record AS "olderRecord"
     FROM settled_games
     JOIN recent_audiences USING (max_players, opponent_id)
+    LEFT JOIN older_pair_records ON settled_games.max_players = 2 AND older_pair_records.opponent_id = settled_games.opponent_id
     WHERE recent_audiences.audience_rank <= CASE WHEN max_players = 10 THEN ${HISTORY_GROUP_LIMIT}::int ELSE ${HISTORY_PEOPLE_LIMIT}::int END
       AND settled_games.game_rank <= CASE WHEN max_players = 10 THEN ${HISTORY_GAMES_PER_GROUP_LIMIT}::int ELSE ${HISTORY_GAMES_PER_PERSON_LIMIT}::int END
     ORDER BY recent_audiences.latest_at DESC,
@@ -3695,6 +3721,15 @@ export async function readHistory(memberId: string, multiplayer = false): Promis
     }
     person.games.push(item.game);
     person.record[item.game.result] += 1;
+  }
+  const olderRecords = new Map(candidates.filter(row => row.olderRecord).map(row => [row.opponentId, row.olderRecord]));
+  for (const person of people.values()) {
+    const older = olderRecords.get(person.memberId);
+    person.allTimeRecord = {
+      won: person.record.won + (older?.won ?? 0),
+      lost: person.record.lost + (older?.lost ?? 0),
+      tied: person.record.tied + (older?.tied ?? 0),
+    };
   }
   return { people: [...people.values()], ...(multiplayer ? { groups: [...groups.values()] } : {}) };
 }
