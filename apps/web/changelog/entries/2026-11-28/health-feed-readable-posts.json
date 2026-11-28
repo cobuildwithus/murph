@@ -8,6 +8,6 @@
     "title": "Keep scrolling past an unreadable health post",
     "summary": "Home and profiles continue to show other posts when one has a damaged caption or card.",
     "relevanceTags": ["health"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5470]
   }
 }
