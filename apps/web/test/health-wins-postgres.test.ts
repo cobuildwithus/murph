@@ -839,9 +839,9 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const author = await person(), viewer = await person();
     const gameId = await pair(author, viewer);
     const id = await share(author);
-    const open = crypto.openHealthTexts;
+    const open = crypto.openHealthPostPageTexts;
     let changed = false;
-    vi.spyOn(crypto, "openHealthTexts").mockImplementation(async (...args) => {
+    vi.spyOn(crypto, "openHealthPostPageTexts").mockImplementation(async (...args) => {
       const values = await open(...args);
       if (!changed && args[0].some(entry => entry.rowId === id)) {
         changed = true;
@@ -1377,6 +1377,40 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await db.healthWinSet.count({ where: { memberId: owner.id } })).toBe(0);
   });
 
+  it("keeps neighboring posts readable when a caption or a frozen card cannot open", async () => {
+    const author = await person(), viewer = await person();
+    await pair(author, viewer);
+    const healthy = await share(author);
+    const badCaption = randomUUID(), badCard = randomUUID();
+    const cardsEncrypted = await crypto.sealHealthTexts([{
+      memberId: author.id, table: "health_post", rowId: badCard, field: "card:0", value: "{}",
+    }]);
+    await db.healthPost.createMany({ data: [
+      { id: badCaption, authorMemberId: author.id, captionEncrypted: "invalid-stored-field" },
+      { id: badCard, authorMemberId: author.id, cardsEncrypted },
+    ] });
+    const list = await feed(viewer.request("feed"));
+    expect(list.status).toBe(200);
+    expect((await list.json()).posts).toMatchObject([{ id: healthy }]);
+    const page = await profile(viewer.request(`people/${author.id}/profile`), memberContext(author.id));
+    expect((await page.json()).posts).toMatchObject([{ id: healthy }]);
+    expect((await readPost(viewer, badCaption)).status).toBe(503);
+  });
+
+  it("can continue after every post on a page is unreadable", async () => {
+    const author = await person();
+    const older = await share(author);
+    await db.healthPost.createMany({ data: Array.from({ length: 20 }, () => ({
+      id: randomUUID(), authorMemberId: author.id, createdAt: new Date(Date.now() + 60_000),
+      captionEncrypted: "invalid-stored-field",
+    })) });
+    const first = await (await feed(author.request("feed"))).json();
+    expect(first.posts).toEqual([]);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const next = await feed(author.request("feed?cursor=" + encodeURIComponent(first.nextCursor)));
+    expect(await next.json()).toMatchObject({ posts: [{ id: older }], nextCursor: null });
+  });
+
   it("paginates equal timestamps without duplicates when the cursor post is deleted", async () => {
     const author = await person();
     const createdAt = new Date();
@@ -1407,8 +1441,8 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     await db.healthPost.createMany({ data: ids.map((id, index) => ({
       id, authorMemberId: author.id, createdAt, captionEncrypted: ciphertext[index],
     })) });
-    const open = crypto.openHealthTexts;
-    vi.spyOn(crypto, "openHealthTexts").mockImplementation(async (...args) => {
+    const open = crypto.openHealthPostPageTexts;
+    vi.spyOn(crypto, "openHealthPostPageTexts").mockImplementation(async (...args) => {
       const values = await open(...args);
       if (args[0].some(entry => entry.memberId === author.id)) {
         await db.healthFeedHide.create({ data: { memberId: viewer.id, hiddenMemberId: author.id } });

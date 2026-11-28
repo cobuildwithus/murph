@@ -13,7 +13,7 @@ import { getPrisma } from "../prisma";
 import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
 import { isHealthYouEnabled } from "./flag";
 import { prepareExtendedProfile } from "../health-profile/profile";
-import { openHealthTexts } from "./crypto";
+import { openHealthPostPageTexts, openHealthTexts } from "./crypto";
 import type { FrozenHealthCard } from "./card-options";
 import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./cursor";
 
@@ -94,6 +94,23 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
     ORDER BY p.created_at DESC, p.id DESC`;
 }
 
+function readFrozenCards(fields: readonly (string | null)[]): FrozenHealthCard[] | null {
+  const cards: FrozenHealthCard[] = [];
+  for (const field of fields) {
+    if (field === null) return null;
+    let card: FrozenHealthCard;
+    try {
+      card = JSON.parse(field) as FrozenHealthCard;
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+    if (typeof card?.id !== "string" || typeof card.specRevision !== "string" || !card.spec?.chart) return null;
+    cards.push(card);
+  }
+  return cards;
+}
+
 async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
   const fetched = await db.$queryRaw<PostRow[]>(healthPostPageSql(viewer, filter));
   const rows = fetched.slice(0, PAGE_SIZE);
@@ -104,26 +121,38 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
     if (row.captionEncrypted !== null) entries.unshift({ ...target, field: "caption", value: row.captionEncrypted });
     return entries;
   });
-  const [identities, content, nextCursor] = await together([names(readable), openHealthTexts(fields),
+  const [identities, content, nextCursor] = await together([names(readable),
+    filter.postId ? openHealthTexts(fields) : openHealthPostPageTexts(fields),
     sealHealthCursor(viewer, filter.author ? `profile:${filter.author}` : "feed", fetched.length > PAGE_SIZE ? rows.at(-1) : undefined),
   ]);
   let index = 0;
   const posts = rows.map(row => {
     const receipt = { id: row.id, createdAt: row.createdAt.toISOString(), version: row.version };
     if (row.receiptOnly) return { receipt };
+    const caption = row.captionEncrypted === null ? null : content[index++];
+    const cardFields = content.slice(index, index + row.cardsEncrypted.length);
+    index += row.cardsEncrypted.length;
+    const cards = readFrozenCards(cardFields);
+    if (!cards || (row.captionEncrypted !== null && caption === null)) {
+      if (filter.postId) throw new Error("Unreadable health post.");
+      return null;
+    }
     return { receipt, post: {
       ...receipt, authorMemberId: row.authorMemberId, ...identities.get(row.authorMemberId)!,
       attachmentId: row.attachmentId, cheered: row.cheered,
-      caption: row.captionEncrypted === null ? null : content[index++],
-      cards: row.cardsEncrypted.map(() => JSON.parse(content[index++]) as FrozenHealthCard),
+      caption, cards,
     } };
   });
-  return { posts, nextCursor };
+  const available = posts.filter(row => row !== null);
+  if (available.length < rows.length) {
+    console.warn("Unreadable health posts omitted from page.", { count: rows.length - available.length });
+  }
+  return { posts: available, nextCursor };
 }
 
 /** Reject edits, deletion, revoked consent and changed relationships after all slow work. */
 async function finishPosts(db: Db, viewer: string, page: Awaited<ReturnType<typeof preparePosts>>) {
-  if (!page.posts.length) return { posts: [], nextCursor: null };
+  if (!page.posts.length) return { posts: [], nextCursor: page.nextCursor };
   const ids = page.posts.map(({ receipt }) => Prisma.sql`${receipt.id}::uuid`);
   const rows = await db.$queryRaw<Array<Pick<PostRow, "id" | "version" | "receiptOnly">>>`
     SELECT p.id, p.version, ${ownerReceiptOnlySql(viewer)} AS "receiptOnly" FROM health_post p

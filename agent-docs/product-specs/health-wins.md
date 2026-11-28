@@ -208,6 +208,10 @@ picker once shared.
 All paths below are relative to `/api/game/v1/health` and require member
 authentication. The client reads the optional `flags.health_feed` from game
 Home and shows the feed only when it is true. A disabled route returns 404.
+Feed and profile pages omit a post if its stored caption or cards cannot be read.
+Pagination continues from the last scanned row. A shared key-service outage
+remains retryable, and direct reads still surface an unreadable post as unavailable.
+
 Responses use `private, no-store`. Game Home and the Health wins feed add a top-level
 `record: {timed: true, route: boolean, named: true}` for members on both the feed and recording allowlists.
 Only members also on the route allowlist receive `route: true`.
