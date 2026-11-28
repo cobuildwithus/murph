@@ -43,14 +43,20 @@ function readRegistrations(provider: RegistrationOwner) {
   return { production, prefix, activeId, asymmetricId, publicId, approvedId, approved, basic };
 }
 
-function activeRegistration(ids: ReturnType<typeof readRegistrations>) {
+function activeRegistration(ids: ReturnType<typeof readRegistrations>, fhirBaseUrl?: string) {
   if (ids.approved) return ids.approvedId;
   if (!ids.activeId || ids.activeId.length > 512) throw configurationError();
   if (ids.activeId === ids.asymmetricId) return ids.asymmetricId;
   if (ids.activeId !== ids.publicId) {
     throw configurationError(undefined, "The active Epic client ID must match the pinned public or asymmetric client ID.");
   }
-  return ids.basic?.clientId ?? ids.publicId;
+  if (ids.basic) return ids.basic.clientId;
+  const verifiedBases = process.env.EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES;
+  if (ids.production && fhirBaseUrl && verifiedBases) {
+    const hash = createHash("sha256").update(fhirBaseUrl).digest("base64url");
+    if (verifiedBases.split(",").includes(hash)) return ids.asymmetricId;
+  }
+  return ids.publicId;
 }
 
 function resolveAsymmetricAuth(ids: ReturnType<typeof readRegistrations>, clientId: string, stored?: StoredRegistration) {
@@ -69,9 +75,9 @@ function resolveAsymmetricAuth(ids: ReturnType<typeof readRegistrations>, client
   }
 }
 
-function resolveAuth(ids: ReturnType<typeof readRegistrations>, stored?: StoredRegistration): EpicClientAuth {
+function resolveAuth(ids: ReturnType<typeof readRegistrations>, stored?: StoredRegistration, fhirBaseUrl?: string): EpicClientAuth {
   const { asymmetricId, publicId, approvedId, approved, basic } = ids;
-  const clientId = stored?.clientId ?? activeRegistration(ids);
+  const clientId = stored?.clientId ?? activeRegistration(ids, fhirBaseUrl);
   if (!clientId || clientId.length > 512) throw configurationError(stored);
   if (clientId === asymmetricId) return resolveAsymmetricAuth(ids, clientId, stored);
   if (basic?.clientId === clientId) return { method: "basic", ...basic };
@@ -98,9 +104,13 @@ function basicCredentialSha256(auth: Extract<EpicClientAuth, { method: "basic" }
   return createHash("sha256").update(JSON.stringify([auth.clientId, auth.clientSecret])).digest("hex");
 }
 
-export function resolveEpicClient(provider: EpicProviderDirectoryEntry, stored?: StoredRegistration) {
+export function resolveEpicClient(
+  provider: EpicProviderDirectoryEntry,
+  selection: StoredRegistration | "native-start" | "browser-start" = "browser-start",
+) {
   const registrations = readRegistrations(provider);
-  const auth = resolveAuth(registrations, stored);
+  const stored = typeof selection === "string" ? undefined : selection;
+  const auth = resolveAuth(registrations, stored, selection === "native-start" ? provider.fhirBaseUrl : undefined);
   const hospitalApprovedImports = registrations.approved && auth.clientId === registrations.approvedId;
   const profile: EpicProfile = { environment: registrations.production ? "production" : "sandbox",
     method: auth.method, hospitalApproved: hospitalApprovedImports,

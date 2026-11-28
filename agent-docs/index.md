@@ -181,3 +181,6 @@ Health notification visibility, read marks and milestone publication are describ
 
 Repository complexity reduction and caller-proven helper retirement are tracked in
 [the simplification plan](exec-plans/completed/2026-11-14-simplify-complexity.md).
+
+Phased Epic registration selection and saved-grant compatibility are documented in
+[Clinical Records Intake](product-specs/clinical-records-intake.md#epic-client-authentication-and-sandbox-proof).

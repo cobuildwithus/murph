@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-28",
+  "order": 300,
+  "item": {
+    "id": "mychart-record-approval",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Approve how Murph uses your records before opening MyChart",
+    "summary": "When you connect a participating hospital in the Murph app, Murph asks for your permission to have OpenAI organize your records and help answer your questions before you sign in to MyChart.",
+    "details": "Once you approve, you can continue to your hospital’s own consent screen. Your existing connections keep using the permission you already gave.",
+    "relevanceTags": ["medical-records", "privacy"],
+    "sourcePullRequests": [5304, 5457]
+  }
+}

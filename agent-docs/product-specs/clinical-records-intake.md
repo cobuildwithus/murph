@@ -857,6 +857,16 @@ The directory selects the registration environment. The existing automatic clien
 | Asymmetric registration ID | `EPIC_SMART_ASYMMETRIC_CLIENT_ID` | `EPIC_SMART_NON_PRODUCTION_ASYMMETRIC_CLIENT_ID` |
 | **Secret**, RSA private key in PEM format | `EPIC_SMART_PRIVATE_KEY_PEM` | `EPIC_SMART_NON_PRODUCTION_PRIVATE_KEY_PEM` |
 
+For a phased production rollout, leave the global start selector on the public ID.
+Set `EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES` to the comma-separated SHA-256
+digests (unpadded base64url, no spaces) of the exact FHIR base URLs that recognize
+the replacement app. The effective base includes any pin on an existing connection.
+Native automatic starts at those bases use the configured asymmetric registration
+and collect any missing processor approval before SMART discovery. Browser
+starts keep the global selector because processor approval requires a native bearer. Per-organization Basic and hospital-approved
+registrations retain precedence. Removing a digest restores the global selector for
+new starts. Keep the signer and ID pins available for saved callbacks and grants.
+
 Until the public ID is pinned, Web treats the active ID as public. Staging a distinct asymmetric ID leaves existing public and Basic starts available. Switching the selector before setting either pin looks identical to changing the legacy public ID. Web derives the signing kid from the one matching RSA public key in that environment’s committed set. Signing material belongs in hosted secrets. The local proof reads the sandbox PEM by path.
 
 Deploy Web with `CLINICAL_RECORDS_WRITE_GRANT_PROFILES` unset, allowing every callback and refresh worker to read both shapes. Once traffic is on compatible readers, set it to `1` for new starts. The writer can be disabled again. Keep the compatible reader and registered credentials while bound callbacks or grants exist. Publish refreshed location tuples only after the compatible artifact reader is deployed.

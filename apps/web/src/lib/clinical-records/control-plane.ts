@@ -145,7 +145,8 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
     ? "/callback" : "/api/clinical-records/oauth/callback";
   const redirectUri = new URL(callbackPath, `${publicBaseUrl}/`).toString();
   const configuration = provider.sourceSystem === "cerner-fhir"
-    ? resolveOracleStart(provider, auth.member.id, redirectUri) : resolveEpicClient(provider);
+    ? resolveOracleStart(provider, auth.member.id, redirectUri)
+    : resolveEpicClient(provider, input.appReturn === null ? "browser-start" : "native-start");
   const { clientId } = configuration.auth;
   if (configuration.auth.method === "private_key_jwt") await assertClinicalProcessorAdmission(auth.member.id, prisma);
   const intent = input.claim === null ? null : await claimClinicalRecordConnectIntentForStart({
