@@ -1247,7 +1247,7 @@
       "number": "5,320",
       "measure": "g protein"
     },
-    "subtitle": "November so far, most this year",
+    "subtitle": "Best of 4 logged months",
     "source_note": "Logged on 28 of 28 days this month so far. Compared with 3 qualifying monthly totals. A day counts when every meal has protein.",
     "chart": {
       "type": "monthly_bars",
@@ -1274,7 +1274,8 @@
         }
       ],
       "unit": "g",
-      "highlight": "2036-11"
+      "highlight": "2036-11",
+      "highlightLabel": "November so far"
     },
     "theme": "diet",
     "share": {
