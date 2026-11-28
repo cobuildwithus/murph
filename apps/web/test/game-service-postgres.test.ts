@@ -3192,13 +3192,18 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     const frequent = await member("HistoryFrequent", "UTC");
     const now = Date.now();
     const frequentIds: string[] = [];
-    for (let index = 0; index < 51; index += 1) {
+    for (let index = 0; index < 54; index += 1) {
       frequentIds.push((await seedSettledGame({ challenger: viewer, opponent: frequent,
+        scores: index === 0 ? [2, 4] : index < 4 ? [5, 3] : [2, 2],
+        misses: index === 2 ? [0, 0] : [1, 1],
         settledAt: new Date(now - (100 - index) * 1000) })).gameId);
     }
     const frequentHistory = await readHistory(viewer);
     expect(frequentHistory.people).toHaveLength(1);
     expect(frequentHistory.people[0].games).toHaveLength(50);
+    expect(frequentHistory.people[0].record).toEqual({ won: 0, lost: 0, tied: 50 });
+    expect(frequentHistory.people[0].allTimeRecord).toEqual({ won: 2, lost: 1, tied: 51 });
+    expect((await readHistory(frequent)).people[0].allTimeRecord).toEqual({ won: 1, lost: 2, tied: 51 });
     expect(frequentHistory.people[0].games.map((game) => game.id)).not.toContain(frequentIds[0]);
 
     for (let index = 0; index < 51; index += 1) {

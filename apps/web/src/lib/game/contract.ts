@@ -603,6 +603,8 @@ export interface GameHistoryPersonView {
   /** Only their own chosen photo, so the app knows a private one can't be set. */
   profileAvatarUrl?: string;
   record: { won: number; lost: number; tied: number };
+  /** Finished pair rounds, including rounds beyond the recap window. */
+  allTimeRecord?: GameHistoryPersonView["record"];
   games: GameHistoryGameView[];
 }
 
