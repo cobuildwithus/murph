@@ -2995,6 +2995,7 @@ function buildEverySystemWake(
     Date.parse(requestedAt) + HOSTED_EXECUTION_ASSISTANT_ASK_REQUEST_TTL_MS,
   ).toISOString();
   const askRequestId = `haask_priority_${runId}`;
+  const clinicalRunId = `clinical_run_priority_${runId}`;
   const requestedActionId = "2f1c1fdc-c7b0-4d90-b902-8e6295959243";
   const completedActionId = "3f1c1fdc-c7b0-4d90-b902-8e6295959243";
   const runtimeControlKinds = [
@@ -3140,9 +3141,17 @@ function buildEverySystemWake(
       eventId: `clinical-records.sync-requested:priority:${runId}`,
       generation: 1,
       occurredAt: requestedAt,
-      runId: `clinical_run_priority_${runId}`,
+      runId: clinicalRunId,
       userId: identity.userId,
     }),
+    {
+      eventId: `clinical-change:v1:${clinicalRunId}`,
+      generation: 1,
+      kind: "clinical-records.change-recorded",
+      occurredAt: completedAt,
+      runId: clinicalRunId,
+      userId: identity.userId,
+    },
     {
       eventId: `clinical-records.enrichment-requested:priority:${runId}`,
       jobId: createHash("sha256").update(`clinical-enrichment:priority:${runId}`).digest("hex"),
