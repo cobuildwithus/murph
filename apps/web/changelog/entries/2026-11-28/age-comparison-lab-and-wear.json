@@ -9,6 +9,6 @@
     "summary": "An ALT liver test can now appear alongside your red cell distribution width (RDW) result without changing how Murph interprets the same RDW reading.",
     "details": "Your weekly walking score also holds steady when fewer recorded steps could be explained by shorter watch wear.",
     "relevanceTags": ["health", "measurements"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5467]
   }
 }
