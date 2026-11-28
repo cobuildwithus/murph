@@ -1,0 +1,15 @@
+{
+  "publishedOn": "2026-11-28",
+  "order": 100,
+  "item": {
+    "id": "diet-logged-months",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "See how many months a food record covers",
+    "summary": "Protein and fiber cards show how many logged months went into the comparison and when two totals tie.",
+    "relevanceTags": [
+      "health"
+    ],
+    "sourcePullRequests": []
+  }
+}

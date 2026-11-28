@@ -23,6 +23,7 @@ export type DailyCharts = DailyAchievementCharts & {
     type: "monthly_bars";
     series: MonthlyPoint[];
     highlight: string;
+    highlightLabel?: string;
     unit: string;
   };
   cumulative: {

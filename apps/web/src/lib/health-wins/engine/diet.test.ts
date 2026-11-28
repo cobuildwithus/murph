@@ -98,9 +98,9 @@ describe("Diet best_month", () => {
     expect(best([...prior, ...april], "2034-04-14")).toBeDefined();
     expect(best([...prior, ...april.slice(0, 11)])).toBeUndefined();
     expect(best([...prior, ...april])).toMatchObject({
-      id: "best_month:protein_g:2034-04", subtitle: "April so far, tied for most this year",
+      id: "best_month:protein_g:2034-04", subtitle: "Tied for best of 4 logged months",
       title: { number: "1,200", measure: "g protein" },
-      chart: { unit: "g", highlight: "2034-04", series: [
+      chart: { unit: "g", highlight: "2034-04", highlightLabel: "April so far", series: [
         { value: 1200 }, { value: 920 }, { value: 1100 }, { value: 1200, days: 12 },
       ] },
     });
@@ -111,18 +111,18 @@ describe("Diet best_month", () => {
     const huge = days("2033-03", 25, 200);
     const current = days("2034-04", 12, 108);
     expect(best([...previousYear, ...feb, ...mar, ...current])).toBeUndefined();
-    expect(best([...previousYear, ...jan, ...feb, ...mar, ...current])?.subtitle).toBe("April so far, most this year");
+    expect(best([...previousYear, ...jan, ...feb, ...mar, ...current])?.subtitle).toBe("Best of 4 logged months");
     expect(best([...huge, ...days("2033-04", 25, 30), ...feb, ...mar, ...current])?.subtitle)
-      .toBe("April so far, most in the past 12 months");
+      .toBe("Best of 4 logged months");
   });
 
   it("orders and labels ties before rounding, including sums of fractional grams", () => {
     const flat = ["01", "02", "03"].flatMap(month => days(`2034-${month}`, 25, 48));
-    expect(best([...flat, ...april])?.subtitle).toBe("April so far, tied for most this year");
+    expect(best([...flat, ...april])?.subtitle).toBe("Tied for best of 4 logged months");
     expect(best([...flat, ...april].map(row => ({ ...row, proteinG: 0 })))).toBeUndefined();
     const prior = [...days("2034-01", 25, 47.999), ...feb, ...mar];
     expect(best([...prior, ...days("2034-04", 12, 99.999)])).toMatchObject({
-      title: { number: "1,200" }, subtitle: "April so far, most this year",
+      title: { number: "1,200" }, subtitle: "Best of 4 logged months",
     });
     expect(best([...prior, ...days("2034-04", 12, 99.997)])).toBeUndefined();
   });

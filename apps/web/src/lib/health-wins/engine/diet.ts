@@ -52,22 +52,20 @@ function monthTotal(nutrient: Nutrient, month: Month): Candidate | undefined {
 function bestMonth(nutrient: Nutrient, current: Month, prior: readonly Month[], today: string, lastKnown: string): Candidate | undefined {
   if (current.value <= 0 || Number(today.slice(8)) < 14 || prior.length < 3) return;
   const thisYear = prior.filter(point => point.month.startsWith(today.slice(0, 4)));
-  const useCalendarYear = thisYear.length >= 3;
-  const comparison = useCalendarYear ? thisYear : prior;
+  const comparison = thisYear.length >= 3 ? thisYear : prior;
   const values = comparison.map(point => point.value);
   const rank = compareMonthlyValues(current.value, Math.max(...values));
   if (rank < 0) return;
-  const period = useCalendarYear ? "this year" : "in the past 12 months";
-  const superlative = rank === 0 ? "tied for most" : "most";
+  const series = [...comparison, current];
   return {
     date: lastKnown, eventDate: today, effect: current.value - median(values), noise: Math.max(1, mad(values)),
     achievement: { kind: "best_month", subject: `${nutrient}_g`, period: current.month },
     card: {
       id: `best_month:${nutrient}_g:${current.month}`, kind: "best_month", filter: "Diet",
       title: { number: formatNumber(current.value, 0), measure: `g ${nutrient}` },
-      subtitle: `${formatWinMonthPeriod(current.month, today)}, ${superlative} ${period}`,
+      subtitle: `${rank === 0 ? "Tied for best" : "Best"} of ${series.length} logged months`,
       source_note: `Logged on ${current.days} of ${Number(today.slice(8))} days this month so far. Compared with ${comparison.length} qualifying monthly totals. A day counts when every meal has ${nutrient}.`,
-      chart: { type: "monthly_bars", series: [...comparison, current], unit: "g", highlight: current.month },
+      chart: { type: "monthly_bars", series, unit: "g", highlight: current.month, highlightLabel: formatWinMonthPeriod(current.month, today) },
     },
   };
 }
