@@ -1,6 +1,8 @@
 # Private You views
 
-The seven gated GET handlers under `health/you` serve the authenticated member. The TypeScript engine uses the frozen r17.0 mortality-equivalent age comparison. The precise estimate includes an interval for missing-panel spread. A probability is available in the research parity interface only.
+The seven gated GET handlers under `health/you` serve the authenticated member. The TypeScript engine uses the frozen r18.0 research age comparison. The precise estimate includes an interval for missing-panel spread. A probability is available in the research parity interface only.
+
+RDW and systolic pressure keep their standalone references when the only accompanying labs are zero-weight ALT, blood urea nitrogen, bicarbonate or total bilirubin. Swimming, racquet sport and aerobics questionnaires use the study's lower age of 30. A lower recorded step count with unknown wearing time contributes zero adverse weekly movement.
 
 ## Dated inputs
 
@@ -44,4 +46,4 @@ One sealed row per member holds the view bundle. Its dependency binds the member
 
 ## Reproduction
 
-Run `python3 -B apps/web/scripts/health-you/reference.py <R17-directory>` to import the frozen aggregates and all 1,071 invented research cases with history. The colocated parity suite compares complete outputs. The research Node verifier accepts an ES module exporting `fromRaw` from the same engine. Its strict comparison also checks unrounded projection and contribution intermediates for bit equality. The TypeScript suite allows up to 16 scaled machine epsilons for those fields across Python and JavaScript. Displayed ages, intervals, weekly days and every integer must match exactly. Run `pnpm exec tsx apps/web/scripts/health-you/views.ts` to regenerate the six synthetic main states and six companion details in `apps/web/test/fixtures/health-you/goldens/`.
+Run `python3 -B apps/web/scripts/health-you/reference.py <R18-directory>` to import the frozen aggregates and all 1,071 invented research cases with history. The colocated parity suite compares complete outputs. The research Node verifier accepts an ES module exporting `fromRaw` from the same engine. Its strict comparison also checks unrounded projection and contribution intermediates for bit equality. The TypeScript suite allows up to 16 scaled machine epsilons for those fields across Python and JavaScript. Displayed ages, intervals, weekly days and every integer must match exactly. Run `pnpm exec tsx apps/web/scripts/health-you/views.ts` to regenerate the six synthetic main states and six companion details in `apps/web/test/fixtures/health-you/goldens/`.

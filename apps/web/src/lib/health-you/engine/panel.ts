@@ -1,6 +1,7 @@
 import { clamp, factor } from "./daily";
 import {
   fields,
+  coef,
   interp,
   model,
   native,
@@ -27,6 +28,12 @@ const companionKeys = new Set([
   "weight_loss",
 ]);
 companionKeys.delete("rdw");
+// A reported lab without a scoring pathway cannot establish a joint clinical panel.
+for (const key of ["alt", "bun", "co2", "bilirubin_total"]) {
+  if (coef[key] === 0 && !Object.hasOwn(model.clinical_ranks, key) && !Object.hasOwn(model.landmark.beta, key)) {
+    companionKeys.delete(key);
+  }
+}
 export function isolatedRdw(rows: Rows) {
   return !Object.keys(rows).some((k) => companionKeys.has(k));
 }

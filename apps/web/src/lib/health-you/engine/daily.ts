@@ -125,13 +125,13 @@ function replayResult(
   last: string,
   at: string,
   freshness: number,
-  wearable: boolean,
+  wear: { key: string; pace?: number; observations: number } | undefined,
   timing: boolean,
   series: string,
 ) {
   const lag = distance(at, last);
   if (!rec || level === null || lag > freshness) return null;
-  if (wearable) {
+  if (wear) {
     const confidence = Math.min(1, window.length / config.full_dates) * Math.max(0, 1 - lag / freshness);
     return {
       ...rec,
@@ -139,6 +139,9 @@ function replayResult(
       quality: rec.quality * confidence,
       level: weeklyLevel,
       confidence: 1,
+      // Sparse lower-bound step counts cannot establish a weekly change.
+      weekly_pace: wear.key === "step_proxy" ? (wear.pace ?? 0) : wear.pace,
+      wear_observations: wear.observations,
       wear_age_days: lag,
       wear_confidence: confidence,
       series,
@@ -209,6 +212,8 @@ function wearSignal(
           Math.tanh(Math.abs(change) / tolerance) *
           slope;
         if (!steps) pace *= Math.min(1, Math.abs(change) / tolerance);
+        // Fewer recorded steps can reflect shorter wear.
+        if (key === "step_proxy" && change < 0) pace = 0;
         if (
           key === "step_proxy" &&
           change > 0 &&
@@ -326,10 +331,6 @@ export function replay(
       level = levelWithinBand(level, rec.years, value, tolerance, (v) => make(v, source));
     }
   }
-  if (rec && wearable) {
-    rec.weekly_pace = pace;
-    rec.wear_observations = observations;
-  }
   return replayResult(
     rec,
     level,
@@ -338,7 +339,7 @@ export function replay(
     last,
     at,
     freshness,
-    wearable,
+    wearable ? { key, pace, observations } : undefined,
     timing,
     JSON.stringify([key, source, start]),
   );
