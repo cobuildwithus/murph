@@ -1,0 +1,18 @@
+import { expect, it } from "vitest";
+import { featureFactors } from "./views";
+
+function featured(years: number[], inTarget: number[] = []) {
+  return featureFactors(years.map((value, i) => ({
+    key: String(i), label: "Factor", icon: "fitness", group: "fitness", detail: "none",
+    value: "", years: value, yearsText: String(value), inTarget: inTarget.includes(i),
+  }))).map(f => f.featured);
+}
+
+it("features three from each side even when the largest contributions all favor one side", () => {
+  expect(featured([-9, -8, 7, -6, -5, 4, 3, 2])).toEqual([true, true, true, true, false, true, true, false]);
+});
+
+it("rounds halves away from zero and fills young slots with on-target zeros after negative tenths", () => {
+  expect(featured([-0.05, 0.05, -0.04, 0, 0, 0], [3, 4, 5]))
+    .toEqual([true, true, false, true, true, false]);
+});

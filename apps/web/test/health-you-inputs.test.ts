@@ -815,7 +815,7 @@ describe("private age views", () => {
     expect(view.factors).toEqual([]);
     expect(view.notCounted.map(tile => tile.action)).not.toContain("connectWearable");
   });
-  it("features only the five largest contributions and retains the full blood panel in detail", () => {
+  it("features each side independently and retains the full blood panel in detail", () => {
     const input = read(replica());
     const panel = { albumin: 4.5, rdw: 13, wbc: 6, ggt: 20, alp: 80, sodium: 140, potassium: 4 };
     input.evidence.labs = Object.entries(panel).map(([marker, value]) => ({
@@ -824,7 +824,9 @@ describe("private age views", () => {
     const { you, blood } = buildViews(input);
     expect(blood.factors).toHaveLength(Object.keys(panel).length);
     expect(you.factors.map(f => Math.abs(f.years))).toEqual(you.factors.map(f => Math.abs(f.years)).sort((a, b) => b - a));
-    expect(you.factors.filter(f => f.featured)).toEqual(you.factors.slice(0, 5));
+    for (const side of [you.factors.filter(f => f.years > 0), you.factors.filter(f => f.years < 0)]) {
+      expect(side.filter(f => f.featured)).toEqual(side.slice(0, 3));
+    }
     expect(blood.factors).toEqual(you.factors.filter(f => f.group === "blood"));
   });
   it("has a display label for every frozen factor and marker", () => {

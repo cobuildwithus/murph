@@ -405,10 +405,21 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
 function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
-  return Object.entries(measured)
+  const factors = Object.entries(measured)
     .map(([k, r]) => factorFor(k, { ...r, grade: r.evidence_grade }, r.contribution_tenths, input, current.real))
-    .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key))
-    .map((factor, index) => ({ ...factor, featured: index < 5 }));
+    .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key));
+  return featureFactors(factors);
+}
+
+// Input is ordered by magnitude, so negative tenths precede the on-target zeros.
+export function featureFactors(factors: Omit<Factor, "featured">[]): Factor[] {
+  let aging = 0, young = 0;
+  return factors.map(factor => {
+    const tenths = Math.sign(factor.years) * Math.round(Math.abs(factor.years) * 10);
+    if (tenths > 0) return { ...factor, featured: ++aging <= 3 };
+    if (tenths < 0 || factor.inTarget === true) return { ...factor, featured: ++young <= 3 };
+    return { ...factor, featured: false };
+  });
 }
 function sleepProgress(input: YouInputs) {
   const have = recentSleepNights(input.evidence, input.asOf);
