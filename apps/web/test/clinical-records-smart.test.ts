@@ -159,7 +159,7 @@ describe("Clinical Records SMART negotiation", () => {
         })).rejects.toMatchObject({ code: "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED" });
         expect(warn.mock.calls).toEqual([["Clinical token exchange rejected.", {
           eventCode: "clinical_token_exchange_rejected", providerStatus: 401, oauthError: expected,
-          authMethod: "public", timeToHeadersMs: 750,
+          timeToHeadersMs: 750,
         }]]);
       } finally {
         clock.mockRestore();

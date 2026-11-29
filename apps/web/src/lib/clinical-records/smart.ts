@@ -217,7 +217,7 @@ export async function exchangeSmartAuthorizationCode(input: {
     const oauthError = body && typeof body === "object" ? Reflect.get(body, "error") : null;
     console.warn("Clinical token exchange rejected.", {
       eventCode: "clinical_token_exchange_rejected", providerStatus: response.status, oauthError: clinicalOAuthErrorName(oauthError),
-      authMethod: input.auth.method, timeToHeadersMs,
+      timeToHeadersMs,
     });
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED", "The provider did not complete authorization.");
   }
