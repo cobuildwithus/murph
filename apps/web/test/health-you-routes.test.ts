@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET as you } from "../app/api/game/v1/health/you/route";
 import { GET as age } from "../app/api/game/v1/health/you/age/route";
 import { GET as week } from "../app/api/game/v1/health/you/week/route";
+import { GET as lifestyle } from "../app/api/game/v1/health/you/lifestyle/route";
 import { GET as sleep } from "../app/api/game/v1/health/you/sleep/route";
 import { GET as fitness } from "../app/api/game/v1/health/you/fitness/route";
 import { GET as blood } from "../app/api/game/v1/health/you/blood/route";
@@ -16,6 +17,7 @@ const routes = {
   age,
   week,
   sleep,
+  lifestyle,
   fitness,
   blood,
   marker: (r: Request) => marker(r, { params: Promise.resolve({ key: "albumin" }) }),

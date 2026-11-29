@@ -1,0 +1,146 @@
+import { expect, it } from "vitest";
+import type { CheckInInstrument } from "@murphai/contracts";
+import type { BrowserVaultEntity } from "@murphai/query/browser-replica-client";
+import { assessmentInputs } from "./checkins";
+import { buildViews, emptyYou } from "./views";
+import { adapt } from "./engine/feeds";
+import { model, offset } from "./engine/model";
+import type { YouInputs } from "./evidence";
+
+type Answer = Extract<CheckInInstrument, { instrument: "you-answer" }>["answer"];
+const asOf = "2032-04-19";
+function assessment(answer: Answer, daysAgo = 0, hour = 12): BrowserVaultEntity {
+  const date = offset(asOf, -daysAgo);
+  return {
+    id: [answer.key, date, hour].join("-"), occurredAt: date + `T${hour}:00:00Z`, date,
+    attributes: { checkIn: { date, response: { instrument: "you-answer", instrumentVersion: 1, answer } } },
+    family: "assessment", kind: "assessment", recordClass: "ledger", links: [], tags: [], lookupIds: [],
+    status: null, bodyPreview: null, experimentSlug: null, stream: null, title: null,
+  };
+}
+function input(age: number, sex: string, records: BrowserVaultEntity[] = []): YouInputs {
+  const { choices, checkins } = assessmentInputs(records, asOf, asOf, "UTC");
+  return {
+    asOf, historyFrom: asOf, sourceRevision: "example", timeZone: "UTC", availability: {}, markers: [],
+    hasRecentLabReport: true, hasWearableData: false, hasAnswerProjection: true, hasHabitQuestions: true,
+    evidence: adapt({
+      profile: { age, sex }, checkins,
+      labs: [{ date: asOf, marker: "rdw", value: 13.2, unit: "%" }],
+    }),
+    answers: choices,
+  };
+}
+
+const sports = ["cycle_participation", "racquet_sport", "swim_participation", "aerobics_participation"];
+const smoking = ["smoking", "daily_cigar", "smokeless", "passive_smoke", "alcoholDrinksPerWeek"];
+it.each(["male", "female"])("lists exactly the eligible parts and questions in quiz order for %s", sex => {
+  const yogurt = sex === "female" ? ["yogurt_frequency"] : [];
+  const fried = sex === "female" ? ["fried_chicken", "fried_seafood"] : [];
+  for (const [age, expected] of [
+    [25, { moving: ["tv_hours"], smoking: ["smoking", "passive_smoke", "alcoholDrinksPerWeek"] }],
+    [45, {
+      moving: ["cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
+      food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
+      sleep: ["daytime_sleepiness", "habitual_nap"],
+      people: ["living_alone", "visits_household", "loneliness", "weekly_group_activity"],
+      smoking, body: ["widespread_pain"],
+    }],
+    [70, {
+      moving: ["usual_pace", ...sports, "sitting_inactive", "tv_hours"],
+      food: ["coffee_cups", "nut_frequency", ...yogurt, "olive_oil", "fruit_juice", ...fried],
+      sleep: ["sleep_initiation", "early_waking", "nonrestorative_sleep", "habitual_nap"],
+      people: ["volunteer_hours"], smoking, body: ["natural_teeth", "chewing_change"],
+    }],
+  ] as const) {
+    const detail = buildViews(input(age, sex)).lifestyle!;
+    expect(detail.parts.map(p => [p.key, p.questions.map(q => q.key)])).toEqual(Object.entries(expected));
+    expect(detail).toMatchObject({ total: Object.values(expected).flat().length, answered: 0, toUpdate: 0, years: 0 });
+  }
+});
+
+it("shows the latest published choice, counting only eligible answers and expiring after the final recall day", () => {
+  const records = [
+    assessment({ key: "racquet_sport", value: "Yes" }, model.evidence.factors.racquet_sport.days + 1),
+    assessment({ key: "tea_cups", value: "3" }, model.evidence.factors.tea_cups.days),
+    assessment({ key: "smoking", value: "former" }, 9),
+    assessment({ key: "quitDate", value: "2028-03-01" }, 8),
+    assessment({ key: "alcoholDrinksPerWeek", value: 0 }),
+    assessment({ key: "coffee_cups", value: "I'm not sure" }, 0, 15),
+    assessment({ key: "coffee_cups", value: "Three" }, 0, 10),
+    assessment({ key: "coffee_cups", value: "None or rarely" }, 200),
+    assessment({ key: "natural_teeth", value: "20 or more" }, 150),
+  ];
+  const { you, lifestyle } = buildViews(input(45, "male", records));
+  const questions = lifestyle!.parts.flatMap(p => p.questions);
+  expect(you.questions).toEqual([]);
+  expect(you.lifestyle).toEqual({ answered: 5, toUpdate: 1, total: questions.length, years: lifestyle!.years });
+  expect(questions.find(q => q.key === "quitDate")).toMatchObject({
+    precision: "month", inputKind: "date", answer: { value: "2028-03-01", label: "2028-03-01" },
+  });
+  expect(questions.find(q => q.key === "smoking")?.answer).toEqual({ value: "former", label: "100 or more and stopped" });
+  expect(questions.find(q => q.key === "alcoholDrinksPerWeek")?.answer).toEqual({ value: 0, label: "0" });
+  expect(questions.find(q => q.key === "tea_cups")).toMatchObject({ answer: { value: "3", label: "3" }, expired: false });
+  expect(questions.find(q => q.key === "coffee_cups")).toMatchObject({
+    answer: { value: "I'm not sure", label: "I'm not sure" }, expired: false,
+  });
+  expect(questions.find(q => q.key === "racquet_sport")).toMatchObject({ answer: null, expired: true });
+  expect(questions.find(q => q.key === "natural_teeth")).toBeUndefined();
+  const updated = buildViews(input(45, "male", [...records,
+    assessment({ key: "smoking", value: "current" }), assessment({ key: "racquet_sport", value: "No" }),
+  ])).lifestyle!;
+  expect(updated.parts.flatMap(p => p.questions).some(q => q.key === "quitDate")).toBe(false);
+  expect(updated).toMatchObject({ answered: 5, toUpdate: 0, total: questions.length - 1 });
+});
+
+it("sums displayed tenths and picks each part's largest positive and negative quiz factors", () => {
+  const result = buildViews(input(53, "female", [
+    assessment({ key: "smoking", value: "current" }), assessment({ key: "alcoholDrinksPerWeek", value: 8 }),
+    assessment({ key: "coffee_cups", value: "Three" }), assessment({ key: "table_salt", value: "Always" }),
+    assessment({ key: "fruit_juice", value: "One large glass (12 fl oz) or more" }),
+    assessment({ key: "diabetes", value: "no" }),
+  ]));
+  const food = result.lifestyle!.parts.find(p => p.key === "food")!;
+  const factors = result.you.factors.filter(f => f.lifestyle);
+  expect(factors.map(f => f.key).sort()).toEqual(["alcohol", "coffee_cups", "fruit_juice", "smoking", "table_salt"]);
+  const foodRows = factors.filter(f => ["coffee_cups", "table_salt", "fruit_juice"].includes(f.key));
+  expect(food.young).toMatchObject({ key: "coffee_cups", years: Math.min(...foodRows.map(f => f.years)) });
+  // Salt and juice tie at the displayed precision. The factor key breaks ties.
+  expect(food.aging).toEqual({ key: "fruit_juice", label: "Fruit juice", years: Math.max(...foodRows.map(f => f.years)) });
+  expect(food.young!.years).toBeLessThan(0);
+  expect(food.aging!.years).toBeGreaterThan(0);
+  const sum = (rows: typeof factors) => rows.reduce((n, f) => n + Math.round(10 * f.years), 0) / 10;
+  expect(food.years).toBe(sum(foodRows));
+  expect(result.you.lifestyle?.years).toBe(sum(factors));
+  expect(factors.every(f => f.featured === false)).toBe(true);
+  expect(result.you.factors.find(f => f.key === "diabetes")).not.toHaveProperty("lifestyle");
+  expect(result.you.factors.find(f => f.key === "rdw")).not.toHaveProperty("lifestyle");
+});
+
+it("keeps alcohol supplied by Food Week outside Lifestyle even with an old weekly drinks answer", () => {
+  const sample = input(52, "male", [assessment({ key: "alcoholDrinksPerWeek", value: 9 }, 95)]);
+  sample.evidence.food_weeks = [{ date: asOf, complete: true, answers: {
+    eating_days: 7, alcohol: 4, whole_grains: 7, fruit: 7, vegetables: 7, beans_nuts_seeds: 7,
+    red_meat: 2, processed_meat: 2, sweet_drinks_juice: 2, fish: 2,
+  } }];
+  const views = buildViews(sample);
+  expect(views.you.factors.map(f => f.key)).toContain("alcohol");
+  expect(views.you.factors.find(f => f.key === "alcohol")).not.toHaveProperty("lifestyle");
+  expect(views.you.lifestyle).toMatchObject({ years: 0, answered: 1 });
+  expect(views.lifestyle!.parts.flatMap(p => p.questions).find(q => q.key === "alcoholDrinksPerWeek")?.answer)
+    .toEqual({ value: 9, label: "9" });
+  const neverAnswered = input(52, "male");
+  neverAnswered.evidence.food_weeks = sample.evidence.food_weeks;
+  expect(buildViews(neverAnswered).lifestyle!.parts.flatMap(p => p.questions).map(q => q.key))
+    .not.toContain("alcoholDrinksPerWeek");
+});
+
+it("withholds both lifestyle views for paused, withheld, and unsupported publications", () => {
+  const withheld = input(80, "female");
+  withheld.evidence.profile = { birth_year: 1952, birth_date: "1952-07-01", approximate_birth_date: true, sex: "female" };
+  for (const sample of [input(17, "male"), withheld, { ...input(45, "male"), hasAnswerProjection: false, hasHabitQuestions: false }]) {
+    const { you, lifestyle } = buildViews(sample);
+    expect(you.lifestyle).toBeNull();
+    expect(lifestyle).toBeNull();
+  }
+  expect(emptyYou({ firstName: "Example", memberId: "fixture" }, asOf).lifestyle).toBeNull();
+});

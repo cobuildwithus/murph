@@ -55,6 +55,13 @@ function modelAnswer(answer: Answer): Observation {
   }
 }
 
+function answerExpiry(answer: Answer, date: string) {
+  if (answer.key === "ageEligibility" && answer.value === "postpartum")
+    return offset(date, model.policy.protocol.postpartum_days + 1);
+  if (Object.hasOwn(habitQuestionsV1, answer.key))
+    return offset(date, lookup(model.evidence.factors, answer.key)!.days + 1);
+}
+
 /** The canonical projector exposes only the checked response at attributes.checkIn. */
 export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf: string, timeZone: string) {
   const checkins: Observation[] = [],
@@ -103,15 +110,12 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
   }
   // A revision replaces the old answer from its reporting day onwards, including an explicit unsure.
   answers.sort((a, b) => b.instant - a.instant || b.id.localeCompare(a.id));
+  const choices = new Map<string, { value: Answer["value"]; expired: boolean }>();
   const latest = new Map<Answer["key"], string>();
   for (const { answer, date } of answers) {
     const replacement = latest.get(answer.key);
-    const expiry =
-      answer.key === "ageEligibility" && answer.value === "postpartum"
-        ? offset(date, model.policy.protocol.postpartum_days + 1)
-        : Object.hasOwn(habitQuestionsV1, answer.key)
-          ? offset(date, lookup(model.evidence.factors, answer.key)!.days + 1)
-          : undefined;
+    const expiry = answerExpiry(answer, date);
+    if (!replacement) choices.set(answer.key, { value: answer.value, expired: !!expiry && expiry <= asOf });
     const until =
       replacement && expiry ? (replacement < expiry ? replacement : expiry) : (replacement ?? expiry);
     checkins.push({
@@ -124,7 +128,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
     });
     latest.set(answer.key, date);
   }
-  return { checkins, tests };
+  return { checkins, tests, choices };
 }
 function submittedTests(input: unknown[], event: Observation): Observation[] {
   return input.flatMap((test) => {

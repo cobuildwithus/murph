@@ -3,6 +3,7 @@ import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/bro
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 import { cachedAgeChange, dependencyKey, readPrivateYou } from "../src/lib/health-you/read";
+import { adapt } from "../src/lib/health-you/engine/feeds";
 import { buildViews } from "../src/lib/health-you/views";
 const mocks = vi.hoisted(() => ({
   pointer: vi.fn(),
@@ -240,6 +241,43 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.publish.mockResolvedValue(["replacement"]);
     await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
     expect(mocks.publish).toHaveBeenCalledOnce();
+  });
+  it("serves the published lifestyle until the replica advances, then returns the new answers and part result together", async () => {
+    warm();
+    const prior = buildViews({ ...snapshot, hasAnswerProjection: true });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views: prior })]);
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, total: 2, years: 0 });
+    expect(mocks.inputs).not.toHaveBeenCalled();
+
+    const next = { ...ref, dataVersion: "e".repeat(64) };
+    mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: next });
+    mocks.inputs.mockResolvedValue({
+      ...snapshot, sourceRevision: next.dataVersion, hasAnswerProjection: true,
+      evidence: adapt({ ...snapshot.evidence, checkins: [
+        { date: asOf, reported_at: asOf, answerKey: "smoking", smoking: "current" },
+        { date: asOf, reported_at: asOf, answerKey: "alcoholDrinksPerWeek", alcohol_drinks_per_week: 4.5 },
+      ] }),
+      answers: new Map([
+        ["smoking", { value: "current", expired: false }], ["alcoholDrinksPerWeek", { value: 4.5, expired: false }],
+      ]),
+    });
+    mocks.publish.mockResolvedValue(["replacement"]);
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({
+      answered: 2, total: 2, toUpdate: 0, years: 4.9, stale: null,
+      parts: [{ key: "smoking", years: 4.9,
+        young: { key: "alcohol", years: -0.1 }, aging: { key: "smoking", years: 5 },
+        questions: [
+          { key: "smoking", answer: { value: "current", label: "100 or more and smoke now" }, expired: false },
+          { key: "alcoholDrinksPerWeek", answer: { value: 4.5, label: "4.5" }, expired: false },
+        ],
+      }],
+    });
+    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(mocks.extras).not.toHaveBeenCalled();
+  });
+  it("returns the detail not-ready response when there are no eligible lifestyle questions", async () => {
+    warm();
+    await expect(readPrivateYou(auth, "lifestyle", signal)).rejects.toMatchObject({ httpStatus: 409, code: "HEALTH_YOU_NOT_READY" });
   });
   it("recomputes after publication and suppresses a second new question on the same local day", async () => {
     warm();

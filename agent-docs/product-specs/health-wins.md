@@ -433,7 +433,7 @@ precedes publication. The next private read after replica publication checks the
 The private view offers at most one new question per local day. It prioritizes unanswered
 model factors and offers a quit date to a former smoker. Date and number questions carry
 an optional `inputKind` and an empty options array. The quit date uses `precision: "month"` and still submits an ISO date.
-The main list marks up to five factors as `featured` by absolute years. All factors remain available.
+The Lifestyle detail lists all eligible quiz questions and their current answers, with scored years and the largest aging and keeping-young factor per part. Several answers can be submitted on the same local day. The main view sums their displayed factor years in Lifestyle and reserves up to three featured slots on each side for other factors. All factors remain available.
 The view ranks up to four missing measurement actions by their potential contribution. Lab gaps share one blood work action.
 Food week questions publish `min`, `max` and, for dependent answers, the parent key in `maxFrom`. A scorable Combine session can show
 its modeled effect immediately. A stopped Combine session returns 409 before submission.

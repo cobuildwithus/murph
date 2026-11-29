@@ -72,5 +72,11 @@
         }
       ]
     }
-  ]
+  ],
+  "lifestyle": {
+    "years": 0,
+    "answered": 0,
+    "total": 33,
+    "toUpdate": 0
+  }
 }

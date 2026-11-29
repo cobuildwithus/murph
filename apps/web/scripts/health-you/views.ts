@@ -91,7 +91,7 @@ for (const [name, id] of [
       partner: { memberId: "synthetic-partner", firstName: "Teammate" },
       days: ["done", "todo", "todo", "todo", "todo", "none", "none"],
     });
-    for (const key of ["age", "week", "sleep", "fitness", "blood"] as const) write(key, bundle[key]);
+    for (const key of ["age", "week", "sleep", "fitness", "blood", "lifestyle"] as const) write(key, bundle[key]);
     write("marker", bundle.markers.alp);
   }
   write("you-" + name, bundle.you);

@@ -150,6 +150,7 @@ export function projectYouInputs(
     bedtime,
     hasRecentLabReport,
     hasWearableData: hasWearableData(metrics, minutes.size, timing, asOf),
+    answers: assessments.choices,
     hasAnswerProjection: generation >= 21 && Array.isArray(timing),
     hasHabitQuestions: generation >= 22 && Array.isArray(timing),
     needsWhoopAnswer: Array.isArray(timing) && needsWhoopAnswer(evidence, asOf),

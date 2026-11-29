@@ -1,4 +1,5 @@
 import { habitQuestionsV1 } from "@murphai/contracts";
+import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
 import { youLabel } from "./labels";
 import { nextQuestion } from "./questions";
@@ -323,9 +324,6 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
     },
   };
 }
-function sumYears(factors: Factor[]) {
-  return factors.reduce((s, f) => s + Math.round(f.years * 10), 0) / 10;
-}
 function section(
   input: YouInputs,
   area: "sleep" | "fitness",
@@ -377,6 +375,7 @@ export function emptyYou(profile: Person, asOf: string): YouView {
     factors: [],
     notCounted: [],
     questions: [],
+    lifestyle: null,
   };
 }
 type Score = NonNullable<ReturnType<typeof score>>;
@@ -406,7 +405,10 @@ function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
   const factors = Object.entries(measured)
-    .map(([k, r]) => factorFor(k, { ...r, grade: r.evidence_grade }, r.contribution_tenths, input, current.real))
+    .map(([k, r]) => ({
+      ...factorFor(k, { ...r, grade: r.evidence_grade }, r.contribution_tenths, input, current.real),
+      ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
+    }))
     .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key));
   return featureFactors(factors);
 }
@@ -415,6 +417,7 @@ function viewFactors(input: YouInputs, current: Score | null) {
 export function featureFactors(factors: Omit<Factor, "featured">[]): Factor[] {
   let aging = 0, young = 0;
   return factors.map(factor => {
+    if (factor.lifestyle) return { ...factor, featured: false };
     const tenths = Math.sign(factor.years) * Math.round(Math.abs(factor.years) * 10);
     if (tenths > 0) return { ...factor, featured: ++aging <= 3 };
     if (tenths < 0 || factor.inTarget === true) return { ...factor, featured: ++young <= 3 };
@@ -473,8 +476,14 @@ export function buildViews(input: YouInputs): Bundle {
     age = ageHistory(input, current, you.age);
   }
   if (current && supportedWeek(input, current)) week = weekView(input, current, you);
+  const lifestyle = !pause && !withheld(input, asOf, current) ? lifestyleDetail(input, factors, rows) : null;
+  if (lifestyle) {
+    const { years, answered, total, toUpdate } = lifestyle;
+    you.lifestyle = { years, answered, total, toUpdate };
+  }
   return {
     you,
+    lifestyle,
     optionQuestions: you.questions.some((q) => !q.options.length)
       ? nextQuestion(input, rows, true)
       : you.questions,
