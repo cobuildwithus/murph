@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-29",
+  "order": 100,
+  "item": {
+    "id": "age-walking-and-habits",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Walking changes carry through to your weekly age comparison",
+    "summary": "When your watch confirms comparable wear time, a sustained change in daily steps counts separately from changes in sleep and resting pulse.",
+    "details": "Some habit answers, including whether you swim for exercise and how often you eat nuts, now carry more weight in your age estimate.",
+    "relevanceTags": ["health", "measurements"],
+    "sourcePullRequests": []
+  }
+}

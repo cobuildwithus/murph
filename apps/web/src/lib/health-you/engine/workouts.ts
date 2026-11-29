@@ -29,6 +29,7 @@ const lifting = new Set([
   "weightlifting",
 ]);
 const saunaSource = "https://doi.org/10.1001/jamainternmed.2014.8187";
+const saunaWeight = model.catalog.sauna.shrinkage;
 function saunaEligible(r: Observation, age: number, sex: Sex) {
   return r.traditional_sauna === true && sex === "1" && between(age, 42, 60);
 }
@@ -79,8 +80,8 @@ function sessionFactor(key: string, value: number, mult: number) {
     value,
     "days/week",
     2,
-    mult * 0.08 * interp(value, [1, 2, 4], [0, Math.log(0.76), Math.log(0.6)]),
-    0.08,
+    mult * saunaWeight * interp(value, [1, 2, 4], [0, Math.log(0.76), Math.log(0.6)]),
+    saunaWeight,
     undefined,
     saunaSource,
   );
@@ -216,8 +217,8 @@ function habitFactor(
         v,
         "verified days/week",
         2,
-        mult * q * 0.08 * interp(v, [1, 2, 4], [0, Math.log(0.76), Math.log(0.6)]),
-        q * 0.08,
+        mult * q * saunaWeight * interp(v, [1, 2, 4], [0, Math.log(0.76), Math.log(0.6)]),
+        q * saunaWeight,
         undefined,
         saunaSource,
       ),

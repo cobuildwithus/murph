@@ -247,7 +247,8 @@ function comparableMovement(current: Rows, before: Rows, period: number) {
       if (row.weekly_pace !== undefined) {
         const observations = Math.max(0, Math.min(1, (row.wear_observations! - old.wear_observations!) / 5));
         delta = (row.weekly_pace * observations * confidence) / YEAR;
-        paced.push(key);
+        // Comparable step counts already have a bounded weekly response.
+        if (key !== "steps" || hasUnknownStepWear(current)) paced.push(key);
       }
       if (row.wear_confidence !== undefined || old.wear_confidence !== undefined) wearMove += delta;
     } else if (key === "smoking") {
