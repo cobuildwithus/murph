@@ -925,17 +925,20 @@ replacement ID, signed with a throwaway key under an unpublished kid and a dummy
 code, to that portal's token endpoint. A usable portal answers `invalid_client`
 within a few seconds and fetches the production JWK Set URL meanwhile. The CDN
 request log shows an `Epic-Interconnect` agent. A portal that cannot reach the URL
-takes about 13 seconds, makes no fetch and rejects every real exchange the
-same way. Web logs `clinical_token_exchange_rejected` or
-`clinical_token_refresh_rejected` with the authentication method and the
-provider's time to headers.
+takes 10 to 14 seconds and rejects every real exchange the same way. It usually
+makes no fetch. One portal's fetch reached the CDN while its answer still took
+11 seconds; treat that the same. Probe portals one at a time, because parallel
+probes can slow a usable portal into that range. Web logs
+`clinical_token_exchange_rejected` or `clinical_token_refresh_rejected` with the
+authentication method and the provider's time to headers.
 
 For a portal that cannot fetch the URL, open Review & Manage Downloads in Epic.
 Set that organization's production download to Other, then JSON Web Key Set, and
 paste the published production set. Epic allows up to 12 hours for activation
-unless the organization runs an ad-hoc client sync. Piedmont Healthcare (Epic
-organization 1157) has used a pasted set since 2026-11-29. Rotation must update
-every pasted set as well as the published file.
+unless the organization runs an ad-hoc client sync. Since 2026-11-29 these Epic
+organizations use a pasted set: Piedmont Healthcare (1157), AdvantageCare
+Physicians (1108), Prime Healthcare (611) and ECU Health (986). Rotation must
+update every pasted set as well as the published file.
 
 Until the public ID is pinned, Web treats the active ID as public. Staging a distinct asymmetric ID leaves existing public and Basic starts available. Switching the selector before setting either pin looks identical to changing the legacy public ID. Web derives the signing kid from the one matching RSA public key in that environment’s committed set. Signing material belongs in hosted secrets. The local proof reads the sandbox PEM by path.
 
