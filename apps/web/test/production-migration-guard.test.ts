@@ -630,14 +630,16 @@ describe("hosted web production migration guard", () => {
     );
   });
 
-  test("permits only the backward-compatible profile cover expansion", async () => {
+  test.each([
+    ["20261127130000_health_profile", "DEFAULT 'none'", "DEFAULT 'photo'"],
+    ["20261129120000_health_working_on_positions", "position >= 0", "position > 0"],
+  ])("permits only the compatible profile expansion in %s", async (migrationId, original, changed) => {
     const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-profile-migration-"));
-    const migrationId = "20261127130000_health_profile";
     try {
       const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
       await writeMigrationSql(migrationsDir, migrationId, sql);
       assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
-      for (const incompatible of [sql.replace("DEFAULT 'none'", "DEFAULT 'photo'"), sql.replace(") NOT VALID;", ");")]) {
+      for (const incompatible of [sql.replace(original, changed), sql.replace(") NOT VALID;", ");")]) {
         await writeMigrationSql(migrationsDir, migrationId, incompatible);
         assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))[0]?.reason, "ADD CONSTRAINT CHECK");
       }

@@ -40,6 +40,15 @@ function isOnFootDistance(provider: string, row: BrowserVaultMetricRow): boolean
   return row.context.sourceKind !== "activity-session-aggregate" && row.context.sourceKind !== "activity-session-day-rollup";
 }
 
+function dailyValue(metric: keyof typeof WIN_METRIC_KEYS, row: BrowserVaultMetricRow, provider: string) {
+  if (metric === "mindfulness_minutes") {
+    if (provider !== "apple" && provider !== "apple watch") return null;
+    return row.unit === "minutes" || row.unit === "min" ? row.value : null;
+  }
+  if (metric === "distance_km" && !isOnFootDistance(provider, row)) return null;
+  return normalizeMetricValue({ metricKey: row.metricKey, unit: row.unit, value: row.value }).canonicalValue;
+}
+
 /** Pick a single comparable provider and measurement method across the retained history.
  * Two conflicting observations for a single provider/method/day cannot establish a daily value. */
 export function retainedDailySamples<M extends keyof typeof WIN_METRIC_KEYS>(metric: M, rows: BrowserVaultMetricRow[]) {
@@ -49,10 +58,8 @@ export function retainedDailySamples<M extends keyof typeof WIN_METRIC_KEYS>(met
   for (const row of rows) {
     if (row.statistic !== "value" || row.comparator != null || row.context.sleepType === "nap" || !row.sourceLabel || !row.unit) continue;
     const provider = canonicalProvider(row.sourceLabel);
-    if (metric === "mindfulness_minutes" && (!priority.includes(provider) || !["min", "minutes"].includes(row.unit))) continue;
     if (!priority.includes(provider) && !resolveWearableProviderDescriptor(provider)) continue;
-    if (metric === "distance_km" && !isOnFootDistance(provider, row)) continue;
-    const value = metric === "mindfulness_minutes" ? row.value : normalizeMetricValue({ metricKey: row.metricKey, unit: row.unit, value: row.value }).canonicalValue;
+    const value = dailyValue(metric, row, provider);
     if (value === null || !Number.isFinite(value) || value < min || value > max) continue;
     const method = typeof row.context.measurementMethodKey === "string" ? row.context.measurementMethodKey : "";
     const key = JSON.stringify([provider, method]);
