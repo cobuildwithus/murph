@@ -637,6 +637,9 @@ the logical page. Normal foreground preemption does not replay completed pages:
 vault-usecases atomically records each accepted page and the next unfinished
 cursor in one private, portable `.runtime/operations/clinical-records/**`
 checkpoint before yielding, and removes it after terminal import or rejection.
+A yield or workspace pause leaves retrieval due at once instead of counting as
+a failed attempt. Retrieval shares clinical enrichment's receipt-capacity budget,
+so enrichment writes cannot hold it past a one-time access token's lifetime.
 The checkpoint is non-canonical; full snapshot validation still happens before
 any final raw page or manifest is persisted. Every connection start requests
 `offline_access` where a confidential client is configured for the portal and

@@ -669,7 +669,7 @@ async function prepareOneSystemMailboxItem(
       vaultRoot: input.vaultRoot,
     });
     if (
-      isHostedResumableBackgroundSystemAction(prepared.routeAction)
+      retainsHostedYieldedSystemPass(prepared.routeAction)
       && metrics.backgroundMaintenanceYielded === true
       && metrics.postCheckpointRecord == null
       && metrics.nextWakeAt !== null
@@ -896,6 +896,12 @@ const HOSTED_RESUMABLE_BACKGROUND_SYSTEM_ACTIONS: ReadonlySet<HostedSystemMailbo
 
 function isHostedResumableBackgroundSystemAction(action: HostedSystemMailboxRouteAction): boolean {
   return HOSTED_RESUMABLE_BACKGROUND_SYSTEM_ACTIONS.has(action);
+}
+
+// Clinical retrieval also resumes from its own saved cursor, but its real
+// failures keep the ordinary retry backoff.
+function retainsHostedYieldedSystemPass(action: HostedSystemMailboxRouteAction): boolean {
+  return isHostedResumableBackgroundSystemAction(action) || action === "run-clinical-records-sync";
 }
 
 function shouldPreemptHostedBackgroundSystemMailboxItem(

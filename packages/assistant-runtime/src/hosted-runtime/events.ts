@@ -31,6 +31,7 @@ import {
 import {
   loadHostedClinicalRecordsMaintenanceModule,
 } from "./clinical-records-maintenance-import.ts";
+import type { HostedClinicalRecordsSyncMetrics } from "./clinical-records-maintenance.ts";
 import type {
   HostedMailboxExecutionMetrics,
   NormalizedHostedAssistantRuntimeConfig,
@@ -345,18 +346,7 @@ async function executeHostedSystemWake(input: {
         vaultRoot: input.vaultRoot,
         wake: input.wake,
       });
-      return createNoopMailboxEffect({
-        conversationMetrics: null,
-        mailboxLane: "clinical-records",
-        ...(clinicalRecordsMetrics.outcome
-          ? {
-              postCheckpointRecord: {
-                kind: "clinical-records.outcome-recorded",
-                request: clinicalRecordsMetrics.outcome,
-              },
-            }
-          : {}),
-      });
+      return createHostedClinicalRecordsSyncEffect(clinicalRecordsMetrics);
     }
     case "device-sync.wake":
       const shouldStopDeviceWork = () => input.signal?.aborted === true
@@ -547,5 +537,31 @@ function emitHostedDeviceSyncMaintenanceModuleLoadFailureLog(input: {
     message: "Hosted device-sync wake failed to load the maintenance module.",
     phase: "wake.running",
     wake: input.wake,
+  });
+}
+
+function createHostedClinicalRecordsSyncEffect(
+  metrics: HostedClinicalRecordsSyncMetrics,
+): HostedMailboxOutcome {
+  if (metrics.status === "yielded") {
+    // Due again at once: the provider access token keeps running out meanwhile.
+    return createNoopMailboxEffect({
+      backgroundMaintenanceYielded: true,
+      conversationMetrics: null,
+      mailboxLane: "clinical-records",
+      nextWakeAt: new Date().toISOString(),
+    });
+  }
+  return createNoopMailboxEffect({
+    conversationMetrics: null,
+    mailboxLane: "clinical-records",
+    ...(metrics.outcome
+      ? {
+          postCheckpointRecord: {
+            kind: "clinical-records.outcome-recorded",
+            request: metrics.outcome,
+          },
+        }
+      : {}),
   });
 }

@@ -11817,6 +11817,57 @@ describe("foreground device ingestion", () => {
     }
   });
 
+  test("runs clinical retrieval past the shared receipt boundary until the clinical budget is spent", async () => {
+    const fixture = await createForegroundDeviceFixture();
+    let clinicalCapacitySpent = false;
+    const yieldStates: boolean[] = [];
+    const preparation = vi.spyOn(systemMailbox, "prepareHostedSystemMailboxItemForCheckpoint")
+      .mockImplementation(async (input) => {
+        yieldStates.push(input.shouldYieldBackgroundMaintenance?.() ?? false);
+        clinicalCapacitySpent = true;
+        yieldStates.push(input.shouldYieldBackgroundMaintenance?.() ?? false);
+        return null;
+      });
+    try {
+      const tracked: Promise<void>[] = [];
+      const owner = createHostedWorkspaceSystemWork({
+        preparation: fixture.ownerInput,
+        runnerInput: {
+          checkpointRequestBuilder: createRunnerCheckpointBuilder({
+            attemptId: "attempt_synthetic_clinical_capacity",
+          }),
+          expectedUserId: TEST_USER_ID,
+          async importItem() { throw new Error("No mailbox import in capacity proof."); },
+          limitPerLane: 1,
+          platform: fixture.platform,
+          requestId: "request_synthetic_clinical_capacity",
+          // Enrichment writes already passed the shared 63-receipt boundary.
+          shouldYieldBackgroundMaintenance: () => true,
+          shouldYieldClinicalApply: () => clinicalCapacitySpent,
+          trackLocalWorkspaceMutationCompletion: (completion) => {
+            if (completion) tracked.push(completion);
+          },
+          vaultRoot: fixture.vaultRoot,
+          workspace: fixture.workspace,
+        },
+        onCompleted() { throw new Error("No prepared item in capacity proof."); },
+        onFailure(error) { throw error; },
+        settleOwnedMutations: async () => { await Promise.all(tracked); },
+      });
+      owner.resume();
+      owner.kick(["run-device-sync-wake", "run-clinical-records-sync"]);
+      await owner.waitForCompletion(null, async () => false);
+      assert.deepEqual(preparation.mock.calls.map(([input]) => input.allowedRouteActions), [["run-clinical-records-sync"]]);
+      assert.deepEqual(yieldStates, [false, true]);
+      owner.kick(["run-clinical-records-sync"]);
+      await owner.waitForCompletion(null, async () => false);
+      assert.equal(preparation.mock.calls.length, 1);
+    } finally {
+      preparation.mockRestore();
+      await fixture.cleanup();
+    }
+  });
+
   test("services a newly due projected device wake through the existing claim and receipt owner", async () => {
     const fixture = await createForegroundDeviceFixture();
     try {
