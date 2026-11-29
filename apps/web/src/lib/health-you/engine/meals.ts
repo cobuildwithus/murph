@@ -76,7 +76,7 @@ function mealDays(groups: Observation[][], at: string, ci: Observation[]) {
   }
   return dates;
 }
-type MealDay = { count: number; calories: number; fibre: number; valid: boolean };
+type MealDay = { nutrients: { calories: number; fibre: number }[]; valid: boolean };
 type Dose = { at: number; key: "caffeine_timing" | "alcohol_timing" };
 
 function loggedMeals(groups: Observation[][], at: string) {
@@ -92,7 +92,7 @@ function loggedMeals(groups: Observation[][], at: string) {
     )
       continue;
     const date = rowDay(rows[0]);
-    const dayTotal = days.get(date) ?? { count: 0, calories: 0, fibre: 0, valid: true };
+    const dayTotal: MealDay = days.get(date) ?? { nutrients: [], valid: true };
     const calories = unique(rows.map((r) => number(r.calories)));
     const fibre = unique(rows.map((r) => number("fiber_g" in r ? r.fiber_g : r.fibre_g)));
     if (
@@ -101,9 +101,7 @@ function loggedMeals(groups: Observation[][], at: string) {
       (1000 * fibre) / calories <= 80 &&
       !rows.some(inconsistentMealEnergy)
     ) {
-      dayTotal.count++;
-      dayTotal.calories += calories;
-      dayTotal.fibre += fibre;
+      dayTotal.nutrients.push({ calories, fibre });
     } else dayTotal.valid = false;
     days.set(date, dayTotal);
     for (const [field, key, max] of [
@@ -149,15 +147,23 @@ function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
   const samples: LoggedDensity[] = [];
   let meals = 0,
     recentDates = 0;
-  for (const [date, total] of days) {
-    if (!total.valid || total.calories < cfg.min_kcal) continue;
-    const value = (1000 * total.fibre) / total.calories;
+  for (const [date, { nutrients, valid }] of days) {
+    if (!valid) continue;
+    // An identical menu must sum identically when logged in a different order.
+    let calories = 0;
+    let fibre = 0;
+    for (const meal of [...nutrients].sort((a, b) => a.calories - b.calories || a.fibre - b.fibre)) {
+      calories += meal.calories;
+      fibre += meal.fibre;
+    }
+    if (calories < cfg.min_kcal) continue;
+    const value = (1000 * fibre) / calories;
     const lag = distance(at, date);
     dates.set(date, new Map([["logged nutrients", new Set([value])]]));
-    if (lag < 35) samples.push({ lag, count: total.count, value });
+    if (lag < 35) samples.push({ lag, count: nutrients.length, value });
     if (lag < config.window) {
       recentDates++;
-      meals += Math.min(3, total.count);
+      meals += Math.min(3, nutrients.length);
     }
   }
   const row = replay("meal_density", dates, at, (value) =>

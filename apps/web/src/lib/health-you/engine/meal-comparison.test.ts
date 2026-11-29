@@ -47,6 +47,32 @@ describe("selective meal log comparisons", () => {
     expect(fromRaw(member, at).days_aged).toBe(7);
   });
 
+  it.each(["calories", "fibre"] as const)("preserves identical %s totals when meals change order", (fractional) => {
+    function inputs(reverse: boolean, extraFibre = 0) {
+      const meals: Observation[] = [];
+      for (let lag = 41; lag >= 0; lag--) {
+        if (lag < 7 && [2, 5].includes(lag % 7)) continue;
+        const date = offset(at, -lag);
+        const grams = lag % 7 < 4 ? [6.1, 3.3, 4.7] : [1.3, 2.6, 4.1];
+        for (const slot of reverse && lag < 7 ? [2, 1, 0] : [0, 1, 2]) {
+          const fibre = fractional === "fibre" ? grams[slot] : Math.round(grams[slot]);
+          meals.push({
+            date,
+            id: `meal-${lag}-${slot}`,
+            calories: fractional === "calories" ? [312.1, 271.2, 365.3][slot] : 320,
+            fiber_g: fibre + (lag < 7 && slot === 0 ? extraFibre : 0),
+          });
+        }
+      }
+      return { profile: { age: 49, sex: "female" }, meals };
+    }
+    const original = inputs(false);
+    const reordered = inputs(true);
+    expect(row(reordered)).toEqual(row(original));
+    expect(fromRaw(reordered, at).days_aged).toBe(7);
+    expect(row(inputs(true, 0.001)).session_pace).toBeUndefined();
+  });
+
   it("keeps a disclosed level when a different number of meals explains the entire change", () => {
     const member = menu((lag) => lag < 7 ? 15 : 8, (lag) => lag < 7 ? 1 : 3);
     expect(row(member).session_pace).toBe(0);

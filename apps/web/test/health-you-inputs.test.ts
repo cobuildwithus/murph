@@ -693,6 +693,35 @@ describe("canonical check-in and sleep timing projections", () => {
       await rm(vaultRoot, { recursive: true, force: true });
     }
   });
+  it.each(["systolic", "diastolic", "both"])("honors a partial %s cuff component when scoring published clinic readings", (component) => {
+    const publication = replica();
+    const base = publication.metricRows[0]!;
+    const clinicRows = [120, 165, 140].flatMap((pressure, index) => {
+      const date = offset(today, index - 2);
+      return ["08:00", "08:03"].flatMap((time) =>
+        ["systolic", "diastolic"].map((side): BrowserVaultMetricRow => {
+          const id = `synthetic-cuff-${index}-${time}`;
+          const partial = index === 1 && time === "08:03" && (component === "both" || component === side);
+          return { ...base, date, id: `${id}-${side}`, metricKey: side + "-blood-pressure", observedAt: date + "T" + time + ":00Z",
+            sourceKind: "measurement", recordIds: [id], sourceLabel: "Manual", unit: "mmHg", value: side === "systolic" ? pressure : 75,
+            context: { qualifiers: { setting: "clinic", ...(partial && { partial: true }) } } };
+        }),
+      );
+    });
+    const pressure = (rows: BrowserVaultMetricRow[]) => {
+      const evidence = read({ ...publication, metricRows: [...publication.metricRows, ...rows] }).evidence;
+      return score(evidence, today)?.rows.sbp?.value;
+    };
+    const available = clinicRows.filter((r) => r.date !== offset(today, -1));
+    expect(pressure(available)).toBe(130);
+    expect(pressure(clinicRows)).toBe(130);
+    expect(pressure([...clinicRows].reverse())).toBe(130);
+    expect(pressure(clinicRows.filter((r) => r.date !== today))).toBeUndefined();
+    for (const partial of [false, "unknown"]) {
+      const complete = clinicRows.map((r) => ({ ...r, context: { qualifiers: { setting: "clinic", partial } } }));
+      expect(pressure(complete)).toBeCloseTo((120 + 165 + 140) / 3);
+    }
+  });
   it("retains an unverified pressure pair without marking an age event or counting a factor", () => {
     const r = addPulse(replica());
     const upper = {

@@ -3,6 +3,7 @@ import {
   calendarAge,
   day,
   distance,
+  hasKnownCardiovascularDisease,
   interp,
   lookup,
   model,
@@ -84,11 +85,7 @@ function instrumentEligible(key: string, profile: Observation, conditions: unkno
     (row.source !== "clinical_report" ||
       row.asymptomatic !== true ||
       row.known_cvd !== false ||
-      conditions.some((k) =>
-        ["mi", "heart_attack", "stroke", "chf", "heart_failure", "ascvd", "coronary_artery_disease"].includes(
-          String(k),
-        ),
-      ))
+      hasKnownCardiovascularDisease(profile))
   )
     return false;
   return true;
