@@ -208,13 +208,16 @@ export async function exchangeSmartAuthorizationCode(input: {
   const request = await epicTokenRequest(input.auth, input.tokenEndpoint, {
     code: input.code, code_verifier: input.verifier, grant_type: "authorization_code", redirect_uri: input.redirectUri,
   });
+  const requestStartedAt = performance.now();
   const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
     SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED");
   if (!response.ok) {
+    const timeToHeadersMs = Math.round(performance.now() - requestStartedAt);
     const body = await readBoundedJson(response).catch(() => null);
     const oauthError = body && typeof body === "object" ? Reflect.get(body, "error") : null;
     console.warn("Clinical token exchange rejected.", {
       eventCode: "clinical_token_exchange_rejected", providerStatus: response.status, oauthError: clinicalOAuthErrorName(oauthError),
+      timeToHeadersMs,
     });
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED", "The provider did not complete authorization.");
   }
