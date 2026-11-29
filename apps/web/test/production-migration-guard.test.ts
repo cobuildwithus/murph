@@ -2818,6 +2818,10 @@ esac
       "/api/internal/hosted-onboarding/stripe/cron",
       "/api/internal/hosted-runtime/latency-alert/cron",
     ]);
+    assert.equal(
+      vercelJson.crons?.find((cron) => cron.path === "/api/internal/health/age-texts/cron")?.schedule,
+      "*/5 * * * *",
+    );
     assert.deepEqual(
       (vercelJson.crons ?? [])
         .filter((cron) => cron.path?.includes("/retention/"))

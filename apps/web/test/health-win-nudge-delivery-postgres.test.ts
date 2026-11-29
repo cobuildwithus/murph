@@ -1,7 +1,7 @@
 import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/browser-vault";
 import { readYouInputs } from "../src/lib/health-you/inputs";
 import { readPrivateYou } from "../src/lib/health-you/read";
-import { readAgeSources } from "../src/lib/health-you/sources";
+import { scheduleBrowserVaultRefresh } from "../src/lib/browser-vault/session-handler";
 import { drainAgeTexts } from "../src/lib/health-you/notice-job";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -92,35 +92,33 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
     vi.unstubAllEnvs();
   });
 
-  it("waits for imported sleep after a historical webhook and shows the connected medical organization", async () => {
+  it.each(["missing", "read error"])("retires a fourteen-day notice without a wake when the final replica read yields %s", async (outcome) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const enrolledAt = new Date("2032-06-01T12:00:00Z");
+    vi.setSystemTime(enrolledAt);
     await seedMember();
-    const start = new Date("2032-03-14T09:00:00Z");
-    const connectionId = randomUUID();
-    try {
-      await db.deviceConnection.create({ data: {
-        id: connectionId, userId: memberId, provider: "junction", providerAccountBlindIndex: randomUUID(),
-        connectedAt: start, sources: { create: {
-          id: randomUUID(), sourceInstanceKey: "oura", sourceProviderSlug: "oura",
-          firstSeenAt: start, lastSeenAt: start, lastDataAt: start,
-        } },
-      } });
-      const clinic = await db.clinicalRecordConnection.create({ data: {
-        id: randomUUID(), memberId, providerDirectoryEntryId: "fixture-clinic", sourceSystem: "epic",
-        displayName: "Copper Creek Clinic", requestedScopesJson: [], connectedAt: start,
-        fhirBaseHash: "fixture-hash", fhirBaseUrlEncrypted: "fixture-envelope",
-      } });
-      const receipt = { connectionId, userId: memberId, provider: "junction", sourceProviderSlug: "oura", createdAt: start };
-      await db.deviceSyncSignal.create({ data: { ...receipt, kind: "webhook_hint", eventType: "historical.data.sleep.created" } });
-      expect(await readAgeSources(memberId, start)).toEqual([
-        { kind: "wearable", displayName: "Oura", state: "arriving" },
-        { kind: "medical_records", displayName: "Copper Creek Clinic", state: "arriving" },
-      ]);
-      await db.deviceSyncSignal.create({ data: { ...receipt, kind: "canonical_import", eventType: "canonical.data.sleep.imported" } });
-      await db.clinicalRecordConnection.update({ where: { id: clinic.id }, data: { lastSyncCompletedAt: start } });
-      expect((await readAgeSources(memberId, start)).map(row => row.state)).toEqual(["ready", "ready"]);
-    } finally {
-      await db.deviceConnection.deleteMany({ where: { id: connectionId, userId: memberId } });
+    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
+    await db.healthAgeNotice.create({ data: { memberId, enrolledAt, nextCheckAt: enrolledAt } });
+    const sweep = () => drainAgeTexts(readOptions.signal);
+    const nextCheck = async () => (await db.healthAgeNotice.findUniqueOrThrow({ where: { memberId } })).nextCheckAt;
+
+    expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: 0 });
+    expect(await nextCheck()).toEqual(new Date("2032-06-01T12:05:00Z"));
+    vi.setSystemTime(new Date("2032-06-02T12:00:00Z"));
+    await sweep();
+    expect(await nextCheck()).toEqual(new Date("2032-06-02T13:00:00Z"));
+    vi.setSystemTime(new Date("2032-06-15T11:50:00Z"));
+    await sweep();
+    expect(await nextCheck()).toEqual(new Date("2032-06-15T12:00:00Z"));
+    vi.setSystemTime(new Date("2032-06-15T12:00:00Z"));
+    if (outcome === "read error") {
+      vi.spyOn(db.hostedWorkspace, "findUnique").mockRejectedValueOnce(new Error("Synthetic replica read failure"));
     }
+    expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: outcome === "read error" ? 1 : 0 });
+    expect(await nextCheck()).toBeNull();
+    expect(await sweep()).toEqual({ checked: 0, queued: 0, errors: 0 });
+    expect(scheduleBrowserVaultRefresh).not.toHaveBeenCalled();
+    expect(signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
   });
 
   it("queues one age text after setup closes, deferring through a quiet night and a blocked chat", async () => {
@@ -145,10 +143,12 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
       await db.hostedWorkspace.upsert({ where: { userId: memberId }, create: { userId: memberId, browserVaultReplicaRef: ref },
         update: { browserVaultReplicaRef: ref } });
     };
-    expect(await readPrivateYou(auth, "you", readOptions.signal)).toMatchObject({ state: "unavailable", ageSources: [] });
+    await expect(readPrivateYou(auth, "you", readOptions.signal)).rejects.toMatchObject({ code: "HEALTH_YOU_UNAVAILABLE" });
+    // PostgreSQL uses its own clock for the enrollment default.
+    await db.healthAgeNotice.update({ where: { memberId }, data: { enrolledAt: new Date("2032-07-28T02:00:00Z") } });
     await publish(false);
     const view = await readPrivateYou(auth, "you", readOptions.signal);
-    expect(view).toMatchObject({ state: "building", ageSources: [] });
+    expect(view).toMatchObject({ state: "building" });
     await publish(true);
     expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: 0 });
     const state = () => db.healthAgeNotice.findUniqueOrThrow({ where: { memberId } });
@@ -159,7 +159,8 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
     await db.hostedLinqChatHealth.update({ where, data: { providerStatus: "OPTED_OUT" } });
     expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: 0 });
     await db.hostedLinqChatHealth.update({ where, data: { providerStatus: "healthy" } });
-    vi.setSystemTime(new Date("2032-08-11T09:09:00Z"));
+    vi.setSystemTime(new Date("2032-08-11T10:04:00Z"));
+    await publish(true);
     vi.mocked(signalHostedMailboxAppendRuntime).mockRejectedValueOnce(new Error("Synthetic handoff interruption"));
     const results = await Promise.all([sweep(), sweep(), sweep()]);
     expect(results.reduce((sum, result) => sum + result.queued, 0)).toBe(1);

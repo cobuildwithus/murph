@@ -28,11 +28,22 @@ import { getPrisma } from "../prisma";
 import { isYouAgePinCurrent, readDisplayableAge } from "./read";
 
 const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 
-async function queueAgeText(memberId: string, claim: Date, signal: AbortSignal) {
-  const age = await readDisplayableAge(memberId, signal, true);
-  if (!age) return false;
+async function queueAgeText(memberId: string, claim: Date, expiresAt: number, signal: AbortSignal) {
   const db = getPrisma();
+  let age: Awaited<ReturnType<typeof readDisplayableAge>> = null;
+  try {
+    age = await readDisplayableAge(memberId, signal);
+  } finally {
+    if (!age && Date.now() >= expiresAt) {
+      await db.healthAgeNotice.updateMany({
+        where: { memberId, nextCheckAt: claim },
+        data: { nextCheckAt: null },
+      });
+    }
+  }
+  if (!age) return false;
   const now = new Date();
   const later = nextAgeTextAttempt(now, age.timeZone);
   if (later) {
@@ -168,9 +179,11 @@ export async function drainAgeTexts(requestSignal: AbortSignal) {
   const summary = { checked: 0, queued: 0, errors: 0 };
   for (const row of due) {
     if (budget.aborted) break;
-    const ageMs = now.getTime() - row.enrolledAt.getTime();
-    const retryMinutes = ageMs < 24 * 60 * MINUTE ? 5 : 60;
-    const claim = new Date(Date.now() + retryMinutes * MINUTE);
+    const enrolled = row.enrolledAt.getTime();
+    const expiresAt = enrolled + 14 * DAY;
+    const checkTime = Date.now();
+    const retryMs = checkTime - enrolled < DAY ? 5 * MINUTE : 60 * MINUTE;
+    const claim = new Date(checkTime < expiresAt ? Math.min(checkTime + retryMs, expiresAt) : checkTime + retryMs);
     try {
       const won = await db.healthAgeNotice.updateMany({
         where: { memberId: row.memberId, nextCheckAt: row.nextCheckAt },
@@ -180,7 +193,7 @@ export async function drainAgeTexts(requestSignal: AbortSignal) {
       summary.checked++;
       if (
         await runWithHostedDomainRootUnwrapCache(() =>
-          queueAgeText(row.memberId, claim, AbortSignal.any([budget, AbortSignal.timeout(12_000)])),
+          queueAgeText(row.memberId, claim, expiresAt, AbortSignal.any([budget, AbortSignal.timeout(12_000)])),
         )
       )
         summary.queued++;

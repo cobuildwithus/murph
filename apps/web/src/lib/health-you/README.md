@@ -56,11 +56,11 @@ The scorer orders timestamped lab draws by instant and combines cholesterol comp
 
 For the displayed age, a later out-of-range BMI or waist reading cannot displace an earlier usable reading within the existing window. Conflicting readings on the selected day still withhold the measurement. A cuff pair marked partial on either component cannot supply blood pressure. Where the scorer receives explicit cardiovascular history, the calcium and low-diastolic-pressure adjustments share the existing established-disease exclusions.
 
-## First age notification and setup sources
+## First age notification
 
-The private `GET /api/game/v1/health/you` response includes optional `ageSources` rows with `kind`, `displayName` and `state`. Sources load independently of the sealed age estimate. Connected Apple Health is ready immediately. A Junction wearable waits for a source-specific canonical sleep import from the current connection. After 60 minutes, an accepted data receipt from that source also qualifies. Without either, the row needs attention until data arrives. A clinical row uses the connected organization's stored name and becomes ready after its first completed sync. Errors and reauthorization requests need attention.
+The first private You read enrolls the member. An existing ready cache is a silent baseline. Every five minutes, the age text cron checks a bounded batch against the published browser vault replicas. Each member is due every five minutes on the first day and hourly afterward. A check at or after fourteen days retires the notice if the estimate is still unavailable. Wearable and clinical imports and filed lab reports publish through their existing runtime paths, so polling can leave member containers asleep.
 
-The first private You read enrolls the member. An existing ready cache is a silent baseline. The age text cron checks pending members through the same private computation used by the card, including after the app closes. It checks a member every five minutes on the first day and hourly thereafter, subject to available capacity. A transaction rechecks access, direct routing and the current estimate, appends one encrypted exact-text mailbox item and retires the member's pending check. Delivery uses the existing private channel and its egress gates. Queueing and provider entry both require daytime, from 09:00 until 21:00 in the member's vault time zone.
+A transaction rechecks access, direct routing and the current estimate, appends one encrypted exact-text mailbox item and retires the pending check. Delivery uses the existing private channel and its egress gates. Queueing and provider entry both require daytime, from 09:00 until 21:00 in the member's vault time zone.
 
 ## Reproduction
 

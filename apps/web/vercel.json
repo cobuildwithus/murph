@@ -10,7 +10,7 @@
   "crons": [
     {
       "path": "/api/internal/health/age-texts/cron",
-      "schedule": "* * * * *"
+      "schedule": "*/5 * * * *"
     },
     {
       "path": "/api/internal/health/win-texts/cron",

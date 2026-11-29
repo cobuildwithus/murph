@@ -27,7 +27,6 @@ import { readYouInputs } from "./inputs";
 import { gameProofs, habitEvidence } from "./game-habits";
 import { buildViews, emptyYou } from "./views";
 import { observeAgeSetup } from "./notice-state";
-import { readAgeSources } from "./sources";
 import { readThisWeek } from "./this-week";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
@@ -206,16 +205,6 @@ async function computed(
   }
   return { views, revision, timeZone: inputs.timeZone, stale: null };
 }
-async function availableAgeSources(memberId: string, clock: Date) {
-  try {
-    return await readAgeSources(memberId, clock);
-  } catch {
-    // The optional live rows can recover on the next read of the same sealed card.
-    console.warn("Age source status is temporarily unavailable.");
-    return undefined;
-  }
-}
-
 export async function readPrivateYou(
   auth: HostedNativeMemberAuth,
   kind: ReadKind,
@@ -262,10 +251,7 @@ export async function readPrivateYou(
         )
           throw error;
         requestSignal.throwIfAborted();
-        if (kind === "you") {
-          const asOf = toLocalDayKey(clock, saved?.timeZone ?? "UTC");
-          return { ...emptyYou(profile, asOf), ageSources: await availableAgeSources(memberId, clock) };
-        }
+        if (kind === "you" && saved?.timeZone) return emptyYou(profile, toLocalDayKey(clock, saved.timeZone));
         throw unavailable();
       }
       const { views, stale } = result;
@@ -273,7 +259,6 @@ export async function readPrivateYou(
         const you = views.you;
         return {
           ...you,
-          ageSources: await availableAgeSources(memberId, clock),
           questions: questionsForClient(views, headers),
           profile,
           stale,
@@ -305,7 +290,7 @@ export async function readYouAgeForPin(memberId: string) {
   return readDisplayableAge(memberId, AbortSignal.timeout(12000));
 }
 
-export async function readDisplayableAge(memberId: string, signal: AbortSignal, refresh = false) {
+export async function readDisplayableAge(memberId: string, signal: AbortSignal) {
   if (!isHealthYouEnabled(memberId)) return null;
   const db = getPrisma();
   const check = (tx: Prisma.TransactionClient) => assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
@@ -322,7 +307,6 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal, 
           new Date(),
           signal,
           check,
-          refresh,
         );
         const age = views.you.age;
         return !stale && views.you.state === "ready" && age

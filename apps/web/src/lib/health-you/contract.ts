@@ -62,19 +62,11 @@ const weekRow = z.discriminatedUnion("kind", [
 ]);
 const age = z.object({ value: n, real: n, gap: n, low: n, high: n });
 const stale = z.object({ since: s, text: s });
-const ageSourceSchema = z.object({
-  kind: z.enum(["apple_health", "wearable", "medical_records"]),
-  displayName: s,
-  state: z.enum(["ready", "arriving", "needs_attention"]),
-});
-export type AgeSource = z.infer<typeof ageSourceSchema>;
-
 export const youViewSchema = z.object({
   version: s,
   asOf: date,
   state: z.enum(["ready", "building", "paused", "unavailable"]),
   profile: person,
-  ageSources: z.array(ageSourceSchema).optional(),
   stale: maybe(stale),
   building: maybe(z.object({ have: n, need: n, text: s })),
   paused: maybe(z.object({ text: s })),
