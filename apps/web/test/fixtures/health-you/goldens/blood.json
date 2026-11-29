@@ -327,15 +327,7 @@
       "state": "counted"
     }
   ],
-  "notCounted": [
-    {
-      "key": "blood",
-      "label": "Blood work",
-      "icon": "blood",
-      "action": "bloodWork",
-      "primary": true
-    }
-  ],
+  "notCounted": [],
   "unchanged": [
     {
       "key": "alp",

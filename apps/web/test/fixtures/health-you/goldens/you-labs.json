@@ -359,18 +359,11 @@
   ],
   "notCounted": [
     {
-      "key": "blood",
-      "label": "Blood work",
-      "icon": "blood",
-      "action": "bloodWork",
-      "primary": true
-    },
-    {
       "key": "steps",
       "label": "Connect a wearable",
       "icon": "steps",
       "action": "connectWearable",
-      "primary": false
+      "primary": true
     },
     {
       "key": "strength",
@@ -384,6 +377,13 @@
       "label": "Food",
       "icon": "food",
       "action": "foodWeek",
+      "primary": false
+    },
+    {
+      "key": "bloodPressure",
+      "label": "Blood pressure",
+      "icon": "bloodPressure",
+      "action": "addBloodPressure",
       "primary": false
     }
   ],

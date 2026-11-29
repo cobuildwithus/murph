@@ -22,8 +22,10 @@ export function offerings(input: YouInputs, rows: Rows, age: number): Tile[] {
   }
   const missingVariance = (keys: string[]) => keys.reduce((sum, key) => sum + (rows[key] ? 0 : coef[key] ** 2), 0);
   const years = model.policy.years_per_published_log_unit;
-  const missingLpa = rows.lpa || rows.lpa_molar ? 0 : publishedRange("lpa", age) * years;
-  add("bloodWork", "blood", "Blood work", missingVariance(model.calibration.blood_keys) + missingLpa ** 2);
+  if (!input.hasRecentLabReport) {
+    const missingLpa = rows.lpa || rows.lpa_molar ? 0 : publishedRange("lpa", age) * years;
+    add("bloodWork", "blood", "Blood work", missingVariance(model.calibration.blood_keys) + missingLpa ** 2);
+  }
   add("addBloodPressure", "bloodPressure", "Blood pressure", missingVariance(["sbp"]));
   if (!input.hasWearableData)
     add("connectWearable", "steps", "Connect a wearable", missingVariance(["activity", "pulse", "sleep", "vo2"]));

@@ -558,18 +558,11 @@
   ],
   "notCounted": [
     {
-      "key": "blood",
-      "label": "Blood work",
-      "icon": "blood",
-      "action": "bloodWork",
-      "primary": true
-    },
-    {
       "key": "strength",
       "label": "Strength",
       "icon": "strength",
       "action": "combine",
-      "primary": false
+      "primary": true
     },
     {
       "key": "bloodPressure",

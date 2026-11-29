@@ -234,6 +234,25 @@ describe("dated private replica projections", () => {
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!]).toBeUndefined();
   });
+  it("dates the blood work offer by released draws, including reports outside the scored panel", () => {
+    const r = replica();
+    for (const [ageDays, releasedDays, offer] of [[0, 0, false], [365, 0, false], [366, 0, true],
+      [-1, 0, true], [7, -1, true]] as const) {
+      const date = offset(today, -ageDays);
+      r.labResultRows = [{
+        rowSchema: "murph.browser-vault.lab-result-row.v1", id: "fixture-result", date,
+        reportedAt: offset(today, -releasedDays), observedAt: date, metricKey: "fixture-analyte",
+        biomarkerKey: null, analyte: "Fixture analyte", sourceLabel: null, labName: null, textValue: "reported",
+        comparator: null, drawId: "fixture-draw", fastingStatus: "unknown", parentResultStatus: "normal",
+        referenceRange: null, flag: null, unit: null, value: null, specimenKind: null, normalizedUnit: null, normalizedValue: null,
+      }];
+      const input = read(r);
+      expect(input.evidence.labs).toEqual([]);
+      expect(buildViews(input).you.notCounted.some(t => t.action === "bloodWork")).toBe(offer);
+    }
+    r.labResultRows[0] = { ...r.labResultRows[0], date: today, reportedAt: today, parentResultStatus: "pending" };
+    expect(read(r).hasRecentLabReport).toBe(false);
+  });
   it("reads comparable whole-blood counts and respects the specimen stored on historical replicas", () => {
     const r = replica();
     const key = "white-blood-cell-count";
