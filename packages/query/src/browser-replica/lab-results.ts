@@ -103,7 +103,8 @@ function comparableLabResult(point: MetricPoint, value: number | null, specimen:
 }
 
 function readLabSpecimenKind(value: unknown): BrowserVaultLabSpecimenKind | null {
-  return value === "serum" || value === "plasma" || value === "whole_blood" ? value : null;
+  const kind = typeof value === "string" ? value.trim().toLowerCase() : null;
+  return kind === "serum" || kind === "plasma" || kind === "whole_blood" ? kind : null;
 }
 
 export function labResultRowMatchesFilters(

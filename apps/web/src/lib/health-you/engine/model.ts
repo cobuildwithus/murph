@@ -57,6 +57,30 @@ export interface Contribution {
   diastolic_source?: string;
   quit?: string;
 }
+const establishedCardiovascularConditions = new Set([
+  "mi",
+  "heart_attack",
+  "stroke",
+  "chf",
+  "heart_failure",
+  "ascvd",
+  "coronary_artery_disease",
+  "coronary_heart_disease",
+  "coronary_dx",
+  "cardiovascular_disease",
+  "heart_disease",
+  "angina",
+]);
+
+export function hasKnownCardiovascularDisease(profile: Observation) {
+  return (
+    Array.isArray(profile.conditions) &&
+    profile.conditions.some(
+      (condition) => typeof condition === "string" && establishedCardiovascularConditions.has(condition),
+    )
+  );
+}
+
 export const model = aggregate;
 export const MODEL_VERSION = aggregate.version;
 export const YEAR = 365.2425;

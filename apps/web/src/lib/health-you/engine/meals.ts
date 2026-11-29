@@ -76,7 +76,7 @@ function mealDays(groups: Observation[][], at: string, ci: Observation[]) {
   }
   return dates;
 }
-type MealDay = { count: number; calories: number; fibre: number; valid: boolean };
+type MealDay = { nutrients: { calories: number; fibre: number }[]; valid: boolean };
 type Dose = { at: number; key: "caffeine_timing" | "alcohol_timing" };
 
 function loggedMeals(groups: Observation[][], at: string) {
@@ -92,7 +92,7 @@ function loggedMeals(groups: Observation[][], at: string) {
     )
       continue;
     const date = rowDay(rows[0]);
-    const dayTotal = days.get(date) ?? { count: 0, calories: 0, fibre: 0, valid: true };
+    const dayTotal: MealDay = days.get(date) ?? { nutrients: [], valid: true };
     const calories = unique(rows.map((r) => number(r.calories)));
     const fibre = unique(rows.map((r) => number("fiber_g" in r ? r.fiber_g : r.fibre_g)));
     if (
@@ -101,9 +101,7 @@ function loggedMeals(groups: Observation[][], at: string) {
       (1000 * fibre) / calories <= 80 &&
       !rows.some(inconsistentMealEnergy)
     ) {
-      dayTotal.count++;
-      dayTotal.calories += calories;
-      dayTotal.fibre += fibre;
+      dayTotal.nutrients.push({ calories, fibre });
     } else dayTotal.valid = false;
     days.set(date, dayTotal);
     for (const [field, key, max] of [
@@ -127,17 +125,45 @@ function loggedMeals(groups: Observation[][], at: string) {
   return { days, doses };
 }
 
+type LoggedDensity = { lag: number; count: number; value: number };
+
+// Compare the count and density on the same weekday when deciding whether
+// a change in the logging schedule can explain the entire weekly movement.
+function holdMealComparison(samples: LoggedDensity[]) {
+  const recent = samples.filter((day) => day.lag < 7);
+  const prior = samples.filter((day) => day.lag >= 7);
+  if (recent.length < config.minimum || prior.length < config.minimum) return false;
+  const priorCounts = new Set(prior.map((day) => day.count));
+  if (recent.every((day) => !priorCounts.has(day.count))) return true;
+  return recent.every((day) => {
+    const same = prior.filter((base) => base.count === day.count && base.lag % 7 === day.lag);
+    return same.length > 0 && same.every((base) => base.value === day.value);
+  });
+}
+
 function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
   const cfg = config.logged_meals;
   const dates: StreamDates = new Map();
+  const samples: LoggedDensity[] = [];
   let meals = 0,
     recentDates = 0;
-  for (const [date, total] of days) {
-    if (!total.valid || total.calories < cfg.min_kcal) continue;
-    dates.set(date, new Map([["logged nutrients", new Set([(1000 * total.fibre) / total.calories])]]));
-    if (distance(at, date) < config.window) {
+  for (const [date, { nutrients, valid }] of days) {
+    if (!valid) continue;
+    // An identical menu must sum identically when logged in a different order.
+    let calories = 0;
+    let fibre = 0;
+    for (const meal of [...nutrients].sort((a, b) => a.calories - b.calories || a.fibre - b.fibre)) {
+      calories += meal.calories;
+      fibre += meal.fibre;
+    }
+    if (calories < cfg.min_kcal) continue;
+    const value = (1000 * fibre) / calories;
+    const lag = distance(at, date);
+    dates.set(date, new Map([["logged nutrients", new Set([value])]]));
+    if (lag < 35) samples.push({ lag, count: nutrients.length, value });
+    if (lag < config.window) {
       recentDates++;
-      meals += Math.min(3, total.count);
+      meals += Math.min(3, nutrients.length);
     }
   }
   const row = replay("meal_density", dates, at, (value) =>
@@ -158,6 +184,7 @@ function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
   return {
     ...row,
     reference: "Energy-weighted within logged dates",
+    session_pace: holdMealComparison(samples) ? 0 : undefined,
     years: row.years * reliability,
     quality: row.quality * reliability,
     confidence: row.confidence * reliability,

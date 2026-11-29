@@ -163,12 +163,13 @@ function submittedTests(input: unknown[], event: Observation): Observation[] {
     ];
   });
 }
-function pressureMethod(row: BrowserVaultMetricRow) {
+function pressureMetadata(row: BrowserVaultMetricRow) {
   const q = isRecord(row.context.qualifiers) ? row.context.qualifiers : {};
   return {
     source: String(row.context.provider ?? row.sourceLabel ?? "canonical-measurement"),
     setting: row.context.setting ?? q.setting,
     validated: row.context.validated ?? q.validated,
+    partial: row.context.partial === true || q.partial === true,
   };
 }
 function pressureIdentity(r: BrowserVaultMetricRow) {
@@ -201,6 +202,7 @@ export function pressureInputs(rows: BrowserVaultMetricRow[], timeZone: string):
       date: string;
       time: string;
       upper: Set<number>;
+      partial: boolean;
       lower: Set<number>;
       validated: unknown;
       setting: unknown;
@@ -224,9 +226,10 @@ export function pressureInputs(rows: BrowserVaultMetricRow[], timeZone: string):
     if (!Number.isFinite(stamp.valueOf())) continue;
     const local = localPressureTime(stamp, timeZone);
     if (day(local) !== r.date) continue;
-    const method = pressureMethod(r);
+    const { partial, ...method } = pressureMetadata(r);
     const k = JSON.stringify([id, r.observedAt, r.date, method]);
-    const pair = pairs.get(k) ?? { date: r.date, time: local, upper: new Set(), lower: new Set(), ...method };
+    const pair = pairs.get(k) ?? { date: r.date, time: local, upper: new Set(), lower: new Set(), partial: false, ...method };
+    pair.partial ||= partial;
     (r.metricKey === "systolic-blood-pressure" ? pair.upper : pair.lower).add(r.value);
     pairs.set(k, pair);
   }
@@ -235,6 +238,7 @@ export function pressureInputs(rows: BrowserVaultMetricRow[], timeZone: string):
     .map((p) => ({
       date: p.date,
       datetime: p.time,
+      ...(p.partial && { partial: true }),
       systolic: [...p.upper][0],
       diastolic: [...p.lower][0],
       unit: "mmHg",

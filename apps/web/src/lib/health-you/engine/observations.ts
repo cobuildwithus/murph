@@ -1,6 +1,5 @@
-import { isWholeBloodSpecimen } from "@murphai/health-metrics";
 import { completeWear, durations, stepWear, type WearBySource, type WearDates } from "./wear-days";
-import { labDraw, latestDraw, resolvedDraws, type LabDraw as Candidate } from "./lab-draws";
+import { comparableLabSpecimen, labDraw, latestDraw, latestAcquisitions, labSamples, representativeDraw, resolvedSample, sameLabSample, type LabDraw as Candidate } from "./lab-draws";
 import {
   between,
   interp,
@@ -13,6 +12,7 @@ import {
   effectiveAnswer,
   eligible,
   fields,
+  hasKnownCardiovascularDisease,
   logTable,
   model,
   native,
@@ -317,8 +317,8 @@ function validLabValue(key: string, v: number, profile: Observation) {
 function labMeasurement(row: Observation, key: string, expected: string): number | null {
   const value = number(row.value);
   const reported = unit(row.unit);
+  if (!comparableLabSpecimen(key, row.specimen)) return null;
   if (key !== "wbc") return reported === unit(expected) ? value : null;
-  if (row.specimen != null && !isWholeBloodSpecimen(row.specimen)) return null;
   if (["cells/ul", "{cells}/ul", "/ul"].includes(reported)) return value === null ? null : value / 1_000;
   if (reported === unit(expected) || ["10^3/ul", "10*3/ul", "k/ul", "10^9/l", "10*9/l"].includes(reported))
     return value;
@@ -335,22 +335,33 @@ function labCandidate(r: Observation, key: string, expected: string, data: Membe
     validLabValue(key, v, data.profile);
   return labDraw(r, valid ? v : null);
 }
-function lipidPairs(draws: Map<string, Map<string, Candidate[]>>, labs: Map<string, Candidate[]>) {
-  for (const draw of draws.values()) {
-    if (draw.has("non_hdl") || !draw.has("hdl") || !draw.has("total_cholesterol")) continue;
-    const hdl = latestDraw(draw.get("hdl")!),
-      tc = latestDraw(draw.get("total_cholesterol")!);
+function lipidPairs(components: (Candidate & { marker: string })[], labs: Map<string, Candidate[]>) {
+  for (const draw of labSamples(components)) {
+    if (draw.some((row) => row.marker === "non_hdl")) continue;
+    const component = (marker: string) => representativeDraw(resolvedSample(draw.filter((row) => row.marker === marker)));
+    const hdl = component("hdl"), tc = component("total_cholesterol");
     if (!hdl || hdl.value === null || !tc || tc.value === null) continue;
-    if (hdl.collected && tc.collected && hdl.collected !== tc.collected) continue;
+    if (!sameLabSample(hdl, tc)) continue;
     const value = tc.value - hdl.value;
     if (!between(value, fields.non_hdl.min, fields.non_hdl.max)) continue;
-    const candidate = { ...hdl, collected: hdl.collected || tc.collected, reported: "", revision: -1, value };
+    const instant = hdl.instant || tc.instant;
+    const date = hdl.date > tc.date ? hdl.date : tc.date;
+    const candidate = {
+      ...hdl,
+      date,
+      instant,
+      collected: instant,
+      aliasInstant: (hdl.date === date && hdl.aliasInstant) || (tc.date === date && tc.aliasInstant) || "",
+      reported: "",
+      revision: -1,
+      value,
+    };
     labs.set("non_hdl", [...(labs.get("non_hdl") ?? []), candidate]);
   }
 }
 export function labValues(data: MemberEvidence, at: string) {
   const labs = new Map<string, Candidate[]>(),
-    draws = new Map<string, Map<string, Candidate[]>>();
+    components: (Candidate & { marker: string })[] = [];
   for (const r of data.labs ?? []) {
     const marker = String(r.marker),
       date = rowDay(r),
@@ -363,15 +374,10 @@ export function labValues(data: MemberEvidence, at: string) {
     const rows = labs.get(key) ?? [];
     rows.push(candidate);
     labs.set(key, rows);
-    const panel = candidate.specimen;
-    if (panel && ["hdl", "total_cholesterol", "non_hdl"].includes(key)) {
-      const id = JSON.stringify([date, panel]),
-        draw = draws.get(id) ?? new Map<string, Candidate[]>();
-      draw.set(key, [...(draw.get(key) ?? []), candidate]);
-      draws.set(id, draw);
-    }
+    if (candidate.sample && ["hdl", "total_cholesterol", "non_hdl"].includes(key))
+      components.push({ ...candidate, marker: key });
   }
-  lipidPairs(draws, labs);
+  lipidPairs(components, labs);
   return Object.fromEntries([...labs].map(([k, rows]) => [k, last(rows)])) as Record<string, number | null>;
 }
 /** Freeze the selected specimen's reference at its first eligible disclosure, including after correction. */
@@ -386,15 +392,13 @@ export function rdwDisclosure(data: MemberEvidence, at: string) {
       },
     ];
   });
-  const winner = latestDraw(candidates);
-  if (!winner) return null;
-  const ids = new Set(
-    resolvedDraws(candidates)
-      .filter((r) => r.date === winner.date && r.collected === winner.collected)
-      .map((r) => r.specimen),
-  );
-  return candidates
-    .filter((r) => r.date === winner.date && ids.has(r.specimen) && r.value !== null)
+  const samples = labSamples(candidates);
+  const winners = new Set(latestAcquisitions(samples.flatMap(resolvedSample)));
+  if (!winners.size) return null;
+  return samples
+    .filter((sample) => sample.some((row) => winners.has(row)))
+    .flat()
+    .filter((row) => row.value !== null)
     .map((r) => r.release)
     .sort()[0];
 }
@@ -462,21 +466,22 @@ export function bpValue(data: MemberEvidence, at: string, submitted?: Observatio
         if (!between(end - start, policy.bp_min_pair_gap, policy.bp_max_pair_gap)) return [];
         const a = times.get(start)!,
           b = times.get(end)!;
-        return [{ start, end, value: (a.s + b.s) / 2, lower: (a.d + b.d) / 2 }];
+        return [{ start, end, value: (a.s + b.s) / 2 }];
       });
       if (
         !pairs.length ||
         (source === "home" && pairs.at(-1)!.start - pairs[0].start < policy.bp_session_gap)
       )
         continue;
+      // Adjacent pairs can share a reading. Count that acquisition once in the display.
+      const qualified = new Set(pairs.flatMap(({ start, end }) => [start, end]));
+      const readings = [...qualified].map((minute) => times.get(minute)!);
       complete.push({
         date,
-        lower: pairs.reduce((sum, pair) => sum + pair.lower, 0) / pairs.length,
-        value: pairs.reduce((sum, pair) => sum + pair.value, 0) / pairs.length,
-        includesSubmitted:
-          target?.source === source &&
-          target.date === date &&
-          pairs.some((pair) => pair.start === target.minute || pair.end === target.minute),
+        lower: readings.reduce((sum, r) => sum + r.d, 0) / readings.length,
+        value: readings.reduce((sum, r) => sum + r.s, 0) / readings.length,
+        legacyValue: pairs.reduce((sum, pair) => sum + pair.value, 0) / pairs.length,
+        includesSubmitted: target?.source === source && target.date === date && qualified.has(target.minute),
       });
     }
     if (complete.length >= (source === "clinic" ? policy.clinic_days : policy.home_days)) {
@@ -487,18 +492,32 @@ export function bpValue(data: MemberEvidence, at: string, submitted?: Observatio
         source,
         includesSubmitted: last.some((day) => day.includesSubmitted),
         value: last.reduce((sum, day) => sum + day.value, 0) / last.length,
+        legacyValue: last.reduce((sum, day) => sum + day.legacyValue, 0) / last.length,
       });
     }
   }
   return options.sort((a, b) => a.date.localeCompare(b.date) || a.source.localeCompare(b.source)).at(-1);
 }
 type AddClinical = (key: string, value: unknown, quality?: number) => void;
-function bodyFactors(data: MemberEvidence, at: string, add: AddClinical) {
+function latestDirectBody(rows: Observation[], key: "waist" | "bmi", legacy: boolean) {
+  const field = key === "waist" ? "waist_cm" : "bmi";
+  if (legacy) return pick(rows, field);
+  const { min, max } = fields[key];
+  let last = "";
+  for (const row of rows) {
+    const date = rowDay(row);
+    if (date > last && between(number(row[field]), min, max)) last = date;
+  }
+  // Include every reading from that day so conflicting measurements still withhold the factor.
+  return pick(rows.filter((r) => rowDay(r) === last), field);
+}
+
+function bodyFactors(data: MemberEvidence, at: string, add: AddClinical, legacy: boolean) {
   const limit = restrictions(data.profile);
   const body = dated(data, "body", at, 730);
   if (!limit.body) {
     const current = body.filter((r) => distance(at, rowDay(r)) <= 180);
-    add("waist", pick(current, "waist_cm"));
+    add("waist", latestDirectBody(current, "waist", legacy));
     if (!limit.wheelchair && !data.profile.unreliable_stature) {
       const bmis = current.flatMap((r) => {
         const heights = body.filter((h) => rowDay(h) <= rowDay(r) && between(number(h.height_cm), 100, 230));
@@ -507,7 +526,7 @@ function bodyFactors(data: MemberEvidence, at: string, add: AddClinical) {
         const bmi = between(h, 100, 230) && w !== null ? w / (h / 100) ** 2 : null;
         return between(bmi, 12, 95) ? [{ date: rowDay(r), bmi }] : [];
       });
-      add("bmi", pick(bmis, "bmi") ?? pick(current, "bmi"));
+      add("bmi", pick(bmis, "bmi") ?? latestDirectBody(current, "bmi", legacy));
     }
   }
 }
@@ -604,18 +623,6 @@ function habitualFactors(
   }
 }
 function adjustDiastolic(result: Rows, bp: ReturnType<typeof bpValue>, age: number, data: MemberEvidence) {
-  const excluded = [
-    "mi",
-    "heart_attack",
-    "heart_disease",
-    "cardiovascular_disease",
-    "coronary_heart_disease",
-    "stroke",
-    "heart_failure",
-    "chf",
-    "angina",
-    "coronary_dx",
-  ];
   if (
     bp &&
     result.sbp &&
@@ -623,7 +630,7 @@ function adjustDiastolic(result: Rows, bp: ReturnType<typeof bpValue>, age: numb
     bp.value >= 120 &&
     bp.lower < 60 &&
     result.disease?.value !== 1 &&
-    !(Array.isArray(data.profile.conditions) && data.profile.conditions.some((c) => excluded.includes(c)))
+    !hasKnownCardiovascularDisease(data.profile)
   ) {
     const weight = 0.12 * Math.min(1, (60 - bp.lower) / 5);
     result.sbp.years +=
@@ -648,9 +655,9 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
     if (rec) result[k] = rec;
   }
   for (const [k, v] of Object.entries(labs)) add(k, v);
-  bodyFactors(data, at, add);
+  bodyFactors(data, at, add, legacy);
   const bp = bpValue(data, at);
-  if (bp) add("sbp", bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
+  if (bp) add("sbp", legacy ? bp.legacyValue : bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
   smokingFactor(ci, history, earliestPossibleBirth(data.profile, at, age), at, add, result);
   for (const [k, field] of Object.entries({
     disease: "serious_disease",

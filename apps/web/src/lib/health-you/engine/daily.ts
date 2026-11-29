@@ -190,45 +190,36 @@ function wearSignal(
   date: string,
   source: string,
   tolerance: number,
-  steps: boolean,
   comparison: number[] | null,
   make: (value: number) => Contribution | null,
 ) {
-  let pace: number | undefined;
-  let signal = 0;
-  if (comparison) {
-    const [recent, prior] = comparison,
-      change = recent - prior;
-    const first = make(prior),
-      second = make(recent);
-    if (first && second) {
-      let direction = second.years - first.years;
-      signal = direction * Math.min(1, Math.abs(change) / tolerance);
-      if (steps || key === "pulse" || key === "sleep") {
-        let slope = Math.min(
-          1,
-          Math.abs(direction) / Math.max(0.0001, (Math.abs(change) / tolerance) * 0.07),
-        );
-        if (key === "steps") {
-          direction = -change;
-          slope = Math.max(slope, 0.65);
-        }
-        pace =
-          (direction < 0 ? -1 : 1) *
-          (key === "sleep" ? 0.18 : 0.48) *
-          Math.tanh(Math.abs(change) / tolerance) *
-          slope;
-        if (!steps) pace *= Math.min(1, Math.abs(change) / tolerance);
-        if (
-          key === "step_proxy" &&
-          change > 0 &&
-          ["garmin", "apple", "fitbit", "oura", "whoop"].includes(source.split("|")[0])
-        )
-          pace = Math.min(pace, confirmedGain(history, date, change, tolerance));
-      }
-    }
+  if (!comparison) return { pace: undefined, signal: 0 };
+  const [recent, prior] = comparison;
+  const first = make(prior);
+  const second = make(recent);
+  if (!first || !second) return { pace: undefined, signal: 0 };
+
+  const change = recent - prior;
+  const displacement = Math.abs(change) / tolerance;
+  const difference = second.years - first.years;
+  const strength = Math.min(1, displacement);
+  const signal = difference * strength;
+  if (key === "step_proxy") {
+    const supported = ["garmin", "apple", "fitbit", "oura", "whoop"].includes(source.split("|")[0]);
+    const pace = change > 0 && supported ? confirmedGain(history, date, change, tolerance) : 0;
+    return { pace, signal };
   }
-  return { pace, signal };
+
+  const slope = Math.min(1, Math.abs(difference) / Math.max(0.0001, displacement * 0.07));
+  if (key === "steps") {
+    // Confirmed wear supports a two-sided count comparison above the headline dose plateau.
+    return { pace: -Math.sign(change) * 0.48 * Math.tanh(displacement) * Math.max(slope, 0.65), signal };
+  }
+  if (key === "pulse" || key === "sleep") {
+    const scale = key === "sleep" ? 0.18 : 0.48;
+    return { pace: Math.sign(difference) * scale * Math.tanh(displacement) * slope * strength, signal };
+  }
+  return { pace: undefined, signal };
 }
 
 function updateWearComparison(
@@ -250,7 +241,7 @@ function updateWearComparison(
     rec.wear_comparison_deferred = true;
     return { level, weeklyLevel, pace: 0 };
   }
-  const { pace, signal } = wearSignal(key, history, date, source, tolerance, steps, comparison, make);
+  const { pace, signal } = wearSignal(key, history, date, source, tolerance, comparison, make);
   if (rematched) rec.wear_comparison_matched = true;
   const difference = rematched ? 0 : rec.years - level;
   const delta = Math.sign(difference) * Math.max(0, Math.abs(difference) - 0.1);

@@ -1,0 +1,19 @@
+{
+  "publishedOn": "2026-11-28",
+  "order": 117,
+  "item": {
+    "id": "age-weekly-measurements",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "A shorter watch day can leave your walking score steady",
+    "summary": "When your watch records fewer steps and its wear time is unknown, Murph now holds the walking part of your weekly age comparison steady. With comparable wear time, walking more or less can still change your score.",
+    "details": "Murph keeps a recent usable BMI or waist measurement when a newer entry is out of range. It also skips incomplete blood-pressure readings and uses collection times to compare eligible kidney results.",
+    "relevanceTags": [
+      "health",
+      "measurements"
+    ],
+    "sourcePullRequests": [
+      5477
+    ]
+  }
+}
