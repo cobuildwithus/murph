@@ -1,4 +1,4 @@
-"""Import only frozen aggregate parameters and invented parity cases from the R22 release."""
+"""Import only frozen aggregate parameters and invented parity cases from the R23 release."""
 import json
 import sys
 from pathlib import Path
@@ -40,6 +40,10 @@ model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CEN
              coverage=age.coverage_inputs.PARAMS, evidence=age.evidence_inputs.PARAMS,
              panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
 model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
+# Check the source before writing anything, so a wrong directory leaves every output untouched.
+cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
+assert model["version"] == "r23.0" and all(row["history"] for row in cases)
+assert len({row["case"] for row in cases}) == len(cases) == 1071
 write(web / "src/lib/health-you/engine/model.json", model)
 # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
 action_contract = web.parents[1] / "packages/contracts/src/member-action.ts"
@@ -49,7 +53,4 @@ start = source.index(begin) + len(begin)
 end = source.index("// END generated version-one habit questions", start)
 choices = json.dumps(age.evidence_inputs.QUESTIONS, ensure_ascii=False, indent=2)
 action_contract.write_text(source[:start] + "export const habitQuestionsV1 = " + choices + " as const;\n" + source[end:])
-cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
-assert model["version"] == "r22.0" and all(row["history"] for row in cases)
-assert len({row["case"] for row in cases}) == len(cases) == 1071
 write(web / "test/fixtures/health-you/reference.json", cases)

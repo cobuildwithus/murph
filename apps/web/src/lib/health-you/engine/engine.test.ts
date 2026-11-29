@@ -73,7 +73,7 @@ describe("research scorer parity", () => {
     ["k6", 13, 10],
     ["delayed", 1, 10],
     ["vision", 1, 7],
-    ["cac", 258, 3],
+    ["cac", 258, 8],
   ] as const)(
     "matches the reference for the %s instrument and rejects an unmatched protocol",
     (key, value, tenths) => {
@@ -194,6 +194,25 @@ describe("research scorer parity", () => {
     const steady = walkingWeek(10700, 0, true);
     expect(walkingWeek(10700, 2000, true)).toBeLessThan(steady - 0.05);
     expect(walkingWeek(10700, -2000, true)).toBeGreaterThan(steady + 0.05);
+  });
+
+  it("matches the frozen sauna contribution for check-ins, sessions and verified habit days", () => {
+    const at = "2033-06-28";
+    const profile = { age: 53, sex: "male" };
+    const dates = Array.from({ length: 28 }, (_, i) => ({
+      date: offset(at, i - 27), type: "sauna", traditional_sauna: true,
+    }));
+    const checkins = [{ date: at, method_verified: true, traditional_sauna: true, sauna: 4 }];
+    const workouts = dates.map(row => ({ ...row, minutes: 15 }));
+    const habits = dates.map(row => ({ ...row, done: true, verified_by: "photo" }));
+    for (const evidence of [{ checkins }, { workouts }]) {
+      const sauna = score({ profile, ...evidence }, at)!.rows.sauna;
+      expect(sauna.quality).toBe(0.1155);
+      expect(sauna.years).toBeCloseTo(-0.616416000614477, 12);
+    }
+    const verified = score({ profile, habits }, at)!.rows.sauna;
+    expect(verified.quality).toBeCloseTo(0.02079, 12);
+    expect(verified.years).toBeCloseTo(-0.11095488011060584, 12);
   });
 
   it.each(["swim_participation", "racquet_sport", "aerobics_participation"])(

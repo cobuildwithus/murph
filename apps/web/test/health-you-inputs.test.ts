@@ -936,6 +936,22 @@ describe("private age views", () => {
     expect(backfill.week.partial).toBe(true);
   });
 
+  it("shows the weekly step gain when a late Oura reading leaves the headline without steps", () => {
+    const input = read(replica());
+    input.evidence.daily = Array.from({ length: 28 }, (_, i) => ({
+      date: offset(today, i - 30), source: "garmin", steps: i < 21 ? 4500 : 9000, wear_complete: true,
+    }));
+    // The headline sees the new source, while the weekly comparison uses the timely Garmin series.
+    input.evidence.daily.push({
+      date: offset(today, -2), received_at: today, source: "oura", steps: 7200, wear_complete: true,
+    });
+
+    const { you, week } = buildViews(input);
+    expect(you.factors.map(factor => factor.key)).not.toContain("steps");
+    expect(week).not.toBeNull();
+    expect(week?.helped).toContainEqual(expect.objectContaining({ key: "steps", label: "Daily steps" }));
+  });
+
   it("gives a small sustained sleep change a small weekly effect", () => {
     const r = replica();
     for (const row of r.metricRows) row.value = row.date > offset(today, -7) ? 400 : 390;

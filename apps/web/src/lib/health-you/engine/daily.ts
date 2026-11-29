@@ -210,12 +210,11 @@ function wearSignal(
     return { pace, signal };
   }
 
-  const slope = Math.min(1, Math.abs(difference) / Math.max(0.0001, displacement * 0.07));
   if (key === "steps") {
-    // Confirmed wear supports a two-sided count comparison above the headline dose plateau.
-    return { pace: -Math.sign(change) * 0.48 * Math.tanh(displacement) * Math.max(slope, 0.65), signal };
+    return { pace: -0.48 * Math.tanh(change / (2 * tolerance)), signal };
   }
   if (key === "pulse" || key === "sleep") {
+    const slope = Math.min(1, Math.abs(difference) / Math.max(0.0001, displacement * 0.07));
     const scale = key === "sleep" ? 0.18 : 0.48;
     return { pace: Math.sign(difference) * scale * Math.tanh(displacement) * slope * strength, signal };
   }
