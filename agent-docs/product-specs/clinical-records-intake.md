@@ -919,6 +919,24 @@ starts keep the global selector because processor approval requires a native bea
 registrations retain precedence. Removing a digest restores the global selector for
 new starts. Keep the signer and ID pins available for saved callbacks and grants.
 
+A portal that accepts the replacement ID at authorization can still be unable to
+verify its assertions. Before adding a digest, post one assertion for the
+replacement ID, signed with a throwaway key under an unpublished kid and a dummy
+code, to that portal's token endpoint. A usable portal answers `invalid_client`
+within a few seconds and fetches the production JWK Set URL meanwhile. The CDN
+request log shows an `Epic-Interconnect` agent. A portal that cannot reach the URL
+takes about 13 seconds, makes no fetch and rejects every real exchange the
+same way. Web logs `clinical_token_exchange_rejected` or
+`clinical_token_refresh_rejected` with the authentication method and the
+provider's time to headers.
+
+For a portal that cannot fetch the URL, open Review & Manage Downloads in Epic.
+Set that organization's production download to Other, then JSON Web Key Set, and
+paste the published production set. Epic allows up to 12 hours for activation
+unless the organization runs an ad-hoc client sync. Piedmont Healthcare (Epic
+organization 1157) has used a pasted set since 2026-11-29. Rotation must update
+every pasted set as well as the published file.
+
 Until the public ID is pinned, Web treats the active ID as public. Staging a distinct asymmetric ID leaves existing public and Basic starts available. Switching the selector before setting either pin looks identical to changing the legacy public ID. Web derives the signing kid from the one matching RSA public key in that environment’s committed set. Signing material belongs in hosted secrets. The local proof reads the sandbox PEM by path.
 
 Deploy Web with `CLINICAL_RECORDS_WRITE_GRANT_PROFILES` unset, allowing every callback and refresh worker to read both shapes. Once traffic is on compatible readers, set it to `1` for new starts. The writer can be disabled again. Keep the compatible reader and registered credentials while bound callbacks or grants exist. Publish refreshed location tuples only after the compatible artifact reader is deployed.
@@ -935,7 +953,7 @@ Use `fhirderrick` or `fhirdesiree` for the other published accounts. With `--int
 
 The protected `clinical-epic-sandbox` dispatch accepts one account through **2026-12-04 UTC**. Configure a main-only GitHub environment with required reviewers. Set environment secrets `EPIC_SMART_NON_PRODUCTION_CLIENT_ID` and `EPIC_PROOF_SANDBOX_PEM` after the trusted revision lands. The job creates an ephemeral loopback certificate and removes its private scratch directory on exit. Use the weekly Sunday reset and quarterly maintenance windows when interpreting vendor availability.
 
-**Deployment and rotation.** Prove the sandbox first. The production set holds one verification key whose private half exists only in hosted secrets. For production activation, publish distinct production keys, register the callback and JWK Set URL, and check anonymous HTTPS/CDN visibility. Pin the current public ID first. Then set the asymmetric ID and matching signer on every Web instance. Confirm per-organization distribution in Epic and switch the active ID to the asymmetric ID last. For rotation publish old and new kids together. Allow for the CDN and Epic’s default 29-hour cache, switch signers, drain old instances and keep both keys through the maximum assertion lifetime (five minutes) plus clock skew. To roll back, switch the active ID back to the pinned public ID first. Keep both ID pins, profile readers, matching signers and published keys until outstanding signed sessions and grants have drained. Check revocation and overlapping-kid rotation separately with the owner.
+**Deployment and rotation.** Prove the sandbox first. The production set holds one verification key whose private half exists only in hosted secrets. For production activation, publish distinct production keys, register the callback and JWK Set URL, and check anonymous HTTPS/CDN visibility. Pin the current public ID first. Then set the asymmetric ID and matching signer on every Web instance. Confirm per-organization distribution in Epic and switch the active ID to the asymmetric ID last. For rotation publish old and new kids together, including in each pasted organization set. Allow for the CDN and Epic’s default 29-hour cache, switch signers, drain old instances and keep both keys through the maximum assertion lifetime (five minutes) plus clock skew. To roll back, switch the active ID back to the pinned public ID first. Keep both ID pins, profile readers, matching signers and published keys until outstanding signed sessions and grants have drained. Check revocation and overlapping-kid rotation separately with the owner.
 
 Epic documents `jku` as optional for registered JWK Set URLs. Web omits it and sends RS384, JWT type, and the published kid. Each request gets a fresh identifier and the exact token endpoint as its audience. Web backdates `iat` and `nbf` by 60 seconds for clock skew and sets `exp` 120 seconds after signing. The 180-second assertion lifetime fits Epic’s five-minute limits from both claims and from receipt. See the frontend confidential JWT exchange, JWT refresh, Creating a JWT and Key Rotation sections of the [Epic OAuth 2.0 Specification](https://fhir.epic.com/Documentation?docId=oauth2).
 
