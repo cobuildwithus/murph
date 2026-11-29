@@ -9,7 +9,7 @@ R22 is live (main `85dd6262e3`). On the 35,019 audited synthetic checks it misse
 
 | Misses | What fails | Root cause found so far |
 | ---: | --- | --- |
-| 200 | Single-factor contrasts outside the benchmark's literature band (136 too weak, 38 too strong, 26 zero) | (a) **Young-adult transport mismatch.** The scorer's `shrink(age)` is a smooth curve (0.22 at 20, 0.30 at 30, 0.68 at 40, 1 at 55, so 0.49 at 35). The benchmark assumes 0.30 up to 35, 0.70 below 50 and 1 after. 28 of the 38 too-strong misses are at age 35, which this explains on its own, e.g. smoking 4.90 / 0.49 × 0.30 = 3.0, inside [0.77, 3.76]. (b) **Literature shrinkage under the band floor.** Published lifestyle factors carry fixed multipliers (red meat 0.15, sedentary 0.20, gait 0.10, sauna 0.08). The benchmark band is 25–100% of the published CI (10–100% for proxies), plus 0.1 y slack. 108 of 136 too-weak misses are at ages 45–72, where both transports are 1, so (b) is the cause there. (c) **ALT is zero-weight** in the clinical fit. The benchmark expects the North American low-ALT association (Asian cohorts go the other way). (d) **DBP at 30–44** contributes 0. |
+| 200 | Single-factor contrasts outside the benchmark's literature band (136 too weak, 38 too strong, 26 zero) | (a) **Young-adult transport mismatch.** The scorer's `shrink(age)` is a smooth curve (0.22 at 20, 0.30 at 30, 0.68 at 40, 1 at 55, so 0.49 at 35). The benchmark assumes 0.30 up to 35, 0.70 below 50 and 1 after. 28 of the 38 too-strong misses are at age 35, which this explains on its own, e.g. smoking 4.90 / 0.49 × 0.30 = 3.0, inside [0.77, 3.76]. (b) **Literature shrinkage under the band floor.** Published lifestyle factors carry fixed multipliers (red meat 0.15, sedentary 0.20, gait 0.10, sauna 0.08). The benchmark band is 25–100% of the published CI (10–100% for proxies), plus 0.1 y slack. 108 of 136 too-weak misses are at ages 45–72. There the scorer's transport is 0.79 at 45, 0.89 at 50 and 1 from 55, so (b) is the main cause, with the transport adding to it below 55. (c) **ALT is zero-weight** in the clinical fit. The benchmark expects the North American low-ALT association (Asian cohorts go the other way). (d) **DBP at 30–44** contributes 0. |
 | 31 | "Add a typical measurement" moves the age by 0.1–0.7 y | The typical value is the generator's broad-band median, while the scorer centers native markers on the transformed **mean** `mu` (not the median) and BMI on a weighted quantile mix. 11 cases at exactly 80 use a pooled 80+ median (a test artifact, per R18). |
 | 11 | Weekly field checks | 5 two-week increases at −0.04 against ≤ −0.05; 5 three-day gaps change the headline by 0.1; 1 steady history with 2 of 4 weeks in band. |
 | 6 | Synthetic age/sex centering | Men 65–80 median −2.7 (limit ±1), women 50–64 +1.05, p90 absolute gap 8.1–10.1 at ages 50–80 (limit 7.5). Measured NHANES sparse panels show the same pattern (older men −1.6; midlife women p90 10–11 y, upper decile driven by RDW, smoking and BMI). |
@@ -90,10 +90,33 @@ B5. **Reader.** Request the wear metric in `inputs.ts` and forward `device_id` a
 ## Risks
 
 - Raising lifestyle multipliers makes questionnaire answers move the age more. Observational diet effects are confounded, and the 25% floor is a policy choice that needs disclosure.
-- Recentering changes every member's displayed age a little. The weekly "days aged" number is change-based and should not move. Verify this.
+- The calibration study kept every center, so R23 does not recenter. Walking and the raised multipliers still move results: 207 of the 1,071 frozen weekly results changed.
 - Linked-mortality follow-up in 2015–18 is short (16 deaths at one year in some cells). Cell-level calibration may need pooled waves and NHANES III.
 - Stand-hour wear only resolves to the hour and misses unworn minutes inside an hour. Wear is overstated slightly when the watch is removed briefly.
 
 ## ReviewGPT outcomes
 
 The owner waived the plan review on 2026-11-29 after both browser lanes were found signed out of ChatGPT.
+
+## Bug check (Codex c7, 2026-11-29)
+
+The owner asked for a thorough Codex bug check before merging. Outcomes:
+
+R23 port (PR #5485):
+- Fixed. A weekly change could name a factor missing from the headline rows, so `views.ts` threw a TypeError and the view crashed. This happened on R22 too, and R23's larger walking response made it likelier. The weekly line now reads only the factor's key and label.
+- Fixed. The changelog led with walking, but no wear producer is live, so no member gets that change yet. It also cited nuts, which never score (see below). The entry is now `age-habit-weights` and names only habits that count through member answers.
+- Fixed. `reference.py` checked the source version after writing. It now checks before writing anything.
+- Fixed. Two inaccurate lines in this plan.
+- Deferred to research. Olive oil, yogurt, nuts and sitting require `free_of_cvd_and_cancer`, but no question attests it, so these answers have never scored for members. The fix belongs in the research model (derive it from the serious-disease answer at scoring time), with the menopause question, in the vocabulary round R25.
+- Deferred to research (pre-existing, parity-bound): the week can disagree with the sum of its days because one new observation weighs one-fifth; a replaced watch continues the old series because non-Oura step rows carry no device identity; a stale confirmed-wear series can win over current unknown-wear data.
+
+Wear (`codex/age-wear`, e5ef052ed8): held, not merged. Blocking findings:
+- A positive provider revision makes routine Oura arrivals look like late corrections, so weekly walking change is always zero.
+- The occupied-hours qualifier key `localHourMask` is not a valid slug, so one Apple Watch stand hour aborts the whole Junction import batch.
+- The normal Junction pull flattens the watch identity, so occupied hours are never produced.
+- Hosted Oura members connect through Junction, whose activity response has no non-wear, so they never reach the new producer.
+- Partial Junction windows overwrite earlier hours of the same day.
+- Moving to generation 23 before the runtime publishes it makes You unavailable for members without a matching cache.
+- Also: manual corrections can become measured Oura data, late imports rewrite historical scores, partial replays erase confirmed wear, account and connection identity do not identify a ring, malformed durations can pair with stale values, and the engine accepts wear from a different revision.
+Workstream B needs a redesign around the Junction paths before it ships. The `.standHour` permission (murph-ios #822, merged 0c360f5c) is harmless without it: the existing importer keeps a daily stand-hours sum.
+

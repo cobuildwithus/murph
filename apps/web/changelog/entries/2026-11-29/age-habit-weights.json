@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-29",
+  "order": 100,
+  "item": {
+    "id": "age-habit-weights",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Habits like swimming and volunteering count for more in your age",
+    "summary": "Swimming, racquet sports, group activities, volunteering, naps and keeping your own teeth now carry more weight in your age estimate.",
+    "details": "Published studies link these habits to how long people live, but national survey data can't test them directly. They now count at the low end of what those studies found.",
+    "relevanceTags": ["health", "biological-age"],
+    "sourcePullRequests": [5485]
+  }
+}
