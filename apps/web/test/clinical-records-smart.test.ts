@@ -159,7 +159,7 @@ describe("Clinical Records SMART negotiation", () => {
         })).rejects.toMatchObject({ code: "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED" });
         expect(warn.mock.calls).toEqual([["Clinical token exchange rejected.", {
           eventCode: "clinical_token_exchange_rejected", providerStatus: 401, oauthError: expected,
-          timeToHeadersMs: 750,
+          authMethod: "public", timeToHeadersMs: 750,
         }]]);
       } finally {
         clock.mockRestore();
@@ -300,10 +300,42 @@ describe("persistent SMART access", () => {
   });
 
   it.each([400, 401, 429, 503])("classifies a refresh HTTP %s without exposing its body", async (status) => {
-    await expect(refreshSmartAccessToken({ auth: { method: "basic", clientId: "client", clientSecret: "secret" }, refreshToken: "refresh",
-      tokenEndpoint: "https://portal.example.test/token", grantedScopes: ["patient/Patient.r", "patient/Observation.s"],
-      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response("private provider response", { status })) }))
-      .rejects.toMatchObject({ retryable: status === 429 || status === 503 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(refreshSmartAccessToken({ auth: { method: "basic", clientId: "client", clientSecret: "secret" }, refreshToken: "refresh",
+        tokenEndpoint: "https://portal.example.test/token", grantedScopes: ["patient/Patient.r", "patient/Observation.s"],
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response("private provider response", { status })) }))
+        .rejects.toMatchObject({ retryable: status === 429 || status === 503 });
+      expect(warn.mock.calls).toEqual([["Clinical token refresh rejected.", {
+        eventCode: "clinical_token_refresh_rejected", providerStatus: status, oauthError: "other",
+        authMethod: "basic", timeToHeadersMs: expect.any(Number),
+      }]]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("names a signed client's OAuth rejection on refresh without logging provider text", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const clock = vi.spyOn(performance, "now").mockReturnValue(100);
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    try {
+      await expect(refreshSmartAccessToken({
+        auth: { method: "private_key_jwt", clientId: "client", key: privateKey, kid: "fixture-kid" }, refreshToken: "refresh",
+        tokenEndpoint: "https://portal.example.test/token", grantedScopes: ["patient/Patient.r"],
+        fetchImpl: async () => {
+          clock.mockReturnValue(13_100);
+          return Response.json({ error: "invalid_client", error_description: "private fixture" }, { status: 400 });
+        },
+      })).rejects.toMatchObject({ code: "CLINICAL_RECORD_SMART_REFRESH_REJECTED" });
+      expect(warn.mock.calls).toEqual([["Clinical token refresh rejected.", {
+        eventCode: "clinical_token_refresh_rejected", providerStatus: 400, oauthError: "invalid_client",
+        authMethod: "private_key_jwt", timeToHeadersMs: 13_000,
+      }]]);
+    } finally {
+      clock.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it("requires reconnecting when renewal narrows the patient grant", async () => {

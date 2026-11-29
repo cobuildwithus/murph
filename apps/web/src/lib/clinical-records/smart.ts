@@ -212,13 +212,8 @@ export async function exchangeSmartAuthorizationCode(input: {
   const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
     SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED");
   if (!response.ok) {
-    const timeToHeadersMs = Math.round(performance.now() - requestStartedAt);
-    const body = await readBoundedJson(response).catch(() => null);
-    const oauthError = body && typeof body === "object" ? Reflect.get(body, "error") : null;
-    console.warn("Clinical token exchange rejected.", {
-      eventCode: "clinical_token_exchange_rejected", providerStatus: response.status, oauthError: clinicalOAuthErrorName(oauthError),
-      timeToHeadersMs,
-    });
+    await warnTokenRejection("Clinical token exchange rejected.", "clinical_token_exchange_rejected",
+      response, input.auth, requestStartedAt);
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_EXCHANGE_FAILED", "The provider did not complete authorization.");
   }
   const body = requireRecord(await readBoundedJson(response), "SMART token response");
@@ -258,13 +253,18 @@ export async function refreshSmartAccessToken(input: {
     grant_type: "refresh_token", refresh_token: input.refreshToken,
     ...(input.sendGrantedScopes && { scope: input.grantedScopes.join(" ") }),
   });
+  const requestStartedAt = performance.now();
   const response = await fetchWithTimeout(input.fetchImpl ?? fetch, new URL(input.tokenEndpoint), request,
     SMART_TOKEN_TIMEOUT_MS, "CLINICAL_RECORD_SMART_REFRESH_FAILED");
-  if (!response.ok) throw clinicalRecordsError({
-    code: response.status === 429 || response.status >= 500 ? "CLINICAL_RECORD_SMART_REFRESH_TEMPORARILY_UNAVAILABLE" : "CLINICAL_RECORD_SMART_REFRESH_REJECTED",
-    httpStatus: 503, retryable: response.status === 429 || response.status >= 500,
-    message: "The provider could not renew medical-record access.",
-  });
+  if (!response.ok) {
+    await warnTokenRejection("Clinical token refresh rejected.", "clinical_token_refresh_rejected",
+      response, input.auth, requestStartedAt);
+    throw clinicalRecordsError({
+      code: response.status === 429 || response.status >= 500 ? "CLINICAL_RECORD_SMART_REFRESH_TEMPORARILY_UNAVAILABLE" : "CLINICAL_RECORD_SMART_REFRESH_REJECTED",
+      httpStatus: 503, retryable: response.status === 429 || response.status >= 500,
+      message: "The provider could not renew medical-record access.",
+    });
+  }
   const body = requireRecord(await readBoundedJson(response), "SMART refresh response");
   if (requireBoundedString(body.token_type, "SMART token type", 40).toLowerCase() !== "bearer") {
     throw providerUnavailable("CLINICAL_RECORD_SMART_TOKEN_INVALID", "The provider returned an unsupported token type.");
@@ -284,6 +284,18 @@ export async function refreshSmartAccessToken(input: {
     refreshToken: body.refresh_token === undefined ? input.refreshToken : requireBoundedString(body.refresh_token, "SMART refresh token", 65_536),
     expiresInSeconds, grantedScopes, ...(patientId ? { patientId } : {}),
   };
+}
+
+// A signed client that a portal cannot verify fails slowly when the portal times out fetching our key set.
+async function warnTokenRejection(message: string, eventCode: string, response: Response,
+  auth: EpicClientAuth, requestStartedAt: number) {
+  const timeToHeadersMs = Math.round(performance.now() - requestStartedAt);
+  const body = await readBoundedJson(response).catch(() => null);
+  const oauthError = body && typeof body === "object" ? Reflect.get(body, "error") : null;
+  console.warn(message, {
+    eventCode, providerStatus: response.status, oauthError: clinicalOAuthErrorName(oauthError),
+    authMethod: auth.method, timeToHeadersMs,
+  });
 }
 
 async function fetchWithTimeout(
