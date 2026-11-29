@@ -15,7 +15,7 @@ function publishedRange(key: string, age: number) {
   return Math.log(Math.max(...ratios) / Math.min(...ratios)) * shrinkage;
 }
 
-export function offerings(input: YouInputs, rows: Rows, age?: number): Tile[] {
+export function offerings(input: YouInputs, rows: Rows, state: YouView["state"], age?: number): Tile[] {
   const profile = input.evidence.profile;
   const tiles: Tile[] = [];
   if (!restrictions(profile).restricted && !["gait", "knee", ...model.overlap.priority_groups.function].some(key => rows[key])) {
@@ -46,6 +46,7 @@ export function offerings(input: YouInputs, rows: Rows, age?: number): Tile[] {
     add("foodWeek", "food", "Food", (capped * years * model.feeds.food_proxy_quality) ** 2);
   }
   for (const { tile } of ranked.sort((a, b) => b.potential - a.potential).slice(0, 4 - tiles.length)) {
+    if (tile.action === "foodWeek" && state !== "ready") continue;
     tiles.push({ ...tile, primary: tiles.length === 0 });
   }
   return tiles;

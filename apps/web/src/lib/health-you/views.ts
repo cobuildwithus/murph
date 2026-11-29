@@ -462,7 +462,7 @@ export function buildViews(input: YouInputs): Bundle {
   Object.assign(you, headlineState(input, current, pause));
   you.factors = factors;
   if (current || pause === "age")
-    you.notCounted = offerings(input, rows, current?.age);
+    you.notCounted = offerings(input, rows, you.state, current?.age);
   you.thisWeek = ownTargets(input);
   you.questions = nextQuestion(input, rows, false, you.state === "paused");
   let age: Bundle["age"] = null,

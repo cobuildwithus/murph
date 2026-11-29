@@ -51,13 +51,6 @@
       "icon": "steps",
       "action": "connectWearable",
       "primary": false
-    },
-    {
-      "key": "food",
-      "label": "Food",
-      "icon": "food",
-      "action": "foodWeek",
-      "primary": false
     }
   ],
   "questions": [

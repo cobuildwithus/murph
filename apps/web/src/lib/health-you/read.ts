@@ -30,7 +30,7 @@ import { observeAgeSetup } from "./notice-state";
 import { readThisWeek } from "./this-week";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
-export const YOU_SCHEMA_VERSION = 8;
+export const YOU_SCHEMA_VERSION = 9;
 type ReadKind = "you" | "age" | "week" | "sleep" | "fitness" | "blood" | "marker";
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;

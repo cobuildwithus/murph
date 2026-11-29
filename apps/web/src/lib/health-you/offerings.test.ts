@@ -18,7 +18,8 @@ it.each([18, 30, 51, 75, 86])("places the Combine first at age %i, including whe
     expect(you.state).toBe("paused");
     expect(you.notCounted).toHaveLength(1);
   } else {
-    expect(you.notCounted).toHaveLength(4);
+    expect(you.state).toBe("building");
+    expect(you.notCounted.map(tile => tile.action)).toEqual(["combine", "bloodWork", "connectWearable"]);
   }
 });
 
@@ -26,16 +27,19 @@ it("keeps restricted members and already represented function measures out of th
   const row: Contribution = { value: 8, unit: "points", years: 0, quality: 1, percentile: null,
     target: null, grade: "B", reference: "", source: "", target_source: "" };
   for (const key of ["grip", "gait", "gait_speed", "knee", "balance", "floor_rise"]) {
-    expect(offerings(input, { [key]: row }, 30).map(t => t.action)).not.toContain("combine");
+    expect(offerings(input, { [key]: row }, "ready", 30).map(t => t.action)).not.toContain("combine");
   }
   const restricted = { ...input, evidence: { profile: { ...input.evidence.profile, exercise_restriction: true } } };
-  expect(offerings(restricted, {}, 30)[0]).toMatchObject({ action: "bloodWork", primary: true });
-  expect(offerings(restricted, {}, 30).map(t => t.action)).not.toContain("combine");
+  expect(offerings(restricted, {}, "ready", 30)[0]).toMatchObject({ action: "bloodWork", primary: true });
+  expect(offerings(restricted, {}, "ready", 30).map(t => t.action)).not.toContain("combine");
   const paused = buildViews({ ...input, evidence: { profile: { sex: "female", age: 30, pregnant: true } } });
   expect(paused.you.notCounted).toEqual([]);
 });
 
-it("reserves the remaining slots in potential order when a lab report is present", () => {
-  const tiles = offerings({ ...input, hasRecentLabReport: true }, {}, 30);
-  expect(tiles.map(t => t.action)).toEqual(["combine", "connectWearable", "foodWeek", "addBloodPressure"]);
+it("shows Food only for a ready age and keeps the other selected actions in order", () => {
+  const withReport = { ...input, hasRecentLabReport: true };
+  const building = offerings(withReport, {}, "building", 30);
+  const ready = offerings(withReport, {}, "ready", 30);
+  expect(building.map(t => t.action)).toEqual(["combine", "connectWearable", "addBloodPressure"]);
+  expect(ready.map(t => t.action)).toEqual(["combine", "connectWearable", "foodWeek", "addBloodPressure"]);
 });

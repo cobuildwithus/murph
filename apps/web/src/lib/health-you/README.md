@@ -40,7 +40,7 @@ The age comparison for RDW, MCV, lymphocyte percentage, platelets and total bloo
 
 Unsupported profiles pause. A reference-only profile, an out-of-range equivalent age, an ambiguous eligibility year, or a single proxy or published factor without independent corroboration yields a building headline. Factors use member-facing units. Goals appear for measurements with an actionable aim. Directional norms show Top N% only from the favorable 60th percentile. Combine results include completed and skipped station counts and need three completed stations before displaying an age effect.
 
-The Combine takes the primary action when the profile permits exercise and its function measures are missing. Age alone can pause the headline while leaving the Combine available. Remaining actions rank by potential. Blood work requires a missing report across the last 365 days, including the cutoff day. The report must be released by the local evaluation date. An unscored analyte still counts.
+The Combine takes the primary action when the profile permits exercise and its function measures are missing. Age alone can pause the headline while leaving the Combine available. Remaining actions rank by potential. The Food check-in appears only once the age estimate is ready. Blood work requires a missing report across the last 365 days, including the cutoff day. The report must be released by the local evaluation date. An unscored analyte still counts.
 
 A completed station always shows its measurement. Only stations with applicable reference norms enter the session rank. Three completed stations can yield an age effect when the existing scorer can compare the before and after estimates using a qualifying floor-rise or balance result.
 

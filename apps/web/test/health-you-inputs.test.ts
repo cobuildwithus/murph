@@ -111,6 +111,7 @@ describe("dated private replica projections", () => {
     });
     expect(input.availability).toMatchObject({ sleep: "counted", bedtime: "unavailable", pulse: "counted" });
     expect(views.you.state).toBe("ready");
+    expect(views.you.notCounted.map(tile => tile.action)).toContain("foodWeek");
     expect(views.you.age?.real).toBe(49.7);
     expect(views.age?.history.every((p) => p.date >= offset(today, -14) && p.date <= today)).toBe(true);
     expect(views.week?.days).toHaveLength(7);
@@ -805,7 +806,7 @@ describe("private age views", () => {
       week: { daysAged: 7, partial: true, basis: "referenceOnly" },
     });
     expect(views.week).toMatchObject({ daysAged: 7, helped: [], cost: [] });
-    expect(views.you.notCounted.map(tile => tile.action)).toEqual(["combine", "bloodWork", "connectWearable", "foodWeek"]);
+    expect(views.you.notCounted.map(tile => tile.action)).toEqual(["combine", "bloodWork", "connectWearable"]);
     expect(views.you.notCounted.filter(tile => tile.primary)).toEqual([views.you.notCounted[0]]);
   });
   it("keeps a connected device out of the action list even with just one context-only sample", () => {
