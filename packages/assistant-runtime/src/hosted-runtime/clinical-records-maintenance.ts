@@ -74,7 +74,7 @@ type ClinicalRecordsVaultModule = {
 export interface HostedClinicalRecordsSyncMetrics {
   counts: HostedClinicalRecordsOutcomeCounts;
   outcome: HostedClinicalRecordsRecordOutcomeRequest | null;
-  status: "completed" | "failed" | "partial" | "unavailable";
+  status: "completed" | "failed" | "partial" | "unavailable" | "yielded";
 }
 
 export async function runHostedClinicalRecordsSyncWakeLane(input: {
@@ -95,6 +95,13 @@ export async function runHostedClinicalRecordsSyncWakeLane(input: {
       ...input,
       signal: cancellation.signal,
     });
+  } catch (error) {
+    // Every page's cursor is saved before the next read, so a yield or a
+    // workspace pause resumes where it stopped and is not a failed attempt.
+    if (cancellation.readReason() !== null || isClinicalRecordsPreemption(error)) {
+      return { counts: emptyCounts(), outcome: null, status: "yielded" };
+    }
+    throw error;
   } finally {
     cancellation.dispose();
   }
@@ -683,6 +690,11 @@ function assertRunMatchesWake(
       "Hosted clinical records run does not match its mailbox pointer.",
     );
   }
+}
+
+function isClinicalRecordsPreemption(error: unknown): boolean {
+  return error instanceof HostedClinicalRecordsRuntimeError
+    && error.code === "CLINICAL_RECORDS_FOREGROUND_PREEMPTED";
 }
 
 function throwIfPreempted(input: {

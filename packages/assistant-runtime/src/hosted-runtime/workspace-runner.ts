@@ -488,7 +488,7 @@ export interface HostedWorkspaceRunnerInput {
   runtimeWakeSignal?: RuntimeWakeSignal | null;
   shouldYieldDeviceImportPreparation?: (() => boolean) | null;
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
-  /** Clinical apply's own receipt-capacity yield; other background owners keep the one above. */
+  /** The clinical apply and retrieval receipt-capacity yield; other background owners keep the one above. */
   shouldYieldClinicalApply?: (() => boolean) | null;
   backgroundMaintenanceYieldReason?: HostedBackgroundMaintenanceYieldReason;
   signal?: AbortSignal | null;

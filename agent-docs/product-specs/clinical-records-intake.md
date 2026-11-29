@@ -637,6 +637,9 @@ the logical page. Normal foreground preemption does not replay completed pages:
 vault-usecases atomically records each accepted page and the next unfinished
 cursor in one private, portable `.runtime/operations/clinical-records/**`
 checkpoint before yielding, and removes it after terminal import or rejection.
+A yield or workspace pause leaves retrieval due at once instead of counting as
+a failed attempt. Retrieval shares clinical enrichment's receipt-capacity budget,
+so enrichment writes cannot hold it past a one-time access token's lifetime.
 The checkpoint is non-canonical; full snapshot validation still happens before
 any final raw page or manifest is persisted. Every connection start requests
 `offline_access` where a confidential client is configured for the portal and
@@ -937,7 +940,11 @@ Set that organization's production download to Other, then JSON Web Key Set, and
 paste the published production set. Epic allows up to 12 hours for activation
 unless the organization runs an ad-hoc client sync. Since 2026-11-29 these Epic
 organizations use a pasted set: Piedmont Healthcare (1157), AdvantageCare
-Physicians (1108), Prime Healthcare (611) and ECU Health (986). Rotation must
+Physicians (1108), Prime Healthcare (611), ECU Health (986), Ann & Robert H.
+Lurie Children's Hospital of Chicago (901), TMC Health (2064), Lexington Health
+(1283), Eskenazi Health (488), Montefiore Health System (947) and CommonSpirit
+Health National (700). The last six answered `invalid_client` quickly to a
+signed assertion from the real key without fetching our set. Rotation must
 update every pasted set as well as the published file.
 
 Until the public ID is pinned, Web treats the active ID as public. Staging a distinct asymmetric ID leaves existing public and Basic starts available. Switching the selector before setting either pin looks identical to changing the legacy public ID. Web derives the signing kid from the one matching RSA public key in that environment’s committed set. Signing material belongs in hosted secrets. The local proof reads the sandbox PEM by path.

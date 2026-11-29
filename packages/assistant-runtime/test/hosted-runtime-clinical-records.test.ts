@@ -232,7 +232,7 @@ describe("hosted clinical records maintenance", () => {
     const port = createPort({ readRun: async () => ({ status: "ready", run: queryRun }) });
     let shouldYield = false;
     const importSnapshot = successfulImport(async () => { shouldYield = true; });
-    await expect(run(port, importSnapshot, () => shouldYield)).rejects.toMatchObject({ code: "CLINICAL_RECORDS_FOREGROUND_PREEMPTED" });
+    await expect(run(port, importSnapshot, () => shouldYield)).resolves.toMatchObject({ status: "yielded", outcome: null });
     expect(await checkpoint()).toMatchObject({ checkpoint: { batchIndex: 1, pages: [], importedCounts: { createdCount: 1 }, currentResourceIndex: 1 } });
     const completed = await run(port, importSnapshot);
     expect(importSnapshot).toHaveBeenCalledTimes(2);
@@ -334,7 +334,7 @@ describe("hosted clinical records maintenance", () => {
     expect(pages.every((page) => Buffer.byteLength(page) < CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES)).toBe(true);
     const port = createPort({ fetchPage: pageSequence(pages) });
     const importSnapshot = successfulImport();
-    await expect(run(port, importSnapshot, () => importSnapshot.mock.calls.length === 4)).rejects.toMatchObject({ code: "CLINICAL_RECORDS_FOREGROUND_PREEMPTED" });
+    await expect(run(port, importSnapshot, () => importSnapshot.mock.calls.length === 4)).resolves.toMatchObject({ status: "yielded", outcome: null });
     expect(await checkpoint()).toMatchObject({ checkpoint: { batchIndex: 4, pages: [], importedCounts: { createdCount: 4 } } });
     const result = await run(port, importSnapshot);
     expect(port.fetchPage).toHaveBeenCalledTimes(9);
@@ -368,7 +368,7 @@ describe("hosted clinical records maintenance", () => {
 
   it("preempts before reading without consuming the mailbox work", async () => {
     const port = createPort();
-    await expect(run(port, successfulImport(), () => true)).rejects.toMatchObject({ code: "CLINICAL_RECORDS_FOREGROUND_PREEMPTED" });
+    await expect(run(port, successfulImport(), () => true)).resolves.toMatchObject({ status: "yielded", outcome: null });
     expect(port.readRun).not.toHaveBeenCalled();
   });
 
@@ -383,7 +383,7 @@ describe("hosted clinical records maintenance", () => {
     const pending = run(port, importSnapshot, () => shouldYield);
     await vi.waitFor(() => expect(blocked).toHaveBeenCalledOnce());
     shouldYield = true;
-    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await expect(pending).resolves.toMatchObject({ status: "yielded", outcome: null });
     expect(port.recordOutcome).not.toHaveBeenCalled();
   });
 
@@ -391,7 +391,7 @@ describe("hosted clinical records maintenance", () => {
     const controller = new AbortController();
     const port = createPort();
     const importSnapshot = successfulImport(async () => { controller.abort(new DOMException("Foreground work arrived", "AbortError")); });
-    await expect(runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, importSnapshot, signal: controller.signal, vaultRoot, wake: WAKE })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, importSnapshot, signal: controller.signal, vaultRoot, wake: WAKE })).resolves.toMatchObject({ status: "yielded", outcome: null });
     expect(await checkpoint()).toMatchObject({ checkpoint: { pages: [], importedCounts: { createdCount: 1 }, batchIndex: 1 } });
     expect(await run(port, importSnapshot)).toMatchObject({ status: "completed", counts: { createdCount: 1 } });
     expect(port.fetchPage).toHaveBeenCalledOnce();
@@ -514,7 +514,7 @@ describe("hosted clinical records maintenance", () => {
     });
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const importSnapshot = vi.fn(importClinicalFhirSnapshot);
-    await expect(run(port, importSnapshot, () => shouldYield)).rejects.toMatchObject({ code: "CLINICAL_RECORDS_FOREGROUND_PREEMPTED" });
+    await expect(run(port, importSnapshot, () => shouldYield)).resolves.toMatchObject({ status: "yielded", outcome: null });
     expect(await checkpoint()).toMatchObject({ checkpoint: { pendingDocuments: [], attachments: expect.any(Array) } });
     expect(importSnapshot).not.toHaveBeenCalled();
     expect(await run(port, importSnapshot)).toMatchObject({ status: "completed" });

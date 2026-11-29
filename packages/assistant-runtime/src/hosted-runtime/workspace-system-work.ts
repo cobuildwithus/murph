@@ -107,8 +107,11 @@ export function createHostedWorkspaceSystemWork(input: {
         : {}),
     }, !paused);
   };
-  // Clinical apply yields at its own receipt-capacity budget; every other route keeps the shared one.
-  const yieldsFor = (routeAction: HostedSystemMailboxRouteAction) => routeAction === "apply-clinical-enrichment"
+  // Clinical apply and retrieval share the clinical receipt-capacity budget, so
+  // enrichment writes cannot hold retrieval past its access token's lifetime.
+  // Every other route keeps the shared one.
+  const yieldsFor = (routeAction: HostedSystemMailboxRouteAction) =>
+    routeAction === "apply-clinical-enrichment" || routeAction === "run-clinical-records-sync"
     ? input.runnerInput.shouldYieldClinicalApply ?? input.runnerInput.shouldYieldBackgroundMaintenance
     : input.runnerInput.shouldYieldBackgroundMaintenance;
   const kick = (

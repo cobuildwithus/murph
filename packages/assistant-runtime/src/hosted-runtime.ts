@@ -2133,7 +2133,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     const canonicalWriteReceiptLogBlocksBackgroundMaintenance = (): boolean =>
       pendingCanonicalReceiptCount
         >= HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_YIELD_THRESHOLD;
-    // Clinical apply alone admits writes past the first compaction boundary.
+    // Clinical apply and retrieval alone admit writes past the first compaction boundary.
     const clinicalReceiptCapacityExhausted = (): boolean =>
       hostedCanonicalWriteReceiptLogBlocksBackgroundWrites({
         entryCount: pendingCanonicalReceiptCount,
