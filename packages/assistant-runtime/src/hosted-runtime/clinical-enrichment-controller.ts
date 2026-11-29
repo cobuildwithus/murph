@@ -43,8 +43,11 @@ export interface HostedClinicalEnrichmentController {
    */
   pauseAndRequeue(): Promise<void>;
   resume(): void;
-  /** Resolves once planning in progress settles; a release decision waits for it. */
-  settlePlanning(): Promise<void>;
+  /**
+   * Resolves once planning in progress settles; a release decision waits for it.
+   * `settled` ends the wait early once the decision no longer depends on it.
+   */
+  settlePlanning(settled?: () => boolean): Promise<void>;
   /** True while paused at a checkpoint with owned, requested or durably due work that keeps progressing. */
   canContinueAfterCheckpoint(durableWorkDue: boolean): boolean;
   /** After a published checkpoint, resume that work instead of leaving it to a restored successor. */
@@ -187,8 +190,8 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
       if (failure) throw failure.error;
     },
     resume,
-    async settlePlanning() {
-      while (planning) await planning;
+    async settlePlanning(settled = () => false) {
+      while (planning && !settled()) await planning;
     },
     canContinueAfterCheckpoint,
     continueAfterCheckpoint(durableWorkDue) {
