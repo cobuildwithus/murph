@@ -26,6 +26,7 @@ import { MODEL_VERSION } from "./engine";
 import { readYouInputs } from "./inputs";
 import { gameProofs, habitEvidence } from "./game-habits";
 import { buildViews, emptyYou } from "./views";
+import { observeAgeSetup } from "./notice-state";
 import { readThisWeek } from "./this-week";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
@@ -98,16 +99,36 @@ function unavailable() {
     message: "Your health view could not load. Try again.",
   });
 }
+async function readObservedCache(
+  memberId: string,
+  clock: Date,
+  signal: AbortSignal,
+  checkAuthority: (tx: Prisma.TransactionClient) => Promise<void>,
+  ageSetup: boolean,
+) {
+  const db = getPrisma();
+  const observed = await db.healthYouCache.findUnique({ where: { memberId } });
+  const cached = observed ? await open(observed, signal) : null;
+  if (ageSetup && !await db.healthAgeNotice.findUnique({ where: { memberId }, select: { memberId: true } })) {
+    await db.$transaction(async tx => {
+      await checkAuthority(tx);
+      await observeAgeSetup(tx, memberId, cached?.views.you.state === "ready", clock);
+    });
+  }
+  return { observed, cached };
+}
+
 async function computed(
   member: { id: string; createdAt: Date },
   clock: Date,
   signal: AbortSignal,
   checkAuthority: (tx: Prisma.TransactionClient) => Promise<void>,
   refreshOwner = false,
+  ageSetup = false,
 ) {
   const db = getPrisma(),
     memberId = member.id;
-  const observed = await db.healthYouCache.findUnique({ where: { memberId } });
+  const { observed, cached } = await readObservedCache(memberId, clock, signal, checkAuthority, ageSetup);
   const workspace = await readHostedBrowserVaultReplicaState({ userId: memberId });
   const ref = parseHostedBrowserVaultReplicaRef(
     workspace?.browserVaultReplicaRef ?? null,
@@ -118,7 +139,6 @@ async function computed(
   if (!fresh && refreshOwner) scheduleBrowserVaultRefresh(memberId);
   if (!ref) throw unavailable();
   const proofs = await gameProofs(db, memberId, clock);
-  const cached = observed ? await open(observed, signal) : null;
   if (
     cached &&
     observed?.dependency ===
@@ -222,7 +242,7 @@ export async function readPrivateYou(
       };
       let result: Awaited<ReturnType<typeof computed>>;
       try {
-        result = await computed(auth.member, clock, signal, (tx) => authority(auth, tx), true);
+        result = await computed(auth.member, clock, signal, (tx) => authority(auth, tx), true, kind === "you");
       } catch (error) {
         if (
           isHostedOnboardingError(error) &&
@@ -267,6 +287,10 @@ export async function readPrivateYou(
 
 /** Profile callers authorize the audience and the selector. The owner still needs vault authority. */
 export async function readYouAgeForPin(memberId: string) {
+  return readDisplayableAge(memberId, AbortSignal.timeout(12000));
+}
+
+export async function readDisplayableAge(memberId: string, signal: AbortSignal) {
   if (!isHealthYouEnabled(memberId)) return null;
   const db = getPrisma();
   const check = (tx: Prisma.TransactionClient) => assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
@@ -281,7 +305,7 @@ export async function readYouAgeForPin(memberId: string) {
         const { views, revision, timeZone, stale } = await computed(
           member,
           new Date(),
-          AbortSignal.timeout(12000),
+          signal,
           check,
         );
         const age = views.you.age;

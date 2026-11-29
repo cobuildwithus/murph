@@ -2226,7 +2226,9 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     }
   });
 
-  test.each(["group join", "health win", "health win link fallback"])("blocked system mailbox mode delivers one exact %s while a generic notification and a records review wait for allowance", async (kind) => {
+  test.each(["group join", "age ready", "age ready overnight", "health win", "health win link fallback"])("blocked system mailbox mode delivers one exact %s while a generic notification and a records review wait for allowance", async (kind) => {
+    const ageReady = kind.startsWith("age ready");
+    const overnight = kind === "age ready overnight";
     const healthWin = kind.startsWith("health win");
     const linkFallback = kind === "health win link fallback";
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
@@ -2236,11 +2238,11 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     const winLink = `https://www.withmurph.ai/wins/${"a".repeat(43)}`;
     const exactText = healthWin
       ? `${winQuestion}\n${winLink}`
-      : "You are now part of the synthetic group.";
+      : ageReady ? "Your estimate is ready in Health." : "You are now part of the synthetic group.";
     const deliveryBodies: unknown[] = [];
     const exactDeliveryKey = healthWin
       ? `health-win:v1:${TEST_USER_ID}:${TEST_NOW.slice(0, 10)}`
-      : "group-join:membership_blocked_exact";
+      : ageReady ? `health-age-ready:v1:${TEST_USER_ID}` : "group-join:membership_blocked_exact";
     const exactDedupeKey = `assistant.notification.requested:${exactDeliveryKey}`;
     const genericDeliveryKey = "generic:blocked_after_group_join";
     const genericDedupeKey =
@@ -2304,6 +2306,9 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           deliveryDispatchMode: "queue-only",
           deliveryDedupeToken: input.deliveryKey,
           deliveryIdempotencyKey: input.deliveryKey,
+          ...(ageReady && input.deliveryKey === exactDeliveryKey ? {
+            externalThreadRouteAuthority: { channel: "linq" as const, containerMemberId: TEST_USER_ID, threadId: "linq_private_group_join_thread" },
+          } : {}),
           instructions: "Send the exact private confirmation text.",
           responsePolicy: {
             kind: "require_send_exact_text",
@@ -2313,7 +2318,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
             actorId: null,
             channel: "linq",
             delivery: {
-              kind: "thread",
+              kind: ageReady && input.deliveryKey === exactDeliveryKey ? "explicit" : "thread",
               target: "linq_private_group_join_thread",
             },
             identityId: "hbidx:phone:v1:group-join-test",
@@ -2349,7 +2354,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       mocks.prepareHostedCodexAssistantProcess.mockClear();
       mocks.prepareHostedCodexRuntimeEnvironment.mockClear();
       mocks.runAssistantAutomationPass.mockClear();
-      await initializeVault({ createdAt: TEST_NOW, vaultRoot });
+      await initializeVault({ createdAt: TEST_NOW, vaultRoot, ...(ageReady ? { timezone: overnight ? "UTC" : "Pacific/Honolulu" } : {}) });
       await enqueueHostedSystemMailboxItem({
         item: buildResolvedNotificationItem(exactItem),
         vaultRoot,
@@ -2442,6 +2447,10 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
             }),
             clinicalRecordsPort: { readNotification, readRun: vi.fn(), fetchPage: vi.fn(), recordOutcome: vi.fn() },
             effectsPort: {
+              async assertExternalThreadRouteAuthority(authority) {
+                expect(authority).toEqual({ channel: "linq", containerMemberId: TEST_USER_ID, threadId: "linq_private_group_join_thread" });
+                return { threadIsDirect: true };
+              },
               async assertLinqRecentInboundEngagement(request) {
                 assert.equal(request.target, "linq_private_group_join_thread");
                 if (healthWin && !request.authorityCheckOnly) {
@@ -2481,6 +2490,12 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
 
       const pendingAfter = await readHostedSystemMailboxState(vaultRoot);
       const outboxAfter = await listAssistantOutboxIntents(vaultRoot);
+      if (overnight) {
+        expect(deliveryBodies).toEqual([]);
+        expect(outboxAfter).toMatchObject([{ deliveryIdempotencyKey: exactDeliveryKey,
+          nextAttemptAt: "2026-04-27T09:00:00.000Z" }]);
+        return;
+      }
       expect(deliveryBodies, JSON.stringify({
         events,
         outbox: outboxAfter.map((intent) => ({

@@ -189,6 +189,10 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "A hide cascades when either member leaves.",
   },
   {
+    slug: "prisma.health_age_notice", label: "Age readiness text", deletion: "live-delete",
+    note: "Deleting the member cascades the one-time notification schedule. It contains no estimate.",
+  },
+  {
     slug: "prisma.health_you_cache",
     label: "Private You view cache",
     deletion: "live-delete",

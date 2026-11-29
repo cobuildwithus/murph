@@ -1,3 +1,8 @@
+import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/browser-vault";
+import { readYouInputs } from "../src/lib/health-you/inputs";
+import { readPrivateYou } from "../src/lib/health-you/read";
+import { scheduleBrowserVaultRefresh } from "../src/lib/browser-vault/session-handler";
+import { drainAgeTexts } from "../src/lib/health-you/notice-job";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { serializeHostedNativeSessionToken } from "../src/lib/better-auth/transport";
@@ -19,6 +24,8 @@ import { getPrisma } from "../src/lib/prisma";
 import { issueHostedAppSession } from "./support/hosted-auth-session";
 import { localRosterCrypto, rosterPhoneIdentity, syntheticPhone } from "./support/roster-postgres";
 
+vi.mock("../src/lib/health-you/inputs", () => ({ readYouInputs: vi.fn() }));
+vi.mock("../src/lib/browser-vault/session-handler", () => ({ scheduleBrowserVaultRefresh: vi.fn() }));
 vi.mock("../src/lib/health-wins/inputs", () => ({ readHealthWinInputs: vi.fn() }));
 vi.mock("../src/lib/hosted-orchestration/signal-runtime", () => ({ signalHostedMailboxAppendRuntime: vi.fn() }));
 
@@ -78,10 +85,97 @@ async function seedMember() {
 
 describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
   afterEach(async () => {
+    vi.clearAllMocks();
     vi.useRealTimers();
     await db.hostedLinqChatHealth.deleteMany({ where: { linqChatLookupKey: createHostedLinqChatLookupKey(threadId)! } });
     await db.hostedMember.deleteMany({ where: { id: memberId } });
     vi.unstubAllEnvs();
+  });
+
+  it.each(["missing", "read error"])("retires a fourteen-day notice without a wake when the final replica read yields %s", async (outcome) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const enrolledAt = new Date("2032-06-01T12:00:00Z");
+    vi.setSystemTime(enrolledAt);
+    await seedMember();
+    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
+    await db.healthAgeNotice.create({ data: { memberId, enrolledAt, nextCheckAt: enrolledAt } });
+    const sweep = () => drainAgeTexts(readOptions.signal);
+    const nextCheck = async () => (await db.healthAgeNotice.findUniqueOrThrow({ where: { memberId } })).nextCheckAt;
+
+    expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: 0 });
+    expect(await nextCheck()).toEqual(new Date("2032-06-01T12:05:00Z"));
+    vi.setSystemTime(new Date("2032-06-02T12:00:00Z"));
+    await sweep();
+    expect(await nextCheck()).toEqual(new Date("2032-06-02T13:00:00Z"));
+    vi.setSystemTime(new Date("2032-06-15T11:50:00Z"));
+    await sweep();
+    expect(await nextCheck()).toEqual(new Date("2032-06-15T12:00:00Z"));
+    vi.setSystemTime(new Date("2032-06-15T12:00:00Z"));
+    if (outcome === "read error") {
+      vi.spyOn(db.hostedWorkspace, "findUnique").mockRejectedValueOnce(new Error("Synthetic replica read failure"));
+    }
+    expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: outcome === "read error" ? 1 : 0 });
+    expect(await nextCheck()).toBeNull();
+    expect(await sweep()).toEqual({ checked: 0, queued: 0, errors: 0 });
+    expect(scheduleBrowserVaultRefresh).not.toHaveBeenCalled();
+    expect(signalHostedMailboxAppendRuntime).not.toHaveBeenCalled();
+  });
+
+  it("queues one age text after setup closes, deferring through a quiet night and a blocked chat", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2032-08-10T23:45:00Z"));
+    const auth = await seedMember();
+    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
+    // The profile name in this fixture predates private-field sealing.
+    await db.gameProfile.delete({ where: { memberId } });
+    const sweep = () => drainAgeTexts(new AbortController().signal);
+    const publish = async (withLabs: boolean) => {
+      const date = new Date().toISOString().slice(0, 10);
+      const revision = (withLabs ? "f" : "a").repeat(64);
+      vi.mocked(readYouInputs).mockResolvedValue({ asOf: date, timeZone: "UTC", historyFrom: date,
+        sourceRevision: revision, hasRecentLabReport: withLabs, hasWearableData: false, availability: {}, markers: [],
+        evidence: { profile: { age: 46, age_as_of: date, sex: "male" },
+          labs: withLabs ? [{ marker: "rdw", date, value: 14, unit: "%" }] : [] } });
+      const ref = { schema: "murph.hosted-browser-vault-replica-ref.v1", replicaSchema: "murph.browser-vault-replica",
+        byteLength: 123, dataVersion: revision, generatedAt: new Date().toISOString(), generation: BROWSER_VAULT_REPLICA_CURRENT_GENERATION,
+        keyId: "synthetic-key", objectKey: "users/browser-vault-replicas/opaque/replica.json",
+        runtimeRootKeyId: "synthetic-root", sourceBundleHash: "c".repeat(64) };
+      await db.hostedWorkspace.upsert({ where: { userId: memberId }, create: { userId: memberId, browserVaultReplicaRef: ref },
+        update: { browserVaultReplicaRef: ref } });
+    };
+    await expect(readPrivateYou(auth, "you", readOptions.signal)).rejects.toMatchObject({ code: "HEALTH_YOU_UNAVAILABLE" });
+    // PostgreSQL uses its own clock for the enrollment default.
+    await db.healthAgeNotice.update({ where: { memberId }, data: { enrolledAt: new Date("2032-07-28T02:00:00Z") } });
+    await publish(false);
+    const view = await readPrivateYou(auth, "you", readOptions.signal);
+    expect(view).toMatchObject({ state: "building" });
+    await publish(true);
+    expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: 0 });
+    const state = () => db.healthAgeNotice.findUniqueOrThrow({ where: { memberId } });
+    expect((await state()).nextCheckAt).toEqual(new Date("2032-08-11T09:00:00Z"));
+    vi.setSystemTime(new Date("2032-08-11T09:03:00Z"));
+    await publish(true);
+    const where = { linqChatLookupKey: createHostedLinqChatLookupKey(threadId)! };
+    await db.hostedLinqChatHealth.update({ where, data: { providerStatus: "OPTED_OUT" } });
+    expect(await sweep()).toEqual({ checked: 1, queued: 0, errors: 0 });
+    await db.hostedLinqChatHealth.update({ where, data: { providerStatus: "healthy" } });
+    vi.setSystemTime(new Date("2032-08-11T10:04:00Z"));
+    await publish(true);
+    vi.mocked(signalHostedMailboxAppendRuntime).mockRejectedValueOnce(new Error("Synthetic handoff interruption"));
+    const results = await Promise.all([sweep(), sweep(), sweep()]);
+    expect(results.reduce((sum, result) => sum + result.queued, 0)).toBe(1);
+    expect((await state()).nextCheckAt).toBeNull();
+    const key = "health-age-ready:v1:" + memberId;
+    const wake = await readHostedMailboxWakeByDedupeKey({ userId: memberId, dedupeKey: "assistant.notification.requested:" + key, prisma: db });
+    const ready = await readPrivateYou(auth, "you", readOptions.signal);
+    if (!("age" in ready) || !ready.age) throw new Error("Expected a displayable age");
+    expect(wake).toMatchObject({ notification: { deliveryDedupeToken: key, deliveryIdempotencyKey: key,
+      externalThreadRouteAuthority: { channel: "linq", threadId }, responsePolicy: { kind: "require_send_exact_text",
+        text: `Your biological age estimate is ${ready.age.value.toFixed(1)}. You can see what went into it in Health.` } } });
+    expect(await sweep()).toEqual({ checked: 0, queued: 0, errors: 0 });
+    await db.healthAgeNotice.delete({ where: { memberId } });
+    await readPrivateYou(auth, "you", readOptions.signal);
+    expect((await state()).nextCheckAt).toBeNull(); // Already-ready legacy cache stays silent.
   });
 
   it("silently baselines, queues one fresh linked win, and rejects queued follow-ups after disablement, expiry or presentation", async () => {

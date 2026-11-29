@@ -1216,7 +1216,7 @@ export async function readProjectableWorkoutsDays(
   }));
 }
 
-async function readProjectableVaultTimeZone(
+export async function readProjectableVaultTimeZone(
   vaultRoot: string,
 ): Promise<string | null> {
   try {

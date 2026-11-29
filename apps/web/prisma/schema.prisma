@@ -757,6 +757,7 @@ model HostedMember {
   healthFeedHides                HealthFeedHide[]                @relation("HealthHideOwner")
   healthFeedHiddenBy             HealthFeedHide[]                @relation("HealthHideSubject")
   healthYouCache                 HealthYouCache?
+  healthAgeNotice                HealthAgeNotice?
   healthNotificationRead        HealthNotificationRead?
   healthWinSets                  HealthWinSet[]
   healthWinNudge                 HealthWinNudge?
@@ -3462,6 +3463,17 @@ model HealthYouCache {
   member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
 
   @@map("health_you_cache")
+}
+
+/// A null due time retires the member's one-time age notice.
+model HealthAgeNotice {
+  memberId    String       @id @map("member_id")
+  nextCheckAt DateTime?    @map("next_check_at") @db.Timestamptz(3)
+  enrolledAt  DateTime     @default(now()) @map("enrolled_at") @db.Timestamptz(3)
+  member      HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([nextCheckAt, memberId])
+  @@map("health_age_notice")
 }
 
 model HealthNotificationRead {

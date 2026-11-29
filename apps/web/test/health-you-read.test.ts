@@ -6,6 +6,7 @@ import { cachedAgeChange, dependencyKey, readPrivateYou } from "../src/lib/healt
 import { buildViews } from "../src/lib/health-you/views";
 const mocks = vi.hoisted(() => ({
   pointer: vi.fn(),
+  observe: vi.fn(),
   proofs: vi.fn(),
   refresh: vi.fn(),
   vault: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock("../src/lib/prisma", () => ({
   getPrisma: () => ({
     $transaction: (fn: (tx: object) => unknown) =>
       fn({ healthYouCache: { updateMany: async () => ({ count: 1 }) } }),
+    healthAgeNotice: { findUnique: async () => null },
     $queryRaw: mocks.pointer,
     healthYouCache: { findUnique: mocks.cache },
     gameProfile: { findUnique: async () => ({ timeZone: "UTC", firstNameEncrypted: "fixture" }) },
@@ -40,6 +42,7 @@ vi.mock("../src/lib/health-wins/crypto", () => ({
   sealHealthTexts: mocks.publish,
 }));
 vi.mock("../src/lib/health-you/inputs", () => ({ readYouInputs: mocks.inputs }));
+vi.mock("../src/lib/health-you/notice-state", () => ({ observeAgeSetup: mocks.observe }));
 vi.mock("../src/lib/health-you/this-week", () => ({ readThisWeek: mocks.extras }));
 vi.mock("../src/lib/hosted-onboarding/contact-privacy", () => ({
   createHostedOpaqueIdentifier: (_key: string, v: string) => v,
@@ -150,9 +153,10 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.extras).not.toHaveBeenCalled();
-    await readPrivateYou(auth, "you", signal);
-    expect(mocks.vault).toHaveBeenCalledTimes(4);
-    expect(mocks.session).toHaveBeenCalledTimes(4);
+    expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ state: "ready" });
+    expect(mocks.observe).toHaveBeenCalledWith(expect.anything(), memberId, true, now);
+    expect(mocks.vault).toHaveBeenCalledTimes(5);
+    expect(mocks.session).toHaveBeenCalledTimes(5);
     expect(mocks.extras).toHaveBeenCalledOnce();
   });
   it("recovers on retry after an owner read requests a missing, expired or older publication", async () => {

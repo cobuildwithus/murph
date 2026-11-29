@@ -9,6 +9,10 @@
   },
   "crons": [
     {
+      "path": "/api/internal/health/age-texts/cron",
+      "schedule": "*/5 * * * *"
+    },
+    {
       "path": "/api/internal/health/win-texts/cron",
       "schedule": "* * * * *"
     },

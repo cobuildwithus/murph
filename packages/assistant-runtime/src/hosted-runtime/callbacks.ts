@@ -1,3 +1,4 @@
+import { readProjectableVaultTimeZone } from "./vault-share-projection.ts";
 import { clinicalBlockDisposition, CLINICAL_TEXT_TRANSPORT_BLOCK, CLINICAL_REPLY_DEFERRED } from "@murphai/hosted-execution/clinical-records-boundary";
 import type { HostedWorkspaceArtifactMaterializer } from "./models.ts";
 import type { HostedWorkspaceState } from "@murphai/hosted-execution/runtime-control";
@@ -17,6 +18,8 @@ import {
 } from "@murphai/contracts";
 import {
   buildHostedExecutionSafeErrorDiagnostics,
+  HOSTED_AGE_READY_KEY_PREFIX,
+  nextAgeTextAttempt,
   createHostedExecutionPrivateAssistantAskCompletionDeliveryKey,
   createHostedExecutionReviewedAssistantAskCompletionDeliveryKey,
   emitHostedExecutionStructuredLog,
@@ -316,22 +319,9 @@ export async function collectHostedAssistantDeliverySideEffects(
       }
     }
 
-    if (
-      intent.status === "retryable"
-      && !intent.deliveryTransportIdempotent
-      && intent.lastError?.code === "ASSISTANT_DELIVERY_CONFIRMATION_PENDING"
-      && !hasHostedAssistantOutboxConfirmationRetryPath(intent)
-    ) {
-      continue;
-    }
-
-    if (
-      !sendingWakeAt
-      && !shouldDispatchAssistantOutboxIntent(intent, now)
-    ) {
-      continue;
-    }
-
+    if (awaitingProviderConfirmation(intent)) continue;
+    if (!sendingWakeAt && !shouldDispatchAssistantOutboxIntent(intent, now)) continue;
+    if (await deferQuietAgeText(intent, request.vaultRoot, now)) continue;
     candidates.push(intent);
   }
 
@@ -476,6 +466,28 @@ function buildHostedAssistantDeliveryEffects({
   }
 
   return effects;
+}
+
+function awaitingProviderConfirmation(intent: AssistantOutboxIntent): boolean {
+  return intent.status === "retryable"
+    && !intent.deliveryTransportIdempotent
+    && intent.lastError?.code === "ASSISTANT_DELIVERY_CONFIRMATION_PENDING"
+    && !hasHostedAssistantOutboxConfirmationRetryPath(intent);
+}
+
+async function deferQuietAgeText(intent: AssistantOutboxIntent, vault: string, now: Date) {
+  if (!intent.deliveryIdempotencyKey?.startsWith(HOSTED_AGE_READY_KEY_PREFIX)
+    || !hostedAssistantIntentOwesProviderSend(intent)) return false;
+  const later = nextAgeTextAttempt(now, await readProjectableVaultTimeZone(vault));
+  if (!later) return false;
+  await saveAssistantOutboxIntentIfUnchanged({
+    vault,
+    expectedDedupeKey: intent.dedupeKey,
+    expectedStatus: intent.status,
+    expectedUpdatedAt: intent.updatedAt,
+    intent: { ...intent, status: "retryable", nextAttemptAt: later.toISOString(), updatedAt: now.toISOString() },
+  });
+  return true;
 }
 
 function hostedAssistantIntentOwesProviderSend(intent: AssistantOutboxIntent): boolean {
@@ -2992,6 +3004,14 @@ function assertHostedBackgroundDeliveryNotYielded(input: {
   }
 }
 
+async function assertAgeTextWindow(key: string | null | undefined, vaultRoot: string | null | undefined) {
+  if (!key?.startsWith(HOSTED_AGE_READY_KEY_PREFIX)) return;
+  const zone = vaultRoot ? await readProjectableVaultTimeZone(vaultRoot) : null;
+  if (nextAgeTextAttempt(new Date(), zone)) throw markHostedDeliveryPreProviderRetryable(
+    new VaultCliError("AGE_TEXT_QUIET_HOURS", "Waiting for daytime delivery.", { retryable: true }),
+  );
+}
+
 async function assertHostedDeliveryCanEnterProvider(input: {
   assertLiveness?: () => Promise<void>;
   shouldYieldBackgroundDelivery?: (() => boolean) | null;
@@ -3856,11 +3876,14 @@ async function deliverHostedPreparedAssistantDelivery(input: {
                 "Hosted phone-call result Telegram delivery",
               )
             : input.providerFetch;
-          const providerFetch = privateCompletion || trackedPhoneCallResult
+          const ageText = mirrorState.intent?.deliveryIdempotencyKey?.startsWith(HOSTED_AGE_READY_KEY_PREFIX);
+          const checkProviderEntry = privateCompletion || trackedPhoneCallResult || ageText;
+          const providerFetch = checkProviderEntry
               ? createHostedProviderFetchBoundary({
                 assertProviderEntryLive: async () => {
                   try {
                     await assertHostedDeliveryCanEnterProvider(input);
+                    if (ageText) await assertAgeTextWindow(mirrorState.intent?.deliveryIdempotencyKey, input.vaultRoot);
                     if (privateCompletion) {
                       await assertHostedPrivateAssistantAskCompletionAtProviderEntry({
                         actualRoute: {
@@ -3913,7 +3936,7 @@ async function deliverHostedPreparedAssistantDelivery(input: {
             fetchImplementation: providerFetch,
             ...(input.signal ? { signal: input.signal } : {}),
           }, "Hosted assistant Telegram delivery");
-          if (!privateCompletion && !trackedPhoneCallResult) {
+          if (!checkProviderEntry) {
             providerDispatchEntered = true;
           }
           return sendTelegramMessage(request, {
@@ -5149,6 +5172,9 @@ function createHostedAssistantLinqSendDependency(input: {
       assertProviderEntryLive: async () => {
         try {
           await assertHostedDeliveryCanEnterProvider(input);
+          if (deliveryIdempotencyKey?.startsWith(HOSTED_AGE_READY_KEY_PREFIX)) {
+            await assertAgeTextWindow(deliveryIdempotencyKey, input.vaultRoot);
+          }
           await assertPrivateAssistantAskCompletionRoute({
             fromPhoneNumber,
             kind: providerTargetKind ?? "explicit",

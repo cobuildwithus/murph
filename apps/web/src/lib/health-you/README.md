@@ -56,6 +56,12 @@ The scorer orders timestamped lab draws by instant and combines cholesterol comp
 
 For the displayed age, a later out-of-range BMI or waist reading cannot displace an earlier usable reading within the existing window. Conflicting readings on the selected day still withhold the measurement. A cuff pair marked partial on either component cannot supply blood pressure. Where the scorer receives explicit cardiovascular history, the calcium and low-diastolic-pressure adjustments share the existing established-disease exclusions.
 
+## First age notification
+
+The first private You read enrolls the member. An existing ready cache is a silent baseline. Every five minutes, the age text cron checks a bounded batch against the published browser vault replicas. Each member is due every five minutes on the first day and hourly afterward. A check at or after fourteen days retires the notice if the estimate is still unavailable. Wearable and clinical imports and filed lab reports publish through their existing runtime paths, so polling can leave member containers asleep.
+
+A transaction rechecks access, direct routing and the current estimate, appends one encrypted exact-text mailbox item and retires the pending check. Delivery uses the existing private channel and its egress gates. Queueing and provider entry both require daytime, from 09:00 until 21:00 in the member's vault time zone.
+
 ## Reproduction
 
 Run `python3 -B apps/web/scripts/health-you/reference.py <R22-directory>` to import the frozen aggregates and all 1,071 invented research cases with history. The colocated parity suite compares complete outputs. The research Node verifier accepts an ES module exporting `fromRaw` from the same engine. Its strict comparison also checks unrounded projection and contribution intermediates for bit equality. The TypeScript suite allows up to 16 scaled machine epsilons for those fields across Python and JavaScript. Displayed ages, intervals, weekly days and every integer must match exactly. Run `pnpm exec tsx apps/web/scripts/health-you/views.ts` to regenerate the six synthetic main states and six companion details in `apps/web/test/fixtures/health-you/goldens/`.
