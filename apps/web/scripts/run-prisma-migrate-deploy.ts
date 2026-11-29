@@ -374,6 +374,12 @@ const healthProfileCoverExpansion = [
   ") NOT VALID",
 ].join(" ");
 
+// Every legacy position satisfies this widening. Keep the nonnegative check on writes.
+const workingOnPositionExpansion = [
+  "ALTER TABLE health_working_on DROP CONSTRAINT health_working_on_position_check,",
+  "ADD CONSTRAINT health_working_on_position_check CHECK (position >= 0) NOT VALID",
+].join(" ");
+
 const incompatiblePredeploySqlPatterns = [
   {
     label: "ADD CONSTRAINT CHECK",
@@ -580,6 +586,8 @@ export async function findHostedWebPrismaPredeployDestructiveMigrations(
     if (entry.name === "20261102230000_game_seat_storage"
       && createHash("sha256").update(sql).digest("hex") === "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff") continue;
     const sqlStatements = splitSqlStatements(sql)
+      .filter((statement) => entry.name !== "20261129120000_health_working_on_positions"
+        || statement.replace(/\s+/gu, " ").trim() !== workingOnPositionExpansion)
       .filter((statement) => entry.name !== "20261127130000_health_profile"
         || statement.replace(/\s+/gu, " ").trim() !== healthProfileCoverExpansion)
       .filter((statement) => entry.name !== "20261124120000_clinical_native_return"

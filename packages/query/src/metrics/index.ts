@@ -656,6 +656,13 @@ function entityObservedAt(entity: CanonicalEntity): string {
 }
 
 function sourceLabelForEntity(entity: CanonicalEntity): string | null {
+  // Daily mindful-minute observations arrive as "device". Keep their provider
+  // so the profile can select Apple Health without mixing other sources.
+  if (entity.kind === "observation" && entity.attributes.metric === "mindfulness-minutes") {
+    const origin = readRecord(entity.attributes.dataOrigin);
+    const provider = readString(origin?.sourceProviderSlug);
+    if (provider) return humanize(provider);
+  }
   const labName = readString(entity.attributes.labName);
   if (labName) return labName;
   const source = readString(entity.attributes.source) ?? entity.status;

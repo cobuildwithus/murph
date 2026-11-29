@@ -62,7 +62,7 @@ export async function prepareExtendedProfile(auth: ProfileAuth, owner: string, s
   return async (tx: ProfileDb) => {
     await assertProfileAccess(tx, auth, owner);
     const published = await tx.healthProfilePin.findMany({ where: { memberId: owner }, select: { sourceKey: true, specEncrypted: true }, take: 3 });
-    const working = await tx.healthWorkingOn.findMany({ where: { memberId: owner }, select: { factor: true, since: true }, take: 3 });
+    const working = await tx.healthWorkingOn.findMany({ where: { memberId: owner }, select: { factor: true, since: true }, orderBy: { position: "asc" }, take: factors.length });
     const myAgeCurrent = myAge && await tx.healthProfilePin.findFirst({ where: { memberId: viewer, sourceKey: myAge.row.sourceKey,
       specEncrypted: myAge.row.specEncrypted }, select: { position: true } });
     const revisions = await currentStreakRevisions(tx, owner, viewer, streaks.map(s => s.row.gameId));

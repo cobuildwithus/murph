@@ -6,6 +6,7 @@ import { PUT as working } from "../app/api/game/v1/health/me/working-on/route";
 import { DELETE as remove, PUT as cheer } from "../app/api/game/v1/health/people/[memberId]/working-on/[factor]/cheer/route";
 import { parseGameCommand } from "../src/lib/game/command";
 
+import { factors } from "../src/lib/health-profile/factors";
 import * as access from "../src/lib/health-profile/access";
 import { profileAge } from "../src/lib/health-profile/age";
 import * as streaks from "../src/lib/health-profile/streaks";
@@ -43,8 +44,8 @@ it("gates every read and write before parsing, including retraction", async () =
 });
 it("rejects unversioned picks, duplicate or excessive selections, and unknown factors", async () => {
   const pick = { key: "fixture", revision: "fixture-set" };
-  for (const body of [{ keys: [] }, { picks: [{ key: "fixture" }] }, { picks: [pick, pick] }]) expect((await pins(request(body))).status).toBe(400);
-  for (const factors of [["steps", "steps"], ["unknown"], ["steps", "sleepTime", "bedtime", "cardioFitness"]]) {
+  for (const body of [{ keys: [] }, { picks: [{ key: "fixture" }] }, { picks: [pick, pick] }, { picks: ["a", "b", "c", "d"].map(key => ({ ...pick, key })) }]) expect((await pins(request(body))).status).toBe(400);
+  for (const factors of [["steps", "steps"], ["unknown"]]) {
     expect((await working(request({ factors }))).status).toBe(400);
   }
   expect(api.setPins).not.toHaveBeenCalled();
@@ -58,7 +59,8 @@ it("returns bare profile extras and viewer-only cheer state", async () => {
   expect(await (await candidates(request())).json()).toEqual({ pinned: [], candidates: [] });
   expect(await (await options(request())).json()).toEqual({ options: [] });
   expect(await (await pins(request({ picks: [] }))).json()).toEqual({ isMe: true, pins: [] });
-  expect(await (await working(request({ factors: ["steps"] }))).json()).toEqual({ isMe: true, pins: [] });
+  expect(await (await working(request({ factors }))).json()).toEqual({ isMe: true, pins: [] });
+  expect(api.setWorking).toHaveBeenCalledWith(auth, factors, expect.any(AbortSignal));
   expect(await (await cheer(request(), ctx)).json()).toEqual({ cheered: true });
   expect(await (await remove(request(), ctx)).json()).toEqual({ cheered: false });
 });

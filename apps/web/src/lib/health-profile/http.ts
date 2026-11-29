@@ -26,7 +26,7 @@ function route<Args extends unknown[]>(handler: (request: Request, auth: Profile
 const picksBody = z.strictObject({ picks: z.array(z.strictObject({ key: z.string().min(1).max(256),
   revision: z.string().min(1).max(256), option: z.string().min(1).max(100).optional() })).max(3)
   .refine(picks => new Set(picks.map(p => p.key)).size === picks.length) });
-const factorsBody = z.strictObject({ factors: z.array(z.enum(factors)).max(3).refine(items => new Set(items).size === items.length) });
+const factorsBody = z.strictObject({ factors: z.array(z.enum(factors)).max(factors.length).refine(items => new Set(items).size === items.length) });
 
 export const getCandidates = route((req, auth) => pinCandidates(auth, req.signal, clientUnits(req)));
 export const getOptions = route((req, auth) => workingOptions(auth, req.signal));

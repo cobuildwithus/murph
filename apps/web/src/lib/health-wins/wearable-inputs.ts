@@ -3,9 +3,9 @@ import { normalizeMetricValue, resolveWearableProviderDescriptor } from "@murpha
 import type { BrowserVaultMetricRow, BrowserVaultMetricSeriesCapableQueryClient } from "@murphai/query/browser-replica-client";
 import { COMPANION_HEALTH_METRICS } from "../device-sync/companion-numbers";
 import { heartRateWindowSource } from "../game/progress/norms";
-import { canonicalProvider, metricInfo, type DailySample, type Metric } from "./engine";
+import { canonicalProvider, metricInfo, type Metric } from "./engine";
 
-export const WIN_METRIC_KEYS: Record<Metric, string> = {
+export const WIN_DETECTOR_METRIC_KEYS: Record<Metric, string> = {
   sleep_total_min: COMPANION_HEALTH_METRICS.sleep.key,
   sleep_deep_min: "deep-sleep-minutes",
   sleep_score: "sleep-score",
@@ -16,6 +16,11 @@ export const WIN_METRIC_KEYS: Record<Metric, string> = {
   distance_km: "distance-km",
   floors: "floors-climbed",
   vo2max: COMPANION_HEALTH_METRICS.vo2Max.key,
+};
+
+export const WIN_METRIC_KEYS = {
+  ...WIN_DETECTOR_METRIC_KEYS,
+  mindfulness_minutes: "mindfulness-minutes",
 };
 
 interface MetricSource {
@@ -35,17 +40,26 @@ function isOnFootDistance(provider: string, row: BrowserVaultMetricRow): boolean
   return row.context.sourceKind !== "activity-session-aggregate" && row.context.sourceKind !== "activity-session-day-rollup";
 }
 
+function dailyValue(metric: keyof typeof WIN_METRIC_KEYS, row: BrowserVaultMetricRow, provider: string) {
+  if (metric === "mindfulness_minutes") {
+    if (provider !== "apple" && provider !== "apple watch") return null;
+    return row.unit === "minutes" || row.unit === "min" ? row.value : null;
+  }
+  if (metric === "distance_km" && !isOnFootDistance(provider, row)) return null;
+  return normalizeMetricValue({ metricKey: row.metricKey, unit: row.unit, value: row.value }).canonicalValue;
+}
+
 /** Pick a single comparable provider and measurement method across the retained history.
  * Two conflicting observations for a single provider/method/day cannot establish a daily value. */
-export function retainedDailySamples(metric: Metric, rows: BrowserVaultMetricRow[]): DailySample[] {
-  const { min, max, priority } = metricInfo(metric);
+export function retainedDailySamples<M extends keyof typeof WIN_METRIC_KEYS>(metric: M, rows: BrowserVaultMetricRow[]) {
+  const { min, max, priority } = metric === "mindfulness_minutes"
+    ? { min: 0, max: 1440, priority: ["apple", "apple watch"] } : metricInfo(metric);
   const groups = new Map<string, MetricSource>();
   for (const row of rows) {
     if (row.statistic !== "value" || row.comparator != null || row.context.sleepType === "nap" || !row.sourceLabel || !row.unit) continue;
     const provider = canonicalProvider(row.sourceLabel);
     if (!priority.includes(provider) && !resolveWearableProviderDescriptor(provider)) continue;
-    if (metric === "distance_km" && !isOnFootDistance(provider, row)) continue;
-    const value = normalizeMetricValue({ metricKey: row.metricKey, unit: row.unit, value: row.value }).canonicalValue;
+    const value = dailyValue(metric, row, provider);
     if (value === null || !Number.isFinite(value) || value < min || value > max) continue;
     const method = typeof row.context.measurementMethodKey === "string" ? row.context.measurementMethodKey : "";
     const key = JSON.stringify([provider, method]);
@@ -73,7 +87,7 @@ export function readHealthWinWearables(
   let complete = true;
   let observed = false;
   const from = addDaysToIsoDate(today, -364);
-  const requested = metrics ?? Object.keys(WIN_METRIC_KEYS) as Metric[];
+  const requested = metrics ?? Object.keys(WIN_DETECTOR_METRIC_KEYS) as Metric[];
   const daily = requested.flatMap(metric => {
     try {
       // An unsettled step day counts as observed in See yours, but cannot supply a detector value.
