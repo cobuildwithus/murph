@@ -5,13 +5,20 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalFhirResourceText, clinicalRawManifestSchema, clinicalRawPathSchema,
-  indexClinicalFhirResources, type ClinicalRawManifest,
+  indexClinicalFhirResources, type ClinicalDocumentAttachment, type ClinicalRawManifest,
 } from "@murphai/clinical-records";
 import { compareIsoTimestampsAscending, isWritableIsoDateTime, type EventImportDecision, type EventRecord } from "@murphai/contracts";
 import { findEventsByExternalRefs, resolveVaultPathOnDisk } from "@murphai/core";
+import { readClinicalAttachmentText } from "@murphai/importers/clinical-records";
+
+import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
 
 type SourceBinding = Pick<ClinicalRawManifest, "sourceSystem" | "fhirBaseUrlHash" | "patientIdHash">;
 type Evidence = NonNullable<EventRecord["evidence"]>[number];
+type DownloadedAttachment = Extract<ClinicalDocumentAttachment, { status: "downloaded" }>;
+type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string };
+/** A document attachment of this retrieval whose earlier retrieval's content stands. */
+export type ClinicalKeptAttachment = { attachmentIndex: number; sha256: string; mediaType: string };
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
 async function readBounded(vaultRoot: string, rawRef: string, maxBytes: number, label: string) {
@@ -23,14 +30,20 @@ async function readBounded(vaultRoot: string, rawRef: string, maxBytes: number, 
   return bytes;
 }
 
-/** Read one immutable raw page, checked against its own manifest and the current source binding. */
-export async function readAttestedClinicalPage(vaultRoot: string, rawRef: string, binding: SourceBinding, resourceType: string, label = "source") {
+/** The manifest of the retrieval that wrote one raw file, checked against the current source binding. */
+async function readAttestedClinicalManifest(vaultRoot: string, rawRef: string, binding: SourceBinding, label = "source"): Promise<AttestedManifest> {
   const parts = clinicalRawPathSchema.parse(rawRef).split("/");
   const manifestPath = `${parts.slice(0, 5).join("/")}/manifest.json`;
   const manifest = clinicalRawManifestSchema.parse(JSON.parse((await readBounded(vaultRoot, manifestPath, 4 * 1024 * 1024, label)).toString("utf8")));
   if (parts[3] !== manifest.connectionId || parts[4] !== manifest.retrievalJobId
     || manifest.sourceSystem !== binding.sourceSystem || manifest.fhirBaseUrlHash !== binding.fhirBaseUrlHash
     || manifest.patientIdHash !== binding.patientIdHash) throw new Error(`Clinical ${label} source binding is invalid.`);
+  return { manifest, manifestPath };
+}
+
+/** Read one immutable raw page, checked against its own manifest and the current source binding. */
+export async function readAttestedClinicalPage(vaultRoot: string, rawRef: string, binding: SourceBinding, resourceType: string, label = "source") {
+  const { manifest, manifestPath } = await readAttestedClinicalManifest(vaultRoot, rawRef, binding, label);
   const files = manifest.resourceFiles.filter((file) => file.resourceType === resourceType
     && path.posix.join(path.posix.dirname(manifestPath), file.relativePath) === rawRef);
   if (files.length !== 1) throw new Error(`Clinical ${label} page is not manifest-bound.`);
@@ -61,56 +74,122 @@ export function createClinicalSourceDigests(vaultRoot: string, binding: SourceBi
   };
 }
 
+/**
+ * Enrichment reads only a document's bytes, or for a text document only the
+ * text extracted from them; generated identifiers and timestamps in markup
+ * never reach it. Equal bytes or equal extracted text therefore derive equal facts.
+ */
+async function sameClinicalDocumentContent(vaultRoot: string, kept: { manifestPath: string; attachment: DownloadedAttachment }, current: { manifestPath: string; attachment: DownloadedAttachment }): Promise<boolean> {
+  if (kept.attachment.mediaType !== current.attachment.mediaType) return false;
+  if (kept.attachment.sha256 === current.attachment.sha256 && kept.attachment.byteLength === current.attachment.byteLength) return true;
+  const text = async ({ manifestPath, attachment }: typeof kept) => {
+    const rawRef = path.posix.join(path.posix.dirname(manifestPath), attachment.relativePath);
+    const stored = await readClinicalStoredDocument({ vaultRoot, source: { rawRef, sha256: attachment.sha256, byteLength: attachment.byteLength, mediaType: attachment.mediaType } });
+    return readClinicalAttachmentText(stored.bytes, attachment.mediaType);
+  };
+  const before = await text(kept);
+  return before !== undefined && before === await text(current);
+}
+
+const attachmentsOf = (manifest: ClinicalRawManifest, sourceLabel: string) =>
+  (manifest.documentAttachments ?? []).filter((attachment) => `${attachment.resourceType}/${attachment.resourceId}` === sourceLabel);
+
+/**
+ * Each attachment this retrieval downloaded for one cited resource must have
+ * the content the active record's retrieval downloaded at the same position.
+ * A download that failed this time is not compared, as before: the record's
+ * own content then decides whether it stays.
+ */
+async function keptClinicalAttachments(vaultRoot: string, manifests: (rawRef: string) => Promise<AttestedManifest>, before: Evidence, after: Evidence): Promise<ClinicalKeptAttachment[] | null> {
+  const label = after.sourceLabel!;
+  const current = await manifests(after.rawRef!);
+  const downloaded = attachmentsOf(current.manifest, label).filter((attachment) => attachment.status === "downloaded");
+  if (downloaded.length === 0) return [];
+  const prior = await manifests(before.rawRef!);
+  const kept: ClinicalKeptAttachment[] = [];
+  for (const attachment of downloaded) {
+    const earlier = attachmentsOf(prior.manifest, label).find((candidate) => candidate.attachmentIndex === attachment.attachmentIndex);
+    if (earlier?.status !== "downloaded" || !await sameClinicalDocumentContent(vaultRoot, { manifestPath: prior.manifestPath, attachment: earlier }, { manifestPath: current.manifestPath, attachment })) return null;
+    kept.push({ attachmentIndex: current.manifest.documentAttachments!.indexOf(attachment), sha256: earlier.sha256, mediaType: earlier.mediaType });
+  }
+  return kept;
+}
+
 type Upsert = Extract<EventImportDecision, { action: "upsert" }>;
 const decisionRef = (decision: EventImportDecision) => decision.action === "upsert" ? decision.payload.externalRef : decision.externalRef;
 const decisionEvidence = (decision: EventImportDecision) => (decision.action === "upsert" ? decision.payload.evidence : decision.evidence) ?? [];
 // Source notes whose whole text renders the provider resource. Documents also
-// depend on attachment bytes, so their parents never take this path.
+// depend on attachment bytes, so their parents never take the rendering path.
 const isSourceNote = (noteType: string | undefined) => noteType?.startsWith("fhir_") === true
   && !["fhir_document_reference", "fhir_diagnostic_report"].includes(noteType);
 
 /**
  * Called under the canonical lock, before core reconciles the batch. A later
  * read may leave the active record in place only when every resource it cites
- * equals the active record's stored resource, excluding `meta`: derived facts
- * read more of the resource than the canonical record shows. An unproven
- * retrieval-dated read therefore supersedes, which also invalidates its facts.
- * At the same revision, an unchanged source note whose rendering changed keeps
- * its stored note instead of conflicting; the next source revision renders it.
+ * equals the active record's stored resource, excluding `meta`, and every
+ * document it downloaded has the content of the active record's documents:
+ * derived facts read more of the source than the canonical record shows. An
+ * unproven retrieval-dated read therefore supersedes, which also invalidates
+ * its facts. At the same revision, an unchanged source note whose rendering
+ * changed keeps its stored note instead of conflicting; the next source
+ * revision renders it. `kept` names each proven later read's record and
+ * documents; core still decides whether that record stays.
  */
 export async function confirmUnchangedClinicalSources(input: {
   vaultRoot: string;
   decisions: EventImportDecision[];
   manifest: ClinicalRawManifest;
-}): Promise<{ decisions: EventImportDecision[]; unchangedCount: number }> {
+}): Promise<{ decisions: EventImportDecision[]; unchangedCount: number; kept: { recordId: string; attachments: ClinicalKeptAttachment[] }[] }> {
   const stored = await readStoredRecords(input.vaultRoot, input.decisions);
   const digest = createClinicalSourceDigests(input.vaultRoot, input.manifest);
-  const sameSources = async (record: EventRecord, decision: EventImportDecision) => {
+  const manifestReads = new Map<string, Promise<AttestedManifest>>();
+  const manifests = (rawRef: string) => {
+    const key = clinicalRawPathSchema.parse(rawRef).split("/").slice(0, 5).join("/");
+    if (!manifestReads.has(key)) manifestReads.set(key, readAttestedClinicalManifest(input.vaultRoot, rawRef, input.manifest));
+    return manifestReads.get(key)!;
+  };
+  const sameSources = async (record: EventRecord, decision: EventImportDecision): Promise<ClinicalKeptAttachment[] | null> => {
     const before = (record.evidence ?? []).filter((item) => item.sourceLabel?.includes("/"));
     const after = decisionEvidence(decision).filter((item) => item.sourceLabel?.includes("/"));
-    if (!isDeepStrictEqual(before.map((item) => item.sourceLabel), after.map((item) => item.sourceLabel))) return false;
+    if (!isDeepStrictEqual(before.map((item) => item.sourceLabel), after.map((item) => item.sourceLabel))) return null;
+    const attachments: ClinicalKeptAttachment[] = [];
     for (const [index, item] of after.entries()) {
       const current = await digest(item);
-      if (!current || current !== await digest(before[index]!)) return false;
+      if (!current || current !== await digest(before[index]!)) return null;
+      const documents = await keptClinicalAttachments(input.vaultRoot, manifests, before[index]!, item).catch(() => null);
+      if (!documents) return null;
+      attachments.push(...documents);
     }
-    return true;
+    return attachments;
   };
 
   let unchangedCount = 0;
   const decisions: EventImportDecision[] = [];
+  const kept: { recordId: string; attachments: ClinicalKeptAttachment[] }[] = [];
   for (const decision of input.decisions) {
     const record = stored.get(decision);
     const check = record ? sourceCheck(record, decision) : null;
-    if (check === "later-read" && !await sameSources(record!, decision)) {
+    const proof = check ? await sameSources(record!, decision) : null;
+    if (check === "later-read" && !proof) {
       const { retrievalRevision: _unproven, ...superseding } = decision;
       decisions.push(superseding);
-    } else if (check === "same-revision-rendering" && await sameSources(record!, decision)) {
+    } else if (check === "same-revision-rendering" && proof) {
       unchangedCount++;
     } else {
+      if (check === "later-read" && proof?.length) kept.push({ recordId: record!.id, attachments: proof });
       decisions.push(decision);
     }
   }
-  return { decisions, unchangedCount };
+  return { decisions, unchangedCount, kept };
+}
+
+/** Core lists every record it writes; a proven later read it did not write kept its record. */
+export function keptClinicalDocumentAttachments(
+  kept: readonly { recordId: string; attachments: ClinicalKeptAttachment[] }[],
+  result: { eventIds: readonly string[]; retractedEventIds: readonly string[] },
+): ClinicalKeptAttachment[] {
+  const written = new Set([...result.eventIds, ...result.retractedEventIds]);
+  return kept.flatMap(({ recordId, attachments }) => written.has(recordId) ? [] : attachments);
 }
 
 /** The active record for each versioned, facet-free decision, read in one batched lookup. */

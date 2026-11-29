@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { clinicalRawManifestSchema, hashClinicalFhirBaseUrl, hashClinicalFhirPatientId } from "@murphai/clinical-records";
-import { findEventByExternalRef, importEventBatch, initializeVault } from "@murphai/core";
+import { findEventByExternalRef, importEventBatch, initializeVault, withCanonicalWriteLock } from "@murphai/core";
 import { buildClinicalImportPlanFromSnapshot, clinicalPlanToEventImportDecisions } from "@murphai/importers/clinical-records";
 import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { applyClinicalEnrichmentProposals, enqueueClinicalEnrichment, readNextClinicalEnrichment } from "../src/clinical-enrichment.ts";
 import { readClinicalEnrichmentParentEligibility } from "../src/clinical-enrichment-parent.ts";
+import { confirmUnchangedClinicalSources } from "../src/clinical-source-resources.ts";
 
 const roots: string[] = [];
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -141,7 +142,11 @@ describe("clinical enrichment attested parent eligibility", () => {
     const plan = buildClinicalImportPlanFromSnapshot({ manifestPath: input.manifestPath, manifest: input.manifest,
       pages: [{ relativePath: file.relativePath, content: await readFile(input.parentPagePath, "utf8") }],
       attachments: [{ relativePath: input.attachment.relativePath, contentBase64: (await readFile(path.join(input.vaultRoot, input.rawRef))).toString("base64") }] });
-    return importEventBatch({ vaultRoot: input.vaultRoot, decisions: clinicalPlanToEventImportDecisions(plan), apply: true });
+    // As in the snapshot import, a later read keeps its record only once its sources are proven unchanged.
+    return withCanonicalWriteLock(input.vaultRoot, async () => {
+      const confirmed = await confirmUnchangedClinicalSources({ vaultRoot: input.vaultRoot, decisions: clinicalPlanToEventImportDecisions(plan), manifest: input.manifest });
+      return importEventBatch({ vaultRoot: input.vaultRoot, decisions: confirmed.decisions, apply: true });
+    });
   };
   const extracted = { dateBasis: "document", dateEvidence: "Measured 2026-07-10T12:00:00Z", payload: { kind: "measurement", occurredAt: "2026-07-10T12:00:00Z", title: "Synthetic heart rate", note: null,
     measurements: [{ metric: "heart-rate", value: 70, unit: "bpm" }] } };
@@ -182,8 +187,8 @@ describe("clinical enrichment attested parent eligibility", () => {
 
   it("gives an undated document a new revision when only its downloaded bytes change", async () => {
     // The parent JSON is identical; the bytes behind its attachment URL are not.
-    // The canonical note cannot show that, so each retrieval keeps its own
-    // parent revision and facts from the old bytes are withdrawn with it.
+    // The canonical note cannot show that, so the import compares the bytes:
+    // the later read supersedes and facts from the old bytes are withdrawn with it.
     const dateFields = { date: "2026-07-10T12:00:00Z" };
     const first = await fixture({ revision: undefined, fetchedAt: "2026-07-10T12:00:00Z", dateFields });
     expect(await importParent(first)).toMatchObject({ createdCount: 1 });

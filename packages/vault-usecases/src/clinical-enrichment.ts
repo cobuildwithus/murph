@@ -4,6 +4,7 @@ import { mkdir, opendir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  CLINICAL_DOCUMENT_MAX_ATTACHMENTS,
   clinicalDocumentAttachmentKey,
   clinicalExtractionDateIsSupported,
   clinicalDocumentExtractionOutputSchemaForFamily,
@@ -26,6 +27,7 @@ import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
 import { clinicalEnrichmentLabHoldReason } from "./clinical-enrichment-labs.ts";
 import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { readClinicalEnrichmentParentEligibility } from "./clinical-enrichment-parent.ts";
+import type { ClinicalKeptAttachment } from "./clinical-source-resources.ts";
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const manifestRefSchema = z.object({ manifestPath: clinicalRawPathSchema, sha256: digestSchema }).strict();
@@ -39,6 +41,10 @@ const jobSchema = z.object({
   root: manifestRefSchema,
   attachmentIndex: z.number().int().nonnegative(),
   structuredSources: z.array(clinicalStructuredSourceSchema).max(1_000).optional(),
+  // Documents whose parent the import kept at an earlier revision, by manifest
+  // position, with the kept document's identity: its extraction already stands.
+  keptAttachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative(), sha256: digestSchema, mediaType: z.string().min(1).max(255) }).strict())
+    .max(CLINICAL_DOCUMENT_MAX_ATTACHMENTS).optional(),
   resourceIndex: z.number().int().nonnegative().optional(),
   page: z.number().int().positive().max(100_000),
   totalPages: z.number().int().positive().max(100_000).optional(),
@@ -132,14 +138,14 @@ async function attestSource(vaultRoot: string, job: Job) {
 }
 
 /** Portable clinical operations only; raw evidence and canonical records keep their existing owners. */
-export async function enqueueClinicalEnrichment(input: { vaultRoot: string; manifestPath: string; manifestSha256: string; structuredSources?: ClinicalStructuredSource[] }): Promise<{ jobId: string }> {
+export async function enqueueClinicalEnrichment(input: { vaultRoot: string; manifestPath: string; manifestSha256: string; structuredSources?: ClinicalStructuredSource[]; keptAttachments?: ClinicalKeptAttachment[] }): Promise<{ jobId: string }> {
   return locked(input.vaultRoot, async () => {
     const root = manifestRefSchema.parse({ manifestPath: input.manifestPath, sha256: input.manifestSha256 });
     const manifest = await readManifest(input.vaultRoot, root);
     const retrievalProtocol = "retrievalProtocol" in manifest ? manifest.retrievalProtocol : undefined;
     const jobId = root.sha256;
     const existing = await readOptional(jobPath(input.vaultRoot, jobId));
-    const job = existing ? jobSchema.parse(existing) : jobSchema.parse({ schema: "murph.clinical-enrichment.v3", jobId, root, retrievalProtocol, attachmentIndex: 0, ...(input.structuredSources?.length ? { structuredSources: input.structuredSources, resourceIndex: 0 } : {}), page: 1, status: "pending", counts: { created: 0, existing: 0, held: 0, pages: 0, documents: 0 } });
+    const job = existing ? jobSchema.parse(existing) : jobSchema.parse({ schema: "murph.clinical-enrichment.v3", jobId, root, retrievalProtocol, attachmentIndex: 0, ...(input.structuredSources?.length ? { structuredSources: input.structuredSources, resourceIndex: 0 } : {}), ...(input.keptAttachments?.length ? { keptAttachments: input.keptAttachments } : {}), page: 1, status: "pending", counts: { created: 0, existing: 0, held: 0, pages: 0, documents: 0 } });
     if (job.retrievalProtocol !== retrievalProtocol) throw new Error("Clinical enrichment protocol mismatch.");
     if (job.status === "complete" || job.status === "blocked") return { jobId };
     const index = await readIndex(input.vaultRoot);
@@ -224,6 +230,14 @@ async function prepareCurrentClinicalDocument(
   if (!attested.parent.eligible) {
     holdCurrentSource(job, attested.parent.reason ?? "Clinical document parent is not eligible.");
     await saveJob(vaultRoot, job);
+    return null;
+  }
+  const kept = await readKeptClinicalProposal(vaultRoot, job, job.attachmentIndex, job.page, attested.parent.clinicalOccurredAt);
+  if (kept) {
+    // Its parent kept an earlier revision whose facts from this page stand.
+    job.totalPages = kept.totalPages;
+    job.counts.existing += families.reduce((count, family) => count + kept.outputs[family].records.length, 0);
+    await finishClinicalEnrichmentPage(vaultRoot, job, [], kept.totalPages);
     return null;
   }
   const cached = await readOptional(extractionCachePath(vaultRoot, job.source.sha256, job.source.mediaType, job.page, attested.parent.clinicalOccurredAt));
@@ -407,6 +421,7 @@ async function* planClinicalDocumentUnits(
   // A prepared cursor page is frozen in the job itself, even when its cache entry was lost.
   const firstPage = current ? job.page + (job.status === "prepared" ? 1 : 0) : 1;
   for (let page = firstPage; page <= totalPages; page++) {
+    if (await readKeptClinicalProposal(input.vaultRoot, job, attachmentIndex, page, attested.parent.clinicalOccurredAt)) continue;
     const unit = await unplannedClinicalUnit(input.vaultRoot, job, attested, { locator, page, timeZone, cursor: current && page === job.page });
     if (unit) yield unit;
   }
@@ -509,6 +524,18 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
     input.signal.throwIfAborted();
     await rmdir(absolutePath);
   }
+}
+
+/**
+ * The current extraction of a kept document's page, read under the kept
+ * document's own identity. Without one, the page extracts as usual, so a kept
+ * document whose earlier extraction never finished still gets its facts.
+ */
+async function readKeptClinicalProposal(vaultRoot: string, job: Job, attachmentIndex: number, page: number, clinicalOccurredAt?: string) {
+  const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === attachmentIndex);
+  if (!kept) return null;
+  const proposal = jobSchema.shape.prepared.safeParse(await readOptional(extractionCachePath(vaultRoot, kept.sha256, kept.mediaType, page, clinicalOccurredAt)));
+  return proposal.success && proposal.data?.page === page ? proposal.data : null;
 }
 
 // Version the cache when extraction semantics change. It is private, disposable

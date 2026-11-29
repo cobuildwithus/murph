@@ -700,9 +700,19 @@ stale and conflict boundary. Two connections can share one FHIR server and
 revision but older than a skipped read is treated as newer. Structured
 enrichment binds a later retrieval to an earlier active revision only when that
 revision's stored resource equals the job's, so the skipped read's job is held
-and the next read restores current content. A document with downloaded
-attachment bytes keeps a revision per retrieval because its canonical note
-does not show the bytes. At an unchanged revision, a source note whose
+and the next read restores current content. A document's canonical note
+does not show its downloaded bytes, so its later read also requires each
+attachment it downloaded to match the one the active record's retrieval
+downloaded at the same position. The match is the same original bytes or, for
+a text document, the same extracted text, which is all enrichment reads:
+identifiers and timestamps a provider stamps into markup at each download never
+reach it. An attachment that failed to download this time is not compared. The
+import hands each kept document's attachments to its enrichment job, which skips
+a page whose current extraction already exists under the kept bytes and makes no
+model call or canonical write for it. A page without one extracts as usual and
+its facts bind to the later read, which core accepts beside the older parent.
+Changed bytes or text supersede and re-derive that document only. Older runtime
+readers fail closed on a job that names kept documents, without changing it. At an unchanged revision, a source note whose
 rendering changed but whose stored resource is identical keeps its stored note
 instead of conflicting; its next source revision renders the new fields. A
 partial run that changed nothing still reports its partial state. Comparable

@@ -801,15 +801,12 @@ function retractionDecision(
 
 // A revision taken from the retrieval says when Murph read the resource, not
 // that it changed. The snapshot import keeps this mark only after proving the
-// resource equals the active record's stored source, and core then keeps that
-// record when the content matches too. Downloaded attachment bytes are not part
-// of the resource: their parents take a revision per retrieval so derived
-// document facts stay bound to the bytes they came from.
+// resource equals the active record's stored source, and that every document it
+// downloaded has the content the active record's retrieval downloaded; core then
+// keeps that record when the content matches too. Derived document facts stay
+// bound to the bytes they came from, which the kept revision still names.
 function retrievalRevision(context: FhirResourceContext): { retrievalRevision?: true } {
-  const { resource } = context;
-  const downloaded = context.documents.metadata.some((attachment) => attachment.status === "downloaded"
-    && attachment.resourceType === resource.resourceType && attachment.resourceId === resource.id);
-  return classifyResourceRevision(resource).source === "batch" && !downloaded ? { retrievalRevision: true } : {};
+  return classifyResourceRevision(context.resource).source === "batch" ? { retrievalRevision: true } : {};
 }
 
 function authoritativeRetractionReason(resource: Resource): string | null {

@@ -253,6 +253,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
         manifestPath: result.manifestPath,
         manifestSha256: result.manifestSha256,
         structuredSources: result.structuredEnrichmentSources,
+        keptAttachments: result.keptDocumentAttachments,
       });
       // Publish durable work before advancing the retrieval cursor. Replaying a
       // saved batch therefore repairs a crash between evidence and admission.
