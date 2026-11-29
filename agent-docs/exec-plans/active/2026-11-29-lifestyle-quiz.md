@@ -1,6 +1,6 @@
 # Lifestyle quiz: one Lifestyle number and a quiz that saves to the vault
 
-Status: planned (2026-11-29). ReviewGPT waived by the owner.
+Status: in progress (2026-11-29). ReviewGPT waived by the owner. The server quiz view ships first, built against today's vocabulary. The iOS quiz is on murph-ios branch `claude/lifestyle-quiz`; the owner asked for no new TestFlight build yet. R24 did not freeze and R25 has not started, so the plan stays active.
 Owner ask (2026-11-29): lifestyle answers should show as one Lifestyle section with one cumulative age, not one row per answer. Answers come from a quiz that saves to the vault. Design: Paper file "Murph · First visit (Nov 29)", page "Lifestyle quiz", boards 2 (flow), 6 (every question with easier answers) and 7 (fun quiz: icons, part colours, per-part progress, part-done screens). The owner accepted the round 4 calls: per-part results stay, and green/red marks younger/older.
 
 ## Today
@@ -32,7 +32,8 @@ Board 6's easier answers change the closed vocabulary, so they start in the rese
 - **Several answers a day.** The quiz saves through the existing `saveAnswer`. The one-a-day limit stays in `nextQuestion` only, so the quiz is not blocked by it.
 - **One Lifestyle number on Health.** Factors that come from quiz answers (the habit keys plus smoking, quit date, drinks and passive smoke) are summed into `lifestyle.years`. They are removed from the aging and keeping-young lists, so the featured three only show measured factors. Health history answers (self-rated health, disease, diabetes) are not part of Lifestyle.
 - **habitOrder.** Add the four never-asked keys.
-- Deploy is additive: old app builds ignore `lifestyle` and keep the one-a-day card. No migration, no replica generation change.
+- Deploy is additive: old app builds ignore `lifestyle` and keep the one-a-day card. One visible change reaches them: quiz answers leave the featured three on each side and stay under See all, which is the owner's ask (answers should not pile up as rows). No migration, no replica generation change.
+- Freshness: `saveAnswer` confirms mailbox admission, not publication, and there is no pending-answer overlay. A read straight after an answer can show the previous result. The quiz reads again with bounded backoff until its part's answers appear, and says the answers are still counting if the wait runs out.
 
 ### 3. iOS (Opus)
 
@@ -44,10 +45,10 @@ Board 6's easier answers change the closed vocabulary, so they start in the rese
 
 ## Order
 
-1. R24 freezes and ports (in progress).
+1. R24 freezes and ports. Ran 2026-11-29 and did not freeze: Brier and O/E moved by about 4×10⁻¹⁰ against a zero-tolerance gate. Waiting on the owner.
 2. R25 vocabulary round in research, then its port.
-3. Server quiz view and Lifestyle total, deployed to Web.
-4. iOS quiz and Lifestyle card, in the next TestFlight build.
+3. Server quiz view and Lifestyle total, deployed to Web (this change).
+4. iOS quiz and Lifestyle card, merged to murph-ios main; it ships in whichever TestFlight build comes next.
 
 Steps 3 and 4 can start against the current vocabulary while R25 runs. The new options then appear when R25 ports, with no app change, because the app renders whatever options the server sends.
 
