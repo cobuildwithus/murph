@@ -419,8 +419,7 @@ function sleepProgress(input: YouInputs) {
     : `Add a lab report or wear your band for ${need} nights.`;
   return { have, need, text };
 }
-function headlineState(input: YouInputs, current: Score | null): Pick<YouView, "state" | "building" | "paused"> {
-  const pause = !current && pauseReason(input.evidence, input.asOf, input.asOf);
+function headlineState(input: YouInputs, current: Score | null, pause: ReturnType<typeof pauseReason>): Pick<YouView, "state" | "building" | "paused"> {
   if (pause && !(pause === "age" && ambiguousBirthYear(input, input.asOf))) {
     const text = {
       pregnant: "Paused while you're pregnant",
@@ -448,9 +447,11 @@ export function buildViews(input: YouInputs): Bundle {
   const current = score(evidence, asOf);
   const rows = current?.rows ?? {},
     factors = viewFactors(input, current);
-  Object.assign(you, headlineState(input, current));
+  const pause = current ? null : pauseReason(evidence, asOf, asOf);
+  Object.assign(you, headlineState(input, current, pause));
   you.factors = factors;
-  you.notCounted = current ? offerings(input, rows, current.age) : [];
+  if (current || pause === "age")
+    you.notCounted = offerings(input, rows, current?.age);
   you.thisWeek = ownTargets(input);
   you.questions = nextQuestion(input, rows, false, you.state === "paused");
   let age: Bundle["age"] = null,

@@ -805,7 +805,7 @@ describe("private age views", () => {
       week: { daysAged: 7, partial: true, basis: "referenceOnly" },
     });
     expect(views.week).toMatchObject({ daysAged: 7, helped: [], cost: [] });
-    expect(views.you.notCounted.map(tile => tile.action)).toEqual(["bloodWork", "connectWearable", "foodWeek", "addBloodPressure"]);
+    expect(views.you.notCounted.map(tile => tile.action)).toEqual(["combine", "bloodWork", "connectWearable", "foodWeek"]);
     expect(views.you.notCounted.filter(tile => tile.primary)).toEqual([views.you.notCounted[0]]);
   });
   it("keeps a connected device out of the action list even with just one context-only sample", () => {

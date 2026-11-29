@@ -359,17 +359,17 @@
   ],
   "notCounted": [
     {
-      "key": "steps",
-      "label": "Connect a wearable",
-      "icon": "steps",
-      "action": "connectWearable",
-      "primary": true
-    },
-    {
       "key": "strength",
       "label": "Strength",
       "icon": "strength",
       "action": "combine",
+      "primary": true
+    },
+    {
+      "key": "steps",
+      "label": "Connect a wearable",
+      "icon": "steps",
+      "action": "connectWearable",
       "primary": false
     },
     {

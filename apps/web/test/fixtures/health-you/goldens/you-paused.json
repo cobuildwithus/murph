@@ -22,6 +22,14 @@
     }
   ],
   "factors": [],
-  "notCounted": [],
+  "notCounted": [
+    {
+      "key": "strength",
+      "label": "Strength",
+      "icon": "strength",
+      "action": "combine",
+      "primary": true
+    }
+  ],
   "questions": []
 }
