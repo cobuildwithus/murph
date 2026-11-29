@@ -255,6 +255,31 @@ describe("dated private replica projections", () => {
     expect(score(read(r).evidence, today)?.rows.wbc).toBeUndefined();
     expect(buildViews(read(r)).markers[key]).toBeUndefined();
   });
+  it("keeps the reported cell-free lab result while deriving the age marker from a compatible draw", () => {
+    const r = replica();
+    const key = "red-cell-distribution-width";
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "red-cell-latest", date: today,
+      observedAt: today + "T08:30:00Z", metricKey: key, biomarkerKey: null, analyte: "RDW",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "latest",
+      fastingStatus: "unknown", parentResultStatus: "normal", referenceRange: null, flag: null,
+      unit: "%", value: 19, normalizedUnit: "percent", normalizedValue: 19, specimenKind: "serum",
+    };
+    r.labResultRows = [
+      { ...row, id: "red-cell-prior", drawId: "prior", date: offset(today, -2),
+        observedAt: offset(today, -2) + "T10:00:00Z", value: 14, normalizedValue: 14, specimenKind: null },
+      row,
+    ];
+    for (const specimenKind of ["plasma", "serum"] as const) {
+      row.specimenKind = specimenKind;
+      const input = read(r);
+      expect(score(input.evidence, today)?.rows.rdw?.value).toBe(14);
+      expect(buildViews(input).markers[key]?.value).toBe(14);
+      expect(createBrowserVaultQueryClient(structuredClone(r)).labResults.list({ metricKey: key })).toContainEqual(
+        expect.objectContaining({ value: 19, unit: "%", specimenKind }),
+      );
+    }
+  });
   it("derives insulin resistance only from explicitly fasting results with the same draw", () => {
     const r = replica();
     const base = {
@@ -839,10 +864,13 @@ describe("private age views", () => {
       if (row) expect(row.days).toBe(Math.round(expected.changes.steps * YEAR * 100) / 100);
       return { row, week: views.you.week!, displayedSteps: expected.rows.steps };
     }
+    const gain = week(false, 3500);
+    expect(gain.row?.label).toBe("Recorded steps (wear time unknown)");
+    expect(gain.week).toMatchObject({ partial: true, basis: "observed" });
+    const fewerRecorded = week(false, -3000);
+    expect(fewerRecorded.row).toBeUndefined();
+    expect(fewerRecorded.week.partial).toBe(false);
     for (const change of [-3000, 3500]) {
-      const unknown = week(false, change);
-      expect(unknown.row?.label).toBe("Recorded steps (wear time unknown)");
-      expect(unknown.week).toMatchObject({ partial: true, basis: "observed" });
       const verified = week(true, change);
       expect(verified.row?.label).toBe("Daily steps");
       expect(verified.week).toMatchObject({ partial: false, basis: "observed" });
@@ -851,7 +879,7 @@ describe("private age views", () => {
     expect(level.row).toBeUndefined();
     expect(level.week.partial).toBe(false);
 
-    const backfill = week(false, -3000, true);
+    const backfill = week(false, 3500, true);
     expect(backfill.displayedSteps.value).toBe(8300);
     expect(backfill.row?.label).toBe("Recorded steps (wear time unknown)");
     expect(backfill.week.partial).toBe(true);

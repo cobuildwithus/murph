@@ -212,7 +212,7 @@ test("lab result projection exposes only an allowlisted fallback specimen kind",
             value: 102,
           },
         ],
-        "plasma",
+        " Plasma ",
       ),
       createLabTest(
         "evt_whole_blood",

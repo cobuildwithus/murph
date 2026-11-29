@@ -1,6 +1,5 @@
-import { isWholeBloodSpecimen } from "@murphai/health-metrics";
 import { completeWear, durations, stepWear, type WearBySource, type WearDates } from "./wear-days";
-import { labDraw, latestDraw, resolvedDraws, type LabDraw as Candidate } from "./lab-draws";
+import { comparableLabSpecimen, labDraw, latestDraw, resolvedDraws, sameLabSample, type LabDraw as Candidate } from "./lab-draws";
 import {
   between,
   interp,
@@ -317,8 +316,8 @@ function validLabValue(key: string, v: number, profile: Observation) {
 function labMeasurement(row: Observation, key: string, expected: string): number | null {
   const value = number(row.value);
   const reported = unit(row.unit);
+  if (!comparableLabSpecimen(key, row.specimen)) return null;
   if (key !== "wbc") return reported === unit(expected) ? value : null;
-  if (row.specimen != null && !isWholeBloodSpecimen(row.specimen)) return null;
   if (["cells/ul", "{cells}/ul", "/ul"].includes(reported)) return value === null ? null : value / 1_000;
   if (reported === unit(expected) || ["10^3/ul", "10*3/ul", "k/ul", "10^9/l", "10*9/l"].includes(reported))
     return value;
@@ -341,10 +340,10 @@ function lipidPairs(draws: Map<string, Map<string, Candidate[]>>, labs: Map<stri
     const hdl = latestDraw(draw.get("hdl")!),
       tc = latestDraw(draw.get("total_cholesterol")!);
     if (!hdl || hdl.value === null || !tc || tc.value === null) continue;
-    if (hdl.collected && tc.collected && hdl.collected !== tc.collected) continue;
+    if (!sameLabSample(hdl, tc)) continue;
     const value = tc.value - hdl.value;
     if (!between(value, fields.non_hdl.min, fields.non_hdl.max)) continue;
-    const candidate = { ...hdl, collected: hdl.collected || tc.collected, reported: "", revision: -1, value };
+    const candidate = { ...hdl, collected: hdl.instant || tc.instant, reported: "", revision: -1, value };
     labs.set("non_hdl", [...(labs.get("non_hdl") ?? []), candidate]);
   }
 }
@@ -363,7 +362,7 @@ export function labValues(data: MemberEvidence, at: string) {
     const rows = labs.get(key) ?? [];
     rows.push(candidate);
     labs.set(key, rows);
-    const panel = candidate.specimen;
+    const panel = candidate.sample;
     if (panel && ["hdl", "total_cholesterol", "non_hdl"].includes(key)) {
       const id = JSON.stringify([date, panel]),
         draw = draws.get(id) ?? new Map<string, Candidate[]>();
@@ -462,21 +461,22 @@ export function bpValue(data: MemberEvidence, at: string, submitted?: Observatio
         if (!between(end - start, policy.bp_min_pair_gap, policy.bp_max_pair_gap)) return [];
         const a = times.get(start)!,
           b = times.get(end)!;
-        return [{ start, end, value: (a.s + b.s) / 2, lower: (a.d + b.d) / 2 }];
+        return [{ start, end, value: (a.s + b.s) / 2 }];
       });
       if (
         !pairs.length ||
         (source === "home" && pairs.at(-1)!.start - pairs[0].start < policy.bp_session_gap)
       )
         continue;
+      // Adjacent pairs can share a reading. Count that acquisition once in the display.
+      const qualified = new Set(pairs.flatMap(({ start, end }) => [start, end]));
+      const readings = [...qualified].map((minute) => times.get(minute)!);
       complete.push({
         date,
-        lower: pairs.reduce((sum, pair) => sum + pair.lower, 0) / pairs.length,
-        value: pairs.reduce((sum, pair) => sum + pair.value, 0) / pairs.length,
-        includesSubmitted:
-          target?.source === source &&
-          target.date === date &&
-          pairs.some((pair) => pair.start === target.minute || pair.end === target.minute),
+        lower: readings.reduce((sum, r) => sum + r.d, 0) / readings.length,
+        value: readings.reduce((sum, r) => sum + r.s, 0) / readings.length,
+        legacyValue: pairs.reduce((sum, pair) => sum + pair.value, 0) / pairs.length,
+        includesSubmitted: target?.source === source && target.date === date && qualified.has(target.minute),
       });
     }
     if (complete.length >= (source === "clinic" ? policy.clinic_days : policy.home_days)) {
@@ -487,6 +487,7 @@ export function bpValue(data: MemberEvidence, at: string, submitted?: Observatio
         source,
         includesSubmitted: last.some((day) => day.includesSubmitted),
         value: last.reduce((sum, day) => sum + day.value, 0) / last.length,
+        legacyValue: last.reduce((sum, day) => sum + day.legacyValue, 0) / last.length,
       });
     }
   }
@@ -650,7 +651,7 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
   for (const [k, v] of Object.entries(labs)) add(k, v);
   bodyFactors(data, at, add);
   const bp = bpValue(data, at);
-  if (bp) add("sbp", bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
+  if (bp) add("sbp", legacy ? bp.legacyValue : bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
   smokingFactor(ci, history, earliestPossibleBirth(data.profile, at, age), at, add, result);
   for (const [k, field] of Object.entries({
     disease: "serious_disease",

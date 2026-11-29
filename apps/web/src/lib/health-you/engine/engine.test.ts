@@ -166,22 +166,34 @@ describe("research scorer parity", () => {
 
   });
 
-  it("keeps short unverified step histories neutral and preserves established trends", () => {
+  function walkingWeek(initial: number, change: number, confirmed: boolean, weeksChanged = 2, source = "garmin", length = 84) {
     const at = "2031-10-15";
-    const profile = { age: 62, sex: "male" };
-    function week(confirmed: boolean, decrease: number, length = 84) {
-      const daily = Array.from({ length }, (_, i) => ({
-        date: offset(at, i + 1 - length),
-        source: "garmin",
-        series_method: "device",
-        ...(confirmed && { wear_complete: true }),
-        steps: 5700 - (i >= length - Math.min(14, Math.floor(length / 2)) ? decrease : 0),
-      }));
-      return score({ profile, joined: daily[0].date, daily }, at)!.days!;
-    }
-    expect(week(false, 3000) - week(false, 0)).toBeGreaterThanOrEqual(0.05);
-    expect(week(false, 3000, 18)).toBe(week(false, 0, 18));
-    expect(week(true, 3000) - week(true, 0)).toBeGreaterThanOrEqual(0.05);
+    const profile = { age: 37, sex: "male" };
+    const daily = Array.from({ length }, (_, i) => ({
+      date: offset(at, i + 1 - length),
+      source,
+      series_method: "device",
+      projected: true,
+      ...(confirmed && { wear_complete: true }),
+      steps: initial + (i >= length - 7 * weeksChanged ? change : 0),
+    }));
+    return score({ profile, joined: daily[0].date, daily }, at)!.days!;
+  }
+
+  it("requires repeated gains on a supported watch when wear time is unknown", () => {
+    const steady = walkingWeek(5700, 0, false);
+    expect(walkingWeek(5700, -3000, false)).toBe(steady);
+    expect(walkingWeek(5700, 3000, false, 1)).toBe(steady);
+    expect(walkingWeek(5700, 3000, false, 1, "garmin", 18)).toBe(steady);
+    expect(walkingWeek(5700, 3000, false, 2, "other")).toBe(steady);
+    expect(walkingWeek(5700, 3000, false)).toBeLessThan(steady - 0.05);
+    expect(walkingWeek(5700, -3000, true)).toBeGreaterThan(steady + 0.05);
+  });
+
+  it("keeps measured walking responsive to gains and losses above the headline plateau", () => {
+    const steady = walkingWeek(10700, 0, true);
+    expect(walkingWeek(10700, 2000, true)).toBeLessThan(steady - 0.05);
+    expect(walkingWeek(10700, -2000, true)).toBeGreaterThan(steady + 0.05);
   });
 
   it.each(["swim_participation", "racquet_sport", "aerobics_participation"])(

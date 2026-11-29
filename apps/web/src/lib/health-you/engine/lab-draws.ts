@@ -1,23 +1,48 @@
+import { isWholeBloodSpecimen } from "@murphai/health-metrics";
 import { normalizeStrictIsoTimestamp } from "@murphai/contracts/time";
 import { number, rowDay, type Observation } from "./model";
 
-function labStamp(value: unknown) {
-  const stamp = String(value ?? "");
-  return stamp.includes("T") ? (normalizeStrictIsoTimestamp(stamp) ?? stamp) : stamp;
+const cellularBloodMarkers = new Set(["rdw", "hemoglobin", "mcv", "platelets", "lymph"]);
+
+export function comparableLabSpecimen(key: string, specimen: unknown) {
+  if (specimen == null) return true;
+  if (key === "wbc") return isWholeBloodSpecimen(specimen);
+  const material = typeof specimen === "string" ? specimen.trim().toLowerCase() : "";
+  return !cellularBloodMarkers.has(key) || (material !== "serum" && material !== "plasma");
+}
+
+function labInstant(stamp: string) {
+  return stamp.includes("T") ? (normalizeStrictIsoTimestamp(stamp) ?? "") : "";
 }
 
 export function labDraw(row: Observation, value: number | null) {
-  const collected = labStamp(row.collected_at);
+  const raw = String(row.collected_at ?? "");
+  const instant = labInstant(raw);
+  const reported = String(row.report_timestamp ?? row.reported_at ?? "");
+  const collected = instant || raw;
+  // Revision grouping accepts date-only legacy identifiers. Pairing two analytes needs a draw or an instant.
+  const sample = String(row.panel_id || row.draw_id || instant);
   return {
     date: rowDay(row),
     collected,
-    specimen: String(row.panel_id || row.draw_id || collected),
-    reported: labStamp(row.report_timestamp ?? row.reported_at),
+    instant,
+    sample,
+    specimen: sample || collected,
+    reported: labInstant(reported) || reported,
     revision: number(row.revision) ?? 0,
     value,
   };
 }
 export type LabDraw = ReturnType<typeof labDraw>;
+
+export function sameLabSample(a: LabDraw | undefined, b: LabDraw | undefined) {
+  if (!a?.sample || a.sample !== b?.sample) return false;
+  return a.instant && b.instant ? a.instant === b.instant : a.date === b.date;
+}
+
+export function collectedAfter(a: LabDraw, b: LabDraw) {
+  return a.instant && b.instant ? a.instant > b.instant : a.date > b.date;
+}
 
 // Resolve corrections within each specimen before choosing an acquisition date.
 export function resolvedDraws(rows: LabDraw[]) {

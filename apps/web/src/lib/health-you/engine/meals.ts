@@ -127,15 +127,35 @@ function loggedMeals(groups: Observation[][], at: string) {
   return { days, doses };
 }
 
+type LoggedDensity = { lag: number; count: number; value: number };
+
+// Compare the count and density on the same weekday when deciding whether
+// a change in the logging schedule can explain the entire weekly movement.
+function holdMealComparison(samples: LoggedDensity[]) {
+  const recent = samples.filter((day) => day.lag < 7);
+  const prior = samples.filter((day) => day.lag >= 7);
+  if (recent.length < config.minimum || prior.length < config.minimum) return false;
+  const priorCounts = new Set(prior.map((day) => day.count));
+  if (recent.every((day) => !priorCounts.has(day.count))) return true;
+  return recent.every((day) => {
+    const same = prior.filter((base) => base.count === day.count && base.lag % 7 === day.lag);
+    return same.length > 0 && same.every((base) => base.value === day.value);
+  });
+}
+
 function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
   const cfg = config.logged_meals;
   const dates: StreamDates = new Map();
+  const samples: LoggedDensity[] = [];
   let meals = 0,
     recentDates = 0;
   for (const [date, total] of days) {
     if (!total.valid || total.calories < cfg.min_kcal) continue;
-    dates.set(date, new Map([["logged nutrients", new Set([(1000 * total.fibre) / total.calories])]]));
-    if (distance(at, date) < config.window) {
+    const value = (1000 * total.fibre) / total.calories;
+    const lag = distance(at, date);
+    dates.set(date, new Map([["logged nutrients", new Set([value])]]));
+    if (lag < 35) samples.push({ lag, count: total.count, value });
+    if (lag < config.window) {
       recentDates++;
       meals += Math.min(3, total.count);
     }
@@ -158,6 +178,7 @@ function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
   return {
     ...row,
     reference: "Energy-weighted within logged dates",
+    session_pace: holdMealComparison(samples) ? 0 : undefined,
     years: row.years * reliability,
     quality: row.quality * reliability,
     confidence: row.confidence * reliability,

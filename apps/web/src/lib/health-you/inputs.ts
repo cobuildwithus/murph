@@ -15,7 +15,7 @@ import type {
 import type { BrowserVaultLabResultRow } from "@murphai/query/browser-replica";
 import { isRecord } from "../primitives";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
-import { resolvedDraws, labDraw, type LabDraw } from "./engine/lab-draws";
+import { comparableLabSpecimen, resolvedDraws, labDraw, type LabDraw } from "./engine/lab-draws";
 import { WEARABLE_FRESH_DAYS } from "./engine/daily";
 import { adapt } from "./engine/feeds";
 import {
@@ -433,7 +433,7 @@ function labObservation(
     date: row.date,
     marker,
     value: row.normalizedValue,
-    ...(marker === "wbc" && row.specimenKind && { specimen: row.specimenKind }),
+    ...(row.specimenKind && { specimen: row.specimenKind }),
     unit: researchUnit && normalizeUnit(researchUnit) === unit ? researchUnit : unit,
     draw_id: row.drawId,
     collected_at: row.collectedAt,
@@ -506,8 +506,9 @@ function readLabs(
     if (!released(observation, asOf)) continue;
     labRows.push(observation);
     const modelKey = labFactorKey(marker, unit, row);
-    const incompatibleCount = marker === "wbc" && row.specimenKind != null && row.specimenKind !== "whole_blood";
-    const reading = incompatibleCount ? null : displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
+    const reading = comparableLabSpecimen(modelKey, row.specimenKind)
+      ? displayReading(row, modelKey, unit, def.canonicalUnit ?? null)
+      : null;
     const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
     const group = byMarker.get(def.key) ?? [];
     group.push(draw);

@@ -44,3 +44,27 @@ describe("total blood white-cell count", () => {
     expect(report([first, { ...equivalent, revision: 2, specimen: "urine" }])).toEqual(report([]));
   });
 });
+
+describe("whole-blood comparison for cell-derived CBC values", () => {
+  it.each([
+    ["red-cell-distribution-width", "rdw", 16, "%"],
+    ["hemoglobin", "hemoglobin", 11, "g/dL"],
+    ["mean-corpuscular-volume", "mcv", 98, "fL"],
+    ["platelet-count", "platelets", 290, "Thousand/uL"],
+    ["lymphocyte-percentage", "lymph", 24, "%"],
+  ] as const)("qualifies the specimen before selecting the latest %s", (marker, factor, value, unit) => {
+    const latest = { date, marker, value, unit, draw_id: "recent" };
+    const earlier = { ...latest, date: "2031-01-26", draw_id: "prior", value: value + 1 };
+    expect(report([latest]).factors).toMatchObject({ [factor]: { value } });
+    for (const specimen of ["blood", "whole_blood", "venous blood", "unspecified"]) {
+      expect(report([{ ...latest, specimen }])).toEqual(report([latest]));
+    }
+    for (const specimen of [" Serum ", "PLASMA"]) {
+      const wrong = { ...latest, specimen, revision: 2 };
+      expect(report([wrong])).toEqual(report([]));
+      for (const labs of [[earlier, latest, wrong], [wrong, latest, earlier]]) {
+        expect(report(labs)).toEqual(report([earlier]));
+      }
+    }
+  });
+});

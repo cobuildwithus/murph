@@ -1,4 +1,4 @@
-import { labDraw, latestDraw, type LabDraw } from "./lab-draws";
+import { collectedAfter, labDraw, latestDraw, sameLabSample, type LabDraw } from "./lab-draws";
 import {
   between,
   dated,
@@ -117,16 +117,14 @@ function latestLabValues(data: MemberEvidence, at: string) {
     groups.set(key, group);
   }
   const values: Record<string, number> = {},
-    draws: Record<string, string> = {};
-  let creatinineYear: number | undefined;
+    draws: Partial<Record<string, LabDraw>> = {};
   for (const [key, group] of groups) {
     const row = latestDraw(group, true);
     if (!row || row.value === null) continue;
     values[key] = row.value;
-    if (key === "creatinine") creatinineYear = Number(row.date.slice(0, 4));
-    if (row.specimen) draws[key] = JSON.stringify([row.date, row.specimen]);
+    draws[key] = row;
   }
-  return { values, draws, creatinineYear };
+  return { values, draws };
 }
 function bodyRatios(data: MemberEvidence, at: string) {
   const values: Record<string, number> = {};
@@ -159,25 +157,24 @@ function bodyRatios(data: MemberEvidence, at: string) {
   return values;
 }
 function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null) {
-  const { values, draws, creatinineYear } = latestLabValues(data, at);
+  const { values, draws } = latestLabValues(data, at);
   if (nonHdl != null) values.non_hdl = nonHdl;
   if (values.glucose !== undefined) {
     values.fasting_glucose = values.glucose;
     if (
       !data.profile.uses_insulin &&
-      draws.glucose &&
-      draws.glucose === draws.insulin &&
+      sameLabSample(draws.glucose, draws.insulin) &&
       between(values.insulin, 0.1, 250)
     )
       values.homa_ir = (values.glucose * values.insulin) / 405;
   }
   let egfrCreatinineYear: number | undefined;
-  if (values.egfr === undefined) {
-    const cystatin = draws.creatinine && draws.creatinine === draws.cystatin_c ? values.cystatin_c : undefined;
+  if (draws.creatinine && (!draws.egfr || collectedAfter(draws.creatinine, draws.egfr))) {
+    const cystatin = sameLabSample(draws.creatinine, draws.cystatin_c) ? values.cystatin_c : undefined;
     const egfr = filtration(age, sex, values.creatinine, cystatin);
-    if (egfr !== null) {
+    if (between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) {
       values.egfr = egfr;
-      if (cystatin === undefined) egfrCreatinineYear = creatinineYear;
+      if (cystatin === undefined) egfrCreatinineYear = Number(draws.creatinine.date.slice(0, 4));
     }
   }
   return { values: { ...values, ...bodyRatios(data, at) }, egfrCreatinineYear };
