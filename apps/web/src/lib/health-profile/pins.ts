@@ -27,10 +27,10 @@ function streakCard(key: string, { row, monday }: Streak) {
       marks: row.days, calendar: row.days.map((mark, i) => ({ date: addDays(monday, i),
         state: mark === "done" ? "posted" : mark === "missed" ? "missed" : "no_game" })) }, share: { caption_tips: [] } } as const;
 }
-function ageCard(value: number, gap: number) {
+function ageCard(value: number) {
   return { id: "age", kind: "biological_age", filter: "Fitness", theme: "age",
     title: { number: value.toFixed(1), measure: "years" }, subtitle: "Biological age", source_note: "",
-    chart: { type: "biological_age", value, gap }, share: { caption_tips: [] } } as const;
+    chart: { type: "hidden" }, share: { caption_tips: [] } } as const;
 }
 function filter(card: { filter: string; kind: string }) {
   switch (card.filter) {
@@ -49,7 +49,7 @@ export async function publishedPins(memberId: string, pins: Awaited<ReturnType<t
   return pins.map(({ row, stored }) => {
     const key = row.sourceKey;
     if (stored.kind === "milestone") return { key, revision: savedRevision(row), card: stored.card, pinnedOn: stored.pinnedOn };
-    if (stored.kind === "age") return age ? { key, revision: age.revision, card: ageCard(age.value, age.gap) } : null;
+    if (stored.kind === "age") return age ? { key, revision: age.revision, card: ageCard(age.value) } : null;
     const streak = streaks.find(s => s.row.gameId === stored.gameId);
     return streak ? { key, revision: streak.revision, card: streakCard(key, streak) } : null;
   }).filter(pin => pin !== null);
@@ -71,7 +71,7 @@ async function offered(auth: ProfileAuth, signal: AbortSignal, units: ClientUnit
     ...wins.candidates.filter(card => card.kind !== "game_streak").map(card => ({ key: card.id, revision: wins.setRevision!, card, filter: filter(card) })),
     ...streaks.map(s => { const key = liveKey(s.row.gameId);
       return { key, revision: s.revision, card: streakCard(key, s), filter: "streaks" }; }),
-    ...(age ? [{ key: "age", revision: age.revision, card: ageCard(age.value, age.gap), filter: "age" }] : []),
+    ...(age ? [{ key: "age", revision: age.revision, card: ageCard(age.value), filter: "age" }] : []),
   ];
   // A frozen milestone remains selectable for reorder even after its candidate disappears.
   const retained = pins.flatMap(({ row, stored }) => stored.kind === "milestone" ? [{

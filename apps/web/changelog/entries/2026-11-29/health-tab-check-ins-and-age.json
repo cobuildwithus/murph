@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-29",
+  "order": 100,
+  "item": {
+    "id": "health-tab-check-ins-and-age",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Check-ins and age factors on the Health tab",
+    "summary": "The Combine now leads your check-ins when eligible at any age, and a lab report from the past year clears the blood work prompt.",
+    "details": "The You tab shows up to three factors on each side of your age estimate. Pin your biological age to your profile to show it in years.",
+    "relevanceTags": ["health", "biological-age", "check-ins"],
+    "sourcePullRequests": [5480]
+  }
+}

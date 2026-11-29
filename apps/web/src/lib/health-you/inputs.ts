@@ -80,7 +80,8 @@ export function projectYouInputs(
       recordMetric(metrics, minutes, row, key, from, asOf, timeZone);
     }
   }
-  readLabs(client.labResults.list({ from, to: asOf }), from, asOf, timeZone, labRows, markers);
+  const labResults = client.labResults.list({ from: offset(asOf, -365), to: asOf });
+  const hasRecentLabReport = readLabs(labResults, from, asOf, timeZone, labRows, markers);
   const assessments = assessmentInputs(
     client.entities.list({ families: ["assessment"], to: offset(asOf, 1) }),
     from,
@@ -147,6 +148,7 @@ export function projectYouInputs(
     timeZone,
     evidence,
     bedtime,
+    hasRecentLabReport,
     hasWearableData: hasWearableData(metrics, minutes.size, timing, asOf),
     hasAnswerProjection: generation >= 21 && Array.isArray(timing),
     hasHabitQuestions: generation >= 22 && Array.isArray(timing),
@@ -497,13 +499,18 @@ function readLabs(
 ) {
   const byMarker = new Map<string, LabDraw[]>();
   const display = new Map<LabDraw, MarkerInput>();
+  let hasRecentLabReport = false;
   for (const row of rows) {
+    if (!day(row.date) || row.date > asOf) continue;
     const def = resolveLabResultMetricDefinition(row.metricKey);
-    if (!def || !day(row.date) || row.date < from || row.date > asOf) continue;
-    const marker = labAliases[def.key] ?? def.key.replaceAll("-", "_");
+    const key = def?.key ?? row.metricKey;
+    const marker = labAliases[key] ?? key.replaceAll("-", "_");
     const unit = normalizeUnit(row.normalizedUnit);
     const observation = labObservation(row, marker, unit, timeZone);
     if (!released(observation, asOf)) continue;
+    if (observation.status !== "pending") hasRecentLabReport = true;
+    // Keep the existing scoring and marker horizon, independently of report recency.
+    if (!def || row.date < from) continue;
     labRows.push(observation);
     const modelKey = labFactorKey(marker, unit, row);
     const reading = comparableLabSpecimen(modelKey, row.specimenKind)
@@ -524,6 +531,7 @@ function readLabs(
     });
   }
   appendLatestMarkers(byMarker, display, markers);
+  return hasRecentLabReport;
 }
 
 function inputAvailability(evidence: MemberEvidence, asOf: string, markers: MarkerInput[]) {

@@ -79,7 +79,7 @@ it("offers both live pin types even when the wins feed has no available set", as
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ pinned: [], candidates: [
     { filter: "streaks", revision: "streak-revision", card: { kind: "game_streak", title: { number: "2" } } },
-    { filter: "age", revision: "age-revision", card: { kind: "biological_age", chart: { value: 45.2 } } },
+    { filter: "age", revision: "age-revision", card: { kind: "biological_age", title: { number: "45.2", measure: "years" }, chart: { type: "hidden" } } },
   ] });
 });
 it("parses one cover operation without changing other profile fields", () => {

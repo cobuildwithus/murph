@@ -122,7 +122,7 @@ export function combineResult(id: string, session: Session, demographics?: Memor
     .map(({ key, title, value }) => ({ key, title, value })), retestOn: addDaysToIsoDate(session.date, 42),
     ...(meanRank === undefined ? {} : {
       ...(label(meanRank) ? { rank: { percentile: Math.round(meanRank), label: label(meanRank)!,
-        cohort: `Across stations for ${sex === "male" ? "men" : "women"} of comparable age` } } : {}),
+        cohort: `Compared with ${sex === "male" ? "men" : "women"} of similar age on ${ranked.length} ranked ${ranked.length === 1 ? "test" : "tests"}` } } : {}),
       score: Math.floor(ranked.reduce((sum, t) => sum + linear(t.percentile!, [0, 10, 25, 50, 75], [0, 50, 70, 85, 100]), 0) / ranked.length),
     }), ...(years === undefined ? {} : { years }) };
 }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { CombineStation } from "@murphai/contracts";
 import { combineResult, stationPercentile } from "./combine";
+import { combineAgeEffect } from "../checkins";
+import type { YouInputs } from "../evidence";
 import { foodWeekQuestions } from "./food-week";
 
 describe("Combine published reference anchors", () => {
@@ -31,6 +33,39 @@ describe("Combine published reference anchors", () => {
     expect(preview.tests[0].percentile).toBe(50);
     expect(preview.tests[0].label).toBeUndefined();
     expect(preview.rank).toBeUndefined();
+  });
+  it("separates station norms from an age effect at 30", () => {
+    const date = "2034-05-02";
+    const demographics = { birthYear: 2004, biologicalSex: "female", status: "resolved",
+      birthYearPrecision: "approximate", revision: "fixture" } as const;
+    const input: YouInputs = { asOf: date, timeZone: "UTC", historyFrom: date, sourceRevision: "fixture",
+      availability: {}, markers: [], hasRecentLabReport: true, hasWearableData: false,
+      evidence: { profile: { age: 30, sex: "female" }, labs: [
+        { date, marker: "albumin", unit: "g/dL", value: 4.3 }, { date, marker: "rdw", unit: "%", value: 13.2 },
+      ] } };
+    const session = { instrument: "combine", instrumentVersion: 1, date,
+      tests: [{ key: "pullups_max", value: 3 }, { key: "seated_reach", value: 12 },
+        { key: "march_2min", value: 90 }] } satisfies Parameters<typeof combineResult>[1];
+    const effect = (s: Parameters<typeof combineResult>[1]) => combineAgeEffect(input, "result", s);
+    const unranked = combineResult("result", session, demographics, effect);
+    expect(unranked.tests).toHaveLength(3);
+    expect(unranked.recorded).toHaveLength(3);
+    expect(unranked.rank).toBeUndefined();
+    expect(unranked.score).toBeUndefined();
+    expect(unranked.years).toBeUndefined();
+
+    const mixed = combineResult("result", { ...session, tests: [...session.tests,
+      { key: "grip_strength", value: 40 }, { key: "sitting_rising", value: 4 }] }, demographics, effect);
+    expect(mixed.tests.find(t => t.key === "grip_strength")?.label).toMatch(/^Top /);
+    expect(mixed.rank?.cohort).toBe("Compared with women of similar age on 1 ranked test");
+    expect(mixed.recorded).toHaveLength(4);
+    expect(mixed.years).toBeGreaterThan(0);
+    const rankedPair = combineResult("pair", { ...session, tests: [
+      { key: "grip_strength", value: 40 }, { key: "chair_stand_30s", value: 40 },
+    ] }, demographics);
+    expect(rankedPair.rank?.cohort).toBe("Compared with women of similar age on 2 ranked tests");
+    expect(combineResult("result", { ...session, tests: [{ key: "sitting_rising", value: 4 },
+      { key: "grip_strength", value: 40 }] }, demographics, effect).years).toBeUndefined();
   });
   it("serves each research question once", () => {
     expect(foodWeekQuestions).toHaveLength(15);

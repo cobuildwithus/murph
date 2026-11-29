@@ -32,24 +32,24 @@
   "factors": [],
   "notCounted": [
     {
+      "key": "strength",
+      "label": "Strength",
+      "icon": "strength",
+      "action": "combine",
+      "primary": true
+    },
+    {
       "key": "blood",
       "label": "Blood work",
       "icon": "blood",
       "action": "bloodWork",
-      "primary": true
+      "primary": false
     },
     {
       "key": "steps",
       "label": "Connect a wearable",
       "icon": "steps",
       "action": "connectWearable",
-      "primary": false
-    },
-    {
-      "key": "strength",
-      "label": "Strength",
-      "icon": "strength",
-      "action": "combine",
       "primary": false
     },
     {

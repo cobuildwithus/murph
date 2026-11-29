@@ -2,7 +2,7 @@
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { lookup, model } from "../../src/lib/health-you/engine/model";
+import { dated, lookup, model } from "../../src/lib/health-you/engine/model";
 import { adapt } from "../../src/lib/health-you/engine/feeds";
 import type { Observation } from "../../src/lib/health-you/engine/model";
 import { bundleSchema } from "../../src/lib/health-you/contract";
@@ -70,6 +70,7 @@ for (const [name, id] of [
       availability: {},
       markers,
       lifts: name === "complete" ? [asOf] : [],
+      hasRecentLabReport: dated(evidence, "labs", asOf, 365).some(row => row.status !== "pending"),
       hasWearableData: name === "complete" || name === "wearable",
       hasAnswerProjection: true,
       hasHabitQuestions: true,

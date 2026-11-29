@@ -182,13 +182,13 @@ describe.skipIf(!enabled)("Health profile publication", () => {
     valid.mockResolvedValue(true);
     await setPins(auth, [pick], signal, "us");
     expect((await readExtendedProfile(peer, owner, signal)).extras.pins[0]).toMatchObject({
-      card: { theme: "age", chart: { value: 43.2, gap: -0.8 } },
+      card: { theme: "age", title: { number: "43.2", measure: "years" }, chart: { type: "hidden" } },
     });
     expect((await readExtendedProfile(peer, owner, signal)).extras.compare?.rows).toEqual([]);
     await setPins(peer, [pick], signal, "us");
     const { extras } = await readExtendedProfile(peer, owner, signal);
     expect(extras.compare?.rows).toEqual([{ label: "Biological age", them: "43.2", you: "40.8" }]);
-    expect(extras.pins[0].card.chart).toEqual({ type: "biological_age", value: 43.2, gap: -0.8 });
+    expect(extras.pins[0].card.chart).toEqual({ type: "hidden" });
     vi.mocked(profileAge.read).mockResolvedValue({ value: 43.2, gap: -0.8, timeZone: "UTC", revision: "republished" });
     vi.spyOn(board, "readProfilePairBoard").mockRejectedValue(hostedOnboardingError({
       code: "BOARD_PROJECTION_UNAVAILABLE", retryable: true, httpStatus: 503, message: "Unavailable",

@@ -15,24 +15,28 @@ function publishedRange(key: string, age: number) {
   return Math.log(Math.max(...ratios) / Math.min(...ratios)) * shrinkage;
 }
 
-export function offerings(input: YouInputs, rows: Rows, age: number): Tile[] {
+export function offerings(input: YouInputs, rows: Rows, age?: number): Tile[] {
+  const profile = input.evidence.profile;
+  const tiles: Tile[] = [];
+  if (!restrictions(profile).restricted && !["gait", "knee", ...model.overlap.priority_groups.function].some(key => rows[key])) {
+    tiles.push({ action: "combine", key: "strength", icon: "strength", label: "Strength", primary: true });
+  }
+  if (age === undefined) return tiles;
+
   const ranked: { tile: Omit<Tile, "primary">; potential: number }[] = [];
   function add(action: Tile["action"], key: string, label: string, potential: number) {
     if (potential > 0) ranked.push({ tile: { action, key, icon: key, label }, potential });
   }
   const missingVariance = (keys: string[]) => keys.reduce((sum, key) => sum + (rows[key] ? 0 : coef[key] ** 2), 0);
   const years = model.policy.years_per_published_log_unit;
-  const missingLpa = rows.lpa || rows.lpa_molar ? 0 : publishedRange("lpa", age) * years;
-  add("bloodWork", "blood", "Blood work", missingVariance(model.calibration.blood_keys) + missingLpa ** 2);
+  if (!input.hasRecentLabReport) {
+    const missingLpa = rows.lpa || rows.lpa_molar ? 0 : publishedRange("lpa", age) * years;
+    add("bloodWork", "blood", "Blood work", missingVariance(model.calibration.blood_keys) + missingLpa ** 2);
+  }
   add("addBloodPressure", "bloodPressure", "Blood pressure", missingVariance(["sbp"]));
   if (!input.hasWearableData)
     add("connectWearable", "steps", "Connect a wearable", missingVariance(["activity", "pulse", "sleep", "vo2"]));
 
-  const profile = input.evidence.profile;
-  if (!restrictions(profile).restricted && !["gait", "knee", ...model.overlap.priority_groups.function].some(key => rows[key])) {
-    const range = Math.max(publishedRange("floor_rise", age), publishedRange("balance", age));
-    add("combine", "strength", "Strength", (range * years * model.feeds.self_test_quality) ** 2);
-  }
   const recentFoodWeek = dated(input.evidence, "checkins", input.asOf, model.policy.protocol.food_days).some(row => row.food_week);
   if (!recentFoodWeek && !profile.eating_disorder && !(Array.isArray(profile.conditions) && profile.conditions.includes("eating_disorder")) && !rows.diet_pattern && !rows.food_pattern) {
     const missing = Object.keys(model.feeds.portion_grams).filter(key =>
@@ -41,6 +45,8 @@ export function offerings(input: YouInputs, rows: Rows, age: number): Tile[] {
     const capped = Math.min(range, model.overlap.absolute_log_caps.food.max_abs_log);
     add("foodWeek", "food", "Food", (capped * years * model.feeds.food_proxy_quality) ** 2);
   }
-  return ranked.sort((a, b) => b.potential - a.potential).slice(0, 4)
-    .map(({ tile }, index) => ({ ...tile, primary: index === 0 }));
+  for (const { tile } of ranked.sort((a, b) => b.potential - a.potential).slice(0, 4 - tiles.length)) {
+    tiles.push({ ...tile, primary: tiles.length === 0 });
+  }
+  return tiles;
 }

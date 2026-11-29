@@ -70,6 +70,7 @@ const profile = { age: 46, age_as_of: asOf, sex: "male" },
     historyFrom: asOf,
     sourceRevision: ref.dataVersion,
     hasWearableData: false,
+    hasRecentLabReport: false,
     availability: {},
     markers: [],
   };

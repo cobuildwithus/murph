@@ -234,6 +234,25 @@ describe("dated private replica projections", () => {
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!]).toBeUndefined();
   });
+  it("dates the blood work offer by released draws, including reports outside the scored panel", () => {
+    const r = replica();
+    for (const [ageDays, releasedDays, offer] of [[0, 0, false], [365, 0, false], [366, 0, true],
+      [-1, 0, true], [7, -1, true]] as const) {
+      const date = offset(today, -ageDays);
+      r.labResultRows = [{
+        rowSchema: "murph.browser-vault.lab-result-row.v1", id: "fixture-result", date,
+        reportedAt: offset(today, -releasedDays), observedAt: date, metricKey: "fixture-analyte",
+        biomarkerKey: null, analyte: "Fixture analyte", sourceLabel: null, labName: null, textValue: "reported",
+        comparator: null, drawId: "fixture-draw", fastingStatus: "unknown", parentResultStatus: "normal",
+        referenceRange: null, flag: null, unit: null, value: null, specimenKind: null, normalizedUnit: null, normalizedValue: null,
+      }];
+      const input = read(r);
+      expect(input.evidence.labs).toEqual([]);
+      expect(buildViews(input).you.notCounted.some(t => t.action === "bloodWork")).toBe(offer);
+    }
+    r.labResultRows[0] = { ...r.labResultRows[0], date: today, reportedAt: today, parentResultStatus: "pending" };
+    expect(read(r).hasRecentLabReport).toBe(false);
+  });
   it("reads comparable whole-blood counts and respects the specimen stored on historical replicas", () => {
     const r = replica();
     const key = "white-blood-cell-count";
@@ -786,7 +805,7 @@ describe("private age views", () => {
       week: { daysAged: 7, partial: true, basis: "referenceOnly" },
     });
     expect(views.week).toMatchObject({ daysAged: 7, helped: [], cost: [] });
-    expect(views.you.notCounted.map(tile => tile.action)).toEqual(["bloodWork", "connectWearable", "foodWeek", "addBloodPressure"]);
+    expect(views.you.notCounted.map(tile => tile.action)).toEqual(["combine", "bloodWork", "connectWearable", "foodWeek"]);
     expect(views.you.notCounted.filter(tile => tile.primary)).toEqual([views.you.notCounted[0]]);
   });
   it("keeps a connected device out of the action list even with just one context-only sample", () => {
@@ -796,7 +815,7 @@ describe("private age views", () => {
     expect(view.factors).toEqual([]);
     expect(view.notCounted.map(tile => tile.action)).not.toContain("connectWearable");
   });
-  it("features only the five largest contributions and retains the full blood panel in detail", () => {
+  it("features each side independently and retains the full blood panel in detail", () => {
     const input = read(replica());
     const panel = { albumin: 4.5, rdw: 13, wbc: 6, ggt: 20, alp: 80, sodium: 140, potassium: 4 };
     input.evidence.labs = Object.entries(panel).map(([marker, value]) => ({
@@ -805,7 +824,9 @@ describe("private age views", () => {
     const { you, blood } = buildViews(input);
     expect(blood.factors).toHaveLength(Object.keys(panel).length);
     expect(you.factors.map(f => Math.abs(f.years))).toEqual(you.factors.map(f => Math.abs(f.years)).sort((a, b) => b - a));
-    expect(you.factors.filter(f => f.featured)).toEqual(you.factors.slice(0, 5));
+    for (const side of [you.factors.filter(f => f.years > 0), you.factors.filter(f => f.years < 0)]) {
+      expect(side.filter(f => f.featured)).toEqual(side.slice(0, 3));
+    }
     expect(blood.factors).toEqual(you.factors.filter(f => f.group === "blood"));
   });
   it("has a display label for every frozen factor and marker", () => {
