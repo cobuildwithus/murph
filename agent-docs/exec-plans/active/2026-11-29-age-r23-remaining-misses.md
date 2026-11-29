@@ -119,4 +119,3 @@ Wear (`codex/age-wear`, e5ef052ed8): held, not merged. Blocking findings:
 - Moving to generation 23 before the runtime publishes it makes You unavailable for members without a matching cache.
 - Also: manual corrections can become measured Oura data, late imports rewrite historical scores, partial replays erase confirmed wear, account and connection identity do not identify a ring, malformed durations can pair with stale values, and the engine accepts wear from a different revision.
 Workstream B needs a redesign around the Junction paths before it ships. The `.standHour` permission (murph-ios #822, merged 0c360f5c) is harmless without it: the existing importer keeps a daily stand-hours sum.
-
