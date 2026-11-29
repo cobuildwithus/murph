@@ -3,7 +3,7 @@ import {
   type DetailedWorkout,
   type ProjectedActivitySession,
 } from "./activity-session-types.ts";
-import { addDaysToIsoDate, isStrictIsoDate } from "@murphai/contracts";
+import { activityTextMatchesKind, addDaysToIsoDate, isStrictIsoDate } from "@murphai/contracts";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import type { VaultReadModel } from "../read-model.ts";
 import {
@@ -18,7 +18,7 @@ import { isRunActivity } from "./runs.ts";
 
 function detailedType(value: string | null | undefined) {
   const key = value?.trim().toLowerCase().replace(/[ -]+/g, "_");
-  if (["strength", "weight_training", "weightlifting", "resistance_training"].includes(key ?? ""))
+  if (activityTextMatchesKind(value, "strength") || key === "weight_training" || key === "resistance_training")
     return "strength_training";
   if (key === "bike" || key === "biking") return "cycling";
   if (key === "swim") return "swimming";

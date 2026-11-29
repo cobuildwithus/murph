@@ -261,6 +261,26 @@ test("browser-vault metric points project manual measurements, metric samples, a
   assert.equal(client.metrics.latestRow({ metricKey: "apob" })?.sourceKind, "test-result");
 });
 
+test("Apple Health mindful-minute daily sums keep their provider and local date in the replica", async () => {
+  const date = "2026-05-01";
+  const replica = await createBrowserVaultReplicaFromVault({
+    generatedAt: "2026-05-03T12:00:00Z", sourceBundleHash: "f".repeat(64),
+    vault: createVaultReadModel({ metadata: null, vaultRoot: "browser://vault", entities: [
+      createEvent("evt_mindful_daily", "observation", {
+        occurredAt: "2026-05-02T01:45:00Z", attributes: {
+          metric: "mindfulness-minutes", dayKey: date, source: "device", observationGrain: "summary",
+          dataOrigin: { sourceProviderSlug: "apple_health_kit" }, unit: "minutes", value: 19,
+        },
+      }),
+    ] }),
+  });
+  const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).metrics.series({
+    metricKey: "mindfulness-minutes", grain: "day",
+  });
+  assert.deepEqual(rows.map(row => [row.date, row.value, row.unit, row.statistic, row.sourceLabel]),
+    [[date, 19, "minutes", "value", "Apple Health Kit"]]);
+});
+
 test("browser-vault replica surfaces custom observation metrics without catalog enrollment", async () => {
   const replica = await createBrowserVaultReplicaFromVault({
     generatedAt: "2026-05-02T12:00:00.000Z",

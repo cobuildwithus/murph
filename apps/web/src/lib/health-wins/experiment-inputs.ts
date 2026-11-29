@@ -5,7 +5,7 @@ import {
   resolveExperimentAdherenceRollupTarget, resolveExperimentAdherenceTargets, resolveExperimentMetricIdentity, type BrowserVaultEntity,
 } from "@murphai/query/browser-replica-client";
 import type { Experiment, Metric } from "./engine";
-import { WIN_METRIC_KEYS } from "./wearable-inputs";
+import { WIN_DETECTOR_METRIC_KEYS } from "./wearable-inputs";
 
 // A free-text experiment name (and even its slug) can identify a private intervention.
 // Only these explicitly identified modalities may supply a social card label.
@@ -17,7 +17,7 @@ const PUBLIC_MODALITIES: ReadonlyMap<string, string> = new Map([
   ["stretching", "Stretching"], ["sleep-routine", "Sleep routine"], ["tabata-interval-training", "Tabata intervals"],
   ["aerobic-base-training", "Aerobic base training"], ["norwegian-4x4", "Interval training"], ["resistance-training", "Resistance training"],
 ]);
-const metricByKey = new Map(Object.entries(WIN_METRIC_KEYS).map(([metric, key]) => [key, metric as Metric]));
+const metricByKey = new Map(Object.entries(WIN_DETECTOR_METRIC_KEYS).map(([metric, key]) => [key, metric as Metric]));
 
 function publicTitle(outcome: ExperimentOutcome, runPlan: ExperimentRunPlan) {
   const key = outcome.commonsProtocolRef?.key;

@@ -2,7 +2,7 @@ import { formatTimeZoneDateTimeParts } from "@murphai/contracts";
 import { addDays } from "../game/time";
 import type { BoardDayValue, BoardNumber } from "../game/board-numbers";
 
-export const factors = ["restingHeartRate", "sleepTime", "steps", "cardioFitness", "bedtime"] as const;
+export const factors = ["restingHeartRate", "sleepTime", "steps", "cardioFitness", "bedtime", "mindfulness", "strength"] as const;
 export type Factor = typeof factors[number];
 export const factorInfo = {
   restingHeartRate: { title: "Resting heart rate", icon: "heart", unit: "bpm", board: "restingHeartRate", metric: "rhr_bpm" },
@@ -10,6 +10,8 @@ export const factorInfo = {
   steps: { title: "Steps", icon: "steps", unit: "steps a day", board: "steps", metric: "steps" },
   cardioFitness: { title: "Cardio fitness", icon: "fitness", unit: "mL/kg/min", board: "vo2Max", metric: "vo2max" },
   bedtime: { title: "Bedtime", icon: "bedtime", unit: "minutes", board: null, metric: null },
+  mindfulness: { title: "Mindfulness", icon: "mindfulness", unit: "minutes a day", board: null, metric: "mindfulness_minutes" },
+  strength: { title: "Strength", icon: "strength", unit: "minutes a day", board: null, metric: null },
 } as const;
 export type Reading = Pick<Extract<BoardNumber, { state: "available" }>, "state" | "daily" | "stale"> | { state: "pending" | "not_shared" };
 
@@ -24,6 +26,14 @@ export function dailyReading(points: BoardDayValue[], today: string, age = 7): R
   const daily = points.filter(p => p.date >= from && p.date <= today).sort((a, b) => a.date.localeCompare(b.date));
   const latest = daily.at(-1);
   return latest ? { state: "available", daily, stale: latest.date < addDays(today, -age) } : { state: "pending" };
+}
+
+export function strengthReading(workouts: readonly { type: string; date: string; minutes: number }[], today: string): Reading {
+  const byDay = new Map<string, number>();
+  for (const { type, date, minutes } of workouts) {
+    if (type === "strength_training") byDay.set(date, (byDay.get(date) ?? 0) + minutes);
+  }
+  return dailyReading(Array.from(byDay, ([date, value]) => ({ date, value })), today);
 }
 
 export function formatReading(factor: Factor, value: number) {

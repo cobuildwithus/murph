@@ -24,7 +24,7 @@ export async function storedPins(memberId: string) {
 
 export const workingFactor = (member: string, key: string) => factors.find(f => profileFactorLookupKeys(member, f).candidates.includes(key));
 export async function readWorkingSelections(memberId: string, viewer = memberId) {
-  const rows = await getPrisma().healthWorkingOn.findMany({ where: { memberId }, orderBy: { position: "asc" }, take: 3,
+  const rows = await getPrisma().healthWorkingOn.findMany({ where: { memberId }, orderBy: { position: "asc" }, take: factors.length,
     select: { factor: true, since: true, cheers: { where: { memberId: viewer }, take: 1, select: { memberId: true } } } });
   return rows.flatMap(row => {
     const factor = workingFactor(memberId, row.factor);

@@ -144,3 +144,16 @@ test("completed session minutes survive the core round trip and mirrored imports
   const { activitySessions: _sessions, ...older } = core;
   assert.equal(parseBrowserVaultCoreShard(older).activitySessions, undefined);
 });
+
+test("deduplicated wearable strength workouts retain their minutes and provider activity aliases", async () => {
+  const date = "2026-11-16";
+  const workout = { activityType: "Traditional Strength Training" };
+  const mirror = { ...workout, dataOrigin: { aggregatorProvider: "junction", originConfidence: "high",
+    sourceInstanceId: "fixture-watch", sourceProviderSlug: "apple_health_kit", sourceType: "watch", version: 1 } };
+  const replica = await runDays([
+    watchRun("evt_morning_lift", date, "07", 0, "apple_health_kit", workout),
+    watchRun("evt_mirror_lift", date, "07", 0, "junction", mirror),
+    watchRun("evt_evening_lift", date, "18", 0, "garmin", { activityType: "weights" }),
+  ]);
+  assert.deepEqual(replica.detailedWorkouts, Array.from({ length: 2 }, () => ({ date, minutes: 40, type: "strength_training" })));
+});

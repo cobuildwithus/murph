@@ -10,6 +10,7 @@ import { storedPins, readWorkingSelections } from "../src/lib/health-profile/sto
 import { pinCandidates, setPins } from "../src/lib/health-profile/pins";
 import { listWorkingOn, workingOptions, setWorking, setWorkingCheer } from "../src/lib/health-profile/working-on";
 import { readExtendedProfile } from "../src/lib/health-profile/profile";
+import { factors } from "../src/lib/health-profile/factors";
 import { profileAge } from "../src/lib/health-profile/age";
 import { addDays } from "../src/lib/game/time";
 import { authorizeMediaRead, runGameCommand } from "../src/lib/game/service";
@@ -155,7 +156,10 @@ describe.skipIf(!enabled)("Health profile publication", () => {
     const auth = await member(), peer = await member(), owner = auth.member.id;
     await seedHealthPayoff({ winnerId: owner, debtorId: peer.member.id });
     const today = new Date().toISOString().slice(0, 10);
-    replica.mockResolvedValue({ state: "ready", client: { replica: {}, metrics: { series: ({ metricKey }: { metricKey: string }) =>
+    replica.mockResolvedValue({ state: "ready", client: { replica: { detailedWorkouts: [{ type: "cycling", date: today, minutes: 27 }] },
+      metrics: { series: ({ metricKey }: { metricKey: string }) =>
+      metricKey === "mindfulness-minutes" ? [{ metricKey, value: 12, date: today,
+        context: {}, statistic: "value", sourceLabel: "Garmin", unit: "minutes" }] :
       metricKey === "resting-heart-rate" ? [54, 51].map((value, i) => ({ metricKey, value, date: addDays(today, i - 1),
         context: {}, statistic: "value", sourceLabel: "Garmin", unit: "bpm" })) : [] } } });
     expect((await workingOptions(auth, signal)).options.map(o => o.factor)).toEqual(["restingHeartRate"]);
@@ -165,6 +169,57 @@ describe.skipIf(!enabled)("Health profile publication", () => {
     expect(extras.workingOn[0]).toMatchObject({ since: today, series: [{ date: today, value: 51 }] });
     expect(await listWorkingOn(owner)).toEqual([{ kind: "workingOn", factor: "restingHeartRate", title: "Resting heart rate",
       icon: "heart", text: "51", change: "0" }]);
+  });
+
+  it("round-trips every available factor in order for the owner, a friend, This week and export", async () => {
+    const auth = await member(), peer = await member(), owner = auth.member.id;
+    await seedHealthPayoff({ winnerId: owner, debtorId: peer.member.id });
+    const today = new Date().toISOString().slice(0, 10);
+    const yesterday = addDays(today, -1);
+    const values: Record<string, [number, string]> = {
+      "resting-heart-rate": [62, "bpm"], "total-sleep-minutes": [456, "minutes"],
+      steps: [3400, "count"], "estimated-vo2-max": [37, "mL/kg/min"], "mindfulness-minutes": [14, "minutes"],
+    };
+    replica.mockResolvedValue({ state: "ready", client: {
+      replica: { sleepTiming: [{ date: today, startAt: yesterday + "T22:05:00Z", timeZone: "UTC" }],
+        detailedWorkouts: [{ type: "strength_training", date: today, minutes: 23 },
+          { type: "cycling", date: today, minutes: 55 }, { type: "strength_training", date: today, minutes: 18 }] },
+      metrics: { series: ({ metricKey, to }: { metricKey: string; to: string }) => {
+        const [value, unit] = values[metricKey];
+        return [{ metricKey, date: to, value, unit, sourceLabel: "Apple Health Kit", statistic: "value", context: {} }];
+      } },
+    } });
+    const options = (await workingOptions(auth, signal)).options;
+    expect(options.map(row => row.factor)).toEqual(factors);
+    expect(options.slice(-2)).toEqual([
+      { factor: "mindfulness", title: "Mindfulness", icon: "mindfulness" },
+      { factor: "strength", title: "Strength", icon: "strength" },
+    ]);
+    await setWorking(auth, [...factors], signal);
+    // Include the last settled step day in the selected interval.
+    await getPrisma().healthWorkingOn.updateMany({ where: { memberId: owner }, data: { since: addDays(today, -3) } });
+    const selected = [...factors.slice(1), factors[0]];
+    await setWorking(auth, selected, signal);
+    await setWorkingCheer(peer, owner, "strength", true);
+    const own = (await readExtendedProfile(auth, owner, signal)).extras.workingOn;
+    expect(own.map(row => row.factor)).toEqual(selected);
+    for (const [factor, value] of [["mindfulness", 14], ["strength", 41]] as const) {
+      expect(own.find(row => row.factor === factor)).toMatchObject({
+        latestText: "Today · " + value, changeUnit: "minutes a day", series: [{ date: today, value }],
+      });
+    }
+    const week = await listWorkingOn(owner);
+    expect(week.map(row => row.factor)).toEqual(selected);
+    expect(week.find(row => row.factor === "strength")).toMatchObject({ icon: "strength", text: "41" });
+    replica.mockClear();
+    const shared = (await readExtendedProfile(peer, owner, signal)).extras.workingOn;
+    expect(shared.map(row => row.factor)).toEqual(selected);
+    expect(shared.find(row => row.factor === "strength")).toEqual({ factor: "strength", title: "Strength", state: "notShared", cheered: true });
+    expect(shared.find(row => row.factor === "mindfulness")).toEqual({ factor: "mindfulness", title: "Mindfulness", state: "notShared", cheered: false });
+    expect(replica).not.toHaveBeenCalled();
+    const records = await prepareHealthProfileExport(owner, async () => {});
+    expect(JSON.parse((await records!().next()).value!).healthProfile.workingOn)
+      .toEqual(selected.map(factor => ({ factor, since: addDays(today, -3) })));
   });
 
   it("suppresses absent age, fences a changed age, and compares only two explicit age pins", async () => {

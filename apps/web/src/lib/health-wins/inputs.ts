@@ -15,7 +15,7 @@ import { isHealthDietEnabled } from "./flag";
 import { readHealthWinGameInputs } from "./game-inputs";
 import { readHealthWinAnalyte, readHealthWinLabs } from "./lab-inputs";
 import { readHealthWinMeals } from "./meal-inputs";
-import { readHealthWinWearables, WIN_METRIC_KEYS } from "./wearable-inputs";
+import { readHealthWinWearables, WIN_DETECTOR_METRIC_KEYS } from "./wearable-inputs";
 
 function sources(signal: AbortSignal) {
   const missing = new Set<string>();
@@ -83,7 +83,7 @@ export async function readHealthWinInputs(memberId: string, checkAuthority: () =
   return withInputAuthority(checkAuthority, async () => {
     const source = sources(signal);
     const saved = await source.read("replica", () => loadPublishedCompanionMetricReplica({
-      memberId, signal, metricKeys: Object.values(WIN_METRIC_KEYS), requestedShards: ["core", "metricsIndex", "labs"],
+      memberId, signal, metricKeys: Object.values(WIN_DETECTOR_METRIC_KEYS), requestedShards: ["core", "metricsIndex", "labs"],
       timeoutMs: 6000,
     }));
     if (saved?.state === "not_ready") source.missing.add("replica");
@@ -121,7 +121,7 @@ async function readMeasureSource(memberId: string, today: string, measure: Measu
   signal.throwIfAborted();
   const saved = await loadPublishedCompanionMetricReplica({
     memberId, signal, timeoutMs: MEASURE_READ_BUDGET_MS,
-    ...(isMetric(measure) ? { requestedShards: ["core", "metricsIndex"], metricKeys: [WIN_METRIC_KEYS[measure]] }
+    ...(isMetric(measure) ? { requestedShards: ["core", "metricsIndex"], metricKeys: [WIN_DETECTOR_METRIC_KEYS[measure]] }
       : { requestedShards: ["core", "labs"], metricKeys: [] }),
   });
   if (saved.state === "not_ready") throw measureUnavailable();

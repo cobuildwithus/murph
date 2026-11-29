@@ -17,7 +17,7 @@ import { getPrisma } from "../prisma";
 import { lastSettledStepDay } from "../settled-step-day";
 import { addDays } from "../game/time";
 import { assertProfileAccess, withProfileWrite, type ProfileAuth } from "./access";
-import { bedtimePoint, dailyReading, formatReading, factorInfo, factors, workingRow, type Factor, type Reading } from "./factors";
+import { bedtimePoint, dailyReading, formatReading, factorInfo, factors, strengthReading, workingRow, type Factor, type Reading } from "./factors";
 
 const sleepTiming = z.array(z.object({ date: z.iso.date(), startAt: z.iso.datetime({ offset: true }), timeZone: z.string() })).max(366);
 
@@ -32,8 +32,12 @@ async function ownReadings(memberId: string, timeZone: string, selected: readonl
     if (replica.state !== "ready") return readings;
     for (const f of selected) {
       const metric = factorInfo[f].metric;
+      const core = replica.client.replica;
+      if (f === "strength") {
+        readings.set(f, strengthReading(("detailedWorkouts" in core && core.detailedWorkouts) || [], today));
+        continue;
+      }
       if (!metric) {
-        const core = replica.client.replica;
         const nights = "sleepTiming" in core && sleepTiming.safeParse(core.sleepTiming);
         if (nights && nights.success) readings.set(f, dailyReading(nights.data.map(n => bedtimePoint(n.date, n.startAt, n.timeZone)), today));
         continue;
@@ -63,7 +67,7 @@ export async function setWorking(auth: ProfileAuth, selected: Factor[], signal: 
   const previous = await readWorkingSelections(memberId);
   const options = selected.some(f => !previous.some(row => row.factor === f)) ? (await workingOptions(auth, signal)).options : [];
   await withProfileWrite(auth, async (tx, profile) => {
-    const current = await tx.healthWorkingOn.findMany({ where: { memberId }, take: 3 });
+    const current = await tx.healthWorkingOn.findMany({ where: { memberId }, orderBy: { position: "asc" }, take: factors.length });
     const keys = selected.map(f => {
       const keys = profileFactorLookupKeys(memberId, f);
       return current.find(row => keys.candidates.includes(row.factor))?.factor ?? keys.current;
