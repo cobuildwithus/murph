@@ -49,6 +49,11 @@ export async function openHealthTexts(entries: readonly HealthTextEntry[], signa
   });
 }
 
+/** Unreadable stored values come back null; root and provider failures still throw. */
+export async function openHealthTextsOrNull(entries: readonly HealthTextEntry[], signal?: AbortSignal) {
+  return entries.length ? openFields(entries, signal, "return-null") : [];
+}
+
 /** The list reader omits the entire post if any field is unreadable. */
 export async function openHealthPostPageTexts(entries: readonly HealthTextEntry[]) {
   return entries.length ? openFields(entries, undefined, "return-null") : [];

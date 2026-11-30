@@ -45,6 +45,7 @@ vi.mock("../src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultRepl
 vi.mock("../src/lib/game/crypto", () => ({ openGameTexts: async () => ["Example"] }));
 vi.mock("../src/lib/health-wins/crypto", () => ({
   openHealthTexts: mocks.decrypt,
+  openHealthTextsOrNull: mocks.decrypt,
   sealHealthTexts: mocks.publish,
 }));
 vi.mock("../src/lib/health-you/inputs", () => ({ readYouInputs: mocks.inputs }));
@@ -371,10 +372,14 @@ describe("saved weekly ages", () => {
     mocks.decrypt.mockImplementation(async (entries: Entry[]) =>
       entries.map((entry) =>
         entry.table === "health_age_week"
-          ? JSON.stringify(shown[entry.rowId])
+          ? shown[entry.rowId] ? JSON.stringify(shown[entry.rowId]) : null
           : JSON.stringify({ timeZone: "UTC", views: views ?? buildViews(spring) }),
       ),
     );
+  }
+  // The store returns the newest week first.
+  function rows(...weekStarts: string[]) {
+    mocks.weeks.mockResolvedValue(weekStarts.map((weekStart) => ({ weekStart, pointEncrypted: "sealed " + weekStart })));
   }
   async function ageDetail() {
     return (await readPrivateYou(auth, "age", signal)) as NonNullable<ReturnType<typeof buildViews>["age"]>;
@@ -389,9 +394,7 @@ describe("saved weekly ages", () => {
 
   it("serves the weeks Murph showed, recalculates only the weeks before saving began and saves this week", async () => {
     cold();
-    mocks.weeks.mockResolvedValue(
-      Object.keys(shown).map((weekStart) => ({ weekStart, pointEncrypted: "sealed " + weekStart })),
-    );
+    rows("2031-03-31", "2031-03-24");
     const age = await ageDetail();
     const earlier = rebuilt.history.filter((point) => point.date < "2031-03-24");
     expect(earlier.length).toBeGreaterThan(1);
@@ -402,12 +405,12 @@ describe("saved weekly ages", () => {
       current,
     ]);
     expect(age.historyLabel).toBe(
-      "From March 27, each week shows the age Murph gave you that week. Earlier weeks are recalculated with the current model.",
+      "From March 27, each week shows Murph's last estimate for that week. Earlier weeks are recalculated with the current model.",
     );
     expect(mocks.weeks).toHaveBeenCalledWith({
-      where: { memberId, weekStart: { gte: "2030-04-08", lt: "2031-04-07" } },
-      orderBy: { weekStart: "asc" },
-      take: 52,
+      where: { memberId, weekStart: { lt: "2031-04-07" } },
+      orderBy: { weekStart: "desc" },
+      take: 53,
       select: { weekStart: true, pointEncrypted: true },
     });
     expect(mocks.decrypt).toHaveBeenCalledWith(
@@ -430,22 +433,42 @@ describe("saved weekly ages", () => {
       current,
     ]);
     expect(age.historyLabel).toBe(
-      "From April 12, each week shows the age Murph gave you that week. Earlier weeks are recalculated with the current model.",
+      "From April 12, each week shows Murph's last estimate for that week. Earlier weeks are recalculated with the current model.",
     );
     expect(mocks.decrypt).not.toHaveBeenCalled();
     expect(mocks.save.mock.calls).toEqual([[saved]]);
   });
 
-  it("drops saved weeks older than the chart's year and needs no recalculation once saving covers it", async () => {
-    cold(snapshot);
+  it("never recalculates a skipped week once the first saved week leaves the chart's year", async () => {
+    cold();
     shown["2030-04-08"] = { date: "2030-04-12", age: 47, real: 45 };
     try {
-      mocks.weeks.mockResolvedValue([{ weekStart: "2030-04-08", pointEncrypted: "old" }, { weekStart: "2031-03-31", pointEncrypted: "last" }]);
+      // A year-old week in the window's first Monday opens but falls before the 364 days; an older one only dates saving.
+      rows("2031-03-31", "2030-04-08", "2030-01-06");
       const age = await ageDetail();
-      expect(age.history).toEqual([shown["2031-03-31"], { date: asOf, age: age.value, real: age.real }]);
-      expect(age.historyLabel).toBe("Each week shows the age Murph gave you that week.");
+      expect(age.history).toEqual([shown["2031-03-31"], current]);
+      expect(age.historyLabel).toBe("Each week shows Murph's last estimate for that week.");
+      expect(mocks.decrypt.mock.calls[0][0].map((entry: Entry) => entry.rowId)).toEqual(["2030-04-08", "2031-03-31"]);
     } finally {
       delete shown["2030-04-08"];
+    }
+  });
+
+  it("omits an unreadable saved week without losing the rest of the view", async () => {
+    cold();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      rows("2031-03-31", "2031-03-17");
+      const age = await ageDetail();
+      expect(age.history).toEqual([
+        ...rebuilt.history.filter((point) => point.date < "2031-03-17").map((point) => ({ ...point, reconstructed: true })),
+        shown["2031-03-31"],
+        current,
+      ]);
+      expect(warn).toHaveBeenCalledWith("Unreadable saved age weeks omitted from the chart.", { count: 1 });
+      expect(mocks.save.mock.calls).toEqual([[saved]]);
+    } finally {
+      warn.mockRestore();
     }
   });
 

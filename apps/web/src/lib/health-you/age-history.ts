@@ -1,7 +1,7 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
 import * as z from "@murphai/contracts/zod-runtime";
-import { openHealthTexts } from "../health-wins/crypto";
+import { openHealthTextsOrNull } from "../health-wins/crypto";
 import { getPrisma } from "../prisma";
 import type { Bundle } from "./contract";
 import { MODEL_VERSION } from "./engine";
@@ -21,20 +21,39 @@ function binding(memberId: string, weekStart: string) {
   return { memberId, table: "health_age_week", rowId: weekStart, field: "point" } as const;
 }
 
-/** At most 52 earlier weeks and one batched open. */
+function readPoint(text: string | null) {
+  if (text === null) return null;
+  try {
+    const parsed = pointSchema.safeParse(JSON.parse(text));
+    return parsed.success ? parsed.data : null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+/**
+ * The saved weeks before this one. At most 52 fall in the chart's year, so a 53rd row
+ * shows saving began before it. Opens only the rows in the year, in one batch.
+ */
 async function readShownWeeks(memberId: string, asOf: string, signal: AbortSignal) {
   const rows = await getPrisma().healthAgeWeek.findMany({
-    where: { memberId, weekStart: { gte: mondayOf(offset(asOf, -WINDOW)), lt: mondayOf(asOf) } },
-    orderBy: { weekStart: "asc" },
-    take: 52,
+    where: { memberId, weekStart: { lt: mondayOf(asOf) } },
+    orderBy: { weekStart: "desc" },
+    take: 53,
     select: { weekStart: true, pointEncrypted: true },
   });
-  if (!rows.length) return [];
-  const texts = await openHealthTexts(
-    rows.map((row) => ({ ...binding(memberId, row.weekStart), value: row.pointEncrypted })),
-    signal,
-  );
-  return texts.map((text) => pointSchema.parse(JSON.parse(text)));
+  const recent = rows.filter((row) => row.weekStart >= mondayOf(offset(asOf, -WINDOW))).reverse();
+  const texts = recent.length
+    ? await openHealthTextsOrNull(
+        recent.map((row) => ({ ...binding(memberId, row.weekStart), value: row.pointEncrypted })),
+        signal,
+      )
+    : [];
+  const points = texts.flatMap((text) => readPoint(text) ?? []);
+  if (points.length < recent.length)
+    console.warn("Unreadable saved age weeks omitted from the chart.", { count: recent.length - points.length });
+  return { since: rows.at(-1)?.weekStart, points };
 }
 
 function day(date: string, asOf: string) {
@@ -47,15 +66,19 @@ function day(date: string, asOf: string) {
 }
 
 /**
- * Each week shows the last estimate Murph gave that week, so a model update stays a step.
- * Weeks before the first saved one keep the reconstructed line, marked as such.
+ * Each week shows Murph's last estimate that week, so a model update stays a step. Only weeks
+ * before the member's first saved week keep the reconstructed line, marked as such.
  */
-function shownHistory(age: AgeDetail, shown: Point[], asOf: string): AgeDetail {
-  const saved = [
-    ...shown.filter((point) => point.date >= offset(asOf, -WINDOW) && point.date < mondayOf(asOf)),
+function shownHistory(
+  age: AgeDetail,
+  shown: Awaited<ReturnType<typeof readShownWeeks>>,
+  asOf: string,
+): AgeDetail {
+  const saved: Point[] = [
+    ...shown.points.filter((point) => point.date >= offset(asOf, -WINDOW)),
     { date: asOf, age: age.value, real: age.real },
   ];
-  const first = mondayOf(saved[0].date);
+  const first = shown.since ?? mondayOf(asOf);
   const earlier = age.history
     .filter((point) => point.date < first)
     .map((point) => ({ ...point, reconstructed: true as const }));
@@ -63,8 +86,8 @@ function shownHistory(age: AgeDetail, shown: Point[], asOf: string): AgeDetail {
     ...age,
     history: [...earlier, ...saved],
     historyLabel: earlier.length
-      ? `From ${day(saved[0].date, asOf)}, each week shows the age Murph gave you that week. Earlier weeks are recalculated with the current model.`
-      : "Each week shows the age Murph gave you that week.",
+      ? `From ${day(saved[0].date, asOf)}, each week shows Murph's last estimate for that week. Earlier weeks are recalculated with the current model.`
+      : "Each week shows Murph's last estimate for that week.",
   };
 }
 

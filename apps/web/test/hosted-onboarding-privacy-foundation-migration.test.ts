@@ -129,6 +129,7 @@ const HOSTED_MEMBER_SCHEMA_GUARD = {
     'healthFeedHiddenBy HealthFeedHide[] @relation("HealthHideSubject")',
     "healthYouCache HealthYouCache?",
     "healthAgeNotice HealthAgeNotice?",
+    "healthAgeWeeks HealthAgeWeek[]",
     "healthNotificationRead HealthNotificationRead?",
     "healthWinSets HealthWinSet[]",
     "healthWinNudge HealthWinNudge?",

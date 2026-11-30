@@ -1,6 +1,6 @@
 # Saved weekly age history
 
-Status: active
+Status: completed
 Created: 2026-11-29
 Updated: 2026-11-29
 
@@ -72,6 +72,28 @@ Updated: 2026-11-29
   Weeks after saving began are never filled with reconstruction.
 - Last value of the week wins, so the current week's point equals the headline.
 - Point date is the day it was computed; the chart plots by date.
+- The reconstruction cutoff is the member's first saved week ever, not the
+  first one still in the chart's year. The read takes 53 rows newest first, so
+  an older row proves saving began before the year; only rows in the year open.
+- An unreadable saved point is omitted with a warning instead of failing the
+  whole view; root and provider failures still fail.
+- The label says "Murph's last estimate for that week", because a pin viewer or
+  the readiness check can compute the week's value without the owner opening it.
+
+## Review outcomes
+
+Codex bug hunt (c7) on the candidate:
+
+1. P2 privacy baseline test lists HostedMember fields: accepted, added
+   `healthAgeWeeks`.
+2. P2 skipped weeks gain reconstructed points once the first saved week ages out
+   of the year: accepted, cutoff now uses the earliest saved week.
+3. P2 one unreadable point fails every detail: accepted, isolated with the
+   secure box `return-null` mode.
+4. P3 v10 and v11 functions fight over the cache during rollout: rejected as a
+   code change. Every `YOU_SCHEMA_VERSION` bump has this one-window cost; the
+   loser retries. Recorded in the PR deployment notes with rollback gaps.
+5. P3 "the age Murph gave you" overclaims: accepted, label reworded.
 
 ## Product UX
 
@@ -88,5 +110,7 @@ Updated: 2026-11-29
 
 - Commands to run: focused Vitest for `health-you-read`, the Postgres
   `health-you-cache-postgres` suite against an isolated migrated database,
-  account data coverage, web typecheck, oxlint on touched files.
+  account data coverage, privacy baseline, web typecheck, oxlint on touched files,
+  complexity diff.
 - Expected outcomes: all pass; no drift for `health_age_week`.
+Completed: 2026-11-29

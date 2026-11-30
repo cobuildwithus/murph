@@ -96,7 +96,7 @@ export const youViewSchema = z.object({
 });
 const point = z.object({ date, value: n });
 const ageDetail = age.extend({
-  // Saved weeks are what Murph showed. Only weeks before saving began are recalculated, and say so.
+  // Saved weeks hold Murph's last estimate that week. Only weeks before saving began are recalculated, and say so.
   history: z.array(z.object({ date, age: n, real: n, reconstructed: z.literal(true).optional() })),
   historyLabel: s,
   weeks: z.array(z.object({ weekStart: date, daysAged: n, basis: maybe(z.enum(["observed", "referenceOnly"])) })),
