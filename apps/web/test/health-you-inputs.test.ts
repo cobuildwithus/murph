@@ -275,6 +275,60 @@ describe("dated private replica projections", () => {
     expect(score(read(r).evidence, today)?.rows.wbc).toBeUndefined();
     expect(buildViews(read(r)).markers[key]).toBeUndefined();
   });
+  it("reads each marker's flag and range from the reporting lab, in the unit it shows", () => {
+    const r = replica();
+    r.metricRows = [];
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "glucose", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "glucose", biomarkerKey: null, analyte: "Glucose",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-r",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      // The lab's range stays in the unit it reported; the marker shows mg/dL.
+      referenceRange: { low: 3.9, high: 5.5 },
+      unit: "mmol/L", value: 6.1, normalizedUnit: "mg/dL", normalizedValue: 109.9,
+    };
+    const same = { unit: "mg/dL", normalizedUnit: "mg/dL" };
+    r.labResultRows = [
+      row,
+      // "<90" read as text; a value on an exclusive limit is outside it.
+      { ...row, ...same, id: "apob", metricKey: "apob", analyte: "ApoB", value: 90, normalizedValue: 90,
+        referenceRange: { text: "<90" } },
+      // The lab's own flag wins without a range, and over one.
+      { ...row, ...same, id: "albumin", metricKey: "albumin", analyte: "Albumin", unit: "g/dL",
+        normalizedUnit: "g/dL", value: 4.4, normalizedValue: 4.4, referenceRange: null, flag: "normal" },
+      { ...row, ...same, id: "creatinine", metricKey: "creatinine", analyte: "Creatinine", value: 1.2,
+        normalizedValue: 1.2, referenceRange: { low: 0.7, high: 1.3 }, flag: "high" },
+      // An abnormal result inside the range keeps no flag; none at all reads as no range.
+      { ...row, ...same, id: "ast", metricKey: "ast", analyte: "AST", unit: "U/L", normalizedUnit: "U/L",
+        value: 30, normalizedValue: 30, referenceRange: { low: 10, high: 40 }, flag: "abnormal" },
+      { ...row, ...same, id: "alt", metricKey: "alt", analyte: "ALT", unit: "U/L", normalizedUnit: "U/L",
+        value: 22, normalizedValue: 22, referenceRange: null },
+      { ...row, ...same, id: "ggt", metricKey: "ggt", analyte: "GGT", unit: "U/L", normalizedUnit: "U/L",
+        value: 31, normalizedValue: 31, referenceRange: { low: 3, high: 65, text: "synthetic range note" } },
+    ];
+    const { blood, markers } = buildViews(read(r));
+    const flags = Object.fromEntries(blood.all.systems.flatMap((s) => s.markers.map((m) => [m.key, m.flag])));
+    expect(flags).toEqual({
+      glucose: "high", apob: "high", albumin: "normal", creatinine: "high", ast: null, alt: null, ggt: "normal",
+    });
+    expect(blood.all).toMatchObject({ inRange: 2, total: 7 });
+    expect(blood.worthALook.map((m) => m.key).sort()).toEqual(["apob", "creatinine", "glucose"]);
+    expect(markers.glucose).toMatchObject({
+      unit: "mg/dL",
+      flag: "high",
+      labRange: { low: 70.271, high: 99.1001, unit: "mg/dL" },
+    });
+    expect(markers.glucose.whatRaisesIt).toBeTruthy();
+    expect(markers.apob.labRange).toEqual({ low: null, high: 90, unit: "mg/dL" });
+    expect(markers.albumin.labRange).toBeNull();
+    expect(markers.alt).toMatchObject({ flag: null, labRange: null });
+    expect(JSON.stringify(blood) + JSON.stringify(markers)).not.toContain("synthetic");
+    // A copy of the same reading without a range defers to the copy whose range flags it.
+    r.labResultRows.push({ ...row, id: "glucose-copy", drawId: "draw-copy", referenceRange: null });
+    expect(buildViews(read(r)).markers.glucose).toMatchObject({ flag: "high", labRange: { high: 99.1001 } });
+    r.labResultRows.push({ ...row, id: "glucose-normal", drawId: "draw-normal", flag: "normal" });
+    expect(buildViews(read(r)).markers.glucose).toBeUndefined();
+  });
   it("keeps the reported cell-free lab result while deriving the age marker from a compatible draw", () => {
     const r = replica();
     const key = "red-cell-distribution-width";

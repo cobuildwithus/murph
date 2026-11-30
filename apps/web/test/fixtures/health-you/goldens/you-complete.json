@@ -160,7 +160,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "lymphocytes-pct",
+      "markerKey": "lymphocyte-percentage",
       "state": "counted"
     },
     {
@@ -268,7 +268,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "rdw",
+      "markerKey": "red-cell-distribution-width",
       "state": "counted"
     },
     {
@@ -286,7 +286,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "wbc",
+      "markerKey": "white-blood-cell-count",
       "state": "counted"
     },
     {
@@ -321,7 +321,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "alp",
+      "markerKey": "alkaline-phosphatase",
       "state": "counted"
     },
     {
@@ -338,8 +338,7 @@
       "whatItIs": "Vitamin B12 measured in blood.",
       "rank": null,
       "grade": null,
-      "detail": "marker",
-      "markerKey": "b12",
+      "detail": "blood",
       "state": "counted"
     },
     {
@@ -518,7 +517,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "mcv",
+      "markerKey": "mean-corpuscular-volume",
       "state": "counted"
     },
     {

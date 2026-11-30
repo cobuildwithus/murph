@@ -36,7 +36,8 @@ function parseTextRange(text: string, unit: string | null) {
   return operator.startsWith("<") ? { high: value, exclusive } : { low: value, exclusive };
 }
 
-function reportedRange(row: BrowserVaultLabResultRow): LabDraw["referenceRange"] | null {
+/** The reporting lab's bounds in the row's normalized unit: undefined with no range, null when unreadable. */
+export function labReferenceBounds(row: BrowserVaultLabResultRow) {
   const range = row.referenceRange;
   if (!range) return undefined;
   const bounds = range.low === undefined && range.high === undefined
@@ -51,7 +52,14 @@ function reportedRange(row: BrowserVaultLabResultRow): LabDraw["referenceRange"]
   }
   const low = bound(bounds.low), high = bound(bounds.high);
   if (low === null || high === null || (low !== undefined && high !== undefined && low > high)) return null;
-  if ("exclusive" in bounds && bounds.exclusive && row.normalizedValue === (low ?? high)) return null;
+  return { low, high, exclusive: "exclusive" in bounds && bounds.exclusive === true };
+}
+
+function reportedRange(row: BrowserVaultLabResultRow): LabDraw["referenceRange"] | null {
+  const bounds = labReferenceBounds(row);
+  if (!bounds) return bounds;
+  const { low, high, exclusive } = bounds;
+  if (exclusive && row.normalizedValue === (low ?? high)) return null;
   return { low, high };
 }
 

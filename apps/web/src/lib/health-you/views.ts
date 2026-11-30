@@ -2,6 +2,7 @@ import { habitQuestionsV1 } from "@murphai/contracts";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
 import { youLabel } from "./labels";
+import { markerCopy } from "./marker-copy";
 import { nextQuestion } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
@@ -249,11 +250,15 @@ function weekStart(date: string) {
   return offset(date, -((new Date(date).getUTCDay() + 6) % 7));
 }
 function markerText(last: MarkerInput) {
-  const text = lookup(model.display, last.modelKey);
-  return {
-    whatLowersIt: lookup(actions, last.modelKey),
-    whatItIs: text?.what_it_is ?? last.label + " is reported in " + displayUnit(last.unit) + " on your lab panel.",
-  };
+  const copy = markerCopy(last.key);
+  if (copy) return copy;
+  const whatItIs = lookup(model.display, last.modelKey)?.what_it_is;
+  return whatItIs ? { whatItIs } : {};
+}
+function labRange(last: MarkerInput) {
+  const { low, high } = last.range ?? {};
+  if (low === undefined && high === undefined) return null;
+  return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit) };
 }
 function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
   const markers: Bundle["markers"] = {},
@@ -271,11 +276,12 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
     inRange = 0;
   for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     const dates = [...new Set(group.map((r) => r.date))].sort();
+    // Copies of one day's reading must agree. A copy with no flag (no lab range) defers to one with a flag.
     const daily = dates.map((date) => {
       const matches = group.filter((r) => r.date === date),
-        first = matches[0];
-      return matches.every((r) => r.value === first.value && r.unit === first.unit && r.flag === first.flag)
-        ? first
+        flagged = matches.find((r) => r.flag) ?? matches[0];
+      return matches.every((r) => r.value === flagged.value && r.unit === flagged.unit && (!r.flag || r.flag === flagged.flag))
+        ? flagged
         : null;
     });
     const last = daily.at(-1);
@@ -287,19 +293,21 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       label: last.label,
       value: last.value,
       unit: displayUnit(last.unit),
-      flag: last.flag === "normal" ? null : last.flag,
+      flag: last.flag,
     };
     if (last.flag === "normal") inRange++;
     const system = all.get(last.system) ?? [];
     system.push(summary);
     all.set(last.system, system);
-    if (summary.flag) worthALook.push(summary);
+    if (last.flag === "high" || last.flag === "low") worthALook.push(summary);
     if (!f?.years) unchanged.push(summary);
     markers[key] = {
       key,
       label: last.label,
       value: last.value,
       unit: displayUnit(last.unit),
+      flag: last.flag,
+      labRange: labRange(last),
       years: f?.years || null,
       target: f?.target,
       history: daily.flatMap((r) => (r?.unit === last.unit ? [{ date: r.date, value: r.value }] : [])),

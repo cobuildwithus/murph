@@ -9,7 +9,8 @@ import { bundleSchema } from "../../src/lib/health-you/contract";
 
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
 import { buildViews, emptyYou } from "../../src/lib/health-you/views";
-import type { YouInputs } from "../../src/lib/health-you/evidence";
+import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
+import { resolveLabResultMetricDefinition } from "@murphai/health-metrics";
 
 const dir = fileURLToPath(new URL("../../test/fixtures/health-you/goldens/", import.meta.url));
 mkdirSync(dir, { recursive: true });
@@ -17,6 +18,29 @@ function write(name: string, value: unknown) {
   writeFileSync(path.join(dir, name + ".json"), JSON.stringify(value, null, 2) + "\n");
 }
 const profile = { memberId: "synthetic-member", firstName: "Example" };
+// Made-up reporting-lab ranges. Insulin, homocysteine and hs-CRP come with none.
+const labRanges: Record<string, LabBounds> = {
+  albumin: { low: 3.6, high: 5.1 },
+  "alkaline-phosphatase": { low: 36, high: 130 },
+  apob: { high: 89 },
+  "hdl-c": { low: 40 },
+  "ldl-c": { high: 99 },
+  "total-cholesterol": { high: 199 },
+  triglycerides: { high: 149 },
+  ferritin: { low: 38, high: 380 },
+  iron: { low: 50, high: 180 },
+  "thyroid-stimulating-hormone": { low: 0.4, high: 4.5 },
+  creatinine: { low: 0.7, high: 1.3 },
+  egfr: { low: 60 },
+  glucose: { low: 65, high: 99 },
+  hba1c: { high: 5.6 },
+  hemoglobin: { low: 13.2, high: 17.1 },
+  "lymphocyte-percentage": { low: 20, high: 45 },
+  "mean-corpuscular-volume": { low: 80, high: 100 },
+  "platelet-count": { low: 140, high: 400 },
+  "red-cell-distribution-width": { low: 11, high: 15 },
+  "white-blood-cell-count": { low: 3.8, high: 10.8 },
+};
 const cases: { case: string; member: Observation; history: Observation; as_of: string }[] = JSON.parse(
   readFileSync(new URL("../../test/fixtures/health-you/reference.json", import.meta.url), "utf8"),
 );
@@ -50,16 +74,23 @@ for (const [name, id] of [
     evidence.bp = [];
   }
   if (name === "paused") evidence.profile = { age: 17, sex: "female" };
-  const markers: YouInputs["markers"] = (evidence.labs ?? []).map((r) => ({
-    date: String(r.date),
-    key: String(r.marker).replaceAll("_", "-"),
-    label: youLabel(String(r.marker))!,
-    unit: String(r.unit),
-    value: Number(r.value),
-    system: markerSystem(String(r.marker)),
-    flag: r.marker === "rdw" && Number(r.value) > 15 ? "high" : "normal",
-    modelKey: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
-  }));
+  // Keyed as the server keys them, by the lab catalog; a marker it can't name never shows.
+  const markers: YouInputs["markers"] = (evidence.labs ?? []).flatMap((r) => {
+    const key = resolveLabResultMetricDefinition(String(r.marker))?.key;
+    if (!key) return [];
+    const range = lookup(labRanges, key), value = Number(r.value);
+    return [{
+      date: String(r.date),
+      key,
+      label: youLabel(String(r.marker))!,
+      unit: String(r.unit),
+      value,
+      system: markerSystem(String(r.marker)),
+      flag: labFlag(value, null, range),
+      ...(range && { range }),
+      modelKey: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
+    }];
+  });
   const bundle = bundleSchema.parse(
     buildViews({
       asOf,
@@ -92,7 +123,7 @@ for (const [name, id] of [
       days: ["done", "todo", "todo", "todo", "todo", "none", "none"],
     });
     for (const key of ["age", "week", "sleep", "fitness", "blood", "lifestyle"] as const) write(key, bundle[key]);
-    write("marker", bundle.markers.alp);
+    write("marker", bundle.markers["alkaline-phosphatase"]);
   }
   write("you-" + name, bundle.you);
 }

@@ -53,7 +53,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "lymphocytes-pct",
+      "markerKey": "lymphocyte-percentage",
       "state": "counted"
     },
     {
@@ -107,7 +107,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "rdw",
+      "markerKey": "red-cell-distribution-width",
       "state": "counted"
     },
     {
@@ -125,7 +125,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "wbc",
+      "markerKey": "white-blood-cell-count",
       "state": "counted"
     },
     {
@@ -143,7 +143,7 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "alp",
+      "markerKey": "alkaline-phosphatase",
       "state": "counted"
     },
     {
@@ -160,8 +160,7 @@
       "whatItIs": "Vitamin B12 measured in blood.",
       "rank": null,
       "grade": null,
-      "detail": "marker",
-      "markerKey": "b12",
+      "detail": "blood",
       "state": "counted"
     },
     {
@@ -323,67 +322,60 @@
       "rank": null,
       "grade": null,
       "detail": "marker",
-      "markerKey": "mcv",
+      "markerKey": "mean-corpuscular-volume",
       "state": "counted"
     }
   ],
   "notCounted": [],
   "unchanged": [
     {
-      "key": "alp",
+      "key": "alkaline-phosphatase",
       "label": "Alkaline phosphatase",
       "value": 66,
       "unit": "U/L",
-      "flag": null
-    },
-    {
-      "key": "b12",
-      "label": "Vitamin B12",
-      "value": 480,
-      "unit": "pg/mL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "creatinine",
       "label": "Creatinine",
       "value": 0.89,
       "unit": "mg/dL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "egfr",
       "label": "Kidney filtration",
       "value": 110,
       "unit": "mL/min/1.73 m²",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "ferritin",
       "label": "Iron stores",
       "value": 95,
       "unit": "ng/mL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "glucose",
       "label": "Glucose",
       "value": 89,
       "unit": "mg/dL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "hba1c",
       "label": "Blood sugar (A1c)",
       "value": 5.2,
       "unit": "%",
-      "flag": null
+      "flag": "normal"
     },
     {
-      "key": "hdl",
+      "key": "hdl-c",
       "label": "HDL cholesterol",
       "value": 57,
       "unit": "mg/dL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "hs-crp",
@@ -404,55 +396,55 @@
       "label": "Blood iron",
       "value": 95,
       "unit": "µg/dL",
-      "flag": null
+      "flag": "normal"
     },
     {
-      "key": "ldl",
+      "key": "ldl-c",
       "label": "LDL cholesterol",
       "value": 96,
       "unit": "mg/dL",
-      "flag": null
+      "flag": "normal"
     },
     {
-      "key": "mcv",
+      "key": "mean-corpuscular-volume",
       "label": "Average red cell size",
       "value": 88,
       "unit": "fL",
-      "flag": null
+      "flag": "normal"
     },
     {
-      "key": "platelets",
+      "key": "platelet-count",
       "label": "Platelets",
       "value": 235,
       "unit": "thousand/µL",
-      "flag": null
+      "flag": "normal"
+    },
+    {
+      "key": "thyroid-stimulating-hormone",
+      "label": "Thyroid-stimulating hormone",
+      "value": 1.8,
+      "unit": "mIU/L",
+      "flag": "normal"
     },
     {
       "key": "total-cholesterol",
       "label": "Total cholesterol",
       "value": 172,
       "unit": "mg/dL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "triglycerides",
       "label": "Fasting triglycerides",
       "value": 83,
       "unit": "mg/dL",
-      "flag": null
-    },
-    {
-      "key": "tsh",
-      "label": "Thyroid-stimulating hormone",
-      "value": 1.8,
-      "unit": "mIU/L",
-      "flag": null
+      "flag": "normal"
     }
   ],
   "worthALook": [],
   "all": {
-    "inRange": 24,
-    "total": 24,
+    "inRange": 20,
+    "total": 23,
     "systems": [
       {
         "name": "Liver",
@@ -462,14 +454,14 @@
             "label": "Albumin",
             "value": 4.6,
             "unit": "g/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "alp",
+            "key": "alkaline-phosphatase",
             "label": "Alkaline phosphatase",
             "value": 66,
             "unit": "U/L",
-            "flag": null
+            "flag": "normal"
           }
         ]
       },
@@ -481,35 +473,54 @@
             "label": "Apolipoprotein B",
             "value": 79,
             "unit": "mg/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "hdl",
+            "key": "hdl-c",
             "label": "HDL cholesterol",
             "value": 57,
             "unit": "mg/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "ldl",
+            "key": "ldl-c",
             "label": "LDL cholesterol",
             "value": 96,
             "unit": "mg/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "total-cholesterol",
             "label": "Total cholesterol",
             "value": 172,
             "unit": "mg/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "triglycerides",
             "label": "Fasting triglycerides",
             "value": 83,
             "unit": "mg/dL",
-            "flag": null
+            "flag": "normal"
+          }
+        ]
+      },
+      {
+        "name": "Kidney",
+        "markers": [
+          {
+            "key": "creatinine",
+            "label": "Creatinine",
+            "value": 0.89,
+            "unit": "mg/dL",
+            "flag": "normal"
+          },
+          {
+            "key": "egfr",
+            "label": "Kidney filtration",
+            "value": 110,
+            "unit": "mL/min/1.73 m²",
+            "flag": "normal"
           }
         ]
       },
@@ -517,18 +528,11 @@
         "name": "Other markers",
         "markers": [
           {
-            "key": "b12",
-            "label": "Vitamin B12",
-            "value": 480,
-            "unit": "pg/mL",
-            "flag": null
-          },
-          {
             "key": "ferritin",
             "label": "Iron stores",
             "value": 95,
             "unit": "ng/mL",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "homocysteine",
@@ -549,33 +553,14 @@
             "label": "Blood iron",
             "value": 95,
             "unit": "µg/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "tsh",
+            "key": "thyroid-stimulating-hormone",
             "label": "Thyroid-stimulating hormone",
             "value": 1.8,
             "unit": "mIU/L",
-            "flag": null
-          }
-        ]
-      },
-      {
-        "name": "Kidney",
-        "markers": [
-          {
-            "key": "creatinine",
-            "label": "Creatinine",
-            "value": 0.89,
-            "unit": "mg/dL",
-            "flag": null
-          },
-          {
-            "key": "egfr",
-            "label": "Kidney filtration",
-            "value": 110,
-            "unit": "mL/min/1.73 m²",
-            "flag": null
+            "flag": "normal"
           }
         ]
       },
@@ -587,14 +572,14 @@
             "label": "Glucose",
             "value": 89,
             "unit": "mg/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "hba1c",
             "label": "Blood sugar (A1c)",
             "value": 5.2,
             "unit": "%",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "insulin",
@@ -613,42 +598,42 @@
             "label": "Hemoglobin",
             "value": 15.2,
             "unit": "g/dL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "lymphocytes-pct",
+            "key": "lymphocyte-percentage",
             "label": "Lymphocytes",
             "value": 32,
             "unit": "%",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "mcv",
+            "key": "mean-corpuscular-volume",
             "label": "Average red cell size",
             "value": 88,
             "unit": "fL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "platelets",
+            "key": "platelet-count",
             "label": "Platelets",
             "value": 235,
             "unit": "thousand/µL",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "rdw",
+            "key": "red-cell-distribution-width",
             "label": "Red cell size range",
             "value": 12.45,
             "unit": "%",
-            "flag": null
+            "flag": "normal"
           },
           {
-            "key": "wbc",
+            "key": "white-blood-cell-count",
             "label": "White blood cells",
             "value": 5.8,
             "unit": "thousand/µL",
-            "flag": null
+            "flag": "normal"
           }
         ]
       }
