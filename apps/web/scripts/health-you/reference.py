@@ -1,61 +1,123 @@
-"""Import only frozen aggregate parameters and invented parity cases from the R24 release."""
+"""Import the frozen R25 model and its synthetic verification cases."""
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-study = Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(study / "model"))
-import age
-from hazard import BACKGROUND
+VERSION = "r25.0"
+MODEL_SHA256 = "a1afb205495b4225b19921e42f0ff48761c3319c4e95f2695aa2c76b8ca3f9c2"
 
-# Validate the release before generating any output, including under python -O.
-if age.M["version"] != "r24.0":
-    raise ValueError("Expected frozen release r24.0")
-cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
-if len(cases) != 1071 or len({row["case"] for row in cases}) != 1071:
-    raise ValueError("Expected 1071 distinct release cases")
-if not all(row["history"] for row in cases):
-    raise ValueError("Every release case must have history")
 
-web = Path(__file__).resolve().parents[2]
-def write(path, data):
-    path.write_text(json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(",", ":")) + "\n")
+def release_cases(study):
+    receipt = json.loads((study / "qa/freeze.json").read_bytes())
+    if receipt["version"] != VERSION:
+        raise ValueError("Expected frozen release r25.0")
+    digest = hashlib.sha256()
+    for path in sorted((study / "model").iterdir()):
+        if path.is_file():
+            digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    if digest.hexdigest() != receipt["model_content_sha256"] or digest.hexdigest() != MODEL_SHA256:
+        raise ValueError("Frozen model fingerprint mismatch")
+    raw = (study / "reference.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt["reference_sha256"]:
+        raise ValueError("Frozen reference fingerprint mismatch")
+    golden = {p.name: json.loads(p.read_bytes()) for p in sorted((study / "golden").glob("*.json"))}
+    if golden != json.loads(raw):
+        raise ValueError("Golden files differ from frozen reference")
+    cases = [row for rows in golden.values() for row in rows]
+    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 1218
+            and len(golden["round25.json"]) == receipt["new_reference_histories"] == 147):
+        raise ValueError("Expected 1218 distinct cases, including 147 new histories")
+    if not all(r["history"] and r["expected"]["version"] == VERSION for r in cases):
+        raise ValueError("Every history must be nonempty and scored with R25")
+    return cases
 
-keys = ("grade", "unit", "curve", "shrinkage", "log_floor", "minimum", "valid_range",
-        "resolution", "age_range", "requires", "method_key", "method_weights")
-catalog = {}
-for key, row in age.CAT["factors"].items():
-    if row["status"] == "scorable":
-        catalog[key] = {k: row[k] for k in keys if k in row}
-        catalog[key]["source"] = age.CAT["sources"][row["sources"][0]]["url"]
-model = {k: age.M[k] for k in ("version", "knots", "prob", "ref", "grip_ref")}
-model.update(coef=age.M["fit"]["coef"], strength=age.M["fit"]["strength"],
-             fields={k: dict(zip(("group","unit","min","max","low","high","transform"), v)) for k,v in age.FIELDS.items()},
-             hip=age.HIP, daily=age.D, unlock=age.UNLOCK, clinical_fit=age.CF,
-             clinical_ranks=age.CLINICAL_RANKS,
-             lipids={k: dict(zip(("min","max","target","step","ratio","quality"), v)) for k,v in age.clinical.CFG["lipid"].items()},
-             candidates={k: dict(zip(("group","unit","min","max","target","step","sign"), v)) for k,v in age.clinical.CFG["candidates"].items()},
-             caps=age.clinical.CFG["caps"], lpa_molar=age.clinical.CFG["lpa_molar"], policy=age.POLICY, ordinal=age.ORDINAL, catalog=catalog,
-             overlap=age.CAT["overlap"], optional=sorted(age.OPTIONAL), labs=age.LAB,
-             feeds=age.CONFIG, extra_context=age.EXTRA_CONTEXT, bridges=age.BRIDGES,
-             completion=age.COMPLETION, display=age.FACTOR_TEXT, extra_ranks=age.EXTRA_RANKS,
-             background={k: BACKGROUND[k] for k in ("accident_fraction","young_panel","historical")},
-             calibration=age.CAL, reference=age.TABLE)
-model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CENTER,
-             dose_curves={k: v["curve"] for k,v in age.doses.CAT["factors"].items()
-                         if k in ("bmi","hba1c","hs_crp","steps","mvpa_device","egfr","fasting_glucose")},
-             landmark=age.projection.FIT, bootstrap=age.projection.BOOT, projection=age.projection.POL,
-             coverage=age.coverage_inputs.PARAMS, evidence=age.evidence_inputs.PARAMS,
-             panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
-model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
-write(web / "src/lib/health-you/engine/model.json", model)
-# The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
-action_contract = web.parents[1] / "packages/contracts/src/member-action.ts"
-source = action_contract.read_text()
-begin = "// BEGIN generated version-one habit questions\n"
-start = source.index(begin) + len(begin)
-end = source.index("// END generated version-one habit questions", start)
-choices = json.dumps(age.evidence_inputs.QUESTIONS, ensure_ascii=False, indent=2)
-action_contract.write_text(source[:start] + "export const habitQuestionsV1 = " + choices + " as const;\n" + source[end:])
-write(web / "test/fixtures/health-you/reference.json", cases)
+
+def main(study):
+    cases = release_cases(study)
+    sys.path.insert(0, str(study / "model"))
+    import age
+    from hazard import BACKGROUND
+
+    if age.M["version"] != VERSION:
+        raise ValueError("Expected frozen release r25.0")
+
+    web = Path(__file__).resolve().parents[2]
+    def write(path, data):
+        path.write_text(json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    keys = ("grade", "unit", "curve", "shrinkage", "log_floor", "minimum", "valid_range",
+            "resolution", "age_range", "requires", "method_key", "method_weights")
+    catalog = {}
+    for key, row in age.CAT["factors"].items():
+        if row["status"] == "scorable":
+            catalog[key] = {k: row[k] for k in keys if k in row}
+            catalog[key]["source"] = age.CAT["sources"][row["sources"][0]]["url"]
+    model = {k: age.M[k] for k in ("version", "knots", "prob", "ref", "grip_ref")}
+    model.update(coef=age.M["fit"]["coef"], strength=age.M["fit"]["strength"],
+                 fields={k: dict(zip(("group","unit","min","max","low","high","transform"), v)) for k,v in age.FIELDS.items()},
+                 hip=age.HIP, daily=age.D, unlock=age.UNLOCK, clinical_fit=age.CF,
+                 clinical_ranks=age.CLINICAL_RANKS,
+                 lipids={k: dict(zip(("min","max","target","step","ratio","quality"), v)) for k,v in age.clinical.CFG["lipid"].items()},
+                 candidates={k: dict(zip(("group","unit","min","max","target","step","sign"), v)) for k,v in age.clinical.CFG["candidates"].items()},
+                 caps=age.clinical.CFG["caps"], lpa_molar=age.clinical.CFG["lpa_molar"], policy=age.POLICY, ordinal=age.ORDINAL, catalog=catalog,
+                 overlap=age.CAT["overlap"], optional=sorted(age.OPTIONAL), labs=age.LAB,
+                 feeds=age.CONFIG, extra_context=age.EXTRA_CONTEXT, bridges=age.BRIDGES,
+                 completion=age.COMPLETION, display=age.FACTOR_TEXT, extra_ranks=age.EXTRA_RANKS,
+                 background={k: BACKGROUND[k] for k in ("accident_fraction","young_panel","historical")},
+                 calibration=age.CAL, reference=age.TABLE)
+    model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CENTER,
+                 dose_curves={k: v["curve"] for k,v in age.doses.CAT["factors"].items()
+                             if k in ("bmi","hba1c","hs_crp","steps","mvpa_device","egfr","fasting_glucose")},
+                 landmark=age.projection.FIT, bootstrap=age.projection.BOOT, projection=age.projection.POL,
+                 coverage=age.coverage_inputs.PARAMS, evidence=age.evidence_inputs.PARAMS,
+                 panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
+    model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
+    write(web / "src/lib/health-you/engine/model.json", model)
+    # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
+    action_contract = web.parents[1] / "packages/contracts/src/member-action.ts"
+    source = action_contract.read_text()
+    begin = "// BEGIN generated version-one habit questions\n"
+    start = source.index(begin) + len(begin)
+    end = source.index("// END generated version-one habit questions", start)
+    choices = json.dumps(age.evidence_inputs.QUESTIONS, ensure_ascii=False, indent=2)
+    action_contract.write_text(source[:start] + "export const habitQuestionsV1 = " + choices + " as const;\n" + source[end:])
+    write(web / "test/fixtures/health-you/reference.json", cases)
+
+    # The legacy ledger lists differences. Also retain the frozen outcome for each
+    # unchanged scenario so the web test checks all six contexts for every label.
+    work = study.parent / "work-r25"
+    sys.path.insert(0, str(work))
+    from personas import DAY, member
+
+    watch = {sex: member(i)[3] for i, sex in enumerate(("female", "male"), 6)}
+    legacy = []
+    for entry in json.loads((work / "legacy-replay.json").read_bytes()):
+        key, label, code = (entry[k] for k in ("key", "label", "code"))
+        changes = {(x["context"], x["sex"]): x["after"] for x in entry["effects"]}
+        row = dict(date=DAY, form="murph-habits-v1", topic=key, answer=label)
+        if age.evidence_inputs.choice(row, key, label)["answer"] != code:
+            raise ValueError("Legacy code mismatch")
+        outcomes = []
+        for context in ("alone", "attested", "watch"):
+            for sex in ("female", "male"):
+                base = watch[sex] if context == "watch" else dict(age=66, sex=sex, joined=DAY)
+                attests = age.evidence_inputs.FACTORS[key]["requires"] if context == "attested" else {}
+                result = age.from_raw(dict(base, checkins=[*base.get("checkins", []), {**row, **attests}]), DAY)
+                factor = result["factors"].get(key, {})
+                outcome = [factor.get("value"), factor.get("years"), result["biological_age"]]
+                if changes.get((context, sex), outcome) != outcome:
+                    raise ValueError("Legacy scenario differs from replay ledger")
+                outcomes.append(outcome)
+        legacy.append(dict(key=key, label=label, code=code, outcomes=outcomes))
+    if len(legacy) != 161:
+        raise ValueError("Expected 161 historical choices")
+    forms = web / "test/fixtures/health-you/forms.json"
+    write(forms, dict(date=DAY, watch=watch, legacy=legacy,
+                      derivations=json.loads((work / "derivation-checks.json").read_bytes()),
+                      question_counts=json.loads((work / "question-counts.json").read_bytes())))
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve())

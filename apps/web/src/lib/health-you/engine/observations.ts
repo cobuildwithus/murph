@@ -538,11 +538,20 @@ function earliestPossibleBirth(profile: Observation, at: string, age: number) {
 }
 
 function confirmedQuit(ci: Observation[], history: Observation[], earliestBirth: string) {
-  const answer = pick(ci, "quit_date"), quit = day(answer);
-  if (!quit || quit < earliestBirth) return "";
-  if (!ci.some((r) => r.quit_date === answer && rowDay(r) >= quit)) return "";
+  const answers = ci.filter(r => typeof r.quit_date === "string" || typeof r.quit_date === "number");
+  const reported = answers.reduce((latest, r) => rowDay(r) > latest ? rowDay(r) : latest, "");
+  const answer = pick(answers, "quit_date");
+  const year = String(answer);
+  const yearOnly = /^[0-9]{4}$/.test(year);
+  let quit = day(answer);
+  if (yearOnly) {
+    if (year === "0000" || year > reported.slice(0, 4)) return "";
+    quit = year === reported.slice(0, 4) ? reported : year + "-12-31";
+  }
+  if (!quit || quit < earliestBirth || quit > reported) return "";
+  const earliestQuit = yearOnly ? year + "-01-01" : quit;
   const interrupted = history.some((r) =>
-    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > quit && effectiveAnswer(r, rowDay(r)),
+    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > earliestQuit && effectiveAnswer(r, rowDay(r)),
   );
   return interrupted ? "" : quit;
 }
@@ -667,7 +676,9 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
     activity: "leisure_moderate_equivalent_min_week",
   })) {
     const v =
-      pick(k === "disease" ? ci.filter((r) => typeof r[field] === "boolean") : recent, field) ??
+      // The frozen core keeps the last known diagnosis. Habit eligibility separately
+      // resolves supersession, including an explicit unknown, at the scoring date.
+      pick(k === "disease" ? (data.checkins ?? []).filter(r => eligible(r, at) && typeof r[field] === "boolean") : recent, field) ??
       (k === "diabetes" && typeof pick(ci, field) === "boolean" ? pick(ci, field) : null);
     add(k, typeof v === "boolean" && ["disease", "diabetes"].includes(k) ? Number(v) : v);
   }

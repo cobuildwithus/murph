@@ -581,48 +581,78 @@ export const foodWeekAnswersSchema = z.array(foodAnswer).min(1).max(15).refine(r
 // BEGIN generated version-one habit questions
 export const habitQuestionsV1 = {
   "racquet_sport": {
-    "question": "In the past four weeks, did you play tennis, badminton or squash?",
+    "question": "In the past four weeks, did you play tennis, badminton, squash, pickleball or padel?",
     "options": {
       "Yes": "yes",
-      "No": "no",
-      "I'm not sure": null
+      "No": "no"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "swim_participation": {
     "question": "In the past four weeks, did you swim for exercise?",
     "options": {
       "Yes": "yes",
-      "No": "no",
-      "I'm not sure": null
+      "No": "no"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "aerobics_participation": {
     "question": "In the past four weeks, did you do aerobics or a keep-fit class?",
     "options": {
       "Yes": "yes",
       "No": "no",
-      "I'm not sure": null
+      "Only yoga or pilates": null
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "passive_smoke": {
-    "question": "Which describes your tobacco history and the smoke inside your home?",
+    "question": "How often does someone smoke inside your home?",
     "options": {
+      "Never": "never_tobacco",
+      "Some days": "some_days",
+      "Every day": "daily"
+    },
+    "attests": {},
+    "legacy_attests": {
+      "lifetime_other_tobacco": false
+    },
+    "legacy": {
       "Never used tobacco, smoke indoors every day": "daily",
       "Never used tobacco, no smoke indoors": "never_tobacco",
       "Never used tobacco, smoke indoors some days": null,
       "I use or have used tobacco": null,
       "I'm not sure": null
     },
-    "attests": {
-      "lifetime_other_tobacco": false
+    "legacy_interpretation": {
+      "Never used tobacco, smoke indoors some days": "some_days"
     }
   },
   "tv_hours": {
-    "question": "How many hours do you spend watching TV on a typical day?",
+    "question": "How many hours of TV do you watch most days?",
     "options": {
+      "0": "0",
+      "1": "1",
+      "2": "2",
+      "3": "3",
+      "4": "4",
+      "5": "5",
+      "6": "6",
+      "7": "7",
+      "8": "8",
+      "9": "9",
+      "10+": "10"
+    },
+    "attests": {},
+    "legacy": {
       "0 hours": "0",
       "1 hours": "1",
       "2 hours": "2",
@@ -631,61 +661,81 @@ export const habitQuestionsV1 = {
       "5 hours": "5",
       "6 hours or more": "6",
       "I'm not sure": null
-    },
-    "attests": {}
+    }
   },
   "fruit_juice": {
-    "question": "How much 100% fruit juice do you drink on a usual day?",
+    "question": "How much pure fruit juice do you drink?",
     "options": {
       "None": "none",
+      "One small glass a week": "six_week",
+      "Some, not every day": null,
+      "One small glass a day": "six",
+      "One large glass a day or more": "twelve"
+    },
+    "attests": {},
+    "hint": "A small glass holds 6 fl oz. A large glass holds 12 fl oz.",
+    "legacy": {
       "About half a large glass (6 fl oz)": "six",
       "One large glass (12 fl oz) or more": "twelve",
       "Another amount": null,
       "I'm not sure": null
-    },
-    "attests": {}
+    }
   },
   "nonrestorative_sleep": {
     "question": "How often do you wake up feeling that your sleep did not refresh you?",
     "options": {
       "Rarely or never": "rare",
+      "Some mornings": "some",
+      "Most of the time": "most"
+    },
+    "attests": {},
+    "legacy": {
       "Sometimes": null,
-      "Most of the time": "most",
       "I'm not sure": null
     },
-    "attests": {}
+    "legacy_interpretation": {
+      "Sometimes": "some"
+    }
   },
   "daytime_sleepiness": {
     "question": "How often do you doze off during the day without meaning to?",
     "options": {
       "Rarely or never": "rare",
       "Sometimes": null,
-      "Often or almost always": "often",
-      "I'm not sure": null
+      "Often or almost always": "often"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "habitual_nap": {
     "question": "How long do you usually nap during the day?",
     "options": {
+      "No, or rarely": "none",
+      "Under 1 hour": "short_epic",
+      "1 hour or more": "hour_epic"
+    },
+    "attests": {},
+    "legacy": {
       "I do not nap": "none",
       "Less than 90 minutes": null,
       "90 minutes or longer": "long",
       "I'm not sure": null
-    },
-    "attests": {}
+    }
   },
   "visits_household": {
     "question": "Who lives with you, and how often do friends or family visit in person?",
-    "options": {
+    "options": {},
+    "attests": {},
+    "legacy": {
       "I live alone and have daily visits": "daily_alone",
       "I live with others and have daily visits": "daily_shared",
       "I live alone and never have visits": "never_alone",
       "I live with others and never have visits": "never_shared",
       "Something else": null,
       "I'm not sure": null
-    },
-    "attests": {}
+    }
   },
   "usual_pace": {
     "question": "When you go for your regular walks, how fast do you usually walk?",
@@ -693,61 +743,63 @@ export const habitQuestionsV1 = {
       "Slowly": "slow",
       "At an average pace": "average",
       "Briskly or fast": "brisk_or_fast",
-      "I do not walk regularly": null,
-      "I'm not sure": null
+      "I do not walk regularly": null
     },
     "attests": {
       "walks_regularly": true
+    },
+    "legacy": {
+      "I'm not sure": null
     }
   },
   "cycle_commute": {
     "question": "How do you usually get to work?",
     "options": {
+      "Bike": "cycle_only",
+      "Car or public transport": "car_or_public_transport",
+      "Walk": "walk",
+      "A mix": null,
+      "Work from home": null,
+      "Not working": null
+    },
+    "attests": {
+      "commutes_to_work": true
+    },
+    "legacy": {
       "By bicycle only": "cycle_only",
       "By car or public transport": "car_or_public_transport",
       "Another way, a mix, or no commute": null,
       "I'm not sure": null
-    },
-    "attests": {
-      "commutes_to_work": true
     }
   },
   "daily_cigar": {
     "question": "Which description fits your lifetime tobacco use?",
-    "options": {
+    "options": {},
+    "attests": {
+      "lifetime_other_tobacco": false
+    },
+    "legacy": {
       "I have never used tobacco": "never_tobacco",
       "I use cigars every day and have never used another tobacco product": "current_daily_exclusive_cigar",
       "Something else": null,
       "I'm not sure": null
-    },
-    "attests": {
-      "lifetime_other_tobacco": false
     }
   },
   "smokeless": {
     "question": "Which description fits your lifetime tobacco use?",
-    "options": {
+    "options": {},
+    "attests": {
+      "lifetime_other_tobacco": false
+    },
+    "legacy": {
       "I have never used tobacco": "never_tobacco",
       "I use chewing tobacco or snuff now and have never used another tobacco product": "current_exclusive_smokeless",
       "Something else": null,
       "I'm not sure": null
-    },
-    "attests": {
-      "lifetime_other_tobacco": false
     }
   },
   "coffee_cups": {
-    "question": "How many cups of coffee do you drink on a usual day?",
-    "options": {
-      "None or rarely": 0,
-      "Three": 3,
-      "Another amount": null,
-      "I'm not sure": null
-    },
-    "attests": {}
-  },
-  "tea_cups": {
-    "question": "How many cups of black or green tea do you drink on a usual day?",
+    "question": "How many cups of coffee do you drink most days?",
     "options": {
       "0": 0,
       "1": 1,
@@ -759,54 +811,98 @@ export const habitQuestionsV1 = {
       "7": 7,
       "8": 8,
       "9": 9,
+      "10+": 10
+    },
+    "attests": {},
+    "legacy": {
+      "None or rarely": 0,
+      "Three": 3,
+      "Another amount": null,
+      "I'm not sure": null
+    }
+  },
+  "tea_cups": {
+    "question": "How many cups of black or green tea do you drink most days?",
+    "options": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "3": 3,
+      "4": 4,
+      "5": 5,
+      "6": 6,
+      "7": 7,
+      "8": 8,
+      "9": 9,
+      "10+": 10
+    },
+    "attests": {},
+    "legacy": {
       "10 to 30": 10,
       "More than 30": null,
       "I'm not sure": null
-    },
-    "attests": {}
+    }
   },
   "olive_oil": {
-    "question": "How much olive oil do you eat on a usual day, including oil used in cooking?",
+    "question": "How much olive oil do you use most days?",
     "options": {
       "None or rarely": "never_or_rare",
-      "More than half a tablespoon": "above_7_g_day",
+      "Less than half a tablespoon": "under_half",
+      "Half a tablespoon": "half",
+      "More than half a tablespoon": "above_7_g_day"
+    },
+    "attests": {},
+    "hint": "Include oil used in cooking.",
+    "legacy": {
       "Another amount": null,
       "I'm not sure": null
-    },
-    "attests": {}
+    }
   },
   "sleep_initiation": {
     "question": "How often do you have trouble falling asleep at bedtime?",
     "options": {
       "Rarely or never": "infrequent",
       "Sometimes": "infrequent",
-      "Most of the time": "most",
-      "I'm not sure": null
+      "Most of the time": "most"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "early_waking": {
     "question": "How often do you wake earlier than you want and have trouble falling asleep again?",
     "options": {
       "Rarely or never": "infrequent",
       "Sometimes": "infrequent",
-      "Most of the time": "most",
-      "I'm not sure": null
+      "Most of the time": "most"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "home_stairs": {
-    "question": "Over the past four weeks, how many flights of about ten steps did you climb at home on a usual day?",
+    "question": "How many flights of stairs do you climb at home on a usual day?",
     "options": {
-      "None": "none",
+      "No flights": "none",
+      "No stairs where I live": "none",
       "1 to 5": "one_to_five",
       "6 to 10": "six_to_ten",
+      "More than 10": "eleven_to_fifteen"
+    },
+    "attests": {},
+    "hint": "Think of the past four weeks. One flight is 10 steps.",
+    "legacy": {
+      "None": "none",
       "11 to 15": "eleven_to_fifteen",
       "16 or more": "sixteen_plus",
       "No stairs at home": null,
       "I'm not sure": null
     },
-    "attests": {}
+    "legacy_interpretation": {
+      "No stairs at home": "none"
+    }
   },
   "yogurt_frequency": {
     "question": "Over the past year, how often did you eat one cup of yogurt (about 245 g)?",
@@ -815,10 +911,12 @@ export const habitQuestionsV1 = {
       "Up to three times a month": "monthly",
       "Once a week": "weekly",
       "Two to four times a week": "two_four",
-      "More than four times a week": "above_four",
-      "I'm not sure": null
+      "More than four times a week": "above_four"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "nut_frequency": {
     "question": "Over the past year, how often did you eat a handful of peanuts or tree nuts (about 28 g), excluding nut butter?",
@@ -828,28 +926,38 @@ export const habitQuestionsV1 = {
       "Once a week": "weekly",
       "Two to four times a week": "two_four",
       "Five or six times a week": "five_six",
-      "Daily or more": "daily",
-      "I'm not sure": null
+      "Daily or more": "daily"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "I'm not sure": null
+    }
   },
   "living_alone": {
     "question": "Do you live alone?",
     "options": {
       "Yes": "yes",
-      "No": "no",
-      "Prefer to skip": null
+      "No": "no"
     },
-    "attests": {}
+    "attests": {},
+    "ask_ages": [
+      20,
+      69
+    ],
+    "legacy": {
+      "Prefer to skip": null
+    }
   },
   "loneliness": {
     "question": "Do you often feel lonely?",
     "options": {
       "Yes": "yes",
-      "No": "no",
-      "Prefer to skip": null
+      "No": "no"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "Prefer to skip": null
+    }
   },
   "natural_teeth": {
     "question": "How many of your own teeth do you have, excluding implants and dentures?",
@@ -857,29 +965,43 @@ export const habitQuestionsV1 = {
       "None": "none",
       "1 to 9": "one_to_nine",
       "10 to 19": "ten_to_nineteen",
-      "20 or more": "twenty_plus",
-      "Not sure or prefer to skip": null
+      "20 or more": "twenty_plus"
     },
-    "attests": {}
+    "attests": {},
+    "hint": "A full set is 28 teeth, or 32 with wisdom teeth.",
+    "legacy": {
+      "Not sure or prefer to skip": null
+    }
   },
   "chewing_change": {
     "question": "Are hard foods harder for you to chew than they were six months ago?",
     "options": {
       "Yes": "yes",
-      "No": "no",
-      "Not sure or prefer to skip": null
+      "No": "no"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "Not sure or prefer to skip": null
+    }
   },
   "widespread_pain": {
-    "question": "Think of pain that got in the way of your usual activities this past month. Where did you have pain that had lasted more than three months?",
+    "question": "Where have you had pain for more than three months?",
     "options": {
+      "No": "none",
+      "In some places": "regional",
+      "All over": "widespread"
+    },
+    "attests": {},
+    "hint": "Count pain that got in the way of your usual activities in the past month.",
+    "legacy": {
       "Pain all over my body": "widespread",
       "Pain in some places only": null,
       "No pain lasting that long": "none",
       "Not sure or prefer to skip": null
     },
-    "attests": {}
+    "legacy_interpretation": {
+      "Pain in some places only": "regional"
+    }
   },
   "table_salt": {
     "question": "How often do you add salt to food at the table, after cooking?",
@@ -887,49 +1009,88 @@ export const habitQuestionsV1 = {
       "Never or rarely": "rare",
       "Sometimes": "sometimes",
       "Usually": "usually",
-      "Always": "always",
-      "Not sure or prefer to skip": null
+      "Always": "always"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "Not sure or prefer to skip": null
+    }
   },
   "sitting_inactive": {
     "question": "Which describes your usual sitting time and your activity last week? Count walks for exercise or recreation and any activity that made you breathe harder.",
-    "options": {
+    "options": {},
+    "attests": {},
+    "legacy": {
       "Sat less than 4 hours a day and did none of that activity": "low",
       "Sat more than 8 hours a day and did none of that activity": "high",
       "Another combination": null,
       "Not sure or prefer to skip": null
-    },
-    "attests": {}
+    }
   },
   "volunteer_hours": {
-    "question": "Over the past 12 months, how many hours did you volunteer for a charity, school, health group or religious organization?",
+    "question": "Over the past year, how much time did you volunteer in a typical week?",
     "options": {
       "None": "none",
+      "Under 1 hour (1 to 49 hours a year)": "low",
+      "1 to 2 hours (50 to 99 hours a year)": "medium",
+      "2 hours or more (100+ hours a year)": "high"
+    },
+    "attests": {},
+    "hint": "Count unpaid time for a charity, school, health group or faith group. Use your yearly total if you are near a cutoff.",
+    "legacy": {
       "1 to 49 hours": null,
       "50 to 99 hours": "medium",
       "100 hours or more": "high",
       "Not sure or prefer to skip": null
     },
-    "attests": {}
+    "legacy_interpretation": {
+      "1 to 49 hours": "low"
+    }
   },
   "fried_chicken": {
-    "question": "If you are past menopause, how often did you eat fried chicken over the past three months?",
+    "question": "In the past three months, how often did you eat fried chicken?",
     "options": {
+      "Never": "none",
+      "Under twice a month": "rare",
+      "2 or 3 times a month": "monthly",
+      "Once a week or more": "weekly"
+    },
+    "attests": {},
+    "legacy_attests": {
+      "postmenopausal": true
+    },
+    "answer_attests": {
+      "I am not past menopause": {
+        "postmenopausal": false
+      }
+    },
+    "legacy": {
       "None": "none",
       "Less than two servings a month": "rare",
       "Two or three servings a month": "monthly",
       "At least one serving a week": "weekly",
       "I am not past menopause": null,
       "Not sure or prefer to skip": null
-    },
-    "attests": {
-      "postmenopausal": true
     }
   },
   "fried_seafood": {
-    "question": "If you are past menopause, how often did you eat fried fish or fried shellfish over the past three months?",
+    "question": "In the past three months, how often did you eat fried fish or shellfish?",
     "options": {
+      "Never": "none",
+      "Under twice a month": "rare",
+      "2 or 3 times a month": "monthly",
+      "Once a week or more": "weekly"
+    },
+    "attests": {},
+    "legacy_attests": {
+      "postmenopausal": true
+    },
+    "answer_attests": {
+      "I am not past menopause": {
+        "postmenopausal": false
+      }
+    },
+    "legacy": {
       "None": "none",
       "Less than two servings a month": null,
       "Two or three servings a month": null,
@@ -937,8 +1098,9 @@ export const habitQuestionsV1 = {
       "I am not past menopause": null,
       "Not sure or prefer to skip": null
     },
-    "attests": {
-      "postmenopausal": true
+    "legacy_interpretation": {
+      "Less than two servings a month": "rare",
+      "Two or three servings a month": "monthly"
     }
   },
   "cycle_participation": {
@@ -946,267 +1108,120 @@ export const habitQuestionsV1 = {
     "options": {
       "Yes": "yes",
       "No": "no",
-      "Not sure or prefer to skip": null
+      "Only an indoor bike": null
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "Not sure or prefer to skip": null
+    }
   },
   "weekly_group_activity": {
     "question": "Do you usually take part in a group activity at least once a week, such as a club, class or community gathering?",
     "options": {
       "Yes": "yes",
-      "No": "no",
-      "Not sure or prefer to skip": null
+      "No": "no"
     },
-    "attests": {}
+    "attests": {},
+    "legacy": {
+      "Not sure or prefer to skip": null
+    }
+  },
+  "sitting_hours": {
+    "attests": {},
+    "question": "How many hours do you sit on a usual day?",
+    "options": {
+      "Under 4 hours": "low",
+      "4 to 8 hours": "middle",
+      "More than 8 hours": "high"
+    },
+    "ages": [
+      20,
+      80
+    ],
+    "days": 14,
+    "context": true
+  },
+  "exercise_last_week": {
+    "attests": {},
+    "question": "Did you exercise last week?",
+    "options": {
+      "Yes": "yes",
+      "No": "no"
+    },
+    "hint": "Count walks for exercise or fun and any moderate or hard activity.",
+    "ages": [
+      20,
+      80
+    ],
+    "days": 14,
+    "context": true
+  },
+  "visit_frequency": {
+    "attests": {},
+    "question": "How often do you see friends or family in person?",
+    "options": {
+      "Every day": "daily",
+      "2 to 4 times a week": "several",
+      "Once a week": "weekly",
+      "Once a month": "monthly",
+      "Once every 3 months": "quarterly",
+      "Never": "never"
+    },
+    "hint": "Count visits you make and visits to you.",
+    "ages": [
+      20,
+      69
+    ],
+    "days": 90,
+    "context": true
+  },
+  "other_tobacco": {
+    "attests": {},
+    "question": "Which best fits your lifetime tobacco use?",
+    "options": {
+      "Never used tobacco": "never_tobacco",
+      "Only cigars, every day now": "current_daily_exclusive_cigar",
+      "Only chew or snuff, still using it": "current_exclusive_smokeless",
+      "Another history": "other"
+    },
+    "ages": [
+      20,
+      79
+    ],
+    "days": 90,
+    "context": true
+  },
+  "menopause": {
+    "attests": {},
+    "question": "Have your periods stopped for good?",
+    "options": {
+      "Yes, I am past menopause": "yes",
+      "No": "no"
+    },
+    "hint": "Choose yes if you have gone through menopause, naturally or after surgery.",
+    "ages": [
+      50,
+      79
+    ],
+    "days": null,
+    "context": true,
+    "sexes": [
+      "female"
+    ]
   }
 } as const;
 // END generated version-one habit questions
 
-// R25 wire labels include visible options and retained answers from retired questions.
-// Web still uses habitQuestionsV1 above for its R24 questions and scoring.
-export const habitAnswerLabelsV1 = {
-  racquet_sport: ["Yes", "No", "I'm not sure"],
-  swim_participation: ["Yes", "No", "I'm not sure"],
-  aerobics_participation: ["Yes", "No", "Only yoga or pilates", "I'm not sure"],
-  passive_smoke: [
-    "Never",
-    "Some days",
-    "Every day",
-    "Never used tobacco, smoke indoors every day",
-    "Never used tobacco, no smoke indoors",
-    "Never used tobacco, smoke indoors some days",
-    "I use or have used tobacco",
-    "I'm not sure",
-  ],
-  tv_hours: [
-    "0",
-    "1",
-    "2",
-    "3",
-    "4",
-    "5",
-    "6",
-    "7",
-    "8",
-    "9",
-    "10+",
-    "0 hours",
-    "1 hours",
-    "2 hours",
-    "3 hours",
-    "4 hours",
-    "5 hours",
-    "6 hours or more",
-    "I'm not sure",
-  ],
-  fruit_juice: [
-    "None",
-    "One small glass a week",
-    "Some, not every day",
-    "One small glass a day",
-    "One large glass a day or more",
-    "About half a large glass (6 fl oz)",
-    "One large glass (12 fl oz) or more",
-    "Another amount",
-    "I'm not sure",
-  ],
-  nonrestorative_sleep: ["Rarely or never", "Some mornings", "Most of the time", "Sometimes", "I'm not sure"],
-  daytime_sleepiness: ["Rarely or never", "Sometimes", "Often or almost always", "I'm not sure"],
-  habitual_nap: [
-    "No, or rarely",
-    "Under 1 hour",
-    "1 hour or more",
-    "I do not nap",
-    "Less than 90 minutes",
-    "90 minutes or longer",
-    "I'm not sure",
-  ],
-  visits_household: [
-    "I live alone and have daily visits",
-    "I live with others and have daily visits",
-    "I live alone and never have visits",
-    "I live with others and never have visits",
-    "Something else",
-    "I'm not sure",
-  ],
-  usual_pace: ["Slowly", "At an average pace", "Briskly or fast", "I do not walk regularly", "I'm not sure"],
-  cycle_commute: [
-    "Bike",
-    "Car or public transport",
-    "Walk",
-    "A mix",
-    "Work from home",
-    "Not working",
-    "By bicycle only",
-    "By car or public transport",
-    "Another way, a mix, or no commute",
-    "I'm not sure",
-  ],
-  daily_cigar: [
-    "I have never used tobacco",
-    "I use cigars every day and have never used another tobacco product",
-    "Something else",
-    "I'm not sure",
-  ],
-  smokeless: [
-    "I have never used tobacco",
-    "I use chewing tobacco or snuff now and have never used another tobacco product",
-    "Something else",
-    "I'm not sure",
-  ],
-  coffee_cups: [
-    "0",
-    "1",
-    "2",
-    "3",
-    "4",
-    "5",
-    "6",
-    "7",
-    "8",
-    "9",
-    "10+",
-    "None or rarely",
-    "Three",
-    "Another amount",
-    "I'm not sure",
-  ],
-  tea_cups: [
-    "0",
-    "1",
-    "2",
-    "3",
-    "4",
-    "5",
-    "6",
-    "7",
-    "8",
-    "9",
-    "10+",
-    "10 to 30",
-    "More than 30",
-    "I'm not sure",
-  ],
-  olive_oil: [
-    "None or rarely",
-    "Less than half a tablespoon",
-    "Half a tablespoon",
-    "More than half a tablespoon",
-    "Another amount",
-    "I'm not sure",
-  ],
-  sleep_initiation: ["Rarely or never", "Sometimes", "Most of the time", "I'm not sure"],
-  early_waking: ["Rarely or never", "Sometimes", "Most of the time", "I'm not sure"],
-  home_stairs: [
-    "No flights",
-    "No stairs where I live",
-    "1 to 5",
-    "6 to 10",
-    "More than 10",
-    "None",
-    "11 to 15",
-    "16 or more",
-    "No stairs at home",
-    "I'm not sure",
-  ],
-  yogurt_frequency: [
-    "None",
-    "Up to three times a month",
-    "Once a week",
-    "Two to four times a week",
-    "More than four times a week",
-    "I'm not sure",
-  ],
-  nut_frequency: [
-    "Never or almost never",
-    "One to three times a month",
-    "Once a week",
-    "Two to four times a week",
-    "Five or six times a week",
-    "Daily or more",
-    "I'm not sure",
-  ],
-  living_alone: ["Yes", "No", "Prefer to skip"],
-  loneliness: ["Yes", "No", "Prefer to skip"],
-  natural_teeth: ["None", "1 to 9", "10 to 19", "20 or more", "Not sure or prefer to skip"],
-  chewing_change: ["Yes", "No", "Not sure or prefer to skip"],
-  widespread_pain: [
-    "No",
-    "In some places",
-    "All over",
-    "Pain all over my body",
-    "Pain in some places only",
-    "No pain lasting that long",
-    "Not sure or prefer to skip",
-  ],
-  table_salt: ["Never or rarely", "Sometimes", "Usually", "Always", "Not sure or prefer to skip"],
-  sitting_inactive: [
-    "Sat less than 4 hours a day and did none of that activity",
-    "Sat more than 8 hours a day and did none of that activity",
-    "Another combination",
-    "Not sure or prefer to skip",
-  ],
-  volunteer_hours: [
-    "None",
-    "Under 1 hour (1 to 49 hours a year)",
-    "1 to 2 hours (50 to 99 hours a year)",
-    "2 hours or more (100+ hours a year)",
-    "1 to 49 hours",
-    "50 to 99 hours",
-    "100 hours or more",
-    "Not sure or prefer to skip",
-  ],
-  fried_chicken: [
-    "Never",
-    "Under twice a month",
-    "2 or 3 times a month",
-    "Once a week or more",
-    "None",
-    "Less than two servings a month",
-    "Two or three servings a month",
-    "At least one serving a week",
-    "I am not past menopause",
-    "Not sure or prefer to skip",
-  ],
-  fried_seafood: [
-    "Never",
-    "Under twice a month",
-    "2 or 3 times a month",
-    "Once a week or more",
-    "None",
-    "Less than two servings a month",
-    "Two or three servings a month",
-    "At least one serving a week",
-    "I am not past menopause",
-    "Not sure or prefer to skip",
-  ],
-  cycle_participation: ["Yes", "No", "Only an indoor bike", "Not sure or prefer to skip"],
-  weekly_group_activity: ["Yes", "No", "Not sure or prefer to skip"],
-  sitting_hours: ["Under 4 hours", "4 to 8 hours", "More than 8 hours"],
-  exercise_last_week: ["Yes", "No"],
-  visit_frequency: [
-    "Every day",
-    "2 to 4 times a week",
-    "Once a week",
-    "Once a month",
-    "Once every 3 months",
-    "Never",
-  ],
-  other_tobacco: [
-    "Never used tobacco",
-    "Only cigars, every day now",
-    "Only chew or snuff, still using it",
-    "Another history",
-  ],
-  menopause: ["Yes, I am past menopause", "No"],
-} as const;
-
 const yesNoUnsure = z.enum(["yes", "no", "unsure"]);
 export const oneOffAnswerSchema = z.discriminatedUnion("key", [
   z.strictObject({
-    key: z.enum(Object.keys(habitAnswerLabelsV1) as (keyof typeof habitAnswerLabelsV1)[]),
+    key: z.enum(Object.keys(habitQuestionsV1) as (keyof typeof habitQuestionsV1)[]),
     value: z.string().max(160),
-  }).refine(answer => habitAnswerLabelsV1[answer.key].some(label => label === answer.value), {
+  }).refine(answer => {
+    const question = habitQuestionsV1[answer.key];
+    return Object.hasOwn(question.options, answer.value)
+      || ("legacy" in question && Object.hasOwn(question.legacy, answer.value));
+  }, {
     message: "Choose one of the options for this question.",
     path: ["value"],
   }),
