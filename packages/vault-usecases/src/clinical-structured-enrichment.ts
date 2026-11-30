@@ -79,6 +79,7 @@ export async function attestClinicalStructuredSource(input: {
     source: { rawRef: source.rawRef, sha256: files[0]!.sha256, byteLength: bytes.length, mediaType: "application/fhir+json", resource: source },
     parent: { eligible: active !== undefined, reason: active !== undefined ? undefined : "Clinical structured source parent is withdrawn, changed or unavailable.",
       parentExternalRef: { ...ref, version: parentRevision }, parentRevision, retrievedAt: input.manifest.fetchedAt,
+      ...(active !== undefined && active !== revision ? { boundToEarlierRead: true } : {}),
       clinicalOccurredAt: clinicalDate(resource) } };
 }
 

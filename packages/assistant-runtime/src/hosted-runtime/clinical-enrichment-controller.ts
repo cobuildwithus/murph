@@ -43,8 +43,17 @@ export interface HostedClinicalEnrichmentController {
    */
   pauseAndRequeue(): Promise<void>;
   resume(): void;
-  /** Resolves once planning in progress settles; a release decision waits for it. */
-  settlePlanning(): Promise<void>;
+  /**
+   * Resolves once planning in progress settles; a release decision waits for it.
+   * `settled` ends the wait early once the decision no longer depends on it.
+   * It is checked between rounds and once when `interrupted` fires.
+   */
+  /**
+   * Waits while planning runs and `settled` is false. `nextCheck` resolves on
+   * the next event that may change `settled`; without it, checks run between
+   * rounds.
+   */
+  settlePlanning(settled?: () => boolean, nextCheck?: () => Promise<void>): Promise<void>;
   /** True while paused at a checkpoint with owned, requested or durably due work that keeps progressing. */
   canContinueAfterCheckpoint(durableWorkDue: boolean): boolean;
   /** After a published checkpoint, resume that work instead of leaving it to a restored successor. */
@@ -187,8 +196,13 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
       if (failure) throw failure.error;
     },
     resume,
-    async settlePlanning() {
-      while (planning) await planning;
+    async settlePlanning(settled = () => false, nextCheck?: () => Promise<void>) {
+      // Planning only reads, so a wait that `settled` allows to end may end
+      // mid-round; the round carries on and starts its units as usual.
+      while (planning && !settled()) {
+        const round = planning;
+        await (nextCheck ? Promise.race([round, nextCheck()]) : round);
+      }
     },
     canContinueAfterCheckpoint,
     continueAfterCheckpoint(durableWorkDue) {

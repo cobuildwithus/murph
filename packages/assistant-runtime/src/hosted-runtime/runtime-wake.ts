@@ -6,6 +6,12 @@ import {
 } from "@murphai/hosted-execution/runtime-control";
 
 export interface RuntimeWakeNotifyInput {
+  /**
+   * Raised by the runtime for its own background work. It wakes the loop like
+   * any other notify, but `wokenSince` and `onWake` ignore it: they report only
+   * wakes that may bring new input.
+   */
+  internal?: boolean;
   mailboxWakeHighWater?: HostedMailboxWakeHighWater | null;
   notifiedAtEpochMs?: number | null;
   orchestration?: HostedRuntimeOrchestrationLatencyDiagnostics | null;
@@ -13,6 +19,8 @@ export interface RuntimeWakeNotifyInput {
 }
 
 export interface RuntimeWakeNotification {
+  /** Every wake it coalesced was internal; re-notify with it to keep that. */
+  internal?: true;
   mailboxWakeHighWater?: HostedMailboxWakeHighWater | null;
   latestNotifiedAtEpochMs?: number;
   notifiedAtEpochMs: number;
@@ -22,6 +30,15 @@ export interface RuntimeWakeNotification {
 
 export interface RuntimeWakeSignal {
   consumePending(): RuntimeWakeNotification | null;
+  /**
+   * Whether a wake that may bring new input arrived after `mark` (a value this
+   * returned earlier), or is still waiting to be consumed. Reading it consumes
+   * nothing, and it also sees a wake another waiter already took. Internal
+   * wakes are not counted.
+   */
+  wokenSince?(mark?: number): { woken: boolean; mark: number };
+  /** Calls `listener` on each later non-internal wake without consuming it; returns the unsubscribe. */
+  onWake?(listener: () => void): () => void;
   notify(input?: number | RuntimeWakeNotifyInput): void;
   wait(signal?: AbortSignal | null): Promise<RuntimeWakeNotification>;
 }
@@ -44,6 +61,10 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
   let pendingRequestedProcessingMode: HostedWorkspaceInvocationProcessingMode | null = null;
   let pendingMailboxWakeHighWater: HostedMailboxWakeHighWater | null = null;
   let pending = false;
+  // Wakes that may bring input, as `wokenSince` and `onWake` report them.
+  let inputPending = false;
+  let inputNotifications = 0;
+  const listeners = new Set<() => void>();
   let flushScheduled = false;
   const waiters = new Set<(notification: RuntimeWakeNotification) => void>();
   const consumePendingNotification = (): RuntimeWakeNotification => {
@@ -51,6 +72,7 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
     const latestNotifiedAtEpochMs =
       latestPendingNotifyAtEpochMs ?? notifiedAtEpochMs;
     const notification = {
+      ...(inputPending ? {} : { internal: true as const }),
       ...(pendingMailboxWakeHighWater ? { mailboxWakeHighWater: pendingMailboxWakeHighWater } : {}),
       ...(latestNotifiedAtEpochMs !== notifiedAtEpochMs
         ? { latestNotifiedAtEpochMs }
@@ -61,6 +83,7 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
         ? { requestedProcessingMode: pendingRequestedProcessingMode }
         : {}),
     };
+    inputPending = false;
     pendingMailboxWakeHighWater = null;
     latestPendingNotifyAtEpochMs = null;
     pendingNotifyAtEpochMs = null;
@@ -84,6 +107,13 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
   };
 
   return {
+    wokenSince(mark?: number) {
+      return { woken: inputPending || (mark !== undefined && inputNotifications > mark), mark: inputNotifications };
+    },
+    onWake(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     consumePending() {
       if (!pending || waiters.size > 0) {
         return null;
@@ -117,6 +147,11 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
           ?? pendingRequestedProcessingMode;
       }
       pending = true;
+      if (typeof input !== "object" || input.internal !== true) {
+        inputPending = true;
+        inputNotifications += 1;
+        for (const listener of [...listeners]) listener();
+      }
       if (waiters.size > 0 && !flushScheduled) {
         flushScheduled = true;
         // Collapse same-tick wake bursts into one foreground mailbox import.

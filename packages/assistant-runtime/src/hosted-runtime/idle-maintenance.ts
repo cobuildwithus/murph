@@ -156,7 +156,7 @@ export async function runHostedIdleCheckpointMaintenance(input: {
       abortController.abort();
       // Waiting consumed the wake notification; re-notify so the idle loop's
       // pending-wake check after maintenance still observes it.
-      input.wakeSignal?.notify(notification.notifiedAtEpochMs);
+      input.wakeSignal?.notify({ notifiedAtEpochMs: notification.notifiedAtEpochMs, ...(notification.internal ? { internal: true } : {}) });
     })
     .catch(() => undefined);
 

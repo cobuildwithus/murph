@@ -4,6 +4,7 @@ import { mkdir, opendir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  CLINICAL_DOCUMENT_MAX_ATTACHMENTS,
   clinicalDocumentAttachmentKey,
   clinicalExtractionDateIsSupported,
   clinicalDocumentExtractionOutputSchemaForFamily,
@@ -17,7 +18,7 @@ import {
 } from "@murphai/clinical-records";
 import { eventImportDecisionSchema, toLocalDayKey, vaultMetadataSchema, type ExternalRef } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
-import { type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, readClinicalChangeReceipt, importEventBatch, isVaultError, resolveVaultPathOnDisk, runCanonicalWrite, withCanonicalResourceLocks, withCanonicalWriteLock } from "@murphai/core";
+import { type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, findEventsByExternalRefs, readClinicalChangeReceipt, importEventBatch, isVaultError, resolveVaultPathOnDisk, runCanonicalWrite, withCanonicalResourceLocks, withCanonicalWriteLock } from "@murphai/core";
 import { normalizeMetricValue, unitsEquivalent } from "@murphai/health-metrics";
 import { listCanonicalEntities, readVaultMetadataSource, type CanonicalEntity } from "@murphai/query";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
@@ -26,6 +27,7 @@ import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
 import { clinicalEnrichmentLabHoldReason } from "./clinical-enrichment-labs.ts";
 import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { readClinicalEnrichmentParentEligibility } from "./clinical-enrichment-parent.ts";
+import type { ClinicalKeptAttachment } from "./clinical-source-resources.ts";
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const manifestRefSchema = z.object({ manifestPath: clinicalRawPathSchema, sha256: digestSchema }).strict();
@@ -39,6 +41,10 @@ const jobSchema = z.object({
   root: manifestRefSchema,
   attachmentIndex: z.number().int().nonnegative(),
   structuredSources: z.array(clinicalStructuredSourceSchema).max(1_000).optional(),
+  // Documents whose parent the import kept at an earlier revision, by manifest
+  // position, with the kept document's identity: its extraction already stands.
+  keptAttachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative(), revision: z.string().min(1).max(64), sha256: digestSchema.optional() }).strict())
+    .max(CLINICAL_DOCUMENT_MAX_ATTACHMENTS).optional(),
   resourceIndex: z.number().int().nonnegative().optional(),
   page: z.number().int().positive().max(100_000),
   totalPages: z.number().int().positive().max(100_000).optional(),
@@ -124,7 +130,7 @@ async function attestSource(vaultRoot: string, job: Job) {
   }
   const attachment = "documentAttachments" in manifest ? manifest.documentAttachments?.[job.attachmentIndex] : undefined;
   if (!job.source || attachment?.status !== "downloaded" || attachment.sha256 !== job.source.sha256 || attachment.byteLength !== job.source.byteLength || attachment.mediaType !== job.source.mediaType || path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath) !== job.source.rawRef) throw new Error("Clinical enrichment source is no longer attested by its manifest.");
-  const parent = await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment });
+  const parent = keptClinicalParent(job, await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment }));
   const stored = await readClinicalStoredDocument({ vaultRoot, source: job.source });
   const { readClinicalAttachmentText } = await import("@murphai/importers/clinical-records");
   const extractedText = readClinicalAttachmentText(await readFile(stored.absolutePath), job.source.mediaType);
@@ -132,14 +138,14 @@ async function attestSource(vaultRoot: string, job: Job) {
 }
 
 /** Portable clinical operations only; raw evidence and canonical records keep their existing owners. */
-export async function enqueueClinicalEnrichment(input: { vaultRoot: string; manifestPath: string; manifestSha256: string; structuredSources?: ClinicalStructuredSource[] }): Promise<{ jobId: string }> {
+export async function enqueueClinicalEnrichment(input: { vaultRoot: string; manifestPath: string; manifestSha256: string; structuredSources?: ClinicalStructuredSource[]; keptAttachments?: ClinicalKeptAttachment[] }): Promise<{ jobId: string }> {
   return locked(input.vaultRoot, async () => {
     const root = manifestRefSchema.parse({ manifestPath: input.manifestPath, sha256: input.manifestSha256 });
     const manifest = await readManifest(input.vaultRoot, root);
     const retrievalProtocol = "retrievalProtocol" in manifest ? manifest.retrievalProtocol : undefined;
     const jobId = root.sha256;
     const existing = await readOptional(jobPath(input.vaultRoot, jobId));
-    const job = existing ? jobSchema.parse(existing) : jobSchema.parse({ schema: "murph.clinical-enrichment.v3", jobId, root, retrievalProtocol, attachmentIndex: 0, ...(input.structuredSources?.length ? { structuredSources: input.structuredSources, resourceIndex: 0 } : {}), page: 1, status: "pending", counts: { created: 0, existing: 0, held: 0, pages: 0, documents: 0 } });
+    const job = existing ? jobSchema.parse(existing) : jobSchema.parse({ schema: "murph.clinical-enrichment.v3", jobId, root, retrievalProtocol, attachmentIndex: 0, ...(input.structuredSources?.length ? { structuredSources: input.structuredSources, resourceIndex: 0 } : {}), ...(input.keptAttachments?.length ? { keptAttachments: input.keptAttachments } : {}), page: 1, status: "pending", counts: { created: 0, existing: 0, held: 0, pages: 0, documents: 0 } });
     if (job.retrievalProtocol !== retrievalProtocol) throw new Error("Clinical enrichment protocol mismatch.");
     if (job.status === "complete" || job.status === "blocked") return { jobId };
     const index = await readIndex(input.vaultRoot);
@@ -226,13 +232,8 @@ async function prepareCurrentClinicalDocument(
     await saveJob(vaultRoot, job);
     return null;
   }
-  const cached = await readOptional(extractionCachePath(vaultRoot, job.source.sha256, job.source.mediaType, job.page, attested.parent.clinicalOccurredAt));
-  const proposal = jobSchema.shape.prepared.safeParse(cached);
-  if (proposal.success && proposal.data && proposal.data.page === job.page) {
-    acceptClinicalProposal(job, proposal.data);
-    await saveJob(vaultRoot, job);
-    return { status: "apply", jobId: job.jobId };
-  }
+  const proposal = await readCachedClinicalProposal(vaultRoot, documentContentSha(job, job.attachmentIndex, job.source.sha256), job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
+  if (proposal) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
   return { status: "extract", jobId: job.jobId, source: { rawRef: job.source.rawRef, sha256: attested.storedSha256, mediaType: job.source.mediaType, clinicalOccurredAt: attested.parent.clinicalOccurredAt, recordedAt: attested.parent.retrievedAt }, documentPath: attested.documentPath, page: job.page, timeZone: metadata.timezone, failures: job.failures };
@@ -252,13 +253,8 @@ async function prepareCurrentClinicalResource(vaultRoot: string, job: Job, manif
     await saveJob(vaultRoot, job);
     return null;
   }
-  const cache = await readOptional(extractionCachePath(vaultRoot, resource.sha256, job.source.mediaType, 1, attested.parent.clinicalOccurredAt));
-  const proposal = jobSchema.shape.prepared.safeParse(cache);
-  if (proposal.success && proposal.data?.page === 1 && proposal.data.totalPages === 1) {
-    acceptClinicalProposal(job, proposal.data);
-    await saveJob(vaultRoot, job);
-    return { status: "apply", jobId: job.jobId };
-  }
+  const proposal = await readCachedClinicalProposal(vaultRoot, resource.sha256, job.source.mediaType, 1, attested.parent.clinicalOccurredAt);
+  if (proposal?.totalPages === 1) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
   return { status: "extract", jobId: job.jobId, source: { ...job.source, clinicalOccurredAt: attested.parent.clinicalOccurredAt, recordedAt: attested.parent.retrievedAt },
@@ -278,7 +274,7 @@ export async function persistClinicalEnrichmentProposals(input: { vaultRoot: str
     const prepared = validateClinicalProposal({ resource: Boolean(job.source.resource), page: input.page, totalPages: input.totalPages, outputs: input.outputs });
     acceptClinicalProposal(job, prepared);
     await saveJob(input.vaultRoot, job);
-    const cachePath = extractionCachePath(input.vaultRoot, job.source.resource?.sha256 ?? job.source.sha256, job.source.mediaType, input.page, attested.parent.clinicalOccurredAt);
+    const cachePath = extractionCachePath(input.vaultRoot, job.source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, job.source.sha256), job.source.mediaType, input.page, attested.parent.clinicalOccurredAt);
     await mkdir(path.dirname(cachePath), { recursive: true, mode: 0o700 });
     await writeJsonFileAtomic(cachePath, job.prepared, { mode: 0o600 });
   });
@@ -444,7 +440,7 @@ async function attestClinicalUnitSource(vaultRoot: string, job: Job, manifest: z
   if (attachment?.status !== "downloaded") throw new Error("Clinical document is not downloaded.");
   const source = sourceSchema.parse({ rawRef: path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath), sha256: attachment.sha256, mediaType: attachment.mediaType, byteLength: attachment.byteLength });
   const attested = await attestSource(vaultRoot, { ...job, attachmentIndex: locator.attachmentIndex, source });
-  return { ...attested, source, cacheSha256: attachment.sha256, resourceText: undefined };
+  return { ...attested, source, cacheSha256: documentContentSha(job, locator.attachmentIndex, attachment.sha256), resourceText: undefined };
 }
 
 /**
@@ -509,6 +505,59 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
     input.signal.throwIfAborted();
     await rmdir(absolutePath);
   }
+}
+
+/**
+ * A later read that kept a document's parent leaves the earlier revision
+ * active, so the document's facts bind to that revision: the same facts the
+ * earlier read produced, and core invalidates them when the parent changes.
+ */
+/**
+ * The bytes a document's facts and extraction are keyed by: a kept summary
+ * whose copy differs only in what its renderer restamps keeps the earlier
+ * download's, so its cached extraction and existing facts still match.
+ */
+function documentContentSha(job: Pick<Job, "keptAttachments">, attachmentIndex: number, sha256: string): string {
+  return job.keptAttachments?.find((kept) => kept.attachmentIndex === attachmentIndex)?.sha256 ?? sha256;
+}
+
+function keptClinicalParent<T extends { parentExternalRef: ExternalRef; parentRevision: string }>(job: Job, parent: T): T {
+  const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === job.attachmentIndex);
+  return kept ? { ...parent, parentRevision: kept.revision, parentExternalRef: { ...parent.parentExternalRef, version: kept.revision }, boundToEarlierRead: true } : parent;
+}
+
+/**
+ * A cached page that would write no fact finishes here: applying it would
+ * write only an empty receipt. That covers facts already live under this
+ * parent revision, facts that only match another source's, and held facts,
+ * whose holds the job records as the apply would. The check reads current
+ * canonical facts, so a fact removed since the earlier apply, or one whose
+ * overlapping source was withdrawn, makes the page apply again.
+ */
+async function acceptCachedClinicalProposal(vaultRoot: string, job: Job, proposal: ClinicalPreparedProposal,
+  attested: { parent: Parameters<typeof planClinicalEnrichmentPage>[4]; extractedText?: string }): Promise<ClinicalEnrichmentWork> {
+  const trial = structuredClone(job);
+  const plan = await planClinicalEnrichmentPage(vaultRoot, trial, proposal, job.source!, attested.parent, attested.extractedText);
+  if (plan.accepted.length === 0) {
+    job.counts.existing += plan.existing;
+    job.counts.held += plan.held;
+    job.holdReasons = trial.holdReasons;
+    job.totalPages = proposal.totalPages;
+    // Like an accepted proposal, a finished page settles any earlier retry.
+    job.failures = 0;
+    delete job.nextAttemptAt;
+    await finishClinicalEnrichmentPage(vaultRoot, job, plan.verifiedIds, proposal.totalPages);
+    // Yield after each page so a long cached document cannot hold the cursor.
+    return { status: "advance", jobId: job.jobId };
+  }
+  acceptClinicalProposal(job, proposal);
+  await saveJob(vaultRoot, job);
+  return { status: "apply", jobId: job.jobId };
+}
+
+async function readCachedClinicalProposal(vaultRoot: string, sha256: string, mediaType: string, page: number, clinicalOccurredAt?: string) {
+  const proposal = jobSchema.shape.prepared.safeParse(await readOptional(extractionCachePath(vaultRoot, sha256, mediaType, page, clinicalOccurredAt)));
+  return proposal.success && proposal.data?.page === page ? proposal.data : null;
 }
 
 // Version the cache when extraction semantics change. It is private, disposable
@@ -716,13 +765,15 @@ async function planClinicalEnrichmentPage(
   job: Job,
   prepared: NonNullable<Job["prepared"]>,
   source: NonNullable<Job["source"]>,
-  parent: { parentExternalRef: ExternalRef; parentRevision: string; clinicalOccurredAt?: string; retrievedAt: string },
+  parent: { parentExternalRef: ExternalRef; parentRevision: string; clinicalOccurredAt?: string; retrievedAt: string; boundToEarlierRead?: boolean },
   sourceText?: string,
 ) {
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
+  const unmatched: { day: string; externalRef: ExternalRef; payload: ClinicalDocumentExtractionPayload; record: ClinicalDocumentExtractionOutput["records"][number] }[] = [];
   const dayReads = new Map<string, CanonicalEntity[]>();
-  const accepted = [];
+  const accepted: { day: string; externalRef: ExternalRef; decision: ReturnType<typeof eventImportDecisionSchema.parse> }[] = [];
   let existing = 0;
+  let overlapping = 0;
   let held = 0;
   const identities = new Set<string>();
   const verifiedIds: string[] = [];
@@ -745,7 +796,7 @@ async function planClinicalEnrichmentPage(
       const labHold = clinicalEnrichmentLabHoldReason(payload);
       if (labHold) { hold(labHold); continue; }
       // Identity belongs to the frozen proposal, including across a date-policy upgrade.
-      const facet = `document-extraction-${hash(`${source.resource?.sha256 ?? source.sha256}\n${family}\n${factKey(proposed)}`)}`;
+      const facet = `document-extraction-${hash(`${source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, source.sha256)}\n${family}\n${factKey(proposed)}`)}`;
       const externalRef = { ...parent.parentExternalRef, facet, version: parent.parentRevision };
       if (identities.has(facet)) { existing++; continue; }
       identities.add(facet);
@@ -757,18 +808,35 @@ async function planClinicalEnrichmentPage(
       // be reclassified when other canonical data arrived in the meantime.
       const replay = findExtractedRecord(rows, externalRef);
       if (replay) { existing++; verifiedIds.push(replay.entityId); continue; }
-      if (rows.length >= 501) { hold("Clinical date exceeds the bounded canonical overlap lookup."); continue; }
-      const result = overlap(payload, rows);
-      if (result === "existing") { existing++; continue; }
-      if (result === "held") { hold("Clinical fact overlaps canonical data without a unique equivalent identity."); continue; }
-      accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
-        ...payload, tags: clinicalProposalTags(record), source: "import", rawRefs: [source.rawRef],
-        evidence: [{ rawRef: source.rawRef, ...clinicalPageLocator(source.mediaType, prepared.page), ...((record.dateEvidence ?? record.excerpt) ? { excerpt: [record.dateEvidence, record.excerpt].filter(Boolean).join(" · ").slice(0, 500) } : {}) }],
-        externalRef,
-      } }) });
+      unmatched.push({ day, externalRef, payload, record });
     }
   }
-  return { accepted, existing, held, verifiedIds };
+  // Facts derived under an earlier read already exist unless a member removed
+  // them, and one a member moved to another day or deleted stays as they left
+  // it. One batched ledger lookup finds those; a new revision has none to find.
+  const stored = parent.boundToEarlierRead && unmatched.length > 0
+    ? await findEventsByExternalRefs({ vaultRoot, refs: unmatched.map(({ externalRef: ref }) => ({ system: ref.system,
+      resourceType: ref.resourceType, resourceId: ref.resourceId, version: ref.version, facet: ref.facet, includeDeleted: true })) })
+    : [];
+  const admit = ({ day, externalRef, payload, record }: (typeof unmatched)[number], earlier: (typeof stored)[number] | undefined) => {
+    if (earlier) {
+      existing++;
+      if (earlier.lifecycle?.state !== "deleted") verifiedIds.push(earlier.id);
+      return;
+    }
+    const rows = dayReads.get(day)!;
+    if (rows.length >= 501) return hold("Clinical date exceeds the bounded canonical overlap lookup.");
+    const result = overlap(payload, rows);
+    if (result === "existing") { existing++; overlapping++; return; }
+    if (result === "held") return hold("Clinical fact overlaps canonical data without a unique equivalent identity.");
+    accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
+      ...payload, tags: clinicalProposalTags(record), source: "import", rawRefs: [source.rawRef],
+      evidence: [{ rawRef: source.rawRef, ...clinicalPageLocator(source.mediaType, prepared.page), ...((record.dateEvidence ?? record.excerpt) ? { excerpt: [record.dateEvidence, record.excerpt].filter(Boolean).join(" · ").slice(0, 500) } : {}) }],
+      externalRef,
+    } }) });
+  };
+  unmatched.forEach((entry, index) => admit(entry, stored[index]));
+  return { accepted, existing, overlapping, held, verifiedIds };
 }
 
 async function readbackClinicalEnrichmentPage(
