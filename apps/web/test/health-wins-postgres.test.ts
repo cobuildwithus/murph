@@ -282,6 +282,9 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const ticket = (stakeKey: string, owedBySeats: number[], owedToSeats: number[]) =>
       db.gameTicket.create({ data: { id: randomUUID(), stakeKey, gameId, owedBySeats, owedToSeats } });
     const [owed, earned, unnamed] = [await ticket("dinner", [1], [0]), await ticket("dinner", [0], [1]), await ticket("retired", [1], [0])];
+    // Another game's words don't parse: its ticket keeps the plain words and the list still loads.
+    const unreadable = await db.gameTicket.create({ data: { id: randomUUID(), stakeKey: "dinner",
+      gameId: await pair(owner, peer), owedBySeats: [1], owedToSeats: [0] } });
     const result = await notifications(owner.request("notifications"));
     expect(result.status).toBe(200);
     const rows: { id: string; lead: string; text: string }[] = (await result.json()).items;
@@ -289,6 +292,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(row(owed.id)).toMatchObject({ lead: "Theo", text: 'owes you "Cook dinner".' });
     expect(row(earned.id)).toMatchObject({ lead: "Theo", text: 'earned "Cook dinner" from you.' });
     expect(row(unnamed.id)).toMatchObject({ lead: "Theo", text: "owes you a ticket." });
+    expect(row(unreadable.id)).toMatchObject({ lead: "Theo", text: "owes you a ticket." });
   });
 
   it("counts visible notifications, groups by local date and advances a single read mark", async () => {

@@ -233,12 +233,28 @@ describe("checked ladders and permanent crossings", () => {
     ["seconds", 480, 600], ["seconds", 1200, 1800], ["seconds", 3600, 5400], ["seconds", 13_800, 14_400], ["seconds", 40_000, 54_000],
   ] as const)("aims Totals at the nearer %s mark above %s, inside the next medal round", (unit, total, expected) => {
     const measure = { id: `exercise.${unit}`, unit };
-    expect(nextMark(total, measure)).toBeCloseTo(expected, 6);
-    expect(nextMark(total, measure)).toBeGreaterThan(total);
-    expect(nextMark(total, measure)).toBeLessThanOrEqual(roundValues(total, measure).at(-1)! + 1e-6);
+    expect(nextMark(total, measure, "us")).toBeCloseTo(expected, 6);
+    expect(nextMark(total, measure, "us")).toBeGreaterThan(total);
+    expect(nextMark(total, measure, "us")).toBeLessThanOrEqual(roundValues(total, measure).at(-1)! + 1e-6);
+  });
+  it.each([[800, mile], [1700, 2000], [2 * mile, 3500], [9900, 10_000], [14_000, 15_000], [23 * mile, 40_000]] as const)(
+    "steps metric distance in kilometres: %s m aims at %s m", (total, expected) => {
+      expect(nextMark(total, { id: "run.meters", unit: "meters" }, "metric")).toBeCloseTo(expected, 6);
+    });
+  it("never labels the next mark with the number the total already shows", () => {
+    const source = game("walk", task("2 mile walk", { quantity: 2, unit: "miles", name: "walk" })); post(source, 0, "photo", null);
+    const [series] = gameSeries([source], memberId, new Map());
+    const walked = (...miles: number[]) => ({ ...series, gameOn: false,
+      amounts: miles.map(amount => ({ ...series.amounts[0]!, amount: amount * mile })) });
+    // 0.8 + 1.7 miles adds up just under 2.5 miles; 14,000 m is 14 km and 9 miles is 14.5 km.
+    expect(projection(walked(0.8, 1.7), "2026-11-05", "us").label).toBe("3 mi next");
+    expect(projection(walked(2.48), "2026-11-05", "us").label).toBe("3 mi next");
+    expect(projection(walked(2.3), "2026-11-05", "us").label).toBe("2.5 mi next");
+    expect(projection(walked(14_000 / mile), "2026-11-05", "metric").label).toBe("15 km next");
+    expect(projection(walked(14_900 / mile), "2026-11-05", "metric").label).toBe("20 km next");
   });
   it("keeps Sleep's first hour and labels the nearer mark without moving medal rounds", () => {
-    expect(nextMark(480, { id: "sleep", unit: "seconds" })).toBe(3600);
+    expect(nextMark(480, { id: "sleep", unit: "seconds" }, "us")).toBe(3600);
     const source = game("near", reps); post(source, 0, "photo", null);
     const [series] = gameSeries([source], memberId, new Map());
     const amounts = [{ ...series.amounts[0]!, amount: 2140 }];

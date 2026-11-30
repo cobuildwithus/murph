@@ -51,15 +51,18 @@ async function inviteTokens(db: Prisma.TransactionClient, rows: SocialRow[], sig
   return new Map(games.map((g, i) => [g.id, values[i]]));
 }
 
-/** Each ticket's prize or dare, by ticket id, from its game's sealed words. */
+/** Each ticket's prize or dare, by ticket id, from its game's sealed words. Words that don't open or
+ * parse leave that game's tickets unnamed rather than failing the list. */
 async function ticketItems(db: Prisma.TransactionClient, rows: SocialRow[], signal: AbortSignal) {
   const ids = rows.filter(r => r.kind === "ticket").map(r => r.target);
   const tickets = ids.length ? await db.gameTicket.findMany({ where: { id: { in: ids } },
     select: { id: true, stakeKey: true, game: { select: { id: true, wordsOwnerMemberId: true, termsWordsEncrypted: true } } } }) : [];
   const games = [...new Map(tickets.map(t => [t.game.id, t.game])).values()];
   const plain = await openGameTexts(games.map(g => ({ table: "game", field: "terms_words", memberId: g.wordsOwnerMemberId,
-    rowId: g.id, value: g.termsWordsEncrypted })), signal);
-  const words = new Map(games.map((g, i) => [g.id, plain[i] ? parseTermWords(plain[i]) : null]));
+    rowId: g.id, value: g.termsWordsEncrypted })), signal, "return-null");
+  const words = new Map(games.map((g, i) => {
+    try { return [g.id, plain[i] ? parseTermWords(plain[i]) : null]; } catch { return [g.id, null]; }
+  }));
   return new Map(tickets.map(t => {
     const found = words.get(t.game.id);
     return [t.id, found ? stakeItem(found, t.stakeKey) : ""];
