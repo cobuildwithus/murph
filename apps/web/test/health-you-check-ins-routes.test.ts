@@ -169,6 +169,12 @@ describe("private check-in routes", () => {
       vi.useRealTimers();
     }
   });
+  it.each([["coffee_cups", "4"], ["sitting_hours", "Under 4 hours"], ["quitDate", "2017"]])(
+    "keeps R25-only %s answers out of the R24 submission path", async (key, value) => {
+      mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
+      expect((await answer(req({ id, key, value }))).status).toBe(400);
+      expect(mocks.submit).not.toHaveBeenCalled();
+    });
   it("submits a closed habit answer with a replayable action ID after the publication upgrade", async () => {
     const fields = { id, key: "coffee_cups", value: "Three" };
     expect((await answer(req(fields))).status).toBe(503);

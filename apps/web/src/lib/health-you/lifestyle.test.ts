@@ -92,6 +92,21 @@ it("uses direct quantities for stairs, yogurt and nuts while preserving their ch
   }
 });
 
+it("keeps R24 choices and scores when a replica also contains R25 answers", () => {
+  const previous = [
+    assessment({ key: "coffee_cups", value: "Three" }, 2),
+    assessment({ key: "smoking", value: "former" }, 2),
+    assessment({ key: "quitDate", value: "2025-01-15" }, 2),
+  ];
+  const mixed = [
+    ...previous,
+    assessment({ key: "coffee_cups", value: "4" }),
+    assessment({ key: "sitting_hours", value: "Under 4 hours" }),
+    assessment({ key: "quitDate", value: "2026" }),
+  ];
+  expect(buildViews(input(55, "male", mixed))).toEqual(buildViews(input(55, "male", previous)));
+});
+
 it("asks daily for a replacement quit date only while former smoking is current", () => {
   const records = [
     assessment({ key: "smoking", value: "former" }, 50),
