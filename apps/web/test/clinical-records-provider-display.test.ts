@@ -5,6 +5,7 @@ import {
   cleanProviderName,
   cleanStateCode,
   cleanStreetLines,
+  addressKey,
   isBarePlaceName,
   isCodeLikeName,
   practiceDisplayNames,
@@ -39,6 +40,11 @@ describe("provider display cleanup", () => {
     expect(cleanStreetLines(["77 W MAIN ST #12"])).toEqual(["77 W Main St, #12"]);
     expect(cleanStreetLines(["5 Oak Ln", "5 OAK LN", " "])).toEqual(["5 Oak Ln"]);
     expect(cleanStreetLines(undefined)).toEqual([]);
+  });
+
+  it("compares two spellings of one address", () => {
+    expect(addressKey(["18 PINE STREET N.E."], "COVE", "GA", "30309-1234")).toBe(addressKey(["18 Pine St NE"], "Cove", "GA", "30309"));
+    expect(addressKey(["18 Pine St"], "Cove", "GA", "30309")).not.toBe(addressKey(["18 Pine Rd"], "Cove", "GA", "30309"));
   });
 
   it("recases cities and normalizes state codes", () => {

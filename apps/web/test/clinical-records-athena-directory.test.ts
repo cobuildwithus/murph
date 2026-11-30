@@ -9,7 +9,7 @@ import { athenaDirectoryVersion, findAthenaDirectoryEntry, readAthenaDirectoryEn
 const { base, second, copy, other, bundle } = vi.hoisted(() => {
   const base = "https://api.platform.athenahealth.com/870122/brand/2/csg/3/fhir/r4";
   const second = "https://api.platform.athenahealth.com/870124/brand/2/csg/7/fhir/r4";
-  // copy publishes base's practices again under the same brand; other is a different practice listing one of them.
+  // copy publishes base's practices again under the same brand, with one more site; other is a different practice listing one of them.
   const copy = "https://api.platform.athenahealth.com/870126/brand/2/csg/3/fhir/r4";
   const other = "https://api.platform.athenahealth.com/870127/brand/2/csg/3/fhir/r4";
   function endpoint(id: string, address: string, status = "active") {
@@ -28,7 +28,7 @@ const { base, second, copy, other, bundle } = vi.hoisted(() => {
     org("Alder Kite Pediatrics", "first", ["Quartz Harbor", "Meadow Bay"]),
     org("Frost Lantern Clinic", "first", ["Meadow Bay"]), org("Frost Lantern Clinic", "first", ["Meadow Bay"]),
     org("Poppy Dune Care", "second", ["Quartz Harbor"]), org("Ghost Clinic", "retired", ["Quartz Harbor"]),
-    org("Alder Kite Pediatrics", "copy", ["Quartz Harbor", "Meadow Bay"]), org("Frost Lantern Clinic", "copy", ["Meadow Bay"]),
+    org("Alder Kite Pediatrics", "copy", ["Quartz Harbor", "Meadow Bay"]), org("Frost Lantern Clinic", "copy", ["Meadow Bay", "Quartz Harbor"]),
     org("Wren Basin Hospitalists", "other", ["Meadow Bay"]), org("Frost Lantern Clinic", "other", ["Meadow Bay"]),
   ];
   return { base, second, copy, other, bundle: { resourceType: "Bundle", type: "collection", timestamp: "2025-04-01T12:00:00Z",

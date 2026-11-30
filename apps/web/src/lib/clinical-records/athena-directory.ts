@@ -7,7 +7,7 @@ import { milesBetween, type DirectoryPoint, type LocationCell, type PostalCentro
 import { compareNearby, searchSelectors, type NearbyRank } from "./provider-directory";
 import type { AthenaProviderDirectoryEntry } from "./provider-directory-artifact";
 import { clinicalLogoPath } from "./provider-logos";
-import { cleanStreetLines, directoryDisplayKey, practiceDisplayNames } from "./provider-display";
+import { addressKey, directoryDisplayKey, practiceDisplayNames } from "./provider-display";
 
 let rows: AthenaDirectoryRow[] | undefined;
 let byId: Map<string, AthenaDirectoryRow> | undefined;
@@ -102,7 +102,7 @@ function hasToken(text: string, token: string) {
   return token.length > 2 ? text.includes(token) : ` ${text} `.includes(` ${token} `);
 }
 
-type Match = { org: SearchOrg; score: number; miles: number; rank: NearbyRank; name: string };
+type Match = { org: SearchOrg; score: number; miles: number; rank: NearbyRank; name: string; site?: AthenaSite };
 
 function matchedNameScore(name: string, query: string) {
   // Sum identity, facility and token matches in the same order as the shared ranker.
@@ -132,12 +132,14 @@ function matchOrganization(
   const nameScore = query && !absent.length ? matchedNameScore(org.name, query) : 0;
   let score = nameScore;
   let distance = Infinity;
+  let best: AthenaSite | undefined;
   for (const [i, site] of org.org[1].entries()) {
     const text = org.places[i]!;
     const addressScore = absent.length && absent.every(t => hasToken(text, t)) ? 55 : 0;
     const relevance = Math.max(nameScore, addressScore) + locationScore(site, city, state);
     if (relevance < score || (hasText && !relevance)) continue;
     const siteMiles = distanceFor(site[2]);
+    if (!best || relevance > score || siteMiles < distance) best = site;
     distance = relevance > score ? siteMiles : Math.min(distance, siteMiles);
     score = relevance;
   }
@@ -145,7 +147,7 @@ function matchOrganization(
   const portal = portalOf(org);
   const name = portal.names[org.index]!;
   const rank: NearbyRank = [clinicalLogoPath(portal.id, name) ? 1 : 0, portal.locations];
-  return { org, score, miles: distance, rank, name };
+  return { org, score, miles: distance, rank, name, site: best };
 }
 
 function distancesFrom(origin: DirectoryPoint | null, centroid?: PostalCentroidLookup) {
@@ -177,16 +179,16 @@ export function searchAthenaDirectoryCandidates(input: SearchInput): readonly At
     .map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
 }
 
-// Two portals under one brand can publish the same practice at the same street addresses. Keep the first and refill
-// the window. Different brands listing one place, such as a nursing home their doctors visit, stay apart, and so do
-// practices without a street address: nothing shows they are the same.
+// Two portals under one brand can publish the same practice, and a search can match it at the same street address on
+// both: the rows would read the same. Keep the higher-ranked one and refill the window. Different brands listing one
+// place, such as a nursing home their doctors visit, stay apart, and so does a match without a street address.
 function distinctPractices(matches: readonly Match[], limit: number) {
   const seen = new Set<string>();
   const kept: Match[] = [];
   for (const match of matches) {
-    const sites = match.org.org[1].filter(([, , , street]) => street.some(line => line.trim()))
-      .map(([city, state, zip, street]) => directoryDisplayKey(city, state, zip, cleanStreetLines(street).join(" ")));
-    const key = sites.length ? directoryDisplayKey(portalOf(match.org).names[0], match.name, ...sites.sort()) : null;
+    const [city, state, zip, street] = match.site ?? unlocatedSite;
+    const key = street.some(line => line.trim())
+      ? directoryDisplayKey(portalOf(match.org).names[0], match.name, addressKey(street, city, state, zip)) : null;
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
     kept.push(match);

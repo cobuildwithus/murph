@@ -144,6 +144,19 @@ export function directoryDisplayKey(...parts: readonly (string | null | undefine
   return parts.map(part => (part ?? "").toLowerCase().replace(/[^a-z0-9]+/gu, " ").trim()).join("|");
 }
 
+// Spelled-out street words and their abbreviations, so two spellings of one address compare equal.
+const STREET_ABBREVIATIONS: Record<string, string> = {
+  avenue: "ave", boulevard: "blvd", building: "bldg", circle: "cir", court: "ct", drive: "dr", east: "e", floor: "fl",
+  highway: "hwy", lane: "ln", north: "n", northeast: "ne", northwest: "nw", parkway: "pkwy", place: "pl", road: "rd",
+  south: "s", southeast: "se", southwest: "sw", street: "st", suite: "ste", terrace: "ter", west: "w",
+};
+
+/** One address as a comparable key: "593 EDDY STREET" and "593 Eddy St" in ZIP 02903-4923 and 02903 agree. */
+export function addressKey(street: readonly string[], city: string | null, state: string | null, postalCode: string | null): string {
+  const words = directoryDisplayKey(cleanStreetLines(street).join(" ")).split(" ").map(word => STREET_ABBREVIATIONS[word] ?? word);
+  return directoryDisplayKey(words.join(" "), city, state, postalCode?.slice(0, 5));
+}
+
 // Words that name where an office is rather than whose it is.
 const PLACE_WORDS = new Set(["campus", "central", "downtown", "east", "location", "main", "midtown", "north", "office",
   "offices", "satellite", "site", "south", "test", "testing", "uptown", "west"]);

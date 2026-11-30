@@ -402,9 +402,10 @@ comma parts. An athenahealth result is titled with the practice that matched.
 A department code ("ABC_Northside") or a bare label (office words such as
 "Main Office", one department word such as "Cardiology", or a city the
 practice lists) takes the portal's practice name; any other name, even one
-word, keeps its own. An athenahealth practice published with the same sites
-by two portals under one brand appears once, through the higher-ranked
-portal; different brands listing one place both stay. Epic and Oracle rows
+word, keeps its own. An athenahealth practice that two portals under one
+brand publish, matched at the same street address on both, appears once,
+through the higher-ranked portal; different brands listing one place both
+stay. Epic and Oracle rows
 are never merged: two endpoints can publish one brand at one address, and
 either may hold the member's records. Within a relevance tier,
 results the same whole miles away put a logo first, then more locations, then
