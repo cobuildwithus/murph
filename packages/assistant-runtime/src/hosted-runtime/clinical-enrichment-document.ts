@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -43,6 +44,8 @@ interface DocumentPreparationInput {
   documentPath: string;
   mediaType: string;
   page: number;
+  /** When set, bytes with another SHA-256 are refused rather than read. */
+  sha256?: string;
   signal?: AbortSignal | null;
 }
 
@@ -63,7 +66,7 @@ export async function prepareClinicalEnrichmentDocument(
   if (!isText && mediaType !== "application/pdf" && mediaType !== "image/png" && mediaType !== "image/jpeg") {
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_UNSUPPORTED");
   }
-  const bytes = await withCanonicalWriteLock(input.vaultRoot, () => readBoundedSource(input.documentPath));
+  const bytes = await readSourceUnderLock(input);
   input.signal?.throwIfAborted();
   if (bytes.length > CLINICAL_DOCUMENT_MAX_BYTES) {
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
@@ -164,7 +167,7 @@ export async function countClinicalEnrichmentDocumentPages(input: Omit<DocumentP
     await prepared.cleanup();
     return prepared;
   })).totalPages;
-  const bytes = await withCanonicalWriteLock(input.vaultRoot, () => readBoundedSource(input.documentPath));
+  const bytes = await readSourceUnderLock(input);
   if (bytes.length > CLINICAL_DOCUMENT_MAX_BYTES) throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
   const scratchRoot = await realpath(await mkdtemp(path.join(tmpdir(), "clinical-enrichment-count-")));
   try {
@@ -210,6 +213,14 @@ async function readPdfPageText(input: DocumentPreparationInput, pdfPath: string)
 
 function assertRequestedPage(page: number, totalPages: number): void {
   if (page > totalPages) throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_PAGE_INVALID");
+}
+
+async function readSourceUnderLock(input: Pick<DocumentPreparationInput, "vaultRoot" | "documentPath" | "sha256">): Promise<Buffer> {
+  const bytes = await withCanonicalWriteLock(input.vaultRoot, () => readBoundedSource(input.documentPath));
+  if (input.sha256 !== undefined && createHash("sha256").update(bytes).digest("hex") !== input.sha256) {
+    throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_INVALID");
+  }
+  return bytes;
 }
 
 async function readBoundedSource(documentPath: string): Promise<Buffer> {

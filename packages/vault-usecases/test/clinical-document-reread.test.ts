@@ -6,10 +6,20 @@ import path from "node:path";
 import { hashClinicalFhirBaseUrl, hashClinicalFhirPatientId, type ClinicalDocumentExtractionOutput } from "@murphai/clinical-records";
 import { deleteEvent, findEventByExternalRef, initializeVault, upsertEvent } from "@murphai/core";
 import { listCanonicalEntities } from "@murphai/query";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { applyClinicalEnrichmentProposals, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
 import { importClinicalFhirSnapshot } from "../src/clinical-records.js";
+
+// Counts canonical source-note lookups, which attesting a structured source makes.
+const sourceLookups = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@murphai/core", async (importOriginal) => {
+  const core = await importOriginal<typeof import("@murphai/core")>();
+  return { ...core, findEventByExternalRef: (input: Parameters<typeof core.findEventByExternalRef>[0]) => {
+    sourceLookups.count++;
+    return core.findEventByExternalRef(input);
+  } };
+});
 
 // A provider that sends no `meta.lastUpdated` dates every resource by the
 // retrieval that read it, so each daily sync is a later read of the same source.
@@ -318,6 +328,19 @@ describe("later retrievals of unchanged structured sources", () => {
     expect(changed.imported.canonical).toMatchObject({ supersededCount: 1 });
     expect(await extractAndApply(vaultRoot, changed, 64)).toMatchObject({ counts: { created: 1 } });
     expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: later, value: 64 }]);
+  });
+
+  it("plans past a cached source without looking up its source note", async () => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm."));
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", later, "Heart rate 70 bpm.");
+    sourceLookups.count = 0;
+    expect(await countPlanned(vaultRoot, reread.jobId)).toBe(0);
+    expect(sourceLookups.count).toBe(0);
+    // A changed source has no cached reading, so it is attested and planned.
+    const changed = await retrieveFinding(vaultRoot, "synthetic-retrieval-3", "2026-11-30T21:00:00.000Z", "Heart rate 64 bpm.");
+    expect(await countPlanned(vaultRoot, changed.jobId)).toBe(1);
+    expect(sourceLookups.count).toBeGreaterThan(0);
   });
 
   it("applies a kept source whose extraction only finishes after the later read", async () => {

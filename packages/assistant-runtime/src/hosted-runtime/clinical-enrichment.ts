@@ -91,8 +91,8 @@ export function createHostedClinicalEnrichmentRunner(
   // A result can land while the job's apply wake holds its claim; that wake
   // would otherwise sleep its retry delay. Deliver again once claims settle.
   const undelivered = new Set<string>();
-  const countPages = (document: { documentPath: string; mediaType: string }) => {
-    const key = `${document.mediaType}\n${document.documentPath}`;
+  const countPages = (document: { documentPath: string; mediaType: string; sha256: string }) => {
+    const key = `${document.mediaType}\n${document.documentPath}\n${document.sha256}`;
     const count = pageCounts.get(key) ?? (input.countPages ?? countClinicalEnrichmentDocumentPages)({ vaultRoot: input.vaultRoot, ...document });
     pageCounts.set(key, count);
     return count;
