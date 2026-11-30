@@ -107,7 +107,7 @@ const hostedWebPrismaPredeployHistoricalMigrationIds = new Set([
 
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
-    "20261129210000_game_everyone_photo_hidden",
+    "20261130040000_game_everyone_photo_hidden",
     // Earlier writers omit the flag, so every profile keeps its photo on Everyone.
     new Set(["ADD COLUMN NOT NULL"]),
   ],
