@@ -683,6 +683,44 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(deferred).toHaveLength(0);
   });
 
+  it("stores Murph's ride and hike answers and posts a ride's route with its speed", async () => {
+    const keys = ["ride", "hike"].map(kind => `name:v2:test:${kind}:${randomUUID()}`);
+    try {
+      await db.healthActivityKindDecision.createMany({
+        data: keys.map((key, index) => ({ key, kind: index ? "hike" : "ride", route: true, timer: false })),
+      });
+      expect((await db.healthActivityKindDecision.findMany({ where: { key: { in: keys } }, select: { kind: true } }))
+        .map(row => row.kind).sort()).toEqual(["hike", "ride"]);
+    } finally {
+      await db.healthActivityKindDecision.deleteMany({ where: { key: { in: keys } } });
+    }
+
+    const author = await person();
+    vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "false");
+    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
+    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
+    const activity = {
+      id: randomUUID(), kind: "ride", name: "Harbor loop", startedAt: "2034-05-20T07:10:00Z", movingSec: 480,
+      elapsedSec: 500, route: { distanceM: 2000, climbM: 12, splits: [{ distanceM: 1000, seconds: 230 }, { distanceM: 1000, seconds: 250 }],
+        paths: [encodePolyline([[-128.4, -36.2], [-128.39, -36.2]])] },
+    };
+    const preview = await previewActivity(author.request("activities/cards", "POST", { activity }));
+    expect(preview.status).toBe(200);
+    const { cards } = await preview.json();
+    const map = cards.find((card: { kind: string }) => card.kind === "activity_route");
+    expect(map.chart.stats.map((stat: { label: string }) => stat.label)).toEqual(["Distance", "Speed", "Time", "Climb"]);
+    const choice = map.change_options.find((option: { id: string }) => option.id === "original");
+    const id = randomUUID();
+    const receipt = await post(author.request("posts", "POST", {
+      id, activity, cards: [{ candidateId: map.candidateId, option: choice.id, specRevision: choice.specRevision }],
+    }));
+    expect(receipt.status).toBe(200);
+    expect(await db.healthActivity.count({ where: { id: activity.id, postId: id } })).toBe(1);
+
+    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
+    expect((await previewActivity(author.request("activities/cards", "POST", { activity }))).status).toBe(404);
+  });
+
   it.each(["removed map", "deleted post", "withdrawn before claim", "withdrawn before painting", "admission read failed", "retained map"] as const)(
     "rechecks post and consent after the route post commits: %s", async change => {
       const author = await person();
