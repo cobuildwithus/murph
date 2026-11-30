@@ -1,3 +1,4 @@
+import { healthYouQuestionSchema as question } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 
 const date = z.iso.date(),
@@ -38,7 +39,6 @@ const notCounted = z.object({
   action: z.enum(["combine", "foodWeek", "addBloodPressure", "connectWearable", "bloodWork", "answer"]),
   primary: z.boolean(),
 });
-const question = z.object({ key: s, text: s, inputKind: z.enum(["options", "date", "number"]).optional(), precision: z.literal("month").optional(), unit: s.optional(), min: n.optional(), max: n.optional(), options: z.array(z.object({ value: s, label: s })) });
 const lifestyleSummary = z.object({ years: n, answered: n, total: n, toUpdate: n });
 const lifestyleFactor = factor.pick({ key: true, label: true, years: true });
 const lifestylePart = z.object({

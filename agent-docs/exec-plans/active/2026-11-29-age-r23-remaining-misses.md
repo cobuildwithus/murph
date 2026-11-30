@@ -1,4 +1,4 @@
-# Murph Age R23 and R24 scoring and watch wear
+# Murph Age R23 through R25 scoring and watch wear
 
 Status: in progress (owner waived the ReviewGPT plan review on 2026-11-29)
 Owner ask (2026-11-29): fix every remaining issue in the R22 scorecard.
@@ -34,9 +34,11 @@ Research assumes each required condition holds. The quiz cannot establish a hist
 
 The private You view also checks whether it has enough evidence to show an age. From an empty record, a single published habit leaves the headline building. Smoking and weekly drinks each yield two distinct displayed ages in every row except men at 20, where only weekly drinks does. For those men, only the current-smoking answer yields a smoking estimate within the display range.
 
-### Remaining R25 work
+### R25 web port complete, 2026-11-30
 
-Derive the disease-free condition from the serious-disease answer in effect on the scoring date. Sitting also needs a separate review because a negative disease row still suppresses it. Move the menopause question into Health history and use its dated answer for fried foods. The vocabulary round also covers easier options, skips, and deriving sitting, household visits and volunteer hours from simpler answers. Preserve existing option labels as aliases and replay stored R24 answers through the next release. The [Lifestyle quiz plan](2026-11-29-lifestyle-quiz.md) owns that work.
+The local port uses the qualified r25.0 model and all 1,218 frozen histories, including 147 added in R25. Most habits release when a core owner is at its reference or has no charge. Non-reference owners retain the catalog fraction. Daytime sleepiness and table salt keep their original suppression rules. Disease-free eligibility uses the dated diagnosis history and named exclusions. Menopause, sitting, visits and other tobacco use the dated form rules in the [Lifestyle plan](2026-11-29-lifestyle-quiz.md).
+
+The parity checks retain R24’s numerical tolerances and compare the full output. The form suite replays 161 R24 labels across 966 scenarios and checks all 71 dated derivations. Original label strings remain valid, including those on retired questions. Model transitions continue to suppress weekly age-change notices. Deployment is pending.
 
 ## R22 starting point
 

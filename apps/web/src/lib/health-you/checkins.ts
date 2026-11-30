@@ -1,7 +1,8 @@
-import { habitAnswerLabelsV1, habitQuestionsV1, oneOffAnswerSchema, toLocalDayKey, type CheckInInstrument } from "@murphai/contracts";
+import { oneOffAnswerSchema, toLocalDayKey, type CheckInInstrument } from "@murphai/contracts";
 import type { BrowserVaultEntity, BrowserVaultMetricRow } from "@murphai/query/browser-replica-client";
 import { isRecord } from "../primitives";
 import { day, lookup, offset, model, type Observation } from "./engine/model";
+import { habitDays } from "./engine/habit-catalog";
 import type { YouInputs } from "./evidence";
 import { withheld } from "./views";
 import { score } from "./engine";
@@ -29,14 +30,6 @@ function projectedAssessment(row: BrowserVaultEntity, from: string, asOf: string
 }
 
 type Answer = Extract<CheckInInstrument, { instrument: "you-answer" }>["answer"];
-
-// Until Web switches models, only submit and score answers the R24 questionnaire can produce.
-export const r24AnswerSchema = oneOffAnswerSchema.refine(({ key, value }) => {
-  if (key === "quitDate") return value.length === 10;
-  if (!Object.hasOwn(habitAnswerLabelsV1, key)) return true;
-  const question = lookup<{ options: object }>(habitQuestionsV1, key);
-  return !!question && Object.hasOwn(question.options, value);
-});
 
 function modelAnswer(answer: Answer): Observation {
   switch (answer.key) {
@@ -66,34 +59,66 @@ function modelAnswer(answer: Answer): Observation {
 function answerExpiry(answer: Answer, date: string) {
   if (answer.key === "ageEligibility" && answer.value === "postpartum")
     return offset(date, model.policy.protocol.postpartum_days + 1);
-  if (Object.hasOwn(habitQuestionsV1, answer.key))
-    return offset(date, lookup(model.evidence.factors, answer.key)!.days + 1);
+  const days = habitDays(answer.key);
+  if (days != null) return offset(date, days + 1);
 }
 
 function publishedChoice(answer: Answer, date: string, asOf: string, expiry?: string) {
   // The scorer windows these observations at each scoring date and can still use their history.
   if (answer.key === "alcoholDrinksPerWeek") expiry = offset(date, model.policy.protocol.check_valid_days + 1);
   if (answer.key === "smoking") expiry = offset(date, model.policy.protocol.checkin_days + 1);
-  return { value: answer.value, expired: !!expiry && expiry <= asOf };
+  return { value: answer.value, date, expired: !!expiry && expiry <= asOf };
+}
+
+type DatedAnswer = { answer: Answer; date: string; reported: string; instant: number };
+
+function projectAnswerHistory(answers: DatedAnswer[], asOf: string, checkins: Observation[]) {
+  // A revision replaces the old answer from its reporting day onwards, including an explicit unsure.
+  answers.sort((a, b) => a.answer.key.localeCompare(b.answer.key) || b.instant - a.instant);
+  const choices = new Map<string, ReturnType<typeof publishedChoice>>();
+  let previous: (typeof answers)[number] | undefined;
+  let replacement: string | undefined;
+  for (const entry of answers) {
+    const { answer, date, reported } = entry;
+    const first = previous?.answer.key !== answer.key;
+    if (first) replacement = undefined;
+    else if (previous && previous.instant !== entry.instant) replacement = previous.reported;
+    const expiry = answerExpiry(answer, date);
+    if (first) choices.set(answer.key, publishedChoice(answer, date, asOf, expiry));
+    else if (!replacement && previous?.answer.value !== answer.value) choices.delete(answer.key);
+    const until =
+      replacement && expiry ? (replacement < expiry ? replacement : expiry) : (replacement ?? expiry);
+    checkins.push({
+      date,
+      reported_at: reported,
+      superseded_on: until,
+      answerKey: answer.key,
+      ...(answer.key === "seriousDisease" && { answerInstant: entry.instant }),
+      source: "member-assessment",
+      ...modelAnswer(answer),
+    });
+    previous = entry;
+  }
+  return choices;
 }
 
 /** The canonical projector exposes only the checked response at attributes.checkIn. */
 export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf: string, timeZone: string) {
   const checkins: Observation[] = [],
     tests: Observation[] = [];
-  const answers: { answer: Answer; date: string; instant: number; id: string }[] = [];
+  const answers: DatedAnswer[] = [];
   for (const row of rows) {
     const assessment = projectedAssessment(row, from, asOf, timeZone);
     if (!assessment) continue;
     const { response, value } = assessment;
     if (response.instrument === "you-answer") {
-      const parsed = r24AnswerSchema.safeParse(response.answer);
+      const parsed = oneOffAnswerSchema.safeParse(response.answer);
       if (parsed.success)
         answers.push({
           answer: parsed.data,
-          date: value.reported_at,
+          date: value.date,
+          reported: value.reported_at,
           instant: assessment.instant,
-          id: row.id,
         });
     }
     if (response.instrument === "food-week" && Array.isArray(response.answers)) {
@@ -123,26 +148,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
       );
     }
   }
-  // A revision replaces the old answer from its reporting day onwards, including an explicit unsure.
-  answers.sort((a, b) => b.instant - a.instant || b.id.localeCompare(a.id));
-  const choices = new Map<string, { value: Answer["value"]; expired: boolean }>();
-  const latest = new Map<Answer["key"], string>();
-  for (const { answer, date } of answers) {
-    const replacement = latest.get(answer.key);
-    const expiry = answerExpiry(answer, date);
-    if (!replacement) choices.set(answer.key, publishedChoice(answer, date, asOf, expiry));
-    const until =
-      replacement && expiry ? (replacement < expiry ? replacement : expiry) : (replacement ?? expiry);
-    checkins.push({
-      date,
-      reported_at: date,
-      superseded_on: until,
-      answerKey: answer.key,
-      source: "member-assessment",
-      ...modelAnswer(answer),
-    });
-    latest.set(answer.key, date);
-  }
+  const choices = projectAnswerHistory(answers, asOf, checkins);
   return { checkins, tests, choices };
 }
 function submittedTests(input: unknown[], event: Observation): Observation[] {

@@ -1,6 +1,6 @@
 # Lifestyle quiz: one Lifestyle number and a quiz that saves to the vault
 
-Status: in progress (2026-11-29). ReviewGPT waived by the owner. The server quiz view shipped in #5487. The iOS quiz merged to main in murph-ios #827 after build 132. No TestFlight build includes it yet. R24 is frozen. The R25 vocabulary work remains open.
+Status: in progress (2026-11-29). ReviewGPT waived by the owner. The server quiz view shipped in #5487. The iOS quiz merged to main in murph-ios #827 after build 132. No TestFlight build includes it yet. The R25 freeze and local server port are complete. Deployment is pending.
 Owner ask (2026-11-29): lifestyle answers should show as one Lifestyle section with one cumulative age, not one row per answer. Answers come from a quiz that saves to the vault. Design: Paper file "Murph · First visit (Nov 29)", page "Lifestyle quiz", boards 2 (flow), 6 (every question with easier answers) and 7 (fun quiz: icons, part colours, per-part progress, part-done screens). The owner accepted the round 4 calls: per-part results stay, and green/red marks younger/older.
 
 ## Today
@@ -15,16 +15,13 @@ Owner ask (2026-11-29): lifestyle answers should show as one Lifestyle section w
 
 ## Design
 
-### 1. Vocabulary (research round R25, after R24 freezes)
+### 1. R25 vocabulary and server port complete, 2026-11-30
 
-Board 6's easier answers change the closed vocabulary, so they start in the research model, not in the app.
-- Additive only. Every current label stays accepted as an alias that maps to the same code, so stored answers keep scoring and old app builds keep working.
-- New options: commute (walk, a mix, work from home, not working), "only an indoor bike", "only yoga or pilates", stairs "more than 10", olive oil "less than half a tablespoon", juice "some, not every day", naps "no, or rarely", pain "some places", "I only vape", tea 10+, number grids for coffee, tea and TV. Options with no study meaning map to null and are still saved.
-- "Skip" replaces "I'm not sure" in the app. Skipping saves nothing.
-- Derived answers. Sitting becomes hours plus "exercise last week": under 4 hours and no exercise maps to low, over 8 and no exercise maps to high, anything else to null. Visits becomes a frequency question that combines with living alone. Volunteering is asked as hours a week. Quit date may be year only.
-- A menopause question in Health history replaces "If you are past menopause" in the fried-food questions.
-- Requirements that come from other answers. Olive oil, yogurt, nuts and sitting require `free_of_cvd_and_cancer`, but no question attests it, so these answers have never scored for members (found in the R23 bug check). R25 should derive it from the member's serious-disease answer in effect at the scoring date. A negative disease row still suppresses sitting, so deriving the attestation alone will leave sitting unscored. The menopause answer supplies `postmenopausal` the same way.
-- The R25 lane regenerates `habitQuestionsV1` and the reference histories, and proves that every R24 answer scores identically when given through its old label.
+The frozen form catalog has 35 visible questions and four retired keys that older builds can still submit. Every R24 label retains its stored code. Seven historical null labels gain a source-backed scoring interpretation. Replay covers all 161 labels in six scenarios per label.
+
+Moving asks sitting hours and exercise separately. People asks how often the member visits friends or family and whether they live alone. Smoking and drinks has one other-tobacco history. Food and drink asks women ages 50 through 79 about menopause before the two fried foods. Menopause persists until edited. Each part sums its scored factors and selects its strongest favorable and adverse rows from those factors alone.
+
+The scorer resolves disease, menopause and tobacco eligibility at the scoring date. Members can edit a historical answer using the current choices. Skip saves nothing. The quit-date endpoint preserves either a four-digit year or a full date, and the current app keeps its month wheel.
 
 ### 2. Server (Codex lane, after R25)
 
@@ -46,11 +43,11 @@ Board 6's easier answers change the closed vocabulary, so they start in the rese
 ## Order
 
 1. R24 research froze and the local web port passed parity. The [age plan](2026-11-29-age-r23-remaining-misses.md#r24-decision-and-web-port) records the owner’s revised tolerance and the question counts.
-2. R25 vocabulary round in research, then its port.
+2. R25 research froze and its server port passed the local history and form replays.
 3. Server quiz view and Lifestyle total shipped in #5487.
 4. iOS quiz and Lifestyle card merged to murph-ios main in #827 and await their first TestFlight build.
 
-Steps 3 and 4 use the current vocabulary. The new options then appear when R25 ports, with no app change, because the app renders whatever options the server sends.
+The quiz renders server-provided options. The hosted runtime must accept the R25 action vocabulary before Web serves new options. Build 132 continues to receive its daily card.
 
 ## Risks
 

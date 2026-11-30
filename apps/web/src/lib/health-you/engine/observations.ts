@@ -13,6 +13,7 @@ import {
   eligible,
   fields,
   hasKnownCardiovascularDisease,
+  latestDayRows,
   logTable,
   model,
   native,
@@ -537,14 +538,26 @@ function earliestPossibleBirth(profile: Observation, at: string, age: number) {
   return offset(at, -Math.ceil((age + 1) * YEAR) - 1);
 }
 
+/** The latest possible day gives the shortest supported cessation duration. */
+export function quitPeriod(answer: unknown, reported?: string) {
+  const year = String(answer);
+  if (/^[0-9]{4}$/.test(year)) {
+    if (!reported || year === "0000" || year > reported.slice(0, 4)) return null;
+    return { earliest: year + "-01-01", latest: year === reported.slice(0, 4) ? reported : year + "-12-31" };
+  }
+  const date = day(answer);
+  return date ? { earliest: date, latest: date } : null;
+}
+
 function confirmedQuit(ci: Observation[], history: Observation[], earliestBirth: string) {
-  const answer = pick(ci, "quit_date"), quit = day(answer);
-  if (!quit || quit < earliestBirth) return "";
-  if (!ci.some((r) => r.quit_date === answer && rowDay(r) >= quit)) return "";
+  const answers = ci.filter(r => typeof r.quit_date === "string" || typeof r.quit_date === "number");
+  const reported = answers.reduce((latest, r) => rowDay(r) > latest ? rowDay(r) : latest, "");
+  const period = quitPeriod(pick(answers, "quit_date"), reported);
+  if (!period || period.latest < earliestBirth || period.latest > reported) return "";
   const interrupted = history.some((r) =>
-    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > quit && effectiveAnswer(r, rowDay(r)),
+    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > period.earliest && effectiveAnswer(r, rowDay(r)),
   );
-  return interrupted ? "" : quit;
+  return interrupted ? "" : period.latest;
 }
 
 function smokingFactor(
@@ -640,6 +653,21 @@ function adjustDiastolic(result: Rows, bp: ReturnType<typeof bpValue>, age: numb
   }
 }
 
+function coreDisease(history: Observation[], current: Observation[]) {
+  const answers = latestDayRows(current.filter(r => "serious_disease" in r));
+  if (!answers.length || answers.some(r => r.serious_disease !== null))
+    return unique(answers.map(r => r.serious_disease));
+
+  // An explicit unknown keeps the last known boolean for the core only. Retain
+  // the reporting instant so corrections earlier on the same day stay ordered.
+  let prior = latestDayRows(history.filter(r => typeof r.serious_disease === "boolean"));
+  if (prior.every(r => typeof r.answerInstant === "number")) {
+    const lastInstant = prior.reduce((n, r) => Math.max(n, Number(r.answerInstant)), -Infinity);
+    prior = prior.filter(r => r.answerInstant === lastInstant);
+  }
+  return unique(prior.map(r => r.serious_disease));
+}
+
 export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex, legacy = false) {
   const history = dated(data, "checkins", at, model.policy.protocol.checkin_days).map((r) =>
     typeof r.topic === "string" ? { ...r, [r.topic]: r.answer } : r,
@@ -659,17 +687,18 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
   const bp = bpValue(data, at);
   if (bp) add("sbp", legacy ? bp.legacyValue : bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
   smokingFactor(ci, history, earliestPossibleBirth(data.profile, at, age), at, add, result);
+  const disease = coreDisease(history, ci);
+  if (typeof disease === "boolean") add("disease", Number(disease));
   for (const [k, field] of Object.entries({
-    disease: "serious_disease",
     diabetes: "diabetes",
     health: "health",
     phq9: "phq9",
     activity: "leisure_moderate_equivalent_min_week",
   })) {
     const v =
-      pick(k === "disease" ? ci.filter((r) => typeof r[field] === "boolean") : recent, field) ??
+      pick(recent, field) ??
       (k === "diabetes" && typeof pick(ci, field) === "boolean" ? pick(ci, field) : null);
-    add(k, typeof v === "boolean" && ["disease", "diabetes"].includes(k) ? Number(v) : v);
+    add(k, typeof v === "boolean" && k === "diabetes" ? Number(v) : v);
   }
   for (const [k, field] of Object.entries({
     fev1: "clinical_fev1_l",

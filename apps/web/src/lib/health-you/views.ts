@@ -1,15 +1,15 @@
-import { habitQuestionsV1 } from "@murphai/contracts";
+import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
 import { youLabel } from "./labels";
 import { markerCopy } from "./marker-copy";
-import { dailyQuestions, eligibleHabits } from "./questions";
+import { dailyQuestions } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { MODEL_VERSION, pauseReason, score } from "./engine";
-import { eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
-import { ambiguousBirthYear, labFlag, type LabBounds, type MarkerInput, type YouInputs } from "./evidence";
+import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
+import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
 
 const keys: Record<string, string> = {
   onset_sd: "bedtime",
@@ -175,7 +175,7 @@ function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs,
   const key = keys[k] ?? k;
   const label = youLabel(k)!;
   const group = factorGroup(k);
-  const { value, unit } = displayValue(k, r);
+  const { value, unit } = displayValue(k, r, input.answers?.get(k));
   const rank = factorRank(k, r, input, age);
   const targetText = lookup(aims, k);
   return {
@@ -380,7 +380,7 @@ function section(
       .sort((a, b) => a.date.localeCompare(b.date)) ?? [];
   return {
     title: area === "sleep" ? "Sleep" : "Fitness",
-    hero: { value: hero?.value ?? "—", unit: hero?.unit, years: sumYears(rows) },
+    hero: { value: hero?.value ?? "No data", unit: hero?.unit, years: sumYears(rows) },
     chart: points.length ? { kind: "trend", points, unit } : null,
     factors: rows,
     notCounted: notCounted.filter(n => n.action === (area === "sleep" ? "connectWearable" : "combine")).map(n => ({ ...n, primary: true })),
@@ -407,11 +407,11 @@ function supportedWeek(input: YouInputs, current: Score) {
   return (
     !current.outside &&
     !current.flags.includes("chronological_age_extrapolation") &&
-    !ambiguousBirthYear(input, input.asOf)
+    !ambiguousBirthYear(input.evidence.profile, input.asOf)
   );
 }
 export function withheld(input: YouInputs, at: string, current: Score | null) {
-  if (ambiguousBirthYear(input, at))
+  if (ambiguousBirthYear(input.evidence.profile, at))
     return { have: 0, need: 1, text: "Add your full date of birth so Murph can check your age." };
   if (!current) return null;
   if (current.outside || current.flags.includes("chronological_age_extrapolation"))
@@ -424,11 +424,9 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
 function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
-  const habits = new Set<string>(eligibleHabits(input));
   const factors = Object.entries(measured)
-    .filter(([key]) => !Object.hasOwn(habitQuestionsV1, key) || habits.has(key))
     .map(([k, r]) => ({
-      ...factorFor(k, { ...r, grade: r.evidence_grade }, r.contribution_tenths, input, current.real),
+      ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
     }))
     .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key));
@@ -455,7 +453,7 @@ function sleepProgress(input: YouInputs) {
   return { have, need, text };
 }
 function headlineState(input: YouInputs, current: Score | null, pause: ReturnType<typeof pauseReason>): Pick<YouView, "state" | "building" | "paused"> {
-  if (pause && !(pause === "age" && ambiguousBirthYear(input, input.asOf))) {
+  if (pause && !(pause === "age" && ambiguousBirthYear(input.evidence.profile, input.asOf))) {
     const text = {
       pregnant: "Paused while you're pregnant",
       postpartum: "Paused for now after having a baby",
@@ -498,7 +496,7 @@ export function buildViews(input: YouInputs, previous?: Bundle): Bundle {
     age = ageHistory(input, current, you.age);
   }
   if (current && supportedWeek(input, current)) week = weekView(input, current, you);
-  const lifestyle = !pause && !ambiguousBirthYear(input, asOf) ? lifestyleDetail(input, factors, rows) : null;
+  const lifestyle = !pause && !ambiguousBirthYear(input.evidence.profile, asOf) ? lifestyleDetail(input, factors, rows) : null;
   if (lifestyle) {
     const { years, answered, total, toUpdate } = lifestyle;
     you.lifestyle = { years, answered, total, toUpdate };
@@ -561,12 +559,40 @@ function categoryValue(r: Contribution, value: string) {
   return value;
 }
 
-function habitLabel(k: string, value: Contribution["value"]) {
-  const question = lookup<{ options: Readonly<Record<string, string | number | null>> }>(habitQuestionsV1, k);
-  return question && Object.entries(question.options).find(([, comparison]) => comparison === value)?.[0];
+function answerLabel(k: string, row: Contribution, saved?: SavedChoice) {
+  const { value, quit } = row;
+  if (k === "smoking") {
+    const codes = model.policy.protocol.smoking_codes;
+    return quit || value === codes.former ? "Former" : value === codes.current ? "Current" : "Never";
+  }
+  if (k === "disease" || k === "diabetes") return value ? "Yes" : "No";
+  const question = habitSpec(k);
+  if (!question) return undefined;
+  if (saved && !saved.expired && typeof saved.value === "string") {
+    const code = lookup(question.legacy ?? {}, saved.value)
+      ?? lookup(question.legacy_interpretation ?? {}, saved.value)
+      ?? lookup(question.options, saved.value);
+    if (code === value) return saved.value;
+  }
+  return habitLabel(k, value, question);
 }
 
-function displayValue(k: string, r: Contribution) {
+function habitLabel(k: string, value: Contribution["value"], question: Habit) {
+  if (k === "visits_household" && typeof value === "string") {
+    const [frequency, household] = value.split("_");
+    if (household === "alone" || household === "shared") {
+      const visit = Object.entries(habitSpec("visit_frequency")!.options).find(([, code]) => code === frequency);
+      if (visit) return visit[0] + (household === "alone" ? ", living alone" : ", living with others");
+    }
+  }
+  const labels = k === "smokeless" || k === "daily_cigar" ? habitSpec("other_tobacco")!.options : question.options;
+  return Object.entries(labels).find(([, code]) => code === value)?.[0]
+    ?? Object.entries(question.legacy ?? {}).find(([, code]) => code === value)?.[0];
+}
+
+function displayValue(k: string, r: Contribution, saved?: SavedChoice) {
+  const label = answerLabel(k, r, saved);
+  if (label !== undefined) return { value: label, unit: null };
   let value = typeof r.value === "number" ? fmt(r.value) : r.value,
     unit: string | null = displayUnit(r.unit) || null;
   if (k === "vo2" || k === "vo2_peak") {
@@ -585,18 +611,7 @@ function displayValue(k: string, r: Contribution) {
     value = Math.floor(sleep / 60) + "h " + (sleep % 60) + "m";
     unit = null;
   }
-  value = categoryValue(r, value);
-  const habit = habitLabel(k, r.value);
-  if (habit !== undefined) return { value: habit, unit: null };
-  if (k === "smoking") {
-    value = Number(r.value) === 0 ? "Never" : Number(r.value) === 1 ? "Current" : "Former";
-    unit = null;
-  }
-  if (k === "disease" || k === "diabetes") {
-    value = r.value ? "Yes" : "No";
-    unit = null;
-  }
-  return { value, unit };
+  return { value: categoryValue(r, value), unit };
 }
 
 // Only directional, age/sex-matched norms can support a favorable rank.

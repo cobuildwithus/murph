@@ -34,6 +34,7 @@ export function labFlag(value: number, labFlag: string | null, range: LabBounds 
   const flag = past(range.low, -1) ? "low" : past(range.high, 1) ? "high" : "normal";
   return flag === "normal" && labFlag !== null && labFlag !== "unknown" ? null : flag;
 }
+export type SavedChoice = { value: string | number; date?: string; expired: boolean };
 export interface YouInputs {
   asOf: string;
   timeZone: string;
@@ -48,7 +49,7 @@ export interface YouInputs {
   hasWearableData: boolean;
   hasRecentLabReport: boolean;
   /** Latest published one-off choice, before the scorer normalizes labels and units. */
-  answers?: ReadonlyMap<string, { value: string | number; expired: boolean }>;
+  answers?: ReadonlyMap<string, SavedChoice>;
   hasHabitQuestions?: boolean;
   hasAnswerProjection?: boolean;
   needsWhoopAnswer?: boolean;
@@ -56,12 +57,6 @@ export interface YouInputs {
   activeMinutes?: { date: string; value: number }[];
   bedtime?: { date: string; inTarget: boolean }[];
 }
-export function ambiguousBirthYear(input: YouInputs, at: string, floor = 20) {
-  const profile = input.evidence.profile;
-  const turns = Number(at.slice(0, 4)) - Number(profile.birth_year);
-  return profile.approximate_birth_date && (turns === floor || turns === 80);
-}
-
 export function inputState(dates: string[], asOf: string, maxAge: number): InputState {
   const latest = dates
     .filter((d) => d <= asOf)

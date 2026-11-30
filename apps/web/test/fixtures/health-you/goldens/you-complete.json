@@ -1,5 +1,5 @@
 {
-  "version": "r24.0",
+  "version": "r25.0",
   "asOf": "2025-03-29",
   "state": "ready",
   "profile": {
@@ -594,7 +594,7 @@
   "lifestyle": {
     "years": 0,
     "answered": 0,
-    "total": 32,
+    "total": 33,
     "toUpdate": 0
   }
 }

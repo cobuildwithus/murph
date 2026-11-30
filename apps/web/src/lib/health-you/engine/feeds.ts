@@ -1,5 +1,5 @@
 import { sensorRecord } from "./wear-days";
-import { habitQuestionsV1 } from "@murphai/contracts";
+import { habitSpec } from "./habit-catalog";
 import {
   between,
   day,
@@ -49,30 +49,23 @@ function demographics(member: Observation) {
   return profile;
 }
 
-type HabitQuestion = {
-  options: Readonly<Record<string, string | number | null>>;
-  attests: Readonly<Record<string, boolean>>;
-};
 function closedChoice(row: Observation, key: unknown, answer: unknown) {
-  let r = { ...row };
-  const question = lookup<HabitQuestion>(habitQuestionsV1, key);
+  const question = habitSpec(key);
+  if (!question || typeof key !== "string") return row;
+  const legacy = typeof answer === "string" && !!question.legacy && Object.hasOwn(question.legacy, answer);
   const spec = lookup(model.evidence.factors, key);
-  if (question && spec) {
-    r = {
-      ...question.attests,
-      ...r,
-      topic: key,
-      protocol: spec.protocol,
-      source: "questionnaire",
-      unit: spec.unit,
-      answer: lookup<string | number | null>(question.options, answer) ?? null,
-    };
-    if ("postmenopausal" in question.attests && answer === "I am not past menopause")
-      r.postmenopausal = false;
-  }
-  return r;
+  return {
+    ...(legacy ? question.legacy_attests ?? question.attests : question.attests),
+    ...row,
+    ...lookup(question.answer_attests ?? {}, answer),
+    topic: key,
+    protocol: spec?.protocol ?? key + "_v1",
+    source: "questionnaire",
+    unit: spec?.unit ?? "category",
+    answer: lookup(legacy ? question.legacy! : question.options, answer) ?? null,
+    _legacy_option: typeof answer === "string" && Object.hasOwn(question.legacy_interpretation ?? {}, answer) ? answer : null,
+  };
 }
-
 /** Combine dated collections only. Current demographics and join date own the replay anchor. */
 export function adapt(member: Observation, history: Observation = {}): MemberEvidence {
   const profile = demographics(member);
@@ -104,8 +97,8 @@ export function adapt(member: Observation, history: Observation = {}): MemberEvi
     if (between(drinks, 0, config.max_drinks_week))
       r.alcohol_g_day ??= (drinks * config.ethanol_g_per_drink) / 7;
     if (typeof r.health === "string") r.health = lookup(config.health, r.health.toLowerCase());
-    if (Array.isArray(r.conditions) && r.conditions.some((k) => config.serious_conditions.includes(k)))
-      r.serious_disease ??= true;
+    if (!("serious_disease" in r) && Array.isArray(r.conditions) && r.conditions.some(k => config.serious_conditions.includes(k)))
+      r.serious_disease = true;
     if ("whoop_standard_zones" in r) context(r, "whoop_standard_zones");
     if (isObject(r.bp)) result.bp!.push({ ...r, ...r.bp });
     return r;
@@ -287,7 +280,7 @@ function projectFood(weeks: Observation[], result: MemberEvidence, context: Cont
     if (!isObject(a) || ("week_end" in r && !between(distance(rowDay(r), day(r.week_end)), 1, 7))) continue;
     if (r.form === "murph-habits-v1" && r.complete === true)
       for (const [key, answer] of Object.entries(a))
-        if (lookup(model.evidence.factors, key)?.family === "food" && Object.hasOwn(habitQuestionsV1, key))
+        if (lookup(model.evidence.factors, key)?.family === "food" && habitSpec(key))
           result.checkins!.push(closedChoice(r, key, answer));
     for (const key of config.food_questions) if (key in a) context(r, "food_week." + key);
     const valid = (key: string) => between(number(a[key]), 0, model.policy.protocol.food_portion_max);

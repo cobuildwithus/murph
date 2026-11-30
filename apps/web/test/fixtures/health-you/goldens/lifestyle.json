@@ -1,7 +1,7 @@
 {
   "years": 0,
   "answered": 0,
-  "total": 32,
+  "total": 33,
   "toUpdate": 0,
   "parts": [
     {
@@ -31,10 +31,6 @@
             {
               "value": "I do not walk regularly",
               "label": "I do not walk regularly"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -46,20 +42,28 @@
           "inputKind": "options",
           "options": [
             {
-              "value": "By bicycle only",
-              "label": "By bicycle only"
+              "value": "Bike",
+              "label": "Bike"
             },
             {
-              "value": "By car or public transport",
-              "label": "By car or public transport"
+              "value": "Car or public transport",
+              "label": "Car or public transport"
             },
             {
-              "value": "Another way, a mix, or no commute",
-              "label": "Another way, a mix, or no commute"
+              "value": "Walk",
+              "label": "Walk"
             },
             {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "A mix",
+              "label": "A mix"
+            },
+            {
+              "value": "Work from home",
+              "label": "Work from home"
+            },
+            {
+              "value": "Not working",
+              "label": "Not working"
             }
           ],
           "answer": null,
@@ -79,8 +83,8 @@
               "label": "No"
             },
             {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
+              "value": "Only an indoor bike",
+              "label": "Only an indoor bike"
             }
           ],
           "answer": null,
@@ -88,7 +92,7 @@
         },
         {
           "key": "racquet_sport",
-          "text": "In the past four weeks, did you play tennis, badminton or squash?",
+          "text": "In the past four weeks, did you play tennis, badminton, squash, pickleball or padel?",
           "inputKind": "options",
           "options": [
             {
@@ -98,10 +102,6 @@
             {
               "value": "No",
               "label": "No"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -119,10 +119,6 @@
             {
               "value": "No",
               "label": "No"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -142,8 +138,8 @@
               "label": "No"
             },
             {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "Only yoga or pilates",
+              "label": "Only yoga or pilates"
             }
           ],
           "answer": null,
@@ -151,12 +147,17 @@
         },
         {
           "key": "home_stairs",
-          "text": "Over the past four weeks, how many flights of ten steps did you climb at home on a usual day?",
+          "text": "How many flights of stairs do you climb at home on a usual day?",
+          "hint": "Think of the past four weeks. One flight is 10 steps.",
           "inputKind": "options",
           "options": [
             {
-              "value": "None",
-              "label": "None"
+              "value": "No flights",
+              "label": "No flights"
+            },
+            {
+              "value": "No stairs where I live",
+              "label": "No stairs where I live"
             },
             {
               "value": "1 to 5",
@@ -167,45 +168,47 @@
               "label": "6 to 10"
             },
             {
-              "value": "11 to 15",
-              "label": "11 to 15"
-            },
-            {
-              "value": "16 or more",
-              "label": "16 or more"
-            },
-            {
-              "value": "No stairs at home",
-              "label": "No stairs at home"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "More than 10",
+              "label": "More than 10"
             }
           ],
           "answer": null,
           "expired": false
         },
         {
-          "key": "sitting_inactive",
-          "text": "Which describes your usual sitting time and your activity last week? Count walks for exercise or recreation and any activity that made you breathe harder.",
+          "key": "sitting_hours",
+          "text": "How many hours do you sit on a usual day?",
           "inputKind": "options",
           "options": [
             {
-              "value": "Sat less than 4 hours a day and did none of that activity",
-              "label": "Sat less than 4 hours a day and did none of that activity"
+              "value": "Under 4 hours",
+              "label": "Under 4 hours"
             },
             {
-              "value": "Sat more than 8 hours a day and did none of that activity",
-              "label": "Sat more than 8 hours a day and did none of that activity"
+              "value": "4 to 8 hours",
+              "label": "4 to 8 hours"
             },
             {
-              "value": "Another combination",
-              "label": "Another combination"
+              "value": "More than 8 hours",
+              "label": "More than 8 hours"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "exercise_last_week",
+          "text": "Did you exercise last week?",
+          "hint": "Count walks for exercise or fun and any moderate or hard activity.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes",
+              "label": "Yes"
             },
             {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
+              "value": "No",
+              "label": "No"
             }
           ],
           "answer": null,
@@ -213,82 +216,7 @@
         },
         {
           "key": "tv_hours",
-          "text": "How many hours do you spend watching TV on a typical day?",
-          "inputKind": "options",
-          "options": [
-            {
-              "value": "0 hours",
-              "label": "0 hours"
-            },
-            {
-              "value": "1 hours",
-              "label": "1 hours"
-            },
-            {
-              "value": "2 hours",
-              "label": "2 hours"
-            },
-            {
-              "value": "3 hours",
-              "label": "3 hours"
-            },
-            {
-              "value": "4 hours",
-              "label": "4 hours"
-            },
-            {
-              "value": "5 hours",
-              "label": "5 hours"
-            },
-            {
-              "value": "6 hours or more",
-              "label": "6 hours or more"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
-            }
-          ],
-          "answer": null,
-          "expired": false
-        }
-      ]
-    },
-    {
-      "key": "food",
-      "title": "Food and drink",
-      "years": 0,
-      "young": null,
-      "aging": null,
-      "questions": [
-        {
-          "key": "coffee_cups",
-          "text": "How many cups of coffee do you drink on a usual day?",
-          "inputKind": "options",
-          "options": [
-            {
-              "value": "None or rarely",
-              "label": "None or rarely"
-            },
-            {
-              "value": "Three",
-              "label": "Three"
-            },
-            {
-              "value": "Another amount",
-              "label": "Another amount"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
-            }
-          ],
-          "answer": null,
-          "expired": false
-        },
-        {
-          "key": "tea_cups",
-          "text": "How many cups of black or green tea do you drink on a usual day?",
+          "text": "How many hours of TV do you watch most days?",
           "inputKind": "options",
           "options": [
             {
@@ -332,16 +260,123 @@
               "label": "9"
             },
             {
-              "value": "10 to 30",
-              "label": "10 to 30"
+              "value": "10+",
+              "label": "10+"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "food",
+      "title": "Food and drink",
+      "years": 0,
+      "young": null,
+      "aging": null,
+      "questions": [
+        {
+          "key": "coffee_cups",
+          "text": "How many cups of coffee do you drink most days?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "0",
+              "label": "0"
             },
             {
-              "value": "More than 30",
-              "label": "More than 30"
+              "value": "1",
+              "label": "1"
             },
             {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "2",
+              "label": "2"
+            },
+            {
+              "value": "3",
+              "label": "3"
+            },
+            {
+              "value": "4",
+              "label": "4"
+            },
+            {
+              "value": "5",
+              "label": "5"
+            },
+            {
+              "value": "6",
+              "label": "6"
+            },
+            {
+              "value": "7",
+              "label": "7"
+            },
+            {
+              "value": "8",
+              "label": "8"
+            },
+            {
+              "value": "9",
+              "label": "9"
+            },
+            {
+              "value": "10+",
+              "label": "10+"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "tea_cups",
+          "text": "How many cups of black or green tea do you drink most days?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "0",
+              "label": "0"
+            },
+            {
+              "value": "1",
+              "label": "1"
+            },
+            {
+              "value": "2",
+              "label": "2"
+            },
+            {
+              "value": "3",
+              "label": "3"
+            },
+            {
+              "value": "4",
+              "label": "4"
+            },
+            {
+              "value": "5",
+              "label": "5"
+            },
+            {
+              "value": "6",
+              "label": "6"
+            },
+            {
+              "value": "7",
+              "label": "7"
+            },
+            {
+              "value": "8",
+              "label": "8"
+            },
+            {
+              "value": "9",
+              "label": "9"
+            },
+            {
+              "value": "10+",
+              "label": "10+"
             }
           ],
           "answer": null,
@@ -375,10 +410,6 @@
             {
               "value": "Daily or more",
               "label": "Daily or more"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -408,10 +439,6 @@
             {
               "value": "More than four times a week",
               "label": "More than four times a week"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -419,7 +446,8 @@
         },
         {
           "key": "olive_oil",
-          "text": "How much olive oil do you eat on a usual day, including oil used in cooking?",
+          "text": "How much olive oil do you use most days?",
+          "hint": "Include oil used in cooking.",
           "inputKind": "options",
           "options": [
             {
@@ -427,16 +455,16 @@
               "label": "None or rarely"
             },
             {
+              "value": "Less than half a tablespoon",
+              "label": "Less than half a tablespoon"
+            },
+            {
+              "value": "Half a tablespoon",
+              "label": "Half a tablespoon"
+            },
+            {
               "value": "More than half a tablespoon",
               "label": "More than half a tablespoon"
-            },
-            {
-              "value": "Another amount",
-              "label": "Another amount"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -462,10 +490,6 @@
             {
               "value": "Always",
               "label": "Always"
-            },
-            {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
             }
           ],
           "answer": null,
@@ -473,7 +497,8 @@
         },
         {
           "key": "fruit_juice",
-          "text": "How much 100% fruit juice do you drink on a usual day?",
+          "text": "How much pure fruit juice do you drink?",
+          "hint": "A small glass holds 6 fl oz. A large glass holds 12 fl oz.",
           "inputKind": "options",
           "options": [
             {
@@ -481,20 +506,38 @@
               "label": "None"
             },
             {
-              "value": "About half a large glass (6 fl oz)",
-              "label": "About half a large glass (6 fl oz)"
+              "value": "One small glass a week",
+              "label": "One small glass a week"
             },
             {
-              "value": "One large glass (12 fl oz) or more",
-              "label": "One large glass (12 fl oz) or more"
+              "value": "Some, not every day",
+              "label": "Some, not every day"
             },
             {
-              "value": "Another amount",
-              "label": "Another amount"
+              "value": "One small glass a day",
+              "label": "One small glass a day"
             },
             {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "One large glass a day or more",
+              "label": "One large glass a day or more"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "menopause",
+          "text": "Have your periods stopped for good?",
+          "hint": "Choose yes if you have gone through menopause, naturally or after surgery.",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Yes, I am past menopause",
+              "label": "Yes, I am past menopause"
+            },
+            {
+              "value": "No",
+              "label": "No"
             }
           ],
           "answer": null,
@@ -502,32 +545,24 @@
         },
         {
           "key": "fried_chicken",
-          "text": "If you are past menopause, how often did you eat fried chicken over the past three months?",
+          "text": "In the past three months, how often did you eat fried chicken?",
           "inputKind": "options",
           "options": [
             {
-              "value": "None",
-              "label": "None"
+              "value": "Never",
+              "label": "Never"
             },
             {
-              "value": "Less than two servings a month",
-              "label": "Less than two servings a month"
+              "value": "Under twice a month",
+              "label": "Under twice a month"
             },
             {
-              "value": "Two or three servings a month",
-              "label": "Two or three servings a month"
+              "value": "2 or 3 times a month",
+              "label": "2 or 3 times a month"
             },
             {
-              "value": "At least one serving a week",
-              "label": "At least one serving a week"
-            },
-            {
-              "value": "I am not past menopause",
-              "label": "I am not past menopause"
-            },
-            {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
+              "value": "Once a week or more",
+              "label": "Once a week or more"
             }
           ],
           "answer": null,
@@ -535,32 +570,24 @@
         },
         {
           "key": "fried_seafood",
-          "text": "If you are past menopause, how often did you eat fried fish or fried shellfish over the past three months?",
+          "text": "In the past three months, how often did you eat fried fish or shellfish?",
           "inputKind": "options",
           "options": [
             {
-              "value": "None",
-              "label": "None"
+              "value": "Never",
+              "label": "Never"
             },
             {
-              "value": "Less than two servings a month",
-              "label": "Less than two servings a month"
+              "value": "Under twice a month",
+              "label": "Under twice a month"
             },
             {
-              "value": "Two or three servings a month",
-              "label": "Two or three servings a month"
+              "value": "2 or 3 times a month",
+              "label": "2 or 3 times a month"
             },
             {
-              "value": "At least one serving a week",
-              "label": "At least one serving a week"
-            },
-            {
-              "value": "I am not past menopause",
-              "label": "I am not past menopause"
-            },
-            {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
+              "value": "Once a week or more",
+              "label": "Once a week or more"
             }
           ],
           "answer": null,
@@ -591,10 +618,6 @@
             {
               "value": "Most of the time",
               "label": "Most of the time"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -616,10 +639,6 @@
             {
               "value": "Most of the time",
               "label": "Most of the time"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -641,10 +660,6 @@
             {
               "value": "Often or almost always",
               "label": "Often or almost always"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
             }
           ],
           "answer": null,
@@ -656,20 +671,16 @@
           "inputKind": "options",
           "options": [
             {
-              "value": "I do not nap",
-              "label": "I do not nap"
+              "value": "No, or rarely",
+              "label": "No, or rarely"
             },
             {
-              "value": "Less than 90 minutes",
-              "label": "Less than 90 minutes"
+              "value": "Under 1 hour",
+              "label": "Under 1 hour"
             },
             {
-              "value": "90 minutes or longer",
-              "label": "90 minutes or longer"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "1 hour or more",
+              "label": "1 hour or more"
             }
           ],
           "answer": null,
@@ -696,43 +707,40 @@
             {
               "value": "No",
               "label": "No"
-            },
-            {
-              "value": "Prefer to skip",
-              "label": "Prefer to skip"
             }
           ],
           "answer": null,
           "expired": false
         },
         {
-          "key": "visits_household",
-          "text": "Who lives with you, and how often do friends or family visit in person?",
+          "key": "visit_frequency",
+          "text": "How often do you see friends or family in person?",
+          "hint": "Count visits you make and visits to you.",
           "inputKind": "options",
           "options": [
             {
-              "value": "I live alone and have daily visits",
-              "label": "I live alone and have daily visits"
+              "value": "Every day",
+              "label": "Every day"
             },
             {
-              "value": "I live with others and have daily visits",
-              "label": "I live with others and have daily visits"
+              "value": "2 to 4 times a week",
+              "label": "2 to 4 times a week"
             },
             {
-              "value": "I live alone and never have visits",
-              "label": "I live alone and never have visits"
+              "value": "Once a week",
+              "label": "Once a week"
             },
             {
-              "value": "I live with others and never have visits",
-              "label": "I live with others and never have visits"
+              "value": "Once a month",
+              "label": "Once a month"
             },
             {
-              "value": "Something else",
-              "label": "Something else"
+              "value": "Once every 3 months",
+              "label": "Once every 3 months"
             },
             {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "Never",
+              "label": "Never"
             }
           ],
           "answer": null,
@@ -750,10 +758,6 @@
             {
               "value": "No",
               "label": "No"
-            },
-            {
-              "value": "Prefer to skip",
-              "label": "Prefer to skip"
             }
           ],
           "answer": null,
@@ -771,10 +775,6 @@
             {
               "value": "No",
               "label": "No"
-            },
-            {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
             }
           ],
           "answer": null,
@@ -782,7 +782,8 @@
         },
         {
           "key": "volunteer_hours",
-          "text": "Over the past 12 months, how many hours did you volunteer for a charity, school, health group or religious organization?",
+          "text": "Over the past year, how much time did you volunteer in a typical week?",
+          "hint": "Count unpaid time for a charity, school, health group or faith group. Use your yearly total if you are near a cutoff.",
           "inputKind": "options",
           "options": [
             {
@@ -790,20 +791,16 @@
               "label": "None"
             },
             {
-              "value": "1 to 49 hours",
-              "label": "1 to 49 hours"
+              "value": "Under 1 hour (1 to 49 hours a year)",
+              "label": "Under 1 hour (1 to 49 hours a year)"
             },
             {
-              "value": "50 to 99 hours",
-              "label": "50 to 99 hours"
+              "value": "1 to 2 hours (50 to 99 hours a year)",
+              "label": "1 to 2 hours (50 to 99 hours a year)"
             },
             {
-              "value": "100 hours or more",
-              "label": "100 hours or more"
-            },
-            {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
+              "value": "2 hours or more (100+ hours a year)",
+              "label": "2 hours or more (100+ hours a year)"
             }
           ],
           "answer": null,
@@ -843,50 +840,25 @@
           "expired": false
         },
         {
-          "key": "daily_cigar",
-          "text": "Which description fits your lifetime tobacco use?",
+          "key": "other_tobacco",
+          "text": "Which best fits your lifetime tobacco use?",
           "inputKind": "options",
           "options": [
             {
-              "value": "I have never used tobacco",
-              "label": "I have never used tobacco"
+              "value": "Never used tobacco",
+              "label": "Never used tobacco"
             },
             {
-              "value": "I use cigars every day and have never used another tobacco product",
-              "label": "I use cigars every day and have never used another tobacco product"
+              "value": "Only cigars, every day now",
+              "label": "Only cigars, every day now"
             },
             {
-              "value": "Something else",
-              "label": "Something else"
+              "value": "Only chew or snuff, still using it",
+              "label": "Only chew or snuff, still using it"
             },
             {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
-            }
-          ],
-          "answer": null,
-          "expired": false
-        },
-        {
-          "key": "smokeless",
-          "text": "Which description fits your lifetime tobacco use?",
-          "inputKind": "options",
-          "options": [
-            {
-              "value": "I have never used tobacco",
-              "label": "I have never used tobacco"
-            },
-            {
-              "value": "I use chewing tobacco or snuff now and have never used another tobacco product",
-              "label": "I use chewing tobacco or snuff now and have never used another tobacco product"
-            },
-            {
-              "value": "Something else",
-              "label": "Something else"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "Another history",
+              "label": "Another history"
             }
           ],
           "answer": null,
@@ -894,28 +866,20 @@
         },
         {
           "key": "passive_smoke",
-          "text": "Which describes your tobacco history and the smoke inside your home?",
+          "text": "How often does someone smoke inside your home?",
           "inputKind": "options",
           "options": [
             {
-              "value": "Never used tobacco, smoke indoors every day",
-              "label": "Never used tobacco, smoke indoors every day"
+              "value": "Never",
+              "label": "Never"
             },
             {
-              "value": "Never used tobacco, no smoke indoors",
-              "label": "Never used tobacco, no smoke indoors"
+              "value": "Some days",
+              "label": "Some days"
             },
             {
-              "value": "Never used tobacco, smoke indoors some days",
-              "label": "Never used tobacco, smoke indoors some days"
-            },
-            {
-              "value": "I use or have used tobacco",
-              "label": "I use or have used tobacco"
-            },
-            {
-              "value": "I'm not sure",
-              "label": "I'm not sure"
+              "value": "Every day",
+              "label": "Every day"
             }
           ],
           "answer": null,
@@ -932,24 +896,21 @@
       "questions": [
         {
           "key": "widespread_pain",
-          "text": "Think of pain that got in the way of your usual activities this past month. Where did you have pain that had lasted more than three months?",
+          "text": "Where have you had pain for more than three months?",
+          "hint": "Count pain that got in the way of your usual activities in the past month.",
           "inputKind": "options",
           "options": [
             {
-              "value": "Pain all over my body",
-              "label": "Pain all over my body"
+              "value": "No",
+              "label": "No"
             },
             {
-              "value": "Pain in some places only",
-              "label": "Pain in some places only"
+              "value": "In some places",
+              "label": "In some places"
             },
             {
-              "value": "No pain lasting that long",
-              "label": "No pain lasting that long"
-            },
-            {
-              "value": "Not sure or prefer to skip",
-              "label": "Not sure or prefer to skip"
+              "value": "All over",
+              "label": "All over"
             }
           ],
           "answer": null,
