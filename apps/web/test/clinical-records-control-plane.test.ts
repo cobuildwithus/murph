@@ -65,6 +65,11 @@ vi.mock("@/src/lib/hosted-crypto/domain-root-store", () => ({
 vi.mock("@/src/lib/clinical-records/provider-directory-store", () => ({
   resolveClinicalProviderDirectoryEntry: mocks.resolveClinicalProviderDirectoryEntry,
 }));
+// The directory's own tests cover which names a portal publishes; here one picked practice stands in.
+vi.mock("@/src/lib/clinical-records/athena-directory", () => ({
+  namedAthenaPractice: (entry: { brandName: string }, name: string | null | undefined) =>
+    name === "Frost Lantern Clinic" ? { ...entry, brandName: name } : entry,
+}));
 vi.mock("@/src/lib/clinical-records/secrets", () => ({
   openClinicalOauthVerifier: mocks.openClinicalOauthVerifier,
   openClinicalConnectionFhirBaseUrl: mocks.openClinicalConnectionFhirBaseUrl,
@@ -1380,7 +1385,9 @@ describe("Clinical Records authorization persistence", () => {
     vi.stubEnv("CLINICAL_RECORDS_WRITE_GRANT_PROFILES", "1");
     vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "preview-registered-fixture");
     vi.stubEnv("ATHENA_PREVIEW_SMART_PRIVATE_KEY_PEM", signerPem);
-    const start = () => nativeStart(post({ providerId: ATHENA_PREVIEW_ENTRY.id, appReturn: "ios-dev" }));
+    expect((await (await nativeStart(post({ providerId: ATHENA_PREVIEW_ENTRY.id, appReturn: "ios-dev", practiceName: 7 }))).json())
+      .error.code).toBe("INVALID_REQUEST");
+    const start = () => nativeStart(post({ providerId: ATHENA_PREVIEW_ENTRY.id, appReturn: "ios-dev", practiceName: "Frost Lantern Clinic" }));
     expect((await (await start()).json()).error.code).toBe("CLINICAL_RECORD_PROVIDER_NOT_CONFIGURED");
     vi.stubEnv("CLINICAL_RECORDS_ATHENA_MEMBER_IDS", MEMBER_ID);
     h.prisma.hostedConsentGrant.findMany.mockResolvedValueOnce([]);
@@ -1391,7 +1398,8 @@ describe("Clinical Records authorization persistence", () => {
     expect(mocks.discoverSmartConfiguration).toHaveBeenCalledWith(expect.objectContaining({ endpointTrust: ATHENA_ENDPOINT_TRUST, permissionVersion: "v1" }));
     const stored = h.oauthSessionCreate.mock.lastCall![0].data;
     const binding = mocks.sealClinicalOauthVerifier.mock.lastCall![0].value;
-    expect(JSON.parse(binding).profile).toMatchObject({ integration: "athena-phr-r4", environment: "preview", method: "private_key_jwt" });
+    expect(JSON.parse(binding)).toMatchObject({ brandName: "Frost Lantern Clinic",
+      profile: { integration: "athena-phr-r4", environment: "preview", method: "private_key_jwt" } });
     expect(stored).toMatchObject({ clientId: "athena-phr-r4", tokenEndpoint, requestedScopesJson: scopes });
     const session = { ...oauthSession(), ...stored, consumedAt: null };
     h.oauthSessionFindUnique.mockResolvedValueOnce(session);
@@ -1413,7 +1421,7 @@ describe("Clinical Records authorization persistence", () => {
       expiresInSeconds: 900, grantedScopes: scopes, patientId: "a-80000.E-731" });
     const result = await nativeComplete(post({ query: `state=${nativeState}&code=synthetic`, completionProof: started.completionProof }));
     expect(await result.json()).toMatchObject({ outcome: "connected" });
-    expect(h.durableConnections).toMatchObject([{ sourceSystem: "athena-fhir", requiresProcessorApprovals: true }]);
+    expect(h.durableConnections).toMatchObject([{ sourceSystem: "athena-fhir", requiresProcessorApprovals: true, displayName: "Frost Lantern Clinic" }]);
     const refresh = mocks.sealClinicalConnectionSecret.mock.calls.find(([item]) => item.field === "refreshToken")![0];
     expect(JSON.parse(refresh.value)).toMatchObject({ clientId: "athena-phr-r4", tokenEndpoint, profile: JSON.parse(binding).profile });
     expect(h.retrievalRunCreate).toHaveBeenCalledOnce();

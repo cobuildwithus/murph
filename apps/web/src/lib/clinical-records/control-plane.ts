@@ -2,6 +2,7 @@ import { athenaNonce, verifyAthenaIdToken } from "./athena-oidc";
 import { clinicalGrantProfileSchema, isAthenaProfile, isOracleProfile, type ClinicalGrantProfile } from "./grant-profile";
 import { ATHENA_INTEGRATION, ATHENA_ENDPOINT_TRUST, athenaPatientMatchesPractice, isAthenaBase, resolveAthenaStart, resolveAthenaAuth } from "./athena-integration";
 import { buildAthenaRetrievalPlan } from "./athena-policy";
+import { namedAthenaPractice } from "./athena-directory";
 import { classifyClinicalRun, closeClinicalRunTx, lifecycleRunSelect } from "./run-lifecycle";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
@@ -112,6 +113,7 @@ export async function startClinicalRecordConnection(input: {
 
 export async function startNativeAuthorization(input: {
   auth: HostedNativeMemberAuth; appReturn: DeviceSyncAppConnectReturn; providerDirectoryEntryId: string; origin: string;
+  practiceName?: string | null;
 }) {
   const { authorizationUrl, state, createdAt } = await startAuthorization({ ...input, claim: null });
   return { authorizationUrl, completionProof: buildHostedDeviceSyncAppCompletionProof({
@@ -122,6 +124,8 @@ export async function startNativeAuthorization(input: {
 type AuthorizationStart = {
   auth: HostedAppSession | HostedNativeMemberAuth; origin: string; appReturn: DeviceSyncAppConnectReturn | null;
   claim: string | null; providerDirectoryEntryId: string; fetchImpl?: typeof fetch;
+  /** The practice the member picked, as search titled it. */
+  practiceName?: string | null;
 };
 
 /** A source's pinned-base open and the verifier seal share one domain-root unwrap. */
@@ -133,11 +137,14 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
   const { auth } = input;
   const prisma = getPrisma();
   await assertHostedLaunchRequiredConsentGranted({ memberId: auth.member.id, prisma });
-  const entry = requireProviderEntry(input.providerDirectoryEntryId, auth.member.id);
+  const found = requireProviderEntry(input.providerDirectoryEntryId, auth.member.id);
   const existing = await assertClinicalRecordConnectionAvailable({
     memberId: auth.member.id,
-    providerDirectoryEntryId: entry.id,
+    providerDirectoryEntryId: found.id,
   });
+  // An athenahealth source is named for the practice picked, and a reconnect without one keeps the name it has.
+  const entry = found.sourceSystem === "athena-fhir"
+    ? namedAthenaPractice(found, input.practiceName ?? existing?.displayName) : found;
   const provider = await withPinnedEndpoint(entry, auth.member.id, existing);
   const publicBaseUrl = resolveHostedPublicBaseUrl() ?? input.origin;
   // The public sandbox registration predates the hosted callback path.
@@ -737,6 +744,7 @@ async function assertClinicalRecordConnectionAvailable(
   const existing = await prisma.clinicalRecordConnection.findUnique({
     select: {
       ...PINNED_ENDPOINT_SELECT,
+      displayName: true,
       tokenVersion: true,
       retrievalGeneration: true,
       patientBindingEncrypted: true,

@@ -8,10 +8,12 @@ import { requireActiveHostedMemberAuthFromBearerToken } from "@/src/lib/hosted-o
 export const POST = withClinicalJsonError(async (request: Request) => {
   const auth = await requireActiveHostedMemberAuthFromBearerToken(request);
   const body = await readJsonObject(request, { limitBytes: 4096 });
-  if (typeof body.providerId !== "string" || !isDeviceSyncAppConnectReturn(body.appReturn)) {
+  const { practiceName } = body;
+  if (typeof body.providerId !== "string" || !isDeviceSyncAppConnectReturn(body.appReturn)
+    || (practiceName !== undefined && (typeof practiceName !== "string" || practiceName.length > 160))) {
     throw new RequestInputError("Invalid clinical connection request.");
   }
   return clinicalJsonOk(await startNativeAuthorization({
-    auth, appReturn: body.appReturn, providerDirectoryEntryId: body.providerId, origin: new URL(request.url).origin,
+    auth, appReturn: body.appReturn, providerDirectoryEntryId: body.providerId, origin: new URL(request.url).origin, practiceName,
   }));
 });

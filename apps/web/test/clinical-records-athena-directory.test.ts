@@ -4,7 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import { buildAthenaDirectoryArtifact } from "../scripts/import-athena-clinical-provider-directory";
 import { searchClinicalProviderDirectorySnapshot, CLINICAL_PROVIDER_DIRECTORY_SCHEMA } from "../src/lib/clinical-records/provider-directory";
 import { athenaPracticeId } from "../src/lib/clinical-records/athena-policy";
-import { athenaDirectoryVersion, findAthenaDirectoryEntry, readAthenaDirectoryEntries, searchAthenaDirectoryCandidates } from "../src/lib/clinical-records/athena-directory";
+import {
+  athenaDirectoryVersion, findAthenaDirectoryEntry, namedAthenaPractice, readAthenaDirectoryEntries, searchAthenaDirectoryCandidates,
+} from "../src/lib/clinical-records/athena-directory";
 
 const { base, second, copy, other, bundle } = vi.hoisted(() => {
   const base = "https://api.platform.athenahealth.com/870122/brand/2/csg/3/fhir/r4";
@@ -82,6 +84,17 @@ describe("athenahealth practice directory", () => {
     expect(ranked?.matchedFacility).toMatchObject({ name: "Frost Lantern Clinic", city: "Meadow Bay" });
     expect(searchAthenaDirectoryCandidates({ query: "unlisted" })).toEqual([]);
     expect(searchAthenaDirectoryCandidates({ query: "quartz" })).toHaveLength(2);
+  });
+
+  it("names a portal's source for the practice picked, never for a name the portal doesn't publish", () => {
+    const portal = findAthenaDirectoryEntry(athenaPracticeId(base))!;
+    const picked = namedAthenaPractice(portal, "Frost Lantern Clinic");
+    expect(picked).toMatchObject({ id: portal.id, fhirBaseUrl: base, brandName: "Frost Lantern Clinic", aliases: ["Alder Kite Pediatrics"] });
+    expect(picked.facilities).toEqual(portal.facilities);
+    expect(namedAthenaPractice(portal, "Wren Basin Hospitalists")).toBe(portal);
+    expect(namedAthenaPractice(portal, "frost lantern clinic")).toBe(portal);
+    expect(namedAthenaPractice(portal, null)).toBe(portal);
+    expect(namedAthenaPractice({ ...portal, fhirBaseUrl: other }, "Frost Lantern Clinic").brandName).toBe("Alder Kite Pediatrics");
   });
 
   it("locates ZIP searches through the shared distance contract", () => {
