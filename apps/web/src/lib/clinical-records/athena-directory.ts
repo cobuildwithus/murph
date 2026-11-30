@@ -47,11 +47,31 @@ function rowEntry([base, organizations]: AthenaDirectoryRow) {
   return toEntry(base, organizations, displayNames(organizations));
 }
 
-export function findAthenaDirectoryEntry(id: string): AthenaProviderDirectoryEntry | null {
-  if (!/^athena-[0-9a-f]{20}$/u.test(id)) return null;
+function rowById(id: string) {
+  if (!/^athena-[0-9a-f]{20}$/u.test(id)) return undefined;
   byId ??= new Map(directoryRows().map(row => [athenaPracticeId(row[0]), row]));
-  const row = byId.get(id);
+  return byId.get(id);
+}
+
+export function findAthenaDirectoryEntry(id: string): AthenaProviderDirectoryEntry | null {
+  const row = rowById(id);
   return row ? rowEntry(row) : null;
+}
+
+/**
+ * One portal serves several practices, and search titles each result with the practice that matched. The source is
+ * named for the practice picked when the portal publishes that name. Otherwise a source keeps the name it was saved
+ * with, even one the directory has since renamed, and a new one takes the portal's first.
+ */
+export function namedAthenaPractice(
+  entry: AthenaProviderDirectoryEntry, picked: string | null | undefined, saved?: string | null,
+): AthenaProviderDirectoryEntry {
+  const row = picked ? rowById(entry.id) : undefined;
+  const names = row && row[0] === entry.fhirBaseUrl ? displayNames(row[1]) : [];
+  if (row && picked && names.includes(picked)) {
+    return picked === entry.brandName ? entry : toEntry(row[0], row[1], names, undefined, picked);
+  }
+  return saved && saved !== entry.brandName ? { ...entry, brandName: saved } : entry;
 }
 
 export function readAthenaDirectoryEntries(): readonly AthenaProviderDirectoryEntry[] {
