@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-29",
+  "order": 50,
+  "item": {
+    "id": "clearer-record-provider-search",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Clearer doctor and hospital search",
+    "summary": "When you search for a doctor or hospital in the Murph app to connect your medical records, results show more logos, names and addresses that read normally, and nearby places with a logo or more locations first.",
+    "details": "Each result is named for the practice that matched your search and shows only its own address. A practice listed twice at one address appears once.",
+    "relevanceTags": ["medical-records"],
+    "sourcePullRequests": [5499]
+  }
+}
