@@ -93,8 +93,12 @@ export function createHostedClinicalEnrichmentRunner(
   const undelivered = new Set<string>();
   const countPages = (document: { documentPath: string; mediaType: string; sha256: string }) => {
     const key = `${document.mediaType}\n${document.documentPath}\n${document.sha256}`;
-    const count = pageCounts.get(key) ?? (input.countPages ?? countClinicalEnrichmentDocumentPages)({ vaultRoot: input.vaultRoot, ...document });
+    const cached = pageCounts.get(key);
+    if (cached) return cached;
+    const count = (input.countPages ?? countClinicalEnrichmentDocumentPages)({ vaultRoot: input.vaultRoot, ...document });
     pageCounts.set(key, count);
+    // A failed count is not kept: the bytes may be repaired, and attestation may still pass.
+    count.catch(() => { if (pageCounts.get(key) === count) pageCounts.delete(key); });
     return count;
   };
   const controller = createHostedClinicalEnrichmentController<readonly ExtractionUnit[], HostedClinicalExtractionOutcome>({

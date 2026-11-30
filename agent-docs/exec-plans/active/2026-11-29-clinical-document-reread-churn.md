@@ -455,7 +455,7 @@ The planner checks the cache from what a source's manifest-bound bytes fix, befo
 - **An attachment ahead of the cursor.**
   - Its parent record gives the clinical date. Each parent page is parsed once per pass. An ineligible parent plans nothing, as before, so the check stops there.
   - The runner's per-invocation page count gives the pages, and each page's bytes key is checked.
-  - A count names the download's SHA-256 and refuses other bytes. The runner's count memo is keyed by it too.
+  - A count names the SHA-256 of the stored bytes and refuses other bytes. That is the storage receipt's digest when the download's images were omitted. The runner's count memo is keyed by it too, and keeps no failed count.
   - When every page is cached, the download is not read, hashed or text-extracted. That read takes the canonical write lock.
   - Any missing page falls back to attesting the attachment, which also finds windows under a shared text key.
   - The cursor's own attachment is always attested, since its page count and first page come from the job.
@@ -499,6 +499,20 @@ It also confirmed that the cursor and saves still attest fully. It returned thre
 | An attachment whose parent is ineligible had its pages counted, for example by `pdfinfo` | Accepted. The check returns as soon as it sees an ineligible parent, which plans nothing, as before. |
 | A failed page read was kept for the rest of the pass, so one transient error suppressed the page's other sources | Accepted. A failed read is dropped, so the page's next source reads it again. |
 
+### Re-check of Part 5
+
+A second Codex hunt on the committed fixes confirmed:
+- the ineligible-parent stop;
+- the per-pass page reads, which drop a failed read without an unhandled rejection;
+- structured selection, cache keys, patient binding and save-time attestation.
+
+It returned two findings:
+
+| Finding | Outcome |
+|---|---|
+| The count named the download's digest. A download whose images were omitted keeps other bytes under a storage receipt, so a valid long HTML document lost every window after its first. | Accepted. The attested path counts by the digest attestation checked. The check ahead of the cursor reads the receipt for the retained digest, through the same function the stored-document read uses. |
+| The runner kept a failed count for the whole invocation, so a repaired file stayed unplanned | Accepted. A failed count is dropped, so the next attempt counts again. |
+
 ### Verification (Part 5)
 
 - `clinical-document-reread.test.ts`:
@@ -508,10 +522,12 @@ It also confirmed that the cursor and saves still attest fully. It returned thre
   - A cached attachment ahead of the cursor is passed without its download being read.
   - One missing page gets it attested and planned.
   - Both page counts name the manifest's hash.
+  - For a download whose images were omitted, every window is planned at and ahead of the cursor, and the cached attachment ahead is passed by its receipt's digest.
   - An ineligible attachment ahead is not counted.
   - An uncountable attachment still leaves the cursor's page planned.
 - `clinical-page-reads.test.ts`: a page is read once per pass, and read again after a failed read.
 - `clinical-enrichment-document.test.ts`: bytes with another hash are refused, before any PDF tool runs.
+- `hosted-runtime-clinical-enrichment.test.ts`: the runner counts again after a failed count and keeps a successful one.
 - Each change was disabled in turn, and a test failed every time:
   - no structured check;
   - no document check;
@@ -524,9 +540,12 @@ It also confirmed that the cursor and saves still attest fully. It returned thre
   - ineligible parents counted;
   - failed reads kept;
   - no memo;
-  - no hash check in the count.
+  - no hash check in the count;
+  - either count naming the download's digest;
+  - the runner keeping failed counts;
+  - the runner keeping no counts.
 - Full plans of the vault copy, with 80 cache entries removed, are byte-identical before and after.
 - Suites:
-  - The vault-usecases clinical suites (204 tests) and the assistant-runtime clinical suites (176) pass.
+  - The vault-usecases clinical suites (205 tests) and the assistant-runtime clinical suites (177) pass.
   - The test typecheck passes for both packages.
   - The complexity guard and the docs drift check pass.

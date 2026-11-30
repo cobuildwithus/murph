@@ -27,7 +27,7 @@ import { normalizeMetricValue, unitsEquivalent } from "@murphai/health-metrics";
 import { listCanonicalEntities, readVaultMetadataSource, type CanonicalEntity } from "@murphai/query";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 
-import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
+import { readClinicalStoredDocument, readClinicalStoredDocumentSha256 } from "./clinical-document-storage.ts";
 import { clinicalEnrichmentLabHoldReason } from "./clinical-enrichment-labs.ts";
 import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, readClinicalStructuredSourceFile, type ClinicalStructuredPages, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { readClinicalEnrichmentParentEligibility, type ClinicalParentPages } from "./clinical-enrichment-parent.ts";
@@ -356,7 +356,7 @@ export async function planClinicalExtractionUnits(input: {
   limit: number;
   now?: Date;
   exclude?(unit: ClinicalExtractionUnit): boolean;
-  /** Counts the pages of the download whose bytes have this SHA-256, refusing any other bytes. */
+  /** Counts the pages of the stored download whose bytes have this SHA-256, refusing any other bytes. */
   countPages(document: { documentPath: string; mediaType: string; sha256: string }): Promise<number>;
 }): Promise<ClinicalExtractionUnit[]> {
   const now = (input.now ?? new Date()).getTime();
@@ -417,7 +417,7 @@ async function* planClinicalDocumentUnits(
   if (!attested?.parent.eligible) return;
   // An uncountable document still offers its current page, whose preparation settles it.
   const totalPages = (current ? job.totalPages : undefined)
-    ?? await input.countPages({ documentPath: attested.documentPath, mediaType: attested.source.mediaType, sha256: attested.source.sha256 })
+    ?? await input.countPages({ documentPath: attested.documentPath, mediaType: attested.source.mediaType, sha256: attested.storedSha256 })
       .catch(() => current ? job.page : 0);
   // A prepared cursor page is frozen in the job itself, even when its cache entry was lost.
   const firstPage = current ? job.page + (job.status === "prepared" ? 1 : 0) : 1;
@@ -468,8 +468,8 @@ async function structuredSourceCached(vaultRoot: string, job: Job, reads: Clinic
  * Whether an attachment ahead of the cursor needs no unit: its parent is not
  * eligible, or every page is cached under its own bytes. Like a structured
  * source, a cached page needs no unit, so this reads the parent page and the
- * page count, which is taken from bytes matching the manifest, but does not
- * attest the stored document. Any missing page, or a failed check, falls back
+ * page count, which is taken only from the bytes the manifest or its storage
+ * receipt names, but does not attest the stored document. Any missing page, or a failed check, falls back
  * to attesting the attachment, which also finds windows cached under a key
  * shared with another copy.
  */
@@ -482,7 +482,10 @@ async function documentAttachmentSettled(input: Parameters<typeof planClinicalEx
   if (!parent.eligible) return true;
   const rawRef = clinicalRawPathSchema.parse(path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath));
   const stored = await resolveVaultPathOnDisk(input.vaultRoot, rawRef);
-  const totalPages = await input.countPages({ documentPath: stored.absolutePath, mediaType: attachment.mediaType, sha256: attachment.sha256 });
+  // Retained bytes can differ from the download when its images were omitted; the receipt names them.
+  const storedSha256 = await readClinicalStoredDocumentSha256({ vaultRoot: input.vaultRoot,
+    source: { rawRef, sha256: attachment.sha256, byteLength: attachment.byteLength, mediaType: attachment.mediaType } });
+  const totalPages = await input.countPages({ documentPath: stored.absolutePath, mediaType: attachment.mediaType, sha256: storedSha256 });
   const sha256 = documentContentSha(job, attachmentIndex, attachment.sha256);
   for (let page = 1; page <= totalPages; page++) {
     if (!await pathExists(extractionCachePath(input.vaultRoot, sha256, attachment.mediaType, page, parent.clinicalOccurredAt))) return false;

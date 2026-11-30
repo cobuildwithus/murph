@@ -275,6 +275,25 @@ describe("clinical document background runner", () => {
     }));
   });
 
+  it("counts a document's pages again after a failed count, keeping a successful one", async () => {
+    const { input, state } = setup([]);
+    const countPages = vi.fn<NonNullable<HostedClinicalEnrichmentInput["countPages"]>>()
+      .mockRejectedValueOnce(new Error("Synthetic unreadable bytes.")).mockResolvedValue(3);
+    const counts: (number | "failed")[] = [];
+    state.planClinicalExtractionUnits.mockImplementation(async (plan) => {
+      counts.push(await plan.countPages({ documentPath: unit.documentPath, mediaType: unit.source.mediaType, sha256: unit.source.sha256 }).catch(() => "failed" as const));
+      return [];
+    });
+    const runner = createHostedClinicalEnrichmentRunner({ ...input, countPages, onError: vi.fn() });
+    for (const rounds of [1, 2, 3]) {
+      runner.kick();
+      await vi.waitFor(() => expect(counts.length).toBeGreaterThanOrEqual(rounds));
+    }
+    expect(counts[0]).toBe("failed");
+    expect(counts.slice(1).every((count) => count === 3)).toBe(true);
+    expect(countPages).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a failed lookahead unit outside the cursor's attempt budget and leaves it for the cursor", async () => {
     const lookahead = { ...unit, key: "ahead/3.json", page: 3, cursor: false, cursorRef: "0:0:3" };
     const { state, executeExtraction, run, queue } = setup([lookahead]);

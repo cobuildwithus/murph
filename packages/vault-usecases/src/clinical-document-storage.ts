@@ -41,7 +41,16 @@ export async function readClinicalStoredDocument(input: { vaultRoot: string; sou
   return withCanonicalWriteLock(input.vaultRoot, () => readStoredDocument(input));
 }
 
-async function readStoredDocument(input: { vaultRoot: string; source: Source }) {
+/**
+ * The SHA-256 of the bytes stored for a source: its own, or its storage
+ * receipt's when its images were omitted. It reads only the receipt, so a
+ * caller outside the canonical lock must still check the bytes it reads.
+ */
+export async function readClinicalStoredDocumentSha256(input: { vaultRoot: string; source: Source }): Promise<string> {
+  return (await readStoredIntegrity(input)).expected.sha256;
+}
+
+async function readStoredIntegrity(input: { vaultRoot: string; source: Source }) {
   const rawRef = clinicalRawPathSchema.parse(input.source.rawRef);
   const original = integrity.parse({ sha256: input.source.sha256, byteLength: input.source.byteLength });
   let receipt: StorageReceipt | undefined;
@@ -54,8 +63,12 @@ async function readStoredDocument(input: { vaultRoot: string; source: Source }) 
   if (receipt && (receipt.original.sha256 !== original.sha256 || receipt.original.byteLength !== original.byteLength)) {
     throw new Error("Clinical storage receipt does not match the original source.");
   }
+  return { rawRef, receipt, expected: receipt?.stored ?? original };
+}
+
+async function readStoredDocument(input: { vaultRoot: string; source: Source }) {
+  const { rawRef, receipt, expected } = await readStoredIntegrity(input);
   const file = await readBounded(input.vaultRoot, rawRef, CLINICAL_DOCUMENT_MAX_BYTES);
-  const expected = receipt?.stored ?? original;
   if (file.bytes.length !== expected.byteLength || hashClinicalDocumentBytes(file.bytes) !== expected.sha256) {
     throw new Error("Clinical stored document integrity mismatch.");
   }
