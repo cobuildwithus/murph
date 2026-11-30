@@ -22,6 +22,12 @@ export interface RuntimeWakeNotification {
 
 export interface RuntimeWakeSignal {
   consumePending(): RuntimeWakeNotification | null;
+  /**
+   * Whether a wake arrived after `mark` (a value this returned earlier), or is
+   * still waiting to be consumed. Reading it consumes nothing, and it also sees
+   * a wake another waiter already took.
+   */
+  wokenSince?(mark?: number): { woken: boolean; mark: number };
   notify(input?: number | RuntimeWakeNotifyInput): void;
   wait(signal?: AbortSignal | null): Promise<RuntimeWakeNotification>;
 }
@@ -44,6 +50,7 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
   let pendingRequestedProcessingMode: HostedWorkspaceInvocationProcessingMode | null = null;
   let pendingMailboxWakeHighWater: HostedMailboxWakeHighWater | null = null;
   let pending = false;
+  let notifications = 0;
   let flushScheduled = false;
   const waiters = new Set<(notification: RuntimeWakeNotification) => void>();
   const consumePendingNotification = (): RuntimeWakeNotification => {
@@ -84,6 +91,9 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
   };
 
   return {
+    wokenSince(mark?: number) {
+      return { woken: pending || (mark !== undefined && notifications > mark), mark: notifications };
+    },
     consumePending() {
       if (!pending || waiters.size > 0) {
         return null;
@@ -117,6 +127,7 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
           ?? pendingRequestedProcessingMode;
       }
       pending = true;
+      notifications += 1;
       if (waiters.size > 0 && !flushScheduled) {
         flushScheduled = true;
         // Collapse same-tick wake bursts into one foreground mailbox import.

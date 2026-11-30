@@ -47,9 +47,8 @@ import {
 import * as z from "@murphai/contracts/zod-runtime";
 
 import { clinicalStructuredSources, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
-import { pendingClinicalStructuredSources } from "./clinical-enrichment.ts";
 import { retainUnchangedClinicalParserHolds } from "./clinical-parser-holds.ts";
-import { confirmUnchangedClinicalSources, keptClinicalSources, type ClinicalKeptAttachment, type ClinicalKeptSource } from "./clinical-source-resources.ts";
+import { confirmUnchangedClinicalSources, keptClinicalSources, keptClinicalSourcesOnReplay, type ClinicalKeptAttachment, type ClinicalKeptSource } from "./clinical-source-resources.ts";
 
 import { extractClinicalDocumentText } from "./clinical-document-text.js";
 import { readMinimizedClinicalDocument } from "./clinical-document-storage.ts";
@@ -565,7 +564,10 @@ export async function importClinicalFhirSnapshot(
       });
       reviewDecisionCount += retained.retainedCount;
       retainedLabCount = retained.retainedLabCount;
-      if (saved) return replayClinicalSnapshot(input, retained.decisions, saved);
+      if (saved) {
+        kept = await keptClinicalSourcesOnReplay({ vaultRoot: input.vaultRoot, decisions: retained.decisions, manifest: prepared.manifest, receipt: saved });
+        return replayClinicalSnapshot(input, retained.decisions, saved);
+      }
       const confirmed = await confirmUnchangedClinicalSources({ vaultRoot: input.vaultRoot, decisions: retained.decisions, manifest: prepared.manifest });
       const result = await importEventBatch({ apply: true, receiptIdentity: identity, decisions: confirmed.decisions,
         signal: input.signal, vaultRoot: input.vaultRoot });
@@ -585,8 +587,7 @@ export async function importClinicalFhirSnapshot(
       skippedExistingCount: canonical.skippedExistingCount,
       supersededCount: canonical.supersededCount,
     },
-    structuredEnrichmentSources: await pendingClinicalStructuredSources(input.vaultRoot,
-      clinicalStructuredSources(plan, new Map(prepared.pages.map((page) => [page.rawPath, page.content]))), kept),
+    structuredEnrichmentSources: clinicalStructuredSources(plan, new Map(prepared.pages.map((page) => [page.rawPath, page.content]))),
     keptDocumentAttachments: kept.flatMap((source) => source.attachments),
     executableDecisionCount: executableDecisions.length,
     labResultCount: plan.decisions.filter((decision) => decision.action === "upsert" && decision.payload.kind === "test" && decision.payload.testCategory === "laboratory").length - retainedLabCount,

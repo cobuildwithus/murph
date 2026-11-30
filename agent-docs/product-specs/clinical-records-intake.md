@@ -702,20 +702,21 @@ enrichment binds a later retrieval to an earlier active revision only when that
 revision's stored resource equals the job's, so the skipped read's job is held
 and the next read restores current content. A document's canonical note
 does not show its downloaded bytes, so its later read also requires each
-attachment it downloaded to match the one the active record's retrieval
-downloaded at the same position. The match is the same original bytes or, for
-a text document, the same extracted text, which is all enrichment reads:
-identifiers and timestamps a provider stamps into markup at each download never
-reach it. An attachment that failed to download this time is not compared. The
-import hands each kept document's attachments to its enrichment job, which skips
-a page whose current extraction already exists under the kept bytes and makes no
-model call or canonical write for it. A page without one extracts as usual and
-its facts bind to the later read, which core accepts beside the older parent.
-Changed bytes or text supersede and re-derive that document only. Likewise, a
-structured source whose source note a later read kept, with its extraction
-already cached, is left out of the job: applying it again would only rewrite a
-receipt for facts the note already has. Older runtime readers fail closed on a
-job that names kept documents, without changing it. At an unchanged revision, a source note whose
+attachment it downloaded to have the same original bytes as the one the active
+record's retrieval downloaded at the same position on the same cited page, and
+the active record must be a live record of the kind this read renders. Equal
+text is not enough: an extraction can read a document's original file, so
+markup a provider regenerates at each download is a change. An attachment that
+failed to download this time is not compared. The import hands each kept
+document's attachments, with the kept revision, to its enrichment job, whose
+facts bind to that revision as the earlier read's did. Changed bytes supersede
+and re-derive that document only. For any document or structured source, a
+cached page whose facts are all live under its parent revision finishes without
+an apply, since applying would write only an empty receipt; the check reads
+current canonical facts, so a fact removed since then applies again, and held
+facts or facts that only match another source's still take the ordinary apply.
+Older runtime readers fail closed on a job that names kept documents, without
+changing it. At an unchanged revision, a source note whose
 rendering changed but whose stored resource is identical keeps its stored note
 instead of conflicting; its next source revision renders the new fields. A
 partial run that changed nothing still reports its partial state. Comparable

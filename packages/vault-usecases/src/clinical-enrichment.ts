@@ -25,9 +25,9 @@ import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state
 
 import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
 import { clinicalEnrichmentLabHoldReason } from "./clinical-enrichment-labs.ts";
-import { attestClinicalStructuredSource, CLINICAL_STRUCTURED_SOURCE_MEDIA_TYPE, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
+import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { readClinicalEnrichmentParentEligibility } from "./clinical-enrichment-parent.ts";
-import type { ClinicalKeptAttachment, ClinicalKeptSource } from "./clinical-source-resources.ts";
+import type { ClinicalKeptAttachment } from "./clinical-source-resources.ts";
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const manifestRefSchema = z.object({ manifestPath: clinicalRawPathSchema, sha256: digestSchema }).strict();
@@ -43,7 +43,7 @@ const jobSchema = z.object({
   structuredSources: z.array(clinicalStructuredSourceSchema).max(1_000).optional(),
   // Documents whose parent the import kept at an earlier revision, by manifest
   // position, with the kept document's identity: its extraction already stands.
-  keptAttachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative(), sha256: digestSchema, mediaType: z.string().min(1).max(255) }).strict())
+  keptAttachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative(), revision: z.string().min(1).max(64) }).strict())
     .max(CLINICAL_DOCUMENT_MAX_ATTACHMENTS).optional(),
   resourceIndex: z.number().int().nonnegative().optional(),
   page: z.number().int().positive().max(100_000),
@@ -130,7 +130,7 @@ async function attestSource(vaultRoot: string, job: Job) {
   }
   const attachment = "documentAttachments" in manifest ? manifest.documentAttachments?.[job.attachmentIndex] : undefined;
   if (!job.source || attachment?.status !== "downloaded" || attachment.sha256 !== job.source.sha256 || attachment.byteLength !== job.source.byteLength || attachment.mediaType !== job.source.mediaType || path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath) !== job.source.rawRef) throw new Error("Clinical enrichment source is no longer attested by its manifest.");
-  const parent = await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment });
+  const parent = keptClinicalParent(job, await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment }));
   const stored = await readClinicalStoredDocument({ vaultRoot, source: job.source });
   const { readClinicalAttachmentText } = await import("@murphai/importers/clinical-records");
   const extractedText = readClinicalAttachmentText(await readFile(stored.absolutePath), job.source.mediaType);
@@ -232,20 +232,8 @@ async function prepareCurrentClinicalDocument(
     await saveJob(vaultRoot, job);
     return null;
   }
-  const kept = await readKeptClinicalProposal(vaultRoot, job, job.attachmentIndex, job.page, attested.parent.clinicalOccurredAt);
-  if (kept) {
-    // Its parent kept an earlier revision whose facts from this page stand.
-    job.totalPages = kept.totalPages;
-    job.counts.existing += families.reduce((count, family) => count + kept.outputs[family].records.length, 0);
-    await finishClinicalEnrichmentPage(vaultRoot, job, [], kept.totalPages);
-    return null;
-  }
   const proposal = await readCachedClinicalProposal(vaultRoot, job.source.sha256, job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
-  if (proposal) {
-    acceptClinicalProposal(job, proposal);
-    await saveJob(vaultRoot, job);
-    return { status: "apply", jobId: job.jobId };
-  }
+  if (proposal) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
   return { status: "extract", jobId: job.jobId, source: { rawRef: job.source.rawRef, sha256: attested.storedSha256, mediaType: job.source.mediaType, clinicalOccurredAt: attested.parent.clinicalOccurredAt, recordedAt: attested.parent.retrievedAt }, documentPath: attested.documentPath, page: job.page, timeZone: metadata.timezone, failures: job.failures };
@@ -266,11 +254,7 @@ async function prepareCurrentClinicalResource(vaultRoot: string, job: Job, manif
     return null;
   }
   const proposal = await readCachedClinicalProposal(vaultRoot, resource.sha256, job.source.mediaType, 1, attested.parent.clinicalOccurredAt);
-  if (proposal?.totalPages === 1) {
-    acceptClinicalProposal(job, proposal);
-    await saveJob(vaultRoot, job);
-    return { status: "apply", jobId: job.jobId };
-  }
+  if (proposal?.totalPages === 1) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
   return { status: "extract", jobId: job.jobId, source: { ...job.source, clinicalOccurredAt: attested.parent.clinicalOccurredAt, recordedAt: attested.parent.retrievedAt },
@@ -419,7 +403,6 @@ async function* planClinicalDocumentUnits(
   // A prepared cursor page is frozen in the job itself, even when its cache entry was lost.
   const firstPage = current ? job.page + (job.status === "prepared" ? 1 : 0) : 1;
   for (let page = firstPage; page <= totalPages; page++) {
-    if (await readKeptClinicalProposal(input.vaultRoot, job, attachmentIndex, page, attested.parent.clinicalOccurredAt)) continue;
     const unit = await unplannedClinicalUnit(input.vaultRoot, job, attested, { locator, page, timeZone, cursor: current && page === job.page });
     if (unit) yield unit;
   }
@@ -525,30 +508,39 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
 }
 
 /**
- * The current extraction of a kept document's page, read under the kept
- * document's own identity. Without one, the page extracts as usual, so a kept
- * document whose earlier extraction never finished still gets its facts.
+ * A later read that kept a document's parent leaves the earlier revision
+ * active, so the document's facts bind to that revision: the same facts the
+ * earlier read produced, and core invalidates them when the parent changes.
  */
-async function readKeptClinicalProposal(vaultRoot: string, job: Job, attachmentIndex: number, page: number, clinicalOccurredAt?: string) {
-  const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === attachmentIndex);
-  return kept ? readCachedClinicalProposal(vaultRoot, kept.sha256, kept.mediaType, page, clinicalOccurredAt) : null;
+function keptClinicalParent<T extends { parentExternalRef: ExternalRef; parentRevision: string }>(job: Job, parent: T): T {
+  const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === job.attachmentIndex);
+  return kept ? { ...parent, parentRevision: kept.revision, parentExternalRef: { ...parent.parentExternalRef, version: kept.revision } } : parent;
 }
 
 /**
- * The structured sources a job still has to read. A source whose record a later
- * read kept, with its one page already extracted, is left out: applying that
- * extraction again would only rewrite a receipt for facts the record has.
+ * A cached page whose facts are all live under this parent revision finishes
+ * here: applying it would write only an empty receipt. The check reads current
+ * canonical facts, so a fact removed since the earlier apply makes the page
+ * apply again. Held facts and facts that only match another source's still
+ * take the ordinary apply, which records them.
  */
-export async function pendingClinicalStructuredSources(vaultRoot: string,
-  sources: readonly { source: ClinicalStructuredSource; clinicalOccurredAt?: string }[], kept: readonly ClinicalKeptSource[]) {
-  const labels = new Set(kept.map((record) => record.sourceNoteLabel));
-  const pending: ClinicalStructuredSource[] = [];
-  for (const { source, clinicalOccurredAt } of sources) {
-    const extracted = labels.has(`${source.resourceType}/${source.resourceId}`)
-      && (await readCachedClinicalProposal(vaultRoot, source.sha256, CLINICAL_STRUCTURED_SOURCE_MEDIA_TYPE, 1, clinicalOccurredAt))?.totalPages === 1;
-    if (!extracted) pending.push(source);
+async function acceptCachedClinicalProposal(vaultRoot: string, job: Job, proposal: ClinicalPreparedProposal,
+  attested: { parent: Parameters<typeof planClinicalEnrichmentPage>[4]; extractedText?: string }): Promise<ClinicalEnrichmentWork> {
+  const trial = structuredClone(job);
+  const plan = await planClinicalEnrichmentPage(vaultRoot, trial, proposal, job.source!, attested.parent, attested.extractedText);
+  if (plan.accepted.length === 0 && plan.held === 0 && plan.overlapping === 0) {
+    job.counts.existing += plan.existing;
+    job.totalPages = proposal.totalPages;
+    // Like an accepted proposal, a finished page settles any earlier retry.
+    job.failures = 0;
+    delete job.nextAttemptAt;
+    await finishClinicalEnrichmentPage(vaultRoot, job, plan.verifiedIds, proposal.totalPages);
+    // Yield after each page so a long cached document cannot hold the cursor.
+    return { status: "advance", jobId: job.jobId };
   }
-  return pending;
+  acceptClinicalProposal(job, proposal);
+  await saveJob(vaultRoot, job);
+  return { status: "apply", jobId: job.jobId };
 }
 
 async function readCachedClinicalProposal(vaultRoot: string, sha256: string, mediaType: string, page: number, clinicalOccurredAt?: string) {
@@ -768,6 +760,7 @@ async function planClinicalEnrichmentPage(
   const dayReads = new Map<string, CanonicalEntity[]>();
   const accepted = [];
   let existing = 0;
+  let overlapping = 0;
   let held = 0;
   const identities = new Set<string>();
   const verifiedIds: string[] = [];
@@ -804,7 +797,7 @@ async function planClinicalEnrichmentPage(
       if (replay) { existing++; verifiedIds.push(replay.entityId); continue; }
       if (rows.length >= 501) { hold("Clinical date exceeds the bounded canonical overlap lookup."); continue; }
       const result = overlap(payload, rows);
-      if (result === "existing") { existing++; continue; }
+      if (result === "existing") { existing++; overlapping++; continue; }
       if (result === "held") { hold("Clinical fact overlaps canonical data without a unique equivalent identity."); continue; }
       accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
         ...payload, tags: clinicalProposalTags(record), source: "import", rawRefs: [source.rawRef],
@@ -813,7 +806,7 @@ async function planClinicalEnrichmentPage(
       } }) });
     }
   }
-  return { accepted, existing, held, verifiedIds };
+  return { accepted, existing, overlapping, held, verifiedIds };
 }
 
 async function readbackClinicalEnrichmentPage(

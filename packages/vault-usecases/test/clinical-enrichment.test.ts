@@ -483,7 +483,9 @@ describe("clinical document enrichment durable application", () => {
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "complete" });
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
 
-    expect(await readNextClinicalEnrichment({ vaultRoot: input.vaultRoot })).toMatchObject({ status: "apply", jobId: next.jobId });
+    // The next retrieval reads the same evidence, whose fact is already live.
+    expect(await readNextClinicalEnrichment({ vaultRoot: input.vaultRoot })).toMatchObject({ status: "advance", jobId: next.jobId });
+    expect(await readClinicalEnrichmentStatus({ vaultRoot: input.vaultRoot, jobId: next.jobId })).toMatchObject({ counts: { created: 0, existing: 1, pages: 1 } });
   });
 
   it("finds existing structured facts across the UTC and vault-date boundary", async () => {
@@ -524,10 +526,9 @@ describe("clinical extraction lookahead", () => {
     expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: units[0]!, totalPages: 3, outputs: vitals(units[0]!.page) })).toBe("existing");
     // A failed earlier attempt leaves a retry on the job; accepting the cached page clears it.
     expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "apply" });
-    for (const page of [1, 2, 3]) {
-      if (page > 1) expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "apply" });
-      await applyClinicalEnrichmentProposals(input);
-    }
+    await applyClinicalEnrichmentProposals(input);
+    // Pages 2 and 3 repeat page 1's fact, now live, so they finish without an apply.
+    for (const _page of [2, 3]) expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "advance" });
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "pending", counts: { pages: 3 }, nextAttemptAt: undefined });
     expect(await plan(input)).toEqual([]);
   });

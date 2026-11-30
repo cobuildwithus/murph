@@ -245,12 +245,16 @@ it.each(["Condition", "Observation"] as const)("writes nothing after the first o
     expect(retrieval.receipt.changes).toHaveLength(day === 1 ? 1 : 0);
     if (day > 1) expect(retrieval.canonical).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
     await runCursorClinicalEnrichment(f.runtime);
-    const applied = await applyClinicalEnrichmentProposals({ vaultRoot: f.vaultRoot, jobId });
-    // Later jobs bind to the unchanged first revision and find its fact.
-    expect(applied).toMatchObject({ counts: { created: day === 1 ? 1 : 0, existing: day === 1 ? 0 : 1, held: 0 }, readback: { verifiedCount: 1 } });
-    expect(applied.receipt.changes).toHaveLength(day === 1 ? 1 : 0);
+    if (day === 1) {
+      const applied = await applyClinicalEnrichmentProposals({ vaultRoot: f.vaultRoot, jobId });
+      expect(applied).toMatchObject({ counts: { created: 1, existing: 0, held: 0 }, readback: { verifiedCount: 1 } });
+      expect(applied.receipt.changes).toHaveLength(1);
+    }
+    // Later jobs bind to the unchanged first revision, find its fact live and
+    // finish without an apply, so they write no receipt either.
     await readNextClinicalEnrichment({ vaultRoot: f.vaultRoot, jobId });
-    expect(await readClinicalEnrichmentStatus({ vaultRoot: f.vaultRoot, jobId })).toMatchObject({ status: "complete" });
+    expect(await readClinicalEnrichmentStatus({ vaultRoot: f.vaultRoot, jobId }))
+      .toMatchObject({ status: "complete", counts: { created: day === 1 ? 1 : 0, existing: day === 1 ? 0 : 1, held: 0 } });
   }
   expect(f.executeExtraction).toHaveBeenCalledOnce();
   // One source note and one derived fact, each with a single revision.
@@ -293,8 +297,9 @@ it("reimports an unchanged undated source across days and continues the enrichme
     manifestSha256: repeated.manifestSha256, structuredSources: repeated.structuredEnrichmentSources });
   await runCursorClinicalEnrichment(f.runtime);
   expect(f.executeExtraction).toHaveBeenCalledOnce();
-  expect(await applyClinicalEnrichmentProposals({ vaultRoot: f.vaultRoot, ...repeatedJob }))
-    .toMatchObject({ counts: { created: 0, existing: 1, held: 0 }, readback: { verifiedCount: 1 } });
+  // The repeated job finds the fact live under the unchanged revision and needs no apply.
+  expect(await readClinicalEnrichmentStatus({ vaultRoot: f.vaultRoot, ...repeatedJob }))
+    .toMatchObject({ counts: { created: 0, existing: 1, held: 0 } });
   const facts = (await listCanonicalEntities(f.vaultRoot, { family: "event", kinds: ["note"], limit: 20 }))
     .filter((row) => row.attributes.clinicalFact);
   expect(facts).toHaveLength(1);
@@ -429,7 +434,9 @@ it("supersedes a dose corrected only in the narrative and keeps only the correct
   const rows = await ledgerRows(f.vaultRoot);
   const identical = await retrieve(f, "2026-07-03T12:00:00.000Z", [narrative("1 mg daily")]);
   expect(identical.imported.canonical).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
-  expect(await enrich(f, identical.jobId)).toMatchObject({ counts: { created: 0, existing: 1, held: 0 } });
+  expect(await enrich(f, identical.jobId)).toBeNull();
+  expect(await readClinicalEnrichmentStatus({ vaultRoot: f.vaultRoot, jobId: identical.jobId }))
+    .toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0 } });
   expect(await ledgerRows(f.vaultRoot)).toBe(rows);
 
   // The original source's frozen proposal cannot restore the obsolete dose.

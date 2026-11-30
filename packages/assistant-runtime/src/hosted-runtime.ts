@@ -6915,11 +6915,16 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
       };
       const mayFinishRuntime = (): boolean => !runtimeStateDirty;
       // A quiet start must not release while the extractor is still planning:
-      // planning that starts a unit marks the runtime dirty first. Once dirty,
-      // the invocation cannot release, and a cached backlog plans again after
-      // every apply, so waiting longer would only hold off member messages.
+      // planning that starts a unit marks the runtime dirty first. The wait also
+      // lets cached applies share one checkpoint. A cached backlog plans again
+      // after every apply, so a waiting wake ends it once the runtime is dirty:
+      // a dirty invocation cannot release, and the loop's wake-aware waits then
+      // take the member's message instead of holding it behind the backlog.
       const settleClinicalPlanning = async (): Promise<void> => {
-        await clinicalEnrichmentController?.settlePlanning(() => runtimeStateDirty);
+        const mark = options.runtimeWakeSignal?.wokenSince?.().mark;
+        await clinicalEnrichmentController?.settlePlanning(
+          () => runtimeStateDirty && options.runtimeWakeSignal?.wokenSince?.(mark).woken === true,
+        );
       };
       const prepareNextRuntimeCheckpoint = async (): Promise<boolean> => {
         await settleClinicalPlanning();

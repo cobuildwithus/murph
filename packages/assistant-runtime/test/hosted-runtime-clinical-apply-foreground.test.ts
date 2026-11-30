@@ -25,6 +25,7 @@ test("answers a member message that arrives while cached clinical pages are stil
   const mailboxItems: ReturnType<typeof createMailboxItem>[] = [];
   const wakeSignal = createCoalescingRuntimeWakeSignal();
   let appliedWhenAnswered: number | null = null;
+  let memberImported = false;
   let stopSender = false;
   // Each canonical page apply commits its receipt through the workspace port.
   const commits = () => events.filter((event) => event === "workspace.checkpoint").length;
@@ -74,10 +75,12 @@ test("answers a member message that arrives while cached clinical pages are stil
         },
         async importItem() {
           events.push("import");
+          memberImported = true;
           return { status: "imported" };
         },
         async runAssistantPhase() {
-          if (mailboxItems.length > 0 && appliedWhenAnswered === null) {
+          // Answered means the runtime took in the member's message, then ran a turn.
+          if (memberImported && appliedWhenAnswered === null) {
             appliedWhenAnswered = commits();
             events.push(`answered:${appliedWhenAnswered}`);
           }
@@ -122,6 +125,7 @@ test("answers a member message while cached clinical units keep the planner busy
   const total = 400;
   const saved = new Set<number>();
   let savedWhenAnswered: number | null = null;
+  let memberImported = false;
   let stopSender = false;
   // Cached results: each unit plans, "extracts" and saves at once, and every save
   // plans again, so planning is almost never idle while the backlog lasts.
@@ -181,10 +185,11 @@ test("answers a member message while cached clinical units keep the planner busy
         },
         async importItem() {
           events.push(`import:${saved.size}`);
+          memberImported = true;
           return { status: "imported" };
         },
         async runAssistantPhase() {
-          if (mailboxItems.length > 0 && savedWhenAnswered === null) {
+          if (memberImported && savedWhenAnswered === null) {
             savedWhenAnswered = saved.size;
             events.push(`answered:${saved.size}`);
           }

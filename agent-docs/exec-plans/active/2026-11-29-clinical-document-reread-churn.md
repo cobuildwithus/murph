@@ -21,7 +21,7 @@ runtime spent about 75 minutes rewriting facts.
 - With daily syncs, this churn repeats every day.
 
 Cause in code:
-- `retrievalRevision()` in `packages/importers/src/clinical-records/index.ts` never claims a retrieval revision for a resource with a downloaded attachment. The comment there says "their parents take a revision per retrieval so derived document facts stay bound to the bytes they came from".
+- `retrievalRevision()` in `packages/importers/src/clinical-records/index.ts` never claims a retrieval revision for a resource with a downloaded attachment.
 - So `confirmUnchangedClinicalSources` (vault-usecases) never gets the chance to prove those parents unchanged. Core then always supersedes them, and `invalidateOlderEventImportFacets` tombstones their facets.
 
 A second, separate defect made it member-visible:
@@ -30,100 +30,139 @@ A second, separate defect made it member-visible:
 - A cached backlog plans again after every apply, so planning is almost never idle. The main loop sat in that wait, which ignores the runtime wake signal, until the receipt budget filled and applies stopped.
 - The scheduler woke the runner three times. Each wake was accepted, but none was serviced until then.
 
-## Part 1: do not let planning hold off member messages (implemented)
+## Part 1: do not let planning hold off member messages
 
-`HostedClinicalEnrichmentController.settlePlanning(settled?)` stops waiting once `settled()` is true. `hosted-runtime.ts` passes `() => runtimeStateDirty`.
+The wait has two jobs:
+- It keeps a quiet start from releasing while planning is about to start a unit, which marks the runtime dirty first.
+- It lets cached applies share one checkpoint.
 
-- The wait exists so a quiet start does not release while planning is about to start a unit, which marks the runtime dirty first.
-- Once the runtime is dirty, the release decision (`mayFinishRuntime`) already refuses to release. So the wait has nothing left to protect.
-- The loop then reaches the existing wake-aware waits and services the message.
-- At a checkpoint, a planning round still in flight is harmless:
-  - Planning only reads.
-  - `pauseAndRequeue` stops units from starting.
-  - Resume plans again.
+The fix:
+- `settlePlanning(settled?)` stops waiting once `settled()` is true.
+- `hosted-runtime.ts` passes `runtimeStateDirty && wake`. Here `wake` means a wake is waiting, or one arrived since the wait began.
+- A dirty runtime cannot release, so ending the wait then is safe. The loop goes on to its wake-aware waits and takes the message.
+- Without a wake, the wait keeps batching as before.
 
-New test `test/hosted-runtime-clinical-apply-foreground.test.ts`:
-- **Busy planner:** 400 cached units, with a message arriving after 32.
-  - Before the fix, it was answered only after all 400.
-  - After the fix, it is answered within a few units.
-- **Apply chain:** a second case covers the plain apply chain and passes either way.
+How the wake is read:
+- `RuntimeWakeSignal.wokenSince(mark?)` is a new optional, non-consuming read.
+- It also sees a wake that another waiter, such as the browser-vault refresh, has already taken.
 
-## Part 2: keep unchanged documents and their facts (implemented)
+The first version of this fix ended the wait as soon as the runtime was dirty. That split checkpoint batching: two `hosted-runtime-workspace-entrypoint-clinical-checkpoint` tests took more snapshots. Origin/main passes those tests, and so does the wake-gated version.
 
-Second finding from the vault export:
-- 105 of the 118 documents downloaded byte-identical bytes on both reads.
-- The other 13 are XML clinical summaries whose bytes differ on every download. Every difference is an attribute stamped at generation: document and section `id`, `versionNumber`, author `time` and document `effectiveTime`. The text is identical.
-- Those 13 caused 548 of the 1,694 facet writes on 11-29.
-- So proof by bytes alone would leave a third of the churn.
+Tests:
+- `test/hosted-runtime-clinical-apply-foreground.test.ts` runs a busy planner with 400 cached units and a message that arrives after 32.
+  - The test counts an answer only after the runtime imports the message.
+  - Without the fix, the message is imported and answered after all 400. With the fix, it is answered within a few units.
+- `test/hosted-runtime-wake-woken-since.test.ts` covers the non-consuming read.
 
-Rule: a later read of a document parent keeps the active record only if all of these hold:
-- The resource itself is unchanged. The existing digest excludes `meta`.
-- Each attachment this retrieval downloaded has the same original bytes as the attachment the active record's retrieval downloaded at the same position.
-- Or, for a text document, it has the same `readClinicalAttachmentText` output. Enrichment's text preparation reads only that text, so markup attributes never reach the model. PDFs and images need equal bytes.
-- An attachment that failed to download this time is not compared. That matches today, where the record's own content then decides.
+## Part 2: keep unchanged documents and their facts
 
-Anything unproven keeps today's behavior: supersede, invalidate, re-derive.
+The importer now claims the retrieval-revision mark for downloaded-attachment parents too. The claim is only a claim: stripping it reproduces the old decision exactly, and the only production caller runs the proof first.
 
-1. **Importer.** `retrievalRevision()` now claims the mark for downloaded-attachment parents too. The claim is only a claim. Stripping it reproduces today's decision exactly, and the only production caller runs the proof first.
-2. **vault-usecases `confirmUnchangedClinicalSources`.**
-   - `sameSources` also runs `keptClinicalAttachments`.
-   - The old attachments come from the attested manifest beside the active record's evidence page; the new ones from this retrieval's manifest.
-   - Text is read through `readClinicalStoredDocument`, so minimized storage is honored.
-   - It returns the proven later reads as `kept: { recordId, attachments }`.
-3. **Import result.** Core lists every record it writes in `eventIds` and `retractedEventIds`.
-   - A proven later read whose record id is in neither list was kept.
-   - Its attachments become `keptDocumentAttachments`, each with its manifest position and the kept original sha256 and media type.
-   - If core supersedes anyway, for example after a rendering change, the document is not reported kept and re-derives as today.
-4. **Enrichment.**
-   - The runtime passes `keptAttachments` to `enqueueClinicalEnrichment`. It is stored on the job only when non-empty.
-   - The planner and the cursor skip a kept attachment's page when an extraction cache entry exists under the kept document's identity: sha256, media type, page and clinical date. The cursor counts that page's records as existing and finishes the page with no apply and no canonical write.
-   - A page without such an entry extracts as usual. Its facets bind to the later read, which core accepts beside the older parent (`assertEventImportParentRevision` rejects only an older `sourceParent`). So a document whose earlier extraction never finished still gets its facts.
-   - There is no canonical lookup in enrichment. `findEventsByExternalRefs` scans the whole ledger, which is about 80,000 rows in this member's vault, so the decision is made once at import instead.
+`confirmUnchangedClinicalSources` keeps a later read of a document parent only when all of these hold:
+- **The resource is unchanged.** The existing digest excludes `meta`.
+- **Each downloaded attachment has the same original bytes.** The comparison is against the attachment the active record's retrieval downloaded at the same position, on the same cited page. Matching uses `parentPageSha256`, so two revisions of one resource in one earlier retrieval stay apart.
+- **The active record is a live record of the same kind and note type, and this read is an upsert.**
 
-5. **Structured sources.** Proving documents unchanged was not enough on its own.
-   - Replaying the member's stored 11-25 retrieval as a later read left 0 superseded and 0 extractions, but the job still re-applied all 478 structured sources (FHIR resources whose narrative enrichment reads).
-   - Their source notes were already kept by the existing proof, and each cached proposal matched facts that already existed. So each apply wrote only an empty change receipt, after two full ledger scans (attestation and apply).
-   - That took 11 minutes locally, and about 40 minutes at the production rate observed on 11-29, every sync.
-   - Now the kept list covers every proven later read, not only documents, and names each FHIR source note's resource label. The import leaves a structured source out of `structuredEnrichmentSources` when its note was kept and its single-page extraction is cached under the same text digest and clinical date the cursor uses.
-   - A changed resource supersedes its note, so it is not kept and is read again. So is a kept one whose earlier extraction never finished.
-   - The job schema does not change for this part.
+Anything unproven strips the mark: supersede, invalidate, re-derive, as before.
 
-Rejected alternatives:
-- **Read the canonical parent from the planner.** That means a full ledger scan per attachment per planning round.
-- **Mark facet decisions as retrieval rereads so core skips identical facets.** Every page would still write an empty change receipt, filling the receipt budget, and XML pages would still call the model.
-- **Key the extraction cache by text digest.** It saves the model call but not the apply writes, and it changes the cache identity.
+The import result lists each record core actually kept: a proven later read whose record id is in neither `eventIds` nor `retractedEventIds`. Its attachments become `keptDocumentAttachments`, each with its manifest position and the kept revision.
+- A replayed import reconstructs this list from its saved receipt, because the kept records are still the active ones.
+- The runtime stores the list on the enrichment job as `keptAttachments`.
+
+In enrichment:
+- A kept attachment's parent binds to the kept revision, so its facets have the same identities the earlier read produced. Core later invalidates them when that parent changes.
+- Equal bytes mean the ordinary extraction cache already holds the earlier proposals, so there is no separate kept-cache path.
+
+### Why not equal text
+
+The first version also accepted equal extracted text. That covered the 13 XML summaries whose bytes change at every download, through generated attributes only. Review showed it is unsafe:
+- A single-window text extraction gets the original file path with shell access (`clinical-document-extraction.ts`), so attribute values can reach the model.
+- The embedded-media coverage warning reads raw bytes (`clinical-enrichment-document.ts`).
+
+So those 13 documents, with 37 extraction pages, still re-derive on every sync. A follow-up could normalize only verified volatile header metadata.
+
+## Part 3: finish cached pages whose facts are already live
+
+Proving parents unchanged leaves enrichment work behind:
+- A replay of the stored 11-25 retrieval still re-applied all 478 structured sources (FHIR resources whose narrative enrichment reads) and the kept documents' cached pages.
+- Each apply commits the accepted job and an empty change receipt: two canonical writes after the ledger reads.
+- That took 11 minutes locally, and about 40 minutes at the production rate observed on 11-29.
+
+When the cursor finds a cached proposal, it now runs the apply's own planner (`planClinicalEnrichmentPage`) as a dry run against current canonical facts.
+- **It finishes the page without an apply** when nothing would be written, nothing is held, and nothing only matches another source's fact. It counts the existing facts, clears retry state and yields `advance`.
+- **Otherwise it takes the ordinary apply.**
+
+Because the check reads current facts, these cases still apply:
+- A page whose facts were removed since the earlier apply.
+- A page the job itself just extracted.
+- A page whose overlapping source was withdrawn.
+
+Facet identity includes the parent revision, so a page whose parent changed never finishes early.
+
+The job schema change is only `keptAttachments: { attachmentIndex, revision }[]`. It is written only when non-empty.
+
+## Review
+
+ReviewGPT was waived by the owner on 2026-11-29. A read-only Codex bug hunt (c7, gpt-6.2-astra) reviewed commits 8b8387adb4, ad54089e2d and 14838f8cd2. Each finding and its outcome:
+
+1. **Blocker: a kept page could skip its own first apply.** A cache entry written by this job's own extraction was taken as proof the facts existed. *Accepted.* The kept-cache skip was removed, and the dry run now requires the facts to be live. Tested through the production planner path (`planClinicalExtractionUnits`, then `saveClinicalExtraction`, then the cursor).
+2. **Blocker: equal stripped text can hide a changed value.** *Accepted.* Byte equality only, as described above.
+3. **Blocker: facts could publish under a replaced or withdrawn parent.**
+   - *Accepted.* Keeps are limited to live same-kind upserts, and kept facets bind to the kept revision.
+   - A withdrawn document's reread is now retracted again at the later revision, and its job holds. Tested.
+   - Out-of-order delivery of an older retrieval was not chased further: batches import in order per run.
+4. **Major: a kind replacement reported the old parent as kept.** *Accepted.* Same kind and note type are required.
+5. **Major: attachment comparison could pick the wrong earlier page.** *Accepted.* Matching is scoped to the cited page's `parentPageSha256`.
+6. **Major: regenerated XML could re-extract under new hashes, and replay loses the kept list.**
+   - *Accepted.* Byte equality removes the new-hash keep.
+   - A replayed import reconstructs the kept list.
+7. **Major: one cursor call could drain a whole cached PDF.** *Accepted.* A finished page now yields `advance`.
+8. **Minor: one slow planning round still delays a wake while the runtime is clean.** *Partly accepted.* The wake check runs between rounds. A clean start can wait at most one planning round. Making a round itself interruptible would change the release decision, so it is left as is.
+9. **Minor: rollback stalls jobs that carry `keptAttachments`.** *Accepted as the rollback floor.* Old strict readers fail closed on those jobs without changing them, and retry until a current reader returns.
+10. **Minor: two tests passed for the wrong reason.** *Accepted.*
+    - The changed-text tests now assert the corrected stored value.
+    - The foreground tests require the message to be imported.
 
 ## Failure modes considered
 
-- **Bytes changed but the resource did not** (the Binary changed behind the same URL): the digest or text differs, so the record supersedes and the facts re-derive. Tested for HTML and for regenerated XML with changed text.
-- **The active record's evidence manifest is missing or fails attestation:** the proof throws, so the record supersedes (today's behavior).
+- **Bytes changed but the resource did not** (the Binary changed behind the same URL): the record supersedes and the facts re-derive. Tested for HTML and for regenerated XML, with and without changed text.
+- **The active record's evidence manifest is missing or fails attestation:** the proof throws, so the record supersedes.
 - **Previously unavailable, now downloaded:** there is no earlier download to compare, so the record supersedes. Tested.
-- **Earlier extraction never finished:** no cache entry exists under the kept identity, so the page extracts and binds to the later read. Tested.
-  - A kept page whose cached proposal exists but whose earlier apply was later held keeps no facts until the document changes.
-  - Before this change, every reimport re-derived it.
-- **A crash between import and enqueue:** the replayed import returns no kept list, so that one job re-derives as today.
-- **Two live records sharing a label:** the structured skip keys on the source note's first evidence label and only counts FHIR source notes. The member's ledger has 725 live source records and none shares a first label with another. A mismatch could only leave a source in the job, which is today's behavior.
+- **Earlier extraction never finished, or its facts are gone:** the dry run finds them missing and the page applies, bound to the kept revision. Tested for documents and structured sources.
+- **Held or overlap-only pages:** these take the ordinary apply every time, as before.
 - **Mixed deploys:**
   - New readers accept old jobs.
-  - Old readers fail closed on a job that carries `keptAttachments`, without changing it. That can only happen during a rollout or a rollback.
+  - Old readers fail closed on a job that carries `keptAttachments`, without changing it.
   - Raw evidence and canonical shapes are unchanged.
 
 ## Expected effect
 
-On the member's 11-29 data:
-- 0 parents superseded and 0 facets retracted, because all 118 documents prove unchanged.
-- Enrichment skips every page with a cached extraction, with no model call and no canonical write.
-
-A real document change re-derives that document only.
+Measured by replaying the member's stored 11-25 retrieval as a later read on a local copy of their vault. See the PR for the counts.
+- The 105 documents with byte-identical files are kept, along with their facts.
+- The 13 regenerated XML summaries re-derive, as before.
+- Structured sources and kept documents whose facts are live finish without an apply.
 
 ## Verification
 
-- `packages/vault-usecases/test/clinical-document-reread.test.ts` runs through the real `importClinicalFhirSnapshot`:
-  - **Same bytes and regenerated XML with the same text:** kept, nothing planned, the job completes with one existing record, and facts are unchanged. These cases fail with the importer change reverted.
-  - **Changed text (HTML and XML):** superseded and rebuilt.
-  - **Newly downloaded:** superseded.
-  - **Unfinished earlier extraction:** kept, and extracts again.
-- `clinical-enrichment-parent.test.ts` now imports through the same proof. Its changed-PDF case still supersedes.
-- The same file covers structured sources: kept and cached means left out of the job with facts unchanged; changed or never extracted means read again. The keep case fails with the filter disabled.
-- Importers 791 and vault-usecases clinical 149 tests pass. Runtime clinical suites pass and the runtime typechecks.
-- Replay of the member's stored 11-25 retrieval as a later read, on a local copy of their vault: 0 superseded, 0 retracted, all 137 downloaded files kept, 0 pages to extract. See the PR for the structured-source count.
+`packages/vault-usecases/test/clinical-document-reread.test.ts`, through the real `importClinicalFhirSnapshot`:
+- **Same bytes:** kept with its revision, nothing planned, and the job finishes without an apply. Facts are unchanged.
+- **Kept, extraction finished only after the reread (worker path):** the page applies and binds to the kept revision.
+- **Changed text, and regenerated XML with or without changed text:** superseded and rebuilt with the new value.
+- **Withdrawn document reread:** not kept, the job holds, and no live facts remain.
+- **Newly downloaded:** superseded.
+- **Structured source:** kept and live finishes without an apply; changed reads again; extraction finished only after the reread applies.
+
+Each new rule was disabled in turn, and its tests failed:
+- the no-op finish
+- the live-facts requirement
+- kept-revision binding
+- the live-record rule
+
+Updated tests:
+- `clinical-enrichment.test.ts` and `clinical-structured-enrichment-flow.test.ts` now expect identical rereads to finish without an apply.
+- The overlap test (same bytes under a second parent) still applies.
+
+Suites:
+- vault-usecases: the clinical suites pass. The one other failure, `experiment-progress-metric-projection`, also fails on origin/main.
+- importers: all tests pass.
+- assistant-runtime: the clinical, checkpoint, workspace-runner, system-recording, system-mailbox, entrypoint and wake suites pass.

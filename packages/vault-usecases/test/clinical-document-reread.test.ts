@@ -8,7 +8,7 @@ import { initializeVault } from "@murphai/core";
 import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { applyClinicalEnrichmentProposals, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment } from "../src/clinical-enrichment.js";
+import { applyClinicalEnrichmentProposals, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
 import { importClinicalFhirSnapshot } from "../src/clinical-records.js";
 
 // A provider that sends no `meta.lastUpdated` dates every resource by the
@@ -46,9 +46,9 @@ function snapshot(vaultRoot: string, retrievalJobId: string, fetchedAt: string, 
   };
 }
 
-async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download) {
+async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
   const content = bundle({
-    resourceType: "DocumentReference", id: "synthetic-document", status: "current", date: documentDate,
+    ...resource, resourceType: "DocumentReference", id: "synthetic-document", status: "current", date: documentDate,
     subject: { reference: "Patient/synthetic-patient" },
     content: [{ attachment: { contentType: download.status === "downloaded" ? download.mediaType : "text/html", url: "Binary/synthetic-document" } }],
   });
@@ -78,20 +78,45 @@ async function retrieveFinding(vaultRoot: string, retrievalJobId: string, fetche
   return { imported, jobId };
 }
 
-// A proposal from a FHIR resource must quote it, including the date it relies on.
-const quotedHeartRate = { status: "complete" as const, records: heartRate.records.map((record) => ({ ...record, excerpt: "Heart rate 70 bpm." })) };
+const outputsFor = (structured: boolean, value = 70) => ({ labs: empty, history: empty, measurements: { status: "complete" as const, records: heartRate.records.map((record) => ({
+  ...record, ...(structured ? { excerpt: `Heart rate ${value} bpm.` } : {}),
+  payload: { ...record.payload, measurements: [{ ...record.payload.measurements[0]!, value }] } })) } });
 
-async function extractAndApply(vaultRoot: string, { jobId }: { jobId: string }) {
+// The cursor's own extraction path: the job hands out the page, the worker saves its proposals.
+async function extractAndApply(vaultRoot: string, { jobId }: { jobId: string }, value = 70) {
   const work = await readNextClinicalEnrichment({ vaultRoot, jobId });
   if (work?.status !== "extract") throw new Error(`Expected an extraction, got ${work?.status}.`);
   await persistClinicalEnrichmentProposals({ vaultRoot, jobId, sourceSha256: work.source.sha256, page: 1, totalPages: 1,
-    outputs: { labs: empty, measurements: work.source.resource ? quotedHeartRate : heartRate, history: empty } });
+    outputs: outputsFor(work.source.resource !== undefined, value) });
   return applyClinicalEnrichmentProposals({ vaultRoot, jobId });
 }
 
+// The hosted worker's path: the planner hands out the page and its proposals land in the cache.
+async function extractThroughPlanner(vaultRoot: string, { jobId }: { jobId: string }, structured = false) {
+  const units = (await planClinicalExtractionUnits({ vaultRoot, limit: 10, countPages: async () => 1 })).filter((unit) => unit.jobId === jobId);
+  expect(units).toHaveLength(1);
+  expect(await saveClinicalExtraction({ vaultRoot, unit: units[0]!, totalPages: 1, outputs: outputsFor(structured) })).toBe("saved");
+}
+
+/** Runs a job's cursor to the end and returns each step it handed out. */
+async function drive(vaultRoot: string, { jobId }: { jobId: string }) {
+  const steps: string[] = [];
+  for (let step = 0; step < 20; step++) {
+    const work = await readNextClinicalEnrichment({ vaultRoot, jobId });
+    steps.push(work?.status ?? "none");
+    if (work?.status === "apply") await applyClinicalEnrichmentProposals({ vaultRoot, jobId });
+    const status = await readClinicalEnrichmentStatus({ vaultRoot, jobId });
+    if (status.status === "complete" || status.status === "blocked") return { steps, status };
+    if (work?.status === "extract" || !work) throw new Error(`Job stopped at ${work?.status}.`);
+  }
+  throw new Error("Job did not finish.");
+}
 const liveFacts = async (vaultRoot: string) =>
-  (await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 }))
-    .map((entity) => ({ id: entity.entityId, version: (entity.attributes.externalRef as { version?: string } | undefined)?.version }));
+  (await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).map((entity) => ({
+    id: entity.entityId,
+    version: (entity.attributes.externalRef as { version?: string } | undefined)?.version,
+    value: (entity.attributes.measurements as { value?: number }[] | undefined)?.[0]?.value,
+  }));
 const countPlanned = async (vaultRoot: string, jobId: string) =>
   (await planClinicalExtractionUnits({ vaultRoot, limit: 10, countPages: async () => 1 })).filter((unit) => unit.jobId === jobId).length;
 
@@ -101,96 +126,114 @@ const html = (body: string): Download => ({ status: "downloaded", mediaType: "te
 const summary = (generated: string, body = "Heart rate 70 bpm."): Download => ({ status: "downloaded", mediaType: "application/xml",
   body: `<?xml version="1.0" encoding="UTF-8"?><ClinicalDocument><id root="${generated}"/><effectiveTime value="${generated.slice(0, 8)}"/><section><text>${body}</text></section></ClinicalDocument>` });
 
+const first = "2026-11-25T06:13:00.000Z";
+const later = "2026-11-29T21:00:00.000Z";
+
 describe("later retrievals of unchanged clinical documents", () => {
-  it.each([
-    { name: "the same bytes", first: html("Heart rate 70 bpm."), later: html("Heart rate 70 bpm.") },
-    { name: "regenerated markup with the same text", first: summary("20261125061300"), later: summary("20261129210000") },
-  ])("keeps the document, its facts and its extraction for $name", async ({ first, later }) => {
+  it("keeps a document with the same bytes and finishes its job without an apply", async () => {
     const vaultRoot = await vault();
-    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", first);
+    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm."));
     expect(initial.imported.canonical).toMatchObject({ createdCount: 1 });
     expect(await extractAndApply(vaultRoot, initial)).toMatchObject({ counts: { created: 1, held: 0 } });
     const facts = await liveFacts(vaultRoot);
-    expect(facts).toEqual([{ id: expect.any(String), version: "2026-11-25T06:13:00.000Z" }]);
+    expect(facts).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
 
-    const reread = await retrieve(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", later);
+    const reread = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
     expect(reread.imported.canonical).toMatchObject({ applied: false, createdCount: 0, supersededCount: 0, retractedCount: 0 });
-    expect(reread.imported.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, sha256: initial.sha256, mediaType: later.status === "downloaded" ? later.mediaType : "" }]);
-    // Nothing to extract and nothing to apply: the kept revision's facts stand.
+    expect(reread.imported.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, revision: first }]);
     expect(await countPlanned(vaultRoot, reread.jobId)).toBe(0);
-    expect(await readNextClinicalEnrichment({ vaultRoot, jobId: reread.jobId })).toMatchObject({ status: "advance" });
-    expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: reread.jobId })).toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0, documents: 1 } });
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).not.toContain("apply");
+    expect(status).toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0, documents: 1 } });
     expect(await liveFacts(vaultRoot)).toEqual(facts);
   });
 
-  it.each([
-    { name: "changed text", later: html("Heart rate 64 bpm.") },
-    { name: "changed text in regenerated markup", later: summary("20261129210000", "Heart rate 64 bpm.") },
-  ])("rebuilds the document's facts from the new bytes for $name", async ({ later }) => {
+  it("applies a kept document whose extraction only finishes after the later read", async () => {
     const vaultRoot = await vault();
-    const first = later.status === "downloaded" && later.mediaType === "application/xml" ? summary("20261125061300") : html("Heart rate 70 bpm.");
-    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", first);
-    await extractAndApply(vaultRoot, initial);
-    const changed = await retrieve(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", later);
+    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm."));
+    const reread = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
+    expect(reread.imported.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, revision: first }]);
+    await extractThroughPlanner(vaultRoot, reread);
+    // The new cache entry is not proof the facts exist: the page still applies.
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).toContain("apply");
+    expect(status).toMatchObject({ counts: { created: 1, held: 0 } });
+    // The facts bind to the revision the parent kept, as the earlier read's would.
+    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
+    expect((await drive(vaultRoot, initial)).status).toMatchObject({ counts: { created: 0, existing: 1 } });
+  });
+
+  it.each([
+    { name: "changed text", before: html("Heart rate 70 bpm."), after: html("Heart rate 64 bpm.") },
+    { name: "regenerated markup with the same text", before: summary("20261125061300"), after: summary("20261129210000") },
+    { name: "regenerated markup with changed text", before: summary("20261125061300"), after: summary("20261129210000", "Heart rate 64 bpm.") },
+  ])("rebuilds the document's facts from the new bytes for $name", async ({ before, after }) => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, before));
+    const changed = await retrieve(vaultRoot, "synthetic-retrieval-2", later, after);
     expect(changed.imported.canonical).toMatchObject({ supersededCount: 1, retractedCount: 1 });
     expect(changed.imported.keptDocumentAttachments).toEqual([]);
     expect(await liveFacts(vaultRoot)).toEqual([]);
-    expect(await extractAndApply(vaultRoot, changed)).toMatchObject({ counts: { created: 1 } });
-    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: "2026-11-29T21:00:00.000Z" }]);
+    expect(await extractAndApply(vaultRoot, changed, 64)).toMatchObject({ counts: { created: 1 } });
+    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: later, value: 64 }]);
+  });
+
+  it("does not keep a withdrawn document", async () => {
+    const vaultRoot = await vault();
+    // An unsupported modifier withdraws the source; facts must not bind to the old tombstone.
+    const withdrawn = { modifierExtension: [{ url: "https://ehr.example.test/unsupported-modifier", valueBoolean: true }] };
+    await extractAndApply(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm.")));
+    expect((await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."), withdrawn)).imported.canonical).toMatchObject({ retractedCount: 2 });
+    expect(await liveFacts(vaultRoot)).toEqual([]);
+    const again = await retrieve(vaultRoot, "synthetic-retrieval-3", "2026-12-01T21:00:00.000Z", html("Heart rate 70 bpm."), withdrawn);
+    expect(again.imported.keptDocumentAttachments).toEqual([]);
+    expect((await drive(vaultRoot, again)).status).toMatchObject({ status: "blocked", counts: { created: 0, held: 1 } });
+    expect(await liveFacts(vaultRoot)).toEqual([]);
   });
 
   it("derives a document whose earlier download failed once it downloads", async () => {
     const vaultRoot = await vault();
-    await retrieve(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", { status: "unavailable" });
-    const downloaded = await retrieve(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", html("Heart rate 70 bpm."));
+    await retrieve(vaultRoot, "synthetic-retrieval-1", first, { status: "unavailable" });
+    const downloaded = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
     expect(downloaded.imported.canonical).toMatchObject({ supersededCount: 1 });
     expect(await extractAndApply(vaultRoot, downloaded)).toMatchObject({ counts: { created: 1 } });
-  });
-
-  it("keeps the document but extracts again when its earlier extraction never finished", async () => {
-    const vaultRoot = await vault();
-    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", html("Heart rate 70 bpm."));
-    expect(await readNextClinicalEnrichment({ vaultRoot, jobId: initial.jobId })).toMatchObject({ status: "extract" });
-    const reread = await retrieve(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", html("Heart rate 70 bpm."));
-    expect(reread.imported.canonical).toMatchObject({ supersededCount: 0, retractedCount: 0 });
-    expect(reread.imported.keptDocumentAttachments).toHaveLength(1);
-    expect(await countPlanned(vaultRoot, reread.jobId)).toBe(1);
-    expect(await extractAndApply(vaultRoot, reread)).toMatchObject({ counts: { created: 1 } });
-    // The new facts bind to the later read, which core accepts beside the kept parent.
-    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: "2026-11-29T21:00:00.000Z" }]);
   });
 });
 
 describe("later retrievals of unchanged structured sources", () => {
-  it("leaves a kept source out of the job once its extraction is cached", async () => {
+  it("finishes a kept source without an apply while its facts are live", async () => {
     const vaultRoot = await vault();
-    const initial = await retrieveFinding(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", "Heart rate 70 bpm.");
-    expect(initial.imported.structuredEnrichmentSources).toHaveLength(1);
+    const initial = await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm.");
     expect(await extractAndApply(vaultRoot, initial)).toMatchObject({ counts: { created: 1, held: 0 } });
     const facts = await liveFacts(vaultRoot);
-    expect(facts).toHaveLength(1);
+    expect(facts).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
 
-    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", "Heart rate 70 bpm.");
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", later, "Heart rate 70 bpm.");
     expect(reread.imported.canonical).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
-    expect(reread.imported.structuredEnrichmentSources).toEqual([]);
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).not.toContain("apply");
+    expect(status).toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0 } });
     expect(await liveFacts(vaultRoot)).toEqual(facts);
   });
 
   it("reads a changed source again", async () => {
     const vaultRoot = await vault();
-    await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", "Heart rate 70 bpm."));
-    const changed = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", "Heart rate 64 bpm.");
+    await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm."));
+    const changed = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", later, "Heart rate 64 bpm.");
     expect(changed.imported.canonical).toMatchObject({ supersededCount: 1 });
-    expect(changed.imported.structuredEnrichmentSources).toHaveLength(1);
+    expect(await extractAndApply(vaultRoot, changed, 64)).toMatchObject({ counts: { created: 1 } });
+    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: later, value: 64 }]);
   });
 
-  it("reads a kept source again when its earlier extraction never finished", async () => {
+  it("applies a kept source whose extraction only finishes after the later read", async () => {
     const vaultRoot = await vault();
-    const initial = await retrieveFinding(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", "Heart rate 70 bpm.");
-    expect(await readNextClinicalEnrichment({ vaultRoot, jobId: initial.jobId })).toMatchObject({ status: "extract" });
-    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", "Heart rate 70 bpm.");
+    await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm.");
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", later, "Heart rate 70 bpm.");
     expect(reread.imported.canonical).toMatchObject({ supersededCount: 0 });
-    expect(reread.imported.structuredEnrichmentSources).toHaveLength(1);
-    expect(await extractAndApply(vaultRoot, reread)).toMatchObject({ counts: { created: 1 } });
+    await extractThroughPlanner(vaultRoot, reread, true);
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).toContain("apply");
+    expect(status).toMatchObject({ counts: { created: 1, held: 0 } });
+    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
   });
 });
