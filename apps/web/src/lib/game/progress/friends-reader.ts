@@ -15,7 +15,7 @@ import { friendCohortIds, readFriendCohort } from "./friend-cohort";
 import { friendMeasure, readFriendGameSeries, type FriendGameSeries } from "./friend-games";
 import { readFriendHealthSeries } from "./friend-health";
 import { readFriendRooms, shareWithFriends, type FriendRoom } from "./friend-sharing";
-import { friendChallenge, friendDaily, friendPasses, friendRangeStart, friendsView, type FriendSeries } from "./friends";
+import { friendChallenge, friendDaily, friendPasses, friendSeriesPeriod, friendsView, type FriendSeries } from "./friends";
 import { settleAwards } from "./awards";
 import type { Candidate } from "./registry";
 import { scheduleInference } from "./series";
@@ -81,7 +81,7 @@ export async function readProgressFriends(auth: HostedNativeMemberAuth, query: F
 
 function exerciseScope(people: FriendSeries[], query: FriendsQuery, today: string, health: boolean) {
   const players = !health && query.with ? people.filter(person => person.me || person.memberId === query.with) : people;
-  const period = !health && query.range !== "all" ? { from: friendRangeStart(query.range, today), to: today } : null;
+  const period = !health && query.range !== "all" ? friendSeriesPeriod(query, today) : null;
   return { players, period };
 }
 

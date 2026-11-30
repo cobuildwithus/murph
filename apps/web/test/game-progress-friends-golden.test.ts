@@ -20,6 +20,6 @@ it.each(readdirSync(directory).filter(name => name.startsWith("friends-")))("ren
   const pill = expected.pills.find(pill => pill.id === expected.pill)!;
   expect(friendsView({ units: "us", people, measure: { ...pill, noun: pill.label.toLowerCase(),
     format: pill.id.endsWith(".seconds") || pill.id === "sleep" ? "duration" : "count" },
-  pills: expected.pills, query: { measure: pill.id, range: expected.range }, today,
+  pills: expected.pills, query: { measure: pill.id, range: expected.range, back: expected.back }, today,
   shareAudience: expected.shareAudience, departureNotice: expected.departureNotice, challenge: expected.challenge })).toEqual(expected);
 });

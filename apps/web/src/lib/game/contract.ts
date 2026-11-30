@@ -119,6 +119,8 @@ export interface SetProfileBody {
   cover?: null;
   /** Omitted keeps membership; joining again preserves the original join time. */
   everyoneJoined?: boolean;
+  /** Omitted keeps it; false joins Everyone with name only, no photo on its boards. */
+  everyonePhoto?: boolean;
   /** Whole list; omitted keeps it, [] clears it. */
   notForMe?: string[];
   firstName?: string;
