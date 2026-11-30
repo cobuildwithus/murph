@@ -89,6 +89,14 @@ export function projectYouInputs(
     asOf,
     timeZone,
   );
+  const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
+  const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
+    const { assertedOn, verificationStatus } = row.attributes;
+    const date = day(assertedOn);
+    const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
+    if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name || !exclusions.includes(name)) return [];
+    return [{ date, conditions: [name] }];
+  });
   const pressureRows = pressureKeys.flatMap((metricKey) =>
     client.metrics.list({ metricKey, from, to: asOf }),
   );
@@ -129,7 +137,7 @@ export function projectYouInputs(
     workouts: [...sessions, ...training],
     sleep_sessions,
     meals,
-    checkins: assessments.checkins,
+    checkins: [...assessments.checkins, ...conditions],
     fitness_tests: assessments.tests,
   });
   const availability = inputAvailability(evidence, asOf, markers);

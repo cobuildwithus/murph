@@ -485,10 +485,7 @@ function projectEntityAttributes(
 }
 
 function projectSafeAttributes(entity: CanonicalEntity): Record<string, unknown> {
-  const source = entity.frontmatter ?? entity.attributes;
-  const allowed: Record<string, unknown> = {};
-
-  for (const key of [
+  return projectSafeAttributeKeys(entity, [
     "analysisPlan",
     "assistantSupport",
     "baselineEnd",
@@ -512,13 +509,8 @@ function projectSafeAttributes(entity: CanonicalEntity): Record<string, unknown>
     "summary",
     "unit",
     "value",
-  ]) {
-    if (source[key] !== undefined && isBrowserSafeJson(source[key])) {
-      allowed[key] = cloneJson(source[key]);
-    }
-  }
-
-  return allowed;
+    ...(entity.family === "condition" ? ["assertedOn", "verificationStatus"] : []),
+  ]);
 }
 
 function projectSafeEventAttributes(

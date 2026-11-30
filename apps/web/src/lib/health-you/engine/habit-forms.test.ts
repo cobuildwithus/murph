@@ -3,7 +3,7 @@ import { habitQuestionsV1, oneOffAnswerSchema } from "@murphai/contracts";
 import { expect, it } from "vitest";
 import { adapt } from "./feeds";
 import { score } from "./index";
-import { lookup, model, type Observation, type Scalar } from "./model";
+import { lookup, model, offset, type Observation, type Scalar } from "./model";
 
 type Outcome = [Scalar | null, number | null, number | null];
 const forms: {
@@ -18,6 +18,22 @@ const profile = { age: 66, sex: "female", joined: date };
 
 it("checks the complete historical vocabulary", () => {
   expect(new Set(forms.legacy.map(({ key, label }) => JSON.stringify([key, label]))).size).toBe(161);
+});
+
+it("limits the core diagnosis to 3,650 days while keeping the separate disease-free history", () => {
+  const at = "2025-02-14";
+  const member = { age: 55, sex: "female", joined: at };
+  const disease = (date: string) => ({ date, serious_disease: true });
+  const old = score(adapt({ ...member, checkins: [disease("2013-01-03")] }), at)!;
+  expect(old.value).toBe(55.0);
+  expect(old.rows.disease).toBeUndefined();
+  const withOil = (date: string) => score(adapt({
+    ...member, checkins: [disease(date), { ...form("olive_oil", "Half a tablespoon", at), free_of_cvd_and_cancer: true }],
+  }), at)!.rows;
+  expect(withOil(offset(at, -3650)).disease?.value).toBe(1);
+  const outside = withOil(offset(at, -3651));
+  expect(outside.disease).toBeUndefined();
+  expect(outside.olive_oil).toBeUndefined();
 });
 
 it.each(forms.legacy)("replays $key / $label through the action and scoring boundaries", ({ key, label, code, outcomes }) => {

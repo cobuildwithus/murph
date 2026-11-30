@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as corePort from "@murphai/core";
 import { importDeviceProviderSnapshot } from "@murphai/importers";
-import { initializeVault, saveMemberCheckIn } from "@murphai/core";
+import { initializeVault, saveMemberCheckIn, upsertCondition } from "@murphai/core";
 import { readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
 import { buildMetricProjection, readVault } from "@murphai/query";
 import { describe, expect, it } from "vitest";
@@ -1064,6 +1064,9 @@ describe("private age views", () => {
     input.hasHabitQuestions = true;
     expect(dailyQuestions(input, {}).questions.map(q => q.key)).toEqual(["usual_pace"]);
     input.evidence.checkins = [{ date: offset(today, -1), answerKey: "usual_pace" }];
+    input.answers = new Map([["usual_pace", { value: "Average", expired: true }]]);
+    expect(dailyQuestions(input, {}).questions.map(q => q.key)).toEqual(["usual_pace"]);
+    input.answers = new Map([["usual_pace", { value: "Average", expired: false }]]);
     expect(dailyQuestions(input, {}).questions.map(q => q.key)).toEqual(["coffee_cups"]);
     input.evidence.checkins.push({ date: today, reported_at: today, answerKey: "coffee_cups" });
     expect(dailyQuestions(input, {}).questions).toEqual([]);
@@ -1076,13 +1079,15 @@ describe("private age views", () => {
     const offered = (sex: string) => {
       input.evidence.profile = { ...input.evidence.profile, sex };
       input.evidence.checkins = [];
+      const answers = new Map<string, { value: string; expired: boolean }>();
+      input.answers = answers;
       const keys = new Set<string>();
       for (let i = 0; i < 35; i++) {
         const question = dailyQuestions(input, {}).questions[0];
         if (!question) return keys;
         expect(keys.has(question.key)).toBe(false);
         keys.add(question.key);
-        input.evidence.checkins.push({ date: offset(today, -1), answerKey: question.key });
+        answers.set(question.key, { value: question.options[0].value, expired: false });
       }
       throw new Error("Question sequence did not finish");
     };
@@ -1213,7 +1218,49 @@ describe("private age views", () => {
     view = buildViews(input);
     expect(view.fitness.hero).toMatchObject({ value: "37", unit: "active min in 7 days" });
     expect(view.fitness.tiles).toContainEqual({ label: "Cardio fitness", value: "44 VO2 max" });
-    expect(buildViews(read({ ...replica(), metricRows: [] })).fitness.tiles).toEqual([]);
+    const empty = buildViews(read({ ...replica(), metricRows: [] }));
+    expect(empty.fitness.tiles).toEqual([]);
+    expect(empty.fitness.hero.value).toBe("No data");
+    expect(empty.sleep.hero.value).toBe("No data");
+  });
+  it("projects dated confirmed vault conditions into disease-free habit eligibility", async () => {
+    const vaultRoot = await mkdtemp(join(tmpdir(), "synthetic-condition-"));
+    try {
+      const at = "2032-07-01";
+      const instant = new Date(at + "T15:00:00Z");
+      await initializeVault({ vaultRoot, timezone: "UTC", createdAt: "2030-01-01T00:00:00Z" });
+      for (const answer of [
+        { key: "seriousDisease", value: "no" }, { key: "olive_oil", value: "Half a tablespoon" },
+      ] as const)
+        await saveMemberCheckIn(vaultRoot, { kind: "assessment.respond", version: 1,
+          response: { instrument: "you-answer", instrumentVersion: 1, answer },
+        }, { actionId: randomUUID(), requestedAt: instant.toISOString() });
+      for (const record of [
+        { title: "Angina", assertedOn: "2013-01-03", verificationStatus: "provisional" },
+        { title: "Stroke", verificationStatus: "confirmed" },
+        { title: "Heart failure", assertedOn: "2032-07-02", verificationStatus: "confirmed" },
+        { title: "Family history of angina", assertedOn: at, verificationStatus: "confirmed" },
+        { title: "Cancer", assertedOn: at, verificationStatus: "refuted" },
+      ] as const) await upsertCondition({ vaultRoot, ...record });
+      const publishedScore = async () => {
+        const publication = await createBrowserVaultReplica({
+          ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: instant.toISOString(),
+          demographics: { ...replica().demographics!, biologicalSex: "female", birthYear: 1967 },
+          sourceBundleHash: "a".repeat(64),
+        });
+        return score(read(publication, instant).evidence, at)!;
+      };
+      const before = await publishedScore();
+      expect(before.rows.olive_oil.years).toBeCloseTo(-0.3601394023335184, 10);
+      expect(before.value).toBe(63.1);
+      await upsertCondition({ vaultRoot, slug: "angina", title: "Angina", assertedOn: "2013-01-03", verificationStatus: "confirmed" });
+      const after = await publishedScore();
+      expect(after.rows.olive_oil).toBeUndefined();
+      expect(after.rows.disease.value).toBe(0);
+      expect(after.value).toBe(63.4);
+    } finally {
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
   });
   it("uses the watch estimate and the released disease history when scoring recorded habits", () => {
     const r = replica();

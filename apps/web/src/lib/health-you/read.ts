@@ -32,10 +32,11 @@ import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
+// 15: question hints and corrected diagnosis, eligibility and display values.
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 14;
+export const YOU_SCHEMA_VERSION = 15;
 type ReadKind = "you" | "age" | "week" | "sleep" | "fitness" | "lifestyle" | "blood" | "marker";
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;

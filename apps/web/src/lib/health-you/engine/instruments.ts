@@ -1,4 +1,5 @@
 import {
+  ambiguousBirthYear,
   between,
   calendarAge,
   day,
@@ -366,6 +367,8 @@ function resolveExclusiveStudies(terms: Terms, groups: Map<string, Group>, reaso
 }
 
 function studyExclusion(
+  key: string,
+  at: string,
   fraction: number,
   disease: boolean | null,
   s: EvidenceFactor,
@@ -375,7 +378,8 @@ function studyExclusion(
 ) {
   let reason = "";
   if (fraction === 0) reason = "An existing factor owns the comparison.";
-  else if (age < s.ages[0] || age >= s.ages[1] + 1) reason = "Outside the research age window.";
+  else if (age < s.ages[0] || age >= s.ages[1] + 1 || (habitSpec(key) && ambiguousBirthYear(data.profile, at, s.ages[0])))
+    reason = "Outside the research age window.";
   else if ("sexes" in s && !s.sexes.some((sex) => sex === String(data.profile.sex).toLowerCase()))
     reason = "The study did not show a clear comparison in this group.";
   else if (
@@ -453,7 +457,7 @@ export function studyFactors(
       continue;
     }
     const fraction = ownerFraction(k, s, rows);
-    const reason = studyExclusion(fraction, disease, s, data, rows, age);
+    const reason = studyExclusion(k, at, fraction, disease, s, data, rows, age);
     if (reason) {
       reasons[k] = reason;
       continue;

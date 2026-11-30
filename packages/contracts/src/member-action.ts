@@ -578,6 +578,18 @@ export const foodWeekAnswersSchema = z.array(foodAnswer).min(1).max(15).refine(r
     }
   }
 });
+export const healthYouQuestionSchema = z.object({
+  key: z.string(),
+  text: z.string(),
+  hint: z.string().optional(),
+  inputKind: z.enum(["options", "date", "number"]).optional(),
+  precision: z.literal("month").optional(),
+  unit: z.string().optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  options: z.array(z.object({ value: z.string(), label: z.string() })),
+});
+
 // BEGIN generated version-one habit questions
 export const habitQuestionsV1 = {
   "racquet_sport": {

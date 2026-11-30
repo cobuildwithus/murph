@@ -3,7 +3,7 @@ import { lookup, model } from "./model";
 
 type Codes = Readonly<Record<string, string | number | null>>;
 type Attests = Readonly<Record<string, boolean>>;
-type Habit = {
+export type Habit = {
   question: string;
   options: Codes;
   legacy?: Codes;

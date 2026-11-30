@@ -84,6 +84,10 @@ export function hasKnownCardiovascularDisease(profile: Observation) {
 export const model = aggregate;
 export const MODEL_VERSION = aggregate.version;
 export const YEAR = 365.2425;
+export function ambiguousBirthYear(profile: Observation, at: string, floor = 20) {
+  const turns = Number(at.slice(0, 4)) - Number(profile.birth_year);
+  return profile.approximate_birth_date === true && (turns === floor || turns === 80);
+}
 export const coef: Record<string, number> = model.coef;
 export const fields: Record<string, typeof model.fields.sleep> = model.fields;
 export const refs: Record<string, { sd: number; ref: Record<Sex, ({ mu: number; q: number[] } | null)[]> }> =
@@ -171,10 +175,13 @@ export function dated(data: MemberEvidence, k: Family, at: string, days: number)
 export function unique<T>(values: T[]) {
   return values.length && values.every((v) => v === values[0]) ? values[0] : null;
 }
+export function latestDayRows(rows: Observation[]) {
+  const last = rows.reduce((d, r) => (rowDay(r) > d ? rowDay(r) : d), "");
+  return rows.filter(r => rowDay(r) === last);
+}
 export function pick(rows: Observation[], field: string) {
   const matching = rows.filter((r) => r[field] != null);
-  const last = matching.reduce((d, r) => (rowDay(r) > d ? rowDay(r) : d), "");
-  return unique(matching.filter((r) => rowDay(r) === last).map((r) => r[field]));
+  return unique(latestDayRows(matching).map((r) => r[field]));
 }
 export function interp(x: number, knots: number[], values: number[]) {
   const i = knots.findIndex((k) => k >= x);

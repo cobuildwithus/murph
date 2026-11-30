@@ -147,7 +147,8 @@
         },
         {
           "key": "home_stairs",
-          "text": "How many flights of stairs do you climb at home on a usual day? Think of the past four weeks. One flight is 10 steps.",
+          "text": "How many flights of stairs do you climb at home on a usual day?",
+          "hint": "Think of the past four weeks. One flight is 10 steps.",
           "inputKind": "options",
           "options": [
             {
@@ -197,7 +198,8 @@
         },
         {
           "key": "exercise_last_week",
-          "text": "Did you exercise last week? Count walks for exercise or fun and any moderate or hard activity.",
+          "text": "Did you exercise last week?",
+          "hint": "Count walks for exercise or fun and any moderate or hard activity.",
           "inputKind": "options",
           "options": [
             {
@@ -444,7 +446,8 @@
         },
         {
           "key": "olive_oil",
-          "text": "How much olive oil do you use most days? Include oil used in cooking.",
+          "text": "How much olive oil do you use most days?",
+          "hint": "Include oil used in cooking.",
           "inputKind": "options",
           "options": [
             {
@@ -494,7 +497,8 @@
         },
         {
           "key": "fruit_juice",
-          "text": "How much pure fruit juice do you drink? A small glass holds 6 fl oz. A large glass holds 12 fl oz.",
+          "text": "How much pure fruit juice do you drink?",
+          "hint": "A small glass holds 6 fl oz. A large glass holds 12 fl oz.",
           "inputKind": "options",
           "options": [
             {
@@ -523,7 +527,8 @@
         },
         {
           "key": "menopause",
-          "text": "Have your periods stopped for good? Choose yes if you have gone through menopause, naturally or after surgery.",
+          "text": "Have your periods stopped for good?",
+          "hint": "Choose yes if you have gone through menopause, naturally or after surgery.",
           "inputKind": "options",
           "options": [
             {
@@ -709,7 +714,8 @@
         },
         {
           "key": "visit_frequency",
-          "text": "How often do you see friends or family in person? Count visits you make and visits to you.",
+          "text": "How often do you see friends or family in person?",
+          "hint": "Count visits you make and visits to you.",
           "inputKind": "options",
           "options": [
             {
@@ -776,7 +782,8 @@
         },
         {
           "key": "volunteer_hours",
-          "text": "Over the past year, how much time did you volunteer in a typical week? Count unpaid time for a charity, school, health group or faith group. Use your yearly total if you are near a cutoff.",
+          "text": "Over the past year, how much time did you volunteer in a typical week?",
+          "hint": "Count unpaid time for a charity, school, health group or faith group. Use your yearly total if you are near a cutoff.",
           "inputKind": "options",
           "options": [
             {
@@ -889,7 +896,8 @@
       "questions": [
         {
           "key": "widespread_pain",
-          "text": "Where have you had pain for more than three months? Count pain that got in the way of your usual activities in the past month.",
+          "text": "Where have you had pain for more than three months?",
+          "hint": "Count pain that got in the way of your usual activities in the past month.",
           "inputKind": "options",
           "options": [
             {

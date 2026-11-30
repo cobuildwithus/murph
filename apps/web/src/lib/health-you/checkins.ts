@@ -93,6 +93,7 @@ function projectAnswerHistory(answers: DatedAnswer[], asOf: string, checkins: Ob
       reported_at: reported,
       superseded_on: until,
       answerKey: answer.key,
+      ...(answer.key === "seriousDisease" && { answerInstant: entry.instant }),
       source: "member-assessment",
       ...modelAnswer(answer),
     });
