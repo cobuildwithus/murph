@@ -20,6 +20,7 @@ describe("provider display cleanup", () => {
     expect(cleanProviderName("MT HOLLY SE CLINIC")).toBe("Mt Holly SE Clinic");
     expect(cleanProviderName("LYNN VALLEY 2ND STREET CLINIC")).toBe("Lynn Valley 2nd Street Clinic");
     expect(cleanProviderName("ava lane family medicine")).toBe("Ava Lane Family Medicine");
+    expect(cleanProviderName("SAN JOSÉ PEÑA CLINIC")).toBe("San José Peña Clinic");
   });
 
   it("leaves a practice's own mixed case and single-word brands alone but tidies spacing and punctuation", () => {
@@ -54,13 +55,20 @@ describe("provider display cleanup", () => {
     expect(isCodeLikeName("Do Not Use - Old Clinic")).toBe(true);
     expect(isCodeLikeName("Riverside Clinic")).toBe(false);
     expect(isBarePlaceName("Main Office")).toBe(true);
-    expect(isBarePlaceName("Riverside")).toBe(true);
-    expect(isBarePlaceName("Riverside Clinic")).toBe(false);
+    expect(isBarePlaceName("North Cardiology")).toBe(true);
+    // A city counts only when the practice lists it; another single word may be the practice's own brand.
+    expect(isBarePlaceName("Riverside Office", ["RIVERSIDE"])).toBe(true);
+    expect(isBarePlaceName("Riverside")).toBe(false);
+    expect(isBarePlaceName("Zenwell")).toBe(false);
+    expect(isBarePlaceName("Riverside Clinic", ["Riverside"])).toBe(false);
   });
 
   it("gives code-like and bare names on one portal a real practice name", () => {
-    expect(practiceDisplayNames(["Quill Heart Center", "QHC_Riverside", "Riverside", "Quill Heart Center Hospital"]))
+    expect(practiceDisplayNames(["Quill Heart Center", "QHC_Riverside", "Riverside", "Quill Heart Center Hospital"], [[], [], ["Riverside"], []]))
       .toEqual(["Quill Heart Center", "Quill Heart Center", "Quill Heart Center", "Quill Heart Center Hospital"]);
+    // A one-word name that is not a label keeps its own name rather than a sibling's.
+    expect(practiceDisplayNames(["Sunfield Pediatric Group", "Zenwell", "Billing"]))
+      .toEqual(["Sunfield Pediatric Group", "Zenwell", "Sunfield Pediatric Group"]);
     // A code-like spelling of a sibling takes the sibling's clean name.
     expect(practiceDisplayNames(["LARK FAMILY CARE", "Lark_Family_Care", "Main Office"]))
       .toEqual(["Lark Family Care", "Lark Family Care", "Lark Family Care"]);

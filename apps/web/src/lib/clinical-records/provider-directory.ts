@@ -138,12 +138,13 @@ export function searchClinicalProviderDirectorySnapshot(
   const scored: { entry: ClinicalProviderDirectoryEntry }[] = [];
   const results: ClinicalProviderSearchResult[] = [];
   const byBase = new Map<string, ClinicalProviderSearchResult>();
-  const shown = new Set<string>();
   const tieRank = input.tieRank ?? facilityCountRank;
+  // A grouped search drops duplicate rows after choosing each portal's brand, so it gathers spares first.
+  const gather = MAX_PROVIDER_RESULTS * (input.grouped ? 2 : 1);
   for (const [score, tierEntries] of scoreTiers(entries, { city, query, state })) {
     // Distance orders brands within a relevance tier. After the results fill,
     // only a returned portal's later siblings still need it, for portal selection.
-    const settled = results.length === MAX_PROVIDER_RESULTS;
+    const settled = results.length === gather;
     const tier = tierEntries.map(entry => {
       const needed = origin && (!hasText || score > 0)
         && (!settled || (portalSiblingsMatter && byBase.has(entry.fhirBaseUrl)));
@@ -157,33 +158,49 @@ export function searchClinicalProviderDirectorySnapshot(
       if (origin && !hasText && !candidate.ranked?.length) continue;
       if (input.grouped && byBase.has(entry.fhirBaseUrl)) continue;
       const ranked = (candidate.ranked ?? rankFacilities({ city, entry, query, state }, null)).slice(0, 8);
-      if (shownBefore(shown, entry.brandName, ranked, input.grouped)) continue;
       const result = toResult(entry, ranked, input);
       results.push(result);
       byBase.set(entry.fhirBaseUrl, result);
-      if (results.length === MAX_PROVIDER_RESULTS) break;
+      if (results.length === gather) break;
     }
   }
   if (input.grouped) {
     if (input.accessRank) selectPortalBrands(scored, byBase, input.accessRank);
     addSharedPlaces(entries, byBase);
   }
-  return { directoryVersion: directory.version, providers: results.map(readableNames) };
+  return { directoryVersion: directory.version, providers: shownRows(results, input.grouped) };
+}
+
+function shownRows(results: readonly ClinicalProviderSearchResult[], grouped?: boolean) {
+  const readable = results.map(readableNames);
+  return (grouped ? distinctRows(readable) : readable).slice(0, MAX_PROVIDER_RESULTS);
 }
 
 function facilityCountRank(entry: ClinicalProviderDirectoryEntry): NearbyRank {
   return [0, entry.facilities.length];
 }
 
-// Two portals can publish one practice at one address. A grouped search shows it once.
-function shownBefore(shown: Set<string>, brandName: string, ranked: readonly { facility: ClinicalProviderFacility }[], grouped?: boolean) {
-  const facility = ranked[0]?.facility;
-  const street = cleanStreetLines(facility?.street);
-  if (!grouped || !facility || !street.length) return false;
-  const key = directoryDisplayKey(cleanProviderName(brandName), ...street, cleanPlaceText(facility.city), cleanStateCode(facility.state));
-  if (shown.has(key)) return true;
-  shown.add(key);
-  return false;
+// Two Epic or Oracle portals can publish one brand at one address; a grouped search shows the first.
+// athenahealth practices are compared in their own search, which knows each portal's brand.
+function distinctRows(results: readonly ClinicalProviderSearchResult[]) {
+  const seen = new Set<string>();
+  return results.filter(({ brandName, matchedFacility: place, sourceSystem }) => {
+    if (sourceSystem === "athena-fhir" || !place?.street?.length) return true;
+    const key = directoryDisplayKey(sourceSystem, brandName, place.street.join(" "), place.city, place.state);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Cleanup can add a separator or split a line, so every field is held to the length readers accept.
+function fit<T extends string | null>(text: T, max: number): T {
+  return (text && text.length > max ? text.slice(0, max).trimEnd() : text) as T;
+}
+
+function streetLines(lines: readonly string[]) {
+  const kept = lines.length > 4 ? [...lines.slice(0, 3), lines.slice(3).join(", ")] : lines;
+  return kept.map(line => fit(line, 180));
 }
 
 function toResult(
@@ -200,8 +217,9 @@ function toResult(
 }
 
 function readableNames(result: ClinicalProviderSearchResult): ClinicalProviderSearchResult {
-  const sharedPlaces = result.sharedPlaces && [...new Set(result.sharedPlaces.map(cleanProviderName))];
-  return { ...result, brandName: cleanProviderName(result.brandName), ...(sharedPlaces ? { sharedPlaces } : {}) };
+  const readable = (name: string) => fit(cleanProviderName(name), 160) || name;
+  const sharedPlaces = result.sharedPlaces && [...new Set(result.sharedPlaces.map(readable))];
+  return { ...result, brandName: readable(result.brandName), ...(sharedPlaces ? { sharedPlaces } : {}) };
 }
 
 // Highest relevance first, keeping directory order within each tier.
@@ -251,13 +269,14 @@ function addSharedPlaces(
 }
 
 function publicFacility({ city, name, postalCode, state }: ClinicalProviderFacility): ClinicalProviderFacilityContract {
-  return { city: cleanPlaceText(city), name: name && cleanProviderName(name), postalCode, state: cleanStateCode(state) };
+  return { city: fit(cleanPlaceText(city), 120), name: name && (fit(cleanProviderName(name), 180) || name), postalCode,
+    state: fit(cleanStateCode(state), 80) };
 }
 
 function matchedPlace(best: { facility: ClinicalProviderFacility; miles: number } | undefined, includeDistance?: boolean) {
   if (!best) return null;
   const { facility, miles } = best;
-  const street = cleanStreetLines(facility.street);
+  const street = streetLines(cleanStreetLines(facility.street));
   return {
     ...publicFacility(facility),
     ...(street.length ? { street } : {}),

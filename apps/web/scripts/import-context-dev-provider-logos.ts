@@ -8,6 +8,7 @@
 // responses under .runtime/cache/context-dev-brands (local), so a rerun only
 // pays for names it has not checked. --dry-run prints the plan and spends nothing.
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -53,8 +54,9 @@ type Provenance = {
   logos: Record<string, { name: string; domain: string; source: string; method: string }>;
 };
 // A name without a word of its own ("Lakeside Family Medicine") or of one word ("Baylor") must match the
-// brand's city, not just its state: several organizations in one state can share it.
-type Place = { id: string; name: string; states: Set<string>; cities: Set<string>; weight: number; stem?: string; cityOnly?: boolean };
+// brand's city, not just its state: several organizations in one state can share it. cityStates holds
+// "city|ST" keys, so a city counts only in its own state.
+type Place = { id: string; name: string; states: Set<string>; cityStates: Set<string>; weight: number; stem?: string; cityOnly?: boolean };
 type Candidate = { key: string; name: string; group: number; weight: number; hint?: string; places: Place[] };
 
 function tokens(text: string) {
@@ -117,10 +119,19 @@ export function chooseLogos(logos: readonly { url?: string; type?: string; mode?
 }
 
 /** The facts behind an accepted logo must place the brand where the directory places the practice. */
-export function brandServesPlace(brand: Pick<BrandFacts, "state" | "city" | "portal">, place: Pick<Place, "states" | "cities" | "cityOnly">): boolean {
+export function brandServesPlace(brand: Pick<BrandFacts, "state" | "city" | "portal">, place: Pick<Place, "states" | "cityStates" | "cityOnly">): boolean {
   if (brand.portal) return true;
-  const city = Boolean(brand.city && place.cities.has(directoryDisplayKey(brand.city)));
+  const key = brand.city ? directoryDisplayKey(brand.city) : "";
+  // Many states have a Springfield: when both sides give a state, the city must be in it.
+  const city = Boolean(key) && [...place.cityStates].some(pair => {
+    const [placeCity, placeState] = pair.split("|");
+    return placeCity === key && (!brand.state || !placeState || placeState === brand.state);
+  });
   return place.cityOnly ? city : city || Boolean(brand.state && place.states.has(brand.state));
+}
+
+function cityState(city: string | null | undefined, state: string | null | undefined) {
+  return `${directoryDisplayKey(city)}|${state?.toUpperCase() ?? ""}`;
 }
 
 function domainRoot(host: string) {
@@ -128,8 +139,14 @@ function domainRoot(host: string) {
   return parts.slice(parts.at(-2) === "co" || parts.at(-1) === "us" ? -3 : -2).join(".");
 }
 
+/** A file this run writes: missing on the first run. A required input is read with readRequired. */
 async function readJson<T>(file: string, fallback: T): Promise<T> {
-  return readFile(file, "utf8").then(text => JSON.parse(text) as T).catch(() => fallback);
+  if (!existsSync(file)) return fallback;
+  return JSON.parse(await readFile(file, "utf8")) as T;
+}
+
+async function readRequired<T>(file: string): Promise<T> {
+  return JSON.parse(await readFile(file, "utf8")) as T;
 }
 
 function sorted<T>(value: Record<string, T>) {
@@ -175,22 +192,39 @@ export async function renderTile(bytes: Buffer): Promise<Buffer> {
   return sharp(tile).png({ palette: true, quality: 90, compressionLevel: 9, effort: 10 }).toBuffer();
 }
 
-class ContextDev {
+// Answers that settle a lookup. Anything else (a bad key, rate limits that outlast the retries, a server
+// error) stops or skips the lookup without recording it, so a later run tries again.
+const DEFINITIVE = new Set([200, 400, 404, 422]);
+
+export class ContextDev {
   spent = 0;
   remaining = Infinity;
-  constructor(private key: string, private cacheDir: string, private maxCredits: number, private reserve: number) {}
+  // Credits held by calls still in flight, so concurrent lookups cannot overrun the cap together.
+  private held = 0;
+  constructor(private key: string, private cacheDir: string, private maxCredits: number, private reserve: number,
+    private fetchImpl: typeof fetch = fetch) {}
 
   canSpend(credits: number) {
-    return this.spent + credits <= this.maxCredits && this.remaining - credits >= this.reserve;
+    const committed = this.spent + this.held + credits;
+    return committed <= this.maxCredits && this.remaining - this.held - credits >= this.reserve;
   }
 
   async call(method: "GET" | "POST", route: string, credits: number, body?: object): Promise<{ status: number; body: Record<string, unknown> }> {
     const cacheFile = path.join(this.cacheDir, createHash("sha256").update(`${method} ${route} ${JSON.stringify(body ?? null)}`).digest("hex").slice(0, 32) + ".json");
-    const cached = await readJson<{ status: number; body: Record<string, unknown> } | null>(cacheFile, null);
+    const cached = await readJson<{ status: number; body: Record<string, unknown> } | null>(cacheFile, null).catch(() => null);
     if (cached) return cached;
     if (!this.canSpend(credits)) throw new Error("credit-cap");
+    this.held += credits;
+    try {
+      return await this.send(method, route, cacheFile, body);
+    } finally {
+      this.held -= credits;
+    }
+  }
+
+  private async send(method: string, route: string, cacheFile: string, body?: object) {
     for (let attempt = 0; ; attempt += 1) {
-      const response = await fetch(`${API}${route}`, {
+      const response = await this.fetchImpl(`${API}${route}`, {
         method, signal: AbortSignal.timeout(120_000),
         headers: { Authorization: `Bearer ${this.key}`, "Content-Type": "application/json" },
         ...(body ? { body: JSON.stringify(body) } : {}),
@@ -205,18 +239,31 @@ class ContextDev {
         continue;
       }
       if (response.status === 402) throw new Error("credits-exhausted");
+      if (response.status === 401 || response.status === 403) throw new Error("auth-failed");
+      if (!DEFINITIVE.has(response.status)) throw new Error(`status-${response.status}`);
       const result = { status: response.status, body: json };
-      if (response.status < 500) await writeFile(cacheFile, JSON.stringify(result));
+      await writeFile(cacheFile, JSON.stringify(result));
       return result;
     }
   }
 }
 
-async function publishTile(url: string, output: string): Promise<string | null> {
+/**
+ * Renders a source image into a tile. When the image cannot be downloaded, the
+ * tile an earlier run made from it is kept, so an outage never unpublishes a
+ * verified logo. A mark that renders badly is refused.
+ */
+async function publishTile(url: string, output: string, earlier?: string): Promise<string | null> {
+  let bytes: Buffer;
   try {
     const image = await fetch(url, { signal: AbortSignal.timeout(30_000), redirect: "error" });
     if (!image.ok || !image.headers.get("content-type")?.startsWith("image/")) throw new Error("Unavailable image");
-    const png = await renderTile(await boundedBody(image, 4 * 1024 * 1024));
+    bytes = await boundedBody(image, 4 * 1024 * 1024);
+  } catch {
+    return earlier && existsSync(path.join(output, path.basename(earlier))) ? earlier : null;
+  }
+  try {
+    const png = await renderTile(bytes);
     const file = `${createHash("sha256").update(png).digest("hex").slice(0, 24)}.png`;
     await writeFile(path.join(output, file), png);
     return `/clinical-provider-logos/${file}`;
@@ -315,7 +362,7 @@ function epicCandidates(directory: DirectoryFile, logos: { square: Record<string
     const place: Place = {
       id: entry.id, name, weight: entry.locations.length, cityOnly: needsCity(name, places),
       states: new Set(entry.locations.map(location => location[2]?.toUpperCase() ?? "").filter(Boolean)),
-      cities: new Set(entry.locations.map(location => directoryDisplayKey(location[1])).filter(Boolean)),
+      cityStates: new Set(entry.locations.filter(location => location[1]).map(location => cityState(location[1], location[2]))),
     };
     const group = !logos.wide[entry.id] ? 0 : entry.locations.length >= epicMinimum ? 1 : 3;
     return { key: `epic:${entry.id}`, name, group, weight: place.weight, places: [place], ...(host ? { hint: domainRoot(host) } : {}) };
@@ -329,17 +376,18 @@ function needsCity(name: string, places: ReadonlySet<string>) {
 function athenaCandidates(rows: readonly AthenaDirectoryRow[], places: ReadonlySet<string>): Candidate[] {
   const byName = new Map<string, Candidate>();
   for (const [base, orgs] of rows) {
-    const names = practiceDisplayNames(orgs.map(([name]) => name));
+    const cities = orgs.map(([, sites]) => sites.map(([city]) => city));
+    const names = practiceDisplayNames(orgs.map(([name]) => name), cities);
     const name = names[0]!;
     const own = distinctive(name, places).size > 0;
-    if (PERSON.test(name) || isBarePlaceName(name) || isCodeLikeName(name) || !own && !tokens(name).some(word => places.has(word))) continue;
+    if (PERSON.test(name) || isBarePlaceName(name, cities[0]) || isCodeLikeName(name) || !own && !tokens(name).some(word => places.has(word))) continue;
     const stem = directoryDisplayKey(name);
     const carrying = orgs.filter((_, index) => ` ${directoryDisplayKey(names[index]!)} `.includes(` ${stem} `));
     const sites = carrying.flatMap(([, sites]) => sites);
     const place: Place = {
       id: athenaPracticeId(base), name, weight: sites.length || 1, stem, cityOnly: needsCity(name, places),
       states: new Set(sites.map(site => site[1].toUpperCase()).filter(Boolean)),
-      cities: new Set(sites.map(site => directoryDisplayKey(site[0])).filter(Boolean)),
+      cityStates: new Set(sites.filter(site => site[0]).map(site => cityState(site[0], site[1]))),
     };
     const candidate = byName.get(stem) ?? { key: `athena:${stem}`, name, group: 2, weight: 0, places: [] };
     candidate.weight += place.weight;
@@ -367,8 +415,8 @@ async function lookUp(api: ContextDev, pending: readonly Candidate[], lookups: R
         lookups[candidate.key] = await resolveBrand(api, candidate, places);
       } catch (error) {
         const message = error instanceof Error ? error.message : "lookup-failed";
-        if (message === "credit-cap" || message === "credits-exhausted") stopped = message;
-        else console.log(`Lookup failed for ${candidate.key}: ${message}`);
+        if (message === "credit-cap" || message === "credits-exhausted" || message === "auth-failed") stopped = message;
+        else console.log(`Lookup failed for ${candidate.key}, left for a later run: ${message}`);
       }
     }
   }));
@@ -376,9 +424,9 @@ async function lookUp(api: ContextDev, pending: readonly Candidate[], lookups: R
 }
 
 /** The first of the brand's marks that renders legibly and was not rejected on review, published once per source image. */
-async function tileFor(brand: BrandFacts, rendered: Map<string, string | null>, output: string) {
+async function tileFor(brand: BrandFacts, rendered: Map<string, string | null>, output: string, earlier: ReadonlyMap<string, string>) {
   for (const logo of brand.logos) {
-    if (!rendered.has(logo.url)) rendered.set(logo.url, await publishTile(logo.url, output));
+    if (!rendered.has(logo.url)) rendered.set(logo.url, await publishTile(logo.url, output, earlier.get(logo.url)));
     const logoPath = rendered.get(logo.url);
     if (logoPath) return { logo, logoPath };
   }
@@ -386,8 +434,15 @@ async function tileFor(brand: BrandFacts, rendered: Map<string, string | null>, 
 }
 
 /** Publishes every accepted place, including those found by earlier runs. Stored lookups are judged again, so a stricter rule needs no new requests. */
-async function publish(candidates: readonly Candidate[], provenance: Provenance, places: ReadonlySet<string>, output: string) {
+async function publish(candidates: readonly Candidate[], provenance: Provenance, places: ReadonlySet<string>, output: string,
+  previous: Manifest) {
   const { lookups } = provenance;
+  // Each source image's tile from the last run, kept if the image cannot be downloaded now.
+  const published = new Map([...Object.entries(previous.entries), ...Object.entries(previous.practices).map(([id, [, logoPath]]) => [id, logoPath] as const)]);
+  const earlier = new Map(Object.entries(provenance.logos).flatMap(([id, { source }]) => {
+    const logoPath = published.get(id);
+    return logoPath ? [[source, logoPath] as const] : [];
+  }));
   const manifest: Manifest = { entries: {}, practices: {} };
   const logos: Provenance["logos"] = {};
   // A mark rejected on review counts as unusable, so the brand's next mark is tried.
@@ -400,7 +455,7 @@ async function publish(candidates: readonly Candidate[], provenance: Provenance,
     lookup.outcome = verdict(candidate.name, brand, places);
     const accepted = lookup.outcome === "found" ? candidate.places.filter(place => brandServesPlace(brand, place)) : [];
     rejectedByPlace += lookup.outcome === "found" ? candidate.places.length - accepted.length : 0;
-    const tile = accepted.length ? await tileFor(brand, rendered, output) : null;
+    const tile = accepted.length ? await tileFor(brand, rendered, output, earlier) : null;
     if (!tile) continue;
     // A portal's other practices keep their letter tile: the icon shows beside names carrying the brand.
     const titleKey = directoryDisplayKey(brand.title);
@@ -436,10 +491,11 @@ async function main() {
   const manifestFile = path.join(lib, "provider-logos-context-dev.json");
   const provenance = await readJson<Provenance>(provenanceFile, { note: "", lookups: {}, logos: {} });
   const previous = await readJson<Manifest>(manifestFile, { entries: {}, practices: {} });
-  const square = await readJson<Record<string, string>>(path.join(lib, "provider-logos-square.json"), {});
-  const wide = await readJson<Record<string, string>>(path.join(lib, "provider-logos.json"), {});
-  const directory = await readJson<DirectoryFile>(path.join(lib, "provider-directory.v2.json"), { entries: [] });
-  const athena = decodeAthenaDirectoryArtifact(JSON.parse(await readFile(path.join(lib, "athena-directory.v1.json"), "utf8")));
+  const square = await readRequired<Record<string, string>>(path.join(lib, "provider-logos-square.json"));
+  const wide = await readRequired<Record<string, string>>(path.join(lib, "provider-logos.json"));
+  const directory = await readRequired<DirectoryFile>(path.join(lib, "provider-directory.v2.json"));
+  const athena = decodeAthenaDirectoryArtifact(await readRequired(path.join(lib, "athena-directory.v1.json")));
+  if (!directory.entries?.length || !athena.length) throw new Error("A provider directory is empty; refusing to publish.");
 
   const places = placeWords(directory, athena);
   const epic = epicCandidates(directory, { square, wide }, await myChartHosts(), places, Number(option("--epic-min-locations") ?? 20));
@@ -451,7 +507,7 @@ async function main() {
 
   const api = new ContextDev(key!, cacheDir, Number(option("--max-credits") ?? 0), Number(option("--reserve") ?? 3000));
   const stopped = await lookUp(api, pending, provenance.lookups, places);
-  const { manifest, logos, rejectedByPlace } = await publish(candidates, provenance, places, output);
+  const { manifest, logos, rejectedByPlace } = await publish(candidates, provenance, places, output, previous);
   await writeFile(manifestFile, lineJson({ entries: sorted(manifest.entries), practices: sorted(manifest.practices) }));
   // Remove tiles an earlier run published that no manifest uses any more.
   const used = new Set([...Object.values(wide), ...Object.values(square), ...manifestPaths(manifest)]);

@@ -1,9 +1,13 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import sharp from "sharp";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   brandServesPlace,
   chooseLogos,
+  ContextDev,
   lookupName,
   plausibleDomain,
   renderTile,
@@ -43,11 +47,14 @@ describe("context.dev brand matching", () => {
   });
 
   it("needs the brand's state or city, or its city alone for a name without a word of its own", () => {
-    const place = { states: new Set(["GA"]), cities: new Set(["marsh"]) };
+    const place = { states: new Set(["GA"]), cityStates: new Set(["marsh|GA"]) };
     expect(brandServesPlace({ state: "GA", city: "Pond" }, place)).toBe(true);
     expect(brandServesPlace({ state: "TX", city: null }, place)).toBe(false);
     expect(brandServesPlace({ state: "GA", city: "Pond" }, { ...place, cityOnly: true })).toBe(false);
     expect(brandServesPlace({ state: "GA", city: "Marsh" }, { ...place, cityOnly: true })).toBe(true);
+    // A city of the same name in another state is a different place.
+    expect(brandServesPlace({ state: "TX", city: "Marsh" }, place)).toBe(false);
+    expect(brandServesPlace({ state: null, city: "Marsh" }, { ...place, cityOnly: true })).toBe(true);
     // The domain of the organization's own patient portal already proves who it is.
     expect(brandServesPlace({ state: null, city: null, portal: true }, place)).toBe(true);
   });
@@ -104,5 +111,38 @@ describe("clinical logo lookup", () => {
     expect(clinicalLogoPath("athena-fernhill", "Pond Surgery Center")).toBeUndefined();
     expect(clinicalLogoPath("athena-fernhill", "Fernhill Pediatricsplus")).toBeUndefined();
     expect(clinicalLogoPath("athena-fernhill")).toBeUndefined();
+  });
+});
+
+describe("context.dev budget and failures", () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+  function client(maxCredits: number, respond: () => Promise<Response>) {
+    const dir = mkdtempSync(path.join(tmpdir(), "context-dev-test-"));
+    dirs.push(dir);
+    const fetchImpl = vi.fn(respond);
+    return { api: new ContextDev("test-key", dir, maxCredits, 0, fetchImpl as unknown as typeof fetch), dir, fetchImpl };
+  }
+  const answer = (status: number, credits = 0) => new Response(JSON.stringify({ key_metadata: { credits_remaining: 500 } }),
+    { status, headers: { "x-credits-used": String(credits) } });
+
+  it("holds credits for calls in flight, so parallel lookups stay within the cap", async () => {
+    const { api, fetchImpl } = client(10, () => new Promise(resolve => setTimeout(() => resolve(answer(200, 10)), 20)));
+    const calls = await Promise.allSettled(["a", "b", "c", "d"].map(name => api.call("POST", "/brand/retrieve", 10, { name })));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(calls.filter(call => call.status === "rejected").map(call => (call as PromiseRejectedResult).reason.message))
+      .toEqual(["credit-cap", "credit-cap", "credit-cap"]);
+    expect(api.spent).toBe(10);
+  });
+
+  it("caches a definitive miss but leaves a timeout or a bad key to retry", async () => {
+    const miss = client(100, async () => answer(400));
+    await expect(miss.api.call("POST", "/brand/retrieve", 10, { name: "x" })).resolves.toMatchObject({ status: 400 });
+    expect(readdirSync(miss.dir)).toHaveLength(1);
+    const timeout = client(100, async () => answer(408));
+    await expect(timeout.api.call("POST", "/brand/retrieve", 10, { name: "x" })).rejects.toThrow("status-408");
+    expect(readdirSync(timeout.dir)).toHaveLength(0);
+    const denied = client(100, async () => answer(401));
+    await expect(denied.api.call("POST", "/brand/retrieve", 10, { name: "x" })).rejects.toThrow("auth-failed");
   });
 });

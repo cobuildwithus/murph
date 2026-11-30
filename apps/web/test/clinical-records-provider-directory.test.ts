@@ -17,7 +17,7 @@ import {
   buildEpicBetaRetrievalPlan,
 } from "@/src/lib/clinical-records/epic-policy";
 import { selectSmartRequestedScopes } from "@/src/lib/clinical-records/smart";
-import { clinicalProviderPlaceLabels } from "@/src/lib/clinical-records/client-contracts";
+import { clinicalProviderPlaceLabels, parseClinicalProviderSearchResponse } from "@/src/lib/clinical-records/client-contracts";
 import { postalCentroid } from "@/src/lib/clinical-records/postal-centroids";
 import {
   ORACLE_ACQUISITION_POLICY,
@@ -527,6 +527,26 @@ describe("public facility proximity", () => {
       matchedFacility: { name: "Another Practice", street: ["12 Elm St"], city: "Pond", state: "GA", postalCode: null },
       sharedPlaces: ["Priya Shah Dermatology"] });
     expect(labels).toEqual(["12 Elm St, Pond, GA"]);
+  });
+
+  it("chooses each portal's brand before dropping a duplicate row", () => {
+    const at = (name: string) => ({ ...facility(name, [33.8, -84.4]), street: ["4 Reed Way"] });
+    const named = (id: string, name: string, base: string) => ({ ...entry(id, [at(name)], base), brandName: name });
+    const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [
+      named("charlie-x", "Charlie", "x"), named("zulu-x", "Zulu", "x"), named("charlie-y", "Charlie", "y"),
+    ] }, { near: { lat: 33.8, lon: -84.4 }, grouped: true, accessRank: candidate => candidate.id === "zulu-x" ? 1 : 0 });
+    // Portal x connects through Zulu, so Charlie on portal y is no longer a copy of it.
+    expect(providers.map(row => row.id)).toEqual(["zulu-x", "charlie-y"]);
+  });
+
+  it("keeps cleaned names and addresses within the lengths the app and web pages accept", () => {
+    const longName = Array.from({ length: 16 }, () => "Lark,Wren").join(" ");
+    const lines = { ...facility(longName, [33.8, -84.4]), street: ["1 Reed Way\r\nSuite 2\r\nFloor 3\r\nWing 4\r\nDesk 5"] };
+    const result = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [{ ...entry("lark", [lines]), brandName: longName }] },
+      { query: "lark", grouped: true });
+    const [row] = parseClinicalProviderSearchResponse({ ...result, ok: true }).providers;
+    expect(row?.brandName.length).toBeLessThanOrEqual(160);
+    expect(row?.matchedFacility?.street).toEqual(["1 Reed Way", "Suite 2", "Floor 3", "Wing 4, Desk 5"]);
   });
 
   it("reads a street number, or digits inside the query, as text rather than a ZIP", () => {

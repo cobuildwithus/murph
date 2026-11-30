@@ -21,19 +21,20 @@ export function athenaDirectoryVersion() {
 }
 
 const unlocatedSite: AthenaSite = ["", "", "", []];
-// Names and addresses are cleaned for display. The published text stays an
-// alias, so a search for the original spelling still finds the practice.
+// Names are the display names; the published spelling stays an alias, so a
+// search for it still finds the practice. Addresses keep their published text,
+// which both search passes match, and are cleaned only for display. A site
+// published twice in different spellings is kept once.
 function toEntry(
   base: string, organizations: Organization[], names: readonly string[], centroid?: PostalCentroidLookup, brandName = names[0]!,
 ): AthenaProviderDirectoryEntry {
   const seen = new Set<string>();
   const facilities = organizations.flatMap(([, sites], index) => (sites.length ? sites : [unlocatedSite]).flatMap(([city, state, postalCode, street]) => {
-    const facility = { name: names[index]!, city: cleanPlaceText(city), state: cleanStateCode(state), postalCode: postalCode || null,
-      street: cleanStreetLines(street) };
-    const key = directoryDisplayKey(facility.name, ...facility.street, facility.city, facility.state, facility.postalCode);
+    const key = directoryDisplayKey(names[index], cleanStreetLines(street).join(" "), cleanPlaceText(city), cleanStateCode(state), postalCode);
     if (seen.has(key)) return [];
     seen.add(key);
-    return [{ ...facility, coordinate: centroid?.(postalCode) ?? null }];
+    return [{ name: names[index]!, city: city || null, state: state || null, postalCode: postalCode || null, street,
+      coordinate: centroid?.(postalCode) ?? null }];
   }));
   return buildAthenaProviderEntry({
     fhirBaseUrl: base,
@@ -43,8 +44,12 @@ function toEntry(
   });
 }
 
+function displayNames(organizations: readonly Organization[]) {
+  return practiceDisplayNames(organizations.map(([name]) => name), organizations.map(([, sites]) => sites.map(([city]) => city)));
+}
+
 function rowEntry([base, organizations]: AthenaDirectoryRow) {
-  return toEntry(base, organizations, practiceDisplayNames(organizations.map(([name]) => name)));
+  return toEntry(base, organizations, displayNames(organizations));
 }
 
 export function findAthenaDirectoryEntry(id: string): AthenaProviderDirectoryEntry | null {
@@ -87,7 +92,7 @@ function portalOf({ base, orgs }: SearchOrg): Portal {
   let portal = portals.get(base);
   if (!portal) {
     const places = new Set(orgs.flatMap(([, sites]) => sites.map(site => normalize(site.flat().join(" ")))));
-    portal = { id: athenaPracticeId(base), names: practiceDisplayNames(orgs.map(([name]) => name)), locations: places.size };
+    portal = { id: athenaPracticeId(base), names: displayNames(orgs), locations: places.size };
     portals.set(base, portal);
   }
   return portal;
@@ -173,5 +178,22 @@ export function searchAthenaDirectoryCandidates(input: SearchInput): readonly At
     if (!previous || compareMatch(match, previous) < 0) winners.set(org.base, match);
   }
   // The shared vendor ranker returns twenty portals. Pass twice that limit and only expand the winning organization per portal.
-  return [...winners.values()].sort(compareMatch).slice(0, 40).map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
+  return distinctPractices([...winners.values()].sort(compareMatch), 40)
+    .map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
+}
+
+// Two portals under one brand can publish the same practice at the same sites. Keep the first and refill the window.
+// Different brands listing one place, such as a nursing home their doctors visit, stay apart: either may hold the records.
+function distinctPractices(matches: readonly Match[], limit: number) {
+  const seen = new Set<string>();
+  const kept: Match[] = [];
+  for (const match of matches) {
+    const sites = match.org.org[1].map(([city, state, zip, street]) => directoryDisplayKey(city, state, zip, cleanStreetLines(street).join(" ")));
+    const key = [portalOf(match.org).names[0], match.name, ...sites.sort()].join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(match);
+    if (kept.length === limit) break;
+  }
+  return kept;
 }

@@ -39,7 +39,7 @@ function capitalize(word: string) {
 }
 
 function caseWord(word: string, mode: "name" | "place", first: boolean): string {
-  const letters = word.replace(/[^A-Za-z]/gu, "").toUpperCase();
+  const letters = word.replace(/[^\p{L}]/gu, "").toUpperCase();
   if (!letters) return word;
   return fixedCase(word) ?? (mode === "place" ? placeCase(word, letters) : nameCase(word, letters, first)) ?? surnameCase(word, letters);
 }
@@ -57,7 +57,7 @@ function placeCase(word: string, letters: string) {
 
 function nameCase(word: string, letters: string, first: boolean) {
   if (!first && SMALL_WORDS.has(word.toLowerCase())) return word.toLowerCase();
-  const vowelless = !/[AEIOUY]/u.test(letters) && !ABBREVIATIONS.has(letters);
+  const vowelless = !/[AEIOUYÀ-ÆÈ-ÏÒ-ÖØ-Ý]/u.test(letters) && !ABBREVIATIONS.has(letters);
   return letters.length === 1 || ROMAN.test(letters) || ACRONYMS.has(letters) || vowelless ? word.toUpperCase() : undefined;
 }
 
@@ -71,7 +71,7 @@ function surnameCase(word: string, letters: string) {
 // Hyphens and slashes join words that are each cased on their own.
 function recase(text: string, mode: "name" | "place") {
   let first = true;
-  return text.replace(/[A-Za-z0-9'.&]+/gu, (token) => {
+  return text.replace(/[\p{L}\p{N}'.&]+/gu, (token) => {
     const cased = caseWord(token, mode, first);
     first = false;
     return cased;
@@ -80,7 +80,7 @@ function recase(text: string, mode: "name" | "place") {
 
 // A whole string in one case reads as shouting; mixed case is the practice's own choice.
 function isShouting(text: string) {
-  return /[A-Z]/u.test(text) && !/[a-z]/u.test(text) || !/[A-Z]/u.test(text) && /[a-z]{2}/u.test(text);
+  return /\p{Lu}/u.test(text) && !/\p{Ll}/u.test(text) || !/\p{Lu}/u.test(text) && /\p{Ll}{2}/u.test(text);
 }
 
 function tidy(text: string) {
@@ -98,7 +98,7 @@ function tidy(text: string) {
 export function cleanProviderName(name: string): string {
   const text = tidy(name);
   if (!text) return name.trim();
-  if (!isShouting(text) || (text.match(/[A-Za-z]{2,}/gu) ?? []).length < 2) return text;
+  if (!isShouting(text) || (text.match(/\p{L}{2,}/gu) ?? []).length < 2) return text;
   return recase(text, "name");
 }
 
@@ -147,10 +147,24 @@ export function directoryDisplayKey(...parts: readonly (string | null | undefine
 // Words that name where an office is rather than whose it is.
 const PLACE_WORDS = new Set(["campus", "central", "downtown", "east", "location", "main", "midtown", "north", "office",
   "offices", "satellite", "site", "south", "test", "testing", "uptown", "west"]);
+// A department or a service a practice lists on its own, such as "Cardiology" or "Billing".
+const DEPARTMENT_WORDS = new Set(["admin", "administration", "billing", "business", "cardiology", "clinic", "closed",
+  "dental", "dermatology", "endocrinology", "gastroenterology", "imaging", "infusion", "inpatient", "lab", "laboratory",
+  "neurology", "obgyn", "oncology", "orthopaedics", "orthopedics", "outpatient", "pediatric", "pediatrics", "podiatry",
+  "psychiatry", "radiology", "rehab", "research", "surgery", "telehealth", "telemedicine", "therapy", "ultrasound",
+  "urology", "virtual"]);
 
-/** "Main Office", "Test" or a lone neighborhood: a department label that says nothing about the practice. */
-export function isBarePlaceName(name: string): boolean {
-  return directoryDisplayKey(name).split(" ").filter(word => word && !PLACE_WORDS.has(word)).length <= 1;
+/**
+ * A department label that says nothing about whose practice it is: office
+ * words alone ("Main Office"), one department word ("North Cardiology") or
+ * the name of a city the practice lists ("Marietta"). Any other name, even a
+ * single word, may be a practice's own brand and stays.
+ */
+export function isBarePlaceName(name: string, cities: readonly (string | null | undefined)[] = []): boolean {
+  const rest = directoryDisplayKey(name).split(" ").filter(word => word && !PLACE_WORDS.has(word));
+  if (!rest.length || rest.length === 1 && DEPARTMENT_WORDS.has(rest[0]!)) return true;
+  const key = rest.join(" ");
+  return cities.some(city => city && directoryDisplayKey(city) === key);
 }
 
 // Places of service a practice lists, such as the hospital its doctors visit.
@@ -161,20 +175,22 @@ const SERVICE_PLACE = /\b(?:asc|ambulatory|emergency|er|hosp|hospital|inpatient|
  * code-like name takes a sibling spelled the same way, else the portal's
  * practice name when it starts with a department code, else its own words.
  * A bare office label takes the portal's practice name: its broadest name
- * that is neither a bare label nor a place of service.
+ * that is neither a bare label nor a place of service. cities[i] lists the
+ * cities of names[i].
  */
-export function practiceDisplayNames(names: readonly string[]): string[] {
+export function practiceDisplayNames(names: readonly string[], cities: readonly (readonly string[])[] = []): string[] {
   const cleaned = names.map(cleanProviderName);
+  const bare = (name: string, index: number) => isBarePlaceName(name, cities[index]);
   const named = cleaned.filter((_, index) => !isCodeLikeName(names[index]!));
-  const labelled = named.filter(name => !isBarePlaceName(name));
+  const labelled = cleaned.filter((name, index) => !isCodeLikeName(names[index]!) && !bare(name, index));
   const brand = labelled.find(name => !SERVICE_PLACE.test(name)) ?? labelled[0];
   return names.map((name, index) => {
-    if (!isCodeLikeName(name)) return isBarePlaceName(cleaned[index]!) && brand ? brand : cleaned[index]!;
+    if (!isCodeLikeName(name)) return bare(cleaned[index]!, index) && brand ? brand : cleaned[index]!;
     const key = directoryDisplayKey(name);
     const sibling = named.find(candidate => directoryDisplayKey(candidate) === key);
     if (sibling) return sibling;
     const prefixed = /^[A-Za-z0-9]{2,6}_/u.test(name) || /\bdo not use\b/iu.test(name);
     const words = cleanProviderName(name.replace(/\s*_+\s*/gu, " - "));
-    return (prefixed || isBarePlaceName(words)) && brand ? brand : words || cleaned[index]!;
+    return (prefixed || bare(words, index)) && brand ? brand : words || cleaned[index]!;
   });
 }
