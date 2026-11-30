@@ -6,8 +6,8 @@
     "kind": "improvement",
     "priority": 2,
     "title": "More of your habit answers count",
-    "summary": "Murph Age now counts more everyday answers, like walking to work or drinking one cup of coffee a day.",
-    "details": "Your answers about sitting and exercise count together. How often you visit friends or family counts alongside whether you live alone.",
+    "summary": "Murph Age now counts more of your habit answers, like drinking one or two cups of coffee a day. Saying you have no serious illness no longer stops your other habit answers from counting.",
+    "details": "Your answers about sitting and exercise count together. How often you see friends or family counts alongside whether you live alone.",
     "relevanceTags": ["health", "biological-age", "check-ins"],
     "sourcePullRequests": []
   }

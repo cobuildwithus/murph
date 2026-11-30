@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 // Frozen copy of the research release's age/r25/model/questions.json.
 import r25Questions from "../fixtures/r25/questions.json" with { type: "json" };
 import {
-  habitAnswerLabelsV1,
   habitQuestionsV1,
   memberActionOutcomeV1Schema,
   memberActionRequestV1Schema,
@@ -61,13 +60,8 @@ function validPresentation() {
 }
 
 describe("one-off assessment answers", () => {
-  const labels: Record<string, readonly string[]> = habitAnswerLabelsV1;
-
-  it("still accepts every R24 display option", () => {
-    for (const [key, question] of Object.entries(habitQuestionsV1)) {
-      expect(labels[key]).toEqual(expect.arrayContaining(Object.keys(question.options)));
-    }
-  });
+  const labels: Record<string, readonly string[]> = Object.fromEntries(Object.entries(habitQuestionsV1).map(
+    ([key, question]) => [key, Object.keys({ ...question.options, ...("legacy" in question ? question.legacy : {}) })]));
 
   it("accepts exactly the R25 catalog's visible and legacy habit labels", () => {
     expect(Object.keys(labels).sort()).toEqual(Object.keys(r25Questions).sort());

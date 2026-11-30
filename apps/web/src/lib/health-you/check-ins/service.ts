@@ -1,7 +1,7 @@
 import "server-only";
 import {
   addDaysToIsoDate, bloodPressureFields, combineTestsSchema, foodWeekAnswersSchema, foodWeekDependencies, memberActionIdV1Schema,
-  habitQuestionsV1, projectedCheckInSchema, toLocalDayKey, type MemberActionV1, type CheckInInstrument,
+  habitQuestionsV1, oneOffAnswerSchema, projectedCheckInSchema, toLocalDayKey, type MemberActionV1, type CheckInInstrument,
 } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
@@ -16,7 +16,7 @@ import { readHostedOnboardingJsonObject } from "../../hosted-onboarding/http";
 import { getPrisma } from "../../prisma";
 import { model } from "../engine/model";
 import { bpValue } from "../engine/observations";
-import { combineAgeEffect, localPressureTime, pressureInputs, r24AnswerSchema } from "../checkins";
+import { combineAgeEffect, localPressureTime, pressureInputs } from "../checkins";
 import { readYouInputs } from "../inputs";
 import { combineResult, combineStations } from "./combine";
 import { foodWeekQuestions } from "./food-week";
@@ -108,7 +108,7 @@ export async function saveFoodWeek(request: Request, auth: HostedNativeMemberAut
 const answerRequest = z.strictObject({ id, key: z.string(), value: z.union([z.string(), z.number()]) });
 export async function saveAnswer(request: Request, auth: HostedNativeMemberAuth) {
   const { id, ...fields } = validate(answerRequest, await body(request));
-  const answer = validate(r24AnswerSchema, fields);
+  const answer = validate(oneOffAnswerSchema, fields);
   const { meals, replica } = await checkInReplica(request, auth);
   if (Object.hasOwn(habitQuestionsV1, answer.key) && (replica.generation ?? 0) < 22)
     throw error(503, "Your private health data is getting ready. Try again soon.");
