@@ -494,6 +494,48 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: buildViews(snapshot).you.state });
     expect(mocks.inputs).not.toHaveBeenCalled();
   });
+  it("keeps an answer the new replica holds on screen until the saved quiz catches up", async () => {
+    warm();
+    const savedAt = "2031-04-12T14:00:00.000Z";
+    mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", generatedAt: savedAt,
+      views: buildViews({ ...snapshot, hasAnswerProjection: true }), publication: { dataVersion: ref.dataVersion, answerIds: [] } })]);
+    const next = { ...ref, dataVersion: "b".repeat(64) };
+    mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: next });
+    const choice = { id: crypto.randomUUID(), requestedAt: savedAt, answer: { key: "selfRatedHealth", value: "good" } };
+    mocks.accepted.mockResolvedValue([choice]);
+    mocks.inputs.mockResolvedValue({ ...snapshot, sourceRevision: next.dataVersion, hasAnswerProjection: true,
+      publishedAnswerIds: [choice.id], answers: new Map([["selfRatedHealth", { value: "good", date: asOf, expired: false }]]),
+    });
+    mocks.publish.mockResolvedValue(["replacement"]);
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 1, stale: null });
+    expect(mocks.accepted).toHaveBeenCalledWith(memberId, savedAt, now, []);
+    expect(mocks.publish).toHaveBeenCalledOnce();
+  });
+  it("keeps a saved view one publication behind when an accepted answer can't be scored", async () => {
+    warm();
+    mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: { ...ref, dataVersion: "b".repeat(64) } });
+    mocks.accepted.mockResolvedValue([{ id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "diabetes", value: "no" } }]);
+    mocks.consume.mockResolvedValue({ allowed: false });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({
+      state: buildViews(snapshot).you.state, stale: null, refreshing: true,
+    });
+    expect(mocks.inputs).not.toHaveBeenCalled();
+    expect(mocks.after).toHaveBeenCalled();
+  });
+  it("never confirms a detail missing while the replica can't be checked", async () => {
+    warm();
+    mocks.workspace.mockRejectedValue(new Error("Workspace read failed"));
+    await expect(readPrivateYou(auth, "marker", signal, "apoB")).rejects.toMatchObject({ httpStatus: 503 });
+    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
+  });
+  it("reads today's live rows for a view rebuilding after midnight and keeps it when they fail", async () => {
+    warm();
+    const later = new Date("2031-04-13T01:00:00Z");
+    vi.setSystemTime(later);
+    mocks.extras.mockRejectedValueOnce(new Error("Challenge read failed"));
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ asOf, stale: null, refreshing: true });
+    expect(mocks.extras).toHaveBeenCalledWith(memberId, "2031-04-13", later, expect.any(AbortSignal), undefined, expect.anything());
+  });
   it("keeps the quiz readable after the first habit answer with no measurements", async () => {
     warm();
     const baseline = { ...snapshot, evidence: { profile }, hasAnswerProjection: true, hasHabitQuestions: true };

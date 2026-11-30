@@ -259,9 +259,13 @@ async function quizAdmissions(ctx: ReadContext, kind: ReadKind | undefined, cach
   if (!source || (kind !== "you" && kind !== "lifestyle")) return [];
   const { member, clock, signal, timing } = ctx, { ref } = source;
   const published = cached?.publication;
-  const ids = published?.dataVersion === ref.dataVersion ? published.answerIds : [];
+  // A replica newer than the saved view may hold answers the saved view
+  // doesn't show yet: look back to the saved view's publication, so they
+  // keep showing until it's rebuilt.
+  const since = published?.dataVersion === ref.dataVersion ? ref.generatedAt : cached?.generatedAt ?? ref.generatedAt;
+  const ids = published?.answerIds ?? [];
   try {
-    return await timing.measure("quizAnswers", () => readAcceptedQuizAnswers(member.id, ref.generatedAt, clock, ids));
+    return await timing.measure("quizAnswers", () => readAcceptedQuizAnswers(member.id, since, clock, ids));
   } catch (error) {
     signal.throwIfAborted();
     if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
@@ -283,7 +287,8 @@ async function previewAccepted(
     member.id, source.ref, cached.timeZone, toLocalDayKey(clock, cached.timeZone), source.proofs.revision,
   ) ? { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn, stale: null } : null;
   const fallback = () => {
-    if (matching) return matching;
+    const saved = savedView(ctx, snapshot, source, kind);
+    if (saved) return saved;
     throw unavailable();
   };
   if (!(await consumeCompute(member.id, timing)).allowed) return fallback();
@@ -354,8 +359,39 @@ function preserveDenial(error: unknown) {
   if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
 }
 
-async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: string): Promise<ViewResult> {
+/**
+ * The saved view, when it can answer: a hit, or for an owner read the last
+ * view while a rebuild runs after the response. Null means build one now.
+ */
+function savedView(
+  ctx: ReadContext, { cached, observed }: Snapshot, source: Dependencies | null | undefined,
+  ownerKind?: ReadKind, markerKey?: string,
+): ViewResult | null {
   const { member, clock, timing } = ctx;
+  if (!cached || !observed) return null;
+  const result = { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn };
+  if (source && observed.dependency === dependencyKey(member.id, source.ref, cached.timeZone,
+    toLocalDayKey(clock, cached.timeZone), source.proofs.revision)) {
+    timing.cache = "hit";
+    return { ...result, stale: null };
+  }
+  const hasDetail = ownerKind === "marker"
+    ? markerKey && Object.hasOwn(cached.views.markers, markerKey)
+    : ownerKind && cached.views[ownerKind];
+  if (!ownerKind || !hasDetail || cached.views.you.version !== MODEL_VERSION) return null;
+  timing.cache = "stale";
+  if (source !== null) scheduleRefresh(ctx, ownerKind);
+  // Current measurements, only the saved view is behind (a new day, a new
+  // publication, a game change): no stale note, the app reads again.
+  if (source) return { ...result, stale: null, refreshing: true };
+  // Legacy bundles have only a local day. Use its start, or the observation time at an ambiguous midnight.
+  const since = cached.generatedAt
+    ?? resolveFloatingIsoTimestampInTimeZone(cached.views.you.asOf + "T00:00:00", cached.timeZone)?.timestamp
+    ?? clock.toISOString();
+  return { ...result, stale: { since, text: "Showing your last available measurements." } };
+}
+
+async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: string): Promise<ViewResult> {
   const [snapshot, source] = await settleHealthReads([
     readObservedCache(ctx, ownerKind === "you"),
     dependencies(ctx).catch(error => {
@@ -364,38 +400,13 @@ async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: stri
       return undefined;
     }),
   ]);
-  const { cached, observed } = snapshot;
-  if (source === null && ownerKind) scheduleBrowserVaultRefresh(member.id);
+  if (source === null && ownerKind) scheduleBrowserVaultRefresh(ctx.member.id);
   // Newer accepted quiz answers come before the saved view.
-  const accepted = await quizAdmissions(ctx, ownerKind, cached, source);
-  if (cached && observed && !accepted.length) {
-    const result = { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn };
-    if (source && observed.dependency === dependencyKey(member.id, source.ref, cached.timeZone,
-      toLocalDayKey(clock, cached.timeZone), source.proofs.revision)) {
-      timing.cache = "hit";
-      return { ...result, stale: null };
-    }
-    const hasDetail = ownerKind === "marker"
-      ? markerKey && Object.hasOwn(cached.views.markers, markerKey)
-      : ownerKind && cached.views[ownerKind];
-    if (ownerKind && (hasDetail || !source) && cached.views.you.version === MODEL_VERSION) {
-      timing.cache = "stale";
-      if (source !== null) scheduleRefresh(ctx, ownerKind);
-      // Current measurements, only the saved view is behind (a new day, a new
-      // publication, a game change): no stale note, the app reads again.
-      if (source) return { ...result, stale: null, refreshing: true };
-      // Legacy bundles have only a local day. Use its start, or the observation time at an ambiguous midnight.
-      const since = cached.generatedAt
-        ?? resolveFloatingIsoTimestampInTimeZone(cached.views.you.asOf + "T00:00:00", cached.timeZone)?.timestamp
-        ?? clock.toISOString();
-      return {
-        ...result,
-        stale: { since, text: "Showing your last available measurements." },
-      };
-    }
-  }
+  const accepted = await quizAdmissions(ctx, ownerKind, snapshot.cached, source);
+  const saved = accepted.length ? null : savedView(ctx, snapshot, source, ownerKind, markerKey);
+  if (saved) return saved;
   if (!source) {
-    timing.cache = "miss";
+    ctx.timing.cache = "miss";
     throw unavailable();
   }
   if (accepted.length && ownerKind) return previewAccepted(ctx, snapshot, source, accepted, ownerKind);
@@ -449,10 +460,12 @@ export async function readPrivateYou(
         }
         const { views, stale, refreshing } = result;
         const you = views.you;
-        const live = await timing.measure("thisWeek", () => readThisWeek(memberId, you.asOf, clock, signal, result.workingOn, timing)).catch(error => {
+        // A view rebuilding after midnight still dates from yesterday: live rows are today's.
+        const today = refreshing ? toLocalDayKey(clock, result.timeZone) : you.asOf;
+        const live = await timing.measure("thisWeek", () => readThisWeek(memberId, today, clock, signal, result.workingOn, timing)).catch(error => {
           preserveDenial(error);
           requestSignal.throwIfAborted();
-          if (!stale) throw error;
+          if (!stale && !refreshing) throw error;
           return [];
         });
         return {

@@ -9,6 +9,7 @@ const edge = vi.hoisted(() => ({
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: edge.prisma }));
 vi.mock("@/src/lib/better-auth/native-auth", () => ({
   readHostedNativeMemberAuth: edge.auth, assertHostedNativeMemberAuthCurrentTx: edge.current,
+  assertHostedNativeMemberAuthCurrentForRead: edge.current,
 }));
 vi.mock("@/src/lib/legal/consent", async original => ({
   ...await original<typeof import("@/src/lib/legal/consent")>(),
