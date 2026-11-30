@@ -142,9 +142,9 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
     memberId: auth.member.id,
     providerDirectoryEntryId: found.id,
   });
-  // An athenahealth source is named for the practice picked, and a reconnect without one keeps the name it has.
+  // An athenahealth source is named for the practice picked; a reconnect without one keeps the name it has.
   const entry = found.sourceSystem === "athena-fhir"
-    ? namedAthenaPractice(found, input.practiceName ?? existing?.displayName) : found;
+    ? namedAthenaPractice(found, input.practiceName, existing?.displayName) : found;
   const provider = await withPinnedEndpoint(entry, auth.member.id, existing);
   const publicBaseUrl = resolveHostedPublicBaseUrl() ?? input.origin;
   // The public sandbox registration predates the hosted callback path.

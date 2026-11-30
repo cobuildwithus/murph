@@ -22,6 +22,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  namedAthenaPractice: vi.fn(),
   verifyNative: vi.fn(),
   bearer: vi.fn(),
   appendClinicalRetrievalWakeTx: vi.fn(),
@@ -65,11 +66,9 @@ vi.mock("@/src/lib/hosted-crypto/domain-root-store", () => ({
 vi.mock("@/src/lib/clinical-records/provider-directory-store", () => ({
   resolveClinicalProviderDirectoryEntry: mocks.resolveClinicalProviderDirectoryEntry,
 }));
-// The directory's own tests cover which names a portal publishes; here one picked practice stands in.
-vi.mock("@/src/lib/clinical-records/athena-directory", () => ({
-  namedAthenaPractice: (entry: { brandName: string }, name: string | null | undefined) =>
-    name === "Frost Lantern Clinic" ? { ...entry, brandName: name } : entry,
-}));
+// Which names a portal publishes is the directory's to test. Here the control plane passes the picked and saved names
+// along, and saves the name the directory answers with.
+vi.mock("@/src/lib/clinical-records/athena-directory", () => ({ namedAthenaPractice: mocks.namedAthenaPractice }));
 vi.mock("@/src/lib/clinical-records/secrets", () => ({
   openClinicalOauthVerifier: mocks.openClinicalOauthVerifier,
   openClinicalConnectionFhirBaseUrl: mocks.openClinicalConnectionFhirBaseUrl,
@@ -1385,6 +1384,7 @@ describe("Clinical Records authorization persistence", () => {
     vi.stubEnv("CLINICAL_RECORDS_WRITE_GRANT_PROFILES", "1");
     vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "preview-registered-fixture");
     vi.stubEnv("ATHENA_PREVIEW_SMART_PRIVATE_KEY_PEM", signerPem);
+    mocks.namedAthenaPractice.mockReturnValue({ ...ATHENA_PREVIEW_ENTRY, brandName: "Frost Lantern Clinic" });
     expect((await (await nativeStart(post({ providerId: ATHENA_PREVIEW_ENTRY.id, appReturn: "ios-dev", practiceName: 7 }))).json())
       .error.code).toBe("INVALID_REQUEST");
     const start = () => nativeStart(post({ providerId: ATHENA_PREVIEW_ENTRY.id, appReturn: "ios-dev", practiceName: "Frost Lantern Clinic" }));
@@ -1395,6 +1395,7 @@ describe("Clinical Records authorization persistence", () => {
     expect(mocks.discoverSmartConfiguration).not.toHaveBeenCalled();
     const started = await (await start()).json();
     expect(started.authorizationUrl).toBe(callbackOrigin + "/api/clinical-records/athena/login?state=" + nativeState);
+    expect(mocks.namedAthenaPractice).toHaveBeenLastCalledWith(ATHENA_PREVIEW_ENTRY, "Frost Lantern Clinic", undefined);
     expect(mocks.discoverSmartConfiguration).toHaveBeenCalledWith(expect.objectContaining({ endpointTrust: ATHENA_ENDPOINT_TRUST, permissionVersion: "v1" }));
     const stored = h.oauthSessionCreate.mock.lastCall![0].data;
     const binding = mocks.sealClinicalOauthVerifier.mock.lastCall![0].value;

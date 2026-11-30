@@ -60,13 +60,18 @@ export function findAthenaDirectoryEntry(id: string): AthenaProviderDirectoryEnt
 
 /**
  * One portal serves several practices, and search titles each result with the practice that matched. The source is
- * named for that practice when the name is one of the portal's own; any other name keeps the portal's first.
+ * named for the practice picked when the portal publishes that name. Otherwise a source keeps the name it was saved
+ * with, even one the directory has since renamed, and a new one takes the portal's first.
  */
-export function namedAthenaPractice(entry: AthenaProviderDirectoryEntry, name: string | null | undefined): AthenaProviderDirectoryEntry {
-  const row = name && name !== entry.brandName ? rowById(entry.id) : undefined;
-  if (!row || row[0] !== entry.fhirBaseUrl) return entry;
-  const names = displayNames(row[1]);
-  return names.includes(name!) ? toEntry(row[0], row[1], names, undefined, name!) : entry;
+export function namedAthenaPractice(
+  entry: AthenaProviderDirectoryEntry, picked: string | null | undefined, saved?: string | null,
+): AthenaProviderDirectoryEntry {
+  const row = picked ? rowById(entry.id) : undefined;
+  const names = row && row[0] === entry.fhirBaseUrl ? displayNames(row[1]) : [];
+  if (row && picked && names.includes(picked)) {
+    return picked === entry.brandName ? entry : toEntry(row[0], row[1], names, undefined, picked);
+  }
+  return saved && saved !== entry.brandName ? { ...entry, brandName: saved } : entry;
 }
 
 export function readAthenaDirectoryEntries(): readonly AthenaProviderDirectoryEntry[] {

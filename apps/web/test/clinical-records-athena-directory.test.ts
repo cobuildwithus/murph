@@ -95,6 +95,12 @@ describe("athenahealth practice directory", () => {
     expect(namedAthenaPractice(portal, "frost lantern clinic")).toBe(portal);
     expect(namedAthenaPractice(portal, null)).toBe(portal);
     expect(namedAthenaPractice({ ...portal, fhirBaseUrl: other }, "Frost Lantern Clinic").brandName).toBe("Alder Kite Pediatrics");
+    // A reconnect keeps the source's name, even one the directory no longer publishes, unless another practice is picked.
+    expect(namedAthenaPractice(portal, null, "Frost Lantern Family Clinic").brandName).toBe("Frost Lantern Family Clinic");
+    expect(namedAthenaPractice(portal, "Frost Lantern Family Clinic", "Frost Lantern Family Clinic").brandName).toBe("Frost Lantern Family Clinic");
+    expect(namedAthenaPractice(portal, "Wren Basin Hospitalists", "Frost Lantern Clinic").brandName).toBe("Frost Lantern Clinic");
+    expect(namedAthenaPractice(portal, "Alder Kite Pediatrics", "Frost Lantern Clinic")).toBe(portal);
+    expect(namedAthenaPractice(portal, null, "Alder Kite Pediatrics")).toBe(portal);
   });
 
   it("locates ZIP searches through the shared distance contract", () => {
