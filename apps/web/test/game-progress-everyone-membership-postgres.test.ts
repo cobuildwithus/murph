@@ -21,18 +21,33 @@ describe.skipIf(!enabled)("Everyone profile membership with PostgreSQL", () => {
   it("joins without name decryption, preserves the timestamp across retries and clears it on leave", async () => {
     const viewer = await member();
     const open = vi.spyOn(crypto, "openGameTexts").mockRejectedValue(new Error("Synthetic private-name dependency unavailable"));
-    expect(await join(viewer, true)).toEqual({ ok: true, game: null, joined: true });
+    expect(await join(viewer, true)).toEqual({ ok: true, game: null, joined: true, photo: true });
     expect((await read(viewer)).everyoneJoinedAt).toBeInstanceOf(Date);
     const initial = new Date("2025-09-04T08:00:00Z");
     await db.gameProfile.update({ where: { memberId: viewer }, data: { everyoneJoinedAt: initial } });
     await Promise.all([join(viewer, true), join(viewer, true)]);
     expect((await read(viewer)).everyoneJoinedAt).toEqual(initial);
-    expect(await join(viewer, false)).toEqual({ ok: true, game: null, joined: false });
+    expect(await join(viewer, false)).toEqual({ ok: true, game: null, joined: false, photo: true });
     expect((await read(viewer)).everyoneJoinedAt).toBeNull();
-    expect(await join(viewer, false)).toEqual({ ok: true, game: null, joined: false });
-    expect(await join(viewer, true)).toEqual({ ok: true, game: null, joined: true });
+    expect(await join(viewer, false)).toEqual({ ok: true, game: null, joined: false, photo: true });
+    expect(await join(viewer, true)).toEqual({ ok: true, game: null, joined: true, photo: true });
     expect((await read(viewer)).everyoneJoinedAt).not.toEqual(initial);
     expect(open).not.toHaveBeenCalled();
+  });
+
+  it("joins with name only, keeps the choice across membership writes and shows the photo again on request", async () => {
+    const viewer = await member();
+    const photo = async () => (await db.gameProfile.findUniqueOrThrow({ where: { memberId: viewer }, select: { everyonePhotoHidden: true } })).everyonePhotoHidden;
+    const set = (command: { everyoneJoined?: boolean; everyonePhoto?: boolean }) =>
+      runGameCommand({ actorMemberId: viewer, command: { type: "setProfile", ...command } });
+    expect(await photo()).toBe(false);
+    expect(await set({ everyoneJoined: true, everyonePhoto: false })).toEqual({ ok: true, game: null, joined: true, photo: false });
+    expect(await photo()).toBe(true);
+    expect(await set({ everyoneJoined: true })).toEqual({ ok: true, game: null, joined: true, photo: false });
+    expect(await set({ everyonePhoto: true })).toEqual({ ok: true, game: null, joined: true, photo: true });
+    expect(await set({ everyoneJoined: false, everyonePhoto: false })).toEqual({ ok: true, game: null, joined: false, photo: false });
+    expect((await read(viewer)).everyoneJoinedAt).toBeNull();
+    expect(await photo()).toBe(true);
   });
 
   it("keeps membership when ordinary profile fields change and supports a combined first save", async () => {

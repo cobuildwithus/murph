@@ -742,7 +742,8 @@ describe("hosted web production migration guard", () => {
   test.each([
     "20261119213000_game_place_art_story",
     "20261126060000_game_area_art_claims",
-  ])("accepts the place art expansion in %s and rejects an unrelated column drop", async migrationId => {
+    "20261129230000_health_activity_kind_ride_hike",
+  ])("accepts the widened check in %s and rejects an unrelated column drop", async migrationId => {
     const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-prisma-migrations-"));
     try {
       const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");

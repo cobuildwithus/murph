@@ -120,6 +120,10 @@ export const healthSchema = z.object({
 export type Health = z.infer<typeof healthSchema>;
 
 const friend = person.extend({ me: z.boolean(), invited: z.boolean(), joinedOn: day.nullable() });
+const friendRange = z.enum(["week", "month", "sixMonths", "year", "all"]);
+export type FriendRange = z.infer<typeof friendRange>;
+/** Ten years of weeks. */
+export const FRIEND_BACK_MAX = 520;
 const friendRow = z.discriminatedUnion("private", [
   friend.extend({ private: z.literal(true), rank: z.null(), total: z.null() }),
   friend.extend({ private: z.literal(false), rank: z.number().nullable(), total: amount.nullable() }),
@@ -127,7 +131,15 @@ const friendRow = z.discriminatedUnion("private", [
 export const friendsSchema = z.object({
   scope: z.enum(["friends", "everyone"]), everyoneJoined: z.boolean(),
   incomplete: z.boolean(),
-  pills: z.array(z.object({ id: z.string(), label: z.string(), icon: z.string(), everyone: z.boolean() })), pill: z.string(), range: z.enum(["week", "month", "all"]),
+  pills: z.array(z.object({ id: z.string(), label: z.string(), icon: z.string(), everyone: z.boolean() })), pill: z.string(), range: friendRange,
+  /** The period, both inclusive; `to` can be after today in the current period. Totals stop at today. */
+  from: day, to: day,
+  /** Whole periods before the current one, as asked. */
+  back: z.number().int().min(0).max(FRIEND_BACK_MAX),
+  /** An earlier period can hold your numbers: you joined Murph, or have an amount, before `from`. */
+  earlier: z.boolean(),
+  /** Everyone only, with at least 10 ranked: you're in the top `top` percent. */
+  top: z.number().int().min(1).max(100).nullable(),
   rows: z.array(friendRow),
   /** Every ranked person; private people have no line or gap. */
   chart: z.array(z.object({ memberId: z.string(), points: z.array(point) })),
@@ -163,9 +175,11 @@ const sharing = z.strictObject({ metrics: z.array(z.enum(["steps", "sleep"])).mi
 export type SetSharingBody = z.infer<typeof sharing>;
 const seen = z.strictObject({ momentIds: z.array(text) });
 export type SeenBody = z.infer<typeof seen>;
-const friendsQuery = z.object({ measure: text, range: z.enum(["week", "month", "all"]).default("month"),
+const friendsQuery = z.object({ measure: text, range: friendRange.default("month"),
+  back: z.string().regex(/^\d{1,3}$/u).transform(Number).refine(back => back <= FRIEND_BACK_MAX).default(0),
   with: text.optional(), scope: z.enum(["friends", "everyone"]).optional() })
-  .refine(query => query.scope !== "everyone" || query.range === "month" && query.with === undefined);
+  .refine(query => query.range !== "all" || query.back === 0)
+  .refine(query => query.scope !== "everyone" || query.range !== "all" && query.with === undefined);
 export type FriendsQuery = z.infer<typeof friendsQuery>;
 const goalsQuery = z.object({ measure: text, q: text.optional(), find: z.literal("1").optional() })
   .refine(query => query.find === undefined || query.q !== undefined);

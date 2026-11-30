@@ -5,6 +5,7 @@ import { join } from "node:path";
 import * as corePort from "@murphai/core";
 import { importDeviceProviderSnapshot } from "@murphai/importers";
 import { initializeVault, saveMemberCheckIn } from "@murphai/core";
+import { readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
 import { buildMetricProjection, readVault } from "@murphai/query";
 import { describe, expect, it } from "vitest";
 import {
@@ -782,6 +783,69 @@ describe("canonical check-in and sleep timing projections", () => {
       expect(score(read(publication).evidence,today)?.rows.zone_intensity).toBeUndefined();
     } finally { await rm(vaultRoot,{recursive:true,force:true}); }
   },60_000);
+  it.each([1, 2])("ignores Oura non-wear rows with matching device metadata at revision %i", revision => {
+    const r = replica();
+    const base = { ...r.metricRows[0]!, date: offset(today, -3), sourceLabel: "Oura" };
+    const context = { measurementMethodKey: "oura_daily_activity", deviceId: "ring-elm", revision: 1 };
+    const steps = { ...base, id: "steps", metricKey: "steps", value: 3120, unit: "count", context };
+    r.metricRows = [steps, { ...base, id: "duration", metricKey: "non-wear-minutes", value: 42,
+      unit: "minutes", context: { ...context, revision } }];
+    const evidence = read(r).evidence;
+    expect(evidence.daily).toContainEqual(expect.objectContaining({ steps: 3120, source: "oura" }));
+    expect(evidence.wear_days).toEqual([]);
+  });
+
+  it("keeps wear unknown when step metadata claims a duration without a measured source", () => {
+    const r = replica();
+    const steps = { ...r.metricRows[0]!, metricKey: "steps", value: 4310, unit: "count", sourceLabel: "Manual" };
+    for (const metadata of [{ wornMinutes: 1100, wearComplete: true },
+      { qualifiers: { worn_min: 1100, wear_complete: true } }]) {
+      r.metricRows = [{ ...steps, context: { ...metadata, provider: "oura" } }];
+      const evidence = read(r).evidence;
+      expect(evidence.wear_days).toEqual([]);
+      for (const day of evidence.daily ?? []) {
+        expect(day.worn_min).toBeUndefined();
+        expect(day.wear_complete).toBeUndefined();
+      }
+    }
+  });
+
+  it("retains direct and Junction Oura steps through publication with unknown wear", async () => {
+    const vaultRoot = await mkdtemp(join(tmpdir(), "oura-steps-"));
+    try {
+      await initializeVault({ vaultRoot, timezone: "UTC", createdAt: clock.toISOString() });
+      const directDay = offset(today, -12), hostedDay = offset(today, -9);
+      await importDeviceProviderSnapshot({
+        provider: "oura", vaultRoot, connectionId: "ring-link",
+        snapshot: { importedAt: clock.toISOString(), dailyActivity: [{
+          id: "direct-activity", day: directDay, timestamp: directDay + "T15:00:00Z",
+          steps: 4870, non_wear_time: 2100,
+        }] },
+      }, { corePort });
+      await importDeviceProviderSnapshot({
+        provider: "junction", vaultRoot, snapshot: {
+          importedAt: clock.toISOString(), summaries: { activity: [{
+            id: "hosted-activity", date: hostedDay, source: { provider: "oura", type: "ring" }, steps: 5280,
+          }] },
+        },
+      }, { corePort });
+      const publication = await createBrowserVaultReplica({
+        ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: clock.toISOString(),
+        sourceBundleHash: "c".repeat(64), demographics: replica().demographics,
+      });
+      expect(publication.metricRows).toContainEqual(expect.objectContaining({
+        date: directDay, metricKey: "non-wear-minutes", value: 35,
+      }));
+      const evidence = read(publication).evidence;
+      for (const [date, steps] of [[directDay, 4870], [hostedDay, 5280]]) {
+        expect(evidence.daily).toContainEqual(expect.objectContaining({ date, steps, source: "oura" }));
+      }
+      expect(evidence.wear_days).toEqual([]);
+    } finally {
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
+  });
+
   it.each(["home", "clinic"] as const)("scores a canonical %s series after publication", async (setting) => {
     const vaultRoot = await mkdtemp(join(tmpdir(), "synthetic-pressure-"));
     try {

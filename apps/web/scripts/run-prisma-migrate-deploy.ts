@@ -107,6 +107,17 @@ const hostedWebPrismaPredeployHistoricalMigrationIds = new Set([
 
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
+    "20261130040000_game_everyone_photo_hidden",
+    // Earlier writers omit the flag, so every profile keeps its photo on Everyone.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
+    "20261129230000_health_activity_kind_ride_hike",
+    // Only widens the activity-kind cache to ride and hike; old rows and writers remain valid.
+    // Replace atomically with NOT VALID, then validate without the metadata lock.
+    new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
     "20261126140000_health_post_game_scope",
     // The health_post table is tiny before launch, and this deploy rebuilds its feed index.
     new Set(["DROP INDEX"]),

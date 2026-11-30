@@ -31,10 +31,11 @@ afterAll(async () => {
 });
 
 describe.skipIf(!enabled)("Everyone canonical profile media against PostgreSQL", () => {
-  it("authorizes only the current avatar between joined strangers and serves its signed delivery", async () => {
+  it("authorizes only the current avatar of a joined stranger and serves its signed delivery", async () => {
     const viewer = await member(), subject = await member(), outsider = await member(false);
     expect(await authorizeMediaRead(viewer.id, subject.photoKey)).toBe(true);
-    expect(await authorizeMediaRead(outsider.id, subject.photoKey)).toBe(false);
+    // Looking at Everyone needs no joining; being shown on it does.
+    expect(await authorizeMediaRead(outsider.id, subject.photoKey)).toBe(true);
     expect(await authorizeMediaRead(viewer.id, outsider.photoKey)).toBe(false);
     const replacement = keyFor(subject.id);
     await db.gameProfile.update({ where: { memberId: subject.id }, data: { photoKey: replacement } });
@@ -54,12 +55,23 @@ describe.skipIf(!enabled)("Everyone canonical profile media against PostgreSQL",
     expect(sign).not.toHaveBeenCalled();
   });
 
-  it.each(["viewer-left", "subject-left", "viewer-suspended", "subject-suspended", "viewer-block", "subject-block", "reported", "disabled"] as const)(
+  it("keeps a viewer who left Everyone looking at joined members' avatars", async () => {
+    const viewer = await member(), subject = await member();
+    await db.gameProfile.update({ where: { memberId: viewer.id }, data: { everyoneJoinedAt: null } });
+    expect(await authorizeMediaRead(viewer.id, subject.photoKey)).toBe(true);
+    expect(await authorizeMediaRead(subject.id, viewer.photoKey)).toBe(false);
+  });
+
+  it.each(["subject-left", "subject-name-only", "viewer-no-profile", "viewer-suspended", "subject-suspended", "viewer-block", "subject-block", "reported", "disabled"] as const)(
     "denies current avatar access after %s", async loss => {
       const viewer = await member(), subject = await member();
       expect(await authorizeMediaRead(viewer.id, subject.photoKey)).toBe(true);
-      if (loss === "viewer-left" || loss === "subject-left") {
-        await db.gameProfile.update({ where: { memberId: loss === "viewer-left" ? viewer.id : subject.id }, data: { everyoneJoinedAt: null } });
+      if (loss === "subject-left") {
+        await db.gameProfile.update({ where: { memberId: subject.id }, data: { everyoneJoinedAt: null } });
+      } else if (loss === "subject-name-only") {
+        await db.gameProfile.update({ where: { memberId: subject.id }, data: { everyonePhotoHidden: true } });
+      } else if (loss === "viewer-no-profile") {
+        await db.gameProfile.delete({ where: { memberId: viewer.id } });
       } else if (loss === "viewer-suspended" || loss === "subject-suspended") {
         await db.hostedMember.update({ where: { id: loss === "viewer-suspended" ? viewer.id : subject.id }, data: { suspendedAt: new Date() } });
       } else if (loss === "viewer-block" || loss === "subject-block") {

@@ -189,6 +189,18 @@ it.each([true, false])("keeps the requested exercise board on a windowed week (p
   if (!pair) expect(mocks.after).not.toHaveBeenCalled();
 });
 
+it("reads only the asked period's peer days and answers its dates", async () => {
+  // Monday 2026-11-16: last week ran 9 to 15 November, days 8 to 14 of these games.
+  mocks.gameIds.mockResolvedValue([{ id: "shared", windowed: true }]);
+  mocks.entries.mockResolvedValue([entry("leo-week", "shared", "leo", 10, 30), entry("ava-old", "shared", "ava", 2, 5)]);
+  const body = friendsSchema.parse(await (await GET(request("measure=pushups.reps&range=week&back=1"))).json());
+  expect(body).toMatchObject({ range: "week", from: "2026-11-09", to: "2026-11-15", back: 1, earlier: true, top: null });
+  expect(body.rows.map(row => [row.memberId, row.total?.value])).toEqual([["leo", 30], ["ava", 0]]);
+  expect(mocks.entries.mock.calls[0][0].where.AND).toEqual({ OR: [{ memberId: "ava" },
+    ...["shared", "other-game"].map(gameId => ({ gameId, memberId: "leo", dayIndex: { gte: 8, lte: 14 } }))] });
+  expect(mocks.after).not.toHaveBeenCalled();
+});
+
 it("pages contributing games 500 at a time while keeping exact ranks", async () => {
   const allGames = Array.from({ length: 501 }, (_, index) => game(String(index), ["ava", "leo"]));
   mocks.gameIds.mockResolvedValue(allGames.map(({ id }) => ({ id, windowed: false })));

@@ -367,8 +367,6 @@ function recordMetric(
     nap: ctx.sleepType === "nap" || ctx.isNap === true,
     partial: ctx.partial ?? qualifiers.partial,
     off_body: ctx.offBody ?? qualifiers.off_body,
-    wear_complete: ctx.wearComplete ?? qualifiers.wear_complete,
-    worn_min: ctx.wornMinutes ?? qualifiers.worn_min,
   });
 }
 

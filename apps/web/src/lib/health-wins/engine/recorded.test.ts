@@ -30,7 +30,7 @@ describe("recorded timed cards", () => {
     expect(repeated.chart).toMatchObject({ low: { minute: 1, bpm: 98 }, peak: { minute: 1, bpm: 98 } });
   });
 
-  it.each(["sauna", "cold_plunge", "lift", "other", "run", "walk"] satisfies RecordedActivityKind[])(
+  it.each(["sauna", "cold_plunge", "lift", "other", "run", "walk", "ride", "hike"] satisfies RecordedActivityKind[])(
     "builds a duration card for a timed %s without any usable readings", kind => {
       const card = preview({ ...summary, kind });
       expect(card).toMatchObject({ candidateId: `activity:${summary.id}:activity_time`, kind: "activity_time",

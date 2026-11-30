@@ -9,6 +9,7 @@ export type SocialKind = "cheer" | "workingOnCheer" | "comment" | "reply" | "tic
 export interface SocialRow {
   kind: SocialKind;
   id: string;
+  /** The post, Working on factor, game or ticket the row is about. */
   target: string;
   at: Date;
   actors: string[];
@@ -54,7 +55,7 @@ export async function socialRows(member: string, from: Date, now: Date, zone: st
         AND partner.joined_at BETWEEN (${from}::timestamptz AT TIME ZONE 'UTC') AND (${now}::timestamptz AT TIME ZONE 'UTC')
         AND ${visible(Prisma.sql`partner.member_id`)}
       UNION ALL
-      SELECT 'ticket', t.id, game.id, t.created_at AT TIME ZONE 'UTC', other.member_id, own.seat = ANY(t.owed_by_seats)
+      SELECT 'ticket', t.id, t.id, t.created_at AT TIME ZONE 'UTC', other.member_id, own.seat = ANY(t.owed_by_seats)
       FROM game_player own JOIN game ON game.id = own.game_id JOIN game_ticket t ON t.game_id = game.id
       JOIN game_player other ON other.game_id = game.id
       WHERE own.member_id = ${member} AND own.left_at IS NULL AND other.left_at IS NULL AND t.status = 'open'

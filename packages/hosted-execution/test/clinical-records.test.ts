@@ -19,6 +19,7 @@ import {
   parseHostedClinicalRecordsRecordOutcomeRequest,
   parseHostedClinicalRecordsRunDescriptor,
   parseHostedClinicalRecordsSyncRequestedWake,
+  clinicalRecordRecipients,
 } from "../src/clinical-records.ts";
 import {
   HOSTED_CLINICAL_RECORDS_FETCH_PAGE_RESPONSE_MAX_BYTES,
@@ -41,6 +42,14 @@ import {
 const HASH = "a".repeat(64);
 
 describe("clinical records hosted execution contracts", () => {
+  it("says what OpenAI does in one short line and keeps the notice version members approved", () => {
+    // Same purpose, fewer words: a version change would pause every member's hospital imports.
+    expect(clinicalRecordRecipients.find(row => row.id === "openai")).toMatchObject({
+      kind: "named", name: "OpenAI", version: "2026-11-25",
+      purpose: "Organizes your records and answers your questions.",
+    });
+  });
+
   it("bounds JSON-escaped pages plus the maximum attachment ticket envelope", () => {
     const descriptor = { parentPageSha256: HASH, resourceType: "DocumentReference", resourceId: "a".repeat(200),
       attachmentIndex: 1_999, ticket: "\u0000".repeat(HOSTED_CLINICAL_RECORDS_MAX_DOCUMENT_TICKET_CHARS), errorCode: "a".repeat(80) };

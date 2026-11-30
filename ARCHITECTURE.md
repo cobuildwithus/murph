@@ -6637,10 +6637,19 @@ existing viewer-owned `GamePlayer.departedLabel` and `leftAt`; no former member
 identifier or separate deletion ledger is retained. `friend-games.ts` reads
 every contributing game in pages of 500, including each friend's
 other games, and exposes only exercise aggregates. Individual exercise comparisons admit the
-viewer and the selected friend. Week and month boards read the viewer's lifetime
-entries and peers' credited days in the requested period; when that leaves peer
+viewer and the selected friend. A board covers one member-local period:
+`friendPeriod` turns `range` (Monday-to-Sunday `week`, calendar `month`, the six
+calendar months ending this one, calendar `year`, or `all`) and `back` (whole
+periods before the current one, 0 to 520, always 0 for `all`) into inclusive
+`from`/`to` dates, and totals, ranks and chart points count days from `from`
+through the earlier of `to` and today. Period boards read the viewer's lifetime
+entries and peers' credited days in that period; when that leaves peer
 days out, the catalog shows the viewer's known exercises. Windowed peer data
-cannot settle lifetime passes.
+cannot settle lifetime passes. Steps and Sleep clip the existing health reads to
+the period: the viewer's replica keeps 365 days and a friend's pair-board share
+180, so older days are absent rather than zero. `earlier` says an earlier period
+can hold the viewer's numbers (they joined, or have an amount, before `from`;
+for health, also inside the replica's 365 days); it is false for `all`.
 Typed quantities use the
 shared series contribution function; untyped quantities use the existing member-scoped
 inference cache, per-day measure state and the entry's terms version and seat.
@@ -6661,29 +6670,43 @@ and `Friends.incomplete` are always false; shipped app builds still require them
 Friend award commits recheck friendship
 and blocks while holding the affected pair locks. Health pills never produce
 friend awards.
-Everyone is a separate read-only monthly scope on the Friends endpoint. The
-profile command owns nullable `game_profile.everyone_joined_at`; omitted leaves
-it unchanged, joining again preserves the timestamp, and leaving clears it.
-The thin GET/PUT `/api/game/v1/progress/everyone` adapters read or set that fact
-without opening the member's name. Every Friends response identifies its scope
+Everyone is a separate read-only scope on the Friends endpoint for any period
+except `all`. The profile command owns nullable `game_profile.everyone_joined_at`;
+omitted leaves it unchanged, joining again preserves the timestamp, and leaving
+clears it. It also owns `everyone_photo_hidden` (`everyonePhoto`, default
+shown): a member who joins with name only has a null avatar on every Everyone
+board, their own row included, while Friends boards keep it.
+The thin GET/PUT `/api/game/v1/progress/everyone` adapters read or set
+`{ joined, photo }` without opening the member's name. Every Friends response identifies its scope
 and membership, and one exercise eligibility predicate drives both pill flags
 and Everyone admission: a registered exercise with a supported unit other than
 `days`. Everyone rejects health/custom measures and individual-friend filters
 before opening private inputs.
 
 `everyone.ts` reads joined, unsuspended profiles in pages of 500 and applies
-both directions of the canonical block predicate. It reuses the existing game
-series reader, daily aggregation and numeric ordering. Only the viewer and up
-to three neighbours on each side by sorted position have names opened; totals
-are positive except that the viewer always remains. The public projection has
-null rank/join date and at most seven rows; chart lines cover only up to three
-ahead and the viewer. After private reads it rechecks membership, suspension,
-blocks and the session. A viewer who left gets `EVERYONE_NOT_JOINED`; departed
-subjects disappear. No health, sharing-room, inference or award work runs for
-Everyone. Request cancellation reaches the shared game-series decrypt batches.
-The existing canonical-profile-photo media authorization also admits joined,
-unsuspended viewer/subject pairs for the current photo key only, retaining
-blocks and report masking; other uploads and old avatars gain no access.
+both directions of the canonical block predicate. The viewer needs a current,
+unsuspended profile but not membership: one who only looks is added to their
+own cohort, sees their place and gets `everyoneJoined: false`, and appears on
+no one else's board. It reuses the existing game series reader, daily
+aggregation and numeric ordering. Ranks are competition ranks in the whole
+ranked cohort; `top` is `ceil(100 * rank / ranked)` once at least ten are
+ranked, else null (always null on Friends). Only places 1 to 3 with their ties
+(at most ten by position) and up to three neighbours on each side of the viewer
+by sorted position are sent, each once in rank order, and only they have names
+opened; totals are positive except that the viewer always remains. Rows have a
+null join date. Chart lines cover those podium rows and the viewer, or, for a
+viewer on the podium, the podium and the next person below it when that row is
+sent. After private reads it rechecks membership, suspension, blocks, name-only
+photos and the session; departed subjects disappear and no longer count ahead
+of anyone shown, and a viewer who left during the read is shown as one who
+looks. A missing or suspended viewer profile gets `EVERYONE_NOT_JOINED`. No
+health, sharing-room, inference or award work runs for Everyone. Request
+cancellation reaches the shared game-series decrypt batches.
+The existing canonical-profile-photo media authorization also admits any
+unsuspended viewer with a profile for a joined, unsuspended subject whose photo
+is on Everyone, for the current photo key only, retaining blocks and report
+masking; other uploads and old avatars gain no access, and name only hides the
+avatar alone.
 
 The main read's background Friends phase returns before game-series loading
 when no co-player has joined. Otherwise it uses one cohort and one game-series
@@ -6960,6 +6983,7 @@ database transactions.
 | `health_post_cheer` | None | `post_id`, `member_id` and `created_at` identify a member's single cheer on a post and when it was recorded. |
 | `health_feed_hide` | None | `member_id`, `hidden_member_id` and `created_at` record who hid whom and when. Indexes support both directions. |
 | `health_you_cache` | `views_encrypted` contains the member’s derived private age and detail views, sealed to owner and revision | One disposable row per member. The dependency digest covers the published replica, data version, owner-scoped credited habit proofs, local day, time zone and scorer/schema version. A conditional write guards concurrent replacements. Live game and profile reads happen separately. |
+| `health_age_week` | `point_encrypted` holds the date, estimate and real age from Murph's last computation that week, sealed to owner and week | `member_id` and the local Monday `week_start` key at most one row per member per week. `model_version` names the scorer that produced it. Only the private-cache publication winner writes it, in the same transaction, and a later computation that week replaces it. Weeks before the first saved one are recalculated and flagged. Account deletion cascades it. |
 | `game_profile` cover | Member-owned media key references the existing game media store | Cover kind and built-in art key are presentation choices. The active cover photo requires current profile audience. |
 | `health_profile_pin` | `spec_encrypted` contains the frozen, dated card or live selector, authenticated to owner and source key | Member, position, source kind, opaque source key and selection timestamp. Three positions per owner. |
 | `health_working_on` | Daily readings stay in the private replica or the exact board projection | Member-keyed factor lookup, selection day and position. A retained selection keeps its start day when reordered. |

@@ -22,7 +22,7 @@ describe("recorded route admission", () => {
     expect(() => check({}, { kind })).toThrow("route summary");
   });
 
-  it("accepts inclusive distance, climb and split count limits", () => {
+  it("accepts a run's inclusive distance, climb and split count limits", () => {
     expect(() => check({ distanceM: 100_000, climbM: 3000, splits: Array.from({ length: 100 }, () => split(1000, 150)) },
       { movingSec: 15_000, elapsedSec: 15_000 })).not.toThrow();
     for (const distanceM of [0, -1, NaN, Infinity, 100_000.1]) {
@@ -34,10 +34,32 @@ describe("recorded route admission", () => {
     expect(() => check({ splits: Array.from({ length: 101 }, () => split(1000)) })).toThrow("splits");
   });
 
-  it.each([["run", 150, 1200], ["walk", 300, 2400]] as const)("uses moving time for both inclusive %s pace bounds", (kind, min, max) => {
-    for (const movingSec of [min, max]) expect(() => check({}, { kind, movingSec, elapsedSec: 3000 })).not.toThrow();
-    for (const movingSec of [min - 1, max + 1]) expect(() => check({}, { kind, movingSec, elapsedSec: 3000 })).toThrow("pace");
+  // Six hours at each kind's fastest pace: a walk or hike can't reach its 100 km before the clock ends.
+  it.each([["run", 100_000], ["ride", 200_000]] as const)("caps a %s at %d metres", (kind, longest) => {
+    const timing = { kind, movingSec: 21_600, elapsedSec: 21_600 };
+    const splits = Array.from({ length: longest / 1000 }, () => split(1000, 100));
+    expect(() => check({ distanceM: longest, splits }, timing)).not.toThrow();
+    expect(() => check({ distanceM: longest + 0.1, splits }, timing)).toThrow("route summary");
   });
+
+  it("takes a ride's two hundred splits but no more", () => {
+    const ride = { kind: "ride", movingSec: 21_600, elapsedSec: 21_600 } as const;
+    const full = Array.from({ length: 200 }, () => split(1000, 100));
+    expect(() => check({ distanceM: 200_000, splits: full }, ride)).not.toThrow();
+    expect(() => check({ distanceM: 200_000, splits: [...full, split(500, 50)] }, ride)).toThrow("splits");
+    const activity = { ...run, ...ride, route: { ...route, distanceM: 200_000, splits: full } };
+    expect(previewActivityBody.safeParse({ activity }).success).toBe(true);
+    expect(previewActivityBody.safeParse({ activity: { ...activity, route: { ...activity.route, splits: [...full, split(500)] } } }).success)
+      .toBe(false);
+    expect(sealedActivitySummary.safeParse(recordedActivitySummary(activity)).success).toBe(true);
+  });
+
+  it.each([["run", 150, 1200], ["walk", 300, 2400], ["hike", 300, 3600], ["ride", 60, 1200]] as const)(
+    "uses moving time for both inclusive %s pace bounds", (kind, min, max) => {
+      for (const movingSec of [min, max]) expect(() => check({}, { kind, movingSec, elapsedSec: 4000 })).not.toThrow();
+      for (const movingSec of [min - 1, max + 1]) expect(() => check({}, { kind, movingSec, elapsedSec: 4000 })).toThrow("pace");
+    },
+  );
 
   it("accepts metric and mile splits with only the last partial, including sub-unit recordings", () => {
     for (const distances of [[1000, 1000, 420], [1609.344, 1609.344, 1200], [400], [1400]]) {

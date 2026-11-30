@@ -17,6 +17,8 @@ const activityLabels = {
   other: { name: "activity", hidden: "Timed activity" },
   run: { name: "run", hidden: "Went for a run" },
   walk: { name: "walk", hidden: "Went for a walk" },
+  ride: { name: "ride", hidden: "Went for a ride" },
+  hike: { name: "hike", hidden: "Went for a hike" },
 } satisfies Record<RecordedActivityKind, { name: string; hidden: string }>;
 
 const dayLabel = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });

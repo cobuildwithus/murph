@@ -10,19 +10,25 @@ export const dynamic = "force-dynamic";
 
 export const GET = withProgressJsonError(async (request: Request) => {
   const auth = await requireGameMemberAuth(request), db = getPrisma();
-  const profile = await db.gameProfile.findUnique({ where: { memberId: auth.member.id }, select: { everyoneJoinedAt: true } });
+  const profile = await db.gameProfile.findUnique({ where: { memberId: auth.member.id },
+    select: { everyoneJoinedAt: true, everyonePhotoHidden: true } });
   await assertGameMemberAuthCurrentTx(auth, db);
-  return jsonOk({ joined: profile?.everyoneJoinedAt != null });
+  return jsonOk({ joined: profile?.everyoneJoinedAt != null, photo: !profile?.everyonePhotoHidden });
 });
 
+/** `{ joined, photo? }`: join with name and photo, join with name only, or leave. */
 export const PUT = withProgressJsonError(async (request: Request) => {
   const auth = await requireGameMemberAuth(request);
   const body = await readJsonObject(request, { limitBytes: 1024 });
-  if (Object.keys(body).length !== 1 || typeof body.joined !== "boolean") throw invalidGameRequest("Choose whether to join Everyone.");
+  const { joined, photo, ...rest } = body;
+  if (typeof joined !== "boolean" || photo !== undefined && typeof photo !== "boolean" || Object.keys(rest).length > 0) {
+    throw invalidGameRequest("Choose whether to join Everyone.");
+  }
   return withRetryableServerFailures(async () => {
-    const result = await runGameCommand({ actorMemberId: auth.member.id, command: { type: "setProfile", everyoneJoined: body.joined },
+    const result = await runGameCommand({ actorMemberId: auth.member.id,
+      command: { type: "setProfile", everyoneJoined: joined, ...(photo !== undefined && { everyonePhoto: photo }) },
       beforeMutationTx: tx => assertGameMemberAuthCurrentTx(auth, tx) });
     if (!result.ok) throw gameCommandError(result.error, result.status);
-    return jsonOk({ ok: true, joined: result.joined });
+    return jsonOk({ ok: true, joined: result.joined, photo: result.photo });
   });
 });

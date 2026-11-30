@@ -62,7 +62,7 @@
     {
       "kind": "target",
       "factor": "bedtime",
-      "title": "Within an hour of your usual bedtime",
+      "title": "Usual bedtime",
       "icon": "bedtime",
       "value": 1,
       "goal": 7,

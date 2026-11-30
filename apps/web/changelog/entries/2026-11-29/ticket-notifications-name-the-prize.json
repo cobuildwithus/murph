@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-29",
+  "order": 100,
+  "item": {
+    "id": "ticket-notifications-name-the-prize",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Ticket notifications name the prize",
+    "summary": "When a game leaves someone owing you, your notifications say what for, like Theo owes you \"Cook dinner\".",
+    "details": "A ticket you owe names the prize the same way. A long prize is shortened at a whole word, and a ticket without its prize words still says it owes you a ticket.",
+    "relevanceTags": ["games", "health"],
+    "sourcePullRequests": [5493]
+  }
+}

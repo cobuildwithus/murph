@@ -55,44 +55,31 @@ A6. **Qualification.** Compare R23 with R22 on the frozen 35,019 checks (report 
 
 ## Workstream B: measured watch wear
 
-B1 findings (Codex investigation, 2026-11-29):
-- Junction's `stand_hour` timeseries returns interval samples typed `stood` or `idle`, with source type (watch, phone or unknown) and an optional device ID. Our importer sums the numeric value into a daily `stand-hours` total, which drops idle hours and their positions (`packages/importers/src/device-providers/junction.ts` `normalizeStandHourCount`).
-- The companion app requests `.activity` and `.vitals(.heartRate)` but not `.standHour`, so no stand-hour samples arrive today. Production server config already includes `stand_hour`, so an app build is required.
-- A stand-hour sample proves the watch was worn at some point in that hour, not for how many minutes. Treating hours × 60 as `worn_min` could make a shorter wearing day look like a real decline. True on/off-wrist times need SensorKit, a restricted research entitlement.
-- Steps reach us as merged hourly statistics. Device-specific step samples exist only if Junction's `perDeviceActivityTS` setting is on, which is unverified. Watch-only wear cannot qualify a phone-plus-watch total.
-- Heart-rate sample presence is available hourly, but a gap does not reliably mean off-wrist. **Rejected as a wear signal.**
-- Oura `non_wear_time` is already imported as `non-wear-minutes`, but on Oura's 4 a.m.–4 a.m. activity day.
-- Garmin, Fitbit and Samsung have on-device wear sensors, but there is no confirmed Junction field. WHOOP has no daily wear field.
-- The engine already converts a `worn-minutes` metric into `wear_days`. The browser reader omits that metric and drops `device_id` and revision (`apps/web/src/lib/health-you/inputs.ts`).
+**Decision for this branch.** Publish zero measured-wear days. Keep the existing steps, stand-hours and direct Oura non-wear observations. The routes below cannot establish the duration of wear for the device that supplied the selected steps.
 
-Revised workstream B:
+| Source | Path and evidence | Decision |
+| --- | --- | --- |
+| Apple Health | The iOS companion requests activity and Stand Hour, calls the SDK permission API and connects to Junction (`murph-ios` #822, `MurphCompanion/HealthSync/JunctionSyncService.swift:44,65,310,336`). The pinned SDK uploads Apple Stand Hour as a category timeseries. It always reads merged hourly activity statistics and appends device samples only when its backend enables `perDeviceActivityTs`. [SDK category read](https://github.com/cobuildwithus/vital-ios/blob/8fbba4268ad7f75ca94bdeb9f6140943c22a6b32/Sources/VitalHealthKit/HealthKit/HealthKitReads.swift#L336-L345) · [SDK activity read](https://github.com/cobuildwithus/vital-ios/blob/8fbba4268ad7f75ca94bdeb9f6140943c22a6b32/Sources/VitalHealthKit/HealthKit/HealthKitReads.swift#L639-L657) | Keep the ordinary stand-hours sum. A stood or idle observation can occur during a partly worn hour. Merged steps can include the phone. Remove the daily occupancy mask. |
+| Hosted Oura | The Oura card opens Junction Link and the Apple card uses the Junction SDK (`packages/device-syncd/src/config/connect-routes.ts:172,250`). The pinned Junction SDK uses `ClientFacingActivity` for both the activity GET and the daily activity webhook payload. It has a step count and no non-wear field. The importer maps the summary (`packages/importers/src/device-providers/junction.ts:387`). | Keep source-attributed steps. There is no wear measurement to pair with them. |
+| Direct Oura | The Oura adapter remains registered for explicit snapshot imports (`packages/importers/src/device-providers/defaults.ts:25`). Hosted direct OAuth transport was retired (`ARCHITECTURE.md:8565`). Oura daily activity includes steps, non-wear seconds, a document ID and a timestamp. Ring configurations are separate documents, with no ring key on the activity. [Oura V2 schemas](https://cloud.ouraring.com/v2/docs) | Keep valid non-wear as a provider observation. Remove the account/connection hash, capture-time heuristic and all conversion to measured wear. |
+| Other connected sources | The provider-labelled Junction activity summary and timeseries contracts also serve Garmin, Fitbit/Google Health, Samsung and WHOOP. Neither the activity mapping above nor the step and stand-hour mappings at `junction.ts:1908,2093` supply matched on-body duration. | Wear stays unknown. Heart-rate coverage and gaps do not establish when a device was on the body. |
 
-B2. **Oura first (no app change).** If Oura steps use the same 4 a.m.–4 a.m. activity day as `non_wear_time`, publish `worn-minutes` = 1440 − non-wear for each closed Oura day, carried on the same day basis and device identity as the Oura steps. Otherwise skip Oura.
+**Shared path.** The Web webhook entrypoint admits queue or inline handling (`apps/web/app/api/device-sync/webhooks/[provider]/route.ts:55,69`). Device-syncd consumes source-attributed inline summaries or performs resource and reconciliation pulls (`packages/device-syncd/src/providers/junction.ts:2418,2999,3315,4451,4704`). On pull, the client flattens each group to provider, source type and opaque source instance (`junction-client.ts:2326`). An instance can also derive from app or connection fields (`packages/importers/src/device-providers/junction-origin.ts:126,218`). The nonempty opaque value alone cannot establish a physical watch. Device-syncd hands the snapshot to its importer (`packages/device-syncd/src/service.ts:954`), which normalizes and delegates to core (`packages/importers/src/device-providers/import-device-provider-snapshot.ts:152,382`). Core reconciles canonical event identities under the vault write lock (`packages/core/src/mutations.ts:5083`). The runtime reads that vault and builds the publication (`packages/assistant-runtime/src/hosted-runtime/browser-vault-replica.ts:227,241`). Query selects the published metric rows (`packages/query/src/browser-replica/source.ts:45`, `packages/query/src/browser-replica/build.ts:105`), and You reads the selected daily series (`apps/web/src/lib/health-you/inputs.ts:78`).
 
-B3. **Apple, as a qualifier rather than minutes.**
-- Add `.standHour` to the companion's read resources (next TestFlight build).
-- At import, aggregate stood and idle samples per local day and watch into one sparse daily record: the count of occupied hours, an hour mask and the device identity. Never store raw hourly rows.
-- Confirm `perDeviceActivityTS` so watch-only steps are available. Without it, Apple stays unknown-wear.
-- The scorer may treat a day as **complete wear** (`wear_complete: true`, no `worn_min`) only when occupied waking hours meet a threshold set from validation. Step declines then count only between periods of complete days.
+**When Junction enables the switch.** Verify on pull and webhook samples that watch-only steps and Stand Hour carry the same explicit hardware ID. If flattening discards the distinction between a device and an app or connection, derive an opaque device-only key while the raw group is still available and carry it on those samples. The existing daily aggregator already partitions by source type, instance and day (`packages/importers/src/device-providers/junction.ts:4507`). Keep the watch series separate from merged totals. Check a closed local day against known on/off times including idle wear and a mid-hour removal. Enablement alone adds source data. A future validated qualifier belongs at the existing complete-source-day importer boundary and must pair the selected step record with its own day, device, revision and real receipt. Partial windows, ambiguous device identity and unvalidated hours continue to yield unknown wear. The existing scorer accepts independently qualified day evidence.
 
-B4. **Validation before the scorer trusts Apple wear.** The owner wears a watch through a scripted day: known put-on and take-off times, a mid-hour removal, and an idle hour without standing. We compare the returned intervals and set the threshold from that. Until this passes, Apple stays on the R22 unknown-wear rule.
-
-B5. **Reader.** Request the wear metric in `inputs.ts` and forward `device_id` and revision. Bump the replica generation 22 → 23. Test matched and unmatched wear, partial days, DST, travel, device changes and revisions.
+**Surviving defects and proof.** Keep generation 22 because the published shape and interpretation are the same as main. Exercise uncached You and detail reads with that generation. Exercise hosted and direct Oura through publication, and pass a mixed-revision input through Web. Core reconciliation and the Oura adapter stay as on main: a bug check showed that ordering Oura replays by the activity timestamp silently drops real corrections, and that filtering non-wear shifts fallback IDs of later records. With no wear producer, neither change protects a scored value. Frozen R23's `model/wear_days.py:52,82` and `model/age.py:232` select the latest eligible wear revision for the device/day independently of the steps. Remove the Oura projection that required same-record pairing. Generic step metadata has no trusted wear producer either, so the Web reader drops its inline duration and completeness claims. Enforce abstention at the product input boundary and leave research scoring intact.
 
 ## Order and deploy
 
-1. Plan review waived by the owner.
-2. A1 and B1 run first: they are measurement only and decide A3, A4 and B2.
-3. A2 → A3 → A4 → A5 in one research lane, since centering depends on the final slopes. B2–B4 run in a separate murph worktree.
-4. Deploy order: Web scorer R23 (read-time, versioned cache), then the Cloudflare runtime with the wear producer and the new replica generation, then iOS if B5 requires it.
-5. Rollback: the scorer is read-time and versioned, so reverting the Web revision restores R22. Wear rows are additive and ignored by older readers.
+R23 and the Lifestyle quiz are on main. Both the current and redesigned runtime publish generation 22. Both Web readers accept it in either deployment or rollback order. The held generation 23 was never released. No backfill, cache warm-up, migration or iOS release is required for this redesign.
 
 ## Risks
 
 - Raising lifestyle multipliers makes questionnaire answers move the age more. Observational diet effects are confounded, and the 25% floor is a policy choice that needs disclosure.
 - The calibration study kept every center, so R23 does not recenter. Walking and the raised multipliers still move results: 207 of the 1,071 frozen weekly results changed.
 - Linked-mortality follow-up in 2015–18 is short (16 deaths at one year in some cells). Cell-level calibration may need pooled waves and NHANES III.
-- Stand-hour wear only resolves to the hour and misses unworn minutes inside an hour. Wear is overstated slightly when the watch is removed briefly.
+- The size of any wear inference error from partially worn hours remains unmeasured. Stand hours have no wear-scoring effect.
 
 ## ReviewGPT outcomes
 
@@ -110,12 +97,21 @@ R23 port (PR #5485):
 - Deferred to research. Olive oil, yogurt, nuts and sitting require `free_of_cvd_and_cancer`, but no question attests it, so these answers have never scored for members. The fix belongs in the research model (derive it from the serious-disease answer at scoring time), with the menopause question, in the vocabulary round R25.
 - Deferred to research (pre-existing, parity-bound): the week can disagree with the sum of its days because one new observation weighs one-fifth; a replaced watch continues the old series because non-Oura step rows carry no device identity; a stale confirmed-wear series can win over current unknown-wear data.
 
-Wear (`codex/age-wear`, e5ef052ed8): held, not merged. Blocking findings:
-- A positive provider revision makes routine Oura arrivals look like late corrections, so weekly walking change is always zero.
-- The occupied-hours qualifier key `localHourMask` is not a valid slug, so one Apple Watch stand hour aborts the whole Junction import batch.
-- The normal Junction pull flattens the watch identity, so occupied hours are never produced.
-- Hosted Oura members connect through Junction, whose activity response has no non-wear, so they never reach the new producer.
-- Partial Junction windows overwrite earlier hours of the same day.
-- Moving to generation 23 before the runtime publishes it makes You unavailable for members without a matching cache.
-- Also: manual corrections can become measured Oura data, late imports rewrite historical scores, partial replays erase confirmed wear, account and connection identity do not identify a ring, malformed durations can pair with stale values, and the engine accepts wear from a different revision.
-Workstream B needs a redesign around the Junction paths before it ships. The `.standHour` permission (murph-ios #822, merged 0c360f5c) is harmless without it: the existing importer keeps a daily stand-hours sum.
+Wear review of `e5ef052ed8`, with dispositions from Workstream B:
+
+| Finding | Disposition |
+| --- | --- |
+| 1. Routine Oura records mistaken for corrections | Removed the timestamp-to-revision conversion and the inferred wear row. |
+| 2. Grouped Apple Stand Hour aborts the batch | Removed the occupancy event. Main's daily stand-hours sum is unchanged. |
+| 3. Pulled Apple samples lack nested hardware identity | Removed the occupancy consumer. The ordinary importer continues to use the flattened origin. |
+| 4. Hosted Oura bypasses the direct adapter | Confirmed abstention on the real Junction activity path. The publication test retains steps from both routes. |
+| 5. Partial windows replace a daily mask | Removed the mask and its daily event identity. |
+| 6. Web rejects the deployed publication | Removed the generation bump. Both uncached You and age detail read generation 22. |
+| 7. Manual corrections become measured wear | Removed external-reference-based measurement tagging. Web also ignores unverified inline wear metadata on step rows. |
+| 8. Late wear appears in earlier scores | Removed inferred receipt dates and derived wear. Ordinary step history still follows R23. |
+| 9. A replay removes confirmed wear and replaces newer observations | Removed inferred confirmation, so no confirmed wear exists to lose. Replay ordering stays as on main, because Oura's activity timestamp is not a revision clock. |
+| 10. Account and connection used as ring identity | Removed the hash. Neither field identifies the contributing ring. |
+| 11. Malformed non-wear can qualify stale steps or enter the ledger | Removed pairing, and the Web reader ignores non-wear for scoring. The adapter's non-wear mapping stays as on main. |
+| 12. Step and wear revisions can differ | The reader ignores the untrusted duration for either revision. Frozen R23 selects revisions independently for separately supplied measurements. Future producers must enforce same-record pairing before adaptation. |
+
+The scored engine and its frozen fixtures match main. The research follow-up is to validate any proposed Apple completeness rule against observed wearing intervals and evaluate independent wear revisions before accepting a new producer.

@@ -23,11 +23,13 @@ import { isHealthYouEnabled } from "../health-wins/flag";
 import { getPrisma } from "../prisma";
 import { bundleSchema, type Person } from "./contract";
 import { MODEL_VERSION } from "./engine";
+import { mondayOf, saveShownWeeks, withShownWeeks } from "./age-history";
 import { readYouInputs } from "./inputs";
 import { gameProofs, habitEvidence } from "./game-habits";
 import { buildViews, emptyYou } from "./views";
 import { observeAgeSetup } from "./notice-state";
 import { readThisWeek } from "./this-week";
+import { offset } from "./engine/model";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
 export const YOU_SCHEMA_VERSION = 11;
@@ -86,6 +88,17 @@ export async function publishCache(
       })
     ).count === 1
   );
+}
+async function publishView(
+  tx: Prisma.TransactionClient,
+  observed: HealthYouCache | null,
+  row: HealthYouCache,
+  weeks: Parameters<typeof saveShownWeeks>[1],
+  points: string[],
+) {
+  const published = await publishCache(tx, observed, row);
+  if (published) await saveShownWeeks(tx, weeks, points);
+  return published;
 }
 async function authority(auth: HostedNativeMemberAuth, tx: Prisma.TransactionClient) {
   await assertGameMemberAuthCurrentForRead(auth, tx);
@@ -171,9 +184,10 @@ async function computed(
   const views = buildViews(inputs),
     dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision),
     revision = randomUUID();
+  const weeks = await withShownWeeks(memberId, views, inputs.asOf, signal);
   keepDailyQuestions(views, cached?.views);
-  const [viewsEncrypted] = await sealHealthTexts(
-    [{ ...binding(memberId, revision), value: JSON.stringify({ timeZone: inputs.timeZone, views }) }],
+  const [viewsEncrypted, ...points] = await sealHealthTexts(
+    [{ ...binding(memberId, revision), value: JSON.stringify({ timeZone: inputs.timeZone, views }) }, ...weeks],
     signal,
   );
   const won = await db.$transaction(async (tx) => {
@@ -194,7 +208,7 @@ async function computed(
       ) !== dependency
     )
       throw unavailable();
-    return publishCache(tx, observed, { memberId, dependency, revision, viewsEncrypted });
+    return publishView(tx, observed, { memberId, dependency, revision, viewsEncrypted }, weeks, points);
   });
   if (!won) {
     const winner = await db.healthYouCache.findUnique({ where: { memberId } });
@@ -335,7 +349,8 @@ export async function cachedAgeChange(memberId: string, signal: AbortSignal) {
   const points = saved.views.age?.history ?? [];
   const latest = points.at(-1);
   const prior = points.at(-2);
-  if (!latest || !prior || Date.parse(latest.date) - Date.parse(prior.date) !== 7 * 86400000) return null;
+  // Saved weeks fall on the last day Murph computed them, so compare calendar weeks.
+  if (!latest || !prior || mondayOf(prior.date) !== mondayOf(offset(latest.date, -7))) return null;
   const tenths = Math.round(latest.age * 10) - Math.round(prior.age * 10);
   if (Math.abs(tenths) < 2) return null;
   if (!await isYouAgePinCurrent(db, memberId, { revision: row.revision, timeZone: saved.timeZone })) return null;

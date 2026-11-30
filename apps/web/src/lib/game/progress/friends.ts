@@ -1,6 +1,6 @@
 import { addDaysToIsoDate } from "@murphai/contracts";
 import type { ClientUnits } from "../../companion/client-info";
-import type { Amount, Friends, FriendsQuery, Measure } from "./contract";
+import { FRIEND_BACK_MAX, type Amount, type Friends, type FriendsQuery, type Measure } from "./contract";
 import { EXERCISES, type Candidate, type DayAmount } from "./registry";
 import { formatAmount, formatNumber } from "./format";
 import { HEALTH_RECS } from "./health";
@@ -16,10 +16,33 @@ export interface FriendSeries {
 }
 export type FriendMeasure = Pick<Measure, "id" | "label" | "icon" | "format" | "noun">;
 
-export function friendRangeStart(range: FriendsQuery["range"], today: string) {
-  return range === "month" ? `${today.slice(0, 7)}-01`
-    : range === "week" ? addDaysToIsoDate(today, -6) : "0000-01-01";
+/** The period `back` whole periods before the one holding today, both ends inclusive and
+ * member-local. Weeks run Monday to Sunday; months, six months and years are calendar ones. */
+export function friendPeriod(range: FriendsQuery["range"], back: number, today: string): { from: string; to: string } {
+  if (range === "all") return { from: "0000-01-01", to: today };
+  if (range === "week") {
+    const monday = addDaysToIsoDate(today, -((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7) - 7 * back);
+    return { from: monday, to: addDaysToIsoDate(monday, 6) };
+  }
+  const months = range === "month" ? 1 : range === "sixMonths" ? 6 : 12;
+  const year = Number(today.slice(0, 4)), month = Number(today.slice(5, 7)) - 1;
+  const last = (range === "year" ? year * 12 + 11 : year * 12 + month) - months * back;
+  return { from: monthDay(last - months + 1, 1), to: monthDay(last + 1, 0) };
 }
+
+/** The dates a period's game series must cover: none after today. */
+export function friendSeriesPeriod(query: Pick<FriendsQuery, "range" | "back">, today: string) {
+  const { from, to } = friendPeriod(query.range, query.back, today);
+  return { from, to: to < today ? to : today };
+}
+
+/** Day `day` of month `index` (year * 12 + zero-based month); day 0 is the last of the month before. */
+function monthDay(index: number, day: number) {
+  return new Date(Date.UTC(Math.floor(index / 12), index % 12, day)).toISOString().slice(0, 10);
+}
+
+/** Days a health replica keeps; an earlier period past them would be empty. */
+const HEALTH_KEPT_DAYS = 365;
 
 export function friendsView(input: {
   people: readonly FriendSeries[]; measure: FriendMeasure;
@@ -30,30 +53,40 @@ export function friendsView(input: {
 }): Friends {
   const { measure, query, today } = input;
   const health = measure.id === "steps" || measure.id === "sleep";
-  const { ranked, unranked } = orderFriends(input.people, measure.id, query, today);
+  const { ranked, unranked, from, to } = orderFriends(input.people, measure.id, query, today);
   const rows: Friends["rows"] = [...ranked, ...unranked].map(({ person, total, ranked: hasTotal }) => {
     const identity = { memberId: person.memberId, firstName: person.firstName, avatarUrl: person.avatarUrl,
       me: person.me, invited: false, joinedOn: person.joinedOn };
     return person.daily === null ? { ...identity, private: true, rank: null, total: null }
-      : { ...identity, private: false, rank: hasTotal && ranked.length > 1 ? ranked.findIndex(row => row.total === total) + 1 : null,
+      : { ...identity, private: false, rank: hasTotal && ranked.length > 1 ? friendRank(ranked, total) : null,
         total: hasTotal ? friendAmount(total, measure, input.units) : null };
   });
   const chart = ranked.map(row => ({ memberId: row.person.memberId, points: row.points }));
   return { scope: "friends", everyoneJoined: input.everyoneJoined ?? false, incomplete: false, departureNotice: input.departureNotice,
-    pills: input.pills.map(pill => ({ ...pill, everyone: isEveryoneMeasure(pill.id) })), pill: measure.id, range: query.range, rows, chart,
+    pills: input.pills.map(pill => ({ ...pill, everyone: isEveryoneMeasure(pill.id) })), pill: measure.id, range: query.range,
+    from, to, back: query.back, earlier: hasEarlier(input.people, query, from, today, health), top: null, rows, chart,
     shareAsk: health && input.shareAudience.length > 0,
     shareAudience: input.shareAudience, challenge: input.challenge };
 }
 
-/** Shared numeric ordering for Friends and the bounded Everyone neighbourhood. */
+/** Your own numbers before `from`: from joining Murph, or any amount. Health keeps a year of days. */
+function hasEarlier(people: readonly FriendSeries[], { range, back }: Pick<FriendsQuery, "range" | "back">, from: string, today: string, health: boolean) {
+  const me = people.find(person => person.me);
+  if (range === "all" || back >= FRIEND_BACK_MAX || !me
+    || health && addDaysToIsoDate(from, -1) < addDaysToIsoDate(today, 1 - HEALTH_KEPT_DAYS)) return false;
+  return me.joinedOn !== null && me.joinedOn < from || (me.daily ?? []).some(day => day.date < from);
+}
+
+/** Shared numeric ordering for Friends and the Everyone cohort: days from `from` through today or `to`. */
 export function orderFriends(peopleInput: readonly FriendSeries[], measureId: string, query: FriendsQuery, today: string) {
-  const from = friendRangeStart(query.range, today);
+  const { from, to } = friendPeriod(query.range, query.back, today);
+  const through = to < today ? to : today;
   const people = peopleInput.filter(person => !query.with || person.me || person.memberId === query.with);
   const health = measureId === "steps" || measureId === "sleep";
   const series = people.map(person => {
     let total = 0;
     const points: [string, number][] = (person.daily ?? [])
-      .filter(day => day.date >= from && day.date <= today)
+      .filter(day => day.date >= from && day.date <= through)
       .sort((a, b) => a.date.localeCompare(b.date))
       .map(day => [day.date, total += day.amount]);
     return { person, total, points, ranked: person.daily !== null && (!health || points.length > 0) };
@@ -63,7 +96,12 @@ export function orderFriends(peopleInput: readonly FriendSeries[], measureId: st
     .sort((a, b) => b.total - a.total || Number(b.person.me) - Number(a.person.me) || a.person.memberId.localeCompare(b.person.memberId));
   // A friend who keeps this number private isn't on the board; your own row always is.
   const unranked = series.filter(row => !row.ranked && (row.person.me || row.person.daily !== null));
-  return { ranked, unranked };
+  return { ranked, unranked, from, to };
+}
+
+/** Competition rank among `ranked`, which is ordered by total: ties share the first place they hold. */
+export function friendRank(ranked: readonly { total: number }[], total: number) {
+  return ranked.findIndex(row => row.total === total) + 1;
 }
 
 /** Only registered exercise quantities may be disclosed on Everyone. */

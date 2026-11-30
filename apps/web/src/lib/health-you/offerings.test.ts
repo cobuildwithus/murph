@@ -36,10 +36,12 @@ it("keeps restricted members and already represented function measures out of th
   expect(paused.you.notCounted).toEqual([]);
 });
 
-it("shows Food only for a ready age and keeps the other selected actions in order", () => {
+it("shows the food week as Meals only for a ready age and keeps the other selected actions in order", () => {
   const withReport = { ...input, hasRecentLabReport: true };
   const building = offerings(withReport, {}, "building", 30);
   const ready = offerings(withReport, {}, "ready", 30);
   expect(building.map(t => t.action)).toEqual(["combine", "connectWearable", "addBloodPressure"]);
   expect(ready.map(t => t.action)).toEqual(["combine", "connectWearable", "foodWeek", "addBloodPressure"]);
+  // The You page's meal log is already called Meals; the tile shares that one name.
+  expect(ready.find(t => t.action === "foodWeek")).toMatchObject({ key: "food", icon: "food", label: "Meals" });
 });

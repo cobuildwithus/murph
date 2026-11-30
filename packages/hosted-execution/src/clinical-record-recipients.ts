@@ -5,13 +5,15 @@ type ClinicalRecordRecipient = { id: string; hosts: readonly string[] } & (
 );
 
 // Each named row supplies one companion notice and one stable consent scope.
-// Version the notice when its receiving company or purpose changes. Member-directed
-// rows with a company name supply the companion disclosure about requested services.
+// Version the notice when its receiving company or purpose changes; a new version
+// pauses hospital imports until each member approves again, so shorter words for the
+// same purpose keep the version. Member-directed rows with a company name supply the
+// companion disclosure about requested services.
 export const clinicalRecordRecipients = [
   {
     id: "openai", kind: "named", hosts: ["api.openai.com"],
     name: "OpenAI", version: "2026-11-25",
-    purpose: "Reads your records to organize them and answer questions about them.",
+    purpose: "Organizes your records and answers your questions.",
   },
   {
     id: "xai", kind: "member-directed", hosts: ["api.x.ai"],

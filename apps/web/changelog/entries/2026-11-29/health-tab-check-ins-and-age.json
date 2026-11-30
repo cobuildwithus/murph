@@ -7,8 +7,8 @@
     "priority": 2,
     "title": "Check-ins and age factors on the Health tab",
     "summary": "The Combine now leads your check-ins when eligible at any age, and a lab report from the past year clears the blood work prompt.",
-    "details": "Food can appear under Not counted yet once your biological age is ready. The You tab shows up to three factors on each side of your age estimate. Pin your biological age to your profile to show it in years.",
+    "details": "Meals can appear under Not counted yet once your biological age is ready. The You tab shows up to three factors on each side of your age estimate. Pin your biological age to your profile to show it in years.",
     "relevanceTags": ["health", "biological-age", "check-ins"],
-    "sourcePullRequests": [5480, 5484]
+    "sourcePullRequests": [5480, 5484, 5493]
   }
 }
