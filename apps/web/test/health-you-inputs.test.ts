@@ -866,7 +866,7 @@ describe("private age views", () => {
     input.evidence.checkins.push({ date: today, reported_at: today, answerKey: "usual_pace" });
     expect(nextQuestion(input, {})).toEqual([]);
   });
-  it("offers the yogurt question only for its reference sex and omits the four research-only prompts", () => {
+  it("offers the newly included daily prompts in their study age and sex windows", () => {
     const input = read(replica());
     input.hasAnswerProjection = false;
     input.hasHabitQuestions = true;
@@ -887,8 +887,10 @@ describe("private age views", () => {
     expect(offered("male").has("yogurt_frequency")).toBe(false);
     const female = offered("female");
     expect(female.has("yogurt_frequency")).toBe(true);
-    for (const key of ["fried_chicken", "fried_seafood", "widespread_pain", "chewing_change"])
-      expect(female.has(key)).toBe(false);
+    for (const key of ["fried_chicken", "fried_seafood", "widespread_pain"]) expect(female.has(key)).toBe(true);
+    expect(female.has("chewing_change")).toBe(false);
+    input.evidence.profile = { age: 70 };
+    expect(offered("male").has("chewing_change")).toBe(true);
   });
   it("discloses unknown watch wear on visible weekly step changes", () => {
     function week(knownWear: boolean, recentChange: number, lateVerified = false) {

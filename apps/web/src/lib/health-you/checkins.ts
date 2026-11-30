@@ -55,6 +55,20 @@ function modelAnswer(answer: Answer): Observation {
   }
 }
 
+function answerExpiry(answer: Answer, date: string) {
+  if (answer.key === "ageEligibility" && answer.value === "postpartum")
+    return offset(date, model.policy.protocol.postpartum_days + 1);
+  if (Object.hasOwn(habitQuestionsV1, answer.key))
+    return offset(date, lookup(model.evidence.factors, answer.key)!.days + 1);
+}
+
+function publishedChoice(answer: Answer, date: string, asOf: string, expiry?: string) {
+  // The scorer windows these observations at each scoring date and can still use their history.
+  if (answer.key === "alcoholDrinksPerWeek") expiry = offset(date, model.policy.protocol.check_valid_days + 1);
+  if (answer.key === "smoking") expiry = offset(date, model.policy.protocol.checkin_days + 1);
+  return { value: answer.value, expired: !!expiry && expiry <= asOf };
+}
+
 /** The canonical projector exposes only the checked response at attributes.checkIn. */
 export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf: string, timeZone: string) {
   const checkins: Observation[] = [],
@@ -103,15 +117,12 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
   }
   // A revision replaces the old answer from its reporting day onwards, including an explicit unsure.
   answers.sort((a, b) => b.instant - a.instant || b.id.localeCompare(a.id));
+  const choices = new Map<string, { value: Answer["value"]; expired: boolean }>();
   const latest = new Map<Answer["key"], string>();
   for (const { answer, date } of answers) {
     const replacement = latest.get(answer.key);
-    const expiry =
-      answer.key === "ageEligibility" && answer.value === "postpartum"
-        ? offset(date, model.policy.protocol.postpartum_days + 1)
-        : Object.hasOwn(habitQuestionsV1, answer.key)
-          ? offset(date, lookup(model.evidence.factors, answer.key)!.days + 1)
-          : undefined;
+    const expiry = answerExpiry(answer, date);
+    if (!replacement) choices.set(answer.key, publishedChoice(answer, date, asOf, expiry));
     const until =
       replacement && expiry ? (replacement < expiry ? replacement : expiry) : (replacement ?? expiry);
     checkins.push({
@@ -124,7 +135,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
     });
     latest.set(answer.key, date);
   }
-  return { checkins, tests };
+  return { checkins, tests, choices };
 }
 function submittedTests(input: unknown[], event: Observation): Observation[] {
   return input.flatMap((test) => {

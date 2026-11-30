@@ -142,6 +142,22 @@ describe("private check-in routes", () => {
       instrument: "you-answer", instrumentVersion: 1, answer: { key, value },
     });
   });
+  it("accepts separate quiz answers on the same day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2031-04-12T15:00:00Z"));
+      mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
+      const submissions = [
+        { id, key: "smoking", value: "current" },
+        { id: "245eec8a-19e3-42bb-a119-011130362b22", key: "coffee_cups", value: "Three" },
+      ];
+      for (const fields of submissions) expect((await (await answer(req(fields))).json()).state).toBe("accepted");
+      expect(mocks.submit.mock.calls.map(([call]) => call.request.action.response.answer))
+        .toEqual(submissions.map(({ key, value }) => ({ key, value })));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("submits a closed habit answer with a replayable action ID after the publication upgrade", async () => {
     const fields = { id, key: "coffee_cups", value: "Three" };
     expect((await answer(req(fields))).status).toBe(503);

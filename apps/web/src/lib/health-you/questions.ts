@@ -23,23 +23,30 @@ const questions: Record<string, Question> = {
     options: options(["yes", "Yes"], ["no", "No"], ["notSure", "Not sure"]) },
 };
 
+export const coreLifestyleQuestions = {
+  smoking: questions.smoking, quitDate: questions.quitDate, alcoholDrinksPerWeek: questions.alcohol,
+};
+
 const habitOrder = [
   "usual_pace", "coffee_cups", "tea_cups", "cycle_commute", "cycle_participation", "racquet_sport",
   "swim_participation", "aerobics_participation", "home_stairs", "sitting_inactive", "weekly_group_activity",
   "nut_frequency", "yogurt_frequency", "olive_oil", "table_salt", "fruit_juice", "tv_hours", "sleep_initiation",
   "early_waking", "nonrestorative_sleep", "daytime_sleepiness", "habitual_nap", "natural_teeth", "living_alone",
   "visits_household", "volunteer_hours", "loneliness", "passive_smoke", "daily_cigar", "smokeless",
+  "chewing_change", "widespread_pain", "fried_chicken", "fried_seafood",
 ] as const satisfies readonly (keyof typeof habitQuestionsV1)[];
 
-function nextHabit(input: YouInputs, answered: Set<unknown>): Question | undefined {
+export function eligibleHabits(input: YouInputs) {
   const { whole } = ageAt(input.evidence, input.asOf, input.asOf);
   const sex = input.evidence.profile.sex;
-  const key = habitOrder.find(key => {
+  return habitOrder.filter(key => {
     const spec = model.evidence.factors[key];
-    return !answered.has(key) && whole >= spec.ages[0] && whole <= spec.ages[1]
+    return whole >= spec.ages[0] && whole <= spec.ages[1]
       && (!("sexes" in spec) || spec.sexes.some(value => value === sex));
   });
-  if (!key) return;
+}
+
+export function habitQuestion(key: keyof typeof habitQuestionsV1): Question {
   const q = habitQuestionsV1[key];
   return { key, text: q.question, inputKind: "options", options: Object.keys(q.options).map(value => ({ value, label: value })) };
 }
@@ -61,8 +68,8 @@ export function nextQuestion(input: YouInputs, rows: Rows, optionsOnly = false, 
   }
   if (!paused && input.needsWhoopAnswer) candidates.push(questions.whoopZones);
   if (!paused && input.hasHabitQuestions) {
-    const habit = nextHabit(input, answered);
-    if (habit) candidates.push(habit);
+    const habit = eligibleHabits(input).find(key => !answered.has(key));
+    if (habit) candidates.push(habitQuestion(habit));
   }
   return candidates.filter(q => (!optionsOnly || q.options.length > 0) && !answered.has(q.key)).slice(0, 1);
 }

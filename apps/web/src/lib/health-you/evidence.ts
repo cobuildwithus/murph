@@ -24,6 +24,8 @@ export interface YouInputs {
   ageHistoryFrom?: string;
   hasWearableData: boolean;
   hasRecentLabReport: boolean;
+  /** Latest published one-off choice, before the scorer normalizes labels and units. */
+  answers?: ReadonlyMap<string, { value: string | number; expired: boolean }>;
   hasHabitQuestions?: boolean;
   hasAnswerProjection?: boolean;
   needsWhoopAnswer?: boolean;

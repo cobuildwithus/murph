@@ -21,6 +21,7 @@ const factor = z.object({
   inTarget: maybe(z.boolean()),
   years: n,
   yearsText: s,
+  lifestyle: z.literal(true).optional(),
   featured: z.boolean().default(false),
   whatItIs: s.optional(),
   whatLowersIt: s.optional(),
@@ -38,6 +39,19 @@ const notCounted = z.object({
   primary: z.boolean(),
 });
 const question = z.object({ key: s, text: s, inputKind: z.enum(["options", "date", "number"]).optional(), precision: z.literal("month").optional(), unit: s.optional(), min: n.optional(), max: n.optional(), options: z.array(z.object({ value: s, label: s })) });
+const lifestyleSummary = z.object({ years: n, answered: n, total: n, toUpdate: n });
+const lifestyleFactor = factor.pick({ key: true, label: true, years: true });
+const lifestylePart = z.object({
+  key: z.enum(["moving", "food", "sleep", "people", "smoking", "body"]),
+  title: z.enum(["Moving", "Food and drink", "Sleep", "People", "Smoking and drinks", "Body"]),
+  years: n,
+  young: lifestyleFactor.nullable(),
+  aging: lifestyleFactor.nullable(),
+  questions: z.array(question.extend({
+    answer: z.object({ value: z.union([s, n]), label: s }).nullable(),
+    expired: z.boolean(),
+  })),
+});
 const weekRow = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("challenge"),
@@ -78,6 +92,7 @@ export const youViewSchema = z.object({
   factors: z.array(factor),
   notCounted: z.array(notCounted),
   questions: z.array(question),
+  lifestyle: lifestyleSummary.nullish(),
 });
 const point = z.object({ date, value: n });
 const ageDetail = age.extend({
@@ -139,6 +154,7 @@ export const bundleSchema = z.object({
   optionQuestions: z.array(question).optional(),
   age: ageDetail.nullable(),
   week: weekDetail.nullable(),
+  lifestyle: lifestyleSummary.extend({ parts: z.array(lifestylePart) }).nullable().default(null),
   sleep: section,
   fitness: section,
   blood,

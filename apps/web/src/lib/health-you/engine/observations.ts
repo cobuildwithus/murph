@@ -608,7 +608,7 @@ function habitualFactors(
         continue;
       }
       const rec = native(k, v, age, sex)!;
-      if (!last || distance(d, last) > 90) {
+      if (!last || distance(d, last) > model.policy.protocol.check_valid_days) {
         state = rec.years;
         start = d;
       } else state = target + (state - target) * Math.exp(-distance(d, last) / tau);
@@ -641,11 +641,11 @@ function adjustDiastolic(result: Rows, bp: ReturnType<typeof bpValue>, age: numb
 }
 
 export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex, legacy = false) {
-  const history = dated(data, "checkins", at, 3650).map((r) =>
+  const history = dated(data, "checkins", at, model.policy.protocol.checkin_days).map((r) =>
     typeof r.topic === "string" ? { ...r, [r.topic]: r.answer } : r,
   );
   const ci = history.filter((r) => effectiveAnswer(r, at));
-  const recent = ci.filter((r) => distance(at, rowDay(r)) <= 90);
+  const recent = ci.filter((r) => distance(at, rowDay(r)) <= model.policy.protocol.check_valid_days);
   const result: Rows = {},
     labs = labValues(data, at),
     limit = restrictions(data.profile);
