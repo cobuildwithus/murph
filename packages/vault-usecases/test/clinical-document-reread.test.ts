@@ -34,7 +34,8 @@ type Download = { status: "downloaded"; body: string; mediaType: string; query?:
 
 const bundle = (resource: Record<string, unknown>) => JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: [{ resource }] });
 
-function snapshot(vaultRoot: string, retrievalJobId: string, fetchedAt: string, resourceType: string, content: string, queryScopeId = resourceType.toLowerCase()) {
+function snapshot(vaultRoot: string, retrievalJobId: string, fetchedAt: string, resourceType: "DocumentReference" | "Observation", content: string,
+  queryScopeId = resourceType.toLowerCase()) {
   return {
     vaultRoot, connectionId: "synthetic-connection", retrievalJobId, retrievalProtocol: "query-slices-v2" as const,
     sourceSystem: "epic-fhir" as const, fetchedAt,

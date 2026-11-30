@@ -3,10 +3,11 @@ import { describe, expect, it } from "vitest";
 import { clinicalDocumentContentDigest, hasClinicalDocumentContentDigest } from "../src/clinical-document-content.js";
 
 // A synthetic summary: the stamps its generator puts on each copy, then clinical content.
+type SummaryParts = Partial<Record<"stamp" | "authored" | "period" | "act" | "device" | "value" | "taken" | "note" | "base" | "extra", string>>;
 const summary = ({
   stamp = "20261125061300", authored = stamp, period = "20200401", act = "1.2.840.114350.9", device = "(01)00643169007222",
   value = "70", taken = "20200312", note = "Heart rate 70.", base = "https://ehr.example.test/a/", extra = "",
-} = {}) =>
+}: SummaryParts = {}) =>
   `<?xml version="1.0" encoding="UTF-8"?><ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:sdtc="urn:hl7-org:sdtc">`
   + `<id root="2.16.840.1.113883.3.${stamp}"/><effectiveTime value="${stamp}"/><versionNumber value="${stamp.slice(-2)}"/>`
   + `<author><time value="${authored}"/></author><legalAuthenticator><time value='${stamp}'/></legalAuthenticator>`
