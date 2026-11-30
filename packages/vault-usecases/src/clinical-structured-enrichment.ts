@@ -25,7 +25,10 @@ const hash = (value: string | Uint8Array) => createHash("sha256").update(value).
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 /** Select only parser-owned source notes, never already structured facts or safety holds. */
-export function clinicalStructuredSources(plan: ClinicalImportPlan, pages: ReadonlyMap<string, string>): ClinicalStructuredSource[] {
+export const CLINICAL_STRUCTURED_SOURCE_MEDIA_TYPE = "application/fhir+json";
+
+/** Each structured source with the clinical date its extraction is cached under. */
+export function clinicalStructuredSources(plan: ClinicalImportPlan, pages: ReadonlyMap<string, string>): { source: ClinicalStructuredSource; clinicalOccurredAt?: string }[] {
   const indexes = new Map<string, ReturnType<typeof indexClinicalFhirResources>>();
   return plan.decisions.flatMap((decision) => {
     if (decision.action !== "upsert" || decision.payload.kind !== "note"
@@ -41,7 +44,7 @@ export function clinicalStructuredSources(plan: ClinicalImportPlan, pages: Reado
     if (!resource) return [];
     const text = clinicalFhirResourceText(resource);
     if (Buffer.byteLength(text) > 600_000) return [];
-    return [{ rawRef, resourceType, resourceId, sha256: hash(text) }];
+    return [{ source: { rawRef, resourceType, resourceId, sha256: hash(text) }, clinicalOccurredAt: clinicalDate(resource) }];
   });
 }
 
@@ -76,7 +79,7 @@ export async function attestClinicalStructuredSource(input: {
     retrievalDated: classifyClinicalFhirSourceRevision(lastUpdated).source === "batch" });
   const parentRevision = active ?? revision;
   return { documentPath: resolved.absolutePath, extractedText: clinicalFhirResourceExtractionText(resource),
-    source: { rawRef: source.rawRef, sha256: files[0]!.sha256, byteLength: bytes.length, mediaType: "application/fhir+json", resource: source },
+    source: { rawRef: source.rawRef, sha256: files[0]!.sha256, byteLength: bytes.length, mediaType: CLINICAL_STRUCTURED_SOURCE_MEDIA_TYPE, resource: source },
     parent: { eligible: active !== undefined, reason: active !== undefined ? undefined : "Clinical structured source parent is withdrawn, changed or unavailable.",
       parentExternalRef: { ...ref, version: parentRevision }, parentRevision, retrievedAt: input.manifest.fetchedAt,
       clinicalOccurredAt: clinicalDate(resource) } };

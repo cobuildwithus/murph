@@ -711,8 +711,11 @@ import hands each kept document's attachments to its enrichment job, which skips
 a page whose current extraction already exists under the kept bytes and makes no
 model call or canonical write for it. A page without one extracts as usual and
 its facts bind to the later read, which core accepts beside the older parent.
-Changed bytes or text supersede and re-derive that document only. Older runtime
-readers fail closed on a job that names kept documents, without changing it. At an unchanged revision, a source note whose
+Changed bytes or text supersede and re-derive that document only. Likewise, a
+structured source whose source note a later read kept, with its extraction
+already cached, is left out of the job: applying it again would only rewrite a
+receipt for facts the note already has. Older runtime readers fail closed on a
+job that names kept documents, without changing it. At an unchanged revision, a source note whose
 rendering changed but whose stored resource is identical keeps its stored note
 instead of conflicting; its next source revision renders the new fields. A
 partial run that changed nothing still reports its partial state. Comparable

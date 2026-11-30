@@ -31,23 +31,32 @@ async function vault() {
 
 type Download = { status: "downloaded"; body: string; mediaType: string } | { status: "unavailable" };
 
+const bundle = (resource: Record<string, unknown>) => JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: [{ resource }] });
+
+function snapshot(vaultRoot: string, retrievalJobId: string, fetchedAt: string, resourceType: string, content: string) {
+  const queryScopeId = resourceType.toLowerCase();
+  return {
+    vaultRoot, connectionId: "synthetic-connection", retrievalJobId, retrievalProtocol: "query-slices-v2" as const,
+    sourceSystem: "epic-fhir" as const, fetchedAt,
+    fhirBaseUrlHash: hashClinicalFhirBaseUrl("https://ehr.example.test/fhir"), patientIdHash: hashClinicalFhirPatientId("synthetic-patient"),
+    requestedScopes: [`patient/${resourceType}.read`], grantedScopes: [`patient/${resourceType}.read`],
+    retrievalSlices: [{ queryScopeId, sliceId: "whole", resourceType, coverage: "whole-family" as const, queryFingerprint: "a".repeat(64) }],
+    completedRetrievalSlices: [{ queryScopeId, sliceId: "whole" }],
+    pages: [{ queryScopeId, sliceId: "whole", resourceType, content }],
+  };
+}
+
 async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download) {
-  const content = JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: [{ resource: {
+  const content = bundle({
     resourceType: "DocumentReference", id: "synthetic-document", status: "current", date: documentDate,
     subject: { reference: "Patient/synthetic-patient" },
     content: [{ attachment: { contentType: download.status === "downloaded" ? download.mediaType : "text/html", url: "Binary/synthetic-document" } }],
-  } }] });
+  });
   const bytes = download.status === "downloaded" ? Buffer.from(download.body) : null;
   const identity = { parentPageSha256: digest(content), resourceType: "DocumentReference", resourceId: "synthetic-document", attachmentIndex: 0 } as const;
   const relativePath = bytes ? `attachments/${digest(bytes)}.bin` : null;
   const imported = await importClinicalFhirSnapshot({
-    vaultRoot, connectionId: "synthetic-connection", retrievalJobId, retrievalProtocol: "query-slices-v2",
-    sourceSystem: "epic-fhir", fetchedAt,
-    fhirBaseUrlHash: hashClinicalFhirBaseUrl("https://ehr.example.test/fhir"), patientIdHash: hashClinicalFhirPatientId("synthetic-patient"),
-    requestedScopes: ["patient/DocumentReference.read"], grantedScopes: ["patient/DocumentReference.read"],
-    retrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: "DocumentReference", coverage: "whole-family", queryFingerprint: "a".repeat(64) }],
-    completedRetrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole" }],
-    pages: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: "DocumentReference", content }],
+    ...snapshot(vaultRoot, retrievalJobId, fetchedAt, "DocumentReference", content),
     documentAttachments: [bytes && relativePath && download.status === "downloaded"
       ? { ...identity, status: "downloaded", relativePath, sha256: digest(bytes), byteLength: bytes.length, mediaType: download.mediaType }
       : { ...identity, status: "unavailable", errorCode: "synthetic_unavailable" }],
@@ -58,11 +67,26 @@ async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: st
   return { imported, jobId, sha256: bytes ? digest(bytes) : null };
 }
 
-async function extractAndApply(vaultRoot: string, retrieval: Awaited<ReturnType<typeof retrieve>>) {
-  expect(await readNextClinicalEnrichment({ vaultRoot, jobId: retrieval.jobId })).toMatchObject({ status: "extract" });
-  await persistClinicalEnrichmentProposals({ vaultRoot, jobId: retrieval.jobId, sourceSha256: retrieval.sha256!, page: 1, totalPages: 1,
-    outputs: { labs: empty, measurements: heartRate, history: empty } });
-  return applyClinicalEnrichmentProposals({ vaultRoot, jobId: retrieval.jobId });
+// A structured source: its narrative value is what enrichment reads.
+async function retrieveFinding(vaultRoot: string, retrievalJobId: string, fetchedAt: string, finding: string) {
+  const imported = await importClinicalFhirSnapshot({ ...snapshot(vaultRoot, retrievalJobId, fetchedAt, "Observation", bundle({
+    resourceType: "Observation", id: "synthetic-finding", status: "final", subject: { reference: "Patient/synthetic-patient" },
+    effectiveDateTime: documentDate, code: { text: "Synthetic narrative" }, valueString: finding,
+  })), documentAttachments: [], attachments: [] });
+  const { jobId } = await enqueueClinicalEnrichment({ vaultRoot, manifestPath: imported.manifestPath, manifestSha256: imported.manifestSha256,
+    structuredSources: imported.structuredEnrichmentSources });
+  return { imported, jobId };
+}
+
+// A proposal from a FHIR resource must quote it, including the date it relies on.
+const quotedHeartRate = { status: "complete" as const, records: heartRate.records.map((record) => ({ ...record, excerpt: "Heart rate 70 bpm." })) };
+
+async function extractAndApply(vaultRoot: string, { jobId }: { jobId: string }) {
+  const work = await readNextClinicalEnrichment({ vaultRoot, jobId });
+  if (work?.status !== "extract") throw new Error(`Expected an extraction, got ${work?.status}.`);
+  await persistClinicalEnrichmentProposals({ vaultRoot, jobId, sourceSha256: work.source.sha256, page: 1, totalPages: 1,
+    outputs: { labs: empty, measurements: work.source.resource ? quotedHeartRate : heartRate, history: empty } });
+  return applyClinicalEnrichmentProposals({ vaultRoot, jobId });
 }
 
 const liveFacts = async (vaultRoot: string) =>
@@ -134,5 +158,39 @@ describe("later retrievals of unchanged clinical documents", () => {
     expect(await extractAndApply(vaultRoot, reread)).toMatchObject({ counts: { created: 1 } });
     // The new facts bind to the later read, which core accepts beside the kept parent.
     expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: "2026-11-29T21:00:00.000Z" }]);
+  });
+});
+
+describe("later retrievals of unchanged structured sources", () => {
+  it("leaves a kept source out of the job once its extraction is cached", async () => {
+    const vaultRoot = await vault();
+    const initial = await retrieveFinding(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", "Heart rate 70 bpm.");
+    expect(initial.imported.structuredEnrichmentSources).toHaveLength(1);
+    expect(await extractAndApply(vaultRoot, initial)).toMatchObject({ counts: { created: 1, held: 0 } });
+    const facts = await liveFacts(vaultRoot);
+    expect(facts).toHaveLength(1);
+
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", "Heart rate 70 bpm.");
+    expect(reread.imported.canonical).toMatchObject({ createdCount: 0, supersededCount: 0, retractedCount: 0 });
+    expect(reread.imported.structuredEnrichmentSources).toEqual([]);
+    expect(await liveFacts(vaultRoot)).toEqual(facts);
+  });
+
+  it("reads a changed source again", async () => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", "Heart rate 70 bpm."));
+    const changed = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", "Heart rate 64 bpm.");
+    expect(changed.imported.canonical).toMatchObject({ supersededCount: 1 });
+    expect(changed.imported.structuredEnrichmentSources).toHaveLength(1);
+  });
+
+  it("reads a kept source again when its earlier extraction never finished", async () => {
+    const vaultRoot = await vault();
+    const initial = await retrieveFinding(vaultRoot, "synthetic-retrieval-1", "2026-11-25T06:13:00.000Z", "Heart rate 70 bpm.");
+    expect(await readNextClinicalEnrichment({ vaultRoot, jobId: initial.jobId })).toMatchObject({ status: "extract" });
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", "2026-11-29T21:00:00.000Z", "Heart rate 70 bpm.");
+    expect(reread.imported.canonical).toMatchObject({ supersededCount: 0 });
+    expect(reread.imported.structuredEnrichmentSources).toHaveLength(1);
+    expect(await extractAndApply(vaultRoot, reread)).toMatchObject({ counts: { created: 1 } });
   });
 });

@@ -19,6 +19,8 @@ type DownloadedAttachment = Extract<ClinicalDocumentAttachment, { status: "downl
 type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string };
 /** A document attachment of this retrieval whose earlier retrieval's content stands. */
 export type ClinicalKeptAttachment = { attachmentIndex: number; sha256: string; mediaType: string };
+/** A record a later read kept, with what the kept revision says enrichment already read. */
+export type ClinicalKeptSource = { recordId: string; sourceNoteLabel?: string; attachments: ClinicalKeptAttachment[] };
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
 async function readBounded(vaultRoot: string, rawRef: string, maxBytes: number, label: string) {
@@ -139,7 +141,7 @@ export async function confirmUnchangedClinicalSources(input: {
   vaultRoot: string;
   decisions: EventImportDecision[];
   manifest: ClinicalRawManifest;
-}): Promise<{ decisions: EventImportDecision[]; unchangedCount: number; kept: { recordId: string; attachments: ClinicalKeptAttachment[] }[] }> {
+}): Promise<{ decisions: EventImportDecision[]; unchangedCount: number; kept: ClinicalKeptSource[] }> {
   const stored = await readStoredRecords(input.vaultRoot, input.decisions);
   const digest = createClinicalSourceDigests(input.vaultRoot, input.manifest);
   const manifestReads = new Map<string, Promise<AttestedManifest>>();
@@ -165,7 +167,7 @@ export async function confirmUnchangedClinicalSources(input: {
 
   let unchangedCount = 0;
   const decisions: EventImportDecision[] = [];
-  const kept: { recordId: string; attachments: ClinicalKeptAttachment[] }[] = [];
+  const kept: ClinicalKeptSource[] = [];
   for (const decision of input.decisions) {
     const record = stored.get(decision);
     const check = record ? sourceCheck(record, decision) : null;
@@ -176,7 +178,7 @@ export async function confirmUnchangedClinicalSources(input: {
     } else if (check === "same-revision-rendering" && proof) {
       unchangedCount++;
     } else {
-      if (check === "later-read" && proof?.length) kept.push({ recordId: record!.id, attachments: proof });
+      if (check === "later-read" && proof) kept.push({ recordId: record!.id, sourceNoteLabel: sourceNoteLabel(record!), attachments: proof });
       decisions.push(decision);
     }
   }
@@ -184,13 +186,17 @@ export async function confirmUnchangedClinicalSources(input: {
 }
 
 /** Core lists every record it writes; a proven later read it did not write kept its record. */
-export function keptClinicalDocumentAttachments(
-  kept: readonly { recordId: string; attachments: ClinicalKeptAttachment[] }[],
+export function keptClinicalSources(
+  kept: readonly ClinicalKeptSource[],
   result: { eventIds: readonly string[]; retractedEventIds: readonly string[] },
-): ClinicalKeptAttachment[] {
+): ClinicalKeptSource[] {
   const written = new Set([...result.eventIds, ...result.retractedEventIds]);
-  return kept.flatMap(({ recordId, attachments }) => written.has(recordId) ? [] : attachments);
+  return kept.filter(({ recordId }) => !written.has(recordId));
 }
+
+// Structured enrichment reads FHIR source notes; the first label names the resource.
+const sourceNoteLabel = (record: EventRecord) =>
+  record.kind === "note" && record.noteType?.startsWith("fhir_") ? record.evidence?.[0]?.sourceLabel : undefined;
 
 /** The active record for each versioned, facet-free decision, read in one batched lookup. */
 async function readStoredRecords(vaultRoot: string, decisions: readonly EventImportDecision[]) {

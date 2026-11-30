@@ -25,9 +25,9 @@ import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state
 
 import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
 import { clinicalEnrichmentLabHoldReason } from "./clinical-enrichment-labs.ts";
-import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
+import { attestClinicalStructuredSource, CLINICAL_STRUCTURED_SOURCE_MEDIA_TYPE, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { readClinicalEnrichmentParentEligibility } from "./clinical-enrichment-parent.ts";
-import type { ClinicalKeptAttachment } from "./clinical-source-resources.ts";
+import type { ClinicalKeptAttachment, ClinicalKeptSource } from "./clinical-source-resources.ts";
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const manifestRefSchema = z.object({ manifestPath: clinicalRawPathSchema, sha256: digestSchema }).strict();
@@ -240,10 +240,9 @@ async function prepareCurrentClinicalDocument(
     await finishClinicalEnrichmentPage(vaultRoot, job, [], kept.totalPages);
     return null;
   }
-  const cached = await readOptional(extractionCachePath(vaultRoot, job.source.sha256, job.source.mediaType, job.page, attested.parent.clinicalOccurredAt));
-  const proposal = jobSchema.shape.prepared.safeParse(cached);
-  if (proposal.success && proposal.data && proposal.data.page === job.page) {
-    acceptClinicalProposal(job, proposal.data);
+  const proposal = await readCachedClinicalProposal(vaultRoot, job.source.sha256, job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
+  if (proposal) {
+    acceptClinicalProposal(job, proposal);
     await saveJob(vaultRoot, job);
     return { status: "apply", jobId: job.jobId };
   }
@@ -266,10 +265,9 @@ async function prepareCurrentClinicalResource(vaultRoot: string, job: Job, manif
     await saveJob(vaultRoot, job);
     return null;
   }
-  const cache = await readOptional(extractionCachePath(vaultRoot, resource.sha256, job.source.mediaType, 1, attested.parent.clinicalOccurredAt));
-  const proposal = jobSchema.shape.prepared.safeParse(cache);
-  if (proposal.success && proposal.data?.page === 1 && proposal.data.totalPages === 1) {
-    acceptClinicalProposal(job, proposal.data);
+  const proposal = await readCachedClinicalProposal(vaultRoot, resource.sha256, job.source.mediaType, 1, attested.parent.clinicalOccurredAt);
+  if (proposal?.totalPages === 1) {
+    acceptClinicalProposal(job, proposal);
     await saveJob(vaultRoot, job);
     return { status: "apply", jobId: job.jobId };
   }
@@ -533,8 +531,28 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
  */
 async function readKeptClinicalProposal(vaultRoot: string, job: Job, attachmentIndex: number, page: number, clinicalOccurredAt?: string) {
   const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === attachmentIndex);
-  if (!kept) return null;
-  const proposal = jobSchema.shape.prepared.safeParse(await readOptional(extractionCachePath(vaultRoot, kept.sha256, kept.mediaType, page, clinicalOccurredAt)));
+  return kept ? readCachedClinicalProposal(vaultRoot, kept.sha256, kept.mediaType, page, clinicalOccurredAt) : null;
+}
+
+/**
+ * The structured sources a job still has to read. A source whose record a later
+ * read kept, with its one page already extracted, is left out: applying that
+ * extraction again would only rewrite a receipt for facts the record has.
+ */
+export async function pendingClinicalStructuredSources(vaultRoot: string,
+  sources: readonly { source: ClinicalStructuredSource; clinicalOccurredAt?: string }[], kept: readonly ClinicalKeptSource[]) {
+  const labels = new Set(kept.map((record) => record.sourceNoteLabel));
+  const pending: ClinicalStructuredSource[] = [];
+  for (const { source, clinicalOccurredAt } of sources) {
+    const extracted = labels.has(`${source.resourceType}/${source.resourceId}`)
+      && (await readCachedClinicalProposal(vaultRoot, source.sha256, CLINICAL_STRUCTURED_SOURCE_MEDIA_TYPE, 1, clinicalOccurredAt))?.totalPages === 1;
+    if (!extracted) pending.push(source);
+  }
+  return pending;
+}
+
+async function readCachedClinicalProposal(vaultRoot: string, sha256: string, mediaType: string, page: number, clinicalOccurredAt?: string) {
+  const proposal = jobSchema.shape.prepared.safeParse(await readOptional(extractionCachePath(vaultRoot, sha256, mediaType, page, clinicalOccurredAt)));
   return proposal.success && proposal.data?.page === page ? proposal.data : null;
 }
 

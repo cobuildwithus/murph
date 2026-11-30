@@ -80,6 +80,14 @@ Anything unproven keeps today's behavior: supersede, invalidate, re-derive.
    - A page without such an entry extracts as usual. Its facets bind to the later read, which core accepts beside the older parent (`assertEventImportParentRevision` rejects only an older `sourceParent`). So a document whose earlier extraction never finished still gets its facts.
    - There is no canonical lookup in enrichment. `findEventsByExternalRefs` scans the whole ledger, which is about 80,000 rows in this member's vault, so the decision is made once at import instead.
 
+5. **Structured sources.** Proving documents unchanged was not enough on its own.
+   - Replaying the member's stored 11-25 retrieval as a later read left 0 superseded and 0 extractions, but the job still re-applied all 478 structured sources (FHIR resources whose narrative enrichment reads).
+   - Their source notes were already kept by the existing proof, and each cached proposal matched facts that already existed. So each apply wrote only an empty change receipt, after two full ledger scans (attestation and apply).
+   - That took 11 minutes locally, and about 40 minutes at the production rate observed on 11-29, every sync.
+   - Now the kept list covers every proven later read, not only documents, and names each FHIR source note's resource label. The import leaves a structured source out of `structuredEnrichmentSources` when its note was kept and its single-page extraction is cached under the same text digest and clinical date the cursor uses.
+   - A changed resource supersedes its note, so it is not kept and is read again. So is a kept one whose earlier extraction never finished.
+   - The job schema does not change for this part.
+
 Rejected alternatives:
 - **Read the canonical parent from the planner.** That means a full ledger scan per attachment per planning round.
 - **Mark facet decisions as retrieval rereads so core skips identical facets.** Every page would still write an empty change receipt, filling the receipt budget, and XML pages would still call the model.
@@ -94,6 +102,7 @@ Rejected alternatives:
   - A kept page whose cached proposal exists but whose earlier apply was later held keeps no facts until the document changes.
   - Before this change, every reimport re-derived it.
 - **A crash between import and enqueue:** the replayed import returns no kept list, so that one job re-derives as today.
+- **Two live records sharing a label:** the structured skip keys on the source note's first evidence label and only counts FHIR source notes. The member's ledger has 725 live source records and none shares a first label with another. A mismatch could only leave a source in the job, which is today's behavior.
 - **Mixed deploys:**
   - New readers accept old jobs.
   - Old readers fail closed on a job that carries `keptAttachments`, without changing it. That can only happen during a rollout or a rollback.
@@ -115,4 +124,6 @@ A real document change re-derives that document only.
   - **Newly downloaded:** superseded.
   - **Unfinished earlier extraction:** kept, and extracts again.
 - `clinical-enrichment-parent.test.ts` now imports through the same proof. Its changed-PDF case still supersedes.
-- Importers 791 and vault-usecases clinical 146 tests pass. Runtime typecheck passes.
+- The same file covers structured sources: kept and cached means left out of the job with facts unchanged; changed or never extracted means read again. The keep case fails with the filter disabled.
+- Importers 791 and vault-usecases clinical 149 tests pass. Runtime clinical suites pass and the runtime typechecks.
+- Replay of the member's stored 11-25 retrieval as a later read, on a local copy of their vault: 0 superseded, 0 retracted, all 137 downloaded files kept, 0 pages to extract. See the PR for the structured-source count.
