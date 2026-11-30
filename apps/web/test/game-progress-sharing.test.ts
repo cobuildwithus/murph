@@ -133,8 +133,11 @@ it("loads outgoing grants only for the sharing preview", async () => {
   mocks.groups.mockResolvedValue([{ id: "group", runtimeMemberId: "room", members: [] }]);
   mocks.containers.mockResolvedValue([{ memberId: "room", participants: [{ participantMemberId: "ava" }, { participantMemberId: "leo" }] }]);
   mocks.shares.mockResolvedValue([]);
-  const initial = await readFriendRooms("ava", ["leo"], false);
+  const initial = await readFriendRooms("ava", ["leo"], "steps");
   expect(initial).toHaveLength(1);
+  expect(mocks.groups.mock.calls[0][0].where.runtimeMember.vaultSharesReceived.some).toEqual({
+    grantorMemberId: { in: ["leo"] }, status: "granted", projectionScopeKey: expect.stringContaining("steps"),
+  });
   expect(mocks.shares).not.toHaveBeenCalled();
   expect(await readFriendRooms("ava", ["leo"])).toEqual([{ ...initial[0], sharingRevision: expect.stringMatching(/^[0-9a-f]{64}$/u) }]);
   expect(mocks.shares).toHaveBeenCalledOnce();

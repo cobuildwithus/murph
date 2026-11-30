@@ -1,5 +1,5 @@
 import "server-only";
-import { ProgressReadTiming } from "./read-timing";
+import { progressReads, ProgressReadTiming } from "./read-timing";
 
 import { formatTimeZoneDateTimeParts } from "@murphai/contracts";
 import { gameHttpError } from "../http/errors";
@@ -164,12 +164,15 @@ export async function readProgress(memberId: string, units: ClientUnits, beforeM
   const today = formatTimeZoneDateTimeParts(clock, profile.timeZone).dayKey;
   // Day 0 of the charts: the day they started the app, and for everyone on it before then, Oct 1.
   const joinedOn = [formatTimeZoneDateTimeParts(profile.createdAt, profile.timeZone).dayKey, CHARTS_FROM].sort().at(-1)!;
-  let snapshot = await timing.measure("gameSeries", () => readOwnSeries(memberId, clock, timing));
+  const [initial, pics] = await progressReads(
+    timing.measure("gameSeries", () => readOwnSeries(memberId, clock, timing)),
+    timing.measure("pictures", () => readProgressPics(memberId)),
+  );
+  let snapshot = initial;
   // Runs count from the day they joined, as Steps do, from the read that first can: then read them again.
   if (await countRunsFromJoin(memberId, snapshot, formatTimeZoneDateTimeParts(profile.createdAt, profile.timeZone).dayKey, beforeMutationTx)) {
     snapshot = await timing.measure("gameSeries", () => readOwnSeries(memberId, clock, timing));
   }
-  const pics = await timing.measure("pictures", () => readProgressPics(memberId));
   let attemptedInsert = false;
   const firstRoutes = snapshot.measures.filter(measure => !measure.pending
     && (measure.unit === "meters" || measure.unit === "steps") && !snapshot.states.get(measure.id)?.legs);

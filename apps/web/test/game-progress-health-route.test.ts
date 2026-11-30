@@ -6,13 +6,13 @@ const mocks = vi.hoisted(() => ({
   resolve: vi.fn(), profile: vi.fn(), measures: vi.fn(), open: vi.fn(), art: vi.fn(),
 }));
 vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => ({ member: { id: "ava" } }),
-  assertGameMemberAuthCurrentTx: mocks.current }));
+  assertGameMemberAuthCurrentForRead: mocks.current, assertGameMemberAuthCurrentTx: mocks.current }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ gameProfile: { findUnique: mocks.profile },
   gameProgressMeasure: { findMany: mocks.measures } }) }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
 vi.mock("@/src/lib/device-sync/companion-numbers", async importOriginal => ({
   ...await importOriginal<typeof import("@/src/lib/device-sync/companion-numbers")>(),
-  readCompanionHealthSeries: mocks.raw,
+  readProgressHealthSeries: mocks.raw,
 }));
 vi.mock("@/src/lib/game/progress/crypto", () => ({ openProgressMany: mocks.open,
   progressLookup: (_member: string, _purpose: string, parts: string[]) => parts.join(":") }));

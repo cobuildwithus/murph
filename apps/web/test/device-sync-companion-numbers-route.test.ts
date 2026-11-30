@@ -32,7 +32,7 @@ vi.mock("@/src/lib/browser-vault/loader", async () => {
 import { createBrowserVaultRouteQueryClient, selectBrowserVaultReplicaDemand } from "@/src/lib/browser-vault/loader";
 import type { decodeReadyBrowserVaultSession } from "@/src/lib/browser-vault/loader";
 import { GET } from "../app/api/device-sync/companion/numbers/route";
-import { readCompanionHealthSeries, readSavedCompanionBody } from "../src/lib/device-sync/companion-numbers";
+import { readCompanionHealthSeries, readProgressHealthSeries, readSavedCompanionBody } from "../src/lib/device-sync/companion-numbers";
 import { readMeasureInputs } from "../src/lib/health-wins/inputs";
 
 const savedAt = "2026-11-04T18:00:00.000Z";
@@ -107,6 +107,7 @@ beforeEach(async () => {
   // The external decryption boundary is mocked, while real saved-shard selection
   // and query construction reject absent buckets and preserve provider rows.
   mocks.decode.mockImplementation(async (input: Parameters<typeof decodeReadyBrowserVaultSession>[0]) => ({
+    replicaRef,
     client: createBrowserVaultRouteQueryClient(
       selectBrowserVaultReplicaDemand(shards, input.requestedShards ?? ["core"], input.requestedMetricBuckets ?? []),
       input.requestedShards ?? ["core"], input.requestedMetricBuckets,
@@ -728,4 +729,61 @@ it("excludes explicit naps from overnight sleep history", async () => {
   ]));
   const body = await (await GET(request())).json();
   expect(body.numbers.sleep.daily).toEqual([{ date: from, value: 438 }]);
+});
+
+it("reuses an exact Progress replica for covered pills after checking the caller's current authority", async () => {
+  const auth = await mocks.auth();
+  const counts = { replicaCacheHits: 0 };
+  const read = (ids: ("steps" | "sleep")[]) => readProgressHealthSeries(auth, request().signal, ids, { counts });
+  const both = await read(["steps", "sleep"]);
+  expect(both?.numbers.sleep).toBeTruthy();
+  vi.clearAllMocks();
+  const steps = await read(["steps"]);
+  expect(steps?.numbers.steps).toEqual(both?.numbers.steps);
+  expect(steps?.numbers.sleep).toBeNull();
+  expect(counts.replicaCacheHits).toBe(1);
+  expect(mocks.control).not.toHaveBeenCalled();
+  expect(mocks.workspace).toHaveBeenCalledOnce();
+  expect(mocks.current).toHaveBeenCalledOnce();
+  expect(mocks.authority).toHaveBeenCalledTimes(2);
+  const denied = hostedOnboardingError({ code: "CONSENT_REQUIRED", httpStatus: 403, message: "Consent required." });
+  mocks.authority.mockResolvedValueOnce(undefined).mockRejectedValueOnce(denied);
+  await expect(read(["steps"])).rejects.toBe(denied);
+  mocks.current.mockRejectedValueOnce(denied);
+  await expect(read(["steps"])).rejects.toBe(denied);
+  expect(mocks.control).not.toHaveBeenCalled();
+  mocks.workspace.mockResolvedValueOnce(null);
+  expect(await read(["steps"])).toBeNull();
+  mocks.workspace.mockResolvedValueOnce({ browserVaultReplicaRef: { ...replicaRef, sourceBundleHash: "f".repeat(64) } });
+  await read(["steps"]);
+  expect(mocks.control).toHaveBeenCalledOnce();
+  await readProgressHealthSeries({ ...auth, member: { ...auth.member, id: "second-viewer" } }, request().signal, ["steps"]);
+  expect(mocks.control).toHaveBeenCalledTimes(2);
+});
+
+it("reloads uncovered metrics and recomputes the settled day across its cutoff", async () => {
+  const auth = { ...await mocks.auth(), member: { id: "settled-day-viewer" } };
+  const read = (id: "steps" | "sleep") => readProgressHealthSeries(auth, request().signal, [id]);
+  vi.setSystemTime(new Date("2026-11-05T07:59:55-05:00"));
+  const first = await read("steps");
+  await read("sleep");
+  expect(mocks.decode).toHaveBeenCalledTimes(2);
+  vi.setSystemTime(new Date("2026-11-05T08:00:01-05:00"));
+  const later = await read("steps");
+  expect(mocks.decode).toHaveBeenCalledTimes(3);
+  expect(later?.stepsWindow.through).not.toBe(first?.stepsWindow.through);
+});
+
+it("expires successful reads and retries a failed refill", async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(savedAt));
+  const auth = { ...await mocks.auth(), member: { id: "short-retention-viewer" } };
+  const read = () => readProgressHealthSeries(auth, request().signal, ["steps"]);
+  expect(await read()).toBeTruthy();
+  vi.advanceTimersByTime(60_001);
+  mocks.control.mockRejectedValueOnce(new Error("Unavailable"));
+  await expect(read()).rejects.toMatchObject({ code: "NUMBERS_PROJECTION_UNAVAILABLE" });
+  expect(await read()).toBeTruthy();
+  expect(mocks.control).toHaveBeenCalledTimes(3);
 });

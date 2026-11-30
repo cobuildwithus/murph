@@ -37,6 +37,8 @@ describe("Friends series request cancellation", () => {
     const result = await readFriendGameSeries(["viewer"], undefined, scope, signal);
     expect(result.amounts.get("viewer")).toEqual([{ measureId: "squats.reps", date: "2026-11-03", amount: 18 }]);
     expect(mocks.open).toHaveBeenCalledTimes(3);
+    expect(mocks.tasks).not.toHaveBeenCalled();
+    expect(mocks.states).not.toHaveBeenCalled();
     expect(mocks.open.mock.calls.every(([input]) => input.signal === signal)).toBe(true);
   });
 
@@ -52,6 +54,11 @@ describe("Friends series request cancellation", () => {
   it.each(["ids", "games", "entries", "tasks", "states"] as const)("stops after cancellation during the %s read", async stage => {
     const controller = new AbortController();
     const reason = new Error("Synthetic request cancelled");
+    if (stage === "tasks" || stage === "states") {
+      // An untyped check-in requires both the task inference and its saved per-day state.
+      const [row] = await mocks.entries();
+      mocks.entries.mockResolvedValue([{ ...row, kind: "photo", payloadEncrypted: null }]);
+    }
     const read = mocks[stage].getMockImplementation()!;
     mocks[stage].mockImplementationOnce(async (...args: unknown[]) => {
       const result = await read(...args);

@@ -2,14 +2,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({
-  profile: vi.fn(), gameIds: vi.fn(), board: vi.fn(), replica: vi.fn(),
+  authority: vi.fn(), profile: vi.fn(), gameIds: vi.fn(), board: vi.fn(), replica: vi.fn(),
   health: vi.fn(), openGameTexts: vi.fn(), states: vi.fn(), games: vi.fn(), entries: vi.fn(), tasks: vi.fn(), openTasks: vi.fn(), settle: vi.fn(), rooms: vi.fn(), current: vi.fn(), cohort: vi.fn(), ids: vi.fn(), after: vi.fn(),
 }));
 vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ $queryRaw: mocks.gameIds, gameProfile: { findUnique: mocks.profile }, game: { findMany: mocks.games },
   gameEntry: { findMany: mocks.entries }, gameProgressTaskMeasure: { findMany: mocks.tasks }, gameProgressMeasure: { findMany: mocks.states } }) }));
 vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => ({ member: { id: "ava" } }),
-  assertGameMemberAuthCurrentTx: mocks.current }));
+  assertGameMemberAuthCurrentForRead: mocks.current, assertGameMemberAuthCurrentTx: mocks.current }));
+vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
 vi.mock("@/src/lib/game/blocks", () => ({ lockGamePair: vi.fn() }));
 vi.mock("@/src/lib/game/crypto", () => ({ openGameTexts: mocks.openGameTexts }));
 vi.mock("@/src/lib/game/progress/crypto", () => ({ openProgressMany: mocks.openTasks,
@@ -17,7 +18,7 @@ vi.mock("@/src/lib/game/progress/crypto", () => ({ openProgressMany: mocks.openT
 vi.mock("@/src/lib/game/progress/awards", () => ({ settleAwards: mocks.settle }));
 vi.mock("@/src/lib/game/progress/friend-cohort", () => ({ readFriendCohort: mocks.cohort, friendCohortIds: mocks.ids }));
 vi.mock("@/src/lib/game/progress/friend-health", () => ({ readFriendHealthSeries: mocks.health }));
-vi.mock("@/src/lib/device-sync/companion-numbers", () => ({ readCompanionHealthSeries: mocks.replica }));
+vi.mock("@/src/lib/device-sync/companion-numbers", () => ({ readProgressHealthSeries: mocks.replica }));
 vi.mock("@/src/lib/hosted-groups/group-store", () => ({ readHostedGroupBoardData: mocks.board }));
 vi.mock("@/src/lib/game/progress/friend-sharing", () => ({ readFriendRooms: mocks.rooms }));
 import { GET } from "../app/api/game/v1/progress/friends/route";
@@ -122,7 +123,7 @@ it("reads only the selected Steps board and own replica while retaining the full
   const body = friendsSchema.parse(await (await GET(request("measure=steps&with=leo"))).json());
   expect(mocks.board).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ otherId: "leo", otherMetric: "steps" }));
   expect(mocks.replica.mock.calls.map(call => call[2])).toEqual([["steps"]]);
-  expect(mocks.rooms.mock.calls).toEqual([["ava", ["leo", "sam"], false], ["ava", ["leo", "sam"]]]);
+  expect(mocks.rooms.mock.calls).toEqual([["ava", ["leo", "sam"], "steps"], ["ava", ["leo", "sam"]]]);
   expect(body.rows.map(row => [row.memberId, row.total?.value, row.rank])).toEqual([["leo", 5000, 1], ["ava", 4000, 2]]);
   expect(body.chart).toEqual([{ memberId: "leo", points: [[date, 5000]] }, { memberId: "ava", points: [[date, 4000]] }]);
   expect(body.shareAudience.map(person => person.memberId)).toEqual(["leo", "sam"]);
@@ -357,4 +358,59 @@ it("adds scope and membership to the unchanged Friends projection", async () => 
   expect(body.pills.map(pill => [pill.id, pill.everyone])).toEqual([
     ["pushups.reps", true], ["steps", false], ["sleep", false],
   ]);
+});
+
+it("starts the viewer's wearable read before cohort discovery finishes", async () => {
+  const cohort = await mocks.cohort();
+  let release!: () => void;
+  mocks.cohort.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(cohort); }));
+  mocks.health.mockResolvedValue({ people: cohort.people, rooms: [] });
+  const response = GET(request("measure=sleep&range=week"));
+  try {
+    await vi.waitFor(() => expect(mocks.replica).toHaveBeenCalledOnce());
+    expect(mocks.replica.mock.calls[0][2]).toEqual(["sleep"]);
+    expect(mocks.rooms).not.toHaveBeenCalled();
+  } finally { release(); }
+  expect((await response).status).toBe(200);
+});
+
+it("produces matching weekly exercise boards from one authorized game read", async () => {
+  const entries = await mocks.entries();
+  const extra = ["squats", "lunges"].flatMap((exercise, index) => entries.map((row: ReturnType<typeof entry>) => ({
+    ...row, dayIndex: row.dayIndex + 3 * (index + 1), id: row.id + exercise,
+    payloadEncrypted: JSON.stringify({ exercise, count: 7, reps: [] }),
+  })));
+  mocks.entries.mockResolvedValue([...entries, ...extra]);
+  const query = "range=week&back=2&measure=";
+  const measures = ["pushups.reps", "squats.reps", "lunges.reps"];
+  vi.clearAllMocks();
+  const expected = await Promise.all(measures.map(async id => (await GET(request(query + id))).json()));
+  expect(mocks.cohort).toHaveBeenCalledTimes(3);
+  expect(mocks.games).toHaveBeenCalledTimes(3);
+  expect(mocks.current).toHaveBeenCalledTimes(3);
+  for (const [settle] of mocks.after.mock.calls) await settle();
+  const candidates = mocks.settle.mock.calls.flatMap(([, earned]) => earned);
+  vi.clearAllMocks();
+  const { warmBoards, ...selected } = friendsSchema.parse(await (await GET(request(query + "pushups.reps&warm=exercises"))).json());
+  expect(selected).toEqual(expected[0]);
+  expect(warmBoards).toHaveLength(2);
+  expect(warmBoards).toEqual(expect.arrayContaining(expected.slice(1)));
+  expect(mocks.cohort).toHaveBeenCalledOnce();
+  expect(mocks.games).toHaveBeenCalledOnce();
+  expect(mocks.entries).toHaveBeenCalledOnce();
+  expect(mocks.current).toHaveBeenCalledOnce();
+  expect(mocks.replica).not.toHaveBeenCalled();
+  expect(mocks.after).toHaveBeenCalledOnce();
+  await mocks.after.mock.calls[0][0]();
+  expect(mocks.settle).toHaveBeenCalledOnce();
+  expect(mocks.settle.mock.calls[0][1]).toHaveLength(candidates.length);
+  expect(mocks.settle.mock.calls[0][1]).toEqual(expect.arrayContaining(candidates));
+});
+
+it("rechecks the viewer's health consent after a concurrent board read", async () => {
+  mocks.health.mockResolvedValue({ people: [], rooms: [] });
+  mocks.authority.mockRejectedValueOnce(hostedOnboardingError({ code: "CONSENT_REQUIRED", httpStatus: 403, message: "Consent required." }));
+  const response = await GET(request("measure=steps&range=week"));
+  expect(response.status).toBe(403);
+  expect(await response.json()).not.toHaveProperty("chart");
 });

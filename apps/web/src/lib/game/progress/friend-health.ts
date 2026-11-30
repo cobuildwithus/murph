@@ -1,8 +1,8 @@
 import "server-only";
-import { ProgressReadTiming } from "./read-timing";
+import { progressReads, ProgressReadTiming } from "./read-timing";
 import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
-import { readCompanionHealthSeries } from "../../device-sync/companion-numbers";
+import type { CompanionHealthSeries } from "../../device-sync/companion-numbers";
 import { readHostedGroupBoardData } from "../../hosted-groups/group-store";
 import { lastSettledStepDay } from "../../settled-step-day";
 import { sharedHealthDays } from "../board-numbers";
@@ -12,7 +12,7 @@ import type { FriendSeries } from "./friends";
 
 /** Friend health comes only from the existing pair-board grants, never another member's vault. */
 export async function readFriendHealthSeries(input: {
-  auth: HostedNativeMemberAuth; people: FriendSeries[]; rooms: FriendRoom[];
+  auth: HostedNativeMemberAuth; ownRead: Promise<CompanionHealthSeries | null>; people: FriendSeries[]; rooms: FriendRoom[];
   metric: "steps" | "sleep"; timeZone: string; signal: AbortSignal; with?: string; timing?: ProgressReadTiming;
 }) {
   const timing = input.timing ?? new ProgressReadTiming();
@@ -32,16 +32,17 @@ export async function readFriendHealthSeries(input: {
   // Your replica and friends' boards are independent: read them together, six boards at a time.
   // Drawer totals use one friend. Sharing and the room recheck still use the full cohort.
   const others = input.people.filter(person => !person.me && (!input.with || person.memberId === input.with));
-  const [snapshot, friends] = await Promise.all([
-    timing.measure("ownReplica", () => readCompanionHealthSeries(input.auth, input.signal, [input.metric])),
+  const [snapshot, friends] = await progressReads(
+    input.ownRead,
     timing.measure("friendBoards", async () => {
       const read: FriendSeries[] = [];
       for (let index = 0; index < others.length; index += 6) {
-        read.push(...await Promise.all(others.slice(index, index + 6).map(friend)));
+        input.signal.throwIfAborted();
+        read.push(...await progressReads(...others.slice(index, index + 6).map(friend)));
       }
       return read;
     }),
-  ]);
+  );
   const people = input.people.map(person => {
     if (!person.me) return friends.find(read => read.memberId === person.memberId) ?? { ...person, daily: null };
     const raw = snapshot?.numbers[input.metric]?.daily;

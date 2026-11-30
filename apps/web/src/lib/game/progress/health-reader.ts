@@ -6,12 +6,12 @@ import { HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS } from "@murphai/hoste
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import type { ClientUnits } from "../../companion/client-info";
 import { assertBrowserVaultMemberAuthority } from "../../browser-vault/authority";
-import { COMPANION_HEALTH_METRICS, readCompanionHealthSeries } from "../../device-sync/companion-numbers";
+import { COMPANION_HEALTH_METRICS, readProgressHealthSeries } from "../../device-sync/companion-numbers";
 import { readHostedBrowserVaultReplicaState } from "../../hosted-workspace/store";
 import { lastSettledStepDay } from "../../settled-step-day";
 import { getPrisma } from "../../prisma";
 import { hostedOnboardingError, isHostedOnboardingError } from "../../hosted-onboarding/errors";
-import { assertGameMemberAuthCurrentTx } from "../http/auth";
+import { assertGameMemberAuthCurrentForRead, assertGameMemberAuthCurrentTx } from "../http/auth";
 import { gameHttpError, gameNotFound, invalidGameRequest } from "../http/errors";
 import type { GoalsQuery, HealthMetric, SetMeasureBody } from "./contract";
 import { openProgress, progressLookup } from "./crypto";
@@ -40,7 +40,7 @@ export function healthAuthority(auth: HostedNativeMemberAuth): BeforeProgressMut
 }
 
 async function readStepsAmounts(auth: HostedNativeMemberAuth, signal: AbortSignal) {
-  const snapshot = await readCompanionHealthSeries(auth, signal, ["steps"]);
+  const snapshot = await readProgressHealthSeries(auth, signal, ["steps"]);
   const profile = await getPrisma().gameProfile.findUnique({ where: { memberId: auth.member.id }, select: { createdAt: true, timeZone: true } });
   if (!profile) throw gameNotFound();
   const { timeZone } = profile;
@@ -110,7 +110,7 @@ export async function readProgressHealth(auth: HostedNativeMemberAuth, signal: A
     const now = new Date();
     const today = toLocalDayKey(now, timeZone), joinedOn = toLocalDayKey(profile.createdAt, timeZone);
     // Older clients can still open the page while the numbers projection recovers.
-    const snapshot = await timing.measure("ownReplica", () => readCompanionHealthSeries(auth, signal, metricIds)).catch(async error => {
+    const snapshot = await timing.measure("ownReplica", () => readProgressHealthSeries(auth, signal, metricIds, { counts: timing.counts })).catch(async error => {
       if (!isHostedOnboardingError(error) || error.code !== "NUMBERS_PROJECTION_UNAVAILABLE") throw error;
       return "unavailable" as const;
     });
@@ -125,7 +125,7 @@ export async function readProgressHealth(auth: HostedNativeMemberAuth, signal: A
     // The Steps map and its places' posters: start what's missing, after the response.
     await timing.measure("art", () => attachRouteArt(sums, journeys.states, { memberId, beforeMutationTx: healthAuthority(auth) }));
     // Returning private values also requires current session and health authority.
-    await timing.measure("auth", () => assertGameMemberAuthCurrentTx(auth, db));
+    await timing.measure("auth", () => assertGameMemberAuthCurrentForRead(auth, db));
     await timing.measure("auth", () => assertBrowserVaultMemberAuthority({ memberId, prisma: db }));
     return await timing.measure("render", () => healthView({ joinedOn, today, snapshot, profile: ageProfile, metrics: models, sums }));
   } catch (error) {
@@ -163,7 +163,7 @@ export async function settleProgressHealthInBackground(auth: HostedNativeMemberA
   const profile = await db.gameProfile.findUniqueOrThrow({ where: { memberId }, select: { createdAt: true, timeZone: true } });
   const states = await readMeasureStates(memberId, metricIds), now = new Date();
   if (healthSettlementCurrent(states.get("restingHeartRate")!.healthSettlement, ref.generatedAt, profile.timeZone, now)) return;
-  const snapshot = await readCompanionHealthSeries(auth, new AbortController().signal, metricIds, workspace);
+  const snapshot = await readProgressHealthSeries(auth, new AbortController().signal, metricIds, { replicaState: workspace });
   if (!snapshot) return;
   const { journeys } = await settleProgressHealth(auth, snapshot, profile, states, now);
   const authority: BeforeProgressMutation = async tx => {

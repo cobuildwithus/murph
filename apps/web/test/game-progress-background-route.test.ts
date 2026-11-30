@@ -10,11 +10,11 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("next/server", async original => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => ({ member: { id: "ava" } }),
-  assertGameMemberAuthCurrentTx: mocks.current }));
+  assertGameMemberAuthCurrentForRead: mocks.current, assertGameMemberAuthCurrentTx: mocks.current }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
 vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.replica }));
 vi.mock("@/src/lib/device-sync/companion-numbers", async original => ({
-  ...await original<typeof import("@/src/lib/device-sync/companion-numbers")>(), readCompanionHealthSeries: mocks.raw,
+  ...await original<typeof import("@/src/lib/device-sync/companion-numbers")>(), readProgressHealthSeries: mocks.raw,
 }));
 vi.mock("@/src/lib/game/progress/series", async original => ({
   ...await original<typeof import("@/src/lib/game/progress/series")>(), readGameSeries: mocks.ownGames,
@@ -141,7 +141,7 @@ it("freezes pre-join health and earns both exercise passes after the response, v
   expect(states).toEqual([]); expect(awards).toEqual([]); expect(mocks.raw).not.toHaveBeenCalled();
   await drain();
   expect((await healthState())?.baseline).toEqual({ value: 74, source: "Apple Watch", from: "2026-09-23", to: "2026-10-20" });
-  expect(mocks.raw.mock.calls[0].slice(2)).toEqual([["restingHeartRate", "steps", "sleep"], { browserVaultReplicaRef: { generatedAt: savedAt }, version: "8" }]);
+  expect(mocks.raw.mock.calls[0].slice(2)).toEqual([["restingHeartRate", "steps", "sleep"], { replicaState: { browserVaultReplicaRef: { generatedAt: savedAt }, version: "8" } }]);
   const earned = await readAwards("ava");
   expect(earned.filter(award => award.kind === "health").map(award => award.data.level).sort()).toEqual([]);
   expect(earned.some(award => award.kind === "healthAge")).toBe(false);
