@@ -15,6 +15,7 @@ import {
 } from "@murphai/query/browser";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
+import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
 import { combineAgeEffect } from "../src/lib/health-you/checkins";
 import { nextQuestion } from "../src/lib/health-you/questions";
@@ -229,11 +230,12 @@ describe("dated private replica projections", () => {
     r.labResultRows[1].reportedAt = today + "T18:00:00Z";
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!].value).toBe(15);
-    // Tied copies can agree on the measurement but disagree on its display flag.
+    // Tied copies can agree on the measurement but disagree on its display flag:
+    // the reading stays, unflagged, so the factor that scores it still opens it.
     const final = r.labResultRows[1];
     r.labResultRows.push({ ...final, id: "synthetic-tied-result", flag: "low" });
     expect(projectedValue()).toBe(15);
-    expect(project().markers[prior.metricKey!]).toBeUndefined();
+    expect(project().markers[prior.metricKey!]).toMatchObject({ value: 15, flag: null, labRange: null });
   });
   it("dates the blood work offer by released draws, including reports outside the scored panel", () => {
     const r = replica();
@@ -305,14 +307,22 @@ describe("dated private replica projections", () => {
         value: 22, normalizedValue: 22, referenceRange: null },
       { ...row, ...same, id: "ggt", metricKey: "ggt", analyte: "GGT", unit: "U/L", normalizedUnit: "U/L",
         value: 31, normalizedValue: 31, referenceRange: { low: 3, high: 65, text: "synthetic range note" } },
+      // A numeric limit its text calls strict, and the typed signs labs print.
+      { ...row, ...same, id: "ldl", metricKey: "ldl-c", analyte: "LDL", value: 100, normalizedValue: 100,
+        referenceRange: { high: 100, text: "<100" } },
+      { ...row, ...same, id: "hdl", metricKey: "hdl-c", analyte: "HDL", value: 38, normalizedValue: 38,
+        referenceRange: { text: "≥40" } },
+      { ...row, ...same, id: "tg", metricKey: "triglycerides", analyte: "Triglycerides", value: 120,
+        normalizedValue: 120, referenceRange: { text: "0–149" } },
     ];
     const { blood, markers } = buildViews(read(r));
     const flags = Object.fromEntries(blood.all.systems.flatMap((s) => s.markers.map((m) => [m.key, m.flag])));
     expect(flags).toEqual({
       glucose: "high", apob: "high", albumin: "normal", creatinine: "high", ast: null, alt: null, ggt: "normal",
+      "ldl-c": "high", "hdl-c": "low", triglycerides: "normal",
     });
-    expect(blood.all).toMatchObject({ inRange: 2, total: 7 });
-    expect(blood.worthALook.map((m) => m.key).sort()).toEqual(["apob", "creatinine", "glucose"]);
+    expect(blood.all).toMatchObject({ inRange: 3, total: 10 });
+    expect(blood.worthALook.map((m) => m.key).sort()).toEqual(["apob", "creatinine", "glucose", "hdl-c", "ldl-c"]);
     expect(markers.glucose).toMatchObject({
       unit: "mg/dL",
       flag: "high",
@@ -323,11 +333,47 @@ describe("dated private replica projections", () => {
     expect(markers.albumin.labRange).toBeNull();
     expect(markers.alt).toMatchObject({ flag: null, labRange: null });
     expect(JSON.stringify(blood) + JSON.stringify(markers)).not.toContain("synthetic");
-    // A copy of the same reading without a range defers to the copy whose range flags it.
-    r.labResultRows.push({ ...row, id: "glucose-copy", drawId: "draw-copy", referenceRange: null });
-    expect(buildViews(read(r)).markers.glucose).toMatchObject({ flag: "high", labRange: { high: 99.1001 } });
-    r.labResultRows.push({ ...row, id: "glucose-normal", drawId: "draw-normal", flag: "normal" });
-    expect(buildViews(read(r)).markers.glucose).toBeUndefined();
+    expect(markers.triglycerides.labRange).toEqual({ low: 0, high: 149, unit: "mg/dL" });
+  });
+  it("keeps one day's copies of a reading as one, whatever order they come in", () => {
+    const r = replica();
+    r.metricRows = [];
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "ast", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "ast", biomarkerKey: null, analyte: "AST",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-a",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: null, unit: "U/L", value: 30, normalizedUnit: "U/L", normalizedValue: 30,
+    };
+    const ranged = { ...row, id: "ast-ranged", drawId: "draw-b", referenceRange: { low: 10, high: 40 } };
+    const marker = (rows: (typeof row)[]) => {
+      r.labResultRows = rows;
+      return buildViews(read(r)).markers.ast;
+    };
+    // A copy that says nothing defers to the one with the lab's range, either way round.
+    for (const rows of [[row, ranged], [ranged, row]]) {
+      expect(marker(rows)).toMatchObject({ flag: "normal", labRange: { low: 10, high: 40 } });
+    }
+    // The lab's abnormal never turns normal because a copy without it reads in range.
+    const abnormal = { ...ranged, id: "ast-abnormal", drawId: "draw-c", flag: "abnormal" as const };
+    for (const rows of [[abnormal, ranged], [ranged, abnormal]]) {
+      expect(marker(rows)).toMatchObject({ flag: null, labRange: null });
+    }
+    expect(marker([row, abnormal])).toMatchObject({ flag: null, labRange: { low: 10, high: 40 } });
+    // Copies that disagree keep the reading, unflagged, so its factor still opens it.
+    const high = { ...row, id: "ast-high", drawId: "draw-d", flag: "high" as const };
+    expect(marker([ranged, high])).toMatchObject({ value: 30, flag: null, labRange: null });
+    expect(marker([row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }])).toBeUndefined();
+  });
+  it("still reads a cached view from before markers carried their flag and range", () => {
+    const { markers, ...views } = buildViews(read(replica()));
+    const before = structuredClone(markers) as Record<string, Partial<(typeof markers)[string]>>;
+    for (const marker of Object.values(before)) {
+      delete marker.flag;
+      delete marker.labRange;
+    }
+    const parsed = bundleSchema.parse({ ...views, markers: before });
+    expect(Object.values(parsed.markers).every((m) => m.flag === null && m.labRange === null)).toBe(true);
   });
   it("keeps the reported cell-free lab result while deriving the age marker from a compatible draw", () => {
     const r = replica();

@@ -18,6 +18,8 @@ export interface MarkerInput {
   flag: "high" | "low" | "normal" | null;
   /** The reporting lab's own range, in the value's unit. */
   range?: LabBounds;
+  /** The lab marked it abnormal or critical without saying high or low. */
+  abnormal?: true;
   modelKey?: string;
 }
 /**

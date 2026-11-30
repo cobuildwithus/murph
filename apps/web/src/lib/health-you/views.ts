@@ -255,6 +255,19 @@ function markerText(last: MarkerInput) {
   const whatItIs = lookup(model.display, last.modelKey)?.what_it_is;
   return whatItIs ? { whatItIs } : {};
 }
+/**
+ * One day's copies of a reading, as one: none when the values differ. A copy
+ * that says nothing about the range defers to one that does, a copy with the
+ * lab's range leads, and copies that disagree leave the reading unflagged.
+ */
+function sameDay(matches: MarkerInput[]): MarkerInput | null {
+  const first = matches[0];
+  if (!matches.every((r) => r.value === first.value && r.unit === first.unit)) return null;
+  const verdict = (r: MarkerInput) => r.flag ?? (r.abnormal ? "abnormal" : null);
+  const told = matches.filter((r) => verdict(r) !== null || r.range);
+  const lead = told.find((r) => r.range) ?? told[0] ?? first;
+  return told.every((r) => verdict(r) === verdict(lead)) ? lead : { ...lead, flag: null, range: undefined, abnormal: true };
+}
 function labRange(last: MarkerInput) {
   const { low, high } = last.range ?? {};
   if (low === undefined && high === undefined) return null;
@@ -276,14 +289,7 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
     inRange = 0;
   for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     const dates = [...new Set(group.map((r) => r.date))].sort();
-    // Copies of one day's reading must agree. A copy with no flag (no lab range) defers to one with a flag.
-    const daily = dates.map((date) => {
-      const matches = group.filter((r) => r.date === date),
-        flagged = matches.find((r) => r.flag) ?? matches[0];
-      return matches.every((r) => r.value === flagged.value && r.unit === flagged.unit && (!r.flag || r.flag === flagged.flag))
-        ? flagged
-        : null;
-    });
+    const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
     const last = daily.at(-1);
     if (!last) continue;
     latest = !latest || latest < last.date ? last.date : latest;

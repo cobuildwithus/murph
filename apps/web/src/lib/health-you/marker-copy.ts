@@ -21,9 +21,9 @@ const ldl = copy(
   "Saturated fat, an underactive thyroid, some medicines, and genes that run in families.",
 );
 const egfr = copy(
-  "eGFR estimates how much blood your kidneys filter each minute. It's worked out from your creatinine, age and sex.",
+  "eGFR estimates how much blood your kidneys filter each minute. Labs work it out from a blood marker, usually creatinine, with your age and sex.",
   "Dehydration, some medicines, and kidney problems. It also slowly falls with age.",
-  "Lower creatinine, which comes with less muscle, and drinking enough when you were dehydrated.",
+  "Drinking enough when you were dehydrated. When it's worked out from creatinine, having less muscle raises it too.",
 );
 const triglycerideMoves = [
   "Less sugar, refined carbs and alcohol, regular exercise, and losing extra weight.",
@@ -347,8 +347,9 @@ const markers: Record<string, MarkerCopy> = {
     ...calciumMoves,
   ),
   "adjusted-calcium": copy(
-    "This is your calcium corrected for albumin, the protein that carries much of it in your blood.",
-    ...calciumMoves,
+    "This is your calcium adjusted for albumin, the protein that carries much of it in your blood, so a low or high albumin doesn't skew it.",
+    "Low vitamin D, low magnesium, kidney problems, and an underactive parathyroid gland.",
+    "Lots of calcium or vitamin D from supplements, and an overactive parathyroid gland.",
   ),
   phosphate: copy(
     "Phosphate is a mineral that works with calcium to build bones and helps your cells make energy.",

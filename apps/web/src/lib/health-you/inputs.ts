@@ -414,6 +414,7 @@ function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canon
     unit: unit === "percent" ? "%" : unit,
     flag: labFlag(row.normalizedValue, row.flag, range),
     ...(range && { range }),
+    ...((row.flag === "abnormal" || row.flag === "critical") && { abnormal: true as const }),
   };
 }
 

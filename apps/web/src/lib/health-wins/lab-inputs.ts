@@ -18,7 +18,9 @@ const quantity = String.raw`([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*([A-Za-zµμ%][\
 const textInterval = new RegExp(`^${quantity}\\s*-\\s*${quantity}$`);
 const textLimit = new RegExp(`^([<>]=?)\\s*${quantity}$`);
 
-function parseTextRange(text: string, unit: string | null) {
+function parseTextRange(raw: string, unit: string | null) {
+  // Lab reports write "≤80" and "70–90" as often as "<=80" and "70-90".
+  const text = raw.replace(/≤/g, "<=").replace(/≥/g, ">=").replace(/[–—]/g, "-");
   const interval = textInterval.exec(text);
   if (interval) {
     const [, start, startUnit, end, endUnit] = interval;
@@ -36,13 +38,22 @@ function parseTextRange(text: string, unit: string | null) {
   return operator.startsWith("<") ? { high: value, exclusive } : { low: value, exclusive };
 }
 
+/** A one-sided numeric limit is strict when its text says "<" or ">" of the same number. */
+function strictLimit(range: NonNullable<BrowserVaultLabResultRow["referenceRange"]>, unit: string | null) {
+  const text = parseTextRange(range.text?.trim() ?? "", unit);
+  if (!text || !("exclusive" in text) || !text.exclusive) return false;
+  return "high" in text
+    ? range.low === undefined && range.high === text.high
+    : range.high === undefined && range.low === text.low;
+}
+
 /** The reporting lab's bounds in the row's normalized unit: undefined with no range, null when unreadable. */
 export function labReferenceBounds(row: BrowserVaultLabResultRow) {
   const range = row.referenceRange;
   if (!range) return undefined;
   const bounds = range.low === undefined && range.high === undefined
     ? parseTextRange(range.text?.trim() ?? "", row.unit)
-    : range;
+    : { low: range.low, high: range.high, exclusive: strictLimit(range, row.unit) };
   if (!bounds) return undefined;
   // The projection retains the reporting lab's bounds in its original unit.
   function bound(value: number | undefined) {
