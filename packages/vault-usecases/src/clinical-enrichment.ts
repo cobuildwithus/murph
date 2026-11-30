@@ -5,8 +5,12 @@ import path from "node:path";
 
 import {
   CLINICAL_DOCUMENT_MAX_ATTACHMENTS,
+  CLINICAL_TEXT_DOCUMENT_MAX_BYTES,
   clinicalDocumentAttachmentKey,
+  clinicalDocumentTextWindow,
   clinicalExtractionDateIsSupported,
+  hasClinicalEmbeddedMedia,
+  isClinicalTextMediaType,
   clinicalDocumentExtractionOutputSchemaForFamily,
   clinicalDocumentExtractionOutputSchema,
   CLINICAL_DOCUMENT_EXTRACTION_MAX_RECORDS,
@@ -133,8 +137,11 @@ async function attestSource(vaultRoot: string, job: Job) {
   const parent = keptClinicalParent(job, await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment }));
   const stored = await readClinicalStoredDocument({ vaultRoot, source: job.source });
   const { readClinicalAttachmentText } = await import("@murphai/importers/clinical-records");
-  const extractedText = readClinicalAttachmentText(await readFile(stored.absolutePath), job.source.mediaType);
-  return { manifest, sourceId: hash(stable(["attachment", clinicalDocumentAttachmentKey(attachment)])), documentPath: stored.absolutePath, storedSha256: stored.sha256, parent, extractedText };
+  // The bytes the guarded, integrity-checked read returned, not a second read of the path.
+  const { bytes } = stored;
+  const extractedText = readClinicalAttachmentText(bytes, job.source.mediaType);
+  const embeddedMedia = isClinicalTextMediaType(job.source.mediaType) && hasClinicalEmbeddedMedia(bytes);
+  return { manifest, sourceId: hash(stable(["attachment", clinicalDocumentAttachmentKey(attachment)])), documentPath: stored.absolutePath, storedSha256: stored.sha256, parent, extractedText, embeddedMedia };
 }
 
 /** Portable clinical operations only; raw evidence and canonical records keep their existing owners. */
@@ -232,7 +239,7 @@ async function prepareCurrentClinicalDocument(
     await saveJob(vaultRoot, job);
     return null;
   }
-  const proposal = await readCachedClinicalProposal(vaultRoot, documentContentSha(job, job.attachmentIndex, job.source.sha256), job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
+  const proposal = await readCachedDocumentProposal(vaultRoot, documentCacheIdentity(job, job.attachmentIndex, job.source, job.page, attested), job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
   if (proposal) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
@@ -274,9 +281,11 @@ export async function persistClinicalEnrichmentProposals(input: { vaultRoot: str
     const prepared = validateClinicalProposal({ resource: Boolean(job.source.resource), page: input.page, totalPages: input.totalPages, outputs: input.outputs });
     acceptClinicalProposal(job, prepared);
     await saveJob(input.vaultRoot, job);
-    const cachePath = extractionCachePath(input.vaultRoot, job.source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, job.source.sha256), job.source.mediaType, input.page, attested.parent.clinicalOccurredAt);
-    await mkdir(path.dirname(cachePath), { recursive: true, mode: 0o700 });
-    await writeJsonFileAtomic(cachePath, job.prepared, { mode: 0o600 });
+    const shas = job.source.resource ? [job.source.resource.sha256] : documentCacheIdentity(job, job.attachmentIndex, job.source, input.page, attested).shas;
+    // This copy's key takes the accepted proposal; a shared window key keeps its first.
+    for (const [position, sha256] of shas.entries()) {
+      await saveCachedClinicalProposal(extractionCachePath(input.vaultRoot, sha256, job.source.mediaType, input.page, attested.parent.clinicalOccurredAt), job.prepared!, position === 0);
+    }
   });
 }
 
@@ -414,14 +423,18 @@ async function unplannedClinicalUnit(
   attested: Awaited<ReturnType<typeof attestClinicalUnitSource>>,
   unit: { locator: ClinicalExtractionUnit["locator"]; page: number; timeZone: string; cursor: boolean },
 ): Promise<ClinicalExtractionUnit | null> {
-  const cachePath = extractionCachePath(vaultRoot, attested.cacheSha256, attested.source.mediaType, unit.page, attested.parent.clinicalOccurredAt);
-  if (await stat(cachePath).then(() => true, () => false)) return null;
+  const [cacheSha256, ...shared] = attested.cacheShas(unit.page);
+  const cachePath = extractionCachePath(vaultRoot, cacheSha256!, attested.source.mediaType, unit.page, attested.parent.clinicalOccurredAt);
+  for (const sha of [cacheSha256!, ...shared]) {
+    const saved = extractionCachePath(vaultRoot, sha, attested.source.mediaType, unit.page, attested.parent.clinicalOccurredAt);
+    if (await stat(saved).then(() => true, () => false)) return null;
+  }
   const cursorRef = "resourceIndex" in unit.locator
     ? resourceCursorRef(unit.locator.resourceIndex)
     : documentCursorRef(unit.locator.attachmentIndex, unit.page);
   return {
     key: path.relative(rootPath(vaultRoot), cachePath), jobId: job.jobId, cursor: unit.cursor, cursorRef, locator: unit.locator,
-    cacheSha256: attested.cacheSha256, page: unit.page, failures: unit.cursor ? job.failures : 0,
+    cacheSha256: cacheSha256!, page: unit.page, failures: unit.cursor ? job.failures : 0,
     source: { rawRef: attested.source.rawRef, sha256: attested.storedSha256, mediaType: attested.source.mediaType, ...(attested.source.resource ? { resource: attested.source.resource } : {}),
       clinicalOccurredAt: attested.parent.clinicalOccurredAt, recordedAt: attested.parent.retrievedAt },
     documentPath: attested.documentPath, timeZone: unit.timeZone, ...(attested.resourceText !== undefined ? { extractedText: attested.resourceText } : {}),
@@ -434,13 +447,13 @@ async function attestClinicalUnitSource(vaultRoot: string, job: Job, manifest: z
     const resource = job.structuredSources?.[locator.resourceIndex];
     if (!resource) throw new Error("Clinical resource is not part of this job.");
     const attested = await attestClinicalStructuredSource({ vaultRoot, manifestPath: job.root.manifestPath, manifest, source: resource });
-    return { ...attested, cacheSha256: resource.sha256, storedSha256: attested.source.sha256, resourceText: attested.extractedText };
+    return { ...attested, cacheShas: () => [resource.sha256], storedSha256: attested.source.sha256, resourceText: attested.extractedText };
   }
   const attachment = "documentAttachments" in manifest ? manifest.documentAttachments?.[locator.attachmentIndex] : undefined;
   if (attachment?.status !== "downloaded") throw new Error("Clinical document is not downloaded.");
   const source = sourceSchema.parse({ rawRef: path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath), sha256: attachment.sha256, mediaType: attachment.mediaType, byteLength: attachment.byteLength });
   const attested = await attestSource(vaultRoot, { ...job, attachmentIndex: locator.attachmentIndex, source });
-  return { ...attested, source, cacheSha256: documentContentSha(job, locator.attachmentIndex, attachment.sha256), resourceText: undefined };
+  return { ...attested, source, cacheShas: (page: number) => documentCacheIdentity(job, locator.attachmentIndex, source, page, attested).shas, resourceText: undefined };
 }
 
 /**
@@ -459,14 +472,14 @@ export async function saveClinicalExtraction(input: {
     const attested = await readJobManifest(input.vaultRoot, job)
       .then((manifest) => attestClinicalUnitSource(input.vaultRoot, job, manifest, input.unit.locator)).catch(() => null);
     if (!attested?.parent.eligible || attested.storedSha256 !== input.unit.source.sha256) return "stale";
-    const cachePath = extractionCachePath(input.vaultRoot, attested.cacheSha256, attested.source.mediaType, input.unit.page, attested.parent.clinicalOccurredAt);
+    const shas = attested.cacheShas(input.unit.page);
+    const cachePath = extractionCachePath(input.vaultRoot, shas[0]!, attested.source.mediaType, input.unit.page, attested.parent.clinicalOccurredAt);
     if (path.relative(rootPath(input.vaultRoot), cachePath) !== input.unit.key) return "stale";
     const current = "attachmentIndex" in input.unit.locator && input.unit.locator.attachmentIndex === job.attachmentIndex;
     if (current && job.totalPages !== undefined && job.totalPages !== input.totalPages) return "stale";
     if (await readOptional(cachePath) !== null) return "existing";
     const prepared = validateClinicalProposal({ resource: Boolean(attested.source.resource), page: input.unit.page, totalPages: input.totalPages, outputs: input.outputs });
-    await mkdir(path.dirname(cachePath), { recursive: true, mode: 0o700 });
-    await writeJsonFileAtomic(cachePath, prepared, { mode: 0o600 });
+    for (const sha256 of shas) await saveCachedClinicalProposal(extractionCachePath(input.vaultRoot, sha256, attested.source.mediaType, input.unit.page, attested.parent.clinicalOccurredAt), prepared);
     return "saved";
   });
 }
@@ -508,11 +521,6 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
 }
 
 /**
- * A later read that kept a document's parent leaves the earlier revision
- * active, so the document's facts bind to that revision: the same facts the
- * earlier read produced, and core invalidates them when the parent changes.
- */
-/**
  * The bytes a document's facts and extraction are keyed by: a kept summary
  * whose copy differs only in what its renderer restamps keeps the earlier
  * download's, so its cached extraction and existing facts still match.
@@ -521,6 +529,56 @@ function documentContentSha(job: Pick<Job, "keptAttachments">, attachmentIndex: 
   return job.keptAttachments?.find((kept) => kept.attachmentIndex === attachmentIndex)?.sha256 ?? sha256;
 }
 
+/**
+ * The extraction cache keys of one document page: its own bytes first, then
+ * any key it shares with other copies. A text document read in several
+ * windows gives the model only the window's text, without its file, so a
+ * window with the same text, and the same media warning on the last window,
+ * is the same extraction whatever download it came from: a regenerated
+ * summary whose text did not change, or the unchanged windows of one that did.
+ * Every other page lets the model read the file, so it is keyed by its bytes
+ * alone, as is text too long to read.
+ */
+function documentCacheIdentity(job: Pick<Job, "keptAttachments">, attachmentIndex: number, source: { sha256: string; mediaType: string },
+  page: number, text: { extractedText?: string; embeddedMedia?: boolean }): { shas: string[]; totalPages?: number } {
+  const bytes = documentContentSha(job, attachmentIndex, source.sha256);
+  const { extractedText } = text;
+  if (extractedText === undefined || !isClinicalTextMediaType(source.mediaType)
+    || Buffer.byteLength(extractedText, "utf8") > CLINICAL_TEXT_DOCUMENT_MAX_BYTES) return { shas: [bytes] };
+  const window = clinicalDocumentTextWindow(extractedText, page);
+  if (window.totalPages === 1) return { shas: [bytes] };
+  const mediaWarning = text.embeddedMedia === true && page === window.totalPages;
+  return { shas: [bytes, hash(JSON.stringify(["clinical-text-window", window.text, mediaWarning]))], totalPages: window.totalPages };
+}
+
+/**
+ * A page's own proposal comes first, since its facts came from it. A window
+ * found by its text may come from a copy with another window count, and is
+ * saved under this copy's bytes too, so this copy keeps it.
+ */
+async function readCachedDocumentProposal(vaultRoot: string, cache: ReturnType<typeof documentCacheIdentity>, mediaType: string, page: number, clinicalOccurredAt?: string) {
+  for (const [position, sha256] of cache.shas.entries()) {
+    const found = await readCachedClinicalProposal(vaultRoot, sha256, mediaType, page, clinicalOccurredAt);
+    if (!found) continue;
+    const proposal = cache.totalPages === undefined ? found : { ...found, totalPages: cache.totalPages };
+    if (position > 0) await saveCachedClinicalProposal(extractionCachePath(vaultRoot, cache.shas[0]!, mediaType, page, clinicalOccurredAt), proposal);
+    return proposal;
+  }
+  return null;
+}
+
+/** Writes a cached proposal; without `replace`, the first one saved stays. */
+async function saveCachedClinicalProposal(cachePath: string, proposal: ClinicalPreparedProposal, replace = false): Promise<void> {
+  if (!replace && await readOptional(cachePath) !== null) return;
+  await mkdir(path.dirname(cachePath), { recursive: true, mode: 0o700 });
+  await writeJsonFileAtomic(cachePath, proposal, { mode: 0o600 });
+}
+
+/**
+ * A later read that kept a document's parent leaves the earlier revision
+ * active, so the document's facts bind to that revision: the same facts the
+ * earlier read produced, and core invalidates them when the parent changes.
+ */
 function keptClinicalParent<T extends { parentExternalRef: ExternalRef; parentRevision: string }>(job: Job, parent: T): T {
   const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === job.attachmentIndex);
   return kept ? { ...parent, parentRevision: kept.revision, parentExternalRef: { ...parent.parentExternalRef, version: kept.revision }, boundToEarlierRead: true } : parent;

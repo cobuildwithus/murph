@@ -761,7 +761,15 @@ keep again against the record as it then stands. An attachment that failed to
 download this time is not compared. The import hands each kept document's
 attachments, with the kept revision, to its enrichment job, whose facts bind
 to that revision as the earlier read's did. Changed content supersedes and
-re-derives that document only. For any document or structured source, a
+re-derives that document only. A text document read in several windows gives
+the model only the window's text, without its file, so its extraction is also
+cached by the window's text and media warning: a changed copy whose windows
+read the same, such as a regenerated summary whose entries changed only where
+no window shows them, makes no model call, and an edit that keeps the text's
+length re-reads only its own window. A copy's own reading, cached by its
+download's bytes, always comes first. Every other page, and text past the
+extractor's limit, stays cached by the bytes alone. For any document or
+structured source, a
 cached page that would write no fact finishes without an apply, since applying
 would write only an empty receipt: its facts are live under its parent
 revision, only match another source's, or are held, and the job records those

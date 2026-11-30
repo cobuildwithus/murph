@@ -430,3 +430,118 @@ describe("member changes to a kept document's facts", () => {
     expect((await findEventByExternalRef({ vaultRoot, ...ref }))?.occurredAt).toBe(moved);
   });
 });
+
+// A summary long enough to read in three text windows, with one reading only in each.
+const filler = (length: number) => "Synthetic chart filler. ".repeat(Math.ceil(length / 24)).slice(0, length);
+const longSummary = (stamp: string, { last = 63, value = "70", media = false, tail = 5_000 } = {}) => summary(stamp, { value,
+  body: `${media ? '<img src="synthetic.png"/>' : ""}Heart rate 61 bpm. ${filler(14_000)} Heart rate 62 bpm. ${filler(10_000)} Heart rate ${last} bpm. ${filler(tail)}` });
+// Each window's reading falls on its own day, so the three never conflict.
+const pageDay = (page: number) => `2020-03-1${page}T12:00:00.000Z`;
+const plannedPages = async (vaultRoot: string, jobId: string) =>
+  (await planClinicalExtractionUnits({ vaultRoot, limit: 10, countPages: async () => 3 })).filter((unit) => unit.jobId === jobId);
+
+/** Runs a job's cursor to the end, extracting each page it hands out with one reading per window. */
+async function driveReading(vaultRoot: string, { jobId }: { jobId: string }, values: number[]) {
+  const read: number[] = [];
+  for (let step = 0; step < 20; step++) {
+    const work = await readNextClinicalEnrichment({ vaultRoot, jobId });
+    if (work?.status === "extract") {
+      read.push(work.page);
+      await persistClinicalEnrichmentProposals({ vaultRoot, jobId, sourceSha256: work.source.sha256, page: work.page, totalPages: values.length,
+        outputs: outputsFor(false, values[work.page - 1], pageDay(work.page)) });
+    }
+    if (work?.status === "extract" || work?.status === "apply") await applyClinicalEnrichmentProposals({ vaultRoot, jobId });
+    const status = await readClinicalEnrichmentStatus({ vaultRoot, jobId });
+    if (status.status === "complete" || status.status === "blocked") return { read, status };
+    if (!work || work.status === "deferred") throw new Error(`Job stopped at ${work?.status}.`);
+  }
+  throw new Error("Job did not finish.");
+}
+const factValues = async (vaultRoot: string) => (await liveFacts(vaultRoot)).map(({ version, value }) => [version, value]).sort();
+const extractionCache = (vaultRoot: string) => path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment/extraction-v4");
+const bytesKey = (sha256: string) => digest(JSON.stringify([sha256, "application/xml", documentDate]));
+/** Leaves only the windows saved under these downloads' bytes, as saves did before windows had a shared key. */
+async function dropSharedWindowKeys(vaultRoot: string, ...downloads: string[]) {
+  const kept = new Set(downloads.map(bytesKey));
+  for (const entry of await readdir(extractionCache(vaultRoot))) {
+    if (!kept.has(entry)) await rm(path.join(extractionCache(vaultRoot), entry), { recursive: true });
+  }
+}
+
+describe("a long text document read in windows", () => {
+  const latest = "2026-11-30T08:00:00.000Z";
+
+  it("reads none of a changed copy again when the windows' text is unchanged", async () => {
+    const vaultRoot = await vault();
+    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, longSummary("20261125061300"));
+    expect((await driveReading(vaultRoot, initial, [61, 62, 63])).read).toEqual([1, 2, 3]);
+    // Only an entry value the windows never show changed, so the copy is not kept.
+    const changed = await retrieve(vaultRoot, "synthetic-retrieval-2", later, longSummary("20261129210000", { value: "64" }));
+    expect(changed.imported.canonical).toMatchObject({ supersededCount: 1 });
+    expect(await liveFacts(vaultRoot)).toEqual([]);
+    expect(await plannedPages(vaultRoot, changed.jobId)).toEqual([]);
+    const { read, status } = await driveReading(vaultRoot, changed, [61, 62, 63]);
+    expect(read).toEqual([]);
+    expect(status).toMatchObject({ status: "complete", counts: { created: 3, held: 0 } });
+    expect(await factValues(vaultRoot)).toEqual([[later, 61], [later, 62], [later, 63]]);
+    // The copy keeps the windows it found under its own bytes too, which a rolled-back build reads.
+    expect((await readdir(path.join(extractionCache(vaultRoot), bytesKey(changed.sha256!)))).sort()).toEqual(["1.json", "2.json", "3.json"]);
+  });
+
+  it("reads again only the window whose text changed", async () => {
+    const vaultRoot = await vault();
+    await driveReading(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, longSummary("20261125061300")), [61, 62, 63]);
+    const changed = await retrieve(vaultRoot, "synthetic-retrieval-2", later, longSummary("20261129210000", { last: 68 }));
+    expect(changed.imported.canonical).toMatchObject({ supersededCount: 1 });
+    expect((await plannedPages(vaultRoot, changed.jobId)).map((unit) => unit.page)).toEqual([3]);
+    expect((await driveReading(vaultRoot, changed, [61, 62, 68])).read).toEqual([3]);
+    expect(await factValues(vaultRoot)).toEqual([[later, 61], [later, 62], [later, 68]]);
+  });
+
+  it("finds a window saved only under its download's bytes", async () => {
+    const vaultRoot = await vault();
+    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, longSummary("20261125061300"));
+    const units = await plannedPages(vaultRoot, initial.jobId);
+    expect(units.map((unit) => [unit.page, unit.cacheSha256])).toEqual([1, 2, 3].map((page) => [page, initial.sha256]));
+    for (const unit of units) {
+      expect(await saveClinicalExtraction({ vaultRoot, unit, totalPages: 3, outputs: outputsFor(false, 60 + unit.page, pageDay(unit.page)) })).toBe("saved");
+    }
+    // Saves from before this change, or read by a build rolled back to one, have only this key.
+    await dropSharedWindowKeys(vaultRoot, initial.sha256!);
+    expect(await readdir(extractionCache(vaultRoot))).toHaveLength(1);
+    expect(await plannedPages(vaultRoot, initial.jobId)).toEqual([]);
+    const { read, status } = await driveReading(vaultRoot, initial, [61, 62, 63]);
+    expect(read).toEqual([]);
+    expect(status).toMatchObject({ status: "complete", counts: { created: 3 } });
+  });
+
+  it("keeps a copy's own reading over another copy's reading of the same text", async () => {
+    const vaultRoot = await vault();
+    const original = longSummary("20261125061300");
+    const initial = await retrieve(vaultRoot, "synthetic-retrieval-1", first, original);
+    await driveReading(vaultRoot, initial, [61, 62, 63]);
+    await dropSharedWindowKeys(vaultRoot, initial.sha256!);
+    // Another copy with the same windows is read afresh, and read differently.
+    const changed = await retrieve(vaultRoot, "synthetic-retrieval-2", later, longSummary("20261129210000", { value: "64" }));
+    expect((await driveReading(vaultRoot, changed, [71, 72, 73])).read).toEqual([1, 2, 3]);
+    const restored = await retrieve(vaultRoot, "synthetic-retrieval-3", latest, original);
+    expect(restored.sha256).toBe(initial.sha256);
+    expect((await driveReading(vaultRoot, restored, [0, 0, 0])).read).toEqual([]);
+    expect(await factValues(vaultRoot)).toEqual([[latest, 61], [latest, 62], [latest, 63]]);
+  });
+
+  it("reads the last window again when a copy adds media its text does not show", async () => {
+    const vaultRoot = await vault();
+    await driveReading(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, longSummary("20261125061300")), [61, 62, 63]);
+    const pictured = await retrieve(vaultRoot, "synthetic-retrieval-2", later, longSummary("20261129210000", { value: "64", media: true }));
+    expect(pictured.imported.canonical).toMatchObject({ supersededCount: 1 });
+    expect((await plannedPages(vaultRoot, pictured.jobId)).map((unit) => unit.page)).toEqual([3]);
+  });
+
+  it("shares no window of a text too long to read", async () => {
+    const vaultRoot = await vault();
+    await driveReading(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, longSummary("20261125061300")), [61, 62, 63]);
+    const long = await retrieve(vaultRoot, "synthetic-retrieval-2", later, longSummary("20261129210000", { value: "64", tail: 600_000 }));
+    expect((await plannedPages(vaultRoot, long.jobId)).map((unit) => unit.page)).toContain(1);
+  });
+});
