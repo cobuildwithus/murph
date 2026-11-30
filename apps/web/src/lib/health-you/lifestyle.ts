@@ -2,7 +2,7 @@ import { habitQuestionsV1 } from "@murphai/contracts";
 import type { Bundle, Factor } from "./contract";
 import type { YouInputs } from "./evidence";
 import type { Contribution, Rows } from "./engine/model";
-import { coreLifestyleQuestions, eligibleHabits, habitQuestion } from "./questions";
+import { coreLifestyleQuestions, currentChoice, eligibleHabits, habitQuestion } from "./questions";
 
 type Detail = NonNullable<Bundle["lifestyle"]>;
 type Part = Detail["parts"][number];
@@ -56,8 +56,7 @@ export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows)
     // covers an unanswered core question, just as it does on the daily card.
     if (!rows.smoking || input.answers?.has("smoking")) eligible.push(coreLifestyleQuestions.smoking);
     if (!rows.alcohol || input.answers?.has("alcoholDrinksPerWeek")) eligible.push(coreLifestyleQuestions.alcoholDrinksPerWeek);
-    const smoking = input.answers?.get("smoking");
-    if (smoking?.value === "former" && !smoking.expired) eligible.push(coreLifestyleQuestions.quitDate);
+    if (currentChoice(input, rows, "smoking") === "former") eligible.push(coreLifestyleQuestions.quitDate);
   }
   const byKey = new Map(eligible.map(q => [q.key, q]));
   const result: Detail = { years: 0, answered: 0, total: 0, toUpdate: 0, parts: [] };
@@ -65,12 +64,9 @@ export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows)
     const questions = keys.flatMap(key => {
       const question = byKey.get(key);
       if (!question) return [];
-      const saved = input.answers?.get(key);
-      const expired = saved?.expired ?? false;
-      const answer = saved && !expired && (key !== "quitDate" || saved.value === rows.smoking?.quit) ? {
-        value: saved.value,
-        label: question.options.find(o => o.value === saved.value)?.label ?? String(saved.value),
-      } : null;
+      const expired = input.answers?.get(key)?.expired ?? false;
+      const value = currentChoice(input, rows, key);
+      const answer = value === null ? null : { value, label: question.options.find(o => o.value === value)?.label ?? String(value) };
       if (answer) result.answered++;
       if (expired) result.toUpdate++;
       return [{ ...question, answer, expired }];

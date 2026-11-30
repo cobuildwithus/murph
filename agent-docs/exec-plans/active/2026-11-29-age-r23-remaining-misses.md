@@ -1,11 +1,46 @@
-# Murph Age R23: fix the remaining misses and measure watch wear
+# Murph Age R23 and R24 scoring and watch wear
 
 Status: in progress (owner waived the ReviewGPT plan review on 2026-11-29)
 Owner ask (2026-11-29): fix every remaining issue in the R22 scorecard.
 
-## Starting point
+## R24 decision and web port
 
-R22 is live (main `85dd6262e3`). On the 35,019 audited synthetic checks it misses 248:
+R23 shipped in #5485. The server quiz view shipped in #5487. The iOS quiz merged to main in murph-ios #827 after build 132. No TestFlight build includes the quiz yet. The frozen R24 release opens 25 of the 34 habit questions at 20. Passive smoke already starts at 20. The existing age curve reduces the effect at younger ages. The model preserves the previous scoring windows and study ages for disclosure. The final decision and factor inventory are in `work-r24-final/REPORT.md` in the research checkout.
+
+The owner kept living alone at 40, habitual naps at 45 and volunteering at 51 because the answers can mean something different in younger adults. Fried chicken and fried seafood start at 50 for women and require a history consistent with menopause. Non-restorative sleep starts at 60. Natural teeth and chewing change start at 65. These last three use evidence from older groups. Upper limits, coefficients and caps are the same as in R23.
+
+The owner set the mortality tolerance **after seeing the first R24 results**. Broad-panel changes were on the order of 10⁻¹⁰ in Brier and 10⁻⁶ in observed-to-expected mortality (O/E), below the survey sampling uncertainty. Per wave and overall, Brier could rise by 10⁻⁶ and each absolute change in risk or person-time O/E could reach 10⁻⁴. The AUC loss limit stayed at 0.001 overall and at ages 20 to 39 wherever reportable. All 62 reportable gate comparisons passed. Single modern waves had too few young deaths to report. The all-wave young sparse-panel risk O/E change was −0.000112357 (paired 95% interval −0.000270421 to −0.00001114282). The protocol reports that pooled young estimate separately from the O/E gate. See the frozen `r24/PROTOCOL.md`.
+
+All 5,036 newly eligible answer pairs passed the below-source sensitivity envelope. A separate literal test placed 42 of 950 registered contrasts below its minimum magnitude before age 50. The R24 audit changed 141 eligibility assertions for the opened habits (65 form, 64 population and 12 sport checks). R24 missed 84 of 34,930 under those expectations and 225 under the R23 audit. The original frozen suite recorded 312 misses, the historical suite 353, and two inherited unit tests still expected the old ages for nuts and pace. Three fresh synthetic seeds gave the same field results under R23 and R24.
+
+The web port matches all 1,071 frozen histories under the existing parity tolerances. Relative to R23, 79 histories changed beyond the version, including 52 rounded ages. The model import changed only the version in the six main view fixtures. The rollout copy edit subsequently changed three prompt strings in the Lifestyle detail fixture for the member aged 51.2. The other six detail fixtures match R23 byte for byte. The private-view dependency includes the model version for fresh and stale reads.
+
+### Questions an empty profile can answer
+
+The replay uses exact ages. With only a birth year, the quiz waits if the member may still be 19. Each cell gives questions offered / questions where two answers produce different rounded scorer ages. The web replay reads the quiz from `buildViews`, feeds each scored choice through `assessmentInputs` and `adapt`, and compares `score().value` at the same age and date with no other evidence. It includes cigarettes and weekly drinks. A quit date needs a previous answer of former smoker.
+
+| Exact age | Web women | Research women | Web men | Research men |
+| ---: | ---: | ---: | ---: | ---: |
+| 20 | 28 / 11 | 28 / 13 | 27 / 11 | 27 / 13 |
+| 25 | 28 / 12 | 28 / 16 | 27 / 12 | 27 / 15 |
+| 30 | 28 / 14 | 28 / 18 | 27 / 14 | 27 / 17 |
+| 35 | 28 / 20 | 28 / 24 | 27 / 20 | 27 / 23 |
+| 40 | 29 / 22 | 29 / 26 | 28 / 22 | 28 / 25 |
+| 50 | 32 / 27 | 32 / 31 | 29 / 25 | 29 / 28 |
+| 65 | 36 / 31 | 36 / 35 | 33 / 29 | 33 / 32 |
+| 75 | 26 / 21 | 26 / 25 | 23 / 19 | 23 / 22 |
+
+Research assumes each required condition holds. The quiz cannot establish a history free of cardiovascular disease and cancer for olive oil, nuts, sitting or women's yogurt answers. At 20 only olive oil and nuts would cross a tenth with that history. At the other ages all three applicable questions for men and all four for women would. Supplying the assumed conditions to the web scorer reproduces every research cell.
+
+The private You view also checks whether it has enough evidence to show an age. From an empty record, a single published habit leaves the headline building. Smoking and weekly drinks each yield two distinct displayed ages in every row except men at 20, where only weekly drinks does. For those men, only the current-smoking answer yields a smoking estimate within the display range.
+
+### Remaining R25 work
+
+Derive the disease-free condition from the serious-disease answer in effect on the scoring date. Sitting also needs a separate review because a negative disease row still suppresses it. Move the menopause question into Health history and use its dated answer for fried foods. The vocabulary round also covers easier options, skips, and deriving sitting, household visits and volunteer hours from simpler answers. Preserve existing option labels as aliases and replay stored R24 answers through the next release. The [Lifestyle quiz plan](2026-11-29-lifestyle-quiz.md) owns that work.
+
+## R22 starting point
+
+R22 was live at main `85dd6262e3`. It missed 248 of the 35,019 audited synthetic checks.
 
 | Misses | What fails | Root cause found so far |
 | ---: | --- | --- |
@@ -18,7 +53,7 @@ Outside the 248: with **unknown watch wear**, R21 deliberately stopped counting 
 
 ## Principles
 
-1. **Real outcomes arbitrate.** (A1 has now run; see below.) The synthetic benchmark encodes assumptions (transport bands, a 7.5 y spread limit, ±1 y centering). The judge for centering and spread is calibration against NHANES linked mortality (1999–2018 through 2019, plus NHANES III with about 30 years of follow-up). Where the outcome data show the model is right and the test is wrong, correct the test with that evidence and report it as a test change, never as a model fix.
+1. **Real outcomes arbitrate.** (A1 has now run; see below.) The synthetic benchmark encodes assumptions (transport bands, a 7.5 y spread limit, ±1 y centering). The judge for centering and spread is calibration against NHANES linked mortality (1999–2018 through 2019, plus NHANES III with 30 years of follow-up). Where the outcome data show the model is right and the test is wrong, correct the test with that evidence and report it as a test change, never as a model fix.
 2. **No benchmark fitting.** Any parameter chosen to satisfy a benchmark band is declared as such. The rule is then validated on held-out material: new synthetic seeds, contrasts not in the benchmark, and NHANES waves not used to choose it.
 3. **Keep the clinical fit's ranking.** Paired, survey-weighted, censoring-adjusted AUC of displayed age may lose at most 0.001 on each evaluation wave. Calibration may only improve.
 4. **No discontinuities.** Every age transfer stays smooth across birthdays, with no step functions.
@@ -36,7 +71,7 @@ Report: `work-r23-calibration/REPORT.md`. 62,001 examined adults and 1,560 death
 - **The spread is real risk.** Broad-panel slope ratio (observed log-hazard per gap year ÷ reference slope) 1.05 (0.97–1.14). Dated sparse 1.28 (1.09–1.46). A 25% gap shrink lost 0.0039 and 0.0074 AUC. **Decision: keep a gap multiplier of 1. Replace the universal 7.5 y p90 gate with panel-specific review triggers.** Measured p90 at ages 50–80 is up to 9 y for sparse panels, 13 y for the R19 panel and 25 y for all inputs.
 - **Median centering hurts ranking.** Recentering every marker at contemporary medians lost 0.0041 and 0.0047 AUC. RDW alone moves the group median by −1 to −2 y with a worse Brier score. **Decision: keep each marker's center.** The "add a typical value" product test asserts a property the accurate model does not have, so correct it.
 - **Young adults are compressed, not exaggerated.** Slope ratios: men 20–35 4.48 (2.43–6.54), women 36–49 1.88 (1.46–2.30), men 36–49 1.39 (0.93–1.86). Few deaths, so the intervals are wide. **Decision: do not lower `shrink(age)` at 35 to meet the benchmark's 0.30 transport. The 28 age-35 too-strong misses are test assumptions that the outcome data contradict.**
-- The overall level overpredicts deaths (O/E about 0.8 in continuous NHANES, 0.65 in NHANES III). The likely causes are the 2016 national-table reference and healthy exam attendance. Monitor this. It is not a subgroup correction and is out of scope here.
+- The overall level overpredicts deaths (O/E rounded to 0.8 in continuous NHANES, 0.65 in NHANES III). The likely causes are the 2016 national-table reference and healthy exam attendance. Monitor this. It is not a subgroup correction and is out of scope here.
 
 ### Revised model work
 

@@ -114,7 +114,8 @@ export async function saveAnswer(request: Request, auth: HostedNativeMemberAuth)
     throw error(503, "Your private health data is getting ready. Try again soon.");
   if (answer.key === "quitDate" && answer.value > toLocalDayKey(Date.now(), meals.timeZone))
     throw error(400, "Choose a quit date through today.");
-  return submit(auth, id, { kind: "assessment.respond", version: 1, response: { instrument: "you-answer", instrumentVersion: 1, answer } });
+  const { state } = await submit(auth, id, { kind: "assessment.respond", version: 1, response: { instrument: "you-answer", instrumentVersion: 1, answer } });
+  return { state };
 }
 
 type Replica = Awaited<ReturnType<typeof checkInReplica>>["replica"];

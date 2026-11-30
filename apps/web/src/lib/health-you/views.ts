@@ -3,13 +3,13 @@ import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
 import { youLabel } from "./labels";
 import { markerCopy } from "./marker-copy";
-import { nextQuestion } from "./questions";
+import { dailyQuestions, eligibleHabits } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { MODEL_VERSION, pauseReason, score } from "./engine";
 import { eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
-import { labFlag, type LabBounds, type MarkerInput, type YouInputs } from "./evidence";
+import { ambiguousBirthYear, labFlag, type LabBounds, type MarkerInput, type YouInputs } from "./evidence";
 
 const keys: Record<string, string> = {
   onset_sd: "bedtime",
@@ -403,10 +403,6 @@ export function emptyYou(profile: Person, asOf: string): YouView {
   };
 }
 type Score = NonNullable<ReturnType<typeof score>>;
-function ambiguousBirthYear(input: YouInputs, at: string) {
-  const p = input.evidence.profile;
-  return p.approximate_birth_date && [20, 80].includes(Number(at.slice(0, 4)) - Number(p.birth_year));
-}
 function supportedWeek(input: YouInputs, current: Score) {
   return (
     !current.outside &&
@@ -428,7 +424,9 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
 function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
+  const habits = new Set<string>(eligibleHabits(input));
   const factors = Object.entries(measured)
+    .filter(([key]) => !Object.hasOwn(habitQuestionsV1, key) || habits.has(key))
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade }, r.contribution_tenths, input, current.real),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
@@ -474,7 +472,7 @@ function headlineState(input: YouInputs, current: Score | null, pause: ReturnTyp
     return { state: "building", building: sleepProgress(input) };
   return { state: "ready" };
 }
-export function buildViews(input: YouInputs): Bundle {
+export function buildViews(input: YouInputs, previous?: Bundle): Bundle {
   // Pin an undated reported age to this refresh across every historical snapshot.
   const p = input.evidence.profile;
   if (p.age != null && !p.age_as_of)
@@ -490,7 +488,8 @@ export function buildViews(input: YouInputs): Bundle {
   if (current || pause === "age")
     you.notCounted = offerings(input, rows, you.state, current?.age);
   you.thisWeek = ownTargets(input);
-  you.questions = nextQuestion(input, rows, false, you.state === "paused");
+  const cards = dailyQuestions(input, rows, you.state === "paused", previous);
+  you.questions = cards.questions;
   let age: Bundle["age"] = null,
     week: Bundle["week"] = null;
   if (you.state === "ready" && current) {
@@ -507,9 +506,7 @@ export function buildViews(input: YouInputs): Bundle {
   return {
     you,
     lifestyle,
-    optionQuestions: you.questions.some((q) => !q.options.length)
-      ? nextQuestion(input, rows, true)
-      : you.questions,
+    optionQuestions: cards.optionQuestions,
     age,
     week,
     ...bloodViews(input, factors, you.notCounted),

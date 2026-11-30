@@ -216,15 +216,16 @@ describe("research scorer parity", () => {
   });
 
   it.each(["swim_participation", "racquet_sport", "aerobics_participation"])(
-    "only applies the %s questionnaire when its study included the member's age",
+    "counts the %s questionnaire from age 20 through 79",
     (topic) => {
       const date = "2030-05-19";
       const checkins = [{ date, form: "murph-habits-v1", topic, answer: "Yes" }];
       function result(age: number) {
         return fromRaw({ age, sex: "female", checkins }, date).coverage;
       }
-      expect(result(29)).not.toContain(topic);
-      expect(result(30)).toContain(topic);
+      expect(result(20)).toContain(topic);
+      expect(result(79)).toContain(topic);
+      expect(result(80)).not.toContain(topic);
     },
   );
   it("centers an absent lab at its age and sex expectation", () => {
