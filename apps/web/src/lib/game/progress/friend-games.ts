@@ -121,8 +121,8 @@ export async function readFriendGameSeries(memberIds: string[], timing = new Pro
         payload: payloads.get(entry.id) ?? null,
         task: { lookup, text: task, kind: version.checkInKind ?? "photo", inferred: null } as ProgressTask };
     });
-    const rows = await db.gameProgressTaskMeasure.findMany({ where: { memberId: { in: memberIds }, lookup: { in: [...tasks.keys()] } },
-      take: tasks.size, select: { memberId: true, lookup: true, measureEncrypted: true } });
+    const rows = tasks.size ? await db.gameProgressTaskMeasure.findMany({ where: { memberId: { in: memberIds }, lookup: { in: [...tasks.keys()] } },
+      take: tasks.size, select: { memberId: true, lookup: true, measureEncrypted: true } }) : [];
     const opened = await openProgressMany<InferredMeasure>(rows.map(row => ({ memberId: row.memberId,
       table: "game_progress_task_measure", rowId: row.lookup, field: "measure", value: row.measureEncrypted })), false, signal);
     const cached = new Map(rows.map((row, index) => [row.lookup, opened[index]]));
@@ -133,8 +133,8 @@ export async function readFriendGameSeries(memberIds: string[], timing = new Pro
       const id = taskMeasureId(item.task);
       stateLookups.set(progressLookup(item.entry.memberId, "measure", [id]), id);
     }
-    const stateRows = await db.gameProgressMeasure.findMany({ where: { memberId: { in: memberIds }, lookup: { in: [...stateLookups.keys()] } },
-      take: stateLookups.size, select: { memberId: true, lookup: true, stateEncrypted: true } });
+    const stateRows = stateLookups.size ? await db.gameProgressMeasure.findMany({ where: { memberId: { in: memberIds }, lookup: { in: [...stateLookups.keys()] } },
+      take: stateLookups.size, select: { memberId: true, lookup: true, stateEncrypted: true } }) : [];
     const openedStates = await openProgressMany<MeasureState>(stateRows.map(row => ({ memberId: row.memberId,
       table: "game_progress_measure", rowId: row.lookup, field: "state", value: row.stateEncrypted })), false, signal);
     const states = new Map<string, Map<string, MeasureState>>();

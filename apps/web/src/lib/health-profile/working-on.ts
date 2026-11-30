@@ -1,4 +1,6 @@
 import "server-only";
+import type { BrowserVaultCoreCapableQueryClient } from "@murphai/query/browser-replica-client";
+import type { WorkingOnSnapshot } from "../health-you/contract";
 import { toLocalDayKey } from "@murphai/contracts";
 import { resolveMetricDefinition } from "@murphai/health-metrics";
 import * as z from "@murphai/contracts/zod-runtime";
@@ -21,35 +23,40 @@ import { bedtimePoint, dailyReading, formatReading, factorInfo, factors, strengt
 
 const sleepTiming = z.array(z.object({ date: z.iso.date(), startAt: z.iso.datetime({ offset: true }), timeZone: z.string() })).max(366);
 
-async function ownReadings(memberId: string, timeZone: string, selected: readonly Factor[], signal: AbortSignal, checkAuthority: () => Promise<void>) {
-  const today = toLocalDayKey(new Date(), timeZone);
+function projectWorkingReadings(client: BrowserVaultCoreCapableQueryClient, selected: readonly Factor[], today: string, stepsThrough: string) {
+  const readings = new Map<Factor, Reading>();
+  for (const f of selected) {
+    const metric = factorInfo[f].metric;
+    const core = client.replica;
+    if (f === "strength") {
+      readings.set(f, strengthReading(("detailedWorkouts" in core && core.detailedWorkouts) || [], today));
+      continue;
+    }
+    if (!metric) {
+      const nights = "sleepTiming" in core && sleepTiming.safeParse(core.sleepTiming);
+      if (nights && nights.success) readings.set(f, dailyReading(nights.data.map(n => bedtimePoint(n.date, n.startAt, n.timeZone)), today));
+      continue;
+    }
+    if (!("metrics" in client)) throw Error("Missing profile metrics.");
+    const key = WIN_METRIC_KEYS[metric];
+    if ("metricCoverage" in client && client.metricCoverage.get(key).status === "unloaded") throw Error("Missing profile metric bucket.");
+    const rows = client.metrics.series({ metricKey: key, from: addDays(today, -89),
+      to: f === "steps" ? stepsThrough : today, grain: "day" });
+    readings.set(f, dailyReading(retainedDailySamples(metric, rows).map(({ date, value }) => ({ date, value })), today,
+      f === "cardioFitness" ? resolveMetricDefinition(key)?.selectionPolicy.staleAfterDays ?? 7 : 7));
+  }
+  return readings;
+}
+
+async function ownReadings(memberId: string, timeZone: string, selected: readonly Factor[], signal: AbortSignal, checkAuthority: () => Promise<void>, clock = new Date()) {
   return withInputAuthority(checkAuthority, async () => {
     const metrics = selected.flatMap(f => factorInfo[f].metric ?? []);
     const replica = await loadPublishedCompanionMetricReplica({ memberId, signal, metricKeys: metrics.map(m => WIN_METRIC_KEYS[m]),
       requestedShards: ["core", "metricsIndex"], timeoutMs: 6000 });
-    const readings = new Map<Factor, Reading>();
     if (replica.state === "not_ready") throw Error("Profile measurements temporarily unavailable.");
-    if (replica.state !== "ready") return readings;
-    for (const f of selected) {
-      const metric = factorInfo[f].metric;
-      const core = replica.client.replica;
-      if (f === "strength") {
-        readings.set(f, strengthReading(("detailedWorkouts" in core && core.detailedWorkouts) || [], today));
-        continue;
-      }
-      if (!metric) {
-        const nights = "sleepTiming" in core && sleepTiming.safeParse(core.sleepTiming);
-        if (nights && nights.success) readings.set(f, dailyReading(nights.data.map(n => bedtimePoint(n.date, n.startAt, n.timeZone)), today));
-        continue;
-      }
-      if (!("metrics" in replica.client)) throw Error("Missing profile metrics.");
-      const key = WIN_METRIC_KEYS[metric];
-      const rows = replica.client.metrics.series({ metricKey: key, from: addDays(today, -89),
-        to: f === "steps" ? lastSettledStepDay(new Date(), timeZone) : today, grain: "day" });
-      readings.set(f, dailyReading(retainedDailySamples(metric, rows).map(({ date, value }) => ({ date, value })), today,
-        f === "cardioFitness" ? resolveMetricDefinition(key)?.selectionPolicy.staleAfterDays ?? 7 : 7));
-    }
-    return readings;
+    return replica.state === "ready"
+      ? projectWorkingReadings(replica.client, selected, toLocalDayKey(clock, timeZone), lastSettledStepDay(clock, timeZone))
+      : new Map<Factor, Reading>();
   });
 }
 
@@ -125,20 +132,37 @@ export async function setWorkingCheer(auth: ProfileAuth, ownerId: string, factor
   return { cheered: enabled };
 }
 
-/** Private S1 this-week rows. The caller owns native session admission. */
-export async function listWorkingOn(memberId: string) {
+/** The sealed preview holds only displayed rows. Selection order, start dates and step settlement can change independently. */
+export async function workingOnSnapshot(
+  memberId: string,
+  clock: Date,
+  source: { client: BrowserVaultCoreCapableQueryClient } | { cached?: WorkingOnSnapshot },
+): Promise<WorkingOnSnapshot> {
   const db = getPrisma();
   const check = () => assertBrowserVaultMemberAuthority({ memberId, prisma: db });
   await check();
   const items = await readWorkingSelections(memberId);
-  if (!items.length) return [];
-  const profile = await db.gameProfile.findUniqueOrThrow({ where: { memberId }, select: { timeZone: true } });
-  const readings = await ownReadings(memberId, profile.timeZone, items.map(i => i.factor), AbortSignal.timeout(6000), check);
-  const today = localToday(profile);
-  return items.flatMap(({ factor, since }) => {
+  if (!items.length) return { selection: "", rows: [] };
+  const { timeZone } = await db.gameProfile.findUniqueOrThrow({ where: { memberId }, select: { timeZone: true } });
+  const today = toLocalDayKey(clock, timeZone);
+  const stepsThrough = lastSettledStepDay(clock, timeZone);
+  const selected = items.map(i => i.factor);
+  const selection = JSON.stringify([today, selected.includes("steps") ? stepsThrough : null, items.map(i => [i.factor, i.since])]);
+  if ("cached" in source && source.cached?.selection === selection) return source.cached;
+
+  const readings = "client" in source
+    ? projectWorkingReadings(source.client, selected, today, stepsThrough)
+    : await ownReadings(memberId, timeZone, selected, AbortSignal.timeout(6000), check, clock);
+  const rows = items.flatMap(({ factor, since }) => {
     const row = workingRow(factor, since, today, readings.get(factor) ?? { state: "pending" }, false);
     const latest = row.series?.at(-1);
     return latest ? [{ kind: "workingOn" as const, factor, title: row.title, icon: factorInfo[factor].icon,
       text: formatReading(factor, latest.value), change: row.change || null }] : [];
   });
+  return { selection, rows };
+}
+
+/** Private S1 this-week rows. The caller owns native session admission. */
+export async function listWorkingOn(memberId: string, cached?: WorkingOnSnapshot) {
+  return (await workingOnSnapshot(memberId, new Date(), { cached })).rows;
 }

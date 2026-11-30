@@ -6430,7 +6430,9 @@ shown awards; shelf titles and details remain the medal's own. Grouped
 moments describe an earned day, without inventing a post or time of day.
 
 Prizes reads the profile, games, entries, task cache, awards, measure states
-and picture metadata once. Prizes and Health compare candidates to their
+and picture metadata once. After the profile check the foreground read starts
+picture metadata, game history and awards together. The budgeted Health wins
+reader checks its game limits before loading awards. Prizes and Health compare candidates to their
 already-open ordered awards. A no-op renders that snapshot, including its
 acknowledgement state, unless Prizes finds an award with a subject member.
 Prizes rereads those ordered awards because account deletion can remove a subject's rows.
@@ -6443,7 +6445,7 @@ Each foreground Prizes, Health and Friends GET emits one
 `game.progress.read.timing` event with its fixed route, bounded pill category,
 Friends/Everyone scope (null on other Progress reads),
 elapsed stage and total milliseconds, and counts of games, entries, friends
-and boards. The game-series stage includes its initial award read on Prizes.
+and boards. `counts.replicaCacheHits` records reuse of a Progress health input. The game-series stage includes its initial award read on Prizes.
 Parallel branches can overlap. Private query values and identifiers stay out
 of the event.
 
@@ -6518,7 +6520,12 @@ the additive migration before any Progress caller.
 `device-sync/companion-numbers.ts` owns `readCompanionHealthSeries`: canonical,
 unrounded daily values, original source labels, units, freshness and settled
 step dates. The existing numbers route applies its original display rounding
-after this shared read. Session and health authority are checked after vault
+after this shared read. Progress may reuse a successful projection of the same
+member's exact published replica for up to one minute in one Web process.
+A hit covers every requested metric and requires the same vault day and settled
+step day. Freshness is reassessed on use. The cache holds at most 32 serialized
+derived inputs of 256 KiB each and wipes each buffer on expiry or eviction.
+Each caller checks live session and vault authority on hits and misses. Session and health authority are checked after vault
 decryption as well as before the read. A transport/decryption failure returns
 one retryable 503; Progress loads this input before proposing any baseline or
 health award. No source values or provider bodies enter error logs.
@@ -6628,7 +6635,9 @@ owners; no additional table or plaintext private field is introduced:
 | Route award `data_encrypted.data` | `from`, `to`, `distanceM`, `startTotal`: frozen journey facts; common medal presentation and scoring evidence |
 
 `friend-cohort.ts` includes the viewer and unsuspended partners from
-`game/partners.ts`, filtered for blocks in both directions. Only joined,
+`game/partners.ts`, filtered for blocks in both directions. The initial profile query applies both block directions and the partner predicate
+in SQL before opening names. The final IDs query uses the same predicate. Both
+run alongside the independent departure lookup. Only joined,
 present seats in live or settled games qualify. A separate departure query
 includes void games with a joined, departed seat and excludes cancellations.
 The caller rechecks the cohort once after opening private inputs and before
@@ -6654,6 +6663,15 @@ Typed quantities use the
 shared series contribution function; untyped quantities use the existing member-scoped
 inference cache, per-day measure state and the entry's terms version and seat.
 Only typed quantity payloads are decrypted; untyped photos/text stay sealed.
+The weekly Friends exercise request accepts optional `warm=exercises`.
+For up to 32 visible people it can include up to four additional `warmBoards`
+using the same authorized contributions, period, units and membership snapshot.
+Health pills, Everyone and individual drawers use their own reads. Missing
+boards use the ordinary single-pill route. Before opening a friend's health
+board the initial room lookup checks for an incoming grant for the metric.
+The board owner still checks the exact grantor, membership and generation.
+An unscoped health board starts the viewer's replica alongside cohort discovery
+and checks vault authority again before returning the board.
 Unresolved inference excludes only those check-ins from displayed totals.
 Current friends still appear, and known own exercise pills remain available
 while classifications are pending. Pass-award settlement waits for all pending

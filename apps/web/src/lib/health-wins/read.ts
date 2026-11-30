@@ -1,4 +1,5 @@
 import "server-only";
+import { settleHealthReads } from "./input-authority";
 import { Prisma } from "@prisma/client";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
@@ -39,15 +40,6 @@ function finishRead<T>(auth: Auth, read: (tx: Db) => Promise<T>) {
     await assertGameMemberAuthCurrentForRead(auth, tx);
     return read(tx);
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
-}
-
-async function together<const T extends readonly unknown[]>(tasks: T) {
-  try {
-    return await Promise.all(tasks);
-  } catch (error) {
-    await Promise.allSettled(tasks);
-    throw error;
-  }
 }
 
 async function names(rows: readonly Identity[]) {
@@ -121,7 +113,7 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
     if (row.captionEncrypted !== null) entries.unshift({ ...target, field: "caption", value: row.captionEncrypted });
     return entries;
   });
-  const [identities, content, nextCursor] = await together([names(readable),
+  const [identities, content, nextCursor] = await settleHealthReads([names(readable),
     filter.postId ? openHealthTexts(fields) : openHealthPostPageTexts(fields),
     sealHealthCursor(viewer, filter.author ? `profile:${filter.author}` : "feed", fetched.length > PAGE_SIZE ? rows.at(-1) : undefined),
   ]);
@@ -266,7 +258,7 @@ export async function readHealthComments(auth: Auth, postId: string, cursor?: st
     authorMemberId: row.recipientMemberId, firstNameEncrypted: row.recipientFirstNameEncrypted, photoKey: null,
   }] : []);
   // Prefer the full author profile when a recipient also wrote a comment on this page.
-  const [identities, content, nextCursor] = await together([names([...recipients, ...rows]), openHealthTexts(rows.map(row => ({
+  const [identities, content, nextCursor] = await settleHealthReads([names([...recipients, ...rows]), openHealthTexts(rows.map(row => ({
     memberId: row.authorMemberId, table: "health_post_comment", rowId: row.id, field: "body", value: row.bodyEncrypted,
   }))), sealHealthCursor(viewer, collection, fetched.length > PAGE_SIZE ? page.at(-1) : undefined)]);
   const ids = [...page.map(row => row.id), ...ancestorIds];
@@ -336,7 +328,7 @@ export async function readHealthProfile(auth: Auth, memberId: string, cursor?: s
   const db = getPrisma(), viewer = auth.member.id;
   const identity = await profileIdentity(db, viewer, memberId);
   const position = await openHealthCursor(viewer, `profile:${memberId}`, cursor);
-  const [opened, prepared] = await together([names([identity]), preparePosts(db, viewer, { author: memberId, cursor: position })]);
+  const [opened, prepared] = await settleHealthReads([names([identity]), preparePosts(db, viewer, { author: memberId, cursor: position })]);
   const [allowed] = isHealthYouEnabled(viewer) ? await db.$queryRaw<{ allowed: boolean }[]>`
     SELECT (${visibleHealthPersonSql(viewer, Prisma.sql`${memberId}::text`)}) AS allowed` : [];
   const finishProfile = allowed?.allowed ? await prepareExtendedProfile(auth, memberId, signal) : null;

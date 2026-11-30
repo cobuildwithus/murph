@@ -8,6 +8,7 @@ const preparedCrypto = {
 };
 
 const mocks = vi.hoisted(() => ({
+  after: vi.fn(),
   auth: vi.fn(),
   current: vi.fn(),
   authority: vi.fn(),
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   signalHostedMailboxAppendRuntime: vi.fn(),
 }));
 
+vi.mock("next/server", async importOriginal => ({ ...await importOriginal<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("../src/lib/hosted-mailbox/store", () => ({
   appendHostedMailboxEnvelopeWithPreparedCryptoTx:
     mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx,
@@ -150,6 +152,25 @@ describe("member-action mailbox crypto boundary", () => {
     expect(mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx).toHaveBeenCalledWith(expect.objectContaining({
       envelope: expect.objectContaining({ occurredAt: initial, request: expect.objectContaining({ requestedAt: initial }) }),
     }));
+  });
+
+  it("returns the quiz receipt after commit while the dispatched wake still awaits acknowledgement", async () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    mocks.signalHostedMailboxAppendRuntime.mockImplementationOnce(() => promise);
+    const result = await submitMemberAction({
+      memberId: "synthetic-member", prisma: prisma as never,
+      request: { schemaVersion: 1, actionId: ACTION_ID, requestedAt: "2034-07-02T15:00:00Z",
+        action: { kind: "assessment.respond", version: 1, response: {
+          instrument: "you-answer", instrumentVersion: 1, answer: { key: "tea_cups", value: "3" },
+        } } },
+    });
+    expect(result.accepted).toBe(true);
+    expect(mocks.events.at(-1)).toBe("transaction-commit");
+    expect(mocks.signalHostedMailboxAppendRuntime).toHaveBeenCalledOnce();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    resolve();
+    await mocks.after.mock.calls[0][0]();
   });
 
   it("keeps durable acceptance when post-commit signaling fails", async () => {

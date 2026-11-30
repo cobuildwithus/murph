@@ -470,7 +470,15 @@ function headlineState(input: YouInputs, current: Score | null, pause: ReturnTyp
     return { state: "building", building: sleepProgress(input) };
   return { state: "ready" };
 }
-export function buildViews(input: YouInputs, previous?: Bundle): Bundle {
+function currentLifestyle(input: YouInputs, factors: Factor[], rows: Score["rows"], pause: ReturnType<typeof pauseReason>) {
+  const eligibility = input.answers?.get("ageEligibility");
+  const pregnancyUpdate = (pause === "pregnant" || pause === "postpartum") && !eligibility?.expired
+    && (eligibility?.value === "pregnant" || eligibility?.value === "postpartum");
+  return (!pause || pregnancyUpdate) && !ambiguousBirthYear(input.evidence.profile, input.asOf)
+    ? lifestyleDetail(input, factors, rows, !!pregnancyUpdate) : null;
+}
+
+function currentHealth(input: YouInputs, previous?: Bundle) {
   // Pin an undated reported age to this refresh across every historical snapshot.
   const p = input.evidence.profile;
   if (p.age != null && !p.age_as_of)
@@ -488,25 +496,31 @@ export function buildViews(input: YouInputs, previous?: Bundle): Bundle {
   you.thisWeek = ownTargets(input);
   const cards = dailyQuestions(input, rows, you.state === "paused", previous);
   you.questions = cards.questions;
-  let age: Bundle["age"] = null,
-    week: Bundle["week"] = null;
   if (you.state === "ready" && current) {
     const { value, real, gap, low, high } = current;
     you.age = { value, real, gap, low, high };
-    age = ageHistory(input, current, you.age);
   }
-  if (current && supportedWeek(input, current)) week = weekView(input, current, you);
-  const lifestyle = !pause && !ambiguousBirthYear(input.evidence.profile, asOf) ? lifestyleDetail(input, factors, rows) : null;
+  const lifestyle = currentLifestyle(input, factors, rows, pause);
+  const week = currentWeek(input, current);
+  if (week) you.week = week.summary;
   if (lifestyle) {
     const { years, answered, total, toUpdate } = lifestyle;
     you.lifestyle = { years, answered, total, toUpdate };
   }
+  return { input, current, week, views: { you, lifestyle, optionQuestions: cards.optionQuestions } };
+}
+
+export function buildCurrentViews(input: YouInputs, previous?: Bundle) {
+  return currentHealth(input, previous).views;
+}
+
+export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
+  const { input, current, week, views } = currentHealth(raw, previous);
+  const { you } = views, factors = you.factors;
   return {
-    you,
-    lifestyle,
-    optionQuestions: cards.optionQuestions,
-    age,
-    week,
+    ...views,
+    age: current && you.age ? ageHistory(input, current, you.age) : null,
+    week: week && { ...week.detail, days: weekDays(input) },
     ...bloodViews(input, factors, you.notCounted),
     sleep: section(input, "sleep", factors, you.notCounted),
     fitness: section(input, "fitness", factors, you.notCounted),
@@ -708,63 +722,58 @@ function ageHistory(
   };
 }
 
-function weekView(
-  input: YouInputs,
-  current: NonNullable<ReturnType<typeof score>>,
-  you: YouView,
-): Bundle["week"] {
+function weekDays(input: YouInputs) {
   const { asOf, evidence } = input;
-  const rows = current.rows;
-  if (current.days !== null) {
-    const days: NonNullable<Bundle["week"]>["days"] = [];
-    for (let i = 6; i >= 0; i--) {
-      const date = offset(asOf, -i),
-        daily = score(evidence, date, 1);
-      if (daily?.days != null && date >= input.historyFrom)
-        days.push({
-          date,
-          label: new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "UTC" }).format(
-            new Date(date),
-          ),
-          aged: daily.days,
-        });
-    }
-    const delta = Object.entries(current.changes).flatMap(([k, v]) => {
-      const days = v * YEAR;
-      if (Math.abs(days) < 0.05) return [];
-      // A weekly change can name a factor the headline snapshot no longer has, so read no row here.
-      const key = keys[k] ?? k;
-      const label = k === "steps" && current.weeklyStepsWearUnknown ? "Recorded steps (wear time unknown)" : youLabel(k)!;
-      return [{ key, label, icon: key, days: Math.round(days * 100) / 100 }];
-    });
-    const saved = Math.round((7 - current.days) * 100) / 100;
-    const observedDays = new Set(
-      [
-        ...(evidence.daily ?? []),
-        ...(evidence.sleep_sessions ?? []),
-        ...(evidence.checkins ?? []),
-        ...(evidence.workouts ?? []),
-        ...(current.changes.meal_density !== undefined ? evidence.meals ?? [] : []),
-      ]
-        .map(rowDay)
-        .filter((d) => d >= offset(asOf, -6) && d <= asOf),
-    );
-    you.week = {
-      daysAged: current.days,
-      saved,
-      partial:
-        !Object.keys(current.changes).length ||
-        observedDays.size < 7 ||
-        (current.weeklyStepsWearUnknown && delta.some((row) => row.key === "steps")),
-      basis: Object.keys(current.changes).length ? "observed" : "referenceOnly",
-    };
-    return {
-      daysAged: current.days,
-      saved,
-      days,
-      helped: delta.filter((x) => x.days < 0),
-      cost: delta.filter((x) => x.days > 0),
-    };
+  const days: NonNullable<Bundle["week"]>["days"] = [];
+  for (let i = 6; i >= 0; i--) {
+    const date = offset(asOf, -i),
+      daily = score(evidence, date, 1);
+    if (daily?.days != null && date >= input.historyFrom)
+      days.push({
+        date,
+        label: new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "UTC" }).format(
+          new Date(date),
+        ),
+        aged: daily.days,
+      });
   }
-  return null;
+  return days;
+}
+
+function currentWeek(input: YouInputs, current: Score | null) {
+  if (!current || current.days === null || !supportedWeek(input, current)) return null;
+  const { asOf, evidence } = input;
+  const delta = Object.entries(current.changes).flatMap(([k, v]) => {
+    const days = v * YEAR;
+    if (Math.abs(days) < 0.05) return [];
+    // A weekly change can name a factor the headline snapshot no longer has, so read no row here.
+    const key = keys[k] ?? k;
+    const label = k === "steps" && current.weeklyStepsWearUnknown ? "Recorded steps (wear time unknown)" : youLabel(k)!;
+    return [{ key, label, icon: key, days: Math.round(days * 100) / 100 }];
+  });
+  const saved = Math.round((7 - current.days) * 100) / 100;
+  const observedDays = new Set(
+    [
+      ...(evidence.daily ?? []),
+      ...(evidence.sleep_sessions ?? []),
+      ...(evidence.checkins ?? []),
+      ...(evidence.workouts ?? []),
+      ...(current.changes.meal_density !== undefined ? evidence.meals ?? [] : []),
+    ]
+      .map(rowDay)
+      .filter((d) => d >= offset(asOf, -6) && d <= asOf),
+  );
+  const summary: NonNullable<YouView["week"]> = {
+    daysAged: current.days,
+    saved,
+    partial:
+      !Object.keys(current.changes).length ||
+      observedDays.size < 7 ||
+      (current.weeklyStepsWearUnknown && delta.some((row) => row.key === "steps")),
+    basis: Object.keys(current.changes).length ? "observed" : "referenceOnly",
+  };
+  return {
+    summary,
+    detail: { daysAged: current.days, saved, helped: delta.filter(x => x.days < 0), cost: delta.filter(x => x.days > 0) },
+  };
 }

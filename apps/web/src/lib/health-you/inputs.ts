@@ -1,4 +1,5 @@
 import "server-only";
+import { settleHealthReads } from "../health-wins/input-authority";
 
 import { toLocalDayKey } from "@murphai/contracts";
 import {
@@ -13,6 +14,10 @@ import type {
   BrowserVaultEntity,
 } from "@murphai/query/browser-replica-client";
 import type { BrowserVaultLabResultRow } from "@murphai/query/browser-replica";
+import type { WorkingOnSnapshot } from "./contract";
+import { isHostedOnboardingError } from "../hosted-onboarding/errors";
+import { workingOnSnapshot } from "../health-profile/working-on";
+import type { YouReadTiming } from "./read-timing";
 import { isRecord } from "../primitives";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
 import { comparableLabSpecimen, resolvedDraws, labDraw, type LabDraw } from "./engine/lab-draws";
@@ -32,7 +37,7 @@ import {
 } from "./engine/model";
 import { markerSystem, youLabel } from "./labels";
 import { bedtimeProgress } from "./bedtime";
-import { assessmentInputs, localPressureTime, pressureInputs } from "./checkins";
+import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
 import { inputState, labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 
@@ -52,6 +57,7 @@ export function projectYouInputs(
   client: BrowserVaultCoreCapableQueryClient,
   clock: Date,
   joinedAt: Date,
+  accepted: readonly AcceptedAnswer[] = [],
 ): YouInputs {
   if (
     !("metrics" in client) ||
@@ -88,6 +94,7 @@ export function projectYouInputs(
     from,
     asOf,
     timeZone,
+    accepted,
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
   const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
@@ -160,9 +167,11 @@ export function projectYouInputs(
     hasRecentLabReport,
     hasWearableData: hasWearableData(metrics, minutes.size, timing, asOf),
     answers: assessments.choices,
+    publishedAnswerIds: assessments.publishedAnswerIds,
+    hasPendingAnswers: assessments.hasPendingAnswers,
     hasAnswerProjection: generation >= 21 && Array.isArray(timing),
     hasHabitQuestions: generation >= 22 && Array.isArray(timing),
-    needsWhoopAnswer: Array.isArray(timing) && needsWhoopAnswer(evidence, asOf),
+    ...whoopEligibility(evidence, asOf, Array.isArray(timing)),
     availability,
     markers,
     lifts,
@@ -253,13 +262,13 @@ function zoneOffset(instant: string, timeZone: string) {
   );
 }
 
-function needsWhoopAnswer(evidence: MemberEvidence, asOf: string) {
-  const whoop = [...(evidence.daily ?? []), ...(evidence.sleep_sessions ?? []), ...(evidence.workouts ?? [])].some(
+function whoopEligibility(evidence: MemberEvidence, asOf: string, supportsTiming: boolean) {
+  const hasRecentWhoop = supportsTiming && [...(evidence.daily ?? []), ...(evidence.sleep_sessions ?? []), ...(evidence.workouts ?? [])].some(
     (row) => (row.source === "whoop" || row.provider === "whoop") && distance(asOf, rowDay(row)) <= 42,
   );
-  return (
-    whoop && !(evidence.checkins ?? []).some((row) => (row.answerKey === "whoopZones" || row.whoop_standard_zones != null) && rowDay(row) <= asOf)
-  );
+  const needsWhoopAnswer = hasRecentWhoop && !evidence.checkins?.some(row =>
+    (row.answerKey === "whoopZones" || row.whoop_standard_zones != null) && rowDay(row) <= asOf);
+  return { hasRecentWhoop, needsWhoopAnswer };
 }
 
 export async function readYouInputs(
@@ -268,7 +277,9 @@ export async function readYouInputs(
   clock: Date,
   joinedAt: Date,
   replicaState: Parameters<typeof loadPublishedCompanionMetricReplica>[0]["replicaState"],
-) {
+  options: { timing?: YouReadTiming; accepted?: readonly AcceptedAnswer[]; allowStale?: boolean } = {},
+): Promise<YouInputs & { workingOn?: WorkingOnSnapshot; publishedInputs?: (habits: MemberEvidence["habits"]) => YouInputs }> {
+  const { timing, accepted = [], allowStale = false } = options;
   const saved = await loadPublishedCompanionMetricReplica({
     memberId,
     signal,
@@ -276,10 +287,38 @@ export async function readYouInputs(
     metricKeys: [...metricKeys, ...pressureKeys],
     requestedShards: ["core", "metricsIndex", "labs"],
     timeoutMs: 6000,
+    measure: timing?.measure.bind(timing),
   });
-  if (saved.state !== "ready" || saved.freshness !== "fresh")
+  if (saved.state !== "ready" || (saved.freshness !== "fresh" && !allowStale))
     throw new Error("Private projection unavailable");
-  return projectYouInputs(saved.client, clock, joinedAt);
+  // A cold Health summary also needs its canonical headline and daily card.
+  // Reuse this exact client without fetching the replica a second time.
+  const withPublished = (inputs: YouInputs) => {
+    if (!inputs.hasPendingAnswers) return inputs;
+    const publishedInputs = (habits: MemberEvidence["habits"]) => {
+      const published = projectYouInputs(saved.client, clock, joinedAt);
+      published.evidence.habits = habits;
+      return published;
+    };
+    return { ...inputs, publishedInputs };
+  };
+  const project = () => withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted));
+  if (!timing) return project(); // Check-in validation needs only the dated inputs.
+  const preview = async () => {
+    try {
+      return await workingOnSnapshot(memberId, clock, { client: saved.client });
+    } catch (error) {
+      if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
+      // Optional preview. A selection outside the loaded buckets uses the independent live reader.
+      signal.throwIfAborted();
+      return undefined;
+    }
+  };
+  const [inputs, workingOn] = await settleHealthReads([
+    timing.measure("projectInputs", project),
+    timing.measure("workingPreview", preview),
+  ]);
+  return { ...inputs, workingOn };
 }
 
 function validMetric(row: BrowserVaultMetricRow, from: string, asOf: string) {

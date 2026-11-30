@@ -40,26 +40,27 @@ const smoking = ["smoking", "other_tobacco", "passive_smoke", "alcoholDrinksPerW
 it.each(["male", "female"])("lists exactly the eligible parts and questions in quiz order for %s", sex => {
   const yogurt = sex === "female" ? ["yogurt_frequency"] : [];
   const fried = sex === "female" ? ["menopause", "fried_chicken", "fried_seafood"] : [];
+  const health = ["selfRatedHealth", "seriousDisease", "diabetes", ...(sex === "female" ? ["ageEligibility"] : [])];
   for (const [age, expected] of [
     [25, {
       moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
       sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness"],
       people: ["living_alone", "visit_frequency", "loneliness", "weekly_group_activity"],
-      smoking, body: ["widespread_pain"],
+      smoking, body: ["widespread_pain"], health,
     }],
     [45, {
       moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
       sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness", "habitual_nap"],
       people: ["living_alone", "visit_frequency", "loneliness", "weekly_group_activity"],
-      smoking, body: ["widespread_pain"],
+      smoking, body: ["widespread_pain"], health,
     }],
     [70, {
       moving: ["usual_pace", ...sports, "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "nut_frequency", ...yogurt, "olive_oil", "fruit_juice", ...fried],
       sleep: ["sleep_initiation", "early_waking", "nonrestorative_sleep", "habitual_nap"],
-      people: ["volunteer_hours"], smoking, body: ["natural_teeth", "chewing_change"],
+      people: ["volunteer_hours"], smoking, body: ["natural_teeth", "chewing_change"], health,
     }],
   ] as const) {
     const detail = buildViews(input(age, sex)).lifestyle!;
@@ -438,4 +439,32 @@ it("offers an unresolved menopause choice on the next daily card and stops after
   records.push(assessment({ key: "menopause", value: "Yes, I am past menopause" }));
   expect(view().you.questions).toEqual([]);
   expect(view().lifestyle!.answered).toBe(unresolved.lifestyle!.total);
+});
+
+it("keeps eligible Health questions editable across the daily limit and honors recall windows", () => {
+  const sample = input(42, "female", [
+    assessment({ key: "selfRatedHealth", value: "fair" }, model.policy.protocol.check_valid_days + 1),
+    assessment({ key: "whoopZones", value: "notSure" }),
+    assessment({ key: "diabetes", value: "unsure" }),
+  ]);
+  sample.hasRecentWhoop = true;
+  const { you, lifestyle } = bundleSchema.parse(buildViews(sample));
+  const health = lifestyle!.parts.at(-1)!;
+  expect(you.questions).toEqual([]);
+  expect(you.lifestyle).toMatchObject({ answered: 2, toUpdate: 1, years: 0 });
+  expect(health).toMatchObject({ key: "health", title: "Health", years: 0 });
+  expect(health).not.toHaveProperty("young");
+  expect(health).not.toHaveProperty("aging");
+  expect(health.questions.find(q => q.key === "selfRatedHealth")).toMatchObject({ answer: null, expired: true });
+  expect(health.questions.find(q => q.key === "whoopZones")?.answer).toEqual({ value: "notSure", label: "Not sure" });
+  sample.hasRecentWhoop = false;
+  expect(buildViews(sample).lifestyle!.parts.at(-1)!.questions.map(q => q.key)).not.toContain("whoopZones");
+});
+
+it("allows a pregnancy eligibility answer to be updated from the quiz during a pause", () => {
+  const sample = input(38, "female", [assessment({ key: "ageEligibility", value: "pregnant" }, 3)]);
+  const { you, lifestyle } = buildViews(sample);
+  expect(you.state).toBe("paused");
+  expect(lifestyle).toMatchObject({ answered: 1, total: 1, parts: [{ key: "health",
+    questions: [{ key: "ageEligibility", answer: { value: "pregnant" } }] }] });
 });

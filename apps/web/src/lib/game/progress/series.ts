@@ -1,5 +1,5 @@
 import "server-only";
-import { ProgressReadTiming } from "./read-timing";
+import { progressReads, ProgressReadTiming } from "./read-timing";
 
 import { after } from "next/server";
 import type { GameEntryData, GameEntryKind, GameRepsData, GameRouteData } from "../contract";
@@ -135,9 +135,8 @@ export function cumulativePoints(amounts: readonly DayAmount[]): [string, number
 
 export interface GameSeriesLimits { games: number; entries: number; awards: number; measures: number }
 
-/** All-or-nothing limits keep lifetime totals from becoming plausible partial totals. */
-export async function readGameSeriesFacts(memberId: string, clock: Date, timing: ProgressReadTiming,
-  stateIds: readonly string[], limits?: GameSeriesLimits, signal?: AbortSignal) {
+async function readProgressGameInputs(memberId: string, clock: Date, timing: ProgressReadTiming,
+  limits?: GameSeriesLimits, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const db = getPrisma();
   const games = await db.game.findMany({
@@ -167,6 +166,12 @@ export async function readGameSeriesFacts(memberId: string, clock: Date, timing:
   ], signal);
   const payloads = new Map(typed.map((entry, i) => [entry.id, JSON.parse(plain[games.length + i]!) as GameEntryData]));
   const tasks = new Map<string, ProgressTask>();
+  const entriesByGame = new Map<string, typeof entries>();
+  for (const entry of entries) {
+    const group = entriesByGame.get(entry.gameId);
+    if (group) group.push(entry);
+    else entriesByGame.set(entry.gameId, [entry]);
+  }
   const facts: ProgressGame[] = games.map((game, i) => {
     const words = JSON.parse(plain[i]!) as TermWords;
     // service.ts persists decideNewTerms/applyChangeTermsTx's StoredTerms through
@@ -192,7 +197,7 @@ export async function readGameSeriesFacts(memberId: string, clock: Date, timing:
       state: { game: { id: game.id, createdBy: game.createdBy, seats: game.maxPlayers, status: game.status as GameDaysSource["state"]["game"]["status"],
         lengthDays: game.lengthDays, terms, startsOn: game.startsOn?.toISOString().slice(0, 10) ?? null, inviteExpiresAt: null },
       players: [{ ...player, dayOne: player.dayOne!.toISOString().slice(0, 10) }],
-      entries: entries.filter(entry => entry.gameId === game.id).map(entry => ({ ...entry, kind: entry.kind as GameEntryKind, mediaKeys: [], blurHash: null })) },
+      entries: (entriesByGame.get(game.id) ?? []).map(entry => ({ ...entry, kind: entry.kind as GameEntryKind, mediaKeys: [], blurHash: null })) },
     };
   });
   if (limits && tasks.size > limits.measures) throw new Error("Game series exceeds its task budget.");
@@ -205,7 +210,18 @@ export async function readGameSeriesFacts(memberId: string, clock: Date, timing:
     if ("count" in payload) ids.add(READERS[0].measureId(payload));
     else if ("distanceM" in payload) ids.add(READERS[1].measureId(payload));
   }
-  const awards = await timing.measure("awards", () => readAwards(memberId, limits?.awards, signal));
+  return { facts, ids, tasks, byLookup };
+}
+
+/** All-or-nothing limits keep lifetime totals from becoming plausible partial totals. */
+export async function readGameSeriesFacts(memberId: string, clock: Date, timing: ProgressReadTiming,
+  stateIds: readonly string[], limits?: GameSeriesLimits, signal?: AbortSignal) {
+  const inputs = readProgressGameInputs(memberId, clock, timing, limits, signal);
+  const awardsRead = () => timing.measure("awards", () => readAwards(memberId, limits?.awards, signal));
+  const [{ facts, ids, tasks, byLookup }, awards] = limits
+    ? [await inputs, await awardsRead()] as const
+    : await progressReads(inputs, awardsRead());
+  const db = getPrisma();
   const savedMeasures = new Set(awards.flatMap(award => award.measureId && ["landmark", "time", "route"].includes(award.kind)
     && ["reps", "seconds", "meters", "steps"].includes(award.measureId.split(".")[1]) ? [award.measureId] : []));
   for (const id of [...savedMeasures, ...stateIds]) ids.add(id);

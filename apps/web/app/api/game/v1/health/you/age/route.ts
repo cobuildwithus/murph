@@ -1,8 +1,3 @@
-import { assertHealthYouEnabled } from "@/src/lib/health-wins/flag";
-import { withHealthRoute } from "@/src/lib/health-wins/http";
-import { readPrivateYou } from "@/src/lib/health-you/read";
+import { privateYouRoute } from "@/src/lib/health-you/route";
 
-export const GET = withHealthRoute(async (request, auth) => {
-  assertHealthYouEnabled(auth.member.id);
-  return Response.json(await readPrivateYou(auth, "age", request.signal));
-});
+export const GET = privateYouRoute("age");

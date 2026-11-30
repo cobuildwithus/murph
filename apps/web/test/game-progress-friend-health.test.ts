@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({ raw: vi.fn(), shared: vi.fn(), rooms: vi.fn() }));
-vi.mock("@/src/lib/device-sync/companion-numbers", () => ({ readCompanionHealthSeries: mocks.raw }));
 vi.mock("@/src/lib/hosted-groups/group-store", () => ({ readHostedGroupBoardData: mocks.shared }));
 vi.mock("@/src/lib/game/progress/friend-sharing", () => ({ readFriendRooms: mocks.rooms }));
 vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => ({ member: { id: "ava" } }) }));
@@ -16,7 +15,7 @@ const people: FriendSeries[] = ["ava", "leo", "sam"].map((memberId, index) => ({
 const rooms = [{ gameId: "pair-game", groupId: "pair-group", runtimeMemberId: "pair-room", otherMemberId: "leo", membershipId: null, shared: [] }];
 const day = { date: "2026-11-15", value: 420.5, source: "Garmin", observedAt: "2026-11-15T12:00:00Z" };
 async function read() {
-  return readFriendHealthSeries({ auth: await requireGameMemberAuth(request), people, rooms, metric: "sleep", timeZone: "UTC", signal: request.signal });
+  return readFriendHealthSeries({ auth: await requireGameMemberAuth(request), ownRead: mocks.raw(), people, rooms, metric: "sleep", timeZone: "UTC", signal: request.signal });
 }
 beforeEach(() => {
   vi.resetAllMocks(); vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-16T12:00:00Z"));
@@ -37,7 +36,6 @@ it("converts raw own minutes and shared-board normalized minutes to seconds once
   expect(result[2].daily).toBeNull(); // A group-only friend has no pair grant.
   expect(JSON.stringify(result)).not.toMatch(/heightCm|weightKg/u);
   expect(mocks.shared).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ otherId: "leo", otherMetric: "sleep" }));
-  expect(mocks.raw.mock.calls[0][2]).toEqual(["sleep"]);
 });
 
 it("a private grant never returns its records even when stale bytes remain", async () => {
@@ -58,7 +56,7 @@ it("reads each of 500 pair rooms once, six shared reads at a time", async () => 
   mocks.rooms.mockResolvedValue(maximumRooms);
   let active = 0, peak = 0;
   mocks.shared.mockImplementation(async () => { peak = Math.max(peak, ++active); await Promise.resolve(); active--; return null; });
-  const result = await readFriendHealthSeries({ auth: await requireGameMemberAuth(request), people: [people[0], ...friends],
+  const result = await readFriendHealthSeries({ auth: await requireGameMemberAuth(request), ownRead: mocks.raw(), people: [people[0], ...friends],
     rooms: maximumRooms, metric: "sleep", timeZone: "UTC", signal: request.signal });
   expect(result.people).toHaveLength(501);
   expect(mocks.raw).toHaveBeenCalledTimes(1);

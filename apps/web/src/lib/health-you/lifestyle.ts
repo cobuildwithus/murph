@@ -2,11 +2,11 @@ import { habitQuestionsV1 } from "@murphai/contracts";
 import type { Bundle, Factor } from "./contract";
 import type { YouInputs } from "./evidence";
 import { lookup, model, type Contribution, type Rows } from "./engine/model";
-import { coreLifestyleQuestions, currentChoice, eligibleHabits, habitQuestion } from "./questions";
+import { coreLifestyleQuestions, currentChoice, eligibleHabits, habitQuestion, healthQuestions, quizHealthQuestions } from "./questions";
 
 type Detail = NonNullable<Bundle["lifestyle"]>;
 type Part = Detail["parts"][number];
-type QuestionKey = keyof typeof habitQuestionsV1 | keyof typeof coreLifestyleQuestions;
+type QuestionKey = keyof typeof habitQuestionsV1 | keyof typeof coreLifestyleQuestions | keyof typeof healthQuestions;
 
 const parts = [
   { key: "moving", title: "Moving", keys: [
@@ -27,6 +27,7 @@ const parts = [
     "smoking", "quitDate", "other_tobacco", "passive_smoke", "alcoholDrinksPerWeek",
   ] },
   { key: "body", title: "Body", keys: ["natural_teeth", "chewing_change", "widespread_pain"] },
+  { key: "health", title: "Health", keys: ["selfRatedHealth", "seriousDisease", "diabetes", "ageEligibility", "whoopZones"] },
 ] as const satisfies ReadonlyArray<Pick<Part, "key" | "title"> & { keys: readonly QuestionKey[] }>;
 
 function questionKey(factor: string) {
@@ -50,15 +51,16 @@ function line(factor?: Factor) {
   return factor ? { key: factor.key, label: factor.label, years: factor.years } : null;
 }
 
-export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows): Detail | null {
-  const eligible = input.hasHabitQuestions ? eligibleHabits(input).map(habitQuestion) : [];
-  if (input.hasAnswerProjection) {
+export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows, eligibilityOnly = false): Detail | null {
+  const eligible = !eligibilityOnly && input.hasHabitQuestions ? eligibleHabits(input).map(habitQuestion) : [];
+  if (!eligibilityOnly && input.hasAnswerProjection) {
     // Keep existing choices editable. An independently supplied core factor already
     // covers an unanswered core question, just as it does on the daily card.
     if (!rows.smoking || input.answers?.has("smoking")) eligible.push(coreLifestyleQuestions.smoking);
     if (!rows.alcohol || input.answers?.has("alcoholDrinksPerWeek")) eligible.push(coreLifestyleQuestions.alcoholDrinksPerWeek);
     if (currentChoice(input, rows, "smoking") === "former") eligible.push(coreLifestyleQuestions.quitDate);
   }
+  eligible.push(...quizHealthQuestions(input, rows, eligibilityOnly));
   const byKey = new Map(eligible.map(q => [q.key, q]));
   const result: Detail = { years: 0, answered: 0, total: 0, toUpdate: 0, parts: [] };
   for (const { key, title, keys } of parts) {
@@ -79,7 +81,7 @@ export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows)
     result.total += questions.length;
     result.parts.push({
       key, title, questions, years: sumYears(partFactors),
-      young: line(partFactors.find(f => f.years < 0)), aging: line(partFactors.find(f => f.years > 0)),
+      ...(key !== "health" && { young: line(partFactors.find(f => f.years < 0)), aging: line(partFactors.find(f => f.years > 0)) }),
     });
   }
   result.years = sumYears(result.parts);

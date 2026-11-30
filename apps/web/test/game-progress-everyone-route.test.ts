@@ -12,7 +12,7 @@ vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({
   gameProfile: { findMany: mocks.profiles, findUnique: mocks.profile }, gameBlock: { findMany: mocks.blocks },
 }) }));
 vi.mock("@/src/lib/game/http/auth", () => ({
-  requireGameMemberAuth: async () => ({ member: { id: "viewer" } }), assertGameMemberAuthCurrentTx: mocks.current,
+  requireGameMemberAuth: async () => ({ member: { id: "viewer" } }), assertGameMemberAuthCurrentForRead: mocks.current, assertGameMemberAuthCurrentTx: mocks.current,
 }));
 vi.mock("@/src/lib/game/crypto", () => ({ openGameTexts: mocks.open }));
 vi.mock("@/src/lib/game/progress/friend-games", async original => ({

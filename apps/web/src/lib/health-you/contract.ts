@@ -42,16 +42,19 @@ const notCounted = z.object({
 const lifestyleSummary = z.object({ years: n, answered: n, total: n, toUpdate: n });
 const lifestyleFactor = factor.pick({ key: true, label: true, years: true });
 const lifestylePart = z.object({
-  key: z.enum(["moving", "food", "sleep", "people", "smoking", "body"]),
-  title: z.enum(["Moving", "Food and drink", "Sleep", "People", "Smoking and drinks", "Body"]),
+  key: z.enum(["moving", "food", "sleep", "people", "smoking", "body", "health"]),
+  title: z.enum(["Moving", "Food and drink", "Sleep", "People", "Smoking and drinks", "Body", "Health"]),
   years: n,
-  young: lifestyleFactor.nullable(),
-  aging: lifestyleFactor.nullable(),
+  young: lifestyleFactor.nullish(),
+  aging: lifestyleFactor.nullish(),
   questions: z.array(question.extend({
     answer: z.object({ value: z.union([s, n]), label: s }).nullable(),
     expired: z.boolean(),
   })),
 });
+const workingOnRow = z.object({ kind: z.literal("workingOn"), factor: s, title: s, icon: s, text: s, change: maybe(s) });
+export const workingOnSnapshotSchema = z.object({ selection: s, rows: z.array(workingOnRow).max(7) });
+export type WorkingOnSnapshot = z.infer<typeof workingOnSnapshotSchema>;
 const weekRow = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("challenge"),
@@ -72,7 +75,7 @@ const weekRow = z.discriminatedUnion("kind", [
     progress: n.min(0).max(1),
     days: maybe(z.array(mark).length(7)),
   }),
-  z.object({ kind: z.literal("workingOn"), factor: s, title: s, icon: s, text: s, change: maybe(s) }),
+  workingOnRow,
 ]);
 const age = z.object({ value: n, real: n, gap: n, low: n, high: n });
 const stale = z.object({ since: s, text: s });

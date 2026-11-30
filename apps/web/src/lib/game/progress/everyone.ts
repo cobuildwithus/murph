@@ -7,7 +7,7 @@ import { hostedOnboardingError, isHostedOnboardingError } from "../../hosted-onb
 import { getPrisma } from "../../prisma";
 import { isHiddenBy, readGameBlocks } from "../blocks";
 import { openGameTexts } from "../crypto";
-import { assertGameMemberAuthCurrentTx } from "../http/auth";
+import { assertGameMemberAuthCurrentForRead } from "../http/auth";
 import { gameNotFound } from "../http/errors";
 import { gameMediaUrl } from "../views";
 import type { Friends, FriendsQuery } from "./contract";
@@ -114,7 +114,7 @@ export async function readProgressEveryone(auth: HostedNativeMemberAuth, query: 
     const rankOf = (total: number) => rankedCount > 1 ? friendRank(ranked, total) - gone.filter(row => row.total > total).length : null;
     const top = rankedCount >= EVERYONE_TOP_MIN ? Math.ceil(100 * rankOf(ranked[position]!.total)! / rankedCount) : null;
     const totals = new Map(shown.map(row => [row.person.memberId, row.total]));
-    await timing.measure("auth", () => assertGameMemberAuthCurrentTx(auth, db));
+    await timing.measure("auth", () => assertGameMemberAuthCurrentForRead(auth, db));
     signal.throwIfAborted();
     const pills = friendPills(games, memberId, [memberId], query.measure, false);
     return timing.measure("render", (): Friends => {

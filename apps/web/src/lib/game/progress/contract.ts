@@ -128,7 +128,7 @@ const friendRow = z.discriminatedUnion("private", [
   friend.extend({ private: z.literal(true), rank: z.null(), total: z.null() }),
   friend.extend({ private: z.literal(false), rank: z.number().nullable(), total: amount.nullable() }),
 ]);
-export const friendsSchema = z.object({
+const friendBoardSchema = z.object({
   scope: z.enum(["friends", "everyone"]), everyoneJoined: z.boolean(),
   incomplete: z.boolean(),
   pills: z.array(z.object({ id: z.string(), label: z.string(), icon: z.string(), everyone: z.boolean() })), pill: z.string(), range: friendRange,
@@ -149,6 +149,10 @@ export const friendsSchema = z.object({
   shareAudience: z.array(person.extend({ sharingRevision: z.string().optional() })),
   /** The game a friend's Challenge button sets up on this measure: its task and kind of week. */
   challenge: z.object({ task: z.string(), category: z.enum(["move", "calm", "strength"]) }).nullable(),
+});
+export const FRIEND_WARM_BOARD_LIMIT = 4;
+export const friendsSchema = friendBoardSchema.extend({
+  warmBoards: z.array(friendBoardSchema).max(FRIEND_WARM_BOARD_LIMIT).optional(),
 });
 export type Friends = z.infer<typeof friendsSchema>;
 export const goalsSchema = z.object({
@@ -177,7 +181,7 @@ const seen = z.strictObject({ momentIds: z.array(text) });
 export type SeenBody = z.infer<typeof seen>;
 const friendsQuery = z.object({ measure: text, range: friendRange.default("month"),
   back: z.string().regex(/^\d{1,3}$/u).transform(Number).refine(back => back <= FRIEND_BACK_MAX).default(0),
-  with: text.optional(), scope: z.enum(["friends", "everyone"]).optional() })
+  with: text.optional(), scope: z.enum(["friends", "everyone"]).optional(), warm: z.literal("exercises").optional() })
   .refine(query => query.range !== "all" || query.back === 0)
   .refine(query => query.scope !== "everyone" || query.range !== "all" && query.with === undefined);
 export type FriendsQuery = z.infer<typeof friendsQuery>;

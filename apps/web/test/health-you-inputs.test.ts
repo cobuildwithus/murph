@@ -7,7 +7,9 @@ import { importDeviceProviderSnapshot } from "@murphai/importers";
 import { initializeVault, saveMemberCheckIn, upsertCondition } from "@murphai/core";
 import { readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
 import { buildMetricProjection, readVault } from "@murphai/query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as companion from "../src/lib/device-sync/companion-numbers";
+import { workingOnSnapshot } from "../src/lib/health-profile/working-on";
 import {
   createBrowserVaultQueryClient,
   createBrowserVaultReplica,
@@ -18,10 +20,19 @@ import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
-import { combineAgeEffect } from "../src/lib/health-you/checkins";
+import { combineAgeEffect, type AcceptedAnswer } from "../src/lib/health-you/checkins";
 import { dailyQuestions } from "../src/lib/health-you/questions";
 import { youLabel } from "../src/lib/health-you/labels";
 import { model, offset, YEAR } from "../src/lib/health-you/engine/model";
+
+const working = vi.hoisted(() => ({ selections: vi.fn(), authority: vi.fn() }));
+vi.mock("../src/lib/health-profile/storage", async original => ({
+  ...await original<typeof import("../src/lib/health-profile/storage")>(), readWorkingSelections: working.selections,
+}));
+vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: working.authority }));
+vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
+  gameProfile: { findUniqueOrThrow: async () => ({ timeZone: "UTC" }) },
+}) }));
 
 const today = "2032-03-01",
   clock = new Date("2032-03-02T03:15:00Z");
@@ -94,6 +105,34 @@ function addPulse(r: BrowserVaultReplica) {
   );
   return r;
 }
+it("reuses the sealed Working on rows only for the current selections, local day and settled steps", async () => {
+  const client = createBrowserVaultQueryClient(addPulse(replica()));
+  const memberId = "preview-owner";
+  const source = vi.spyOn(companion, "loadPublishedCompanionMetricReplica").mockResolvedValue({ state: "unpublished" });
+  const choice = { factor: "restingHeartRate", since: today };
+  working.selections.mockResolvedValue([choice]);
+  try {
+    const cached = await workingOnSnapshot(memberId, clock, { client });
+    expect(cached.rows).toMatchObject([{ factor: choice.factor, text: "62" }]);
+    expect(await workingOnSnapshot(memberId, clock, { cached })).toEqual(cached);
+    expect(source).not.toHaveBeenCalled();
+    working.selections.mockResolvedValue([]);
+    expect((await workingOnSnapshot(memberId, clock, { cached })).rows).toEqual([]);
+    working.selections.mockResolvedValue([{ ...choice, since: offset(today, -1) }]);
+    expect((await workingOnSnapshot(memberId, clock, { cached })).rows).toEqual([]);
+    expect(source).toHaveBeenCalledOnce();
+    working.selections.mockResolvedValue([choice, { factor: "steps", since: today }]);
+    const overnight = await workingOnSnapshot(memberId, clock, { client });
+    await workingOnSnapshot(memberId, new Date("2032-03-02T12:00:00Z"), { cached: overnight });
+    await workingOnSnapshot(memberId, new Date("2032-03-03T03:15:00Z"), { cached: overnight });
+    expect(source).toHaveBeenCalledTimes(3);
+    working.authority.mockRejectedValueOnce(new Error("Denied"));
+    await expect(workingOnSnapshot(memberId, clock, { cached })).rejects.toThrow("Denied");
+  } finally {
+    source.mockRestore();
+  }
+});
+
 function putAnswer(r: BrowserVaultReplica, key: string, value: string | number, date: string, hour = 12) {
   r.entities.push({
     id: "fixture-" + r.entities.length,
@@ -1223,6 +1262,43 @@ describe("private age views", () => {
     expect(empty.fitness.hero.value).toBe("No data");
     expect(empty.sleep.hero.value).toBe("No data");
   });
+  it("scores receipt corrections once across partial and complete canonical publication", async () => {
+    const vaultRoot = await mkdtemp(join(tmpdir(), "quiz-replay-"));
+    try {
+      const at = new Date("2034-09-12T06:30:00Z"), zone = "America/Los_Angeles";
+      const answers: AcceptedAnswer[] = [
+        { id: randomUUID(), requestedAt: "2034-09-11T06:00:00Z", answer: { key: "sitting_hours", value: "More than 8 hours" } },
+        { id: randomUUID(), requestedAt: "2034-09-12T05:00:00Z", answer: { key: "exercise_last_week", value: "Yes" } },
+        { id: randomUUID(), requestedAt: "2034-09-12T06:00:00Z", answer: { key: "exercise_last_week", value: "No" } },
+        { id: randomUUID(), requestedAt: "2034-09-12T06:01:00Z", answer: { key: "seriousDisease", value: "no" } },
+      ];
+      await initializeVault({ vaultRoot, timezone: zone, createdAt: "2033-02-04T00:00:00Z" });
+      const snapshot = async (pending: AcceptedAnswer[]) => {
+        const publication = await createBrowserVaultReplica({
+          ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: at.toISOString(),
+          demographics: { ...replica().demographics!, biologicalSex: "male", birthYear: 1973 },
+          sourceBundleHash: "b".repeat(64),
+        });
+        const inputs = projectYouInputs(createBrowserVaultQueryClient(publication), at, at, pending);
+        return { quiz: buildViews(inputs).lifestyle, choices: inputs.answers, rows: inputs.evidence.checkins };
+      };
+      const preview = await snapshot([...answers].reverse());
+      expect(preview.quiz).toMatchObject({ answered: 3 });
+      expect(preview.quiz?.parts.find(p => p.key === "moving")?.aging?.key).toBe("sitting_inactive");
+      expect(preview.choices?.get("exercise_last_week")).toMatchObject({ value: "No", date: "2034-09-11" });
+      for (const [index, receipt] of answers.entries()) {
+        const action = { kind: "assessment.respond", version: 1, response: {
+          instrument: "you-answer", instrumentVersion: 1, answer: receipt.answer,
+        } } as const;
+        expect(await saveMemberCheckIn(vaultRoot, action, { actionId: receipt.id, requestedAt: receipt.requestedAt })).toBe("applied");
+        if (index === 1) expect(await snapshot([...answers, answers[1]])).toEqual(preview);
+      }
+      expect(await snapshot([])).toEqual(preview);
+    } finally {
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
+  });
+
   it("projects dated confirmed vault conditions into disease-free habit eligibility", async () => {
     const vaultRoot = await mkdtemp(join(tmpdir(), "synthetic-condition-"));
     try {

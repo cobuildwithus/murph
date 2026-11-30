@@ -1,0 +1,13 @@
+{
+  "publishedOn": "2026-11-30",
+  "order": 120,
+  "item": {
+    "id": "health-opens-faster",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Health opens right away",
+    "summary": "Health shows your saved numbers as soon as you open it, then updates them a moment later when there's something new.",
+    "relevanceTags": ["health", "biological-age"],
+    "sourcePullRequests": []
+  }
+}

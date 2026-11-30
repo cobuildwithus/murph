@@ -1,35 +1,45 @@
+import { DatabaseSync } from "node:sqlite";
+import type { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
-const mocks = vi.hoisted(() => ({ partners: vi.fn(), blocks: vi.fn(), profiles: vi.fn(), open: vi.fn() }));
-vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ $queryRaw: mocks.partners,
-  gamePlayer: { findFirst: async () => null }, gameBlock: { findMany: mocks.blocks }, gameProfile: { findMany: mocks.profiles } }) }));
-vi.mock("@/src/lib/game/crypto", async importOriginal => ({ ...await importOriginal<typeof import("@/src/lib/game/crypto")>(), openGameTexts: mocks.open }));
-import { readFriendCohort } from "@/src/lib/game/progress/friend-cohort";
+const mocks = vi.hoisted(() => ({ query: vi.fn(), departure: vi.fn(), open: vi.fn() }));
+vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ $queryRaw: mocks.query, gamePlayer: { findFirst: mocks.departure } }) }));
+vi.mock("@/src/lib/game/crypto", async original => ({ ...await original<typeof import("@/src/lib/game/crypto")>(), openGameTexts: mocks.open }));
+import { getPrisma } from "@/src/lib/prisma";
+import { friendCohortIds, readFriendCohort } from "@/src/lib/game/progress/friend-cohort";
 
-const profiles = ["ava", "leo", "sam"].map(memberId => ({ memberId, firstNameEncrypted: `sealed-${memberId}`,
-  photoKey: null, createdAt: new Date("2026-10-21T12:00:00Z"), timeZone: "UTC" }));
+let db: DatabaseSync;
 beforeEach(() => {
-  vi.resetAllMocks(); vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-16T12:00:00Z"));
-  mocks.partners.mockResolvedValue(profiles.slice(1).map(({ memberId }) => ({ memberId })));
-  mocks.blocks.mockResolvedValue([]);
-  mocks.profiles.mockImplementation(({ where }: { where: { memberId: { in: string[] } } }) =>
-    profiles.filter(profile => where.memberId.in.includes(profile.memberId)));
-  mocks.open.mockImplementation((rows: { memberId: string }[]) => rows.map(row => ({ ava: "Ava", leo: "Leo", sam: "Sam" })[row.memberId]));
+  vi.resetAllMocks();
+  db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE hosted_member (id text PRIMARY KEY, suspended_at text);
+    CREATE TABLE game_profile (member_id text PRIMARY KEY, first_name_encrypted text, photo_key text, created_at text, time_zone text);
+    CREATE TABLE game (id text PRIMARY KEY, status text);
+    CREATE TABLE game_player (game_id text, member_id text, joined_at text, left_at text);
+    CREATE TABLE game_block (blocker_member_id text, blocked_member_id text);
+    INSERT INTO hosted_member VALUES ('reader',NULL),('partner',NULL),('suspended','y'),('left',NULL),('unrelated',NULL);
+    INSERT INTO game_profile SELECT id, 'cipher', NULL, '2026-08-19', 'UTC' FROM hosted_member;
+    INSERT INTO game VALUES ('current','live'),('second','settled');
+    INSERT INTO game_player VALUES ('current','reader','y',NULL),('current','partner','y',NULL),
+      ('second','reader','y',NULL),('second','partner','y',NULL),('current','suspended','y',NULL),('current','left','y','y');
+  `);
+  mocks.query.mockImplementation((query: Prisma.Sql) => db.prepare(query.sql).all(...query.values.map(String))
+    .map(row => row.createdAt ? { ...row, createdAt: new Date(String(row.createdAt)) } : row));
+  mocks.open.mockImplementation((rows: { memberId: string }[]) => rows.map(row => row.memberId));
+});
+afterEach(() => db.close());
+
+it.each([["reader", "partner"], ["partner", "reader"]])("filters a block by %s before opening names and on the final check", async (from, to) => {
+  db.prepare("INSERT INTO game_block VALUES (?,?)").run(from, to);
+  expect((await readFriendCohort("reader")).people.map(person => person.memberId)).toEqual(["reader"]);
+  expect(mocks.open.mock.calls[0][0].map((row: { memberId: string }) => row.memberId)).toEqual(["reader"]);
+  expect((await friendCohortIds("reader", getPrisma())).ids).toEqual(["reader"]);
 });
 
-afterEach(() => vi.useRealTimers());
-
-it.each(["blocked", "blockedBy"])("does not decrypt names across a %s boundary", async direction => {
-  mocks.blocks.mockResolvedValue([{ blockerMemberId: direction === "blocked" ? "ava" : "leo",
-    blockedMemberId: direction === "blocked" ? "leo" : "ava" }]);
-  const result = await readFriendCohort("ava");
-  expect(result.people.map(person => person.memberId)).toEqual(["ava", "sam"]);
-  expect(mocks.open.mock.calls[0][0].map((row: { memberId: string }) => row.memberId)).toEqual(["ava", "sam"]);
-});
-
-it("opens the admitted names with one cohort and block read before the caller's final check", async () => {
-  expect((await readFriendCohort("ava")).people.map(person => person.memberId)).toEqual(["ava", "leo", "sam"]);
-  expect(mocks.partners).toHaveBeenCalledOnce();
-  expect(mocks.blocks).toHaveBeenCalledOnce();
+it("reads distinct eligible profiles in one query, alongside the departure notice", async () => {
+  expect((await readFriendCohort("reader")).people.map(person => person.memberId)).toEqual(["partner", "reader"]);
+  expect(mocks.query).toHaveBeenCalledOnce();
+  expect(mocks.departure).toHaveBeenCalledOnce();
 });

@@ -21,7 +21,7 @@ export interface FriendRoom {
 }
 
 /** Rooms remain the sole health-sharing owner; a group-game acquaintance gains no grant. */
-export async function readFriendRooms(memberId: string, friendIds: readonly string[], includeShared = true): Promise<FriendRoom[]> {
+export async function readFriendRooms(memberId: string, friendIds: readonly string[], incomingMetric?: "steps" | "sleep"): Promise<FriendRoom[]> {
   const db = getPrisma();
   if (!friendIds.length) return [];
   const games = await db.game.findMany({ where: { maxPlayers: 2, status: { in: ["live", "settled"] },
@@ -39,12 +39,18 @@ export async function readFriendRooms(memberId: string, friendIds: readonly stri
   }
   const roomIds = [...current.values()].flatMap(game => game.chatContainerMemberId ?? []);
   if (!roomIds.length) return [];
+  // A room with no incoming grant for this pill cannot contribute a board. The board owner
+  // still validates the exact pair, grant generation and live access around every private read.
+  const incoming = incomingMetric && { vaultSharesReceived: { some: {
+    grantorMemberId: { in: [...friendIds] }, status: "granted",
+    projectionScopeKey: buildHostedVaultShareProjectionScopeKey(HOSTED_GROUP_BOARD_SCOPES[incomingMetric === "steps" ? 2 : 1]),
+  } } };
   const [groups, containers, shares] = await Promise.all([
-    db.hostedGroup.findMany({ where: { runtimeMemberId: { in: roomIds } },
+    db.hostedGroup.findMany({ where: { runtimeMemberId: { in: roomIds }, ...(incoming && { runtimeMember: incoming }) },
       select: { id: true, runtimeMemberId: true, members: { take: 3, select: { id: true, memberId: true } } } }),
     db.hostedThreadContainer.findMany({ where: { memberId: { in: roomIds } },
       select: { memberId: true, participants: { where: { removedAt: null }, take: 3, select: { participantMemberId: true } } } }),
-    includeShared ? db.hostedVaultShare.findMany({ where: { grantorMemberId: memberId, destinationMemberId: { in: roomIds },
+    !incomingMetric ? db.hostedVaultShare.findMany({ where: { grantorMemberId: memberId, destinationMemberId: { in: roomIds },
       projectionScopeKey: { in: HOSTED_GROUP_BOARD_SCOPES.map(buildHostedVaultShareProjectionScopeKey) } },
       orderBy: { id: "asc" }, take: HOSTED_GROUP_BOARD_SCOPES.length * roomIds.length,
       select: { id: true, status: true, destinationMemberId: true, projectionScopeKey: true } }) : [],
@@ -61,7 +67,7 @@ export async function readFriendRooms(memberId: string, friendIds: readonly stri
     const grants = shares.filter(share => share.destinationMemberId === runtimeMemberId);
     rooms.push({ gameId: game.id, groupId: group.id, runtimeMemberId, otherMemberId,
       membershipId: group.members.find(person => person.memberId === memberId)?.id ?? null,
-      sharingRevision: includeShared ? boardSharingRevision(memberId, runtimeMemberId, grants) : undefined,
+      sharingRevision: !incomingMetric ? boardSharingRevision(memberId, runtimeMemberId, grants) : undefined,
       shared: (["sleep", "steps"] as const).filter((_, index) => grants.some(share => share.status === "granted"
         && share.projectionScopeKey === buildHostedVaultShareProjectionScopeKey(HOSTED_GROUP_BOARD_SCOPES[index + 1]))) });
   }

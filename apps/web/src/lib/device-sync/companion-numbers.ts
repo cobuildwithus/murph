@@ -9,7 +9,7 @@ import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/par
 import { getBrowserVaultMetricBucketId, type BrowserVaultMetricSeriesCapableQueryClient } from "@murphai/query/browser-replica-client";
 import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
 
-import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
+import { assertHostedNativeMemberAuthCurrentForRead, type HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "../browser-vault/loader";
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
@@ -17,6 +17,8 @@ import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboar
 import { requireActiveHostedMemberAuthFromBearerToken } from "../hosted-onboarding/request-auth";
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { getPrisma } from "../prisma";
+import { browserVaultReplicaRefsMatch } from "../browser-vault/ref";
+import { cachedProgressSeries, rememberProgressSeries } from "./progress-series-cache";
 import { lastSettledStepDay } from "../settled-step-day";
 import { describeCompanionProjectionFailure } from "./companion-projection-failure";
 
@@ -69,15 +71,54 @@ export async function readCompanionNumbers(request: Request) {
 export async function readCompanionHealthSeries(
   auth: HostedNativeMemberAuth, signal: AbortSignal, requestedMetrics?: readonly MetricId[], replicaState?: ReplicaState,
 ) {
-  const metrics = requestedMetrics ?? allMetrics;
-  const prisma = getPrisma();
-  await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
-  const snapshot = await loadSavedNumbers(auth.member.id, signal, metrics, replicaState);
-  // Ciphertext I/O cannot preserve access after session, access or consent loss.
-  await assertHostedNativeMemberAuthCurrentTx(auth, prisma);
-  await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
+  return readHealthSeries(auth, signal, requestedMetrics, replicaState);
+}
+
+type ProgressSeriesOptions = { replicaState?: ReplicaState; counts?: { replicaCacheHits: number } };
+
+export function readProgressHealthSeries(
+  auth: HostedNativeMemberAuth, signal: AbortSignal, metrics: readonly MetricId[], options: ProgressSeriesOptions = {},
+) {
+  return readHealthSeries(auth, signal, metrics, options.replicaState, options);
+}
+
+async function readHealthSeries(
+  auth: HostedNativeMemberAuth, signal: AbortSignal, requestedMetrics: readonly MetricId[] | undefined,
+  replicaState: ReplicaState | undefined, progress?: ProgressSeriesOptions,
+): Promise<CompanionHealthSeries | null> {
+  const memberId = auth.member.id, prisma = getPrisma(), metrics = requestedMetrics ?? allMetrics;
+  await assertBrowserVaultMemberAuthority({ memberId, prisma });
+  const current = async () => {
+    await assertHostedNativeMemberAuthCurrentForRead(auth, prisma);
+    await assertBrowserVaultMemberAuthority({ memberId, prisma });
+    signal.throwIfAborted();
+  };
+  let ref = null;
+  if (progress) {
+    try {
+      if (replicaState === undefined) replicaState = await readHostedBrowserVaultReplicaState({ userId: memberId });
+      ref = parseHostedBrowserVaultReplicaRef(replicaState?.browserVaultReplicaRef ?? null, "Progress numbers replica");
+    } catch (error) {
+      throw numbersUnavailable(describeCompanionProjectionFailure(error));
+    }
+    const hit = ref && cachedProgressSeries(memberId, ref, metrics);
+    if (hit) {
+      await current();
+      if (progress.counts) progress.counts.replicaCacheHits++;
+      return hit;
+    }
+  }
+  const snapshot = await loadSavedNumbers(memberId, signal, metrics, replicaState);
+  await current();
   if (!snapshot) return null;
-  const { client, freshness } = snapshot;
+  const result = projectHealthSeries(snapshot, metrics, requestedMetrics === undefined);
+  if (ref && browserVaultReplicaRefsMatch(ref, snapshot.replicaRef)) rememberProgressSeries(memberId, ref, metrics, result);
+  return result;
+}
+
+function projectHealthSeries(
+  { client, freshness }: NonNullable<Awaited<ReturnType<typeof loadSavedNumbers>>>, metrics: readonly MetricId[], includeBody: boolean,
+) {
   // Null means unknown (an older replica, or memory unread): the app falls
   // back to the phone. Never the revision or any memory text.
   const projected = client.replica.demographics;
@@ -100,7 +141,7 @@ export async function readCompanionHealthSeries(
   }
   return {
     timeZone, savedAt: client.replica.generatedAt, freshness, window, stepsWindow,
-    demographics, ...(requestedMetrics ? noBody : readCompanionBody(client)), numbers,
+    demographics, ...(includeBody ? readCompanionBody(client) : noBody), numbers,
     // Null: a replica built before run days shipped. Unknown, never zero.
     runs: client.replica.runs ?? null,
   };
@@ -127,7 +168,7 @@ export async function readSavedCompanionBody(memberId: string, signal: AbortSign
 
 async function loadSavedNumbers(memberId: string, signal: AbortSignal, metrics: readonly MetricId[] = allMetrics, replicaState?: ReplicaState) {
   try {
-    const saved = await loadPublishedCompanionMetricReplica({
+    const saved = await loadMetricReplica({
       memberId, signal, metricKeys: metrics.map(id => COMPANION_HEALTH_METRICS[id].key), requestedShards, replicaState,
     });
     if (saved.state !== "ready") return null;
@@ -142,13 +183,22 @@ async function loadSavedNumbers(memberId: string, signal: AbortSignal, metrics: 
   }
 }
 
-/** Shared saved-replica transport. Callers own the authority checks on both sides of this load. */
-export async function loadPublishedCompanionMetricReplica({
-  memberId, signal, metricKeys, requestedShards, replicaState, timeoutMs,
-}: {
+type MetricReplicaRequest = {
   memberId: string; signal: AbortSignal; metricKeys: readonly string[];
   requestedShards: readonly ("core" | "metricsIndex" | "labs")[]; replicaState?: ReplicaState; timeoutMs?: number;
-}) {
+  measure?: <T>(phase: "replicaRead" | "replicaDecode", work: () => Promise<T>) => Promise<T>;
+};
+
+/** Shared saved-replica transport. Callers own the authority checks on both sides of this load. */
+export async function loadPublishedCompanionMetricReplica(input: MetricReplicaRequest) {
+  const result = await loadMetricReplica(input);
+  if (result.state !== "ready") return result;
+  return { state: result.state, client: result.client, freshness: result.freshness };
+}
+
+async function loadMetricReplica({
+  memberId, signal, metricKeys, requestedShards, replicaState, timeoutMs, measure = (_phase, work) => work(),
+}: MetricReplicaRequest) {
   const workspace = replicaState === undefined ? await readHostedBrowserVaultReplicaState({ userId: memberId }) : replicaState;
   const replicaRef = parseHostedBrowserVaultReplicaRef(workspace?.browserVaultReplicaRef ?? null, "Companion numbers replica");
   if (!replicaRef) return { state: "unpublished" } as const;
@@ -161,10 +211,10 @@ export async function loadPublishedCompanionMetricReplica({
   const keys = await generateHostedUserRecipientKeyPair();
   signal.throwIfAborted();
   const session = parseBrowserVaultSessionResponse({
-    ...await control.createBrowserVaultSession({
+    ...await measure("replicaRead", () => control.createBrowserVaultSession({
       browserPublicKeyJwk: keys.publicKeyJwk, replicaRef, requestedShards, signal, userId: memberId,
       ...(requestedMetricBuckets.length ? { requestedMetricBuckets } : {}),
-    }),
+    })),
     freshness: assessBrowserVaultReplicaFreshness({ now: new Date().toISOString(), replicaRef }).freshness,
     refreshPending: false,
     deviceSyncImportPending: false,
@@ -172,11 +222,11 @@ export async function loadPublishedCompanionMetricReplica({
   });
   if (session.state !== "ready") return { state: "not_ready" } as const;
   signal.throwIfAborted();
-  const loaded = await decodeReadyBrowserVaultSession({
+  const loaded = await measure("replicaDecode", () => decodeReadyBrowserVaultSession({
     session, privateKeyJwk: keys.privateKeyJwk, expectedMemberId: memberId,
     requestedShards, requestedMetricBuckets, signal,
-  });
-  return { state: "ready", client: loaded.client, freshness: session.freshness } as const;
+  }));
+  return { state: "ready", client: loaded.client, replicaRef: loaded.replicaRef, freshness: session.freshness } as const;
 }
 
 export type RawHealthPoint = { date: string; value: number; source: string | null; observedAt: string };
@@ -216,7 +266,7 @@ export function readRawHealthNumber(
 }
 
 export type RawHealthNumber = NonNullable<ReturnType<typeof readRawHealthNumber>>;
-export type CompanionHealthSeries = NonNullable<Awaited<ReturnType<typeof readCompanionHealthSeries>>>;
+export type CompanionHealthSeries = ReturnType<typeof projectHealthSeries>;
 
 function presentNumber(
   number: RawHealthNumber | null,

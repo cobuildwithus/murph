@@ -50,8 +50,11 @@ export interface YouInputs {
   hasRecentLabReport: boolean;
   /** Latest published one-off choice, before the scorer normalizes labels and units. */
   answers?: ReadonlyMap<string, SavedChoice>;
+  publishedAnswerIds?: string[];
+  hasPendingAnswers?: boolean;
   hasHabitQuestions?: boolean;
   hasAnswerProjection?: boolean;
+  hasRecentWhoop?: boolean;
   needsWhoopAnswer?: boolean;
   lifts?: string[];
   activeMinutes?: { date: string; value: number }[];
