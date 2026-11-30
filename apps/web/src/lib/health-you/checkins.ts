@@ -1,4 +1,4 @@
-import { habitQuestionsV1, oneOffAnswerSchema, toLocalDayKey, type CheckInInstrument } from "@murphai/contracts";
+import { habitAnswerLabelsV1, habitQuestionsV1, oneOffAnswerSchema, toLocalDayKey, type CheckInInstrument } from "@murphai/contracts";
 import type { BrowserVaultEntity, BrowserVaultMetricRow } from "@murphai/query/browser-replica-client";
 import { isRecord } from "../primitives";
 import { day, lookup, offset, model, type Observation } from "./engine/model";
@@ -29,6 +29,14 @@ function projectedAssessment(row: BrowserVaultEntity, from: string, asOf: string
 }
 
 type Answer = Extract<CheckInInstrument, { instrument: "you-answer" }>["answer"];
+
+// Until Web switches models, only submit and score answers the R24 questionnaire can produce.
+export const r24AnswerSchema = oneOffAnswerSchema.refine(({ key, value }) => {
+  if (key === "quitDate") return value.length === 10;
+  if (!Object.hasOwn(habitAnswerLabelsV1, key)) return true;
+  const question = lookup<{ options: object }>(habitQuestionsV1, key);
+  return !!question && Object.hasOwn(question.options, value);
+});
 
 function modelAnswer(answer: Answer): Observation {
   switch (answer.key) {
@@ -79,7 +87,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
     if (!assessment) continue;
     const { response, value } = assessment;
     if (response.instrument === "you-answer") {
-      const parsed = oneOffAnswerSchema.safeParse(response.answer);
+      const parsed = r24AnswerSchema.safeParse(response.answer);
       if (parsed.success)
         answers.push({
           answer: parsed.data,

@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
 
+// Frozen copy of the research release's age/r25/model/questions.json.
+import r25Questions from "../fixtures/r25/questions.json" with { type: "json" };
 import {
+  habitAnswerLabelsV1,
+  habitQuestionsV1,
   memberActionOutcomeV1Schema,
   memberActionRequestV1Schema,
+  oneOffAnswerSchema,
   parseMemberActionRequestV1,
   parseMemberActionOutcomeV1,
+  projectedCheckInSchema,
 } from "../src/member-action.ts";
 
 function validRequest() {
@@ -53,6 +59,46 @@ function validPresentation() {
     },
   };
 }
+
+describe("one-off assessment answers", () => {
+  const labels: Record<string, readonly string[]> = habitAnswerLabelsV1;
+
+  it("still accepts every R24 display option", () => {
+    for (const [key, question] of Object.entries(habitQuestionsV1)) {
+      expect(labels[key]).toEqual(expect.arrayContaining(Object.keys(question.options)));
+    }
+  });
+
+  it("accepts exactly the R25 catalog's visible and legacy habit labels", () => {
+    expect(Object.keys(labels).sort()).toEqual(Object.keys(r25Questions).sort());
+    for (const [key, question] of Object.entries(r25Questions)) {
+      const expected = Object.keys({ ...question.options, ...("legacy" in question ? question.legacy : {}) });
+      expect([...labels[key]].sort(), key).toEqual(expected.sort());
+      for (const value of expected) {
+        const checkIn = {
+          id: "0240b999-80d5-4135-9258-e6e039bb213c", date: "2024-04-07",
+          response: { instrument: "you-answer", instrumentVersion: 1, answer: { key, value } },
+        };
+        expect(projectedCheckInSchema.parse(checkIn)).toEqual(checkIn);
+      }
+    }
+  });
+
+  it.each([
+    { key: "sitting_hours", value: "unlisted" },
+    { key: "sitting_hours", value: "Yes" },
+    { key: "unlisted", value: "Yes" },
+  ])("rejects an unrecognized habit pair ($key, $value)", answer => {
+    expect(oneOffAnswerSchema.safeParse(answer).success).toBe(false);
+  });
+
+  it.each([
+    ["2024-02-29", true], ["2023-02-29", false], ["2017", true], ["9999", true],
+    ["0000", false], ["123", false], ["12345", false], ["20xx", false],
+  ] as const)("validates quit date or year %s", (value, valid) => {
+    expect(oneOffAnswerSchema.safeParse({ key: "quitDate", value }).success).toBe(valid);
+  });
+});
 
 describe("member action contract", () => {
   it("reads retained repair requests and old-runner receipts during retirement", () => {
