@@ -136,6 +136,15 @@ function sorted<T>(value: Record<string, T>) {
   return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
 }
 
+/** JSON with one line per entry of each top-level map, so a rerun's diff shows one line per changed lookup. */
+function lineJson(value: Record<string, unknown>) {
+  const field = ([key, item]: [string, unknown], indent: string): string => `${indent}${JSON.stringify(key)}: ${
+    item && typeof item === "object" && !Array.isArray(item)
+      ? `{\n${Object.entries(item).map(([inner, entry]) => `${indent}  ${JSON.stringify(inner)}: ${JSON.stringify(entry)}`).join(",\n")}\n${indent}}`
+      : JSON.stringify(item)}`;
+  return `{\n${Object.entries(value).map(entry => field(entry, "  ")).join(",\n")}\n}\n`;
+}
+
 async function boundedBody(response: Response, maximum: number) {
   if (!response.body) throw new Error("Missing response body");
   const chunks: Uint8Array[] = [];
@@ -443,16 +452,16 @@ async function main() {
   const api = new ContextDev(key!, cacheDir, Number(option("--max-credits") ?? 0), Number(option("--reserve") ?? 3000));
   const stopped = await lookUp(api, pending, provenance.lookups, places);
   const { manifest, logos, rejectedByPlace } = await publish(candidates, provenance, places, output);
-  await writeFile(manifestFile, `${JSON.stringify({ entries: sorted(manifest.entries), practices: sorted(manifest.practices) }, null, 2)}\n`);
+  await writeFile(manifestFile, lineJson({ entries: sorted(manifest.entries), practices: sorted(manifest.practices) }));
   // Remove tiles an earlier run published that no manifest uses any more.
   const used = new Set([...Object.values(wide), ...Object.values(square), ...manifestPaths(manifest)]);
   for (const logoPath of new Set(manifestPaths(previous))) {
     if (!used.has(logoPath) && /^\/clinical-provider-logos\/[a-f0-9]{24}\.png$/u.test(logoPath)) await rm(path.join(output, path.basename(logoPath)), { force: true });
   }
-  await writeFile(provenanceFile, `${JSON.stringify({
-    note: `Each PNG is a ${TILE}x${TILE} rendering on white of the listed context.dev brand icon. A lookup is accepted only when the brand title, its website and its address state or city match the directory entry.`,
+  await writeFile(provenanceFile, lineJson({
+    note: `Each PNG is a ${TILE}x${TILE} rendering on white of the listed context.dev brand icon. A lookup is accepted only when the brand title and website match the directory entry and its address shares a state or city with it, or its domain is the organization's own MyChart portal. rejectedMarks lists source images rejected on visual review.`,
     rejectedMarks: [...new Set(provenance.rejectedMarks ?? [])].sort(), lookups: sorted(provenance.lookups), logos: sorted(logos),
-  }, null, 2)}\n`);
+  }));
   const outcomes: Record<string, number> = {};
   for (const lookup of Object.values(provenance.lookups)) outcomes[lookup.outcome] = (outcomes[lookup.outcome] ?? 0) + 1;
   console.log(`Spent ${api.spent} credits; ${Number.isFinite(api.remaining) ? api.remaining : "unknown"} remain.${stopped ? ` Stopped: ${stopped}.` : ""}`);
