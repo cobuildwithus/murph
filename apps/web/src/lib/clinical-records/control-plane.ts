@@ -142,9 +142,7 @@ async function startAuthorizationInScope(input: AuthorizationStart) {
     memberId: auth.member.id,
     providerDirectoryEntryId: found.id,
   });
-  // An athenahealth source is named for the practice picked; a reconnect without one keeps the name it has.
-  const entry = found.sourceSystem === "athena-fhir"
-    ? namedAthenaPractice(found, input.practiceName, existing?.displayName) : found;
+  const entry = namedSourceEntry(found, input.practiceName, existing);
   const provider = await withPinnedEndpoint(entry, auth.member.id, existing);
   const publicBaseUrl = resolveHostedPublicBaseUrl() ?? input.origin;
   // The public sandbox registration predates the hosted callback path.
@@ -792,6 +790,13 @@ async function withPinnedEndpoint<Entry extends ClinicalProviderDirectoryEntry>(
     });
   }
   return { ...entry, fhirBaseUrl };
+}
+
+/** An athenahealth source is named for the practice picked; a reconnect without one keeps the name it has. */
+function namedSourceEntry(
+  entry: ClinicalProviderDirectoryEntry, picked: string | null | undefined, existing: { displayName: string } | null,
+): ClinicalProviderDirectoryEntry {
+  return entry.sourceSystem === "athena-fhir" ? namedAthenaPractice(entry, picked, existing?.displayName) : entry;
 }
 
 function requireProviderEntry(entryId: string, memberId?: string) {
