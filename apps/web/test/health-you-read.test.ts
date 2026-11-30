@@ -350,12 +350,14 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ questions: [] });
     expect(mocks.publish).toHaveBeenCalledOnce();
   });
-  it("rejects a cached view from another model or schema revision", async () => {
+  it("rejects the previous model's cache for the same member, publication and day", async () => {
     warm();
+    // The identifier mock returns its serialized inputs so only the model version differs.
+    const dependency = dependencyKey(memberId, ref, "UTC", asOf);
     mocks.cache.mockResolvedValue({
       memberId,
       revision: "old",
-      dependency: "retired-model",
+      dependency: dependency.replace(JSON.stringify(MODEL_VERSION), '"r23.0"'),
       viewsEncrypted: "sealed",
     });
     mocks.inputs.mockRejectedValue(new Error("Source unavailable"));

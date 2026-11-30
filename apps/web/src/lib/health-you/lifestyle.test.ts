@@ -37,11 +37,10 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
   const yogurt = sex === "female" ? ["yogurt_frequency"] : [];
   const fried = sex === "female" ? ["fried_chicken", "fried_seafood"] : [];
   for (const [age, expected] of [
-    [25, { moving: ["tv_hours"], smoking: ["smoking", "passive_smoke", "alcoholDrinksPerWeek"] }],
     [45, {
-      moving: ["cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
+      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
-      sleep: ["daytime_sleepiness", "habitual_nap"],
+      sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness", "habitual_nap"],
       people: ["living_alone", "visits_household", "loneliness", "weekly_group_activity"],
       smoking, body: ["widespread_pain"],
     }],
@@ -56,6 +55,24 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
     expect(detail.parts.map(p => [p.key, p.questions.map(q => q.key)])).toEqual(Object.entries(expected));
     expect(detail).toMatchObject({ total: Object.values(expected).flat().length, answered: 0, toUpdate: 0, years: 0 });
   }
+});
+
+it.each([["female", 28], ["male", 27]] as const)("serves %s members the full young-adult quiz at 25", (sex, count) => {
+  const detail = buildViews(input(25, sex)).lifestyle!;
+  expect(detail.total).toBe(count);
+  const keys = detail.parts.flatMap(part => part.questions.map(q => q.key));
+  expect(keys).toContain("usual_pace");
+  for (const key of ["living_alone", "habitual_nap", "volunteer_hours"]) expect(keys).not.toContain(key);
+});
+
+it.each([
+  ["living_alone", 40], ["habitual_nap", 45], ["volunteer_hours", 51],
+  ["fried_chicken", 50], ["fried_seafood", 50], ["nonrestorative_sleep", 60],
+  ["natural_teeth", 65], ["chewing_change", 65],
+] as const)("starts offering %s at age %i", (key, floor) => {
+  const questions = (age: number) => buildViews(input(age, "female")).lifestyle!.parts.flatMap(part => part.questions.map(q => q.key));
+  expect(questions(floor - 1)).not.toContain(key);
+  expect(questions(floor)).toContain(key);
 });
 
 it("shows the latest published choice, counting only eligible answers and expiring after the final recall day", () => {

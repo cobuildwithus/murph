@@ -1,17 +1,17 @@
 # Lifestyle quiz: one Lifestyle number and a quiz that saves to the vault
 
-Status: in progress (2026-11-29). ReviewGPT waived by the owner. The server quiz view ships first, built against today's vocabulary. The iOS quiz is on murph-ios branch `claude/lifestyle-quiz`; the owner asked for no new TestFlight build yet. R24 did not freeze and R25 has not started, so the plan stays active.
+Status: in progress (2026-11-29). ReviewGPT waived by the owner. The server quiz view ships first, built against today's vocabulary. The iOS quiz is on murph-ios branch `claude/lifestyle-quiz`; the owner asked for no new TestFlight build yet. R24 is frozen. The R25 vocabulary work remains open.
 Owner ask (2026-11-29): lifestyle answers should show as one Lifestyle section with one cumulative age, not one row per answer. Answers come from a quiz that saves to the vault. Design: Paper file "Murph · First visit (Nov 29)", page "Lifestyle quiz", boards 2 (flow), 6 (every question with easier answers) and 7 (fun quiz: icons, part colours, per-part progress, part-done screens). The owner accepted the round 4 calls: per-part results stay, and green/red marks younger/older.
 
 ## Today
 
-- The app asks one habit question a day. `nextQuestion` (`apps/web/src/lib/health-you/questions.ts`) returns nothing once any answer is dated today, and only asks keys in `habitOrder` whose study age window covers the member.
+- The app asks one habit question a day. `nextQuestion` (`apps/web/src/lib/health-you/questions.ts`) returns nothing once any answer is dated today, and only asks keys in `habitOrder` whose scoring age window covers the member.
 - Answers go through `saveAnswer` (`check-ins/service.ts`) as `you-answer` assessments, so they already land in the vault. The stored value is the option label.
 - `habitQuestionsV1` (`packages/contracts/src/member-action.ts`) is generated from the research model's `evidence_inputs.QUESTIONS` by `apps/web/scripts/health-you/reference.py`. The research scorer and the hosted scorer share this closed vocabulary.
 - Each answered habit becomes its own factor row. `featureFactors` puts up to 3 in "aging you" and 3 in "keeping you young", mixed with measured factors.
-- `chewing_change`, `widespread_pain`, `fried_chicken` and `fried_seafood` have questions but are missing from `habitOrder`, so they are never asked.
+- The quiz and daily card can offer chewing change, widespread pain, fried chicken and fried seafood within their scoring windows.
 - Habit answers expire after their study's recall window (`factors[k].days`): 90 days for 22 habits, 28 or 30 days for 10, 14 days for one and 365 for one. Board 4's "answers never expire" does not match the code, and the expiry is correct because each study asked about a recent period.
-- Under-30s get 2 to 5 questions because habits only score inside their study's age window. Research round R24 (`~/startup1/health-score-research/age/work-r24-young/`) lowers those floors at reduced strength. The quiz's gating follows `factors[k].ages` automatically, so it needs no extra work for R24.
+- In R24 the quiz at 25 offers 28 questions to women and 27 to men on an empty record. Both the quiz and the daily question read the model’s scoring windows.
 
 ## Design
 
@@ -45,7 +45,7 @@ Board 6's easier answers change the closed vocabulary, so they start in the rese
 
 ## Order
 
-1. R24 freezes and ports. Ran 2026-11-29 and did not freeze: Brier and O/E moved by about 4×10⁻¹⁰ against a zero-tolerance gate. Waiting on the owner.
+1. R24 research froze and the local web port passed parity. The [age plan](2026-11-29-age-r23-remaining-misses.md#r24-decision-and-web-port) records the owner’s revised tolerance and the question counts.
 2. R25 vocabulary round in research, then its port.
 3. Server quiz view and Lifestyle total, deployed to Web (this change).
 4. iOS quiz and Lifestyle card, merged to murph-ios main; it ships in whichever TestFlight build comes next.

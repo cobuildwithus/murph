@@ -1,4 +1,4 @@
-"""Import only frozen aggregate parameters and invented parity cases from the R23 release."""
+"""Import only frozen aggregate parameters and invented parity cases from the R24 release."""
 import json
 import sys
 from pathlib import Path
@@ -42,7 +42,7 @@ model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CEN
 model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
 # Check the source before writing anything, so a wrong directory leaves every output untouched.
 cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
-assert model["version"] == "r23.0" and all(row["history"] for row in cases)
+assert model["version"] == "r24.0" and all(row["history"] for row in cases)
 assert len({row["case"] for row in cases}) == len(cases) == 1071
 write(web / "src/lib/health-you/engine/model.json", model)
 # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.

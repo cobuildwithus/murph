@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-29",
+  "order": 200,
+  "item": {
+    "id": "age-lifestyle-under-40",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "More Lifestyle questions for members under 40",
+    "summary": "If you're 20 to 39, you can now answer most questions in the Lifestyle quiz, including how fast you usually walk and whether you swim.",
+    "details": "Answers that count toward your Murph Age carry less weight at younger ages.",
+    "relevanceTags": ["health", "biological-age", "check-ins"],
+    "sourcePullRequests": []
+  }
+}

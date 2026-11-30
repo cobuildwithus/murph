@@ -1032,17 +1032,16 @@ describe("private age views", () => {
   it("offers the first eligible habit, respects skips and retains the earlier replica contract", () => {
     const input = read(replica());
     input.hasAnswerProjection = false;
+    input.evidence.profile = { age: 25, sex: "male" };
     expect(nextQuestion(input, {})).toEqual([]);
     input.hasHabitQuestions = true;
-    expect(nextQuestion(input, {}).map(q => q.key)).toEqual(["coffee_cups"]);
-    input.evidence.checkins = [{ date: offset(today, -1), answerKey: "coffee_cups" }];
-    expect(nextQuestion(input, {}).map(q => q.key)).toEqual(["tea_cups"]);
-    input.evidence.profile = { ...input.evidence.profile, birth_date: undefined, age: 58 };
     expect(nextQuestion(input, {}).map(q => q.key)).toEqual(["usual_pace"]);
-    input.evidence.checkins.push({ date: today, reported_at: today, answerKey: "usual_pace" });
+    input.evidence.checkins = [{ date: offset(today, -1), answerKey: "usual_pace" }];
+    expect(nextQuestion(input, {}).map(q => q.key)).toEqual(["coffee_cups"]);
+    input.evidence.checkins.push({ date: today, reported_at: today, answerKey: "coffee_cups" });
     expect(nextQuestion(input, {})).toEqual([]);
   });
-  it("offers the newly included daily prompts in their study age and sex windows", () => {
+  it("offers daily prompts within their scoring age and sex windows", () => {
     const input = read(replica());
     input.hasAnswerProjection = false;
     input.hasHabitQuestions = true;
