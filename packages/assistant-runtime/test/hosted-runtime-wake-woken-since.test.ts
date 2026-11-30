@@ -22,3 +22,28 @@ test("reports a waiting wake and one another waiter took, consuming neither", as
   expect(signal.consumePending()).toBeNull();
   expect(signal.wokenSince!(before).woken).toBe(true);
 });
+
+// The runtime's own progress wakes the loop, but brings no input to yield to.
+test("wakes the loop on an internal wake without reporting it, and keeps that through a re-notify", async () => {
+  const signal = createCoalescingRuntimeWakeSignal();
+  const heard: string[] = [];
+  const unsubscribe = signal.onWake!(() => heard.push("wake"));
+  const { mark } = signal.wokenSince!();
+
+  signal.notify({ internal: true });
+  expect(signal.wokenSince!(mark).woken).toBe(false);
+  const internal = signal.consumePending();
+  expect(internal).toMatchObject({ internal: true });
+  signal.notify(internal!);
+  expect(signal.wokenSince!(mark).woken).toBe(false);
+  expect(await signal.wait()).toMatchObject({ internal: true });
+  expect(heard).toEqual([]);
+
+  // Coalesced with input, the wake is input.
+  signal.notify({ internal: true });
+  signal.notify({ mailboxWakeHighWater: null });
+  expect(signal.wokenSince!(mark).woken).toBe(true);
+  expect(signal.consumePending()).not.toHaveProperty("internal");
+  expect(heard).toEqual(["wake"]);
+  unsubscribe();
+});

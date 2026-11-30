@@ -2216,6 +2216,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     let autonomousShortWakeRecorded = false;
     const servicedDueWakeKeys = new Set<string>();
     let memberAwaitedWorkObserved = false;
+    const memberWork = createHostedPlanningWaitMemberWork();
+    // Background progress rechecks a planning wait; see settleClinicalPlanning.
+    const planningWaitRechecks = new Set<() => void>();
+    const recheckPlanningWait = () => { for (const recheck of [...planningWaitRechecks]) recheck(); };
     const prepareAutonomousPublication = (
       checkpointWake: HostedRuntimePendingWake,
       defaultWake: Awaited<ReturnType<typeof resolveHostedSystemMailboxProcessingModeWake>>,
@@ -3150,13 +3154,15 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           { at: pendingWake.nextWakeAt, reason: pendingWake.nextWakeReason },
           { at: completion.nextWakeAt ?? null, reason: completion.nextWakeReason ?? null },
         ]);
-        if (notify && (!systemMailboxProcessingMode || hostedCodexRuntime !== null)) options.runtimeWakeSignal?.notify();
+        if (notify && (!systemMailboxProcessingMode || hostedCodexRuntime !== null)) options.runtimeWakeSignal?.notify({ internal: true });
+        recheckPlanningWait();
       },
       onFailure(error, notify) {
         runtimeStateDirty = true;
         ensureIdleCheckpointTimerAfterDirtyWork();
         emitPhaseLog({ error, input, requestId, stage: "runtime", status: "fail" });
-        if (notify && (!systemMailboxProcessingMode || hostedCodexRuntime !== null)) options.runtimeWakeSignal?.notify();
+        if (notify && (!systemMailboxProcessingMode || hostedCodexRuntime !== null)) options.runtimeWakeSignal?.notify({ internal: true });
+        recheckPlanningWait();
       },
       settleOwnedMutations: drainLocalWorkspaceMutationsBestEffort,
     });
@@ -3525,6 +3531,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         });
         readyDurableCheckpointEffects.push(...pendingDurableCheckpointEffects.splice(0));
         runtimeStateDirty = false;
+        memberWork.checkpointed();
         checkpointed = true;
         importOrStartupCheckpointPending = false;
         activeWorkspace = checkpoint.workspace;
@@ -5155,7 +5162,9 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         clinicalEnrichmentWorkObserved = true;
         runtimeStateDirty = true;
         ensureIdleCheckpointTimerAfterDirtyWork();
-        options.runtimeWakeSignal?.notify();
+        // Its own progress must not end the planning wait that yields to member input.
+        options.runtimeWakeSignal?.notify({ internal: true });
+        recheckPlanningWait();
       },
       onError(error) {
         emitPhaseLog({ error, input, requestId, stage: "runtime", status: "fail" });
@@ -6032,6 +6041,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         presentedProjectedWakeKey: string | null,
         preserveDueWakeOnNoProgress: boolean,
       ): void => {
+        memberWork.absorb(passResult);
         memberAwaitedWorkObserved ||= hostedPassHasMemberAwaitedWork(passResult);
         const checkpointPendingBeforePass = runtimeStateDirty;
         const previousInvocationLocalProjectedAssistantWakeKey =
@@ -6917,22 +6927,30 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
       // A quiet start must not release while the extractor is still planning:
       // planning that starts a unit marks the runtime dirty first. The wait also
       // lets cached applies share one checkpoint. A cached backlog plans again
-      // after every apply, and one round can read a long source list, so a wake
-      // ends the wait once the runtime is dirty, even mid-round: a dirty
-      // invocation cannot release, and the loop's wake-aware waits then take the
-      // member's message instead of holding it behind the backlog.
+      // after every apply, and one round can read a long source list. So once
+      // the runtime is dirty, work that cannot wait ends it, even mid-round: a
+      // wake that may bring member input, member work a pass left, or a due
+      // durable effect such as a delivery. A dirty invocation cannot release,
+      // and the loop then takes or answers the member's message instead of
+      // holding it behind the backlog. The runtime's own progress raises
+      // internal wakes, which keep the wait but recheck it, since that progress
+      // may be what dirties the runtime after a wake.
       const settleClinicalPlanning = async (): Promise<void> => {
         const wakeSignal = options.runtimeWakeSignal;
         const mark = wakeSignal?.wokenSince?.().mark;
         const woken = () => wakeSignal?.wokenSince?.(mark).woken === true;
-        let unsubscribe: (() => void) | undefined;
-        const interrupted = wakeSignal?.onWake
-          ? new Promise<void>((resolve) => { unsubscribe = wakeSignal.onWake!(resolve); if (woken()) resolve(); })
-          : undefined;
+        const subscriptions: (() => void)[] = [];
+        const unsubscribe = () => { for (const end of subscriptions.splice(0)) end(); };
+        const nextCheck = wakeSignal?.onWake ? () => new Promise<void>((resolve) => {
+          unsubscribe();
+          planningWaitRechecks.add(resolve);
+          subscriptions.push(wakeSignal.onWake!(resolve), () => planningWaitRechecks.delete(resolve));
+        }) : undefined;
         try {
-          await clinicalEnrichmentController?.settlePlanning(() => runtimeStateDirty && woken(), interrupted);
+          await clinicalEnrichmentController?.settlePlanning(() => runtimeStateDirty
+            && (woken() || memberWork.pending() || readClinicalPendingCheckpointWork() === "due"), nextCheck);
         } finally {
-          unsubscribe?.();
+          unsubscribe();
         }
       };
       const prepareNextRuntimeCheckpoint = async (): Promise<boolean> => {
@@ -7833,6 +7851,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         rebaseCommittedWorkspace(checkpoint.workspace);
         systemMailboxProgressedSinceCheckpoint = false;
         runtimeStateDirty = false;
+        memberWork.checkpointed();
         idleCheckpointStartByMs = Date.now();
         durableCheckpointFollowUpPending = false;
         if (
@@ -8729,6 +8748,32 @@ function shouldReplaceHostedWorkspaceInvocationWake(
         || result.assistantPhaseResult.runtimeProjectionCheckpointRequested === true)
       && Object.hasOwn(result.assistantPhaseResult, "nextWakeAt"),
   );
+}
+
+/**
+ * Member work the latest foreground passes left, for the planning wait. A pass
+ * that ran no assistant phase settles nothing, so earlier work carries through
+ * it. A checkpoint publishes what was answered, so only work still owed
+ * (a scheduled answer, a failed reply or a retryable blocked message) stays.
+ */
+function createHostedPlanningWaitMemberWork() {
+  let pending = false;
+  let owed = false;
+  return {
+    absorb(passResult: HostedWorkspaceRunnerResult) {
+      const carried = passResult.assistantPhaseResult === null;
+      owed = hostedPassOwesMemberWork(passResult) || (carried && owed);
+      pending = owed || hostedPassHasMemberAwaitedWork(passResult) || (carried && pending);
+    },
+    checkpointed() { pending = owed; },
+    pending: () => pending,
+  };
+}
+
+function hostedPassOwesMemberWork(passResult: HostedWorkspaceRunnerResult): boolean {
+  return passResult.assistantPhaseResult?.invocationLocalAssistantWakeAt != null
+    || (passResult.assistantPhaseResult?.foregroundReplyFailed ?? 0) > 0
+    || passResult.latestMailboxImport.importResult.blocked.some((item) => item.retryable && item.lane === "conversation");
 }
 
 function hostedPassHasMemberAwaitedWork(passResult: HostedWorkspaceRunnerResult): boolean {

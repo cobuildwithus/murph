@@ -48,7 +48,12 @@ export interface HostedClinicalEnrichmentController {
    * `settled` ends the wait early once the decision no longer depends on it.
    * It is checked between rounds and once when `interrupted` fires.
    */
-  settlePlanning(settled?: () => boolean, interrupted?: Promise<void>): Promise<void>;
+  /**
+   * Waits while planning runs and `settled` is false. `nextCheck` resolves on
+   * the next event that may change `settled`; without it, checks run between
+   * rounds.
+   */
+  settlePlanning(settled?: () => boolean, nextCheck?: () => Promise<void>): Promise<void>;
   /** True while paused at a checkpoint with owned, requested or durably due work that keeps progressing. */
   canContinueAfterCheckpoint(durableWorkDue: boolean): boolean;
   /** After a published checkpoint, resume that work instead of leaving it to a restored successor. */
@@ -191,15 +196,12 @@ export function createHostedClinicalEnrichmentController<Unit, Outcome>(
       if (failure) throw failure.error;
     },
     resume,
-    async settlePlanning(settled = () => false, interrupted?: Promise<void>) {
+    async settlePlanning(settled = () => false, nextCheck?: () => Promise<void>) {
       // Planning only reads, so a wait that `settled` allows to end may end
-      // mid-round; the round carries on and starts its units as usual. Once an
-      // interruption has fired, later checks run between rounds.
-      let racing = interrupted;
+      // mid-round; the round carries on and starts its units as usual.
       while (planning && !settled()) {
         const round = planning;
-        if (!racing) { await round; continue; }
-        if (await Promise.race([round.then(() => false), racing.then(() => true)])) racing = undefined;
+        await (nextCheck ? Promise.race([round, nextCheck()]) : round);
       }
     },
     canContinueAfterCheckpoint,

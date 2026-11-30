@@ -1216,7 +1216,9 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       return false;
     }
 
+    const internal = pendingRuntimeWake.internal ? { internal: true } : {};
     input.runtimeWakeSignal?.notify({
+      ...internal,
       ...(pendingRuntimeWake.orchestration
         ? { orchestration: pendingRuntimeWake.orchestration }
         : {}),
@@ -1226,7 +1228,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       pendingRuntimeWake.latestNotifiedAtEpochMs !== undefined
       && pendingRuntimeWake.latestNotifiedAtEpochMs !== pendingRuntimeWake.notifiedAtEpochMs
     ) {
-      input.runtimeWakeSignal?.notify(pendingRuntimeWake.latestNotifiedAtEpochMs);
+      input.runtimeWakeSignal?.notify({ ...internal, notifiedAtEpochMs: pendingRuntimeWake.latestNotifiedAtEpochMs });
     }
     foregroundRuntimeWakeObservedAfterStop = true;
     return true;

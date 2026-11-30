@@ -43,7 +43,7 @@ const jobSchema = z.object({
   structuredSources: z.array(clinicalStructuredSourceSchema).max(1_000).optional(),
   // Documents whose parent the import kept at an earlier revision, by manifest
   // position, with the kept document's identity: its extraction already stands.
-  keptAttachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative(), revision: z.string().min(1).max(64) }).strict())
+  keptAttachments: z.array(z.object({ attachmentIndex: z.number().int().nonnegative(), revision: z.string().min(1).max(64), sha256: digestSchema.optional() }).strict())
     .max(CLINICAL_DOCUMENT_MAX_ATTACHMENTS).optional(),
   resourceIndex: z.number().int().nonnegative().optional(),
   page: z.number().int().positive().max(100_000),
@@ -232,7 +232,7 @@ async function prepareCurrentClinicalDocument(
     await saveJob(vaultRoot, job);
     return null;
   }
-  const proposal = await readCachedClinicalProposal(vaultRoot, job.source.sha256, job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
+  const proposal = await readCachedClinicalProposal(vaultRoot, documentContentSha(job, job.attachmentIndex, job.source.sha256), job.source.mediaType, job.page, attested.parent.clinicalOccurredAt);
   if (proposal) return acceptCachedClinicalProposal(vaultRoot, job, proposal, attested);
   await saveJob(vaultRoot, job);
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
@@ -274,7 +274,7 @@ export async function persistClinicalEnrichmentProposals(input: { vaultRoot: str
     const prepared = validateClinicalProposal({ resource: Boolean(job.source.resource), page: input.page, totalPages: input.totalPages, outputs: input.outputs });
     acceptClinicalProposal(job, prepared);
     await saveJob(input.vaultRoot, job);
-    const cachePath = extractionCachePath(input.vaultRoot, job.source.resource?.sha256 ?? job.source.sha256, job.source.mediaType, input.page, attested.parent.clinicalOccurredAt);
+    const cachePath = extractionCachePath(input.vaultRoot, job.source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, job.source.sha256), job.source.mediaType, input.page, attested.parent.clinicalOccurredAt);
     await mkdir(path.dirname(cachePath), { recursive: true, mode: 0o700 });
     await writeJsonFileAtomic(cachePath, job.prepared, { mode: 0o600 });
   });
@@ -440,7 +440,7 @@ async function attestClinicalUnitSource(vaultRoot: string, job: Job, manifest: z
   if (attachment?.status !== "downloaded") throw new Error("Clinical document is not downloaded.");
   const source = sourceSchema.parse({ rawRef: path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath), sha256: attachment.sha256, mediaType: attachment.mediaType, byteLength: attachment.byteLength });
   const attested = await attestSource(vaultRoot, { ...job, attachmentIndex: locator.attachmentIndex, source });
-  return { ...attested, source, cacheSha256: attachment.sha256, resourceText: undefined };
+  return { ...attested, source, cacheSha256: documentContentSha(job, locator.attachmentIndex, attachment.sha256), resourceText: undefined };
 }
 
 /**
@@ -512,6 +512,15 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
  * active, so the document's facts bind to that revision: the same facts the
  * earlier read produced, and core invalidates them when the parent changes.
  */
+/**
+ * The bytes a document's facts and extraction are keyed by: a kept summary
+ * whose copy differs only in what its renderer restamps keeps the earlier
+ * download's, so its cached extraction and existing facts still match.
+ */
+function documentContentSha(job: Pick<Job, "keptAttachments">, attachmentIndex: number, sha256: string): string {
+  return job.keptAttachments?.find((kept) => kept.attachmentIndex === attachmentIndex)?.sha256 ?? sha256;
+}
+
 function keptClinicalParent<T extends { parentExternalRef: ExternalRef; parentRevision: string }>(job: Job, parent: T): T {
   const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === job.attachmentIndex);
   return kept ? { ...parent, parentRevision: kept.revision, parentExternalRef: { ...parent.parentExternalRef, version: kept.revision }, boundToEarlierRead: true } : parent;
@@ -787,7 +796,7 @@ async function planClinicalEnrichmentPage(
       const labHold = clinicalEnrichmentLabHoldReason(payload);
       if (labHold) { hold(labHold); continue; }
       // Identity belongs to the frozen proposal, including across a date-policy upgrade.
-      const facet = `document-extraction-${hash(`${source.resource?.sha256 ?? source.sha256}\n${family}\n${factKey(proposed)}`)}`;
+      const facet = `document-extraction-${hash(`${source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, source.sha256)}\n${family}\n${factKey(proposed)}`)}`;
       const externalRef = { ...parent.parentExternalRef, facet, version: parent.parentRevision };
       if (identities.has(facet)) { existing++; continue; }
       identities.add(facet);

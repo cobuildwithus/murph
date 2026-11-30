@@ -256,6 +256,37 @@ describe("clinical enrichment controller", () => {
     expect(controller.hasOwnedWork()).toBe(false);
   });
 
+  it("ends a planning wait mid-round once a later check finds it settled", async () => {
+    const plan = deferred<string[]>();
+    const controller = createHostedClinicalEnrichmentController<string, string>({
+      keyOf: (unit) => unit,
+      plan: () => plan.promise,
+      run: async (unit) => unit,
+      publish: async () => undefined,
+      onActivity: vi.fn(),
+      onError: vi.fn(),
+    });
+    controller.kick();
+    // A wake that finds nothing to yield to, then progress that does: each is one check.
+    const checks: (() => void)[] = [];
+    let ready = false;
+    let done = false;
+    const settle = controller.settlePlanning(() => ready, () => new Promise<void>((resolve) => { checks.push(resolve); }))
+      .then(() => { done = true; });
+    await flushMicrotasks();
+    checks.shift()!();
+    await flushMicrotasks();
+    expect(done).toBe(false);
+    ready = true;
+    checks.shift()!();
+    await settle;
+    // The round is still planning; it carries on after the wait.
+    expect(controller.hasOwnedWork()).toBe(true);
+    plan.resolve([]);
+    await controller.settlePlanning();
+    expect(controller.hasOwnedWork()).toBe(false);
+  });
+
   it("does not start new provider calls while paused, and resumes them after", async () => {
     const run = vi.fn(async (unit: string) => unit);
     const controller = createHostedClinicalEnrichmentController<string, string>({

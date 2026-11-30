@@ -706,11 +706,22 @@ attachment it downloaded to have the same original bytes as the one the active
 record's retrieval downloaded at the same position on the same cited page, and
 the active record must be a live record of the kind this read renders. Equal
 text is not enough: an extraction can read a document's original file, so
-markup a provider regenerates at each download is a change. An attachment that
-failed to download this time is not compared. The import hands each kept
-document's attachments, with the kept revision, to its enrichment job, whose
-facts bind to that revision as the earlier read's did. Changed bytes supersede
-and re-derive that document only. For any document or structured source, a
+markup a provider regenerates at each download is a change. The one exception
+is an XML clinical document summary that both downloads took from the
+provider's generated-summary query, whose copies differ only in the stamps its
+generator puts on each copy, each ignored only with evidence that it is one:
+the document's and its top-level sections' own unreferenced OID or UUID ids,
+its version and its parent's, its generation time, and author and signature
+times equal to that time. Every other attribute, all narrative and every entry,
+including entry and device ids, are still compared, and a summary that cannot
+be read strictly compares by bytes. Such a kept attachment carries the earlier
+download's hash, which keys its extraction cache and fact identities, so the
+summary is neither extracted nor applied again. A replayed import proves each
+keep again against the record as it then stands. An attachment that failed to
+download this time is not compared. The import hands each kept document's
+attachments, with the kept revision, to its enrichment job, whose facts bind
+to that revision as the earlier read's did. Changed content supersedes and
+re-derives that document only. For any document or structured source, a
 cached page that would write no fact finishes without an apply, since applying
 would write only an empty receipt: its facts are live under its parent
 revision, only match another source's, or are held, and the job records those
