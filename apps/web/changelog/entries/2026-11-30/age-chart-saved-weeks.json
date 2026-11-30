@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-30",
+  "order": 100,
+  "item": {
+    "id": "age-chart-saved-weeks",
+    "kind": "improvement",
+    "priority": 3,
+    "title": "Your age chart keeps each week's estimate",
+    "summary": "The Over time chart on the You tab now saves Murph's estimate for each week, so past weeks stay put when the model or your data changes later.",
+    "details": "Weeks from before this update are still recalculated with the current model. A model update can show as a step between weeks, and a week you don't open the app may have no point.",
+    "relevanceTags": ["health", "biological-age"],
+    "sourcePullRequests": [5496]
+  }
+}
