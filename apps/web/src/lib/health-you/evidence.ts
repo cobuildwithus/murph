@@ -56,6 +56,12 @@ export interface YouInputs {
   activeMinutes?: { date: string; value: number }[];
   bedtime?: { date: string; inTarget: boolean }[];
 }
+export function ambiguousBirthYear(input: YouInputs, at: string, floor = 20) {
+  const profile = input.evidence.profile;
+  const turns = Number(at.slice(0, 4)) - Number(profile.birth_year);
+  return profile.approximate_birth_date && (turns === floor || turns === 80);
+}
+
 export function inputState(dates: string[], asOf: string, maxAge: number): InputState {
   const latest = dates
     .filter((d) => d <= asOf)

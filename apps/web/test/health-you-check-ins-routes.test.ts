@@ -142,6 +142,17 @@ describe("private check-in routes", () => {
       instrument: "you-answer", instrumentVersion: 1, answer: { key, value },
     });
   });
+  it.each([
+    ["nut_frequency", "Daily or more"], ["olive_oil", "More than half a tablespoon"],
+    ["sitting_inactive", "Another combination"], ["yogurt_frequency", "Once a week"],
+    ["coffee_cups", "I'm not sure"], ["living_alone", "Yes"],
+  ])("confirms the saved %s answer without a score promise", async (key, value) => {
+    mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
+    const receipt = await (await answer(req({ id, key, value }))).json();
+    // Build 132 already renders the selected answer after “Saved” and appends countsBy if supplied.
+    expect(receipt).toEqual({ state: "accepted" });
+    expect(mocks.submit.mock.calls[0][0].request.action.response.answer).toEqual({ key, value });
+  });
   it("accepts separate quiz answers on the same day", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {

@@ -151,7 +151,7 @@
         },
         {
           "key": "home_stairs",
-          "text": "Over the past four weeks, how many flights of about ten steps did you climb at home on a usual day?",
+          "text": "Over the past four weeks, how many flights of ten steps did you climb at home on a usual day?",
           "inputKind": "options",
           "options": [
             {
@@ -349,7 +349,7 @@
         },
         {
           "key": "nut_frequency",
-          "text": "Over the past year, how often did you eat a handful of peanuts or tree nuts (about 28 g), excluding nut butter?",
+          "text": "Over the past year, how often did you eat a handful of peanuts or tree nuts (28 g), excluding nut butter?",
           "inputKind": "options",
           "options": [
             {
@@ -386,7 +386,7 @@
         },
         {
           "key": "yogurt_frequency",
-          "text": "Over the past year, how often did you eat one cup of yogurt (about 245 g)?",
+          "text": "Over the past year, how often did you eat one cup of yogurt (245 g)?",
           "inputKind": "options",
           "options": [
             {

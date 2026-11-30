@@ -1,5 +1,5 @@
 import "server-only";
-import { keepDailyQuestions, questionsForClient } from "./questions";
+import { questionsForClient } from "./questions";
 import { scheduleBrowserVaultRefresh } from "../browser-vault/session-handler";
 import { randomUUID } from "node:crypto";
 import { toLocalDayKey } from "@murphai/contracts";
@@ -32,8 +32,9 @@ import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
-// 12: blood results carry the lab's flag and range (11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 12;
+// 13: daily questions keep the day's card and habit factors follow age eligibility
+// (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
+export const YOU_SCHEMA_VERSION = 13;
 type ReadKind = "you" | "age" | "week" | "sleep" | "fitness" | "lifestyle" | "blood" | "marker";
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
@@ -182,11 +183,10 @@ async function computed(
   });
   if (inputs.sourceRevision !== ref.dataVersion) throw unavailable();
   inputs.evidence.habits = await habitEvidence(db, memberId, proofs.rows, inputs.timeZone, signal);
-  const views = buildViews(inputs),
+  const views = buildViews(inputs, cached?.views),
     dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision),
     revision = randomUUID();
   const weeks = await withShownWeeks(memberId, views, inputs.asOf, signal);
-  keepDailyQuestions(views, cached?.views);
   const [viewsEncrypted, ...points] = await sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({ timeZone: inputs.timeZone, views }) }, ...weeks],
     signal,
@@ -354,8 +354,15 @@ export async function cachedAgeChange(memberId: string, signal: AbortSignal) {
   if (!latest || !prior || mondayOf(prior.date) !== mondayOf(offset(latest.date, -7))) return null;
   const tenths = Math.round(latest.age * 10) - Math.round(prior.age * 10);
   if (Math.abs(tenths) < 2) return null;
+  if (!prior.reconstructed) {
+    const savedWeek = await db.healthAgeWeek.findUnique({
+      where: { memberId_weekStart: { memberId, weekStart: mondayOf(prior.date) } },
+      select: { modelVersion: true },
+    });
+    if (savedWeek?.modelVersion !== saved.views.you.version) return null;
+  }
   if (!await isYouAgePinCurrent(db, memberId, { revision: row.revision, timeZone: saved.timeZone })) return null;
-  return { date: latest.date, tenths, timeZone: saved.timeZone };
+  return { date: mondayOf(latest.date), tenths, timeZone: saved.timeZone };
 }
 
 export async function isYouAgePinCurrent(

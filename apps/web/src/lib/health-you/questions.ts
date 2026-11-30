@@ -2,7 +2,7 @@ import { habitQuestionsV1 } from "@murphai/contracts";
 import { ageAt } from "./engine";
 import { readCompanionClientInfo } from "../companion/client-info";
 import type { Bundle, YouView } from "./contract";
-import type { YouInputs } from "./evidence";
+import { ambiguousBirthYear, type YouInputs } from "./evidence";
 import { coef, effectiveAnswer, eligible, model, type Rows } from "./engine/model";
 
 type Question = YouView["questions"][number];
@@ -41,37 +41,58 @@ export function eligibleHabits(input: YouInputs) {
   const sex = input.evidence.profile.sex;
   return habitOrder.filter(key => {
     const spec = model.evidence.factors[key];
-    return whole >= spec.ages[0] && whole <= spec.ages[1]
+    return !ambiguousBirthYear(input, input.asOf, spec.ages[0]) && whole >= spec.ages[0] && whole <= spec.ages[1]
       && (!("sexes" in spec) || spec.sexes.some(value => value === sex));
   });
 }
 
 export function habitQuestion(key: keyof typeof habitQuestionsV1): Question {
   const q = habitQuestionsV1[key];
-  return { key, text: q.question, inputKind: "options", options: Object.keys(q.options).map(value => ({ value, label: value })) };
+  const text = q.question.replace(/\babout (?=ten steps|245 g|28 g)/, "");
+  return { key, text, inputKind: "options", options: Object.keys(q.options).map(value => ({ value, label: value })) };
 }
 
-export function nextQuestion(input: YouInputs, rows: Rows, optionsOnly = false, paused = false): Question[] {
+export function currentChoice(input: YouInputs, rows: Rows, key: string) {
+  const saved = input.answers?.get(key);
+  if (!saved || saved.expired) return null;
+  if (key === "quitDate" && saved.value !== rows.smoking?.quit) return null;
+  return saved.value;
+}
+
+function availableQuestions(input: YouInputs, rows: Rows, paused: boolean): Question[] {
   const answers = (input.evidence.checkins ?? []).filter(r => r.answerKey && eligible(r, input.asOf) && effectiveAnswer(r, input.asOf));
   if (answers.some(r => r.reported_at === input.asOf)) return [];
   const answered = new Set(answers.map(r => r.answerKey));
+  for (const key of ["smoking", "quitDate"]) {
+    if (currentChoice(input, rows, key) === null) answered.delete(key);
+  }
   const candidates: Question[] = [];
   if (input.hasAnswerProjection) {
     if (answers.some(r => r.pregnant || r.postpartum)) return [questions.eligibility];
     if (paused) return [];
     if (input.evidence.profile.sex === "female") candidates.push(questions.eligibility);
-    if (answers.some(r => r.smoking === "former")) candidates.push(questions.quitDate);
+    if (currentChoice(input, rows, "smoking") === "former") candidates.push(questions.quitDate);
     // The scorer uses squared joint coefficients for the uncertainty of missing factors.
     const factors = ["smoking", "health", "disease", "diabetes", "alcohol"]
       .filter(key => !rows[key]).sort((a, b) => Math.abs(coef[b]) - Math.abs(coef[a]));
     candidates.push(...factors.map(key => questions[key]));
   }
   if (!paused && input.needsWhoopAnswer) candidates.push(questions.whoopZones);
-  if (!paused && input.hasHabitQuestions) {
-    const habit = eligibleHabits(input).find(key => !answered.has(key));
-    if (habit) candidates.push(habitQuestion(habit));
+  if (!paused && input.hasHabitQuestions) candidates.push(...eligibleHabits(input).map(habitQuestion));
+  return candidates.filter(q => !answered.has(q.key));
+}
+
+export function dailyQuestions(input: YouInputs, rows: Rows, paused = false, previous?: Bundle) {
+  const candidates = availableQuestions(input, rows, paused);
+  const prior = previous?.you.asOf === input.asOf ? previous : undefined;
+  // Once shown, each client keeps its question for the day only while it remains a candidate.
+  function first(choices: Question[], shown?: Question[]) {
+    return (shown ? choices.filter(q => q.key === shown[0]?.key) : choices).slice(0, 1);
   }
-  return candidates.filter(q => (!optionsOnly || q.options.length > 0) && !answered.has(q.key)).slice(0, 1);
+  return {
+    questions: first(candidates, prior?.you.questions),
+    optionQuestions: first(candidates.filter(q => q.options.length > 0), prior?.optionQuestions ?? prior?.you.questions),
+  };
 }
 
 const TYPED_QUESTIONS_IOS_BUILD = 128;
@@ -80,12 +101,4 @@ export function questionsForClient(views: Bundle, headers?: Headers) {
   const client = headers && readCompanionClientInfo(headers);
   if (client?.platform === "ios" && Number(client.build) >= TYPED_QUESTIONS_IOS_BUILD) return views.you.questions;
   return (views.optionQuestions ?? views.you.questions).filter(q => q.options.length > 0);
-}
-
-export function keepDailyQuestions(views: Bundle, previous?: Bundle) {
-  if (previous?.you.asOf !== views.you.asOf) return;
-  const prior = previous.you.questions[0]?.key;
-  const priorOption = (previous.optionQuestions ?? previous.you.questions)[0]?.key;
-  views.you.questions = views.you.questions.filter(question => question.key === prior);
-  views.optionQuestions = views.optionQuestions?.filter(question => question.key === priorOption);
 }

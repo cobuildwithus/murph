@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { CheckInInstrument } from "@murphai/contracts";
+import { habitQuestionsV1, type CheckInInstrument } from "@murphai/contracts";
 import type { BrowserVaultEntity } from "@murphai/query/browser-replica-client";
 import { assessmentInputs } from "./checkins";
 import { buildViews, emptyYou } from "./views";
@@ -37,6 +37,13 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
   const yogurt = sex === "female" ? ["yogurt_frequency"] : [];
   const fried = sex === "female" ? ["fried_chicken", "fried_seafood"] : [];
   for (const [age, expected] of [
+    [25, {
+      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
+      food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
+      sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness"],
+      people: ["visits_household", "loneliness", "weekly_group_activity"],
+      smoking, body: ["widespread_pain"],
+    }],
     [45, {
       moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
@@ -57,12 +64,48 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
   }
 });
 
-it.each([["female", 28], ["male", 27]] as const)("serves %s members the full young-adult quiz at 25", (sex, count) => {
-  const detail = buildViews(input(25, sex)).lifestyle!;
-  expect(detail.total).toBe(count);
-  const keys = detail.parts.flatMap(part => part.questions.map(q => q.key));
-  expect(keys).toContain("usual_pace");
-  for (const key of ["living_alone", "habitual_nap", "volunteer_hours"]) expect(keys).not.toContain(key);
+it("holds living alone until the birth year establishes age 40", () => {
+  const sample = input(40, "male", [assessment({ key: "living_alone", value: "Yes" }, 1)]);
+  sample.asOf = "2032-07-02";
+  const views = (birth_year: number) => {
+    sample.evidence.profile = adapt({ birth_year, sex: "male" }).profile;
+    return buildViews(sample);
+  };
+  const keys = (view: ReturnType<typeof views>) => view.lifestyle!.parts.flatMap(p => p.questions.map(q => q.key));
+  const boundary = views(1992);
+  expect(keys(boundary)).not.toContain("living_alone");
+  expect(keys(boundary)).toContain("usual_pace");
+  expect(boundary.you.factors.map(f => f.key)).not.toContain("living_alone");
+  const eligible = views(1991);
+  expect(keys(eligible)).toContain("living_alone");
+  expect(eligible.you.factors.map(f => f.key)).toContain("living_alone");
+});
+
+it("uses direct quantities for stairs, yogurt and nuts while preserving their choices", () => {
+  const quiz = buildViews(input(25, "female")).lifestyle!.parts.flatMap(p => p.questions);
+  for (const [key, quantity] of [
+    ["home_stairs", "flights of ten steps"], ["yogurt_frequency", "(245 g)"], ["nut_frequency", "(28 g)"],
+  ] as const) {
+    const question = quiz.find(q => q.key === key)!;
+    expect(question.text).toContain(quantity);
+    expect(question.options).toEqual(Object.keys(habitQuestionsV1[key].options).map(value => ({ value, label: value })));
+  }
+});
+
+it("asks daily for a replacement quit date only while former smoking is current", () => {
+  const records = [
+    assessment({ key: "smoking", value: "former" }, 50),
+    assessment({ key: "quitDate", value: offset(asOf, -55) }, 44),
+    assessment({ key: "smoking", value: "current" }, 28),
+    assessment({ key: "smoking", value: "former" }, 7),
+  ];
+  const daily = (answers: BrowserVaultEntity[]) => buildViews(input(48, "male", answers)).you.questions.map(q => q.key);
+  expect(daily(records)).toEqual(["quitDate"]);
+  const replacement = { key: "quitDate", value: offset(asOf, -8) } as const;
+  expect(daily([...records, assessment(replacement)])).toEqual([]);
+  expect(daily([...records, assessment(replacement, 1)])).not.toContain("quitDate");
+  expect(daily([assessment({ key: "smoking", value: "former" }, 3650)])).toEqual(["quitDate"]);
+  expect(daily([assessment({ key: "smoking", value: "former" }, 3651)])).toEqual(["smoking"]);
 });
 
 it.each([

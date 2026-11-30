@@ -19,7 +19,7 @@ import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
 import { combineAgeEffect } from "../src/lib/health-you/checkins";
-import { nextQuestion } from "../src/lib/health-you/questions";
+import { dailyQuestions } from "../src/lib/health-you/questions";
 import { youLabel } from "../src/lib/health-you/labels";
 import { model, offset, YEAR } from "../src/lib/health-you/engine/model";
 
@@ -94,10 +94,34 @@ function addPulse(r: BrowserVaultReplica) {
   );
   return r;
 }
-function read(r: BrowserVaultReplica) {
+function putAnswer(r: BrowserVaultReplica, key: string, value: string | number, date: string, hour = 12) {
+  r.entities.push({
+    id: "fixture-" + r.entities.length,
+    family: "assessment",
+    kind: "assessment",
+    recordClass: "ledger",
+    date,
+    occurredAt: date + "T" + hour + ":00:00Z",
+    links: [],
+    tags: [],
+    lookupIds: [],
+    status: null,
+    bodyPreview: null,
+    experimentSlug: null,
+    stream: null,
+    title: null,
+    attributes: {
+      checkIn: {
+        date,
+        response: { instrumentVersion: 1, instrument: "you-answer", answer: { key, value } },
+      },
+    },
+  });
+}
+function read(r: BrowserVaultReplica, at = clock) {
   return projectYouInputs(
     createBrowserVaultQueryClient(structuredClone(r)),
-    clock,
+    at,
     new Date("2030-01-01T00:00:00Z"),
   );
 }
@@ -638,51 +662,27 @@ describe("canonical check-in and sleep timing projections", () => {
   it("replays corrections at their reporting day and remembers even an old or unsure answer", () => {
     const r = addPulse(replica());
     Object.assign(r, { generation: 21, sleepTiming: [] });
-    const put = (key: string, value: string | number, date: string, hour: number) => {
-      r.entities.push({
-        id: "fixture-" + r.entities.length,
-        family: "assessment",
-        kind: "assessment",
-        recordClass: "ledger",
-        date,
-        occurredAt: date + "T" + hour + ":00:00Z",
-        links: [],
-        tags: [],
-        lookupIds: [],
-        status: null,
-        bodyPreview: null,
-        experimentSlug: null,
-        stream: null,
-        title: null,
-        attributes: {
-          checkIn: {
-            date,
-            response: { instrumentVersion: 1, instrument: "you-answer", answer: { key, value } },
-          },
-        },
-      });
-    };
     r.demographics = { ...r.demographics!, biologicalSex: "female" };
     expect(buildViews(read(r)).you).toMatchObject({ state: "ready", questions: [{ key: "ageEligibility" }] });
     for (const status of ["pregnant", "postpartum"]) {
-      put("ageEligibility", status, offset(today, -2), 12);
+      putAnswer(r, "ageEligibility", status, offset(today, -2), 12);
       expect(buildViews(read(structuredClone(r))).you).toMatchObject({ state: "paused" });
-      put("ageEligibility", "neither", offset(today, -1), 13);
+      putAnswer(r, "ageEligibility", "neither", offset(today, -1), 13);
       expect(buildViews(read(r)).you.state).toBe("ready");
       r.entities = [];
     }
     r.demographics = { ...r.demographics!, biologicalSex: "male" };
     const yesterday = offset(today, -1);
     expect(buildViews(read(structuredClone(r))).you.questions[0]?.key).toBe("smoking");
-    put("smoking", "former", offset(today, -400), 12);
+    putAnswer(r, "smoking", "former", offset(today, -400), 12);
     expect(buildViews(read(structuredClone(r))).you.questions[0]?.key).toBe("quitDate");
-    put("quitDate", "2020-01-01", yesterday, 12);
-    put("diabetes", "yes", yesterday, 12);
-    put("seriousDisease", "no", yesterday, 12);
-    put("selfRatedHealth", "veryGood", yesterday, 12);
-    put("alcoholDrinksPerWeek", 3.5, yesterday, 12);
-    put("diabetes", "no", today, 13);
-    put("diabetes", "unsure", today, 14);
+    putAnswer(r, "quitDate", "2020-01-01", yesterday, 12);
+    putAnswer(r, "diabetes", "yes", yesterday, 12);
+    putAnswer(r, "seriousDisease", "no", yesterday, 12);
+    putAnswer(r, "selfRatedHealth", "veryGood", yesterday, 12);
+    putAnswer(r, "alcoholDrinksPerWeek", 3.5, yesterday, 12);
+    putAnswer(r, "diabetes", "no", today, 13);
+    putAnswer(r, "diabetes", "unsure", today, 14);
     const input = read(r);
     expect(score(input.evidence, yesterday)?.rows).toMatchObject({
       diabetes: { value: 1 },
@@ -691,10 +691,10 @@ describe("canonical check-in and sleep timing projections", () => {
       alcohol: { value: 7 },
     });
     expect(score(input.evidence, today)?.rows.diabetes).toBeUndefined();
-    expect(nextQuestion(input, {})).toEqual([]);
+    expect(dailyQuestions(input, {}).questions).toEqual([]);
     Object.assign(r, { generation: 22 });
-    put("coffee_cups", "Three", yesterday, 12);
-    put("coffee_cups", "I'm not sure", today, 13);
+    putAnswer(r, "coffee_cups", "Three", yesterday, 12);
+    putAnswer(r, "coffee_cups", "I'm not sure", today, 13);
     const correctedHabit = read(r).evidence;
     expect(score(correctedHabit, yesterday)?.rows.coffee_cups?.value).toBe(3);
     expect(score(correctedHabit, today)?.rows.coffee_cups).toBeUndefined();
@@ -1029,29 +1029,56 @@ describe("private age views", () => {
     });
     expect(views.you.age).toBeUndefined();
   });
+  it("withholds daily habits and their factors when the birth year straddles 20", () => {
+    const r = replica();
+    Object.assign(r, { generation: 22, sleepTiming: [] });
+    r.demographics = { ...r.demographics!, birthYear: 2012 };
+    const at = new Date("2032-09-14T17:00:00Z");
+    const yesterday = "2032-09-13";
+    putAnswer(r, "swim_participation", "Yes", yesterday);
+    putAnswer(r, "smoking", "never", yesterday);
+    putAnswer(r, "diabetes", "no", yesterday);
+    putAnswer(r, "seriousDisease", "no", yesterday);
+    putAnswer(r, "selfRatedHealth", "good", yesterday);
+    const typed = buildViews(read(r, at));
+    expect(typed.you.questions.map(q => q.key)).toEqual(["alcoholDrinksPerWeek"]);
+    expect(typed.optionQuestions).toEqual([]);
+    putAnswer(r, "alcoholDrinksPerWeek", 2, yesterday);
+    const boundary = buildViews(read(r, at));
+    expect(boundary.you.building?.text).toContain("date of birth");
+    expect(boundary.lifestyle).toBeNull();
+    expect(boundary.you.questions).toEqual([]);
+    expect(boundary.you.factors.map(f => f.key)).not.toContain("swim_participation");
+    expect(boundary.you.factors.map(f => f.key)).toContain("smoking");
+
+    r.demographics.birthYear = 2011;
+    const eligible = buildViews(read(r, at));
+    expect(eligible.you.questions.map(q => q.key)).toEqual(["usual_pace"]);
+    expect(eligible.you.factors.map(f => f.key)).toContain("swim_participation");
+  });
   it("offers the first eligible habit, respects skips and retains the earlier replica contract", () => {
     const input = read(replica());
     input.hasAnswerProjection = false;
     input.evidence.profile = { age: 25, sex: "male" };
-    expect(nextQuestion(input, {})).toEqual([]);
+    expect(dailyQuestions(input, {}).questions).toEqual([]);
     input.hasHabitQuestions = true;
-    expect(nextQuestion(input, {}).map(q => q.key)).toEqual(["usual_pace"]);
+    expect(dailyQuestions(input, {}).questions.map(q => q.key)).toEqual(["usual_pace"]);
     input.evidence.checkins = [{ date: offset(today, -1), answerKey: "usual_pace" }];
-    expect(nextQuestion(input, {}).map(q => q.key)).toEqual(["coffee_cups"]);
+    expect(dailyQuestions(input, {}).questions.map(q => q.key)).toEqual(["coffee_cups"]);
     input.evidence.checkins.push({ date: today, reported_at: today, answerKey: "coffee_cups" });
-    expect(nextQuestion(input, {})).toEqual([]);
+    expect(dailyQuestions(input, {}).questions).toEqual([]);
   });
   it("offers daily prompts within their scoring age and sex windows", () => {
     const input = read(replica());
     input.hasAnswerProjection = false;
     input.hasHabitQuestions = true;
-    input.evidence.profile = { ...input.evidence.profile, birth_date: undefined, age: 59 };
+    input.evidence.profile = { age: 59 };
     const offered = (sex: string) => {
       input.evidence.profile = { ...input.evidence.profile, sex };
       input.evidence.checkins = [];
       const keys = new Set<string>();
       for (let i = 0; i < 35; i++) {
-        const question = nextQuestion(input, {})[0];
+        const question = dailyQuestions(input, {}).questions[0];
         if (!question) return keys;
         expect(keys.has(question.key)).toBe(false);
         keys.add(question.key);
