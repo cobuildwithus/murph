@@ -22,7 +22,7 @@ import {
   type ClinicalProviderSourceSystem,
   type OwnedDirectoryPolicy,
 } from "./provider-directory-artifact";
-import { cleanPlaceText, cleanProviderName, cleanStateCode, cleanStreetLines, directoryDisplayKey } from "./provider-display";
+import { cleanPlaceText, cleanProviderName, cleanStateCode, cleanStreetLines } from "./provider-display";
 
 export {
   CLINICAL_PROVIDER_DIRECTORY_SCHEMA,
@@ -139,12 +139,10 @@ export function searchClinicalProviderDirectorySnapshot(
   const results: ClinicalProviderSearchResult[] = [];
   const byBase = new Map<string, ClinicalProviderSearchResult>();
   const tieRank = input.tieRank ?? facilityCountRank;
-  // A grouped search drops duplicate rows after choosing each portal's brand, so it gathers spares first.
-  const gather = MAX_PROVIDER_RESULTS * (input.grouped ? 2 : 1);
   for (const [score, tierEntries] of scoreTiers(entries, { city, query, state })) {
     // Distance orders brands within a relevance tier. After the results fill,
     // only a returned portal's later siblings still need it, for portal selection.
-    const settled = results.length === gather;
+    const settled = results.length === MAX_PROVIDER_RESULTS;
     const tier = tierEntries.map(entry => {
       const needed = origin && (!hasText || score > 0)
         && (!settled || (portalSiblingsMatter && byBase.has(entry.fhirBaseUrl)));
@@ -161,36 +159,18 @@ export function searchClinicalProviderDirectorySnapshot(
       const result = toResult(entry, ranked, input);
       results.push(result);
       byBase.set(entry.fhirBaseUrl, result);
-      if (results.length === gather) break;
+      if (results.length === MAX_PROVIDER_RESULTS) break;
     }
   }
   if (input.grouped) {
     if (input.accessRank) selectPortalBrands(scored, byBase, input.accessRank);
     addSharedPlaces(entries, byBase);
   }
-  return { directoryVersion: directory.version, providers: shownRows(results, input.grouped) };
-}
-
-function shownRows(results: readonly ClinicalProviderSearchResult[], grouped?: boolean) {
-  const readable = results.map(readableNames);
-  return (grouped ? distinctRows(readable) : readable).slice(0, MAX_PROVIDER_RESULTS);
+  return { directoryVersion: directory.version, providers: results.map(readableNames) };
 }
 
 function facilityCountRank(entry: ClinicalProviderDirectoryEntry): NearbyRank {
   return [0, entry.facilities.length];
-}
-
-// Two Epic or Oracle portals can publish one brand at one address; a grouped search shows the first.
-// athenahealth practices are compared in their own search, which knows each portal's brand.
-function distinctRows(results: readonly ClinicalProviderSearchResult[]) {
-  const seen = new Set<string>();
-  return results.filter(({ brandName, matchedFacility: place, sourceSystem }) => {
-    if (sourceSystem === "athena-fhir" || !place?.street?.length) return true;
-    const key = directoryDisplayKey(sourceSystem, brandName, place.street.join(" "), place.city, place.state);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
 }
 
 // Cleanup can add a separator or split a line, so every field is held to the length readers accept.

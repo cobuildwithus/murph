@@ -135,6 +135,13 @@ describe("context.dev budget and failures", () => {
     expect(api.spent).toBe(10);
   });
 
+  it("waits for a call in flight that turns out free before calling the budget spent", async () => {
+    const { api, fetchImpl } = client(10, () => new Promise(resolve => setTimeout(() => resolve(answer(400)), 20)));
+    const calls = await Promise.allSettled(["a", "b"].map(name => api.call("POST", "/brand/retrieve", 10, { name })));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(calls.every(call => call.status === "fulfilled")).toBe(true);
+  });
+
   it("caches a definitive miss but leaves a timeout or a bad key to retry", async () => {
     const miss = client(100, async () => answer(400));
     await expect(miss.api.call("POST", "/brand/retrieve", 10, { name: "x" })).resolves.toMatchObject({ status: 400 });

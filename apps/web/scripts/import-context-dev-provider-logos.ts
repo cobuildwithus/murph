@@ -201,6 +201,7 @@ export class ContextDev {
   remaining = Infinity;
   // Credits held by calls still in flight, so concurrent lookups cannot overrun the cap together.
   private held = 0;
+  private inFlight = new Set<Promise<unknown>>();
   constructor(private key: string, private cacheDir: string, private maxCredits: number, private reserve: number,
     private fetchImpl: typeof fetch = fetch) {}
 
@@ -212,13 +213,20 @@ export class ContextDev {
   async call(method: "GET" | "POST", route: string, credits: number, body?: object): Promise<{ status: number; body: Record<string, unknown> }> {
     const cacheFile = path.join(this.cacheDir, createHash("sha256").update(`${method} ${route} ${JSON.stringify(body ?? null)}`).digest("hex").slice(0, 32) + ".json");
     const cached = await readJson<{ status: number; body: Record<string, unknown> } | null>(cacheFile, null).catch(() => null);
-    if (cached) return cached;
-    if (!this.canSpend(credits)) throw new Error("credit-cap");
+    if (cached && DEFINITIVE.has(cached.status)) return cached;
+    // A call in flight may turn out free, so wait for it before deciding the budget is spent.
+    while (!this.canSpend(credits)) {
+      if (!this.inFlight.size) throw new Error("credit-cap");
+      await Promise.race(this.inFlight).catch(() => undefined);
+    }
     this.held += credits;
+    const request = this.send(method, route, cacheFile, body);
+    this.inFlight.add(request);
     try {
-      return await this.send(method, route, cacheFile, body);
+      return await request;
     } finally {
       this.held -= credits;
+      this.inFlight.delete(request);
     }
   }
 

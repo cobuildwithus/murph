@@ -148,11 +148,12 @@ export function directoryDisplayKey(...parts: readonly (string | null | undefine
 const PLACE_WORDS = new Set(["campus", "central", "downtown", "east", "location", "main", "midtown", "north", "office",
   "offices", "satellite", "site", "south", "test", "testing", "uptown", "west"]);
 // A department or a service a practice lists on its own, such as "Cardiology" or "Billing".
-const DEPARTMENT_WORDS = new Set(["admin", "administration", "billing", "business", "cardiology", "clinic", "closed",
-  "dental", "dermatology", "endocrinology", "gastroenterology", "imaging", "infusion", "inpatient", "lab", "laboratory",
-  "neurology", "obgyn", "oncology", "orthopaedics", "orthopedics", "outpatient", "pediatric", "pediatrics", "podiatry",
-  "psychiatry", "radiology", "rehab", "research", "surgery", "telehealth", "telemedicine", "therapy", "ultrasound",
-  "urology", "virtual"]);
+const DEPARTMENT_WORDS = new Set(["admin", "administration", "asc", "billing", "business", "cardiology", "clinic",
+  "closed", "dental", "dermatology", "emergency", "endocrinology", "gastroenterology", "health", "home", "hospice",
+  "hospital", "imaging", "infusion", "inpatient", "lab", "laboratory", "medical", "neurology", "nursing", "obgyn",
+  "oncology", "orthopaedics", "orthopedics", "outpatient", "pediatric", "pediatrics", "podiatry", "psychiatry",
+  "radiology", "rehab", "research", "surgery", "telehealth", "telemedicine", "therapy", "ultrasound", "urology",
+  "virtual"]);
 
 /**
  * A department label that says nothing about whose practice it is: office
@@ -161,10 +162,15 @@ const DEPARTMENT_WORDS = new Set(["admin", "administration", "billing", "busines
  * single word, may be a practice's own brand and stays.
  */
 export function isBarePlaceName(name: string, cities: readonly (string | null | undefined)[] = []): boolean {
-  const rest = directoryDisplayKey(name).split(" ").filter(word => word && !PLACE_WORDS.has(word));
+  const words = directoryDisplayKey(name).split(" ").filter(Boolean);
+  const rest = words.filter(word => !PLACE_WORDS.has(word));
   if (!rest.length || rest.length === 1 && DEPARTMENT_WORDS.has(rest[0]!)) return true;
-  const key = rest.join(" ");
-  return cities.some(city => city && directoryDisplayKey(city) === key);
+  // A city's own words stay: "North Cove Office" names the city North Cove.
+  return cities.some(city => {
+    const key = directoryDisplayKey(city);
+    const own = new Set(key.split(" "));
+    return Boolean(key) && words.filter(word => own.has(word) || !PLACE_WORDS.has(word)).join(" ") === key;
+  });
 }
 
 // Places of service a practice lists, such as the hospital its doctors visit.

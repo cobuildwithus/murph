@@ -58,6 +58,8 @@ describe("provider display cleanup", () => {
     expect(isBarePlaceName("North Cardiology")).toBe(true);
     // A city counts only when the practice lists it; another single word may be the practice's own brand.
     expect(isBarePlaceName("Riverside Office", ["RIVERSIDE"])).toBe(true);
+    expect(isBarePlaceName("North Cove Office", ["North Cove"])).toBe(true);
+    expect(isBarePlaceName("Hospital")).toBe(true);
     expect(isBarePlaceName("Riverside")).toBe(false);
     expect(isBarePlaceName("Zenwell")).toBe(false);
     expect(isBarePlaceName("Riverside Clinic", ["Riverside"])).toBe(false);

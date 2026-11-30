@@ -498,20 +498,19 @@ describe("public facility proximity", () => {
     expect(providers.some(row => ["third", "unplaced"].includes(row.id))).toBe(false);
   });
 
-  it("puts a logo, then more locations, first among places the same whole miles away and shows one practice at one address once", () => {
+  it("puts a logo, then more locations, first among places the same whole miles away", () => {
     const at = (name: string, street: string, lat = 33.8) => ({ ...facility(name, [lat, -84.4]), street: [street] });
     const entries = [
       entry("alpha", [at("Alpha", "1 Reed Way")]),
       entry("bravo", [at("Bravo", "2 Reed Way", 33.805), at("Bravo", "3 Reed Way", 33.805)]),
       entry("charlie", [at("Charlie", "4 Reed Way", 33.805)]),
-      { ...entry("charlie-copy", [at("CHARLIE", "4 REED WAY")]), brandName: "CHARLIE" },
       entry("delta", [at("Delta", "5 Reed Way", 33.83)]),
     ];
     const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries }, {
       near: { lat: 33.8, lon: -84.4 }, grouped: true, includeDistance: true,
       tieRank: candidate => [candidate.id === "charlie" ? 1 : 0, candidate.facilities.length],
     });
-    // Alpha is nearest, but every place here rounds to 0 miles except Delta. The copy of Charlie is dropped.
+    // Alpha is nearest, but every place here rounds to 0 miles except Delta.
     expect(providers.map(row => row.id)).toEqual(["charlie", "bravo", "alpha", "delta"]);
     expect(providers.map(row => row.matchedFacility?.approximateDistanceMiles)).toEqual([0, 0, 0, 2]);
   });
@@ -529,14 +528,13 @@ describe("public facility proximity", () => {
     expect(labels).toEqual(["12 Elm St, Pond, GA"]);
   });
 
-  it("chooses each portal's brand before dropping a duplicate row", () => {
+  it("keeps two endpoints that publish one brand at one address: either may hold the member's records", () => {
     const at = (name: string) => ({ ...facility(name, [33.8, -84.4]), street: ["4 Reed Way"] });
     const named = (id: string, name: string, base: string) => ({ ...entry(id, [at(name)], base), brandName: name });
     const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [
-      named("charlie-x", "Charlie", "x"), named("zulu-x", "Zulu", "x"), named("charlie-y", "Charlie", "y"),
-    ] }, { near: { lat: 33.8, lon: -84.4 }, grouped: true, accessRank: candidate => candidate.id === "zulu-x" ? 1 : 0 });
-    // Portal x connects through Zulu, so Charlie on portal y is no longer a copy of it.
-    expect(providers.map(row => row.id)).toEqual(["zulu-x", "charlie-y"]);
+      named("charlie-x", "Charlie", "x"), named("charlie-y", "Charlie", "y"),
+    ] }, { near: { lat: 33.8, lon: -84.4 }, grouped: true });
+    expect(providers.map(row => [row.id, row.brandName])).toEqual([["charlie-x", "Charlie"], ["charlie-y", "Charlie"]]);
   });
 
   it("keeps cleaned names and addresses within the lengths the app and web pages accept", () => {

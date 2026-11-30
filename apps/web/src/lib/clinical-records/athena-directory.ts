@@ -7,7 +7,7 @@ import { milesBetween, type DirectoryPoint, type LocationCell, type PostalCentro
 import { compareNearby, searchSelectors, type NearbyRank } from "./provider-directory";
 import type { AthenaProviderDirectoryEntry } from "./provider-directory-artifact";
 import { clinicalLogoPath } from "./provider-logos";
-import { cleanPlaceText, cleanStateCode, cleanStreetLines, directoryDisplayKey, practiceDisplayNames } from "./provider-display";
+import { cleanStreetLines, directoryDisplayKey, practiceDisplayNames } from "./provider-display";
 
 let rows: AthenaDirectoryRow[] | undefined;
 let byId: Map<string, AthenaDirectoryRow> | undefined;
@@ -23,19 +23,14 @@ export function athenaDirectoryVersion() {
 const unlocatedSite: AthenaSite = ["", "", "", []];
 // Names are the display names; the published spelling stays an alias, so a
 // search for it still finds the practice. Addresses keep their published text,
-// which both search passes match, and are cleaned only for display. A site
-// published twice in different spellings is kept once.
+// which both search passes match, and are cleaned only for display.
 function toEntry(
   base: string, organizations: Organization[], names: readonly string[], centroid?: PostalCentroidLookup, brandName = names[0]!,
 ): AthenaProviderDirectoryEntry {
-  const seen = new Set<string>();
-  const facilities = organizations.flatMap(([, sites], index) => (sites.length ? sites : [unlocatedSite]).flatMap(([city, state, postalCode, street]) => {
-    const key = directoryDisplayKey(names[index], cleanStreetLines(street).join(" "), cleanPlaceText(city), cleanStateCode(state), postalCode);
-    if (seen.has(key)) return [];
-    seen.add(key);
-    return [{ name: names[index]!, city: city || null, state: state || null, postalCode: postalCode || null, street,
-      coordinate: centroid?.(postalCode) ?? null }];
-  }));
+  const facilities = organizations.flatMap(([, sites], index) => (sites.length ? sites : [unlocatedSite]).map(([city, state, postalCode, street]) => ({
+    name: names[index]!, city: city || null, state: state || null, postalCode: postalCode || null, street,
+    coordinate: centroid?.(postalCode) ?? null,
+  })));
   return buildAthenaProviderEntry({
     fhirBaseUrl: base,
     brandName,
@@ -182,16 +177,18 @@ export function searchAthenaDirectoryCandidates(input: SearchInput): readonly At
     .map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
 }
 
-// Two portals under one brand can publish the same practice at the same sites. Keep the first and refill the window.
-// Different brands listing one place, such as a nursing home their doctors visit, stay apart: either may hold the records.
+// Two portals under one brand can publish the same practice at the same street addresses. Keep the first and refill
+// the window. Different brands listing one place, such as a nursing home their doctors visit, stay apart, and so do
+// practices without a street address: nothing shows they are the same.
 function distinctPractices(matches: readonly Match[], limit: number) {
   const seen = new Set<string>();
   const kept: Match[] = [];
   for (const match of matches) {
-    const sites = match.org.org[1].map(([city, state, zip, street]) => directoryDisplayKey(city, state, zip, cleanStreetLines(street).join(" ")));
-    const key = [portalOf(match.org).names[0], match.name, ...sites.sort()].join("|");
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const sites = match.org.org[1].filter(([, , , street]) => street.some(line => line.trim()))
+      .map(([city, state, zip, street]) => directoryDisplayKey(city, state, zip, cleanStreetLines(street).join(" ")));
+    const key = sites.length ? directoryDisplayKey(portalOf(match.org).names[0], match.name, ...sites.sort()) : null;
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
     kept.push(match);
     if (kept.length === limit) break;
   }
