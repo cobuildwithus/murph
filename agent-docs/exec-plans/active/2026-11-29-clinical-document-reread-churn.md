@@ -455,7 +455,7 @@ The planner checks the cache from what a source's manifest-bound bytes fix, befo
 - **An attachment ahead of the cursor.**
   - Its parent record gives the clinical date. Each parent page is parsed once per pass. An ineligible parent plans nothing, as before, so the check stops there.
   - The runner's per-invocation page count gives the pages, and each page's bytes key is checked.
-  - A count names the SHA-256 of the stored bytes and refuses other bytes. That is the storage receipt's digest when the download's images were omitted. The runner's count memo is keyed by it too, and keeps no failed count.
+  - A count names the SHA-256 of the stored bytes and refuses other bytes. That is the storage receipt's digest when the download's images were omitted. The runner's count memo is keyed by it too, and keeps a failed count only for the rest of its planning pass.
   - When every page is cached, the download is not read, hashed or text-extracted. That read takes the canonical write lock.
   - Any missing page falls back to attesting the attachment, which also finds windows under a shared text key.
   - The cursor's own attachment is always attested, since its page count and first page come from the job.
@@ -513,6 +513,12 @@ It returned two findings:
 | The count named the download's digest. A download whose images were omitted keeps other bytes under a storage receipt, so a valid long HTML document lost every window after its first. | Accepted. The attested path counts by the digest attestation checked. The check ahead of the cursor reads the receipt for the retained digest, through the same function the stored-document read uses. |
 | The runner kept a failed count for the whole invocation, so a repaired file stayed unplanned | Accepted. A failed count is dropped, so the next attempt counts again. |
 
+A third hunt confirmed all five fixes. It found no unit-selection difference across 128 synthetic structured-source cases and eight attachment-cache configurations. It returned one finding:
+
+| Finding | Outcome |
+|---|---|
+| Dropping every failed count made an unreadable PDF be counted again at each reference in a pass, and once more by each fallback. One case made 14 `pdfinfo` calls where HEAD made 1. Each call can take its 15-second timeout before ready units are dispatched. | Accepted. A failed count is kept for the rest of its planning pass, so the next pass still counts again. |
+
 ### Verification (Part 5)
 
 - `clinical-document-reread.test.ts`:
@@ -527,7 +533,7 @@ It returned two findings:
   - An uncountable attachment still leaves the cursor's page planned.
 - `clinical-page-reads.test.ts`: a page is read once per pass, and read again after a failed read.
 - `clinical-enrichment-document.test.ts`: bytes with another hash are refused, before any PDF tool runs.
-- `hosted-runtime-clinical-enrichment.test.ts`: the runner counts again after a failed count and keeps a successful one.
+- `hosted-runtime-clinical-enrichment.test.ts`: a failed count is reused within its pass and retried in the next, and a successful one is kept.
 - Each change was disabled in turn, and a test failed every time:
   - no structured check;
   - no document check;
@@ -543,7 +549,9 @@ It returned two findings:
   - no hash check in the count;
   - either count naming the download's digest;
   - the runner keeping failed counts;
-  - the runner keeping no counts.
+  - the runner keeping no counts;
+  - no failed-count memo within a pass;
+  - one counter shared by every pass.
 - Full plans of the vault copy, with 80 cache entries removed, are byte-identical before and after.
 - Suites:
   - The vault-usecases clinical suites (205 tests) and the assistant-runtime clinical suites (177) pass.

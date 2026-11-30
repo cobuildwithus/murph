@@ -275,22 +275,25 @@ describe("clinical document background runner", () => {
     }));
   });
 
-  it("counts a document's pages again after a failed count, keeping a successful one", async () => {
+  it("keeps a failed page count for its planning pass only, and a successful one for the invocation", async () => {
     const { input, state } = setup([]);
     const countPages = vi.fn<NonNullable<HostedClinicalEnrichmentInput["countPages"]>>()
       .mockRejectedValueOnce(new Error("Synthetic unreadable bytes.")).mockResolvedValue(3);
-    const counts: (number | "failed")[] = [];
+    // Each pass meets the same document twice, as the check ahead of a cursor and its fallback do.
+    const passes: (number | "failed")[][] = [];
     state.planClinicalExtractionUnits.mockImplementation(async (plan) => {
-      counts.push(await plan.countPages({ documentPath: unit.documentPath, mediaType: unit.source.mediaType, sha256: unit.source.sha256 }).catch(() => "failed" as const));
+      const count = () => plan.countPages({ documentPath: unit.documentPath, mediaType: unit.source.mediaType, sha256: unit.source.sha256 })
+        .catch(() => "failed" as const);
+      passes.push([await count(), await count()]);
       return [];
     });
     const runner = createHostedClinicalEnrichmentRunner({ ...input, countPages, onError: vi.fn() });
     for (const rounds of [1, 2, 3]) {
       runner.kick();
-      await vi.waitFor(() => expect(counts.length).toBeGreaterThanOrEqual(rounds));
+      await vi.waitFor(() => expect(passes.length).toBeGreaterThanOrEqual(rounds));
     }
-    expect(counts[0]).toBe("failed");
-    expect(counts.slice(1).every((count) => count === 3)).toBe(true);
+    expect(passes[0]).toEqual(["failed", "failed"]);
+    expect(passes.slice(1).every((pass) => pass.every((count) => count === 3))).toBe(true);
     expect(countPages).toHaveBeenCalledTimes(2);
   });
 
