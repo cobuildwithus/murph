@@ -56,7 +56,8 @@ export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows)
     // covers an unanswered core question, just as it does on the daily card.
     if (!rows.smoking || input.answers?.has("smoking")) eligible.push(coreLifestyleQuestions.smoking);
     if (!rows.alcohol || input.answers?.has("alcoholDrinksPerWeek")) eligible.push(coreLifestyleQuestions.alcoholDrinksPerWeek);
-    if (input.answers?.get("smoking")?.value === "former") eligible.push(coreLifestyleQuestions.quitDate);
+    const smoking = input.answers?.get("smoking");
+    if (smoking?.value === "former" && !smoking.expired) eligible.push(coreLifestyleQuestions.quitDate);
   }
   const byKey = new Map(eligible.map(q => [q.key, q]));
   const result: Detail = { years: 0, answered: 0, total: 0, toUpdate: 0, parts: [] };
@@ -66,7 +67,7 @@ export function lifestyleDetail(input: YouInputs, factors: Factor[], rows: Rows)
       if (!question) return [];
       const saved = input.answers?.get(key);
       const expired = saved?.expired ?? false;
-      const answer = saved && !expired ? {
+      const answer = saved && !expired && (key !== "quitDate" || saved.value === rows.smoking?.quit) ? {
         value: saved.value,
         label: question.options.find(o => o.value === saved.value)?.label ?? String(saved.value),
       } : null;

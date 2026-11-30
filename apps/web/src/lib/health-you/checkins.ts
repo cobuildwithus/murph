@@ -62,6 +62,13 @@ function answerExpiry(answer: Answer, date: string) {
     return offset(date, lookup(model.evidence.factors, answer.key)!.days + 1);
 }
 
+function publishedChoice(answer: Answer, date: string, asOf: string, expiry?: string) {
+  // The scorer windows these observations at each scoring date and can still use their history.
+  if (answer.key === "alcoholDrinksPerWeek") expiry = offset(date, model.policy.protocol.check_valid_days + 1);
+  if (answer.key === "smoking") expiry = offset(date, model.policy.protocol.checkin_days + 1);
+  return { value: answer.value, expired: !!expiry && expiry <= asOf };
+}
+
 /** The canonical projector exposes only the checked response at attributes.checkIn. */
 export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf: string, timeZone: string) {
   const checkins: Observation[] = [],
@@ -115,7 +122,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
   for (const { answer, date } of answers) {
     const replacement = latest.get(answer.key);
     const expiry = answerExpiry(answer, date);
-    if (!replacement) choices.set(answer.key, { value: answer.value, expired: !!expiry && expiry <= asOf });
+    if (!replacement) choices.set(answer.key, publishedChoice(answer, date, asOf, expiry));
     const until =
       replacement && expiry ? (replacement < expiry ? replacement : expiry) : (replacement ?? expiry);
     checkins.push({

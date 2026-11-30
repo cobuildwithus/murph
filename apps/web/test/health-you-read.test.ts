@@ -275,6 +275,33 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.publish).toHaveBeenCalledOnce();
     expect(mocks.extras).not.toHaveBeenCalled();
   });
+  it("keeps the quiz readable after the first habit answer with no measurements", async () => {
+    warm();
+    const baseline = { ...snapshot, evidence: { profile }, hasAnswerProjection: true, hasHabitQuestions: true };
+    const prior = buildViews(baseline);
+    mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views: prior })]);
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0 });
+
+    const next = { ...ref, dataVersion: "b".repeat(64) };
+    const key = "coffee_cups", value = "Three";
+    mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: next });
+    mocks.inputs.mockResolvedValue({
+      ...baseline, sourceRevision: next.dataVersion,
+      evidence: adapt({ profile, checkins: [{ date: asOf, form: "murph-habits-v1", topic: key, answer: value }] }),
+      answers: new Map([[key, { value, expired: false }]]),
+    });
+    mocks.publish.mockResolvedValue(["replacement"]);
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({
+      answered: 1, total: prior.lifestyle!.total, toUpdate: 0,
+      parts: expect.arrayContaining([expect.objectContaining({ key: "food", questions: expect.arrayContaining([
+        expect.objectContaining({ key, answer: { value, label: value } }),
+      ]) })]),
+    });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({
+      state: "building", building: { have: 1, need: 2 },
+      lifestyle: { answered: 1, total: prior.lifestyle!.total, toUpdate: 0 },
+    });
+  });
   it("returns the detail not-ready response when there are no eligible lifestyle questions", async () => {
     warm();
     await expect(readPrivateYou(auth, "lifestyle", signal)).rejects.toMatchObject({ httpStatus: 409, code: "HEALTH_YOU_NOT_READY" });

@@ -18,7 +18,9 @@ it("rounds halves away from zero and fills young slots with on-target zeros afte
     .toEqual([true, true, false, true, true, false]);
 });
 
-it("fills all three slots on either side after excluding quiz factors", () => {
-  expect(featured([-9, 8, 7, -6, 5, -4, 3, -2, 1, -1], [], [0, 1]))
-    .toEqual([false, false, true, true, true, true, true, true, false, false]);
+it("keeps the same featured rows when some or all factors come from Lifestyle", () => {
+  const years = [-9, 8, 7, -6, 5, -4, 3, -2];
+  for (const lifestyle of [[0, 1], years.map((_, i) => i)]) {
+    expect(featured(years, [], lifestyle)).toEqual([true, true, true, true, true, true, false, false]);
+  }
 });

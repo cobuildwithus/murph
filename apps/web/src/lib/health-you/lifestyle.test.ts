@@ -111,9 +111,55 @@ it("sums displayed tenths and picks each part's largest positive and negative qu
   const sum = (rows: typeof factors) => rows.reduce((n, f) => n + Math.round(10 * f.years), 0) / 10;
   expect(food.years).toBe(sum(foodRows));
   expect(result.you.lifestyle?.years).toBe(sum(factors));
-  expect(factors.every(f => f.featured === false)).toBe(true);
   expect(result.you.factors.find(f => f.key === "diabetes")).not.toHaveProperty("lifestyle");
   expect(result.you.factors.find(f => f.key === "rdw")).not.toHaveProperty("lifestyle");
+});
+
+it.each([
+  { answer: { key: "alcoholDrinksPerWeek", value: 13 }, factor: "alcohol", days: model.policy.protocol.check_valid_days },
+  { answer: { key: "smoking", value: "former" }, factor: "smoking", days: model.policy.protocol.checkin_days },
+] as const)("expires $factor on the first day the scorer drops its factor", ({ answer, factor, days }) => {
+  for (const daysAgo of [days, days + 1]) {
+    const { lifestyle, you } = buildViews(input(51, "male", [assessment(answer, daysAgo)]));
+    const expired = daysAgo > days;
+    const questions = lifestyle!.parts.flatMap(p => p.questions);
+    expect(you.factors.some(f => f.key === factor)).toBe(!expired);
+    expect(questions.find(q => q.key === answer.key)).toMatchObject({ expired, answer: expired ? null : { value: answer.value } });
+    expect(you.lifestyle).toMatchObject({ answered: expired ? 0 : 1, toUpdate: expired ? 1 : 0 });
+    if (factor === "smoking") expect(questions.some(q => q.key === "quitDate")).toBe(!expired);
+  }
+});
+
+it.each(["current", "never"] as const)("asks for a new quit date after an intervening %s smoking answer", status => {
+  const records = [
+    assessment({ key: "smoking", value: "former" }, 24),
+    assessment({ key: "quitDate", value: offset(asOf, -31) }, 23),
+    assessment({ key: "smoking", value: status }, 12),
+    assessment({ key: "smoking", value: "former" }, 4),
+  ];
+  const read = () => buildViews(input(48, "female", records)).lifestyle!;
+  const quitQuestion = (detail: ReturnType<typeof read>) => detail.parts.flatMap(p => p.questions).find(q => q.key === "quitDate");
+  const before = read();
+  expect(quitQuestion(before)).toMatchObject({ answer: null, expired: false });
+  expect(before).toMatchObject({ answered: 1, toUpdate: 0 });
+  const value = offset(asOf, -5);
+  records.push(assessment({ key: "quitDate", value }));
+  const after = read();
+  expect(quitQuestion(after)?.answer).toEqual({ value, label: value });
+  expect(after.answered).toBe(2);
+});
+
+it.each([
+  ["birth", "1946-07-01"],
+  ["reporting", offset(asOf, -1)],
+])("leaves a quit date unanswered when it falls outside the scorer's %s boundary", (_, value) => {
+  const { lifestyle } = buildViews(input(48, "female", [
+    assessment({ key: "smoking", value: "former" }, 6),
+    assessment({ key: "quitDate", value }, 3),
+  ]));
+  expect(lifestyle!.parts.flatMap(p => p.questions).find(q => q.key === "quitDate"))
+    .toMatchObject({ answer: null, expired: false });
+  expect(lifestyle).toMatchObject({ answered: 1, toUpdate: 0 });
 });
 
 it("keeps alcohol supplied by Food Week outside Lifestyle even with an old weekly drinks answer", () => {
@@ -125,16 +171,23 @@ it("keeps alcohol supplied by Food Week outside Lifestyle even with an old weekl
   const views = buildViews(sample);
   expect(views.you.factors.map(f => f.key)).toContain("alcohol");
   expect(views.you.factors.find(f => f.key === "alcohol")).not.toHaveProperty("lifestyle");
-  expect(views.you.lifestyle).toMatchObject({ years: 0, answered: 1 });
-  expect(views.lifestyle!.parts.flatMap(p => p.questions).find(q => q.key === "alcoholDrinksPerWeek")?.answer)
-    .toEqual({ value: 9, label: "9" });
+  expect(views.you.lifestyle).toMatchObject({ years: 0, answered: 0, toUpdate: 1 });
+  expect(views.lifestyle!.parts.flatMap(p => p.questions).find(q => q.key === "alcoholDrinksPerWeek"))
+    .toMatchObject({ answer: null, expired: true });
   const neverAnswered = input(52, "male");
   neverAnswered.evidence.food_weeks = sample.evidence.food_weeks;
   expect(buildViews(neverAnswered).lifestyle!.parts.flatMap(p => p.questions).map(q => q.key))
     .not.toContain("alcoholDrinksPerWeek");
 });
 
-it("withholds both lifestyle views for paused, withheld, and unsupported publications", () => {
+it("serves Lifestyle when a known age withholds the headline for extrapolation", () => {
+  const { you, lifestyle } = buildViews(input(80, "female"));
+  expect(you.state).toBe("building");
+  expect(you.lifestyle).toMatchObject({ answered: 0 });
+  expect(lifestyle?.total).toBe(you.lifestyle!.total);
+});
+
+it("withholds both lifestyle views for paused profiles, ambiguous birth years, and unsupported publications", () => {
   const withheld = input(80, "female");
   withheld.evidence.profile = { birth_year: 1952, birth_date: "1952-07-01", approximate_birth_date: true, sex: "female" };
   for (const sample of [input(17, "male"), withheld, { ...input(45, "male"), hasAnswerProjection: false, hasHabitQuestions: false }]) {

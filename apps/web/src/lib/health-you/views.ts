@@ -417,7 +417,6 @@ function viewFactors(input: YouInputs, current: Score | null) {
 export function featureFactors(factors: Omit<Factor, "featured">[]): Factor[] {
   let aging = 0, young = 0;
   return factors.map(factor => {
-    if (factor.lifestyle) return { ...factor, featured: false };
     const tenths = Math.sign(factor.years) * Math.round(Math.abs(factor.years) * 10);
     if (tenths > 0) return { ...factor, featured: ++aging <= 3 };
     if (tenths < 0 || factor.inTarget === true) return { ...factor, featured: ++young <= 3 };
@@ -476,7 +475,7 @@ export function buildViews(input: YouInputs): Bundle {
     age = ageHistory(input, current, you.age);
   }
   if (current && supportedWeek(input, current)) week = weekView(input, current, you);
-  const lifestyle = !pause && !withheld(input, asOf, current) ? lifestyleDetail(input, factors, rows) : null;
+  const lifestyle = !pause && !ambiguousBirthYear(input, asOf) ? lifestyleDetail(input, factors, rows) : null;
   if (lifestyle) {
     const { years, answered, total, toUpdate } = lifestyle;
     you.lifestyle = { years, answered, total, toUpdate };

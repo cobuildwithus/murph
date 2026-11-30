@@ -30,9 +30,9 @@ Board 6's easier answers change the closed vocabulary, so they start in the rese
 
 - **Quiz view.** Add `lifestyle` to the health bundle. An expired answer shows as unanswered, and the card offers to update those answers. It holds the six parts in quiz order (Moving, Food and drink, Sleep, People, Smoking and drinks, Body). Each part lists every question the member is eligible for with its options and current answer, the part's total years, and its biggest keeping-young and aging factors. A member who answers nothing sees the same list. The existing one-a-day card keeps using `nextQuestion`.
 - **Several answers a day.** The quiz saves through the existing `saveAnswer`. The one-a-day limit stays in `nextQuestion` only, so the quiz is not blocked by it.
-- **One Lifestyle number on Health.** Factors that come from quiz answers (the habit keys plus smoking, quit date, drinks and passive smoke) are summed into `lifestyle.years`. They are removed from the aging and keeping-young lists, so the featured three only show measured factors. Health history answers (self-rated health, disease, diabetes) are not part of Lifestyle.
+- **One Lifestyle number on Health.** Factors from quiz answers carry `lifestyle: true` and contribute to `lifestyle.years`. A confirmed quit date refines the smoking factor. The new app selects up to three factors per side from those outside Lifestyle. Health history answers (self-rated health, disease, diabetes) stay in their existing groups.
 - **habitOrder.** Add the four never-asked keys.
-- Deploy is additive: old app builds ignore `lifestyle` and keep the one-a-day card. One visible change reaches them: quiz answers leave the featured three on each side and stay under See all, which is the owner's ask (answers should not pile up as rows). No migration, no replica generation change.
+- Old app builds ignore the added Lifestyle fields and continue to show the same featured rows and one-a-day card. Deployment uses the existing database and replica generation.
 - Freshness: `saveAnswer` confirms mailbox admission, not publication, and there is no pending-answer overlay. A read straight after an answer can show the previous result. The quiz reads again with bounded backoff until its part's answers appear, and says the answers are still counting if the wait runs out.
 
 ### 3. iOS (Opus)
