@@ -32,7 +32,8 @@ import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
 
 const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
-export const YOU_SCHEMA_VERSION = 11;
+// 12: blood results carry the lab's flag and range (11 was the saved age weeks).
+export const YOU_SCHEMA_VERSION = 12;
 type ReadKind = "you" | "age" | "week" | "sleep" | "fitness" | "lifestyle" | "blood" | "marker";
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
