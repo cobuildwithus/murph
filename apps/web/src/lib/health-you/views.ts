@@ -9,7 +9,7 @@ import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { MODEL_VERSION, pauseReason, score } from "./engine";
 import { eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
-import type { LabBounds, MarkerInput, YouInputs } from "./evidence";
+import { labFlag, type LabBounds, type MarkerInput, type YouInputs } from "./evidence";
 
 const keys: Record<string, string> = {
   onset_sd: "bedtime",
@@ -272,10 +272,15 @@ function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const range = ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined;
   return { ...first, flag, range, ...(abnormal && { abnormal: true as const }) };
 }
-/** The lab's range, only beside a flag read on it: an unrated result draws no "In range" band. */
+/**
+ * The lab's range, only when the reading's flag agrees with where it sits on
+ * it: an unrated result, or one the lab flagged against its own range, draws
+ * no "In range" band to contradict it.
+ */
 function labRange(last: MarkerInput) {
   const { low, high } = last.range ?? {};
-  if (!last.flag || (low === undefined && high === undefined)) return null;
+  if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
+  if (low === undefined && high === undefined) return null;
   return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit) };
 }
 function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {

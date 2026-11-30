@@ -334,6 +334,8 @@ describe("dated private replica projections", () => {
     expect(markers.glucose.whatRaisesIt).toBeTruthy();
     expect(markers.apob.labRange).toEqual({ low: null, high: 90, unit: "mg/dL" });
     expect(markers.albumin.labRange).toBeNull();
+    // The lab's High inside its own range stands, with no band to contradict it.
+    expect(markers.creatinine).toMatchObject({ flag: "high", labRange: null });
     expect(markers.alt).toMatchObject({ flag: null, labRange: null });
     expect(JSON.stringify(blood) + JSON.stringify(markers)).not.toContain("synthetic");
     expect(markers.triglycerides.labRange).toEqual({ low: 0, high: 149, unit: "mg/dL" });
