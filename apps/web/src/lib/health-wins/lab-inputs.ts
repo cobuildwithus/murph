@@ -14,7 +14,7 @@ const units: Record<Analyte, string> = {
   hs_crp: "mg/L", insulin: "µIU/mL", a1c: "%", glucose: "mg/dL",
 };
 
-const quantity = String.raw`([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*([A-Za-zµμ%][\wµμ%/]*))?`;
+const quantity = String.raw`([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*([A-Za-zµμ%][\wµμ%/.^²³]*))?`;
 const textInterval = new RegExp(`^${quantity}\\s*-\\s*${quantity}$`);
 const textLimit = new RegExp(`^([<>]=?)\\s*${quantity}$`);
 

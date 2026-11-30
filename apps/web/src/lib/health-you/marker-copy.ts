@@ -91,7 +91,7 @@ const markers: Record<string, MarkerCopy> = {
     ...triglycerideMoves,
   ),
   apob: copy(
-    "ApoB counts the particles that carry cholesterol into artery walls. Each LDL particle has one, so it's a direct count of the ones that can build plaque.",
+    "ApoB is a protein on each particle that carries cholesterol into artery walls, one per particle, so its level tracks how many of those particles you have.",
     ...apobMoves,
   ),
   "lipoprotein-a": copy(

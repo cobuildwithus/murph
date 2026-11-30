@@ -9,7 +9,7 @@ import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { MODEL_VERSION, pauseReason, score } from "./engine";
 import { eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
-import type { MarkerInput, YouInputs } from "./evidence";
+import type { LabBounds, MarkerInput, YouInputs } from "./evidence";
 
 const keys: Record<string, string> = {
   onset_sd: "bedtime",
@@ -256,21 +256,26 @@ function markerText(last: MarkerInput) {
   return whatItIs ? { whatItIs } : {};
 }
 /**
- * One day's copies of a reading, as one: none when the values differ. A copy
- * that says nothing about the range defers to one that does, a copy with the
- * lab's range leads, and copies that disagree leave the reading unflagged.
+ * One day's copies of a reading, as one: none when the values differ. Copies
+ * that say nothing defer to those that do. One flag stands when every copy
+ * that flags agrees and none marked abnormal says normal; one range stands
+ * when every copy with a range has the same one. Otherwise neither.
  */
 function sameDay(matches: MarkerInput[]): MarkerInput | null {
-  const first = matches[0];
+  const [first] = matches;
   if (!matches.every((r) => r.value === first.value && r.unit === first.unit)) return null;
-  const verdict = (r: MarkerInput) => r.flag ?? (r.abnormal ? "abnormal" : null);
-  const told = matches.filter((r) => verdict(r) !== null || r.range);
-  const lead = told.find((r) => r.range) ?? told[0] ?? first;
-  return told.every((r) => verdict(r) === verdict(lead)) ? lead : { ...lead, flag: null, range: undefined, abnormal: true };
+  const flags = new Set(matches.flatMap((r) => (r.flag ? [r.flag] : [])));
+  const abnormal = matches.some((r) => r.abnormal);
+  const [flag = null] = flags.size === 1 && !(abnormal && flags.has("normal")) ? flags : [];
+  const ranged = matches.flatMap((r) => (r.range ? [r.range] : []));
+  const same = (a: LabBounds, b: LabBounds) => a.low === b.low && a.high === b.high && !a.exclusive === !b.exclusive;
+  const range = ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined;
+  return { ...first, flag, range, ...(abnormal && { abnormal: true as const }) };
 }
+/** The lab's range, only beside a flag read on it: an unrated result draws no "In range" band. */
 function labRange(last: MarkerInput) {
   const { low, high } = last.range ?? {};
-  if (low === undefined && high === undefined) return null;
+  if (!last.flag || (low === undefined && high === undefined)) return null;
   return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit) };
 }
 function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {

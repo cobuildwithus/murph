@@ -309,7 +309,10 @@ describe("dated private replica projections", () => {
         value: 31, normalizedValue: 31, referenceRange: { low: 3, high: 65, text: "synthetic range note" } },
       // A numeric limit its text calls strict, and the typed signs labs print.
       { ...row, ...same, id: "ldl", metricKey: "ldl-c", analyte: "LDL", value: 100, normalizedValue: 100,
-        referenceRange: { high: 100, text: "<100" } },
+        referenceRange: { high: 100, text: "<100 mg/dL" } },
+      { ...row, ...same, id: "egfr", metricKey: "egfr", analyte: "eGFR", unit: "mL/min/1.73m^2",
+        normalizedUnit: "mL/min/1.73m^2", value: 65, normalizedValue: 65,
+        referenceRange: { low: 65, text: ">65 mL/min/1.73m^2" } },
       { ...row, ...same, id: "hdl", metricKey: "hdl-c", analyte: "HDL", value: 38, normalizedValue: 38,
         referenceRange: { text: "≥40" } },
       { ...row, ...same, id: "tg", metricKey: "triglycerides", analyte: "Triglycerides", value: 120,
@@ -319,10 +322,10 @@ describe("dated private replica projections", () => {
     const flags = Object.fromEntries(blood.all.systems.flatMap((s) => s.markers.map((m) => [m.key, m.flag])));
     expect(flags).toEqual({
       glucose: "high", apob: "high", albumin: "normal", creatinine: "high", ast: null, alt: null, ggt: "normal",
-      "ldl-c": "high", "hdl-c": "low", triglycerides: "normal",
+      "ldl-c": "high", "hdl-c": "low", triglycerides: "normal", egfr: "low",
     });
-    expect(blood.all).toMatchObject({ inRange: 3, total: 10 });
-    expect(blood.worthALook.map((m) => m.key).sort()).toEqual(["apob", "creatinine", "glucose", "hdl-c", "ldl-c"]);
+    expect(blood.all).toMatchObject({ inRange: 3, total: 11 });
+    expect(blood.worthALook.map((m) => m.key).sort()).toEqual(["apob", "creatinine", "egfr", "glucose", "hdl-c", "ldl-c"]);
     expect(markers.glucose).toMatchObject({
       unit: "mg/dL",
       flag: "high",
@@ -356,13 +359,20 @@ describe("dated private replica projections", () => {
     }
     // The lab's abnormal never turns normal because a copy without it reads in range.
     const abnormal = { ...ranged, id: "ast-abnormal", drawId: "draw-c", flag: "abnormal" as const };
-    for (const rows of [[abnormal, ranged], [ranged, abnormal]]) {
+    // Unrated, it shows no range: an "In range" band would contradict the lab.
+    for (const rows of [[abnormal, ranged], [ranged, abnormal], [row, abnormal]]) {
       expect(marker(rows)).toMatchObject({ flag: null, labRange: null });
     }
-    expect(marker([row, abnormal])).toMatchObject({ flag: null, labRange: { low: 10, high: 40 } });
-    // Copies that disagree keep the reading, unflagged, so its factor still opens it.
+    // An abnormal copy that doesn't say which way takes a copy's high.
     const high = { ...row, id: "ast-high", drawId: "draw-d", flag: "high" as const };
+    expect(marker([abnormal, high])).toMatchObject({ flag: "high" });
+    // Copies that disagree keep the reading, unflagged, so its factor still opens it.
     expect(marker([ranged, high])).toMatchObject({ value: 30, flag: null, labRange: null });
+    // Ranges that disagree show none, whatever order they come in.
+    const wider = { ...ranged, id: "ast-wider", drawId: "draw-f", referenceRange: { low: 8, high: 45 } };
+    for (const rows of [[ranged, wider], [wider, ranged]]) {
+      expect(marker(rows)).toMatchObject({ flag: "normal", labRange: null });
+    }
     expect(marker([row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }])).toBeUndefined();
   });
   it("still reads a cached view from before markers carried their flag and range", () => {
