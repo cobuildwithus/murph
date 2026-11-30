@@ -171,6 +171,15 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.session).toHaveBeenCalledTimes(5);
     expect(mocks.extras).toHaveBeenCalledOnce();
   });
+  it("serves uncached You and age detail from the deployed generation 22 runtime", async () => {
+    mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: { ...ref, generation: 22 } });
+    mocks.inputs.mockResolvedValue(snapshot);
+    mocks.publish.mockResolvedValue(["sealed"]);
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready" });
+    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
+    expect(mocks.publish).toHaveBeenCalledTimes(2);
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
   it("recovers on retry after an owner read requests a missing, expired or older publication", async () => {
     warm();
     for (const pointer of [

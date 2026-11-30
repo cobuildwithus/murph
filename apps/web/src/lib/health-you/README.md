@@ -36,9 +36,11 @@ WHOOP scored workouts with all six durations supply fractional minutes per origi
 
 The eight clinical instruments (teeth rating, complete tooth loss, chair difficulty, hospitalization, distress, word recall, eyesight and coronary calcium), hearing, distance vision and untreated sleep apnea still lack the required typed observations. Bilateral maximal grip, verified step-test protocols and minute-level step wear windows need explicit source measurements. A questionnaire response about remaining natural teeth has its own protocol and factor.
 
+Current device connections supply no measured step wear. Junction's Stand Hours total carries no wear duration, hosted Oura activity omits non-wear duration, and direct Oura daily activity lacks a ring identifier. The private reader leaves step wear unknown on these paths.
+
 ### Publication order
 
-Deploy the compatible Web reader and action endpoint first. Then deploy the Cloudflare hosted runtime with the generation 22 replica producer, importer and canonical action consumer and publish a fresh replica. New habit prompts and submissions require generation 22. Existing generation 21 publications retain the existing question contract and omit session zones. No database migration is required.
+The generation 21 to 22 rollout (historical) deployed the compatible Web reader and action endpoint first, then the Cloudflare hosted runtime with the generation 22 replica producer, importer and canonical action consumer, and published a fresh replica. New habit prompts and submissions require generation 22. Existing generation 21 publications retain the existing question contract and omit session zones. No database migration is required.
 
 The age comparison for RDW, MCV, lymphocyte percentage, platelets and total blood hemoglobin skips explicit serum or plasma specimens. The lab browser retains the reported result. When an older eligible draw exists its reading supplies the age comparison. Specimen information on a published result comes from its parent test and can be absent on older replicas.
 
