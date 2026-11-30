@@ -91,11 +91,26 @@ export function createHostedClinicalEnrichmentRunner(
   // A result can land while the job's apply wake holds its claim; that wake
   // would otherwise sleep its retry delay. Deliver again once claims settle.
   const undelivered = new Set<string>();
-  const countPages = (document: { documentPath: string; mediaType: string }) => {
-    const key = `${document.mediaType}\n${document.documentPath}`;
-    const count = pageCounts.get(key) ?? (input.countPages ?? countClinicalEnrichmentDocumentPages)({ vaultRoot: input.vaultRoot, ...document });
-    pageCounts.set(key, count);
-    return count;
+  /**
+   * One planning pass's page counter. A count is kept for the invocation, but
+   * a failed one only for the rest of its pass: the next pass counts again,
+   * since the bytes may be repaired, without a pass paying for one broken
+   * document at every reference to it.
+   */
+  const passPageCounter = () => {
+    const failed = new Map<string, Promise<number>>();
+    return (document: { documentPath: string; mediaType: string; sha256: string }) => {
+      const key = `${document.mediaType}\n${document.documentPath}\n${document.sha256}`;
+      const known = failed.get(key) ?? pageCounts.get(key);
+      if (known) return known;
+      const count = (input.countPages ?? countClinicalEnrichmentDocumentPages)({ vaultRoot: input.vaultRoot, ...document });
+      pageCounts.set(key, count);
+      count.catch(() => {
+        failed.set(key, count);
+        if (pageCounts.get(key) === count) pageCounts.delete(key);
+      });
+      return count;
+    };
   };
   const controller = createHostedClinicalEnrichmentController<readonly ExtractionUnit[], HostedClinicalExtractionOutcome>({
     ...(input.slots ? { slots: input.slots } : {}),
@@ -103,7 +118,7 @@ export function createHostedClinicalEnrichmentRunner(
     plan: async (inFlight, limit) => {
       const busy = new Set([...inFlight].flatMap((key) => key.split("\n")));
       const units = await state.planClinicalExtractionUnits({
-        vaultRoot: input.vaultRoot, limit: limit * HOSTED_CLINICAL_PAGES_PER_CALL, now: new Date(now()), countPages,
+        vaultRoot: input.vaultRoot, limit: limit * HOSTED_CLINICAL_PAGES_PER_CALL, now: new Date(now()), countPages: passPageCounter(),
         exclude: (unit) => busy.has(unit.key) || (!unit.cursor && failedLookahead.has(unit.key)),
       });
       // Cache keys omit job and attachment, so one plan can repeat a page; its first occurrence owns it.

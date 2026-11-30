@@ -6,9 +6,20 @@ import path from "node:path";
 import { clinicalRawManifestSchema, externalRefForFhir, hashClinicalFhirPatientId, type ClinicalDocumentExtractionOutput } from "@murphai/clinical-records";
 import { applyHostedCanonicalWriteReceipt, importEventBatch, initializeVault, withHostedCanonicalWritePort, type HostedCanonicalWritePersistenceInput } from "@murphai/core";
 import { listCanonicalEntities } from "@murphai/query";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { minimizeClinicalDocumentImages } from "../src/clinical-document-storage.js";
 import { applyClinicalEnrichmentProposals, blockClinicalEnrichment, deferClinicalEnrichment, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
+
+// Counts integrity-checked reads of stored downloads.
+const storedReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock("../src/clinical-document-storage.ts", async (importOriginal) => {
+  const storage = await importOriginal<typeof import("../src/clinical-document-storage.ts")>();
+  return { ...storage, readClinicalStoredDocument: (input: Parameters<typeof storage.readClinicalStoredDocument>[0]) => {
+    storedReads.count++;
+    return storage.readClinicalStoredDocument(input);
+  } };
+});
 
 const roots: string[] = [];
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -20,21 +31,22 @@ const parentExternalRef = externalRefForFhir({ sourceSystem: "epic-fhir", fhirBa
 
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 
-async function fixture(twoDocuments = false, timezone = "UTC", clinicalDate?: string | (string | undefined)[], receiptRequired = false) {
+async function fixture(twoDocuments = false, timezone = "UTC", clinicalDate?: string | (string | undefined)[], receiptRequired = false, statuses: string[] = [],
+  document = { bytes: Buffer.from("%PDF-1.7 synthetic clinical evidence"), mediaType: "application/pdf" }) {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-clinical-enrichment-"));
   roots.push(vaultRoot);
   await initializeVault({ vaultRoot, createdAt: "2026-07-10T12:00:00.000Z", timezone });
-  const bytes = Buffer.from("%PDF-1.7 synthetic clinical evidence");
+  const { bytes, mediaType } = document;
   const sha256 = digest(bytes);
   const manifestPath = "raw/clinical/fhir/synthetic-connection/synthetic-batch/manifest.json";
   const rawRef = `${path.posix.dirname(manifestPath)}/attachments/${sha256}.bin`;
   const parentIds = twoDocuments ? ["synthetic-document", "synthetic-second-document"] : ["synthetic-document"];
   const parentPage = JSON.stringify({ resourceType: "Bundle", type: "searchset", entry: parentIds.map((id, index) => ({ resource: {
-    resourceType: "DocumentReference", id, status: "current", docStatus: "final",
+    resourceType: "DocumentReference", id, status: statuses[index] ?? "current", docStatus: "final",
     meta: { lastUpdated: "2026-07-10T12:00:00.000Z" },
     date: Array.isArray(clinicalDate) ? clinicalDate[index] : clinicalDate,
     subject: { reference: "Patient/synthetic-patient" },
-    content: [{ attachment: { contentType: "application/pdf", url: `Binary/${id}` } }],
+    content: [{ attachment: { contentType: mediaType, url: `Binary/${id}` } }],
   } })) });
   const parentPagePath = "documentreference/whole/DocumentReference/page-0001.json";
   const parentPageSha256 = digest(parentPage);
@@ -47,7 +59,7 @@ async function fixture(twoDocuments = false, timezone = "UTC", clinicalDate?: st
     retrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: "DocumentReference", coverage: "whole-family", queryFingerprint: "c".repeat(64) }],
     completedRetrievalSlices: [{ queryScopeId: "documentreference", sliceId: "whole" }],
     resourceFiles: [{ queryScopeId: "documentreference", sliceId: "whole", resourceType: "DocumentReference", relativePath: parentPagePath, count: parentIds.length, sha256: parentPageSha256 }],
-    documentAttachments: parentIds.map((resourceId) => ({ parentPageSha256, resourceType: "DocumentReference", resourceId, attachmentIndex: 0, status: "downloaded", relativePath: `attachments/${sha256}.bin`, mediaType: "application/pdf", sha256, byteLength: bytes.length })),
+    documentAttachments: parentIds.map((resourceId) => ({ parentPageSha256, resourceType: "DocumentReference", resourceId, attachmentIndex: 0, status: "downloaded", relativePath: `attachments/${sha256}.bin`, mediaType, sha256, byteLength: bytes.length })),
   });
   await mkdir(path.dirname(path.join(vaultRoot, rawRef)), { recursive: true });
   await writeFile(path.join(vaultRoot, rawRef), bytes);
@@ -514,6 +526,64 @@ describe("clinical extraction lookahead", () => {
     expect((await plan(input)).map((unit) => unit.page)).toEqual([1, 3]);
     expect((await plan(input, { exclude: (unit) => unit.cursor })).map((unit) => unit.page)).toEqual([3]);
     expect((await plan(input, { limit: 1 })).map((unit) => unit.page)).toEqual([1]);
+  });
+
+  it("passes a cached attachment ahead of the cursor without reading its download", async () => {
+    // Two records share one download, so both attachments have the same cache keys.
+    const input = await fixture(true);
+    const units = await plan(input);
+    expect(units.map((unit) => unit.cursorRef)).toEqual(["document:0:1", "document:0:2", "document:0:3", "document:1:1", "document:1:2", "document:1:3"]);
+    for (const unit of units.slice(0, 2)) {
+      expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit, totalPages: 3, outputs: vitals(unit.page) })).toBe("saved");
+    }
+    // A page missing from the attachment ahead still gets it attested and planned.
+    storedReads.count = 0;
+    expect((await plan(input)).map((unit) => unit.cursorRef)).toEqual(["document:0:3", "document:1:3"]);
+    expect(storedReads.count).toBe(2);
+    expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: units[2]!, totalPages: 3, outputs: vitals(3) })).toBe("saved");
+    // Once every page is cached, only the cursor's attachment is read. Both
+    // page counts are taken from bytes matching the manifest.
+    storedReads.count = 0;
+    const counted: string[] = [];
+    expect(await plan(input, { countPages: async (document) => { counted.push(document.sha256); return 3; } })).toEqual([]);
+    expect(storedReads.count).toBe(1);
+    expect(counted).toEqual([input.sha256, input.sha256]);
+  });
+
+  it("counts a download whose images were omitted by the bytes it keeps", async () => {
+    const image = Buffer.alloc(3000, 1);
+    const html = `<html><body><p>Synthetic visit note.</p><img src="data:image/png;base64,${image.toString("base64")}"></body></html>`;
+    const input = await fixture(true, "UTC", undefined, false, [], { bytes: Buffer.from(html), mediaType: "text/html" });
+    await minimizeClinicalDocumentImages({ vaultRoot: input.vaultRoot, manifestPath: input.manifestPath, manifestSha256: input.manifestSha256,
+      attachmentRelativePath: path.posix.relative(path.posix.dirname(input.manifestPath), input.rawRef), reviewedImageSha256s: [digest(image)] });
+    // Like the runner's counter, this refuses bytes other than the ones it is told to count.
+    const countPages = async (document: { documentPath: string; sha256: string }) => {
+      if (digest(await readFile(document.documentPath)) !== document.sha256) throw new Error("Synthetic digest mismatch.");
+      return 3;
+    };
+    const units = await plan(input, { countPages });
+    expect(units.map((unit) => unit.cursorRef)).toEqual(["document:0:1", "document:0:2", "document:0:3", "document:1:1", "document:1:2", "document:1:3"]);
+    for (const unit of units.slice(0, 3)) {
+      expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit, totalPages: 3, outputs: vitals(unit.page) })).toBe("saved");
+    }
+    // The attachment ahead is passed by its receipt's digest, without reading it.
+    storedReads.count = 0;
+    expect(await plan(input, { countPages })).toEqual([]);
+    expect(storedReads.count).toBe(1);
+  });
+
+  it("passes an ineligible attachment ahead of the cursor without counting its pages", async () => {
+    const input = await fixture(true, "UTC", undefined, false, ["current", "superseded"]);
+    let counted = 0;
+    const units = await plan(input, { countPages: async () => { counted++; return 3; } });
+    expect(units.map((unit) => unit.cursorRef)).toEqual(["document:0:1", "document:0:2", "document:0:3"]);
+    expect(counted).toBe(1);
+  });
+
+  it("still plans the cursor's page when no attachment can be counted", async () => {
+    const input = await fixture(true);
+    const uncountable = async (): Promise<number> => { throw new Error("Synthetic unreadable document."); };
+    expect((await plan(input, { countPages: uncountable })).map((unit) => unit.cursorRef)).toEqual(["document:0:1"]);
   });
 
   it("saves write-if-absent and the cursor promotes cached pages in order with retry state cleared", async () => {

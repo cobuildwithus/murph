@@ -419,3 +419,141 @@ The new core tests pass against HEAD except the read-count test. Each change was
 - saves under the shared key only: 1 test
 
 Suites: core (71 files, 1,186 tests), clinical-records (96), the vault-usecases clinical suites (199) and the assistant-runtime clinical suites (175) all pass. The complexity guard passes.
+
+## Part 5: planning passes cached sources before attesting them
+
+### What the second live sync showed
+
+A test sync on 2026-11-30, after Part 4 shipped (counts only):
+
+| | First sync after Part 3 | After Part 4 |
+|---|---|---|
+| Retrieval end to first extraction | 42.7 min | 13.6 min |
+| Extraction calls | 13 | 4 |
+
+The calls are now what changed. The wait is not.
+
+### Where the time went
+
+- The live runner attests about 14 times slower than the vault copy. One 100-source job took 54 s live against 4.0 s locally, with the same counts.
+- Each planning round attests every unit ahead of every cursor before it checks the cache.
+  - On the vault copy a round takes 7.5 s.
+  - Most of that is the canonical source-note lookup. It decompresses an archived month for each source, and each source also parses its page again.
+  - Live, that is about 2 minutes a round.
+  - A checkpoint or a pause throws the round away.
+- So the one changed document was reached only after the cursors had walked the earlier jobs.
+
+### Change
+
+The planner checks the cache from what a source's manifest-bound bytes fix, before it attests anything.
+
+- **A structured source.**
+  - Its page is read, hashed and parsed once per job in a planning pass.
+  - The resource hash, patient binding, revision and clinical date are checked and computed as attestation does.
+  - Then its cache entry is checked.
+  - A cached source needs no unit whatever its parent's state, so the canonical lookup is skipped.
+- **An attachment ahead of the cursor.**
+  - Its parent record gives the clinical date. Each parent page is parsed once per pass. An ineligible parent plans nothing, as before, so the check stops there.
+  - The runner's per-invocation page count gives the pages, and each page's bytes key is checked.
+  - A count names the SHA-256 of the stored bytes and refuses other bytes. That is the storage receipt's digest when the download's images were omitted. The runner's count memo is keyed by it too, and keeps a failed count only for the rest of its planning pass.
+  - When every page is cached, the download is not read, hashed or text-extracted. That read takes the canonical write lock.
+  - Any missing page falls back to attesting the attachment, which also finds windows under a shared text key.
+  - The cursor's own attachment is always attested, since its page count and first page come from the job.
+
+Attestation itself splits into the file part and the canonical lookup, so the planner, the cursor and saves keep one implementation of each check.
+
+### Expected effect
+
+- On the vault copy, a planning round fell from 7.5 s to 0.37 s, finding the same 3 pages.
+  - With 80 of the 527 cache entries removed, both versions plan the same 81 units. Their JSON is byte-identical.
+  - That round fell from 7.2 s to 1.7 s, since every uncached unit is still attested.
+- Live, a round should take seconds, so extraction should start within the first wake after retrieval.
+
+### Not changed
+
+- **The cursor walk.**
+  - It still attests each source and checks each cached page against canonical facts, which Part 3 needs.
+  - That is about 37 ms a step on the vault copy and about 0.5 s live, so a sync's walk takes several minutes live, not the 20 s Part 4 estimated.
+  - Profiled on the vault copy:
+    - Decompressing archived months is about 10% of the walk.
+    - Parsing the plain current month in full is about 8%.
+  - Caching decompressed months would trade container memory for that 10%.
+  - Searching the plain month by id would let a malformed current-month row go unseen.
+  - Neither is done here.
+- **The controller.**
+  - It still discards a round on a pause.
+  - It still stops continuing after two checkpoints without progress.
+  - With a round of seconds, neither should hold off the first extraction.
+
+### Review of Part 5
+
+A Codex bug hunt confirmed that the cache identity matches HEAD:
+- clinical date, media type and kept-attachment hash;
+- shared text keys, the prepared cursor and the saved page count.
+
+It also confirmed that the cursor and saves still attest fully. It returned three findings:
+
+| Finding | Outcome |
+|---|---|
+| The planner counted pages from bytes it had not checked. The runner keeps a count for the whole invocation, so a wrong file at that path could hide uncached pages even after the file was fixed. | Accepted. A count names the download's SHA-256 and refuses other bytes, and the runner's memo is keyed by it. This also closes the old path's gap between attestation and the count. |
+| An attachment whose parent is ineligible had its pages counted, for example by `pdfinfo` | Accepted. The check returns as soon as it sees an ineligible parent, which plans nothing, as before. |
+| A failed page read was kept for the rest of the pass, so one transient error suppressed the page's other sources | Accepted. A failed read is dropped, so the page's next source reads it again. |
+
+### Re-check of Part 5
+
+A second Codex hunt on the committed fixes confirmed:
+- the ineligible-parent stop;
+- the per-pass page reads, which drop a failed read without an unhandled rejection;
+- structured selection, cache keys, patient binding and save-time attestation.
+
+It returned two findings:
+
+| Finding | Outcome |
+|---|---|
+| The count named the download's digest. A download whose images were omitted keeps other bytes under a storage receipt, so a valid long HTML document lost every window after its first. | Accepted. The attested path counts by the digest attestation checked. The check ahead of the cursor reads the receipt for the retained digest, through the same function the stored-document read uses. |
+| The runner kept a failed count for the whole invocation, so a repaired file stayed unplanned | Accepted. A failed count is dropped, so the next attempt counts again. |
+
+A third hunt confirmed all five fixes. It found no unit-selection difference across 128 synthetic structured-source cases and eight attachment-cache configurations. It returned one finding:
+
+| Finding | Outcome |
+|---|---|
+| Dropping every failed count made an unreadable PDF be counted again at each reference in a pass, and once more by each fallback. One case made 14 `pdfinfo` calls where HEAD made 1. Each call can take its 15-second timeout before ready units are dispatched. | Accepted. A failed count is kept for the rest of its planning pass, so the next pass still counts again. |
+
+### Verification (Part 5)
+
+- `clinical-document-reread.test.ts`:
+  - A kept structured source with a cached reading plans nothing and makes no source-note lookup.
+  - A changed source is attested and planned.
+- `clinical-enrichment.test.ts`:
+  - A cached attachment ahead of the cursor is passed without its download being read.
+  - One missing page gets it attested and planned.
+  - Both page counts name the manifest's hash.
+  - For a download whose images were omitted, every window is planned at and ahead of the cursor, and the cached attachment ahead is passed by its receipt's digest.
+  - An ineligible attachment ahead is not counted.
+  - An uncountable attachment still leaves the cursor's page planned.
+- `clinical-page-reads.test.ts`: a page is read once per pass, and read again after a failed read.
+- `clinical-enrichment-document.test.ts`: bytes with another hash are refused, before any PDF tool runs.
+- `hosted-runtime-clinical-enrichment.test.ts`: a failed count is reused within its pass and retried in the next, and a successful one is kept.
+- Each change was disabled in turn, and a test failed every time:
+  - no structured check;
+  - no document check;
+  - missing pages ignored;
+  - cache existence ignored;
+  - wrong clinical date;
+  - the check run on the cursor's attachment;
+  - no fallback on a failed check;
+  - a count without the hash;
+  - ineligible parents counted;
+  - failed reads kept;
+  - no memo;
+  - no hash check in the count;
+  - either count naming the download's digest;
+  - the runner keeping failed counts;
+  - the runner keeping no counts;
+  - no failed-count memo within a pass;
+  - one counter shared by every pass.
+- Full plans of the vault copy, with 80 cache entries removed, are byte-identical before and after.
+- Suites:
+  - The vault-usecases clinical suites (205 tests) and the assistant-runtime clinical suites (177) pass.
+  - The test typecheck passes for both packages.
+  - The complexity guard and the docs drift check pass.

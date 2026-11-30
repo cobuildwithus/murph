@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 const commands = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock("@murphai/parsers", () => ({ runCommand: commands.run }));
-import { prepareClinicalEnrichmentDocument } from "../src/hosted-runtime/clinical-enrichment-document.ts";
+import { countClinicalEnrichmentDocumentPages, prepareClinicalEnrichmentDocument } from "../src/hosted-runtime/clinical-enrichment-document.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -132,6 +133,20 @@ it("preserves bounded PNG/JPEG evidence as one-page private sources", async () =
   }
   const tooWide = await source(png(9000, 1));
   await expect(prepareClinicalEnrichmentDocument({ vaultRoot: path.dirname(tooWide), documentPath: tooWide, mediaType: "image/png", page: 1 })).rejects.toMatchObject({ code: "CLINICAL_ENRICHMENT_DOCUMENT_LIMIT" });
+  expect(commands.run).not.toHaveBeenCalled();
+});
+
+it("refuses bytes whose digest differs from the expected download", async () => {
+  const note = "Synthetic visit note.";
+  const documentPath = await source(note);
+  const input = { vaultRoot: path.dirname(documentPath), documentPath, mediaType: "text/plain", page: 1 };
+  const prepared = await prepareClinicalEnrichmentDocument({ ...input, sha256: createHash("sha256").update(note).digest("hex") });
+  await prepared.cleanup();
+  expect(prepared.totalPages).toBe(1);
+  await expect(prepareClinicalEnrichmentDocument({ ...input, sha256: "0".repeat(64) })).rejects.toMatchObject({ code: "CLINICAL_ENRICHMENT_DOCUMENT_INVALID" });
+  const pdf = await source();
+  await expect(countClinicalEnrichmentDocumentPages({ vaultRoot: path.dirname(pdf), documentPath: pdf, mediaType: "application/pdf", sha256: "0".repeat(64) }))
+    .rejects.toMatchObject({ code: "CLINICAL_ENRICHMENT_DOCUMENT_INVALID" });
   expect(commands.run).not.toHaveBeenCalled();
 });
 

@@ -27,10 +27,10 @@ import { normalizeMetricValue, unitsEquivalent } from "@murphai/health-metrics";
 import { listCanonicalEntities, readVaultMetadataSource, type CanonicalEntity } from "@murphai/query";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 
-import { readClinicalStoredDocument } from "./clinical-document-storage.ts";
+import { readClinicalStoredDocument, readClinicalStoredDocumentSha256 } from "./clinical-document-storage.ts";
 import { clinicalEnrichmentLabHoldReason } from "./clinical-enrichment-labs.ts";
-import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
-import { readClinicalEnrichmentParentEligibility } from "./clinical-enrichment-parent.ts";
+import { attestClinicalStructuredSource, clinicalStructuredSourceSchema, readClinicalStructuredSourceFile, type ClinicalStructuredPages, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
+import { readClinicalEnrichmentParentEligibility, type ClinicalParentPages } from "./clinical-enrichment-parent.ts";
 import type { ClinicalKeptAttachment } from "./clinical-source-resources.ts";
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
@@ -123,18 +123,23 @@ async function readJobManifest(vaultRoot: string, job: Job) {
   }
   return manifest;
 }
-async function attestSource(vaultRoot: string, job: Job) {
-  const manifest = await readJobManifest(vaultRoot, job);
+/** Reads one planning pass shares across a job's units: its manifest and parsed source pages. */
+type ClinicalJobReads = { manifest: z.infer<typeof clinicalRawManifestSchema>; pages: ClinicalStructuredPages; parentPages: ClinicalParentPages };
+const readJobSources = async (vaultRoot: string, job: Job): Promise<ClinicalJobReads> =>
+  ({ manifest: await readJobManifest(vaultRoot, job), pages: new Map(), parentPages: new Map() });
+
+async function attestSource(vaultRoot: string, job: Job, reads?: ClinicalJobReads) {
+  const { manifest, pages, parentPages } = reads ?? await readJobSources(vaultRoot, job);
   if (job.source?.resource) {
     const current = job.structuredSources?.[job.resourceIndex ?? 0];
     if (!current || stable(current) !== stable(job.source.resource)) throw new Error("Clinical resource cursor is stale.");
-    const attested = await attestClinicalStructuredSource({ vaultRoot, manifestPath: job.root.manifestPath, manifest, source: current });
+    const attested = await attestClinicalStructuredSource({ vaultRoot, manifestPath: job.root.manifestPath, manifest, source: current, pages });
     if (stable(attested.source) !== stable(job.source)) throw new Error("Clinical resource source binding changed.");
     return { ...attested, manifest, sourceId: hash(stable(["resource", current])), storedSha256: attested.source.sha256 };
   }
   const attachment = "documentAttachments" in manifest ? manifest.documentAttachments?.[job.attachmentIndex] : undefined;
   if (!job.source || attachment?.status !== "downloaded" || attachment.sha256 !== job.source.sha256 || attachment.byteLength !== job.source.byteLength || attachment.mediaType !== job.source.mediaType || path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath) !== job.source.rawRef) throw new Error("Clinical enrichment source is no longer attested by its manifest.");
-  const parent = keptClinicalParent(job, await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment }));
+  const parent = keptClinicalParent(job, await readClinicalEnrichmentParentEligibility({ vaultRoot, manifestPath: job.root.manifestPath, manifest, attachment, parentPages }));
   const stored = await readClinicalStoredDocument({ vaultRoot, source: job.source });
   const { readClinicalAttachmentText } = await import("@murphai/importers/clinical-records");
   // The bytes the guarded, integrity-checked read returned, not a second read of the path.
@@ -351,7 +356,8 @@ export async function planClinicalExtractionUnits(input: {
   limit: number;
   now?: Date;
   exclude?(unit: ClinicalExtractionUnit): boolean;
-  countPages(document: { documentPath: string; mediaType: string }): Promise<number>;
+  /** Counts the pages of the stored download whose bytes have this SHA-256, refusing any other bytes. */
+  countPages(document: { documentPath: string; mediaType: string; sha256: string }): Promise<number>;
 }): Promise<ClinicalExtractionUnit[]> {
   const now = (input.now ?? new Date()).getTime();
   const jobs = await locked(input.vaultRoot, async () => {
@@ -378,15 +384,17 @@ async function* planClinicalJobUnits(
   job: Job,
   timeZone: string,
 ): AsyncGenerator<ClinicalExtractionUnit> {
-  const manifest = await readJobManifest(input.vaultRoot, job).catch(() => null);
-  if (!manifest) return;
+  const reads = await readJobSources(input.vaultRoot, job).catch(() => null);
+  if (!reads) return;
+  const { manifest } = reads;
   const attachmentCount = "documentAttachments" in manifest ? manifest.documentAttachments?.length ?? 0 : 0;
   for (let attachmentIndex = job.attachmentIndex; attachmentIndex < attachmentCount; attachmentIndex++) {
-    yield* planClinicalDocumentUnits(input, job, manifest, attachmentIndex, timeZone);
+    yield* planClinicalDocumentUnits(input, job, reads, attachmentIndex, timeZone);
   }
   for (let resourceIndex = job.resourceIndex ?? 0; resourceIndex < (job.structuredSources?.length ?? 0); resourceIndex++) {
     const locator = { resourceIndex };
-    const attested = await attestClinicalUnitSource(input.vaultRoot, job, manifest, locator).catch(() => null);
+    if (await structuredSourceCached(input.vaultRoot, job, reads, resourceIndex).catch(() => false)) continue;
+    const attested = await attestClinicalUnitSource(input.vaultRoot, job, reads, locator).catch(() => null);
     if (!attested?.parent.eligible) continue;
     const cursor = job.attachmentIndex >= attachmentCount && resourceIndex === (job.resourceIndex ?? 0);
     if (cursor && job.status === "prepared") continue;
@@ -398,17 +406,19 @@ async function* planClinicalJobUnits(
 async function* planClinicalDocumentUnits(
   input: Parameters<typeof planClinicalExtractionUnits>[0],
   job: Job,
-  manifest: z.infer<typeof clinicalRawManifestSchema>,
+  reads: ClinicalJobReads,
   attachmentIndex: number,
   timeZone: string,
 ): AsyncGenerator<ClinicalExtractionUnit> {
   const locator = { attachmentIndex };
-  const attested = await attestClinicalUnitSource(input.vaultRoot, job, manifest, locator).catch(() => null);
-  if (!attested?.parent.eligible) return;
   const current = attachmentIndex === job.attachmentIndex;
+  if (!current && await documentAttachmentSettled(input, job, reads, attachmentIndex).catch(() => false)) return;
+  const attested = await attestClinicalUnitSource(input.vaultRoot, job, reads, locator).catch(() => null);
+  if (!attested?.parent.eligible) return;
   // An uncountable document still offers its current page, whose preparation settles it.
   const totalPages = (current ? job.totalPages : undefined)
-    ?? await input.countPages({ documentPath: attested.documentPath, mediaType: attested.source.mediaType }).catch(() => current ? job.page : 0);
+    ?? await input.countPages({ documentPath: attested.documentPath, mediaType: attested.source.mediaType, sha256: attested.storedSha256 })
+      .catch(() => current ? job.page : 0);
   // A prepared cursor page is frozen in the job itself, even when its cache entry was lost.
   const firstPage = current ? job.page + (job.status === "prepared" ? 1 : 0) : 1;
   for (let page = firstPage; page <= totalPages; page++) {
@@ -441,18 +451,63 @@ async function unplannedClinicalUnit(
   };
 }
 
+/**
+ * Whether a structured source already has its extraction cached. A cached
+ * source needs no unit whatever its parent's state, so this reads only its
+ * manifest-bound page, not canonical state. Planning crosses every source of
+ * every pending job on each round, and most are cached.
+ */
+async function structuredSourceCached(vaultRoot: string, job: Job, reads: ClinicalJobReads, resourceIndex: number): Promise<boolean> {
+  const source = job.structuredSources?.[resourceIndex];
+  if (!source) return false;
+  const file = await readClinicalStructuredSourceFile({ vaultRoot, manifestPath: job.root.manifestPath, manifest: reads.manifest, source, pages: reads.pages });
+  return await pathExists(extractionCachePath(vaultRoot, source.sha256, file.mediaType, 1, file.clinicalOccurredAt));
+}
+
+/**
+ * Whether an attachment ahead of the cursor needs no unit: its parent is not
+ * eligible, or every page is cached under its own bytes. Like a structured
+ * source, a cached page needs no unit, so this reads the parent page and the
+ * page count, which is taken only from the bytes the manifest or its storage
+ * receipt names, but does not attest the stored document. Any missing page, or a failed check, falls back
+ * to attesting the attachment, which also finds windows cached under a key
+ * shared with another copy.
+ */
+async function documentAttachmentSettled(input: Parameters<typeof planClinicalExtractionUnits>[0], job: Job, reads: ClinicalJobReads,
+  attachmentIndex: number): Promise<boolean> {
+  const attachment = "documentAttachments" in reads.manifest ? reads.manifest.documentAttachments?.[attachmentIndex] : undefined;
+  if (attachment?.status !== "downloaded") return false;
+  const parent = await readClinicalEnrichmentParentEligibility({ vaultRoot: input.vaultRoot, manifestPath: job.root.manifestPath,
+    manifest: reads.manifest, attachment, parentPages: reads.parentPages });
+  if (!parent.eligible) return true;
+  const rawRef = clinicalRawPathSchema.parse(path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath));
+  const stored = await resolveVaultPathOnDisk(input.vaultRoot, rawRef);
+  // Retained bytes can differ from the download when its images were omitted; the receipt names them.
+  const storedSha256 = await readClinicalStoredDocumentSha256({ vaultRoot: input.vaultRoot,
+    source: { rawRef, sha256: attachment.sha256, byteLength: attachment.byteLength, mediaType: attachment.mediaType } });
+  const totalPages = await input.countPages({ documentPath: stored.absolutePath, mediaType: attachment.mediaType, sha256: storedSha256 });
+  const sha256 = documentContentSha(job, attachmentIndex, attachment.sha256);
+  for (let page = 1; page <= totalPages; page++) {
+    if (!await pathExists(extractionCachePath(input.vaultRoot, sha256, attachment.mediaType, page, parent.clinicalOccurredAt))) return false;
+  }
+  return totalPages > 0;
+}
+
+const pathExists = (file: string) => stat(file).then(() => true, () => false);
+
 /** Attests one attachment or structured resource of a job, at or ahead of its cursor. */
-async function attestClinicalUnitSource(vaultRoot: string, job: Job, manifest: z.infer<typeof clinicalRawManifestSchema>, locator: ClinicalExtractionUnit["locator"]) {
+async function attestClinicalUnitSource(vaultRoot: string, job: Job, reads: ClinicalJobReads, locator: ClinicalExtractionUnit["locator"]) {
+  const { manifest } = reads;
   if ("resourceIndex" in locator) {
     const resource = job.structuredSources?.[locator.resourceIndex];
     if (!resource) throw new Error("Clinical resource is not part of this job.");
-    const attested = await attestClinicalStructuredSource({ vaultRoot, manifestPath: job.root.manifestPath, manifest, source: resource });
+    const attested = await attestClinicalStructuredSource({ vaultRoot, manifestPath: job.root.manifestPath, manifest, source: resource, pages: reads.pages });
     return { ...attested, cacheShas: () => [resource.sha256], storedSha256: attested.source.sha256, resourceText: attested.extractedText };
   }
   const attachment = "documentAttachments" in manifest ? manifest.documentAttachments?.[locator.attachmentIndex] : undefined;
   if (attachment?.status !== "downloaded") throw new Error("Clinical document is not downloaded.");
   const source = sourceSchema.parse({ rawRef: path.posix.join(path.posix.dirname(job.root.manifestPath), attachment.relativePath), sha256: attachment.sha256, mediaType: attachment.mediaType, byteLength: attachment.byteLength });
-  const attested = await attestSource(vaultRoot, { ...job, attachmentIndex: locator.attachmentIndex, source });
+  const attested = await attestSource(vaultRoot, { ...job, attachmentIndex: locator.attachmentIndex, source }, reads);
   return { ...attested, source, cacheShas: (page: number) => documentCacheIdentity(job, locator.attachmentIndex, source, page, attested).shas, resourceText: undefined };
 }
 
@@ -469,8 +524,8 @@ export async function saveClinicalExtraction(input: {
   return locked(input.vaultRoot, async () => {
     const job = await readJob(input.vaultRoot, input.unit.jobId);
     if (job.status !== "pending" && job.status !== "prepared") return "stale";
-    const attested = await readJobManifest(input.vaultRoot, job)
-      .then((manifest) => attestClinicalUnitSource(input.vaultRoot, job, manifest, input.unit.locator)).catch(() => null);
+    const attested = await readJobSources(input.vaultRoot, job)
+      .then((reads) => attestClinicalUnitSource(input.vaultRoot, job, reads, input.unit.locator)).catch(() => null);
     if (!attested?.parent.eligible || attested.storedSha256 !== input.unit.source.sha256) return "stale";
     const shas = attested.cacheShas(input.unit.page);
     const cachePath = extractionCachePath(input.vaultRoot, shas[0]!, attested.source.mediaType, input.unit.page, attested.parent.clinicalOccurredAt);
