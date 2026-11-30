@@ -94,6 +94,14 @@ async function pair(first: Person, second: Person) {
   return id;
 }
 
+/** Seal the pair's task and prize words as a created game holds them. */
+async function sealPrize(gameId: string, owner: Person, stakes: { key: string; item: string }[]) {
+  const words = { v: 1, versions: [{ n: 1, stakes, tasks: [{ seat: 0, text: "20 squats" }, { seat: 1, text: "20 squats" }] }] };
+  const termsWordsEncrypted = await gameCrypto.sealGameText({ table: "game", field: "terms_words", memberId: owner.id, rowId: gameId },
+    JSON.stringify(words));
+  await db.game.update({ where: { id: gameId }, data: { termsWordsEncrypted: termsWordsEncrypted! } });
+}
+
 async function share(author: Person) {
   const id = randomUUID();
   const body = { id, caption: "Found a quiet path today." };
@@ -229,6 +237,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const owner = await person("Balsa"), peer = await person("Reedgrass");
     vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", owner.id);
     const gameId = await pair(owner, peer);
+    await sealPrize(gameId, owner, [{ key: "synthetic-stake", item: "cook dinner" }]);
     const ticket = await db.gameTicket.create({ data: { id: randomUUID(), stakeKey: "synthetic-stake",
       gameId, owedBySeats: [1], owedToSeats: [0] } });
     const factor = profileFactorLookupKeys(owner.id, "steps").current;
@@ -264,6 +273,22 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     await db.game.update({ where: { id: inviteId }, data: { inviteExpiresAt: new Date(0) } });
     vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
     expect(await list()).toMatchObject({ unread: 2 });
+  });
+
+  it("names each open ticket's prize in its row and keeps the plain words without one", async () => {
+    const owner = await person("Nora"), peer = await person("Theo");
+    const gameId = await pair(owner, peer);
+    await sealPrize(gameId, owner, [{ key: "dinner", item: "cook dinner" }]);
+    const ticket = (stakeKey: string, owedBySeats: number[], owedToSeats: number[]) =>
+      db.gameTicket.create({ data: { id: randomUUID(), stakeKey, gameId, owedBySeats, owedToSeats } });
+    const [owed, earned, unnamed] = [await ticket("dinner", [1], [0]), await ticket("dinner", [0], [1]), await ticket("retired", [1], [0])];
+    const result = await notifications(owner.request("notifications"));
+    expect(result.status).toBe(200);
+    const rows: { id: string; lead: string; text: string }[] = (await result.json()).items;
+    const row = (id: string) => rows.find(item => item.id === `ticket:${id}`);
+    expect(row(owed.id)).toMatchObject({ lead: "Theo", text: 'owes you "Cook dinner".' });
+    expect(row(earned.id)).toMatchObject({ lead: "Theo", text: 'earned "Cook dinner" from you.' });
+    expect(row(unnamed.id)).toMatchObject({ lead: "Theo", text: "owes you a ticket." });
   });
 
   it("counts visible notifications, groups by local date and advances a single read mark", async () => {

@@ -125,7 +125,7 @@
     },
     {
       "key": "food",
-      "label": "Food",
+      "label": "Meals",
       "icon": "food",
       "action": "foodWeek",
       "primary": false

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { gameSeries, cumulativePoints, todayCheckIns } from "../src/lib/game/progress/series";
 import { gameDays } from "../src/lib/game/progress/game-days";
 import { BANK, ladder, search, rungEntry } from "../src/lib/game/progress/bank";
-import { measureLadder, projection, roundValues, rungFor } from "../src/lib/game/progress/goals";
+import { measureLadder, nextMark, projection, roundValues, rungFor } from "../src/lib/game/progress/goals";
 import { formatAmount, formatNumber } from "../src/lib/game/progress/format";
 import { ACHIEVEMENTS } from "../src/lib/game/progress/registry";
 import { achievementContext, checkInView, medalView, medalsView, measureView, momentsView, visibleAwards } from "../src/lib/game/progress/view";
@@ -225,6 +225,26 @@ describe("checked ladders and permanent crossings", () => {
   it("preserves the separate wearable Sleep rounds", () => {
     expect(roundValues(480, { id: "sleep", unit: "seconds" })).toEqual([3600]);
   });
+  const mile = 1609.344;
+  it.each([
+    ["reps", 40, 100], ["reps", 100, 150], ["reps", 999, 1000], ["reps", 1000, 1500], ["reps", 2140, 2500], ["reps", 9600, 10_000],
+    ["steps", 240, 250], ["steps", 1_234_567, 1_500_000], ["days", 4, 10], ["days", 23, 25],
+    ["meters", 800, mile], ["meters", 2 * mile, 2.5 * mile], ["meters", 2.3 * mile, 2.5 * mile], ["meters", 23 * mile, 25 * mile],
+    ["seconds", 480, 600], ["seconds", 1200, 1800], ["seconds", 3600, 5400], ["seconds", 13_800, 14_400], ["seconds", 40_000, 54_000],
+  ] as const)("aims Totals at the nearer %s mark above %s, inside the next medal round", (unit, total, expected) => {
+    const measure = { id: `exercise.${unit}`, unit };
+    expect(nextMark(total, measure)).toBeCloseTo(expected, 6);
+    expect(nextMark(total, measure)).toBeGreaterThan(total);
+    expect(nextMark(total, measure)).toBeLessThanOrEqual(roundValues(total, measure).at(-1)! + 1e-6);
+  });
+  it("keeps Sleep's first hour and labels the nearer mark without moving medal rounds", () => {
+    expect(nextMark(480, { id: "sleep", unit: "seconds" })).toBe(3600);
+    const source = game("near", reps); post(source, 0, "photo", null);
+    const [series] = gameSeries([source], memberId, new Map());
+    const amounts = [{ ...series.amounts[0]!, amount: 2140 }];
+    expect(projection({ ...series, amounts, gameOn: false }, "2026-11-05", "us")).toEqual({ value: 2500, label: "2,500 next", on: null });
+    expect(roundValues(2140, series)).toEqual([100, 200, 500, 1000, 2000, 5000]);
+  });
   it("keeps ten minutes next at eight minutes without earning a time-total medal", () => {
     const source = game("time", task("4 min planks", { quantity: 4, unit: "minutes", name: "planks" }));
     post(source, 0, "photo", null); post(source, 2, "photo", null);
@@ -315,7 +335,7 @@ describe("shared Progress numbers", () => {
     const context = achievementContext([series], new Map([[series.id, { goal: { rungId: "half-dome" } }]]));
     const awards = stored(ACHIEVEMENTS.flatMap(evaluate => evaluate(context)));
     expect(medalView(awards.find(award => award.key === "total:pushups.reps:20000")!, false, "us")).toMatchObject({ face: { number: "20k" }, title: "20k" });
-    expect(measureView(series, {}, [], "2026-11-05", "us")).toMatchObject({ total: { text: "31,240" }, projection: { label: expect.stringMatching(/^50k by /u) } });
+    expect(measureView(series, {}, [], "2026-11-05", "us")).toMatchObject({ total: { text: "31,240" }, projection: { label: expect.stringMatching(/^35k by /u) } });
     expect(rungFor(context.measures[0].rungs.find(rung => rungEntry(rung).id === "mount-everest")!, 0, null, "us").atText).toBe("29,032 ft");
   });
 });

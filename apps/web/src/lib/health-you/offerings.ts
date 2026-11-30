@@ -43,7 +43,7 @@ export function offerings(input: YouInputs, rows: Rows, state: YouView["state"],
       !rows[key] && !(rows.fibre && model.overlap.suppresses.fibre.includes(key)));
     const range = missing.reduce((sum, key) => sum + publishedRange(key, age), 0);
     const capped = Math.min(range, model.overlap.absolute_log_caps.food.max_abs_log);
-    add("foodWeek", "food", "Food", (capped * years * model.feeds.food_proxy_quality) ** 2);
+    add("foodWeek", "food", "Meals", (capped * years * model.feeds.food_proxy_quality) ** 2);
   }
   for (const { tile } of ranked.sort((a, b) => b.potential - a.potential).slice(0, 4 - tiles.length)) {
     if (tile.action === "foodWeek" && state !== "ready") continue;

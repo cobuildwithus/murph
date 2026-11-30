@@ -238,7 +238,7 @@ export function ownTargets(input: YouInputs): ThisWeekRow[] {
   if (input.bedtime?.some((r) => inWeek(r.date)))
     add(
       "bedtime",
-      "Within an hour of your usual bedtime",
+      "Usual bedtime",
       "bedtime",
       input.bedtime.filter((r) => inWeek(r.date) && r.inTarget).length,
       7,
