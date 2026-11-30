@@ -7,6 +7,8 @@ import { adapt } from "../src/lib/health-you/engine/feeds";
 import { buildViews } from "../src/lib/health-you/views";
 import { MODEL_VERSION } from "../src/lib/health-you/engine";
 const mocks = vi.hoisted(() => ({
+  accepted: vi.fn(),
+  profileName: vi.fn(),
   after: vi.fn<(task: () => Promise<void>) => void>(),
   consume: vi.fn(),
   profile: vi.fn(),
@@ -27,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   priorWeek: vi.fn(),
   save: vi.fn(),
 }));
+vi.mock("../src/lib/health-you/accepted-answers", () => ({ readAcceptedQuizAnswers: mocks.accepted }));
 vi.mock("next/server", async (original) => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("../src/lib/health-you/game-habits", () => ({
   gameProofs: mocks.proofs,
@@ -47,7 +50,7 @@ vi.mock("../src/lib/game/http/auth", () => ({ assertGameMemberAuthCurrentForRead
 vi.mock("../src/lib/browser-vault/session-handler", () => ({ scheduleBrowserVaultRefresh: mocks.refresh }));
 vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.vault }));
 vi.mock("../src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.workspace }));
-vi.mock("../src/lib/game/crypto", () => ({ openGameTexts: async () => ["Example"] }));
+vi.mock("../src/lib/game/crypto", () => ({ openGameTexts: mocks.profileName }));
 vi.mock("../src/lib/health-wins/crypto", () => ({
   openHealthTexts: mocks.decrypt,
   openHealthTextsOrNull: mocks.decrypt,
@@ -119,6 +122,8 @@ beforeEach(() => {
   mocks.cache.mockResolvedValue(null);
   mocks.profile.mockResolvedValue({ timeZone: "UTC", firstNameEncrypted: "fixture" });
   mocks.consume.mockResolvedValue({ allowed: true });
+  mocks.accepted.mockResolvedValue([]);
+  mocks.profileName.mockResolvedValue(["Example"]);
   mocks.proofs.mockResolvedValue({ rows: [], revision: "" });
   mocks.extras.mockResolvedValue([]);
   mocks.claim.mockResolvedValue({ count: 1 });
@@ -267,7 +272,7 @@ describe("private view authority and dependency lifecycle", () => {
     const last = await readPrivateYou(auth, "you", signal);
     // The measurements are current: no stale note or stale rows, only a read-again flag.
     expect(last).toMatchObject({ asOf, age: buildViews(snapshot).you.age, stale: null, refreshing: true });
-    expect(last.factors.some(f => f.state === "stale")).toBe(false);
+    expect(last).not.toMatchObject({ factors: expect.arrayContaining([expect.objectContaining({ state: "stale" })]) });
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.consume).not.toHaveBeenCalled();
     await finishRefresh();
@@ -412,11 +417,11 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
     expect(mocks.publish).toHaveBeenCalledOnce();
   });
-  it("serves the published lifestyle until the replica advances, then returns the new answers and part result together", async () => {
+  it("serves a published quiz directly when there are no outstanding receipts, then the new answers once the replica advances", async () => {
     warm();
     const prior = buildViews({ ...snapshot, hasAnswerProjection: true });
     mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views: prior })]);
-    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, total: 2, years: 0 });
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, total: 5, years: 0 });
     expect(mocks.inputs).not.toHaveBeenCalled();
 
     const next = { ...ref, dataVersion: "e".repeat(64) };
@@ -435,17 +440,59 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, stale: null, refreshing: true });
     await finishRefresh();
     await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({
-      answered: 2, total: 2, toUpdate: 0, years: 4.9, stale: null,
+      answered: 2, total: 5, toUpdate: 0, years: 4.9, stale: null,
       parts: [{ key: "smoking", years: 4.9,
         young: { key: "alcohol", years: -0.1 }, aging: { key: "smoking", years: 5 },
         questions: [
           { key: "smoking", answer: { value: "current", label: "100 or more and smoke now" }, expired: false },
           { key: "alcoholDrinksPerWeek", answer: { value: 4.5, label: "4.5" }, expired: false },
         ],
-      }],
+      }, { key: "health", years: 0 }],
     });
     expect(mocks.publish).toHaveBeenCalledOnce();
     expect(mocks.extras).not.toHaveBeenCalled();
+  });
+  it("serves an accepted answer over a warm publication to both owner views without saving a speculative week", async () => {
+    warm();
+    const choice = { id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "selfRatedHealth", value: "good" } };
+    mocks.accepted.mockResolvedValue([choice]);
+    mocks.inputs.mockResolvedValue({ ...snapshot, hasAnswerProjection: true, publishedInputs: () => snapshot,
+      answers: new Map([["selfRatedHealth", { value: "good", date: asOf, expired: false }]]),
+    });
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 1 });
+    expect(mocks.profileName).not.toHaveBeenCalled();
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ lifestyle: { answered: 1 } });
+    expect(mocks.inputs).toHaveBeenCalledWith(memberId, expect.any(AbortSignal), now, now, expect.anything(),
+      expect.objectContaining({ accepted: [choice] }));
+    expect(await readPrivateYou(auth, "you", signal)).toMatchObject({
+      age: buildViews(snapshot).you.age, questions: buildViews(snapshot).you.questions,
+    });
+    expect(mocks.publish).not.toHaveBeenCalled();
+    expect(mocks.save).not.toHaveBeenCalled();
+    mocks.accepted.mockClear();
+    await readPrivateYou(auth, "age", signal);
+    expect(mocks.accepted).not.toHaveBeenCalled();
+  });
+  it("preserves the published weekly summary and daily question on a cold Health preview", async () => {
+    const published = { ...snapshot, hasAnswerProjection: true, hasHabitQuestions: true };
+    const choice = { id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "selfRatedHealth", value: "good" } };
+    mocks.accepted.mockResolvedValue([choice]);
+    mocks.inputs.mockResolvedValue({ ...published, publishedInputs: () => published,
+      answers: new Map([["selfRatedHealth", { value: "good", date: asOf, expired: false }]]),
+    });
+    const canonical = buildViews(published).you;
+    expect(canonical.week).toBeDefined();
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({
+      week: canonical.week, questions: canonical.questions, lifestyle: { answered: 1 },
+    });
+    expect(mocks.publish).not.toHaveBeenCalled();
+  });
+  it("serves the matching publication when the preview compute budget is exhausted", async () => {
+    warm();
+    mocks.accepted.mockResolvedValue([{ id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "diabetes", value: "no" } }]);
+    mocks.consume.mockResolvedValue({ allowed: false });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: buildViews(snapshot).you.state });
+    expect(mocks.inputs).not.toHaveBeenCalled();
   });
   it("keeps the quiz readable after the first habit answer with no measurements", async () => {
     warm();

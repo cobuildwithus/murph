@@ -20,7 +20,7 @@ import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
-import { combineAgeEffect } from "../src/lib/health-you/checkins";
+import { combineAgeEffect, type AcceptedAnswer } from "../src/lib/health-you/checkins";
 import { dailyQuestions } from "../src/lib/health-you/questions";
 import { youLabel } from "../src/lib/health-you/labels";
 import { model, offset, YEAR } from "../src/lib/health-you/engine/model";
@@ -1262,6 +1262,43 @@ describe("private age views", () => {
     expect(empty.fitness.hero.value).toBe("No data");
     expect(empty.sleep.hero.value).toBe("No data");
   });
+  it("scores receipt corrections once across partial and complete canonical publication", async () => {
+    const vaultRoot = await mkdtemp(join(tmpdir(), "quiz-replay-"));
+    try {
+      const at = new Date("2034-09-12T06:30:00Z"), zone = "America/Los_Angeles";
+      const answers: AcceptedAnswer[] = [
+        { id: randomUUID(), requestedAt: "2034-09-11T06:00:00Z", answer: { key: "sitting_hours", value: "More than 8 hours" } },
+        { id: randomUUID(), requestedAt: "2034-09-12T05:00:00Z", answer: { key: "exercise_last_week", value: "Yes" } },
+        { id: randomUUID(), requestedAt: "2034-09-12T06:00:00Z", answer: { key: "exercise_last_week", value: "No" } },
+        { id: randomUUID(), requestedAt: "2034-09-12T06:01:00Z", answer: { key: "seriousDisease", value: "no" } },
+      ];
+      await initializeVault({ vaultRoot, timezone: zone, createdAt: "2033-02-04T00:00:00Z" });
+      const snapshot = async (pending: AcceptedAnswer[]) => {
+        const publication = await createBrowserVaultReplica({
+          ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: at.toISOString(),
+          demographics: { ...replica().demographics!, biologicalSex: "male", birthYear: 1973 },
+          sourceBundleHash: "b".repeat(64),
+        });
+        const inputs = projectYouInputs(createBrowserVaultQueryClient(publication), at, at, pending);
+        return { quiz: buildViews(inputs).lifestyle, choices: inputs.answers, rows: inputs.evidence.checkins };
+      };
+      const preview = await snapshot([...answers].reverse());
+      expect(preview.quiz).toMatchObject({ answered: 3 });
+      expect(preview.quiz?.parts.find(p => p.key === "moving")?.aging?.key).toBe("sitting_inactive");
+      expect(preview.choices?.get("exercise_last_week")).toMatchObject({ value: "No", date: "2034-09-11" });
+      for (const [index, receipt] of answers.entries()) {
+        const action = { kind: "assessment.respond", version: 1, response: {
+          instrument: "you-answer", instrumentVersion: 1, answer: receipt.answer,
+        } } as const;
+        expect(await saveMemberCheckIn(vaultRoot, action, { actionId: receipt.id, requestedAt: receipt.requestedAt })).toBe("applied");
+        if (index === 1) expect(await snapshot([...answers, answers[1]])).toEqual(preview);
+      }
+      expect(await snapshot([])).toEqual(preview);
+    } finally {
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
+  });
+
   it("projects dated confirmed vault conditions into disease-free habit eligibility", async () => {
     const vaultRoot = await mkdtemp(join(tmpdir(), "synthetic-condition-"));
     try {

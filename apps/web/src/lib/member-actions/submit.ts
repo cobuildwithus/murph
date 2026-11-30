@@ -1,5 +1,6 @@
 import "server-only";
 
+import { after } from "next/server";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { MemberActionRequestV1 } from "@murphai/contracts";
 import {
@@ -78,23 +79,28 @@ export async function submitMemberAction(input: {
   });
 
   if (!appended.dedupeConflict) {
-    try {
-      await waitForHostedPostCommitOperation({
-        deadlineMs: createHostedPostCommitDeadline(undefined),
-        operation: abortSignal => signalHostedMailboxAppendRuntime({
-          abortSignal,
-          expectedUserId: input.memberId,
-          knownCheckpoint: {
-            lane: appended.item.lane,
-            laneSeq: appended.item.laneSeq,
-            userId: input.memberId,
-          },
-          mailboxItemId: appended.item.id,
-          prisma: input.prisma,
-        }),
-      });
-    } catch {
+    const signal = waitForHostedPostCommitOperation({
+      deadlineMs: createHostedPostCommitDeadline(undefined),
+      operation: abortSignal => signalHostedMailboxAppendRuntime({
+        abortSignal,
+        expectedUserId: input.memberId,
+        knownCheckpoint: {
+          lane: appended.item.lane,
+          laneSeq: appended.item.laneSeq,
+          userId: input.memberId,
+        },
+        mailboxItemId: appended.item.id,
+        prisma: input.prisma,
+      }),
+    }).catch(() => {
       // Durable acceptance stands; the existing mailbox handoff sweeper retries.
+    });
+    const action = input.request.action;
+    if (action.kind === "assessment.respond" && action.response.instrument === "you-answer") {
+      // Dispatch immediately. Vercel keeps the bounded handoff alive after the receipt.
+      try { after(() => signal); } catch { await signal; }
+    } else {
+      await signal;
     }
   }
 

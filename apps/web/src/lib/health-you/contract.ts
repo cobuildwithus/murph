@@ -42,11 +42,11 @@ const notCounted = z.object({
 const lifestyleSummary = z.object({ years: n, answered: n, total: n, toUpdate: n });
 const lifestyleFactor = factor.pick({ key: true, label: true, years: true });
 const lifestylePart = z.object({
-  key: z.enum(["moving", "food", "sleep", "people", "smoking", "body"]),
-  title: z.enum(["Moving", "Food and drink", "Sleep", "People", "Smoking and drinks", "Body"]),
+  key: z.enum(["moving", "food", "sleep", "people", "smoking", "body", "health"]),
+  title: z.enum(["Moving", "Food and drink", "Sleep", "People", "Smoking and drinks", "Body", "Health"]),
   years: n,
-  young: lifestyleFactor.nullable(),
-  aging: lifestyleFactor.nullable(),
+  young: lifestyleFactor.nullish(),
+  aging: lifestyleFactor.nullish(),
   questions: z.array(question.extend({
     answer: z.object({ value: z.union([s, n]), label: s }).nullable(),
     expired: z.boolean(),

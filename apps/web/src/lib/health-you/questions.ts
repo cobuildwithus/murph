@@ -29,6 +29,23 @@ export const coreLifestyleQuestions = {
   smoking: questions.smoking, quitDate: questions.quitDate, alcoholDrinksPerWeek: questions.alcohol,
 };
 
+export const healthQuestions = {
+  selfRatedHealth: questions.health, seriousDisease: questions.disease, diabetes: questions.diabetes,
+  ageEligibility: questions.eligibility, whoopZones: questions.whoopZones,
+};
+
+export function quizHealthQuestions(input: YouInputs, rows: Rows, eligibilityOnly: boolean): Question[] {
+  if (!input.hasAnswerProjection) return [];
+  if (eligibilityOnly) return [questions.eligibility];
+  const result = [];
+  for (const key of ["health", "disease", "diabetes"] as const) {
+    if (!rows[key] || input.answers?.has(questions[key].key)) result.push(questions[key]);
+  }
+  if (input.evidence.profile.sex === "female") result.push(questions.eligibility);
+  if (input.hasRecentWhoop || input.needsWhoopAnswer) result.push(questions.whoopZones);
+  return result;
+}
+
 const habitOrder = [
   "usual_pace", "coffee_cups", "tea_cups", "cycle_commute", "cycle_participation", "racquet_sport",
   "swim_participation", "aerobics_participation", "home_stairs", "sitting_hours", "exercise_last_week", "weekly_group_activity",
@@ -105,7 +122,7 @@ export function dailyQuestions(input: YouInputs, rows: Rows, paused = false, pre
 
 const TYPED_QUESTIONS_IOS_BUILD = 128;
 
-export function questionsForClient(views: Bundle, headers?: Headers) {
+export function questionsForClient(views: Pick<Bundle, "you" | "optionQuestions">, headers?: Headers) {
   const client = headers && readCompanionClientInfo(headers);
   if (client?.platform === "ios" && Number(client.build) >= TYPED_QUESTIONS_IOS_BUILD) return views.you.questions;
   return (views.optionQuestions ?? views.you.questions).filter(q => q.options.length > 0);

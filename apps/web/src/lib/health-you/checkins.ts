@@ -65,10 +65,12 @@ function answerExpiry(answer: Answer, date: string) {
 
 function publishedChoice(answer: Answer, date: string, asOf: string, expiry?: string) {
   // The scorer windows these observations at each scoring date and can still use their history.
-  if (answer.key === "alcoholDrinksPerWeek") expiry = offset(date, model.policy.protocol.check_valid_days + 1);
-  if (answer.key === "smoking") expiry = offset(date, model.policy.protocol.checkin_days + 1);
+  if (answer.key === "selfRatedHealth" || answer.key === "alcoholDrinksPerWeek") expiry = offset(date, model.policy.protocol.check_valid_days + 1);
+  if (answer.key === "seriousDisease" || answer.key === "diabetes" || answer.key === "smoking") expiry = offset(date, model.policy.protocol.checkin_days + 1);
   return { value: answer.value, date, expired: !!expiry && expiry <= asOf };
 }
+
+export type AcceptedAnswer = { id: string; requestedAt: string; answer: Answer };
 
 type DatedAnswer = { answer: Answer; date: string; reported: string; instant: number };
 
@@ -103,23 +105,27 @@ function projectAnswerHistory(answers: DatedAnswer[], asOf: string, checkins: Ob
 }
 
 /** The canonical projector exposes only the checked response at attributes.checkIn. */
-export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf: string, timeZone: string) {
+export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf: string, timeZone: string, accepted: readonly AcceptedAnswer[] = []) {
   const checkins: Observation[] = [],
     tests: Observation[] = [];
   const answers: DatedAnswer[] = [];
+  const published = new Map<string, number>();
   for (const row of rows) {
     const assessment = projectedAssessment(row, from, asOf, timeZone);
     if (!assessment) continue;
     const { response, value } = assessment;
+    const projected = row.attributes.checkIn;
     if (response.instrument === "you-answer") {
       const parsed = oneOffAnswerSchema.safeParse(response.answer);
-      if (parsed.success)
+      if (parsed.success) {
+        if (isRecord(projected) && typeof projected.id === "string") published.set(projected.id, assessment.instant);
         answers.push({
           answer: parsed.data,
           date: value.date,
           reported: value.reported_at,
           instant: assessment.instant,
         });
+      }
     }
     if (response.instrument === "food-week" && Array.isArray(response.answers)) {
       const aliases: Record<string, string> = {
@@ -148,8 +154,16 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
       );
     }
   }
+  const pending = new Set<string>();
+  for (const { id, requestedAt, answer } of accepted) {
+    if (published.has(id) || pending.has(id)) continue;
+    pending.add(id);
+    const date = toLocalDayKey(requestedAt, timeZone);
+    if (date <= asOf) answers.push({ answer, date, reported: date, instant: Date.parse(requestedAt) });
+  }
   const choices = projectAnswerHistory(answers, asOf, checkins);
-  return { checkins, tests, choices };
+  return { checkins, tests, choices, hasPendingAnswers: pending.size > 0,
+    publishedAnswerIds: [...published].sort((a, b) => b[1] - a[1]).slice(0, 128).map(([id]) => id) };
 }
 function submittedTests(input: unknown[], event: Observation): Observation[] {
   return input.flatMap((test) => {

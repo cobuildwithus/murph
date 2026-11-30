@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-30",
+  "order": 300,
+  "item": {
+    "id": "lifestyle-quiz-progress",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Quiz progress in Health",
+    "summary": "Health can show a finished Lifestyle part and its years while your answers are being added to your health record.",
+    "details": "The Health part brings the health questions that apply to you into the quiz. These answers count toward your progress.",
+    "relevanceTags": ["health", "check-ins"],
+    "sourcePullRequests": []
+  }
+}

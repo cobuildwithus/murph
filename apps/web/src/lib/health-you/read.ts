@@ -1,4 +1,5 @@
 import "server-only";
+import { readAcceptedQuizAnswers } from "./accepted-answers";
 import { questionsForClient } from "./questions";
 import { scheduleBrowserVaultRefresh } from "../browser-vault/session-handler";
 import { after } from "next/server";
@@ -26,11 +27,12 @@ import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain
 import { YouReadTiming, type ReadKind } from "./read-timing";
 import { getPrisma } from "../prisma";
 import { bundleSchema, workingOnSnapshotSchema, type Person, type WorkingOnSnapshot } from "./contract";
+import type { AcceptedAnswer } from "./checkins";
 import { MODEL_VERSION } from "./engine";
 import { mondayOf, saveShownWeeks, withShownWeeks } from "./age-history";
 import { readYouInputs } from "./inputs";
 import { gameProofs, habitEvidence } from "./game-habits";
-import { buildViews, emptyYou } from "./views";
+import { buildCurrentViews, buildViews, emptyYou } from "./views";
 import { observeAgeSetup } from "./notice-state";
 import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
@@ -40,8 +42,11 @@ const cacheSchema = z.object({
   generatedAt: z.iso.datetime().optional(),
   workingOn: workingOnSnapshotSchema.optional(),
   views: bundleSchema,
+  // The quiz answers this publication already holds, so a read scores only newer ones.
+  publication: z.object({ dataVersion: z.string(), answerIds: z.array(z.string()).max(128) }).optional(),
 });
-// 16: the sealed bundle includes the optional Working on preview.
+// 16: the sealed bundle includes the optional Working on preview and the
+// publication's answer ids, and daily health questions count in quiz progress.
 // 15: question hints and corrected diagnosis, eligibility and display values.
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
@@ -128,9 +133,11 @@ function unavailable() {
 }
 type Cache = NonNullable<Awaited<ReturnType<typeof open>>>;
 type ViewResult = {
-  views: Cache["views"];
+  /** A quiz preview holds only the current views, not history. */
+  views: Cache["views"] | ReturnType<typeof buildCurrentViews>;
   timeZone: string;
-  revision: string;
+  /** Null for a quiz preview: it is never published. */
+  revision: string | null;
   workingOn?: WorkingOnSnapshot;
   stale: { since: string; text: string } | null;
   /** The replica is current and this saved view is being rebuilt after the response: read again shortly. */
@@ -177,29 +184,53 @@ async function dependencies({ member: { id: userId }, clock, timing }: ReadConte
 type Snapshot = Awaited<ReturnType<typeof readObservedCache>>;
 type Dependencies = NonNullable<Awaited<ReturnType<typeof dependencies>>>;
 
-async function rebuild(
-  { member, clock, signal, checkAuthority, timing }: ReadContext,
-  { observed, cached }: Snapshot,
-  { workspace, ref, proofs }: Dependencies,
-): Promise<ViewResult> {
-  const db = getPrisma(), memberId = member.id;
-  const limit = await timing.measure("rateLimit", () =>
-    hostedAuthRateLimitStorage(db).consume("health-you-compute:member:" + memberId, { max: 12, window: 60 }));
-  if (!limit.allowed) throw unavailable();
+type Inputs = Awaited<ReturnType<typeof readYouInputs>>;
+
+function consumeCompute(memberId: string, timing: YouReadTiming) {
+  return timing.measure("rateLimit", () =>
+    hostedAuthRateLimitStorage(getPrisma()).consume("health-you-compute:member:" + memberId, { max: 12, window: 60 }));
+}
+
+async function readInputs({ member, clock, signal, timing }: ReadContext, { workspace, ref, proofs }: Dependencies,
+  accepted: readonly AcceptedAnswer[] = []) {
   const inputs = await timing.measure("inputs", () =>
-    readYouInputs(memberId, signal, clock, member.createdAt, workspace, { timing })).catch((error) => {
+    readYouInputs(member.id, signal, clock, member.createdAt, workspace, { timing, accepted }));
+  if (inputs.sourceRevision !== ref.dataVersion) throw unavailable();
+  inputs.evidence.habits = await timing.measure("habitEvidence", () =>
+    habitEvidence(getPrisma(), member.id, proofs.rows, inputs.timeZone, signal));
+  return inputs;
+}
+
+function inputFailure(signal: AbortSignal) {
+  return (error: unknown): never => {
     signal.throwIfAborted();
     if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
     throw unavailable();
-  });
-  if (inputs.sourceRevision !== ref.dataVersion) throw unavailable();
-  inputs.evidence.habits = await timing.measure("habitEvidence", () => habitEvidence(db, memberId, proofs.rows, inputs.timeZone, signal));
+  };
+}
+
+async function rebuild(
+  ctx: ReadContext,
+  { observed, cached }: Snapshot,
+  source: Dependencies,
+  read?: Inputs,
+): Promise<ViewResult> {
+  const { member, signal, checkAuthority, timing } = ctx, { ref, proofs } = source;
+  const db = getPrisma(), memberId = member.id;
+  let inputs = read;
+  if (!inputs) {
+    if (!(await consumeCompute(memberId, timing)).allowed) throw unavailable();
+    inputs = await readInputs(ctx, source).catch(inputFailure(signal));
+  }
   const views = await timing.measure("buildViews", () => buildViews(inputs, cached?.views));
   const dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision);
   const revision = randomUUID();
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
-    [{ ...binding(memberId, revision), value: JSON.stringify({ timeZone: inputs.timeZone, generatedAt: ref.generatedAt, workingOn: inputs.workingOn, views }) }, ...weeks],
+    [{ ...binding(memberId, revision), value: JSON.stringify({
+      timeZone: inputs.timeZone, generatedAt: ref.generatedAt, workingOn: inputs.workingOn, views,
+      publication: { dataVersion: ref.dataVersion, answerIds: inputs.publishedAnswerIds ?? [] },
+    }) }, ...weeks],
     signal,
   ));
   const won = await timing.measure("publish", () => db.$transaction(async (tx) => {
@@ -221,6 +252,56 @@ async function rebuild(
     return { ...stored, revision: winner.revision, stale: null };
   }
   return { views, revision, timeZone: inputs.timeZone, workingOn: inputs.workingOn, stale: null };
+}
+
+/** Quiz answers the runtime accepted that this view's publication doesn't hold yet. */
+async function quizAdmissions(ctx: ReadContext, kind: ReadKind | undefined, cached: Cache | null, source: Dependencies | null | undefined) {
+  if (!source || (kind !== "you" && kind !== "lifestyle")) return [];
+  const { member, clock, signal, timing } = ctx, { ref } = source;
+  const published = cached?.publication;
+  const ids = published?.dataVersion === ref.dataVersion ? published.answerIds : [];
+  try {
+    return await timing.measure("quizAnswers", () => readAcceptedQuizAnswers(member.id, ref.generatedAt, clock, ids));
+  } catch (error) {
+    signal.throwIfAborted();
+    if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
+    console.warn("Private quiz receipt preview unavailable.");
+    return [];
+  }
+}
+
+/**
+ * Score accepted answers before the runtime publishes them. The preview is
+ * never published. Health's headline, week and daily card stay on published
+ * evidence; only Lifestyle shows the new answers.
+ */
+async function previewAccepted(
+  ctx: ReadContext, snapshot: Snapshot, source: Dependencies, accepted: readonly AcceptedAnswer[], kind: ReadKind,
+): Promise<ViewResult> {
+  const { member, clock, signal, timing } = ctx, { cached, observed } = snapshot;
+  const matching = cached && observed && observed.dependency === dependencyKey(
+    member.id, source.ref, cached.timeZone, toLocalDayKey(clock, cached.timeZone), source.proofs.revision,
+  ) ? { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn, stale: null } : null;
+  const fallback = () => {
+    if (matching) return matching;
+    throw unavailable();
+  };
+  if (!(await consumeCompute(member.id, timing)).allowed) return fallback();
+  const inputs = await readInputs(ctx, source, accepted).catch(error => {
+    signal.throwIfAborted();
+    if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
+    return null;
+  });
+  if (!inputs) return fallback();
+  // Every accepted answer is already in the replica: publish it as usual.
+  if (!inputs.publishedInputs) return rebuild(ctx, snapshot, source, inputs);
+  timing.cache = "preview";
+  const preview = buildCurrentViews(inputs, cached?.views);
+  if (kind !== "you") return { views: preview, timeZone: inputs.timeZone, revision: null, workingOn: inputs.workingOn, stale: null };
+  // Installed clients' headline, weekly summary and daily card use published evidence.
+  const canonical = matching?.views ?? buildCurrentViews(inputs.publishedInputs(inputs.evidence.habits), cached?.views);
+  const views = { ...canonical, you: { ...canonical.you, lifestyle: preview.you.lifestyle } };
+  return { views, timeZone: inputs.timeZone, revision: null, workingOn: inputs.workingOn, stale: null };
 }
 
 // Only pending work is shared. The publication transaction arbitrates across Web instances.
@@ -285,7 +366,9 @@ async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: stri
   ]);
   const { cached, observed } = snapshot;
   if (source === null && ownerKind) scheduleBrowserVaultRefresh(member.id);
-  if (cached && observed) {
+  // Newer accepted quiz answers come before the saved view.
+  const accepted = await quizAdmissions(ctx, ownerKind, cached, source);
+  if (cached && observed && !accepted.length) {
     const result = { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn };
     if (source && observed.dependency === dependencyKey(member.id, source.ref, cached.timeZone,
       toLocalDayKey(clock, cached.timeZone), source.proofs.revision)) {
@@ -315,6 +398,7 @@ async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: stri
     timing.cache = "miss";
     throw unavailable();
   }
+  if (accepted.length && ownerKind) return previewAccepted(ctx, snapshot, source, accepted, ownerKind);
   return rebuildOnce(ctx, snapshot, source);
 }
 
@@ -386,7 +470,8 @@ export async function readPrivateYou(
         requestSignal.throwIfAborted();
         throw unavailable();
       });
-      const detail = kind === "marker" ? key && Object.hasOwn(views.markers, key) ? views.markers[key] : null : views[kind];
+      const detail = kind === "lifestyle" ? views.lifestyle : !("markers" in views) ? null
+        : kind === "marker" ? key && Object.hasOwn(views.markers, key) ? views.markers[key] : null : views[kind];
       if (!detail) {
         if (kind === "marker") throw gameNotFound();
         throw hostedOnboardingError({
@@ -419,7 +504,7 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal) 
           member, clock: new Date(), signal, checkAuthority: check, timing: new YouReadTiming(),
         });
         const age = views.you.age;
-        return !stale && views.you.state === "ready" && age
+        return !stale && revision !== null && views.you.state === "ready" && age
           ? { value: age.value, gap: age.gap, revision, timeZone }
           : null;
       },
