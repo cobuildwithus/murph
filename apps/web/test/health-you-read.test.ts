@@ -253,7 +253,7 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "you", signal)).rejects.toMatchObject({ httpStatus: 403 });
     expect(mocks.refresh).toHaveBeenCalledTimes(3);
   });
-  it("serves yesterday's age at local midnight and updates the dated bundle only after the response", async () => {
+  it("serves yesterday's age at local midnight without a stale note and updates the dated bundle only after the response", async () => {
     const zone = "America/Los_Angeles";
     const published = { ...ref, generatedAt: "2031-04-13T06:58:00.000Z" };
     const nextDay = "2031-04-13";
@@ -265,22 +265,23 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.inputs.mockResolvedValue({ ...snapshot, timeZone: zone, asOf: nextDay });
     mocks.publish.mockResolvedValue(["replacement"]);
     const last = await readPrivateYou(auth, "you", signal);
-    expect(last).toMatchObject({ asOf, age: buildViews(snapshot).you.age, stale: { since: published.generatedAt },
-      factors: expect.arrayContaining([expect.objectContaining({ state: "stale" })]) });
+    // The measurements are current: no stale note or stale rows, only a read-again flag.
+    expect(last).toMatchObject({ asOf, age: buildViews(snapshot).you.age, stale: null, refreshing: true });
+    expect(last.factors.some(f => f.state === "stale")).toBe(false);
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.consume).not.toHaveBeenCalled();
     await finishRefresh();
     expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ asOf: nextDay, stale: null });
     expect(mocks.consume).toHaveBeenCalledOnce();
   });
-  it("keeps a stale age through a compute limit or denied background authority", async () => {
+  it("keeps the saved age through a compute limit or denied background authority", async () => {
     warm();
     mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: { ...ref, dataVersion: "b".repeat(64) } });
     mocks.consume.mockResolvedValue({ allowed: false });
-    expect(await readPrivateYou(auth, "age", signal)).toMatchObject({ stale: expect.anything() });
+    expect(await readPrivateYou(auth, "age", signal)).toMatchObject({ stale: null, refreshing: true });
     await finishRefresh();
     expect(mocks.inputs).not.toHaveBeenCalled();
-    expect(await readPrivateYou(auth, "age", signal)).toMatchObject({ stale: expect.anything() });
+    expect(await readPrivateYou(auth, "age", signal)).toMatchObject({ stale: null, refreshing: true });
     mocks.vault.mockRejectedValueOnce(hostedOnboardingError({ httpStatus: 403, code: "CONSENT_REQUIRED", message: "Denied" }));
     await finishRefresh();
     expect(mocks.consume).toHaveBeenCalledOnce();
@@ -317,7 +318,7 @@ describe("private view authority and dependency lifecycle", () => {
   it("skips deferred work that another publisher has already completed", async () => {
     warm();
     mocks.workspace.mockResolvedValueOnce({ browserVaultReplicaRef: { ...ref, dataVersion: "c".repeat(64) } });
-    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ stale: expect.anything() });
+    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ stale: null, refreshing: true });
     await finishRefresh();
     expect(mocks.consume).not.toHaveBeenCalled();
     expect(mocks.inputs).not.toHaveBeenCalled();
@@ -376,7 +377,7 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.inputs.mockResolvedValue(snapshot);
     mocks.publish.mockResolvedValue(["synthetic"]);
     // The foreground can still show the last estimate. The rebuild verifies its inputs again before publishing.
-    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", stale: expect.anything() });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", stale: null, refreshing: true });
     mocks.proofs.mockReset();
     mocks.proofs.mockResolvedValueOnce({ rows: [], revision: "first" }).mockResolvedValueOnce({ rows: [], revision: "corrected" });
     await finishRefresh();
@@ -399,7 +400,7 @@ describe("private view authority and dependency lifecycle", () => {
     });
     mocks.inputs.mockRejectedValue(new Error("Source unavailable"));
     const view = await readPrivateYou(auth, "you", signal);
-    expect(view).toMatchObject({ state: "ready", age: buildViews(snapshot).you.age, stale: expect.anything() });
+    expect(view).toMatchObject({ state: "ready", age: buildViews(snapshot).you.age, stale: null, refreshing: true });
     await finishRefresh();
     expect(mocks.publish).not.toHaveBeenCalled();
   });
@@ -431,7 +432,7 @@ describe("private view authority and dependency lifecycle", () => {
       ]),
     });
     mocks.publish.mockResolvedValue(["replacement"]);
-    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, stale: expect.anything() });
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, stale: null, refreshing: true });
     await finishRefresh();
     await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({
       answered: 2, total: 2, toUpdate: 0, years: 4.9, stale: null,
@@ -462,7 +463,7 @@ describe("private view authority and dependency lifecycle", () => {
       answers: new Map([[key, { value, expired: false }]]),
     });
     mocks.publish.mockResolvedValue(["replacement"]);
-    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, stale: expect.anything() });
+    await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 0, stale: null, refreshing: true });
     await finishRefresh();
     await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({
       answered: 1, total: prior.lifestyle!.total, toUpdate: 0,
@@ -500,7 +501,7 @@ describe("private view authority and dependency lifecycle", () => {
       },
     });
     mocks.publish.mockResolvedValue(["replacement"]);
-    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ stale: expect.anything() });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ stale: null, refreshing: true });
     await finishRefresh();
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ questions: [] });
     expect(mocks.publish).toHaveBeenCalledOnce();

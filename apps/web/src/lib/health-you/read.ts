@@ -133,6 +133,8 @@ type ViewResult = {
   revision: string;
   workingOn?: WorkingOnSnapshot;
   stale: { since: string; text: string } | null;
+  /** The replica is current and this saved view is being rebuilt after the response: read again shortly. */
+  refreshing?: true;
 };
 type ReadContext = {
   member: { id: string; createdAt: Date };
@@ -296,6 +298,9 @@ async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: stri
     if (ownerKind && (hasDetail || !source) && cached.views.you.version === MODEL_VERSION) {
       timing.cache = "stale";
       if (source !== null) scheduleRefresh(ctx, ownerKind);
+      // Current measurements, only the saved view is behind (a new day, a new
+      // publication, a game change): no stale note, the app reads again.
+      if (source) return { ...result, stale: null, refreshing: true };
       // Legacy bundles have only a local day. Use its start, or the observation time at an ambiguous midnight.
       const since = cached.generatedAt
         ?? resolveFloatingIsoTimestampInTimeZone(cached.views.you.asOf + "T00:00:00", cached.timeZone)?.timestamp
@@ -358,7 +363,7 @@ export async function readPrivateYou(
           if (owner.timeZone) return emptyYou(owner.profile, toLocalDayKey(clock, owner.timeZone));
           throw unavailable();
         }
-        const { views, stale } = result;
+        const { views, stale, refreshing } = result;
         const you = views.you;
         const live = await timing.measure("thisWeek", () => readThisWeek(memberId, you.asOf, clock, signal, result.workingOn, timing)).catch(error => {
           preserveDenial(error);
@@ -371,11 +376,12 @@ export async function readPrivateYou(
           questions: questionsForClient(views, headers),
           profile: owner.profile,
           stale,
+          ...(refreshing && { refreshing }),
           factors: you.factors.map(f => stale ? { ...f, state: "stale" as const } : f),
           thisWeek: [...live, ...you.thisWeek],
         };
       }
-      const { views, stale } = await computed(ctx, kind, key).catch(error => {
+      const { views, stale, refreshing } = await computed(ctx, kind, key).catch(error => {
         preserveDenial(error);
         requestSignal.throwIfAborted();
         throw unavailable();
@@ -387,7 +393,7 @@ export async function readPrivateYou(
           code: "HEALTH_YOU_NOT_READY", httpStatus: 409, message: "There is no personal estimate for this period yet.",
         });
       }
-      return { ...detail, stale };
+      return { ...detail, stale, ...(refreshing && { refreshing }) };
     },
   );
 }
