@@ -7,7 +7,6 @@ import {
   interp,
   lookup,
   model,
-  number,
   YEAR,
   sumYears,
   unique,
@@ -66,16 +65,12 @@ function observations(data: MemberEvidence, at: string) {
     }
   return groups;
 }
+function validStatus(row: Observation) {
+  return !row.retracted && !row.invalid && !row.partial &&
+    ["final", "amended", "corrected"].includes(String(row.status === undefined ? "final" : row.status));
+}
 function matches(row: Observation, spec: { unit: string; protocol: string }) {
-  return (
-    row.unit === spec.unit &&
-    row.protocol === spec.protocol &&
-    !row.comparator &&
-    !row.retracted &&
-    !row.invalid &&
-    !row.partial &&
-    ["final", "amended", "corrected"].includes(String(row.status === undefined ? "final" : row.status))
-  );
+  return row.unit === spec.unit && row.protocol === spec.protocol && !row.comparator && validStatus(row);
 }
 function instrumentEligible(key: string, profile: Observation, conditions: unknown[], row: Observation) {
   if ((key === "k6" && row.items_completed !== 6) || (key === "delayed" && row.items_completed !== 3))
@@ -276,13 +271,11 @@ function diseaseContext(data: MemberEvidence, base: Rows, at: string) {
   if (data.profile.free_of_cvd_and_cancer === false || excluded(data.profile.conditions)) return false;
   let newest: Order | null = null;
   let values: (boolean | null)[] = [];
-  let hasHistory = false;
-  for (const row of data.checkins ?? []) {
-    hasHistory ||= "serious_disease" in row;
+  const checkins = data.checkins ?? [];
+  for (const row of checkins) {
     const order = instrumentOrder(row, at);
     if (!order) continue;
-    const valid = ["final", "amended", "corrected"].includes(String(row.status === undefined ? "final" : row.status))
-      && !row.invalid && !row.partial && !row.retracted && !row.sick && !row.acute_illness;
+    const valid = validStatus(row) && !row.sick && !row.acute_illness;
     if (valid && excluded(row.conditions)) return false;
     if (!("serious_disease" in row)) continue;
     const cmp = newest ? compareOrder(order, newest) : 1;
@@ -291,7 +284,7 @@ function diseaseContext(data: MemberEvidence, base: Rows, at: string) {
     newest = order;
     values.push(valid && typeof row.serious_disease === "boolean" ? !row.serious_disease : null);
   }
-  if (hasHistory) return unique(values);
+  if (checkins.some(row => "serious_disease" in row)) return unique(values);
   const value = base[rule.core]?.value;
   return value === rule.allow ? true : value === rule.deny ? false : null;
 }
@@ -306,11 +299,12 @@ function attested(key: string, spec: Study, row: Observation, groups: Map<string
       if (disease === false || (disease === true && !(field in result))) result[field] = disease;
     } else if (groups.has(rule.input)) {
       const value = contextValue(groups, rule.input);
-      const derived = value && Object.hasOwn(rule, value) ? Reflect.get(rule, value) : null;
+      const derived = Object.entries(rule).find(([code]) => code === value)?.[1];
+      const attestation = typeof derived === "boolean" ? derived : null;
       if (field === "lifetime_other_tobacco") {
         if (value !== "never_tobacco" && key === "passive_smoke") result[field] = null;
-        else if (base.smoking?.value === 0 && !(field in result)) result[field] = derived;
-      } else if (derived !== true || !(field in result)) result[field] = derived;
+        else if (base.smoking?.value === 0 && !(field in result)) result[field] = attestation;
+      } else if (attestation !== true || !(field in result)) result[field] = attestation;
     } else if (field === "postmenopausal" && !(field in result)) result[field] = data.profile[field];
   }
   return result;
@@ -403,6 +397,20 @@ function studyExclusion(
   return reason;
 }
 
+function studySource(spec: EvidenceFactor, value: Scalar) {
+  const source = "option_sources" in spec ? lookup(spec.option_sources, value) : undefined;
+  return source ?? ("url" in spec ? spec.url : "https://pubmed.ncbi.nlm.nih.gov/" + spec.pmid + "/");
+}
+
+function latestNegativeMenopause(groups: Map<string, Group>) {
+  const menopause = contextValue(groups, "menopause") === "yes" ? groups.get("menopause")?.date : null;
+  return [...groups].flatMap(([key, g]) => {
+    const spec = lookup(evidence.factors, key);
+    if (!spec || !("postmenopausal" in spec.requires) || (menopause && menopause > g.date)) return [];
+    return g.sources.some(({ row }) => row.postmenopausal === false && row.source === spec.source && matches(row, spec)) ? [g.date] : [];
+  }).sort().at(-1);
+}
+
 export function studyFactors(
   data: MemberEvidence,
   at: string,
@@ -436,12 +444,7 @@ export function studyFactors(
   const terms: Terms = {};
   deriveStudies(groups);
   const disease = diseaseContext(data, rows, at);
-  const menopause = contextValue(groups, "menopause") === "yes" ? groups.get("menopause")?.date : null;
-  const negativeMenopause = [...groups].flatMap(([key, g]) => {
-    const spec = lookup(evidence.factors, key);
-    if (!spec || !("postmenopausal" in spec.requires) || (menopause && menopause > g.date)) return [];
-    return g.sources.some(({ row }) => row.postmenopausal === false && row.source === spec.source && matches(row, spec)) ? [g.date] : [];
-  }).sort().at(-1);
+  const negativeMenopause = latestNegativeMenopause(groups);
   for (const [k, g] of groups) {
     const s = lookup(evidence.factors, k);
     if (!s) continue;
@@ -451,14 +454,14 @@ export function studyFactors(
     }
     const fraction = ownerFraction(k, s, rows);
     const reason = studyExclusion(fraction, disease, s, data, rows, age);
-    const ratio = unique(g.sources.map(({ row, value }) => studyRatio({
-      row: attested(k, s, row, groups, disease, data, rows), value,
-    }, s, p.sex)));
-    const v = unique(g.sources.map(r => r.value));
     if (reason) {
       reasons[k] = reason;
       continue;
     }
+    const ratio = unique(g.sources.map(({ row, value }) => studyRatio({
+      row: attested(k, s, row, groups, disease, data, rows), value,
+    }, s, p.sex)));
+    const v = unique(g.sources.map(r => r.value));
     if (ratio === null || (typeof v !== "string" && typeof v !== "number")) {
       reasons[k] = "Supply a consistent, released measurement matching the study protocol.";
       continue;
@@ -491,8 +494,7 @@ export function studyFactors(
         scale * t.log,
         s.weight,
         s.grade,
-        ("option_sources" in s && lookup(s.option_sources, t.value)) ||
-          ("url" in s ? s.url : "https://pubmed.ncbi.nlm.nih.gov/" + s.pmid + "/"),
+        studySource(s, t.value),
       ),
       reference: s.reference,
     };

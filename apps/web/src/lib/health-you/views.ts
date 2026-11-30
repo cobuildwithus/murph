@@ -1,9 +1,9 @@
-import { habitQuestionsV1 } from "@murphai/contracts";
+import { habitSpec } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
 import { youLabel } from "./labels";
 import { markerCopy } from "./marker-copy";
-import { dailyQuestions, eligibleHabits } from "./questions";
+import { dailyQuestions } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
@@ -424,9 +424,11 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
 function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
-  const habits = new Set<string>(eligibleHabits(input));
   const factors = Object.entries(measured)
-    .filter(([key]) => !Object.hasOwn(habitQuestionsV1, key) || habits.has(key))
+    .filter(([key]) => {
+      const spec = lookup(model.evidence.factors, key);
+      return !spec || !habitSpec(key) || !ambiguousBirthYear(input, input.asOf, spec.ages[0]);
+    })
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade }, r.contribution_tenths, input, current.real),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
@@ -562,8 +564,18 @@ function categoryValue(r: Contribution, value: string) {
 }
 
 function habitLabel(k: string, value: Contribution["value"]) {
-  const question = lookup<{ options: Readonly<Record<string, string | number | null>> }>(habitQuestionsV1, k);
-  return question && Object.entries(question.options).find(([, comparison]) => comparison === value)?.[0];
+  const question = habitSpec(k);
+  if (!question) return undefined;
+  if (k === "visits_household" && typeof value === "string") {
+    const [frequency, household] = value.split("_");
+    if (household === "alone" || household === "shared") {
+      const visit = Object.entries(habitSpec("visit_frequency")!.options).find(([, code]) => code === frequency);
+      if (visit) return visit[0] + (household === "alone" ? ", living alone" : ", living with others");
+    }
+  }
+  const labels = k === "smokeless" || k === "daily_cigar" ? habitSpec("other_tobacco")!.options : question.options;
+  return Object.entries(labels).find(([, code]) => code === value)?.[0]
+    ?? Object.entries(question.legacy ?? {}).find(([, code]) => code === value)?.[0];
 }
 
 function displayValue(k: string, r: Contribution) {

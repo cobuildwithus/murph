@@ -48,7 +48,7 @@ export interface YouInputs {
   hasWearableData: boolean;
   hasRecentLabReport: boolean;
   /** Latest published one-off choice, before the scorer normalizes labels and units. */
-  answers?: ReadonlyMap<string, { value: string | number; expired: boolean }>;
+  answers?: ReadonlyMap<string, { value: string | number; date?: string; expired: boolean }>;
   hasHabitQuestions?: boolean;
   hasAnswerProjection?: boolean;
   needsWhoopAnswer?: boolean;

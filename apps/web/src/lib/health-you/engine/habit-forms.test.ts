@@ -108,3 +108,62 @@ it("matches every entry in the frozen dated form ledger", () => {
   expect(actual).toHaveLength(71);
   expect(actual).toEqual(forms.derivations);
 });
+
+it("orders a direct visit history against the dated household and frequency answers", () => {
+  const direct = form("visits_household", "I live alone and never have visits");
+  const visit = form("visit_frequency", "Once a week");
+  const household = form("living_alone", "No", "2025-05-19");
+  const read = (directFields: Observation, visitFields: Observation) => score(adapt({
+    ...profile, checkins: [{ ...direct, ...directFields }, { ...visit, ...visitFields }, household],
+  }), date)!.rows.visits_household?.value;
+  expect(read({}, {})).toBeUndefined();
+  expect(read({ revision: 1 }, {})).toBe("never_alone");
+  expect(read({}, { revision: 1 })).toBe("weekly_shared");
+  expect(read({}, { reported_at: "2025-05-25" })).toBe("never_alone");
+  expect(read({}, { superseded_on: date })).toBe("never_alone");
+  expect(read({}, { revision: -1 })).toBe("never_alone");
+});
+
+it("lets later menopause context resolve a dated negative food answer", () => {
+  const food = form("fried_chicken", "Once a week or more", "2025-05-20");
+  const negative = form("fried_seafood", "I am not past menopause", "2025-05-21");
+  const read = (when: string, value = "Yes, I am past menopause") => score(adapt({
+    ...profile, checkins: [food, negative, form("menopause", value, when)],
+  }), date)!.rows.fried_chicken?.value;
+  expect(read("2025-05-21")).toBeUndefined();
+  expect(read("2025-05-22")).toBe("weekly");
+  expect(read("2025-05-22", "No")).toBeUndefined();
+});
+
+it("preserves the two frozen owner rollbacks and each watch or clinical oxygen owner", () => {
+  const sleepiness = form("daytime_sleepiness", "Often or almost always");
+  const salt = form("table_salt", "Always");
+  const sport = form("racquet_sport", "Yes");
+  const checkins = [sleepiness, salt, sport];
+  const base = score(adapt({ ...profile, checkins }), date)!.rows;
+  expect(base.daytime_sleepiness).toBeDefined();
+  expect(base.table_salt).toBeDefined();
+  const owned = score(adapt({ ...profile, checkins: [...checkins, { date, serious_disease: false }],
+    labs: [{ date, marker: "egfr", value: 96, unit: "mL/min/1.73m2" }],
+  }), date)!.rows;
+  expect(owned.disease.value).toBe(0);
+  expect(owned.egfr).toBeDefined();
+  expect(owned.daytime_sleepiness).toBeUndefined();
+  expect(owned.table_salt).toBeUndefined();
+
+  const metrics = ["2025-05-20", date].map(day => ({
+    date: day, key: "estimated-vo2-max", value: 39, unit: "ml/kg/min", method: "device", provider: "apple",
+  }));
+  const younger = { ...profile, age: 45 };
+  const withoutOxygen = score(adapt({ ...younger, checkins: [sport] }), date)!.rows;
+  const watch = score(adapt({ ...younger, metrics, checkins: [sport] }), date)!.rows;
+  const clinical = score(adapt({ ...younger, checkins: [sport, { date, method_verified: true, nhanes_submax_vo2_mlkgmin: 39 }] }), date)!.rows;
+  expect(watch.vo2_peak).toBeDefined();
+  expect(watch.vo2).toBeUndefined();
+  expect(clinical.vo2).toBeDefined();
+  expect(clinical.vo2_peak).toBeUndefined();
+  for (const rows of [watch, clinical]) {
+    expect(rows.racquet_sport.years).toBeLessThan(0);
+    expect(Math.abs(rows.racquet_sport.years)).toBeLessThan(Math.abs(withoutOxygen.racquet_sport.years));
+  }
+});

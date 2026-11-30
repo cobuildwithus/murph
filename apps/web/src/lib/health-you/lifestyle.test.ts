@@ -1,9 +1,12 @@
+import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { habitQuestionsV1, type CheckInInstrument } from "@murphai/contracts";
 import type { BrowserVaultEntity } from "@murphai/query/browser-replica-client";
 import { assessmentInputs } from "./checkins";
 import { buildViews, emptyYou } from "./views";
 import { adapt } from "./engine/feeds";
+import { eligibleHabits } from "./questions";
+import { score } from "./engine";
 import { model, offset } from "./engine/model";
 import type { YouInputs } from "./evidence";
 
@@ -32,27 +35,27 @@ function input(age: number, sex: string, records: BrowserVaultEntity[] = []): Yo
 }
 
 const sports = ["cycle_participation", "racquet_sport", "swim_participation", "aerobics_participation"];
-const smoking = ["smoking", "daily_cigar", "smokeless", "passive_smoke", "alcoholDrinksPerWeek"];
+const smoking = ["smoking", "other_tobacco", "passive_smoke", "alcoholDrinksPerWeek"];
 it.each(["male", "female"])("lists exactly the eligible parts and questions in quiz order for %s", sex => {
   const yogurt = sex === "female" ? ["yogurt_frequency"] : [];
-  const fried = sex === "female" ? ["fried_chicken", "fried_seafood"] : [];
+  const fried = sex === "female" ? ["menopause", "fried_chicken", "fried_seafood"] : [];
   for (const [age, expected] of [
     [25, {
-      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
+      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
       sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness"],
-      people: ["visits_household", "loneliness", "weekly_group_activity"],
+      people: ["living_alone", "visit_frequency", "loneliness", "weekly_group_activity"],
       smoking, body: ["widespread_pain"],
     }],
     [45, {
-      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_inactive", "tv_hours"],
+      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
       sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness", "habitual_nap"],
-      people: ["living_alone", "visits_household", "loneliness", "weekly_group_activity"],
+      people: ["living_alone", "visit_frequency", "loneliness", "weekly_group_activity"],
       smoking, body: ["widespread_pain"],
     }],
     [70, {
-      moving: ["usual_pace", ...sports, "sitting_inactive", "tv_hours"],
+      moving: ["usual_pace", ...sports, "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "nut_frequency", ...yogurt, "olive_oil", "fruit_juice", ...fried],
       sleep: ["sleep_initiation", "early_waking", "nonrestorative_sleep", "habitual_nap"],
       people: ["volunteer_hours"], smoking, body: ["natural_teeth", "chewing_change"],
@@ -64,7 +67,7 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
   }
 });
 
-it("holds living alone until the birth year establishes age 40", () => {
+it("asks living alone for visit context before its independent factor starts at 40", () => {
   const sample = input(40, "male", [assessment({ key: "living_alone", value: "Yes" }, 1)]);
   sample.asOf = "2032-07-02";
   const views = (birth_year: number) => {
@@ -73,7 +76,7 @@ it("holds living alone until the birth year establishes age 40", () => {
   };
   const keys = (view: ReturnType<typeof views>) => view.lifestyle!.parts.flatMap(p => p.questions.map(q => q.key));
   const boundary = views(1992);
-  expect(keys(boundary)).not.toContain("living_alone");
+  expect(keys(boundary)).toContain("living_alone");
   expect(keys(boundary)).toContain("usual_pace");
   expect(boundary.you.factors.map(f => f.key)).not.toContain("living_alone");
   const eligible = views(1991);
@@ -81,10 +84,20 @@ it("holds living alone until the birth year establishes age 40", () => {
   expect(eligible.you.factors.map(f => f.key)).toContain("living_alone");
 });
 
+it("matches both sexes at all eight registered asking ages", () => {
+  const { question_counts }: { question_counts: Record<string, [number, number]> } = JSON.parse(
+    readFileSync(new URL("../../../test/fixtures/health-you/forms.json", import.meta.url), "utf8"));
+  expect(Object.keys(question_counts)).toHaveLength(16);
+  for (const [cell, [, count]] of Object.entries(question_counts)) {
+    const [age, sex] = cell.split("/");
+    expect(eligibleHabits(input(Number(age), sex)), cell).toHaveLength(count);
+  }
+});
+
 it("uses direct quantities for stairs, yogurt and nuts while preserving their choices", () => {
   const quiz = buildViews(input(25, "female")).lifestyle!.parts.flatMap(p => p.questions);
   for (const [key, quantity] of [
-    ["home_stairs", "flights of ten steps"], ["yogurt_frequency", "(245 g)"], ["nut_frequency", "(28 g)"],
+    ["home_stairs", "One flight is 10 steps"], ["yogurt_frequency", "(245 g)"], ["nut_frequency", "(28 g)"],
   ] as const) {
     const question = quiz.find(q => q.key === key)!;
     expect(question.text).toContain(quantity);
@@ -124,11 +137,11 @@ it("asks daily for a replacement quit date only while former smoking is current"
 });
 
 it.each([
-  ["living_alone", 40], ["habitual_nap", 45], ["volunteer_hours", 51],
+  ["living_alone", 20], ["habitual_nap", 45], ["volunteer_hours", 51],
   ["fried_chicken", 50], ["fried_seafood", 50], ["nonrestorative_sleep", 60],
   ["natural_teeth", 65], ["chewing_change", 65],
 ] as const)("starts offering %s at age %i", (key, floor) => {
-  const questions = (age: number) => buildViews(input(age, "female")).lifestyle!.parts.flatMap(part => part.questions.map(q => q.key));
+  const questions = (age: number) => buildViews(input(age, "female")).lifestyle?.parts.flatMap(part => part.questions.map(q => q.key)) ?? [];
   expect(questions(floor - 1)).not.toContain(key);
   expect(questions(floor)).toContain(key);
 });
@@ -271,4 +284,79 @@ it("withholds both lifestyle views for paused profiles, ambiguous birth years, a
     expect(lifestyle).toBeNull();
   }
   expect(emptyYou({ firstName: "Example", memberId: "fixture" }, asOf).lifestyle).toBeNull();
+});
+
+it("keeps retired direct answers and composites in the scored part, with no independent context rows", () => {
+  const records = [
+    assessment({ key: "seriousDisease", value: "no" }),
+    assessment({ key: "sitting_hours", value: "More than 8 hours" }),
+    assessment({ key: "exercise_last_week", value: "No" }),
+    assessment({ key: "visit_frequency", value: "Once every 3 months" }),
+    assessment({ key: "living_alone", value: "Yes" }),
+    assessment({ key: "other_tobacco", value: "Only cigars, every day now" }),
+  ];
+  function verify(answers: BrowserVaultEntity[]) {
+    const { you, lifestyle } = buildViews(input(66, "female", answers));
+    const factors = you.factors.filter(f => f.lifestyle);
+    expect(factors.map(f => f.key).sort()).toEqual(["daily_cigar", "sitting_inactive", "visits_household"]);
+    for (const [key, factor] of [["moving", "sitting_inactive"], ["people", "visits_household"], ["smoking", "daily_cigar"]]) {
+      const part = lifestyle!.parts.find(p => p.key === key)!;
+      const row = factors.find(f => f.key === factor)!;
+      expect(part.years).toBe(row.years);
+      expect(part.aging?.key).toBe(factor);
+      expect(part.young).toBeNull();
+      expect(part.questions.some(q => q.key === factor)).toBe(false);
+    }
+    expect(factors.find(f => f.key === "visits_household")?.value).toContain("living alone");
+  }
+  verify(records);
+  verify([
+    records[0],
+    assessment({ key: "sitting_inactive", value: "Sat more than 8 hours a day and did none of that activity" }),
+    assessment({ key: "visits_household", value: "I live alone and never have visits" }),
+    assessment({ key: "daily_cigar", value: "I use cigars every day and have never used another tobacco product" }),
+  ]);
+});
+
+it("renders and replaces a historical label on its reporting day", () => {
+  const old = assessment({ key: "widespread_pain", value: "Pain in some places only" }, 5);
+  const before = buildViews(input(66, "female", [old])).lifestyle!;
+  const q = before.parts.flatMap(p => p.questions).find(q => q.key === "widespread_pain")!;
+  expect(q.answer?.label).toBe("Pain in some places only");
+  expect(q.options.map(o => o.label)).not.toContain(q.answer?.label);
+  const next = assessment({ key: "widespread_pain", value: "No" }, 1);
+  const updated = input(66, "female", [old, next]);
+  expect(score(updated.evidence, offset(asOf, -2))?.rows.widespread_pain.value).toBe("regional");
+  expect(score(updated.evidence, offset(asOf, -1))?.rows.widespread_pain.value).toBe("none");
+});
+
+it("retains menopause beyond a year and shows the original precision of a confirmed quit year", () => {
+  const records = [
+    assessment({ key: "menopause", value: "Yes, I am past menopause" }, 550),
+    assessment({ key: "fried_chicken", value: "Once a week or more" }),
+    assessment({ key: "smoking", value: "former" }, 8),
+    assessment({ key: "quitDate", value: "2032" }, 6),
+  ];
+  const sample = input(66, "female", records);
+  const rows = score(sample.evidence, asOf)!.rows;
+  expect(rows.fried_chicken.value).toBe("weekly");
+  expect(rows.smoking.quit).toBe(offset(asOf, -6));
+  const quiz = buildViews(sample).lifestyle!.parts.flatMap(p => p.questions);
+  expect(quiz.find(q => q.key === "menopause")).toMatchObject({ expired: false, answer: { value: "Yes, I am past menopause" } });
+  expect(quiz.find(q => q.key === "quitDate")).toMatchObject({ precision: "month", answer: { label: "2032", value: "2032" } });
+  records.push(assessment({ key: "smoking", value: "current" }, 30));
+  expect(score(input(66, "female", records).evidence, asOf)?.rows.smoking.quit).toBeUndefined();
+});
+
+it("withholds conflicting answers recorded at the same instant", () => {
+  const records = [
+    assessment({ key: "visit_frequency", value: "Every day" }, 1),
+    assessment({ key: "visit_frequency", value: "Never" }, 1),
+    assessment({ key: "living_alone", value: "Yes" }, 1),
+  ];
+  for (const ordered of [records, [...records].reverse()]) {
+    const sample = input(62, "male", ordered);
+    expect(sample.answers?.has("visit_frequency")).toBe(false);
+    expect(score(sample.evidence, asOf)?.rows.visits_household).toBeUndefined();
+  }
 });

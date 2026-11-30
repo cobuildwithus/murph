@@ -134,7 +134,7 @@ describe("private check-in routes", () => {
     expect((await (await combine(req())).json()).latest).not.toHaveProperty("years");
   });
   it.each([
-    ["smoking", "former"], ["quitDate", "2020-02-29"], ["alcoholDrinksPerWeek", 3.5],
+    ["smoking", "former"], ["quitDate", "2020-02-29"], ["quitDate", "2012"], ["alcoholDrinksPerWeek", 3.5],
     ["diabetes", "unsure"], ["seriousDisease", "no"], ["selfRatedHealth", "veryGood"],
   ])("submits the typed %s answer to the canonical assessment", async (key, value) => {
     expect((await answer(req({ id, key, value }))).status).toBe(200);
@@ -145,7 +145,9 @@ describe("private check-in routes", () => {
   it.each([
     ["nut_frequency", "Daily or more"], ["olive_oil", "More than half a tablespoon"],
     ["sitting_inactive", "Another combination"], ["yogurt_frequency", "Once a week"],
-    ["coffee_cups", "I'm not sure"], ["living_alone", "Yes"],
+    ["coffee_cups", "I'm not sure"], ["living_alone", "Yes"], ["menopause", "No"],
+    ["other_tobacco", "Another history"], ["exercise_last_week", "No"],
+    ["visit_frequency", "Once a month"], ["sitting_hours", "4 to 8 hours"],
   ])("confirms the saved %s answer without a score promise", async (key, value) => {
     mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
     const receipt = await (await answer(req({ id, key, value }))).json();
@@ -189,7 +191,7 @@ describe("private check-in routes", () => {
       response: { instrument: "you-answer", instrumentVersion: 1, answer: { key: fields.key, value: fields.value } } } });
   });
   it.each([["diabetes", true], ["selfRatedHealth", "unsure"], ["quitDate", "2100-05-01"],
-    ["quitDate", "2026-02-30"], ["alcoholDrinksPerWeek", -1], ["smoking", "yes"]])(
+    ["quitDate", "2100"], ["quitDate", "0000"], ["quitDate", "2012-07"], ["quitDate", "2026-02-30"], ["alcoholDrinksPerWeek", -1], ["smoking", "yes"]])(
     "rejects an invalid %s answer before submission", async (key, value) => {
       expect((await answer(req({ id, key, value }))).status).toBe(400);
       expect(mocks.submit).not.toHaveBeenCalled();

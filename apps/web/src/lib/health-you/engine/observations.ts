@@ -537,23 +537,26 @@ function earliestPossibleBirth(profile: Observation, at: string, age: number) {
   return offset(at, -Math.ceil((age + 1) * YEAR) - 1);
 }
 
+/** The latest possible day gives the shortest supported cessation duration. */
+export function quitPeriod(answer: unknown, reported?: string) {
+  const year = String(answer);
+  if (/^[0-9]{4}$/.test(year)) {
+    if (!reported || year === "0000" || year > reported.slice(0, 4)) return null;
+    return { earliest: year + "-01-01", latest: year === reported.slice(0, 4) ? reported : year + "-12-31" };
+  }
+  const date = day(answer);
+  return date ? { earliest: date, latest: date } : null;
+}
+
 function confirmedQuit(ci: Observation[], history: Observation[], earliestBirth: string) {
   const answers = ci.filter(r => typeof r.quit_date === "string" || typeof r.quit_date === "number");
   const reported = answers.reduce((latest, r) => rowDay(r) > latest ? rowDay(r) : latest, "");
-  const answer = pick(answers, "quit_date");
-  const year = String(answer);
-  const yearOnly = /^[0-9]{4}$/.test(year);
-  let quit = day(answer);
-  if (yearOnly) {
-    if (year === "0000" || year > reported.slice(0, 4)) return "";
-    quit = year === reported.slice(0, 4) ? reported : year + "-12-31";
-  }
-  if (!quit || quit < earliestBirth || quit > reported) return "";
-  const earliestQuit = yearOnly ? year + "-01-01" : quit;
+  const period = quitPeriod(pick(answers, "quit_date"), reported);
+  if (!period || period.latest < earliestBirth || period.latest > reported) return "";
   const interrupted = history.some((r) =>
-    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > earliestQuit && effectiveAnswer(r, rowDay(r)),
+    (r.smoking === "current" || r.smoking === "never") && rowDay(r) > period.earliest && effectiveAnswer(r, rowDay(r)),
   );
-  return interrupted ? "" : quit;
+  return interrupted ? "" : period.latest;
 }
 
 function smokingFactor(

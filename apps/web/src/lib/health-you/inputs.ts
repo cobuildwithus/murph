@@ -332,6 +332,12 @@ function measuringDevice(label: unknown) {
     ? provider
     : undefined;
 }
+function metricReleaseDay(value: unknown, timeZone: string) {
+  if (typeof value !== "string") return undefined;
+  if (day(value) === value) return value;
+  const instant = Date.parse(value);
+  return Number.isFinite(instant) ? toLocalDayKey(instant, timeZone) : undefined;
+}
 function recordMetric(
   metrics: Observation[],
   minutes: Map<string, Set<number>>,
@@ -355,9 +361,9 @@ function recordMetric(
     minutes.set(date, values);
     return;
   }
-  const reported = typeof ctx.recordedAt === "string" ? Date.parse(ctx.recordedAt) : NaN;
+  const reported = metricReleaseDay(ctx.recordedAt, timeZone);
   metrics.push({
-    ...(Number.isFinite(reported) && { reported_at: toLocalDayKey(reported, timeZone) }),
+    ...(reported && { reported_at: reported }),
     date,
     key,
     value,

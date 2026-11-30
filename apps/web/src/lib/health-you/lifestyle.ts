@@ -1,7 +1,7 @@
 import { habitQuestionsV1 } from "@murphai/contracts";
 import type { Bundle, Factor } from "./contract";
 import type { YouInputs } from "./evidence";
-import type { Contribution, Rows } from "./engine/model";
+import { lookup, model, type Contribution, type Rows } from "./engine/model";
 import { coreLifestyleQuestions, currentChoice, eligibleHabits, habitQuestion } from "./questions";
 
 type Detail = NonNullable<Bundle["lifestyle"]>;
@@ -11,34 +11,35 @@ type QuestionKey = keyof typeof habitQuestionsV1 | keyof typeof coreLifestyleQue
 const parts = [
   { key: "moving", title: "Moving", keys: [
     "usual_pace", "cycle_commute", "cycle_participation", "racquet_sport", "swim_participation",
-    "aerobics_participation", "home_stairs", "sitting_inactive", "tv_hours",
+    "aerobics_participation", "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours",
   ] },
   { key: "food", title: "Food and drink", keys: [
     "coffee_cups", "tea_cups", "nut_frequency", "yogurt_frequency", "olive_oil", "table_salt",
-    "fruit_juice", "fried_chicken", "fried_seafood",
+    "fruit_juice", "menopause", "fried_chicken", "fried_seafood",
   ] },
   { key: "sleep", title: "Sleep", keys: [
     "sleep_initiation", "early_waking", "nonrestorative_sleep", "daytime_sleepiness", "habitual_nap",
   ] },
   { key: "people", title: "People", keys: [
-    "living_alone", "visits_household", "loneliness", "weekly_group_activity", "volunteer_hours",
+    "living_alone", "visit_frequency", "loneliness", "weekly_group_activity", "volunteer_hours",
   ] },
   { key: "smoking", title: "Smoking and drinks", keys: [
-    "smoking", "quitDate", "daily_cigar", "smokeless", "passive_smoke", "alcoholDrinksPerWeek",
+    "smoking", "quitDate", "other_tobacco", "passive_smoke", "alcoholDrinksPerWeek",
   ] },
   { key: "body", title: "Body", keys: ["natural_teeth", "chewing_change", "widespread_pain"] },
 ] as const satisfies ReadonlyArray<Pick<Part, "key" | "title"> & { keys: readonly QuestionKey[] }>;
 
 function questionKey(factor: string) {
   // Quit date refines the smoking factor. Weekly drinks owns the habitual alcohol series.
-  return factor === "alcohol" ? "alcoholDrinksPerWeek" : factor;
+  if (factor === "alcohol") return "alcoholDrinksPerWeek";
+  return lookup(model.evidence.derivations, factor)?.inputs[0] ?? factor;
 }
 
 export function isLifestyleFactor(key: string, input: YouInputs, row: Contribution) {
   if (key !== "alcohol" && key !== "smoking" && !Object.hasOwn(habitQuestionsV1, key)) return false;
   // Food Week can independently supply an alcohol proxy after the habitual series ages out.
   if (key === "alcohol" && !row.series) return false;
-  return input.answers?.get(questionKey(key))?.expired === false;
+  return input.answers?.get(key)?.expired === false || input.answers?.get(questionKey(key))?.expired === false;
 }
 
 export function sumYears(factors: { years: number }[]) {

@@ -181,7 +181,7 @@ describe("private view authority and dependency lifecycle", () => {
         mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views })]);
       };
       publish(asOf);
-      mocks.priorWeek.mockResolvedValue({ modelVersion: "r23.0" });
+      mocks.priorWeek.mockResolvedValue({ modelVersion: "r24.0" });
       expect(await cachedAgeChange(memberId, signal)).toBeNull();
       expect(mocks.priorWeek).toHaveBeenCalledWith({
         where: { memberId_weekStart: { memberId, weekStart: "2031-03-31" } }, select: { modelVersion: true },

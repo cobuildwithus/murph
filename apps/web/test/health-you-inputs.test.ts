@@ -1215,6 +1215,35 @@ describe("private age views", () => {
     expect(view.fitness.tiles).toContainEqual({ label: "Cardio fitness", value: "44 VO2 max" });
     expect(buildViews(read({ ...replica(), metricRows: [] })).fitness.tiles).toEqual([]);
   });
+  it("uses the watch estimate and the released disease history when scoring recorded habits", () => {
+    const r = replica();
+    Object.assign(r, { generation: 22, sleepTiming: [] });
+    const yesterday = offset(today, -1);
+    r.metricRows = [today, yesterday].map((date, i) => ({
+      ...r.metricRows[0], id: "oxygen-" + i, date, observedAt: date + "T12:00:00Z",
+      metricKey: "estimated-vo2-max", value: 39, unit: "mL/kg/min", sourceLabel: "Apple Watch",
+      context: { measurementMethodKey: "device", recordedAt: today },
+    }));
+    putAnswer(r, "racquet_sport", "Yes", yesterday);
+    putAnswer(r, "olive_oil", "Half a tablespoon", yesterday);
+    putAnswer(r, "seriousDisease", "no", yesterday);
+    // The form date and the local date the answer was received can differ.
+    r.entities.at(-1)!.occurredAt = today + "T12:00:00Z";
+    const sample = read(r);
+    expect(sample.evidence.vo2).toHaveLength(2);
+    expect(sample.evidence.vo2?.[1]).toMatchObject({ source: "apple", method: "device_estimate", reported_at: today });
+    expect(sample.evidence.checkins).toContainEqual(expect.objectContaining({
+      date: yesterday, reported_at: today, serious_disease: false,
+    }));
+    const before = score(sample.evidence, yesterday)!.rows;
+    expect(before.olive_oil).toBeUndefined();
+    expect(before.vo2_peak).toBeUndefined();
+    const current = score(sample.evidence, today)!.rows;
+    expect(current.olive_oil.value).toBe("half");
+    expect(current.racquet_sport.value).toBe("yes");
+    expect(current.vo2_peak).toBeDefined();
+    expect(current.vo2).toBeUndefined();
+  });
   it("keeps relay-only steps, manual fitness estimates and switched acquisition methods out of wearable credit", () => {
     const r = replica();
     r.metricRows = r.metricRows.flatMap((row, i) => [

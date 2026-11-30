@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-11-30",
+  "order": 200,
+  "item": {
+    "id": "age-habit-answers",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "More of your habit answers count",
+    "summary": "Murph Age now counts more everyday answers, like walking to work or drinking one cup of coffee a day.",
+    "details": "Your answers about sitting and exercise count together. How often you visit friends or family counts alongside whether you live alone.",
+    "relevanceTags": ["health", "biological-age", "check-ins"],
+    "sourcePullRequests": []
+  }
+}

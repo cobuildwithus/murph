@@ -1,9 +1,11 @@
 import { habitQuestionsV1 } from "@murphai/contracts";
+import { quitPeriod } from "./engine/observations";
+import { habitSpec } from "./engine/habit-catalog";
 import { ageAt } from "./engine";
 import { readCompanionClientInfo } from "../companion/client-info";
 import type { Bundle, YouView } from "./contract";
 import { ambiguousBirthYear, type YouInputs } from "./evidence";
-import { coef, effectiveAnswer, eligible, model, type Rows } from "./engine/model";
+import { coef, effectiveAnswer, eligible, lookup, model, type Rows } from "./engine/model";
 
 type Question = YouView["questions"][number];
 const options = (...pairs: [string, string][]) => pairs.map(([value, label]) => ({ value, label }));
@@ -14,8 +16,8 @@ const questions: Record<string, Question> = {
   smoking: { key: "smoking", text: "Have you smoked at least 100 cigarettes in your life? If so, do you smoke now?",
     options: options(["never", "Fewer than 100"], ["former", "100 or more and stopped"], ["current", "100 or more and smoke now"], ["unsure", "Not sure"]) },
   quitDate: { key: "quitDate", text: "When did you last stop smoking cigarettes and stay stopped?", inputKind: "date", precision: "month", options: [] },
-  alcohol: { key: "alcoholDrinksPerWeek", text: "How many standard drinks are typical for you in a week?", inputKind: "number", unit: "standard drinks per week", min: 0, max: 150, options: [] },
-  disease: { key: "seriousDisease", text: "Has a clinician ever told you that you had heart failure, a heart attack, a stroke or cancer?", options: yesNo },
+  alcohol: { key: "alcoholDrinksPerWeek", text: "How many standard drinks are typical for you in a week? " + model.feeds.drink_hint, inputKind: "number", unit: "standard drinks per week", min: 0, max: 150, options: [] },
+  disease: { key: "seriousDisease", text: "Has a doctor ever told you that you had heart failure, a heart attack, a stroke or cancer?", options: yesNo },
   diabetes: { key: "diabetes", text: "Have you been diagnosed with diabetes outside of pregnancy?", options: yesNo },
   health: { key: "selfRatedHealth", text: "How would you rate your overall health?",
     options: options(["excellent", "Excellent"], ["veryGood", "Very good"], ["good", "Good"], ["fair", "Fair"], ["poor", "Poor"]) },
@@ -29,33 +31,39 @@ export const coreLifestyleQuestions = {
 
 const habitOrder = [
   "usual_pace", "coffee_cups", "tea_cups", "cycle_commute", "cycle_participation", "racquet_sport",
-  "swim_participation", "aerobics_participation", "home_stairs", "sitting_inactive", "weekly_group_activity",
+  "swim_participation", "aerobics_participation", "home_stairs", "sitting_hours", "exercise_last_week", "weekly_group_activity",
   "nut_frequency", "yogurt_frequency", "olive_oil", "table_salt", "fruit_juice", "tv_hours", "sleep_initiation",
   "early_waking", "nonrestorative_sleep", "daytime_sleepiness", "habitual_nap", "natural_teeth", "living_alone",
-  "visits_household", "volunteer_hours", "loneliness", "passive_smoke", "daily_cigar", "smokeless",
-  "chewing_change", "widespread_pain", "fried_chicken", "fried_seafood",
+  "visit_frequency", "volunteer_hours", "loneliness", "other_tobacco", "passive_smoke",
+  "chewing_change", "widespread_pain", "menopause", "fried_chicken", "fried_seafood",
 ] as const satisfies readonly (keyof typeof habitQuestionsV1)[];
 
 export function eligibleHabits(input: YouInputs) {
   const { whole } = ageAt(input.evidence, input.asOf, input.asOf);
   const sex = input.evidence.profile.sex;
   return habitOrder.filter(key => {
-    const spec = model.evidence.factors[key];
-    return !ambiguousBirthYear(input, input.asOf, spec.ages[0]) && whole >= spec.ages[0] && whole <= spec.ages[1]
-      && (!("sexes" in spec) || spec.sexes.some(value => value === sex));
+    const q = habitSpec(key)!;
+    const spec = lookup(model.evidence.factors, key);
+    const ages = q.ask_ages ?? spec?.ages ?? q.ages!;
+    const sexes = spec && "sexes" in spec ? spec.sexes : q.sexes;
+    return Object.keys(q.options).length > 0 && !ambiguousBirthYear(input, input.asOf, ages[0])
+      && whole >= ages[0] && whole <= ages[1] && (!sexes || sexes.some(value => value === sex));
   });
 }
 
 export function habitQuestion(key: keyof typeof habitQuestionsV1): Question {
-  const q = habitQuestionsV1[key];
-  const text = q.question.replace(/\babout (?=ten steps|245 g|28 g)/, "");
+  const q = habitSpec(key)!;
+  const text = [q.question, q.hint].filter(Boolean).join(" ").replace(/\babout (?=ten steps|245 g|28 g)/, "");
   return { key, text, inputKind: "options", options: Object.keys(q.options).map(value => ({ value, label: value })) };
 }
 
 export function currentChoice(input: YouInputs, rows: Rows, key: string) {
   const saved = input.answers?.get(key);
   if (!saved || saved.expired) return null;
-  if (key === "quitDate" && saved.value !== rows.smoking?.quit) return null;
+  if (key === "quitDate") {
+    const period = quitPeriod(saved.value, saved.date);
+    if (!period || period.latest !== rows.smoking?.quit) return null;
+  }
   return saved.value;
 }
 
