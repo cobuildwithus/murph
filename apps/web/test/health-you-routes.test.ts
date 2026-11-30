@@ -49,6 +49,21 @@ describe("private You routes", () => {
     expect(await response.json()).toEqual({ version: "synthetic" });
     expect(read.mock.calls[0].slice(0, 3)).toEqual([auth, kind, req.signal]);
   });
+  it("logs the route kind and status without the member or marker key", async () => {
+    const log = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    try {
+      read.mockResolvedValue({});
+      const response = await marker(req, { params: Promise.resolve({ key: "synthetic-test-marker" }) });
+      expect(response.status).toBe(200);
+      expect(log).toHaveBeenCalledOnce();
+      expect(JSON.parse(log.mock.calls[0][0])).toEqual({
+        event: "game.health.you.read.timing", kind: "marker", mode: "request", cache: "unchecked",
+        status: 200, totalMs: expect.any(Number), phaseMs: { auth: expect.any(Number) },
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
   it("preserves a consent denial", async () => {
     read.mockRejectedValue(
       hostedOnboardingError({ httpStatus: 403, code: "CONSENT_REQUIRED", message: "Consent required." }),

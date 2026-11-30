@@ -1,4 +1,5 @@
 import "server-only";
+import { settleHealthReads } from "../health-wins/input-authority";
 import { obligationDays } from "../game/board-streak";
 import { readGameBlocks, isHiddenBy } from "../game/blocks";
 import { openGameTexts } from "../game/crypto";
@@ -15,19 +16,28 @@ import {
 import { readNamesForViewer } from "../game/viewer-names";
 import { weekdayOf } from "../game/time";
 import { getPrisma } from "../prisma";
-import type { ThisWeekRow } from "./contract";
+import type { YouReadTiming } from "./read-timing";
+import type { ThisWeekRow, WorkingOnSnapshot } from "./contract";
 import { distance, offset } from "./engine/model";
 
 import { listWorkingOn } from "../health-profile/working-on";
 
-export type WorkingOnReader = (memberId: string) => Promise<Extract<ThisWeekRow, { kind: "workingOn" }>[]>;
 export async function readThisWeek(
   memberId: string,
   today: string,
   clock: Date,
   signal: AbortSignal,
-  workingOn: WorkingOnReader = listWorkingOn,
+  cached: WorkingOnSnapshot | undefined,
+  timing: YouReadTiming,
 ): Promise<ThisWeekRow[]> {
+  const [challenges, working] = await settleHealthReads([
+    timing.measure("challenges", () => readChallenges(memberId, today, clock, signal)),
+    timing.measure("workingOn", () => listWorkingOn(memberId, cached)),
+  ]);
+  return [...challenges, ...working];
+}
+
+async function readChallenges(memberId: string, today: string, clock: Date, signal: AbortSignal) {
   const db = getPrisma();
   const games = await db.game.findMany({
     where: { status: "live", players: { some: { memberId, leftAt: null, dayOne: { not: null } } } },
@@ -37,44 +47,49 @@ export async function readThisWeek(
   });
   if (games.length > 100) throw new Error("Current games exceed the view limit");
   const ids = games.map((g) => g.id);
-  const entries = ids.length
-    ? await db.gameEntry.findMany({
-        where: { gameId: { in: ids }, memberId },
-        take: 5001,
-        select: {
-          id: true,
-          gameId: true,
-          memberId: true,
-          attempt: true,
-          dayIndex: true,
-          kind: true,
-          withdrawnAt: true,
-          receivedAt: true,
-          incomplete: true,
-        },
-      })
-    : [];
-  if (entries.length > 5000) throw new Error("Current game entries exceed the view limit");
-  const plain = await openGameTexts(
-    games.map((g) => ({
-      memberId: g.wordsOwnerMemberId,
-      table: "game",
-      rowId: g.id,
-      field: "terms_words",
-      value: g.termsWordsEncrypted,
-    })),
-    signal,
-  );
   const others = games.flatMap((g) =>
     g.players.flatMap((p) =>
       p.memberId && p.memberId !== memberId && p.joinedAt && !p.leftAt ? [p.memberId] : [],
     ),
   );
-  const blocks = await readGameBlocks(db, memberId, others);
-  const names = await readNamesForViewer(
-    memberId,
-    others.filter((id) => !isHiddenBy(blocks, id)),
-  );
+  const [entries, plain, { blocks, names }] = await settleHealthReads([
+    ids.length
+      ? db.gameEntry.findMany({
+          where: { gameId: { in: ids }, memberId },
+          take: 5001,
+          select: {
+            id: true,
+            gameId: true,
+            memberId: true,
+            attempt: true,
+            dayIndex: true,
+            kind: true,
+            withdrawnAt: true,
+            receivedAt: true,
+            incomplete: true,
+          },
+        })
+      : [],
+    openGameTexts(
+      games.map((g) => ({
+        memberId: g.wordsOwnerMemberId,
+        table: "game",
+        rowId: g.id,
+        field: "terms_words",
+        value: g.termsWordsEncrypted,
+      })),
+      signal,
+    ),
+    (async () => {
+      const blocks = await readGameBlocks(db, memberId, others);
+      const names = await readNamesForViewer(
+        memberId,
+        others.filter((id) => !isHiddenBy(blocks, id)),
+      );
+      return { blocks, names };
+    })(),
+  ]);
+  if (entries.length > 5000) throw new Error("Current game entries exceed the view limit");
   const monday = offset(today, -weekdayOf(today));
   const rows: ThisWeekRow[] = [];
   for (const [i, g] of games.entries()) {
@@ -113,5 +128,5 @@ export async function readThisWeek(
         : null,
     });
   }
-  return [...rows, ...(await workingOn(memberId))];
+  return rows;
 }

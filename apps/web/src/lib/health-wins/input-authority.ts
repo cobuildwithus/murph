@@ -18,3 +18,13 @@ export function assertPrivateHealthAuthority(auth: HostedNativeMemberAuth) {
     await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma: tx });
   });
 }
+
+/** Drain sibling reads before the final authority check and request-scoped key cleanup. */
+export async function settleHealthReads<const T extends readonly unknown[]>(tasks: T) {
+  try {
+    return await Promise.all(tasks);
+  } catch (error) {
+    await Promise.allSettled(tasks);
+    throw error;
+  }
+}

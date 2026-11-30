@@ -186,6 +186,7 @@ async function loadSavedNumbers(memberId: string, signal: AbortSignal, metrics: 
 type MetricReplicaRequest = {
   memberId: string; signal: AbortSignal; metricKeys: readonly string[];
   requestedShards: readonly ("core" | "metricsIndex" | "labs")[]; replicaState?: ReplicaState; timeoutMs?: number;
+  measure?: <T>(phase: "replicaRead" | "replicaDecode", work: () => Promise<T>) => Promise<T>;
 };
 
 /** Shared saved-replica transport. Callers own the authority checks on both sides of this load. */
@@ -195,7 +196,9 @@ export async function loadPublishedCompanionMetricReplica(input: MetricReplicaRe
   return { state: result.state, client: result.client, freshness: result.freshness };
 }
 
-async function loadMetricReplica({ memberId, signal, metricKeys, requestedShards, replicaState, timeoutMs }: MetricReplicaRequest) {
+async function loadMetricReplica({
+  memberId, signal, metricKeys, requestedShards, replicaState, timeoutMs, measure = (_phase, work) => work(),
+}: MetricReplicaRequest) {
   const workspace = replicaState === undefined ? await readHostedBrowserVaultReplicaState({ userId: memberId }) : replicaState;
   const replicaRef = parseHostedBrowserVaultReplicaRef(workspace?.browserVaultReplicaRef ?? null, "Companion numbers replica");
   if (!replicaRef) return { state: "unpublished" } as const;
@@ -208,10 +211,10 @@ async function loadMetricReplica({ memberId, signal, metricKeys, requestedShards
   const keys = await generateHostedUserRecipientKeyPair();
   signal.throwIfAborted();
   const session = parseBrowserVaultSessionResponse({
-    ...await control.createBrowserVaultSession({
+    ...await measure("replicaRead", () => control.createBrowserVaultSession({
       browserPublicKeyJwk: keys.publicKeyJwk, replicaRef, requestedShards, signal, userId: memberId,
       ...(requestedMetricBuckets.length ? { requestedMetricBuckets } : {}),
-    }),
+    })),
     freshness: assessBrowserVaultReplicaFreshness({ now: new Date().toISOString(), replicaRef }).freshness,
     refreshPending: false,
     deviceSyncImportPending: false,
@@ -219,10 +222,10 @@ async function loadMetricReplica({ memberId, signal, metricKeys, requestedShards
   });
   if (session.state !== "ready") return { state: "not_ready" } as const;
   signal.throwIfAborted();
-  const loaded = await decodeReadyBrowserVaultSession({
+  const loaded = await measure("replicaDecode", () => decodeReadyBrowserVaultSession({
     session, privateKeyJwk: keys.privateKeyJwk, expectedMemberId: memberId,
     requestedShards, requestedMetricBuckets, signal,
-  });
+  }));
   return { state: "ready", client: loaded.client, replicaRef: loaded.replicaRef, freshness: session.freshness } as const;
 }
 

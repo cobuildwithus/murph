@@ -1,8 +1,9 @@
 import "server-only";
 import { questionsForClient } from "./questions";
 import { scheduleBrowserVaultRefresh } from "../browser-vault/session-handler";
+import { after } from "next/server";
 import { randomUUID } from "node:crypto";
-import { toLocalDayKey } from "@murphai/contracts";
+import { resolveFloatingIsoTimestampInTimeZone, toLocalDayKey } from "@murphai/contracts";
 import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
 import * as z from "@murphai/contracts/zod-runtime";
@@ -18,10 +19,13 @@ import { createHostedOpaqueIdentifier } from "../hosted-onboarding/contact-priva
 import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { openHealthTexts, sealHealthTexts } from "../health-wins/crypto";
-import { withInputAuthority } from "../health-wins/input-authority";
+import { settleHealthReads, withInputAuthority } from "../health-wins/input-authority";
 import { isHealthYouEnabled } from "../health-wins/flag";
+import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settlement";
+import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
+import { YouReadTiming, type ReadKind } from "./read-timing";
 import { getPrisma } from "../prisma";
-import { bundleSchema, type Person } from "./contract";
+import { bundleSchema, workingOnSnapshotSchema, type Person, type WorkingOnSnapshot } from "./contract";
 import { MODEL_VERSION } from "./engine";
 import { mondayOf, saveShownWeeks, withShownWeeks } from "./age-history";
 import { readYouInputs } from "./inputs";
@@ -31,21 +35,27 @@ import { observeAgeSetup } from "./notice-state";
 import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
 
-const cacheSchema = z.object({ timeZone: z.string(), views: bundleSchema });
+const cacheSchema = z.object({
+  timeZone: z.string(),
+  generatedAt: z.iso.datetime().optional(),
+  workingOn: workingOnSnapshotSchema.optional(),
+  views: bundleSchema,
+});
+// 16: the sealed bundle includes the optional Working on preview.
 // 15: question hints and corrected diagnosis, eligibility and display values.
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 15;
-type ReadKind = "you" | "age" | "week" | "sleep" | "fitness" | "lifestyle" | "blood" | "marker";
+export const YOU_SCHEMA_VERSION = 16;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
-async function open(row: HealthYouCache, signal: AbortSignal) {
-  const [text] = await openHealthTexts(
+async function open(row: HealthYouCache, signal: AbortSignal, timing?: YouReadTiming) {
+  const decrypt = () => openHealthTexts(
     [{ ...binding(row.memberId, row.revision), value: row.viewsEncrypted }],
     signal,
   );
+  const [text] = await (timing ? timing.measure("cacheDecrypt", decrypt) : decrypt());
   try {
     const decoded = cacheSchema.safeParse(JSON.parse(text));
     return decoded.success ? decoded.data : null;
@@ -116,103 +126,91 @@ function unavailable() {
     message: "Your health view could not load. Try again.",
   });
 }
-async function readObservedCache(
-  memberId: string,
-  clock: Date,
-  signal: AbortSignal,
-  checkAuthority: (tx: Prisma.TransactionClient) => Promise<void>,
-  ageSetup: boolean,
-) {
+type Cache = NonNullable<Awaited<ReturnType<typeof open>>>;
+type ViewResult = {
+  views: Cache["views"];
+  timeZone: string;
+  revision: string;
+  workingOn?: WorkingOnSnapshot;
+  stale: { since: string; text: string } | null;
+};
+type ReadContext = {
+  member: { id: string; createdAt: Date };
+  clock: Date;
+  signal: AbortSignal;
+  checkAuthority: (tx: Prisma.TransactionClient) => Promise<void>;
+  timing: YouReadTiming;
+  sessionId?: string;
+};
+
+async function readObservedCache(ctx: ReadContext, enroll: boolean) {
+  const { member: { id: memberId }, timing, signal } = ctx;
   const db = getPrisma();
-  const observed = await db.healthYouCache.findUnique({ where: { memberId } });
-  const cached = observed ? await open(observed, signal) : null;
-  if (ageSetup && !await db.healthAgeNotice.findUnique({ where: { memberId }, select: { memberId: true } })) {
-    await db.$transaction(async tx => {
-      await checkAuthority(tx);
-      await observeAgeSetup(tx, memberId, cached?.views.you.state === "ready", clock);
-    });
+  const [snapshot, notice] = await settleHealthReads([
+    (async () => {
+      const observed = await timing.measure("cacheRead", () => db.healthYouCache.findUnique({ where: { memberId } }));
+      const cached = observed ? await timing.measure("cacheOpen", () => open(observed, signal, timing)) : null;
+      return { observed, cached };
+    })(),
+    enroll ? timing.measure("notice", () => db.healthAgeNotice.findUnique({ where: { memberId }, select: { memberId: true } })) : null,
+  ]);
+  if (enroll && !notice) {
+    await timing.measure("notice", () => db.$transaction(async tx => {
+      await ctx.checkAuthority(tx);
+      await observeAgeSetup(tx, memberId, snapshot.cached?.views.you.state === "ready", ctx.clock);
+    }));
   }
-  return { observed, cached };
+  return snapshot;
 }
 
-async function computed(
-  member: { id: string; createdAt: Date },
-  clock: Date,
-  signal: AbortSignal,
-  checkAuthority: (tx: Prisma.TransactionClient) => Promise<void>,
-  refreshOwner = false,
-  ageSetup = false,
-) {
-  const db = getPrisma(),
-    memberId = member.id;
-  const { observed, cached } = await readObservedCache(memberId, clock, signal, checkAuthority, ageSetup);
-  const workspace = await readHostedBrowserVaultReplicaState({ userId: memberId });
-  const ref = parseHostedBrowserVaultReplicaRef(
-    workspace?.browserVaultReplicaRef ?? null,
-    "Private health view",
-  );
-  const fresh =
-    assessBrowserVaultReplicaFreshness({ now: clock.toISOString(), replicaRef: ref }).freshness === "fresh";
-  if (!fresh && refreshOwner) scheduleBrowserVaultRefresh(memberId);
-  if (!ref) throw unavailable();
-  const proofs = await gameProofs(db, memberId, clock);
-  if (
-    cached &&
-    observed?.dependency ===
-      dependencyKey(memberId, ref, cached.timeZone, toLocalDayKey(clock, cached.timeZone), proofs.revision)
-  ) {
-    return {
-      views: cached.views,
-      revision: observed.revision,
-      timeZone: cached.timeZone,
-      stale: fresh ? null : { since: ref.generatedAt, text: "Showing your last available measurements." },
-    };
-  }
-  if (!fresh) throw unavailable();
-  if (
-    !(
-      await hostedAuthRateLimitStorage(db).consume("health-you-compute:member:" + memberId, {
-        max: 12,
-        window: 60,
-      })
-    ).allowed
-  )
-    throw unavailable();
-  const inputs = await readYouInputs(memberId, signal, clock, member.createdAt, workspace).catch((error) => {
+async function dependencies({ member: { id: userId }, clock, timing }: ReadContext) {
+  const workspace = await timing.measure("workspace", () => readHostedBrowserVaultReplicaState({ userId }));
+  const ref = parseHostedBrowserVaultReplicaRef(workspace?.browserVaultReplicaRef ?? null, "Private health view");
+  const fresh = assessBrowserVaultReplicaFreshness({ now: clock.toISOString(), replicaRef: ref }).freshness === "fresh";
+  if (!ref || !fresh) return null;
+  const proofs = await timing.measure("gameProofs", () => gameProofs(getPrisma(), userId, clock));
+  return { workspace, ref, proofs };
+}
+
+type Snapshot = Awaited<ReturnType<typeof readObservedCache>>;
+type Dependencies = NonNullable<Awaited<ReturnType<typeof dependencies>>>;
+
+async function rebuild(
+  { member, clock, signal, checkAuthority, timing }: ReadContext,
+  { observed, cached }: Snapshot,
+  { workspace, ref, proofs }: Dependencies,
+): Promise<ViewResult> {
+  const db = getPrisma(), memberId = member.id;
+  const limit = await timing.measure("rateLimit", () =>
+    hostedAuthRateLimitStorage(db).consume("health-you-compute:member:" + memberId, { max: 12, window: 60 }));
+  if (!limit.allowed) throw unavailable();
+  const inputs = await timing.measure("inputs", () =>
+    readYouInputs(memberId, signal, clock, member.createdAt, workspace, { timing })).catch((error) => {
     signal.throwIfAborted();
     if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
     throw unavailable();
   });
   if (inputs.sourceRevision !== ref.dataVersion) throw unavailable();
-  inputs.evidence.habits = await habitEvidence(db, memberId, proofs.rows, inputs.timeZone, signal);
-  const views = buildViews(inputs, cached?.views),
-    dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision),
-    revision = randomUUID();
-  const weeks = await withShownWeeks(memberId, views, inputs.asOf, signal);
-  const [viewsEncrypted, ...points] = await sealHealthTexts(
-    [{ ...binding(memberId, revision), value: JSON.stringify({ timeZone: inputs.timeZone, views }) }, ...weeks],
+  inputs.evidence.habits = await timing.measure("habitEvidence", () => habitEvidence(db, memberId, proofs.rows, inputs.timeZone, signal));
+  const views = await timing.measure("buildViews", () => buildViews(inputs, cached?.views));
+  const dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision);
+  const revision = randomUUID();
+  const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
+  const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
+    [{ ...binding(memberId, revision), value: JSON.stringify({ timeZone: inputs.timeZone, generatedAt: ref.generatedAt, workingOn: inputs.workingOn, views }) }, ...weeks],
     signal,
-  );
-  const won = await db.$transaction(async (tx) => {
+  ));
+  const won = await timing.measure("publish", () => db.$transaction(async (tx) => {
     await checkAuthority(tx);
     const current = await readHostedBrowserVaultReplicaState({ userId: memberId, prisma: tx });
-    const latest = parseHostedBrowserVaultReplicaRef(
-      current?.browserVaultReplicaRef ?? null,
-      "Private health view",
-    );
-    if (
-      !latest ||
-      dependencyKey(
-        memberId,
-        latest,
-        inputs.timeZone,
-        toLocalDayKey(new Date(), inputs.timeZone),
-        (await gameProofs(tx, memberId, new Date())).revision,
-      ) !== dependency
-    )
-      throw unavailable();
+    const latest = parseHostedBrowserVaultReplicaRef(current?.browserVaultReplicaRef ?? null, "Private health view");
+    const now = new Date();
+    if (!latest || assessBrowserVaultReplicaFreshness({ now, replicaRef: latest }).freshness !== "fresh" ||
+      dependencyKey(memberId, latest, inputs.timeZone, toLocalDayKey(now, inputs.timeZone),
+      (await gameProofs(tx, memberId, now)).revision) !== dependency) throw unavailable();
+    signal.throwIfAborted();
     return publishView(tx, observed, { memberId, dependency, revision, viewsEncrypted }, weeks, points);
-  });
+  }));
   if (!won) {
     const winner = await db.healthYouCache.findUnique({ where: { memberId } });
     if (!winner || winner.dependency !== dependency) throw unavailable();
@@ -220,81 +218,173 @@ async function computed(
     if (!stored) throw unavailable();
     return { ...stored, revision: winner.revision, stale: null };
   }
-  return { views, revision, timeZone: inputs.timeZone, stale: null };
+  return { views, revision, timeZone: inputs.timeZone, workingOn: inputs.workingOn, stale: null };
 }
+
+// Only pending work is shared. The publication transaction arbitrates across Web instances.
+const pending = new Map<string, Promise<ViewResult>>();
+function rebuildOnce(ctx: ReadContext, snapshot: Snapshot, source: Dependencies) {
+  const { member, sessionId, timing, signal } = ctx;
+  timing.cache = "miss";
+  if (!sessionId) return rebuild(ctx, snapshot, source);
+  const zone = snapshot.cached?.timeZone ?? "UTC";
+  const target = dependencyKey(member.id, source.ref, zone, toLocalDayKey(ctx.clock, zone), source.proofs.revision);
+  const key = JSON.stringify([member.id, sessionId, snapshot.observed?.revision, target]);
+  let work = pending.get(key);
+  if (work) {
+    timing.cache = "joined";
+  } else {
+    // A cancelled waiter cannot cancel a sibling's work or close its crypto scope.
+    work = runWithFreshHostedDomainRootUnwrapCache(() =>
+      rebuild({ ...ctx, signal: AbortSignal.timeout(12000) }, snapshot, source)).finally(() => pending.delete(key));
+    pending.set(key, work);
+  }
+  return timing.measure("computeWait", () => waitForAbortableSettlement(work, signal));
+}
+
+function scheduleRefresh(ctx: ReadContext, kind: ReadKind) {
+  const refresh = async () => {
+    const timing = new YouReadTiming();
+    let completed = false;
+    try {
+      await runWithFreshHostedDomainRootUnwrapCache(async () => {
+        await getPrisma().$transaction(ctx.checkAuthority);
+        // Re-read the pointer and cache. Another request may already have finished.
+        await computed({ ...ctx, clock: new Date(), signal: AbortSignal.timeout(12000), timing });
+      });
+      completed = true;
+    } catch {
+      // The next owner read retries; the previously sealed view stays readable.
+    } finally {
+      timing.log({ kind, mode: "refresh", cache: timing.cache, completed });
+    }
+  };
+  try {
+    after(refresh);
+  } catch {
+    // Outside a Next request there is no post-response lifetime.
+    ctx.timing.log({ kind, mode: "refresh", scheduled: false });
+  }
+}
+
+function preserveDenial(error: unknown) {
+  if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
+}
+
+async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: string): Promise<ViewResult> {
+  const { member, clock, timing } = ctx;
+  const [snapshot, source] = await settleHealthReads([
+    readObservedCache(ctx, ownerKind === "you"),
+    dependencies(ctx).catch(error => {
+      if (!ownerKind) throw error;
+      preserveDenial(error);
+      return undefined;
+    }),
+  ]);
+  const { cached, observed } = snapshot;
+  if (source === null && ownerKind) scheduleBrowserVaultRefresh(member.id);
+  if (cached && observed) {
+    const result = { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn };
+    if (source && observed.dependency === dependencyKey(member.id, source.ref, cached.timeZone,
+      toLocalDayKey(clock, cached.timeZone), source.proofs.revision)) {
+      timing.cache = "hit";
+      return { ...result, stale: null };
+    }
+    const hasDetail = ownerKind === "marker"
+      ? markerKey && Object.hasOwn(cached.views.markers, markerKey)
+      : ownerKind && cached.views[ownerKind];
+    if (ownerKind && (hasDetail || !source) && cached.views.you.version === MODEL_VERSION) {
+      timing.cache = "stale";
+      if (source !== null) scheduleRefresh(ctx, ownerKind);
+      // Legacy bundles have only a local day. Use its start, or the observation time at an ambiguous midnight.
+      const since = cached.generatedAt
+        ?? resolveFloatingIsoTimestampInTimeZone(cached.views.you.asOf + "T00:00:00", cached.timeZone)?.timestamp
+        ?? clock.toISOString();
+      return {
+        ...result,
+        stale: { since, text: "Showing your last available measurements." },
+      };
+    }
+  }
+  if (!source) {
+    timing.cache = "miss";
+    throw unavailable();
+  }
+  return rebuildOnce(ctx, snapshot, source);
+}
+
+async function readOwnerProfile(memberId: string, signal: AbortSignal, timing: YouReadTiming) {
+  const saved = await timing.measure("profileRead", () => getPrisma().gameProfile.findUnique({
+    where: { memberId },
+    select: { timeZone: true, photoKey: true, firstNameEncrypted: true },
+  }));
+  const [name] = await timing.measure("profileOpen", () => openGameTexts(
+    [{ memberId, table: "game_profile", rowId: memberId, field: "first_name", value: saved?.firstNameEncrypted }],
+    signal,
+  ));
+  const profile: Person = {
+    memberId,
+    firstName: name ?? "You",
+    avatarUrl: saved?.photoKey ? gameMediaUrl(saved.photoKey) : null,
+  };
+  return { profile, timeZone: saved?.timeZone };
+}
+
 export async function readPrivateYou(
   auth: HostedNativeMemberAuth,
   kind: ReadKind,
   requestSignal: AbortSignal,
   key?: string,
   headers?: Headers,
+  timing = new YouReadTiming(),
 ) {
-  const db = getPrisma(),
-    memberId = auth.member.id,
-    clock = new Date();
+  const memberId = auth.member.id, clock = new Date();
   const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(12000)]);
+  const checkAuthority = (tx: Prisma.TransactionClient) => authority(auth, tx);
+  const ctx = { member: auth.member, clock, signal, checkAuthority, timing, sessionId: auth.sessionId };
   return withInputAuthority(
-    () => db.$transaction((tx) => authority(auth, tx)),
+    () => timing.measure("authority", () => getPrisma().$transaction(checkAuthority)),
     async () => {
-      const saved = await db.gameProfile.findUnique({
-        where: { memberId },
-        select: { timeZone: true, photoKey: true, firstNameEncrypted: true },
-      });
-      const [name] = await openGameTexts(
-        [
-          {
-            memberId,
-            table: "game_profile",
-            rowId: memberId,
-            field: "first_name",
-            value: saved?.firstNameEncrypted,
-          },
-        ],
-        signal,
-      );
-      const profile: Person = {
-        memberId,
-        firstName: name ?? "You",
-        avatarUrl: saved?.photoKey ? gameMediaUrl(saved.photoKey) : null,
-      };
-      let result: Awaited<ReturnType<typeof computed>>;
-      try {
-        result = await computed(auth.member, clock, signal, (tx) => authority(auth, tx), true, kind === "you");
-      } catch (error) {
-        if (
-          isHostedOnboardingError(error) &&
-          error.code !== "HEALTH_YOU_UNAVAILABLE" &&
-          error.httpStatus < 500
-        )
-          throw error;
-        requestSignal.throwIfAborted();
-        if (kind === "you" && saved?.timeZone) return emptyYou(profile, toLocalDayKey(clock, saved.timeZone));
-        throw unavailable();
-      }
-      const { views, stale } = result;
       if (kind === "you") {
+        const [owner, result] = await settleHealthReads([
+          readOwnerProfile(memberId, signal, timing),
+          computed(ctx, kind).catch(error => {
+            preserveDenial(error);
+            requestSignal.throwIfAborted();
+            return null;
+          }),
+        ]);
+        if (!result) {
+          if (owner.timeZone) return emptyYou(owner.profile, toLocalDayKey(clock, owner.timeZone));
+          throw unavailable();
+        }
+        const { views, stale } = result;
         const you = views.you;
+        const live = await timing.measure("thisWeek", () => readThisWeek(memberId, you.asOf, clock, signal, result.workingOn, timing)).catch(error => {
+          preserveDenial(error);
+          requestSignal.throwIfAborted();
+          if (!stale) throw error;
+          return [];
+        });
         return {
           ...you,
           questions: questionsForClient(views, headers),
-          profile,
+          profile: owner.profile,
           stale,
-          factors: you.factors.map((f) => (stale ? { ...f, state: "stale" as const } : f)),
-          thisWeek: [...(await readThisWeek(memberId, you.asOf, clock, signal)), ...you.thisWeek],
+          factors: you.factors.map(f => stale ? { ...f, state: "stale" as const } : f),
+          thisWeek: [...live, ...you.thisWeek],
         };
       }
-      const detail =
-        kind === "marker"
-          ? key && Object.hasOwn(views.markers, key)
-            ? views.markers[key]
-            : null
-          : views[kind];
+      const { views, stale } = await computed(ctx, kind, key).catch(error => {
+        preserveDenial(error);
+        requestSignal.throwIfAborted();
+        throw unavailable();
+      });
+      const detail = kind === "marker" ? key && Object.hasOwn(views.markers, key) ? views.markers[key] : null : views[kind];
       if (!detail) {
         if (kind === "marker") throw gameNotFound();
         throw hostedOnboardingError({
-          code: "HEALTH_YOU_NOT_READY",
-          httpStatus: 409,
-          message: "There is no personal estimate for this period yet.",
+          code: "HEALTH_YOU_NOT_READY", httpStatus: 409, message: "There is no personal estimate for this period yet.",
         });
       }
       return { ...detail, stale };
@@ -319,12 +409,9 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal) 
           where: { id: memberId },
           select: { id: true, createdAt: true },
         });
-        const { views, revision, timeZone, stale } = await computed(
-          member,
-          new Date(),
-          signal,
-          check,
-        );
+        const { views, revision, timeZone, stale } = await computed({
+          member, clock: new Date(), signal, checkAuthority: check, timing: new YouReadTiming(),
+        });
         const age = views.you.age;
         return !stale && views.you.state === "ready" && age
           ? { value: age.value, gap: age.gap, revision, timeZone }

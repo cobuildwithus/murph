@@ -1,4 +1,5 @@
 import "server-only";
+import { settleHealthReads } from "../health-wins/input-authority";
 
 import { toLocalDayKey } from "@murphai/contracts";
 import {
@@ -13,6 +14,10 @@ import type {
   BrowserVaultEntity,
 } from "@murphai/query/browser-replica-client";
 import type { BrowserVaultLabResultRow } from "@murphai/query/browser-replica";
+import type { WorkingOnSnapshot } from "./contract";
+import { isHostedOnboardingError } from "../hosted-onboarding/errors";
+import { workingOnSnapshot } from "../health-profile/working-on";
+import type { YouReadTiming } from "./read-timing";
 import { isRecord } from "../primitives";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
 import { comparableLabSpecimen, resolvedDraws, labDraw, type LabDraw } from "./engine/lab-draws";
@@ -268,7 +273,9 @@ export async function readYouInputs(
   clock: Date,
   joinedAt: Date,
   replicaState: Parameters<typeof loadPublishedCompanionMetricReplica>[0]["replicaState"],
-) {
+  view?: { timing: YouReadTiming },
+): Promise<YouInputs & { workingOn?: WorkingOnSnapshot }> {
+  const timing = view?.timing;
   const saved = await loadPublishedCompanionMetricReplica({
     memberId,
     signal,
@@ -276,10 +283,27 @@ export async function readYouInputs(
     metricKeys: [...metricKeys, ...pressureKeys],
     requestedShards: ["core", "metricsIndex", "labs"],
     timeoutMs: 6000,
+    measure: timing?.measure.bind(timing),
   });
   if (saved.state !== "ready" || saved.freshness !== "fresh")
     throw new Error("Private projection unavailable");
-  return projectYouInputs(saved.client, clock, joinedAt);
+  const project = () => projectYouInputs(saved.client, clock, joinedAt);
+  if (!timing) return project(); // Check-in validation needs only the dated inputs.
+  const preview = async () => {
+    try {
+      return await workingOnSnapshot(memberId, clock, { client: saved.client });
+    } catch (error) {
+      if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
+      // Optional preview. A selection outside the loaded buckets uses the independent live reader.
+      signal.throwIfAborted();
+      return undefined;
+    }
+  };
+  const [inputs, workingOn] = await settleHealthReads([
+    timing.measure("projectInputs", project),
+    timing.measure("workingPreview", preview),
+  ]);
+  return { ...inputs, workingOn };
 }
 
 function validMetric(row: BrowserVaultMetricRow, from: string, asOf: string) {

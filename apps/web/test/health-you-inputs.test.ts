@@ -7,7 +7,9 @@ import { importDeviceProviderSnapshot } from "@murphai/importers";
 import { initializeVault, saveMemberCheckIn, upsertCondition } from "@murphai/core";
 import { readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
 import { buildMetricProjection, readVault } from "@murphai/query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as companion from "../src/lib/device-sync/companion-numbers";
+import { workingOnSnapshot } from "../src/lib/health-profile/working-on";
 import {
   createBrowserVaultQueryClient,
   createBrowserVaultReplica,
@@ -22,6 +24,15 @@ import { combineAgeEffect } from "../src/lib/health-you/checkins";
 import { dailyQuestions } from "../src/lib/health-you/questions";
 import { youLabel } from "../src/lib/health-you/labels";
 import { model, offset, YEAR } from "../src/lib/health-you/engine/model";
+
+const working = vi.hoisted(() => ({ selections: vi.fn(), authority: vi.fn() }));
+vi.mock("../src/lib/health-profile/storage", async original => ({
+  ...await original<typeof import("../src/lib/health-profile/storage")>(), readWorkingSelections: working.selections,
+}));
+vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: working.authority }));
+vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
+  gameProfile: { findUniqueOrThrow: async () => ({ timeZone: "UTC" }) },
+}) }));
 
 const today = "2032-03-01",
   clock = new Date("2032-03-02T03:15:00Z");
@@ -94,6 +105,34 @@ function addPulse(r: BrowserVaultReplica) {
   );
   return r;
 }
+it("reuses the sealed Working on rows only for the current selections, local day and settled steps", async () => {
+  const client = createBrowserVaultQueryClient(addPulse(replica()));
+  const memberId = "preview-owner";
+  const source = vi.spyOn(companion, "loadPublishedCompanionMetricReplica").mockResolvedValue({ state: "unpublished" });
+  const choice = { factor: "restingHeartRate", since: today };
+  working.selections.mockResolvedValue([choice]);
+  try {
+    const cached = await workingOnSnapshot(memberId, clock, { client });
+    expect(cached.rows).toMatchObject([{ factor: choice.factor, text: "62" }]);
+    expect(await workingOnSnapshot(memberId, clock, { cached })).toEqual(cached);
+    expect(source).not.toHaveBeenCalled();
+    working.selections.mockResolvedValue([]);
+    expect((await workingOnSnapshot(memberId, clock, { cached })).rows).toEqual([]);
+    working.selections.mockResolvedValue([{ ...choice, since: offset(today, -1) }]);
+    expect((await workingOnSnapshot(memberId, clock, { cached })).rows).toEqual([]);
+    expect(source).toHaveBeenCalledOnce();
+    working.selections.mockResolvedValue([choice, { factor: "steps", since: today }]);
+    const overnight = await workingOnSnapshot(memberId, clock, { client });
+    await workingOnSnapshot(memberId, new Date("2032-03-02T12:00:00Z"), { cached: overnight });
+    await workingOnSnapshot(memberId, new Date("2032-03-03T03:15:00Z"), { cached: overnight });
+    expect(source).toHaveBeenCalledTimes(3);
+    working.authority.mockRejectedValueOnce(new Error("Denied"));
+    await expect(workingOnSnapshot(memberId, clock, { cached })).rejects.toThrow("Denied");
+  } finally {
+    source.mockRestore();
+  }
+});
+
 function putAnswer(r: BrowserVaultReplica, key: string, value: string | number, date: string, hour = 12) {
   r.entities.push({
     id: "fixture-" + r.entities.length,

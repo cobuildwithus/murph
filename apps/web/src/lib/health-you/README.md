@@ -8,7 +8,7 @@ For 26 published factors without a matching measure across both survey waves, th
 
 ## Dated inputs
 
-The reader loads the published core, metric index, requested metric buckets and lab shard. Required read failures produce unavailable or a previously sealed, matching stale view. Optional fields on older publications remain unknown.
+The reader loads the published core, metric index, requested metric buckets and lab shard. Owner reads can show the last compatible, authenticated view with its stale note while a newer projection is unavailable. Optional fields on older publications remain unknown.
 
 | Input | Replica evidence and limits |
 | --- | --- |
@@ -70,7 +70,11 @@ Each historical point uses dated evidence available by the evaluation day. Compa
 
 The age chart serves saved weeks. When a computation publishes a ready view, the same transaction saves its date, headline and real age for that local Monday week, sealed, with the model version. A later computation in that week replaces the row, so each week holds the last estimate Murph calculated. A model update appears as a step. The read takes at most 53 earlier rows and opens only those within the last 364 days; an older row shows that saving began before the chart's year. Weeks before the member's first saved week keep the reconstructed points, flagged `reconstructed`, and `historyLabel` names the first saved date. A week without a computation has no point, and an unreadable saved point is omitted with a warning. The weekly age change notice compares today with the previous calendar week. A saved point must use the current model for that comparison. The notice uses the local Monday for its key and date.
 
-One sealed row per member holds the view bundle. Its dependency binds the member, model and schema versions, immutable publication, data version, verified game inputs, local date and zone. Conditional publication protects against stale writers. The next replica publication makes canonical check-ins visible. Private read authority is checked before and after serving the response. The challenge list and working-on rows load separately.
+One sealed row per member holds the view bundle. Its dependency binds the member, model and schema versions, immutable publication, data version, verified game inputs, local date and zone. Conditional publication protects against stale writers. An owner opening a saved detail after a local day change or a new publication receives the saved result with its original date and stale note. A post-response task rechecks authority and rebuilds the current bundle. A missing or expired replica uses the existing runtime refresh request. An empty cache or a newly available detail can require a foreground build. Profile pins and age notifications require a current estimate.
+
+Concurrent reads in one Web instance share an in-flight rebuild for the same member, session and observed dependencies. Each caller checks authority before and after reading. Only the active rebuild consumes compute quota. Challenge memberships and blocks are read live. The sealed bundle can also hold the displayed Working on rows. The reader checks the current selection order, start dates, local day and settled step cutoff before reusing them. When those differ or the preview is absent, it loads the selected measurements.
+
+The Web event `game.health.you.read.timing` records the route kind, foreground or refresh mode, cache outcome, elapsed time and phase durations. Compare request totals separately from refresh totals. Replica transport, decode and input projection have separate phases. Cache decrypt and profile open include key lookup. The existing KMS provider events measure slow decrypt calls. Parallel phases overlap.
 
 Exact birth dates use the fraction of the year between consecutive birthdays. Numeric ages keep their stated reference date. A documented quit must have occurred during the person's lifetime and by the day it was reported. For a four-digit quit year, scoring uses December 31 or the form date, whichever came first. An intervening incompatible smoking answer can invalidate the year. The saved choice keeps its original precision for edits.
 
