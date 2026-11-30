@@ -36,9 +36,11 @@ WHOOP scored workouts with all six durations supply fractional minutes per origi
 
 The eight clinical instruments (teeth rating, complete tooth loss, chair difficulty, hospitalization, distress, word recall, eyesight and coronary calcium), hearing, distance vision and untreated sleep apnea still lack the required typed observations. Bilateral maximal grip, verified step-test protocols and minute-level step wear windows need explicit source measurements. A questionnaire response about remaining natural teeth has its own protocol and factor.
 
+Current device connections supply no measured step wear. Junction's Stand Hours total carries no wear duration, hosted Oura activity omits non-wear duration, and direct Oura daily activity lacks a ring identifier. The private reader leaves step wear unknown on these paths.
+
 ### Publication order
 
-Deploy the compatible Web reader and action endpoint first. Then deploy the Cloudflare hosted runtime with the generation 22 replica producer, importer and canonical action consumer and publish a fresh replica. New habit prompts and submissions require generation 22. Existing generation 21 publications retain the existing question contract and omit session zones. No database migration is required.
+The generation 21 to 22 rollout (historical) deployed the compatible Web reader and action endpoint first, then the Cloudflare hosted runtime with the generation 22 replica producer, importer and canonical action consumer, and published a fresh replica. New habit prompts and submissions require generation 22. Existing generation 21 publications retain the existing question contract and omit session zones. No database migration is required.
 
 The age comparison for RDW, MCV, lymphocyte percentage, platelets and total blood hemoglobin skips explicit serum or plasma specimens. The lab browser retains the reported result. When an older eligible draw exists its reading supplies the age comparison. Specimen information on a published result comes from its parent test and can be absent on older replicas.
 
@@ -53,6 +55,8 @@ A completed station always shows its measurement. Only stations with applicable 
 Repeated observations gradually revise the headline. The weekly comparison measures recent changes against earlier observations on the same instrument. The interval reflects the missing measurements in the reference examination panel.
 
 Each historical point uses dated evidence available by the evaluation day. Comparable factor changes at fixed chronological age determine weekly modeled days. A reference-only week shows 7.0 days, carries a partial flag and has empty helped and cost lists. New evidence contributes to the reconstructed line. Event labels mark blood draws, Combine sessions, completed food weeks and the first qualifying blood pressure series, once per kind per calendar week. Weekly factor rows appear from 0.05 days in either direction.
+
+The age chart serves saved weeks. When a computation publishes a ready view, the same transaction saves its date, headline and real age for that local Monday week, sealed, with the model version. A later computation in that week replaces the row, so each week holds the last estimate Murph calculated. A model update appears as a step. The read takes at most 53 earlier rows and opens only those within the last 364 days; an older row shows that saving began before the chart's year. Weeks before the member's first saved week keep the reconstructed points, flagged `reconstructed`, and `historyLabel` names the first saved date. A week without a computation has no point, and an unreadable saved point is omitted with a warning. The weekly age change notice compares today with the point from the previous calendar week.
 
 One sealed row per member holds the view bundle. Its dependency binds the member, model and schema versions, immutable publication, data version, verified game inputs, local date and zone. Conditional publication protects against stale writers. The next replica publication makes canonical check-ins visible. Private read authority is checked before and after serving the response. The challenge list and working-on rows load separately.
 

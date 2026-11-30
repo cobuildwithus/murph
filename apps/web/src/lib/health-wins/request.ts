@@ -17,16 +17,16 @@ const bpm = z.number().min(30).max(230);
 const seconds = z.number().int().nonnegative().max(6 * 60 * 60);
 const heartRateSummary = z.strictObject({ avgBpm: bpm, lowBpm: bpm, peakBpm: bpm });
 const routeTotals = z.strictObject({
-  distanceM: z.number().positive().max(100_000),
+  distanceM: z.number().positive().max(200_000),
   climbM: z.number().nonnegative().max(3000),
 });
 const splitSeconds = z.number().int().positive();
 const routeSummary = routeTotals.extend({
-  splits: z.array(z.strictObject({ distanceM: z.number().positive(), seconds: splitSeconds })).min(1).max(100),
+  splits: z.array(z.strictObject({ distanceM: z.number().positive(), seconds: splitSeconds })).min(1).max(200),
 });
 const activitySummary = z.strictObject({
   id: uuid,
-  kind: z.enum(["sauna", "cold_plunge", "lift", "other", "run", "walk"]),
+  kind: z.enum(["sauna", "cold_plunge", "lift", "other", "run", "walk", "ride", "hike"]),
   // Sealed summaries share this shape. Only new content goes through name admission.
   name: z.string().refine(hasActivityNameLength).optional(),
   startedAt: z.iso.datetime({ offset: true }),
@@ -41,7 +41,7 @@ const activityWithDisplay = activitySummary.extend({
   route: routeSummary.extend({ paths: z.array(z.string().min(1)).max(8) }).optional(),
 });
 export const sealedActivitySummary = activitySummary.extend({
-  route: routeTotals.extend({ splitSec: z.array(splitSeconds).min(1).max(100) }).optional(),
+  route: routeTotals.extend({ splitSec: z.array(splitSeconds).min(1).max(200) }).optional(),
 });
 
 export const activityKindBody = z.strictObject({ name: z.string().max(200) });

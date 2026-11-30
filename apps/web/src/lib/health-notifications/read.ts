@@ -5,7 +5,8 @@ import type { ClientUnits } from "../companion/client-info";
 import { readGameVerifiedContacts, verifiedGameContactKeys } from "../game/audience";
 import { openGameTexts } from "../game/crypto";
 import { assertGameMemberAuthCurrentTx } from "../game/http/auth";
-import { gameMediaUrl } from "../game/views";
+import { parseTermWords } from "../game/rules";
+import { gameMediaUrl, stakeItem } from "../game/views";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { factorInfo } from "../health-profile/factors";
 import { workingFactor } from "../health-profile/storage";
@@ -50,7 +51,49 @@ async function inviteTokens(db: Prisma.TransactionClient, rows: SocialRow[], sig
   return new Map(games.map((g, i) => [g.id, values[i]]));
 }
 
-function socialNote(row: SocialRow, member: string, mark: Date, people: Map<string, Person>, invites: Map<string, string | null>) {
+/** Each ticket's prize or dare, by ticket id, from its game's sealed words. Words that don't open or
+ * parse leave that game's tickets unnamed rather than failing the list. */
+async function ticketItems(db: Prisma.TransactionClient, rows: SocialRow[], signal: AbortSignal) {
+  const ids = rows.filter(r => r.kind === "ticket").map(r => r.target);
+  const tickets = ids.length ? await db.gameTicket.findMany({ where: { id: { in: ids } },
+    select: { id: true, stakeKey: true, game: { select: { id: true, wordsOwnerMemberId: true, termsWordsEncrypted: true } } } }) : [];
+  const games = [...new Map(tickets.map(t => [t.game.id, t.game])).values()];
+  const plain = await openGameTexts(games.map(g => ({ table: "game", field: "terms_words", memberId: g.wordsOwnerMemberId,
+    rowId: g.id, value: g.termsWordsEncrypted })), signal, "return-null");
+  const words = new Map(games.map((g, i) => {
+    try { return [g.id, plain[i] ? parseTermWords(plain[i]) : null]; } catch { return [g.id, null]; }
+  }));
+  return new Map(tickets.map(t => {
+    const found = words.get(t.game.id);
+    return [t.id, found ? stakeItem(found, t.stakeKey) : ""];
+  }));
+}
+
+const ITEM_LIMIT = 40;
+const graphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+/** A ticket's prize as its row quotes it: capitalized like the ticket prints it, and past 40
+ * characters cut at the last whole word before an ellipsis. Empty when there is none. */
+export function ticketItemQuote(item: string): string {
+  const text = item.replace(/\s+/gu, " ").trim();
+  if (!text) return "";
+  // "iPhone case" keeps its small i, as on the ticket.
+  const first = text.split(" ")[0]!;
+  const titled = /\p{Lu}/u.test(first.slice(1)) ? text : text[0]!.toUpperCase() + text.slice(1);
+  const chars = Array.from(graphemes.segment(titled), part => part.segment);
+  if (chars.length <= ITEM_LIMIT) return `"${titled}"`;
+  const space = chars.slice(0, ITEM_LIMIT + 1).lastIndexOf(" ");
+  const kept = chars.slice(0, space > 0 ? space : ITEM_LIMIT).join("").replace(/[\s,.;:!?-]+$/u, "");
+  return `"${kept}…"`;
+}
+
+function ticketText(row: SocialRow, item: string) {
+  const quote = ticketItemQuote(item);
+  if (row.owed) return quote ? `earned ${quote} from you.` : "earned a ticket from you.";
+  return `${row.count === 1 ? "owes" : "owe"} you ${quote || "a ticket"}.`;
+}
+
+function socialNote(row: SocialRow, member: string, mark: Date, people: Map<string, Person>, invites: Map<string, string | null>, items: Map<string, string>) {
   const actors = row.actors.flatMap(id => people.get(id) ?? []);
   if (!actors.length) return null;
   const lead = actors[0].firstName + (row.count > 1 ? ` and ${row.count - 1} other${row.count === 2 ? "" : "s"}` : "");
@@ -67,8 +110,7 @@ function socialNote(row: SocialRow, member: string, mark: Date, people: Map<stri
       return { ...base, text: `cheered your work on ${factorInfo[factor].title.toLowerCase()}.`, open, thumb: open };
     }
     case "ticket":
-      return { ...base, text: row.owed ? "earned a ticket from you." : row.count === 1 ? "owes you a ticket." : "owe you a ticket.",
-        thumb: { kind: "ticket" }, open: { kind: "tickets" } };
+      return { ...base, text: ticketText(row, items.get(row.target) ?? ""), thumb: { kind: "ticket" }, open: { kind: "tickets" } };
     case "joined":
       return { ...base, text: "joined your game.", open: { kind: "game", gameId: row.target } };
     case "challenge": {
@@ -101,8 +143,8 @@ export async function readNotifications(auth: HostedNativeMemberAuth, signal: Ab
       contacts.length ? await verifiedGameContactKeys(db, member, contacts) : [], isHealthYouEnabled(member));
     const [rows, own] = await Promise.all([social(), ownEvents(member, profile.timeZone, from, now, signal, units, countOnly)]);
     const page = rows.slice(0, 80);
-    const [people, invites] = countOnly ? [new Map<string, Person>(), new Map<string, string | null>()]
-      : await Promise.all([identities(db, page, signal), inviteTokens(db, page, signal)]);
+    const [people, invites, items] = countOnly ? [new Map<string, Person>(), new Map<string, string | null>(), new Map<string, string>()]
+      : await Promise.all([identities(db, page, signal), inviteTokens(db, page, signal), ticketItems(db, page, signal)]);
     // A hide, departure, or consent change during name decryption also removes the actor from the count.
     const current = !countOnly && rows.length ? await social() : rows;
     const read = await db.healthNotificationRead.findUnique({ where: { memberId: member } });
@@ -110,7 +152,7 @@ export async function readNotifications(auth: HostedNativeMemberAuth, signal: Ab
     const unread = Math.min(99, current.filter(r => r.at > mark).length + own.filter(e => !e.seen && e.at > mark).length);
     if (countOnly) return { unread };
     const personal = own.map(e => ownNote(e, mark));
-    const socialNotes = current.slice(0, 80).flatMap(row => socialNote(row, member, mark, people, invites) ?? []);
+    const socialNotes = current.slice(0, 80).flatMap(row => socialNote(row, member, mark, people, invites, items) ?? []);
     return { unread, highlights: personal.filter(e => e.kind !== "ageChange").sort(order).slice(0, 3),
       items: [...socialNotes, ...personal.filter(e => e.kind === "ageChange")].sort(order).slice(0, 80) };
   });

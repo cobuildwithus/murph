@@ -94,6 +94,14 @@ async function pair(first: Person, second: Person) {
   return id;
 }
 
+/** Seal the pair's task and prize words as a created game holds them. */
+async function sealPrize(gameId: string, owner: Person, stakes: { key: string; item: string }[]) {
+  const words = { v: 1, versions: [{ n: 1, stakes, tasks: [{ seat: 0, text: "20 squats" }, { seat: 1, text: "20 squats" }] }] };
+  const termsWordsEncrypted = await gameCrypto.sealGameText({ table: "game", field: "terms_words", memberId: owner.id, rowId: gameId },
+    JSON.stringify(words));
+  await db.game.update({ where: { id: gameId }, data: { termsWordsEncrypted: termsWordsEncrypted! } });
+}
+
 async function share(author: Person) {
   const id = randomUUID();
   const body = { id, caption: "Found a quiet path today." };
@@ -229,6 +237,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const owner = await person("Balsa"), peer = await person("Reedgrass");
     vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", owner.id);
     const gameId = await pair(owner, peer);
+    await sealPrize(gameId, owner, [{ key: "synthetic-stake", item: "cook dinner" }]);
     const ticket = await db.gameTicket.create({ data: { id: randomUUID(), stakeKey: "synthetic-stake",
       gameId, owedBySeats: [1], owedToSeats: [0] } });
     const factor = profileFactorLookupKeys(owner.id, "steps").current;
@@ -264,6 +273,26 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     await db.game.update({ where: { id: inviteId }, data: { inviteExpiresAt: new Date(0) } });
     vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
     expect(await list()).toMatchObject({ unread: 2 });
+  });
+
+  it("names each open ticket's prize in its row and keeps the plain words without one", async () => {
+    const owner = await person("Nora"), peer = await person("Theo");
+    const gameId = await pair(owner, peer);
+    await sealPrize(gameId, owner, [{ key: "dinner", item: "cook dinner" }]);
+    const ticket = (stakeKey: string, owedBySeats: number[], owedToSeats: number[]) =>
+      db.gameTicket.create({ data: { id: randomUUID(), stakeKey, gameId, owedBySeats, owedToSeats } });
+    const [owed, earned, unnamed] = [await ticket("dinner", [1], [0]), await ticket("dinner", [0], [1]), await ticket("retired", [1], [0])];
+    // Another game's words don't parse: its ticket keeps the plain words and the list still loads.
+    const unreadable = await db.gameTicket.create({ data: { id: randomUUID(), stakeKey: "dinner",
+      gameId: await pair(owner, peer), owedBySeats: [1], owedToSeats: [0] } });
+    const result = await notifications(owner.request("notifications"));
+    expect(result.status).toBe(200);
+    const rows: { id: string; lead: string; text: string }[] = (await result.json()).items;
+    const row = (id: string) => rows.find(item => item.id === `ticket:${id}`);
+    expect(row(owed.id)).toMatchObject({ lead: "Theo", text: 'owes you "Cook dinner".' });
+    expect(row(earned.id)).toMatchObject({ lead: "Theo", text: 'earned "Cook dinner" from you.' });
+    expect(row(unnamed.id)).toMatchObject({ lead: "Theo", text: "owes you a ticket." });
+    expect(row(unreadable.id)).toMatchObject({ lead: "Theo", text: "owes you a ticket." });
   });
 
   it("counts visible notifications, groups by local date and advances a single read mark", async () => {
@@ -681,6 +710,44 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(choice.spec.chart).toEqual({ type: "route_map", paths, frame: map.chart.frame });
     expect(map.chart).not.toHaveProperty("art");
     expect(deferred).toHaveLength(0);
+  });
+
+  it("stores Murph's ride and hike answers and posts a ride's route with its speed", async () => {
+    const keys = ["ride", "hike"].map(kind => `name:v2:test:${kind}:${randomUUID()}`);
+    try {
+      await db.healthActivityKindDecision.createMany({
+        data: keys.map((key, index) => ({ key, kind: index ? "hike" : "ride", route: true, timer: false })),
+      });
+      expect((await db.healthActivityKindDecision.findMany({ where: { key: { in: keys } }, select: { kind: true } }))
+        .map(row => row.kind).sort()).toEqual(["hike", "ride"]);
+    } finally {
+      await db.healthActivityKindDecision.deleteMany({ where: { key: { in: keys } } });
+    }
+
+    const author = await person();
+    vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "false");
+    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
+    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
+    const activity = {
+      id: randomUUID(), kind: "ride", name: "Harbor loop", startedAt: "2034-05-20T07:10:00Z", movingSec: 480,
+      elapsedSec: 500, route: { distanceM: 2000, climbM: 12, splits: [{ distanceM: 1000, seconds: 230 }, { distanceM: 1000, seconds: 250 }],
+        paths: [encodePolyline([[-128.4, -36.2], [-128.39, -36.2]])] },
+    };
+    const preview = await previewActivity(author.request("activities/cards", "POST", { activity }));
+    expect(preview.status).toBe(200);
+    const { cards } = await preview.json();
+    const map = cards.find((card: { kind: string }) => card.kind === "activity_route");
+    expect(map.chart.stats.map((stat: { label: string }) => stat.label)).toEqual(["Distance", "Speed", "Time", "Climb"]);
+    const choice = map.change_options.find((option: { id: string }) => option.id === "original");
+    const id = randomUUID();
+    const receipt = await post(author.request("posts", "POST", {
+      id, activity, cards: [{ candidateId: map.candidateId, option: choice.id, specRevision: choice.specRevision }],
+    }));
+    expect(receipt.status).toBe(200);
+    expect(await db.healthActivity.count({ where: { id: activity.id, postId: id } })).toBe(1);
+
+    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
+    expect((await previewActivity(author.request("activities/cards", "POST", { activity }))).status).toBe(404);
   });
 
   it.each(["removed map", "deleted post", "withdrawn before claim", "withdrawn before painting", "admission read failed", "retained map"] as const)(

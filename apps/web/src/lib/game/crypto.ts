@@ -32,9 +32,11 @@ export async function sealGameText(target: GameSealTarget, value: string | null 
   return sealHostedUserSecureBoxString({ aad: aad(target), lane: LANE, scope: SCOPE, userId: target.memberId, value });
 }
 
+/** `return-null` reads an unreadable stored value as null; a key or provider failure still fails the batch. */
 export async function openGameTexts(
   entries: ReadonlyArray<GameSealTarget & { value: string | null | undefined }>,
   signal?: AbortSignal,
+  invalidValue?: "return-null",
 ): Promise<Array<string | null>> {
   signal?.throwIfAborted();
   if (entries.length === 0) return [];
@@ -42,6 +44,7 @@ export async function openGameTexts(
     entries: entries.map((entry) => ({ aad: aad(entry), scope: SCOPE, userId: entry.memberId, value: entry.value })),
     lane: LANE,
     signal,
+    invalidValue,
   });
   signal?.throwIfAborted();
   return values;

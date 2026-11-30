@@ -199,6 +199,10 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "Deleting the member cascades their sealed derived views. Canonical measurements remain in the vault export.",
   },
   {
+    slug: "prisma.health_age_week", label: "Weekly age history", deletion: "live-delete",
+    note: "Deleting the member cascades the sealed age Murph showed each week. Canonical measurements remain in the vault export.",
+  },
+  {
     slug: "prisma.health_notification_read", label: "Health notifications read through", deletion: "live-delete",
     note: "Settings exports the read timestamp. Deleting the member cascades the timestamp.",
   },

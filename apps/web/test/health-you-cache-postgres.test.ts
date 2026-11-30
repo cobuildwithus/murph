@@ -7,6 +7,8 @@ vi.mock("../src/lib/game/crypto", () => ({
   openGameTexts: async (fields: { value: string }[]) => fields.map((f) => f.value),
 }));
 import { dependencyKey, isYouAgePinCurrent, publishCache } from "../src/lib/health-you/read";
+import { saveShownWeeks } from "../src/lib/health-you/age-history";
+import { MODEL_VERSION } from "../src/lib/health-you/engine";
 
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
 if (
@@ -172,5 +174,32 @@ describe.skipIf(!enabled)("member cache", () => {
       await db.hostedMember.delete({ where: { id: memberId } });
     }
     expect(await db.healthYouCache.count({ where: { memberId } })).toBe(0);
+  });
+  it("keeps one shown age per member week, replaces it with the latest model and cascades", async () => {
+    const db = getPrisma(),
+      memberId = randomUUID(),
+      week = { memberId, table: "health_age_week", rowId: "2033-02-07", field: "point" } as const;
+    await db.hostedMember.create({ data: { id: memberId, billingStatus: "active" } });
+    try {
+      await db.healthAgeWeek.create({
+        data: { memberId, weekStart: "2033-01-31", modelVersion: "retired-model", pointEncrypted: "last week" },
+      });
+      await db.healthAgeWeek.create({
+        data: { memberId, weekStart: week.rowId, modelVersion: "retired-model", pointEncrypted: "Monday" },
+      });
+      await db.$transaction((tx) => saveShownWeeks(tx, [week], ["Tuesday"]));
+      await db.$transaction((tx) => saveShownWeeks(tx, [week], ["Wednesday"]));
+      await db.$transaction((tx) => saveShownWeeks(tx, [{ ...week, rowId: "2033-02-14" }], ["next week"]));
+      expect(
+        await db.healthAgeWeek.findMany({ where: { memberId }, orderBy: { weekStart: "asc" } }),
+      ).toEqual([
+        { memberId, weekStart: "2033-01-31", modelVersion: "retired-model", pointEncrypted: "last week" },
+        { memberId, weekStart: "2033-02-07", modelVersion: MODEL_VERSION, pointEncrypted: "Wednesday" },
+        { memberId, weekStart: "2033-02-14", modelVersion: MODEL_VERSION, pointEncrypted: "next week" },
+      ]);
+    } finally {
+      await db.hostedMember.delete({ where: { id: memberId } });
+    }
+    expect(await db.healthAgeWeek.count({ where: { memberId } })).toBe(0);
   });
 });

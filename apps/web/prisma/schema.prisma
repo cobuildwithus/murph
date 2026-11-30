@@ -758,6 +758,7 @@ model HostedMember {
   healthFeedHiddenBy             HealthFeedHide[]                @relation("HealthHideSubject")
   healthYouCache                 HealthYouCache?
   healthAgeNotice                HealthAgeNotice?
+  healthAgeWeeks                 HealthAgeWeek[]
   healthNotificationRead        HealthNotificationRead?
   healthWinSets                  HealthWinSet[]
   healthWinNudge                 HealthWinNudge?
@@ -3476,6 +3477,18 @@ model HealthAgeNotice {
 
   @@index([nextCheckAt, memberId])
   @@map("health_age_notice")
+}
+
+/// The age Murph showed in each local Monday week: the last ready estimate computed that week.
+model HealthAgeWeek {
+  memberId       String       @map("member_id")
+  weekStart      String       @map("week_start") @db.VarChar(10)
+  modelVersion   String       @map("model_version")
+  pointEncrypted String       @map("point_encrypted")
+  member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, weekStart])
+  @@map("health_age_week")
 }
 
 model HealthNotificationRead {
