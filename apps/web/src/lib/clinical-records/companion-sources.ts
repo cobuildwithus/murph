@@ -4,21 +4,7 @@ import { getPrisma } from "../prisma";
 import { classifyClinicalSource, hasImportCapacity } from "./source-state";
 import { lastRunActivity, lifecycleRunSelect } from "./run-lifecycle";
 import { hasClinicalProcessorApprovals } from "./processor-registry";
-import wideLogos from "./provider-logos.json";
-import squareLogos from "./provider-logos-square.json";
-
-// The app draws a square tile, so it gets the square mark when one exists.
-// The wide wordmarks were made for the web pages and are the fallback.
-const companionLogoMaps: Record<string, string>[] = [squareLogos, wideLogos];
-const companionLogoPath = /^\/clinical-provider-logos\/[a-f0-9]{24}\.png$/u;
-
-export function clinicalLogoPath(id: string) {
-  for (const logos of companionLogoMaps) {
-    const value = logos[id];
-    if (typeof value === "string" && companionLogoPath.test(value)) return value;
-  }
-  return undefined;
-}
+import { clinicalLogoPath } from "./provider-logos";
 
 export async function readCompanionSources(auth: HostedNativeMemberAuth) {
   // Removal stamps disconnectedAt. NULLS FIRST keeps all counted rows ahead of history.
@@ -47,7 +33,7 @@ export async function readCompanionSources(auth: HostedNativeMemberAuth) {
     return {
       ...projection, id: row.id, providerId: row.providerDirectoryEntryId, name: row.displayName,
       reason: missingApprovals && approvalDependentSources.has(row.id) ? "processor_approval_required" as const : projection.reason,
-      logoPath: clinicalLogoPath(row.providerDirectoryEntryId),
+      logoPath: clinicalLogoPath(row.providerDirectoryEntryId, row.displayName),
       connectedAt: row.connectedAt.toISOString(), lastCheckedAt: row.lastCheckedAt?.toISOString() ?? null,
       lastActivityAt: projection.actions.includes("start_over") && run
         ? lastRunActivity(run).toISOString() : null,

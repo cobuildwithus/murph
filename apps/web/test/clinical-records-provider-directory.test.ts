@@ -498,6 +498,37 @@ describe("public facility proximity", () => {
     expect(providers.some(row => ["third", "unplaced"].includes(row.id))).toBe(false);
   });
 
+  it("puts a logo, then more locations, first among places the same whole miles away and shows one practice at one address once", () => {
+    const at = (name: string, street: string, lat = 33.8) => ({ ...facility(name, [lat, -84.4]), street: [street] });
+    const entries = [
+      entry("alpha", [at("Alpha", "1 Reed Way")]),
+      entry("bravo", [at("Bravo", "2 Reed Way", 33.805), at("Bravo", "3 Reed Way", 33.805)]),
+      entry("charlie", [at("Charlie", "4 Reed Way", 33.805)]),
+      { ...entry("charlie-copy", [at("CHARLIE", "4 REED WAY")]), brandName: "CHARLIE" },
+      entry("delta", [at("Delta", "5 Reed Way", 33.83)]),
+    ];
+    const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries }, {
+      near: { lat: 33.8, lon: -84.4 }, grouped: true, includeDistance: true,
+      tieRank: candidate => [candidate.id === "charlie" ? 1 : 0, candidate.facilities.length],
+    });
+    // Alpha is nearest, but every place here rounds to 0 miles except Delta. The copy of Charlie is dropped.
+    expect(providers.map(row => row.id)).toEqual(["charlie", "bravo", "alpha", "delta"]);
+    expect(providers.map(row => row.matchedFacility?.approximateDistanceMiles)).toEqual([0, 0, 0, 2]);
+  });
+
+  it("shows names and addresses typed in capitals as a member reads them, and only the address under a row", () => {
+    const shouting = { ...facility("NORA BELL PEDIATRICS", [33.8, -84.4]), city: "POND", state: "ga", street: ["12 ELM ST STE 4"] };
+    const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [
+      { ...entry("nora", [shouting]), brandName: "NORA BELL PEDIATRICS" },
+    ] }, { query: "nora bell", grouped: true });
+    expect(providers[0]).toMatchObject({ brandName: "Nora Bell Pediatrics",
+      matchedFacility: { name: "Nora Bell Pediatrics", city: "Pond", state: "GA", street: ["12 Elm St, Ste 4"] } });
+    const labels = clinicalProviderPlaceLabels({ brandName: "Theo Park Clinic", id: "theo", sourceSystem: "athena-fhir", facilities: [],
+      matchedFacility: { name: "Another Practice", street: ["12 Elm St"], city: "Pond", state: "GA", postalCode: null },
+      sharedPlaces: ["Priya Shah Dermatology"] });
+    expect(labels).toEqual(["12 Elm St, Pond, GA"]);
+  });
+
   it("reads a street number, or digits inside the query, as text rather than a ZIP", () => {
     const valley = { ...facility("Valley Clinic", [33.85, -84.4]), street: ["12401 Hospital Drive"] };
     const withStreet = { ...snapshot, entries: [...snapshot.entries, entry("valley", [valley])] };

@@ -16,8 +16,9 @@ import {
   type ClinicalProviderSourceSystem,
 } from "./provider-directory";
 
-import { findAthenaDirectoryEntry, searchAthenaDirectoryCandidates } from "./athena-directory";
+import { athenaLocationCount, findAthenaDirectoryEntry, searchAthenaDirectoryCandidates } from "./athena-directory";
 import { ATHENA_PREVIEW_ENTRY, athenaStartsEnabled } from "./athena-integration";
+import { clinicalLogoPath } from "./provider-logos";
 
 let clinicalProviderDirectory: ClinicalProviderDirectory | null = null;
 
@@ -45,6 +46,12 @@ export function resolveClinicalProviderDirectoryEntry(
   return readClinicalProviderDirectory().entries.find((entry) => entry.id === normalizedId) ?? null;
 }
 
+// A tie at the same distance favors a place the member can recognize by its logo, then a bigger one.
+function searchTieRank(entry: ClinicalProviderDirectoryEntry) {
+  const locations = entry.sourceSystem === "athena-fhir" ? athenaLocationCount(entry.fhirBaseUrl) : entry.facilities.length;
+  return [clinicalLogoPath(entry.id, entry.brandName) ? 1 : 0, locations] as const;
+}
+
 export async function searchClinicalProviderDirectory(input: {
   city?: string | null;
   includeDistance?: boolean;
@@ -62,7 +69,7 @@ export async function searchClinicalProviderDirectory(input: {
   const selected = sourceSystems.includes("athena-fhir")
     ? { ...directory, entries: [...directory.entries, ...searchAthenaDirectoryCandidates({ ...input, postalCentroid })] } : directory;
   const result = searchClinicalProviderDirectorySnapshot(selected, {
-    ...input, postalCentroid, grouped: memberId !== undefined, accessRank: epicPortalAccessRank, sourceSystems,
+    ...input, postalCentroid, grouped: memberId !== undefined, accessRank: epicPortalAccessRank, sourceSystems, tieRank: searchTieRank,
   });
   if (memberId === undefined || !result.providers.length) return result;
   const matchingIds = new Set(result.providers.map(provider => provider.id));

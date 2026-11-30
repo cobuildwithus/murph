@@ -22,6 +22,7 @@ import {
   type ClinicalProviderSourceSystem,
   type OwnedDirectoryPolicy,
 } from "./provider-directory-artifact";
+import { cleanPlaceText, cleanProviderName, cleanStateCode, cleanStreetLines, directoryDisplayKey } from "./provider-display";
 
 export {
   CLINICAL_PROVIDER_DIRECTORY_SCHEMA,
@@ -77,6 +78,8 @@ interface DirectorySearchInput {
   // Resolves a ZIP in the query. Without it a ZIP is ordinary search text.
   postalCentroid?: PostalCentroidLookup;
   accessRank?: (entry: ClinicalProviderDirectoryEntry) => number;
+  /** Orders results at the same rounded distance: a logo first, then more locations. */
+  tieRank?: (entry: ClinicalProviderDirectoryEntry) => NearbyRank;
   city?: string | null;
   query?: string | null;
   /** Vendors this reader accepts. Filtering precedes ranking, grouping and the result cap. */
@@ -92,6 +95,22 @@ function readQueryZip(text: string): string | null {
   const words = tokens.filter((_, index) => index !== at).map(word => word.toLowerCase());
   if (words.some(word => /\d/u.test(word)) || words.slice(1).some(word => STREET_TYPE_WORDS.has(word))) return null;
   return tokens[at]!;
+}
+
+export type NearbyRank = readonly [hasLogo: number, locations: number];
+
+/**
+ * Members read whole miles, so places the same rounded distance away tie. A
+ * tie puts a place with a logo first, then the one with more locations, then
+ * orders by name. Exact distance only breaks a remaining tie.
+ */
+export function compareNearby(
+  left: { miles: number; rank: NearbyRank; name: string },
+  right: { miles: number; rank: NearbyRank; name: string },
+): number {
+  return (Math.round(left.miles) - Math.round(right.miles) || 0)
+    || right.rank[0] - left.rank[0] || right.rank[1] - left.rank[1]
+    || left.name.localeCompare(right.name) || (left.miles - right.miles || 0);
 }
 
 export function searchSelectors(input: DirectorySearchInput) {
@@ -119,6 +138,8 @@ export function searchClinicalProviderDirectorySnapshot(
   const scored: { entry: ClinicalProviderDirectoryEntry }[] = [];
   const results: ClinicalProviderSearchResult[] = [];
   const byBase = new Map<string, ClinicalProviderSearchResult>();
+  const shown = new Set<string>();
+  const tieRank = input.tieRank ?? facilityCountRank;
   for (const [score, tierEntries] of scoreTiers(entries, { city, query, state })) {
     // Distance orders brands within a relevance tier. After the results fill,
     // only a returned portal's later siblings still need it, for portal selection.
@@ -127,8 +148,8 @@ export function searchClinicalProviderDirectorySnapshot(
       const needed = origin && (!hasText || score > 0)
         && (!settled || (portalSiblingsMatter && byBase.has(entry.fhirBaseUrl)));
       const ranked = needed ? rankFacilities({ city, entry, query, state }, origin) : undefined;
-      return { entry, ranked, miles: ranked?.[0]?.miles ?? Infinity };
-    }).sort((left, right) => left.miles - right.miles || left.entry.brandName.localeCompare(right.entry.brandName));
+      return { entry, ranked, miles: ranked?.[0]?.miles ?? Infinity, rank: tieRank(entry), name: entry.brandName };
+    }).sort(compareNearby);
     scored.push(...tier);
     if (settled || (!score && hasText)) continue;
     for (const candidate of tier) {
@@ -136,11 +157,8 @@ export function searchClinicalProviderDirectorySnapshot(
       if (origin && !hasText && !candidate.ranked?.length) continue;
       if (input.grouped && byBase.has(entry.fhirBaseUrl)) continue;
       const ranked = (candidate.ranked ?? rankFacilities({ city, entry, query, state }, null)).slice(0, 8);
-      const result: ClinicalProviderSearchResult = {
-        brandName: entry.brandName, id: entry.id, sourceSystem: entry.sourceSystem,
-        facilities: ranked.map(({ facility }) => publicFacility(facility)),
-      };
-      if (input.grouped) result.matchedFacility = matchedPlace(ranked[0], input.includeDistance);
+      if (shownBefore(shown, entry.brandName, ranked, input.grouped)) continue;
+      const result = toResult(entry, ranked, input);
       results.push(result);
       byBase.set(entry.fhirBaseUrl, result);
       if (results.length === MAX_PROVIDER_RESULTS) break;
@@ -150,7 +168,40 @@ export function searchClinicalProviderDirectorySnapshot(
     if (input.accessRank) selectPortalBrands(scored, byBase, input.accessRank);
     addSharedPlaces(entries, byBase);
   }
-  return { directoryVersion: directory.version, providers: results };
+  return { directoryVersion: directory.version, providers: results.map(readableNames) };
+}
+
+function facilityCountRank(entry: ClinicalProviderDirectoryEntry): NearbyRank {
+  return [0, entry.facilities.length];
+}
+
+// Two portals can publish one practice at one address. A grouped search shows it once.
+function shownBefore(shown: Set<string>, brandName: string, ranked: readonly { facility: ClinicalProviderFacility }[], grouped?: boolean) {
+  const facility = ranked[0]?.facility;
+  const street = cleanStreetLines(facility?.street);
+  if (!grouped || !facility || !street.length) return false;
+  const key = directoryDisplayKey(cleanProviderName(brandName), ...street, cleanPlaceText(facility.city), cleanStateCode(facility.state));
+  if (shown.has(key)) return true;
+  shown.add(key);
+  return false;
+}
+
+function toResult(
+  entry: ClinicalProviderDirectoryEntry,
+  ranked: readonly { facility: ClinicalProviderFacility; miles: number }[],
+  input: DirectorySearchInput,
+): ClinicalProviderSearchResult {
+  const result: ClinicalProviderSearchResult = {
+    brandName: entry.brandName, id: entry.id, sourceSystem: entry.sourceSystem,
+    facilities: ranked.map(({ facility }) => publicFacility(facility)),
+  };
+  if (input.grouped) result.matchedFacility = matchedPlace(ranked[0], input.includeDistance);
+  return result;
+}
+
+function readableNames(result: ClinicalProviderSearchResult): ClinicalProviderSearchResult {
+  const sharedPlaces = result.sharedPlaces && [...new Set(result.sharedPlaces.map(cleanProviderName))];
+  return { ...result, brandName: cleanProviderName(result.brandName), ...(sharedPlaces ? { sharedPlaces } : {}) };
 }
 
 // Highest relevance first, keeping directory order within each tier.
@@ -200,15 +251,16 @@ function addSharedPlaces(
 }
 
 function publicFacility({ city, name, postalCode, state }: ClinicalProviderFacility): ClinicalProviderFacilityContract {
-  return { city, name, postalCode, state };
+  return { city: cleanPlaceText(city), name: name && cleanProviderName(name), postalCode, state: cleanStateCode(state) };
 }
 
 function matchedPlace(best: { facility: ClinicalProviderFacility; miles: number } | undefined, includeDistance?: boolean) {
   if (!best) return null;
   const { facility, miles } = best;
+  const street = cleanStreetLines(facility.street);
   return {
     ...publicFacility(facility),
-    ...(facility.street?.length ? { street: facility.street } : {}),
+    ...(street.length ? { street } : {}),
     ...(includeDistance && Number.isFinite(miles) ? { approximateDistanceMiles: Math.round(miles) } : {}),
   };
 }

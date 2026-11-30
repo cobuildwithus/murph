@@ -4,8 +4,10 @@ import {
 } from "./athena-directory-snapshot";
 import { athenaPracticeId, buildAthenaProviderEntry } from "./athena-policy";
 import { milesBetween, type DirectoryPoint, type LocationCell, type PostalCentroidLookup } from "./directory-geography";
-import { searchSelectors } from "./provider-directory";
+import { compareNearby, searchSelectors, type NearbyRank } from "./provider-directory";
 import type { AthenaProviderDirectoryEntry } from "./provider-directory-artifact";
+import { clinicalLogoPath } from "./provider-logos";
+import { cleanPlaceText, cleanStateCode, cleanStreetLines, directoryDisplayKey, practiceDisplayNames } from "./provider-display";
 
 let rows: AthenaDirectoryRow[] | undefined;
 let byId: Map<string, AthenaDirectoryRow> | undefined;
@@ -19,29 +21,41 @@ export function athenaDirectoryVersion() {
 }
 
 const unlocatedSite: AthenaSite = ["", "", "", []];
+// Names and addresses are cleaned for display. The published text stays an
+// alias, so a search for the original spelling still finds the practice.
 function toEntry(
-  base: string, organizations: Organization[], centroid?: PostalCentroidLookup, brandName = organizations[0]![0],
+  base: string, organizations: Organization[], names: readonly string[], centroid?: PostalCentroidLookup, brandName = names[0]!,
 ): AthenaProviderDirectoryEntry {
+  const seen = new Set<string>();
+  const facilities = organizations.flatMap(([, sites], index) => (sites.length ? sites : [unlocatedSite]).flatMap(([city, state, postalCode, street]) => {
+    const facility = { name: names[index]!, city: cleanPlaceText(city), state: cleanStateCode(state), postalCode: postalCode || null,
+      street: cleanStreetLines(street) };
+    const key = directoryDisplayKey(facility.name, ...facility.street, facility.city, facility.state, facility.postalCode);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ ...facility, coordinate: centroid?.(postalCode) ?? null }];
+  }));
   return buildAthenaProviderEntry({
     fhirBaseUrl: base,
     brandName,
-    aliases: organizations.map(([name]) => name).filter(name => name !== brandName),
-    facilities: organizations.flatMap(([name, sites]) => (sites.length ? sites : [unlocatedSite]).map(([city, state, postalCode, street]) => ({
-      name, city: city || null, state: state || null, postalCode: postalCode || null, street,
-      coordinate: centroid?.(postalCode) ?? null,
-    }))),
+    aliases: [...new Set([...names, ...organizations.map(([name]) => name)])].filter(name => name !== brandName),
+    facilities,
   });
+}
+
+function rowEntry([base, organizations]: AthenaDirectoryRow) {
+  return toEntry(base, organizations, practiceDisplayNames(organizations.map(([name]) => name)));
 }
 
 export function findAthenaDirectoryEntry(id: string): AthenaProviderDirectoryEntry | null {
   if (!/^athena-[0-9a-f]{20}$/u.test(id)) return null;
   byId ??= new Map(directoryRows().map(row => [athenaPracticeId(row[0]), row]));
   const row = byId.get(id);
-  return row ? toEntry(...row) : null;
+  return row ? rowEntry(row) : null;
 }
 
 export function readAthenaDirectoryEntries(): readonly AthenaProviderDirectoryEntry[] {
-  return directoryRows().map(row => toEntry(...row));
+  return directoryRows().map(rowEntry);
 }
 
 function normalize(s: string) {
@@ -55,22 +69,40 @@ type SearchInput = {
   near?: LocationCell;
   postalCentroid?: PostalCentroidLookup;
 };
-type SearchOrg = { base: string; brandName: string; org: Organization; name: string; places: string[] };
+type SearchOrg = { base: string; orgs: Organization[]; index: number; org: Organization; name: string; places: string[] };
+type Portal = { id: string; names: string[]; locations: number };
 let searchIndex: SearchOrg[] | undefined;
+const portals = new Map<string, Portal>();
 
 function searchOrganizations() {
   // Normalize each public name and address once. Keep references to the compact rows until a result needs expansion.
-  return searchIndex ??= directoryRows().flatMap(([base, orgs]) => orgs.map(org => ({
-    base, brandName: orgs[0]![0], org, name: normalize(org[0]),
+  return searchIndex ??= directoryRows().flatMap(([base, orgs]) => orgs.map((org, index) => ({
+    base, orgs, index, org, name: normalize(org[0]),
     places: org[1].map(([city, state, zip, street]) => normalize([city, state, zip, ...street].join(" "))),
   })));
+}
+
+// Display names, the entry id and the location count, worked out once for a portal that matched a search.
+function portalOf({ base, orgs }: SearchOrg): Portal {
+  let portal = portals.get(base);
+  if (!portal) {
+    const places = new Set(orgs.flatMap(([, sites]) => sites.map(site => normalize(site.flat().join(" ")))));
+    portal = { id: athenaPracticeId(base), names: practiceDisplayNames(orgs.map(([name]) => name)), locations: places.size };
+    portals.set(base, portal);
+  }
+  return portal;
+}
+
+/** How many distinct published locations a searched portal covers, for ordering ties. */
+export function athenaLocationCount(base: string): number {
+  return portals.get(base)?.locations ?? 0;
 }
 
 function hasToken(text: string, token: string) {
   return token.length > 2 ? text.includes(token) : ` ${text} `.includes(` ${token} `);
 }
 
-type Match = { org: SearchOrg; score: number; miles: number };
+type Match = { org: SearchOrg; score: number; miles: number; rank: NearbyRank; name: string };
 
 function matchedNameScore(name: string, query: string) {
   // Sum identity, facility and token matches in the same order as the shared ranker.
@@ -81,7 +113,7 @@ function matchedNameScore(name: string, query: string) {
 }
 
 function compareMatch(a: Match, b: Match) {
-  return b.score - a.score || a.miles - b.miles || a.org.brandName.localeCompare(b.org.brandName) || a.org.org[0].localeCompare(b.org.org[0]) || a.org.base.localeCompare(b.org.base);
+  return b.score - a.score || compareNearby(a, b) || a.org.org[0].localeCompare(b.org.org[0]) || a.org.base.localeCompare(b.org.base);
 }
 
 type Selectors = ReturnType<typeof searchSelectors>;
@@ -110,7 +142,10 @@ function matchOrganization(
     score = relevance;
   }
   if ((hasText && !score) || (!hasText && origin && distance > 50)) return null;
-  return { org, score, miles: distance };
+  const portal = portalOf(org);
+  const name = portal.names[org.index]!;
+  const rank: NearbyRank = [clinicalLogoPath(portal.id, name) ? 1 : 0, portal.locations];
+  return { org, score, miles: distance, rank, name };
 }
 
 function distancesFrom(origin: DirectoryPoint | null, centroid?: PostalCentroidLookup) {
@@ -138,5 +173,5 @@ export function searchAthenaDirectoryCandidates(input: SearchInput): readonly At
     if (!previous || compareMatch(match, previous) < 0) winners.set(org.base, match);
   }
   // The shared vendor ranker returns twenty portals. Pass twice that limit and only expand the winning organization per portal.
-  return [...winners.values()].sort(compareMatch).slice(0, 40).map(({ org }) => toEntry(org.base, [org.org], input.postalCentroid, org.brandName));
+  return [...winners.values()].sort(compareMatch).slice(0, 40).map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
 }

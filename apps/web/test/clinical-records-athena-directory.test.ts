@@ -61,15 +61,16 @@ describe("athenahealth practice directory", () => {
       status: "active", connectionType: { code: "hl7-fhir-rest" } }))).toThrow(/Unexpected/u);
   });
 
-  it("groups names that share a portal while preserving the matched organization and its facilities", () => {
+  it("titles a search result with the practice that matched while connecting through its portal", () => {
     const result = searchAthenaDirectoryCandidates({ query: "frost meadow" });
     expect(result.map(x => x.fhirBaseUrl)).toEqual([base]);
-    expect(result[0]).toMatchObject({ id: athenaPracticeId(base), brandName: "Alder Kite Pediatrics", aliases: ["Frost Lantern Clinic"],
+    expect(result[0]).toMatchObject({ id: athenaPracticeId(base), brandName: "Frost Lantern Clinic",
       facilities: [{ name: "Frost Lantern Clinic", city: "Meadow Bay" }] });
     const snapshot = { schema: CLINICAL_PROVIDER_DIRECTORY_SCHEMA, generatedAt: bundle.timestamp, entries: result,
       sourceBundleSha256: "0".repeat(64), version: "directory-test" };
     const [ranked] = searchClinicalProviderDirectorySnapshot(snapshot, { query: "frost meadow", grouped: true, sourceSystems: ["athena-fhir"] }).providers;
-    expect(ranked?.brandName).toBe(findAthenaDirectoryEntry(ranked!.id)?.brandName);
+    expect(ranked?.brandName).toBe("Frost Lantern Clinic");
+    expect(findAthenaDirectoryEntry(ranked!.id)).toMatchObject({ brandName: "Alder Kite Pediatrics", fhirBaseUrl: base });
     expect(ranked?.matchedFacility).toMatchObject({ name: "Frost Lantern Clinic", city: "Meadow Bay" });
     expect(searchAthenaDirectoryCandidates({ query: "unlisted" })).toEqual([]);
     expect(searchAthenaDirectoryCandidates({ query: "quartz" })).toHaveLength(2);

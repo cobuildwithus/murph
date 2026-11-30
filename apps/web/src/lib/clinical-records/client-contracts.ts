@@ -74,12 +74,12 @@ export interface ClinicalProviderSearchResultContract {
 }
 
 export function clinicalProviderPlaceLabels(provider: ClinicalProviderSearchResultContract): string[] {
+  // Only the address and distance. A facility name or a shared place can be another practice on the same portal.
   const facility = provider.matchedFacility ?? provider.facilities[0];
-  const locality = facility && [facility.name === provider.brandName ? null : facility.name,
-    ...(provider.matchedFacility?.street ?? []), facility.city, facility.state].filter(Boolean).join(", ");
+  const locality = facility && [...(provider.matchedFacility?.street ?? []), facility.city, facility.state].filter(Boolean).join(", ");
   const miles = provider.matchedFacility?.approximateDistanceMiles;
   const distance = miles === undefined ? null : miles < 1 ? "less than 1 mi" : `about ${miles} mi`;
-  return [locality, distance, ...provider.sharedPlaces ?? [], provider.possiblyIncludedThrough
+  return [locality, distance, provider.possiblyIncludedThrough
     && `May already be included through ${provider.possiblyIncludedThrough}`].filter((label): label is string => Boolean(label));
 }
 
