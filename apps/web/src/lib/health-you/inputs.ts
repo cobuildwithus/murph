@@ -33,7 +33,8 @@ import {
 import { markerSystem, youLabel } from "./labels";
 import { bedtimeProgress } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs } from "./checkins";
-import { inputState, type MarkerInput, type YouInputs } from "./evidence";
+import { inputState, labFlag, type MarkerInput, type YouInputs } from "./evidence";
+import { labReferenceBounds } from "../health-wins/lab-inputs";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
 const metricKeys = ["activity-minutes", ...model.feeds.projectable.filter((k) => !pressureKeys.includes(k))];
@@ -404,9 +405,15 @@ function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canon
   )
     return null;
   if (!sourceLabUnits.has(unit) && normalizeUnit(canonical) !== unit) return null;
-  const flag: MarkerInput["flag"] =
-    row.flag === "high" || row.flag === "low" || row.flag === "normal" ? row.flag : null;
-  return { value: row.normalizedValue, unit: unit === "percent" ? "%" : unit, flag };
+  // An unreadable range is no range: the lab's own flag still counts.
+  const range = labReferenceBounds(row) ?? undefined;
+  return {
+    value: row.normalizedValue,
+    unit: unit === "percent" ? "%" : unit,
+    flag: labFlag(row.normalizedValue, row.flag, range),
+    ...(range && { range }),
+    ...((row.flag === "abnormal" || row.flag === "critical") && { abnormal: true as const }),
+  };
 }
 
 function labFactorKey(marker: string, unit: string | null, row: BrowserVaultLabResultRow) {

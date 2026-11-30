@@ -2,13 +2,14 @@ import { habitQuestionsV1 } from "@murphai/contracts";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
 import { youLabel } from "./labels";
+import { markerCopy } from "./marker-copy";
 import { nextQuestion } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { MODEL_VERSION, pauseReason, score } from "./engine";
 import { eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
-import type { MarkerInput, YouInputs } from "./evidence";
+import { labFlag, type LabBounds, type MarkerInput, type YouInputs } from "./evidence";
 
 const keys: Record<string, string> = {
   onset_sd: "bedtime",
@@ -249,11 +250,38 @@ function weekStart(date: string) {
   return offset(date, -((new Date(date).getUTCDay() + 6) % 7));
 }
 function markerText(last: MarkerInput) {
-  const text = lookup(model.display, last.modelKey);
-  return {
-    whatLowersIt: lookup(actions, last.modelKey),
-    whatItIs: text?.what_it_is ?? last.label + " is reported in " + displayUnit(last.unit) + " on your lab panel.",
-  };
+  const copy = markerCopy(last.key);
+  if (copy) return copy;
+  const whatItIs = lookup(model.display, last.modelKey)?.what_it_is;
+  return whatItIs ? { whatItIs } : {};
+}
+/**
+ * One day's copies of a reading, as one: none when the values differ. Copies
+ * that say nothing defer to those that do. One flag stands when every copy
+ * that flags agrees and none marked abnormal says normal; one range stands
+ * when every copy with a range has the same one. Otherwise neither.
+ */
+function sameDay(matches: MarkerInput[]): MarkerInput | null {
+  const [first] = matches;
+  if (!matches.every((r) => r.value === first.value && r.unit === first.unit)) return null;
+  const flags = new Set(matches.flatMap((r) => (r.flag ? [r.flag] : [])));
+  const abnormal = matches.some((r) => r.abnormal);
+  const [flag = null] = flags.size === 1 && !(abnormal && flags.has("normal")) ? flags : [];
+  const ranged = matches.flatMap((r) => (r.range ? [r.range] : []));
+  const same = (a: LabBounds, b: LabBounds) => a.low === b.low && a.high === b.high && !a.exclusive === !b.exclusive;
+  const range = ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined;
+  return { ...first, flag, range, ...(abnormal && { abnormal: true as const }) };
+}
+/**
+ * The lab's range, only when the reading's flag agrees with where it sits on
+ * it: an unrated result, or one the lab flagged against its own range, draws
+ * no "In range" band to contradict it.
+ */
+function labRange(last: MarkerInput) {
+  const { low, high } = last.range ?? {};
+  if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
+  if (low === undefined && high === undefined) return null;
+  return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit) };
 }
 function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
   const markers: Bundle["markers"] = {},
@@ -271,13 +299,7 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
     inRange = 0;
   for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     const dates = [...new Set(group.map((r) => r.date))].sort();
-    const daily = dates.map((date) => {
-      const matches = group.filter((r) => r.date === date),
-        first = matches[0];
-      return matches.every((r) => r.value === first.value && r.unit === first.unit && r.flag === first.flag)
-        ? first
-        : null;
-    });
+    const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
     const last = daily.at(-1);
     if (!last) continue;
     latest = !latest || latest < last.date ? last.date : latest;
@@ -287,19 +309,21 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       label: last.label,
       value: last.value,
       unit: displayUnit(last.unit),
-      flag: last.flag === "normal" ? null : last.flag,
+      flag: last.flag,
     };
     if (last.flag === "normal") inRange++;
     const system = all.get(last.system) ?? [];
     system.push(summary);
     all.set(last.system, system);
-    if (summary.flag) worthALook.push(summary);
+    if (last.flag === "high" || last.flag === "low") worthALook.push(summary);
     if (!f?.years) unchanged.push(summary);
     markers[key] = {
       key,
       label: last.label,
       value: last.value,
       unit: displayUnit(last.unit),
+      flag: last.flag,
+      labRange: labRange(last),
       years: f?.years || null,
       target: f?.target,
       history: daily.flatMap((r) => (r?.unit === last.unit ? [{ date: r.date, value: r.value }] : [])),

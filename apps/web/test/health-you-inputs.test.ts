@@ -16,6 +16,7 @@ import {
 } from "@murphai/query/browser";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
+import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
 import { combineAgeEffect } from "../src/lib/health-you/checkins";
 import { nextQuestion } from "../src/lib/health-you/questions";
@@ -230,11 +231,12 @@ describe("dated private replica projections", () => {
     r.labResultRows[1].reportedAt = today + "T18:00:00Z";
     expect(projectedValue()).toBe(15);
     expect(project().markers[prior.metricKey!].value).toBe(15);
-    // Tied copies can agree on the measurement but disagree on its display flag.
+    // Tied copies can agree on the measurement but disagree on its display flag:
+    // the reading stays, unflagged, so the factor that scores it still opens it.
     const final = r.labResultRows[1];
     r.labResultRows.push({ ...final, id: "synthetic-tied-result", flag: "low" });
     expect(projectedValue()).toBe(15);
-    expect(project().markers[prior.metricKey!]).toBeUndefined();
+    expect(project().markers[prior.metricKey!]).toMatchObject({ value: 15, flag: null, labRange: null });
   });
   it("dates the blood work offer by released draws, including reports outside the scored panel", () => {
     const r = replica();
@@ -275,6 +277,116 @@ describe("dated private replica projections", () => {
     r.labResultRows = [{ ...row, specimenKind: null, normalizedValue: null, normalizedUnit: null }];
     expect(score(read(r).evidence, today)?.rows.wbc).toBeUndefined();
     expect(buildViews(read(r)).markers[key]).toBeUndefined();
+  });
+  it("reads each marker's flag and range from the reporting lab, in the unit it shows", () => {
+    const r = replica();
+    r.metricRows = [];
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "glucose", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "glucose", biomarkerKey: null, analyte: "Glucose",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-r",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      // The lab's range stays in the unit it reported; the marker shows mg/dL.
+      referenceRange: { low: 3.9, high: 5.5 },
+      unit: "mmol/L", value: 6.1, normalizedUnit: "mg/dL", normalizedValue: 109.9,
+    };
+    const same = { unit: "mg/dL", normalizedUnit: "mg/dL" };
+    r.labResultRows = [
+      row,
+      // "<90" read as text; a value on an exclusive limit is outside it.
+      { ...row, ...same, id: "apob", metricKey: "apob", analyte: "ApoB", value: 90, normalizedValue: 90,
+        referenceRange: { text: "<90" } },
+      // The lab's own flag wins without a range, and over one.
+      { ...row, ...same, id: "albumin", metricKey: "albumin", analyte: "Albumin", unit: "g/dL",
+        normalizedUnit: "g/dL", value: 4.4, normalizedValue: 4.4, referenceRange: null, flag: "normal" },
+      { ...row, ...same, id: "creatinine", metricKey: "creatinine", analyte: "Creatinine", value: 1.2,
+        normalizedValue: 1.2, referenceRange: { low: 0.7, high: 1.3 }, flag: "high" },
+      // An abnormal result inside the range keeps no flag; none at all reads as no range.
+      { ...row, ...same, id: "ast", metricKey: "ast", analyte: "AST", unit: "U/L", normalizedUnit: "U/L",
+        value: 30, normalizedValue: 30, referenceRange: { low: 10, high: 40 }, flag: "abnormal" },
+      { ...row, ...same, id: "alt", metricKey: "alt", analyte: "ALT", unit: "U/L", normalizedUnit: "U/L",
+        value: 22, normalizedValue: 22, referenceRange: null },
+      { ...row, ...same, id: "ggt", metricKey: "ggt", analyte: "GGT", unit: "U/L", normalizedUnit: "U/L",
+        value: 31, normalizedValue: 31, referenceRange: { low: 3, high: 65, text: "synthetic range note" } },
+      // A numeric limit its text calls strict, and the typed signs labs print.
+      { ...row, ...same, id: "ldl", metricKey: "ldl-c", analyte: "LDL", value: 100, normalizedValue: 100,
+        referenceRange: { high: 100, text: "<100 mg/dL" } },
+      { ...row, ...same, id: "egfr", metricKey: "egfr", analyte: "eGFR", unit: "mL/min/1.73m^2",
+        normalizedUnit: "mL/min/1.73m^2", value: 65, normalizedValue: 65,
+        referenceRange: { low: 65, text: ">65 mL/min/1.73m^2" } },
+      { ...row, ...same, id: "hdl", metricKey: "hdl-c", analyte: "HDL", value: 38, normalizedValue: 38,
+        referenceRange: { text: "≥40" } },
+      { ...row, ...same, id: "tg", metricKey: "triglycerides", analyte: "Triglycerides", value: 120,
+        normalizedValue: 120, referenceRange: { text: "0–149" } },
+    ];
+    const { blood, markers } = buildViews(read(r));
+    const flags = Object.fromEntries(blood.all.systems.flatMap((s) => s.markers.map((m) => [m.key, m.flag])));
+    expect(flags).toEqual({
+      glucose: "high", apob: "high", albumin: "normal", creatinine: "high", ast: null, alt: null, ggt: "normal",
+      "ldl-c": "high", "hdl-c": "low", triglycerides: "normal", egfr: "low",
+    });
+    expect(blood.all).toMatchObject({ inRange: 3, total: 11 });
+    expect(blood.worthALook.map((m) => m.key).sort()).toEqual(["apob", "creatinine", "egfr", "glucose", "hdl-c", "ldl-c"]);
+    expect(markers.glucose).toMatchObject({
+      unit: "mg/dL",
+      flag: "high",
+      labRange: { low: 70.271, high: 99.1001, unit: "mg/dL" },
+    });
+    expect(markers.glucose.whatRaisesIt).toBeTruthy();
+    expect(markers.apob.labRange).toEqual({ low: null, high: 90, unit: "mg/dL" });
+    expect(markers.albumin.labRange).toBeNull();
+    // The lab's High inside its own range stands, with no band to contradict it.
+    expect(markers.creatinine).toMatchObject({ flag: "high", labRange: null });
+    expect(markers.alt).toMatchObject({ flag: null, labRange: null });
+    expect(JSON.stringify(blood) + JSON.stringify(markers)).not.toContain("synthetic");
+    expect(markers.triglycerides.labRange).toEqual({ low: 0, high: 149, unit: "mg/dL" });
+  });
+  it("keeps one day's copies of a reading as one, whatever order they come in", () => {
+    const r = replica();
+    r.metricRows = [];
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "ast", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "ast", biomarkerKey: null, analyte: "AST",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-a",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: null, unit: "U/L", value: 30, normalizedUnit: "U/L", normalizedValue: 30,
+    };
+    const ranged = { ...row, id: "ast-ranged", drawId: "draw-b", referenceRange: { low: 10, high: 40 } };
+    const marker = (rows: (typeof row)[]) => {
+      r.labResultRows = rows;
+      return buildViews(read(r)).markers.ast;
+    };
+    // A copy that says nothing defers to the one with the lab's range, either way round.
+    for (const rows of [[row, ranged], [ranged, row]]) {
+      expect(marker(rows)).toMatchObject({ flag: "normal", labRange: { low: 10, high: 40 } });
+    }
+    // The lab's abnormal never turns normal because a copy without it reads in range.
+    const abnormal = { ...ranged, id: "ast-abnormal", drawId: "draw-c", flag: "abnormal" as const };
+    // Unrated, it shows no range: an "In range" band would contradict the lab.
+    for (const rows of [[abnormal, ranged], [ranged, abnormal], [row, abnormal]]) {
+      expect(marker(rows)).toMatchObject({ flag: null, labRange: null });
+    }
+    // An abnormal copy that doesn't say which way takes a copy's high.
+    const high = { ...row, id: "ast-high", drawId: "draw-d", flag: "high" as const };
+    expect(marker([abnormal, high])).toMatchObject({ flag: "high" });
+    // Copies that disagree keep the reading, unflagged, so its factor still opens it.
+    expect(marker([ranged, high])).toMatchObject({ value: 30, flag: null, labRange: null });
+    // Ranges that disagree show none, whatever order they come in.
+    const wider = { ...ranged, id: "ast-wider", drawId: "draw-f", referenceRange: { low: 8, high: 45 } };
+    for (const rows of [[ranged, wider], [wider, ranged]]) {
+      expect(marker(rows)).toMatchObject({ flag: "normal", labRange: null });
+    }
+    expect(marker([row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }])).toBeUndefined();
+  });
+  it("still reads a cached view from before markers carried their flag and range", () => {
+    const { markers, ...views } = buildViews(read(replica()));
+    const before = structuredClone(markers) as Record<string, Partial<(typeof markers)[string]>>;
+    for (const marker of Object.values(before)) {
+      delete marker.flag;
+      delete marker.labRange;
+    }
+    const parsed = bundleSchema.parse({ ...views, markers: before });
+    expect(Object.values(parsed.markers).every((m) => m.flag === null && m.labRange === null)).toBe(true);
   });
   it("keeps the reported cell-free lab result while deriving the age marker from a compatible draw", () => {
     const r = replica();

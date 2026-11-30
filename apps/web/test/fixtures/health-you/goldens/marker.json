@@ -1,8 +1,14 @@
 {
-  "key": "alp",
+  "key": "alkaline-phosphatase",
   "label": "Alkaline phosphatase",
   "value": 66,
   "unit": "U/L",
+  "flag": "normal",
+  "labRange": {
+    "low": 36,
+    "high": 130,
+    "unit": "U/L"
+  },
   "years": null,
   "target": null,
   "history": [
@@ -11,5 +17,7 @@
       "value": 66
     }
   ],
-  "whatItIs": "This enzyme comes mainly from the liver and bones."
+  "whatItIs": "ALP is an enzyme found mostly in your liver and bones. It runs higher while bones are growing or healing.",
+  "whatLowersIt": "Low zinc or magnesium, and some medicines, like estrogen.",
+  "whatRaisesIt": "Bone growth or healing, pregnancy, blocked bile ducts, and some liver and bone conditions."
 }

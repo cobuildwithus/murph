@@ -125,7 +125,9 @@ const section = z.object({
   tiles: z.array(z.object({ label: s, value: s })),
   question: maybe(question),
 });
-const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: z.enum(["high", "low"]).nullable() });
+// Normal is inside the lab's range; null means the lab gave no range to read.
+const labFlag = z.enum(["high", "low", "normal"]).nullable();
+const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag });
 const blood = z.object({
   latest: maybe(date),
   years: n,
@@ -144,11 +146,16 @@ const marker = z.object({
   label: s,
   value: n,
   unit: s,
+  // Defaults let a cache written before these fields still say the view was ready.
+  flag: labFlag.default(null),
+  /** The reporting lab's own range for the latest reading, in its unit; one side can be open. */
+  labRange: z.object({ low: n.nullable(), high: n.nullable(), unit: s }).nullable().default(null),
   years: maybe(n),
   target: maybe(target),
   history: z.array(point),
-  whatItIs: s,
+  whatItIs: s.optional(),
   whatLowersIt: s.optional(),
+  whatRaisesIt: s.optional(),
 });
 export const bundleSchema = z.object({
   you: youViewSchema,

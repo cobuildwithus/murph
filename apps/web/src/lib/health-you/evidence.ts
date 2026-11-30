@@ -1,6 +1,12 @@
 import { distance, type MemberEvidence } from "./engine/model";
 
 export type InputState = "counted" | "absent" | "stale" | "unavailable";
+export interface LabBounds {
+  low?: number;
+  high?: number;
+  /** A one-sided text limit such as "<90": its bound itself is outside. */
+  exclusive?: boolean;
+}
 export interface MarkerInput {
   date: string;
   key: string;
@@ -8,8 +14,25 @@ export interface MarkerInput {
   value: number;
   unit: string;
   system: string;
+  /** Null only when the lab gave neither a flag nor a readable range. */
   flag: "high" | "low" | "normal" | null;
+  /** The reporting lab's own range, in the value's unit. */
+  range?: LabBounds;
+  /** The lab marked it abnormal or critical without saying high or low. */
+  abnormal?: true;
   modelKey?: string;
+}
+/**
+ * The lab's own high, low or normal wins. Otherwise the value against the lab's
+ * range decides, except that a range never clears a result the lab marked abnormal.
+ */
+export function labFlag(value: number, labFlag: string | null, range: LabBounds | undefined): MarkerInput["flag"] {
+  if (labFlag === "high" || labFlag === "low" || labFlag === "normal") return labFlag;
+  if (!range || (range.low === undefined && range.high === undefined)) return null;
+  const past = (bound: number | undefined, side: 1 | -1) =>
+    bound !== undefined && ((value - bound) * side > 0 || (range.exclusive === true && value === bound));
+  const flag = past(range.low, -1) ? "low" : past(range.high, 1) ? "high" : "normal";
+  return flag === "normal" && labFlag !== null && labFlag !== "unknown" ? null : flag;
 }
 export interface YouInputs {
   asOf: string;
