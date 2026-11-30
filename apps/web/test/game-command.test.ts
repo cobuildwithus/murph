@@ -16,6 +16,17 @@ it("accepts explicit Everyone membership without changing omitted profile fields
   }
 });
 
+it("accepts the Everyone photo choice alone or with membership", () => {
+  for (const everyonePhoto of [true, false]) {
+    expect(parseGameCommand({ type: "setProfile", everyonePhoto })).toEqual({ type: "setProfile", everyonePhoto });
+    expect(parseGameCommand({ type: "setProfile", everyoneJoined: true, everyonePhoto }))
+      .toEqual({ type: "setProfile", everyoneJoined: true, everyonePhoto });
+  }
+  for (const everyonePhoto of [null, "false", 0, []]) {
+    expect(() => parseGameCommand({ type: "setProfile", everyonePhoto })).toThrow(GameRuleError);
+  }
+});
+
 it("parses Prove it client ids without accepting caller identity or deadline", () => {
   expect(parseGameCommand({ type: "challenge", gameId: "game_prove_it", entryId: "entry_prove_it", memberId: "other", deadlineAt: "later" }))
     .toEqual({ type: "challenge", gameId: "game_prove_it", entryId: "entry_prove_it" });

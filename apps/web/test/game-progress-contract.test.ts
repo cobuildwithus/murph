@@ -44,6 +44,13 @@ describe("Progress wire fixtures", () => {
     expect(() => friendsSchema.parse({ ...fixture, rows: [{ ...fixture.rows[0], private: true,
       rank: 6, total: { value: 88000, text: "88k", unit: "steps" } }] })).toThrow();
   });
+  it("bounds the top percentage and the periods back", () => {
+    const fixture = friendsSchema.parse(JSON.parse(readFileSync(path.join(directory, "friends-row16-private.json"), "utf8")));
+    for (const top of [1, 100, null]) expect(friendsSchema.parse({ ...fixture, top }).top).toBe(top);
+    for (const change of [{ top: 0 }, { top: 101 }, { top: 2.5 }, { back: -1 }, { back: 521 }, { from: "2026-11" }]) {
+      expect(() => friendsSchema.parse({ ...fixture, ...change })).toThrow();
+    }
+  });
   it("requires the next face and a known recommendation icon", () => {
     const fixture = JSON.parse(readFileSync(path.join(directory, "health-row06-sleep.json"), "utf8"));
     const next = { title: fixture.metrics[0].next.title, detail: fixture.metrics[0].next.detail };
@@ -79,7 +86,25 @@ describe("Progress request boundary", () => {
     [parseMapQuery, { measure: "walk.meters", w: "-1", h: "400" }],
   ] as const)("rejects malformed boundary input", (parse, input) => expect(() => parse(input)).toThrow("Invalid Progress request."));
   it("defaults the friends range", () => {
-    expect(parseFriendsQuery({ measure: "steps", with: "member-leo" })).toEqual({ measure: "steps", range: "month", with: "member-leo" });
+    expect(parseFriendsQuery({ measure: "steps", with: "member-leo" })).toEqual({ measure: "steps", range: "month", back: 0, with: "member-leo" });
+  });
+  it.each([
+    [{ measure: "steps", range: "sixMonths", back: "2" }, { measure: "steps", range: "sixMonths", back: 2 }],
+    [{ measure: "steps", range: "year", back: "520" }, { measure: "steps", range: "year", back: 520 }],
+    [{ measure: "steps", range: "all", back: "0" }, { measure: "steps", range: "all", back: 0 }],
+    [{ measure: "pushups.reps", range: "week", back: "3", scope: "everyone" }, { measure: "pushups.reps", range: "week", back: 3, scope: "everyone" }],
+    [{ measure: "pushups.reps", range: "year", scope: "everyone" }, { measure: "pushups.reps", range: "year", back: 0, scope: "everyone" }],
+  ])("reads a period from the query string: %j", (input, expected) => {
+    expect(parseFriendsQuery(input)).toEqual(expected);
+  });
+  it.each([
+    { measure: "steps", back: "521" }, { measure: "steps", back: "-1" }, { measure: "steps", back: "1.5" },
+    { measure: "steps", back: "" }, { measure: "steps", back: "1e2" }, { measure: "steps", back: 2 },
+    { measure: "steps", range: "all", back: "1" }, { measure: "steps", range: "decade" },
+    { measure: "pushups.reps", range: "all", scope: "everyone" },
+    { measure: "pushups.reps", range: "month", with: "member-leo", scope: "everyone" },
+  ])("rejects an impossible period or Everyone query: %j", input => {
+    expect(() => parseFriendsQuery(input)).toThrow("Invalid Progress request.");
   });
   it.each(["card", "drawer"])("accepts only the named %s map size for measures and previews", size => {
     expect(parseMapQuery({ measure: "walk.meters", size })).toEqual({ measure: "walk.meters", size });

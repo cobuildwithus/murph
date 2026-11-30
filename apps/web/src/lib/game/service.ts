@@ -178,7 +178,7 @@ interface LoadedGame {
   state: RuleState;
 }
 export type GameCommandResult =
-  | { ok: true; game: CreateGameView | null; profile?: GameProfileView; joined?: boolean; reminders?: GameReminders; reaches?: "push" | "text" | "none"; dayOutcome?: GameDayOutcome; leaveOutcome?: GameLeaveOutcome;
+  | { ok: true; game: CreateGameView | null; profile?: GameProfileView; joined?: boolean; photo?: boolean; reminders?: GameReminders; reaches?: "push" | "text" | "none"; dayOutcome?: GameDayOutcome; leaveOutcome?: GameLeaveOutcome;
     /** Set only when a day correction changed a finished game's outcome: the one line that says so. */
     chatLine?: string }
   | { ok: false; error: GameError; status: number };
@@ -757,7 +757,7 @@ function profileCoverUpdate(command: Extract<GameCommand, { type: "setProfile" }
   return command.cover === null ? { coverKind: "none", coverPhotoKey: null, coverArt: null } : {};
 }
 
-async function setProfile(context: CommandContext, command: Extract<GameCommand, { type: "setProfile" }>): Promise<{ profile?: GameProfileView; joined?: boolean }> {
+async function setProfile(context: CommandContext, command: Extract<GameCommand, { type: "setProfile" }>): Promise<{ profile?: GameProfileView; joined?: boolean; photo?: boolean }> {
   const { actor } = context;
   const target: GameSealTarget = { field: "first_name", memberId: actor, rowId: actor, table: "game_profile" };
   const firstNameEncrypted = command.firstName === undefined ? undefined : await seal(target, command.firstName);
@@ -784,14 +784,17 @@ async function setProfile(context: CommandContext, command: Extract<GameCommand,
       })
       : (await tx.gameProfile.updateManyAndReturn({ data, where: { memberId: actor } }))[0];
     if (hasProfileFields && !profile) reject("PROFILE_REQUIRED", "Add your first name and time zone first.");
-    if (command.everyoneJoined === undefined) return { profile, membership: {} };
+    if (command.everyoneJoined === undefined && command.everyonePhoto === undefined) return { profile, membership: {} };
     // COALESCE under the UPDATE row lock preserves the first join even for concurrent retries.
-    const [membership] = await tx.$queryRaw<Array<{ joined: boolean }>>`
+    const joinedAt = command.everyoneJoined === undefined ? Prisma.sql`everyone_joined_at`
+      : Prisma.sql`CASE WHEN ${command.everyoneJoined} THEN COALESCE(everyone_joined_at, CURRENT_TIMESTAMP) ELSE NULL END`;
+    const photoHidden = command.everyonePhoto === undefined ? Prisma.sql`everyone_photo_hidden` : Prisma.sql`${!command.everyonePhoto}`;
+    const [membership] = await tx.$queryRaw<Array<{ joined: boolean; photo: boolean }>>`
       UPDATE game_profile
-      SET everyone_joined_at = CASE WHEN ${command.everyoneJoined} THEN COALESCE(everyone_joined_at, CURRENT_TIMESTAMP) ELSE NULL END,
+      SET everyone_joined_at = ${joinedAt}, everyone_photo_hidden = ${photoHidden},
           updated_at = CURRENT_TIMESTAMP
       WHERE member_id = ${actor}
-      RETURNING everyone_joined_at IS NOT NULL AS joined`;
+      RETURNING everyone_joined_at IS NOT NULL AS joined, NOT everyone_photo_hidden AS photo`;
     if (!membership) reject("PROFILE_REQUIRED", "Add your first name and time zone first.");
     return { profile, membership };
   });
@@ -3961,7 +3964,8 @@ async function inviteAlreadyIn(row: GameRow, viewerId: string, blocks: GameBlock
 /**
  * The uploader can see their photos. The current canonical profile photo is
  * also visible to shared game participants, including addressed rematches,
- * and between unsuspended members who currently belong to Everyone.
+ * and to any unsuspended member with a profile when its unsuspended owner
+ * belongs to Everyone with their photo on it: looking needs no joining.
  * Other uploads require a visible entry (post-to-unlock, everything after
  * settle); private contact photos never acquire access from their label.
  */
@@ -4016,11 +4020,11 @@ async function authorizeReads(memberId: string, mediaKeys: readonly string[], mo
           AND NOT EXISTS (SELECT 1 FROM game_report report
             WHERE report.reporter_member_id = ${memberId} AND report.about = 'player'
               AND report.reported_member_id = requested.owner)
-          AND ((${gameOnSql()} AND profile.everyone_joined_at IS NOT NULL AND EXISTS (
+          AND ((${gameOnSql()} AND profile.everyone_joined_at IS NOT NULL AND NOT profile.everyone_photo_hidden AND EXISTS (
             SELECT 1 FROM game_profile everyone_viewer
             JOIN hosted_member viewer_member ON viewer_member.id = everyone_viewer.member_id
             JOIN hosted_member subject_member ON subject_member.id = profile.member_id
-            WHERE everyone_viewer.member_id = ${memberId} AND everyone_viewer.everyone_joined_at IS NOT NULL
+            WHERE everyone_viewer.member_id = ${memberId}
               AND viewer_member.suspended_at IS NULL AND subject_member.suspended_at IS NULL
           )) OR EXISTS (
             SELECT 1 FROM game

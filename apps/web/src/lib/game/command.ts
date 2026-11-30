@@ -245,7 +245,7 @@ function profile(input: Record<string, unknown>): Extract<GameCommand, { type: "
   if (covers.length > 1 || (input.cover !== undefined && input.cover !== null)) {
     reject("INVALID_REQUEST", "Choose one cover or clear it.");
   }
-  if (!covers.length && input.firstName === undefined && input.timeZone === undefined && input.photoKey === undefined && input.notForMe === undefined && input.everyoneJoined === undefined) {
+  if (!covers.length && input.firstName === undefined && input.timeZone === undefined && input.photoKey === undefined && input.notForMe === undefined && input.everyoneJoined === undefined && input.everyonePhoto === undefined) {
     reject("INVALID_REQUEST", "Choose a profile field to update.");
   }
   return {
@@ -254,6 +254,7 @@ function profile(input: Record<string, unknown>): Extract<GameCommand, { type: "
     ...optional(input.coverArt, value => ({ coverArt: oneOf(value, "coverArt", ["leaf", "cream", "ink", "gold"] as const) })),
     ...(input.cover === null && { cover: null }),
     ...optional(input.everyoneJoined, value => ({ everyoneJoined: flag(value, "everyoneJoined") })),
+    ...optional(input.everyonePhoto, value => ({ everyonePhoto: flag(value, "everyonePhoto") })),
     ...optional(input.notForMe, value => {
       if (!Array.isArray(value)) reject("INVALID_REQUEST", "notForMe must be a list of activities.");
       const activities = value.map(item => oneOf(item, "notForMe", GAME_ACTIVITIES));

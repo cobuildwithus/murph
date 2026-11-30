@@ -107,6 +107,11 @@ const hostedWebPrismaPredeployHistoricalMigrationIds = new Set([
 
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
+    "20261129210000_game_everyone_photo_hidden",
+    // Earlier writers omit the flag, so every profile keeps its photo on Everyone.
+    new Set(["ADD COLUMN NOT NULL"]),
+  ],
+  [
     "20261126140000_health_post_game_scope",
     // The health_post table is tiny before launch, and this deploy rebuilds its feed index.
     new Set(["DROP INDEX"]),

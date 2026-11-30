@@ -27,6 +27,11 @@
   ],
   "pill": "pushups.reps",
   "range": "month",
+  "from": "2026-11-01",
+  "to": "2026-11-30",
+  "back": 0,
+  "earlier": true,
+  "top": null,
   "rows": [
     {
       "memberId": "member-0-ava",

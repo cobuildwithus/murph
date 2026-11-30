@@ -2905,6 +2905,8 @@ model GameProfile {
   coverArt           String?            @map("cover_art")
   /// Opt-in to the Everyone exercise board; leaving clears it, rejoining starts again.
   everyoneJoinedAt   DateTime?          @map("everyone_joined_at") @db.Timestamptz(6)
+  /// Joined with name only: no photo on any Everyone board. Friends boards still show it.
+  everyonePhotoHidden Boolean           @default(false) @map("everyone_photo_hidden")
   memberId           String             @id @map("member_id")
   firstNameEncrypted String             @map("first_name_encrypted")
   timeZone           String             @map("time_zone")
