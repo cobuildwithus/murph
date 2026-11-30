@@ -185,6 +185,8 @@ describe("Clinical Records authorization persistence", () => {
       rootKey: new Uint8Array([1, 2, 3, 4]),
     }));
     vi.stubEnv("EPIC_SMART_CLIENT_ID", "epic-client-id");
+    vi.stubEnv("EPIC_SMART_PUBLIC_CLIENT_ID", "");
+    vi.stubEnv("EPIC_SMART_ASYMMETRIC_CLIENT_ID", "");
     vi.stubEnv("EPIC_SMART_HOSPITAL_APPROVED_PROVIDER_IDS", "");
   });
 
