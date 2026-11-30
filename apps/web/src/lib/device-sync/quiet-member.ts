@@ -12,7 +12,7 @@ type QuietMemberClient = PrismaClient | Prisma.TransactionClient;
 
 // Members with no message, group chat, app open or active paid plan for this
 // long sync their devices in one daily window. Their data still lands every day.
-export const HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS = 60;
+export const HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS = 14;
 /** A routine Junction daily-total batch waits this long before its wake. */
 export const HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS = 30 * 60_000;
 
@@ -51,6 +51,7 @@ export async function readHostedDeviceSyncMemberQuiet(input: {
       billingStatus: true,
       companionLastForegroundAt: true,
       createdAt: true,
+      runtimeLastInteractionAt: true,
       suspendedAt: true,
     },
   });
@@ -58,6 +59,7 @@ export async function readHostedDeviceSyncMemberQuiet(input: {
     !member
     || member.createdAt > since
     || (member.companionLastForegroundAt !== null && member.companionLastForegroundAt > since)
+    || (member.runtimeLastInteractionAt !== null && member.runtimeLastInteractionAt > since)
     || hasHostedMemberOwnPaidBilling(member)
     || (member.suspendedAt === null && member.accountGroupMemberships.length > 0)
   ) {

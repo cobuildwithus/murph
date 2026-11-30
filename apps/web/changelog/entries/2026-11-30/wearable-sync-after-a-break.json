@@ -1,0 +1,16 @@
+{
+  "publishedOn": "2026-11-30",
+  "order": 100,
+  "item": {
+    "id": "wearable-sync-after-a-break",
+    "kind": "improvement",
+    "priority": 1,
+    "title": "Wearable sync after a break",
+    "summary": "If you take a two-week break from Murph and have no paid plan, routine wearable updates move to a daily sync window.",
+    "details": "When you open the app or message Murph again, the next sync check can pick up waiting updates. Members with a paid personal or Family plan keep their usual sync timing.",
+    "relevanceTags": [
+      "wearables"
+    ],
+    "sourcePullRequests": []
+  }
+}
