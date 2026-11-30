@@ -224,3 +224,108 @@ test("answers a member message while cached clinical units keep the planner busy
     await removeTempRoot(vaultRoot);
   }
 });
+
+test("answers a member message during one long planning round once the runtime is dirty", async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-clinical-long-round-foreground-"));
+  const events: string[] = [];
+  const mailboxItems: ReturnType<typeof createMailboxItem>[] = [];
+  const wakeSignal = createCoalescingRuntimeWakeSignal();
+  const saved = new Set<number>();
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let roundReleased = false;
+  let answeredDuringRound: boolean | null = null;
+  let memberImported = false;
+  // A few cached units make the runtime dirty, then one round reads a long
+  // source list without yielding a unit, as a large cached backlog can.
+  const unit = (page: number): ClinicalExtractionUnit => ({
+    key: `synthetic/${page}.json`, jobId: "a".repeat(64), cursor: true, cursorRef: `0:0:${page}`,
+    locator: { attachmentIndex: page - 1 }, cacheSha256: "c".repeat(64), page, failures: 0, timeZone: "UTC",
+    source: { rawRef: "raw/clinical-records/synthetic/source.pdf", sha256: "b".repeat(64), mediaType: "application/pdf" },
+    documentPath: "/synthetic-vault/raw/clinical-records/synthetic/source.pdf",
+  });
+  const actual = clinicalEnrichment.createHostedClinicalEnrichmentRunner;
+  const runner = vi.spyOn(clinicalEnrichment, "createHostedClinicalEnrichmentRunner").mockImplementation((input) => actual({
+    ...input,
+    async onWorkUpdated() {},
+    state: {
+      async planClinicalExtractionUnits({ limit, exclude }) {
+        if (saved.size >= 4) {
+          if (!roundReleased) {
+            events.push("round.long");
+            mailboxItems.push(createMailboxItem({ id: "mailbox_item_member_message", laneSeq: "1" }));
+            wakeSignal.notify({ mailboxWakeHighWater: null });
+            await Promise.race([released, new Promise((resolve) => setTimeout(resolve, 20_000))]);
+            roundReleased = true;
+          }
+          return [];
+        }
+        return [unit(saved.size + 1)].filter((candidate) => !exclude?.(candidate)).slice(0, limit);
+      },
+      async saveClinicalExtraction({ unit: done }) {
+        saved.add(done.page);
+        return "saved" as const;
+      },
+      blockClinicalEnrichment: vi.fn(),
+      deferClinicalEnrichment: vi.fn(),
+    },
+    async prepareDocument({ page }) {
+      return { totalPages: 100, renderedPages: [{ page, path: "/synthetic-scratch/page.png" }], scratchRoots: [], async cleanup() {} };
+    },
+    async executeExtraction() {
+      return { status: "complete", records: [] };
+    },
+  }));
+  try {
+    await initializeVault({ vaultRoot, timezone: "UTC", createdAt: TEST_NOW });
+    await importClinicalEnrichmentSource(vaultRoot);
+    const snapshot = await createVaultSnapshotBundle({ vaultRoot });
+    await withRealTimeout(runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({ request: { attemptId: "attempt_synthetic_long_round_foreground", leaseGeneration: "7" } }),
+      {
+        vaultRoot,
+        runtimeWakeSignal: wakeSignal,
+        async createCheckpointSnapshot() {
+          events.push(`snapshot:${saved.size}`);
+          return { snapshotRef: createSnapshotFixtureRef({ hash: "c".repeat(64), size: 512 }) };
+        },
+        async importItem() {
+          events.push("import");
+          memberImported = true;
+          return { status: "imported" };
+        },
+        async runAssistantPhase() {
+          if (memberImported && answeredDuringRound === null) {
+            answeredDuringRound = !roundReleased;
+            events.push(`answered:${answeredDuringRound}`);
+            release();
+          }
+          return { progressed: false, nextWakeAt: null, nextWakeReason: null };
+        },
+        platform: createPlatform({
+          artifactBytesByHash: new Map([[snapshot.hash, snapshot.bytes]]),
+          mailboxPort: createMailboxPort({ events, items: mailboxItems }),
+          workspacePort: createWorkspacePort({
+            events, checkpointRequests: [],
+            workspace: createWorkspaceState({ version: "0", snapshotRef: snapshot.snapshotRef }),
+            checkpointWorkspace(request) {
+              return createWorkspaceState({
+                version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                snapshotRef: request.snapshotRef,
+                nextWakeAt: request.nextWakeAt ?? null,
+                nextWakeReason: request.nextWakeReason ?? null,
+              });
+            },
+          }),
+        }),
+      },
+    ), 120_000, () => events.join(","));
+    expect(events, events.join(",")).toContain("round.long");
+    // The member is answered while the long round is still pending.
+    expect(answeredDuringRound, events.join(",")).toBe(true);
+  } finally {
+    release();
+    runner.mockRestore();
+    await removeTempRoot(vaultRoot);
+  }
+});

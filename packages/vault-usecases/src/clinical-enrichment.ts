@@ -18,7 +18,7 @@ import {
 } from "@murphai/clinical-records";
 import { eventImportDecisionSchema, toLocalDayKey, vaultMetadataSchema, type ExternalRef } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
-import { type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, readClinicalChangeReceipt, importEventBatch, isVaultError, resolveVaultPathOnDisk, runCanonicalWrite, withCanonicalResourceLocks, withCanonicalWriteLock } from "@murphai/core";
+import { type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, findEventsByExternalRefs, readClinicalChangeReceipt, importEventBatch, isVaultError, resolveVaultPathOnDisk, runCanonicalWrite, withCanonicalResourceLocks, withCanonicalWriteLock } from "@murphai/core";
 import { normalizeMetricValue, unitsEquivalent } from "@murphai/health-metrics";
 import { listCanonicalEntities, readVaultMetadataSource, type CanonicalEntity } from "@murphai/query";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
@@ -514,22 +514,25 @@ export async function pruneSupersededClinicalExtractionCaches(input: {
  */
 function keptClinicalParent<T extends { parentExternalRef: ExternalRef; parentRevision: string }>(job: Job, parent: T): T {
   const kept = job.keptAttachments?.find((candidate) => candidate.attachmentIndex === job.attachmentIndex);
-  return kept ? { ...parent, parentRevision: kept.revision, parentExternalRef: { ...parent.parentExternalRef, version: kept.revision } } : parent;
+  return kept ? { ...parent, parentRevision: kept.revision, parentExternalRef: { ...parent.parentExternalRef, version: kept.revision }, boundToEarlierRead: true } : parent;
 }
 
 /**
- * A cached page whose facts are all live under this parent revision finishes
- * here: applying it would write only an empty receipt. The check reads current
- * canonical facts, so a fact removed since the earlier apply makes the page
- * apply again. Held facts and facts that only match another source's still
- * take the ordinary apply, which records them.
+ * A cached page that would write no fact finishes here: applying it would
+ * write only an empty receipt. That covers facts already live under this
+ * parent revision, facts that only match another source's, and held facts,
+ * whose holds the job records as the apply would. The check reads current
+ * canonical facts, so a fact removed since the earlier apply, or one whose
+ * overlapping source was withdrawn, makes the page apply again.
  */
 async function acceptCachedClinicalProposal(vaultRoot: string, job: Job, proposal: ClinicalPreparedProposal,
   attested: { parent: Parameters<typeof planClinicalEnrichmentPage>[4]; extractedText?: string }): Promise<ClinicalEnrichmentWork> {
   const trial = structuredClone(job);
   const plan = await planClinicalEnrichmentPage(vaultRoot, trial, proposal, job.source!, attested.parent, attested.extractedText);
-  if (plan.accepted.length === 0 && plan.held === 0 && plan.overlapping === 0) {
+  if (plan.accepted.length === 0) {
     job.counts.existing += plan.existing;
+    job.counts.held += plan.held;
+    job.holdReasons = trial.holdReasons;
     job.totalPages = proposal.totalPages;
     // Like an accepted proposal, a finished page settles any earlier retry.
     job.failures = 0;
@@ -753,12 +756,13 @@ async function planClinicalEnrichmentPage(
   job: Job,
   prepared: NonNullable<Job["prepared"]>,
   source: NonNullable<Job["source"]>,
-  parent: { parentExternalRef: ExternalRef; parentRevision: string; clinicalOccurredAt?: string; retrievedAt: string },
+  parent: { parentExternalRef: ExternalRef; parentRevision: string; clinicalOccurredAt?: string; retrievedAt: string; boundToEarlierRead?: boolean },
   sourceText?: string,
 ) {
   const metadata = vaultMetadataSchema.parse(await readVaultMetadataSource(vaultRoot));
+  const unmatched: { day: string; externalRef: ExternalRef; payload: ClinicalDocumentExtractionPayload; record: ClinicalDocumentExtractionOutput["records"][number] }[] = [];
   const dayReads = new Map<string, CanonicalEntity[]>();
-  const accepted = [];
+  const accepted: { day: string; externalRef: ExternalRef; decision: ReturnType<typeof eventImportDecisionSchema.parse> }[] = [];
   let existing = 0;
   let overlapping = 0;
   let held = 0;
@@ -795,17 +799,34 @@ async function planClinicalEnrichmentPage(
       // be reclassified when other canonical data arrived in the meantime.
       const replay = findExtractedRecord(rows, externalRef);
       if (replay) { existing++; verifiedIds.push(replay.entityId); continue; }
-      if (rows.length >= 501) { hold("Clinical date exceeds the bounded canonical overlap lookup."); continue; }
-      const result = overlap(payload, rows);
-      if (result === "existing") { existing++; overlapping++; continue; }
-      if (result === "held") { hold("Clinical fact overlaps canonical data without a unique equivalent identity."); continue; }
-      accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
-        ...payload, tags: clinicalProposalTags(record), source: "import", rawRefs: [source.rawRef],
-        evidence: [{ rawRef: source.rawRef, ...clinicalPageLocator(source.mediaType, prepared.page), ...((record.dateEvidence ?? record.excerpt) ? { excerpt: [record.dateEvidence, record.excerpt].filter(Boolean).join(" · ").slice(0, 500) } : {}) }],
-        externalRef,
-      } }) });
+      unmatched.push({ day, externalRef, payload, record });
     }
   }
+  // Facts derived under an earlier read already exist unless a member removed
+  // them, and one a member moved to another day or deleted stays as they left
+  // it. One batched ledger lookup finds those; a new revision has none to find.
+  const stored = parent.boundToEarlierRead && unmatched.length > 0
+    ? await findEventsByExternalRefs({ vaultRoot, refs: unmatched.map(({ externalRef: ref }) => ({ system: ref.system,
+      resourceType: ref.resourceType, resourceId: ref.resourceId, version: ref.version, facet: ref.facet, includeDeleted: true })) })
+    : [];
+  const admit = ({ day, externalRef, payload, record }: (typeof unmatched)[number], earlier: (typeof stored)[number] | undefined) => {
+    if (earlier) {
+      existing++;
+      if (earlier.lifecycle?.state !== "deleted") verifiedIds.push(earlier.id);
+      return;
+    }
+    const rows = dayReads.get(day)!;
+    if (rows.length >= 501) return hold("Clinical date exceeds the bounded canonical overlap lookup.");
+    const result = overlap(payload, rows);
+    if (result === "existing") { existing++; overlapping++; return; }
+    if (result === "held") return hold("Clinical fact overlaps canonical data without a unique equivalent identity.");
+    accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
+      ...payload, tags: clinicalProposalTags(record), source: "import", rawRefs: [source.rawRef],
+      evidence: [{ rawRef: source.rawRef, ...clinicalPageLocator(source.mediaType, prepared.page), ...((record.dateEvidence ?? record.excerpt) ? { excerpt: [record.dateEvidence, record.excerpt].filter(Boolean).join(" · ").slice(0, 500) } : {}) }],
+      externalRef,
+    } }) });
+  };
+  unmatched.forEach((entry, index) => admit(entry, stored[index]));
   return { accepted, existing, overlapping, held, verifiedIds };
 }
 

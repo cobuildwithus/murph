@@ -45,6 +45,10 @@ The fix:
 How the wake is read:
 - `RuntimeWakeSignal.wokenSince(mark?)` is a new optional, non-consuming read.
 - It also sees a wake that another waiter, such as the browser-vault refresh, has already taken.
+- `RuntimeWakeSignal.onWake(listener)` is a new optional, non-consuming subscription.
+  - One planning round can read a long source list: the extraction planner attests every structured source of every pending job.
+  - So when a wake fires while the runtime is dirty, the wait ends mid-round.
+  - Planning only reads, so the round carries on and starts its units as usual.
 
 The first version of this fix ended the wait as soon as the runtime was dirty. That split checkpoint batching: two `hosted-runtime-workspace-entrypoint-clinical-checkpoint` tests took more snapshots. Origin/main passes those tests, and so does the wake-gated version.
 
@@ -52,6 +56,8 @@ Tests:
 - `test/hosted-runtime-clinical-apply-foreground.test.ts` runs a busy planner with 400 cached units and a message that arrives after 32.
   - The test counts an answer only after the runtime imports the message.
   - Without the fix, the message is imported and answered after all 400. With the fix, it is answered within a few units.
+- A second foreground test holds one planning round open after the runtime is dirty. The message must be answered before the round finishes.
+  - Without the interruption, the answer waits out the whole round.
 - `test/hosted-runtime-wake-woken-since.test.ts` covers the non-consuming read.
 
 ## Part 2: keep unchanged documents and their facts
@@ -66,7 +72,9 @@ The importer now claims the retrieval-revision mark for downloaded-attachment pa
 Anything unproven strips the mark: supersede, invalidate, re-derive, as before.
 
 The import result lists each record core actually kept: a proven later read whose record id is in neither `eventIds` nor `retractedEventIds`. Its attachments become `keptDocumentAttachments`, each with its manifest position and the kept revision.
-- A replayed import reconstructs this list from its saved receipt, because the kept records are still the active ones.
+- A replayed import rebuilds this list from its saved receipt.
+  - The committed run wrote every later read it could not prove, so a later read it left unwritten kept the earlier record.
+  - The replay binds to that record's revision even if a member has since deleted it. Core then refuses the facts (`EVENT_SOURCE_PARENT_WITHDRAWN`) instead of admitting them at a revision that was never imported.
 - The runtime stores the list on the enrichment job as `keptAttachments`.
 
 In enrichment:
@@ -89,15 +97,25 @@ Proving parents unchanged leaves enrichment work behind:
 - That took 11 minutes locally, and about 40 minutes at the production rate observed on 11-29.
 
 When the cursor finds a cached proposal, it now runs the apply's own planner (`planClinicalEnrichmentPage`) as a dry run against current canonical facts.
-- **It finishes the page without an apply** when nothing would be written, nothing is held, and nothing only matches another source's fact. It counts the existing facts, clears retry state and yields `advance`.
+- **It finishes the page without an apply** when it would write no fact. Its facts may be live under the parent revision, only match another source's fact, or be held.
+  - It counts existing and held facts, records the holds on the job as the apply would, clears retry state and yields `advance`.
+  - An apply of such a page would write only an empty receipt.
 - **Otherwise it takes the ordinary apply.**
+- The first version still applied held and overlap-only pages. On the replay that left 128 empty receipts per unchanged sync, about 10 minutes of background writes at the 11-29 rate.
 
 Because the check reads current facts, these cases still apply:
 - A page whose facts were removed since the earlier apply.
 - A page the job itself just extracted.
-- A page whose overlapping source was withdrawn.
+- A page whose overlapping source was withdrawn, since overlap is checked against current facts.
 
 Facet identity includes the parent revision, so a page whose parent changed never finishes early.
+
+A parent bound to an earlier read (a kept document, or a structured source bound to its earlier active revision) may have facts a member changed:
+- The planner looks for each fact on its own day first.
+- For such a parent, facts not found there get one batched ledger lookup by identity, deleted records included, before the overlap check.
+- A fact a member moved to another day, or deleted, counts as existing and stays as they left it.
+- Without this, a moved fact conflicts at the same revision and stalls the job, and a deleted one commits an empty receipt and then fails readback.
+- A new revision has no earlier facts, so it skips the lookup.
 
 The job schema change is only `keptAttachments: { attachmentIndex, revision }[]`. It is written only when non-empty.
 
@@ -123,13 +141,28 @@ ReviewGPT was waived by the owner on 2026-11-29. A read-only Codex bug hunt (c7,
     - The changed-text tests now assert the corrected stored value.
     - The foreground tests require the message to be imported.
 
+### Re-check of the rework
+
+A second read-only Codex pass reviewed commit 0568f3adfb. Each finding and its outcome:
+
+1. **Blocker: a replayed import could publish facts under a deleted parent.** The import commits, the process stops before enqueueing enrichment, and the member deletes the kept parent. The replay then saw no live record, bound to the unimported later revision, and core admitted it beside the tombstone. *Accepted and fixed* as described in Part 2. Tested.
+2. **Blocker: a later SUBSETTED document with inline bytes can publish facts beside an earlier tombstone.** Attachment admission checks only the document's own status. *Pre-existing, not fixed here.* This PR does not touch the importer's review-only path for SUBSETTED resources or attachment admission, and main behaves the same. Recorded as a follow-up.
+3. **Major: a fact a member corrected to another day or deleted breaks an unchanged reread.** *Accepted and fixed* by the identity lookup in Part 3. For structured sources this was already reachable on main. Tested for a deleted document fact, a moved document fact and a deleted structured fact.
+4. **Major: one planning round can still delay a wake for a whole cached backlog.** *Accepted and fixed* by the wake interruption in Part 1. Tested.
+
+The pass also confirmed four things:
+- The no-meta DocumentReference, DiagnosticReport and receipt cases all pass the live-record rule.
+- The dry run isolates job changes on its clone.
+- A no-op finish saves the verified ids and cursor.
+- Nothing downstream depends on an empty page receipt.
+
 ## Failure modes considered
 
 - **Bytes changed but the resource did not** (the Binary changed behind the same URL): the record supersedes and the facts re-derive. Tested for HTML and for regenerated XML, with and without changed text.
 - **The active record's evidence manifest is missing or fails attestation:** the proof throws, so the record supersedes.
 - **Previously unavailable, now downloaded:** there is no earlier download to compare, so the record supersedes. Tested.
 - **Earlier extraction never finished, or its facts are gone:** the dry run finds them missing and the page applies, bound to the kept revision. Tested for documents and structured sources.
-- **Held or overlap-only pages:** these take the ordinary apply every time, as before.
+- **Held or overlap-only pages:** these finish without an apply, with the same counts and hold reasons the apply records. No consumer reads an empty enrichment receipt. Tested for a held structured reread and an overlapping second parent.
 - **Mixed deploys:**
   - New readers accept old jobs.
   - Old readers fail closed on a job that carries `keptAttachments`, without changing it.
@@ -150,17 +183,23 @@ Measured by replaying the member's stored 11-25 retrieval as a later read on a l
 - **Changed text, and regenerated XML with or without changed text:** superseded and rebuilt with the new value.
 - **Withdrawn document reread:** not kept, the job holds, and no live facts remain.
 - **Newly downloaded:** superseded.
-- **Structured source:** kept and live finishes without an apply; changed reads again; extraction finished only after the reread applies.
+- **Structured source:** kept and live finishes without an apply; kept with a held fact finishes without an apply and keeps the hold; changed reads again; extraction finished only after the reread applies.
+- **Replayed import:** binds a kept document to the kept revision; when the member deleted the parent before the replay, no facts are published.
+- **Member changes:** a deleted document fact stays deleted, a moved one stays on its new day, and a deleted structured fact stays deleted. Each reread finishes without an apply.
 
 Each new rule was disabled in turn, and its tests failed:
 - the no-op finish
 - the live-facts requirement
+- the held-page finish
 - kept-revision binding
 - the live-record rule
+- the replay rule
+- the identity lookup, for documents and for structured sources
+- the wake interruption
 
 Updated tests:
 - `clinical-enrichment.test.ts` and `clinical-structured-enrichment-flow.test.ts` now expect identical rereads to finish without an apply.
-- The overlap test (same bytes under a second parent) still applies.
+- The overlap test (same bytes under a second parent) and the structured hold tests now expect a page that writes no fact to finish at the cursor, with the same counts.
 
 Suites:
 - vault-usecases: the clinical suites pass. The one other failure, `experiment-progress-metric-projection`, also fails on origin/main.

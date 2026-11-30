@@ -272,14 +272,13 @@ describe("clinical document enrichment durable application", () => {
     const input = await fixture(true);
     await prepare(input);
     const first = await applyClinicalEnrichmentProposals(input);
-    // A separate parent carries identical bytes. Reuse the accepted proposals,
-    // then run the ordinary parent/canonical checks without another model call.
-    expect(await readNextClinicalEnrichment(input)).toEqual({ status: "apply", jobId: input.jobId });
-    const result = await applyClinicalEnrichmentProposals(input);
+    // A separate parent carries identical bytes. Reuse the accepted proposals
+    // and run the ordinary parent/canonical checks without another model call.
+    // Its fact matches the first parent's, so the page writes nothing and
+    // finishes without an empty receipt.
     expect(first.receipt.changes).toHaveLength(1);
-    expect(result.receipt.changes).toEqual([]);
-    expect(result.receipt.identity.unit).not.toEqual(first.receipt.identity.unit);
-    expect(result.counts.existing).toBeGreaterThan(0);
+    expect(await readNextClinicalEnrichment(input)).toEqual({ status: "advance", jobId: input.jobId });
+    expect((await readClinicalEnrichmentStatus(input)).counts.existing).toBeGreaterThan(0);
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
   });
 

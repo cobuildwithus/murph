@@ -711,12 +711,17 @@ failed to download this time is not compared. The import hands each kept
 document's attachments, with the kept revision, to its enrichment job, whose
 facts bind to that revision as the earlier read's did. Changed bytes supersede
 and re-derive that document only. For any document or structured source, a
-cached page whose facts are all live under its parent revision finishes without
-an apply, since applying would write only an empty receipt; the check reads
-current canonical facts, so a fact removed since then applies again, and held
-facts or facts that only match another source's still take the ordinary apply.
-Older runtime readers fail closed on a job that names kept documents, without
-changing it. At an unchanged revision, a source note whose
+cached page that would write no fact finishes without an apply, since applying
+would write only an empty receipt: its facts are live under its parent
+revision, only match another source's, or are held, and the job records those
+holds as the apply would. The check reads current canonical facts, so a fact
+removed since then, or one whose matching source was withdrawn, applies again.
+Under a parent bound to an earlier read, a fact a member moved to another day
+or deleted stays as they left it: the page looks such facts up by identity
+before it writes. A replayed import binds documents as its committed run did,
+so a parent deleted in between withholds the facts instead of taking them at an
+unimported revision. Older runtime readers fail closed on a job that names kept
+documents, without changing it. At an unchanged revision, a source note whose
 rendering changed but whose stored resource is identical keeps its stored note
 instead of conflicting; its next source revision renders the new fields. A
 partial run that changed nothing still reports its partial state. Comparable

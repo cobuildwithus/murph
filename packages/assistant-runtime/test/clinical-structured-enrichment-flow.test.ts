@@ -8,6 +8,14 @@ import { listCanonicalEntities } from "@murphai/query";
 import { importClinicalFhirSnapshot, type ClinicalFhirSnapshotImportInput } from "@murphai/vault-usecases/clinical-records";
 import { applyClinicalEnrichmentProposals, deferClinicalEnrichment, enqueueClinicalEnrichment, planClinicalExtractionUnits, readNextClinicalEnrichment, readClinicalEnrichmentStatus } from "@murphai/vault-usecases/clinical-enrichment";
 import { runCursorClinicalEnrichment } from "./clinical-enrichment-source.fixture.ts";
+
+// A page that writes a fact applies; one that writes none, such as a held
+// page, settles at the cursor with its counts and holds recorded.
+async function settle(input: { vaultRoot: string; jobId: string }) {
+  const status = await readClinicalEnrichmentStatus(input);
+  if (status.status === "prepared") return applyClinicalEnrichmentProposals(input);
+  return { canonical: null, counts: status.counts, holdReasons: status.holdReasons };
+}
 import type { HostedClinicalEnrichmentInput } from "../src/hosted-runtime/clinical-enrichment.ts";
 
 const roots: string[] = [];
@@ -99,7 +107,7 @@ it.each(["Invented source evidence", "Resting pulse: 73 bpm"])("holds nonliteral
   const f = await fixture();
   f.executeExtraction.mockResolvedValue({ ...output, records: output.records.map((record) => ({ ...record, excerpt })) });
   await runCursorClinicalEnrichment(f.runtime);
-  const applied = await applyClinicalEnrichmentProposals(f);
+  const applied = await settle(f);
   expect(applied).toMatchObject({ canonical: null, counts: { held: 1 } });
   expect((await listCanonicalEntities(f.vaultRoot, { family: "event", kinds: ["note"], limit: 10 }))).toHaveLength(1);
 });
@@ -111,9 +119,7 @@ it("holds a structured pulse measurement when the source value and proposal disa
       title: "Resting pulse", measurements: [{ metric: "resting-heart-rate", value: 37, unit: "bpm" }] },
   }] });
   await runCursorClinicalEnrichment(f.runtime);
-  expect(await applyClinicalEnrichmentProposals(f)).toMatchObject({
-    canonical: null, counts: { held: 1, created: 0 }, readback: { verifiedCount: 0 },
-  });
+  expect(await settle(f)).toMatchObject({ canonical: null, counts: { held: 1, created: 0 } });
   expect(await listCanonicalEntities(f.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(0);
 });
 
@@ -126,8 +132,8 @@ it.each([{ value: 2, created: 1 }, { value: 20, created: 0 }])(
         measurements: [{ metric: "body-weight", value, unit: "kg" }] },
     }] });
     await runCursorClinicalEnrichment(f.runtime);
-    expect(await applyClinicalEnrichmentProposals(f)).toMatchObject({
-      counts: { created, held: 1 - created }, readback: { verifiedCount: created },
+    expect(await settle(f)).toMatchObject({
+      counts: { created, held: 1 - created }, ...(created ? { readback: { verifiedCount: created } } : {}),
     });
   },
 );
@@ -135,7 +141,7 @@ it.each([{ value: 2, created: 1 }, { value: 20, created: 0 }])(
 it("does not reuse extraction for a different record on the same page", async () => {
   const f = await fixture([source(), { ...source("second"), effectiveDateTime: "2020-03-13T12:00:00.000Z", valueString: "Resting heart rate 74 bpm." }]);
   await runCursorClinicalEnrichment(f.runtime);
-  await applyClinicalEnrichmentProposals(f);
+  await settle(f);
   const next = await readNextClinicalEnrichment(f);
   expect(next).toMatchObject({ status: "extract", source: { resource: { resourceId: "second" } } });
   expect(next?.status === "extract" && next.extractedText).toContain("74 bpm");
@@ -159,9 +165,9 @@ it.each([
       assertionText: text },
   }] });
   await runCursorClinicalEnrichment(f.runtime);
-  const applied = await applyClinicalEnrichmentProposals(f);
+  const applied = await settle(f);
   expect(applied.counts).toMatchObject({ created: accepted ? 1 : 0, held: accepted ? 0 : 1 });
-  expect(applied.readback.verifiedCount).toBe(accepted ? 1 : 0);
+  if (accepted) expect("readback" in applied && applied.readback.verifiedCount).toBe(1);
   expect(await listCanonicalEntities(f.vaultRoot, { family: "event", kinds: ["note"], limit: 10 })).toHaveLength(1);
 });
 
@@ -356,7 +362,7 @@ it.each([
     } },
   }] });
   await runCursorClinicalEnrichment(f.runtime);
-  expect(await applyClinicalEnrichmentProposals(f)).toMatchObject({ canonical: null, counts: { held: 1 } });
+  expect(await settle(f)).toMatchObject({ canonical: null, counts: { held: 1 } });
 });
 
 it("exhausts a structured resource's retries by resource before its cursor source is initialized", async () => {

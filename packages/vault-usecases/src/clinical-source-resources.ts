@@ -140,12 +140,7 @@ export async function confirmUnchangedClinicalSources(input: {
 }): Promise<{ decisions: EventImportDecision[]; unchangedCount: number; kept: ClinicalKeptSource[] }> {
   const stored = await readStoredRecords(input.vaultRoot, input.decisions);
   const digest = createClinicalSourceDigests(input.vaultRoot, input.manifest);
-  const manifestReads = new Map<string, Promise<AttestedManifest>>();
-  const manifests = (rawRef: string) => {
-    const key = clinicalRawPathSchema.parse(rawRef).split("/").slice(0, 5).join("/");
-    if (!manifestReads.has(key)) manifestReads.set(key, readAttestedClinicalManifest(input.vaultRoot, rawRef, input.manifest));
-    return manifestReads.get(key)!;
-  };
+  const manifests = clinicalManifestReader(input.vaultRoot, input.manifest);
   const sameSources = async (record: EventRecord, decision: EventImportDecision): Promise<number[] | null> => {
     const before = (record.evidence ?? []).filter((item) => item.sourceLabel?.includes("/"));
     const after = decisionEvidence(decision).filter((item) => item.sourceLabel?.includes("/"));
@@ -194,12 +189,45 @@ export function keptClinicalSources(
   return kept.filter(({ recordId }) => !written.has(recordId));
 }
 
-/** A replayed import keeps what its committed run kept: those records are still the active ones. */
+/**
+ * A replayed import binds documents as its committed run did. That run wrote
+ * every later read it could not prove, so a later read it left unwritten kept
+ * the earlier record, whose revision the facts bind to even if a member has
+ * since deleted it: core then withholds them instead of publishing them under a
+ * revision that was never imported.
+ */
 export async function keptClinicalSourcesOnReplay(input: {
   vaultRoot: string; decisions: EventImportDecision[]; manifest: ClinicalRawManifest; receipt: { changes: readonly { eventId: string }[] };
 }): Promise<ClinicalKeptSource[]> {
-  const { kept } = await confirmUnchangedClinicalSources(input);
-  return keptClinicalSources(kept, { eventIds: input.receipt.changes.map((change) => change.eventId), retractedEventIds: [] });
+  const written = new Set(input.receipt.changes.map((change) => change.eventId));
+  const stored = await readStoredRecords(input.vaultRoot, input.decisions);
+  const manifests = clinicalManifestReader(input.vaultRoot, input.manifest);
+  const kept: ClinicalKeptSource[] = [];
+  for (const decision of input.decisions) {
+    const record = stored.get(decision);
+    const revision = record?.externalRef?.version;
+    const version = decisionRef(decision)?.version;
+    if (!record || !revision || !version || written.has(record.id) || decision.action !== "upsert" || !decision.retrievalRevision
+      || !isWritableIsoDateTime(revision) || compareIsoTimestampsAscending(version, revision) <= 0) continue;
+    const attachments: ClinicalKeptAttachment[] = [];
+    for (const item of decisionEvidence(decision).filter((evidence) => evidence.rawRef && evidence.sourceLabel?.includes("/"))) {
+      const current = await manifests(item.rawRef!);
+      for (const attachment of attachmentsOf(current, item) ?? []) {
+        if (attachment.status === "downloaded") attachments.push({ attachmentIndex: current.manifest.documentAttachments!.indexOf(attachment), revision });
+      }
+    }
+    if (attachments.length > 0) kept.push({ recordId: record.id, attachments });
+  }
+  return kept;
+}
+
+function clinicalManifestReader(vaultRoot: string, manifest: ClinicalRawManifest) {
+  const reads = new Map<string, Promise<AttestedManifest>>();
+  return (rawRef: string) => {
+    const key = clinicalRawPathSchema.parse(rawRef).split("/").slice(0, 5).join("/");
+    if (!reads.has(key)) reads.set(key, readAttestedClinicalManifest(vaultRoot, rawRef, manifest));
+    return reads.get(key)!;
+  };
 }
 
 /** The active record for each versioned, facet-free decision, read in one batched lookup. */

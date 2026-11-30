@@ -6917,14 +6917,23 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
       // A quiet start must not release while the extractor is still planning:
       // planning that starts a unit marks the runtime dirty first. The wait also
       // lets cached applies share one checkpoint. A cached backlog plans again
-      // after every apply, so a waiting wake ends it once the runtime is dirty:
-      // a dirty invocation cannot release, and the loop's wake-aware waits then
-      // take the member's message instead of holding it behind the backlog.
+      // after every apply, and one round can read a long source list, so a wake
+      // ends the wait once the runtime is dirty, even mid-round: a dirty
+      // invocation cannot release, and the loop's wake-aware waits then take the
+      // member's message instead of holding it behind the backlog.
       const settleClinicalPlanning = async (): Promise<void> => {
-        const mark = options.runtimeWakeSignal?.wokenSince?.().mark;
-        await clinicalEnrichmentController?.settlePlanning(
-          () => runtimeStateDirty && options.runtimeWakeSignal?.wokenSince?.(mark).woken === true,
-        );
+        const wakeSignal = options.runtimeWakeSignal;
+        const mark = wakeSignal?.wokenSince?.().mark;
+        const woken = () => wakeSignal?.wokenSince?.(mark).woken === true;
+        let unsubscribe: (() => void) | undefined;
+        const interrupted = wakeSignal?.onWake
+          ? new Promise<void>((resolve) => { unsubscribe = wakeSignal.onWake!(resolve); if (woken()) resolve(); })
+          : undefined;
+        try {
+          await clinicalEnrichmentController?.settlePlanning(() => runtimeStateDirty && woken(), interrupted);
+        } finally {
+          unsubscribe?.();
+        }
       };
       const prepareNextRuntimeCheckpoint = async (): Promise<boolean> => {
         await settleClinicalPlanning();

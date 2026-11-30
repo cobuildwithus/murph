@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { hashClinicalFhirBaseUrl, hashClinicalFhirPatientId, type ClinicalDocumentExtractionOutput } from "@murphai/clinical-records";
-import { initializeVault } from "@murphai/core";
+import { deleteEvent, findEventByExternalRef, initializeVault, upsertEvent } from "@murphai/core";
 import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -46,7 +46,7 @@ function snapshot(vaultRoot: string, retrievalJobId: string, fetchedAt: string, 
   };
 }
 
-async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
+async function importDocument(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
   const content = bundle({
     ...resource, resourceType: "DocumentReference", id: "synthetic-document", status: "current", date: documentDate,
     subject: { reference: "Patient/synthetic-patient" },
@@ -55,13 +55,18 @@ async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: st
   const bytes = download.status === "downloaded" ? Buffer.from(download.body) : null;
   const identity = { parentPageSha256: digest(content), resourceType: "DocumentReference", resourceId: "synthetic-document", attachmentIndex: 0 } as const;
   const relativePath = bytes ? `attachments/${digest(bytes)}.bin` : null;
-  const imported = await importClinicalFhirSnapshot({
+  return importClinicalFhirSnapshot({
     ...snapshot(vaultRoot, retrievalJobId, fetchedAt, "DocumentReference", content),
     documentAttachments: [bytes && relativePath && download.status === "downloaded"
       ? { ...identity, status: "downloaded", relativePath, sha256: digest(bytes), byteLength: bytes.length, mediaType: download.mediaType }
       : { ...identity, status: "unavailable", errorCode: "synthetic_unavailable" }],
     attachments: bytes && relativePath ? [{ relativePath, contentBase64: bytes.toString("base64") }] : [],
   });
+}
+
+async function retrieve(vaultRoot: string, retrievalJobId: string, fetchedAt: string, download: Download, resource: Record<string, unknown> = {}) {
+  const imported = await importDocument(vaultRoot, retrievalJobId, fetchedAt, download, resource);
+  const bytes = download.status === "downloaded" ? Buffer.from(download.body) : null;
   const { jobId } = await enqueueClinicalEnrichment({ vaultRoot, manifestPath: imported.manifestPath, manifestSha256: imported.manifestSha256,
     keptAttachments: imported.keptDocumentAttachments });
   return { imported, jobId, sha256: bytes ? digest(bytes) : null };
@@ -216,6 +221,30 @@ describe("later retrievals of unchanged structured sources", () => {
     expect(await liveFacts(vaultRoot)).toEqual(facts);
   });
 
+  it("leaves a fact the member deleted deleted and finishes the reread", async () => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm."));
+    await deleteEvent({ vaultRoot, eventId: (await liveFacts(vaultRoot))[0]!.id });
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", later, "Heart rate 70 bpm.");
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).not.toContain("apply");
+    expect(status).toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0 } });
+    expect(await liveFacts(vaultRoot)).toEqual([]);
+  });
+
+  it("finishes a kept source whose cached fact is held without an apply, keeping the hold", async () => {
+    const vaultRoot = await vault();
+    // The proposal quotes a value the source does not contain, so it is held.
+    expect(await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm."), 64))
+      .toMatchObject({ counts: { created: 0, held: 1 } });
+    const reread = await retrieveFinding(vaultRoot, "synthetic-retrieval-2", later, "Heart rate 70 bpm.");
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).not.toContain("apply");
+    expect(status).toMatchObject({ status: "blocked", counts: { created: 0, held: 1 } });
+    expect(status.holdReasons).toHaveLength(1);
+    expect(await liveFacts(vaultRoot)).toEqual([]);
+  });
+
   it("reads a changed source again", async () => {
     const vaultRoot = await vault();
     await extractAndApply(vaultRoot, await retrieveFinding(vaultRoot, "synthetic-retrieval-1", first, "Heart rate 70 bpm."));
@@ -235,5 +264,68 @@ describe("later retrievals of unchanged structured sources", () => {
     expect(steps).toContain("apply");
     expect(status).toMatchObject({ counts: { created: 1, held: 0 } });
     expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
+  });
+});
+
+const parentNote = async (vaultRoot: string) => (await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["note"], limit: 10 }))
+  .find((entity) => entity.attributes.noteType === "fhir_document_reference")!;
+
+describe("a replayed later import", () => {
+  it("binds a kept document to the kept revision", async () => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm.")));
+    // The later import commits, then the process stops before it enqueues enrichment.
+    expect((await importDocument(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."))).keptDocumentAttachments)
+      .toEqual([{ attachmentIndex: 0, revision: first }]);
+    const replayed = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
+    expect(replayed.imported.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, revision: first }]);
+    expect((await drive(vaultRoot, replayed)).steps).not.toContain("apply");
+    expect(await liveFacts(vaultRoot)).toEqual([{ id: expect.any(String), version: first, value: 70 }]);
+  });
+
+  it("withholds facts from a kept document the member deleted before the replay", async () => {
+    const vaultRoot = await vault();
+    // The first read was never extracted, so nothing exists to keep yet.
+    await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm."));
+    await importDocument(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
+    await deleteEvent({ vaultRoot, eventId: (await parentNote(vaultRoot)).entityId });
+    const replayed = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
+    expect(replayed.imported.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, revision: first }]);
+    const work = await readNextClinicalEnrichment({ vaultRoot, jobId: replayed.jobId });
+    expect(work?.status).toBe("extract");
+    await persistClinicalEnrichmentProposals({ vaultRoot, jobId: replayed.jobId, sourceSha256: replayed.sha256!, page: 1, totalPages: 1, outputs: outputsFor(false) });
+    await applyClinicalEnrichmentProposals({ vaultRoot, jobId: replayed.jobId }).catch(() => null);
+    expect(await liveFacts(vaultRoot)).toEqual([]);
+  });
+});
+
+describe("member changes to a kept document's facts", () => {
+  it("leaves a fact the member deleted deleted and finishes the reread", async () => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm.")));
+    await deleteEvent({ vaultRoot, eventId: (await liveFacts(vaultRoot))[0]!.id });
+    const reread = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
+    expect(reread.imported.keptDocumentAttachments).toEqual([{ attachmentIndex: 0, revision: first }]);
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).not.toContain("apply");
+    expect(status).toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0 } });
+    expect(await liveFacts(vaultRoot)).toEqual([]);
+  });
+
+  it("keeps a fact the member moved to another day and finishes the reread", async () => {
+    const vaultRoot = await vault();
+    await extractAndApply(vaultRoot, await retrieve(vaultRoot, "synthetic-retrieval-1", first, html("Heart rate 70 bpm.")));
+    const [fact] = await liveFacts(vaultRoot);
+    const stored = (await listCanonicalEntities(vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 }))[0]!;
+    const ref = stored.attributes.externalRef as { system: string; resourceType: string; resourceId: string; facet: string; version: string };
+    const record = await findEventByExternalRef({ vaultRoot, ...ref });
+    const moved = "2020-03-14T09:00:00.000Z";
+    await upsertEvent({ vaultRoot, payload: { ...record!, occurredAt: moved, dayKey: "2020-03-14" } });
+    const reread = await retrieve(vaultRoot, "synthetic-retrieval-2", later, html("Heart rate 70 bpm."));
+    const { steps, status } = await drive(vaultRoot, reread);
+    expect(steps).not.toContain("apply");
+    expect(status).toMatchObject({ status: "complete", counts: { created: 0, existing: 1, held: 0 } });
+    expect(await liveFacts(vaultRoot)).toEqual([fact]);
+    expect((await findEventByExternalRef({ vaultRoot, ...ref }))?.occurredAt).toBe(moved);
   });
 });

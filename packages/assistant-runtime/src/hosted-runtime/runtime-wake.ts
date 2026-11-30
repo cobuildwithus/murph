@@ -28,6 +28,8 @@ export interface RuntimeWakeSignal {
    * a wake another waiter already took.
    */
   wokenSince?(mark?: number): { woken: boolean; mark: number };
+  /** Calls `listener` on each later wake without consuming it; returns the unsubscribe. */
+  onWake?(listener: () => void): () => void;
   notify(input?: number | RuntimeWakeNotifyInput): void;
   wait(signal?: AbortSignal | null): Promise<RuntimeWakeNotification>;
 }
@@ -51,6 +53,7 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
   let pendingMailboxWakeHighWater: HostedMailboxWakeHighWater | null = null;
   let pending = false;
   let notifications = 0;
+  const listeners = new Set<() => void>();
   let flushScheduled = false;
   const waiters = new Set<(notification: RuntimeWakeNotification) => void>();
   const consumePendingNotification = (): RuntimeWakeNotification => {
@@ -94,6 +97,10 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
     wokenSince(mark?: number) {
       return { woken: pending || (mark !== undefined && notifications > mark), mark: notifications };
     },
+    onWake(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     consumePending() {
       if (!pending || waiters.size > 0) {
         return null;
@@ -128,6 +135,7 @@ export function createCoalescingRuntimeWakeSignal(): RuntimeWakeSignal {
       }
       pending = true;
       notifications += 1;
+      for (const listener of [...listeners]) listener();
       if (waiters.size > 0 && !flushScheduled) {
         flushScheduled = true;
         // Collapse same-tick wake bursts into one foreground mailbox import.
