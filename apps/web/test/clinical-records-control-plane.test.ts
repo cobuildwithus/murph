@@ -1,5 +1,6 @@
 import { clinicalProcessors, clinicalProcessorScope } from "@/src/lib/clinical-records/processor-registry";
 import { signerPem } from "./clinical-records-synthetic-signer";
+import legacyAppBases from "@/src/lib/clinical-records/epic-legacy-app-bases.v1.json";
 
 vi.mock("../public/.well-known/athena/preview.jwks.json", async () => ({
   default: { keys: [(await import("./clinical-records-synthetic-signer")).sandboxPublicKey] },
@@ -452,17 +453,16 @@ describe("Clinical Records authorization persistence", () => {
   });
 
   it.each([
-    ["listed", "signed"],
+    ["native", "signed"],
+    ["legacy-app", "epic-client-id"],
+    ["unsigned", "epic-client-id"],
     ["browser", "epic-client-id"],
-    ["unlisted", "epic-client-id"],
     ["basic", "brand-basic"],
     ["hospital-approved", "approved-client"],
     ["sandbox", "sandbox-public"],
   ])("selects the production registration for a %s start", async (kind, expected) => {
-    const baseHash = createHash("sha256").update(provider.fhirBaseUrl).digest("base64url");
-    vi.stubEnv("EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES", baseHash);
-    if (kind === "unlisted") provider = { ...provider, fhirBaseUrl: provider.fhirBaseUrl + "/other" };
-    vi.stubEnv("EPIC_SMART_ASYMMETRIC_CLIENT_ID", "signed");
+    if (kind === "legacy-app") provider = { ...provider, fhirBaseUrl: legacyAppBases.bases[0]! };
+    vi.stubEnv("EPIC_SMART_ASYMMETRIC_CLIENT_ID", kind === "unsigned" ? "" : "signed");
     vi.stubEnv("EPIC_SMART_PRIVATE_KEY_PEM", signerPem);
     if (kind === "basic") vi.stubEnv("EPIC_SMART_PERSISTENT_CREDENTIALS", JSON.stringify({
       [PROVIDER_ID]: { clientId: "brand-basic", clientSecret: "fixture" },
@@ -474,6 +474,8 @@ describe("Clinical Records authorization persistence", () => {
     if (kind === "sandbox") {
       provider = { ...productionProvider, clientIdEnvironmentKey: "EPIC_SMART_NON_PRODUCTION_CLIENT_ID" };
       vi.stubEnv("EPIC_SMART_NON_PRODUCTION_CLIENT_ID", "sandbox-public");
+      vi.stubEnv("EPIC_SMART_NON_PRODUCTION_ASYMMETRIC_CLIENT_ID", "sandbox-signed");
+      vi.stubEnv("EPIC_SMART_NON_PRODUCTION_PRIVATE_KEY_PEM", signerPem);
     }
     const harness = createHarness(null);
     mocks.getPrisma.mockReturnValue(harness.prisma);
@@ -485,7 +487,7 @@ describe("Clinical Records authorization persistence", () => {
       mocks.bearer.mockResolvedValue(nativeAuth);
       mocks.createSmartState.mockReturnValue({ state: nativeState, stateHash: "state-hash" });
       const start = () => nativeStart(post({ providerId: PROVIDER_ID, appReturn: "ios-dev" }));
-      if (kind === "listed") {
+      if (kind === "native") {
         harness.prisma.hostedConsentGrant.findMany.mockResolvedValueOnce([]);
         expect((await (await start()).json()).error.code).toBe("CLINICAL_RECORD_PROCESSOR_APPROVAL_REQUIRED");
         expect(mocks.discoverSmartConfiguration).not.toHaveBeenCalled();

@@ -1,0 +1,13 @@
+{
+  "checkedAt": "2026-11-30",
+  "bases": [
+    "https://arrprd.mhhcc.org/OAuth2/api/FHIR/R4",
+    "https://epicprdproxy.nch.org/prd-fhir/api/FHIR/R4",
+    "https://epicproxy.et1473.epichosted.com/APIProxyPRD/api/FHIR/R4",
+    "https://epicproxy.et1528.epichosted.com/APIProxyPRD/api/FHIR/R4",
+    "https://erx.aspirus.org/FHIR/api/FHIR/R4",
+    "https://fhir.seattlechildrens.org/fhir/api/FHIR/R4",
+    "https://haiku-canto-prod.chmca.org/ARR-FHIR-PRD/api/FHIR/R4",
+    "https://wavesurescripts.sansumclinic.org/FHIR/api/FHIR/R4"
+  ]
+}
