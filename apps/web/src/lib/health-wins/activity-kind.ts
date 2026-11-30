@@ -5,12 +5,15 @@ import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
 import { GAME_IDEAS_MODEL } from "../game/ideas/writer";
 import { createHostedOpaqueDigest, readHostedContactPrivacyCurrentVersion } from "../hosted-onboarding/contact-privacy";
 import { getPrisma } from "../prisma";
+import { isRouteKind } from "./engine/recorded-route";
 import type { RecordedActivityKind } from "./engine/types";
 
 const TIMEOUT_MS = 3_000;
 const choices = [
   { value: "run", description: "On foot, faster than walking." },
   { value: "walk", description: "On foot at walking pace." },
+  { value: "hike", description: "On foot on trails or hills." },
+  { value: "ride", description: "On a bike." },
   { value: "sauna", description: "Sitting in heat." },
   { value: "cold_plunge", description: "Immersion in cold water." },
   { value: "lift", description: "Strength training." },
@@ -40,7 +43,7 @@ async function ask(name: string, apiKey: string, requestSignal: AbortSignal) {
         { type: "choice", name: "kind", choices,
           instructions: `Which is "${name}" closest to, as a phone would record it?` },
         { type: "predicate", name: "route",
-          instructions: `Is "${name}" usually done on foot, covering distance outdoors, so a map, distance and pace per kilometre make sense?` },
+          instructions: `Is "${name}" usually done covering distance outdoors, on foot or on a bike, so a map and distance make sense?` },
         { type: "predicate", name: "timer",
           instructions: `Is "${name}" usually done against a countdown timer for a set number of minutes?` },
       ],
@@ -67,7 +70,8 @@ export async function decideHealthActivityKind({ name, memberId, routeEnabled, s
   if (process.env.MURPH_HEALTH_ACTIVITY_DECISIONS !== "true" || !apiKey || signal.aborted) return fallback;
   const lookup = name.normalize("NFKC").toLowerCase();
   const digest = createHostedOpaqueDigest("health-activity-name", lookup);
-  const key = `name:v1:${readHostedContactPrivacyCurrentVersion()}:${digest}`;
+  // v2 added hike and ride: v1 answers could only choose walk or other for them.
+  const key = `name:v2:${readHostedContactPrivacyCurrentVersion()}:${digest}`;
   const db = getPrisma();
   const query = { where: { key }, select: { kind: true, route: true, timer: true } } as const;
   let stored = await db.healthActivityKindDecision.findUnique(query);
@@ -82,7 +86,6 @@ export async function decideHealthActivityKind({ name, memberId, routeEnabled, s
   }
   if (!stored || signal.aborted) return fallback;
   const closest = kindSchema.parse(stored.kind);
-  const routeKind = closest === "run" || closest === "walk";
-  const kind: RecordedActivityKind = routeKind && !(routeEnabled && stored.route) ? "other" : closest;
+  const kind: RecordedActivityKind = isRouteKind(closest) && !(routeEnabled && stored.route) ? "other" : closest;
   return { name, kind, timer: stored.timer || kind === "sauna" || kind === "cold_plunge", decided: true };
 }

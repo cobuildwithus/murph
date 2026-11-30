@@ -10,7 +10,7 @@ import type { LabCharts } from "./labs";
 import type { PercentileCharts } from "./percentiles";
 import type { RouteCharts } from "./route-cards";
 
-export type RecordedActivityKind = "sauna" | "cold_plunge" | "lift" | "other" | "run" | "walk";
+export type RecordedActivityKind = "sauna" | "cold_plunge" | "lift" | "other" | "run" | "walk" | "ride" | "hike";
 
 export interface RecordedRouteSummary {
   distanceM: number;

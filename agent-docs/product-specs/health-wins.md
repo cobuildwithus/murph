@@ -126,9 +126,10 @@ previous activity's name. **Hide my numbers** removes the duration and
 measurements and uses a fixed, kind-specific session label. The post uses
 the selected version even if later recordings change.
 
-With route recording enabled, a run or walk can also show a map and a split
-table. The map shows only the paths the phone prepared for sharing. Distance
-and pace use moving time and moving distance, including parts hidden on the map.
+With route recording enabled, a run, walk, ride or hike can also show a map and a split
+table. The map shows only the paths the phone prepared for sharing. Distance,
+pace and speed use moving time and moving distance, including parts hidden on the map.
+A run or walk shows its pace, a ride its speed, and a hike its distance, time and climb alone.
 The member can post the splits and heart-rate cards independently of the map.
 
 ## Who can see it
@@ -249,12 +250,12 @@ returns 404. Retrying the original post ID returns its receipt.
 
 | Field | Meaning |
 | --- | --- |
-| `id`, `kind` | Client UUID and one of `sauna`, `cold_plunge`, `lift`, `other`, `run`, or `walk`. A run or walk without a route uses the timed card builder. |
+| `id`, `kind` | Client UUID and one of `sauna`, `cold_plunge`, `lift`, `other`, `run`, `walk`, `ride`, or `hike`. A run, walk, ride or hike without a route uses the timed card builder. |
 | `name?` | Optional activity name, 1–32 Unicode scalars. The private summary and Settings export include it when supplied. |
 | `startedAt` | ISO timestamp with an offset or UTC designator. The card discloses only the day in the member’s game-profile time zone and the part of day (night before 5:00, morning, afternoon from 12:00, evening from 17:00), never the start time. |
 | `elapsedSec`, `movingSec`, `timerSec?` | Whole seconds, each positive and at most six hours. Elapsed runs from Start to Finish, pauses included. Moving time is the recording time with pauses cut out, at most the elapsed time. Cards show moving time, the same clock the phone's timer runs on. |
 | `heartRate?` | Summary with `avgBpm`, `lowBpm`, and `peakBpm`, ordered low to average to peak within 30–230 bpm. For preview and post, also send `perMinute`: one whole-number average per minute of moving time (within one of `ceil(movingSec / 60)`), or `null` for a minute without a reading. Omit the series on a private save. |
-| `route?` | Available only for `run` and `walk`. Preview and post accept the route below. On a private save, send the same summary fields and omit `paths`. |
+| `route?` | Available only for `run`, `walk`, `ride` and `hike`. Preview and post accept the route below. On a private save, send the same summary fields and omit `paths`. |
 
 The minute array has at most 360 entries. Each reading must lie within the
 summary envelope. Raw samples, GPS fixes and extra fields are rejected at every
@@ -274,8 +275,10 @@ With `MURPH_HEALTH_ACTIVITY_DECISIONS=true` and an OpenAI API key configured,
 Web reuses a shared classification or asks Decisions once with a three-second
 deadline. The cleaned name is the only member-supplied information the
 provider receives. Each member can make 30 cache-miss attempts per 24 hours.
-A run or walk requires both a route score of at least 0.5 and current route
-access. Otherwise that selection becomes `other`. A timer score of at least
+A run, walk, ride or hike requires both a route score of at least 0.5 and current route
+access. Otherwise that selection becomes `other`. Shared classifications are keyed
+by version `v2`, which added `ride` and `hike` (the cache table's kind check
+allows both); `v1` answers are no longer read. A timer score of at least
 0.5 enables the countdown, as do the `sauna` and `cold_plunge` kinds. The
 client also checks route access before starting from a built-in or recent
 selection. A recording already in progress keeps its kind.
@@ -304,10 +307,10 @@ checking today's refusal rules.
 }
 ```
 
-- `distanceM` is the phone's moving distance in metres, greater than zero and at most 100,000. `climbM` is from zero through 3,000 metres.
-- Send one to 100 splits in recording order. Full splits use one unit throughout, either 1,000 metres or 1,609.344 metres. Only the last may be shorter. Each duration is a positive whole number of seconds. Split distances must total within 1% of `distanceM`, and durations must total at most `movingSec + 1`.
+- `distanceM` is the phone's moving distance in metres, greater than zero and at most 100,000, or 200,000 for a ride. `climbM` is from zero through 3,000 metres.
+- Send one to 200 splits in recording order. Full splits use one unit throughout, either 1,000 metres or 1,609.344 metres. Only the last may be shorter. Each duration is a positive whole number of seconds. Split distances must total within 1% of `distanceM`, and durations must total at most `movingSec + 1`.
 - Send zero to eight precision-5 Google encoded polylines, at most 1,000 decoded points in total. Every coordinate must fall on the 0.0001-degree grid. The phone trims the ends, cuts private zones and simplifies the paths before submission. When no shareable path remains, send `paths: []`: the run keeps its splits card and gets no map.
-- Each path may cover at most `distanceM` plus the larger of 16 metres and 1% of `distanceM`. The diagonal of the bounding box across all paths must fit within `distanceM`. Average moving pace must be 150–1,200 seconds per kilometre for runs or 300–2,400 for walks, inclusive.
+- Each path may cover at most `distanceM` plus the larger of 16 metres and 1% of `distanceM`. The diagonal of the bounding box across all paths must fit within `distanceM`. Average moving pace must be 150–1,200 seconds per kilometre for runs, 300–2,400 for walks, 300–3,600 for hikes or 60–1,200 for rides, inclusive.
 
 The `activity_route` card's `route_map` chart contains `paths` and
 `frame: {west, south, east, north}`. Below the map, display `stats` in order.
@@ -316,12 +319,13 @@ Each entry has a `label`, a formatted string `value` and an optional `unit`.
 | Label | Value and unit |
 | --- | --- |
 | Distance | Moving distance in `mi` or `km` |
-| Pace | Average moving pace with unit `/mi` or `/km` |
+| Pace | Run or walk only: average moving pace with unit `/mi` or `/km` |
+| Speed | Ride only: average moving speed to one decimal with unit `mph` or `km/h` |
 | Time | Moving time as `m:ss` or `h:mm:ss`, without a unit |
 | Climb | Ascent in `ft` or `m`, included when it rounds to at least one in the display unit |
 
 Heart rate stays on its own card, so leaving that card out or hiding its numbers never shares a heart rate.
-The original chart also includes `chips: [distance, pace]` for older apps.
+The original chart also includes `chips: [distance, pace]` for older apps: speed for a ride, moving time for a hike.
 The frame covers three by two Web Mercator tiles. Zoom 15 gives the smallest geographic frame. Larger
 routes use a coarser zoom. A block may slide by whole tiles to enclose a route
 that crosses a block edge. A date-line crossing can have an east bound above
@@ -357,10 +361,10 @@ generation. Previously painted keys continue to serve their immutable JPEGs.
 
 The `activity_splits` card's `splits` chart contains `unit` (`mi` or `km`), a formatted
 summary `line`, and `splits: [{label, seconds, text, partial?}]`. Each row's
-`text` gives its duration. `fastest` is the zero-based index of the quickest
+`text` gives its duration, or for a ride its speed in the display unit. `fastest` is the zero-based index of the quickest
 full split, first on ties. With fewer than two full splits, `fastest` is `null`
-and the subtitle shows moving time and average pace. Distance and
-pace in the summary use miles for `us` and `uk`, kilometres for `metric`.
+and the subtitle shows moving time and average pace (speed for a ride, time alone for a hike). Distance,
+pace and speed in the summary use miles for `us` and `uk`, kilometres for `metric`.
 Climb uses feet for `us` and metres otherwise. Split labels retain the unit the phone
 used to cut the splits. For a single partial shorter than a kilometre, either unit
 could have been used, so its label uses the request units.
@@ -475,8 +479,10 @@ handling before enabling texts.
 On rollback, keep the signed egress rejection for this key family until all
 queued and already imported delivery work has reached a terminal state.
 
-Deploy the activity-kind cache migration and finish rolling out Web readers
-and writers that support `name` before releasing a client that sends it.
+Deploy the activity-kind cache migrations and finish rolling out Web readers
+and writers that support `name` before releasing a client that sends it. The
+ride and hike migration only widens the kind check, so it runs before the Web
+build that can write them.
 Keep compatible readers, writers and exporters available after the first
 named save. In staging, enable `MURPH_HEALTH_ACTIVITY_DECISIONS` and check
 the route and timer thresholds with synthetic names. The switch controls
