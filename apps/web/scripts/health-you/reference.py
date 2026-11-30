@@ -9,6 +9,15 @@ sys.path.insert(0, str(study / "model"))
 import age
 from hazard import BACKGROUND
 
+# Validate the release before generating any output, including under python -O.
+if age.M["version"] != "r24.0":
+    raise ValueError("Expected frozen release r24.0")
+cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
+if len(cases) != 1071 or len({row["case"] for row in cases}) != 1071:
+    raise ValueError("Expected 1071 distinct release cases")
+if not all(row["history"] for row in cases):
+    raise ValueError("Every release case must have history")
+
 web = Path(__file__).resolve().parents[2]
 def write(path, data):
     path.write_text(json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -40,10 +49,6 @@ model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CEN
              coverage=age.coverage_inputs.PARAMS, evidence=age.evidence_inputs.PARAMS,
              panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
 model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
-# Check the source before writing anything, so a wrong directory leaves every output untouched.
-cases = [row for path in sorted((study / "golden").glob("*.json")) for row in json.loads(path.read_text())]
-assert model["version"] == "r24.0" and all(row["history"] for row in cases)
-assert len({row["case"] for row in cases}) == len(cases) == 1071
 write(web / "src/lib/health-you/engine/model.json", model)
 # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
 action_contract = web.parents[1] / "packages/contracts/src/member-action.ts"
