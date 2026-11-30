@@ -5,6 +5,7 @@ import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 import { cachedAgeChange, dependencyKey, readPrivateYou } from "../src/lib/health-you/read";
 import { adapt } from "../src/lib/health-you/engine/feeds";
 import { buildViews } from "../src/lib/health-you/views";
+import { MODEL_VERSION } from "../src/lib/health-you/engine";
 const mocks = vi.hoisted(() => ({
   pointer: vi.fn(),
   observe: vi.fn(),
@@ -18,6 +19,9 @@ const mocks = vi.hoisted(() => ({
   publish: vi.fn(),
   decrypt: vi.fn(),
   extras: vi.fn(),
+  claim: vi.fn(),
+  weeks: vi.fn(),
+  save: vi.fn(),
 }));
 vi.mock("../src/lib/health-you/game-habits", () => ({
   gameProofs: mocks.proofs,
@@ -26,10 +30,11 @@ vi.mock("../src/lib/health-you/game-habits", () => ({
 vi.mock("../src/lib/prisma", () => ({
   getPrisma: () => ({
     $transaction: (fn: (tx: object) => unknown) =>
-      fn({ healthYouCache: { updateMany: async () => ({ count: 1 }) } }),
+      fn({ healthYouCache: { createMany: mocks.claim, updateMany: mocks.claim }, healthAgeWeek: { upsert: mocks.save } }),
     healthAgeNotice: { findUnique: async () => null },
     $queryRaw: mocks.pointer,
     healthYouCache: { findUnique: mocks.cache },
+    healthAgeWeek: { findMany: mocks.weeks },
     gameProfile: { findUnique: async () => ({ timeZone: "UTC", firstNameEncrypted: "fixture" }) },
   }),
 }));
@@ -108,6 +113,8 @@ beforeEach(() => {
   mocks.cache.mockResolvedValue(null);
   mocks.proofs.mockResolvedValue({ rows: [], revision: "" });
   mocks.extras.mockResolvedValue([]);
+  mocks.claim.mockResolvedValue({ count: 1 });
+  mocks.weeks.mockResolvedValue([]);
 });
 afterEach(() => vi.useRealTimers());
 describe("private view authority and dependency lifecycle", () => {
@@ -136,7 +143,10 @@ describe("private view authority and dependency lifecycle", () => {
       expect(await cachedAgeChange(memberId, signal)).toEqual({ date: asOf, tenths: -2, timeZone: "UTC" });
       history("2031-04-05", 41.5);
       expect(await cachedAgeChange(memberId, signal)).toBeNull();
-      history("2031-03-29", 42);
+      // A saved week sits on the last day Murph computed it, so any day of the previous week compares.
+      history("2031-03-31", 41.2);
+      expect(await cachedAgeChange(memberId, signal)).toEqual({ date: asOf, tenths: -2, timeZone: "UTC" });
+      history("2031-03-30", 42);
       expect(await cachedAgeChange(memberId, signal)).toBeNull();
       history("2031-04-05", 42);
       mocks.pointer.mockResolvedValue([]);
@@ -341,5 +351,123 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.inputs.mockRejectedValue(new Error("Source unavailable"));
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "unavailable" });
     expect(mocks.inputs).toHaveBeenCalledOnce();
+  });
+});
+describe("saved weekly ages", () => {
+  // Saturday 2031-04-12 sits in the week of Monday 2031-04-07.
+  const spring = {
+    ...snapshot,
+    historyFrom: "2031-03-01",
+    evidence: { profile, labs: [{ marker: "rdw", date: "2031-03-01", value: 14, unit: "%" }] },
+  };
+  const shown: Record<string, { date: string; age: number; real: number }> = {
+    "2031-03-24": { date: "2031-03-27", age: 44.6, real: 45.9 },
+    "2031-03-31": { date: "2031-04-06", age: 44.2, real: 46 },
+  };
+  type Entry = { table: string; rowId: string; value: string };
+  function cold(input: object = spring, views?: ReturnType<typeof buildViews>) {
+    mocks.inputs.mockResolvedValue(input);
+    mocks.publish.mockImplementation(async (entries: Entry[]) => entries.map((entry) => "sealed " + entry.table));
+    mocks.decrypt.mockImplementation(async (entries: Entry[]) =>
+      entries.map((entry) =>
+        entry.table === "health_age_week"
+          ? JSON.stringify(shown[entry.rowId])
+          : JSON.stringify({ timeZone: "UTC", views: views ?? buildViews(spring) }),
+      ),
+    );
+  }
+  async function ageDetail() {
+    return (await readPrivateYou(auth, "age", signal)) as NonNullable<ReturnType<typeof buildViews>["age"]>;
+  }
+  const rebuilt = buildViews(spring).age!;
+  const current = { date: asOf, age: rebuilt.value, real: rebuilt.real };
+  const saved = {
+    where: { memberId_weekStart: { memberId, weekStart: "2031-04-07" } },
+    create: { memberId, weekStart: "2031-04-07", modelVersion: MODEL_VERSION, pointEncrypted: "sealed health_age_week" },
+    update: { modelVersion: MODEL_VERSION, pointEncrypted: "sealed health_age_week" },
+  };
+
+  it("serves the weeks Murph showed, recalculates only the weeks before saving began and saves this week", async () => {
+    cold();
+    mocks.weeks.mockResolvedValue(
+      Object.keys(shown).map((weekStart) => ({ weekStart, pointEncrypted: "sealed " + weekStart })),
+    );
+    const age = await ageDetail();
+    const earlier = rebuilt.history.filter((point) => point.date < "2031-03-24");
+    expect(earlier.length).toBeGreaterThan(1);
+    expect(age.history).toEqual([
+      ...earlier.map((point) => ({ ...point, reconstructed: true })),
+      shown["2031-03-24"],
+      shown["2031-03-31"],
+      current,
+    ]);
+    expect(age.historyLabel).toBe(
+      "From March 27, each week shows the age Murph gave you that week. Earlier weeks are recalculated with the current model.",
+    );
+    expect(mocks.weeks).toHaveBeenCalledWith({
+      where: { memberId, weekStart: { gte: "2030-04-08", lt: "2031-04-07" } },
+      orderBy: { weekStart: "asc" },
+      take: 52,
+      select: { weekStart: true, pointEncrypted: true },
+    });
+    expect(mocks.decrypt).toHaveBeenCalledWith(
+      Object.keys(shown).map((rowId) => ({
+        memberId, table: "health_age_week", rowId, field: "point", value: "sealed " + rowId,
+      })),
+      expect.anything(),
+    );
+    expect(mocks.publish.mock.calls[0][0][1]).toEqual({
+      memberId, table: "health_age_week", rowId: "2031-04-07", field: "point", value: JSON.stringify(current),
+    });
+    expect(mocks.save.mock.calls).toEqual([[saved]]);
+  });
+
+  it("marks the whole recalculated line before any week is saved and starts saving with today", async () => {
+    cold();
+    const age = await ageDetail();
+    expect(age.history).toEqual([
+      ...rebuilt.history.filter((point) => point.date < "2031-04-07").map((point) => ({ ...point, reconstructed: true })),
+      current,
+    ]);
+    expect(age.historyLabel).toBe(
+      "From April 12, each week shows the age Murph gave you that week. Earlier weeks are recalculated with the current model.",
+    );
+    expect(mocks.decrypt).not.toHaveBeenCalled();
+    expect(mocks.save.mock.calls).toEqual([[saved]]);
+  });
+
+  it("drops saved weeks older than the chart's year and needs no recalculation once saving covers it", async () => {
+    cold(snapshot);
+    shown["2030-04-08"] = { date: "2030-04-12", age: 47, real: 45 };
+    try {
+      mocks.weeks.mockResolvedValue([{ weekStart: "2030-04-08", pointEncrypted: "old" }, { weekStart: "2031-03-31", pointEncrypted: "last" }]);
+      const age = await ageDetail();
+      expect(age.history).toEqual([shown["2031-03-31"], { date: asOf, age: age.value, real: age.real }]);
+      expect(age.historyLabel).toBe("Each week shows the age Murph gave you that week.");
+    } finally {
+      delete shown["2030-04-08"];
+    }
+  });
+
+  it("reads and saves no week for a member without an estimate", async () => {
+    cold({ ...snapshot, evidence: { profile } });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "building" });
+    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(mocks.publish.mock.calls[0][0]).toHaveLength(1);
+    expect(mocks.weeks).not.toHaveBeenCalled();
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("saves no week when another reader publishes first, and serves the winner", async () => {
+    const winner = buildViews(snapshot);
+    cold(spring, winner);
+    mocks.cache
+      .mockResolvedValueOnce({ memberId, revision: "old", dependency: "retired-model", viewsEncrypted: "sealed" })
+      .mockResolvedValueOnce({
+        memberId, revision: "winner", dependency: dependencyKey(memberId, ref, "UTC", asOf), viewsEncrypted: "sealed",
+      });
+    mocks.claim.mockResolvedValue({ count: 0 });
+    await expect(ageDetail()).resolves.toMatchObject({ history: winner.age!.history });
+    expect(mocks.save).not.toHaveBeenCalled();
   });
 });
