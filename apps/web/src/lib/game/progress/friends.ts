@@ -1,6 +1,6 @@
 import { addDaysToIsoDate } from "@murphai/contracts";
 import type { ClientUnits } from "../../companion/client-info";
-import type { Amount, Friends, FriendsQuery, Measure } from "./contract";
+import { FRIEND_BACK_MAX, type Amount, type Friends, type FriendsQuery, type Measure } from "./contract";
 import { EXERCISES, type Candidate, type DayAmount } from "./registry";
 import { formatAmount, formatNumber } from "./format";
 import { HEALTH_RECS } from "./health";
@@ -64,15 +64,16 @@ export function friendsView(input: {
   const chart = ranked.map(row => ({ memberId: row.person.memberId, points: row.points }));
   return { scope: "friends", everyoneJoined: input.everyoneJoined ?? false, incomplete: false, departureNotice: input.departureNotice,
     pills: input.pills.map(pill => ({ ...pill, everyone: isEveryoneMeasure(pill.id) })), pill: measure.id, range: query.range,
-    from, to, back: query.back, earlier: hasEarlier(input.people, query.range, from, today, health), top: null, rows, chart,
+    from, to, back: query.back, earlier: hasEarlier(input.people, query, from, today, health), top: null, rows, chart,
     shareAsk: health && input.shareAudience.length > 0,
     shareAudience: input.shareAudience, challenge: input.challenge };
 }
 
 /** Your own numbers before `from`: from joining Murph, or any amount. Health keeps a year of days. */
-function hasEarlier(people: readonly FriendSeries[], range: FriendsQuery["range"], from: string, today: string, health: boolean) {
+function hasEarlier(people: readonly FriendSeries[], { range, back }: Pick<FriendsQuery, "range" | "back">, from: string, today: string, health: boolean) {
   const me = people.find(person => person.me);
-  if (range === "all" || !me || health && addDaysToIsoDate(from, -1) < addDaysToIsoDate(today, 1 - HEALTH_KEPT_DAYS)) return false;
+  if (range === "all" || back >= FRIEND_BACK_MAX || !me
+    || health && addDaysToIsoDate(from, -1) < addDaysToIsoDate(today, 1 - HEALTH_KEPT_DAYS)) return false;
   return me.joinedOn !== null && me.joinedOn < from || (me.daily ?? []).some(day => day.date < from);
 }
 

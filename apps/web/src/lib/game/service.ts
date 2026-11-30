@@ -3965,7 +3965,8 @@ async function inviteAlreadyIn(row: GameRow, viewerId: string, blocks: GameBlock
  * The uploader can see their photos. The current canonical profile photo is
  * also visible to shared game participants, including addressed rematches,
  * and to any unsuspended member with a profile when its unsuspended owner
- * belongs to Everyone with their photo on it: looking needs no joining.
+ * belongs to Everyone with their photo on it: looking needs no joining. Name
+ * only hides just that avatar; a Health cover keeps its own rule.
  * Other uploads require a visible entry (post-to-unlock, everything after
  * settle); private contact photos never acquire access from their label.
  */
@@ -4020,7 +4021,8 @@ async function authorizeReads(memberId: string, mediaKeys: readonly string[], mo
           AND NOT EXISTS (SELECT 1 FROM game_report report
             WHERE report.reporter_member_id = ${memberId} AND report.about = 'player'
               AND report.reported_member_id = requested.owner)
-          AND ((${gameOnSql()} AND profile.everyone_joined_at IS NOT NULL AND NOT profile.everyone_photo_hidden AND EXISTS (
+          AND ((${gameOnSql()} AND profile.everyone_joined_at IS NOT NULL
+            AND (profile.photo_key IS DISTINCT FROM requested.key OR NOT profile.everyone_photo_hidden) AND EXISTS (
             SELECT 1 FROM game_profile everyone_viewer
             JOIN hosted_member viewer_member ON viewer_member.id = everyone_viewer.member_id
             JOIN hosted_member subject_member ON subject_member.id = profile.member_id

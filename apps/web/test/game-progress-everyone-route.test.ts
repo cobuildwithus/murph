@@ -262,8 +262,50 @@ it.each(["left", "suspended", "blocked"])("drops a podium member who becomes %s 
     return names(rows);
   });
   const body = friendsSchema.parse(await (await GET(request())).json());
-  expect(body.rows.map(row => row.rank)).toEqual([2, 3, 41, 42, 43, 44, 45, 46, 47]);
+  // Nobody shown leaves a gap: the leader no longer counts ahead of anyone.
+  expect(body.rows.map(row => row.rank)).toEqual([1, 2, 40, 41, 42, 43, 44, 45, 46]);
+  expect(body.top).toBe(73);
   expect(body.chart.map(line => line.memberId)).toEqual([peer(2), peer(3), "viewer"]);
+});
+
+it("reranks a small board when the leader leaves during the read", async () => {
+  board(10, 2);
+  mocks.open.mockImplementationOnce(async (rows: { memberId: string }[]) => {
+    profiles.find(row => row.memberId === peer(1))!.everyoneJoinedAt = null;
+    return names(rows);
+  });
+  const body = friendsSchema.parse(await (await GET(request())).json());
+  expect(body.rows.find(row => row.me)).toMatchObject({ rank: 1 });
+  expect(body.top).toBeNull();
+});
+
+it("hides a photo the member hides while names open", async () => {
+  for (const row of profiles) row.photoKey = `game/${row.memberId}/photo.jpg`;
+  mocks.open.mockImplementationOnce(async (rows: { memberId: string }[]) => { subject().everyonePhotoHidden = true; return names(rows); });
+  const body = friendsSchema.parse(await (await GET(request())).json());
+  expect(body.rows.find(row => row.memberId === peer(5))).toMatchObject({ avatarUrl: null });
+  expect(body.rows.find(row => row.memberId === peer(4))?.avatarUrl).toBe(gameMediaUrl(`game/${peer(4)}/photo.jpg`));
+});
+
+it("draws no line for someone a tied podium keeps off the rows", async () => {
+  profiles = ["viewer", peer(1), peer(2), peer(3), peer(4)].map(profile);
+  series.amounts = new Map([["viewer", 50], [peer(1), 40], [peer(2), 30], [peer(3), 30], [peer(4), 20]]
+    .map(([id, amount]) => [id as string, [{ measureId: "pushups.reps", date, amount: amount as number }]]));
+  const body = friendsSchema.parse(await (await GET(request())).json());
+  expect(body.rows.map(row => [row.memberId, row.rank])).toEqual([["viewer", 1], [peer(1), 2], [peer(2), 3], [peer(3), 3]]);
+  expect(body.chart.map(line => line.memberId)).toEqual(["viewer", peer(1), peer(2), peer(3)]);
+});
+
+it("reports the membership the last read saw", async () => {
+  let reads = 0;
+  mocks.profile.mockImplementation(({ where }: { where: { memberId: string } }) => {
+    const row = profiles.find(candidate => candidate.memberId === where.memberId) ?? null;
+    if (++reads === 2) { const seen = row && { ...row }; own().everyoneJoinedAt = null; return seen; }
+    return row;
+  });
+  const body = friendsSchema.parse(await (await GET(request())).json());
+  expect(body.everyoneJoined).toBe(false);
+  expect(body.rows.find(row => row.me)).toMatchObject({ rank: 6 });
 });
 
 it("keeps a joined viewer with no exercise history while omitting zero-total peers", async () => {

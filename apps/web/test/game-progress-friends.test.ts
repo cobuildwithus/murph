@@ -183,6 +183,9 @@ it("offers an earlier period while you'd joined or had an amount before it", () 
   expect(board([{ ...nora, joinedOn: "2026-11-01" }], "month", 0, "2026-11-16").earlier).toBe(false);
   expect(board([{ ...nora, joinedOn: "2026-11-15" }], "week", 0, "2026-11-16").earlier).toBe(true);
   expect(board([{ ...nora, joinedOn: "2020-01-01" }], "all", 0, "2026-11-16").earlier).toBe(false);
+  // The query stops at 520 periods back, so the arrow does too.
+  expect(board([{ ...nora, joinedOn: "1000-01-01" }], "week", 519, "2026-11-16").earlier).toBe(true);
+  expect(board([{ ...nora, joinedOn: "1000-01-01" }], "week", 520, "2026-11-16").earlier).toBe(false);
   // A friend's earlier numbers don't count: the arrow is about yours.
   expect(board([{ ...nora, joinedOn: "2026-11-02", daily: [] }, played("theo", "Theo", { "2026-01-01": 9 })], "month", 0, "2026-11-16").earlier).toBe(false);
 });

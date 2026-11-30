@@ -6695,16 +6695,18 @@ ranked, else null (always null on Friends). Only places 1 to 3 with their ties
 by sorted position are sent, each once in rank order, and only they have names
 opened; totals are positive except that the viewer always remains. Rows have a
 null join date. Chart lines cover those podium rows and the viewer, or, for a
-viewer on the podium, the podium and the next person below it. After private
-reads it rechecks membership, suspension, blocks and the session; departed
-subjects disappear, and a viewer who left during the read is shown as one who
+viewer on the podium, the podium and the next person below it when that row is
+sent. After private reads it rechecks membership, suspension, blocks, name-only
+photos and the session; departed subjects disappear and no longer count ahead
+of anyone shown, and a viewer who left during the read is shown as one who
 looks. A missing or suspended viewer profile gets `EVERYONE_NOT_JOINED`. No
 health, sharing-room, inference or award work runs for Everyone. Request
 cancellation reaches the shared game-series decrypt batches.
 The existing canonical-profile-photo media authorization also admits any
 unsuspended viewer with a profile for a joined, unsuspended subject whose photo
 is on Everyone, for the current photo key only, retaining blocks and report
-masking; other uploads and old avatars gain no access.
+masking; other uploads and old avatars gain no access, and name only hides the
+avatar alone.
 
 The main read's background Friends phase returns before game-series loading
 when no co-player has joined. Otherwise it uses one cohort and one game-series
