@@ -17,7 +17,7 @@ import {
   buildEpicBetaRetrievalPlan,
 } from "@/src/lib/clinical-records/epic-policy";
 import { selectSmartRequestedScopes } from "@/src/lib/clinical-records/smart";
-import { clinicalProviderPlaceLabels } from "@/src/lib/clinical-records/client-contracts";
+import { clinicalProviderPlaceLabels, parseClinicalProviderSearchResponse } from "@/src/lib/clinical-records/client-contracts";
 import { postalCentroid } from "@/src/lib/clinical-records/postal-centroids";
 import {
   ORACLE_ACQUISITION_POLICY,
@@ -496,6 +496,55 @@ describe("public facility proximity", () => {
     expect(providers.slice(0, 3).map(row => row.id)).toEqual(["second", "tie-a", "tie-z"]);
     expect(providers[0]?.matchedFacility).toMatchObject({ name: "Reed", approximateDistanceMiles: 0 });
     expect(providers.some(row => ["third", "unplaced"].includes(row.id))).toBe(false);
+  });
+
+  it("puts a logo, then more locations, first among places the same whole miles away", () => {
+    const at = (name: string, street: string, lat = 33.8) => ({ ...facility(name, [lat, -84.4]), street: [street] });
+    const entries = [
+      entry("alpha", [at("Alpha", "1 Reed Way")]),
+      entry("bravo", [at("Bravo", "2 Reed Way", 33.805), at("Bravo", "3 Reed Way", 33.805)]),
+      entry("charlie", [at("Charlie", "4 Reed Way", 33.805)]),
+      entry("delta", [at("Delta", "5 Reed Way", 33.83)]),
+    ];
+    const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries }, {
+      near: { lat: 33.8, lon: -84.4 }, grouped: true, includeDistance: true,
+      tieRank: candidate => [candidate.id === "charlie" ? 1 : 0, candidate.facilities.length],
+    });
+    // Alpha is nearest, but every place here rounds to 0 miles except Delta.
+    expect(providers.map(row => row.id)).toEqual(["charlie", "bravo", "alpha", "delta"]);
+    expect(providers.map(row => row.matchedFacility?.approximateDistanceMiles)).toEqual([0, 0, 0, 2]);
+  });
+
+  it("shows names and addresses typed in capitals as a member reads them, and only the address under a row", () => {
+    const shouting = { ...facility("NORA BELL PEDIATRICS", [33.8, -84.4]), city: "POND", state: "ga", street: ["12 ELM ST STE 4"] };
+    const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [
+      { ...entry("nora", [shouting]), brandName: "NORA BELL PEDIATRICS" },
+    ] }, { query: "nora bell", grouped: true });
+    expect(providers[0]).toMatchObject({ brandName: "Nora Bell Pediatrics",
+      matchedFacility: { name: "Nora Bell Pediatrics", city: "Pond", state: "GA", street: ["12 Elm St, Ste 4"] } });
+    const labels = clinicalProviderPlaceLabels({ brandName: "Theo Park Clinic", id: "theo", sourceSystem: "athena-fhir", facilities: [],
+      matchedFacility: { name: "Another Practice", street: ["12 Elm St"], city: "Pond", state: "GA", postalCode: null },
+      sharedPlaces: ["Priya Shah Dermatology"] });
+    expect(labels).toEqual(["12 Elm St, Pond, GA"]);
+  });
+
+  it("keeps two endpoints that publish one brand at one address: either may hold the member's records", () => {
+    const at = (name: string) => ({ ...facility(name, [33.8, -84.4]), street: ["4 Reed Way"] });
+    const named = (id: string, name: string, base: string) => ({ ...entry(id, [at(name)], base), brandName: name });
+    const { providers } = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [
+      named("charlie-x", "Charlie", "x"), named("charlie-y", "Charlie", "y"),
+    ] }, { near: { lat: 33.8, lon: -84.4 }, grouped: true });
+    expect(providers.map(row => [row.id, row.brandName])).toEqual([["charlie-x", "Charlie"], ["charlie-y", "Charlie"]]);
+  });
+
+  it("keeps cleaned names and addresses within the lengths the app and web pages accept", () => {
+    const longName = Array.from({ length: 16 }, () => "Lark,Wren").join(" ");
+    const lines = { ...facility(longName, [33.8, -84.4]), street: ["1 Reed Way\r\nSuite 2\r\nFloor 3\r\nWing 4\r\nDesk 5"] };
+    const result = searchClinicalProviderDirectorySnapshot({ ...directory, entries: [{ ...entry("lark", [lines]), brandName: longName }] },
+      { query: "lark", grouped: true });
+    const [row] = parseClinicalProviderSearchResponse({ ...result, ok: true }).providers;
+    expect(row?.brandName.length).toBeLessThanOrEqual(160);
+    expect(row?.matchedFacility?.street).toEqual(["1 Reed Way", "Suite 2", "Floor 3", "Wing 4, Desk 5"]);
   });
 
   it("reads a street number, or digits inside the query, as text rather than a ZIP", () => {

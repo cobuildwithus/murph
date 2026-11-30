@@ -2,7 +2,7 @@ import { readLocationCell } from "@/src/lib/clinical-records/provider-search-inp
 import { CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS, clinicalProviderPlaceLabels } from "@/src/lib/clinical-records/client-contracts";
 import { readJsonObject } from "@/src/lib/http";
 import { RequestInputError } from "@murphai/hosted-execution/request-input";
-import { clinicalLogoPath } from "@/src/lib/clinical-records/companion-sources";
+import { clinicalLogoPath } from "@/src/lib/clinical-records/provider-logos";
 import { searchClinicalProviderDirectory } from "@/src/lib/clinical-records/provider-directory-store";
 import { clinicalJsonOk, withClinicalJsonError } from "@/src/lib/clinical-records/http";
 import { requireActiveHostedMemberAuthFromBearerToken } from "@/src/lib/hosted-onboarding/request-auth";
@@ -17,6 +17,6 @@ export const POST = withClinicalJsonError(async (request: Request) => {
   return clinicalJsonOk({ providers: providers.map(provider => ({
     id: provider.id, name: provider.brandName, place: clinicalProviderPlaceLabels(provider).join(" · "),
     matchedFacility: provider.matchedFacility, sharedPlaces: provider.sharedPlaces,
-    possiblyIncludedThrough: provider.possiblyIncludedThrough, logoPath: clinicalLogoPath(provider.id),
+    possiblyIncludedThrough: provider.possiblyIncludedThrough, logoPath: clinicalLogoPath(provider.id, provider.brandName),
   })) });
 });

@@ -164,7 +164,7 @@ in the health-consent revocation transaction. Keep the withdrawal bridge while
 older Web versions can serve traffic or be restored. Once clients use the setting,
 retain a Web version that serves the preference route and honors existing opt-outs.
 
-Search text travels in the JSON body. Place is the first matching facility’s city and state, or an empty string. Logos use the static hashed PNG manifests: the square mark when the provider has one, otherwise the wide wordmark. Each app start gets an independent ten-minute SMART session. New app states identify the iOS or iOS development bridge so the callback can return there after session cleanup. Older states use the stored app return. An unusable provider reply carries a bounded error back to the app. The app submits the returned query string and its original proof.
+Search text travels in the JSON body. Place is the matched facility’s street, city and state with the rounded distance, or an empty string; it never names another practice. Logos use the static hashed PNG manifests: the square mark when the provider has one, then a verified context.dev brand icon, otherwise the wide wordmark. Each app start gets an independent ten-minute SMART session. New app states identify the iOS or iOS development bridge so the callback can return there after session cleanup. Older states use the stored app return. An unusable provider reply carries a bounded error back to the app. The app submits the returned query string and its original proof.
 
 Each source carries its id, providerId, name, optional logoPath, state, nullable reason, nullable lastImport, connectedAt, nullable lastCheckedAt and lastActivityAt, updates and actions. Open runs report the newest request update or the run creation time. Receipt metrics report creations and available lab counts. Retractions and supersessions also count as changes for the ready state. Daily updates require an actual persistent grant. Source removal preserves imported records and frees capacity. The member lock serializes the 20-source limit for new and reactivated sources.
 
@@ -385,13 +385,31 @@ its four-field facilities. Each Web deployment bundles its directory and reader.
 
 Each grouped result keeps its best matching facility. Its selectable brand on
 the same canonical FHIR base prefers a usable hospital-approved registration,
-then a Basic registration, with search relevance breaking ties. It lists up
-to eight other brand names on that base. A bounded
+then a Basic registration, with search relevance breaking ties. The response
+lists up to eight other brand names on that base; a row's place line shows
+only its own address and distance, never another practice's name. A bounded
 member-scoped lookup compares the base against the member’s remaining
 connections and names a possible existing source. Search cannot establish
 the patient, client or acquisition authority before sign-in, so the choice
 remains available. Grant and canonical record identities keep their existing
 owners.
+
+Results show directory names and addresses as members read them; matching
+still uses the published text. A name or address typed in one case is
+recased, keeping credentials, entity suffixes, acronyms, state codes,
+ordinals and Mc/Mac/O' names. Line breaks and a run-in suite become separate
+comma parts. An athenahealth result is titled with the practice that matched.
+A department code ("ABC_Northside") or a bare label (office words such as
+"Main Office", one department word such as "Cardiology", or a city the
+practice lists) takes the portal's practice name; any other name, even one
+word, keeps its own. An athenahealth practice that two portals under one
+brand publish, matched at the same street address on both, appears once,
+through the higher-ranked portal; different brands listing one place both
+stay. Epic and Oracle rows
+are never merged: two endpoints can publish one brand at one address, and
+either may hold the member's records. Within a relevance tier,
+results the same whole miles away put a logo first, then more locations, then
+the name. Cleaned fields stay within the reader's length limits.
 
 The connect page searches after two typed characters and a 300 ms pause. A
 query change cancels the previous request and clears obsolete results; manual
@@ -411,6 +429,28 @@ providers that have a 144-pixel square mark to content-hashed PNGs in the same
 folder, with provenance in `sources-square.json`. The companion routes prefer
 it and fall back to the wide PNG; the web pages keep the wide wordmarks. The
 square set is produced offline and the refresh script does not rewrite it.
+
+`provider-logos-context-dev.json` adds square brand icons pulled offline by
+`apps/web/scripts/import-context-dev-provider-logos.ts` for Epic entries
+without a square mark and for athenahealth portals, largest coverage first.
+A lookup is accepted only when the brand's title names the same organization
+(only organizational words such as "Health" or "Medical Group" may differ),
+its website plausibly belongs to it, and its address shares a state, or a
+city in the same state, with the entry's locations (the city for a name with
+no word of its own). The domain of an Epic organization's own MyChart portal
+also counts as proof.
+Each mark is rendered once as a 144-pixel PNG on white and refused when it
+is too faint to read there. `sources-context-dev.json` records every lookup
+outcome and each published logo's source, so reruns only pay for unchecked
+names; raw responses stay in `.runtime/cache/context-dev-brands`. Only a
+definitive answer is recorded: a timeout, rate limit or server error leaves
+the name for the next run, a rejected key stops the run, and calls in flight
+hold their credits against the cap. When a source image cannot be downloaded,
+the tile an earlier run made from it is kept. An
+athenahealth portal publishes many practices, so its icon shows only beside
+a name that carries the brand; other practices on that portal keep initials.
+Run it with `--dry-run` first, then a `--max-credits` cap and a `--reserve`
+floor. Searches never call context.dev.
 
 ### Weekly refresh and one-time signer grant
 

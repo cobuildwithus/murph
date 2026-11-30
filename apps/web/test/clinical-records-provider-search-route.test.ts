@@ -3,6 +3,7 @@ import path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import squareLogos from "@/src/lib/clinical-records/provider-logos-square.json";
 import wideLogos from "@/src/lib/clinical-records/provider-logos.json";
+import brandLogos from "@/src/lib/clinical-records/provider-logos-context-dev.json";
 
 const mocks = vi.hoisted(() => ({
   bearer: vi.fn(),
@@ -115,11 +116,17 @@ describe("Clinical Records provider search route", () => {
 
 describe("Clinical Records square provider logos", () => {
   it("maps directory providers to 144-pixel PNG files the app is allowed to load", () => {
-    const entries = Object.entries(squareLogos);
+    const practices = Object.entries(brandLogos.practices);
+    for (const [id, [stem]] of practices) {
+      expect(id).toMatch(/^athena-[0-9a-f]{20}$/u);
+      expect(stem).toMatch(/^[a-z0-9]+(?: [a-z0-9]+)*$/u);
+    }
+    const entries = [...Object.entries(squareLogos), ...Object.entries(brandLogos.entries),
+      ...practices.map(([id, [, logoPath]]) => [id, logoPath] as const)];
     expect(entries.length).toBeGreaterThan(0);
     for (const [id, logoPath] of entries) {
       // Removed search brands can still have saved connections using their logo.
-      expect(id).toMatch(/^epic-[a-z0-9-]+$/u);
+      expect(id).toMatch(/^(?:epic-[a-z0-9-]+|athena-[0-9a-f]{20})$/u);
       // The same pattern the app checks before it loads a logo.
       expect(logoPath).toMatch(/^\/clinical-provider-logos\/[0-9a-f]{24}\.png$/u);
       const file = path.join(process.cwd(), "apps/web/public", logoPath);

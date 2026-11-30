@@ -6,9 +6,12 @@ import { searchClinicalProviderDirectorySnapshot, CLINICAL_PROVIDER_DIRECTORY_SC
 import { athenaPracticeId } from "../src/lib/clinical-records/athena-policy";
 import { athenaDirectoryVersion, findAthenaDirectoryEntry, readAthenaDirectoryEntries, searchAthenaDirectoryCandidates } from "../src/lib/clinical-records/athena-directory";
 
-const { base, second, bundle } = vi.hoisted(() => {
+const { base, second, copy, other, bundle } = vi.hoisted(() => {
   const base = "https://api.platform.athenahealth.com/870122/brand/2/csg/3/fhir/r4";
   const second = "https://api.platform.athenahealth.com/870124/brand/2/csg/7/fhir/r4";
+  // copy publishes base's practices again under the same brand, with one more site; other is a different practice listing one of them.
+  const copy = "https://api.platform.athenahealth.com/870126/brand/2/csg/3/fhir/r4";
+  const other = "https://api.platform.athenahealth.com/870127/brand/2/csg/3/fhir/r4";
   function endpoint(id: string, address: string, status = "active") {
     return { resourceType: "Endpoint", id, address, status, connectionType: { code: "hl7-fhir-rest" } };
   }
@@ -20,13 +23,15 @@ const { base, second, bundle } = vi.hoisted(() => {
   }
   const resources = [
     endpoint("global", "https://api.platform.athenahealth.com/fhir/r4"),
-    endpoint("first", base), endpoint("second", second),
+    endpoint("first", base), endpoint("second", second), endpoint("copy", copy), endpoint("other", other),
     endpoint("retired", "https://api.platform.athenahealth.com/870128/brand/2/csg/3/fhir/r4", "off"),
     org("Alder Kite Pediatrics", "first", ["Quartz Harbor", "Meadow Bay"]),
     org("Frost Lantern Clinic", "first", ["Meadow Bay"]), org("Frost Lantern Clinic", "first", ["Meadow Bay"]),
     org("Poppy Dune Care", "second", ["Quartz Harbor"]), org("Ghost Clinic", "retired", ["Quartz Harbor"]),
+    org("Alder Kite Pediatrics", "copy", ["Quartz Harbor", "Meadow Bay"]), org("Frost Lantern Clinic", "copy", ["Meadow Bay", "Quartz Harbor"]),
+    org("Wren Basin Hospitalists", "other", ["Meadow Bay"]), org("Frost Lantern Clinic", "other", ["Meadow Bay"]),
   ];
-  return { base, second, bundle: { resourceType: "Bundle", type: "collection", timestamp: "2025-04-01T12:00:00Z",
+  return { base, second, copy, other, bundle: { resourceType: "Bundle", type: "collection", timestamp: "2025-04-01T12:00:00Z",
     entry: resources.map(resource => ({ resource })) } };
 });
 vi.mock("../src/lib/clinical-records/athena-directory-snapshot", async (importOriginal) => {
@@ -39,7 +44,7 @@ describe("athenahealth practice directory", () => {
   it("imports only scoped active FHIR endpoints and reproduces the same projection independent of source order", () => {
     const original = buildAthenaDirectoryArtifact(Buffer.from(JSON.stringify(bundle)));
     const reordered = buildAthenaDirectoryArtifact(Buffer.from(JSON.stringify({ ...bundle, entry: [...bundle.entry].reverse() })));
-    expect(original.entryCount).toBe(2);
+    expect(original.entryCount).toBe(4);
     expect(original.rowsGzip).toBe(reordered.rowsGzip);
     expect(original.sourceSha256).not.toBe(reordered.sourceSha256);
     expect(athenaDirectoryVersion()).toContain(original.sourceSha256.slice(0, 16));
@@ -47,7 +52,7 @@ describe("athenahealth practice directory", () => {
     const selected = findAthenaDirectoryEntry(athenaPracticeId(base));
     expect(selected).toMatchObject({ fhirBaseUrl: base, brandName: "Alder Kite Pediatrics", aliases: ["Frost Lantern Clinic"] });
     expect(selected?.facilities).toHaveLength(3);
-    expect(readAthenaDirectoryEntries().map(x => x.fhirBaseUrl)).toEqual([base, second]);
+    expect(readAthenaDirectoryEntries().map(x => x.fhirBaseUrl)).toEqual([base, second, copy, other]);
     expect(findAthenaDirectoryEntry("athena-phr")).toBeNull();
   });
 
@@ -61,15 +66,19 @@ describe("athenahealth practice directory", () => {
       status: "active", connectionType: { code: "hl7-fhir-rest" } }))).toThrow(/Unexpected/u);
   });
 
-  it("groups names that share a portal while preserving the matched organization and its facilities", () => {
+  it("titles a search result with the practice that matched while connecting through its portal", () => {
+    // The same brand's second portal is a duplicate; another practice listing the same clinic is not.
     const result = searchAthenaDirectoryCandidates({ query: "frost meadow" });
-    expect(result.map(x => x.fhirBaseUrl)).toEqual([base]);
-    expect(result[0]).toMatchObject({ id: athenaPracticeId(base), brandName: "Alder Kite Pediatrics", aliases: ["Frost Lantern Clinic"],
+    expect(result.map(x => x.fhirBaseUrl)).toEqual([base, other]);
+    expect(result[0]).toMatchObject({ id: athenaPracticeId(base), brandName: "Frost Lantern Clinic",
       facilities: [{ name: "Frost Lantern Clinic", city: "Meadow Bay" }] });
     const snapshot = { schema: CLINICAL_PROVIDER_DIRECTORY_SCHEMA, generatedAt: bundle.timestamp, entries: result,
       sourceBundleSha256: "0".repeat(64), version: "directory-test" };
-    const [ranked] = searchClinicalProviderDirectorySnapshot(snapshot, { query: "frost meadow", grouped: true, sourceSystems: ["athena-fhir"] }).providers;
-    expect(ranked?.brandName).toBe(findAthenaDirectoryEntry(ranked!.id)?.brandName);
+    const { providers } = searchClinicalProviderDirectorySnapshot(snapshot, { query: "frost meadow", grouped: true, sourceSystems: ["athena-fhir"] });
+    expect(providers.map(provider => provider.id)).toEqual([athenaPracticeId(base), athenaPracticeId(other)]);
+    const [ranked] = providers;
+    expect(ranked?.brandName).toBe("Frost Lantern Clinic");
+    expect(findAthenaDirectoryEntry(ranked!.id)).toMatchObject({ brandName: "Alder Kite Pediatrics", fhirBaseUrl: base });
     expect(ranked?.matchedFacility).toMatchObject({ name: "Frost Lantern Clinic", city: "Meadow Bay" });
     expect(searchAthenaDirectoryCandidates({ query: "unlisted" })).toEqual([]);
     expect(searchAthenaDirectoryCandidates({ query: "quartz" })).toHaveLength(2);
