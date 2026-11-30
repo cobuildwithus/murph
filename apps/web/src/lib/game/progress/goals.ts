@@ -22,9 +22,14 @@ import type { AchievementContext } from "./registry";
 import { progressLookup } from "./crypto";
 import { memberPlaceFixer } from "./place-fix";
 
+/** Medal rounds count hours of time, miles of distance, and reps, steps or days from their first round. */
+function roundScale(unit: MeasureSeries["unit"]) {
+  return { factor: unit === "seconds" ? 3600 : unit === "meters" ? 1609.344 : 1,
+    start: unit === "reps" || unit === "steps" ? 100 : unit === "days" ? 10 : 1 };
+}
+
 export function roundValues(total: number, { id, unit }: Pick<MeasureSeries, "id" | "unit">): number[] {
-  const factor = unit === "seconds" ? 3600 : unit === "meters" ? 1609.344 : 1;
-  const start = unit === "reps" || unit === "steps" ? 100 : unit === "days" ? 10 : 1;
+  const { factor, start } = roundScale(unit);
   const values: number[] = [];
   if (unit === "seconds" && id !== "sleep") for (const minutes of [10, 15, 30]) {
     const value = minutes * 60;
@@ -52,9 +57,30 @@ export function achievementContext(measures: readonly MeasureSeries[], states: R
   }) };
 }
 
+/**
+ * The mark Totals points at next: the next multiple of half the total's power of ten, so 2,140 reps
+ * aims at 2,500 (not the 5,000 medal), 23 days at 25, 2.3 miles at 2.5 and 3h 50m at 4h. Distance
+ * steps in the reader's unit, so metric aims at 15 km, not 9 miles. Medals keep their 1, 2, 5 rounds;
+ * outside metric distance each medal round is also one of these marks. Below the first round (100 reps
+ * or steps, 10 days, a mile, an hour) the next medal is already near: 10, 15 and 30 minutes, then the hour.
+ */
+export function nextMark(total: number, measure: Pick<MeasureSeries, "id" | "unit">, units: ClientUnits): number {
+  const { factor: medalFactor, start } = roundScale(measure.unit);
+  if (total < start * medalFactor) return roundValues(total, measure).at(-1)!;
+  const factor = measure.unit === "meters" && units === "metric" ? 1000 : medalFactor;
+  let decade = start;
+  while (decade * 10 * factor <= total) decade *= 10;
+  const step = decade / 2 * factor;
+  const mark = (Math.floor(total / step) + 1) * step;
+  return mark > total ? mark : mark + step;
+}
+
 export function projection(measure: MeasureSeries, today: string, units: ClientUnits) {
   const total = measure.amounts.reduce((sum, day) => sum + day.amount, 0);
-  const next = roundValues(total, measure).at(-1)!;
+  let next = nextMark(total, measure, units);
+  // 2.48 miles shows as 2.5 mi, so "2.5 mi next" would already read as reached: aim one mark on.
+  if (formatAmount(next, measure.unit, "compact", units).text === formatAmount(total, measure.unit, "full", units).text)
+    next = nextMark(next, measure, units);
   const recent = measure.amounts.filter(day => day.date >= addDays(today, -13) && day.date <= today).reduce((sum, day) => sum + day.amount, 0);
   if (!measure.gameOn || recent === 0) return { value: next, label: `${formatAmount(next, measure.unit, "compact", units).text} next`, on: null };
   const on = addDays(today, Math.ceil((next - total) / (recent / 14)));
