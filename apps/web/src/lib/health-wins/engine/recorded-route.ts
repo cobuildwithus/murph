@@ -16,7 +16,7 @@ export function splitUnit(splits: RecordedRouteSummary["splits"], preferred: Spl
 function validateSplits(route: RecordedRouteSummary, movingSec: number) {
   const { splits } = route;
   const invalid = () => invalidGameRequest("Check the recorded splits.");
-  if (splits.length === 0 || splits.length > 100) throw invalid();
+  if (splits.length === 0 || splits.length > 200) throw invalid();
   const full = splitUnitMeters[splitUnit(splits, "km")];
   let totalDistance = 0, totalSeconds = 0;
   for (const [index, split] of splits.entries()) {
@@ -59,13 +59,25 @@ function validatePaths(paths: string[], movingDistance: number) {
   if (distanceM([west, south], [east, north]) > movingDistance) throw invalid();
 }
 
+/** The kinds that record a route: the average moving pace each can hold, in seconds a kilometre, and its longest distance. */
+const routeKinds = {
+  run: { pace: [150, 1200], longestM: 100_000 },
+  walk: { pace: [300, 2400], longestM: 100_000 },
+  hike: { pace: [300, 3600], longestM: 100_000 },
+  ride: { pace: [60, 1200], longestM: 200_000 },
+} as const satisfies Partial<Record<RecordedActivityKind, { pace: readonly [number, number]; longestM: number }>>;
+
+export function isRouteKind(kind: RecordedActivityKind): kind is keyof typeof routeKinds {
+  return Object.hasOwn(routeKinds, kind);
+}
+
 export function validateRecordedRoute(route: NonNullable<RecordedActivity["route"]>, kind: RecordedActivityKind, movingSec: number) {
-  if ((kind !== "run" && kind !== "walk") || !Number.isFinite(route.distanceM) || route.distanceM <= 0
-    || route.distanceM > 100_000 || !Number.isFinite(route.climbM) || route.climbM < 0 || route.climbM > 3000) {
+  if (!isRouteKind(kind) || !Number.isFinite(route.distanceM) || route.distanceM <= 0
+    || route.distanceM > routeKinds[kind].longestM || !Number.isFinite(route.climbM) || route.climbM < 0 || route.climbM > 3000) {
     throw invalidGameRequest("Check the recorded route summary.");
   }
   const secondsPerKm = movingSec * 1000 / route.distanceM;
-  const [min, max] = kind === "run" ? [150, 1200] : [300, 2400];
+  const [min, max] = routeKinds[kind].pace;
   if (secondsPerKm < min || secondsPerKm > max) throw invalidGameRequest("Check the recorded pace.");
   validateSplits(route, movingSec);
   if (route.paths !== undefined) validatePaths(route.paths, route.distanceM);

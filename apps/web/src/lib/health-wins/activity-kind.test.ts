@@ -10,7 +10,7 @@ vi.mock("openai", () => ({ default: class { post = post; } }));
 vi.mock("../prisma", () => ({ getPrisma: () => ({ healthActivityKindDecision: { findUnique, createMany } }) }));
 vi.mock("../better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
 
-const kinds = ["run", "walk", "sauna", "cold_plunge", "lift", "other"] as const;
+const kinds = ["run", "walk", "hike", "ride", "sauna", "cold_plunge", "lift", "other"] as const;
 const answers = (kind: RecordedActivityKind, route: number, timer: number) => [
   { type: "predicate", name: "route", probability: route },
   { type: "choice", name: "kind", choice: kind, confidence: 0.9,
@@ -64,8 +64,12 @@ it("sends only the admitted name in three question instructions", async () => {
 });
 
 it.each([
-  ["Forest hike", "walk", 0.5, 0.49, true, "walk", false],
-  ["Cycling", "run", 0.49, 0.1, true, "other", false],
+  ["Forest hike", "hike", 0.5, 0.49, true, "hike", false],
+  ["Canal stroll", "walk", 0.5, 0, true, "walk", false],
+  ["Cycling", "ride", 0.9, 0, true, "ride", false],
+  ["Gravel loop", "ride", 0.9, 0, false, "other", false],
+  ["Spin class", "ride", 0.49, 0.1, true, "other", false],
+  ["Ridge walk", "hike", 1, 0, false, "other", false],
   ["Steam room", "sauna", 0, 0, false, "sauna", true],
   ["Cool dip", "cold_plunge", 0, 0, false, "cold_plunge", true],
   ["Plank", "other", 0, 0.5, false, "other", true],
@@ -77,15 +81,16 @@ it.each([
 });
 
 it("reuses a normalized opaque key across members, applying current route access on each hit", async () => {
-  post.mockResolvedValue({ answers: answers("walk", 1, 0) });
+  post.mockResolvedValue({ answers: answers("hike", 1, 0) });
   const name = "Ｆorest hike";
   expect(await decide(name, false)).toEqual({ name, kind: "other", timer: false, decided: true });
   const [{ data, skipDuplicates }] = createMany.mock.calls[0];
   expect(skipDuplicates).toBe(true);
-  expect(data).toEqual({ key: expect.stringMatching(/^name:v1:v2:[A-Za-z0-9_-]{43}$/u), kind: "walk", route: true, timer: false });
-  expect(JSON.stringify(data)).not.toMatch(/hike|recorder/iu);
+  expect(data).toEqual({ key: expect.stringMatching(/^name:v2:v2:[A-Za-z0-9_-]{43}$/u), kind: "hike", route: true, timer: false });
+  // The kind is a closed value; the key carries no part of the name or the member.
+  expect(data.key).not.toMatch(/forest|hike|recorder/iu);
   expect(await decideHealthActivityKind({ name: "FOREST HIKE", memberId: "fixture-partner", routeEnabled: true,
-    signal: new AbortController().signal })).toEqual({ name: "FOREST HIKE", kind: "walk", timer: false, decided: true });
+    signal: new AbortController().signal })).toEqual({ name: "FOREST HIKE", kind: "hike", timer: false, decided: true });
   expect(post).toHaveBeenCalledTimes(1);
   expect(consume).toHaveBeenCalledTimes(1);
   expect(createMany).toHaveBeenCalledTimes(1);

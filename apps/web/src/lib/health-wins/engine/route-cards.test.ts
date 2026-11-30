@@ -176,6 +176,57 @@ describe("recorded route cards", () => {
     expect(after.candidates).toEqual(morning.candidates);
   });
 
+  it.each([
+    ["metric", "2.50 km", "10.0 km/h", "km"],
+    ["us", "1.55 mi", "6.2 mph", "mi"],
+  ] as const)("shows a ride's speed in place of pace in %s units", (units, distance, speed, unit) => {
+    const ride = { ...run, kind: "ride" as const };
+    const [map, splits] = cards(ride, units);
+    const [value, speedUnit] = speed.split(" ");
+    expect(map).toMatchObject({
+      title: { number: distance, measure: "ride" }, subtitle: `in 15:00 at ${speed}`,
+      chart: { chips: [distance, speed], stats: [
+        { label: "Distance", value: distance.split(" ")[0], unit },
+        { label: "Speed", value, unit: speedUnit },
+        { label: "Time", value: "15:00" },
+        { label: "Climb" },
+      ] },
+    });
+    // Each split reads its own speed in the display unit; the bars still follow its seconds.
+    expect(splits).toMatchObject({
+      subtitle: `fastest km at ${units === "metric" ? "10.3 km/h" : "6.4 mph"}`,
+      chart: { unit: "km", fastest: 1, splits: [
+        { label: "Km 1", seconds: 375, text: units === "metric" ? "9.6 km/h" : "6.0 mph" },
+        { label: "Km 2", seconds: 350, text: units === "metric" ? "10.3 km/h" : "6.4 mph" },
+        { label: "0.50 km", seconds: 175, text: units === "metric" ? "10.3 km/h" : "6.4 mph", partial: true },
+      ] },
+    });
+    if (splits.chart.type !== "splits") throw new Error("Expected splits");
+    expect(splits.chart.line).toBe(`15:00 · ${speed} · ${units === "us" ? "59 ft" : "18 m"} up`);
+    expect(JSON.stringify([map, splits])).not.toMatch(/Pace|a km|a mile/u);
+    expect(buildRecordedCards(ride, context).suggestedTitle).toBe("Morning ride");
+  });
+
+  it("gives a hike its distance, time and climb, with no pace or speed", () => {
+    const hike = { ...run, kind: "hike" as const, movingSec: 2100, elapsedSec: 2400 };
+    const [map, splits] = cards(hike, "us");
+    expect(map).toMatchObject({
+      title: { number: "1.55 mi", measure: "hike" }, subtitle: "in 35:00",
+      chart: { chips: ["1.55 mi", "35:00"], stats: [
+        { label: "Distance", value: "1.55", unit: "mi" },
+        { label: "Time", value: "35:00" },
+        { label: "Climb", value: "59", unit: "ft" },
+      ] },
+    });
+    if (splits.chart.type !== "splits") throw new Error("Expected splits");
+    expect(splits.chart.line).toBe("35:00 · 59 ft up");
+    expect(splits.chart.splits.map(split => split.text)).toEqual(["6:15", "5:50", "2:55"]);
+    const hidden = buildRecordedCards(hike, context).candidates[0].variants.find(item => item.option === "hide_numbers");
+    expect(hidden?.spec?.title).toEqual({ number: "", measure: "Went for a hike" });
+    const short = cards({ ...hike, route: { ...route, distanceM: 900, splits: [{ distanceM: 900, seconds: 900 }] } }, "us");
+    expect(short[1].subtitle).toBe("in 35:00");
+  });
+
   it("keeps only the map when its numbers are hidden and discloses no values on the hidden splits and heart rate", () => {
     const activity = { ...run, name: "Trail jog", heartRate: {
       avgBpm: 111, lowBpm: 101, peakBpm: 139, perMinute: Array.from({ length: 15 }, () => 111),
