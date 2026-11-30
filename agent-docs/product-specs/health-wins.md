@@ -277,7 +277,8 @@ deadline. The cleaned name is the only member-supplied information the
 provider receives. Each member can make 30 cache-miss attempts per 24 hours.
 A run, walk, ride or hike requires both a route score of at least 0.5 and current route
 access. Otherwise that selection becomes `other`. Shared classifications are keyed
-by version `v2`, which added `ride` and `hike`; `v1` answers are no longer read. A timer score of at least
+by version `v2`, which added `ride` and `hike` (the cache table's kind check
+allows both); `v1` answers are no longer read. A timer score of at least
 0.5 enables the countdown, as do the `sauna` and `cold_plunge` kinds. The
 client also checks route access before starting from a built-in or recent
 selection. A recording already in progress keeps its kind.
@@ -478,8 +479,10 @@ handling before enabling texts.
 On rollback, keep the signed egress rejection for this key family until all
 queued and already imported delivery work has reached a terminal state.
 
-Deploy the activity-kind cache migration and finish rolling out Web readers
-and writers that support `name` before releasing a client that sends it.
+Deploy the activity-kind cache migrations and finish rolling out Web readers
+and writers that support `name` before releasing a client that sends it. The
+ride and hike migration only widens the kind check, so it runs before the Web
+build that can write them.
 Keep compatible readers, writers and exporters available after the first
 named save. In staging, enable `MURPH_HEALTH_ACTIVITY_DECISIONS` and check
 the route and timer thresholds with synthetic names. The switch controls
