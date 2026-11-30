@@ -182,8 +182,8 @@ describe("quiet member device sync", () => {
     expect(quiet.store.withHealthDataAdmissionLock).toHaveBeenCalledWith(
       "member_quiet", "dsc_quiet", expect.any(Function), expect.objectContaining({ memberRowLockTimeoutMs: expect.any(Number) }),
     );
-    // The quiet check runs before the lock and again inside it.
-    expect(quiet.prisma.hostedMember.findUnique).toHaveBeenCalledTimes(2);
+    // Select the cadence before the lock and recheck its exact inactivity threshold inside.
+    expect(quiet.prisma.hostedMember.findUnique).toHaveBeenCalledTimes(3);
     expect(quiet.prisma.deviceConnection.updateMany).toHaveBeenCalledWith({
       data: { nextReconcileAt: new Date("2026-11-17T15:30:00.000Z") },
       where: {
@@ -191,6 +191,37 @@ describe("quiet member device sync", () => {
         status: "active", updatedAt: UPDATED_AT, userId: "member_quiet",
       },
     });
+
+    const between = () => quietPrisma({ member: { ...QUIET_MEMBER, runtimeLastInteractionAt: RECENT } });
+    const morning = new Date("2026-11-17T08:00:00Z");
+    const morningDue = "2026-11-17T07:58:00.000Z";
+    const morningInputs = {
+      connection: { ...connection, nextReconcileAt: morningDue },
+      record: record({ nextReconcileAt: new Date(morningDue) }),
+      now: morning,
+    };
+    expect(await resolveHostedDeviceSyncQuietDirtyReleaseAt({
+      connectedAt: CONNECTED_AT, memberId: connection.userId, now: morning, prisma: asClient(between()),
+    })).toBeNull();
+    const periodic = await run({ ...morningInputs, prisma: between() });
+    expect(periodic.postponed).toBe(true);
+    expect(periodic.prisma.deviceConnection.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: { nextReconcileAt: new Date("2026-11-17T09:30:00Z") },
+    }));
+    expect((await run({ ...morningInputs, prisma: between(), now: new Date("2026-11-17T09:40:00Z") })).postponed).toBe(false);
+    expect((await run({ ...morningInputs, prisma: between(), now: NOW })).postponed).toBe(false);
+    expect((await run({
+      connection: { ...connection, nextReconcileAt: "2026-11-17T09:45:00.000Z" },
+      record: record({ nextReconcileAt: new Date("2026-11-17T09:45:00Z") }),
+      prisma: between(),
+    })).postponed).toBe(false);
+    const returned = between();
+    returned.hostedMember.findUnique.mockResolvedValueOnce({ ...QUIET_MEMBER, runtimeLastInteractionAt: RECENT })
+      .mockResolvedValueOnce({ ...QUIET_MEMBER, runtimeLastInteractionAt: RECENT })
+      .mockResolvedValue({ ...QUIET_MEMBER, companionLastForegroundAt: morning });
+    expect((await run({ ...morningInputs, prisma: returned })).postponed).toBe(false);
+    expect(returned.deviceConnection.updateMany).not.toHaveBeenCalled();
+    expect((await run({ prisma: quietPrisma({ member: { ...QUIET_MEMBER, createdAt: RECENT } }) })).postponed).toBe(false);
 
     expect((await run({ prisma: quietPrisma({ updatedCount: 0 }) })).postponed).toBe(false);
     const active = await run({ prisma: quietPrisma({ mailboxEngagement: true }) });
