@@ -3,6 +3,7 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { clinicalDocumentAttachmentsSchema } from "./attachments.ts";
 export * from "./attachments.ts";
 export * from "./document-eligibility.ts";
+export * from "./document-text-window.ts";
 export * from "./enrichment.ts";
 export * from "./enrichment-date.ts";
 import { createHash } from "node:crypto";

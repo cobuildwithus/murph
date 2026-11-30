@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { stageMealPhotoDeletion } from "./meal-photo-files.ts";
 import type { EventRecord } from "@murphai/contracts";
@@ -20,8 +21,11 @@ import { VaultError } from "../../errors.ts";
 import { startEventOwnerOperation, withEventOwnerScanTiming } from "../../event-owner-timing.ts";
 import {
   listEventLedgerShardPaths,
+  listEventLedgerShardSources,
   readEventLedgerShardRecords,
+  type EventLedgerShardSource,
 } from "../../event-ledger-storage.ts";
+import { resolveVaultPath } from "../../path-safety.ts";
 import {
   buildEventSpineEnvelope,
   buildEventSpineLifecycle,
@@ -375,8 +379,12 @@ function externalRefMatches(record: { externalRef?: unknown }, input: FindEventB
   return externalRef.system === input.system &&
     externalRef.resourceType === input.resourceType &&
     externalRef.resourceId === input.resourceId &&
-    (input.version === undefined || externalRef.version === input.version) &&
-    (input.facet === undefined || (input.facet === null ? externalRef.facet === undefined : externalRef.facet === input.facet));
+    revisionMatches(externalRef, input);
+}
+
+function revisionMatches(revision: { version?: unknown; facet?: unknown }, input: FindEventByExternalRefInput): boolean {
+  return (input.version === undefined || revision.version === input.version) &&
+    (input.facet === undefined || (input.facet === null ? revision.facet === undefined : revision.facet === input.facet));
 }
 
 export async function findEventByExternalRef(
@@ -385,38 +393,110 @@ export async function findEventByExternalRef(
   return (await findEventsByExternalRefs({ vaultRoot: input.vaultRoot, refs: [input] }))[0] ?? null;
 }
 
-/** Resolve a bounded caller batch with two ledger scans, rather than two per identity. */
+const externalIdentityKey = (ref: unknown): string => {
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return "";
+  const value = ref as Record<string, unknown>;
+  return JSON.stringify([value.system, value.resourceType, value.resourceId]);
+};
+
+/**
+ * One ledger shard's event ids, and the revisions under each external
+ * identity, as the shard's file stood when it was read. A lookup reads a shard
+ * again only once its file has changed, so repeated lookups between writes do
+ * not parse the whole ledger. Any write changes the file's change time, and a
+ * replaced file has a new inode. A revision without an event id keeps its row,
+ * so a lookup it matches still fails validation.
+ */
+type IdentityRevision = { id?: string; row?: JsonObject; version: unknown; facet: unknown };
+type ShardIdentityIndex = { stamp: string; size: number; ids: ReadonlySet<string>; byIdentity: ReadonlyMap<string, readonly IdentityRevision[]> };
+const shardIdentityIndexes = new Map<string, ShardIdentityIndex>();
+// Bounds what indexes retain; past it, older indexes are dropped and read again.
+const MAX_INDEXED_ROWS = 250_000;
+let indexedRows = 0;
+
+async function readShardIdentityIndex(vaultRoot: string, source: EventLedgerShardSource): Promise<ShardIdentityIndex> {
+  const absolutePath = resolveVaultPath(vaultRoot, source.sourcePath).absolutePath;
+  // Stamp before the read: a write in between only makes the next lookup read
+  // again. Only a regular file is kept, so the reader checks anything else.
+  const stats = await lstat(absolutePath, { bigint: true }).catch(() => null);
+  const stamp = stats?.isFile() ? `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}` : null;
+  const cached = shardIdentityIndexes.get(absolutePath);
+  if (stamp && cached?.stamp === stamp) return cached;
+  const ids = new Set<string>();
+  const byIdentity = new Map<string, IdentityRevision[]>();
+  let size = 0;
+  for (const row of await readEventLedgerShardRecords({ vaultRoot, relativePath: source.logicalPath })) {
+    const id = typeof row.id === "string" ? row.id : undefined;
+    if (id) ids.add(id);
+    const identity = externalIdentityKey(row.externalRef);
+    if (!identity) continue;
+    const { version, facet } = row.externalRef as JsonObject;
+    const revision = { ...(id ? { id } : { row: row as JsonObject }), version, facet };
+    const bucket = byIdentity.get(identity);
+    if (bucket) bucket.push(revision);
+    else byIdentity.set(identity, [revision]);
+    size++;
+  }
+  const index = { stamp: stamp ?? "", size: size + ids.size, ids, byIdentity };
+  if (cached) {
+    shardIdentityIndexes.delete(absolutePath);
+    indexedRows -= cached.size;
+  }
+  if (stamp && index.size <= MAX_INDEXED_ROWS) {
+    if (indexedRows + index.size > MAX_INDEXED_ROWS) {
+      shardIdentityIndexes.clear();
+      indexedRows = 0;
+    }
+    shardIdentityIndexes.set(absolutePath, index);
+    indexedRows += index.size;
+  }
+  return index;
+}
+
+/** The events with a revision matching one of the requests, as a full scan would choose them. */
+async function externalRefCandidates(vaultRoot: string, requests: ReadonlyMap<string, readonly FindEventByExternalRefInput[]>): Promise<Set<string>> {
+  const candidateIds = new Set<string>();
+  for (const source of await listEventLedgerShardSources(vaultRoot)) {
+    const index = await readShardIdentityIndex(vaultRoot, source);
+    for (const [identity, bucket] of requests) {
+      for (const revision of index.byIdentity.get(identity) ?? []) {
+        if (!bucket.some((request) => revisionMatches(revision, request))) continue;
+        candidateIds.add(revision.id ?? validateStoredEventRecord(revision.row!).id);
+      }
+    }
+  }
+  return candidateIds;
+}
+
+/**
+ * Resolve a bounded caller batch. Candidates are the events with a revision
+ * matching a request; the latest revision of each, read only from the shards
+ * that hold it, must still match.
+ */
 export async function findEventsByExternalRefs(input: {
   vaultRoot: string;
   refs: readonly Omit<FindEventByExternalRefInput, "vaultRoot">[];
 }): Promise<Array<EventRecord | null>> {
   if (input.refs.length === 0) return [];
-  const key = (ref: unknown): string => {
-    if (!ref || typeof ref !== "object" || Array.isArray(ref)) return "";
-    const value = ref as Record<string, unknown>;
-    return JSON.stringify([value.system, value.resourceType, value.resourceId]);
-  };
   const requests = new Map<string, FindEventByExternalRefInput[]>();
   for (const ref of input.refs) {
     const request = { ...ref, vaultRoot: input.vaultRoot };
-    const bucket = requests.get(key(ref)) ?? [];
+    const bucket = requests.get(externalIdentityKey(ref)) ?? [];
     bucket.push(request);
-    requests.set(key(ref), bucket);
+    requests.set(externalIdentityKey(ref), bucket);
   }
-  const relativePaths = await listEventLedgerShardPaths(input.vaultRoot);
-  const candidateIds = new Set<string>();
-  for (const relativePath of relativePaths) {
-    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath })) {
-      const candidates = requests.get(key(rawRecord.externalRef)) ?? [];
-      if (candidates.some((request) => externalRefMatches(rawRecord, request))) {
-        candidateIds.add(validateStoredEventRecord(rawRecord as JsonObject).id);
-      }
-    }
-  }
+  const candidateIds = await externalRefCandidates(input.vaultRoot, requests);
   if (candidateIds.size === 0) return input.refs.map(() => null);
+  const candidates = [...candidateIds];
+  // Each id is one pass over an archive's text, so a large batch parses it instead.
+  const containing = candidates.length <= 64 ? candidates : undefined;
   const latestByCandidateId = new Map<string, MatchedEventRecord>();
-  for (const relativePath of relativePaths) {
-    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath })) {
+  for (const source of await listEventLedgerShardSources(input.vaultRoot)) {
+    // Listed and stamped again, so a shard written since the candidates were found is read.
+    const index = await readShardIdentityIndex(input.vaultRoot, source);
+    if (!candidates.some((id) => index.ids.has(id))) continue;
+    const relativePath = source.logicalPath;
+    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot: input.vaultRoot, relativePath, ...(containing ? { containing } : {}) })) {
       if (typeof rawRecord.id !== "string" || !candidateIds.has(rawRecord.id)) continue;
       const entry = { relativePath, record: validateStoredEventRecord(rawRecord as JsonObject) };
       const latest = latestByCandidateId.get(entry.record.id);
@@ -427,12 +507,12 @@ export async function findEventsByExternalRefs(input: {
   for (const entry of latestByCandidateId.values()) {
     const ref = entry.record.externalRef;
     if (!ref) continue;
-    const bucket = latestByIdentity.get(key(ref)) ?? [];
+    const bucket = latestByIdentity.get(externalIdentityKey(ref)) ?? [];
     bucket.push(entry);
-    latestByIdentity.set(key(ref), bucket);
+    latestByIdentity.set(externalIdentityKey(ref), bucket);
   }
   return input.refs.map((ref) => {
-    const matching = (latestByIdentity.get(key(ref)) ?? []).filter((entry) =>
+    const matching = (latestByIdentity.get(externalIdentityKey(ref)) ?? []).filter((entry) =>
       externalRefMatches(entry.record, { ...ref, vaultRoot: input.vaultRoot }));
     const live = matching.filter((entry) => !isDeletedEventSpineRecord(entry.record));
     const latest = selectLatestEventSpineEntry(live.length > 0 ? live : matching);

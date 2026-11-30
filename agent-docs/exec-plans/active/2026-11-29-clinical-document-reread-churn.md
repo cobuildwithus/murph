@@ -314,3 +314,108 @@ Suites:
 - vault-usecases: the clinical suites pass. The one other failure, `experiment-progress-metric-projection`, also fails on origin/main.
 - importers: all tests pass.
 - assistant-runtime: the clinical, checkpoint, workspace-runner, system-recording, system-mailbox, entrypoint and wake suites pass.
+
+## Part 4: fast unchanged-source checks, and text windows cached by their text
+
+### What the first live sync showed
+
+A sync of the member's connection on 2026-11-30, after Parts 1 to 3 shipped (counts only):
+
+| | Previous sync | First sync after the fix |
+|---|---|---|
+| Records superseded | 118 | 2 |
+| Facts retracted | 1,121 | 60 |
+| Extraction calls | 39 | 13 |
+
+Two problems remained:
+- **Extraction started 43 minutes after retrieval.** Every job checks each kept document page and structured source against canonical facts: about 150 pages and 480 sources per sync, at roughly 0.46 s each. A check writes nothing, so it does not count as enrichment work. The idle checkpoint therefore ended each invocation about a minute in, and the next wake came 7 to 13 minutes later. The planner crossed the same sources before it reached the two changed summaries.
+- **13 calls for two summaries.** The two summaries the provider changes at every read are long: one is read in 3 windows and the other in 10. A compared field changes in each, so they re-derive, and every window was read again. Their extracted text did not change: the member's 11-25 and 11-29 copies of all 13 summaries, these two included, have identical extracted text.
+
+### Where the time went
+
+Measured on a local copy of the member's vault, with an 11-29 job reset to its start:
+- A cached document page: 20 ms.
+- A structured source: 560 ms. All of that is attestation. Its parent lookup, `findEventsByExternalRefs`, makes two full passes over the event ledger. Each pass decompresses every archived month and parses every row: 57 shards, 28 MB.
+
+### Changes
+
+- **External-ref lookups read only what changed.**
+  - Core keeps one small index per ledger shard: its event ids, and the version and facet of each revision under each external identity.
+  - Each index is keyed by the shard file's device, inode, size, and modification and change times. Only a regular file's index is kept, and the indexes hold at most 250,000 entries in all.
+  - A lookup takes its candidates from the indexes, chosen exactly as the full scan chose them: events with a revision matching the request. A matching row with no event id is validated, and throws, as before.
+  - It then lists and stamps the shards again and reads only those holding a candidate, so a shard written in between is read. An archive is parsed only for candidate rows.
+  - On the vault copy, attestation fell from 560 ms to 34 ms per source, and a 100-source job from 57 s to 3.2 s, with the same counts.
+- **Text windows are cached by their text.**
+  - A text document read in more than one window gives the model only the window's text, with no shell, so the model cannot read the file. Equal window text is therefore an equal extraction.
+  - Such a window has two keys: its download's bytes, as before, then a key it shares with other copies. The shared key hashes the window's text, and whether it is the last window of a file with embedded media, since that window carries the media warning.
+  - The lookup reads the bytes key first, so a page's own reading always wins. For a kept summary, that key is still the earlier copy's hash.
+  - A window found under the shared key is saved under this copy's bytes too, and takes this copy's page count. The shared key keeps the first reading saved under it.
+  - Single-window text documents, PDFs and images can let the model read the file, so they stay keyed by bytes. So does text over the 600,000-byte limit, which the extractor holds.
+  - One shared function cuts the windows for both the extractor and the cache, and one shared check finds embedded media. The window text comes from the integrity-checked bytes the stored-document read returned.
+
+### Rejected: skipping kept sources
+
+Leaving kept documents and structured sources out of later jobs would remove the walk entirely, but it drops two guarantees from Part 3:
+- A kept page whose fact matched another source's fact writes nothing. If that other source later drops the fact, for example a summary that lists only recent results, only a re-check of the kept page brings it back.
+- A page held after three provider failures has no other retry.
+
+Because the check itself is now cheap, it stays.
+
+### Rejected: content-aligned windows
+
+Content-defined boundaries would stop an insertion from shifting every later window. They were measured on the 12 summaries whose text changed between the member's 09-17 and 11-25 copies:
+- Fixed windows reuse 9 of 36 windows, so 27 calls.
+- The best content-aligned setting of a similar size needs 25 calls. A second setting needs 28.
+- Smaller aligned windows reuse more windows but need more calls: 28 and 51. Each call also carries a fixed prompt of about 7k tokens.
+
+The real edits were spread through each summary. Saving 2 calls over a two-month gap does not justify moving every window boundary, and that move would also orphan every cached window.
+
+### Not changed
+
+- A cursor step still does not count as enrichment work for the idle checkpoint, and a successor wake can come minutes later. With each step now about 30 ms, a sync's walk takes about 20 s and fits in one invocation.
+- Windows read before this deploy are cached under their download's bytes. A provider's next copy has new bytes, so the first sync after the deploy reads such a summary's windows once more, under their text. After that, its unchanged windows are free. Avoiding that one read would mean handing the superseded download to the job and comparing its windows. A single read does not justify that code.
+
+### Review of Part 4
+
+A Codex bug hunt on the diff returned nine findings:
+
+| Finding | Outcome |
+|---|---|
+| The shared key was read before the bytes key, so another copy's reading could replace a page's own | Accepted. The bytes key is read first, and a shared reading is saved under the copy's bytes. A new copy with no reading of its own is read afresh at HEAD, so reusing a reading of the same text is no worse. |
+| A reused last window could lose the embedded-media warning | Accepted. The media warning is part of the shared key. |
+| A cache hit skipped the 600,000-byte text limit | Accepted. Over-limit text has only its bytes key. |
+| The second phase used indexes from the first, so a shard written in between could be skipped | Accepted. The second phase lists and stamps the shards again. Across both phases this matches HEAD, whose two full passes were also unlocked. |
+| A row with no event id became a miss, and a malformed row of another facet could throw | Accepted. Candidates match version and facet as the full scan did, and an id-less matching row is validated. A test pins both cases, and it passes against HEAD too. |
+| The shared key omits the vault's timezone | Rejected. The cache is per vault, and the bytes key omits the timezone too. A timezone change affects both keys the same way. |
+| Only the shared key was written, so a rollback would read every window again | Accepted. Every save writes the bytes key too. |
+| The index had no memory bound | Accepted. It holds at most 250,000 entries. |
+| A warm cache skipped the on-disk path guard | Rejected. Attestation reads the stored document through `resolveVaultPathOnDisk` and checks its hash before any cache read. The window text now comes from those same bytes, not a second read of the path. |
+
+### Verification (Part 4)
+
+`packages/core/test/event-external-ref-lookup.test.ts`:
+- An event first written after an earlier lookup is found.
+- A malformed matching row fails only the lookups it matches.
+- A batch matches identity, version and facet against the latest revision only.
+- A month archived after a lookup read it plain is still found.
+- A repeated lookup reads one shard, and a lookup with no candidate reads none.
+
+`clinical-document-reread.test.ts`:
+- A long summary whose copy changed only an entry value re-reads no window, its facts re-derive from the cache, and the copy keeps the windows under its own bytes.
+- A same-length edit re-reads only its window.
+- Windows cached only under the download's bytes are still found.
+- A copy's own reading wins over another copy's reading of the same text.
+- A copy that adds embedded media re-reads only its last window.
+- Text over the limit shares no window.
+
+The new core tests pass against HEAD except the read-count test. Each change was disabled in turn, and its tests failed:
+- an index that never re-reads a changed shard: 1 test
+- the original full scans: the read-count test
+- text keys: 3 tests
+- the shared key read before the bytes key: 3 tests
+- no media state in the shared key: 1 test
+- no text limit on the shared key: 1 test
+- no copy of a shared reading under the copy's bytes: 1 test
+- saves under the shared key only: 1 test
+
+Suites: core (71 files, 1,186 tests), clinical-records (96), the vault-usecases clinical suites (199) and the assistant-runtime clinical suites (175) all pass. The complexity guard passes.

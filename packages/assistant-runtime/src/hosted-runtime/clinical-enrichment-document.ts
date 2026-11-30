@@ -2,12 +2,12 @@ import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { CLINICAL_DOCUMENT_MAX_BYTES } from "@murphai/clinical-records";
+import { CLINICAL_DOCUMENT_MAX_BYTES, CLINICAL_TEXT_DOCUMENT_MAX_BYTES, clinicalDocumentTextWindow, hasClinicalEmbeddedMedia, isClinicalTextMediaType } from "@murphai/clinical-records";
 import { withCanonicalWriteLock } from "@murphai/core";
 import { runCommand } from "@murphai/parsers";
 import { readClinicalDocumentSourceText } from "@murphai/vault-usecases/clinical-records";
 
-const MAX_TEXT_BYTES = 600_000;
+const MAX_TEXT_BYTES = CLINICAL_TEXT_DOCUMENT_MAX_BYTES;
 const MAX_RENDER_BYTES = 16 * 1024 * 1024;
 const MAX_RENDER_DIMENSION = 2_000;
 const MAX_SOURCE_IMAGE_DIMENSION = 8_192;
@@ -51,11 +51,6 @@ type PreparedDocumentPage = Pick<PreparedClinicalEnrichmentDocument,
 
 type ImageMediaType = "image/png" | "image/jpeg";
 
-function isTextMediaType(mediaType: string): boolean {
-  return ["text/plain", "text/html", "application/xhtml+xml", "application/xml", "text/xml", "application/rtf", "text/rtf", "application/x-rtf"].includes(mediaType)
-    || mediaType.endsWith("+xml");
-}
-
 export async function prepareClinicalEnrichmentDocument(
   input: DocumentPreparationInput,
 ): Promise<PreparedClinicalEnrichmentDocument> {
@@ -64,7 +59,7 @@ export async function prepareClinicalEnrichmentDocument(
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_PAGE_INVALID");
   }
   const mediaType = input.mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  const isText = isTextMediaType(mediaType);
+  const isText = isClinicalTextMediaType(mediaType);
   if (!isText && mediaType !== "application/pdf" && mediaType !== "image/png" && mediaType !== "image/jpeg") {
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_UNSUPPORTED");
   }
@@ -100,15 +95,11 @@ async function prepareTextDocument(input: DocumentPreparationInput, bytes: Buffe
     throw new ClinicalEnrichmentDocumentError("CLINICAL_ENRICHMENT_DOCUMENT_LIMIT");
   }
   // Bound each model assignment rather than dropping the tail of a long chart.
-  // Overlap retains statements crossing a window; canonical fact keys dedupe it.
-  const characters = Array.from(extractedText);
-  const windowSize = 12_000;
-  const stride = 11_000;
-  const totalPages = Math.max(1, Math.ceil((characters.length - windowSize) / stride) + 1);
+  const window = clinicalDocumentTextWindow(extractedText, input.page);
+  const { totalPages } = window;
   assertRequestedPage(input.page, totalPages);
-  const start = (input.page - 1) * stride;
-  const hasEmbeddedMedia = /\\(?:pict|object)\b/u.test(bytes.toString("latin1")) || /<(?:img|svg|object)\b/iu.test(bytes.toString("utf8"));
-  return { totalPages, extractedText: characters.slice(start, start + windowSize).join(""),
+  const hasEmbeddedMedia = hasClinicalEmbeddedMedia(bytes);
+  return { totalPages, extractedText: window.text,
     ...(totalPages > 1 ? { textWindow: { index: input.page, total: totalPages } } : {}),
     ...(hasEmbeddedMedia && input.page === totalPages ? { coverageWarning: "Embedded document media has not been visually reviewed." } : {}),
     renderedPages: [], scratchRoots: [], async cleanup() {} };
