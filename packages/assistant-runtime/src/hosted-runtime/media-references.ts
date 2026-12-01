@@ -705,6 +705,19 @@ async function collectHostedMediaEventInventory(
 
   // The canonical write lock holds the ledger stable. A correction in another
   // shard can remove a reference, so resolve every revision of each candidate.
+  return {
+    durableRawInboxRefs,
+    latestEvents: await readLatestHostedMediaEvents(vaultRoot, shardPaths, mediaEventIds, singleShard, signal),
+  };
+}
+
+async function readLatestHostedMediaEvents(
+  vaultRoot: string,
+  shardPaths: readonly string[],
+  mediaEventIds: ReadonlySet<string>,
+  singleShard: Awaited<ReturnType<typeof readEventLedgerShardRecords>> | null,
+  signal: AbortSignal | null | undefined,
+): Promise<EventRecord[]> {
   const latestEvents = new Map<string, { record: EventRecord; relativePath: string }>();
   for (const relativePath of shardPaths) {
     assertHostedMediaReferenceLive(signal);
@@ -722,10 +735,7 @@ async function collectHostedMediaEventInventory(
       }
     }
   }
-  return {
-    durableRawInboxRefs,
-    latestEvents: [...latestEvents.values()].map(entry => entry.record),
-  };
+  return [...latestEvents.values()].map(entry => entry.record);
 }
 
 async function listInboxCaptureRecords(
