@@ -191,13 +191,13 @@ testHostedCliTimingE2e("shared CLI timing: built entry uses hosted permissions a
     await writeFile(path.join(codexHome, "config.toml"), config, { mode: 0o600 });
     let resumeSessionId: string | undefined;
     for (const route of [
-      { args: ["goal", "list"], command: "goal list", query: false },
-      { args: ["family", "list"], command: "family list", query: false },
-      { args: ["wearables", "latest", "--date", "2026-09-04"], command: "wearables latest", query: true },
+      { args: ["goal", "list"], command: "goal list", full: false, query: false },
+      { args: ["family", "list"], command: "family list", full: true, query: false },
+      { args: ["wearables", "latest", "--date", "2026-09-04"], command: "wearables latest", full: false, query: true },
     ]) {
       command = buildCliTimingParityCommand([
         cliBin, ...route.args, "--vault", vaultRoot, "--format", "json",
-      ], bundled);
+      ], bundled, route.full);
       const priorSessionId = resumeSessionId;
       const stages: string[] = [];
       const requestStart = requests.length;
@@ -262,7 +262,7 @@ function quoteCliTimingShellLiteral(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function buildCliTimingParityCommand(argv: readonly string[], bundled = false): string {
+function buildCliTimingParityCommand(argv: readonly string[], bundled = false, full = false): string {
   // Fixture launcher only: run the ACTUAL built entry under the SAME
   // hosted shell/profile. Packaging happens before the gate, not by copying a
   // source checkout into it. No source loader or extra runtime roots.
@@ -272,7 +272,10 @@ function buildCliTimingParityCommand(argv: readonly string[], bundled = false): 
   const fixture = `
     const { spawnSync } = require("node:child_process");
     if (!process.env.MURPH_CLI_TIMING_ENDPOINT) throw Error("Missing diagnostic admission");
-    const baselineEnv = { ...process.env };
+    const enabledEnv = ${full}
+      ? { ...process.env, COMP_LINE: "vault-cli family " }
+      : { ...process.env };
+    const baselineEnv = { ...enabledEnv };
     delete baselineEnv.MURPH_CLI_TIMING_ENDPOINT;
     function run(env, argv = process.argv.slice(1)) {
       const child = spawnSync(process.execPath, argv, {
@@ -283,7 +286,7 @@ function buildCliTimingParityCommand(argv: readonly string[], bundled = false): 
         stdout: child.stdout?.toString("base64") ?? null,
         stderr: child.stderr?.toString("base64") ?? null };
     }
-    const proof = { baseline: run(baselineEnv), enabled: run(process.env) };
+    const proof = { baseline: run(baselineEnv), enabled: run(enabledEnv) };
     if (${bundled}) {
       const path = require("node:path");
       const argv = process.argv.slice(1);

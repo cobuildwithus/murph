@@ -6,6 +6,8 @@ import { afterEach, test, vi } from 'vitest'
 const forbiddenStartupModules = [
   '../src/vault-cli-command-manifest.js',
   '@murphai/core',
+  '@murphai/query',
+  '@murphai/vault-usecases',
 ] as const
 
 // Modules installed on every scoped invocation by `cli-entry.ts`, plus the
@@ -82,10 +84,21 @@ test('scoped command registration stays off the manifest and wizard surfaces', a
 
   for (const root of [
     'allergy',
+    'blood-test',
     'condition',
+    'document',
+    'family',
+    'genetics',
     'goal',
+    'immunization',
     'list',
     'meal',
+    'memory',
+    'profile',
+    'provider',
+    'recipe',
+    'samples',
+    'scheduled-log',
     'wearables',
   ] as const) {
     await registerScopedVaultCliCommand({

@@ -29,10 +29,8 @@ import {
   MAX_HOSTED_DATA_API_LABEL_BATCH_QUERY_LENGTH,
   MAX_HOSTED_DATA_API_LABEL_LIMIT,
 } from '../hosted-data-api-labels.js'
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
+import type { VaultServices } from '@murphai/vault-usecases'
 import { dailyFoodTimeSchema } from '@murphai/vault-usecases/records'
 import { createRegistryDocEntityGroup } from './entity-command-groups.js'
 import {

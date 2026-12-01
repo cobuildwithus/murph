@@ -102,7 +102,8 @@ test('real scoped and full routes automatically report lifecycle phases with byt
   const root = await vault()
   for (const [command, kind] of [['goal', 'scoped'], ['family', 'full']] as const) {
     const argv = [command, 'list', '--vault', root, '--format', 'json']
-    assert.equal(planVaultCliInvocation(argv).plan.kind, kind)
+    if (kind === 'full') vi.stubEnv('COMP_LINE', 'vault-cli family ')
+    assert.equal(planVaultCliInvocation(argv, { env: process.env }).plan.kind, kind)
     const baseline = await invoke(argv)
     const { result, timing } = await collect(() => invoke(argv))
     assert.deepEqual(result, baseline)

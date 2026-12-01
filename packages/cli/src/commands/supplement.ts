@@ -4,7 +4,7 @@ import { requestIdFromOptions, withBaseOptions } from "@murphai/operator-config/
 import {
   healthListResultSchema,
   healthShowResultSchema,
-} from "@murphai/vault-usecases"
+} from "@murphai/vault-usecases/health-cli-descriptors"
 import { commonListLimitOptionSchema } from "./command-factory-primitives.js"
 import {
   localDateSchema,

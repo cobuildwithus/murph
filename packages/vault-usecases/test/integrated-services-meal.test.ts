@@ -6,6 +6,7 @@ import { importWithMocks } from "./mock-import.ts";
 
 afterEach(() => {
   vi.doUnmock("../src/usecases/runtime.ts");
+  vi.doUnmock("@murphai/query");
   vi.restoreAllMocks();
 });
 
@@ -43,6 +44,7 @@ test("integrated core addMeal forwards structured meal fields to core", async ()
   const integratedServicesModule = await importWithMocks<
     typeof import("../src/usecases/integrated-services.ts")
   >("../src/usecases/integrated-services.ts", {
+    "@murphai/query": () => { throw new Error("A meal write must not load the query barrel."); },
     "../src/usecases/runtime.ts": () => ({
       createUnwiredMethod: vi.fn(),
       loadCoreRuntime,

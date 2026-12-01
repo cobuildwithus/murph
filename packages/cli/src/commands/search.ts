@@ -12,7 +12,7 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   normalizeRepeatableEnumFlagOption,
   normalizeRepeatableFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/option-utils'
 import { assertOrderedDateRange } from './command-factory-primitives.js'
 
 const recordTypeValues = ALL_QUERY_ENTITY_FAMILIES

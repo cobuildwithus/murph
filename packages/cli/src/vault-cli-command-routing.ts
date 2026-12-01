@@ -20,6 +20,7 @@ const cliOnlyScopedRegistrars = {
   profile: async () => (await import('./commands/profile.js')).registerProfileCommands,
   query: async () => (await import('./commands/search.js')).registerSearchCommands,
   route: async () => (await import('./commands/route.js')).registerRouteCommands,
+  'scheduled-log': async () => (await import('./commands/scheduled-log.js')).registerScheduledLogCommands,
   search: async () => (await import('./commands/search.js')).registerSearchCommands,
   'social-history': async () => (await import('./commands/clinical-imports.js')).registerSocialHistoryCommands,
   timeline: async () => (await import('./commands/search.js')).registerSearchCommands,
@@ -35,20 +36,29 @@ function isCliOnlyScopedRoot(root: KnownLazyRootCommand): root is CliOnlyScopedR
 // Roots whose commands need the CLI instance and the integrated vault services.
 const vaultServiceScopedRegistrars = {
   allergy: async () => (await import('./commands/health-allergy-save.js')).registerAllergyCommands,
+  audit: async () => (await import('./commands/audit.js')).registerAuditCommands,
   'blood-test': async () => (await import('./commands/health-blood-test-save.js')).registerBloodTestCommands,
   capture: async () => (await import('./commands/capture.js')).registerCaptureCommands,
   condition: async () => (await import('./commands/health-condition-save.js')).registerConditionCommands,
   'diagnostic-test': async () => (await import('./commands/clinical-imports.js')).registerDiagnosticTestCommands,
   event: async () => (await import('./commands/event.js')).registerEventCommands,
+  export: async () => (await import('./commands/export.js')).registerExportCommands,
+  family: async () => (await import('./commands/health-family-save.js')).registerFamilyCommands,
   food: async () => (await import('./commands/food.js')).registerFoodCommands,
+  genetics: async () => (await import('./commands/health-genetics-save.js')).registerGeneticsCommands,
   goal: async () => (await import('./commands/health-goal-save.js')).registerGoalCommands,
   immunization: async () => (await import('./commands/health-immunization-save.js')).registerImmunizationCommands,
+  intake: async () => (await import('./commands/intake.js')).registerIntakeCommands,
+  intervention: async () => (await import('./commands/intervention.js')).registerInterventionCommands,
   journal: async () => (await import('./commands/journal.js')).registerJournalCommands,
   list: async () => (await import('./commands/read.js')).registerReadCommands,
   meal: async () => (await import('./commands/meal.js')).registerMealCommands,
   medication: async () => (await import('./commands/medication.js')).registerMedicationCommands,
   protocol: async () => (await import('./commands/protocol.js')).registerProtocolCommands,
+  provider: async () => (await import('./commands/provider.js')).registerProviderCommands,
+  recipe: async () => (await import('./commands/recipe.js')).registerRecipeCommands,
   regimen: async () => (await import('./commands/protocol.js')).registerProtocolCommands,
+  samples: async () => (await import('./commands/samples.js')).registerSamplesCommands,
   show: async () => (await import('./commands/read.js')).registerReadCommands,
   supplement: async () => (await import('./commands/supplement.js')).registerSupplementCommands,
   wearables: async () => (await import('./commands/wearables.js')).registerWearablesCommands,
@@ -107,6 +117,19 @@ export async function registerScopedVaultCliCommand(input: {
         import('./device-services.js'),
       ])
       registerDeviceCommands(input.cli, createIntegratedDeviceSyncServices())
+      return
+    }
+    case 'document': {
+      const [{ registerDocumentCommands }, services] = await Promise.all([
+        import('./commands/document.js'),
+        createScopedVaultServices(),
+      ])
+      registerDocumentCommands(input.cli, services, {
+        async preserveDocumentAttachment(attachment) {
+          const { createDefaultInboxServices } = await import('./vault-cli-inbox-services.js')
+          return createDefaultInboxServices().preserveDocumentAttachment(attachment)
+        },
+      })
       return
     }
     case 'experiment': {

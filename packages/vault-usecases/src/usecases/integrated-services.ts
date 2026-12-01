@@ -5,7 +5,6 @@ import {
 } from "@murphai/contracts"
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors"
 import { ALL_QUERY_ENTITY_FAMILIES } from "@murphai/query/entity-families"
-import { readMemoryDocument as readMemoryDocumentSnapshot } from "@murphai/query"
 
 import type {
   ListFilters,
@@ -83,41 +82,6 @@ import {
   upsertRecipeRecordFromInput,
 } from "./recipe.js"
 
-import {
-  applyExperimentOnboardingRecord,
-  analyzeExperimentOutcomeRecord,
-  appendJournalText,
-  attachExperimentSessionRecord,
-  checkpointExperimentRecord,
-  checkpointExperimentRecordFromInput,
-  detachExperimentSessionRecord,
-  logExperimentContextRecord,
-  logExperimentContextRecordFromInput,
-  logExperimentSessionRecord,
-  logExperimentSessionRecordFromInput,
-  listExperimentLifecycleFrontmatterRecords,
-  listExperimentRecords,
-  listJournalRecords,
-  planExperimentRecord,
-  showExperimentFollowupDue,
-  showExperimentProgress,
-  showExperimentProgressCard,
-  showExperimentRecord,
-  showJournalRecord,
-  showVaultStats as showVaultStatsUseCase,
-  showVaultSummary as showVaultSummaryUseCase,
-  startExperimentFromPlanRecord,
-  stopExperimentRecord,
-  updateExperimentRecord,
-  updateVaultSummary,
-  writeExperimentOutcomeRecord,
-  createExperimentRecord,
-  ensureJournalRecord,
-  linkJournalEventIds,
-  linkJournalStreams,
-  unlinkJournalEventIds,
-  unlinkJournalStreams,
-} from "./experiment-journal-vault.js"
 import { addCaptureRecord } from "./capture.js"
 import {
   toAssessmentProjectVaultCliError,
@@ -127,13 +91,10 @@ import {
   toVaultInitializationCliError,
   toVaultMetadataCliError,
 } from "./vault-usecase-helpers.js"
-import {
-  compactWearableDaySummary,
-  compactWearableDriftSummary,
-  compactWearableLatestSummary,
-  compactWearableList,
-  compactWearableMetricSummary,
-} from "./wearable-command-output.js"
+
+function loadExperimentJournalVault() {
+  return import("./experiment-journal-vault.js")
+}
 
 function genericShowFamily(id: string): QueryEntityFamily | null {
   const entityKind = inferEntityKind(id)
@@ -397,35 +358,42 @@ function createIntegratedCoreServices(
       startedOn?: string
       status?: ExperimentStatus
     }) {
+      const { createExperimentRecord } = await loadExperimentJournalVault()
       return createExperimentRecord(input)
     },
     async planExperiment(input: CommandContext & {
       inputFile?: string
       payload?: JsonObject
     }) {
+      const { planExperimentRecord } = await loadExperimentJournalVault()
       return planExperimentRecord(input)
     },
     async startExperiment(input: CommandContext & {
       inputFile?: string
       payload?: JsonObject
     }) {
+      const { startExperimentFromPlanRecord } = await loadExperimentJournalVault()
       return startExperimentFromPlanRecord(input)
     },
     async updateExperiment(input) {
+      const { updateExperimentRecord } = await loadExperimentJournalVault()
       return updateExperimentRecord({
         ...input,
         tags: input.tags === undefined ? undefined : [...input.tags],
       })
     },
     async applyExperimentOnboarding(input) {
+      const { applyExperimentOnboardingRecord } = await loadExperimentJournalVault()
       return applyExperimentOnboardingRecord(input)
     },
     async checkpointExperiment(input) {
+      const { checkpointExperimentRecord } = await loadExperimentJournalVault()
       return checkpointExperimentRecord(input)
     },
     async checkpointExperimentJson(input: CommandContext & {
       inputFile: string
     }) {
+      const { checkpointExperimentRecordFromInput } = await loadExperimentJournalVault()
       return checkpointExperimentRecordFromInput(input)
     },
     async stopExperiment(input: CommandContext & {
@@ -433,41 +401,50 @@ function createIntegratedCoreServices(
       occurredAt?: string
       note?: string
     }) {
+      const { stopExperimentRecord } = await loadExperimentJournalVault()
       return stopExperimentRecord(input)
     },
     async logExperimentSession(input) {
+      const { logExperimentSessionRecord } = await loadExperimentJournalVault()
       return logExperimentSessionRecord(input, dependencies)
     },
     async logExperimentSessionJson(input: CommandContext & {
       lookup: string
       inputFile: string
     }) {
+      const { logExperimentSessionRecordFromInput } = await loadExperimentJournalVault()
       return logExperimentSessionRecordFromInput(input, dependencies)
     },
     async attachExperimentSession(input) {
+      const { attachExperimentSessionRecord } = await loadExperimentJournalVault()
       return attachExperimentSessionRecord(input)
     },
     async detachExperimentSession(input) {
+      const { detachExperimentSessionRecord } = await loadExperimentJournalVault()
       return detachExperimentSessionRecord(input)
     },
     async logExperimentContext(input) {
+      const { logExperimentContextRecord } = await loadExperimentJournalVault()
       return logExperimentContextRecord(input)
     },
     async logExperimentContextJson(input: CommandContext & {
       lookup: string
       inputFile: string
     }) {
+      const { logExperimentContextRecordFromInput } = await loadExperimentJournalVault()
       return logExperimentContextRecordFromInput(input)
     },
     async writeExperimentOutcome(input: CommandContext & {
       lookup: string
       asOf?: string
     }) {
+      const { writeExperimentOutcomeRecord } = await loadExperimentJournalVault()
       return writeExperimentOutcomeRecord(input)
     },
     async ensureJournal(input: CommandContext & {
       date: string
     }) {
+      const { ensureJournalRecord } = await loadExperimentJournalVault()
       const result = await ensureJournalRecord(input)
       return {
         ...result,
@@ -478,30 +455,35 @@ function createIntegratedCoreServices(
       date: string
       text: string
     }) {
+      const { appendJournalText } = await loadExperimentJournalVault()
       return appendJournalText(input)
     },
     async linkJournalEvents(input: CommandContext & {
       date: string
       eventIds: string[]
     }) {
+      const { linkJournalEventIds } = await loadExperimentJournalVault()
       return linkJournalEventIds(input)
     },
     async unlinkJournalEvents(input: CommandContext & {
       date: string
       eventIds: string[]
     }) {
+      const { unlinkJournalEventIds } = await loadExperimentJournalVault()
       return unlinkJournalEventIds(input)
     },
     async linkJournalStreams(input: CommandContext & {
       date: string
       sampleStreams: string[]
     }) {
+      const { linkJournalStreams } = await loadExperimentJournalVault()
       return linkJournalStreams(input)
     },
     async unlinkJournalStreams(input: CommandContext & {
       date: string
       sampleStreams: string[]
     }) {
+      const { unlinkJournalStreams } = await loadExperimentJournalVault()
       return unlinkJournalStreams(input)
     },
     async scaffoldProvider(input: CommandContext) {
@@ -598,6 +580,7 @@ function createIntegratedCoreServices(
       title?: string
       timezone?: string
     }) {
+      const { updateVaultSummary } = await loadExperimentJournalVault()
       return updateVaultSummary(input)
     },
     async projectAssessment(input: ProjectAssessmentInput) {
@@ -743,9 +726,10 @@ function createIntegratedQueryServices(): QueryServices {
       return { query }
     }),
     async readMemoryDocument(input: CommandContext) {
+      const query = await loadQueryRuntime()
       return {
         vault: input.vault,
-        document: await readMemoryDocumentSnapshot(input.vault),
+        document: await query.readMemoryDocument(input.vault),
       }
     },
     async showDocument(input: CommandContext & {
@@ -884,17 +868,20 @@ function createIntegratedQueryServices(): QueryServices {
     async showExperiment(input: CommandContext & {
       lookup: string
     }) {
+      const { showExperimentRecord } = await loadExperimentJournalVault()
       return showExperimentRecord(input.vault, input.lookup)
     },
     async listExperiments(input: CommandContext & {
       status?: ExperimentStatus
       limit: number
     }) {
+      const { listExperimentRecords } = await loadExperimentJournalVault()
       return listExperimentRecords(input)
     },
     async listExperimentLifecycleFrontmatter(input: CommandContext & {
       shouldYield?: (() => boolean) | null
     }) {
+      const { listExperimentLifecycleFrontmatterRecords } = await loadExperimentJournalVault()
       return listExperimentLifecycleFrontmatterRecords({
         vault: input.vault,
         shouldYield: input.shouldYield ?? null,
@@ -904,6 +891,7 @@ function createIntegratedQueryServices(): QueryServices {
       lookup: string
       asOf?: string
     }) {
+      const { showExperimentProgress } = await loadExperimentJournalVault()
       return showExperimentProgress(input)
     },
     async showExperimentProgressCard(input: CommandContext & {
@@ -911,6 +899,7 @@ function createIntegratedQueryServices(): QueryServices {
       asOf?: string
       confounders?: ReadonlyArray<{ date: string; label: string }>
     }) {
+      const { showExperimentProgressCard } = await loadExperimentJournalVault()
       return showExperimentProgressCard(input)
     },
     async showExperimentFollowupDue(input: CommandContext & {
@@ -918,17 +907,20 @@ function createIntegratedQueryServices(): QueryServices {
       kind: 'missed-log' | 'weekly-digest'
       date?: string
     }) {
+      const { showExperimentFollowupDue } = await loadExperimentJournalVault()
       return showExperimentFollowupDue(input)
     },
     async analyzeExperimentOutcome(input: CommandContext & {
       lookup: string
       asOf?: string
     }) {
+      const { analyzeExperimentOutcomeRecord } = await loadExperimentJournalVault()
       return analyzeExperimentOutcomeRecord(input)
     },
     async showJournal(input: CommandContext & {
       date: string
     }) {
+      const { showJournalRecord } = await loadExperimentJournalVault()
       return showJournalRecord(input.vault, input.date)
     },
     async listJournals(input: CommandContext & {
@@ -936,13 +928,16 @@ function createIntegratedQueryServices(): QueryServices {
       to?: string
       limit: number
     }) {
+      const { listJournalRecords } = await loadExperimentJournalVault()
       return listJournalRecords(input)
     },
     async showVault(input: CommandContext) {
-      return showVaultSummaryUseCase(input.vault)
+      const { showVaultSummary } = await loadExperimentJournalVault()
+      return showVaultSummary(input.vault)
     },
     async showVaultStats(input: CommandContext) {
-      return showVaultStatsUseCase(input.vault)
+      const { showVaultStats } = await loadExperimentJournalVault()
+      return showVaultStats(input.vault)
     },
     async show(input: CommandContext & {
       id: string
@@ -1031,6 +1026,7 @@ function createIntegratedQueryServices(): QueryServices {
       providers?: string[]
     }) {
       const normalized = normalizeWearableDayInput(input)
+      const { compactWearableDaySummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableDayRuntime(input.vault, normalized.date, {
         providers: normalizeWearableProviderQueryFilter(input.providers, normalized.filters.providers),
@@ -1052,6 +1048,7 @@ function createIntegratedQueryServices(): QueryServices {
       providers?: string[]
     }) {
       const normalized = normalizeWearableSurfaceInput(input)
+      const { compactWearableLatestSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableLatestRuntime(input.vault, normalized.queryFilters)
 
@@ -1072,6 +1069,7 @@ function createIntegratedQueryServices(): QueryServices {
       windowDays?: number
     }) {
       const normalized = normalizeWearableMetricInput(input)
+      const { compactWearableMetricSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableMetricLatestRuntime(input.vault, normalized.metric, normalized.queryFilters)
 
@@ -1089,6 +1087,7 @@ function createIntegratedQueryServices(): QueryServices {
       windowDays?: number
     }) {
       const normalized = normalizeWearableMetricInput(input)
+      const { compactWearableMetricSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.summarizeWearableMetricTrendRuntime(input.vault, normalized.metric, normalized.queryFilters)
 
@@ -1108,6 +1107,7 @@ function createIntegratedQueryServices(): QueryServices {
         ...input,
         metric: "drift",
       })
+      const { compactWearableDriftSummary } = await import("./wearable-command-output.js")
       const query = await loadQueryRuntime()
       const summary = await query.explainWearableDriftRuntime(input.vault, normalized.queryFilters)
 
@@ -1277,12 +1277,13 @@ function createIntegratedQueryServices(): QueryServices {
 
 // Lists are newest first. The query returns every summary in the requested
 // range, so a cut page says how many matching summaries it left out.
-function wearableListResult<TFilters extends { limit: number }, TItem>(
+async function wearableListResult<TFilters extends { limit: number }, TItem>(
   filters: TFilters,
   rawItems: readonly TItem[],
   projectItem: (item: TItem) => unknown = (item) => item,
 ) {
   const page = rawItems.slice(0, filters.limit)
+  const { compactWearableList } = await import("./wearable-command-output.js")
   const list = compactWearableList(page.map(projectItem))
   const remaining = rawItems.length - page.length
 

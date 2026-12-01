@@ -5,14 +5,11 @@ import {
   commonsGoalRefSchema,
 } from "@murphai/contracts";
 import type { upsertGoal } from "@murphai/core";
-import { getGeneratedHealthCommonsWebGoalIndex } from "@murphai/health-commons/runtime";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import { localDateSchema, pathSchema } from "@murphai/operator-config/vault-cli-contracts";
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
+import type { VaultServices } from "@murphai/vault-usecases";
 import {
   createHealthEntityCrudGroup,
 } from "./health-entity-command-registry.js";
@@ -49,11 +46,11 @@ function buildGoalWindow(input: {
   };
 }
 
-function buildCommonsGoalRef(input: {
+async function buildCommonsGoalRef(input: {
   key?: string;
   pageRevisionId?: string;
   workflowSpecRevisionId?: string;
-}): Parameters<typeof upsertGoal>[0]["commonsGoalRef"] {
+}): Promise<Parameters<typeof upsertGoal>[0]["commonsGoalRef"]> {
   const values = [input.key, input.pageRevisionId, input.workflowSpecRevisionId];
   const suppliedCount = values.filter((value) => value !== undefined).length;
 
@@ -79,6 +76,7 @@ function buildCommonsGoalRef(input: {
     );
   }
 
+  const { getGeneratedHealthCommonsWebGoalIndex } = await import("@murphai/health-commons/runtime");
   let index: ReturnType<typeof getGeneratedHealthCommonsWebGoalIndex>;
   try {
     index = getGeneratedHealthCommonsWebGoalIndex();
@@ -110,7 +108,7 @@ function buildCommonsGoalRef(input: {
   return parsed.data;
 }
 
-function buildGoalSaveInput(input: {
+async function buildGoalSaveInput(input: {
   commonsGoalKey?: string;
   commonsPageRevisionId?: string;
   commonsWorkflowRevisionId?: string;
@@ -127,7 +125,7 @@ function buildGoalSaveInput(input: {
   targetAt?: string;
   title?: string;
   vault: string;
-}): Parameters<typeof upsertGoal>[0] {
+}): Promise<Parameters<typeof upsertGoal>[0]> {
   return {
     vaultRoot: input.vault,
     goalId: input.goalId,
@@ -147,7 +145,7 @@ function buildGoalSaveInput(input: {
       input.relatedExperimentId,
       "related-experiment-id",
     ),
-    commonsGoalRef: buildCommonsGoalRef({
+    commonsGoalRef: await buildCommonsGoalRef({
       key: input.commonsGoalKey,
       pageRevisionId: input.commonsPageRevisionId,
       workflowSpecRevisionId: input.commonsWorkflowRevisionId,
@@ -294,7 +292,7 @@ export function registerGoalCommands(
         );
       }
       const result = await saveGoal(
-        buildGoalSaveInput({
+        await buildGoalSaveInput({
           goalId: context.options.id,
           title: context.args.title,
           slug: context.options.slug,
