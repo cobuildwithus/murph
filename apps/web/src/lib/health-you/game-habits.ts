@@ -42,6 +42,11 @@ export async function gameProofs(db: Db, memberId: string, clock: Date) {
   };
 }
 
+const liftingTitles = new Set([
+  "strength training", "lift weights", "weight training", "resistance training", "lift", "weights",
+  "lifting weights", "weight lifting", "weightlifting", "resistance workout", "strength workout",
+]);
+
 /** Match whole task titles only. Compound targets, negations and open-ended goals stay unknown. */
 export function habitTask(title: string): Observation | null {
   const text = title.trim().toLowerCase().replace(/[.!]$/, "").replace(/\s+/g, " ");
@@ -53,8 +58,7 @@ export function habitTask(title: string): Observation | null {
     const goal = Number(step[1].replace(",", "").replace("k", "")) * (step[1].endsWith("k") ? 1000 : 1);
     return goal >= 500 && goal <= 40000 ? { type: "step_goal", goal_steps: goal } : null;
   }
-  if (/^(?:strength training|lift weights|weight training|resistance training)$/.test(text))
-    return { type: "strength_training" };
+  if (liftingTitles.has(text)) return { type: "strength_training" };
   if (/^(?:no alcohol|alcohol[- ]free|avoid alcohol|no alcoholic drinks)$/.test(text))
     return { type: "no_alcohol" };
   if (/^(?:traditional|finnish) sauna$/.test(text)) return { type: "sauna", traditional_sauna: true };

@@ -1,9 +1,10 @@
 import { projectionSummary, projectionWeight, blend, centerClinical } from "./projection";
 import { combineContext, tapeFactors } from "./combine";
 import { workoutZones } from "./workout-zones";
-import { studyFactors } from "./instruments";
+import { chooseLifting, liftingFactor } from "./lifting";
+import { reportedLifting, studyFactors } from "./instruments";
 import { centerPanel, comparisonValue, isolatedRdw } from "./panel";
-import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure } from "./observations";
+import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure, restrictions } from "./observations";
 import { foodFactors } from "./food";
 import { capFamily, clinicalMarkers } from "./clinical-markers";
 import { workoutFactors, verifiedHabits } from "./workouts";
@@ -93,6 +94,21 @@ function withDatedConditions(data: MemberEvidence, at: string) {
   return data;
 }
 
+function selectedWorkouts(
+  data: MemberEvidence, at: string, age: number, sex: Sex, core: Rows, mult: number, ci: Observation[],
+) {
+  const workouts = workoutFactors(data, at, age, sex, core, mult);
+  if (restrictions(data.profile).restricted) return workouts;
+  const code = reportedLifting(data, at, age, ci);
+  const lifting = chooseLifting({
+    sessions: workouts.lifting,
+    verified: verifiedHabits(data, at, age, sex, core, mult, { strengthOnly: true }).lifting,
+    reported: typeof code === "string" ? liftingFactor(code, model.catalog.lifting.unit, age, sex, mult) : null,
+  });
+  if (lifting) workouts.lifting = lifting;
+  return workouts;
+}
+
 export function snapshot(
   data: MemberEvidence,
   at: string,
@@ -111,7 +127,7 @@ export function snapshot(
   if (wear.steps || wear.hip_minutes || wear.activity) delete result.activity;
   Object.assign(result, wear);
   const mult = model.policy.years_per_published_log_unit * shrink(age) * model.strength;
-  const workouts = workoutFactors(data, at, age, sex, result, mult);
+  const workouts = selectedWorkouts(data, at, age, sex, result, mult, ci);
   const zones = !legacy && workoutZones(data, at, wear, mult);
   if (zones) {
     delete result.activity;
@@ -136,7 +152,7 @@ export function snapshot(
     ),
   );
   if (caps.food.factors.some((k) => k !== "fibre" && result[k])) delete result.food_pattern;
-  const streaks = verifiedHabits(data, at, age, sex, result, mult, legacy);
+  const streaks = verifiedHabits(data, at, age, sex, result, mult, { legacy });
   Object.assign(result, streaks);
   if (result.sleep_regularity) delete result.onset_sd;
   capFamily(
@@ -150,6 +166,7 @@ export function snapshot(
       result,
       [
         ...caps.conditioning.factors,
+        "running",
         "pulse",
         "hip_minutes",
         "activity",

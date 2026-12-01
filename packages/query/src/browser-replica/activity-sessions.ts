@@ -1,9 +1,10 @@
 import {
   DETAILED_WORKOUT_TYPES,
   type DetailedWorkout,
+  type StrengthSession,
   type ProjectedActivitySession,
 } from "./activity-session-types.ts";
-import { activityTextMatchesKind, addDaysToIsoDate, isStrictIsoDate } from "@murphai/contracts";
+import { activityTextMatchesKind, addDaysToIsoDate, isStrengthSession, isStrictIsoDate } from "@murphai/contracts";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import type { VaultReadModel } from "../read-model.ts";
 import {
@@ -101,36 +102,46 @@ function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["z
 /** The composer counts sessions this month. Retain enough for a delayed publication at a month boundary. */
 export function projectActivitySessions(vault: VaultReadModel, wearables: WearableDataset, today: string) {
   const from = addDaysToIsoDate(today, -62);
+  const strengthFrom = addDaysToIsoDate(today, -183);
   const candidates = [...wearables.activitySessionCandidates];
   for (const event of vault.events) {
-    if (event.date && event.date < from) continue;
+    if (event.date && event.date < strengthFrom) continue;
     const candidate = loggedSession(event);
     if (candidate) candidates.push(candidate);
   }
   const recent = candidates.filter(
     (row) =>
       isStrictIsoDate(row.date) &&
-      row.date >= from &&
+      (row.date >= from || (row.date >= strengthFrom && isStrengthSession(row.activityType))) &&
       row.date <= today &&
       Number.isFinite(row.value) &&
       row.value > 0 &&
       row.value <= 1440,
   );
   const detailedWorkouts: DetailedWorkout[] = [];
+  const strengthSessions: StrengthSession[] = [];
   const activitySessions = [...groupMetricCandidatesByDate(recent)]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([date, rows]) => {
       // Use the winning original session. Mirrored aggregates can combine different devices' bins.
       const originals = new Map(rows.map(row => [row.candidateId,row]));
-      return dedupeActivitySessionCandidates(rows).map((row) => {
+      return dedupeActivitySessionCandidates(rows).flatMap((row) => {
         const type = sessionType(row.activityType);
         const detail = type === "other" && detailedType(row.activityType);
         const source = originals.get(row.candidateId);
+        if (source && isStrengthSession(source.activityType)) {
+          const id = source.recordIds[0] ?? source.sessionStartAt;
+          strengthSessions.push({
+            date, minutes: source.value, provider: resolveActivitySessionCandidatePublicProvider(source),
+            ...(id && { id }), ...(source.recordedAt && { reportedAt: source.recordedAt }),
+          });
+        }
+        if (date < from) return [];
         const zones = source && sessionZones(source);
         const session = {date, minutes:row.value, ...(zones && {zones})};
         if (detail) detailedWorkouts.push({ ...session, type: detail });
-        return {date,type,minutes:row.value,...(!detail && zones && {zones})};
+        return [{date,type,minutes:row.value,...(!detail && zones && {zones})}];
       });
     });
-  return { activitySessions, detailedWorkouts };
+  return { activitySessions, detailedWorkouts, strengthSessions };
 }

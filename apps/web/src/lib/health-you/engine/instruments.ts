@@ -8,6 +8,8 @@ import {
   interp,
   lookup,
   model,
+  pick,
+  rowDay,
   YEAR,
   sumYears,
   unique,
@@ -17,6 +19,7 @@ import {
   type Scalar,
   type Sex,
 } from "./model";
+import { habitQuestionsV1 } from "@murphai/contracts";
 import { habitDays, habitSpec } from "./habit-catalog";
 import { clamp, factor } from "./daily";
 
@@ -251,6 +254,20 @@ function contextValue(groups: Map<string, Group>, key: string) {
     matches(row, spec) && row.source === spec.source && typeof value === "string" ? value : null));
 }
 
+export function reportedLifting(data: MemberEvidence, at: string, age: number, ci: Observation[]) {
+  const key = "lifting_frequency";
+  const [min, max] = habitQuestionsV1.lifting_frequency.ages;
+  if (age >= min && age < max + 1) {
+    const checkins = data.checkins?.filter(row => row.topic === key);
+    if (checkins?.length) {
+      const code = contextValue(observations({ profile: data.profile, checkins }, at), key);
+      if (code != null) return code;
+    }
+  }
+  return pick(ci.filter(row => row.method_verified === true &&
+    distance(at, rowDay(row)) <= model.policy.protocol.check_valid_days), "lifting");
+}
+
 function deriveStudies(groups: Map<string, Group>) {
   for (const [key, rule] of Object.entries(evidence.derivations)) {
     const primary = groups.get(rule.inputs[0]);
@@ -318,7 +335,7 @@ function ownerFraction(key: string, spec: EvidenceFactor, rows: Rows) {
   let fraction = 1;
   for (const owner of spec.suppress) {
     const row = rows[owner];
-    if (!row || row.value === lookup(evidence.owner_reference, owner) ||
+    if (!row || row.lifting_category === "never" || row.value === lookup(evidence.owner_reference, owner) ||
       (row.years === 0 && !row.current_years)) continue;
     const retained = "retained_log_fraction" in spec ? lookup(spec.retained_log_fraction, owner) : undefined;
     fraction = Math.min(fraction, retained ?? 0);

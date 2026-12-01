@@ -71,3 +71,11 @@ function activityKindAliasSet(value: string): Set<string> {
   }
   return aliases;
 }
+
+const strengthSessionTypes = new Set([
+  "strength", "strength_training", "resistance_training", "weight_training", "weightlifting",
+]);
+
+export function isStrengthSession(type: unknown) {
+  return typeof type === "string" && strengthSessionTypes.has(type.trim().toLowerCase().replaceAll("-", "_"));
+}

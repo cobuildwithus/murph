@@ -396,6 +396,11 @@
       "value": "25",
       "unit": "min of variation",
       "target": null,
+      "change": {
+        "from": "15",
+        "direction": "up",
+        "better": null
+      },
       "years": -0.5,
       "yearsText": "−0.5",
       "featured": true,
@@ -416,6 +421,7 @@
       "target": {
         "text": "Aim for 7h to 9h a night"
       },
+      "change": null,
       "years": 0.2,
       "yearsText": "+0.2",
       "featured": true,

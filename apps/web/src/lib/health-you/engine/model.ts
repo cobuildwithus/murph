@@ -47,6 +47,7 @@ export interface Contribution {
   level?: number;
   confidence?: number;
   series?: string;
+  lifting_category?: string;
   session_pace?: number;
   weekly_pace?: number;
   wear_observations?: number;
@@ -105,8 +106,10 @@ export interface Published {
   requires?: Record<string, unknown>;
   method_key?: string;
   method_weights?: Record<string, number>;
+  peer_comparison?: typeof aggregate.catalog.lifting.peer_comparison;
   curve: {
     kind: string;
+    published_reference?: Scalar;
     rows?: { value: Scalar; ratio: number }[];
     reference?: Scalar;
     bounds?: number[];
@@ -263,6 +266,22 @@ export function contrast(f: Published, x: unknown) {
     ref = logTable(f, c.reference);
   return actual === null || ref === null ? null : actual - ref;
 }
+export function publishedLogEffect(
+  field: Published, value: Scalar, age: number, sex: unknown, weight = field.shrinkage,
+) {
+  const peers = field.peer_comparison;
+  if (peers) {
+    if (!peers.prevalence.some(band => band.sex === sex && age >= band.ages[0] && age < band.ages[1] + 1))
+      return null;
+    const log = logTable(field, value);
+    if (log === null) return null;
+    const limit = model.evidence.individual_log_cap;
+    return Math.max(-limit, Math.min(limit, field.shrinkage * log));
+  }
+  const log = contrast(field, value);
+  return log === null ? null : weight * Math.max(field.log_floor ?? -Infinity, log);
+}
+
 function transform(key: string, x: number) {
   if (key === "alcohol" || key === "fibre") {
     const f = catalog[key],

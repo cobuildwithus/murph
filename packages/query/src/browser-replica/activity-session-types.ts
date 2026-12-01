@@ -24,3 +24,12 @@ export const DETAILED_WORKOUT_TYPES = [
 export type DetailedWorkout = Omit<ProjectedActivitySession, "type"> & {
   type: (typeof DETAILED_WORKOUT_TYPES)[number];
 };
+
+/** Qualified source sessions retain their availability for private age history. */
+export interface StrengthSession {
+  date: string;
+  minutes: number;
+  provider: string;
+  id?: string;
+  reportedAt?: string;
+}

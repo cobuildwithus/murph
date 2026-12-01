@@ -43,21 +43,21 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
   const health = ["selfRatedHealth", "seriousDisease", "diabetes", ...(sex === "female" ? ["ageEligibility"] : [])];
   for (const [age, expected] of [
     [25, {
-      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
+      moving: ["lifting_frequency", "usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
       sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness"],
       people: ["living_alone", "visit_frequency", "loneliness", "weekly_group_activity"],
       smoking, body: ["widespread_pain"], health,
     }],
     [45, {
-      moving: ["usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
+      moving: ["lifting_frequency", "usual_pace", "cycle_commute", ...sports, "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "tea_cups", "nut_frequency", ...yogurt, "olive_oil", "table_salt", "fruit_juice"],
       sleep: ["sleep_initiation", "early_waking", "daytime_sleepiness", "habitual_nap"],
       people: ["living_alone", "visit_frequency", "loneliness", "weekly_group_activity"],
       smoking, body: ["widespread_pain"], health,
     }],
     [70, {
-      moving: ["usual_pace", ...sports, "sitting_hours", "exercise_last_week", "tv_hours"],
+      moving: ["lifting_frequency", "usual_pace", ...sports, "sitting_hours", "exercise_last_week", "tv_hours"],
       food: ["coffee_cups", "nut_frequency", ...yogurt, "olive_oil", "fruit_juice", ...fried],
       sleep: ["sleep_initiation", "early_waking", "nonrestorative_sleep", "habitual_nap"],
       people: ["volunteer_hours"], smoking, body: ["natural_teeth", "chewing_change"], health,
@@ -67,6 +67,19 @@ it.each(["male", "female"])("lists exactly the eligible parts and questions in q
     expect(detail.parts.map(p => [p.key, p.questions.map(q => q.key)])).toEqual(Object.entries(expected));
     expect(detail).toMatchObject({ total: Object.values(expected).flat().length, answered: 0, toUpdate: 0, years: 0 });
   }
+});
+
+it("attributes only a selected lifting answer to the Moving subtotal", () => {
+  const sample = input(57, "female", [assessment({ key: "lifting_frequency", value: "Once or twice a week" })]);
+  const moving = () => buildViews(sample).lifestyle!.parts.find(p => p.key === "moving")!;
+  expect(moving().young?.key).toBe("lifts");
+  sample.evidence.habits = Array.from({ length: 35 }, (_, i) => ({
+    date: offset(asOf, -i), type: "strength_training", done: i % 7 < 2, verified_by: "photo",
+  }));
+  const selected = score(sample.evidence, asOf)?.rows.lifting;
+  expect(selected?.unit).toBe("verified days/week");
+  expect(moving().years).toBe(0);
+  expect(moving().questions[0].answer?.value).toBe("Once or twice a week");
 });
 
 it("asks living alone for visit context before its independent factor starts at 40", () => {

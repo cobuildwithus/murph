@@ -16,6 +16,7 @@ import {
   type Observation,
   type Rows,
 } from "./model";
+import { isStrengthSession } from "@murphai/contracts";
 import { sensorRecord } from "./wear-days";
 import { factor, median, updateLevel } from "./daily";
 import { restrictions } from "./observations";
@@ -77,7 +78,7 @@ function intensity(r: Observation, data: MemberEvidence, at: string) {
     r.off_body ||
     r.partial ||
     r.pain_or_stop ||
-    ["sauna", "strength", "strength_training", "weight_training"].includes(String(r.type))
+    r.type === "sauna" || isStrengthSession(r.type)
   )
     return null;
   const edges = zoneBoundaries(r, data, provider);

@@ -21,6 +21,7 @@ import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
 import { combineAgeEffect, type AcceptedAnswer } from "../src/lib/health-you/checkins";
+import { habitTask } from "../src/lib/health-you/game-habits";
 import { dailyQuestions } from "../src/lib/health-you/questions";
 import { youLabel } from "../src/lib/health-you/labels";
 import { model, offset, YEAR } from "../src/lib/health-you/engine/model";
@@ -164,7 +165,41 @@ function read(r: BrowserVaultReplica, at = clock) {
     new Date("2030-01-01T00:00:00Z"),
   );
 }
+describe("game lifting titles", () => {
+  it.each([
+    "strength training", "lift weights", "weight training", "resistance training", "lift", "weights",
+    "lifting weights", "weight lifting", "weightlifting", "resistance workout", "strength workout",
+    "  Lifting   Weights! ", "Resistance Training.",
+  ])("recognizes the whole title %s", title => {
+    expect(habitTask(title)).toEqual({ type: "strength_training" });
+  });
+
+  it.each([
+    "gym", "go to the gym", "workout", "training", "push day", "pull day", "leg day", "push day with weights",
+    "stretching", "skip weights", "gym or walk", "don't lift", "weights or cycling", "weights!!",
+  ])("leaves %s unclassified", title => expect(habitTask(title)).toBeNull());
+
+  it("keeps a push-ups game in its own category", () => expect(habitTask("push-ups")).toEqual({ type: "pushups" }));
+});
+
 describe("dated private replica projections", () => {
+  it("replays strength receipts without letting older summary copies backdate them", () => {
+    const r = replica();
+    const dates = Array.from({ length: 9 }, (_, i) => offset(today, -4 * i));
+    r.detailedWorkouts = dates.map(date => ({ date, minutes: 36, type: "strength_training" }));
+    r.strengthSessions = dates.map(date => ({
+      date, minutes: 36, id: date, provider: "garmin", reportedAt: today + "T12:00:00Z",
+    }));
+    const evidence = read(r).evidence;
+    expect(evidence.workouts).toHaveLength(dates.length);
+    expect(score(evidence, offset(today, -1))?.rows.lifting).toBeUndefined();
+    expect(score(evidence, today)?.rows.lifting?.unit).toBe("days/week");
+    r.strengthSessions = [];
+    expect(score(read(r).evidence, today)?.rows.lifting).toBeUndefined();
+    delete r.strengthSessions;
+    expect(score(read(r).evidence, today)?.rows.lifting?.unit).toBe("days/week");
+  });
+
   it("uses the vault date, year precision, qualified sleep and the evidence horizon", () => {
     const input = read(addPulse(replica())),
       views = buildViews(input);
@@ -663,6 +698,24 @@ describe("dated private replica projections", () => {
 });
 
 describe("canonical check-in and sleep timing projections", () => {
+  it("dates lifting answers and applies a replacement only on its receipt day", () => {
+    const r = replica();
+    const earlier = offset(today, -8);
+    putAnswer(r, "lifting_frequency", "Once or twice a week", earlier);
+    putAnswer(r, "lifting_frequency", "Never", offset(today, -2));
+    r.entities.at(-1)!.occurredAt = today + "T14:00:00Z";
+    const input = read(r);
+    expect(input.evidence.checkins).toContainEqual(expect.objectContaining({
+      topic: "lifting_frequency", date: earlier, superseded_on: today, answer: "1–2/week",
+    }));
+    expect(input.evidence.checkins).toContainEqual(expect.objectContaining({
+      topic: "lifting_frequency", date: offset(today, -2), reported_at: today, received_at: today,
+      revision: Date.parse(today + "T14:00:00Z"), answer: "never",
+    }));
+    expect(score(input.evidence, offset(today, -1))?.rows.lifting?.lifting_category).toBe("1–2/week");
+    expect(score(input.evidence, today)?.rows.lifting?.years).toBe(0);
+  });
+
   it("reads the versioned response inside a checked assessment and suppresses an answered WHOOP prompt", () => {
     const r = replica();
     r.metricRows = r.metricRows.map((row) => ({ ...row, sourceLabel: "WHOOP" }));

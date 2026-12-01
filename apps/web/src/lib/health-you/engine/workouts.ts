@@ -1,3 +1,5 @@
+import { liftingFactor } from "./lifting";
+import { isStrengthSession } from "@murphai/contracts";
 import {
   between,
   device,
@@ -21,13 +23,6 @@ import { factor, releasedGroups, updateLevel, visibleRevisions } from "./daily";
 import { restrictions } from "./observations";
 
 const config = model.daily;
-const lifting = new Set([
-  "strength",
-  "strength_training",
-  "resistance_training",
-  "weight_training",
-  "weightlifting",
-]);
 const saunaSource = "https://doi.org/10.1001/jamainternmed.2014.8187";
 const saunaWeight = model.catalog.sauna.shrinkage;
 function saunaEligible(r: Observation, age: number, sex: Sex) {
@@ -38,7 +33,7 @@ function sessionDose(r: Observation, age: number, sex: Sex, core: Rows): [string
   const kind = r.type.trim().toLowerCase().replaceAll("-", "_");
   const minutes = number(r.minutes);
   if (!between(minutes, 1, 480)) return null;
-  if (lifting.has(kind)) return ["lifting", 1];
+  if (isStrengthSession(kind)) return ["lifting", 1];
   if (kind === "sauna") return saunaEligible(r, age, sex) ? ["sauna", 1] : null;
   if (core.hip_minutes || core.activity || (core.steps && !config.nonstep.includes(kind))) return null;
   const mod = number(r.moderate_min),
@@ -48,7 +43,7 @@ function sessionDose(r: Observation, age: number, sex: Sex, core: Rows): [string
   const proxy = lookup(config.workout_proxy, kind);
   return proxy === undefined ? null : ["aerobic", minutes * proxy];
 }
-function sessionFactor(key: string, value: number, mult: number) {
+function sessionFactor(key: string, value: number, age: number, sex: Sex, mult: number) {
   if (key === "aerobic")
     return factor(
       key,
@@ -64,17 +59,7 @@ function sessionFactor(key: string, value: number, mult: number) {
         ),
       config.workout_quality,
     );
-  if (key === "lifting")
-    return factor(
-      key,
-      value,
-      "days/week",
-      2,
-      mult * config.resistance_quality * Math.log(0.86) * Math.min(1, value / 2),
-      config.resistance_quality,
-      undefined,
-      config.sources.aerobic,
-    );
+  if (key === "lifting") return liftingFactor(value, "days/week", age, sex, mult);
   return factor(
     key,
     value,
@@ -149,7 +134,8 @@ export function workoutFactors(
         continue;
       }
       const sum = sumYears(dates.slice(left, right).map((d) => days.get(d)!));
-      rec = sessionFactor(key, sum / config.workout_weeks, mult);
+      rec = sessionFactor(key, sum / config.workout_weeks, age, sex, mult);
+      if (!rec) break;
       if (level === null) start = date;
       level = updateLevel(level, rec.years);
     }
@@ -195,20 +181,11 @@ function habitFactor(
     if (rec) return ["alcohol", { ...rec, reference: "verified alcohol-free dates" }];
   }
   const v = sum / 4;
-  if (key === "strength_training" && !core.lifting && !restricted)
-    return [
-      "lifting",
-      factor(
-        "lifting",
-        v,
-        "verified days/week",
-        2,
-        mult * q * Math.log(0.86) * Math.min(1, v / 2),
-        q,
-        undefined,
-        config.sources.aerobic,
-      ),
-    ];
+  if (key === "strength_training" && !restricted) {
+    if (!v && values.length < model.catalog.lifting.peer_comparison.complete_negative_days) return null;
+    const row = liftingFactor(v, "verified days/week", age, sex, mult);
+    return row && ["lifting", row];
+  }
   if (key === "sauna" && !core.sauna && !restricted && sex === "1" && between(age, 42, 60))
     return [
       "sauna",
@@ -225,9 +202,10 @@ function habitFactor(
     ];
   return null;
 }
-function verifiedHabitDays(data: MemberEvidence, at: string) {
+function verifiedHabitDays(data: MemberEvidence, at: string, strengthOnly: boolean) {
   const streams = new Map<string, Map<string, Set<number>>>();
-  for (const r of visibleRevisions(data.habits ?? [], at, (r) => r.type)) {
+  const records = data.habits?.filter(row => (row.type === "strength_training") === strengthOnly) ?? [];
+  for (const r of visibleRevisions(records, at, (r) => r.type)) {
     if (!["wearable", "photo"].includes(String(r.verified_by)) || typeof r.done !== "boolean") continue;
     const key = String(r.type);
     if (
@@ -251,10 +229,10 @@ export function verifiedHabits(
   sex: Sex,
   core: Rows,
   mult: number,
-  legacy = false,
+  options: { legacy?: boolean; strengthOnly?: boolean } = {},
 ) {
   const result: Rows = {};
-  const streams = verifiedHabitDays(data, at);
+  const streams = verifiedHabitDays(data, at, options.strengthOnly === true);
   for (const [key, stream] of streams) {
     const dates = [...stream.keys()].filter((d) => stream.get(d)!.size === 1).sort();
     if (!dates.length || distance(at, dates.at(-1)!) > 3) continue;
@@ -274,7 +252,7 @@ export function verifiedHabits(
         sex,
         core,
         mult,
-        legacy,
+        options.legacy === true,
       );
       if (!rec) {
         level = null;
@@ -292,7 +270,8 @@ export function verifiedHabits(
       !rec ||
       level === null ||
       n < config.habit_min_days ||
-      (key === "no_alcohol" && n !== config.habit_days)
+      (key === "no_alcohol" && n !== config.habit_days) ||
+      (rec[1].lifting_category === "never" && n < model.catalog.lifting.peer_comparison.complete_negative_days)
     )
       continue;
     const [name, row] = rec,

@@ -45,6 +45,7 @@ const cacheSchema = z.object({
   // The quiz answers this publication already holds, so a read scores only newer ones.
   publication: z.object({ dataVersion: z.string(), answerIds: z.array(z.string()).max(128) }).optional(),
 });
+// 19: R26 selects one lifting frequency across the three evidence sources.
 // 17: model adjustments (similar-people comparison, estimate range) get no factor row.
 // 16: the sealed bundle includes the optional Working on preview and the
 // publication's answer ids, and daily health questions count in quiz progress.
@@ -52,7 +53,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 18;
+export const YOU_SCHEMA_VERSION = 19;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }

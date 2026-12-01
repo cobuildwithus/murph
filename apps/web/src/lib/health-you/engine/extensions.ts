@@ -4,6 +4,7 @@ import {
   between,
   catalog,
   contrast,
+  publishedLogEffect,
   curveAt,
   dated,
   eligible,
@@ -206,16 +207,17 @@ function publishedCurves(
     )
       continue;
     const weight = methodWeight(k, inputs, legacy);
-    const log = contrast(f, v);
-    if (weight == null || log === null) continue;
+    if (weight == null) continue;
+    const shrinkage = studyWeight(k, age, inputs.observed_floor, legacy);
+    const effect = publishedLogEffect(f, v, age, inputs.sex, shrinkage * weight);
+    if (effect === null) continue;
     let target: Scalar;
     if (f.curve.bounds) target = f.curve.bounds.slice().sort((a, b) => contrast(f, a)! - contrast(f, b)!)[0];
     else target = f.curve.rows!.reduce((a, b) => (a.ratio <= b.ratio ? a : b)).value;
-    const shrinkage = studyWeight(k, age, inputs.observed_floor, legacy);
     result[k] = {
       value: v,
       unit: f.unit,
-      years: shrinkage * weight * Math.max(f.log_floor ?? -Infinity, log),
+      years: effect,
       quality: shrinkage,
       percentile: null,
       target,
@@ -382,7 +384,7 @@ export function published(
   const limited = Boolean(restrictions(data.profile).restricted);
   const grip = limited ? null : performance(data, at, age, sex, inputs, proxy, legacy);
   if (limited) for (const k of caps.conditioning.factors) delete inputs[k];
-  if (core.running || core.lifting) delete inputs.lifting;
+  delete inputs.lifting; // The core has already compared sessions, verified days and reports.
   if (core.vo2) delete inputs.vo2_peak;
   if (between(labs.ldl, 0, 700)) inputs.ldl_c = labs.ldl;
   if (between(labs.lpa, 0, 700)) inputs.lpa = labs.lpa;

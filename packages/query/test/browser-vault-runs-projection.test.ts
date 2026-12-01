@@ -157,3 +157,24 @@ test("deduplicated wearable strength workouts retain their minutes and provider 
   ]);
   assert.deepEqual(replica.detailedWorkouts, Array.from({ length: 2 }, () => ({ date, minutes: 40, type: "strength_training" })));
 });
+
+
+test("qualified strength sessions retain source identity and late receipts through the core shard", async () => {
+  const date = "2026-11-09", reportedAt = "2026-11-17T19:00:00Z";
+  const older = "2026-08-18";
+  const replica = await runDays([
+    watchRun("evt_verified_lift", date, "08", 0, "garmin", { activityType: " Resistance-Training ", recordedAt: reportedAt }),
+    watchRun("evt_ambiguous_lift", date, "18", 0, "garmin", { activityType: "Weights or cardio" }),
+    loggedRun("evt_older_lift", older, 0, "weightlifting"),
+  ]);
+  const { core } = await splitBrowserVaultReplica(replica);
+  const decoded = assembleBrowserVaultCoreReplica(parseBrowserVaultCoreShard(core));
+  assert.deepEqual(decoded.strengthSessions?.map(r => [r.id, r.date, r.minutes]), [
+    ["evt_older_lift", older, 30], ["evt_verified_lift", date, 40],
+  ]);
+  assert.equal(decoded.strengthSessions?.[1].reportedAt, reportedAt);
+  assert.equal(decoded.strengthSessions?.[1].provider, "garmin");
+  assert.ok(decoded.activitySessions?.every(r => r.date !== older));
+  const { strengthSessions: _strength, ...prior } = core;
+  assert.equal(parseBrowserVaultCoreShard(prior).strengthSessions, undefined);
+});

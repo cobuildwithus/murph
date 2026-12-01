@@ -1,5 +1,5 @@
 {
-  "version": "r25.0",
+  "version": "r26.0",
   "asOf": "2025-03-29",
   "state": "ready",
   "profile": {
@@ -42,6 +42,7 @@
       "target": {
         "text": "Aim for 8,000+ steps a day"
       },
+      "change": null,
       "years": -1,
       "yearsText": "−1.0",
       "featured": true,
@@ -60,6 +61,11 @@
       "value": "25",
       "unit": "min of variation",
       "target": null,
+      "change": {
+        "from": "15",
+        "direction": "up",
+        "better": null
+      },
       "years": -0.5,
       "yearsText": "−0.5",
       "featured": true,
@@ -80,6 +86,7 @@
       "target": {
         "text": "Aim for 7h to 9h a night"
       },
+      "change": null,
       "years": 0.2,
       "yearsText": "+0.2",
       "featured": true,
@@ -98,6 +105,7 @@
       "value": "73",
       "unit": "bpm",
       "target": null,
+      "change": null,
       "years": 0.1,
       "yearsText": "+0.1",
       "featured": true,
@@ -165,7 +173,7 @@
   "lifestyle": {
     "years": 0,
     "answered": 0,
-    "total": 30,
+    "total": 35,
     "toUpdate": 0
   }
 }
