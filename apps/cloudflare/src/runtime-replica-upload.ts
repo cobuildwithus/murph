@@ -1,6 +1,10 @@
 import type { R2BucketLike, RuntimeMultipartUpload } from "./bundle-store.ts";
 import { commandHostedRuntimeReplicaPut } from "./runtime-resource-client.ts";
-import { abortRuntimeMultipartUpload } from "./runtime-object-upload.ts";
+import {
+  abortRuntimeMultipartUpload,
+  isReplayableR2PutValue,
+  retryCloudflareR2TransientOperation,
+} from "./runtime-object-upload.ts";
 import { listHostedBrowserVaultReplicaSiblingObjectKeys } from "./storage-paths.ts";
 
 interface ReplicaUpload {
@@ -16,6 +20,7 @@ interface ReplicaUpload {
 export function createRuntimeReplicaWriteBucket(input: {
   source: { BUNDLES: R2BucketLike } & Readonly<Record<string, unknown>>;
   userId: string; attemptId: string; generation: string;
+  signal?: AbortSignal;
 }) {
   const bucket = input.source.BUNDLES;
   const uploads = new Map<string, ReplicaUpload>();
@@ -25,7 +30,11 @@ export function createRuntimeReplicaWriteBucket(input: {
       if (!bucket.createMultipartUpload || !bucket.resumeMultipartUpload) throw new Error("Recoverable runtime uploads are not configured.");
       const objectKeys = [root, ...listHostedBrowserVaultReplicaSiblingObjectKeys(root)];
       await drainReplicaOperations(objectKeys, async objectKey => {
-        const upload = await bucket.createMultipartUpload!(objectKey);
+        const upload = await retryCloudflareR2TransientOperation({
+          operationPrefix: "createMultipartUpload",
+          run: () => bucket.createMultipartUpload!(objectKey),
+          signal: input.signal,
+        });
         uploads.set(objectKey, { objectKey, writeId: crypto.randomUUID(), upload, started: false, completed: false });
       });
       admitted = await commandHostedRuntimeReplicaPut({ source: input.source, userId: input.userId,
@@ -39,8 +48,17 @@ export function createRuntimeReplicaWriteBucket(input: {
         const write = uploads.get(objectKey);
         if (!admitted || !write || write.started) throw new Error("Replica upload requires its admitted unused receipt.");
         write.started = true;
-        const part = await write.upload.uploadPart(1, value);
-        await write.upload.complete([part]);
+        const part = await retryCloudflareR2TransientOperation({
+          allowRetry: isReplayableR2PutValue(value),
+          operationPrefix: "uploadPart",
+          run: () => write.upload.uploadPart(1, value),
+          signal: input.signal,
+        });
+        await retryCloudflareR2TransientOperation({
+          operationPrefix: "complete",
+          run: () => write.upload.complete([part]),
+          signal: input.signal,
+        });
         write.completed = true;
       },
     } satisfies R2BucketLike,

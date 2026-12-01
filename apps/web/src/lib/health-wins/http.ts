@@ -14,6 +14,37 @@ export async function requireHealthFeedAuth(request: Request) {
   return auth;
 }
 
+const SAFE_DOM_EXCEPTION_NAMES = new Set([
+  "AbortError",
+  "TimeoutError",
+  "NetworkError",
+  "QuotaExceededError",
+  "DataCloneError",
+  "InvalidStateError",
+]);
+
+function readSafeDomExceptionName(error: unknown): string | null {
+  if (typeof DOMException === "undefined" || !(error instanceof DOMException)) {
+    return null;
+  }
+  const name: unknown = Object.getOwnPropertyDescriptor(DOMException.prototype, "name")?.get?.call(error);
+  return typeof name === "string" && SAFE_DOM_EXCEPTION_NAMES.has(name) ? name : null;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  const domName = readSafeDomExceptionName(error);
+  if (domName === "AbortError") {
+    return true;
+  }
+  if (typeof DOMException !== "undefined" && error instanceof DOMException) {
+    const code: unknown = Object.getOwnPropertyDescriptor(DOMException.prototype, "code")?.get?.call(error);
+    if (code === DOMException.ABORT_ERR) {
+      return true;
+    }
+  }
+  return error instanceof Error && error.name === "AbortError";
+}
+
 /** Gate before parsing even an upload. Every response, including denials, is private. */
 export function withHealthRoute<Args extends unknown[]>(
   handler: (request: Request, auth: HostedNativeMemberAuth, ...args: Args) => Promise<Response>,
@@ -30,7 +61,14 @@ export function withHealthRoute<Args extends unknown[]>(
       if (isHostedOnboardingError(error) || error instanceof RequestInputError || error instanceof RequestBodyTooLargeError) {
         throw error;
       }
-      console.error("Health wins request failed.", { errorClass: describeKnownLoggedErrorType(error) });
+      if (request.signal.aborted && isAbortLikeError(error)) {
+        return new Response(null, { status: 499 });
+      }
+      const errorName = readSafeDomExceptionName(error);
+      console.error("Health wins request failed.", {
+        errorClass: describeKnownLoggedErrorType(error),
+        ...(errorName ? { errorName } : {}),
+      });
       return Response.json({ error: {
         code: "HEALTH_FEED_UNAVAILABLE", retryable: true,
         message: "Health wins could not load. Try again.",
