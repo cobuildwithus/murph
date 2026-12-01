@@ -18,8 +18,6 @@ export interface WearableExternalRef {
 
 export interface WearableMetricCandidate {
   activityType?: string | null;
-  /** Structured provider sport. Junction may derive activityType from the title. */
-  sport?: string | null;
   candidateId: string;
   dataOrigin?: DeviceDataOrigin | null;
   date: string;

@@ -367,6 +367,10 @@ export function resolveActivityEvidenceLocalDate(event: {
   return event.date ?? extractDate(event.occurredAt);
 }
 
+export function resolveExperimentSessionStatus(status: unknown): NonNullable<ExperimentAdherenceObservation["status"]> {
+  return status === "partial" || status === "missed" || status === "skipped" ? status : "completed";
+}
+
 export function resolveInterventionSessionLocalDate(event: {
   attributes?: Record<string, unknown> | null;
   date?: string | null;

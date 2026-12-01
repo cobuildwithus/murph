@@ -52,7 +52,7 @@ Current device connections supply no measured step wear. Junction's Stand Hours 
 
 R26 uses the generation 22 habit-answer format and private-view cache schema 20. Members aged 20–79 can report their lifting frequency in Moving. The scorer compares the reported category with four weeks of strength sessions and verified game days. It selects the highest frequency category, preferring sessions on a tie, then verified days, then a report. An explicit never has zero effect. A missing proof leaves that day unknown.
 
-The age chart reconstructs lifting from the day of the workout, like steps and sleep. Fresh replicas carry the workout date, minutes, provider and optional session ID. A correction updates the dated measurement, and multiple lifts on the same day count as one lifting day. Older replicas use their existing explicit strength summaries by workout date. The scorer continues to honor release dates supplied by the frozen research fixtures.
+The age chart reconstructs lifting from the day of the workout, like steps and sleep. Fresh replicas carry the workout date, minutes, provider and optional session ID. A workout is a lift when its own recorded type says strength training, including the Strava and Apple names for it. The provider sport and the title are never consulted, so a member’s type correction wins. A correction updates the dated measurement, and multiple lifts on the same day count as one lifting day. Older replicas use their existing explicit strength summaries by workout date. The scorer continues to honor release dates supplied by the frozen research fixtures.
 
 “Target not suitable” belongs to the future lists layer.
 
@@ -61,6 +61,13 @@ R25 introduced the generation 22 habit answers. Deploy the expanded answer contr
 The generation 21 to 22 rollout (historical) deployed the compatible Web reader and action endpoint first, then the Cloudflare hosted runtime with the generation 22 replica producer, importer and canonical action consumer, and published a fresh replica. New habit prompts and submissions require generation 22. Existing generation 21 publications retain the existing question contract and omit session zones. No database migration is required.
 
 The age comparison for RDW, MCV, lymphocyte percentage, platelets and total blood hemoglobin skips explicit serum or plasma specimens. The lab browser retains the reported result. When an older eligible draw exists its reading supplies the age comparison. Specimen information on a published result comes from its parent test and can be absent on older replicas.
+
+### Known limits
+
+- Until a member’s replica refreshes, older logged-workout summaries retain the R25 title-word matching for lifting.
+- Cardio-only Strong and Hevy CSV sessions count when the importer classifies them as strength training, and any correction belongs in the importer.
+- A member’s scheduled strength logs count like other logged sessions in both Age and the weekly card.
+- The weekly card counts logged workouts and can show fewer sessions than Age when a member logs strength interventions.
 
 ## Views and history
 

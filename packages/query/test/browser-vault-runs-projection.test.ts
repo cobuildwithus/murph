@@ -194,20 +194,21 @@ test("preserves qualifying originals before reconciling workout mirrors", async 
   assert.equal(copies.activitySessions?.length, 1);
 });
 
-test("maps vetted provider strength sports on stored workout records", async () => {
-  const sports = [
-    ["strava", "WeightTraining"], ["strava", "weighttraining"],
+test("a workout is a lift when its own recorded type says so, whatever the provider", async () => {
+  const lifts = [
+    ["strava", "WeightTraining"], ["strava", "weighttraining"], ["manual", "WeightTraining"],
     ["apple_health_kit", "Traditional Strength Training"], ["apple_health", "functional-strength-training"],
     ["apple_watch", "traditionalStrengthTraining"], ["apple_health_kit", "functionalStrengthTraining"],
     ["apple_health", "HKWorkoutActivityTypeFunctionalStrengthTraining"], ["garmin", "strength_training"],
   ];
-  const negatives = [["strava", "Workout"], ["apple_health", "Functional fitness"],
-    ["manual", "WeightTraining"], ["garmin", "weights-or-cardio"], ["strava", "we ighttraining"]];
-  const rows = [...sports, ...negatives].map(([provider, sport], i) =>
-    watchRun("evt_sport_" + i, "2026-09-14", "10", 0, provider, { activityType: sport, workout: { sport } }));
-  rows.push(watchRun("evt_title_only", "2026-09-14", "11", 0, "strava", { activityType: "WeightTraining" }));
+  const others = [["strava", "Workout"], ["apple_health", "Functional fitness"],
+    ["garmin", "weights-or-cardio"], ["strava", "we ighttraining"], ["strava", "running"], ["strava", "other"]];
+  const rows = [...lifts, ...others].map(([provider, activityType], i) =>
+    // The provider sport and the title never override the recorded type.
+    ({ ...watchRun("evt_type_" + i, "2026-09-14", "10", 0, provider, { activityType, workout: { sport: "WeightTraining" } }),
+      title: "Strength training" }));
   const sessions = (await runDays(rows)).strengthSessions;
-  assert.deepEqual(sessions?.map(r => r.id).sort(), sports.map((_, i) => "evt_sport_" + i));
+  assert.deepEqual(sessions?.map(r => r.id).sort(), lifts.map((_, i) => "evt_type_" + i));
 });
 
 test("projects completed strength interventions on the session local day", async () => {
@@ -221,4 +222,17 @@ test("projects completed strength interventions on the session local day", async
     intervention("evt_missed", "strength", "missed"), intervention("evt_unknown", "gym session", "completed")]);
   assert.deepEqual(publication.strengthSessions?.map(r => [r.id, r.date, r.minutes]).sort(),
     types.map((_, i) => ["evt_done_" + i, date, 33]));
+});
+
+test("counts standalone member-logged strength interventions with no status", async () => {
+  const date = "2026-10-23";
+  const log = (id: string, fields: Record<string, unknown>) => ({
+    ...session(id, date, { interventionType: "resistance-training", source: "manual", durationMinutes: 28, ...fields }),
+    kind: "intervention_session",
+  });
+  const replica = await runDays([log("evt_standalone", {}), log("evt_import", { source: "import" }),
+    log("evt_linked", { experimentId: "fixture-experiment" }),
+    log("evt_derived", { source: "derived" }), log("evt_derived_done", { source: "derived", sessionStatus: "completed" }),
+    ...["partial", "missed", "skipped"].map(sessionStatus => log("evt_" + sessionStatus, { sessionStatus }))]);
+  assert.deepEqual(replica.strengthSessions, [{ date, minutes: 28, provider: "manual", id: "evt_standalone" }]);
 });

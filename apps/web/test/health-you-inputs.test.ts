@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as corePort from "@murphai/core";
-import { importWorkoutCsv } from "@murphai/vault-usecases/workouts";
+import { editWorkoutRecord, importWorkoutCsv } from "@murphai/vault-usecases/workouts";
 import { importDeviceProviderSnapshot } from "@murphai/importers";
 import { initializeVault, saveMemberCheckIn, upsertCondition } from "@murphai/core";
 import { readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
@@ -1534,27 +1534,43 @@ it("publishes Strong and Hevy CSV sessions on their workout dates", async () => 
   }
 });
 
-it("qualifies Junction strength sports independently of workout titles", async () => {
+it("honors the canonical Junction workout type across imports, note edits and type edits", async () => {
   const vaultRoot = await mkdtemp(join(tmpdir(), "strength-sports-"));
   try {
     await initializeVault({ vaultRoot, timezone: "UTC" });
-    const sports = [
-      ["strava", "Cardio", "WeightTraining"],
-      ["apple_health_kit", "Other", "Traditional Strength Training"],
-      ["strava", "WeightTraining", "Afternoon session"],
-      ["apple_health_kit", "Functional Strength Training", "Morning session"],
+    const workouts = [
+      { provider: "strava", sport_name: "Cardio", name: "WeightTraining" },
+      { provider: "apple_health_kit", sport_name: "Other", name: "Traditional Strength Training" },
+      { provider: "strava", sport_name: "WeightTraining", name: "Afternoon session" },
+      { provider: "apple_health_kit", sport_name: "Functional Strength Training", name: "Morning session" },
+      { provider: "strava", activity_type: "strength_training", name: "Studio class" },
+      { provider: "strava", sport_name: "Other", name: "Strength training" },
+      { provider: "strava", sport_name: "Cycling", name: "Easy ride" },
     ];
     await importDeviceProviderSnapshot({ provider: "junction", vaultRoot, snapshot: {
-      importedAt: "2026-11-19T12:00:00Z", summaries: { workouts: sports.map(([provider, sport_name, name], i) => ({
-        id: "sport-" + i, source: { provider, type: "wearable" }, sport_name, name,
+      importedAt: "2026-11-19T12:00:00Z", summaries: { workouts: workouts.map(({ provider, ...fields }, i) => ({
+        ...fields, id: "sport-" + i, source: { provider, type: "wearable" },
         start: `2026-11-${10+i}T14:00:00Z`, end: `2026-11-${10+i}T14:35:00Z`,
       })) },
     } }, { corePort });
-    const publication = await createBrowserVaultReplica({
+    const creditedDates = async () => (await createBrowserVaultReplica({
       ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: "2026-11-20T12:00:00Z",
       sourceBundleHash: "b".repeat(64),
+    })).strengthSessions?.map(row => row.date);
+    // Junction files a generic sport under its title, so all six strength records count; the ride does not.
+    const expected = ["2026-11-10", "2026-11-11", "2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15"];
+    expect(await creditedDates()).toEqual(expected);
+    const { events } = await readVault(vaultRoot);
+    const edit = (date: string, field: string) => editWorkoutRecord({
+      vault: vaultRoot, lookup: events.find(e => e.date === date && e.kind === "activity_session")!.entityId,
+      set: [field],
     });
-    expect(publication.strengthSessions?.map(row => row.date)).toEqual(["2026-11-12", "2026-11-13"]);
+    await edit("2026-11-12", "workout.sessionNote=Adjusted rest breaks");
+    expect(await creditedDates()).toEqual(expected);
+    await edit("2026-11-12", "activityType=running");
+    await edit("2026-11-16", "activityType=strength-training");
+    await edit("2026-11-15", "activityType=other"); // The member's correction wins over the lifting title.
+    expect(await creditedDates()).toEqual(["2026-11-10", "2026-11-11", "2026-11-13", "2026-11-14", "2026-11-16"]);
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }

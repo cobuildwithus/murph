@@ -114,7 +114,7 @@ export async function habitEvidence(
           {
             ...habit,
             date: r.date,
-            reported_at: toLocalDayKey(r.receivedAt, zone),
+            reported_at: habit.type === "strength_training" ? r.date : toLocalDayKey(r.receivedAt, zone),
             done: true,
             verified_by: r.kind === "photo" ? "photo" : "wearable",
           },

@@ -84,7 +84,7 @@ describe.skipIf(!enabled)("member cache", () => {
       expect(evidence).toEqual([
         {
           date: "2033-02-03",
-          reported_at: "2033-02-08",
+          reported_at: "2033-02-03",
           type: "strength_training",
           done: true,
           verified_by: "photo",
@@ -204,7 +204,7 @@ describe.skipIf(!enabled)("member cache", () => {
   });
 });
 
-it("requires photo proof for a lifting game and rejects rendered heart-rate cards", async () => {
+it("credits a post-midnight lifting photo on its game day and rejects rendered heart-rate cards", async () => {
   const game = {
     id: "fixture-game", terms: { v: 1, versions: [{ n: 0, fromDay: 0, schedule: { count: 7 }, stakes: [] }] },
     termsWordsEncrypted: JSON.stringify({ v: 1, versions: [{ n: 0, stakes: [], defaultTask: "Lift weights", tasks: [] }] }),
@@ -212,12 +212,12 @@ it("requires photo proof for a lifting game and rejects rendered heart-rate card
   };
   const db = { $queryRaw: vi.fn(), game: { findMany: vi.fn().mockResolvedValue([game]) } };
   const rows = ["photo", "heart_rate"].map((kind, dayIndex) => ({
-    gameId: game.id, date: "2033-05-0" + (dayIndex + 1), receivedAt: new Date("2033-05-05T14:00:00Z"),
+    gameId: game.id, date: "2033-05-0" + (dayIndex + 1), receivedAt: new Date("2033-05-02T00:12:00Z"),
     seat: 0, wordsRevision: "fixture", dayIndex, kind,
   }));
   db.$queryRaw.mockResolvedValue(rows);
   const proofs = await gameProofs(db, "fixture-owner", rows[0].receivedAt);
   const habits = await habitEvidence(db, "fixture-owner", proofs.rows, "UTC", new AbortController().signal);
-  expect(habits.map(r => [r.date, r.verified_by])).toEqual([[rows[0].date, "photo"]]);
+  expect(habits.map(r => [r.date, r.reported_at, r.verified_by])).toEqual([[rows[0].date, rows[0].date, "photo"]]);
   expect(db.$queryRaw.mock.calls[0][0].join("")).toMatch(/SELECT[^;]*e\.kind[^;]*FROM game_entry/s);
 });

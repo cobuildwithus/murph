@@ -5,6 +5,7 @@ import {
   type ProjectedActivitySession,
 } from "./activity-session-types.ts";
 import { activityTextMatchesKind, addDaysToIsoDate, isStrengthSession, isStrictIsoDate } from "@murphai/contracts";
+import { resolveExperimentSessionStatus } from "../experiment-adherence.ts";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import type { VaultReadModel } from "../read-model.ts";
 import {
@@ -39,21 +40,27 @@ function sessionType(activity: string | null | undefined): ProjectedActivitySess
   return "other";
 }
 
+function loggedIntervention(event: CanonicalEntity) {
+  const { sessionStatus, interventionType, sessionLocalDate, source, experimentId } = event.attributes;
+  if (typeof interventionType !== "string") return null;
+  const strength = isStrengthSession(interventionType);
+  const standalone = strength && source === "manual" && !experimentId && !event.experimentSlug;
+  const status = standalone ? resolveExperimentSessionStatus(sessionStatus) : sessionStatus;
+  if (status !== "completed" || (strength && source === "derived")) return null;
+  const type = strength ? interventionType : sessionType(interventionType);
+  if (type === "other") return null; // Unclassified interventions can describe private treatment.
+  const session = buildActivitySessionCandidate(event, "manual", null);
+  return (
+    session && {
+      ...session,
+      activityType: type,
+      date: typeof sessionLocalDate === "string" ? sessionLocalDate : session.date,
+    }
+  );
+}
+
 function loggedSession(event: CanonicalEntity) {
-  if (event.kind === "intervention_session") {
-    const { sessionStatus, interventionType, sessionLocalDate } = event.attributes;
-    if (sessionStatus !== "completed" || typeof interventionType !== "string") return null;
-    const type = isStrengthSession(interventionType) ? interventionType : sessionType(interventionType);
-    if (type === "other") return null; // Unclassified interventions can describe private treatment.
-    const session = buildActivitySessionCandidate(event, "manual", null);
-    return (
-      session && {
-        ...session,
-        activityType: type,
-        date: typeof sessionLocalDate === "string" ? sessionLocalDate : session.date,
-      }
-    );
-  }
+  if (event.kind === "intervention_session") return loggedIntervention(event);
   if (event.kind !== "activity_session") return null;
   const ref = readWearableExternalRef(event.attributes.externalRef);
   if (ref?.system && ref.system.toLowerCase() !== "manual") return null;
@@ -99,16 +106,12 @@ function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["z
   };
 }
 
-const appleProviders = new Set(["apple", "apple_watch", "apple_health", "apple_health_kit", "apple_healthkit"]);
+// Murph's own record of the workout decides, so a member's type correction wins.
+// Strava and Apple name strength sports outside the scorer's vocabulary.
+const providerStrengthType = /^(?:hkworkoutactivitytype\.?)?(?:weighttraining|(?:traditional|functional)_?strength_?training)$/;
 function isStrengthWorkout(row: WearableMetricCandidate) {
-  const type = row.provider === "junction" ? row.sport : row.activityType;
-  if (isStrengthSession(type)) return true;
-  const sport = row.sport?.trim().toLowerCase().replace(/[ -]+/g, "_");
-  if (!sport) return false;
-  const provider = resolveActivitySessionCandidatePublicProvider(row).toLowerCase().replaceAll("-", "_");
-  if (provider === "strava") return sport === "weighttraining";
-  return appleProviders.has(provider) &&
-    /^(?:hkworkoutactivitytype\.?)?(?:traditional|functional)(?:strengthtraining|_strength_training)$/.test(sport);
+  if (isStrengthSession(row.activityType)) return true;
+  return providerStrengthType.test(row.activityType?.trim().toLowerCase().replace(/[ -]+/g, "_") ?? "");
 }
 
 /** The composer counts sessions this month. Retain enough for a delayed publication at a month boundary. */
