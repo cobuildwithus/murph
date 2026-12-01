@@ -10,7 +10,8 @@ import { asWorkerStringEnvironment } from "./worker-contracts.ts";
 import type { WorkerEnvironmentSource } from "./worker-routes/shared.ts";
 import { commandHostedRuntimeOwner } from "./runtime-owner-client.ts";
 import { recordHostedRuntimeOwnerCompletion } from "./runtime-owner-completion.ts";
-import { RuntimeInvocationPreparation } from "./runtime-invocation-preparation.ts";
+import { hasCachedHostedUserCryptoContextEnvelope } from "./hosted-crypto/runtime-user-crypto-context.ts";
+import { RuntimeInvocationPreparation, type RuntimeInvocationPreloadedInputs } from "./runtime-invocation-preparation.ts";
 import { loadRunnerStores } from "./user-runner/runner-stores.ts";
 import type { HostedRuntimeEnsureProcessingRequest } from "@murphai/hosted-execution/orchestration-control";
 import type { HostedRuntimeLatencyPhaseBreakdown } from "@murphai/hosted-execution/runtime-control";
@@ -125,12 +126,51 @@ async function ensureRuntimeProcessing(context: ReturnType<typeof createProcessi
       if (wake?.kind === "runtime_processing_accepted") return wake;
       outcome = await reconcileExistingRuntime(ctx, owner, wake);
     } else {
-      outcome = await startClaimedRuntime(ctx, owner);
+      outcome = await startClaimedRuntime(
+        ctx,
+        owner,
+        readPreloadedClaimStartInputs(claim, ctx.input.admission),
+      );
     }
     if (outcome) return outcome;
-    if (admission < 2) claim = await ctx.command({ operation: "claim", processingMode: ctx.mode });
+    if (admission < 2) claim = await ctx.command(buildClaimCommand(ctx));
   }
   return retryProcessing(ctx, "claim_blocked");
+}
+
+function readPreloadedClaimStartInputs(
+  claim: Awaited<ReturnType<ProcessingContext["command"]>>,
+  suppliedAdmission: RuntimeProcessingInput["admission"],
+): RuntimeInvocationPreloadedInputs | undefined {
+  // Never reuse start inputs from an upstream supplied admission snapshot;
+  // fresh sessions must read current workspace and consent state from Web.
+  if (claim === suppliedAdmission) return undefined;
+  if (claim.workspaceRead === undefined && claim.runtimeCryptoContext === undefined) return undefined;
+  return {
+    ...(claim.workspaceRead !== undefined ? { workspaceRead: claim.workspaceRead } : {}),
+    ...(claim.runtimeCryptoContext !== undefined ? { runtimeCryptoContext: claim.runtimeCryptoContext } : {}),
+  };
+}
+
+const HOSTED_RUNTIME_CLAIM_ENRICHMENT_MIN_REMAINING_BUDGET_MS = 3_000;
+
+function buildClaimCommand(ctx: ProcessingContext): Extract<HostedRuntimeOwnerCommand, { operation: "claim" }> {
+  const remainingBudgetMs = ctx.budget.deadlineAtMs - Date.now();
+  if (remainingBudgetMs < HOSTED_RUNTIME_CLAIM_ENRICHMENT_MIN_REMAINING_BUDGET_MS) {
+    return { operation: "claim", processingMode: ctx.mode };
+  }
+  return {
+    operation: "claim",
+    processingMode: ctx.mode,
+    includeWorkspace: true,
+    ...(hasCachedHostedUserCryptoContextEnvelope({
+      domain: "runtime",
+      environment: ctx.env,
+      userId: ctx.input.userId,
+    })
+      ? {}
+      : { includeRuntimeCryptoContext: true }),
+  };
 }
 
 async function readRuntimeAdmission(ctx: ProcessingContext) {
@@ -140,7 +180,7 @@ async function readRuntimeAdmission(ctx: ProcessingContext) {
   const refresh = isForegroundBehindBackground(ctx, admission?.owner) && admission?.status === "existing"
     && admission.owner?.userId === ctx.input.userId && admission.owner.phase === "starting"
     && admission.owner.workspaceVersion === null;
-  return admission && !refresh ? admission : ctx.command({ operation: "claim", processingMode: ctx.mode });
+  return admission && !refresh ? admission : ctx.command(buildClaimCommand(ctx));
 }
 
 function isForegroundBehindBackground(ctx: ProcessingContext, owner: HostedRuntimeOwnerSnapshot | null | undefined): boolean {
@@ -298,11 +338,19 @@ async function wakeExistingRuntime(ctx: ProcessingContext, owner: HostedRuntimeO
   return wake.kind === "wake-unconfirmed" ? retryProcessing(ctx, "wake_unconfirmed") : null;
 }
 
-async function startClaimedRuntime(ctx: ProcessingContext, initialOwner: HostedRuntimeOwnerSnapshot): Promise<HostedRuntimeEnsureProcessingResponse | null> {
+async function startClaimedRuntime(
+  ctx: ProcessingContext,
+  initialOwner: HostedRuntimeOwnerSnapshot,
+  preloaded?: RuntimeInvocationPreloadedInputs,
+): Promise<HostedRuntimeEnsureProcessingResponse | null> {
   ctx.diagnostics.stage = "fresh_start";
   observeRuntimeProcessingFence(ctx.diagnostics, { ...requireIdentity(initialOwner), processingMode: ctx.mode });
   const preparation = createInvocationPreparation(ctx);
-  const prepare = preparation.prepareForFreshStart({ commandBudget: ctx.budget, input: ctx.input });
+  const prepare = preparation.prepareForFreshStart({
+    commandBudget: ctx.budget,
+    input: ctx.input,
+    ...(preloaded ? { preloaded } : {}),
+  });
   const target = await bindRuntimeTarget(ctx, initialOwner);
   if (!target) return null;
   const { owner, binding } = target;
