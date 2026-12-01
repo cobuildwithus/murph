@@ -1,3 +1,4 @@
+import { timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 import { mealDate, selectMealNutritionRecords } from "./meal-selection.ts";
 import { resolveMealNutritionGoals, type MealNutritionGoalContext } from "./meal-nutrition-goals.ts";
 import {
@@ -371,7 +372,9 @@ export async function readMealNutritionTotals(
   }
   const [readModel, goals] = await Promise.all([
     readMealNutritionModel(vaultRoot),
-    options.resolveGoals ? readCanonicalEntityFamilySource(vaultRoot, "goal") : Promise.resolve(null),
+    options.resolveGoals
+      ? timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "goal"))
+      : Promise.resolve(null),
   ]);
   return {
     ...summarizeMealNutritionTotals(readModel, options),
@@ -390,8 +393,8 @@ export async function readMealNutrientTotals(
 async function readMealNutritionModel(vaultRoot: string): Promise<VaultReadModel> {
   return createVaultReadModel({
     vaultRoot,
-    entities: await readCanonicalEntityFamilySource(vaultRoot, "event", {
+    entities: await timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "event", {
       eventKinds: ["meal"],
-    }),
+    })),
   });
 }

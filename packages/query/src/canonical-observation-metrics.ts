@@ -2,6 +2,7 @@ import {
   normalizeMetricKey,
   resolveMetricInputKey,
 } from "@murphai/health-metrics";
+import { timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import { isDeletionSentinelObservation } from "./observation-sentinels.ts";
@@ -87,7 +88,7 @@ export async function listCanonicalObservationMetricEntries(
   vaultRoot: string,
   filters: CanonicalObservationMetricEntryFilters = {},
 ): Promise<CanonicalObservationMetricEntry[]> {
-  const snapshot = await readVaultSourceStrict(vaultRoot);
+  const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceStrict(vaultRoot));
   const metrics = filters.metrics
     ?.map(resolveMetricInputKey)
     .filter((metric) => metric.length > 0);

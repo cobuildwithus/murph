@@ -1647,10 +1647,19 @@ Warm loaded threads may ignore resume overrides, so the endpoint lasts for the
 existing process, not one thread/resume. There is no awaited bind/send/flush,
 filesystem spool, retry, external request, daemon, collector service or keepalive.
 One best-effort datagram is sent when a root CLI scope naturally finishes. Neither
-stdout, stderr, native results nor prompts carry diagnostic text. An attempt with
+stdout, stderr, native results nor prompts carry diagnostic text in the hosted configuration. An attempt with
 no native source events does not receive a diagnostic-only event: telemetry cannot
 turn an empty startup failure into provider activity. No caller flag
-or `--full-output` is required. Without the endpoint, the scope is a no-op.
+or `--full-output` is required.
+
+For a local invocation, `MURPH_CLI_TIMING_STDERR=1` writes one compact timing
+line to stderr on completion or an observed terminating exit. Use `json` for
+the same fields in JSON. The local reporter works with
+or without UDP. With both sinks disabled the scope is a no-op. The local line
+contains the registered command, outcome, total milliseconds and each completed
+phase's inclusive milliseconds and count. A completed batch also lists its
+bounded child summaries grouped by command and outcome. The hosted shell
+allowlist admits only the UDP endpoint.
 
 The complete route is:
 
@@ -1678,7 +1687,8 @@ unchanged; there is no new subject/correlation label.
 ### Shared lazy load phases
 
 `service-runtime-load` measures the native integrated-services import for the
-call that creates its cached promise. `query-runtime-load` measures the native
+call that creates its cached promise and each native import in the general
+core service loader, including module-cache hits. `query-runtime-load` measures the native
 query import for the call that creates that process-scoped promise. Waiters
 have absent samples, not zero wait. Failed imports preserve the original error
 and the existing retry/reset behavior. These shared phases remain independent
@@ -1686,6 +1696,18 @@ of individual commands; they add no cache, retry owner, or persisted state.
 Legacy Patterns phase names remain accepted only for draining older runtimes'
 optional timing reports; no current producer emits them. Remove those names
 after all old runtime/CLI producers have been replaced.
+
+Direct experiment reads measure canonical lock acquisition in `query-wait` and
+the strict snapshot in `query-source-read`. The first metric request for that
+snapshot measures projection and its nested steps. Observation, meal and goal
+family reads, tolerant snapshots, exact event-ID shard reads and raw sample
+ledger scans also contribute to `query-source-read`. The streaming sample span
+includes the caller's row processing between yields.
+
+The reader catalog also admits command registration, full manifest loading,
+entity SQL, meal, sample and experiment reads, and external HTTP. Producers
+remain limited to the previously deployed catalog until all readers have rolled
+out. A pre-admission reader drops a whole timing report containing a new name.
 
 ### Timing semantics and completeness
 

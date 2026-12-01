@@ -11,7 +11,7 @@ import { test } from 'vitest'
 
 import { ASSISTANT_USAGE_SCHEMA, parseAssistantUsageRecord } from '@murphai/hosted-execution/assistant-usage'
 import { emptyCliTiming, mergeCliTiming, normalizeCliTiming, type CliFailureTiming, type CliTiming } from '@murphai/runtime-state/cli-timing'
-import { timeCliDispatch, timeCliPhaseSync, withCliTiming } from '@murphai/runtime-state/node/cli-timing'
+import { timeCliDispatch, withCliTiming } from '@murphai/runtime-state/node/cli-timing'
 import { VAULT_CLI_BATCH_RESULT_SCHEMA } from '@murphai/operator-config/vault-cli-contracts'
 import { createCodexCliTimingReceiver } from '../src/assistant-codex/cli-timing.ts'
 import { buildAssistantCodexTurnProfileJson } from '../src/assistant/providers/helpers.ts'
@@ -275,6 +275,10 @@ for (const [label, compatibilityBase, command, phases] of [
     ['canonical-write-wait', 'importers-runtime-load']],
   ['event-read', process.env.MURPH_CLI_EVENT_READ_PHASE_COMPAT_BASE, 'meal show',
     ['event-core-load', 'event-owner-candidates', 'event-owner-revisions']],
+  ['diagnostics', process.env.MURPH_CLI_DIAGNOSTICS_COMPAT_BASE, 'samples list', [
+    'cli-command-register', 'cli-full-manifest-load', 'query-entity-read-sql',
+    'query-meal-read', 'query-sample-read', 'query-experiment-read', 'external-http',
+  ]],
   ['event-owner-work', process.env.MURPH_CLI_EVENT_OWNER_WORK_COMPAT_BASE, 'meal show', [
     'event-owner-candidates-source', 'event-owner-candidates-path', 'event-owner-candidates-read',
     'event-owner-candidates-decode', 'event-owner-candidates-parse', 'event-owner-candidates-select',
@@ -292,14 +296,16 @@ for (const [label, compatibilityBase, command, phases] of [
   const oldTiming: { normalizeCliTiming: typeof normalizeCliTiming } = await import(oldTimingUrl)
   const oldUsageSource = source('packages/hosted-execution/src/assistant-usage.ts')
   assert.ok(oldUsageSource.includes('"@murphai/runtime-state/cli-timing"'))
-  const old: { parseAssistantUsageRecord: typeof parseAssistantUsageRecord } = await import(moduleUrl(
-    oldUsageSource.replace('"@murphai/runtime-state/cli-timing"', JSON.stringify(oldTimingUrl))))
+  const boundUsageSource = oldUsageSource
+    .replace('"@murphai/runtime-state/cli-timing"', JSON.stringify(oldTimingUrl))
+    .replace('"@murphai/contracts/validation-error"', () =>
+      JSON.stringify(moduleUrl(source('packages/contracts/src/validation-error.ts'))))
+  const old: { parseAssistantUsageRecord: typeof parseAssistantUsageRecord } = await import(moduleUrl(boundUsageSource))
   let report!: CliTiming
-  await withCliTiming(() => timeCliDispatch(command, async () => {
-    for (const phase of phases) {
-      timeCliPhaseSync(phase, () => undefined)
-    }
-  }), value => { report = value })
+  await withCliTiming(() => timeCliDispatch(command, async () => {}), value => { report = value })
+  // Construct a future reader fixture without emitting any pending phase.
+  const samples = report.commands[0]!.phases
+  for (const phase of phases) samples.push({ ...samples[0]!, phase })
   const profiles = [buildAssistantCodexTurnProfileJson({ rawEvents: [...baseEvents, native(`vault-cli ${command}`)], turnId })!,
     ...(label === 'event-owner-work' ? [{
       schema: 'murph.assistant-turn-profile.v1', modelContextWindow: null,
