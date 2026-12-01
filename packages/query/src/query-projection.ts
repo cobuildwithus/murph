@@ -193,7 +193,7 @@ export async function listCanonicalEntitiesRuntime(
  */
 export async function listCanonicalEventEntitiesRuntime(
   vaultRoot: string,
-  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to"> = {},
+  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
 ): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
   const location = currentQueryProjectionLocation(vaultRoot);
   const readFreshEntities = async () => {
@@ -226,6 +226,8 @@ export async function listCanonicalEventEntitiesRuntime(
         ));
       return entities.filter((entity) => {
         if (filters.kinds?.length && (entity.kind === null || !filters.kinds.includes(entity.kind))) return false;
+        if (filters.includeDeviceMealRevisions && (entity.date === null ||
+          (typeof entity.attributes.source === "string" && entity.attributes.source.trim() === "device"))) return true;
         // Match the indexed COALESCE(date, substr(occurred_at, 1, 10)) predicate,
         // without changing source-owner ordering, lifecycle or visibility.
         const date = entity.date ?? entity.occurredAt?.slice(0, 10) ?? null;

@@ -706,11 +706,19 @@ export async function readOwnedEvent(
       finally { endSource(); }
       const candidateIds = new Set<string>();
       const ownerField = input.kind === "document" ? "documentId" : "mealId";
-      for (const relativePath of relativePaths) {
+      // Search newest first. Once an owner is found, the same byte scan can
+      // rule out its event IDs in older archives without a second disk read.
+      const ruledOutAtSize = new Map<string, number>();
+      for (const relativePath of relativePaths.slice().reverse()) {
+        const checkedIds = candidateIds.size;
         const records = await readEventLedgerShardRecords({
           vaultRoot: input.vaultRoot,
           relativePath,
           containing: [input.ownerId],
+          probe: checkedIds > 0 && checkedIds <= 64 ? {
+            values: [...candidateIds],
+            onAbsent: () => ruledOutAtSize.set(relativePath, checkedIds),
+          } : undefined,
         });
         const endSelect = startEventOwnerOperation("select");
         try {
@@ -733,7 +741,9 @@ export async function readOwnedEvent(
             `${input.kind} event owner "${input.ownerId}" was not found.`,
           );
         }
-        return { relativePaths, candidateIds };
+        // A different candidate discovered later can have revisions in any
+        // earlier shard. Keep those shards, in their original revision order.
+        return { relativePaths: relativePaths.filter((path) => ruledOutAtSize.get(path) !== candidateIds.size), candidateIds };
       } finally { endSelect(); }
     }));
   } finally {

@@ -42,6 +42,14 @@ function appleHealthStreamBucket(entity: CanonicalEntity): string | null {
   return day ? `${resource}/${day}` : null;
 }
 
+export function hasIndividualAppleHealthStreamObservation(entities: readonly CanonicalEntity[]): boolean {
+  for (const entity of entities) {
+    if (entity.family !== "event" || entity.kind !== "observation" || isCombinedStream(entity)) continue;
+    if (appleHealthStreamBucket(entity)) return true;
+  }
+  return false;
+}
+
 /**
  * A combined Apple Health stream already includes its individual observations for the UTC day.
  * Individual streams are rare, so they are found first and combined rows are only bucketed when one exists.

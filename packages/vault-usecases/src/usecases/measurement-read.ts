@@ -133,18 +133,14 @@ export async function listMeasurementRecords(input: {
   limit?: number
 }) {
   const query = await loadQueryRuntime('measurement query reads')
-  const readModel = await query.readVault(input.vault)
+  const records = await query.listCanonicalEventEntities(input.vault, {
+    kinds: TRACKED_MEASUREMENT_EVENT_KINDS, from: input.from, to: input.to,
+  })
   const limit =
     typeof input.limit === 'number' && Number.isFinite(input.limit)
       ? Math.max(1, Math.min(DEFAULT_LIST_LIMIT * 4, Math.round(input.limit)))
       : DEFAULT_LIST_LIMIT
-  const items = query
-    .listEntities(readModel, {
-      families: ['event'],
-      kinds: [...TRACKED_MEASUREMENT_EVENT_KINDS],
-      from: input.from,
-      to: input.to,
-    })
+  const items = records
     .slice(0, limit)
     .map((record: QueryRecord) => toListEntity(toCommandShowEntity(record)))
 
@@ -182,22 +178,11 @@ export async function listMeasurementEntries(input: {
     typeof input.limit === 'number' && Number.isFinite(input.limit)
       ? Math.max(1, Math.min(DEFAULT_LIST_LIMIT * 4, Math.round(input.limit)))
       : DEFAULT_LIST_LIMIT
-  const [readModel, observationEntries] = await Promise.all([
-    query.readVault(input.vault),
-    query.listCanonicalObservationMetricEntries(input.vault, {
-      from: input.from,
-      metrics,
-      to: input.to,
-      limit: null,
-    }),
-  ])
-  const measurementItems = query
-    .listEntities(readModel, {
-      families: ['event'],
-      kinds: [...TRACKED_MEASUREMENT_EVENT_KINDS],
-      from: input.from,
-      to: input.to,
-    })
+  const { records, observationEntries } = await query.readMeasurementEntrySource(
+    input.vault, TRACKED_MEASUREMENT_EVENT_KINDS,
+    { from: input.from, metrics, to: input.to, limit: null },
+  )
+  const measurementItems = records
     .flatMap((record: QueryRecord) => {
       if (!record.occurredAt) {
         return []

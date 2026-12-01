@@ -328,3 +328,23 @@ test.each([
     });
   });
 });
+
+test("owner lookup skips unrelated revision shards and revisits them for a newly discovered ID", async () => {
+  await withVault(async (vaultRoot) => {
+    const laterOwner = deterministicContractId("evt", "synthetic-other-candidate");
+    await writeShard(vaultRoot, 3, [meal(1, 3)]);
+    await writeShard(vaultRoot, 2, [unrelated], "gzip");
+    await writeShard(vaultRoot, 1, [unrelated], "brotli");
+    const read = vi.spyOn(storage, "readEventLedgerShardRecords");
+    try {
+      const lookup = () => readOwnedEvent({ vaultRoot, ownerId, kind: "meal" });
+      assert.equal((await lookup()).eventId, eventId);
+      assert.deepEqual(read.mock.calls.map(([call]) => call.relativePath), [shard(3), shard(2), shard(1), shard(3)]);
+      // Month two lacks the first candidate, but reassigns a candidate whose
+      // original owner is discovered in month one.
+      await writeShard(vaultRoot, 2, [{ ...meal(2, 2, oldOwnerId), id: laterOwner }], "gzip");
+      await writeShard(vaultRoot, 1, [{ ...meal(1), id: laterOwner }], "brotli");
+      assert.equal((await lookup()).eventId, eventId);
+    } finally { read.mockRestore(); }
+  });
+});

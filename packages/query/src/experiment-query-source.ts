@@ -4,17 +4,41 @@ import { withCanonicalWriteLock } from "@murphai/core";
 import { buildMetricProjection } from "./metrics/projection.ts";
 import { createVaultReadModel } from "./read-model.ts";
 import { isDefaultProjectedQueryEntity } from "./query-visibility.ts";
-import { readVaultSourceStrict } from "./vault-source.ts";
+import { listCanonicalSourceManifest, readVaultSourceStrict, type VaultSourceSnapshot } from "./vault-source.ts";
 import type { QueryMetricPointFilters } from "./query-projection-types.ts";
 import {
   normalizeMetricPointFilters,
   normalizeMetricPointLimit,
   projectMetricPointForQuery,
+  queryStoredMetricPointsBatch,
 } from "./projection/metric-store.ts";
 
-/** One canonical read for experiment analysis, without rebuilding the search cache. */
+import { currentQueryProjectionLocation, openQueryProjectionSection } from "./projection/schema.ts";
+import { readFreshQueryProjectionSections } from "./projection/freshness.ts";
+import { readStoredVaultSource } from "./projection/entity-store.ts";
+
+/** Capture both sections under the writer lock. Close the snapshot after its last metric query. */
 export async function readExperimentQuerySource(vaultRoot: string) {
-  const snapshot = await withCanonicalWriteLock(vaultRoot, () => readVaultSourceStrict(vaultRoot));
+  return withCanonicalWriteLock(vaultRoot, async () => {
+    const location = currentQueryProjectionLocation(vaultRoot);
+    const fresh = await readFreshQueryProjectionSections(location, await listCanonicalSourceManifest(vaultRoot));
+    if (fresh.has("entities") && fresh.has("metrics")) {
+      const readModel = createVaultReadModel({ ...readStoredVaultSource(location), vaultRoot });
+      // Publication replaces the file atomically. This handle keeps lazy metric
+      // queries on the generation captured alongside the entity snapshot.
+      const database = openQueryProjectionSection(location, "metrics");
+      return {
+        readModel,
+        close: () => database.close(),
+        listMetricPoints: (filters: readonly QueryMetricPointFilters[]) =>
+          queryStoredMetricPointsBatch(database, filters.map(normalizeMetricPointFilters)),
+      };
+    }
+    return sourceFromSnapshot(vaultRoot, await readVaultSourceStrict(vaultRoot, { audits: false }));
+  });
+}
+
+function sourceFromSnapshot(vaultRoot: string, snapshot: VaultSourceSnapshot) {
   const rawModel = createVaultReadModel({ ...snapshot, vaultRoot });
   const readModel = createVaultReadModel({
     ...snapshot,
@@ -25,6 +49,7 @@ export async function readExperimentQuerySource(vaultRoot: string) {
 
   return {
     readModel,
+    close: undefined,
     listMetricPoints(filtersList: readonly QueryMetricPointFilters[]): MetricPoint[] {
       if (filtersList.length === 0) return [];
       // Reuse only within this read. A subsequent call rereads canonical writes.

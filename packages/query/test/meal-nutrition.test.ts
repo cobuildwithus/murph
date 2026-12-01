@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 
-import { test, vi } from "vitest";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { gzipSync } from "node:zlib";
+import { onTestFinished, test, vi } from "vitest";
 
 import {
   createVaultReadModel,
+  listCanonicalEntities,
   readMealNutrientTotals,
   readMealNutritionTotals,
   summarizeMealNutrientTotals,
@@ -575,68 +580,46 @@ test("summarizeMealNutritionTotals keeps the latest imported meal revision", () 
   ]);
 });
 
-test("readMealNutritionTotals reads only the event family before summarizing", async () => {
-  const readModel = createVaultReadModel({
-    vaultRoot: "./vault",
-    entities: [
-      createMealEntity("meal_1", "2026-04-14T08:00:00.000Z", {
-        mealId: "meal_1",
-        nutrition: {
-          totals: {
-            calories: 500,
-          },
-        },
-      }),
-    ],
-  });
-  const readFamilySpy = vi
-    .spyOn(vaultSourceModule, "readCanonicalEntityFamilySource")
-    .mockResolvedValue(readModel.entities);
-  const options = {
-    from: "2026-04-14",
-    to: "2026-04-14",
+test("meal totals agree across unbuilt, fresh and stale projections after cross-month corrections", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "meal-query-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const dir = path.join(root, "ledger/events/2026");
+  await mkdir(dir, { recursive: true });
+  const date = "2026-02-28";
+  const options = { from: date, to: date, resolveGoals: true };
+  const base = {
+    id: "evt_breakfast", mealId: "meal_breakfast", kind: "meal", source: "manual",
+    dayKey: date, occurredAt: "2026-03-01T04:30:00Z", timeZone: "America/New_York",
+    nutrition: { totals: { calories: 345 }, micros: { ironMg: 3 } },
   };
-
-  try {
-    const result = await readMealNutritionTotals("./vault", options);
-
-    assert.equal(readFamilySpy.mock.calls.length, 1);
-    assert.deepEqual(readFamilySpy.mock.calls[0], ["./vault", "event", { eventKinds: ["meal"] }]);
-    assert.deepEqual(result, summarizeMealNutritionTotals(readModel, options));
-  } finally {
-    readFamilySpy.mockRestore();
-  }
-});
-
-test("readMealNutrientTotals reads only the event family before summarizing", async () => {
-  const readModel = createVaultReadModel({
-    vaultRoot: "./vault",
-    entities: [
-      createMealEntity("meal_1", "2026-04-14T08:00:00.000Z", {
-        mealId: "meal_1",
-        nutrition: {
-          micros: {
-            vitaminB12Mcg: 2.4,
-          },
-        },
-      }),
-    ],
-  });
-  const readFamilySpy = vi
-    .spyOn(vaultSourceModule, "readCanonicalEntityFamilySource")
-    .mockResolvedValue(readModel.entities);
-  const options = {
-    from: "2026-04-14",
-    to: "2026-04-14",
+  const original = {
+    ...base, id: "evt_original", mealId: "meal_original", source: "device",
+    occurredAt: "2026-02-28T16:45:00Z", recordedAt: "2026-02-28T16:46:00Z",
+    externalRef: { system: "fixture", resourceType: "meal", resourceId: "imported" },
   };
-
+  const revised = {
+    ...original, id: "evt_revised", mealId: "meal_revised", dayKey: "2026-03-01",
+    occurredAt: "2026-03-01T17:00:00Z", recordedAt: "2026-03-02T13:00:00Z",
+  };
+  await writeFile(path.join(dir, "2026-02.jsonl.gz"), gzipSync(JSON.stringify(original) + "\n"));
+  const march = path.join(dir, "2026-03.jsonl");
+  await writeFile(march, [base, revised].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const totals = () => Promise.all([readMealNutritionTotals(root, options), readMealNutrientTotals(root, options)]);
+  const unbuilt = await totals();
+  assert.equal(unbuilt[0].mealCount, 1);
+  assert.equal(unbuilt[0].totals.calories.total, 345);
+  assert.equal(unbuilt[0].goalContext?.status, "missing");
+  assert.equal(requireNutrient(unbuilt[1].nutrients, "ironMg").total, 3);
+  await listCanonicalEntities(root, { family: "event" });
+  const read = vi.spyOn(vaultSourceModule, "readCanonicalEntityFamilySource");
   try {
-    const result = await readMealNutrientTotals("./vault", options);
-
-    assert.equal(readFamilySpy.mock.calls.length, 1);
-    assert.deepEqual(readFamilySpy.mock.calls[0], ["./vault", "event", { eventKinds: ["meal"] }]);
-    assert.deepEqual(result, summarizeMealNutrientTotals(readModel, options));
-  } finally {
-    readFamilySpy.mockRestore();
-  }
+    assert.deepEqual(await totals(), unbuilt);
+    assert.deepEqual(read.mock.calls.map(call => call[1]), ["goal"]);
+    await appendFile(march, JSON.stringify({ ...base, lifecycle: { revision: 2, state: "deleted" } }) + "\n");
+    await mkdir(path.join(root, "ledger/assessments/2026"), { recursive: true });
+    await writeFile(path.join(root, "ledger/assessments/2026/2026-03.jsonl"), "invalid fixture\n");
+    const stale = await totals();
+    assert.equal(stale[0].mealCount, 0);
+    assert.equal(stale[1].mealCount, 0);
+  } finally { read.mockRestore(); }
 });

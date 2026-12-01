@@ -402,10 +402,16 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
     vaultRoot: string;
     relativePath: string;
     containing?: readonly string[];
+    /** Report a definite miss without parsing additional archive rows. */
+    probe?: { values: readonly string[]; onAbsent: () => void };
   }): Promise<UnknownRecord[]> {
     const { bytes, logicalPath, source } = await readTimedJsonlShardSourceBytes(input);
     const endParse = startEventOwnerOperation("parse");
     try {
+      if (input.probe) {
+        const probes = literalJsonlRowNeedles(input.probe.values, bytes);
+        if (probes && !probes.some((needle) => bytes.includes(needle))) input.probe.onAbsent();
+      }
       const needles = source.kind === "jsonl"
         ? null
         : literalJsonlRowNeedles(input.containing, bytes);

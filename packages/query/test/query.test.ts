@@ -605,6 +605,10 @@ test("canonical observation reads preserve every same-day metabolic record", asy
 
   try {
     await mkdir(path.join(vaultRoot, "ledger/events/2026"), { recursive: true });
+    for (const directory of ["audit/2026", "ledger/assessments/2026", "ledger/metric-samples/weight/2026"]) {
+      await mkdir(path.join(vaultRoot, directory), { recursive: true });
+      await writeFile(path.join(vaultRoot, directory, "2026-04.jsonl"), "invalid unrelated fixture\n");
+    }
     const observations = [
       {
         id: "evt_carbohydrates_03",

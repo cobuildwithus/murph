@@ -382,7 +382,21 @@ export function registerSearchCommands(cli: Cli.Cli) {
           ) ?? []
         const entryTypeSet = entryTypes.length > 0 ? new Set(entryTypes) : null
         const query = await loadQueryRuntime()
-        const vault = await query.readVault(options.vault)
+        const includeDailySampleSummaries = !entryTypeSet || entryTypeSet.has('sample_summary')
+        // Assessments have no experiment affiliation and buildTimeline includes
+        // them even when an experiment filter is supplied.
+        const vault = includeDailySampleSummaries ? await query.readVault(options.vault)
+          : query.createVaultReadModel({
+            vaultRoot: options.vault,
+            entities: await query.listCanonicalEntities(options.vault, {
+              families: entryTypes,
+              kinds,
+              experimentSlug: entryTypeSet?.has('assessment') ? undefined : options.experiment,
+              from: options.from,
+              to: options.to,
+              limit: null,
+            }),
+          })
         const items = query.buildTimeline(vault, {
           from: options.from,
           to: options.to,
@@ -392,9 +406,7 @@ export function registerSearchCommands(cli: Cli.Cli) {
           includeJournal: entryTypeSet ? entryTypeSet.has('journal') : true,
           includeEvents: entryTypeSet ? entryTypeSet.has('event') : true,
           includeAssessments: entryTypeSet ? entryTypeSet.has('assessment') : true,
-          includeDailySampleSummaries: entryTypeSet
-            ? entryTypeSet.has('sample_summary')
-            : true,
+          includeDailySampleSummaries,
           limit: options.limit,
         })
 

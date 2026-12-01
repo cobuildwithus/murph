@@ -5,8 +5,13 @@ import {
 
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import { isDeletionSentinelObservation } from "./observation-sentinels.ts";
-import { readVaultSourceStrict } from "./vault-source.ts";
-import { excludeShadowedAppleHealthStreams } from "./wearables/observation.ts";
+import { readCanonicalEntityFamilySource, readEventLedgerEntitiesOfKinds } from "./vault-source.ts";
+import { createVaultReadModel, listEntities } from "./read-model.ts";
+import { isDefaultProjectedQueryEntity } from "./query-visibility.ts";
+import {
+  excludeShadowedAppleHealthStreams,
+  hasIndividualAppleHealthStreamObservation,
+} from "./wearables/observation.ts";
 
 export interface CanonicalObservationMetricEntryFilters {
   from?: string;
@@ -87,12 +92,40 @@ export async function listCanonicalObservationMetricEntries(
   vaultRoot: string,
   filters: CanonicalObservationMetricEntryFilters = {},
 ): Promise<CanonicalObservationMetricEntry[]> {
-  const snapshot = await readVaultSourceStrict(vaultRoot);
+  const observations = await readEventLedgerEntitiesOfKinds(vaultRoot, ["observation"]);
+  return selectObservationEntries(vaultRoot, observations, filters);
+}
+
+/** Measurement entry lists also need scalar observations hidden from the default projection. */
+export async function readMeasurementEntrySource(
+  vaultRoot: string,
+  measurementKinds: readonly string[],
+  filters: CanonicalObservationMetricEntryFilters,
+) {
+  const entities = await readEventLedgerEntitiesOfKinds(vaultRoot, [...measurementKinds, "observation"]);
+  const records = entities.filter((entity) => entity.kind !== "observation" && isDefaultProjectedQueryEntity(entity));
+  return {
+    records: listEntities(createVaultReadModel({ vaultRoot, entities: records }), { from: filters.from, to: filters.to }),
+    observationEntries: await selectObservationEntries(vaultRoot, entities, filters),
+  };
+}
+
+async function selectObservationEntries(
+  vaultRoot: string,
+  entities: readonly CanonicalEntity[],
+  filters: CanonicalObservationMetricEntryFilters,
+): Promise<CanonicalObservationMetricEntry[]> {
   const metrics = filters.metrics
     ?.map(resolveMetricInputKey)
     .filter((metric) => metric.length > 0);
   const metricSet = metrics && metrics.length > 0 ? new Set(metrics) : null;
-  const entries = excludeShadowedAppleHealthStreams(snapshot.entities)
+  // Legacy Apple Health combined metric samples can shadow individual watch
+  // observations for the same UTC day; only read sample shards when an
+  // individual Apple Health observation is actually present.
+  const shadowingCandidates = hasIndividualAppleHealthStreamObservation(entities)
+    ? [...entities, ...(await readCanonicalEntityFamilySource(vaultRoot, "sample"))]
+    : entities;
+  const entries = excludeShadowedAppleHealthStreams(shadowingCandidates)
     .map((entity) => observationEntry(entity, metricSet, filters))
     .filter((entry): entry is CanonicalObservationMetricEntry => entry !== null)
     .sort((left, right) => {

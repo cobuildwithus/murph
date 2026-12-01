@@ -1999,9 +1999,13 @@ async function resolveExperimentAnalysisTarget(input: {
   } catch (error) {
     throw toVaultMetadataCliError(error)
   }
-  const target = await resolveExperimentQueryTarget(input, source.readModel)
-  const filters = buildExperimentMetricPointFilters(query, requireExperimentFrontmatter(target.entity), input.asOf)
-  return { ...target, metricPoints: source.listMetricPoints(filters) }
+  try {
+    const target = await resolveExperimentQueryTarget(input, source.readModel)
+    const filters = buildExperimentMetricPointFilters(query, requireExperimentFrontmatter(target.entity), input.asOf)
+    return { ...target, metricPoints: source.listMetricPoints(filters) }
+  } finally {
+    source.close?.()
+  }
 }
 
 export async function showExperimentProgress(input: {
@@ -2106,6 +2110,8 @@ export async function showExperimentFollowupDue(input: {
   const source = await runtime.readExperimentQuerySource(input.vault).catch((error: unknown) => {
     throw toVaultMetadataCliError(error)
   })
+  // Follow-up decisions use only the captured entities.
+  source.close?.()
   const { query, readModel, entity, slug } = await resolveExperimentQueryTarget({
     invalidSlugMessage: 'Experiment follow-up requires a canonical slug.',
     lookup: input.lookup,
