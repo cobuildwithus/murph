@@ -13,8 +13,17 @@ export const DEPLOY_MODEL_ADMISSION_PROBES = [
   ...HOSTED_FLEX_MODELS.map(model => ({ model, serviceTier: "flex" as const })),
 ];
 
+// Live deploy admission exercises only non-Flex tiers because Flex capacity is
+// best-effort and can reject deploys during upstream saturation. Local
+// loopback request-contract measurement still covers every Flex probe above.
+export const DEPLOY_LIVE_MODEL_ADMISSION_PROBES = DEPLOY_MODEL_ADMISSION_PROBES.filter(
+  probe => probe.serviceTier !== "flex",
+);
+
 export function deployAdmissionProbes(reuse: boolean) {
-  return reuse ? [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" as const }] : DEPLOY_MODEL_ADMISSION_PROBES;
+  return reuse
+    ? [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" as const }]
+    : DEPLOY_LIVE_MODEL_ADMISSION_PROBES;
 }
 
 export function isDeployAdmissionModel(model: unknown, tier: DeployAdmissionTier): model is string {
