@@ -77,16 +77,18 @@ export function approvedSnapshot(tools: StoredTool[], server: string): ToolDefin
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function hasApprovedTools(tools: readonly StoredTool[]): boolean {
-  return tools.some((tool) => currentState(tool) === "on");
-}
+export const EMPTY_APPROVED_CATALOG_DIGEST = digest([]);
+
+export const HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE = {
+  catalog: { not: EMPTY_APPROVED_CATALOG_DIGEST },
+  status: "on",
+} as const;
 
 export const HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT = {
   catalog: true,
   generation: true,
   id: true,
   slug: true,
-  tools: true,
 } as const;
 
 export function projectConnectionManifestRows(
@@ -95,11 +97,10 @@ export function projectConnectionManifestRows(
     generation: number;
     id: string;
     slug: string;
-    tools: unknown;
   }>,
 ) {
   return rows
-    .filter((row) => hasApprovedTools(storedToolsSchema.parse(row.tools)))
+    .filter((row) => row.catalog !== EMPTY_APPROVED_CATALOG_DIGEST)
     .map(({ id, slug, generation, catalog }) => ({ id, slug, generation, catalog }));
 }
 export function reconcileTools(previous: StoredTool[], definitions: unknown[]): StoredTool[] {

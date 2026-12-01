@@ -393,8 +393,6 @@ export async function hasHostedFamilySponsoredPlan(input: {
 
 const hostedAiUsageFamilyMembershipSelect =
   Prisma.validator<Prisma.HostedAccountGroupMembershipSelect>()({
-    createdAt: true,
-    id: true,
     planCode: true,
     status: true,
     usagePlanTransitionAt: true,

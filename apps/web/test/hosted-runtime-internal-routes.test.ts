@@ -1530,20 +1530,10 @@ describe("hosted runtime internal web routes", () => {
     expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(true);
   });
 
-  it("preloads approved customConnections only on fresh-claim reads, keeps standalone GET unfenced-safe, and omits malformed or uncertain rows", async () => {
+  it("preloads approved customConnections only on fresh-claim reads, skips tools JSON, falls back without losing assistant settings, and omits invalid rows", async () => {
+    const { EMPTY_APPROVED_CATALOG_DIGEST } = await import("@/src/lib/custom-connections/catalog");
     const { readHostedWorkspaceStartPayload } = await import("@/src/lib/hosted-workspace/read-response");
-    const approvedTool = {
-      definition: { description: "Read notes", inputSchema: { type: "object" }, name: "read_notes" },
-      digest: "d".repeat(43),
-      state: "on",
-    };
-    const disabledTool = {
-      definition: { description: "Write notes", inputSchema: { type: "object" }, name: "write_notes" },
-      digest: "e".repeat(43),
-      state: "off",
-    };
     const catalogA = "a".repeat(43);
-    const catalogB = "b".repeat(43);
     mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({ version: "4" }));
 
     // 0. Standalone GET /api/internal/hosted-workspace never selects or discloses customConnections.
@@ -1556,7 +1546,7 @@ describe("hosted runtime internal web routes", () => {
       consentGrants: [],
       createdAt: new Date("2026-09-23T12:00:00Z"),
       customConnections: [
-        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
       ],
       suspendedAt: null,
       threadContainer: null,
@@ -1571,7 +1561,7 @@ describe("hosted runtime internal web routes", () => {
 
     const prisma = createPrismaClientStub();
 
-    // 1. Fresh claim (includeCustomConnections: true) projects approved connections and drops 0-approved rows.
+    // 1. Fresh claim (includeCustomConnections: true) projects approved connections without selecting tools JSON.
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
       accountGroupMemberships: [],
       assistantModelPreference: null,
@@ -1581,8 +1571,8 @@ describe("hosted runtime internal web routes", () => {
       consentGrants: [],
       createdAt: new Date("2026-09-23T12:00:00Z"),
       customConnections: [
-        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
-        { catalog: catalogB, generation: 1, id: "cc_off", slug: "off_conn", tools: [disabledTool] },
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+        { catalog: EMPTY_APPROVED_CATALOG_DIGEST, generation: 1, id: "cc_off", slug: "off_conn" },
       ],
       suspendedAt: null,
       threadContainer: null,
@@ -1597,6 +1587,19 @@ describe("hosted runtime internal web routes", () => {
     expect(activeClaim.workspaceRead.customConnections).toEqual([
       { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
     ]);
+    const lastClaimArgs = mocks.hostedRuntimeMailboxMemberFindUnique.mock.calls.at(-1)?.[0] as {
+      select?: { customConnections?: { select?: Record<string, unknown>; where?: Record<string, unknown> } };
+    } | undefined;
+    expect(lastClaimArgs?.select?.customConnections?.select).toEqual({
+      catalog: true,
+      generation: true,
+      id: true,
+      slug: true,
+    });
+    expect(lastClaimArgs?.select?.customConnections?.where).toEqual({
+      catalog: { not: EMPTY_APPROVED_CATALOG_DIGEST },
+      status: "on",
+    });
 
     // 2. Group thread container always preloads an empty manifest.
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
@@ -1608,7 +1611,7 @@ describe("hosted runtime internal web routes", () => {
       consentGrants: [],
       createdAt: new Date("2026-09-23T12:00:00Z"),
       customConnections: [
-        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
       ],
       suspendedAt: null,
       threadContainer: { memberId: "synthetic_group_member", monthlyUsageLimitUsdMicros: 1_000_000n, owner: { accountGroupMemberships: [], billingStatus: "active", suspendedAt: null } },
@@ -1632,7 +1635,7 @@ describe("hosted runtime internal web routes", () => {
       consentGrants: [],
       createdAt: new Date("2026-09-23T12:00:00Z"),
       customConnections: [
-        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
       ],
       suspendedAt: null,
       threadContainer: null,
@@ -1646,33 +1649,68 @@ describe("hosted runtime internal web routes", () => {
     });
     expect(incompleteClaim.workspaceRead.customConnections).toBeUndefined();
 
-    // 4. Malformed stored tools JSON or invalid catalog digest omits preload instead of failing workspace read.
-    for (const badRow of [
-      { catalog: catalogA, generation: 2, id: "cc_bad_tools", slug: "bad_tools", tools: "corrupt" },
-      { catalog: "invalid-short-catalog", generation: 2, id: "cc_bad_catalog", slug: "bad_catalog", tools: [approvedTool] },
-    ]) {
-      mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+    // 4. Invalid catalog digest omits preload instead of failing workspace read.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "active",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: "invalid-short-catalog", generation: 2, id: "cc_bad_catalog", slug: "bad_catalog" },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const badCatalogClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(badCatalogClaim.workspaceRead.workspace?.version).toBe("4");
+    expect(badCatalogClaim.workspaceRead.customConnections).toBeUndefined();
+
+    // 5. Enriched claim query failure falls back once to base member select, preserving assistant settings and omitting preload.
+    const { readHostedMemberAssistantModelPreference: realReadHostedMemberAssistantModelPreference } = await vi.importActual<
+      typeof import("@/src/lib/hosted-onboarding/assistant-model-preference")
+    >("@/src/lib/hosted-onboarding/assistant-model-preference");
+    mocks.readHostedMemberAssistantModelPreference.mockImplementationOnce(realReadHostedMemberAssistantModelPreference);
+    mocks.hostedRuntimeMailboxMemberFindUnique
+      .mockRejectedValueOnce(new Error("customConnections relation unavailable"))
+      .mockResolvedValueOnce({
         accountGroupMemberships: [],
-        assistantModelPreference: null,
-        assistantReasoningEffortPreference: null,
-        billingRef: null,
+        assistantModelPreference: "gpt-6.2-sol",
+        assistantReasoningEffortPreference: "high",
+        billingRef: {
+          currentBillingPhase: "paid",
+          currentBillingPlanCode: "launch_max_monthly",
+          currentCheckoutOffer: null,
+          currentPeriodEnd: null,
+          currentPeriodStart: null,
+          stripeSubscriptionLookupKey: null,
+        },
         billingStatus: "active",
         consentGrants: [],
         createdAt: new Date("2026-09-23T12:00:00Z"),
-        customConnections: [badRow],
         suspendedAt: null,
         threadContainer: null,
         usageCreditBalanceUsdMicros: 0n,
         usageCreditLedgerVersion: 0n,
       });
-      const claimPayload = await readHostedWorkspaceStartPayload({
-        includeCustomConnections: true,
-        prisma: prisma as never,
-        userId: "member_routes_1",
-      });
-      expect(claimPayload.workspaceRead.workspace?.version).toBe("4");
-      expect(claimPayload.workspaceRead.customConnections).toBeUndefined();
-    }
+    const fallbackClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(fallbackClaim.workspaceRead.customConnections).toBeUndefined();
+    expect(fallbackClaim.workspaceRead.hostedAssistantModelOverride).toBe("gpt-6.2-sol");
+    expect(fallbackClaim.workspaceRead.hostedAssistantReasoningEffortOverride).toBe("high");
+    expect(fallbackClaim.workspaceRead.hostedAssistantAstraAllowed).toBe(true);
+    expect(fallbackClaim.workspaceRead.platformAiUsageAllowed).toBe(true);
   });
 
   describe("checkpoint failure observations", () => {

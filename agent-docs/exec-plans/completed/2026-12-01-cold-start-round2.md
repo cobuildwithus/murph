@@ -17,13 +17,13 @@ Cut another ~450–550ms from hosted cold-start and first-turn workspace-start l
 
 ## Planned Slices
 
-1. **Slice 1 (`apps/cloudflare/src/runner-container.ts`)**: Treat `"healthy"` as running in `isRunnerContainerRunning()` so `recentReadinessProof` is reused on healthy standby/retained containers across the `ensureReady` → `invoke` handoff.
+1. **Slice 1 (`apps/cloudflare/src/runner-container.ts`)**: Treat `"healthy"` as running in `isRunnerContainerRunning()` so `recentReadinessProof` is reused on healthy standby/retained containers across the `ensureReady` → `invoke` handoff, and guard the stopped branch with `shouldSkipWarmHealthForStoppedContainer(status)` so neither stale SDK `"healthy"` (after silent exit) nor stale SDK `"stopped"` (while an invalidated live shell is still running) bypasses the safe path.
 2. **Slice 2 (`packages/hosted-execution`, `apps/web`, `apps/cloudflare`)**:
-   - Share `HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT`, `hasApprovedTools()`, and `projectConnectionManifestRows()` from `apps/web/src/lib/custom-connections/catalog.ts` (avoiding `service.ts`'s OAuth/MCP/session module graph).
-   - Opt into selecting and projecting active `customConnections` (`status: "on"`, `take: 10`, ordered by `slug`) via `HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT` only on fresh committed `claim` reads (`includeCustomConnections: true` from `runtime-owner-control.ts`), leaving ordinary unfenced `GET /api/internal/hosted-workspace` without `customConnections` and omitting the field on invalid entries or uncertain activation-proof cases so the container falls back to `/api/internal/custom-connections/manifest`.
-   - Add optional `customConnections` to `HostedWorkspaceReadResponse` (parsed with zero-Zod validation in `parsers/runtime-control.ts`), thread it onto `HostedExecutionWorkspaceInvocationJobInput` alongside `preparedSnapshotRestore`, and pass `preloadedManifest` to `createHostedWebCustomConnectionsPort`.
-3. **Slice 3 (`apps/web/src/lib/hosted-execution/usage-allowance.ts`, `runtime-usage-decision.ts`, `read-response.ts`)**:
-   - Include active `accountGroupMemberships` family-sponsorship billing fields in `hostedAiUsageMemberSelect` and share one pure helper `projectHostedFamilySponsoredBillingRef()` so `resolveHostedAiUsageAllowanceBillingRefForMember` resolves family sponsorship in memory without a second sequential DB query inside `claim` and `prepare_launch`.
+   - Share `EMPTY_APPROVED_CATALOG_DIGEST`, `HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE`, `HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT` (excluding `tools` JSON), and `projectConnectionManifestRows()` from `apps/web/src/lib/custom-connections/catalog.ts` (avoiding `service.ts`'s OAuth/MCP/session module graph and avoiding loading/parsing MCP `tools` JSON on manifest reads).
+   - Opt into selecting and projecting active non-empty `customConnections` (`status: "on"`, `catalog != digest([])`, `take: 10`, ordered by `slug`) via `HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT` only on fresh committed `claim` reads (`includeCustomConnections: true` from `runtime-owner-control.ts`), with a single fallback to `HOSTED_WORKSPACE_START_MEMBER_SELECT` if the enriched query fails so assistant preferences are preserved, leaving ordinary unfenced `GET /api/internal/hosted-workspace` without `customConnections` and omitting the field on invalid entries or uncertain activation-proof cases so the container falls back to `/api/internal/custom-connections/manifest`.
+   - Share dependency-free manifest wire constraints from `packages/hosted-execution/src/runtime-control-values.ts`, add optional `customConnections` to `HostedWorkspaceReadResponse` (parsed with zero-Zod validation in `parsers/runtime-control.ts` while `custom-connections-port.ts` owns final slug sorting), thread it onto `HostedExecutionWorkspaceInvocationJobInput` alongside `preparedSnapshotRestore`, and pass `preloadedManifest` to `createHostedWebCustomConnectionsPort`.
+3. **Slice 3 (`apps/web/src/lib/hosted-execution/usage-allowance.ts`, `read-response.ts`)**:
+   - Include active `accountGroupMemberships` family-sponsorship billing fields in `hostedAiUsageMemberSelect` (ordered in SQL by `createdAt, id`) and share one pure helper `projectHostedFamilySponsoredBillingRef()` so `resolveHostedAiUsageAllowanceBillingRefForMember` resolves family sponsorship in memory without a second sequential DB query inside `claim` and `prepare_launch`.
 
 ## Invariants & Rolling-Deploy Safety
 
@@ -39,7 +39,8 @@ Cut another ~450–550ms from hosted cold-start and first-turn workspace-start l
 - `pnpm --dir apps/cloudflare typecheck` & focused tests (`runner-container`, `custom-connections`, `runtime-invocation-preparation`, `runner-job-transport`, `runtime-processing-postgres`)
 - `pnpm --dir apps/web typecheck` & focused tests (`hosted-runtime-internal-routes`, `hosted-runtime-owner`, `custom-connections`, `usage-allowance`)
 - `pnpm docs:drift`
-- Codex (`gpt-6.2-astra`, `xhigh`) thorough read-only audit + fix accepted findings + re-verify.
+- Codex (`gpt-6.2-astra`, `xhigh`) and Fable (`claude-fable-5-2`) thorough read-only audits + fix accepted findings + re-verify.
+
 Status: completed
 Updated: 2026-12-01
 Completed: 2026-12-01

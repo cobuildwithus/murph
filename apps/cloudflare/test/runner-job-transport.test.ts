@@ -31,7 +31,7 @@ describe("runner job transport", () => {
     );
   });
 
-  it("parses, sorts, strips unknown fields on, and validates preloaded customConnections", () => {
+  it("parses, strips unknown fields on, and validates preloaded customConnections", () => {
     const base = {
       kind: "workspace-invocation",
       request: {
@@ -48,7 +48,7 @@ describe("runner job transport", () => {
     expect(parseHostedExecutionRunnerJobInput({
       ...base,
       customConnections: [{ ...notes, extraFutureField: true }, alpha],
-    }).customConnections).toEqual([alpha, notes]);
+    }).customConnections).toEqual([notes, alpha]);
     expect(parseHostedExecutionRunnerJobInput({
       ...base,
       customConnections: [],

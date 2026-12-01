@@ -4607,8 +4607,7 @@ describe("game recap lore response policy", () => {
     ];
     for (const candidate of validCases) {
       const zodParsed = hostedCustomConnectionsManifestSchema.parse({ connections: candidate });
-      const expectedSorted = [...zodParsed.connections].sort((a, b) => a.slug.localeCompare(b.slug));
-      expect(parseHostedCustomConnectionManifestEntries(candidate)).toEqual(expectedSorted);
+      expect(parseHostedCustomConnectionManifestEntries(candidate)).toEqual(zodParsed.connections);
     }
 
     const invalidCases: unknown[] = [

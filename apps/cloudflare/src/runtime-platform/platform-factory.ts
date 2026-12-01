@@ -178,9 +178,7 @@ export function buildHostedExecutionRuntimePlatform(input: {
           customConnections: createHostedWebCustomConnectionsPort({
             boundUserId: input.boundUserId,
             fetchImpl,
-            ...(input.preloadedCustomConnections === undefined
-              ? {}
-              : { preloadedManifest: input.preloadedCustomConnections }),
+            preloadedManifest: input.preloadedCustomConnections,
             timeoutMs,
             transport,
           }),

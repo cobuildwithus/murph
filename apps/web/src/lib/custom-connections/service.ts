@@ -7,10 +7,10 @@ import { assertHostedAppSessionCurrentTx, type HostedAppSession } from "../hoste
 import { connectionChangesAllowed } from "./access";
 import { activeHostedPersonAccessWhere } from "../hosted-onboarding/member-access";
 import {
-  approvedSnapshot,
   approveTools,
   digest,
   HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
+  HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE,
   projectConnectionManifestRows,
   reconcileTools,
   storedToolsSchema,
@@ -177,7 +177,9 @@ export async function revokeConnectionBestEffort(row: ConnectionRow): Promise<vo
 }
 export async function connectionManifest(memberId: string) {
   const rows = await getPrisma().hostedMcpConnection.findMany({
-    where: { ...connectionWhere(memberId), status: "on" }, take: 10, orderBy: { slug: "asc" },
+    where: { ...connectionWhere(memberId), ...HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE },
+    take: 10,
+    orderBy: { slug: "asc" },
     select: HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
   });
   return { connections: projectConnectionManifestRows(rows) };

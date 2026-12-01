@@ -5241,7 +5241,6 @@ it("resolves family sponsorship in memory from preloaded accountGroupMemberships
     memberState: {
       accountGroupMemberships: [
         {
-          createdAt: new Date("2026-02-01T00:00:00.000Z"),
           group: {
             billingRef: {
               currentBillingPhase: "paid",
@@ -5252,7 +5251,6 @@ it("resolves family sponsorship in memory from preloaded accountGroupMemberships
             billingStatus: HostedBillingStatus.active,
             suspendedAt: null,
           },
-          id: "membership_a",
           planCode: "edge",
           status: "active",
           usagePlanTransitionAt: null,
@@ -5261,7 +5259,6 @@ it("resolves family sponsorship in memory from preloaded accountGroupMemberships
           usagePlanTransitionToCode: null,
         },
         {
-          createdAt: new Date("2026-02-01T00:00:00.000Z"),
           group: {
             billingRef: {
               currentBillingPhase: "paid",
@@ -5272,7 +5269,6 @@ it("resolves family sponsorship in memory from preloaded accountGroupMemberships
             billingStatus: HostedBillingStatus.active,
             suspendedAt: null,
           },
-          id: "membership_b",
           planCode: "max",
           status: "active",
           usagePlanTransitionAt: null,

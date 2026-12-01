@@ -13,6 +13,7 @@ import type { HostedWorkspaceReadResponse } from "@murphai/hosted-execution/runt
 
 import {
   HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
+  HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE,
   projectConnectionManifestRows,
 } from "@/src/lib/custom-connections/catalog";
 import {
@@ -49,7 +50,7 @@ const HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT = Prisma.validator<Prisma.Hoste
     orderBy: { slug: "asc" },
     select: HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
     take: 10,
-    where: { status: "on" },
+    where: HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE,
   },
 });
 
@@ -91,10 +92,17 @@ export async function readHostedWorkspaceStartPayload(input: {
   const timing = input.timing ?? PASS_THROUGH_TIMING;
   const includeCustomConnections = input.includeCustomConnections === true;
   const memberRead: Promise<HostedWorkspaceStartMemberState | null> = includeCustomConnections
-    ? prisma.hostedMember.findUnique({
-        select: HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT,
-        where: { id: input.userId },
-      })
+    ? prisma.hostedMember
+        .findUnique({
+          select: HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT,
+          where: { id: input.userId },
+        })
+        .catch(() =>
+          prisma.hostedMember.findUnique({
+            select: HOSTED_WORKSPACE_START_MEMBER_SELECT,
+            where: { id: input.userId },
+          }),
+        )
     : prisma.hostedMember.findUnique({
         select: HOSTED_WORKSPACE_START_MEMBER_SELECT,
         where: { id: input.userId },
@@ -103,7 +111,6 @@ export async function readHostedWorkspaceStartPayload(input: {
   // an unhandled rejection if usage also observes it.
   void memberRead.catch(() => undefined);
 
-  let resolvedMemberState: HostedWorkspaceStartMemberState | null | undefined;
   const [workspace, assistantConfiguration, usageGate] = await Promise.all([
     timing.measure("workspace", () =>
       readHostedWorkspace(input.prisma ? { prisma: input.prisma, userId: input.userId } : { userId: input.userId }),
@@ -114,16 +121,9 @@ export async function readHostedWorkspaceStartPayload(input: {
       prisma,
     })),
     timing.measure("usage", async () => {
-      try {
-        resolvedMemberState = await memberRead;
-      } catch {
-        // If the combined member projection fails (e.g. an assistant-preference
-        // column issue), fall back to the original narrow usage-only query so
-        // model-preference faults never break authoritative usage admission.
-        resolvedMemberState = undefined;
-      }
+      const memberState = await memberRead.catch(() => undefined);
       return await resolveHostedRuntimeAiUsageGate({
-        ...(resolvedMemberState ? { memberState: resolvedMemberState } : {}),
+        ...(memberState ? { memberState } : {}),
         mode: "read_only",
         prisma,
         userId: input.userId,
@@ -131,7 +131,7 @@ export async function readHostedWorkspaceStartPayload(input: {
     }),
   ]);
   const customConnections = includeCustomConnections
-    ? resolvePreloadedCustomConnections(resolvedMemberState)
+    ? resolvePreloadedCustomConnections(await memberRead.catch(() => undefined))
     : undefined;
 
   const workspaceRead = parseHostedWorkspaceReadResponse({

@@ -3873,6 +3873,37 @@ describe("RunnerContainer", () => {
     );
   });
 
+  it("keeps the unsettled-destruction guard when SDK status reports stopped while the platform container is still running", async () => {
+    let platformRunning = true;
+    const { container, destroy, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "stopped",
+      platformRunning: true,
+    });
+    Object.defineProperty((container as unknown as { ctx: { container: { running?: boolean } } }).ctx.container, "running", {
+      configurable: true,
+      get: () => platformRunning,
+    });
+    destroy.mockImplementationOnce(async () => {
+      platformRunning = false;
+    });
+    startAndWaitForPorts.mockImplementationOnce(async () => {
+      platformRunning = true;
+    });
+    (container as unknown as { warmShellInvalidatedByUnsettledDestroy: boolean })
+      .warmShellInvalidatedByUnsettledDestroy = true;
+
+    await expect(container.ensureReadyForProcessing({
+      timeoutMs: 7_500,
+      userId: "member_123",
+    })).resolves.toMatchObject({ kind: "ready" });
+
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+    expect(destroy.mock.invocationCallOrder[0]).toBeLessThan(
+      startAndWaitForPorts.mock.invocationCallOrder[0]!,
+    );
+  });
+
   it("does not reuse readiness proof across users", async () => {
     const { container, containerFetch, startAndWaitForPorts } = createContainerDouble();
 

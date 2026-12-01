@@ -200,9 +200,7 @@ export async function runHostedWorkspaceInvocation(
           .toLowerCase() === "true",
       privateMediaDeliveryOrigin:
         job.runtime?.platformEnv?.CF_PUBLIC_BASE_URL ?? null,
-      ...(job.customConnections === undefined
-        ? {}
-        : { preloadedCustomConnections: job.customConnections }),
+      preloadedCustomConnections: job.customConnections,
       preparedSnapshotRestore: job.preparedSnapshotRestore ?? null,
       providerFetchBaseUrlSource,
       providerFetchBaseUrls,
