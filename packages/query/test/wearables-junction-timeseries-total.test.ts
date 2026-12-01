@@ -1,20 +1,30 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { initializeVault, upsertGoal } from "@murphai/core";
+import { goalMetricTargetSchema } from "@murphai/contracts";
 import { onTestFinished, test } from "vitest";
 
-import { toBrowserVaultMetricRows } from "../src/browser-replica/metric-points.ts";
 import {
+  createVaultReadModel,
   listMetricPoints,
   readVaultRawTolerant,
   rebuildQueryProjection,
-  selectMetricSeries,
   summarizeWearableActivityRuntime,
 } from "../src/index.ts";
-import { suppressPartialJunctionActivityTotals } from "../src/wearables/candidates.ts";
+import { createBrowserVaultReplica } from "../src/browser-replica/build.ts";
+import { readBrowserVaultReplicaSource } from "../src/browser-replica/source.ts";
+import { readExperimentQuerySource } from "../src/experiment-query-source.ts";
+import { buildMetricProjection } from "../src/metrics/projection.ts";
+import { buildWearableSummaryProjectionFromDataset } from "../src/projection/wearable-summary-projector.ts";
+import { collectWearableDataset, dropJunctionTimeseriesTotalsBesideActivitySummary } from "../src/wearables/candidates.ts";
 import type { WearableMetricCandidate } from "../src/wearables/types.ts";
+
+// A source's steps timeseries also yields a day total: one device's samples
+// summed over a UTC day. It stands in for a day with no activity summary from
+// that source; beside the summary it is a partial copy, not a second opinion.
 
 const date = "2026-05-03";
 
@@ -52,7 +62,7 @@ function candidate(
 }
 
 const kept = (...candidates: WearableMetricCandidate[]) =>
-  suppressPartialJunctionActivityTotals(candidates).candidates.map((entry) => entry.value);
+  dropJunctionTimeseriesTotalsBesideActivitySummary(candidates).candidates.map((entry) => entry.value);
 
 test("a source's timeseries day total is dropped beside its own activity summary", () => {
   assert.deepEqual(kept(
@@ -65,7 +75,7 @@ test("a source's timeseries day total is dropped beside its own activity summary
 test("a dropped total's raw record is named for metric-point suppression", () => {
   const watch = candidate("apple-health-kit", "steps", 4_100);
   const floors = candidate("apple-health-kit", "floors-climbed", 2, { metric: "floorsClimbed" });
-  const { suppressionEvidence } = suppressPartialJunctionActivityTotals([
+  const { suppressionEvidence } = dropJunctionTimeseriesTotalsBesideActivitySummary([
     candidate("apple-health-kit", "activity", 7_700),
     candidate("apple-health-kit", "activity", 9, { metric: "floorsClimbed" }),
     watch,
@@ -77,26 +87,6 @@ test("a dropped total's raw record is named for metric-point suppression", () =>
     { date, metricKey: "steps", recordIds: watch.recordIds },
     { date, metricKey: "floors-climbed", recordIds: floors.recordIds },
   ]);
-});
-
-test.each([
-  ["steps", "steps", "steps"],
-  ["distance", "distanceKm", "distance-km"],
-  ["floors-climbed", "floorsClimbed", "floors-climbed"],
-])("a tied merged %s wins within its source, day and metric", (resource, metric, metricKey) => {
-  const source = "apple-health-kit";
-  const stream = (sourceType: string, value: number) => candidate(source, resource, value, {
-    metric, dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: source, sourceType },
-    recordIds: [`evt_stream_${sourceType || "untyped"}`],
-  });
-  const devices = ["phone", "watch", "unknown", ""].map((type, i) => stream(type, 18 + i));
-  const merged = stream("multiple-sources", 21);
-  const otherDay = { ...devices[0], date: "2026-05-05" };
-  const otherSource = candidate("garmin", resource, 17, { metric });
-  const result = suppressPartialJunctionActivityTotals([otherDay, ...devices, otherSource, merged]);
-  assert.deepEqual(result.candidates, [otherDay, otherSource, merged]);
-  assert.deepEqual(result.suppressionEvidence, devices.map(device => ({ date, metricKey, recordIds: device.recordIds })));
-  assert.deepEqual(suppressPartialJunctionActivityTotals([merged, ...devices]).candidates, [merged]);
 });
 
 test("the timeseries day total stands in when the source sent no activity summary", () => {
@@ -128,150 +118,154 @@ test("records that are not that source's steps, distance or floors timeseries st
   ), [7_700, 5, 6, 7, 8]);
 });
 
-async function projectRecords(records: readonly object[]) {
-  const vaultRoot = await mkdtemp(path.join(os.tmpdir(), "murph-query-junction-timeseries-total-"));
-  onTestFinished(() => rm(vaultRoot, { recursive: true, force: true }));
-  const eventLedgerPath = path.join(vaultRoot, "ledger/events/2026/2026-05.jsonl");
-  await mkdir(path.dirname(eventLedgerPath), { recursive: true });
-  await writeFile(eventLedgerPath, records.map(entry => JSON.stringify(entry)).join("\n").concat("\n"));
-  await rebuildQueryProjection(vaultRoot);
-  return vaultRoot;
-}
+const streamMetrics = {
+  steps: ["daily-steps", "count"],
+  distance: ["distance-km", "km"],
+  "floors-climbed": ["floors-climbed", "count"],
+  "calories-active": ["active-calories", "kcal"],
+  "calories-basal": ["basal-calories", "kcal"],
+  activity: ["daily-steps", "count"],
+} as const;
 
-test.each([
-  { field: "steps", resource: "steps", metric: "steps", unit: "count" },
-  { field: "distanceKm", resource: "distance", metric: "distance-km", unit: "km" },
-  { field: "floorsClimbed", resource: "floors-climbed", metric: "floors-climbed", unit: "count" },
-] as const)("the stored day and browser series agree on one $metric total", async ({ field, resource, metric, unit }) => {
-  const fallbackDate = "2026-05-04";
-  const mergedDate = "2026-05-05";
-  const rawMetric = metric === "steps" ? "daily-steps" : metric;
-  const record = (id: string, stream: string, sourceType: string, value: number, day = date, hour = "22") => ({
-    schemaVersion: "murph.event.v1",
-    id,
-    kind: "observation",
-    occurredAt: `${day}T${hour}:00:00Z`,
-    recordedAt: `${day}T${hour}:05:00Z`,
-    dayKey: day,
-    source: "device",
-    title: "Activity reading",
-    metric: rawMetric,
-    observationGrain: "summary",
-    value,
-    unit,
-    externalRef: {
-      system: "junction",
-      resourceType: `junction-apple-health-kit-${stream}`,
-      resourceId: `${stream}-${id}`,
-      facet: rawMetric,
-    },
-    dataOrigin: {
-      version: 1,
-      aggregatorProvider: "junction",
-      sourceProviderSlug: "apple-health-kit",
-      sourceType,
-    },
-  });
-
-  const records = [
-    record("evt_timeseries_total_summary", "activity", "multiple_sources", 24),
-    record("evt_timeseries_total_watch", resource, "watch", 14),
-    record("evt_timeseries_total_phone", resource, "phone", 9),
-    record("evt_timeseries_total_fallback", resource, "watch", 12, fallbackDate),
-    record("evt_split_merged", resource, "multiple_sources", 18, mergedDate, "07"),
-    record("evt_split_watch", resource, "watch", 22, mergedDate, "19"),
-    record("evt_split_phone", resource, "phone", 7, mergedDate),
-  ];
-  const expected = [[date, 24], [fallbackDate, 12], [mergedDate, 22]];
-  if (metric === "steps") {
-    for (const [day, invalid] of [["2026-05-06", 0], ["2026-05-07", 1_074_218]] as const) {
-      records.push(record(`evt_invalid_merged_${invalid}`, resource, "multiple_sources", invalid, day));
-      records.push(record(`evt_valid_watch_${invalid}`, resource, "watch", 4_267, day));
-      expected.push([day, 4_267]);
-    }
-  }
-  const vaultRoot = await projectRecords(records);
-
-  const [summary] = await summarizeWearableActivityRuntime(vaultRoot, { date });
-
-  assert.equal(summary?.[field].selection.value, 24);
-  assert.equal(summary?.[field].confidence.candidateCount, 1);
-
-  // Goals and experiments aggregate metric points, so the partial totals
-  // must not surface there as extra points for the day.
-  const points = await listMetricPoints(vaultRoot, { metricKey: metric });
-  assert.deepEqual(points.map(point => [point.effectiveDate, point.value]).sort(), expected);
-  assert.deepEqual(toBrowserVaultMetricRows({ points }).map(row => [row.date, row.value]), expected);
-  const [mergedDay] = await summarizeWearableActivityRuntime(vaultRoot, { date: mergedDate });
-  assert.equal(mergedDay?.[field].selection.value, 22);
-  assert.equal(mergedDay?.[field].confidence.candidateCount, 1);
-});
-
-function energyReadings(metric: "active-calories" | "basal-calories") {
-  const resource = metric === "active-calories" ? "calories-active" : "calories-basal";
-  const grain = metric === "active-calories" ? "derived_fact" : "summary";
-  return (source: string, type: string, value: number, day = date, time = "08:12", stream = resource) => {
-    const id = `evt_energy_${value}`;
-    return {
-      schemaVersion: "murph.event.v1", id, kind: "observation", occurredAt: `${day}T${time}:00Z`, recordedAt: `${day}T23:46:00Z`,
-      dayKey: day, source: "device", title: "Energy reading", metric, observationGrain: grain, value, unit: "kcal",
-      externalRef: { system: "junction", resourceType: `junction-${source}-${stream}`, resourceId: id, facet: metric },
-      dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: source, sourceType: type },
-    };
+function observation(
+  resource: keyof typeof streamMetrics, sourceType: string, value: number,
+  dayKey: string, time: string, provider = "apple-health-kit",
+) {
+  const [metric, unit] = streamMetrics[resource];
+  const id = `evt_${provider}_${resource}_${sourceType}_${dayKey}_${value}`;
+  return {
+    schemaVersion: "murph.event.v1", kind: "observation", id, dayKey,
+    occurredAt: `${dayKey}T${time}Z`, recordedAt: `${dayKey}T${time}Z`,
+    metric, value, unit, source: "device", timeZone: "UTC", title: "Activity reading",
+    observationGrain: resource === "calories-active" ? "derived_fact" : "summary",
+    externalRef: { system: "junction", resourceType: `junction-${provider}-${resource}`, resourceId: id, facet: metric },
+    dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: provider, sourceType },
   };
 }
 
-test.each(["active-calories", "basal-calories"] as const)("%s retains later increases and uncovered buckets", async metric => {
-  const reading = energyReadings(metric);
-  const nextDay = "2026-05-04";
-  const otherEnergy = metric === "active-calories" ? "calories-basal" : "calories-active";
-  const alias = metric === "active-calories" ? "calories_active" : "calories_basal";
-  const readings = [
-    { ...reading("apple-health-kit", "phone", 23, date, "08:48"), metric: alias },
-    reading("apple-health-kit", "multiple_sources", 54),
-    reading("apple-health-kit", "watch", 83, date, "08:05"),
-    reading("apple-health-kit", "watch", 32, date, "17:28"),
-    reading("health-connect", "watch", 41, date, "08:54"),
-    reading("health-connect", "multiple_sources", 26),
-    reading("apple-health-kit", "watch", 19, nextDay),
-    reading("apple-health-kit", "phone", 12, nextDay),
-    { ...reading("apple-health-kit", "multiple_sources", 31, nextDay, "08:36", otherEnergy), metric: otherEnergy },
-  ];
-  if (metric === "active-calories") readings.push(
-    reading("apple-health-kit", "multiple-sources", 35, date, "13:13"),
-    { ...reading("apple-health-kit", "multiple_sources", 68, nextDay, "15:16", "activity"), observationGrain: "summary" },
-  );
-  const root = await projectRecords(readings);
+async function eventLedger() {
+  const root = await mkdtemp(path.join(os.tmpdir(), "query-apple-streams-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "ledger/events/2026/2026-05.jsonl");
+  await mkdir(path.dirname(file), { recursive: true });
+  return { root, file, write: (rows: readonly object[]) =>
+    writeFile(file, rows.map(row => JSON.stringify(row)).join("\n") + "\n") };
+}
+
+test("the stored projection keeps one steps candidate and one steps point when a source has both", async () => {
+  const ledger = await eventLedger();
+  const fallbackDate = "2026-05-04";
+  await ledger.write([
+    observation("activity", "multiple_sources", 7_700, date, "22:00:00"),
+    observation("steps", "watch", 4_100, date, "22:00:00"),
+    observation("steps", "phone", 900, date, "22:00:00"),
+    observation("steps", "watch", 3_300, fallbackDate, "22:00:00"),
+  ]);
+  await rebuildQueryProjection(ledger.root);
+  const [summary] = await summarizeWearableActivityRuntime(ledger.root, { date });
+  assert.equal(summary?.steps.selection.value, 7_700);
+  assert.equal(summary?.steps.confidence.candidateCount, 1);
+
+  const points = await listMetricPoints(ledger.root, { metricKey: "steps" });
+  const valuesOn = (day: string) => points.filter(point => point.effectiveDate === day).map(point => point.value);
+  assert.deepEqual(valuesOn(date), [7_700]);
+  assert.deepEqual(valuesOn(fallbackDate), [3_300]);
+});
+
+test("later, lower watch and phone counts leave the combined Apple Health steps in place", async () => {
+  const ledger = await eventLedger();
+  await ledger.write([
+    observation("steps", "multiple_sources", 8_126, date, "18:15:00"),
+    observation("steps", "watch", 6_342, date, "19:11:00"),
+    observation("steps", "phone", 3_286, date, "20:34:00"),
+  ]);
+  const [day] = await summarizeWearableActivityRuntime(ledger.root, { date });
+  assert.equal(day?.steps.selection.value, 8_126);
+  assert.equal(day?.steps.confidence.candidateCount, 1);
+  assert.deepEqual((await listMetricPoints(ledger.root, { metricKey: "steps" })).map(point => point.value), [8_126]);
+});
+
+async function projections(root: string) {
   const vault = await readVaultRawTolerant(root);
-  assert.deepEqual(vault.events.map(event => event.entityId).sort(), readings.map(record => record.id).sort());
+  const dataset = collectWearableDataset(vault, {});
+  const browser = await readBrowserVaultReplicaSource(root);
+  const experiments = await readExperimentQuerySource(root);
+  return {
+    entities: vault.entities, dataset, summaries: buildWearableSummaryProjectionFromDataset(dataset),
+    metrics: buildMetricProjection(vault, { wearableDataset: dataset }),
+    stored: await listMetricPoints(root, { limit: null }),
+    experiments: experiments.listMetricPoints([{ limit: null }]),
+    replica: await createBrowserVaultReplica({
+      ...browser, generatedAt: "2026-05-10T12:00:00Z", sourceBundleHash: "b".repeat(64),
+    }),
+  };
+}
 
-  const points = await listMetricPoints(root, { metricKey: metric });
-  const rows = toBrowserVaultMetricRows({ points });
-  const kept = metric === "active-calories" ? [12, 19, 32, 35, 41, 54, 68] : [12, 19, 41, 54];
-  assert.deepEqual(points.map(point => point.value).sort(), kept.sort());
-  assert.deepEqual(rows.map(row => row.value).sort(), kept.sort());
-  const sums = selectMetricSeries({ aggregation: "sum", metricKey: metric, points });
-  assert.equal(sums.rows.find(row => row.date === date)?.value, metric === "active-calories" ? 162 : 95);
-});
+test.each([6_271, 0, 1_037_251])("adding individual streams leaves the full projection equal with merged steps %i", async mergedSteps => {
+  const ledger = await eventLedger();
+  await initializeVault({ vaultRoot: ledger.root });
+  await upsertGoal({
+    vaultRoot: ledger.root, title: "Daily movement", status: "active", horizon: "ongoing",
+    window: { startAt: date }, metricTargets: [goalMetricTargetSchema.parse({
+      targetId: "daily-steps", kind: "metric", metricKey: "steps", comparator: ">=", value: 5_216, unit: "count",
+    })],
+  });
 
-test("both merged-only readings in one energy hour stay available", async () => {
-  const reading = energyReadings("active-calories");
-  const root = await projectRecords([
-    reading("health-connect", "multiple_sources", 36, date, "09:13"),
-    reading("health-connect", "multiple-sources", 62, date, "09:35"),
+  const deviceOnlyDay = "2026-05-07";
+  const secondDay = "2026-05-08";
+  const base = [
+    observation("activity", "multiple_sources", 7_153, date, "15:43:00"),
+    observation("activity", "watch", 3_017, date, "14:26:00", "health-connect"),
+    observation("steps", "phone", 1_813, date, "19:12:00", "health-connect"),
+    observation("steps", "multiple_sources", 5_827, secondDay, "13:20:00", "health-connect"),
+    observation("steps", "watch", 4_106, secondDay, "18:12:00", "health-connect"),
+    observation("steps", "watch", 2_351, deviceOnlyDay, "08:27:00"),
+    observation("steps", "phone", 1_216, deviceOnlyDay, "16:47:00"),
+    observation("distance", "watch", 4, deviceOnlyDay, "17:00:00"),
+    observation("floors-climbed", "watch", 8, deviceOnlyDay, "17:00:00"),
+    observation("calories-active", "watch", 87, deviceOnlyDay, "18:44:00"),
+    observation("calories-basal", "phone", 936, deviceOnlyDay, "20:10:00"),
+    observation("calories-active", "multiple-sources", 21, secondDay, "07:20:00"),
+  ];
+  const additions = [];
+  for (const day of [date, secondDay]) {
+    for (const resource of ["steps", "distance", "floors-climbed", "calories-active", "calories-basal"] as const) {
+      const total = resource === "steps" ? mergedSteps : 32;
+      base.push(observation(resource, "multiple_sources", total, day, "12:00:00"));
+      for (const [type, value, time] of [
+        ["phone", 6, "17:27:00"], ["watch", 9_236, "08:34:00"], ["app", total, "12:00:00"],
+        ["unknown", 0, "bad-clock"], ["", 1_113_271, "20:13:00"], ["watch", 10_247, "21:42:00"],
+      ] as const) {
+        const row = observation(resource, type, value, day, time);
+        additions.push({
+          ...row, visibility: "display",
+          occurredAt: type === "app" ? "2026-05-09T00:09:00Z" : row.occurredAt,
+          recordedAt: type === "phone" ? "2026-05-09T06:16:00Z" : row.recordedAt,
+        });
+      }
+    }
+  }
+  // A combined steps stream cannot hide an individual distance stream on the same day.
+  base.push(observation("steps", "multiple_sources", 4_372, "2026-05-06", "09:32:00"),
+    observation("distance", "phone", 11, "2026-05-06", "11:45:00"));
+
+  await ledger.write(additions);
+  const individuals = (await readVaultRawTolerant(ledger.root)).events;
+  await ledger.write(base);
+  const before = await projections(ledger.root);
+  assert.equal(before.replica.metricGoalProgressRows.length, 1);
+  assert.equal(before.dataset.metricCandidates.filter(row => row.date === deviceOnlyDay && row.metric === "steps").length, 2);
+  assert.deepEqual(before.stored.filter(point => point.effectiveDate === deviceOnlyDay)
+    .map(point => [point.metricKey, point.value]).sort(), [
+    ["active-calories", 87], ["basal-calories", 936], ["distance-km", 4], ["floors-climbed", 8], ["steps", 1_216],
   ]);
-  const points = await listMetricPoints(root, { metricKey: "active-calories" });
-  assert.deepEqual(points.map(point => point.value).sort(), [36, 62]);
-});
+  assert.deepEqual(before.entities.filter(entity => entity.kind === "observation").map(entity => entity.entityId).sort(),
+    base.map(row => row.id).sort());
 
-test("malformed energy timestamps on different dates both survive projection", async () => {
-  const reading = energyReadings("active-calories");
-  const nextDay = "2026-05-04";
-  const root = await projectRecords([
-    reading("health-connect", "multiple_sources", 28, date, "bad-time"),
-    reading("health-connect", "watch", 46, nextDay, "missing-hour"),
-  ]);
-  const points = await listMetricPoints(root, { metricKey: "active-calories" });
-  assert.deepEqual(points.map(point => [point.effectiveDate, point.value]).sort(), [[date, 28], [nextDay, 46]]);
-  assert.ok(points.every(point => Number.isNaN(Date.parse(point.observedAt))));
+  const inMemory = createVaultReadModel({ vaultRoot: ledger.root, entities: [...individuals, ...before.entities] });
+  assert.deepEqual(inMemory.entities, before.entities);
+  const middle = Math.floor(additions.length / 2);
+  await ledger.write([...additions.slice(0, middle), ...base, ...additions.slice(middle).reverse()]);
+  assert.deepEqual(await projections(ledger.root), before);
+  assert.equal((await readFile(ledger.file, "utf8")).trimEnd().split("\n").length, base.length + additions.length);
 });

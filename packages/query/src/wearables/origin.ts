@@ -6,7 +6,7 @@ import type { WearableExternalRef } from "./types.ts";
 
 export const MERGED_WEARABLE_SOURCE_TYPE = "multiple-sources";
 
-export function normalizeWearableOriginSourceSlug(value: string | null | undefined): string | null {
+export function normalizeWearableOriginSourceSlug(value: unknown): string | null {
   return normalizeLowercaseString(value)?.replace(/_/gu, "-") ?? null;
 }
 

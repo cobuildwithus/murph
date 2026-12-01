@@ -1,18 +1,58 @@
 import { extractIsoDatePrefix } from "@murphai/contracts";
 
 import type { CanonicalEntity } from "../canonical-entities.ts";
+import { MERGED_WEARABLE_SOURCE_TYPE, normalizeWearableOriginSourceSlug } from "./origin.ts";
 import {
   normalizeLowercaseString,
   normalizeNullableString,
 } from "./shared.ts";
 import type { WearableExternalRef } from "./types.ts";
 
-export function readWearableExternalRef(value: unknown): WearableExternalRef | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
+const APPLE_HEALTH_SPLIT_RESOURCES = new Set([
+  "junction-apple-health-kit-steps",
+  "junction-apple-health-kit-distance",
+  "junction-apple-health-kit-floors-climbed",
+  "junction-apple-health-kit-calories-active",
+  "junction-apple-health-kit-calories-basal",
+]);
 
-  const record = value as Record<string, unknown>;
+/** A combined Apple Health stream already includes its individual streams for the UTC day. */
+export function excludeShadowedAppleHealthStreams(
+  entities: readonly CanonicalEntity[],
+): CanonicalEntity[] {
+  const merged = new Set<string>();
+  const individual = new Map<CanonicalEntity, string>();
+  for (const entity of entities) {
+    if (entity.family !== "event" || entity.kind !== "observation") continue;
+    const { dataOrigin, dayKey, externalRef } = entity.attributes;
+    if (typeof dayKey !== "string" || !dayKey) continue;
+    if (!isRecord(externalRef) || normalizeLowercaseString(externalRef.system) !== "junction") continue;
+    const resource = normalizeLowercaseString(externalRef.resourceType);
+    if (!resource || !APPLE_HEALTH_SPLIT_RESOURCES.has(resource)) continue;
+
+    const origin = isRecord(dataOrigin) ? dataOrigin : null;
+    const provider = normalizeWearableOriginSourceSlug(origin?.sourceProviderSlug);
+    if (provider && provider !== "apple-health-kit") continue;
+    const bucket = `${resource}/${dayKey}`;
+    if (normalizeWearableOriginSourceSlug(origin?.sourceType) === MERGED_WEARABLE_SOURCE_TYPE) {
+      merged.add(bucket);
+    } else {
+      individual.set(entity, bucket);
+    }
+  }
+  if (!individual.size || !merged.size) return entities.slice();
+  return entities.filter(entity => {
+    const bucket = individual.get(entity);
+    return bucket === undefined || !merged.has(bucket);
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function readWearableExternalRef(record: unknown): WearableExternalRef | null {
+  if (!isRecord(record)) return null;
   const system = normalizeLowercaseString(record.system);
   const resourceType = normalizeLowercaseString(record.resourceType);
   const resourceId = normalizeNullableString(record.resourceId);
