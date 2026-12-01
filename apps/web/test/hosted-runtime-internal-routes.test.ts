@@ -1530,6 +1530,151 @@ describe("hosted runtime internal web routes", () => {
     expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(true);
   });
 
+  it("preloads approved customConnections only on fresh-claim reads, keeps standalone GET unfenced-safe, and omits malformed or uncertain rows", async () => {
+    const { readHostedWorkspaceStartPayload } = await import("@/src/lib/hosted-workspace/read-response");
+    const approvedTool = {
+      definition: { description: "Read notes", inputSchema: { type: "object" }, name: "read_notes" },
+      digest: "d".repeat(43),
+      state: "on",
+    };
+    const disabledTool = {
+      definition: { description: "Write notes", inputSchema: { type: "object" }, name: "write_notes" },
+      digest: "e".repeat(43),
+      state: "off",
+    };
+    const catalogA = "a".repeat(43);
+    const catalogB = "b".repeat(43);
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({ version: "4" }));
+
+    // 0. Standalone GET /api/internal/hosted-workspace never selects or discloses customConnections.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "active",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const standaloneGetResponse = await workspaceRoute.GET(new Request("https://join.example.test/api/internal/hosted-workspace"));
+    expect(standaloneGetResponse.status).toBe(200);
+    expect(parseHostedWorkspaceReadResponse(await standaloneGetResponse.json()).customConnections).toBeUndefined();
+    const lastStandaloneArgs = mocks.hostedRuntimeMailboxMemberFindUnique.mock.calls.at(-1)?.[0] as { select?: Record<string, unknown> } | undefined;
+    expect(lastStandaloneArgs?.select?.customConnections).toBeUndefined();
+
+    const prisma = createPrismaClientStub();
+
+    // 1. Fresh claim (includeCustomConnections: true) projects approved connections and drops 0-approved rows.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "active",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+        { catalog: catalogB, generation: 1, id: "cc_off", slug: "off_conn", tools: [disabledTool] },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const activeClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(activeClaim.workspaceRead.customConnections).toEqual([
+      { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes" },
+    ]);
+
+    // 2. Group thread container always preloads an empty manifest.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "not_started",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+      ],
+      suspendedAt: null,
+      threadContainer: { memberId: "synthetic_group_member", monthlyUsageLimitUsdMicros: 1_000_000n, owner: { accountGroupMemberships: [], billingStatus: "active", suspendedAt: null } },
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const groupClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(groupClaim.workspaceRead.customConnections).toEqual([]);
+
+    // 3. Activation-proof-only member with active connections omits preload so container falls back.
+    mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+      accountGroupMemberships: [],
+      assistantModelPreference: null,
+      assistantReasoningEffortPreference: null,
+      billingRef: null,
+      billingStatus: "incomplete",
+      consentGrants: [],
+      createdAt: new Date("2026-09-23T12:00:00Z"),
+      customConnections: [
+        { catalog: catalogA, generation: 2, id: "cc_notes", slug: "notes", tools: [approvedTool] },
+      ],
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    });
+    const incompleteClaim = await readHostedWorkspaceStartPayload({
+      includeCustomConnections: true,
+      prisma: prisma as never,
+      userId: "member_routes_1",
+    });
+    expect(incompleteClaim.workspaceRead.customConnections).toBeUndefined();
+
+    // 4. Malformed stored tools JSON or invalid catalog digest omits preload instead of failing workspace read.
+    for (const badRow of [
+      { catalog: catalogA, generation: 2, id: "cc_bad_tools", slug: "bad_tools", tools: "corrupt" },
+      { catalog: "invalid-short-catalog", generation: 2, id: "cc_bad_catalog", slug: "bad_catalog", tools: [approvedTool] },
+    ]) {
+      mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValueOnce({
+        accountGroupMemberships: [],
+        assistantModelPreference: null,
+        assistantReasoningEffortPreference: null,
+        billingRef: null,
+        billingStatus: "active",
+        consentGrants: [],
+        createdAt: new Date("2026-09-23T12:00:00Z"),
+        customConnections: [badRow],
+        suspendedAt: null,
+        threadContainer: null,
+        usageCreditBalanceUsdMicros: 0n,
+        usageCreditLedgerVersion: 0n,
+      });
+      const claimPayload = await readHostedWorkspaceStartPayload({
+        includeCustomConnections: true,
+        prisma: prisma as never,
+        userId: "member_routes_1",
+      });
+      expect(claimPayload.workspaceRead.workspace?.version).toBe("4");
+      expect(claimPayload.workspaceRead.customConnections).toBeUndefined();
+    }
+  });
+
   describe("checkpoint failure observations", () => {
     const path = "/api/internal/hosted-workspace/checkpoint";
     const failureMessage = "Hosted workspace checkpoint failed.";

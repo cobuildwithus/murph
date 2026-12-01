@@ -5222,3 +5222,119 @@ it.each(["audio", "image", "lob", "tts", "music", "retell", "xai", "gemini", "li
   expect(tx.hostedMember.findUnique).toHaveBeenCalledOnce();
   expect(update).not.toHaveBeenCalled();
 });
+
+it("resolves family sponsorship in memory from preloaded accountGroupMemberships without an extra DB lookup", async () => {
+  const periodStart = new Date("2026-03-10T00:00:00.000Z");
+  const periodEnd = new Date("2026-04-10T00:00:00.000Z");
+  const familyFindFirst = vi.fn(async () => {
+    throw new Error("Should not query hostedAccountGroupMembership when preloaded on memberState.");
+  });
+  const basePrisma = {
+    hostedAccountGroupMembership: { findFirst: familyFindFirst },
+    hostedAiUsagePeriod: { findUnique: vi.fn(async () => null) },
+    hostedMember: { findUnique: vi.fn() },
+  };
+
+  // 1. Preloaded active Family Edge sponsorship resolves in memory in DB-ordered precedence (first active sponsored row wins).
+  const sponsoredDecision = await readHostedAiUsageGate({
+    memberId: "member_family",
+    memberState: {
+      accountGroupMemberships: [
+        {
+          createdAt: new Date("2026-02-01T00:00:00.000Z"),
+          group: {
+            billingRef: {
+              currentBillingPhase: "paid",
+              currentBillingPlanCode: "launch_family_monthly",
+              currentPeriodEnd: periodEnd,
+              currentPeriodStart: periodStart,
+            },
+            billingStatus: HostedBillingStatus.active,
+            suspendedAt: null,
+          },
+          id: "membership_a",
+          planCode: "edge",
+          status: "active",
+          usagePlanTransitionAt: null,
+          usagePlanTransitionFromCode: null,
+          usagePlanTransitionKind: null,
+          usagePlanTransitionToCode: null,
+        },
+        {
+          createdAt: new Date("2026-02-01T00:00:00.000Z"),
+          group: {
+            billingRef: {
+              currentBillingPhase: "paid",
+              currentBillingPlanCode: "launch_family_monthly",
+              currentPeriodEnd: periodEnd,
+              currentPeriodStart: periodStart,
+            },
+            billingStatus: HostedBillingStatus.active,
+            suspendedAt: null,
+          },
+          id: "membership_b",
+          planCode: "max",
+          status: "active",
+          usagePlanTransitionAt: null,
+          usagePlanTransitionFromCode: null,
+          usagePlanTransitionKind: null,
+          usagePlanTransitionToCode: null,
+        },
+      ],
+      billingRef: null,
+      billingStatus: HostedBillingStatus.not_started,
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 0n,
+      usageCreditLedgerVersion: 0n,
+    },
+    now: new Date("2026-03-15T00:00:00.000Z"),
+    prisma: basePrisma as never,
+  });
+  expect(sponsoredDecision).toMatchObject({
+    allowed: true,
+    allowanceSource: "family_sponsored_plan",
+    limitUsdMicros: FAMILY_EDGE_ALLOWANCE_USD_MICROS,
+    periodEnd,
+    periodStart,
+  });
+
+  // 2. Preloaded empty memberships skips the family sponsorship lookup too.
+  const starterDecision = await readHostedAiUsageGate({
+    memberId: "member_starter",
+    memberState: {
+      accountGroupMemberships: [],
+      billingRef: null,
+      billingStatus: HostedBillingStatus.active,
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 1_000_000n,
+      usageCreditLedgerVersion: 1n,
+    },
+    now: new Date("2026-03-15T00:00:00.000Z"),
+    prisma: basePrisma as never,
+  });
+  expect(starterDecision.allowed).toBe(true);
+  expect(familyFindFirst).not.toHaveBeenCalled();
+
+  // 3. When accountGroupMemberships is omitted (partial caller), falls back to DB query cleanly.
+  const fallbackFindFirst = vi.fn(async () => null);
+  const fallbackDecision = await readHostedAiUsageGate({
+    memberId: "member_fallback",
+    memberState: {
+      billingRef: null,
+      billingStatus: HostedBillingStatus.active,
+      suspendedAt: null,
+      threadContainer: null,
+      usageCreditBalanceUsdMicros: 1_000_000n,
+      usageCreditLedgerVersion: 1n,
+    },
+    now: new Date("2026-03-15T00:00:00.000Z"),
+    prisma: {
+      ...basePrisma,
+      hostedAccountGroupMembership: { findFirst: fallbackFindFirst },
+    } as never,
+  });
+  expect(fallbackDecision.allowed).toBe(true);
+  expect(fallbackFindFirst).toHaveBeenCalledOnce();
+});

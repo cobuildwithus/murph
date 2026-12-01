@@ -5,15 +5,24 @@ import {
   buildHostedExecutionPrefixedSafeErrorDiagnostics,
 } from "@murphai/hosted-execution";
 import { HOSTED_ASSISTANT_ASTRA_MODEL } from "@murphai/hosted-execution/assistant-model";
-import { parseHostedWorkspaceReadResponse } from "@murphai/hosted-execution/parsers";
+import {
+  parseHostedCustomConnectionManifestEntries,
+  parseHostedWorkspaceReadResponse,
+} from "@murphai/hosted-execution/parsers";
 import type { HostedWorkspaceReadResponse } from "@murphai/hosted-execution/runtime-control";
 
+import {
+  HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
+  projectConnectionManifestRows,
+} from "@/src/lib/custom-connections/catalog";
 import {
   HOSTED_MEMBER_ASSISTANT_MODEL_SELECT,
   readHostedMemberAssistantModelPreference,
   type HostedMemberAssistantModelResolution,
   type HostedMemberAssistantModelState,
 } from "@/src/lib/hosted-onboarding/assistant-model-preference";
+import { isHostedLapsedBillingStatus } from "@/src/lib/hosted-onboarding/lifecycle";
+import { hasStrictHostedPersonAccess } from "@/src/lib/hosted-onboarding/member-access";
 import {
   hostedRuntimeUsageMemberSelect,
   resolveHostedRuntimeAiUsageGate,
@@ -26,15 +35,6 @@ const HOSTED_WORKSPACE_START_MEMBER_SELECT = Prisma.validator<Prisma.HostedMembe
   assistantModelPreference: true,
   assistantReasoningEffortPreference: true,
   createdAt: true,
-  accountGroupMemberships: {
-    select: {
-      ...hostedRuntimeUsageMemberSelect.accountGroupMemberships.select,
-      planCode: true,
-    },
-    where: {
-      status: "active",
-    },
-  },
   threadContainer: {
     select: {
       ...hostedRuntimeUsageMemberSelect.threadContainer.select,
@@ -42,6 +42,24 @@ const HOSTED_WORKSPACE_START_MEMBER_SELECT = Prisma.validator<Prisma.HostedMembe
     },
   },
 });
+
+const HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT = Prisma.validator<Prisma.HostedMemberSelect>()({
+  ...HOSTED_WORKSPACE_START_MEMBER_SELECT,
+  customConnections: {
+    orderBy: { slug: "asc" },
+    select: HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
+    take: 10,
+    where: { status: "on" },
+  },
+});
+
+type HostedWorkspaceStartMemberState = Prisma.HostedMemberGetPayload<{
+  select: typeof HOSTED_WORKSPACE_START_MEMBER_SELECT;
+}> & {
+  customConnections?: Prisma.HostedMemberGetPayload<{
+    select: typeof HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT;
+  }>["customConnections"];
+};
 
 export interface HostedWorkspaceReadTimingHooks {
   measure<T>(
@@ -60,6 +78,8 @@ const PASS_THROUGH_TIMING: HostedWorkspaceReadTimingHooks = {
  * preference and read-only AI usage admission instead of running two duplicate joins.
  */
 export async function readHostedWorkspaceStartPayload(input: {
+  /** Only fresh committed claims may preload customConnections (matches fenced manifest POST boundary). */
+  includeCustomConnections?: boolean;
   prisma?: PrismaClient;
   timing?: HostedWorkspaceReadTimingHooks;
   userId: string;
@@ -69,14 +89,21 @@ export async function readHostedWorkspaceStartPayload(input: {
 }> {
   const prisma = input.prisma ?? getPrisma();
   const timing = input.timing ?? PASS_THROUGH_TIMING;
-  const memberRead = prisma.hostedMember.findUnique({
-    select: HOSTED_WORKSPACE_START_MEMBER_SELECT,
-    where: { id: input.userId },
-  });
+  const includeCustomConnections = input.includeCustomConnections === true;
+  const memberRead: Promise<HostedWorkspaceStartMemberState | null> = includeCustomConnections
+    ? prisma.hostedMember.findUnique({
+        select: HOSTED_WORKSPACE_CLAIM_START_MEMBER_SELECT,
+        where: { id: input.userId },
+      })
+    : prisma.hostedMember.findUnique({
+        select: HOSTED_WORKSPACE_START_MEMBER_SELECT,
+        where: { id: input.userId },
+      });
   // Observe rejections independently so a configuration fallback never causes
   // an unhandled rejection if usage also observes it.
   void memberRead.catch(() => undefined);
 
+  let resolvedMemberState: HostedWorkspaceStartMemberState | null | undefined;
   const [workspace, assistantConfiguration, usageGate] = await Promise.all([
     timing.measure("workspace", () =>
       readHostedWorkspace(input.prisma ? { prisma: input.prisma, userId: input.userId } : { userId: input.userId }),
@@ -87,25 +114,28 @@ export async function readHostedWorkspaceStartPayload(input: {
       prisma,
     })),
     timing.measure("usage", async () => {
-      let memberState: Awaited<typeof memberRead> | null | undefined;
       try {
-        memberState = await memberRead;
+        resolvedMemberState = await memberRead;
       } catch {
         // If the combined member projection fails (e.g. an assistant-preference
         // column issue), fall back to the original narrow usage-only query so
         // model-preference faults never break authoritative usage admission.
-        memberState = undefined;
+        resolvedMemberState = undefined;
       }
       return await resolveHostedRuntimeAiUsageGate({
-        ...(memberState ? { memberState } : {}),
+        ...(resolvedMemberState ? { memberState: resolvedMemberState } : {}),
         mode: "read_only",
         prisma,
         userId: input.userId,
       });
     }),
   ]);
+  const customConnections = includeCustomConnections
+    ? resolvePreloadedCustomConnections(resolvedMemberState)
+    : undefined;
 
   const workspaceRead = parseHostedWorkspaceReadResponse({
+    ...(customConnections === undefined ? {} : { customConnections }),
     fetchedAt: new Date().toISOString(),
     ...projectHostedAssistantModelAuthority(assistantConfiguration),
     ...(assistantConfiguration?.hostedAssistantModelOverride
@@ -138,6 +168,37 @@ export async function readHostedWorkspaceStartPayload(input: {
   });
 
   return { workspace, workspaceRead };
+}
+
+function resolvePreloadedCustomConnections(
+  memberState: HostedWorkspaceStartMemberState | null | undefined,
+): HostedWorkspaceReadResponse["customConnections"] {
+  if (memberState === undefined) {
+    return undefined;
+  }
+  if (memberState === null || Boolean(memberState.threadContainer) || memberState.suspendedAt != null) {
+    return [];
+  }
+  if (!Array.isArray(memberState.customConnections)) {
+    return undefined;
+  }
+  if (memberState.customConnections.length === 0) {
+    return [];
+  }
+  // Match `connectionMemberActive`: active/sponsored/lapsed personal members are
+  // resolved purely here; rare activation-proof-only members omit preload so the
+  // container falls back to `/api/internal/custom-connections/manifest`.
+  if (!hasStrictHostedPersonAccess(memberState) && !isHostedLapsedBillingStatus(memberState.billingStatus)) {
+    return undefined;
+  }
+  try {
+    return parseHostedCustomConnectionManifestEntries(
+      projectConnectionManifestRows(memberState.customConnections),
+      "Hosted workspace start payload customConnections",
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 function projectHostedAssistantModelAuthority(

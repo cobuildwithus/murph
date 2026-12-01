@@ -6,7 +6,16 @@ import { getPrisma } from "../prisma";
 import { assertHostedAppSessionCurrentTx, type HostedAppSession } from "../hosted-onboarding/app-session";
 import { connectionChangesAllowed } from "./access";
 import { activeHostedPersonAccessWhere } from "../hosted-onboarding/member-access";
-import { approvedSnapshot, digest, reconcileTools, storedToolsSchema, approveTools, toolKind } from "./catalog";
+import {
+  approvedSnapshot,
+  approveTools,
+  digest,
+  HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
+  projectConnectionManifestRows,
+  reconcileTools,
+  storedToolsSchema,
+  toolKind,
+} from "./catalog";
 import { ConnectionError } from "./errors";
 import { connectionUrl, guardedConnectionFetch } from "./guarded-fetch";
 import { completeConnectionAuthorization, ConnectionOAuthProvider, revocationEndpoint, startOfferedAuthorization, type PendingAuthorization } from "./oauth";
@@ -169,10 +178,9 @@ export async function revokeConnectionBestEffort(row: ConnectionRow): Promise<vo
 export async function connectionManifest(memberId: string) {
   const rows = await getPrisma().hostedMcpConnection.findMany({
     where: { ...connectionWhere(memberId), status: "on" }, take: 10, orderBy: { slug: "asc" },
-    select: { id: true, slug: true, generation: true, catalog: true, tools: true, name: true },
+    select: HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT,
   });
-  return { connections: rows.filter((row) => approvedSnapshot(storedToolsSchema.parse(row.tools), row.name).length > 0)
-    .map(({ id, slug, generation, catalog }) => ({ id, slug, generation, catalog })) };
+  return { connections: projectConnectionManifestRows(rows) };
 }
 
 /** Account deletion: ask each service to end Murph's grant, in parallel and for at most ten seconds. */

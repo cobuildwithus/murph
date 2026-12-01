@@ -4592,4 +4592,43 @@ describe("game recap lore response policy", () => {
       expect(() => base.parseHostedExecutionEvent(event({ ...policy, show: true, video: true }))).toThrow(/unsupported field "video"/u);
     } finally { await rm(old, { force: true }); }
   });
+
+  it("keeps zero-Zod customConnections parser aligned with hostedCustomConnectionsManifestSchema", async () => {
+    const { hostedCustomConnectionsManifestSchema } = await import("../src/custom-connections.ts");
+    const { parseHostedCustomConnectionManifestEntries } = await import("../src/parsers.ts");
+    const entryA = { id: "cc_alpha", slug: "alpha", generation: 1, catalog: "a".repeat(43) };
+    const entryB = { id: "cc_notes", slug: "notes", generation: 2, catalog: "b".repeat(43) };
+    const sparse: unknown[] = [];
+    sparse[1] = entryA;
+
+    const validCases = [
+      [],
+      [{ ...entryB, futureField: "ignored" }, entryA],
+    ];
+    for (const candidate of validCases) {
+      const zodParsed = hostedCustomConnectionsManifestSchema.parse({ connections: candidate });
+      const expectedSorted = [...zodParsed.connections].sort((a, b) => a.slug.localeCompare(b.slug));
+      expect(parseHostedCustomConnectionManifestEntries(candidate)).toEqual(expectedSorted);
+    }
+
+    const invalidCases: unknown[] = [
+      sparse,
+      Array.from({ length: 101 }, (_, i) => ({
+        id: `cc_${i}`,
+        slug: `s_${i}`,
+        generation: 1,
+        catalog: "a".repeat(43),
+      })),
+      [entryA, { ...entryB, id: entryA.id }],
+      [entryA, { ...entryB, slug: entryA.slug }],
+      [{ ...entryA, generation: 0 }],
+      [{ ...entryA, generation: 1.5 }],
+      [{ ...entryA, catalog: "too-short" }],
+      [{ ...entryA, slug: "BadSlug" }],
+    ];
+    for (const candidate of invalidCases) {
+      expect(hostedCustomConnectionsManifestSchema.safeParse({ connections: candidate }).success).toBe(false);
+      expect(() => parseHostedCustomConnectionManifestEntries(candidate)).toThrow();
+    }
+  });
 });

@@ -280,6 +280,9 @@ export class RuntimeInvocationPreparation {
     const workspaceRunnerInvocation = await this.prepareWorkspaceRunnerInvocation({
       voiceCallId: input.input.voiceCallId,
       configSource: preparation.configSource,
+      ...(workspaceRead.customConnections === undefined
+        ? {}
+        : { customConnections: workspaceRead.customConnections }),
       preparedSnapshotRestore: preparation.preparedSnapshotRestore,
       runnerSecrets: preparation.runnerSecrets,
       workspaceSnapshotPathHashSecret: preparation.workspaceSnapshotPathHashSecret,
@@ -334,6 +337,7 @@ export class RuntimeInvocationPreparation {
     assistantExecutionBlocked: boolean;
     commandBudget?: RuntimeProcessingCommandBudget;
     configSource: StringEnvSource;
+    customConnections?: HostedWorkspaceReadResponse["customConnections"];
     hostedAssistantPriorityUntil?: string;
     hostedAssistantModelOverride: HostedAssistantModelOverride | null;
     hostedAssistantReasoningEffortOverride:
@@ -416,6 +420,9 @@ export class RuntimeInvocationPreparation {
     });
     const userEnv = runtimeConfig.userEnv ?? {};
     const job: HostedExecutionWorkspaceInvocationJobInput = {
+      ...(input.customConnections === undefined
+        ? {}
+        : { customConnections: input.customConnections }),
       ...(workspaceSnapshotPathHashSecret
         ? {
             diagnostics: {

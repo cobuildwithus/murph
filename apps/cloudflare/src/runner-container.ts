@@ -3044,7 +3044,7 @@ export class RunnerContainer extends Container {
     const readinessBudgetMs = input.timeoutMs ?? readyTimeoutMs;
     throwIfRunnerContainerOperationAborted(operationAbortSignal);
 
-    if (isRunnerContainerStopped(status)) {
+    if (isRunnerContainerStopped(status) || this.isPlatformContainerDefinitelyStopped()) {
       this.recordCurrentContainerStopped();
       this.warmShellInvalidatedByUnsettledDestroy = false;
     } else if (this.warmShellInvalidatedByUnsettledDestroy) {
@@ -5159,7 +5159,7 @@ function isRunnerContainerStopped(status: string | null): boolean {
 }
 
 function isRunnerContainerRunning(status: string | null): boolean {
-  return status === "running";
+  return status === "running" || status === "healthy";
 }
 
 async function watchWorkspaceRequestContainerStop(input: {

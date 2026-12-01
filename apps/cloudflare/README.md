@@ -310,7 +310,10 @@ credentials, approval and current member/version admission.
 
 The invocation-local `customConnections` port lazily reads the allowlisted
 `POST /api/internal/custom-connections/manifest` once, at the first eligible
-personal ordinary hosted turn; old-Web 404 means an empty manifest. The
+personal ordinary hosted turn, unless the invocation job already carried a
+preloaded `customConnections` manifest from a fresh committed `claim` (ordinary
+unfenced `GET /api/internal/hosted-workspace` omits it); old-Web 404 or absent
+preloaded field falls back seamlessly, and old-Web 404 means an empty manifest. The
 non-empty manifest joins the assistant contract fingerprint, so catalog, generation
 and connection changes use the existing fresh-thread path; empty manifests preserve
 pre-feature thread identity. Only eligible non-empty manifests add MCP mounts.
