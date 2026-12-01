@@ -207,9 +207,12 @@ function scoreTiers(
   entries: readonly ClinicalProviderDirectoryEntry[],
   selectors: { city: string; query: string; state: string },
 ) {
+  const tokens = selectors.query ? selectors.query.split(" ").filter(Boolean) : [];
+  const matchTokens = tokens.map((token) => (token.length <= 2 ? ` ${token} ` : token));
+  const partialQueryAllowed = tokens.every((token) => token.length > 2);
   const tiers = new Map<number, ClinicalProviderDirectoryEntry[]>();
   for (const entry of entries) {
-    const score = scoreDirectoryEntry({ ...selectors, entry });
+    const score = scoreDirectoryEntry({ ...selectors, entry, matchTokens, partialQueryAllowed });
     const tier = tiers.get(score);
     if (tier) tier.push(entry);
     else tiers.set(score, [entry]);
@@ -268,83 +271,197 @@ function facilityFields(facility: ClinicalProviderFacility) {
   return [facility.name, facility.city, facility.state, facility.postalCode, ...facility.aliases ?? [], ...facility.street ?? []];
 }
 
+interface PreparedFacility {
+  city: string;
+  fields: readonly string[];
+  fieldsText: string;
+  searchFields: readonly string[];
+  searchFieldsText: string;
+  state: string;
+}
+
+interface PreparedDirectoryEntry {
+  allText: string;
+  aliases: readonly string[];
+  brand: string;
+  cities: ReadonlySet<string>;
+  facilities: PreparedFacility[] | null;
+  identityText: string;
+  states: ReadonlySet<string>;
+}
+
+const preparedEntryCache = new WeakMap<ClinicalProviderDirectoryEntry, PreparedDirectoryEntry>();
+
+function padNormalized(value: string): string {
+  return value ? ` ${value} ` : " ";
+}
+
+function prepareDirectoryEntry(entry: ClinicalProviderDirectoryEntry): PreparedDirectoryEntry {
+  const cached = preparedEntryCache.get(entry);
+  if (cached) return cached;
+  const brand = normalizeSearchText(entry.brandName);
+  const aliases = entry.aliases.map(normalizeSearchText);
+  const rawIdentityText = normalizeDirectoryText([entry.brandName, ...entry.aliases].join(" "));
+  const cities = new Set<string>();
+  const states = new Set<string>();
+  const parts: string[] = [rawIdentityText];
+  for (let i = 0; i < entry.facilities.length; i += 1) {
+    const facility = entry.facilities[i]!;
+    const city = normalizeSearchText(facility.city);
+    if (city) cities.add(city);
+    const state = normalizeSearchText(facility.state);
+    if (state) states.add(state);
+    if (facility.name) parts.push(facility.name);
+    if (facility.city) parts.push(facility.city);
+    if (facility.state) parts.push(facility.state);
+    if (facility.postalCode) parts.push(facility.postalCode);
+    if (facility.aliases?.length) parts.push(...facility.aliases);
+    if (facility.street?.length) parts.push(...facility.street);
+  }
+  const prepared: PreparedDirectoryEntry = {
+    allText: padNormalized(normalizeDirectoryText(parts.join(" "))),
+    aliases,
+    brand,
+    cities,
+    facilities: null,
+    identityText: padNormalized(rawIdentityText),
+    states,
+  };
+  preparedEntryCache.set(entry, prepared);
+  return prepared;
+}
+
+function prepareEntryFacilities(
+  entry: ClinicalProviderDirectoryEntry,
+  prepared: PreparedDirectoryEntry,
+): readonly PreparedFacility[] {
+  if (prepared.facilities) return prepared.facilities;
+  prepared.facilities = entry.facilities.map((facility) => {
+    const rawFields = facilityFields(facility);
+    const fields = rawFields.map((field) => padNormalized(normalizeDirectoryText(field)));
+    const searchFields = rawFields.map(normalizeSearchText);
+    return {
+      city: normalizeSearchText(facility.city),
+      fields,
+      fieldsText: padNormalized(rawFields.map(normalizeDirectoryText).filter(Boolean).join(" ")),
+      searchFields,
+      searchFieldsText: padNormalized(searchFields.filter(Boolean).join(" ")),
+      state: normalizeSearchText(facility.state),
+    };
+  });
+  return prepared.facilities;
+}
+
+function isWithinFiftyMileBox(origin: DirectoryPoint, coordinate: DirectoryPoint): boolean {
+  return Math.abs(coordinate[0] - origin[0]) <= 0.75 && Math.abs(coordinate[1] - origin[1]) <= 2.5;
+}
+
+function facilityDistance(
+  origin: DirectoryPoint | null,
+  coordinate: DirectoryPoint | null | undefined,
+  nearbyOnly: boolean,
+): number {
+  if (!origin || !coordinate) return Infinity;
+  if (nearbyOnly && !isWithinFiftyMileBox(origin, coordinate)) return Infinity;
+  return milesBetween(origin, coordinate);
+}
+
+function scoreRankedFacility(
+  facility: PreparedFacility,
+  input: { city: string; query: string; state: string },
+  missingFromIdentity: readonly string[],
+): number {
+  let score = 0;
+  if (input.query) {
+    if (facility.searchFields.some((field) => field.includes(input.query))) score += 100;
+    if (missingFromIdentity.length === 0 || paddedContainsEveryToken(facility.searchFieldsText, missingFromIdentity)) {
+      score += 80;
+    }
+  }
+  if (input.city && facility.city === input.city) score += 30;
+  if (input.state && facility.state === input.state) score += 20;
+  return score;
+}
+
 function rankFacilities(input: {
   city: string;
   entry: ClinicalProviderDirectoryEntry;
   query: string;
   state: string;
 }, origin: DirectoryPoint | null) {
-  const nearbyOnly = origin && !input.query && !input.city && !input.state;
-  return input.entry.facilities
-    .map((facility, index) => {
-      const miles = origin && facility.coordinate ? milesBetween(origin, facility.coordinate) : Infinity;
-      if (nearbyOnly) return { facility, index, score: 0, miles };
-      const fields = facilityFields(facility)
-        .map(normalizeSearchText);
-      let score = 0;
-      if (input.query && fields.some((field) => field.includes(input.query))) score += 100;
-      if (
-        input.query
-        && searchTextContainsEveryToken(
-          [input.entry.brandName, ...input.entry.aliases, ...fields].join(" "),
-          input.query,
-        )
-      ) score += 80;
-      if (input.city && normalizeSearchText(facility.city) === input.city) score += 30;
-      if (input.state && normalizeSearchText(facility.state) === input.state) score += 20;
-      return { facility, index, score, miles };
-    })
-    .filter(row => nearbyOnly ? row.miles <= 50 : !origin || row.score > 0)
-    .sort((left, right) => right.score - left.score || left.miles - right.miles || left.index - right.index);
+  const nearbyOnly = Boolean(origin && !input.query && !input.city && !input.state);
+  const matchTokens = input.query
+    ? input.query.split(" ").filter(Boolean).map((token) => (token.length <= 2 ? ` ${token} ` : token))
+    : [];
+  const prepared = nearbyOnly ? null : prepareDirectoryEntry(input.entry);
+  const preparedFacilities = prepared ? prepareEntryFacilities(input.entry, prepared) : null;
+  const missingFromIdentity = prepared && matchTokens.length
+    ? matchTokens.filter((token) => !prepared.identityText.includes(token))
+    : [];
+  const rows: { facility: ClinicalProviderFacility; index: number; score: number; miles: number }[] = [];
+  for (let index = 0; index < input.entry.facilities.length; index += 1) {
+    const facility = input.entry.facilities[index]!;
+    const miles = facilityDistance(origin, facility.coordinate, nearbyOnly);
+    if (nearbyOnly) {
+      if (miles <= 50) rows.push({ facility, index, score: 0, miles });
+      continue;
+    }
+    const score = scoreRankedFacility(preparedFacilities![index]!, input, missingFromIdentity);
+    if (!origin || score > 0) rows.push({ facility, index, score, miles });
+  }
+  return rows.sort((left, right) => right.score - left.score || left.miles - right.miles || left.index - right.index);
+}
+
+function scoreEntryIdentity(
+  prepared: PreparedDirectoryEntry,
+  query: string,
+  partialQueryAllowed: boolean,
+): number {
+  const { brand, aliases } = prepared;
+  if (brand === query || aliases.includes(query)) return 100;
+  if (!partialQueryAllowed) return 0;
+  if (brand.startsWith(query) || aliases.some((alias) => alias.startsWith(query))) return 60;
+  if (brand.includes(query) || aliases.some((alias) => alias.includes(query))) return 35;
+  return 0;
+}
+
+function scoreEntryFacilities(
+  preparedFacilities: readonly PreparedFacility[],
+  matchTokens: readonly string[],
+  missingFromIdentity: readonly string[],
+): number {
+  let hasFieldMatch = false;
+  let hasCombinedMatch = missingFromIdentity.length === 0;
+  for (let i = 0; i < preparedFacilities.length; i += 1) {
+    const facility = preparedFacilities[i]!;
+    if (!hasCombinedMatch && paddedContainsEveryToken(facility.fieldsText, missingFromIdentity)) {
+      hasCombinedMatch = true;
+    }
+    if (!hasFieldMatch && paddedContainsEveryToken(facility.fieldsText, matchTokens)) {
+      hasFieldMatch = facility.fields.some((field) => paddedContainsEveryToken(field, matchTokens));
+    }
+    if (hasFieldMatch && hasCombinedMatch) break;
+  }
+  return (hasFieldMatch ? 30 : 0) + (hasCombinedMatch ? 25 : 0);
 }
 
 function scoreDirectoryEntry(input: {
   city: string;
   entry: ClinicalProviderDirectoryEntry;
+  matchTokens: readonly string[];
+  partialQueryAllowed: boolean;
   query: string;
   state: string;
 }): number {
+  const prepared = prepareDirectoryEntry(input.entry);
   let score = 0;
-  const brand = normalizeSearchText(input.entry.brandName);
-  const aliases = input.entry.aliases.map(normalizeSearchText);
-  const identitySearchText = [input.entry.brandName, ...input.entry.aliases].join(" ");
-  const partialQueryAllowed = normalizeSearchText(input.query)
-    .split(" ")
-    .filter(Boolean)
-    .every((token) => token.length > 2);
-  if (input.query) {
-    if (brand === input.query || aliases.includes(input.query)) score += 100;
-    else if (
-      partialQueryAllowed
-      && (brand.startsWith(input.query) || aliases.some((alias) => alias.startsWith(input.query)))
-    ) score += 60;
-    else if (
-      partialQueryAllowed
-      && (brand.includes(input.query) || aliases.some((alias) => alias.includes(input.query)))
-    ) score += 35;
-    if (input.entry.facilities.some((facility) =>
-      facilityFields(facility)
-        .some((field) => searchTextContainsEveryToken(field ?? "", input.query))
-    )) score += 30;
-    if (
-      searchTextContainsEveryToken(identitySearchText, input.query)
-      || input.entry.facilities.some((facility) =>
-        searchTextContainsEveryToken(
-          [
-            identitySearchText,
-            ...facilityFields(facility),
-          ].join(" "),
-          input.query,
-        )
-      )
-    ) score += 25;
+  if (input.query && paddedContainsEveryToken(prepared.allText, input.matchTokens)) {
+    score += scoreEntryIdentity(prepared, input.query, input.partialQueryAllowed);
+    const missingFromIdentity = input.matchTokens.filter((token) => !prepared.identityText.includes(token));
+    score += scoreEntryFacilities(prepareEntryFacilities(input.entry, prepared), input.matchTokens, missingFromIdentity);
   }
-  if (input.city && input.entry.facilities.some((facility) => normalizeSearchText(facility.city) === input.city)) {
-    score += 25;
-  }
-  if (input.state && input.entry.facilities.some((facility) => normalizeSearchText(facility.state) === input.state)) {
-    score += 15;
-  }
+  if (input.city && prepared.cities.has(input.city)) score += 25;
+  if (input.state && prepared.states.has(input.state)) score += 15;
   return score;
 }
 
@@ -356,19 +473,17 @@ function normalizeDirectoryText(value: string | null | undefined): string {
   if (typeof value !== "string") return "";
   return value
     .trim()
-    .toLocaleLowerCase("en-US")
-    .replace(/[^a-z0-9]+/gu, " ")
-    .trim()
-    .replace(/\s+/gu, " ");
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
 }
 
-function searchTextContainsEveryToken(value: string, query: string): boolean {
-  const normalizedValue = normalizeDirectoryText(value);
-  const tokens = normalizeSearchText(query).split(" ").filter(Boolean);
-  const words = new Set(normalizedValue.split(" ").filter(Boolean));
-  return tokens.length > 0 && tokens.every((token) =>
-    token.length <= 2 ? words.has(token) : normalizedValue.includes(token)
-  );
+function paddedContainsEveryToken(paddedValue: string, matchTokens: readonly string[]): boolean {
+  if (matchTokens.length === 0) return false;
+  for (let i = 0; i < matchTokens.length; i += 1) {
+    if (!paddedValue.includes(matchTokens[i]!)) return false;
+  }
+  return true;
 }
 
 export function normalizeClinicalProviderDirectoryEntryId(value: string): string | null {

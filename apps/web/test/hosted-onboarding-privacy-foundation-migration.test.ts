@@ -300,6 +300,7 @@ const HOSTED_MEMBER_SCHEMA_GUARD = {
 } as const;
 
 const HOSTED_MEMBER_RELATION_TYPES = new Set([
+  "ClinicalDoctorOfficeRequest",
   "ClinicalRecordConnectIntent",
   "ClinicalRecordConnection",
   "ClinicalRecordOauthSession",

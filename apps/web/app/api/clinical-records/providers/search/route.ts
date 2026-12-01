@@ -6,6 +6,7 @@ import {
 import { clinicalRecordsError } from "@/src/lib/clinical-records/errors";
 import { clinicalJsonOk, withClinicalJsonError } from "@/src/lib/clinical-records/http";
 import { searchClinicalProviderDirectory } from "@/src/lib/clinical-records/provider-directory-store";
+import { searchClinicalDoctors } from "@/src/lib/clinical-records/doctor-search";
 import { assertHostedOnboardingMutationOrigin } from "@/src/lib/hosted-onboarding/csrf";
 import { requireActiveHostedAppSessionFromRequest } from "@/src/lib/hosted-onboarding/app-session";
 import { readJsonObject } from "@/src/lib/http";
@@ -32,16 +33,25 @@ export const POST = withClinicalJsonError(async (request: Request) => {
     });
   }
   const version = request.headers.get("X-Clinical-Directory-Version");
+  const input = {
+    includeDistance: version === "3" || version === "4",
+    near: readLocationCell(body.near),
+    city: readOptionalSearchText(body.city),
+    query: readOptionalSearchText(body.query),
+    state: readOptionalSearchText(body.state),
+  };
+  const sources = readSearchSources(request.headers.get(CLINICAL_PROVIDER_SEARCH_SOURCES_HEADER));
+  const memberForDirectory = version === "2" || version === "3" || version === "4" ? auth.member.id : undefined;
+  const [result, doctors] = await Promise.all([
+    searchClinicalProviderDirectory(input, memberForDirectory, sources),
+    version === "4"
+      ? searchClinicalDoctors(input, { memberId: auth.member.id, sourceSystems: sources })
+      : Promise.resolve(undefined),
+  ]);
   return clinicalJsonOk({
     ok: true,
-    ...await searchClinicalProviderDirectory({
-      includeDistance: version === "3",
-      near: readLocationCell(body.near),
-      city: readOptionalSearchText(body.city),
-      query: readOptionalSearchText(body.query),
-      state: readOptionalSearchText(body.state),
-    }, version === "2" || version === "3" ? auth.member.id : undefined,
-    readSearchSources(request.headers.get(CLINICAL_PROVIDER_SEARCH_SOURCES_HEADER))),
+    ...result,
+    ...(doctors !== undefined ? { doctors } : {}),
   });
 });
 
