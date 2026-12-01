@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
@@ -63,7 +63,7 @@ await withCliTiming(async () => {
 `;
 
 type Transport = 'healthy' | 'missing' | 'invalid' | 'dead' | 'bind-failure' | 'send-failure';
-async function run(mode: string, transport: Transport = 'healthy') {
+async function run(mode: string, transport: Transport = 'healthy', local = false) {
   const root = await mkdtemp(join(tmpdir(), 'murph-native-exit-'));
   const socket = createSocket('udp4');
   const port = randomInt(49_152, 65_536);
@@ -86,6 +86,7 @@ async function run(mode: string, transport: Transport = 'healthy') {
     ], {
       cwd: root,
       env: { HOME: root, TMPDIR: root,
+        ...(local ? { MURPH_CLI_TIMING_STDERR: 'json' } : {}),
         ...(transport === 'missing' ? {} : { MURPH_CLI_TIMING_ENDPOINT:
           transport === 'invalid' ? 'SYNTHETIC_NOT_AN_ENDPOINT' : `${port}:${key}` }),
       },
@@ -102,7 +103,7 @@ async function run(mode: string, transport: Transport = 'healthy') {
     assert.equal(signal, null);
     assert.equal(code, mode.startsWith('success') ? 0 : 1);
     assert.equal(stdout, '');
-    assert.equal(stderr, '');
+    if (!local) assert.equal(stderr, '');
     assert.equal(messages.length, transport === 'healthy' ? 1 : 0);
     assert.ok(!JSON.stringify(messages).includes('SYNTHETIC_HEALTH_SECRET'));
     if (!messages.length) return null;
@@ -111,6 +112,13 @@ async function run(mode: string, transport: Transport = 'healthy') {
     assert.equal(envelope.key, key);
     const report = normalizeCliTiming(envelope.timing);
     assert.ok(report);
+    if (local) {
+      const { command, outcome, phases } = report.commands[0]!;
+      assert.deepEqual(JSON.parse(stderr), { command, outcome,
+        totalMs: phases.find(row => row.phase === 'total')!.sumUs / 1_000,
+        phases: Object.fromEntries(phases.filter(row => row.phase !== 'total')
+          .map(row => [row.phase, { ms: row.sumUs / 1_000, count: row.count }])) });
+    }
     return report;
   } finally {
     if (!closed) socket.close();
@@ -129,6 +137,41 @@ function assertFailure(report: CliTiming | null) {
     { code: 'exercise_not_found', stage: 'read', count: 1 },
   ]);
 }
+
+test('local stderr and UDP both receive a terminating invocation', async () => {
+  assertFailure(await run('forced', 'healthy', true));
+});
+
+test('stderr alone projects one content-free line on return or immediate exit', () => {
+  for (const [mode, flag] of [['success', '1'], ['success', 'json'], ['forced', 'json'], ['forced', '0']] as const) {
+    const child = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', driver,
+      source, mode, 'missing'], { env: { MURPH_CLI_TIMING_STDERR: flag }, encoding: 'utf8' });
+    assert.equal(child.status, mode === 'success' ? 0 : 1);
+    assert.equal(child.stdout, '');
+    if (flag === '0') {
+      assert.equal(child.stderr, '');
+      continue;
+    }
+    if (flag === '1') {
+      assert.match(child.stderr, /^exercise show ok total=[\d.]+ms setup=[\d.]+ms\(1\) dispatch=[\d.]+ms\(1\) post-dispatch=[\d.]+ms\(1\)\n$/u);
+      continue;
+    }
+    assert.match(child.stderr, /^\{[^\n]+\}\n$/u);
+    const summary = JSON.parse(child.stderr);
+    assert.deepEqual(Object.keys(summary).sort(), ['command', 'outcome', 'phases', 'totalMs']);
+    assert.equal(summary.command, 'exercise show');
+    assert.equal(summary.outcome, mode === 'success' ? 'ok' : 'error');
+    assert.ok(Number.isFinite(summary.totalMs) && summary.totalMs >= 0);
+    assert.deepEqual(Object.keys(summary.phases).sort(), mode === 'success'
+      ? ['dispatch', 'post-dispatch', 'setup'] : ['setup']);
+    for (const value of Object.values(summary.phases)) {
+      const row = value as { ms: number; count: number };
+      assert.deepEqual(Object.keys(row).sort(), ['count', 'ms']);
+      assert.ok(Number.isFinite(row.ms) && row.ms >= 0);
+      assert.equal(row.count, 1);
+    }
+  }
+});
 
 test('immediate and already-bound forced exits each deliver exactly one finite report', async () => {
   for (const mode of ['forced', 'bound']) {

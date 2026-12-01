@@ -1,5 +1,6 @@
 import type { MetricPoint } from "@murphai/health-metrics";
 import { withCanonicalWriteLock } from "@murphai/core";
+import { startCliPhase, timeCliPhase, timeCliPhaseSync } from "@murphai/runtime-state/node/cli-timing";
 
 import { buildMetricProjection } from "./metrics/projection.ts";
 import { createVaultReadModel } from "./read-model.ts";
@@ -12,9 +13,21 @@ import {
   projectMetricPointForQuery,
 } from "./projection/metric-store.ts";
 
+async function readExperimentSnapshot(vaultRoot: string) {
+  const endWait = startCliPhase("query-wait");
+  try {
+    return await withCanonicalWriteLock(vaultRoot, () => {
+      endWait();
+      return timeCliPhase("query-source-read", () => readVaultSourceStrict(vaultRoot));
+    });
+  } finally {
+    endWait();
+  }
+}
+
 /** One canonical read for experiment analysis, without rebuilding the search cache. */
 export async function readExperimentQuerySource(vaultRoot: string) {
-  const snapshot = await withCanonicalWriteLock(vaultRoot, () => readVaultSourceStrict(vaultRoot));
+  const snapshot = await readExperimentSnapshot(vaultRoot);
   const rawModel = createVaultReadModel({ ...snapshot, vaultRoot });
   const readModel = createVaultReadModel({
     ...snapshot,
@@ -28,7 +41,8 @@ export async function readExperimentQuerySource(vaultRoot: string) {
     listMetricPoints(filtersList: readonly QueryMetricPointFilters[]): MetricPoint[] {
       if (filtersList.length === 0) return [];
       // Reuse only within this read. A subsequent call rereads canonical writes.
-      metricPoints ??= buildMetricProjection(rawModel).metricPoints.sort(compareMetricPoints);
+      metricPoints ??= timeCliPhaseSync("query-metric-projection", () =>
+        buildMetricProjection(rawModel, { startStep: startCliPhase })).metricPoints.sort(compareMetricPoints);
       const selected = new Map<string, MetricPoint>();
       for (const input of filtersList) {
         const filters = normalizeMetricPointFilters(input);
