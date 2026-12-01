@@ -206,8 +206,14 @@ type AssistantRoutePlanningSpanKey =
   | 'primarySystemPromptElapsedMs'
   | 'routeResumeBindingElapsedMs'
 
+type AssistantRoutePlanningSpanRecord = {
+  elapsedMs: number
+  endedAt: number
+  startedAt: number
+}
+
 type AssistantRoutePlanningSpanMetrics = Partial<
-  Record<AssistantRoutePlanningSpanKey, number>
+  Record<AssistantRoutePlanningSpanKey, AssistantRoutePlanningSpanRecord>
 >
 
 export type AssistantRoutePlanningStage =
@@ -385,9 +391,12 @@ export async function buildCodexTurnExecutionPlan(input: {
   const profile = resolveAssistantCodexTurnExecutionProfile({
     profile: input.profile,
   })
-  const promptTimeContext = input.input.promptTimeContext
-    ?? await resolveAssistantPromptTimeContext(input.input.vault)
-  const preferenceContext = await resolveAssistantTurnPreferenceContext(input.input.vault)
+  const [promptTimeContext, preferenceContext] = await Promise.all([
+    input.input.promptTimeContext
+      ? Promise.resolve(input.input.promptTimeContext)
+      : resolveAssistantPromptTimeContext(input.input.vault),
+    resolveAssistantTurnPreferenceContext(input.input.vault),
+  ])
 
   return {
     acceptedInputItems: input.acceptedInputItems ?? [],
@@ -921,7 +930,6 @@ export async function resolveAssistantRouteTurnPlan(
     input.preferenceContext ?? DEFAULT_ASSISTANT_TURN_PREFERENCE_CONTEXT
   const routePlanningSpans: AssistantRoutePlanningSpanMetrics = {}
   const workingDirectory = input.sharedPlan.requestedWorkingDirectory
-  const routeTranscript = await readRouteTranscript(input.input.vault, input.session.sessionId)
   const resumeBinding = measureRoutePlanningSync(
     routePlanningSpans,
     'routeResumeBindingElapsedMs',
@@ -997,20 +1005,90 @@ export async function resolveAssistantRouteTurnPlan(
     input.profile.toolProfile === 'provider-turn'
   const privateInteractiveProviderTurn =
     privateInteractiveAudience && conversationProviderTurn
-  const followUp = await measureRoutePlanningAsync(
-    routePlanningSpans,
-    'followUpContextElapsedMs',
-    () => resolveAssistantFollowUpTurnContext({
-      message: input.input, session: input.session, privateConversation: privateInteractiveAudience,
-      interactiveConversation: conversationProviderTurn,
-      providerTools: input.profile.toolProfile === 'provider-turn',
-      onboardingGoalCheckin: onboardingGoalCheckinTurn,
-    }),
-  )
-  const followUpInvocation = followUp.invocation
-  const followUpAttachmentAllowed = followUp.attachmentAllowed
   const authenticatedGroupProviderTurn =
     authenticatedGroupChatRuntime && conversationProviderTurn
+  const maintenanceTurn = input.profile.toolProfile === 'maintenance-turn'
+  const shouldPrepareConversationThreadInstructions =
+    input.profile.promptProfile === 'conversation' && privateInteractiveAudience
+
+  const routePlanSettled = await Promise.allSettled([
+    readRouteTranscript(input.input.vault, input.session.sessionId),
+    measureRoutePlanningAsync(
+      routePlanningSpans,
+      'followUpContextElapsedMs',
+      () => resolveAssistantFollowUpTurnContext({
+        message: input.input, session: input.session, privateConversation: privateInteractiveAudience,
+        interactiveConversation: conversationProviderTurn,
+        providerTools: input.profile.toolProfile === 'provider-turn',
+        onboardingGoalCheckin: onboardingGoalCheckinTurn,
+      }),
+    ).then(async (resolvedFollowUp) => ({
+      followUp: resolvedFollowUp,
+      customConnections: await readEligibleCustomConnections(input, resolvedFollowUp.invocation),
+    })),
+    prepareAssistantGameLoreGuidance({
+      authenticatedGroupProviderTurn,
+      gameHostTurn,
+      hostedToolContext: input.hostedToolContext ?? null,
+    }),
+    authenticatedGroupProviderTurn
+      ? readAssistantGroupRoomModelPrompt({
+          vaultRoot: input.input.vault,
+        })
+      : Promise.resolve(null),
+    shouldPrepareConversationThreadInstructions
+      ? measureRoutePlanningAsync(
+          routePlanningSpans,
+          'cliBootstrapElapsedMs',
+          () => readAssistantCliSurfaceBootstrapContext(),
+        )
+      : Promise.resolve(null),
+    (async () => {
+      if (privateInteractiveProviderTurn) {
+        // A small vault can repair its navigation snapshot before provider start.
+        // Larger vaults yield to the degraded prompt instead of delaying the turn.
+        let remainingRefreshSteps =
+          ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS
+        await measureRoutePlanningAsync(
+          routePlanningSpans,
+          'assistantContextSnapshotRefreshElapsedMs',
+          () => refreshAssistantContextSnapshotBestEffort({
+            shouldYield: () => {
+              if (remainingRefreshSteps <= 0) {
+                return true
+              }
+              remainingRefreshSteps -= 1
+              return false
+            },
+            vaultRoot: input.input.vault,
+          }),
+        )
+      }
+      return maintenanceTurn || systemNotificationTurn || !privateInteractiveAudience
+        ? undefined
+        : await measureRoutePlanningAsync(
+            routePlanningSpans,
+            'assistantContextSnapshotElapsedMs',
+            () => readAssistantCurrentStatePrompt({
+              vaultRoot: input.input.vault,
+            }),
+          )
+    })(),
+  ])
+  const unwrapSettled = <T,>(result: PromiseSettledResult<T>): T => {
+    if (result.status === 'rejected') {
+      throw result.reason
+    }
+    return result.value
+  }
+  const routeTranscript = unwrapSettled(routePlanSettled[0])
+  const { followUp, customConnections } = unwrapSettled(routePlanSettled[1])
+  const gameLoreGuidance = unwrapSettled(routePlanSettled[2])
+  const groupRoomModel = unwrapSettled(routePlanSettled[3])
+  const unscopedAssistantCliContract = unwrapSettled(routePlanSettled[4])
+  const assistantContextSnapshotPrompt = unwrapSettled(routePlanSettled[5])
+  const followUpInvocation = followUp.invocation
+  const followUpAttachmentAllowed = followUp.attachmentAllowed
   const ordinaryInboundTurn =
     conversationProviderTurn &&
     input.input.scheduledOccurrenceAt == null &&
@@ -1084,7 +1162,6 @@ export async function resolveAssistantRouteTurnPlan(
   // policy-owned destination. The health context snapshot and hosted dynamic
   // prompts must not reach them, or prompt construction itself would hand the
   // model forbidden sources.
-  const maintenanceTurn = input.profile.toolProfile === 'maintenance-turn'
   const pendingHostedImageContextPrompt = (() => {
     if (maintenanceTurn || outputOnlyTurn) {
       return null
@@ -1116,11 +1193,6 @@ export async function resolveAssistantRouteTurnPlan(
       '- do not call `murph.generate_image` while this status is present, even for a different image. if asked for another image, say that request was not started and ask the user to wait for this result first.',
     ].join('\n')
   })()
-  const gameLoreGuidance = await prepareAssistantGameLoreGuidance({
-    authenticatedGroupProviderTurn,
-    gameHostTurn,
-    hostedToolContext: input.hostedToolContext ?? null,
-  })
   const hostedDynamicContextPrompts =
     maintenanceTurn || systemNotificationTurn
       ? []
@@ -1131,11 +1203,6 @@ export async function resolveAssistantRouteTurnPlan(
             : []),
           ...optionalPrompt(gameLoreGuidance),
         ]
-  const groupRoomModel = authenticatedGroupProviderTurn
-    ? await readAssistantGroupRoomModelPrompt({
-        vaultRoot: input.input.vault,
-      })
-    : null
   const promptCapabilityAvailability = resolveAssistantPromptCapabilityAvailability({
     executionContext: input.executionContext,
   })
@@ -1158,49 +1225,10 @@ export async function resolveAssistantRouteTurnPlan(
         session: input.session,
         sharedPlan: input.sharedPlan,
       })
-  const shouldPrepareConversationThreadInstructions =
-    input.profile.promptProfile === 'conversation' && privateInteractiveAudience
-  const unscopedAssistantCliContract = shouldPrepareConversationThreadInstructions
-    ? await measureRoutePlanningAsync(
-        routePlanningSpans,
-        'cliBootstrapElapsedMs',
-        () => readAssistantCliSurfaceBootstrapContext(),
-      )
-    : null
   const bootstrapAssistantCliContract = scopeAssistantCliSurfaceContractForAssistant({
     contract: unscopedAssistantCliContract,
     hostedRuntime: input.executionContext?.hosted != null,
   })
-  if (privateInteractiveProviderTurn) {
-    // A small vault can repair its navigation snapshot before provider start.
-    // Larger vaults yield to the degraded prompt instead of delaying the turn.
-    let remainingRefreshSteps =
-      ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS
-    await measureRoutePlanningAsync(
-      routePlanningSpans,
-      'assistantContextSnapshotRefreshElapsedMs',
-      () => refreshAssistantContextSnapshotBestEffort({
-        shouldYield: () => {
-          if (remainingRefreshSteps <= 0) {
-            return true
-          }
-          remainingRefreshSteps -= 1
-          return false
-        },
-        vaultRoot: input.input.vault,
-      }),
-    )
-  }
-  const assistantContextSnapshotPrompt =
-    maintenanceTurn || systemNotificationTurn || !privateInteractiveAudience
-      ? undefined
-      : await measureRoutePlanningAsync(
-        routePlanningSpans,
-        'assistantContextSnapshotElapsedMs',
-        () => readAssistantCurrentStatePrompt({
-          vaultRoot: input.input.vault,
-        }),
-      )
   const currentAudienceDeliveryFields =
     resolveAssistantCurrentAudienceDeliveryFields({
       input: input.input,
@@ -1415,7 +1443,6 @@ export async function resolveAssistantRouteTurnPlan(
     dynamicTools.some(
       (tool) => tool.namespace === 'murph' && tool.name === 'react_to_message',
     )
-  const customConnections = await readEligibleCustomConnections(input, followUpInvocation)
   const assistantContractFingerprint = buildAssistantCodexContractFingerprint({
     customConnections,
     developerInstructions: supportsCodexTurnDeveloperInstructions({ env: input.sharedPlan.cliAccess.env })
@@ -1463,8 +1490,9 @@ export async function resolveAssistantRouteTurnPlan(
         ].join('\n\n')
       : threadStartPromptResult.prompt
   const routePlanningElapsedMs = elapsedSince(routePlanningStartedAt)
-  const routePlanningMeasuredElapsedMs = sumRoutePlanningSpanMetrics(
-    routePlanningSpans,
+  const routePlanningMeasuredElapsedMs = Math.min(
+    routePlanningElapsedMs,
+    measureRoutePlanningCoveredElapsedMs(routePlanningSpans),
   )
   const routePlanningUnaccountedElapsedMs = Math.max(
     0,
@@ -1828,7 +1856,12 @@ async function measureRoutePlanningAsync<TResult>(
   try {
     return await work()
   } finally {
-    spans[key] = elapsedSince(startedAt)
+    const endedAt = Math.max(startedAt, Date.now())
+    spans[key] = {
+      elapsedMs: endedAt - startedAt,
+      endedAt,
+      startedAt,
+    }
   }
 }
 
@@ -1841,7 +1874,12 @@ function measureRoutePlanningSync<TResult>(
   try {
     return work()
   } finally {
-    spans[key] = elapsedSince(startedAt)
+    const endedAt = Math.max(startedAt, Date.now())
+    spans[key] = {
+      elapsedMs: endedAt - startedAt,
+      endedAt,
+      startedAt,
+    }
   }
 }
 
@@ -1849,16 +1887,41 @@ function readRoutePlanningSpan(
   spans: AssistantRoutePlanningSpanMetrics,
   key: AssistantRoutePlanningSpanKey,
 ): number | null {
-  return spans[key] ?? null
+  return spans[key]?.elapsedMs ?? null
 }
 
-function sumRoutePlanningSpanMetrics(
+function measureRoutePlanningCoveredElapsedMs(
   spans: AssistantRoutePlanningSpanMetrics,
 ): number {
-  return Object.values(spans).reduce(
-    (total, value) => total + (Number.isFinite(value) ? value : 0),
-    0,
-  )
+  const intervals = Object.values(spans)
+    .filter((span): span is AssistantRoutePlanningSpanRecord => (
+      span !== undefined
+      && Number.isFinite(span.startedAt)
+      && Number.isFinite(span.endedAt)
+      && span.endedAt > span.startedAt
+    ))
+    .sort((left, right) => left.startedAt - right.startedAt || left.endedAt - right.endedAt)
+  let total = 0
+  let currentStart: number | null = null
+  let currentEnd: number | null = null
+  for (const interval of intervals) {
+    if (currentStart === null || currentEnd === null) {
+      currentStart = interval.startedAt
+      currentEnd = interval.endedAt
+      continue
+    }
+    if (interval.startedAt <= currentEnd) {
+      currentEnd = Math.max(currentEnd, interval.endedAt)
+      continue
+    }
+    total += currentEnd - currentStart
+    currentStart = interval.startedAt
+    currentEnd = interval.endedAt
+  }
+  if (currentStart !== null && currentEnd !== null) {
+    total += currentEnd - currentStart
+  }
+  return total
 }
 
 function resolveRoutePlanningSlowestSpan(
@@ -1873,7 +1936,7 @@ function resolveRoutePlanningSlowestSpan(
   } | null = null
 
   for (const candidate of ASSISTANT_ROUTE_PLANNING_SPAN_STAGES) {
-    const elapsedMs = spans[candidate.key]
+    const elapsedMs = spans[candidate.key]?.elapsedMs
     if (
       typeof elapsedMs !== 'number'
       || !Number.isFinite(elapsedMs)

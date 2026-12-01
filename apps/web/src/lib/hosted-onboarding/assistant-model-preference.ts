@@ -67,7 +67,7 @@ export const HOSTED_MEMBER_ASSISTANT_MODEL_SELECT = {
   },
 } as const satisfies Prisma.HostedMemberSelect;
 
-type HostedMemberAssistantModelState = Prisma.HostedMemberGetPayload<{
+export type HostedMemberAssistantModelState = Prisma.HostedMemberGetPayload<{
   select: typeof HOSTED_MEMBER_ASSISTANT_MODEL_SELECT;
 }>;
 
@@ -152,9 +152,12 @@ export function isHostedMemberSolModelEligible(input: {
 
 export async function readHostedMemberAssistantModelPreference(input: {
   memberId: string;
+  memberState?: HostedMemberAssistantModelState | null;
   prisma: HostedMemberAssistantModelReadClient;
 }): Promise<HostedMemberAssistantModelResolution> {
-  const member = await readHostedMemberAssistantModelState(input);
+  const member = input.memberState !== undefined
+    ? input.memberState
+    : await readHostedMemberAssistantModelState(input);
 
   return {
     ...resolveHostedMemberAssistantModel(member),

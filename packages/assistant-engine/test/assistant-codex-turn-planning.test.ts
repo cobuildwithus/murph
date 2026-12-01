@@ -382,17 +382,36 @@ describe('assistant Codex turn planning', () => {
       const baseline = await resolveAssistantRouteTurnPlan(planInput)
       expect(baseline.turnContextPrompt?.includes('Pending optional follow-ups')).toBe(count > 0)
       for (const branch of ['followUp', 'refresh', 'currentState'] as const) {
+        let followUpSettled!: () => void
+        const followUpDone = new Promise<void>((resolve) => {
+          followUpSettled = resolve
+        })
+        let currentStateSettled!: () => void
+        const currentStateDone = new Promise<void>((resolve) => {
+          currentStateSettled = resolve
+        })
         followUp.mockImplementation(async (input) => {
           const result = await originalFollowUp(input)
-          if (branch === 'followUp') clock += 41
+          if (branch === 'followUp') {
+            await currentStateDone
+            clock += 41
+          }
+          setImmediate(followUpSettled)
           return result
         })
         planningMocks.refreshAssistantContextSnapshotBestEffort.mockImplementation(async () => {
-          if (branch === 'refresh') clock += 73
+          if (branch === 'refresh') {
+            await followUpDone
+            clock += 73
+          }
           return { pendingDirtyDomains: [], refreshed: false, skipped: true }
         })
         planningMocks.readAssistantContextSnapshotPrompt.mockImplementation(async () => {
-          if (branch === 'currentState') clock += 29
+          if (branch === 'currentState') {
+            await followUpDone
+            clock += 29
+          }
+          setTimeout(currentStateSettled, 5)
           return null
         })
         const plan = await resolveAssistantRouteTurnPlan(planInput)
@@ -427,6 +446,83 @@ describe('assistant Codex turn planning', () => {
 
     expect(planningMocks.refreshAssistantContextSnapshotBestEffort).not.toHaveBeenCalled()
     expect(plan.planningDiagnostics?.assistantContextSnapshotRefreshElapsedMs).toBeNull()
+  })
+
+  it('runs independent route-planning reads in parallel and measures union coverage without exceeding total elapsed time', async () => {
+    const vault = await mkdtemp(path.join(os.tmpdir(), 'murph-parallel-planning-'))
+    let clock = Date.parse('2026-11-05T12:00:00.000Z')
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock)
+    const followUp = vi.spyOn(followUps, 'resolveAssistantFollowUpTurnContext')
+    let releaseFollowUp!: () => void
+    let releaseRefresh!: () => void
+    let followUpStarted = false
+    let refreshStarted = false
+    let overlapped = false
+    try {
+      const session = createSession()
+      session.binding = {
+        ...session.binding,
+        channel: 'telegram',
+        actorId: 'synthetic-actor',
+        threadId: 'synthetic-thread',
+        threadIsDirect: true,
+      }
+      followUp.mockImplementation(async () => {
+        followUpStarted = true
+        if (refreshStarted) overlapped = true
+        await new Promise<void>((resolve) => {
+          releaseFollowUp = resolve
+        })
+        return {
+          attachmentAllowed: false,
+          context: null,
+          invocation: false,
+          requiresExplicitHistory: false,
+        }
+      })
+      planningMocks.refreshAssistantContextSnapshotBestEffort.mockImplementation(async () => {
+        refreshStarted = true
+        if (followUpStarted) overlapped = true
+        await new Promise<void>((resolve) => {
+          releaseRefresh = resolve
+        })
+        return { pendingDirtyDomains: [], refreshed: false, skipped: true }
+      })
+      planningMocks.readAssistantContextSnapshotPrompt.mockResolvedValue(null)
+
+      const pending = resolveAssistantRouteTurnPlan({
+        executionContext: null,
+        input: { ...createMessageInput(), vault },
+        profile: { promptProfile: 'conversation', threadScope: 'session-thread', toolProfile: 'provider-turn' },
+        promptTimeContext: { currentLocalDate: '2026-11-05', currentTimeZone: 'UTC' },
+        route: createRoute(),
+        session,
+        sharedPlan: createSharedPlan(),
+      })
+
+      await vi.waitFor(() => {
+        expect(followUpStarted).toBe(true)
+        expect(refreshStarted).toBe(true)
+      })
+      expect(overlapped).toBe(true)
+      clock += 30
+      releaseFollowUp()
+      await new Promise((resolve) => setImmediate(resolve))
+      clock += 45
+      releaseRefresh()
+      const plan = await pending
+
+      expect(plan.planningDiagnostics.followUpContextElapsedMs).toBe(30)
+      expect(plan.planningDiagnostics.assistantContextSnapshotRefreshElapsedMs).toBe(75)
+      expect(plan.planningDiagnostics.routePlanningElapsedMs).toBe(75)
+      expect(plan.planningDiagnostics.routePlanningMeasuredElapsedMs).toBe(75)
+      expect(plan.planningDiagnostics.routePlanningUnaccountedElapsedMs).toBe(0)
+      expect(plan.planningDiagnostics.routePlanningSlowestStage).toBe('assistant_context_snapshot_refresh')
+    } finally {
+      followUp.mockRestore()
+      now.mockRestore()
+      await rm(vault, { recursive: true, force: true })
+    }
   })
 
   it('characterizes complete route-plan outputs across planner branch families', async () => {

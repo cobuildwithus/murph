@@ -1218,11 +1218,14 @@ export async function startHostedContainerEntrypoint(input: {
       // Capture node-startup latency synchronously in the listen callback, before
       // the event loop can dispatch the first request handler, so a request that
       // races server startup still observes the cold nodeStartupMs. Heavy runtime
-      // hydration starts only after this measurement and never changes readiness.
+      // hydration and restore-prep module preloading start only after this
+      // measurement and never change readiness.
       pendingColdNodeStartupMs = Date.now() - HOSTED_CONTAINER_PROCESS_START_MS;
+      void loadHostedContainerWorkspaceRestoreModule().catch(() => undefined);
       // Start heavy-runtime hydration eagerly; failure stays owned by
-      // hydrateHeavyRuntime's poison handler. Codex binary warmup waits for a
-      // Codex-capable invocation so background-only boots skip the extra spawn.
+      // hydrateHeavyRuntime's poison handler. Codex binary warmup waits for
+      // standby prewarm or a Codex-capable invocation so background-only boots
+      // skip the extra spawn.
       void hydrateHeavyRuntime().catch(() => undefined);
       hostedContainerFatalRuntimeDrain = fatalRuntimeDrainOwner;
       resolve();
@@ -1374,13 +1377,31 @@ async function startHostedContainerEntrypointCli(): Promise<void> {
     processApi: defaultHostedContainerProcessApi,
   });
 
-  // Keep V8 profiling outside the static boot closure and opt-in so ordinary
-  // production runs do not pay continuous V8 inspector sampling overhead.
-  const stopCpuProfiler = isHostedContainerCpuProfilerEnabled(process.env)
-    ? await import("./container-cpu-profiler.ts")
+  // Keep V8 profiling outside the static boot closure, opt-in so ordinary
+  // production runs do not pay continuous V8 inspector sampling overhead, and
+  // off the pre-listen startup critical path when enabled.
+  let cpuProfilerClosed = false;
+  let stopCpuProfiler: (() => void) | null = null;
+  const stopCpuProfilerBestEffort = (): void => {
+    cpuProfilerClosed = true;
+    stopCpuProfiler?.();
+    stopCpuProfiler = null;
+  };
+  try {
+    if (isHostedContainerCpuProfilerEnabled(process.env)) {
+      // Queue CPU profiler setup without awaiting so it does not delay
+      // server.listen while still profiling early boot and hydration.
+      void import("./container-cpu-profiler.ts")
         .then(({ startHostedContainerCpuProfiler }) => startHostedContainerCpuProfiler({
           emit: emitHostedExecutionStructuredLog,
         }))
+        .then((stop) => {
+          if (cpuProfilerClosed) {
+            stop();
+            return;
+          }
+          stopCpuProfiler = stop;
+        })
         .catch(() => {
           emitHostedExecutionStructuredLog({
             component: "container",
@@ -1389,18 +1410,16 @@ async function startHostedContainerEntrypointCli(): Promise<void> {
             phase: "wake.running",
             userId: null,
           });
-          return () => {};
-        })
-    : () => {};
-  try {
+        });
+    }
     const server = await startHostedContainerEntrypoint({ port });
     server.once("close", () => {
       stopCpuWatchdog();
-      stopCpuProfiler();
+      stopCpuProfilerBestEffort();
     });
   } catch (error) {
     stopCpuWatchdog();
-    stopCpuProfiler();
+    stopCpuProfilerBestEffort();
     throw error;
   }
 }
@@ -1777,12 +1796,30 @@ async function loadHostedContainerHeavyRuntime(): Promise<HostedContainerHeavyRu
   return module.hostedContainerHeavyRuntime;
 }
 
+let hostedContainerWorkspaceRestoreModulePromise:
+  Promise<typeof import("./container-workspace-restore-preparation.ts")> | null = null;
+
+function loadHostedContainerWorkspaceRestoreModule(): Promise<
+  typeof import("./container-workspace-restore-preparation.ts")
+> {
+  if (!hostedContainerWorkspaceRestoreModulePromise) {
+    const load = import("./container-workspace-restore-preparation.ts");
+    hostedContainerWorkspaceRestoreModulePromise = load;
+    void load.catch(() => {
+      if (hostedContainerWorkspaceRestoreModulePromise === load) {
+        hostedContainerWorkspaceRestoreModulePromise = null;
+      }
+    });
+  }
+  return hostedContainerWorkspaceRestoreModulePromise;
+}
+
 async function prepareHostedContainerWorkspaceRestore(input: {
   fetchTransportDiagnostics?: HostedRuntimeFetchTransportDiagnostics | null;
   job: HostedExecutionRunnerJobInput;
   signal: AbortSignal;
 }): Promise<HostedWorkspaceRestorePreparation> {
-  const module = await import("./container-workspace-restore-preparation.ts");
+  const module = await loadHostedContainerWorkspaceRestoreModule();
   return await module.prepareHostedContainerWorkspaceRestore(input);
 }
 
