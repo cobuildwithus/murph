@@ -184,16 +184,16 @@ async function writeVaultFile(
 }
 
 
-test("freshness timing measures one unlocked check and one locked recheck before publication", async () => {
+test("cold freshness timing walks the manifest only after acquiring the lock", async () => {
   vi.resetModules();
   let tick = 0n;
   const order: string[] = [];
   const clock = vi.spyOn(process.hrtime, "bigint").mockImplementation(() => tick);
   vi.doMock("../src/vault-source.ts", async () => {
     const actual = await vi.importActual<typeof import("../src/vault-source.ts")>("../src/vault-source.ts");
-    return { ...actual, listCanonicalSourceManifest: async (...args: Parameters<typeof actual.listCanonicalSourceManifest>) => {
+    return { ...actual, listLockedProjectionSources: async (...args: Parameters<typeof actual.listLockedProjectionSources>) => {
       order.push("manifest"); tick += 700_000_000n;
-      return actual.listCanonicalSourceManifest(...args);
+      return actual.listLockedProjectionSources(...args);
     }, readVaultSourceStrict: async (...args: Parameters<typeof actual.readVaultSourceStrict>) => {
       order.push("rebuild"); tick += 3_000_000_000n;
       return actual.readVaultSourceStrict(...args);
@@ -201,9 +201,9 @@ test("freshness timing measures one unlocked check and one locked recheck before
   });
   vi.doMock("../src/projection/freshness.ts", async () => {
     const actual = await vi.importActual<typeof import("../src/projection/freshness.ts")>("../src/projection/freshness.ts");
-    return { ...actual, readFreshQueryProjectionSections: async (...args: Parameters<typeof actual.readFreshQueryProjectionSections>) => {
+    return { ...actual, readSectionFreshness: (...args: Parameters<typeof actual.readSectionFreshness>) => {
       order.push("status"); tick += 200_000_000n;
-      return actual.readFreshQueryProjectionSections(...args);
+      return actual.readSectionFreshness(...args);
     } };
   });
   try {
@@ -216,14 +216,14 @@ test("freshness timing measures one unlocked check and one locked recheck before
     await withCliTiming(() => timeCliDispatch("goal list", async () => {
       rows = await query.listCanonicalEntitiesRuntime(root);
     }), (value) => { report = value; });
-    assert.deepEqual(order, ["manifest", "status", "manifest", "status", "rebuild"]);
+    assert.deepEqual(order, ["manifest", "status", "rebuild"]);
     const phases = Object.fromEntries(report.commands[0]!.phases.map((p) => [p.phase, p]));
-    assert.equal(phases["query-manifest"]!.count, 2);
-    assert.equal(phases["query-manifest"]!.sumUs, 1_400_000);
+    assert.equal(phases["query-manifest"]!.count, 1);
+    assert.equal(phases["query-manifest"]!.sumUs, 700_000);
     assert.equal(phases["query-status"]!.count, 2);
-    assert.equal(phases["query-status"]!.sumUs, 400_000);
+    assert.equal(phases["query-status"]!.sumUs, 200_000);
     assert.equal(phases["query-rebuild"]!.sumUs, 3_000_000);
-    assert.equal(phases["query-freshness"]!.sumUs, 4_800_000);
+    assert.equal(phases["query-freshness"]!.sumUs, 3_900_000);
     assert.equal(phases["query-wait"]!.count, 1);
     assert.equal(phases["query-wait"]!.sumUs, 0);
     assert.deepEqual(await query.listCanonicalEntitiesRuntime(root), rows);
@@ -244,16 +244,23 @@ test("query failures preserve the original rejection and close only measured spa
     return { ...actual, listCanonicalSourceManifest: async () => { throw failure; } };
   });
   try {
+    const root = await createTempVaultRoot();
+    await writeMinimalVault(root);
+    const { listCanonicalSourceManifest } = await vi.importActual<typeof import("../src/vault-source.ts")>("../src/vault-source.ts");
+    const { publishQueryProjectionSection, currentQueryProjectionLocation } = await import("../src/projection/schema.ts");
+    const { encodeSourceManifest } = await import("../src/projection/freshness.ts");
+    publishQueryProjectionSection(currentQueryProjectionLocation(root), "entities",
+      encodeSourceManifest(await listCanonicalSourceManifest(root)), () => undefined);
     const query = await import("../src/query-projection.ts");
     const { timeCliDispatch, withCliTiming } = await import("@murphai/runtime-state/node/cli-timing");
     let report!: import("@murphai/runtime-state/cli-timing").CliTiming;
     await assert.rejects(withCliTiming(() => timeCliDispatch("goal list", async () => {
-      await query.listCanonicalEntitiesRuntime("/PRIVATE_SENTINEL");
+      await query.listCanonicalEntitiesRuntime(root);
     }), (value) => { report = value; }), (error) => error === failure);
     const command = report.commands[0]!;
     assert.equal(command.outcome, "error"); // No invented timeout/cancellation dimension.
     assert.equal(command.phases.some((p) => p.phase === "query-manifest"), true);
-    assert.equal(command.phases.some((p) => p.phase === "query-status"), false);
+    assert.equal(command.phases.some((p) => p.phase === "query-status"), true);
     assert.equal(JSON.stringify(report).includes("PRIVATE_SENTINEL"), false);
   } finally {
     vi.doUnmock("../src/vault-source.ts");

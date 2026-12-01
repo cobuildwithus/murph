@@ -8396,10 +8396,10 @@ Steady energy after saffron tea.
     assert.equal(searchResult.hits[0]?.recordId, "journal:2026-03-10");
 
     const statusAfterSearch = await getQueryProjectionStatus(vaultRoot);
-    assert.equal(statusAfterSearch.fresh, false);
+    assert.equal(statusAfterSearch.fresh, true);
     assert.deepEqual([...await readFreshQueryProjectionSections(
       currentQueryProjectionLocation(vaultRoot), await listCanonicalSourceManifest(vaultRoot),
-    )], ["entities"]);
+    )], ["entities", "metrics", "wearables"]);
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }

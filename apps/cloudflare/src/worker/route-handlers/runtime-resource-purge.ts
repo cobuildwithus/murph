@@ -2,7 +2,10 @@ import { readOptionalJsonInput } from "../route-utils/json-body.ts";
 import { parseInput, RequestInputError } from "@murphai/hosted-execution/request-input";
 import { workspaceSnapshotBucket } from "../../workspace-snapshot-local-s3.ts";
 import { retireRecapMediaObject, retireProgressPicObject } from "../../recap-media-store.ts";
-import { abortRuntimeMultipartUpload } from "../../runtime-object-upload.ts";
+import {
+  abortRuntimeMultipartUpload,
+  retryCloudflareR2TransientOperation,
+} from "../../runtime-object-upload.ts";
 import { parseHostedRuntimeResourcePurge } from "@murphai/hosted-execution/runtime-resource-purge";
 import { readHostedExecutionSnapshotBaseRef, readHostedExecutionSnapshotDeltaRef, readHostedExecutionSnapshotHotRef } from "@murphai/hosted-execution/parsers";
 import { matchCloudflareHostedControlUserRoutePath } from "@murphai/cloudflare-hosted-control/routes";
@@ -74,5 +77,8 @@ export async function purgeHostedRuntimeResource(input: {
   const prefix = await (resource.kind === "snapshot" ? hostedWorkspaceSnapshotUserPrefix : resource.kind === "media" ? hostedMediaUserPrefix : hostedBrowserVaultReplicaUserPrefix)({ userId: input.userId });
   if (!resource.objectKey.startsWith(prefix) || resource.objectKey.slice(prefix.length).includes("/")) throw new RequestInputError("Runtime resource purge is outside the member namespace.");
   const keys = resource.kind === "replica" ? [resource.objectKey, ...parseInput(resource.objectKey, () => listHostedBrowserVaultReplicaSiblingObjectKeys(resource.objectKey))] : resource.objectKey;
-  await bucket.delete(keys);
+  await retryCloudflareR2TransientOperation({
+    operationPrefix: "delete",
+    run: () => bucket.delete!(keys),
+  });
 }

@@ -7,8 +7,10 @@ import {
   parseHostedAssistantWorkspaceRuntimeJobInput,
 } from "@murphai/assistant-runtime/hosted-runtime-worker-contracts";
 import {
+  parseHostedCustomConnectionManifestEntries,
   parseHostedWorkspaceInvocationResult,
 } from "@murphai/hosted-execution/parsers";
+import type { HostedWorkspaceReadResponse } from "@murphai/hosted-execution/runtime-control";
 
 import {
   parseHostedWorkspaceSnapshotPreparedRestore,
@@ -24,6 +26,7 @@ export interface HostedExecutionWorkspaceInvocationDiagnostics {
 
 export interface HostedExecutionWorkspaceInvocationJobInput
   extends HostedAssistantWorkspaceRuntimeJobInput {
+  customConnections?: NonNullable<HostedWorkspaceReadResponse["customConnections"]>;
   diagnostics?: HostedExecutionWorkspaceInvocationDiagnostics;
   kind: typeof HOSTED_EXECUTION_WORKSPACE_INVOCATION_JOB_KIND;
   preparedSnapshotRestore?: HostedWorkspaceSnapshotPreparedRestore;
@@ -45,6 +48,12 @@ export function parseHostedExecutionRunnerJobInput(
 ): HostedExecutionRunnerJobInput {
   const record = requireRecord(value, "Hosted execution runner job input");
   const kind = requireHostedExecutionWorkspaceJobKind(record.kind);
+  const customConnections = record.customConnections === undefined
+    ? undefined
+    : parseHostedCustomConnectionManifestEntries(
+        record.customConnections,
+        "Hosted execution runner job input.customConnections",
+      );
   const diagnostics = parseHostedExecutionWorkspaceInvocationDiagnostics(record.diagnostics);
   const preparedSnapshotRestore = record.preparedSnapshotRestore === undefined
     ? undefined
@@ -55,6 +64,7 @@ export function parseHostedExecutionRunnerJobInput(
 
   return {
     ...parsers.parseWorkspaceJobInput(record),
+    ...(customConnections === undefined ? {} : { customConnections }),
     ...(diagnostics ? { diagnostics } : {}),
     kind,
     ...(preparedSnapshotRestore ? { preparedSnapshotRestore } : {}),

@@ -122,7 +122,11 @@ async function readClaimStartInputsBestEffort(input: {
   }
   const workspacePromise = import("../hosted-workspace/read-response")
     .then(({ readHostedWorkspaceStartPayload }) =>
-      readHostedWorkspaceStartPayload({ prisma: input.prisma, userId: input.userId }),
+      readHostedWorkspaceStartPayload({
+        includeCustomConnections: true,
+        prisma: input.prisma,
+        userId: input.userId,
+      }),
     )
     .catch(() => null);
 

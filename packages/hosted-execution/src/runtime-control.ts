@@ -6,6 +6,7 @@ export { gameEveningCheckInPolicySchema, gamePrivateEveningCheckInPolicySchema, 
   type HostedGameEveningCheckInPolicy, type HostedGamePrivateEveningCheckInPolicy, type HostedGamePrivateKickoffPolicy } from "./game-group-missed.ts";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { elevenLabsMusicModelIds } from "@murphai/contracts/elevenlabs-music";
+import type { HostedCustomConnectionManifestEntry } from "./custom-connections.ts";
 import type { HostedGameChatBootstrapRequest, HostedGameChatBootstrapResponse } from "./game-bootstrap-control.ts";
 export { hostedGameChatBootstrapRequestSchema, hostedGameChatBootstrapResponseSchema } from "./game-bootstrap-control.ts";
 export type { HostedGameChatBootstrapRequest, HostedGameChatBootstrapResponse, HostedGameChatBootstrapResult } from "./game-bootstrap-control.ts";
@@ -3262,6 +3263,8 @@ export interface HostedWorkspaceState {
 }
 
 export interface HostedWorkspaceReadResponse {
+  /** Optional invocation-scoped MCP manifest preloaded during start to avoid a Turn-1 Web hop. */
+  customConnections?: HostedCustomConnectionManifestEntry[];
   fetchedAt: string;
   /** Derived from personal member signup; rechecked at each provider attempt. */
   hostedAssistantPriorityUntil?: string;

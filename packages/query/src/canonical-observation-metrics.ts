@@ -3,6 +3,7 @@ import {
   normalizeMetricKey,
   resolveMetricInputKey,
 } from "@murphai/health-metrics";
+import { timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import { isDeletionSentinelObservation } from "./observation-sentinels.ts";
@@ -97,8 +98,10 @@ export async function listCanonicalObservationMetricEntries(
   vaultRoot: string,
   filters: CanonicalObservationMetricEntryFilters = {},
 ): Promise<CanonicalObservationMetricEntry[]> {
-  await readVaultMetadataSource(vaultRoot);
-  const observations = await readEventLedgerEntitiesOfKinds(vaultRoot, ["observation"]);
+  const observations = await timeCliPhase("query-source-read", async () => {
+    await readVaultMetadataSource(vaultRoot);
+    return readEventLedgerEntitiesOfKinds(vaultRoot, ["observation"]);
+  });
   return selectObservationEntries(vaultRoot, observations, filters);
 }
 
@@ -109,8 +112,10 @@ export async function readMeasurementEntrySource(
   filters: CanonicalObservationMetricEntryFilters,
 ) {
   return withCanonicalWriteLock(vaultRoot, async () => {
-    await readVaultMetadataSource(vaultRoot);
-    const entities = await readEventLedgerEntitiesOfKinds(vaultRoot, [...measurementKinds, "observation"]);
+    const entities = await timeCliPhase("query-source-read", async () => {
+      await readVaultMetadataSource(vaultRoot);
+      return readEventLedgerEntitiesOfKinds(vaultRoot, [...measurementKinds, "observation"]);
+    });
     const records = entities.filter((entity) => entity.kind !== "observation" && isDefaultProjectedQueryEntity(entity));
     return {
       records: listEntities(createVaultReadModel({ vaultRoot, entities: records }), { from: filters.from, to: filters.to }),

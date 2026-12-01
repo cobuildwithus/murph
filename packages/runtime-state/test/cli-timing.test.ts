@@ -5,7 +5,7 @@ import { test } from "vitest";
 
 import {
   addCliPhaseSample, CLI_TIMING_MAX_COMMANDS, CLI_TIMING_MAX_SPANS,
-  CLI_TIMING_PHASES, cliTimingCommand, cliTimingFailureCode, emptyCliTiming, mergeCliTiming,
+  CLI_TIMING_PHASES, CLI_TIMING_PRODUCER_PHASES, cliTimingCommand, cliTimingFailureCode, emptyCliTiming, mergeCliTiming,
   normalizeCliTiming, cliTimingValidationFailure, CLI_TIMING_MAX_VALIDATION_ISSUES, type CliTiming, type CliValidationDiagnostic,
   CLI_TIMING_PARSE_REJECTIONS, CLI_TIMING_FILTER_REJECTIONS, cliTimingRejectionFailure,
   type CliCommandTiming, type CliFailureTiming, type CliTimingFilterRejection, type CliTimingParseRejection,
@@ -1254,8 +1254,8 @@ const eventOwnerWorkPhases = [
   "event-owner-revisions-decode", "event-owner-revisions-parse", "event-owner-revisions-select",
 ] as const;
 
-test("phase admission is exactly forty-six fixed names without raising invocation caps", async () => {
-  assert.deepEqual(CLI_TIMING_PHASES, [
+test("producer phases stay at the deployed catalog while readers admit additional fixed names", async () => {
+  assert.deepEqual(CLI_TIMING_PRODUCER_PHASES, [
     "total", "setup", "dispatch", "post-dispatch", "teardown", "unattributed",
     "query-freshness", "query-manifest", "query-status", "query-rebuild", "query-wait",
     "query-source-read", "query-wearable-dataset", "query-metric-projection",
@@ -1268,14 +1268,39 @@ test("phase admission is exactly forty-six fixed names without raising invocatio
     "event-core-load", "event-owner-candidates", "event-owner-revisions",
     ...eventOwnerWorkPhases,
   ]);
+  assert.deepEqual(CLI_TIMING_PHASES, [...CLI_TIMING_PRODUCER_PHASES,
+    "cli-command-register", "cli-full-manifest-load", "query-entity-read-sql",
+    "query-meal-read", "query-sample-read", "query-experiment-read", "external-http",
+  ]);
   assert.equal(CLI_TIMING_MAX_COMMANDS, 32);
   assert.equal(CLI_TIMING_MAX_SPANS, 64);
   const report = sample("search query");
-  for (const phase of CLI_TIMING_PHASES.slice(1)) {
+  for (const phase of CLI_TIMING_PRODUCER_PHASES.slice(1)) {
     assert.equal(addCliPhaseSample(report.commands[0]!.phases, phase, 37_000_000), true);
   }
-  assert.equal(report.commands[0]!.phases.length, 46);
   assert.deepEqual(normalizeCliTiming(report), report);
+  const readerOnlyPhases = CLI_TIMING_PHASES.slice(CLI_TIMING_PRODUCER_PHASES.length);
+  for (const phase of readerOnlyPhases) {
+    assert.equal(addCliPhaseSample(report.commands[0]!.phases, phase, 500), true);
+  }
+  assert.equal(report.commands[0]!.phases.length, CLI_TIMING_PHASES.length);
+  assert.deepEqual(normalizeCliTiming(report), report);
+  await clocked(async advance => {
+    let emitted!: CliTiming;
+    await withCliTiming(() => timeCliDispatch("search query", async () => {
+      for (const phase of readerOnlyPhases) {
+        const end = Reflect.apply(startCliPhase, undefined, [phase]) as () => void;
+        advance(5);
+        end();
+        Reflect.apply(recordCliPhase, undefined, [phase, 5]);
+      }
+    }), value => { emitted = value; });
+    assert.equal(emitted.droppedSpans, readerOnlyPhases.length * 2);
+    assert.deepEqual(
+      emitted.commands[0]!.phases.filter(entry => readerOnlyPhases.some(name => name === entry.phase)),
+      [],
+    );
+  });
   // Unknown labels are rejected, not pattern-admitted or serialized as paths.
   for (const phase of ["query-publication/PRIVATE_SENTINEL", "QUERY-SOURCE-READ", "query-source-read "]) {
     assert.equal(normalizeCliTiming({ ...report, commands: [{ ...report.commands[0], phases: [
@@ -1455,6 +1480,7 @@ for (const [admission, compatibilityBase, admitted] of [
   ["wait-load", process.env.MURPH_CLI_WAIT_LOAD_PHASE_COMPAT_BASE, 29],
   ["event-read", process.env.MURPH_CLI_EVENT_READ_PHASE_COMPAT_BASE, 31],
   ["event-owner-work", process.env.MURPH_CLI_EVENT_OWNER_WORK_COMPAT_BASE, 34],
+  ["diagnostics", process.env.MURPH_CLI_DIAGNOSTICS_COMPAT_BASE, 46],
 ] as const) test.skipIf(!compatibilityBase)(`actual pre-${admission} reader drops the whole optional object; new reader keeps old reports`, async () => {
   assert.match(compatibilityBase ?? "", /^[a-f0-9]{40}$/u);
   if (admission === "event-read") assert.equal(compatibilityBase, "4ec40920fca1872c8324d9325c23a9e50ba39754");
@@ -1466,11 +1492,17 @@ for (const [admission, compatibilityBase, admitted] of [
   );
   assert.deepEqual(old.CLI_TIMING_PHASES, CLI_TIMING_PHASES.slice(0, admitted), "compatibility base must precede admission");
   const legacy = sample(admission === "event-read" || admission === "event-owner-work" ? "meal show" : "wearables latest", 1_000);
+  if (admission === "diagnostics") {
+    assert.deepEqual(CLI_TIMING_PRODUCER_PHASES, old.CLI_TIMING_PHASES);
+    for (const phase of CLI_TIMING_PRODUCER_PHASES.slice(1)) {
+      assert.ok(addCliPhaseSample(legacy.commands[0]!.phases, phase, 500));
+    }
+  }
   assert.deepEqual(old.normalizeCliTiming(legacy), legacy);
   assert.deepEqual(normalizeCliTiming(legacy), legacy);
   for (const phase of CLI_TIMING_PHASES.slice(admitted)) {
     const report = structuredClone(legacy);
-    assert.equal(addCliPhaseSample(report.commands[0]!.phases, phase, 500), true);
+    report.commands[0]!.phases.push({ ...report.commands[0]!.phases[0]!, phase });
     assert.deepEqual(normalizeCliTiming(report), report);
     // No partially stripped (falsely complete) record: the old reader rejects it all.
     assert.equal(old.normalizeCliTiming(report), null);

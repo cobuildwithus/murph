@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test, vi } from "vitest";
 import { CURRENT_VAULT_FORMAT_VERSION } from "@murphai/contracts";
+import { withCliTiming } from "@murphai/runtime-state/node/cli-timing";
 import { readExperimentQuerySource } from "../src/experiment-query-source.ts";
 import { readVault } from "../src/vault-reader.ts";
 import { listMetricPointsBatchRuntime } from "../src/query-projection.ts";
@@ -78,7 +79,6 @@ test("each experiment read sees corrections and deletions while its lazy metrics
   assert.deepEqual(deleted.listMetricPoints(filters), await listMetricPointsBatchRuntime(root, filters));
 });
 
-
 test("a fresh experiment source pins its indexed metric generation across publication", async () => {
   const { root, events, shard } = await fixture();
   await mkdir(path.join(root, "audit/2026"), { recursive: true });
@@ -100,5 +100,27 @@ test("a fresh experiment source pins its indexed metric generation across public
   } finally {
     indexed.close?.();
     read.mockRestore();
+  }
+});
+
+test("experiment metrics are timed once per snapshot and only when requested", async () => {
+  const { root } = await fixture();
+  for (const withMetrics of [false, true]) {
+    let phases: Record<string, number> = {};
+    await withCliTiming(async () => {
+      const source = await readExperimentQuerySource(root);
+      source.listMetricPoints([]);
+      if (withMetrics) {
+        source.listMetricPoints([{ limit: 1 }]);
+        source.listMetricPoints([{ limit: 2 }]);
+      }
+    }, report => {
+      phases = Object.fromEntries(report.commands[0]!.phases.map(row => [row.phase, row.count]));
+    });
+    assert.equal(phases["query-wait"], 1);
+    assert.equal(phases["query-source-read"], 1);
+    for (const step of ["projection", "samples", "evidence", "extract", "precedence"]) {
+      assert.equal(phases[`query-metric-${step}`], withMetrics ? 1 : undefined);
+    }
   }
 });

@@ -1,5 +1,6 @@
 import type { MetricPoint } from "@murphai/health-metrics";
 import { withCanonicalWriteLock } from "@murphai/core";
+import { startCliPhase, timeCliPhase, timeCliPhaseSync } from "@murphai/runtime-state/node/cli-timing";
 
 import { buildMetricProjection } from "./metrics/projection.ts";
 import { createVaultReadModel } from "./read-model.ts";
@@ -19,23 +20,32 @@ import { readStoredVaultSource } from "./projection/entity-store.ts";
 
 /** Capture both sections under the writer lock. Close the snapshot after its last metric query. */
 export async function readExperimentQuerySource(vaultRoot: string) {
-  return withCanonicalWriteLock(vaultRoot, async () => {
-    const location = currentQueryProjectionLocation(vaultRoot);
-    const fresh = await readFreshQueryProjectionSections(location, await listCanonicalSourceManifest(vaultRoot));
-    if (fresh.has("entities") && fresh.has("metrics")) {
-      const readModel = createVaultReadModel({ ...readStoredVaultSource(location), vaultRoot });
-      // Publication replaces the file atomically. This handle keeps lazy metric
-      // queries on the generation captured alongside the entity snapshot.
-      const database = openQueryProjectionSection(location, "metrics");
-      return {
-        readModel,
-        close: () => database.close(),
-        listMetricPoints: (filters: readonly QueryMetricPointFilters[]) =>
-          queryStoredMetricPointsBatch(database, filters.map(normalizeMetricPointFilters)),
-      };
-    }
-    return sourceFromSnapshot(vaultRoot, await readVaultSourceStrict(vaultRoot, { audits: false }));
-  });
+  const endWait = startCliPhase("query-wait");
+  try {
+    return await withCanonicalWriteLock(vaultRoot, async () => {
+      endWait();
+      const location = currentQueryProjectionLocation(vaultRoot);
+      const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
+      const fresh = timeCliPhaseSync("query-status", () => readFreshQueryProjectionSections(location, manifest));
+      if (fresh.has("entities") && fresh.has("metrics")) {
+        const readModel = createVaultReadModel({ ...readStoredVaultSource(location), vaultRoot });
+        // Publication replaces the file atomically. This handle keeps lazy metric
+        // queries on the generation captured alongside the entity snapshot.
+        const database = openQueryProjectionSection(location, "metrics");
+        return {
+          readModel,
+          close: () => database.close(),
+          listMetricPoints: (filters: readonly QueryMetricPointFilters[]) =>
+            queryStoredMetricPointsBatch(database, filters.map(normalizeMetricPointFilters)),
+        };
+      }
+      const snapshot = await timeCliPhase("query-source-read", () =>
+        readVaultSourceStrict(vaultRoot, { audits: false }));
+      return sourceFromSnapshot(vaultRoot, snapshot);
+    });
+  } finally {
+    endWait();
+  }
 }
 
 function sourceFromSnapshot(vaultRoot: string, snapshot: VaultSourceSnapshot) {
@@ -53,7 +63,8 @@ function sourceFromSnapshot(vaultRoot: string, snapshot: VaultSourceSnapshot) {
     listMetricPoints(filtersList: readonly QueryMetricPointFilters[]): MetricPoint[] {
       if (filtersList.length === 0) return [];
       // Reuse only within this read. A subsequent call rereads canonical writes.
-      metricPoints ??= buildMetricProjection(rawModel).metricPoints.sort(compareMetricPoints);
+      metricPoints ??= timeCliPhaseSync("query-metric-projection", () =>
+        buildMetricProjection(rawModel, { startStep: startCliPhase })).metricPoints.sort(compareMetricPoints);
       const selected = new Map<string, MetricPoint>();
       for (const input of filtersList) {
         const filters = normalizeMetricPointFilters(input);

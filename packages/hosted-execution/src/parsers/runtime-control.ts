@@ -3,6 +3,12 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { hostedLeaveGroupRequestSchema, hostedLeaveGroupResponseSchema } from "../leave-group.ts";
 import { hostedGameChatBootstrapRequestSchema, hostedGameChatBootstrapResponseSchema } from "../game-bootstrap-control.ts";
 import { GAME_TOOL_ACTIONS, hostedGameToolRequestSchema, hostedGameToolResponseSchema } from "../game-tools.ts";
+import {
+  HOSTED_CUSTOM_CONNECTION_CATALOG_PATTERN,
+  HOSTED_CUSTOM_CONNECTION_ID_PATTERN,
+  HOSTED_CUSTOM_CONNECTION_MANIFEST_MAX_ENTRIES,
+  HOSTED_CUSTOM_CONNECTION_SLUG_PATTERN,
+} from "../runtime-control-values.ts";
 import { parseHostedMailboxLane, parseHostedMailboxKind } from "./mailbox.ts";
 export {
   parseHostedMailboxItem,
@@ -7683,10 +7689,60 @@ export function parseHostedWorkspaceState(
   };
 }
 
+/** Pure zero-Zod mirror of `hostedCustomConnectionsManifestSchema` for Worker startup graphs. */
+export function parseHostedCustomConnectionManifestEntries(
+  value: unknown,
+  label = "Hosted custom connections manifest",
+): NonNullable<HostedWorkspaceReadResponse["customConnections"]> {
+  if (!Array.isArray(value) || value.length > HOSTED_CUSTOM_CONNECTION_MANIFEST_MAX_ENTRIES) {
+    throw new ContractValidationError(
+      `${label} must be an array of at most ${HOSTED_CUSTOM_CONNECTION_MANIFEST_MAX_ENTRIES} entries.`,
+    );
+  }
+  const ids = new Set<string>();
+  const slugs = new Set<string>();
+  return Array.from(value, (entry, index) => {
+    const row = requireObject(entry, `${label}[${index}]`);
+    const id = requireString(row.id, `${label}[${index}].id`);
+    if (!HOSTED_CUSTOM_CONNECTION_ID_PATTERN.test(id)) {
+      throw new ContractValidationError(`${label}[${index}].id is invalid.`);
+    }
+    const slug = requireString(row.slug, `${label}[${index}].slug`);
+    if (!HOSTED_CUSTOM_CONNECTION_SLUG_PATTERN.test(slug)) {
+      throw new ContractValidationError(`${label}[${index}].slug is invalid.`);
+    }
+    const generation = row.generation;
+    if (
+      typeof generation !== "number"
+      || !Number.isSafeInteger(generation)
+      || generation < 1
+    ) {
+      throw new ContractValidationError(`${label}[${index}].generation must be a positive safe integer.`);
+    }
+    const catalog = requireString(row.catalog, `${label}[${index}].catalog`);
+    if (!HOSTED_CUSTOM_CONNECTION_CATALOG_PATTERN.test(catalog)) {
+      throw new ContractValidationError(`${label}[${index}].catalog is invalid.`);
+    }
+    if (ids.has(id) || slugs.has(slug)) {
+      throw new ContractValidationError(`${label} entries must have unique ids and slugs.`);
+    }
+    ids.add(id);
+    slugs.add(slug);
+    return { catalog, generation, id, slug };
+  });
+}
+
 export function parseHostedWorkspaceReadResponse(
   value: unknown,
 ): HostedWorkspaceReadResponse {
   const record = requireObject(value, "Hosted workspace read response");
+  const customConnections =
+    record.customConnections === undefined
+      ? undefined
+      : parseHostedCustomConnectionManifestEntries(
+          record.customConnections,
+          "Hosted workspace read response customConnections",
+        );
   const hostedAssistantModelOverride = parseStoredHostedAssistantModelOverride(
     record.hostedAssistantModelOverride,
   );
@@ -7713,6 +7769,7 @@ export function parseHostedWorkspaceReadResponse(
     : requireBoolean(record.hostedAssistantAstraAllowed, "Hosted workspace read response hostedAssistantAstraAllowed");
 
   return {
+    ...(customConnections === undefined ? {} : { customConnections }),
     fetchedAt: requireString(
       record.fetchedAt,
       "Hosted workspace read response fetchedAt",

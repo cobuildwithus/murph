@@ -860,7 +860,7 @@ Steady energy after saffron tea.
       true,
     )
     assert.equal(projectionStatus.ok, true)
-    assert.equal(requireData(projectionStatus).fresh, false)
+    assert.equal(requireData(projectionStatus).fresh, true)
     const manifest = await listCanonicalSourceManifest(fixture.vaultRoot)
     const certificate = JSON.stringify(manifest.map(({ relativePath, sizeBytes, mtimeMs }) =>
       [relativePath, sizeBytes, mtimeMs]))

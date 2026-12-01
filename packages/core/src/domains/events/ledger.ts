@@ -9,7 +9,7 @@ import {
   isStrictIsoDate,
   publicEventImportJsonlRowPayloadSchemasByKind,
 } from "@murphai/contracts";
-import { startCliPhase } from "@murphai/runtime-state/node/cli-timing";
+import { startCliPhase, timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 
 import { emitAuditRecord } from "../../audit.ts";
 import { VAULT_LAYOUT } from "../../constants.ts";
@@ -683,7 +683,7 @@ function assertExpectedEventRevision(input: {
 export async function readEvent(input: ReadEventInput): Promise<ReadEventResult> {
   const latestMatchedEvent = requireCurrentEvent(
     input.eventId,
-    await loadEventLedgerShardsById(input.vaultRoot, input.eventId),
+    await timeCliPhase("query-source-read", () => loadEventLedgerShardsById(input.vaultRoot, input.eventId)),
   );
   return {
     eventId: latestMatchedEvent.record.id,
