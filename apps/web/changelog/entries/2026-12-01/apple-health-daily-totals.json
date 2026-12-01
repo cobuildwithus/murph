@@ -9,6 +9,6 @@
     "summary": "Your day’s steps, distance and floors climbed in Murph no longer change when a single device syncs after Apple Health’s combined count.",
     "details": "If Apple Health sends only an individual device’s count, Murph can still use it.",
     "relevanceTags": ["wearables", "progress"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5527]
   }
 }
