@@ -193,7 +193,7 @@ the existing projection owner; canonical records are unchanged.
 
 ### Daily steps
 
-For steps, distance, floors climbed, active energy and basal energy, derived numbers omit
+For steps, distance, floors climbed, active energy and basal energy, derived numbers and the observation metric entry list omit
 individual Apple Health streams from Junction whenever a combined (`multiple_sources`)
 stream exists for the same resource and UTC day. On days without a combined
 stream for that resource, individual readings remain eligible. Raw reads still return individual rows by ID.

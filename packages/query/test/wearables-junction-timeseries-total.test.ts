@@ -10,6 +10,7 @@ import { onTestFinished, test } from "vitest";
 import {
   createVaultReadModel,
   extractMetricPointsFromCanonicalEntities,
+  listCanonicalObservationMetricEntries,
   listMetricPoints,
   lookupEntityById,
   readVault,
@@ -280,6 +281,8 @@ test.each(["apple_health", "apple_healthkit", "apple-health-kit"])("%s derives s
   assert.equal(day?.steps.confidence.candidateCount, 1);
   const raw = await readVaultRawTolerant(ledger.root);
   assert.deepEqual(extractMetricPointsFromCanonicalEntities(raw.events).map(point => point.value), [merged.value]);
+  assert.deepEqual((await listCanonicalObservationMetricEntries(ledger.root, { metrics: ["steps"], limit: null }))
+    .map(entry => entry.value), [merged.value]);
   assert.equal(lookupEntityById(raw, watch.id)?.attributes.value, watch.value);
   assert.equal(lookupEntityById(await readVault(ledger.root), watch.id)?.attributes.value, watch.value);
   assert.equal((await resolveCanonicalEntityInFamily(ledger.root, "event", watch.id))?.attributes.value, watch.value);
