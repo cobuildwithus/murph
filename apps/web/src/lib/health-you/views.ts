@@ -430,48 +430,48 @@ const BEFORE_WEEKS = 26;
 const BEFORE_MIN_WEEKS = 4;
 
 /**
- * Murph's weekly scores before today, newest first, from the member's first day of evidence. The age
- * chart reads the same scores, so a row's earlier value costs no extra scoring.
+ * The age chart's weekly scores before today, newest first: from its first complete week, and only when
+ * it draws. A row's earlier value reads these, so it costs no scoring of its own.
  */
-function pastWeeks(input: YouInputs) {
+function chartWeeks(input: YouInputs) {
   const weeks: (Score | null)[] = [];
+  const earliest = input.ageHistoryFrom ?? input.historyFrom;
   for (let i = 1; i <= 52; i++) {
     const date = offset(input.asOf, -7 * i);
-    if (date < input.historyFrom) break;
+    if (date < earliest) break;
     weeks.push(score(input.evidence, date));
   }
   return weeks;
 }
 
-/** The factor keys of one group: a reading that joins or leaves it can reweigh its neighbours. */
-function groupKeys(rows: Score["rows"], group: Factor["group"]) {
-  return Object.keys(rows).filter((k) => factorGroup(k) === group).sort().join();
+/** Several of today's wordings share this answer's code ("Rarely or never" and "Sometimes"). */
+function ambiguousAnswer(k: string, code: Contribution["value"]) {
+  return Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
 }
 
 /**
- * "down from 142": the row's value six months back, or in the oldest week since joining at least four
- * weeks back, whether it went up or down, and whether that took years off. A number that moved under a
- * tenth, a different measurement method, or an answer whose earlier wording can't be told shows nothing.
+ * "down from 142": the row's value six months back, or in the oldest chart week at least four weeks back,
+ * and whether it went up or down. Nothing when the number moved under a
+ * tenth, the measurement differs (unit, source, reference or series), or the earlier wording is unknown.
  */
-export function factorChange(k: string, now: Contribution, before: Contribution | undefined, sameGroup = true): Factor["change"] {
-  if (!before || now.value === before.value || now.unit !== before.unit) return null;
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
+  if (!before || now.unit !== before.unit || now.source !== before.source || now.reference !== before.reference
+    || now.series !== before.series) return null;
   const was = displayValue(k, before).value;
   if (was === displayValue(k, now).value) return null;
-  const numeric = typeof now.value === "number" && typeof before.value === "number" && !["yes=1", "category"].includes(now.unit);
+  // An answer (a habit, smoking, a diagnosis) reads "from never"; only a measured number goes up or down.
+  const answer = answerLabel(k, now) !== undefined || ["yes=1", "category", "binary"].includes(now.unit);
+  const numeric = !answer && typeof now.value === "number" && typeof before.value === "number";
   if (numeric) {
     const rise = Number(now.value) - Number(before.value);
     if (Math.abs(rise) < 0.1 * Math.abs(Number(before.value)) - 1e-9) return null;
-  } else {
-    // Several answers can share one code ("Rarely or never" and "Sometimes"): then the earlier wording is unknown.
-    const options = habitSpec(k)?.options ?? {};
-    if (Object.values(options).filter((code) => code === before.value).length > 1) return null;
-  }
-  const moved = now.years - before.years;
+  } else if (typeof before.value !== "number" && ambiguousAnswer(k, before.value)) return null;
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
-    // Only a measured number goes up or down; an answer reads "from never".
     direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
-    better: !sameGroup || Math.abs(moved) < 0.05 ? null : moved < 0,
+    // Years drift with age, caps and neighbouring readings, so they can't say whether a move was healthier.
+    // Colour waits for each factor's healthy target: toward it is better.
+    better: null,
   };
 }
 
@@ -486,8 +486,7 @@ function withChanges(factors: Factor[], current: Score, weeks: (Score | null)[])
       const past = weeks[i - 1];
       const before = past?.rows[k];
       if (!past || !before) continue;
-      const same = groupKeys(past.rows, factor.group) === groupKeys(current.rows, factor.group);
-      return { ...factor, change: factorChange(k, current.rows[k], before, same) };
+      return { ...factor, change: factorChange(k, current.rows[k], before) };
     }
     return factor;
   });
@@ -584,20 +583,14 @@ function currentHealth(input: YouInputs, previous?: Bundle) {
 }
 
 export function buildCurrentViews(input: YouInputs, previous?: Bundle) {
-  const { views } = currentHealth(input, previous);
-  // The preview scores no history: a row keeps its last change while its value holds.
-  const earlier = new Map(previous?.you.factors.map((f) => [f.key, f]) ?? []);
-  views.you.factors = views.you.factors.map((f) => {
-    const last = earlier.get(f.key);
-    return last?.change && last.value === f.value && last.unit === f.unit ? { ...f, change: last.change } : f;
-  });
-  return views;
+  // The preview scores no history, so its rows carry no earlier value.
+  return currentHealth(input, previous).views;
 }
 
 export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
   const { input, current, week, views } = currentHealth(raw, previous);
   const { you } = views;
-  const pasts = current ? pastWeeks(input) : [];
+  const pasts = current && you.age ? chartWeeks(input) : [];
   if (current) you.factors = withChanges(you.factors, current, pasts);
   const factors = you.factors;
   return {

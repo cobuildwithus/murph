@@ -4,7 +4,7 @@ import type { YouInputs } from "./evidence";
 import { score } from "./engine";
 import { adapt } from "./engine/feeds";
 import type { Observation } from "./engine/model";
-import { buildViews, factorChange, featureFactors, ownTargets } from "./views";
+import { buildCurrentViews, buildViews, factorChange, featureFactors, ownTargets } from "./views";
 import type { Contribution } from "./engine/model";
 
 function featured(years: number[], inTarget: number[] = [], lifestyle: number[] = []) {
@@ -70,51 +70,53 @@ function reading(value: Contribution["value"], years: number, unit = "mg/dL") {
   return { value, unit, years } as Contribution;
 }
 
-it("says how a number moved since its earlier value and whether that took years off", () => {
-  expect(factorChange("ldl_c", reading(118, 0.2), reading(142, 0.4))).toEqual({ from: "142", direction: "down", better: true });
-  expect(factorChange("ldl_c", reading(160, 0.6), reading(142, 0.4))).toEqual({ from: "142", direction: "up", better: false });
-  // Moved, but in a flat part of the curve: no colour either way.
-  expect(factorChange("steps", reading(11800, -0.3, "steps/day"), reading(10400, -0.3, "steps/day")))
-    .toEqual({ from: "10,400", direction: "up", better: null });
+it("says how a number moved since its earlier value, uncoloured until factors have targets", () => {
+  expect(factorChange("ldl_c", reading(118, 0.2), reading(142, 0.4))).toEqual({ from: "142", direction: "down", better: null });
+  expect(factorChange("ldl_c", reading(160, 0.6), reading(142, 0.4))).toEqual({ from: "142", direction: "up", better: null });
 });
 
-it("leaves out a number that moved under a tenth", () => {
-  expect(factorChange("steps", reading(7430, -0.3, "steps/day"), reading(7315, -0.2, "steps/day"))).toBeNull();
-});
-
-it("shows nothing when there is no earlier value or it reads the same", () => {
+it("shows nothing when there is no earlier value, it reads the same, or it moved under a tenth", () => {
   expect(factorChange("ldl_c", reading(118, 0.2), undefined)).toBeNull();
   expect(factorChange("ldl_c", reading(118, 0.2), reading(118, 0.3))).toBeNull();
+  expect(factorChange("steps", reading(7430, -0.3, "steps/day"), reading(7315, -0.2, "steps/day"))).toBeNull();
+  // Exactly a tenth still counts, despite floating point.
+  expect(factorChange("a1c", reading(6.6, 0.4, "%"), reading(6, 0.2, "%"))).toMatchObject({ direction: "up" });
 });
 
 it("gives answers no direction, only what they were", () => {
   expect(factorChange("passive_smoke", reading("some_days", 0.3, "category"), reading("never_tobacco", 0, "category")))
-    .toEqual({ from: "never", direction: null, better: false });
-  expect(factorChange("diabetes", reading(1, 0.8, "yes=1"), reading(0, 0, "yes=1")))
-    .toEqual({ from: "no", direction: null, better: false });
+    .toEqual({ from: "never", direction: null, better: null });
+  expect(factorChange("diabetes", reading(1, 0.8, "binary"), reading(0, 0, "binary")))
+    .toEqual({ from: "no", direction: null, better: null });
+  // Still smoking, then quit today: the same code, a different answer.
+  const quit = { ...reading(1, 0.9, "category"), quit: "2026-11-30" } as Contribution;
+  expect(factorChange("smoking", quit, reading(1, 1.2, "category"))).toMatchObject({ direction: null });
 });
 
-it("leaves out a change it can't state honestly", () => {
-  // A different measurement method: seated pulse then pulse asleep.
+it("compares only the same measurement", () => {
   expect(factorChange("pulse", reading(57, -0.2, "bpm asleep"), reading(78, 0.3, "bpm"))).toBeNull();
-  // Exactly a tenth still counts, despite floating point.
-  expect(factorChange("a1c", reading(6.6, 0.4, "%"), reading(6, 0.2, "%"))).toMatchObject({ direction: "up" });
-  // Another reading joined the group and reweighed this one: the move stays uncoloured.
-  expect(factorChange("fasting_glucose", reading(160, 0.1, "mg/dL"), reading(140, 0.3, "mg/dL"), false))
-    .toEqual({ from: "140", direction: "up", better: null });
+  const night = { ...reading(64, 0.1, "bpm asleep"), series: "whole night" } as Contribution;
+  const deep = { ...reading(53, -0.3, "bpm asleep"), series: "slow-wave" } as Contribution;
+  expect(factorChange("pulse", deep, night)).toBeNull();
 });
 
-it("compares a watch row with its first scored week when the member joined under six months ago", () => {
+it("compares a row with the age chart's week six months back, or its oldest week since joining", () => {
   const cases: { case: string; member: Observation; history: Observation; as_of: string }[] = JSON.parse(
     readFileSync(new URL("../../../test/fixtures/health-you/reference.json", import.meta.url), "utf8"),
   );
-  const row = cases.find((r) => r.case === "adapted-07")!;
+  const row = cases.find((r) => r.case === "followup-apple-62--3")!;
   const evidence = adapt(row.member, row.history);
   const views = buildViews({
     asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
     markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
   });
-  const sleep = views.you.factors.find((f) => f.key === "sleepTime")!;
-  expect(sleep.value).toBe("5h 45m");
-  expect(sleep.change).toEqual({ from: "6h 37m", direction: "down", better: false });
+  expect(views.you.state).toBe("ready");
+  const grip = views.you.factors.find((f) => f.key === "grip")!;
+  expect(grip.value).toBe("29");
+  expect(grip.change).toEqual({ from: "25", direction: "up", better: null });
+  // The preview scores no history, so it carries no earlier value.
+  expect(buildCurrentViews({
+    asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
+    markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
+  }, views).you.factors.every((f) => !f.change)).toBe(true);
 });
