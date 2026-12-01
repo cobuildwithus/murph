@@ -11,6 +11,10 @@ const target = z.object({
   text: s,
   track: maybe(z.object({ min: n, max: n, you: n, zoneLow: maybe(n), zoneHigh: maybe(n) })),
 });
+/** The row's value in Murph's weekly score six months back, or the oldest chart week at least four weeks back. */
+/** No direction for a yes or no answer: "from no". */
+/** `better`: moved toward the factor's healthy target; null until targets exist. */
+const factorChange = z.object({ from: s, direction: z.enum(["up", "down"]).nullable(), better: z.boolean().nullable() });
 const factor = z.object({
   key: s,
   label: s,
@@ -20,6 +24,7 @@ const factor = z.object({
   unit: maybe(s),
   target: maybe(target),
   inTarget: maybe(z.boolean()),
+  change: maybe(factorChange),
   years: n,
   yearsText: s,
   lifestyle: z.literal(true).optional(),

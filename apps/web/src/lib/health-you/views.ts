@@ -424,6 +424,74 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
     return { have: 1, need: 2, text: "Add one more type of measurement, such as a lab result." };
   return null;
 }
+/** A row compares with Murph's own reading this many weeks back: the age chart's weekly scores. */
+const BEFORE_WEEKS = 26;
+/** Never closer than four weeks: a shorter span is noise. */
+const BEFORE_MIN_WEEKS = 4;
+
+/**
+ * The age chart's weekly scores before today, newest first: from its first complete week, and only when
+ * it draws. A row's earlier value reads these, so it costs no scoring of its own.
+ */
+function chartWeeks(input: YouInputs) {
+  const weeks: (Score | null)[] = [];
+  const earliest = input.ageHistoryFrom ?? input.historyFrom;
+  for (let i = 1; i <= 52; i++) {
+    const date = offset(input.asOf, -7 * i);
+    if (date < earliest) break;
+    weeks.push(score(input.evidence, date));
+  }
+  return weeks;
+}
+
+/** Several of today's wordings share this answer's code ("Rarely or never" and "Sometimes"). */
+function ambiguousAnswer(k: string, code: Contribution["value"]) {
+  return Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
+}
+
+/**
+ * "down from 142": the row's value six months back, or in the oldest chart week at least four weeks back,
+ * and whether it went up or down. Nothing when the number moved under a
+ * tenth, the measurement differs (unit, source, reference or series), or the earlier wording is unknown.
+ */
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
+  if (!before || now.unit !== before.unit || now.source !== before.source || now.reference !== before.reference
+    || now.series !== before.series) return null;
+  const was = displayValue(k, before).value;
+  if (was === displayValue(k, now).value) return null;
+  // An answer (a habit, smoking, a diagnosis) reads "from never"; only a measured number goes up or down.
+  const answer = answerLabel(k, now) !== undefined || ["yes=1", "category", "binary"].includes(now.unit);
+  const numeric = !answer && typeof now.value === "number" && typeof before.value === "number";
+  if (numeric) {
+    const rise = Number(now.value) - Number(before.value);
+    if (Math.abs(rise) < 0.1 * Math.abs(Number(before.value)) - 1e-9) return null;
+  } else if (typeof before.value !== "number" && ambiguousAnswer(k, before.value)) return null;
+  return {
+    from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
+    direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
+    // Years drift with age, caps and neighbouring readings, so they can't say whether a move was healthier.
+    // Colour waits for each factor's healthy target: toward it is better.
+    better: null,
+  };
+}
+
+/** Each row's change against the weekly scores, by the model key the row came from. */
+function withChanges(factors: Factor[], current: Score, weeks: (Score | null)[]) {
+  const modelKey = new Map(Object.keys(current.rows).map((k) => [keys[k] ?? k, k]));
+  return factors.map((factor) => {
+    const k = modelKey.get(factor.key);
+    if (!k) return factor;
+    const last = Math.min(BEFORE_WEEKS, weeks.length);
+    for (let i = last; i >= BEFORE_MIN_WEEKS; i--) {
+      const past = weeks[i - 1];
+      const before = past?.rows[k];
+      if (!past || !before) continue;
+      return { ...factor, change: factorChange(k, current.rows[k], before) };
+    }
+    return factor;
+  });
+}
+
 function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
@@ -515,15 +583,19 @@ function currentHealth(input: YouInputs, previous?: Bundle) {
 }
 
 export function buildCurrentViews(input: YouInputs, previous?: Bundle) {
+  // The preview scores no history, so its rows carry no earlier value.
   return currentHealth(input, previous).views;
 }
 
 export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
   const { input, current, week, views } = currentHealth(raw, previous);
-  const { you } = views, factors = you.factors;
+  const { you } = views;
+  const pasts = current && you.age ? chartWeeks(input) : [];
+  if (current) you.factors = withChanges(you.factors, current, pasts);
+  const factors = you.factors;
   return {
     ...views,
-    age: current && you.age ? ageHistory(input, current, you.age) : null,
+    age: current && you.age ? ageHistory(input, current, you.age, pasts) : null,
     week: week && { ...week.detail, days: weekDays(input) },
     ...bloodViews(input, factors, you.notCounted),
     sleep: section(input, "sleep", factors, you.notCounted),
@@ -699,15 +771,16 @@ function ageHistory(
   input: YouInputs,
   current: NonNullable<ReturnType<typeof score>>,
   headline: NonNullable<YouView["age"]>,
+  pasts: (Score | null)[],
 ): NonNullable<Bundle["age"]> {
-  const { asOf, evidence } = input;
+  const { asOf } = input;
   const history: NonNullable<Bundle["age"]>["history"] = [],
     weeks: NonNullable<Bundle["age"]>["weeks"] = [];
   const earliest = input.ageHistoryFrom ?? input.historyFrom;
   for (let i = 0; i <= 52; i++) {
     const date = offset(asOf, -7 * i);
     if (date < earliest) break;
-    const past = i === 0 ? current : score(evidence, date);
+    const past = i === 0 ? current : pasts[i - 1];
     if (!past || withheld(input, date, past) || !Object.keys(past.parts).length) continue;
     history.unshift({ date, age: past.value, real: past.real });
     if (i < 12 && past.days !== null && offset(date, -7) >= earliest)
