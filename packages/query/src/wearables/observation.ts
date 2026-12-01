@@ -2,10 +2,11 @@ import { extractIsoDatePrefix } from "@murphai/contracts";
 import { normalizeWearableQueryProviderSlug } from "@murphai/health-metrics";
 
 import type { CanonicalEntity } from "../canonical-entities.ts";
-import { MERGED_WEARABLE_SOURCE_TYPE, normalizeWearableOriginSourceSlug } from "./origin.ts";
 import {
+  MERGED_WEARABLE_SOURCE_TYPE,
   normalizeLowercaseString,
   normalizeNullableString,
+  normalizeWearableOriginSourceSlug,
 } from "./shared.ts";
 import type { WearableExternalRef } from "./types.ts";
 
