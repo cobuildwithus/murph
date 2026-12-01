@@ -95,6 +95,9 @@ const activities = new Set([
   "vilpa",
   "sedentary",
 ]);
+// Model adjustments, not something a member has or does: the comparison with people who had
+// similar tests and the display-range limit. They still count in the age but get no row.
+const adjustments = new Set(["panel_reference", "display_limit"]);
 // Survey medians describe cohorts. Only publish goals with a member-facing interpretation.
 const aims: Record<string, string> = {
   sleep: "Aim for 7h to 9h a night",
@@ -425,6 +428,7 @@ function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
   const factors = Object.entries(measured)
+    .filter(([k]) => !adjustments.has(k))
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
@@ -745,7 +749,7 @@ function currentWeek(input: YouInputs, current: Score | null) {
   const { asOf, evidence } = input;
   const delta = Object.entries(current.changes).flatMap(([k, v]) => {
     const days = v * YEAR;
-    if (Math.abs(days) < 0.05) return [];
+    if (Math.abs(days) < 0.05 || adjustments.has(k)) return [];
     // A weekly change can name a factor the headline snapshot no longer has, so read no row here.
     const key = keys[k] ?? k;
     const label = k === "steps" && current.weeklyStepsWearUnknown ? "Recorded steps (wear time unknown)" : youLabel(k)!;
