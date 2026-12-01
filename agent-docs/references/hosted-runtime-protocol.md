@@ -1455,14 +1455,18 @@ map only to the `read_shared` member with that exact id. Display name, handle,
 or member order cannot substitute, and the opaque id cannot appear in the
 answer.
 
-When an approved-effect continuation, joined-group request, accepted-input completion, or closed
-`member.action.requested` reaches a dirty warm runtime, the mailbox prefetch may
+When an approved-effect continuation, joined-group request, accepted-input completion, closed
+`member.action.requested`, or `clinical-records.sync-requested` reaches a dirty warm runtime, the mailbox prefetch may
 import it before the routine idle checkpoint only when the entire fetched
 prefix contains pre-checkpoint-safe system wakes, optionally alongside
-queue-only `device-sync.wake` items. At least one foreground-safe wake must be
+queue-only `device-sync.wake` items. At least one eligible non-device wake must be
 present; a device-only prefix remains checkpoint-gated. Ordered import retains
 the device items in the existing system queue, while the foreground-causal
-execution selector services only the eligible continuations.
+execution selector services only the eligible continuations. Clinical requests
+stage pointers for the existing workspace worker. It claims one retrieval at a
+time and checks for the next eligible run when the claim finishes. Generations
+of the same run remain ordered through publication. A different run can start
+while the preceding outcome awaits its checkpoint.
 One shared import context revalidates the decoded request adapter shape
 throughout that pre-checkpoint pass, including pre-assistant follow-up imports
 and foreground reruns. A consented-member request remains checkpoint-gated;
@@ -1472,7 +1476,7 @@ the existing foreground-causal delivery path, and a member action uses its
 existing provider-free foreground-causal service path. Foreground-safe import does
 not itself advance the normal quiet checkpoint. Any unrelated system wake in
 that prefix keeps the whole system prefix checkpoint-gated. If the blocked page
-contains an Ask or assistant notification, finishing the conversation import
+contains a clinical request, Ask or assistant notification, finishing the conversation import
 requests the existing checkpoint immediately, before decoding that page. This
 preserves Ask validity and timely notification service without admitting the
 unsafe prefix early. Maintenance-only prefixes retain ordinary idle batching. Decoded consented-member deferrals
@@ -4559,7 +4563,9 @@ priority ahead of that offer.
 The runtime quiet window derives from `HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS`,
 with a shared ten-minute default. There is no independent checkpoint setting.
 Newly accepted foreground-priority work restarts the window; ordinary maintenance
-and no-progress probes do not. A consented-member Ask observed as deferred by
+and no-progress probes do not. Worker-only progress wakes recheck the dirty
+window and allow an idle snapshot to finish. A coalesced wake carrying new
+input still interrupts the snapshot. A consented-member Ask observed as deferred by
 its admission gate advances the existing checkpoint deadline after foreground
 work, preserving checkpoint-before-service ordering without spending its entire
 ten-minute validity on idle batching. A checkpoint-gated assistant notification
