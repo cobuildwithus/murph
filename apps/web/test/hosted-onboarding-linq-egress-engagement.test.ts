@@ -2302,6 +2302,39 @@ describe("hosted Linq egress authority", () => {
     expect(changed.status).toBe(403); expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
   });
 
+  it("returns retryable 503 instead of 403 when group move route authority lookup is temporarily unavailable", async () => {
+    const lineKey = createHostedPhoneLookupKey("+15555550100")!;
+    const prisma = createPrismaStub({ threadRouteContainerMemberId: "member-1", threadRouteAccountLookupKey: lineKey, activeMemberAccess: true });
+    prisma.hostedLinqGroupLineMove.findMany.mockResolvedValue([{ id: "synthetic-move" }]);
+    prisma.hostedThreadRoute.findMany.mockResolvedValue([]);
+    vi.spyOn(await import("@/src/lib/hosted-routing/assistant-notification-destination"), "readHostedThreadContainerLinqRouteAuthorities").mockResolvedValue({
+      authorities: new Map(),
+      nonLinqContainerMemberIds: new Set(),
+      missingContainerMemberIds: new Set(),
+      unavailableContainerMemberIds: new Set(["member-1"]),
+    });
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_1",
+        target: "chat-before",
+        targetKind: "thread",
+      }),
+    }));
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_UNAVAILABLE",
+        retryable: true,
+      },
+    });
+  });
+
   it.each(["exact", "extra", "missing", "blocked", "departed", "provider-stale", "outside-join", "unjoined-started", "unjoined-recap", "rotation", "added-after-prepare", "shrunk-recap", "outsider-after-shrink", "rematch-current", "rematch-two-human", "rematch-stale", "rematch-legacy"])("rechecks group game authority through real Linq egress: %s", async scenario => {
     const prisma = Object.assign(createPrismaStub({ threadRouteContainerMemberId: "member-1", activeMemberAccess: true }), {
       gameBlock: { findFirst: vi.fn().mockResolvedValue(scenario === "blocked" ? { blockerMemberId: "person-b" } : null) },

@@ -2240,7 +2240,7 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("checkpoints
         threadIsDirect: true,
       });
 
-      // Participant-only Linq routes (no live chat bound yet), group routes, and email routes must return null.
+      // Participant-only Linq routes from a legacy resolver without directThreadRoute must fail retryably rather than look unavailable.
       resolveRoute.mockResolvedValueOnce({
         actorId: "actor-1",
         channel: "linq",
@@ -2253,7 +2253,10 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("checkpoints
         threadId: null,
         threadIsDirect: true,
       });
-      await expect(resolver?.()).resolves.toBeNull();
+      await expect(resolver?.()).rejects.toMatchObject({
+        code: "ASSISTANT_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+        retryable: true,
+      });
 
       resolveRoute.mockResolvedValueOnce({
         actorId: null,

@@ -75,6 +75,14 @@ export async function prepareHostedLinqGroupMoveEgressAlias(input: {
   if (!moves.length || await readHostedThreadRouteByThreadIdentity({ channel: "linq", threadId: input.target, prisma: input.prisma })) return null;
   if (moves.length !== 1) throwHostedLinqRouteAuthorityMismatch("durable_thread_container_mismatch");
   const current = await readHostedThreadContainerLinqRouteAuthorities({ containerMemberIds: [input.memberId], prisma: input.prisma });
+  if (current.unavailableContainerMemberIds.has(input.memberId)) {
+    throw hostedOnboardingError({
+      code: "HOSTED_LINQ_GROUP_ROUTE_UNAVAILABLE",
+      httpStatus: 503,
+      message: "Hosted Linq group route authority is temporarily unavailable.",
+      retryable: true,
+    });
+  }
   const authority = current.authorities.get(input.memberId);
   if (!authority || authority.channel !== "linq") throwHostedLinqRouteAuthorityMismatch("durable_target_missing");
   return { moveId: moves[0]!.id, sourceTarget: input.target, authority: { ...authority, channel: "linq" } };

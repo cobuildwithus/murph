@@ -505,6 +505,9 @@ export interface HostedRuntimeLinqDeleteMessagesRequest {
 }
 
 type HostedRuntimeEffectsPortBase = {
+  resolveMemberDirectThreadNotificationRoute?(
+    context?: { signal?: AbortSignal | null },
+  ): Promise<HostedExecutionAssistantNotificationRoute | null>;
   resolveMemberNotificationRoute?(
     context?: { signal?: AbortSignal | null },
   ): Promise<HostedExecutionAssistantNotificationRoute | null>;

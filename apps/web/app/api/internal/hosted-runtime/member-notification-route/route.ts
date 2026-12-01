@@ -29,10 +29,29 @@ export const POST = withJsonError(async (request: Request) => {
     memberId: authenticated.userId,
     signal: request.signal,
   });
+  const directRoute = destination?.conversationShape === "direct-member"
+    && destination.route.threadIsDirect === true
+    ? destination.route
+    : null;
+  let directThreadRoute = directRoute?.delivery.kind === "thread"
+    ? directRoute
+    : null;
+  if (!directThreadRoute && directRoute?.delivery.kind === "participant") {
+    const telegramDestination = await resolveHostedAssistantNotificationDestination({
+      directChannel: "telegram",
+      memberId: authenticated.userId,
+      signal: request.signal,
+    });
+    if (
+      telegramDestination?.conversationShape === "direct-member"
+      && telegramDestination.route.threadIsDirect === true
+      && telegramDestination.route.delivery.kind === "thread"
+    ) {
+      directThreadRoute = telegramDestination.route;
+    }
+  }
   return jsonOk({
-    route: destination?.conversationShape === "direct-member"
-      && destination.route.threadIsDirect === true
-      ? destination.route
-      : null,
+    directThreadRoute,
+    route: directRoute,
   });
 });

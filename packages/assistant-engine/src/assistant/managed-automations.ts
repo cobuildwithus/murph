@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
+  isVaultError,
   loadVault,
   patchAutomation,
   reconcileAutomationSupportSeriesNamespace,
@@ -11,6 +12,7 @@ import {
   isHostedRuntimeProcessEnv,
 } from '@murphai/hosted-execution/env'
 import {
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
   AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
   formatTimeZoneDateTimeParts,
   MURPH_PRODUCT_ORIGIN,
@@ -306,7 +308,7 @@ const MURPH_MANAGED_AUTOMATION_BASE_TAGS = [
   'murph-managed',
 ] as const
 export const MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG =
-  'murph-managed:route-unavailable'
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG
 const EXPERIMENT_SUPPORT_SERIES_ID_PREFIX = 'experiment-lifecycle:'
 
 const LEGACY_ONBOARDING_FOLLOWUP_AUTOMATION_INSTRUCTIONS = [
@@ -1289,14 +1291,26 @@ async function reconcileMurphManagedAutomation({
   if (input.shouldYield?.() === true) {
     return 'yielded'
   }
+  if (recoveredRoute !== null) {
+    return await persistRecoveredRouteUnavailableManagedAutomation({
+      existing,
+      journalScheduleAnchor,
+      now,
+      reconciledSchedule,
+      reconciledStatus,
+      recoveredRoute,
+      seed,
+      summary,
+      vaultRoot: input.vaultRoot,
+    })
+  }
   await upsertAutomation({
     ...buildMurphManagedAutomationSeedFields(seed, summary),
     automationId: existing.automationId,
     now,
     // Routes are user/runtime-owned: seeds never carry one, so updates
-    // preserve the existing route unless recovering a host-paused
-    // route-unavailable record onto a live direct foreground route.
-    route: recoveredRoute ?? existing.route,
+    // preserve the existing route without re-checking deliverability.
+    route: existing.route,
     schedule: reconciledSchedule,
     ...journalScheduleAnchor,
     slug: existing.slug,
@@ -2110,6 +2124,42 @@ async function reconcileRouteUnavailableAutomaticMealCloseout(input: {
   return outcome === 'yielded' ? 'yielded' : outcome === 'updated' ? 1 : 0
 }
 
+async function persistRecoveredRouteUnavailableManagedAutomation(input: {
+  existing: AutomationRecord
+  journalScheduleAnchor: { scheduleNotBefore?: Date }
+  now: Date
+  reconciledSchedule: AutomationSchedule
+  reconciledStatus: AutomationStatus
+  recoveredRoute: AutomationRoute
+  seed: MurphManagedAutomationSeed
+  summary: string | null
+  vaultRoot: string
+}): Promise<'updated' | 'skipped'> {
+  try {
+    await patchAutomation({
+      ...buildMurphManagedAutomationSeedFields(input.seed, input.summary),
+      expectedUpdatedAt: input.existing.updatedAt,
+      lookup: input.existing.automationId,
+      now: input.now,
+      route: input.recoveredRoute,
+      schedule: input.reconciledSchedule,
+      ...input.journalScheduleAnchor,
+      status: input.reconciledStatus,
+      vaultRoot: input.vaultRoot,
+    })
+    return 'updated'
+  } catch (error) {
+    if (
+      isVaultError(error) &&
+      (error.code === 'VAULT_AUTOMATION_CONFLICT' ||
+        error.code === 'VAULT_AUTOMATION_MISSING')
+    ) {
+      return 'skipped'
+    }
+    throw error
+  }
+}
+
 function resolveRecoveredRouteForRouteUnavailableManagedAutomation(input: {
   existing: AutomationRecord
   input: ApplyMurphManagedAutomationsInput
@@ -2128,12 +2178,19 @@ function resolveRecoveredRouteForRouteUnavailableManagedAutomation(input: {
   )
   const channel = normalizeMurphManagedAutomationText(candidate?.channel)?.toLowerCase()
   const deliveryTarget = normalizeMurphManagedAutomationText(candidate?.deliveryTarget)
+  const threadId = normalizeMurphManagedAutomationText(candidate?.threadId)
+  const hasDirectChatThread =
+    (channel === 'linq' || channel === 'telegram') &&
+    (deliveryTarget !== null || threadId !== null)
+  const hasMealCloseoutEmailFallback =
+    input.seed.automationId === MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID &&
+    channel === 'email' &&
+    deliveryTarget !== null
   if (
     !candidate ||
     !murphManagedAutomationMatchesRoute(input.seed, candidate) ||
-    candidate.threadIsDirect === false ||
-    deliveryTarget === null ||
-    (channel !== 'linq' && channel !== 'telegram')
+    candidate.threadIsDirect !== true ||
+    (!hasDirectChatThread && !hasMealCloseoutEmailFallback)
   ) {
     return null
   }

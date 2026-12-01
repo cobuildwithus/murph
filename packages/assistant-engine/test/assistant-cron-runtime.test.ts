@@ -94,6 +94,7 @@ const cronMocks = vi.hoisted(() => ({
   loadVault: vi.fn(),
   nextAutomationId: 1,
   patchAutomation: vi.fn(),
+  pauseAutomationForUnavailableRoute: vi.fn(),
   persistDueExperimentOutcomes: vi.fn(),
   prepareExperimentLifecycleAutomations: vi.fn(),
   readAutomationByRelativePath: vi.fn(),
@@ -133,6 +134,7 @@ vi.mock('@murphai/core', async (importOriginal) => ({
   ),
   loadVault: cronMocks.loadVault,
   patchAutomation: cronMocks.patchAutomation,
+  pauseAutomationForUnavailableRoute: cronMocks.pauseAutomationForUnavailableRoute,
   setScheduledLogStatus: cronMocks.setScheduledLogStatus,
   upsertAutomation: cronMocks.upsertAutomation,
 }))
@@ -484,10 +486,29 @@ beforeEach(() => {
         record.status = input.status
       }
       if (input.tags !== undefined) {
-        record.tags = [...input.tags]
+        record.tags = input.tags.filter(
+          (tag) => tag !== 'system:managed-automation:route-unavailable-pause',
+        )
       }
       record.updatedAt = (input.now ?? new Date(Date.parse(record.updatedAt) + 1_000)).toISOString()
       return { created: false, record }
+    },
+  )
+  cronMocks.pauseAutomationForUnavailableRoute.mockReset().mockImplementation(
+    async (input: import('@murphai/core').PauseAutomationForUnavailableRouteInput) => {
+      const record = findCanonicalAutomation(input.vaultRoot, input.lookup)
+      if (!record || record.status !== 'active' || record.updatedAt !== input.expectedUpdatedAt) {
+        return null
+      }
+      record.status = 'paused'
+      record.tags = [
+        ...new Set([
+          ...record.tags,
+          'system:managed-automation:route-unavailable-pause',
+        ]),
+      ]
+      record.updatedAt = (input.now ?? new Date(Date.parse(record.updatedAt) + 1_000)).toISOString()
+      return record
     },
   )
   cronMocks.archiveScheduledLogIfOccurrenceCurrent.mockReset().mockImplementation(
@@ -11487,7 +11508,12 @@ describe('assistant cron runtime orchestration', () => {
       slug: 'weekly-health-digest',
       status: 'active',
       summary: null,
-      tags: ['assistant', 'scheduled', 'murph-managed', 'murph-managed:route-unavailable'],
+      tags: [
+        'assistant',
+        'scheduled',
+        'murph-managed',
+        'system:managed-automation:route-unavailable-pause',
+      ],
       title: 'Weekly health digest',
       updatedAt: '2026-04-12T16:00:00.000Z',
     })
@@ -11561,7 +11587,7 @@ describe('assistant cron runtime orchestration', () => {
       deliveryTarget: 'tg-direct-42',
       threadIsDirect: true,
     })
-    expect(persisted?.tags).not.toContain('murph-managed:route-unavailable')
+    expect(persisted?.tags).not.toContain('system:managed-automation:route-unavailable-pause')
   })
 
   it('rebinds a member managed job onto an updated Linq chat when Web refuses the old chat', async () => {
@@ -11711,10 +11737,10 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
     const persisted = getVaultAutomationStore(vaultRoot)[0]
     expect(persisted?.status).toBe('paused')
-    expect(persisted?.tags).toContain('murph-managed:route-unavailable')
+    expect(persisted?.tags).toContain('system:managed-automation:route-unavailable-pause')
   })
 
-  it('keeps a member managed job active when live route lookup fails transiently after Linq 403', async () => {
+  it('preserves an active one-shot occurrence for retry when live route lookup fails transiently after Linq 403', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
     const { vaultRoot } = await createRuntimeContext(
@@ -11734,7 +11760,7 @@ describe('assistant cron runtime orchestration', () => {
         threadId: null,
         threadIsDirect: true,
       },
-      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      schedule: { at: '2026-04-12T18:00:00.000Z', kind: 'at' },
       slug: 'weekly-health-digest',
       status: 'active',
       summary: null,
@@ -11767,13 +11793,77 @@ describe('assistant cron runtime orchestration', () => {
     })
 
     expect(result.run).toMatchObject({
+      outcome: 'failed',
+      status: 'failed',
+    })
+    expect(result.removedAfterRun).toBe(false)
+    const runtimeStore = await readAssistantCronCanonicalRuntimeStore(paths)
+    const runtimeRecord = runtimeStore.jobs.find(
+      (record) => record.jobId === MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+    )
+    expect(runtimeRecord?.state.pendingOccurrenceAt).toBe('2026-04-12T18:00:00.000Z')
+    expect(runtimeRecord?.state.retryAfterAt).not.toBeNull()
+    const persisted = getVaultAutomationStore(vaultRoot)[0]
+    expect(persisted?.status).toBe('active')
+    expect(persisted?.tags).not.toContain('system:managed-automation:route-unavailable-pause')
+  })
+
+  it('leaves a user-paused member managed job untouched on a manual run when Web refuses its Linq route', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext(
+      'assistant-cron-runtime-member-owner-manual-paused-',
+    )
+    getVaultAutomationStore(vaultRoot).push({
+      automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      continuityPolicy: 'fresh',
+      createdAt: '2026-04-12T16:00:00.000Z',
+      instructions: 'Send the weekly health digest.',
+      route: {
+        channel: 'linq',
+        deliverySource: null,
+        deliveryTarget: 'chat-on-retired-line',
+        identityId: null,
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      },
+      schedule: { expression: '0 18 * * 0', kind: 'cron' },
+      slug: 'weekly-health-digest',
+      status: 'paused',
+      summary: null,
+      tags: ['assistant', 'scheduled', 'murph-managed'],
+      title: 'Weekly health digest',
+      updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
+      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+    ))
+    const resolveMemberNotificationRoute = vi.fn().mockResolvedValueOnce(null)
+
+    const result = await runAssistantCronJobNow({
+      executionContext: {
+        hosted: {
+          memberId: 'member-manual-paused',
+          resolveMemberNotificationRoute,
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+
+    expect(result.run).toMatchObject({
       outcome: 'skipped_gate',
       reason: 'managed_owner_scope_mismatch',
       status: 'skipped',
     })
     const persisted = getVaultAutomationStore(vaultRoot)[0]
-    expect(persisted?.status).toBe('active')
-    expect(persisted?.tags).not.toContain('murph-managed:route-unavailable')
+    expect(persisted?.status).toBe('paused')
+    expect(persisted?.tags).not.toContain('system:managed-automation:route-unavailable-pause')
+    expect(cronMocks.pauseAutomationForUnavailableRoute).not.toHaveBeenCalled()
   })
 
   it('reuses the admitted static member route and rejects a live-route change before provider work', async () => {

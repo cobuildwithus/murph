@@ -984,20 +984,35 @@ function saveHostedAutomation(
 }
 
 function buildHostedMemberNotificationRouteResolverField(
-  resolveMemberNotificationRoute:
-    HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"]["resolveMemberNotificationRoute"],
+  effectsPort: Pick<
+    HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"],
+    "resolveMemberDirectThreadNotificationRoute" | "resolveMemberNotificationRoute"
+  >,
 ): Pick<
   NonNullable<AssistantExecutionContext["hosted"]>,
   "resolveMemberNotificationRoute"
 > {
-  if (!resolveMemberNotificationRoute) {
+  const resolveDirectThread = effectsPort.resolveMemberDirectThreadNotificationRoute;
+  const resolveMemberRoute = effectsPort.resolveMemberNotificationRoute;
+  if (!resolveDirectThread && !resolveMemberRoute) {
     return {};
   }
   return {
     resolveMemberNotificationRoute: async (context?: {
       signal?: AbortSignal | null;
     }) => {
-      const route = await resolveMemberNotificationRoute(context);
+      const route = resolveDirectThread
+        ? await resolveDirectThread(context)
+        : await resolveMemberRoute?.(context);
+      if (!resolveDirectThread && route?.delivery.kind === "participant") {
+        throw Object.assign(
+          new VaultCliError(
+            "ASSISTANT_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+            "Hosted member direct thread route could not be verified from a participant-only destination.",
+          ),
+          { retryable: true },
+        );
+      }
       return route
         && route.threadIsDirect === true
         && route.delivery.kind === "thread"
@@ -1925,7 +1940,7 @@ export async function runHostedWorkspaceAssistantPhase(
         providerFetch: input.runtime.platform.providerFetch ?? null,
         publicInternetFetch: input.runtime.platform.publicInternetFetch ?? null,
         ...buildHostedMemberNotificationRouteResolverField(
-          input.runtime.platform.effectsPort.resolveMemberNotificationRoute,
+          input.runtime.platform.effectsPort,
         ),
         resolveScheduledExternalThreadRoute: async ({
           channel,

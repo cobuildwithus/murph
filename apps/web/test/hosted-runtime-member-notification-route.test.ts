@@ -30,9 +30,38 @@ describe("member notification route authority", () => {
     const req = request();
     const response = await POST(req);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ route });
+    expect(await response.json()).toEqual({ directThreadRoute: route, route });
     expect(mocks.auth).toHaveBeenCalledWith(req, { maxBodyBytes: 1024 });
     expect(mocks.resolve).toHaveBeenCalledWith({ memberId: "member-synthetic", signal: req.signal });
+  });
+  it("falls back to an established direct Telegram thread for directThreadRoute when the primary route is a Linq participant", async () => {
+    const participantRoute = {
+      actorId: "actor-1",
+      channel: "linq" as const,
+      delivery: {
+        kind: "participant" as const,
+        source: { fromPhoneNumber: "+15550100001", kind: "linq" as const },
+        target: "+15550100002",
+      },
+      identityId: "hid_member",
+      threadId: null,
+      threadIsDirect: true,
+    };
+    mocks.resolve
+      .mockResolvedValueOnce({ conversationShape: "direct-member", route: participantRoute })
+      .mockResolvedValueOnce({ conversationShape: "direct-member", route });
+    const req = request();
+    const response = await POST(req);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      directThreadRoute: route,
+      route: participantRoute,
+    });
+    expect(mocks.resolve).toHaveBeenNthCalledWith(2, {
+      directChannel: "telegram",
+      memberId: "member-synthetic",
+      signal: req.signal,
+    });
   });
   it("does not read a destination for a stale or unauthenticated runtime", async () => {
     mocks.auth.mockRejectedValueOnce(hostedOnboardingError({
@@ -58,6 +87,9 @@ describe("member notification route authority", () => {
     { conversationShape: "direct-member", route: { ...route, threadIsDirect: false } },
   ])("does not fall back to a group or absent destination", async (destination) => {
     mocks.resolve.mockResolvedValueOnce(destination);
-    expect(await (await POST(request())).json()).toEqual({ route: null });
+    expect(await (await POST(request())).json()).toEqual({
+      directThreadRoute: null,
+      route: null,
+    });
   });
 });

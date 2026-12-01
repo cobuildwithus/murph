@@ -9,6 +9,7 @@ import {
   archiveAutomationIfActiveUntilElapsed,
   isVaultError,
   patchAutomation,
+  pauseAutomationForUnavailableRoute,
   splitAutomationAvailabilityConflictBlock,
   stripAutomationAvailabilityConflictEvidenceForProvider,
 } from '@murphai/core'
@@ -3101,6 +3102,9 @@ async function recoverOrSuspendRefusedManagedLinqRoute(input: {
     return { kind: 'mismatch' }
   }
   if (input.ownerScope === 'authenticated-group') {
+    if (input.source.status !== 'active') {
+      return { kind: 'mismatch' }
+    }
     const archived = await patchManagedAutomationRouteStateBestEffort({
       expectedUpdatedAt: input.source.updatedAt,
       lookup: input.source.automationId,
@@ -3116,15 +3120,9 @@ async function recoverOrSuspendRefusedManagedLinqRoute(input: {
     return { kind: 'mismatch' }
   }
 
-  let liveRoute: AutomationRoute | null
-  try {
-    liveRoute = await resolveMemberNotificationRoute({ signal: input.signal })
-  } catch (error) {
-    if (input.signal.aborted) {
-      throw error
-    }
-    return { kind: 'mismatch' }
-  }
+  // Let transient lookup failures propagate to cron's retry path so an active
+  // one-shot occurrence is not consumed as a permanent mismatch on a 503.
+  const liveRoute = await resolveMemberNotificationRoute({ signal: input.signal })
 
   const recovered = await tryRecoverRefusedMemberManagedLinqRoute({
     declaredRoute: input.declaredRoute,
@@ -3139,34 +3137,25 @@ async function recoverOrSuspendRefusedManagedLinqRoute(input: {
     return recovered
   }
 
-  const nextTags = [
-    ...new Set([
-      ...input.source.tags,
-      MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG,
-    ]),
-  ]
-  const alreadyPaused =
-    input.source.status === 'paused'
-    && input.source.tags.includes(MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG)
-  if (alreadyPaused) {
+  // Only transition active records into a host route-unavailable pause; a
+  // manual run of a user-paused automation must leave that user pause intact.
+  if (input.source.status !== 'active') {
     return { kind: 'mismatch' }
   }
-  const patched = await patchManagedAutomationRouteStateBestEffort({
+  const paused = await pauseAutomationForUnavailableRoute({
     expectedUpdatedAt: input.source.updatedAt,
     lookup: input.source.automationId,
-    status: 'paused',
-    tags: nextTags,
-    vault: input.vault,
+    vaultRoot: input.vault,
   })
   return {
     kind: 'mismatch',
-    ...(patched
+    ...(paused
       ? {
           pausedSource: {
             ...input.source,
             status: 'paused' as const,
-            tags: [...patched.tags],
-            updatedAt: patched.updatedAt,
+            tags: [...paused.tags],
+            updatedAt: paused.updatedAt,
           },
         }
       : {}),
@@ -3251,10 +3240,9 @@ async function tryRecoverRefusedMemberManagedLinqRoute(input: {
     if (isPermanentHostedRouteRefusal(error)) {
       return 'pause'
     }
-    if (input.signal.aborted) {
-      throw error
-    }
-    return { kind: 'mismatch' }
+    // Propagate transient authorization errors so retryable occurrences are
+    // not consumed as terminal skips while their delivery window is open.
+    throw error
   }
 
   const resolvedTarget = normalizeNullableString(
