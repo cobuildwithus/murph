@@ -246,4 +246,36 @@ describe("recoverable replica shards", () => {
     expect(abort).toHaveBeenCalledTimes(1);
     expect(release).toHaveBeenCalledTimes(1);
   });
+
+  it("stops before completeMultipartUpload when the caller signal aborts during uploadPart", async () => {
+    const controller = new AbortController();
+    const complete = vi.fn(async () => {});
+    const abort = vi.fn(async () => {});
+    const release = vi.fn(async () => {});
+    const bucket = {
+      get: async () => null,
+      put: async () => {},
+      resumeMultipartUpload: vi.fn(),
+      createMultipartUpload: async () => ({
+        uploadId: "synthetic-media-upload-2",
+        uploadPart: async () => {
+          controller.abort(new DOMException("Client disconnected", "AbortError"));
+          return { partNumber: 1, etag: "synthetic-etag" };
+        },
+        complete,
+        abort,
+      }),
+    };
+    await expect(writeRecoverableRuntimeObject({
+      admit: async () => true,
+      bucket,
+      objectKey: "synthetic/media-key-2",
+      release,
+      signal: controller.signal,
+      value: new Uint8Array([1, 2, 3]),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(complete).not.toHaveBeenCalled();
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
 });

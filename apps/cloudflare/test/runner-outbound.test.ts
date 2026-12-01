@@ -3083,6 +3083,7 @@ describe("handleRunnerOutboundRequest", () => {
       bytes: pngBytes,
       contentType: "image/png",
       generation: "9",
+      signal: expect.any(AbortSignal),
       userId: "member_123",
     });
     const payload = await response.json() as {
@@ -3130,9 +3131,11 @@ describe("handleRunnerOutboundRequest", () => {
     expect(first.status).toBe(200);
     expect(retry.status).toBe(200);
     expect(publishHostedPrivateMedia).toHaveBeenCalledTimes(2);
-    expect(publishHostedPrivateMedia.mock.calls[0]?.[0]).toEqual(
-      publishHostedPrivateMedia.mock.calls[1]?.[0],
-    );
+    const { signal: firstSignal, ...firstPayload } = publishHostedPrivateMedia.mock.calls[0]![0];
+    const { signal: retrySignal, ...retryPayload } = publishHostedPrivateMedia.mock.calls[1]![0];
+    expect(firstSignal).toBeInstanceOf(AbortSignal);
+    expect(retrySignal).toBeInstanceOf(AbortSignal);
+    expect(firstPayload).toEqual(retryPayload);
   });
 
   it("rejects email sends when the live invocation lease is stale", async () => {

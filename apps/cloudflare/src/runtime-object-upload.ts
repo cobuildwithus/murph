@@ -59,6 +59,7 @@ export async function retryCloudflareR2TransientOperation<T>(input: {
   delayMs?: number;
   signal?: AbortSignal;
 }): Promise<T> {
+  input.signal?.throwIfAborted();
   try {
     return await input.run();
   } catch (error) {

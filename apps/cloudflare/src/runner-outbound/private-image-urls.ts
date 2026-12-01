@@ -66,7 +66,11 @@ export async function handleRunnerPrivateImageUrlPublishRequest(input: {
   try {
     const publication = { attemptId: writeFence.attemptId, generation: writeFence.generation,
       userId: input.userId, bytes, contentType: request.contentType };
-    const staged = await publishPostgresRuntimePrivateMedia({ ...publication, source: input.env });
+    const staged = await publishPostgresRuntimePrivateMedia({
+      ...publication,
+      signal: input.request.signal,
+      source: input.env,
+    });
     if (!staged.ok) {
       switch (staged.reason) {
         case "write-fence-rejected":
