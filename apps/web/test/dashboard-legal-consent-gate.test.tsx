@@ -455,7 +455,7 @@ test.each([
   cleanupRender = reloaded.cleanup;
 
   await vi.waitFor(() => {
-    expect(reloaded.container.textContent).toContain("Find your hospital or clinic");
+    expect(reloaded.container.textContent).toContain("Find your doctor or hospital");
   });
   expect(reloaded.container.textContent).not.toContain("Consent required");
   expect(submittedBeforeReload).toEqual(submittedScopes);
