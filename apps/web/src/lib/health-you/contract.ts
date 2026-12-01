@@ -11,6 +11,9 @@ const target = z.object({
   text: s,
   track: maybe(z.object({ min: n, max: n, you: n, zoneLow: maybe(n), zoneHigh: maybe(n) })),
 });
+/** The row's earlier value: its previous lab reading or answer, else Murph's reading six months back. */
+/** No direction for a yes or no answer: "from no". */
+const factorChange = z.object({ from: s, direction: z.enum(["up", "down"]).nullable(), better: z.boolean().nullable() });
 const factor = z.object({
   key: s,
   label: s,
@@ -20,6 +23,7 @@ const factor = z.object({
   unit: maybe(s),
   target: maybe(target),
   inTarget: maybe(z.boolean()),
+  change: maybe(factorChange),
   years: n,
   yearsText: s,
   lifestyle: z.literal(true).optional(),

@@ -4,7 +4,8 @@ import type { YouInputs } from "./evidence";
 import { score } from "./engine";
 import { adapt } from "./engine/feeds";
 import type { Observation } from "./engine/model";
-import { buildViews, featureFactors, ownTargets } from "./views";
+import { buildViews, factorChange, featureFactors, ownTargets } from "./views";
+import type { Contribution } from "./engine/model";
 
 function featured(years: number[], inTarget: number[] = [], lifestyle: number[] = []) {
   return featureFactors(years.map((value, i) => ({
@@ -63,4 +64,47 @@ it("titles the bedtime row in two words so it fits one line", () => {
     ],
   };
   expect(ownTargets(input)).toEqual([expect.objectContaining({ factor: "bedtime", title: "Usual bedtime", value: 2, goal: 7 })]);
+});
+
+function reading(value: Contribution["value"], years: number, unit = "mg/dL") {
+  return { value, unit, years } as Contribution;
+}
+
+it("says how a number moved since its earlier value and whether that took years off", () => {
+  expect(factorChange("ldl_c", reading(118, 0.2), reading(142, 0.4))).toEqual({ from: "142", direction: "down", better: true });
+  expect(factorChange("ldl_c", reading(160, 0.6), reading(142, 0.4))).toEqual({ from: "142", direction: "up", better: false });
+  // Moved, but in a flat part of the curve: no colour either way.
+  expect(factorChange("steps", reading(11800, -0.3, "steps/day"), reading(10400, -0.3, "steps/day")))
+    .toEqual({ from: "10,400", direction: "up", better: null });
+});
+
+it("leaves out a number that moved under a tenth", () => {
+  expect(factorChange("steps", reading(7430, -0.3, "steps/day"), reading(7315, -0.2, "steps/day"))).toBeNull();
+});
+
+it("shows nothing when there is no earlier value or it reads the same", () => {
+  expect(factorChange("ldl_c", reading(118, 0.2), undefined)).toBeNull();
+  expect(factorChange("ldl_c", reading(118, 0.2), reading(118, 0.3))).toBeNull();
+});
+
+it("moves along ordered answers but gives a yes or no answer no direction", () => {
+  expect(factorChange("passive_smoke", reading("some_days", 0.3, "category"), reading("never_tobacco", 0, "category")))
+    .toMatchObject({ from: "never", direction: "up", better: false });
+  expect(factorChange("racquet_sport", reading("yes", -0.2, "yes=1"), reading("no", 0, "yes=1")))
+    .toMatchObject({ direction: null, better: true });
+});
+
+it("compares a watch row with its first scored week when the member joined under six months ago", () => {
+  const cases: { case: string; member: Observation; history: Observation; as_of: string }[] = JSON.parse(
+    readFileSync(new URL("../../../test/fixtures/health-you/reference.json", import.meta.url), "utf8"),
+  );
+  const row = cases.find((r) => r.case === "adapted-07")!;
+  const evidence = adapt(row.member, row.history);
+  const views = buildViews({
+    asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
+    markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
+  });
+  const sleep = views.you.factors.find((f) => f.key === "sleepTime")!;
+  expect(sleep.value).toBe("5h 45m");
+  expect(sleep.change).toEqual({ from: "6h 37m", direction: "down", better: false });
 });
