@@ -56,7 +56,6 @@ import {
 } from "./protocols.ts";
 import type { QueryRecordData } from "./query-record-data.ts";
 import { QueryVaultSourceError } from "./source-errors.ts";
-import { excludeShadowedAppleHealthStreams } from "./wearables/observation.ts";
 
 export type { QueryRecordData } from "./query-record-data.ts";
 
@@ -213,7 +212,13 @@ export async function readCanonicalEntityFamilySource(
       entities = await readJournalEntities(vaultRoot, "strict");
       break;
     case "event":
-      entities = await readProjectedEventEntities(vaultRoot, options.eventKinds);
+      entities = options.eventKinds
+        ? await readEventLedgerEntitiesOfKinds(vaultRoot, options.eventKinds)
+        : await readJsonlRecordFamily(
+            vaultRoot,
+            VAULT_LAYOUT.eventLedgerDirectory,
+            "event",
+          );
       break;
     case "sample":
       entities = await readMetricSampleEntities(vaultRoot);
@@ -526,7 +531,12 @@ async function readBaseEntities(
   signal?.throwIfAborted();
   const journalEntries = await readJournalEntities(vaultRoot, markdownMode, signal);
   signal?.throwIfAborted();
-  const events = await readProjectedEventEntities(vaultRoot, undefined, signal);
+  const events = await readJsonlRecordFamily(
+    vaultRoot,
+    VAULT_LAYOUT.eventLedgerDirectory,
+    "event",
+    signal,
+  );
   signal?.throwIfAborted();
   const metricSamples = await readMetricSampleEntities(vaultRoot, signal);
   signal?.throwIfAborted();
@@ -951,17 +961,6 @@ function buildJsonlLedgerEntity(head: JsonlLedgerRowHead): CanonicalEntity {
     experimentSlug: pickString(payload, ["experimentSlug"]),
     tags: normalizeTags(payload.tags),
   };
-}
-
-async function readProjectedEventEntities(
-  vaultRoot: string,
-  eventKinds?: readonly string[],
-  signal?: AbortSignal,
-): Promise<CanonicalEntity[]> {
-  const events = eventKinds
-    ? await readEventLedgerEntitiesOfKinds(vaultRoot, eventKinds, signal)
-    : await readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.eventLedgerDirectory, "event", signal);
-  return excludeShadowedAppleHealthStreams(events);
 }
 
 async function readJsonlRecordFamily(

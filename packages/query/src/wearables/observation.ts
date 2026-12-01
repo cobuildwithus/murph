@@ -1,4 +1,5 @@
 import { extractIsoDatePrefix } from "@murphai/contracts";
+import { normalizeWearableQueryProviderSlug } from "@murphai/health-metrics";
 
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import { MERGED_WEARABLE_SOURCE_TYPE, normalizeWearableOriginSourceSlug } from "./origin.ts";
@@ -8,43 +9,54 @@ import {
 } from "./shared.ts";
 import type { WearableExternalRef } from "./types.ts";
 
-const APPLE_HEALTH_SPLIT_RESOURCES = new Set([
-  "junction-apple-health-kit-steps",
-  "junction-apple-health-kit-distance",
-  "junction-apple-health-kit-floors-climbed",
-  "junction-apple-health-kit-calories-active",
-  "junction-apple-health-kit-calories-basal",
-]);
+// Junction embeds the source spelling in its resource type. Group by the resource after that prefix.
+const JUNCTION_SPLIT_RESOURCE = /^junction-(.+)-(steps|distance|floors-climbed|calories-active|calories-basal)$/u;
 
-/** A combined Apple Health stream already includes its individual streams for the UTC day. */
-export function excludeShadowedAppleHealthStreams(
-  entities: readonly CanonicalEntity[],
-): CanonicalEntity[] {
+function isAppleHealthSource(source: string): boolean {
+  const provider = normalizeWearableQueryProviderSlug(source);
+  return provider === "apple-health" || provider === "apple-health-kit";
+}
+
+function appleHealthStream(entity: CanonicalEntity) {
+  if (entity.family !== "sample" && !(entity.family === "event" && entity.kind === "observation")) return null;
+  const { dataOrigin, externalRef } = entity.attributes;
+  if (!isRecord(externalRef) || normalizeLowercaseString(externalRef.system) !== "junction") return null;
+
+  const resourceType = normalizeLowercaseString(externalRef.resourceType);
+  const match = resourceType && JUNCTION_SPLIT_RESOURCE.exec(resourceType);
+  if (!match) return null;
+  const [, refSource, resource] = match;
+  if (!isAppleHealthSource(refSource)) return null;
+  const origin = isRecord(dataOrigin) ? dataOrigin : null;
+  const source = normalizeWearableOriginSourceSlug(origin?.sourceProviderSlug);
+  if (source && source !== refSource && !isAppleHealthSource(source)) return null;
+
+  const day = entity.family === "sample"
+    ? deriveWearableDate(entity, null, { preferSleepEndAt: true })
+    : normalizeNullableString(entity.attributes.dayKey);
+  if (!day) return null;
+  return {
+    bucket: `${resource}/${day}`,
+    merged: normalizeWearableOriginSourceSlug(origin?.sourceType) === MERGED_WEARABLE_SOURCE_TYPE,
+  };
+}
+
+/** A combined Apple Health stream already includes its individual observations for the UTC day. */
+export function excludeShadowedAppleHealthStreams(entities: readonly CanonicalEntity[]): readonly CanonicalEntity[] {
+  if (entities.length < 2) return entities;
   const merged = new Set<string>();
   const individual = new Map<CanonicalEntity, string>();
   for (const entity of entities) {
-    if (entity.family !== "event" || entity.kind !== "observation") continue;
-    const { dataOrigin, dayKey, externalRef } = entity.attributes;
-    if (typeof dayKey !== "string" || !dayKey) continue;
-    if (!isRecord(externalRef) || normalizeLowercaseString(externalRef.system) !== "junction") continue;
-    const resource = normalizeLowercaseString(externalRef.resourceType);
-    if (!resource || !APPLE_HEALTH_SPLIT_RESOURCES.has(resource)) continue;
-
-    const origin = isRecord(dataOrigin) ? dataOrigin : null;
-    const provider = normalizeWearableOriginSourceSlug(origin?.sourceProviderSlug);
-    if (provider && provider !== "apple-health-kit") continue;
-    const bucket = `${resource}/${dayKey}`;
-    if (normalizeWearableOriginSourceSlug(origin?.sourceType) === MERGED_WEARABLE_SOURCE_TYPE) {
-      merged.add(bucket);
-    } else {
-      individual.set(entity, bucket);
-    }
+    const stream = appleHealthStream(entity);
+    if (!stream) continue;
+    if (stream.merged) merged.add(stream.bucket);
+    else if (entity.family === "event") individual.set(entity, stream.bucket);
   }
-  if (!individual.size || !merged.size) return entities.slice();
-  return entities.filter(entity => {
-    const bucket = individual.get(entity);
-    return bucket === undefined || !merged.has(bucket);
-  });
+  if (!merged.size) return entities;
+  for (const [entity, bucket] of individual) {
+    if (!merged.has(bucket)) individual.delete(entity);
+  }
+  return individual.size ? entities.filter(entity => !individual.has(entity)) : entities;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

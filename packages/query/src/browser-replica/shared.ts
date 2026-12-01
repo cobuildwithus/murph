@@ -17,6 +17,7 @@ import type {
 } from "../overview.ts";
 import type { JournalView } from "../journal-view.ts";
 import type { VaultReadModel } from "../read-model.ts";
+import type { WearableDataset } from "../wearables/types.ts";
 import type { TimelineEntry } from "../timeline.ts";
 import type {
   MetricConfidence,
@@ -355,6 +356,8 @@ export type BrowserVaultLabsReplica = BrowserVaultCoreReplica & Pick<
 >;
 
 export interface CreateBrowserVaultReplicaInput {
+  /** Display-visible wearables derived before hidden combined observations leave the source view. */
+  wearableDataset?: WearableDataset;
   demographics?: MemoryDemographics;
   /** Resolved vault name; absent on older replicas or when unreadable. */
   displayName?: string;

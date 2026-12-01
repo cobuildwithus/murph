@@ -9,7 +9,11 @@ import { onTestFinished, test } from "vitest";
 
 import {
   createVaultReadModel,
+  extractMetricPointsFromCanonicalEntities,
   listMetricPoints,
+  lookupEntityById,
+  readVault,
+  resolveCanonicalEntityInFamily,
   readVaultRawTolerant,
   rebuildQueryProjection,
   summarizeWearableActivityRuntime,
@@ -20,6 +24,7 @@ import { readExperimentQuerySource } from "../src/experiment-query-source.ts";
 import { buildMetricProjection } from "../src/metrics/projection.ts";
 import { buildWearableSummaryProjectionFromDataset } from "../src/projection/wearable-summary-projector.ts";
 import { collectWearableDataset, dropJunctionTimeseriesTotalsBesideActivitySummary } from "../src/wearables/candidates.ts";
+import { excludeShadowedAppleHealthStreams } from "../src/wearables/observation.ts";
 import type { WearableMetricCandidate } from "../src/wearables/types.ts";
 
 // A source's steps timeseries also yields a day total: one device's samples
@@ -138,7 +143,7 @@ function observation(
     occurredAt: `${dayKey}T${time}Z`, recordedAt: `${dayKey}T${time}Z`,
     metric, value, unit, source: "device", timeZone: "UTC", title: "Activity reading",
     observationGrain: resource === "calories-active" ? "derived_fact" : "summary",
-    externalRef: { system: "junction", resourceType: `junction-${provider}-${resource}`, resourceId: id, facet: metric },
+    externalRef: { system: "junction", resourceType: `junction-${provider.replace(/_/gu, "-")}-${resource}`, resourceId: id, facet: metric },
     dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: provider, sourceType },
   };
 }
@@ -190,14 +195,16 @@ async function projections(root: string) {
   const dataset = collectWearableDataset(vault, {});
   const browser = await readBrowserVaultReplicaSource(root);
   const experiments = await readExperimentQuerySource(root);
+  const { metricRows, metricSelectionRows, metricGoalProgressRows, sourceHealthRows, assistantSummary } = await createBrowserVaultReplica({
+    ...browser, generatedAt: "2026-05-10T12:00:00Z", sourceBundleHash: "b".repeat(64),
+  });
   return {
-    entities: vault.entities, dataset, summaries: buildWearableSummaryProjectionFromDataset(dataset),
+    dataset, summaries: buildWearableSummaryProjectionFromDataset(dataset),
+    canonicalPoints: extractMetricPointsFromCanonicalEntities(vault.entities),
     metrics: buildMetricProjection(vault, { wearableDataset: dataset }),
     stored: await listMetricPoints(root, { limit: null }),
     experiments: experiments.listMetricPoints([{ limit: null }]),
-    replica: await createBrowserVaultReplica({
-      ...browser, generatedAt: "2026-05-10T12:00:00Z", sourceBundleHash: "b".repeat(64),
-    }),
+    replica: { metricRows, metricSelectionRows, metricGoalProgressRows, sourceHealthRows, assistantSummary },
   };
 }
 
@@ -249,8 +256,6 @@ test.each([6_271, 0, 1_037_251])("adding individual streams leaves the full proj
   base.push(observation("steps", "multiple_sources", 4_372, "2026-05-06", "09:32:00"),
     observation("distance", "phone", 11, "2026-05-06", "11:45:00"));
 
-  await ledger.write(additions);
-  const individuals = (await readVaultRawTolerant(ledger.root)).events;
   await ledger.write(base);
   const before = await projections(ledger.root);
   assert.equal(before.replica.metricGoalProgressRows.length, 1);
@@ -259,13 +264,42 @@ test.each([6_271, 0, 1_037_251])("adding individual streams leaves the full proj
     .map(point => [point.metricKey, point.value]).sort(), [
     ["active-calories", 87], ["basal-calories", 936], ["distance-km", 4], ["floors-climbed", 8], ["steps", 1_216],
   ]);
-  assert.deepEqual(before.entities.filter(entity => entity.kind === "observation").map(entity => entity.entityId).sort(),
-    base.map(row => row.id).sort());
-
-  const inMemory = createVaultReadModel({ vaultRoot: ledger.root, entities: [...individuals, ...before.entities] });
-  assert.deepEqual(inMemory.entities, before.entities);
   const middle = Math.floor(additions.length / 2);
   await ledger.write([...additions.slice(0, middle), ...base, ...additions.slice(middle).reverse()]);
   assert.deepEqual(await projections(ledger.root), before);
   assert.equal((await readFile(ledger.file, "utf8")).trimEnd().split("\n").length, base.length + additions.length);
+});
+
+test.each(["apple_health", "apple_healthkit", "apple-health-kit"])("%s derives steps from the combined stream and preserves exact-ID reads", async provider => {
+  const ledger = await eventLedger();
+  const merged = observation("steps", "multiple_sources", 5_872, date, "13:05:00", provider);
+  const watch = { ...observation("steps", "watch", 2_461, date, "18:22:00", provider), id: "evt_watch58", visibility: "display" };
+  await ledger.write([watch, merged]);
+  const [day] = await summarizeWearableActivityRuntime(ledger.root, { date });
+  assert.equal(day?.steps.selection.value, merged.value);
+  assert.equal(day?.steps.confidence.candidateCount, 1);
+  const raw = await readVaultRawTolerant(ledger.root);
+  assert.deepEqual(extractMetricPointsFromCanonicalEntities(raw.events).map(point => point.value), [merged.value]);
+  assert.equal(lookupEntityById(raw, watch.id)?.attributes.value, watch.value);
+  assert.equal(lookupEntityById(await readVault(ledger.root), watch.id)?.attributes.value, watch.value);
+  assert.equal((await resolveCanonicalEntityInFamily(ledger.root, "event", watch.id))?.attributes.value, watch.value);
+});
+
+test("a legacy combined steps sample shadows an individual observation across Apple Health aliases", async () => {
+  const ledger = await eventLedger();
+  const combined = observation("steps", "multiple_sources", 4_751, date, "09:31:00", "apple_health");
+  const device = observation("steps", "watch", 7_312, date, "19:22:00", "apple_healthkit");
+  await ledger.write([combined, device]);
+  const raw = await readVaultRawTolerant(ledger.root);
+  const [event, watch] = raw.events;
+  const { dayKey: _dayKey, ...attributes } = event.attributes;
+  const sample = { ...event, family: "sample" as const, kind: "sample", stream: "steps", attributes };
+  const vault = createVaultReadModel({ vaultRoot: ledger.root, entities: [watch, sample] });
+  const baseline = createVaultReadModel({ vaultRoot: ledger.root, entities: [sample] });
+  assert.deepEqual(collectWearableDataset(vault, {}), collectWearableDataset(baseline, {}));
+  assert.deepEqual(buildMetricProjection(vault), buildMetricProjection(baseline));
+  assert.deepEqual(buildMetricProjection(vault).metricPoints.map(point => point.value), [combined.value]);
+
+  const differentDays = [sample, { ...watch, attributes: { ...watch.attributes, dayKey: "2026-05-10" } }];
+  assert.equal(excludeShadowedAppleHealthStreams(differentDays), differentDays);
 });

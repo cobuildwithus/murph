@@ -116,7 +116,7 @@ export async function createBrowserVaultReplica(
     requestedMetrics,
     selectionPoints: selectionMetricPoints,
   });
-  const wearableDataset = collectWearableDataset(defaultProjectedVault, {});
+  const wearableDataset = input.wearableDataset ?? collectWearableDataset(input.vault, {}, isDefaultProjectedQueryEntity);
   const defaultWearableBundle = buildWearableSummaryBundleFromDataset(wearableDataset);
   const sourceHealthRows = summarizeWearableSourceHealthFromBundle(defaultWearableBundle, { limit: SOURCE_HEALTH_LIMIT })
     .map(projectSourceHealthRow);

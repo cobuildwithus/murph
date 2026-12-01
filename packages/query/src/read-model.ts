@@ -8,7 +8,6 @@ import {
 } from "./canonical-entities.ts";
 import { ALL_QUERY_ENTITY_FAMILIES } from "./entity-families.ts";
 import type { QueryRecordData } from "./query-record-data.ts";
-import { excludeShadowedAppleHealthStreams } from "./wearables/observation.ts";
 
 type VaultReadModelFamilyViews = {
   [K in VaultManyViewKey]: CanonicalEntity[];
@@ -220,7 +219,7 @@ function normalizeVaultFamilyViewEntities(
 export function createVaultReadModel(
   input: CreateVaultReadModelInput,
 ): VaultReadModel {
-  let entityState: CanonicalEntity[];
+  let entityState = input.entities.slice();
   let cachedViews: VaultReadModelDerivedViews | null = null;
 
   const readViews = (): VaultReadModelDerivedViews => {
@@ -232,11 +231,9 @@ export function createVaultReadModel(
   };
 
   const updateEntities = (nextEntities: readonly CanonicalEntity[]): void => {
-    entityState = excludeShadowedAppleHealthStreams(nextEntities);
+    entityState = nextEntities.slice();
     cachedViews = null;
   };
-
-  updateEntities(input.entities);
 
   const updateEntityFamily = (
     family: CanonicalEntityFamily,
