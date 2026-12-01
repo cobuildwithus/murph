@@ -416,6 +416,23 @@ export async function startHostedContainerEntrypoint(input: {
   let heavyRuntimeHydrationPromise: Promise<HostedContainerHeavyRuntime> | null = null;
   let heavyRuntimeHydrationCompletedAtEpochMs: number | null = null;
   let heavyRuntimeHydrationStatus: "failed" | "pending" | "ready" = "pending";
+  let codexBinaryWarmupStarted = false;
+  const maybeStartCodexBinaryWarmup = (
+    request: Pick<HostedExecutionRunnerJobInput["request"], "assistantExecutionBlocked" | "processingMode">,
+    heavyRuntimeHydration: Promise<HostedContainerHeavyRuntime>,
+  ): void => {
+    if (codexBinaryWarmupStarted || !shouldWarmHostedContainerCodexBinary(request)) {
+      return;
+    }
+    codexBinaryWarmupStarted = true;
+    void heavyRuntimeHydration
+      .then(async (heavyRuntime) => {
+        await heavyRuntime.warmCodexBinary?.({
+          signal: containerShutdownController.signal,
+        });
+      })
+      .catch(() => undefined);
+  };
   let codexShellPreflightCompletedAtEpochMs: number | null = null;
   let codexShellPreflightStatus: "failed" | "pending" | "ready" | "running" = "pending";
   const hydrateHeavyRuntime = (): Promise<HostedContainerHeavyRuntime> => {
@@ -939,6 +956,9 @@ export async function startHostedContainerEntrypoint(input: {
         signal: invocationAbort.signal,
       });
       const heavyRuntimeHydration = hydrateHeavyRuntime();
+      // One throwaway Codex start pays the binary's first-launch reads while the
+      // workspace restores, only when this invocation can actually run Codex.
+      maybeStartCodexBinaryWarmup(job.request, heavyRuntimeHydration);
       const preparedWorkspaceRestore = await workspaceRestorePreparation;
       const heavyRuntime = await raceHostedContainerInvocationAbort(
         heavyRuntimeHydration,
@@ -1173,16 +1193,10 @@ export async function startHostedContainerEntrypoint(input: {
       // races server startup still observes the cold nodeStartupMs. Heavy runtime
       // hydration starts only after this measurement and never changes readiness.
       pendingColdNodeStartupMs = Date.now() - HOSTED_CONTAINER_PROCESS_START_MS;
-      // After hydration, one throwaway Codex start pays the binary's
-      // first-launch reads while the workspace restores. Hydration failure
-      // stays owned by hydrateHeavyRuntime's poison handler.
-      void hydrateHeavyRuntime()
-        .then(async (heavyRuntime) => {
-          await heavyRuntime.warmCodexBinary?.({
-            signal: containerShutdownController.signal,
-          });
-        })
-        .catch(() => undefined);
+      // Start heavy-runtime hydration eagerly; failure stays owned by
+      // hydrateHeavyRuntime's poison handler. Codex binary warmup waits for a
+      // Codex-capable invocation so background-only boots skip the extra spawn.
+      void hydrateHeavyRuntime().catch(() => undefined);
       hostedContainerFatalRuntimeDrain = fatalRuntimeDrainOwner;
       resolve();
     });
@@ -1302,6 +1316,21 @@ function installHostedContainerProcessFatalHandlers(): void {
   process.on("unhandledRejection", handleFatalProcessError("unhandled_rejection"));
 }
 
+export const HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV = "HOSTED_CONTAINER_CPU_PROFILER_ENABLED";
+
+export function isHostedContainerCpuProfilerEnabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env[HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]?.trim() === "1";
+}
+
+export function shouldWarmHostedContainerCodexBinary(
+  request: Pick<HostedExecutionRunnerJobInput["request"], "assistantExecutionBlocked" | "processingMode">,
+): boolean {
+  return (request.processingMode ?? "default") === "default"
+    && request.assistantExecutionBlocked !== true;
+}
+
 async function startHostedContainerEntrypointCli(): Promise<void> {
   installHostedContainerProcessFatalHandlers();
   const port = Number.parseInt(process.env.PORT ?? "8080", 10) || 8080;
@@ -1318,21 +1347,24 @@ async function startHostedContainerEntrypointCli(): Promise<void> {
     processApi: defaultHostedContainerProcessApi,
   });
 
-  // Keep V8 profiling outside the static boot closure.
-  const stopCpuProfiler = await import("./container-cpu-profiler.ts")
-    .then(({ startHostedContainerCpuProfiler }) => startHostedContainerCpuProfiler({
-      emit: emitHostedExecutionStructuredLog,
-    }))
-    .catch(() => {
-      emitHostedExecutionStructuredLog({
-        component: "container",
-        details: { lifecycleStage: "entrypoint-cpu-profiler-unavailable" },
-        message: "Hosted container CPU profiler unavailable.",
-        phase: "wake.running",
-        userId: null,
-      });
-      return () => {};
-    });
+  // Keep V8 profiling outside the static boot closure and opt-in so ordinary
+  // production runs do not pay continuous V8 inspector sampling overhead.
+  const stopCpuProfiler = isHostedContainerCpuProfilerEnabled(process.env)
+    ? await import("./container-cpu-profiler.ts")
+        .then(({ startHostedContainerCpuProfiler }) => startHostedContainerCpuProfiler({
+          emit: emitHostedExecutionStructuredLog,
+        }))
+        .catch(() => {
+          emitHostedExecutionStructuredLog({
+            component: "container",
+            details: { lifecycleStage: "entrypoint-cpu-profiler-unavailable" },
+            message: "Hosted container CPU profiler unavailable.",
+            phase: "wake.running",
+            userId: null,
+          });
+          return () => {};
+        })
+    : () => {};
   try {
     const server = await startHostedContainerEntrypoint({ port });
     server.once("close", () => {

@@ -112,6 +112,9 @@ vi.mock("../src/container-runtime-completion.js", () => ({
 import {
   classifyRunnerJobError,
   createRequestAbortController,
+  HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV,
+  isHostedContainerCpuProfilerEnabled,
+  shouldWarmHostedContainerCodexBinary,
   startHostedContainerEntrypoint,
 } from "../src/container-entrypoint.js";
 import {
@@ -449,7 +452,7 @@ describe("startHostedContainerEntrypoint", () => {
     });
   });
 
-  it("warms the Codex binary once after hydration without holding up work", async () => {
+  it("warms the Codex binary once on the first Codex-capable invocation without holding up work", async () => {
     const warmCodexBinary = vi.fn(
       (_input: { signal: AbortSignal }) => new Promise<void>(() => {}),
     );
@@ -474,21 +477,66 @@ describe("startHostedContainerEntrypoint", () => {
     }
 
     await vi.waitFor(() => {
+      expect(loadHeavyRuntime).toHaveBeenCalledTimes(1);
+    });
+    // Boot hydration alone does not spawn a throwaway Codex process.
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    // Non-Codex modes and AI-blocked runs do not trigger Codex binary warmup.
+    for (const [attemptId, requestPatch] of [
+      ["attempt_system_mailbox", { processingMode: "system_mailbox" }],
+      ["attempt_retention", { processingMode: "inbox_media_retention" }],
+      ["attempt_ai_blocked", { assistantExecutionBlocked: true }],
+    ] as const) {
+      const body = buildWorkspaceJobBody({ attemptId });
+      Object.assign(body.job.request, requestPatch);
+      const response = await sendHostedContainerJsonRequest({
+        body: JSON.stringify(body),
+        path: "/internal/workspace-invocation",
+        port: address.port,
+      });
+      expect(response.status).toBe(200);
+      expect(warmCodexBinary).not.toHaveBeenCalled();
+    }
+
+    // First Codex-capable (default) invocation warms once without blocking work.
+    const firstDefault = await sendHostedContainerJsonRequest({
+      body: JSON.stringify(buildWorkspaceJobBody({ attemptId: "attempt_default_1" })),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+    expect(firstDefault.status).toBe(200);
+    await vi.waitFor(() => {
       expect(warmCodexBinary).toHaveBeenCalledTimes(1);
     });
     // The container shutdown signal: still live while the runner serves work.
     expect(warmCodexBinary.mock.calls[0]![0].signal.aborted).toBe(false);
 
-    // The warmup never settles here; invocations still run normally.
-    const invocation = await sendHostedContainerJsonRequest({
-      body: JSON.stringify(buildWorkspaceJobBody()),
+    // Subsequent default invocations do not repeat the warmup.
+    const secondDefault = await sendHostedContainerJsonRequest({
+      body: JSON.stringify(buildWorkspaceJobBody({ attemptId: "attempt_default_2" })),
       path: "/internal/workspace-invocation",
       port: address.port,
     });
-    expect(invocation.status).toBe(200);
-    expect(mocks.runHostedWorkspaceInvocation).toHaveBeenCalledTimes(1);
+    expect(secondDefault.status).toBe(200);
+    expect(mocks.runHostedWorkspaceInvocation).toHaveBeenCalledTimes(5);
     expect(warmCodexBinary).toHaveBeenCalledTimes(1);
     expect(loadHeavyRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the V8 CPU profiler opt-in and gates Codex warmup to unblocked default runs", () => {
+    expect(isHostedContainerCpuProfilerEnabled({})).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "" })).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "0" })).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "true" })).toBe(false);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "1" })).toBe(true);
+    expect(isHostedContainerCpuProfilerEnabled({ [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: " 1 " })).toBe(true);
+
+    expect(shouldWarmHostedContainerCodexBinary({})).toBe(true);
+    expect(shouldWarmHostedContainerCodexBinary({ processingMode: "default" })).toBe(true);
+    expect(shouldWarmHostedContainerCodexBinary({ processingMode: "system_mailbox" })).toBe(false);
+    expect(shouldWarmHostedContainerCodexBinary({ processingMode: "inbox_media_retention" })).toBe(false);
+    expect(shouldWarmHostedContainerCodexBinary({ assistantExecutionBlocked: true, processingMode: "default" })).toBe(false);
   });
 
   it("starts workspace restore preparation while one heavy hydration remains pending", async () => {

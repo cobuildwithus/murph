@@ -1705,7 +1705,9 @@ exec "\${MURPH_TEST_REAL_ZSTD:?}" "$@"
         zstdArgumentsMarkerPath,
         "utf8",
       )).trim().split("\n");
-      expect(compressArguments?.split(" ")).toContain("-9");
+      expect(compressArguments?.split(" ")).toContain("-3");
+      expect(compressArguments?.split(" ")).toContain("--long=27");
+      expect(compressArguments?.split(" ")).not.toContain("-9");
       expect(compressArguments?.split(" ")).not.toContain("-1");
       expect(decompressArguments?.split(" ")).toContain("-d");
     } finally {

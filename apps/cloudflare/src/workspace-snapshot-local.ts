@@ -37,9 +37,10 @@ import {
 
 const HOSTED_WORKSPACE_SNAPSHOT_AUTH_TAG_BYTES = 16;
 const HOSTED_WORKSPACE_SNAPSHOT_ZSTD_ARGS = [
-  "-9",
-  // Reuse distant cache/ledger content within the existing decoder's 128 MiB
-  // window limit. This changes compression only, not the archive or ref format.
+  // Level 3 balances checkpoint CPU/wall-time against transfer size while
+  // `--long=27` still deduplicates distant cache/ledger content within the
+  // existing decoder's 128 MiB window limit (no archive or ref format change).
+  "-3",
   "--long=27",
   "--no-progress",
   "-T2",
