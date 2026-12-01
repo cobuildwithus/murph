@@ -126,12 +126,18 @@ Warm containers keep their existing media HTTP protocol unchanged.
 Fresh `claim` commands may also request optional read-only start inputs
 (`includeWorkspace` and `includeRuntimeCryptoContext` on crypto cache miss) when
 sufficient Worker callback budget remains. After the claim transaction commits,
-Web runs the merged workspace/member read and runtime crypto context read in
+Web runs the merged workspace/member read (opting into invocation-scoped
+`customConnections` mount identity only for fresh committed `claim` responses,
+while ordinary unfenced `/api/internal/hosted-workspace` reads omit it, plus
+active family-sponsorship billing fields for in-memory usage-gate projection)
+and runtime crypto context read in
 parallel outside the transaction under a bounded timeout and response-size guard,
 omitting either optional extension on timeout, error, or size cap so a committed
 claim is never delayed or dropped. The Worker honors bundled start inputs only
 from its own fresh canonical `claim` response (never from a caller-supplied
-admission snapshot), parses `workspaceRead` and verifies `runtimeCryptoContext`
+admission snapshot), parses `workspaceRead` (forwarding any preloaded
+`customConnections` onto the container invocation job with fallback to
+`/api/internal/custom-connections/manifest`) and verifies `runtimeCryptoContext`
 at the consumer with fallback to `/api/internal/hosted-workspace` and
 `/api/internal/hosted-runtime/crypto-context`, and starts target-independent R2
 secrets and snapshot-restore preparation immediately so they overlap with standby

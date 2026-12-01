@@ -154,6 +154,29 @@ describe("wake-local manifest", () => {
   it.each([{ connections: [{ ...entry, generation: 0 }] }, { connections: [entry, entry] }, { connections: [{ ...entry, slug: "unsafe.name" }] }])("mounts nothing for a malformed manifest", async body => {
     expect(await port(async () => Response.json(body)).readManifest()).toEqual([]);
   });
+  it("uses preloaded manifests without calling Web, including empty manifests", async () => {
+    const fetch = vi.fn();
+    const second = { id: "cc_alpha", slug: "alpha", generation: 1, catalog: "b".repeat(43) };
+    const populated = createHostedWebCustomConnectionsPort({
+      boundUserId: "member-test",
+      fetchImpl: fetch,
+      preloadedManifest: [entry, second],
+      timeoutMs: 1000,
+      transport: { mode: "proxy" },
+    });
+    expect(await populated.readManifest()).toEqual([second, entry]);
+
+    const empty = createHostedWebCustomConnectionsPort({
+      boundUserId: "member-test",
+      fetchImpl: fetch,
+      preloadedManifest: [],
+      timeoutMs: 1000,
+      transport: { mode: "proxy" },
+    });
+    expect(await empty.readManifest()).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("mounts nothing, rather than failing the reply, when Web errors or is slow", async () => {
     expect(await port(async () => new Response("unavailable", { status: 503 })).readManifest()).toEqual([]);
     expect(await port(async () => { throw new TypeError("network"); }).readManifest()).toEqual([]);

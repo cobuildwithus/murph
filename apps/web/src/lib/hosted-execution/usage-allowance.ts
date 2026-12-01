@@ -333,6 +333,7 @@ type HostedAiUsageAllowancePricingDecision =
   };
 
 async function resolveHostedAiUsageAllowanceBillingRefForMember(input: {
+  accountGroupMemberships?: HostedAiUsageFamilyMembershipState[];
   billingRef: HostedAiUsageAllowanceBillingRef | null;
   billingStatus: HostedBillingStatus;
   memberId: string;
@@ -357,10 +358,15 @@ async function resolveHostedAiUsageAllowanceBillingRefForMember(input: {
     return { billingRef: input.billingRef, personalAccessActive: true, creditOnly: false };
   }
 
-  const familyBillingRef = await readHostedFamilySponsoredBillingRefForMember({
-    memberId: input.memberId,
-    tx: input.tx,
-  });
+  const preloadedFamilyBillingRef = resolvePreloadedHostedFamilySponsoredBillingRef(
+    input.accountGroupMemberships,
+  );
+  const familyBillingRef = preloadedFamilyBillingRef.resolved
+    ? preloadedFamilyBillingRef.billingRef
+    : await readHostedFamilySponsoredBillingRefForMember({
+        memberId: input.memberId,
+        tx: input.tx,
+      });
   if (familyBillingRef) {
     return { billingRef: familyBillingRef, personalAccessActive: true, creditOnly: false };
   }
@@ -385,41 +391,45 @@ export async function hasHostedFamilySponsoredPlan(input: {
   })) !== null;
 }
 
-async function readHostedFamilySponsoredBillingRefForMember(input: {
-  memberId: string;
-  tx: Prisma.TransactionClient;
-}): Promise<HostedAiUsageAllowanceBillingRef | null> {
-  const familyAccess = await input.tx.hostedAccountGroupMembership.findFirst({
-    relationLoadStrategy: "join",
-    orderBy: { createdAt: "asc" },
-    where: {
-      memberId: input.memberId,
-      status: "active",
-      group: { billingStatus: HostedBillingStatus.active, suspendedAt: null },
-    },
-    select: {
-      planCode: true,
-      usagePlanTransitionAt: true,
-      usagePlanTransitionFromCode: true,
-      usagePlanTransitionKind: true,
-      usagePlanTransitionToCode: true,
-      group: {
-        select: {
-          billingRef: {
-            select: {
-              currentBillingPlanCode: true,
-              currentBillingPhase: true,
-              currentPeriodEnd: true,
-              currentPeriodStart: true,
-            },
+const hostedAiUsageFamilyMembershipSelect =
+  Prisma.validator<Prisma.HostedAccountGroupMembershipSelect>()({
+    planCode: true,
+    status: true,
+    usagePlanTransitionAt: true,
+    usagePlanTransitionFromCode: true,
+    usagePlanTransitionKind: true,
+    usagePlanTransitionToCode: true,
+    group: {
+      select: {
+        billingRef: {
+          select: {
+            currentBillingPlanCode: true,
+            currentBillingPhase: true,
+            currentPeriodEnd: true,
+            currentPeriodStart: true,
           },
         },
+        billingStatus: true,
+        suspendedAt: true,
       },
     },
   });
-  if (!familyAccess) {
-    return null;
-  }
+
+type HostedAiUsageFamilyMembershipState = Prisma.HostedAccountGroupMembershipGetPayload<{
+  select: typeof hostedAiUsageFamilyMembershipSelect;
+}>;
+
+function projectHostedFamilySponsoredBillingRef(
+  familyAccess: Pick<
+    HostedAiUsageFamilyMembershipState,
+    | "group"
+    | "planCode"
+    | "usagePlanTransitionAt"
+    | "usagePlanTransitionFromCode"
+    | "usagePlanTransitionKind"
+    | "usagePlanTransitionToCode"
+  >,
+): HostedAiUsageAllowanceBillingRef | null {
   const planCode = parseHostedFamilyPlanCode(familyAccess.planCode);
   if (!planCode) {
     return null;
@@ -452,6 +462,47 @@ async function readHostedFamilySponsoredBillingRefForMember(input: {
     usageLimitUsdMicrosOverride:
       getHostedFamilyAiUsageMonthlyAllowanceForPlan(planCode),
   };
+}
+
+function resolvePreloadedHostedFamilySponsoredBillingRef(
+  memberships: readonly HostedAiUsageFamilyMembershipState[] | undefined,
+): { billingRef: HostedAiUsageAllowanceBillingRef | null; resolved: boolean } {
+  if (!Array.isArray(memberships)) {
+    return { billingRef: null, resolved: false };
+  }
+  const firstSponsored = memberships.find(
+    (membership) =>
+      membership.status === "active"
+      && membership.group.billingStatus === HostedBillingStatus.active
+      && membership.group.suspendedAt === null,
+  );
+  if (!firstSponsored) {
+    return { billingRef: null, resolved: true };
+  }
+  if (!("billingRef" in firstSponsored.group)) {
+    return { billingRef: null, resolved: false };
+  }
+  return {
+    billingRef: projectHostedFamilySponsoredBillingRef(firstSponsored),
+    resolved: true,
+  };
+}
+
+async function readHostedFamilySponsoredBillingRefForMember(input: {
+  memberId: string;
+  tx: Prisma.TransactionClient;
+}): Promise<HostedAiUsageAllowanceBillingRef | null> {
+  const familyAccess = await input.tx.hostedAccountGroupMembership.findFirst({
+    relationLoadStrategy: "join",
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    where: {
+      memberId: input.memberId,
+      status: "active",
+      group: { billingStatus: HostedBillingStatus.active, suspendedAt: null },
+    },
+    select: hostedAiUsageFamilyMembershipSelect,
+  });
+  return familyAccess ? projectHostedFamilySponsoredBillingRef(familyAccess) : null;
 }
 
 function isHostedAiUsagePaidBillingRef(
@@ -1642,6 +1693,13 @@ async function resolveHostedAiUsageGateWithPolicy(input: {
 }
 
 export const hostedAiUsageMemberSelect = Prisma.validator<Prisma.HostedMemberSelect>()({
+  accountGroupMemberships: {
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: hostedAiUsageFamilyMembershipSelect,
+    where: {
+      status: "active",
+    },
+  },
   billingRef: {
     select: {
       currentBillingPhase: true,
@@ -1670,9 +1728,14 @@ export const hostedAiUsageMemberSelect = Prisma.validator<Prisma.HostedMemberSel
   usageCreditLedgerVersion: true,
 });
 
-export type HostedAiUsageMemberState = Prisma.HostedMemberGetPayload<{
-  select: typeof hostedAiUsageMemberSelect;
-}>;
+export type HostedAiUsageMemberState = Omit<
+  Prisma.HostedMemberGetPayload<{
+    select: typeof hostedAiUsageMemberSelect;
+  }>,
+  "accountGroupMemberships"
+> & {
+  accountGroupMemberships?: HostedAiUsageFamilyMembershipState[];
+};
 
 export async function readHostedAiUsageGate(input: Parameters<typeof readHostedAiUsageGateForMember>[0]): Promise<HostedAiUsageGateDecisionWithSource> {
   return readHostedAiUsageGateForMember(input);
@@ -1719,6 +1782,7 @@ async function readHostedAiUsageGateForMember(input: {
   const usageCreditProjection = normalizeHostedAiUsageCreditProjection(memberState);
 
   const allowanceAccess = await resolveHostedAiUsageAllowanceBillingRefForMember({
+    accountGroupMemberships: memberState.accountGroupMemberships,
     billingRef: memberState.billingRef,
     billingStatus: memberState.billingStatus,
     memberId: input.memberId,
