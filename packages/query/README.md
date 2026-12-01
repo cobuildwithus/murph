@@ -194,9 +194,10 @@ the existing projection owner; canonical records are unchanged.
 ### Daily steps
 
 For Junction steps, distance and floors climbed, each source's activity summary
-takes precedence over its timeseries for the day. When the source has no summary
-for that metric, its merged timeseries (`multiple_sources`) takes precedence
-over its individual device streams.
+takes precedence over its timeseries for the day. When a source sends both merged
+(`multiple_sources`) and device readings, keep the highest eligible value for
+that metric and period, preferring the merged reading on a tie. The period is a
+day for steps, distance, floors and basal energy, and a UTC hour for active energy.
 
 A worn device's own daily total (source type `watch` or `ring`) is the day's
 steps when it is at least half of the merged health-store total. Below half,

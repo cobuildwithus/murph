@@ -18,6 +18,32 @@ const WORN_SOURCE_TYPES: ReadonlySet<string> = new Set(["ring", "watch"]);
 const MERGED_SOURCE_TYPES: ReadonlySet<string> = new Set([MERGED_WEARABLE_SOURCE_TYPE]);
 const MINIMUM_WORN_SHARE_OF_MERGED_STEPS = 0.5;
 
+export function isEligibleStepTotal(value: number): boolean {
+  return value > 0 && value <= 1_000_000;
+}
+
+/**
+ * When a source has a merged stream in a bucket, keep the highest eligible total. Merged wins ties.
+ * A bucket with no eligible total is left as it is.
+ */
+export function supersededJunctionTotals<T extends { bucket: string; sourceType?: string | null; value: number | null }>(
+  totals: readonly T[],
+  activitySummaryBuckets?: ReadonlySet<string>,
+): T[] {
+  const mergedBuckets = new Set<string>();
+  const winners = new Map<string, T>();
+  for (const total of totals) {
+    const merged = normalizeWearableOriginSourceSlug(total.sourceType) === MERGED_WEARABLE_SOURCE_TYPE;
+    if (merged) mergedBuckets.add(total.bucket);
+    const highest = winners.get(total.bucket)?.value ?? -Infinity;
+    if (total.value !== null && (total.value > highest || (total.value === highest && merged))) {
+      winners.set(total.bucket, total);
+    }
+  }
+  return totals.filter(total => activitySummaryBuckets?.has(total.bucket)
+    || (mergedBuckets.has(total.bucket) && winners.has(total.bucket) && winners.get(total.bucket) !== total));
+}
+
 export function scoreMetricPolicy(
   metric: WearableMetricKey,
   candidate: WearableMetricCandidate,
@@ -25,7 +51,7 @@ export function scoreMetricPolicy(
 ): number {
   if (metric === "steps") {
     // Keep every source as evidence, but only let plausible counts compete for the day.
-    const eligible = candidates.filter(point => point.value > 0 && point.value <= 1_000_000);
+    const eligible = candidates.filter(point => isEligibleStepTotal(point.value));
     const dailyTotals = selectDailyStepsTotals(eligible) ?? eligible;
     return dailyTotals.length === 0 || dailyTotals.some((total) => total.candidateId === candidate.candidateId)
       ? 0

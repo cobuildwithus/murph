@@ -22,9 +22,8 @@ import {
   dedupeExactMetricCandidates,
   dedupeSleepWindowCandidates,
 } from "./dedupe.ts";
-import { isPartialCountOfFinishedDay, resolveLocalDayEndMs } from "./metric-policies.ts";
+import { isEligibleStepTotal, isPartialCountOfFinishedDay, resolveLocalDayEndMs, supersededJunctionTotals } from "./metric-policies.ts";
 import {
-  MERGED_WEARABLE_SOURCE_TYPE,
   inferJunctionWearableDataOriginFromExternalRef,
   normalizeWearableOriginSourceSlug,
   resolveWearablePublicSourceProvider,
@@ -315,59 +314,43 @@ const JUNCTION_ACTIVITY_TIMESERIES_SUPPRESSION_KEYS = new Map<string, string>([
   ["floorsClimbed", "floors-climbed"],
 ]);
 
-/** Within one source, prefer its activity summary, then its merged stream, then its device streams. */
 export function suppressPartialJunctionActivityTotals(
   candidates: readonly WearableMetricCandidate[],
 ): {
   candidates: WearableMetricCandidate[];
   suppressionEvidence: WearableMetricSuppressionEvidence[];
 } {
-  // Junction names a record's resource type `junction-<source>-<resource>`.
-  const describe = (candidate: WearableMetricCandidate) => {
+  const summarized = new Set<string>();
+  const totals = [];
+  for (const candidate of candidates) {
     const metricKey = JUNCTION_ACTIVITY_TIMESERIES_SUPPRESSION_KEYS.get(candidate.metric);
     if (!metricKey || candidate.sourceFamily !== "event" || candidate.externalRef?.system !== "junction") {
-      return null;
+      continue;
     }
     const source = normalizeWearableOriginSourceSlug(candidate.dataOrigin?.sourceProviderSlug);
     const resourceType = normalizeLowercaseString(candidate.externalRef.resourceType);
     if (!source || !resourceType?.startsWith(`junction-${source}-`)) {
-      return null;
+      continue;
     }
     const resource = resourceType.slice(`junction-${source}-`.length);
-    if (resource !== "activity" && !JUNCTION_ACTIVITY_TIMESERIES_RESOURCES.has(resource)) {
-      return null;
+    const bucket = `${source}|${candidate.date}|${metricKey}`;
+    if (resource === "activity") {
+      summarized.add(bucket);
+    } else if (JUNCTION_ACTIVITY_TIMESERIES_RESOURCES.has(resource)) {
+      totals.push({
+        bucket, candidate, metricKey, sourceType: candidate.dataOrigin?.sourceType,
+        value: metricKey === "steps" && !isEligibleStepTotal(candidate.value) ? null : candidate.value,
+      });
     }
-    return {
-      key: `${source}|${candidate.date}|${candidate.metric}`,
-      metricKey,
-      summary: resource === "activity",
-      merged: normalizeWearableOriginSourceSlug(candidate.dataOrigin?.sourceType) === MERGED_WEARABLE_SOURCE_TYPE,
-    };
+  }
+  const suppressed = supersededJunctionTotals(totals, summarized);
+  const dropped = new Set(suppressed.map(total => total.candidate));
+  return {
+    candidates: candidates.filter(candidate => !dropped.has(candidate)),
+    suppressionEvidence: suppressed.map(({ candidate, metricKey }) => ({
+      date: candidate.date, metricKey, recordIds: candidate.recordIds,
+    })),
   };
-  const summarized = new Set<string>();
-  const merged = new Set<string>();
-  for (const candidate of candidates) {
-    const described = describe(candidate);
-    if (described?.summary) {
-      summarized.add(described.key);
-    } else if (described?.merged) {
-      merged.add(described.key);
-    }
-  }
-  const kept: WearableMetricCandidate[] = [];
-  const suppressionEvidence: WearableMetricSuppressionEvidence[] = [];
-  for (const candidate of candidates) {
-    const described = describe(candidate);
-    if (
-      described && !described.summary
-      && (summarized.has(described.key) || (!described.merged && merged.has(described.key)))
-    ) {
-      suppressionEvidence.push({ date: candidate.date, metricKey: described.metricKey, recordIds: candidate.recordIds });
-    } else {
-      kept.push(candidate);
-    }
-  }
-  return { candidates: kept, suppressionEvidence };
 }
 
 function sanitizeWearableMetricCandidates(

@@ -6,8 +6,8 @@
     "kind": "improvement",
     "priority": 2,
     "title": "Apple Health daily totals",
-    "summary": "Your Apple Health step count in Murph now reflects Apple Health’s combined total, even when your iPhone or Apple Watch syncs its share later.",
-    "details": "The same rule applies to distance and floors climbed. On days when Apple Health sends only a device reading, Murph can still use it.",
+    "summary": "On days without an Apple Health activity summary, Murph compares the combined step count with the counts from your devices and keeps the highest valid one.",
+    "details": "Your iPhone or Apple Watch can fill in steps the combined count missed. A smaller reading that syncs later can’t lower that total. The same rule applies to distance and floors climbed.",
     "relevanceTags": ["wearables", "progress"],
     "sourcePullRequests": []
   }

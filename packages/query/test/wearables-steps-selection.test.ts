@@ -57,6 +57,14 @@ test.each(["watch", "phone", "multiple_sources"])("merged steps win when %s sync
   assert.equal(selected(...suppressPartialJunctionActivityTotals(candidates).candidates), 5_984);
 });
 
+test("a merged stream with no valid count leaves the day's streams as they were", () => {
+  const zeroDay = [steps("apple-health-kit", "multiple_sources", 0, { stream: "steps" })];
+  assert.deepEqual(suppressPartialJunctionActivityTotals(zeroDay), { candidates: zeroDay, suppressionEvidence: [] });
+
+  const bothZero = [...zeroDay, steps("apple-health-kit", "watch", 0, { stream: "steps" })];
+  assert.deepEqual(suppressPartialJunctionActivityTotals(bothZero), { candidates: bothZero, suppressionEvidence: [] });
+});
+
 test("Apple device streams leave the half rule for worn activity summaries intact", () => {
   for (const [worn, expected] of [[2_992, 2_992], [2_991, 5_984]]) {
     const { candidates } = suppressPartialJunctionActivityTotals([

@@ -18,8 +18,8 @@ import {
   type WearableSummaryBundle,
 } from "../wearables.ts";
 import { collectWearableDataset } from "../wearables/candidates.ts";
+import { supersededJunctionTotals } from "../wearables/metric-policies.ts";
 import {
-  MERGED_WEARABLE_SOURCE_TYPE,
   isAppleWatchWearableSource,
   normalizeWearableOriginSourceSlug,
   resolveWearablePublicSourceProvider,
@@ -87,7 +87,7 @@ export function buildMetricProjection(
       applyJunctionPreciseBodyObservationPrecedence(
         applyWearableMetricSuppression(metricPoints, [
           ...wearableMetricEvidence.suppressionEvidence,
-          ...appleHealthEnergySuppressionEvidence(metricPoints),
+          ...junctionEnergySuppressionEvidence(metricPoints),
         ]),
       )),
     wearableMetricRows,
@@ -463,27 +463,31 @@ function readPlainString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-const APPLE_HEALTH_ENERGY_TIMESERIES = new Map([
-  ["active-calories", "junction-apple-health-kit-calories-active"],
-  ["basal-calories", "junction-apple-health-kit-calories-basal"],
+const JUNCTION_ENERGY_RESOURCES = new Map([
+  ["active-calories", "calories-active"],
+  ["basal-calories", "calories-basal"],
 ]);
 
-function appleHealthEnergySuppressionEvidence(points: readonly MetricPoint[]): WearableMetricSuppressionEvidence[] {
-  const mergedDays = new Set<string>();
-  const devices: WearableMetricSuppressionEvidence[] = [];
+function junctionEnergySuppressionEvidence(points: readonly MetricPoint[]): WearableMetricSuppressionEvidence[] {
+  const totals = [];
   for (const point of points) {
-    const resource = APPLE_HEALTH_ENERGY_TIMESERIES.get(point.metricKey);
+    const resource = JUNCTION_ENERGY_RESOURCES.get(point.metricKey);
     if (!resource || point.source.family !== "event" || point.source.kind !== "observation") continue;
     const ref = readPlainRecord(point.provenance.externalRef);
-    if (ref?.system !== "junction" || ref.resourceType !== resource) continue;
+    const origin = readPlainRecord(point.provenance.dataOrigin);
+    const source = normalizeWearableOriginSourceSlug(readPlainString(origin?.sourceProviderSlug));
+    if (!source || ref?.system !== "junction" || ref.resourceType !== `junction-${source}-${resource}`) continue;
 
-    if (normalizeWearableOriginSourceSlug(point.context.measurementMethodKey) === MERGED_WEARABLE_SOURCE_TYPE) {
-      mergedDays.add(metricPointDayKey(point));
-    } else {
-      devices.push({ date: point.effectiveDate, metricKey: point.metricKey, recordIds: [point.source.recordId] });
-    }
+    // The importer dates each active-energy hour by its last sample.
+    const period = resource === "calories-active" ? Math.floor(Date.parse(point.observedAt) / 3_600_000) : point.effectiveDate;
+    totals.push({
+      bucket: `${source}|${point.metricKey}|${period}`, point,
+      sourceType: point.context.measurementMethodKey, value: point.canonicalValue,
+    });
   }
-  return devices.filter(({ date, metricKey }) => mergedDays.has(metricDayKey(metricKey, date)));
+  return supersededJunctionTotals(totals).map(({ point }) => ({
+    date: point.effectiveDate, metricKey: point.metricKey, recordIds: [point.source.recordId],
+  }));
 }
 
 function applyWearableMetricSuppression(
