@@ -5,6 +5,7 @@ import * as z from "@murphai/contracts/zod-runtime";
 import productionSet from "../../../public/.well-known/epic/production.jwks.json";
 import sandboxSet from "../../../public/.well-known/epic/sandbox.jwks.json";
 import { epicAssertionSigner, type EpicClientAuth } from "./epic-client-auth";
+import legacyAppBases from "./epic-legacy-app-bases.v1.json";
 import { clinicalRecordsError } from "./errors";
 import { EPIC_AUTOMATIC_RESOURCE_TYPES, isEpicAutomaticQuery } from "./epic-policy";
 import type { ClinicalProviderDirectoryEntry, EpicProviderDirectoryEntry } from "./provider-directory";
@@ -43,6 +44,9 @@ function readRegistrations(provider: RegistrationOwner) {
   return { production, prefix, activeId, asymmetricId, publicId, approvedId, approved, basic };
 }
 
+/** Production portals that still reject the asymmetric registration keep the public one for native starts. */
+const legacyAppOnly = new Set<string>(legacyAppBases.bases);
+
 function activeRegistration(ids: ReturnType<typeof readRegistrations>, fhirBaseUrl?: string) {
   if (ids.approved) return ids.approvedId;
   if (!ids.activeId || ids.activeId.length > 512) throw configurationError();
@@ -51,11 +55,7 @@ function activeRegistration(ids: ReturnType<typeof readRegistrations>, fhirBaseU
     throw configurationError(undefined, "The active Epic client ID must match the pinned public or asymmetric client ID.");
   }
   if (ids.basic) return ids.basic.clientId;
-  const verifiedBases = process.env.EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES;
-  if (ids.production && fhirBaseUrl && verifiedBases) {
-    const hash = createHash("sha256").update(fhirBaseUrl).digest("base64url");
-    if (verifiedBases.split(",").includes(hash)) return ids.asymmetricId;
-  }
+  if (ids.production && fhirBaseUrl && ids.asymmetricId && !legacyAppOnly.has(fhirBaseUrl)) return ids.asymmetricId;
   return ids.publicId;
 }
 

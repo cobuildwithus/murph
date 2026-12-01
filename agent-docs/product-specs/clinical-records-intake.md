@@ -990,18 +990,28 @@ The directory selects the registration environment. The existing automatic clien
 | Asymmetric registration ID | `EPIC_SMART_ASYMMETRIC_CLIENT_ID` | `EPIC_SMART_NON_PRODUCTION_ASYMMETRIC_CLIENT_ID` |
 | **Secret**, RSA private key in PEM format | `EPIC_SMART_PRIVATE_KEY_PEM` | `EPIC_SMART_NON_PRODUCTION_PRIVATE_KEY_PEM` |
 
-For a phased production rollout, leave the global start selector on the public ID.
-Set `EPIC_SMART_ASYMMETRIC_FHIR_BASE_HASHES` to the comma-separated SHA-256
-digests (unpadded base64url, no spaces) of the exact FHIR base URLs that recognize
-the replacement app. The effective base includes any pin on an existing connection.
-Native automatic starts at those bases use the configured asymmetric registration
-and collect any missing processor approval before SMART discovery. Browser
-starts keep the global selector because processor approval requires a native bearer. Per-organization Basic and hospital-approved
-registrations retain precedence. Removing a digest restores the global selector for
-new starts. Keep the signer and ID pins available for saved callbacks and grants.
+Production leaves the global start selector on the public ID. Native automatic
+starts use the configured asymmetric registration by default and collect any
+missing processor approval before SMART discovery. The exact FHIR base URLs in
+`apps/web/src/lib/clinical-records/epic-legacy-app-bases.v1.json` still reject the
+replacement app and keep the global selector. The effective base includes any pin
+on an existing connection. Browser starts keep the global selector because
+processor approval requires a native bearer. Per-organization Basic and
+hospital-approved registrations retain precedence. Without a configured asymmetric
+ID, every other start keeps the global selector. Saved callbacks and refresh grants
+keep the registration they were made with; a reconnect selects afresh, so it moves
+an unlisted connection to the signed registration. Keep the signer and ID pins
+available for saved callbacks and grants.
+
+To check a portal, post one assertion signed with the real production key and a
+dummy code to its token endpoint. `invalid_grant` means the portal verified the
+client; `invalid_client` means it did not. On 2026-11-30 this check covered all
+466 production token endpoints behind the 779 directory bases, and only the
+listed bases' 8 endpoints rejected the replacement app. Remove a base from the
+list once it answers `invalid_grant`, and add any portal that starts rejecting it.
 
 A portal that accepts the replacement ID at authorization can still be unable to
-verify its assertions. Before adding a digest, post one assertion for the
+verify its assertions. To tell why a portal rejects it, post one assertion for the
 replacement ID, signed with a throwaway key under an unpublished kid and a dummy
 code, to that portal's token endpoint. A usable portal answers `invalid_client`
 within a few seconds and fetches the production JWK Set URL meanwhile. The CDN
@@ -1041,7 +1051,7 @@ Use `fhirderrick` or `fhirdesiree` for the other published accounts. With `--int
 
 The protected `clinical-epic-sandbox` dispatch accepts one account through **2026-12-04 UTC**. Configure a main-only GitHub environment with required reviewers. Set environment secrets `EPIC_SMART_NON_PRODUCTION_CLIENT_ID` and `EPIC_PROOF_SANDBOX_PEM` after the trusted revision lands. The job creates an ephemeral loopback certificate and removes its private scratch directory on exit. Use the weekly Sunday reset and quarterly maintenance windows when interpreting vendor availability.
 
-**Deployment and rotation.** Prove the sandbox first. The production set holds one verification key whose private half exists only in hosted secrets. For production activation, publish distinct production keys, register the callback and JWK Set URL, and check anonymous HTTPS/CDN visibility. Pin the current public ID first. Then set the asymmetric ID and matching signer on every Web instance. Confirm per-organization distribution in Epic and switch the active ID to the asymmetric ID last. For rotation publish old and new kids together, including in each pasted organization set. Allow for the CDN and Epic’s default 29-hour cache, switch signers, drain old instances and keep both keys through the maximum assertion lifetime (five minutes) plus clock skew. To roll back, switch the active ID back to the pinned public ID first. Keep both ID pins, profile readers, matching signers and published keys until outstanding signed sessions and grants have drained. Check revocation and overlapping-kid rotation separately with the owner.
+**Deployment and rotation.** Prove the sandbox first. The production set holds one verification key whose private half exists only in hosted secrets. For production activation, publish distinct production keys, register the callback and JWK Set URL, and check anonymous HTTPS/CDN visibility. Pin the current public ID first. Confirm per-organization distribution in Epic, and list any base that still rejects the replacement app. Set the matching signer on every Web instance before the asymmetric ID, because setting the ID turns on signed native starts at every unlisted production base without Basic or hospital-approved credentials. Keep the active ID on the public ID: switching it to the asymmetric ID would also send browser starts, Basic brands and the listed portals to the signed registration. For rotation publish old and new kids together, including in each pasted organization set. Allow for the CDN and Epic’s default 29-hour cache, switch signers, drain old instances and keep both keys through the maximum assertion lifetime (five minutes) plus clock skew. To roll back new native starts, deploy Web with the signed default reverted or with the affected bases added to the list. Removing the asymmetric ID would also break saved signed callbacks and grants. Keep both ID pins, profile readers, matching signers and published keys until outstanding signed sessions and grants have drained. Check revocation and overlapping-kid rotation separately with the owner.
 
 Epic documents `jku` as optional for registered JWK Set URLs. Web omits it and sends RS384, JWT type, and the published kid. Each request gets a fresh identifier and the exact token endpoint as its audience. Web backdates `iat` and `nbf` by 60 seconds for clock skew and sets `exp` 120 seconds after signing. The 180-second assertion lifetime fits Epic’s five-minute limits from both claims and from receipt. See the frontend confidential JWT exchange, JWT refresh, Creating a JWT and Key Rotation sections of the [Epic OAuth 2.0 Specification](https://fhir.epic.com/Documentation?docId=oauth2).
 
