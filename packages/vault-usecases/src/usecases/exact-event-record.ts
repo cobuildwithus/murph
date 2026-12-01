@@ -1,6 +1,5 @@
 import type { EventRecord } from '@murphai/contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
-import { isDefaultProjectedEventRecord } from '@murphai/query/query-visibility'
 import { timeCliPhase } from '@murphai/runtime-state/node/cli-timing'
 
 import { toExactEventQueryRecord } from '../commands/query-record-command-helpers.js'
@@ -72,6 +71,7 @@ export async function readExactEventRecord(input: {
     throw notFound(input.entityLabel, input.lookup)
   }
 
+  const { isDefaultProjectedEventRecord } = await import('@murphai/query/query-visibility')
   const core = await timeCliPhase('event-core-load', () => loadRuntimeModule<ExactEventCoreRuntime>('@murphai/core/event-read'))
   try {
     const exact = await core.readEvent({ vaultRoot: input.vault, eventId })

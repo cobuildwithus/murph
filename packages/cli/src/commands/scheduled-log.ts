@@ -17,16 +17,6 @@ import {
   type ScheduledLogStatus,
   type WorkoutSession,
 } from "@murphai/contracts";
-import {
-  buildScheduledLogMarkdownPreview,
-  scaffoldScheduledLogPayload,
-  setScheduledLogStatus,
-  upsertScheduledLog,
-} from "@murphai/core";
-import {
-  listScheduledLogs,
-  showScheduledLog,
-} from "@murphai/query";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
 import {
@@ -35,10 +25,12 @@ import {
 } from "@murphai/operator-config/vault-cli-contracts";
 import {
   loadJsonInputObject,
+  textInputOptionSchema,
+} from "@murphai/vault-usecases/json-input";
+import {
   normalizeRepeatableFlagOption,
   normalizeRepeatableTextFlagOption,
-  textInputOptionSchema,
-} from "@murphai/vault-usecases";
+} from "@murphai/vault-usecases/option-utils";
 
 import {
   compactNumber,
@@ -126,10 +118,6 @@ export const scheduledLogStatusResultSchema = z.object({
   lookupId: z.string().min(1),
   status: z.enum(scheduledLogStatusValues),
 });
-
-export function createScheduledLogScaffoldPayload(): ScheduledLogScaffoldPayload {
-  return scheduledLogScaffoldPayloadSchema.parse(scaffoldScheduledLogPayload());
-}
 
 function toScheduledLogListItem(
   record: z.infer<typeof scheduledLogRecordSchema>,
@@ -1263,8 +1251,9 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
     description: "Emit an advanced scheduled-log JSON payload template for import fallback use.",
     options: withBaseOptions(),
     output: scheduledLogScaffoldResultSchema,
-    run(context) {
-      const payload = createScheduledLogScaffoldPayload();
+    async run(context) {
+      const { buildScheduledLogMarkdownPreview, scaffoldScheduledLogPayload } = await import("@murphai/core");
+      const payload = scheduledLogScaffoldPayloadSchema.parse(scaffoldScheduledLogPayload());
       return {
         vault: context.options.vault,
         noun: "scheduled-log" as const,
@@ -1541,6 +1530,7 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
         "invalid_option",
         "typed_save",
       );
+      const { upsertScheduledLog } = await import("@murphai/core");
       const result = await runScheduledLogOperation(() =>
         upsertScheduledLog({
           ...input,
@@ -1567,6 +1557,7 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
     options: withBaseOptions(),
     output: scheduledLogShowResultSchema,
     async run(context) {
+      const { showScheduledLog } = await import("@murphai/query/scheduled-logs");
       return {
         vault: context.options.vault,
         scheduledLog: await runScheduledLogOperation(() =>
@@ -1593,6 +1584,7 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
     }),
     output: scheduledLogListResultSchema,
     async run(context) {
+      const { listScheduledLogs } = await import("@murphai/query/scheduled-logs");
       const items = await runScheduledLogOperation(() =>
         listScheduledLogs(context.options.vault, {
           limit: context.options.limit,
@@ -1634,6 +1626,7 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
         "invalid_payload",
         "import_json",
       );
+      const { upsertScheduledLog } = await import("@murphai/core");
       const result = await runScheduledLogOperation(() =>
         upsertScheduledLog({
           ...input,
@@ -1665,6 +1658,10 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
       options: withBaseOptions(),
       output: scheduledLogStatusResultSchema,
       async run(context) {
+        const [{ showScheduledLog }, { setScheduledLogStatus }] = await Promise.all([
+          import("@murphai/query/scheduled-logs"),
+          import("@murphai/core"),
+        ]);
         const existing = await runScheduledLogOperation(() =>
           showScheduledLog(context.options.vault, context.args.lookup)
         );

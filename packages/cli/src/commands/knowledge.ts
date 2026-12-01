@@ -4,17 +4,6 @@ import {
   withBaseOptions,
 } from '@murphai/operator-config/command-helpers'
 import {
-  appendKnowledgePageSection,
-  getKnowledgePage,
-  getKnowledgePageIfExists,
-  lintKnowledgePages,
-  listKnowledgePages,
-  rebuildKnowledgeIndex,
-  searchKnowledgePages,
-  tailKnowledgeLog,
-  upsertKnowledgePage,
-} from '@murphai/assistant-engine/knowledge'
-import {
   pathSchema,
   slugSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
@@ -87,7 +76,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
         .describe('Optional vault-relative source file paths, or absolute source file paths that still resolve inside the selected vault. Repeat --source-path to include multiple files. Derived/runtime paths such as derived/** and .runtime/** are rejected.'),
     }),
     output: knowledgeUpsertResultSchema,
-    run({ options }) {
+    async run({ options }) {
+      const { upsertKnowledgePage } = await import('@murphai/assistant-engine/knowledge')
       return upsertKnowledgePage({
         vault: options.vault,
         body: options.body,
@@ -133,7 +123,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
         .describe('Optional vault-relative source file paths, or absolute source file paths that still resolve inside the selected vault. Repeat --source-path to include multiple files. Derived/runtime paths such as derived/** and .runtime/** are rejected.'),
     }),
     output: knowledgeUpsertResultSchema,
-    run({ args, options }) {
+    async run({ args, options }) {
+      const { appendKnowledgePageSection } = await import('@murphai/assistant-engine/knowledge')
       return appendKnowledgePageSection({
         vault: options.vault,
         body: options.body,
@@ -169,7 +160,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
         .describe('Maximum number of knowledge pages to return.'),
     }),
     output: knowledgeListResultSchema,
-    run({ options }) {
+    async run({ options }) {
+      const { listKnowledgePages } = await import('@murphai/assistant-engine/knowledge')
       return listKnowledgePages({
         vault: options.vault,
         pageType: options.pageType,
@@ -208,7 +200,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
         .describe('Maximum number of knowledge search hits to return.'),
     }),
     output: knowledgeSearchResultSchema,
-    run({ args, options }) {
+    async run({ args, options }) {
+      const { searchKnowledgePages } = await import('@murphai/assistant-engine/knowledge')
       return searchKnowledgePages({
         vault: options.vault,
         query: args.query,
@@ -236,6 +229,7 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
     }),
     output: knowledgeShowResultSchema,
     async run({ args, options }) {
+      const { getKnowledgePage, getKnowledgePageIfExists } = await import('@murphai/assistant-engine/knowledge')
       const input = {
         vault: options.vault,
         slug: args.slug,
@@ -269,7 +263,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
     args: emptyArgsSchema,
     options: withBaseOptions(),
     output: knowledgeLintResultSchema,
-    run({ options }) {
+    async run({ options }) {
+      const { lintKnowledgePages } = await import('@murphai/assistant-engine/knowledge')
       return lintKnowledgePages({
         vault: options.vault,
       })
@@ -287,7 +282,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
       limit: z.number().int().positive().max(200).default(10),
     }),
     output: knowledgeLogTailResultSchema,
-    run({ options }) {
+    async run({ options }) {
+      const { tailKnowledgeLog } = await import('@murphai/assistant-engine/knowledge')
       return tailKnowledgeLog({
         vault: options.vault,
         limit: options.limit,
@@ -304,7 +300,8 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
     args: emptyArgsSchema,
     options: withBaseOptions(),
     output: knowledgeIndexRebuildResultSchema,
-    run({ options }) {
+    async run({ options }) {
+      const { rebuildKnowledgeIndex } = await import('@murphai/assistant-engine/knowledge')
       return rebuildKnowledgeIndex({
         vault: options.vault,
       })

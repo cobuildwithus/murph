@@ -15,12 +15,7 @@ import {
   type HabitatIndicatorValue,
   validateHabitatIndicatorValue,
 } from '@murphai/contracts'
-import {
-  isVaultError,
-  listHabitatAspects,
-  readHabitatAspect,
-  upsertHabitatAspect,
-} from '@murphai/core'
+import type { readHabitatAspect } from '@murphai/core'
 
 const vaultOptionSchema = z.object({
   vault: z.string().min(1).describe('Vault root.'),
@@ -302,7 +297,7 @@ function invalidRecordedAtError(): VaultCliError {
   )
 }
 
-function mapHabitatCoreError(error: unknown): unknown {
+function mapHabitatCoreError(error: unknown, isVaultError: typeof import('@murphai/core').isVaultError): unknown {
   if (!isVaultError(error)) {
     return error
   }
@@ -372,11 +367,12 @@ function mapHabitatCoreError(error: unknown): unknown {
   return error
 }
 
-async function runHabitatCore<T>(run: () => Promise<T>): Promise<T> {
+async function runHabitatCore<T>(run: (core: typeof import('@murphai/core')) => Promise<T>): Promise<T> {
+  const core = await import('@murphai/core')
   try {
-    return await run()
+    return await run(core)
   } catch (error) {
-    throw mapHabitatCoreError(error)
+    throw mapHabitatCoreError(error, core.isVaultError)
   }
 }
 
@@ -422,7 +418,7 @@ export function registerHabitatCommands(cli: Cli.Cli) {
         throw invalidRecordedAtError()
       }
 
-      const result = await runHabitatCore(() =>
+      const result = await runHabitatCore(({ upsertHabitatAspect }) =>
         upsertHabitatAspect({
           vaultRoot: options.vault,
           aspect: args.aspect,
@@ -457,7 +453,7 @@ export function registerHabitatCommands(cli: Cli.Cli) {
     output: habitatShowResultSchema,
     async run({ args, options }) {
       const lookup = args.lookup.trim()
-      const record = await runHabitatCore(() =>
+      const record = await runHabitatCore(({ readHabitatAspect }) =>
         readHabitatAspect(
           lookup.startsWith('hab_')
             ? { vaultRoot: options.vault, habitatId: lookup }
@@ -480,7 +476,7 @@ export function registerHabitatCommands(cli: Cli.Cli) {
     }),
     output: habitatListResultSchema,
     async run({ options }) {
-      const records = (await runHabitatCore(() =>
+      const records = (await runHabitatCore(({ listHabitatAspects }) =>
         listHabitatAspects(options.vault)
       )).filter(
         (record) => !options.domain || record.domain === options.domain,
@@ -509,7 +505,7 @@ export function registerHabitatCommands(cli: Cli.Cli) {
     }),
     output: habitatCoverageResultSchema,
     async run({ options }) {
-      const records = await runHabitatCore(() =>
+      const records = await runHabitatCore(({ listHabitatAspects }) =>
         listHabitatAspects(options.vault)
       )
       const coverage = computeHabitatCoverage(
