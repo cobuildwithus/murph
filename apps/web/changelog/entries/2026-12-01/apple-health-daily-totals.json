@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-01",
+  "order": 100,
+  "item": {
+    "id": "apple-health-daily-totals",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Apple Health daily totals",
+    "summary": "Your Apple Health step count in Murph now reflects Apple Health’s combined total, even when your iPhone or Apple Watch syncs its share later.",
+    "details": "The same rule applies to distance and floors climbed. On days when Apple Health sends only a device reading, Murph can still use it.",
+    "relevanceTags": ["wearables", "progress"],
+    "sourcePullRequests": []
+  }
+}

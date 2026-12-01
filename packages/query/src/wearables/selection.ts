@@ -8,7 +8,7 @@ import {
   resourceTypeScore,
   sourceFamilyScore,
 } from "./provider-policy.ts";
-import { isAppleWatchWearableSource, normalizeWearableOriginSourceSlug, resolveWearablePublicSourceProvider } from "./origin.ts";
+import { MERGED_WEARABLE_SOURCE_TYPE, isAppleWatchWearableSource, normalizeWearableOriginSourceSlug, resolveWearablePublicSourceProvider } from "./origin.ts";
 import {
   scoreMetricPolicy,
 } from "./metric-policies.ts";
@@ -388,7 +388,7 @@ function resolveHealthStoreFallbackRole(
   const sourceType = normalizeWearableOriginSourceSlug(item.dataOrigin?.sourceType);
   if (
     !isAppleWatchWearableSource(item)
-    && (HEALTH_STORES.has(provider) || sourceType === "multiple-sources")
+    && (HEALTH_STORES.has(provider) || sourceType === MERGED_WEARABLE_SOURCE_TYPE)
   ) {
     return "store";
   }

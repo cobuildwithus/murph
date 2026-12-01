@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 
 import { test } from "vitest";
 
+import { suppressPartialJunctionActivityTotals } from "../src/wearables/candidates.ts";
 import { isPartialCountOfFinishedDay, resolveLocalDayEndMs } from "../src/wearables/metric-policies.ts";
 import { resolveMetric } from "../src/wearables/selection.ts";
 import type { WearableMetricCandidate } from "../src/wearables/types.ts";
@@ -15,7 +16,7 @@ function steps(
   overrides: { partial?: boolean; recordedAt?: string; stream?: "activity" | "steps" } = {},
 ): WearableMetricCandidate {
   const stream = overrides.stream ?? "activity";
-  const candidateId = `junction:${source}:${stream}`;
+  const candidateId = `junction:${source}:${stream}:${sourceType}`;
   return {
     candidateId,
     dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: source, sourceType },
@@ -46,6 +47,27 @@ const appleHealth = (value: number, recordedAt?: string) =>
   steps("apple-health-kit", "multiple_sources", value, { recordedAt });
 const selected = (...candidates: WearableMetricCandidate[]) =>
   resolveMetric("steps", candidates, { metricFamily: "activity" }).selection.value;
+
+test.each(["watch", "phone", "multiple_sources"])("merged steps win when %s synced last", (newest) => {
+  const streams = [["watch", 2_138], ["multiple_sources", 5_984], ["phone", 1_607]] as const;
+  const candidates = streams.map(([type, value]) => steps("apple-health-kit", type, value, {
+    stream: "steps",
+    recordedAt: type === newest ? `${date}T23:48:00Z` : `${date}T12:19:00Z`,
+  }));
+  assert.equal(selected(...suppressPartialJunctionActivityTotals(candidates).candidates), 5_984);
+});
+
+test("Apple device streams leave the half rule for worn activity summaries intact", () => {
+  for (const [worn, expected] of [[2_992, 2_992], [2_991, 5_984]]) {
+    const { candidates } = suppressPartialJunctionActivityTotals([
+      appleHealth(5_984),
+      steps("apple-health-kit", "multiple_sources", 5_930, { stream: "steps" }),
+      steps("apple-health-kit", "watch", 3_781, { stream: "steps" }),
+      steps("garmin", "watch", worn),
+    ]);
+    assert.equal(selected(...candidates), expected);
+  }
+});
 
 test("a worn device's daily total replaces a merged total that counted it twice", () => {
   assert.equal(selected(appleHealth(15_000, `${date}T23:00:00.000Z`), steps("whoop-v2", "watch", 10_000)), 10_000);

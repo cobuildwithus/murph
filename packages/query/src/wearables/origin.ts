@@ -4,6 +4,8 @@ import { normalizeWearableQueryProviderSlug } from "@murphai/health-metrics";
 import { normalizeLowercaseString } from "./shared.ts";
 import type { WearableExternalRef } from "./types.ts";
 
+export const MERGED_WEARABLE_SOURCE_TYPE = "multiple-sources";
+
 export function normalizeWearableOriginSourceSlug(value: string | null | undefined): string | null {
   return normalizeLowercaseString(value)?.replace(/_/gu, "-") ?? null;
 }

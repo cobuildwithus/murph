@@ -18,7 +18,12 @@ import {
   type WearableSummaryBundle,
 } from "../wearables.ts";
 import { collectWearableDataset } from "../wearables/candidates.ts";
-import { isAppleWatchWearableSource, resolveWearablePublicSourceProvider } from "../wearables/origin.ts";
+import {
+  MERGED_WEARABLE_SOURCE_TYPE,
+  isAppleWatchWearableSource,
+  normalizeWearableOriginSourceSlug,
+  resolveWearablePublicSourceProvider,
+} from "../wearables/origin.ts";
 import type { WearableDataset, WearableMetricSuppressionEvidence } from "../wearables/types.ts";
 import { formatProviderName } from "../wearables/provider-policy.ts";
 import {
@@ -80,10 +85,10 @@ export function buildMetricProjection(
     dailySampleSummaries,
     metricPoints: observeMetricProjectionStep(startStep, "query-metric-precedence", () =>
       applyJunctionPreciseBodyObservationPrecedence(
-        applyWearableSummaryMetricPrecedence(
-          metricPoints,
-          wearableMetricEvidence.suppressionEvidence,
-        ),
+        applyWearableMetricSuppression(metricPoints, [
+          ...wearableMetricEvidence.suppressionEvidence,
+          ...appleHealthEnergySuppressionEvidence(metricPoints),
+        ]),
       )),
     wearableMetricRows,
   };
@@ -458,7 +463,30 @@ function readPlainString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function applyWearableSummaryMetricPrecedence(
+const APPLE_HEALTH_ENERGY_TIMESERIES = new Map([
+  ["active-calories", "junction-apple-health-kit-calories-active"],
+  ["basal-calories", "junction-apple-health-kit-calories-basal"],
+]);
+
+function appleHealthEnergySuppressionEvidence(points: readonly MetricPoint[]): WearableMetricSuppressionEvidence[] {
+  const mergedDays = new Set<string>();
+  const devices: WearableMetricSuppressionEvidence[] = [];
+  for (const point of points) {
+    const resource = APPLE_HEALTH_ENERGY_TIMESERIES.get(point.metricKey);
+    if (!resource || point.source.family !== "event" || point.source.kind !== "observation") continue;
+    const ref = readPlainRecord(point.provenance.externalRef);
+    if (ref?.system !== "junction" || ref.resourceType !== resource) continue;
+
+    if (normalizeWearableOriginSourceSlug(point.context.measurementMethodKey) === MERGED_WEARABLE_SOURCE_TYPE) {
+      mergedDays.add(metricPointDayKey(point));
+    } else {
+      devices.push({ date: point.effectiveDate, metricKey: point.metricKey, recordIds: [point.source.recordId] });
+    }
+  }
+  return devices.filter(({ date, metricKey }) => mergedDays.has(metricDayKey(metricKey, date)));
+}
+
+function applyWearableMetricSuppression(
   points: readonly MetricPoint[],
   suppressionEvidence: readonly WearableMetricSuppressionEvidence[],
 ): MetricPoint[] {
@@ -484,10 +512,8 @@ function applyWearableSummaryMetricPrecedence(
       return true;
     }
 
-    // Suppression uses resolver-candidate IDs, not public provenance IDs.
-    // Losing provider candidates can suppress their raw observation point
-    // without making the selected summary value advertise that losing
-    // record as part of its provenance.
+    // Suppress the observation by its own ID. Only contributing records belong
+    // in the selected value's public provenance.
     return !suppressionIdsByDay.get(metricPointDayKey(point))?.has(point.source.recordId);
   });
 }
