@@ -193,6 +193,17 @@ the existing projection owner; canonical records are unchanged.
 
 ### Daily steps
 
+For steps, distance, floors climbed, active energy and basal energy, derived numbers and the observation metric entry list omit
+individual Apple Health streams from Junction whenever a combined (`multiple_sources`)
+stream exists for the same resource and UTC day. On days without a combined
+stream for that resource, individual readings remain eligible. Raw reads still return individual rows by ID.
+
+An experiment baseline anchored to a device row loses its anchor when a combined row arrives for that day.
+Appending device rows changes the hosted replica’s data version, as any new ledger bytes do.
+Device rows use storage and count toward ledger scan limits.
+The importer writes combined and individual rows with the same visibility; a row hand-marked display-visible beside a hidden combined row is not matched in default views.
+Matching uses the importer's stored UTC day and the event ledger, so rows written by older importers under a local day key or as legacy samples are not matched.
+
 A worn device's own daily total (source type `watch` or `ring`) is the day's
 steps when it is at least half of the merged health-store total. Below half,
 or at 0, the device came off or reported nothing and the merged total stands.

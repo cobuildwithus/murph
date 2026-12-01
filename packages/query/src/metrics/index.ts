@@ -24,6 +24,7 @@ import {
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import {
   deriveWearableObservationEffectiveDate,
+  excludeShadowedAppleHealthStreams,
   inferWearableObservationGrain,
 } from "../wearables/observation.ts";
 import { isDeletionSentinelObservation } from "../observation-sentinels.ts";
@@ -124,7 +125,8 @@ export function extractMetricPointsFromSampleSummaries(summaries: readonly Sampl
 }
 
 export function extractMetricPointsFromCanonicalEntities(entities: readonly CanonicalEntity[]): MetricPoint[] {
-  return dedupeMetricPoints(entities.flatMap(metricPointsFromCanonicalEntity)).sort(compareMetricPointDesc);
+  const records = excludeShadowedAppleHealthStreams(entities);
+  return dedupeMetricPoints(records.flatMap(metricPointsFromCanonicalEntity)).sort(compareMetricPointDesc);
 }
 
 export function extractMetricPoints(input: {

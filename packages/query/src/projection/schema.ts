@@ -41,7 +41,8 @@ export const QUERY_PROJECTION_SCHEMA_ID = "murph.query-projection";
 // 39: One write-once SQLite file per section, replaced by rename.
 // 40: Rebuild steps selections with each stored total's day-end freshness.
 // 41: Rebuild daily steps after excluding invalid competing totals.
-export const QUERY_PROJECTION_SQLITE_VERSION = 41;
+// 42: Rebuild projections without individual Apple Health streams on combined-count days.
+export const QUERY_PROJECTION_SQLITE_VERSION = 42;
 
 /** The absolute vault root whose projection section files are read or published. */
 export interface QueryProjectionLocation {

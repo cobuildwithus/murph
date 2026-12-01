@@ -6,6 +6,7 @@ import {
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import { isDeletionSentinelObservation } from "./observation-sentinels.ts";
 import { readVaultSourceStrict } from "./vault-source.ts";
+import { excludeShadowedAppleHealthStreams } from "./wearables/observation.ts";
 
 export interface CanonicalObservationMetricEntryFilters {
   from?: string;
@@ -91,7 +92,7 @@ export async function listCanonicalObservationMetricEntries(
     ?.map(resolveMetricInputKey)
     .filter((metric) => metric.length > 0);
   const metricSet = metrics && metrics.length > 0 ? new Set(metrics) : null;
-  const entries = snapshot.entities
+  const entries = excludeShadowedAppleHealthStreams(snapshot.entities)
     .map((entity) => observationEntry(entity, metricSet, filters))
     .filter((entry): entry is CanonicalObservationMetricEntry => entry !== null)
     .sort((left, right) => {
