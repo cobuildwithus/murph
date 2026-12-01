@@ -3429,3 +3429,100 @@ describe('morning Journal schedule spread', () => {
     await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ skipped: 1, stableKeyRetryNeeded: true, stableKeyFailure: error })
   })
 })
+
+describe('route-unavailable managed automation recovery', () => {
+  const staleLinqRoute = {
+    channel: 'linq',
+    deliverySource: null,
+    deliveryTarget: 'stale-linq-chat',
+    identityId: null,
+    participantId: null,
+    threadId: null,
+    threadIsDirect: true,
+  } as const
+  const liveTelegramRoute = {
+    channel: 'telegram',
+    deliverySource: null,
+    deliveryTarget: 'tg-live-77',
+    identityId: null,
+    participantId: null,
+    threadId: 'tg-live-77',
+    threadIsDirect: true,
+  } as const
+
+  it('reactivates and rebinds route-unavailable paused member automations on a live direct foreground route without unpausing user-paused ones', async () => {
+    const hostedEnv = { [HOSTED_RUNTIME_PROCESS_ENV]: '1' }
+    await applyMurphManagedAutomations({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    await ensureAutomaticMealCloseoutAutomation({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+
+    const digest = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)!
+    const journal = managedAutomationMocks.records.get(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)!
+    const mealCloseout = managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)!
+    const insight = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)!
+
+    managedAutomationMocks.records.set(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID, {
+      ...digest,
+      status: 'paused',
+      tags: [...digest.tags, 'murph-managed:route-unavailable'],
+    })
+    managedAutomationMocks.records.set(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID, {
+      ...journal,
+      status: 'paused',
+      tags: [...journal.tags, 'murph-managed:route-unavailable'],
+    })
+    managedAutomationMocks.records.set(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID, {
+      ...mealCloseout,
+      status: 'paused',
+      tags: [...mealCloseout.tags, 'murph-managed:route-unavailable'],
+    })
+    // User-paused without the host marker tag must stay paused.
+    managedAutomationMocks.records.set(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID, {
+      ...insight,
+      status: 'paused',
+    })
+
+    // Background pass without an explicit live defaultRoute must not reactivate from stale vault routes.
+    await applyMurphManagedAutomations({
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID)?.status).toBe('paused')
+
+    // Foreground turn with a live direct route reactivates and rebinds all route-unavailable records.
+    await applyMurphManagedAutomations({
+      defaultRoute: liveTelegramRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+
+    for (const automationId of [
+      MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+      MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID,
+      MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+    ]) {
+      const updated = managedAutomationMocks.records.get(automationId)
+      expect(updated?.status).toBe('active')
+      expect(updated?.route).toEqual(liveTelegramRoute)
+      expect(updated?.tags).not.toContain('murph-managed:route-unavailable')
+    }
+    expect(managedAutomationMocks.records.get(MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID)?.schedule).toEqual(
+      journal.schedule,
+    )
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)?.status).toBe('paused')
+    expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)?.route).toEqual(staleLinqRoute)
+  })
+})

@@ -983,6 +983,33 @@ function saveHostedAutomation(
   });
 }
 
+function buildHostedMemberNotificationRouteResolverField(
+  resolveMemberNotificationRoute:
+    HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"]["resolveMemberNotificationRoute"],
+): Pick<
+  NonNullable<AssistantExecutionContext["hosted"]>,
+  "resolveMemberNotificationRoute"
+> {
+  if (!resolveMemberNotificationRoute) {
+    return {};
+  }
+  return {
+    resolveMemberNotificationRoute: async (context?: {
+      signal?: AbortSignal | null;
+    }) => {
+      const route = await resolveMemberNotificationRoute(context);
+      return route
+        && route.threadIsDirect === true
+        && route.delivery.kind === "thread"
+        && (route.channel === "linq" || route.channel === "telegram")
+        ? automationRouteSchema.parse(
+            buildHostedNotificationAutomationRoute(route),
+          )
+        : null;
+    },
+  };
+}
+
 function createHostedAssistantAutomationTool(input: {
   resolveMemberNotificationRoute: MemberNotificationRouteResolver;
   redactedLogEntries: HostedExecutionRedactedLogEntry[];
@@ -1897,6 +1924,9 @@ export async function runHostedWorkspaceAssistantPhase(
           }),
         providerFetch: input.runtime.platform.providerFetch ?? null,
         publicInternetFetch: input.runtime.platform.publicInternetFetch ?? null,
+        ...buildHostedMemberNotificationRouteResolverField(
+          input.runtime.platform.effectsPort.resolveMemberNotificationRoute,
+        ),
         resolveScheduledExternalThreadRoute: async ({
           channel,
           signal,

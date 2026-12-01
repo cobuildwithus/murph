@@ -305,6 +305,8 @@ const MURPH_MANAGED_AUTOMATION_BASE_TAGS = [
   'scheduled',
   'murph-managed',
 ] as const
+export const MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG =
+  'murph-managed:route-unavailable'
 const EXPERIMENT_SUPPORT_SERIES_ID_PREFIX = 'experiment-lifecycle:'
 
 const LEGACY_ONBOARDING_FOLLOWUP_AUTOMATION_INSTRUCTIONS = [
@@ -914,7 +916,9 @@ export async function applyMurphManagedAutomations(
     existing: AutomationRecord | null,
   ): Promise<MurphManagedAutomationSeed | null> => {
     const spreadJournal = seed.automationId === MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
-    if (existing && (!spreadJournal || existing.status !== 'active')) return seed
+    if (existing && (!spreadJournal || !shouldSpreadExistingJournalAutomation(existing))) {
+      return seed
+    }
     if (!spreadJournal && !shouldSpreadMurphManagedAutomationSchedule(seed)) return seed
     if (scheduleStableKeyUnavailable) return null
     try {
@@ -1015,9 +1019,10 @@ export async function applyMurphManagedAutomations(
 
   if (input.seeds === undefined) {
     reportMurphManagedAutomationDiagnosticStage(input, { stage: 'onboarding_followup' })
-    const followup = await reconcileMurphManagedOnboardingAutomations({
+    const followup = await reconcileMurphManagedPostSeedAutomations({
       ...input,
       defaultRoute: createRoute === undefined ? input.defaultRoute : createRoute,
+      liveDefaultRoute: input.defaultRoute,
       now,
       stableKey: scheduleStableKeyUnavailable ? null : scheduleStableKey,
     })
@@ -1214,7 +1219,14 @@ async function reconcileMurphManagedAutomation({
 
   const reactivateReconciledLifecycleOneShot =
     canReactivateReconciledLifecycleOneShot({ existing, now, seed: rawSeed })
-  if (existing.status !== 'active' && !reactivateReconciledLifecycleOneShot) {
+  const recoveredRoute = resolveRecoveredRouteForRouteUnavailableManagedAutomation({
+    existing,
+    input,
+    seed: rawSeed,
+  })
+  const reactivating =
+    reactivateReconciledLifecycleOneShot || recoveredRoute !== null
+  if (existing.status !== 'active' && !reactivating) {
     return 'skipped'
   }
 
@@ -1232,7 +1244,7 @@ async function reconcileMurphManagedAutomation({
     existing,
     seed,
     { ignoreSchedule: preserveExistingSchedule },
-  ) && !reactivateReconciledLifecycleOneShot) {
+  ) && !reactivating) {
     return 'skipped'
   }
 
@@ -1259,7 +1271,7 @@ async function reconcileMurphManagedAutomation({
   let reconciledSchedule: AutomationSchedule = preserveExistingSchedule
     ? existing.schedule
     : seed.schedule
-  let reconciledStatus: AutomationStatus = reactivateReconciledLifecycleOneShot
+  let reconciledStatus: AutomationStatus = reactivating
     ? 'active'
     : existing.status
   if (newDesiredOccurrenceStale && legacyOneShotStillFires) {
@@ -1282,10 +1294,9 @@ async function reconcileMurphManagedAutomation({
     automationId: existing.automationId,
     now,
     // Routes are user/runtime-owned: seeds never carry one, so updates
-    // preserve the existing route without re-checking deliverability.
-    // Only the create path validates routes, because that is the only
-    // point where this module chooses one.
-    route: existing.route,
+    // preserve the existing route unless recovering a host-paused
+    // route-unavailable record onto a live direct foreground route.
+    route: recoveredRoute ?? existing.route,
     schedule: reconciledSchedule,
     ...journalScheduleAnchor,
     slug: existing.slug,
@@ -2029,6 +2040,104 @@ function murphManagedAutomationValuesEqual(
   right: unknown,
 ): boolean {
   return JSON.stringify(left) === JSON.stringify(right)
+}
+
+export function isMurphManagedAutomationRouteUnavailable(
+  automation: Pick<AutomationRecord, 'status' | 'tags'>,
+): boolean {
+  return automation.status === 'paused' &&
+    automation.tags.includes(MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG)
+}
+
+function shouldSpreadExistingJournalAutomation(
+  automation: Pick<AutomationRecord, 'status' | 'tags'>,
+): boolean {
+  return automation.status === 'active' ||
+    isMurphManagedAutomationRouteUnavailable(automation)
+}
+
+async function reconcileMurphManagedPostSeedAutomations(
+  input: Parameters<typeof reconcileMurphManagedOnboardingAutomations>[0] & {
+    liveDefaultRoute?: AutomationRoute | null
+  },
+): Promise<ApplyMurphManagedAutomationsResult> {
+  const shouldYield = input.shouldYield ?? (() => false)
+  const mealCloseoutRecovery = await reconcileRouteUnavailableAutomaticMealCloseout({
+    input: {
+      ...input,
+      defaultRoute: input.liveDefaultRoute,
+    },
+    now: input.now ?? new Date(),
+    shouldYield,
+  })
+  if (mealCloseoutRecovery === 'yielded') {
+    return { created: 0, skipped: 0, updated: 0, yielded: true }
+  }
+  const onboarding = await reconcileMurphManagedOnboardingAutomations(input)
+  return {
+    ...onboarding,
+    updated: onboarding.updated + mealCloseoutRecovery,
+  }
+}
+
+async function reconcileRouteUnavailableAutomaticMealCloseout(input: {
+  input: ApplyMurphManagedAutomationsInput
+  now: Date
+  shouldYield: () => boolean
+}): Promise<number | 'yielded'> {
+  if (input.input.seeds !== undefined || input.input.defaultRoute == null) {
+    return 0
+  }
+  if (input.shouldYield()) {
+    return 'yielded'
+  }
+  const existing = await showAutomation({
+    automationId: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+    vaultRoot: input.input.vaultRoot,
+  })
+  if (input.shouldYield()) {
+    return 'yielded'
+  }
+  if (!existing || !isMurphManagedAutomationRouteUnavailable(existing)) {
+    return 0
+  }
+  const outcome = await reconcileMurphManagedAutomation({
+    existing,
+    input: input.input,
+    now: input.now,
+    rawSeed: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION,
+  })
+  return outcome === 'yielded' ? 'yielded' : outcome === 'updated' ? 1 : 0
+}
+
+function resolveRecoveredRouteForRouteUnavailableManagedAutomation(input: {
+  existing: AutomationRecord
+  input: ApplyMurphManagedAutomationsInput
+  seed: MurphManagedAutomationSeed
+}): AutomationRoute | null {
+  if (
+    !isMurphManagedAutomationRouteUnavailable(input.existing) ||
+    (input.seed.ownerScope ?? 'member') !== 'member' ||
+    input.input.defaultRoute == null
+  ) {
+    return null
+  }
+  const candidate = resolveDeliverableAutomationRoute(
+    input.input.defaultRoute,
+    input.input.routeValidationProfile ?? 'local',
+  )
+  const channel = normalizeMurphManagedAutomationText(candidate?.channel)?.toLowerCase()
+  const deliveryTarget = normalizeMurphManagedAutomationText(candidate?.deliveryTarget)
+  if (
+    !candidate ||
+    !murphManagedAutomationMatchesRoute(input.seed, candidate) ||
+    candidate.threadIsDirect === false ||
+    deliveryTarget === null ||
+    (channel !== 'linq' && channel !== 'telegram')
+  ) {
+    return null
+  }
+  return candidate
 }
 
 function canReactivateReconciledLifecycleOneShot(input: {
