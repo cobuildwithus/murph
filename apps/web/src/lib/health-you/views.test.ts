@@ -1,6 +1,10 @@
+import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import type { YouInputs } from "./evidence";
-import { featureFactors, ownTargets } from "./views";
+import { score } from "./engine";
+import { adapt } from "./engine/feeds";
+import type { Observation } from "./engine/model";
+import { buildViews, featureFactors, ownTargets } from "./views";
 
 function featured(years: number[], inTarget: number[] = [], lifestyle: number[] = []) {
   return featureFactors(years.map((value, i) => ({
@@ -24,6 +28,27 @@ it("keeps the same featured rows when some or all factors come from Lifestyle", 
   for (const lifestyle of [[0, 1], years.map((_, i) => i)]) {
     expect(featured(years, [], lifestyle)).toEqual([true, true, true, true, true, true, false, false]);
   }
+});
+
+it("counts the similar-people comparison in the age but never lists it as aging you or keeping you young", () => {
+  const cases: { case: string; member: Observation; history: Observation; as_of: string }[] = JSON.parse(
+    readFileSync(new URL("../../../test/fixtures/health-you/reference.json", import.meta.url), "utf8"),
+  );
+  const row = cases.find((r) => r.case === "quit-16")!;
+  const evidence = adapt(row.member, row.history);
+  const scored = score(evidence, row.as_of)!;
+  expect(scored.rows.panel_reference).toBeDefined();
+  const views = buildViews({
+    asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
+    markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
+  });
+  expect(views.you.state).toBe("ready");
+  expect(views.you.age?.value).toBe(scored.value);
+  const keys = views.you.factors.map((f) => f.key);
+  expect(keys).toContain("smoking");
+  expect(keys).not.toContain("panel_reference");
+  expect(views.you.factors.map((f) => f.label)).not.toContain("Comparison with similar people");
+  for (const r of [...(views.week?.helped ?? []), ...(views.week?.cost ?? [])]) expect(r.key).not.toBe("panel_reference");
 });
 
 it("titles the bedtime row in two words so it fits one line", () => {
