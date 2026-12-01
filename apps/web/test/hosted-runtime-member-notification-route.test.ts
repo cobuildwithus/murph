@@ -6,7 +6,7 @@ vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({
   requireHostedCloudflareCallbackJsonRequest: mocks.auth,
 }));
 vi.mock("@/src/lib/hosted-routing/assistant-notification-destination", () => ({
-  resolveHostedAssistantNotificationDestination: mocks.resolve,
+  resolveHostedMemberDirectNotificationRoutes: mocks.resolve,
 }));
 import { POST } from "../app/api/internal/hosted-runtime/member-notification-route/route";
 
@@ -24,17 +24,25 @@ describe("member notification route authority", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.auth.mockResolvedValue({ userId: "member-synthetic", payload: {} });
-    mocks.resolve.mockResolvedValue({ conversationShape: "direct-member", route });
+    mocks.resolve.mockResolvedValue({
+      directThreadRoute: route,
+      directThreadRoutes: [route],
+      route,
+    });
   });
   it("resolves only the authenticated member after runtime verification", async () => {
     const req = request();
     const response = await POST(req);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ directThreadRoute: route, route });
+    expect(await response.json()).toEqual({
+      directThreadRoute: route,
+      directThreadRoutes: [route],
+      route,
+    });
     expect(mocks.auth).toHaveBeenCalledWith(req, { maxBodyBytes: 1024 });
     expect(mocks.resolve).toHaveBeenCalledWith({ memberId: "member-synthetic", signal: req.signal });
   });
-  it("falls back to an established direct Telegram thread for directThreadRoute when the primary route is a Linq participant", async () => {
+  it("returns directThreadRoutes and directThreadRoute from one snapshot read", async () => {
     const participantRoute = {
       actorId: "actor-1",
       channel: "linq" as const,
@@ -47,21 +55,20 @@ describe("member notification route authority", () => {
       threadId: null,
       threadIsDirect: true,
     };
-    mocks.resolve
-      .mockResolvedValueOnce({ conversationShape: "direct-member", route: participantRoute })
-      .mockResolvedValueOnce({ conversationShape: "direct-member", route });
+    mocks.resolve.mockResolvedValueOnce({
+      directThreadRoute: route,
+      directThreadRoutes: [route],
+      route: participantRoute,
+    });
     const req = request();
     const response = await POST(req);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       directThreadRoute: route,
+      directThreadRoutes: [route],
       route: participantRoute,
     });
-    expect(mocks.resolve).toHaveBeenNthCalledWith(2, {
-      directChannel: "telegram",
-      memberId: "member-synthetic",
-      signal: req.signal,
-    });
+    expect(mocks.resolve).toHaveBeenCalledTimes(1);
   });
   it("does not read a destination for a stale or unauthenticated runtime", async () => {
     mocks.auth.mockRejectedValueOnce(hostedOnboardingError({
@@ -81,14 +88,15 @@ describe("member notification route authority", () => {
       expect(mocks.resolve).not.toHaveBeenCalled();
     },
   );
-  it.each([
-    null,
-    { conversationShape: "thread-container", route },
-    { conversationShape: "direct-member", route: { ...route, threadIsDirect: false } },
-  ])("does not fall back to a group or absent destination", async (destination) => {
-    mocks.resolve.mockResolvedValueOnce(destination);
+  it("returns null/empty routes when no direct destination exists", async () => {
+    mocks.resolve.mockResolvedValueOnce({
+      directThreadRoute: null,
+      directThreadRoutes: [],
+      route: null,
+    });
     expect(await (await POST(request())).json()).toEqual({
       directThreadRoute: null,
+      directThreadRoutes: [],
       route: null,
     });
   });

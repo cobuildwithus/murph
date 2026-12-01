@@ -40,7 +40,10 @@ import {
   computeAssistantCronNextRunAt,
 } from './cron/schedule.js'
 import { upsertAssistantCronAutomation } from './cron/authoring.js'
-import { readAssistantCronCanonicalRuntimeStore } from './cron/runtime-state.js'
+import {
+  clearAssistantCronCanonicalContinuityBindings,
+  readAssistantCronCanonicalRuntimeStore,
+} from './cron/runtime-state.js'
 import { resolveAssistantStatePaths } from './store/paths.js'
 import {
   prepareExperimentLifecycleAutomations,
@@ -1236,10 +1239,12 @@ async function reconcileMurphManagedAutomation({
     preserveExistingSchedule &&
     existing.schedule.kind === 'at'
   ) {
-    // Device-activity matching rewrites the reusable managed record into a
-    // due one-shot with occurrence-specific prompt context. Do not reconcile
-    // the weekly seed over that queued payload before the automation lane runs.
-    return 'skipped'
+    return await reconcileQueuedOneShotManagedAutomation({
+      existing,
+      input,
+      now,
+      recoveredRoute,
+    })
   }
 
   if (!murphManagedAutomationSeedChanged(
@@ -2124,28 +2129,80 @@ async function reconcileRouteUnavailableAutomaticMealCloseout(input: {
   return outcome === 'yielded' ? 'yielded' : outcome === 'updated' ? 1 : 0
 }
 
-async function persistRecoveredRouteUnavailableManagedAutomation(input: {
+async function reconcileQueuedOneShotManagedAutomation(input: {
   existing: AutomationRecord
-  journalScheduleAnchor: { scheduleNotBefore?: Date }
+  input: ApplyMurphManagedAutomationsInput
   now: Date
-  reconciledSchedule: AutomationSchedule
-  reconciledStatus: AutomationStatus
-  recoveredRoute: AutomationRoute
-  seed: MurphManagedAutomationSeed
-  summary: string | null
-  vaultRoot: string
-}): Promise<'updated' | 'skipped'> {
+  recoveredRoute: AutomationRoute | null
+}): Promise<'updated' | 'skipped' | 'yielded'> {
+  // Device-activity matching rewrites the reusable managed record into a
+  // due one-shot with occurrence-specific prompt context. Do not reconcile
+  // the weekly seed over that queued payload before the automation lane runs,
+  // but still rebind and reactivate a host-paused record in place.
+  if (input.recoveredRoute === null) {
+    return 'skipped'
+  }
+  if (input.input.shouldYield?.() === true) {
+    return 'yielded'
+  }
+  return await persistRecoveredRouteUnavailableManagedAutomation({
+    existing: input.existing,
+    now: input.now,
+    preserveQueuedOneShot: true,
+    recoveredRoute: input.recoveredRoute,
+    vaultRoot: input.input.vaultRoot,
+  })
+}
+
+async function persistRecoveredRouteUnavailableManagedAutomation(
+  input:
+    | {
+        existing: AutomationRecord
+        now: Date
+        preserveQueuedOneShot: true
+        recoveredRoute: AutomationRoute
+        vaultRoot: string
+      }
+    | {
+        existing: AutomationRecord
+        journalScheduleAnchor: { scheduleNotBefore?: Date }
+        now: Date
+        preserveQueuedOneShot?: false
+        reconciledSchedule: AutomationSchedule
+        reconciledStatus: AutomationStatus
+        recoveredRoute: AutomationRoute
+        seed: MurphManagedAutomationSeed
+        summary: string | null
+        vaultRoot: string
+      },
+): Promise<'updated' | 'skipped'> {
   try {
-    await patchAutomation({
-      ...buildMurphManagedAutomationSeedFields(input.seed, input.summary),
-      expectedUpdatedAt: input.existing.updatedAt,
-      lookup: input.existing.automationId,
+    if (input.preserveQueuedOneShot === true) {
+      await patchAutomation({
+        expectedUpdatedAt: input.existing.updatedAt,
+        lookup: input.existing.automationId,
+        now: input.now,
+        route: input.recoveredRoute,
+        status: 'active',
+        vaultRoot: input.vaultRoot,
+      })
+    } else {
+      await patchAutomation({
+        ...buildMurphManagedAutomationSeedFields(input.seed, input.summary),
+        expectedUpdatedAt: input.existing.updatedAt,
+        lookup: input.existing.automationId,
+        now: input.now,
+        route: input.recoveredRoute,
+        schedule: input.reconciledSchedule,
+        ...input.journalScheduleAnchor,
+        status: input.reconciledStatus,
+        vaultRoot: input.vaultRoot,
+      })
+    }
+    await clearAssistantCronCanonicalContinuityBindings({
+      jobId: input.existing.automationId,
       now: input.now,
-      route: input.recoveredRoute,
-      schedule: input.reconciledSchedule,
-      ...input.journalScheduleAnchor,
-      status: input.reconciledStatus,
-      vaultRoot: input.vaultRoot,
+      paths: resolveAssistantStatePaths(input.vaultRoot),
     })
     return 'updated'
   } catch (error) {

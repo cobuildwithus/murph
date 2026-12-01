@@ -73,5 +73,23 @@ describe("member notification route bridge", () => {
       code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
       retryable: true,
     });
+
+    const linqThreadRoute = {
+      actorId: "actor-1",
+      channel: "linq",
+      delivery: { kind: "thread", target: "linq-direct-chat" },
+      identityId: "hid_member",
+      threadId: "hid_linq_chat",
+      threadIsDirect: true,
+    };
+    mocks.fetch.mockResolvedValueOnce({
+      directThreadRoute: linqThreadRoute,
+      directThreadRoutes: [linqThreadRoute, route],
+      route: linqThreadRoute,
+    });
+    await expect(port().resolveMemberDirectThreadNotificationRoutes?.()).resolves.toMatchObject([
+      linqThreadRoute,
+      route,
+    ]);
   });
 });

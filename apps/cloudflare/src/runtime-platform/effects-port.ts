@@ -8,6 +8,7 @@ import type {
 import {
   emitHostedExecutionStructuredLog,
   parseHostedOperatorTaskControlResponse,
+  type HostedExecutionAssistantNotificationRoute,
 } from "@murphai/hosted-execution";
 import {
   parseHostedExternalThreadRouteAuthorityResponse,
@@ -347,23 +348,18 @@ export function createCloudflareEffectsPort(input: {
               webControlTransport,
               workspaceCheckpointBridge: input.workspaceCheckpointBridge ?? null,
             });
-            const description = "Hosted member notification route";
-            if ("directThreadRoute" in payload) {
-              return payload.directThreadRoute === null ? null
-                : parseHostedExecutionAssistantNotificationRoute(
-                    payload.directThreadRoute,
-                    description,
-                  );
-            }
-            const route = payload.route === null ? null
-              : parseHostedExecutionAssistantNotificationRoute(payload.route, description);
-            if (route?.delivery.kind === "participant") {
-              throw Object.assign(
-                new Error("Hosted member direct thread route projection is unavailable."),
-                { code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE", retryable: true },
-              );
-            }
-            return route;
+            return parseHostedMemberDirectThreadNotificationRoutesPayload(payload)[0] ?? null;
+          },
+          async resolveMemberDirectThreadNotificationRoutes(context) {
+            const payload = await fetchHostedMemberNotificationRoutePayload({
+              boundUserId: input.boundUserId,
+              fetchImpl: input.fetchImpl,
+              signal: context?.signal ?? null,
+              timeoutMs: input.timeoutMs,
+              webControlTransport,
+              workspaceCheckpointBridge: input.workspaceCheckpointBridge ?? null,
+            });
+            return parseHostedMemberDirectThreadNotificationRoutesPayload(payload);
           },
           async resolveMemberNotificationRoute(context) {
             const payload = await fetchHostedMemberNotificationRoutePayload({
@@ -645,6 +641,35 @@ async function fetchHostedMemberNotificationRoutePayload(input: {
     throw new TypeError("Hosted member notification route response is invalid.");
   }
   return payload as Record<string, unknown>;
+}
+
+function parseHostedMemberDirectThreadNotificationRoutesPayload(
+  payload: Record<string, unknown>,
+): HostedExecutionAssistantNotificationRoute[] {
+  const description = "Hosted member notification route";
+  if ("directThreadRoutes" in payload) {
+    if (!Array.isArray(payload.directThreadRoutes)) {
+      throw new TypeError("Hosted member notification directThreadRoutes response is invalid.");
+    }
+    return payload.directThreadRoutes.map((entry) =>
+      parseHostedExecutionAssistantNotificationRoute(entry, description),
+    );
+  }
+  if ("directThreadRoute" in payload) {
+    return payload.directThreadRoute === null
+      ? []
+      : [parseHostedExecutionAssistantNotificationRoute(payload.directThreadRoute, description)];
+  }
+  const route = payload.route === null
+    ? null
+    : parseHostedExecutionAssistantNotificationRoute(payload.route, description);
+  if (route?.delivery.kind === "participant") {
+    throw Object.assign(
+      new Error("Hosted member direct thread route projection is unavailable."),
+      { code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE", retryable: true },
+    );
+  }
+  return route ? [route] : [];
 }
 
 async function requireHostedEffectsRuntimeWriteFenceHeaders(input: {

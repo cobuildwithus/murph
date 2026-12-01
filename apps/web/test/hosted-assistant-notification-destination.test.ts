@@ -18,6 +18,7 @@ import {
   isHostedThreadContainerNotificationDestination,
   requireHostedAssistantNotificationDestination,
   resolveHostedAssistantNotificationDestination,
+  resolveHostedMemberDirectNotificationRoutes,
   readHostedThreadContainerLinqRouteAuthorities,
 } from "../src/lib/hosted-routing/assistant-notification-destination";
 import {
@@ -231,6 +232,64 @@ describe("hosted assistant notification destination", () => {
       delivery: { kind: "thread", target: "telegram-direct-chat" },
       threadIsDirect: true,
     });
+  });
+
+  it("derives both primary and Telegram direct thread routes from one member-state read", async () => {
+    destinationMocks.readHostedMemberAssistantNotificationState.mockResolvedValue({
+      identity: {
+        phoneLookupKey: "member-phone-lookup",
+        phoneNumber: "+15555550100",
+      },
+      routing: {
+        linqChatId: "direct-linq-chat",
+        linqRecipientPhone: "+15555550999",
+        pendingLinqChatId: null,
+        pendingLinqParticipantContact: null,
+        pendingLinqRecipientPhone: null,
+        telegramThreadId: "telegram-direct-chat",
+        telegramUserId: "telegram-user",
+      },
+    });
+    const prisma = createPrisma({ containerMemberId: null, rows: [] });
+
+    const both = await resolveHostedMemberDirectNotificationRoutes({
+      memberId: "direct-member",
+      prisma,
+    });
+    expect(destinationMocks.readHostedMemberAssistantNotificationState).toHaveBeenCalledTimes(1);
+    expect(both.route?.channel).toBe("linq");
+    expect(both.directThreadRoute?.channel).toBe("linq");
+    expect(both.directThreadRoutes.map((entry) => entry.channel)).toEqual(["linq", "telegram"]);
+
+    destinationMocks.readHostedMemberAssistantNotificationState.mockClear();
+    destinationMocks.readHostedMemberAssistantNotificationState.mockResolvedValue({
+      identity: {
+        phoneLookupKey: "member-phone-lookup",
+        phoneNumber: "+15555550100",
+      },
+      routing: {
+        linqChatId: null,
+        linqRecipientPhone: "+15555550999",
+        pendingLinqChatId: null,
+        pendingLinqParticipantContact: null,
+        pendingLinqRecipientPhone: null,
+        telegramThreadId: "telegram-direct-chat",
+        telegramUserId: "telegram-user",
+      },
+    });
+    const participantWithTelegram = await resolveHostedMemberDirectNotificationRoutes({
+      memberId: "direct-member",
+      prisma,
+    });
+    expect(destinationMocks.readHostedMemberAssistantNotificationState).toHaveBeenCalledTimes(1);
+    expect(participantWithTelegram.route?.delivery.kind).toBe("participant");
+    expect(participantWithTelegram.directThreadRoute).toMatchObject({
+      channel: "telegram",
+      delivery: { kind: "thread", target: "telegram-direct-chat" },
+    });
+    expect(participantWithTelegram.directThreadRoutes).toEqual([
+      participantWithTelegram.directThreadRoute,
+    ]);
   });
 
   it("rejects a thread-container route when an exact direct channel is required", async () => {

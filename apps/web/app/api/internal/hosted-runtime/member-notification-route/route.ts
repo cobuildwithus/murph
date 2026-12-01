@@ -2,7 +2,7 @@ import { requireHostedCloudflareCallbackJsonRequest } from "@/src/lib/hosted-exe
 import { readHostedRuntimeCallbackAuthority } from "@/src/lib/hosted-execution/runtime-write-fence";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
-import { resolveHostedAssistantNotificationDestination } from "@/src/lib/hosted-routing/assistant-notification-destination";
+import { resolveHostedMemberDirectNotificationRoutes } from "@/src/lib/hosted-routing/assistant-notification-destination";
 
 export const POST = withJsonError(async (request: Request) => {
   // The callback verifier validates the current runtime fence before this read.
@@ -25,33 +25,14 @@ export const POST = withJsonError(async (request: Request) => {
       message: "Notification routing accepts no destination overrides.",
     });
   }
-  const destination = await resolveHostedAssistantNotificationDestination({
-    memberId: authenticated.userId,
-    signal: request.signal,
-  });
-  const directRoute = destination?.conversationShape === "direct-member"
-    && destination.route.threadIsDirect === true
-    ? destination.route
-    : null;
-  let directThreadRoute = directRoute?.delivery.kind === "thread"
-    ? directRoute
-    : null;
-  if (!directThreadRoute && directRoute?.delivery.kind === "participant") {
-    const telegramDestination = await resolveHostedAssistantNotificationDestination({
-      directChannel: "telegram",
+  const { directThreadRoute, directThreadRoutes, route } =
+    await resolveHostedMemberDirectNotificationRoutes({
       memberId: authenticated.userId,
       signal: request.signal,
     });
-    if (
-      telegramDestination?.conversationShape === "direct-member"
-      && telegramDestination.route.threadIsDirect === true
-      && telegramDestination.route.delivery.kind === "thread"
-    ) {
-      directThreadRoute = telegramDestination.route;
-    }
-  }
   return jsonOk({
     directThreadRoute,
-    route: directRoute,
+    directThreadRoutes,
+    route,
   });
 });

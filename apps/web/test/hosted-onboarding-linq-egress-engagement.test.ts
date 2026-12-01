@@ -2335,6 +2335,39 @@ describe("hosted Linq egress authority", () => {
     });
   });
 
+  it("returns retryable 409 instead of 403 when a group container still owns a live replacement thread during an authority check", async () => {
+    const lineKey = createHostedPhoneLookupKey("+15555550100")!;
+    const prisma = createPrismaStub({ activeMemberAccess: true });
+    prisma.hostedMemberRouting.findUnique.mockResolvedValue(null);
+    prisma.hostedThreadRoute.findMany.mockImplementation(async (args) => {
+      if (args.where?.containerMemberId === "member-1") {
+        return [{ channel: "linq", containerMemberId: "member-1" }];
+      }
+      return [];
+    });
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_race",
+        target: "chat-old-before-move",
+        targetKind: "thread",
+      }),
+    }));
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_CHANGED",
+        retryable: true,
+      },
+    });
+    expect(lineKey).toBeTruthy();
+  });
+
   it.each(["exact", "extra", "missing", "blocked", "departed", "provider-stale", "outside-join", "unjoined-started", "unjoined-recap", "rotation", "added-after-prepare", "shrunk-recap", "outsider-after-shrink", "rematch-current", "rematch-two-human", "rematch-stale", "rematch-legacy"])("rechecks group game authority through real Linq egress: %s", async scenario => {
     const prisma = Object.assign(createPrismaStub({ threadRouteContainerMemberId: "member-1", activeMemberAccess: true }), {
       gameBlock: { findFirst: vi.fn().mockResolvedValue(scenario === "blocked" ? { blockerMemberId: "person-b" } : null) },

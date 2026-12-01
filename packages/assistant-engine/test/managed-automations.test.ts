@@ -46,6 +46,7 @@ type StoredAutomationRecord = {
 
 const managedAutomationMocks = vi.hoisted(() => ({
   applyAssistantSelfDeliveryTargetDefaults: vi.fn(),
+  clearAssistantCronCanonicalContinuityBindings: vi.fn(),
   getAssistantChannelAdapter: vi.fn(),
   inferAssistantBindingDelivery: vi.fn(),
   listAutomations: vi.fn(),
@@ -83,6 +84,8 @@ vi.mock('../src/assistant/experiment-support-automations.ts', () => ({
 }))
 
 vi.mock('../src/assistant/cron/runtime-state.ts', () => ({
+  clearAssistantCronCanonicalContinuityBindings:
+    managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings,
   readAssistantCronCanonicalRuntimeStore: managedAutomationMocks.readAssistantCronCanonicalRuntimeStore,
 }))
 
@@ -203,6 +206,7 @@ const legacyOnboardingFollowupInstructions = [
 ].join('\n')
 
 beforeEach(() => {
+  managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings.mockReset().mockResolvedValue(false)
   managedAutomationMocks.readAssistantCronCanonicalRuntimeStore.mockReset().mockResolvedValue({ version: 1, jobs: [] })
   managedAutomationMocks.prepareExperimentLifecycleAutomations
     .mockReset()
@@ -354,7 +358,9 @@ beforeEach(() => {
         slug: input.slug ?? existing.slug,
         status: input.status ?? existing.status,
         summary: input.summary === undefined ? existing.summary : input.summary,
-        tags: input.tags ?? existing.tags,
+        tags: (input.tags ?? existing.tags).filter(
+          (tag) => tag !== 'system:managed-automation:route-unavailable-pause',
+        ),
         title: input.title ?? existing.title,
       }
 
@@ -392,7 +398,9 @@ beforeEach(() => {
         route: input.route,
         schedule: input.schedule,
         summary: input.summary ?? existing.summary,
-        tags: input.tags ?? existing.tags,
+        tags: (input.tags ?? existing.tags).filter(
+          (tag) => tag !== 'system:managed-automation:route-unavailable-pause',
+        ),
         title: input.title,
       }
       managedAutomationMocks.records.set(record.automationId, record)
@@ -3565,6 +3573,51 @@ describe('route-unavailable managed automation recovery', () => {
     )
     expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)?.status).toBe('paused')
     expect(managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID)?.route).toEqual(staleLinqRoute)
+    expect(managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID }),
+    )
+    expect(managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID }),
+    )
+  })
+
+  it('recovers a host-paused weekly digest with a queued device-activity one-shot without overwriting its payload', async () => {
+    const hostedEnv = { [HOSTED_RUNTIME_PROCESS_ENV]: '1' }
+    await applyMurphManagedAutomations({
+      defaultRoute: staleLinqRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+    const digest = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)!
+    const queuedSchedule = { at: '2026-12-02T14:30:00.000Z', kind: 'at' as const }
+    const queuedInstructions = 'Deliver the queued post-sleep weekly digest occurrence.'
+    managedAutomationMocks.records.set(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID, {
+      ...digest,
+      instructions: queuedInstructions,
+      schedule: queuedSchedule,
+      status: 'paused',
+      tags: [...digest.tags, 'custom-queued-tag', hostPauseTag],
+      updatedAt: '2026-12-01T12:00:00.000Z',
+    })
+
+    await applyMurphManagedAutomations({
+      defaultRoute: liveTelegramRoute,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: hostedEnv,
+      vaultRoot,
+    })
+
+    const recovered = managedAutomationMocks.records.get(MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID)!
+    expect(recovered.status).toBe('active')
+    expect(recovered.route).toEqual(liveTelegramRoute)
+    expect(recovered.schedule).toEqual(queuedSchedule)
+    expect(recovered.instructions).toBe(queuedInstructions)
+    expect(recovered.tags).toContain('custom-queued-tag')
+    expect(recovered.tags).not.toContain(hostPauseTag)
+    expect(managedAutomationMocks.clearAssistantCronCanonicalContinuityBindings).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID }),
+    )
   })
 
   it('recovers meal closeout from capture-envelope threadId-only and verified email routes and respects concurrent version conflicts', async () => {
