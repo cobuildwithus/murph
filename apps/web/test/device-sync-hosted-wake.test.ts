@@ -642,10 +642,15 @@ vi.mock("@/src/lib/device-sync/prisma-store", () => ({
   hostedConnectionRecordArgs: {},
 }));
 
-vi.mock("@/src/lib/device-sync/quiet-member", () => ({
-  HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS: 30 * 60_000,
-  resolveHostedDeviceSyncQuietDirtyReleaseAt: mocks.resolveHostedDeviceSyncQuietDirtyReleaseAt,
-}));
+vi.mock("@/src/lib/device-sync/quiet-member", async () => {
+  const actual = await vi.importActual<typeof import("@/src/lib/device-sync/quiet-member")>(
+    "@/src/lib/device-sync/quiet-member",
+  );
+  return {
+    HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS: actual.HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS,
+    resolveHostedDeviceSyncQuietDirtyReleaseAt: mocks.resolveHostedDeviceSyncQuietDirtyReleaseAt,
+  };
+});
 
 vi.mock("@/src/lib/device-sync/shared", () => ({
   normalizeNullableString: vi.fn((value: unknown) =>
@@ -2652,12 +2657,12 @@ describe("hosted device-sync wakes", () => {
       });
     }
 
-    it("defers a routine clean-to-dirty transition for thirty minutes from receipt", async () => {
+    it("defers a routine clean-to-dirty transition for sixty minutes from receipt", async () => {
       await admitJunctionDailyWebhook("daily.data.steps.updated");
 
       expect(mocks.deferDirtyConnectionWakeTx).toHaveBeenCalledWith({
         connectionId: "dsc_123",
-        deferredUntil: new Date("2026-03-26T12:30:00.000Z"),
+        deferredUntil: new Date("2026-03-26T13:00:00.000Z"),
         tx: mocks.prismaTx,
         userId: "user-123",
       });

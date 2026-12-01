@@ -3592,24 +3592,29 @@ an existing skip or deferral and do not change retry, reply, or alert decisions.
 
 ## Container CPU attribution
 
-The container entrypoint starts two process-lifetime diagnostics before serving
-requests. These events use structured container stdout and Cloudflare logs;
-they are not new `hosted_runtime_log` database records or a runtime-control
-protocol extension. Neither opens an inspector TCP port or writes a raw CPU profile.
+The container entrypoint starts `entrypoint-cpu-watchdog` before serving
+requests, and starts the V8 sampling profiler when
+`HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1` is configured on the Worker (which
+`RunnerContainer` forwards into newly started container environments).
+These events use structured container stdout and Cloudflare logs; they are not
+new `hosted_runtime_log` database records or a runtime-control protocol
+extension. Neither opens an inspector TCP port or writes a raw CPU profile.
 
-- `entrypoint-cpu-watchdog` retains the existing cgroup CPU/throttling counters
-  and top three per-process CPU deltas. Use it to distinguish Node, Codex and
-  other allowlisted executables, including CPU outside the main Node process.
-  Processes that start and exit between scans remain unattributed; cgroup totals
-  still include their work.
-- `entrypoint-cpu-profiler-started` confirms V8 sampling at 10,000 microseconds
-  (100 Hz), with nominal ten-second windows. `entrypoint-cpu-profile` reports a
-  window with at least 500 ms of Node process CPU or 100 ms maximum event-loop
-  delay. A quiet container emits its latest window roughly once per minute
-  while the event loop is running; this is not a cumulative minute profile.
-- `entrypoint-cpu-profiler-unavailable` marks setup or rotation failure. The
-  sampler disconnects its own session and stops; serving continues. A new
-  container process starts a fresh sampler.
+- `entrypoint-cpu-watchdog` retains the existing always-on cgroup CPU/throttling
+  counters and top three per-process CPU deltas. Use it to distinguish Node,
+  Codex and other allowlisted executables, including CPU outside the main Node
+  process. Processes that start and exit between scans remain unattributed;
+  cgroup totals still include their work.
+- `entrypoint-cpu-profiler-started` (opt-in via
+  `HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1`) confirms V8 sampling at 10,000
+  microseconds (100 Hz), with nominal ten-second windows.
+  `entrypoint-cpu-profile` reports a window with at least 500 ms of Node process
+  CPU or 100 ms maximum event-loop delay. A quiet container emits its latest
+  window roughly once per minute while the event loop is running; this is not a
+  cumulative minute profile.
+- `entrypoint-cpu-profiler-unavailable` marks setup or rotation failure when
+  profiling is enabled. The sampler disconnects its own session and stops;
+  serving continues. A new container process starts a fresh sampler.
 
 Correlate container placement and timestamp, then `pid` and `windowStartedAt`
 with adjacent job/wake/checkpoint logs. Reports include `intervalMs`, actual

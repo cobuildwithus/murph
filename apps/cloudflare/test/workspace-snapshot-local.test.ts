@@ -50,6 +50,7 @@ import {
   HOSTED_MEDIA_REFS_SCHEMA,
 } from "@murphai/runtime-state/node";
 import {
+  buildHostedWorkspaceSnapshotZstdArgs,
   createEncryptedWorkspaceSnapshotFile,
   type EncryptedWorkspaceSnapshotFile,
   restoreEncryptedWorkspaceSnapshot,
@@ -61,6 +62,26 @@ import { readHostedWorkspaceSnapshotProcessFailureDiagnostics } from "../src/wor
 const execFileAsync = promisify(execFile);
 
 describe("workspace snapshot process pipes", () => {
+  it("uses zstd level 3 for ordinary snapshots and falls back to level 9 near the encrypted cap", () => {
+    const cap = HOSTED_WORKSPACE_SNAPSHOT_MAX_SINGLE_PART_BYTES;
+    expect(buildHostedWorkspaceSnapshotZstdArgs({
+      maxEncryptedBytes: cap,
+      totalPlainBytes: 64 * 1024 * 1024,
+    })).toEqual(["-3", "--long=27", "--no-progress", "-T2"]);
+    expect(buildHostedWorkspaceSnapshotZstdArgs({
+      maxEncryptedBytes: cap,
+      totalPlainBytes: Math.floor(cap * 0.5) - 1,
+    })).toEqual(["-3", "--long=27", "--no-progress", "-T2"]);
+    expect(buildHostedWorkspaceSnapshotZstdArgs({
+      maxEncryptedBytes: cap,
+      totalPlainBytes: Math.floor(cap * 0.5),
+    })).toEqual(["-9", "--long=27", "--no-progress", "-T2"]);
+    expect(buildHostedWorkspaceSnapshotZstdArgs({
+      maxEncryptedBytes: cap,
+      totalPlainBytes: cap - 1024,
+    })).toEqual(["-9", "--long=27", "--no-progress", "-T2"]);
+  });
+
   it("ignores premature stream closes when the child commands exit cleanly", async () => {
     await expect(waitForHostedWorkspaceSnapshotProcessPipe(
       Promise.reject(Object.assign(new Error("Premature close"), {
@@ -1705,7 +1726,9 @@ exec "\${MURPH_TEST_REAL_ZSTD:?}" "$@"
         zstdArgumentsMarkerPath,
         "utf8",
       )).trim().split("\n");
-      expect(compressArguments?.split(" ")).toContain("-9");
+      expect(compressArguments?.split(" ")).toContain("-3");
+      expect(compressArguments?.split(" ")).toContain("--long=27");
+      expect(compressArguments?.split(" ")).not.toContain("-9");
       expect(compressArguments?.split(" ")).not.toContain("-1");
       expect(decompressArguments?.split(" ")).toContain("-d");
     } finally {
