@@ -181,15 +181,21 @@ export function listStoredMetricPointsBatch(
   source: QueryProjectionLocation | DatabaseSync,
   filtersList: readonly QueryMetricPointFilters[],
 ): MetricPoint[] {
-  return withSectionDatabase(source, "metrics", (database) => {
-    const pointsById = new Map<string, MetricPoint>();
-    for (const filters of filtersList) {
-      for (const point of queryStoredMetricPoints(database, filters)) {
-        pointsById.set(point.id, point);
-      }
+  return withSectionDatabase(source, "metrics", (database) =>
+    queryStoredMetricPointsBatch(database, filtersList));
+}
+
+export function queryStoredMetricPointsBatch(
+  database: DatabaseSync,
+  filtersList: readonly QueryMetricPointFilters[],
+): MetricPoint[] {
+  const pointsById = new Map<string, MetricPoint>();
+  for (const filters of filtersList) {
+    for (const point of queryStoredMetricPoints(database, filters)) {
+      pointsById.set(point.id, point);
     }
-    return [...pointsById.values()];
-  });
+  }
+  return [...pointsById.values()];
 }
 
 function queryStoredMetricPoints(

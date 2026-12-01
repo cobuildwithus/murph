@@ -936,9 +936,8 @@ function readJsonlLedgerRowHead(
   recordType: JsonlLedgerRecordType,
   sourcePath: string,
   lineNumber: number,
-  rawPayload: QueryRecordData,
+  payload: QueryRecordData,
 ): JsonlLedgerRowHead {
-  const payload = normalizeJsonRecordPayload(recordType, rawPayload);
   const kind =
     recordType === "audit"
       ? pickString(payload, ["kind"]) ?? "audit"
@@ -976,7 +975,8 @@ function readJsonlLedgerRowHead(
 }
 
 function buildJsonlLedgerEntity(head: JsonlLedgerRowHead): CanonicalEntity {
-  const { recordType, payload, rawRecordId, occurredAt } = head;
+  const { recordType, rawRecordId, occurredAt } = head;
+  const payload = normalizeJsonRecordPayload(recordType, head.payload);
   const links = explicitCanonicalLinks(payload.links);
   const relatedIds = linkTargetIds(links);
 
@@ -1040,25 +1040,36 @@ async function readJsonlRecordFamily(
  * as the full read, so the result equals the full read filtered by kind. Only
  * the surviving rows of the requested kinds become entities.
  */
-async function readEventLedgerEntitiesOfKinds(
+export async function readEventLedgerEntitiesOfKinds(
   vaultRoot: string,
   eventKinds: readonly string[],
   signal?: AbortSignal,
 ): Promise<CanonicalEntity[]> {
+  const selectedKinds = new Set(eventKinds);
+  const candidateIds = new Set<string>();
   const heads: JsonlLedgerRowHead[] = [];
 
   await forEachJsonlPayload(
     vaultRoot,
     VAULT_LAYOUT.eventLedgerDirectory,
     (sourcePath, lineNumber, rawPayload) => {
-      heads.push(readJsonlLedgerRowHead("event", sourcePath, lineNumber, rawPayload));
+      const head = readJsonlLedgerRowHead("event", sourcePath, lineNumber, rawPayload);
+      if (selectedKinds.has(head.kind)) {
+        candidateIds.add(head.primaryLookupId);
+      } else {
+        // Keep enough to supersede a candidate without retaining another
+        // kind's attachments or observation payload across shard reads.
+        head.payload = { recordedAt: rawPayload.recordedAt, lifecycle: rawPayload.lifecycle };
+      }
+      heads.push(head);
     },
     signal,
   );
 
-  const selectedKinds = new Set(eventKinds);
+  // A later shard or a different kind can supersede a candidate. All shards
+  // participate, but unrelated rows need neither normalization nor sorting.
   return collapseEventRevisions(
-    heads.sort(compareJsonlLedgerRowHeads),
+    heads.filter(head => candidateIds.has(head.primaryLookupId)).sort(compareJsonlLedgerRowHeads),
     eventLedgerRowHeadRevisionFields,
   )
     .filter((head) => selectedKinds.has(head.kind))
@@ -1091,7 +1102,7 @@ function eventLedgerRowHeadRevisionFields(head: JsonlLedgerRowHead) {
   });
 }
 
-async function readMetricSampleEntities(
+export async function readMetricSampleEntities(
   vaultRoot: string,
   signal?: AbortSignal,
   ledgerFiles?: ProjectionLedgerFiles,

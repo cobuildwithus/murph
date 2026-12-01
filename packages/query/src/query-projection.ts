@@ -157,6 +157,18 @@ export async function listCanonicalEntitiesRuntime(
   return readFreshQueryProjectionSection(vaultRoot, "entities", database => listStoredCanonicalEntities(database, filters));
 }
 
+/** Read-only unlocked fast path for callers that can fall back to direct family reads without taking the canonical write lock. */
+export async function tryListFreshCanonicalEventEntitiesRuntime(
+  vaultRoot: string,
+  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
+  locked = false,
+): Promise<import("./canonical-entities.ts").CanonicalEntity[] | null> {
+  const hit = await timeCliPhase("query-freshness", () =>
+    tryReadFreshSection(vaultRoot, "entities", database =>
+      listStoredCanonicalEntities(database, { ...filters, family: "event", limit: null }), locked));
+  return hit ? hit.value : null;
+}
+
 /** An event list never publishes: it uses the entities section when that is
  * fresh and otherwise reads only the event sources, so a malformed record of
  * another family cannot fail it. Limits follow tag/experiment filters in the
@@ -164,13 +176,10 @@ export async function listCanonicalEntitiesRuntime(
  */
 export async function listCanonicalEventEntitiesRuntime(
   vaultRoot: string,
-  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to"> = {},
+  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
 ): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
-  const readFreshEntities = (locked = false) => timeCliPhase("query-freshness", () =>
-    tryReadFreshSection(vaultRoot, "entities", database =>
-      listStoredCanonicalEntities(database, { ...filters, family: "event", limit: null }), locked));
-  const indexed = await readFreshEntities();
-  if (indexed) return indexed.value;
+  const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, filters);
+  if (indexed !== null) return indexed;
 
   // Do not join a pending reader: it may be waiting for our reentrant lock.
   const endWait = startCliPhase("query-wait");
@@ -178,8 +187,8 @@ export async function listCanonicalEventEntitiesRuntime(
     return await withCanonicalWriteLock(vaultRoot, async () => {
       endWait();
       // An entity reader may have published while this reader waited.
-      const indexed = await readFreshEntities(true);
-      if (indexed) return indexed.value;
+      const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, filters, true);
+      if (indexed !== null) return indexed;
       // A kind filter scopes the source read itself; the filter below still
       // applies, so both paths return the same entities.
       const entities = await timeCliPhase("query-source-read", () =>
@@ -190,6 +199,8 @@ export async function listCanonicalEventEntitiesRuntime(
         ));
       return entities.filter((entity) => {
         if (filters.kinds?.length && (entity.kind === null || !filters.kinds.includes(entity.kind))) return false;
+        if (filters.includeDeviceMealRevisions && (entity.date === null ||
+          (typeof entity.attributes.source === "string" && entity.attributes.source.trim() === "device"))) return true;
         // Match the indexed COALESCE(date, substr(occurred_at, 1, 10)) predicate,
         // without changing source-owner ordering, lifecycle or visibility.
         const date = entity.date ?? entity.occurredAt?.slice(0, 10) ?? null;

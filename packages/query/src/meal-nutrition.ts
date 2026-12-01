@@ -371,7 +371,7 @@ export async function readMealNutritionTotals(
     throw new Error("Goal resolution requires identical explicit from and to dates.");
   }
   const [readModel, goals] = await Promise.all([
-    readMealNutritionModel(vaultRoot),
+    readMealNutritionModel(vaultRoot, options),
     options.resolveGoals
       ? timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "goal"))
       : Promise.resolve(null),
@@ -386,14 +386,18 @@ export async function readMealNutrientTotals(
   vaultRoot: string,
   options: MealNutritionTotalsOptions = {},
 ): Promise<MealNutrientTotalsResult> {
-  const readModel = await readMealNutritionModel(vaultRoot);
+  const readModel = await readMealNutritionModel(vaultRoot, options);
   return summarizeMealNutrientTotals(readModel, options);
 }
 
-async function readMealNutritionModel(vaultRoot: string): Promise<VaultReadModel> {
+async function readMealNutritionModel(vaultRoot: string, options: MealNutritionTotalsOptions): Promise<VaultReadModel> {
+  const { tryListFreshCanonicalEventEntitiesRuntime } = await import("./query-projection.ts");
+  const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, {
+    kinds: ["meal"], from: options.from, to: options.to, includeDeviceMealRevisions: true,
+  });
   return createVaultReadModel({
     vaultRoot,
-    entities: await timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "event", {
+    entities: indexed ?? await timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "event", {
       eventKinds: ["meal"],
     })),
   });

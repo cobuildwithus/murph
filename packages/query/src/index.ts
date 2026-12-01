@@ -54,6 +54,7 @@ export {
 } from "./vault-source.ts";
 export {
   listCanonicalObservationMetricEntries,
+  readMeasurementEntrySource,
   type CanonicalObservationMetricEntry,
   type CanonicalObservationMetricEntryFilters,
 } from "./canonical-observation-metrics.ts";

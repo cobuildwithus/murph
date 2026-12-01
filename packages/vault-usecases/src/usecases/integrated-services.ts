@@ -19,7 +19,6 @@ import type {
   ImporterServices,
   IntegratedVaultServiceDependencies,
   ProjectAssessmentInput,
-  QueryEntity,
   QueryServices,
   VaultServices,
 } from "./types.js"
@@ -38,6 +37,7 @@ import {
   describeLookupConstraint,
   inferEntityKind,
   materializeExportPack,
+  genericListIndexedFilters,
   matchesGenericKindFilter,
   normalizeIssues,
   toGenericListItem,
@@ -986,20 +986,26 @@ function createIntegratedQueryServices(): QueryServices {
           "record-type",
           ALL_QUERY_ENTITY_FAMILIES,
         ) ?? []
-      const readModel = await query.readVault(vault)
       const streams = normalizeRepeatableFlagOption(stream, "stream") ?? []
       const tags = normalizeRepeatableFlagOption(tag, "tag") ?? []
-      const items = query
-        .listEntities(readModel, {
-          families: recordTypes.length > 0 ? recordTypes : undefined,
-          statuses: status ? [status] : undefined,
-          streams: streams.length > 0 ? streams : undefined,
-          experimentSlug: experiment,
-          from,
-          tags: tags.length > 0 ? tags : undefined,
-          to,
-        })
-        .filter((entity: QueryEntity) => matchesGenericKindFilter(entity, kind))
+      const filters = genericListIndexedFilters(recordTypes.length ? recordTypes : ALL_QUERY_ENTITY_FAMILIES, kind)
+      if (!filters.families.length) {
+        await query.readVaultMetadataSource(vault)
+      }
+      const entities = filters.families.length ? await query.listCanonicalEntities(vault, {
+        families: filters.families,
+        kinds: filters.kinds,
+        kindAliasFamilies: filters.kindAliasFamilies,
+        status,
+        streams,
+        experimentSlug: experiment,
+        from,
+        to,
+        tags,
+        canonicalOrder: true,
+        limit: kind === "blood_test" ? null : limit ?? null,
+      }) : []
+      const items = (kind === "blood_test" ? entities.filter((entity) => matchesGenericKindFilter(entity, kind)) : entities)
         .slice(0, limit)
         .map(toGenericListItem)
 
