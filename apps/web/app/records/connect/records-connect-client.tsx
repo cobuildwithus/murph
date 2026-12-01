@@ -206,9 +206,14 @@ export function ProviderSearch({
   const [intentUnavailable, setIntentUnavailable] = useState(false);
   const [query, setQuery] = useState("");
   const [activeDoctor, setActiveDoctor] = useState<ClinicalDoctorSearchResultContract | null>(null);
+  const activeDoctorIdRef = useRef<string | null>(null);
   const [selectedPortalId, setSelectedPortalId] = useState<string>("");
   const [officeRequestPending, setOfficeRequestPending] = useState(false);
   const [officeRequestError, setOfficeRequestError] = useState<string | null>(null);
+  const selectActiveDoctor = useCallback((doctor: ClinicalDoctorSearchResultContract | null) => {
+    activeDoctorIdRef.current = doctor?.id ?? null;
+    setActiveDoctor(doctor);
+  }, []);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -269,7 +274,7 @@ export function ProviderSearch({
     setWebLookupPending(false);
     setWebLookupDone(false);
     setWebLookupMessage(null);
-    setActiveDoctor(null);
+    selectActiveDoctor(null);
     const shouldSearch = value.trim().length >= 2 && !composing;
     setSearchPending(shouldSearch);
     if (shouldSearch) searchTimerRef.current = setTimeout(() => { void searchProviders(); }, 300);
@@ -282,6 +287,7 @@ export function ProviderSearch({
     setDoctors([]);
     setHasSearched(false);
     setSearchError(null);
+    setWebLookupPending(false);
     setWebLookupDone(false);
     setWebLookupMessage(null);
     setSearchPending(true);
@@ -321,6 +327,7 @@ export function ProviderSearch({
     const operationGeneration = operationGenerationRef.current + 1;
     operationGenerationRef.current = operationGeneration;
     setSearchPending(true);
+    setWebLookupPending(false);
     setSearchError(null);
     setStartError(null);
     setWebLookupDone(false);
@@ -383,7 +390,7 @@ export function ProviderSearch({
       setWebLookupDone(true);
       setWebLookupMessage(webLookupFallbackMessage(parsed.fallback));
       if (parsed.doctors.length === 1 && parsed.doctors[0]!.status === "unsupported_office") {
-        setActiveDoctor(parsed.doctors[0]!);
+        selectActiveDoctor(parsed.doctors[0]!);
       }
     } catch {
       if (operationGenerationRef.current !== operationGeneration) return;
@@ -398,6 +405,7 @@ export function ProviderSearch({
 
   async function requestDoctorOffice(doctor: ClinicalDoctorSearchResultContract) {
     if (officeRequestPending || doctor.officeRequestedAt) return;
+    const requestedDoctorId = doctor.id;
     setOfficeRequestPending(true);
     setOfficeRequestError(null);
     try {
@@ -416,30 +424,32 @@ export function ProviderSearch({
       });
       const parsed = parseClinicalDoctorOfficeRequestResponse(response);
       const updated = { ...doctor, officeRequestedAt: parsed.requestedAt };
-      setActiveDoctor(updated);
-      setDoctors((prev) => prev.map((item) => (item.id === doctor.id ? updated : item)));
+      setActiveDoctor((current) => (current?.id === requestedDoctorId ? updated : current));
+      setDoctors((prev) => prev.map((item) => (item.id === requestedDoctorId ? updated : item)));
     } catch (error) {
-      setOfficeRequestError(
-        error instanceof HostedOnboardingApiError
-          ? error.message
-          : "Couldn't send your request right now. Try again.",
-      );
+      if (activeDoctorIdRef.current === requestedDoctorId) {
+        setOfficeRequestError(
+          error instanceof HostedOnboardingApiError
+            ? error.message
+            : "Couldn't send your request right now. Try again.",
+        );
+      }
     } finally {
       setOfficeRequestPending(false);
     }
   }
 
   function openDoctor(doctor: ClinicalDoctorSearchResultContract) {
-    setStartError(null);
+    if (!selectedProviderId) setStartError(null);
     setOfficeRequestError(null);
     setSelectedPortalId(doctor.portals[0]?.id ?? "");
-    setActiveDoctor(doctor);
+    selectActiveDoctor(doctor);
   }
 
   function returnToClinicSearch() {
-    setActiveDoctor(null);
+    selectActiveDoctor(null);
     setOfficeRequestError(null);
-    setStartError(null);
+    if (!selectedProviderId) setStartError(null);
     setTimeout(() => { searchInputRef.current?.focus(); }, 0);
   }
 
@@ -529,14 +539,16 @@ export function ProviderSearch({
         <ConfirmDoctorPortalView
           doctor={activeDoctor}
           selectedPortalId={selectedPortalId}
+          lockedPortalId={selectedProviderId}
           pending={Boolean(startingProviderId)}
           startError={startError}
           onSelectPortal={setSelectedPortalId}
           onContinue={(portal: ClinicalDoctorPortalContract) => {
             void startConnection({ id: portal.id, brandName: portal.name });
           }}
-          onBack={() => { setActiveDoctor(null); setStartError(null); }}
+          onBack={() => { selectActiveDoctor(null); if (!selectedProviderId) setStartError(null); }}
           onSearchClinicName={returnToClinicSearch}
+          onRestart={clearClinicalRecordsConnectIntentFromBrowser}
         />
       );
     }
@@ -546,7 +558,7 @@ export function ProviderSearch({
         requestPending={officeRequestPending}
         requestError={officeRequestError}
         onRequestOffice={(doctor) => { void requestDoctorOffice(doctor); }}
-        onBack={() => { setActiveDoctor(null); setOfficeRequestError(null); }}
+        onBack={() => { selectActiveDoctor(null); setOfficeRequestError(null); }}
         onSearchHospital={returnToClinicSearch}
       />
     );

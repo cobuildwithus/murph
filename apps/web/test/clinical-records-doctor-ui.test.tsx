@@ -325,4 +325,71 @@ describe("Doctor name search Web UI journeys", () => {
     const requestedBtn = [...rendered.container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Requested");
     expect(requestedBtn?.disabled).toBe(true);
   });
+
+  it("exposes restart recovery after a failed doctor connection and preserves error on return", async () => {
+    const { ProviderSearch } = await import("../app/records/connect/records-connect-client");
+    const rendered = await renderClientComponent(createElement(ProviderSearch, {
+      intentClaim: "cr_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      onConsentRequired: () => {},
+    }));
+    cleanup = rendered.cleanup;
+
+    mocks.requestHostedOnboardingJson.mockResolvedValueOnce({
+      ok: true, directoryVersion: "v2", providers: [], doctors: [makeDoctor()],
+    });
+    const input = rendered.container.querySelector<HTMLInputElement>('input[name="provider-search"]')!;
+    await act(async () => { setInput(rendered.window, input, "marin vale"); });
+    await submitSearch(rendered);
+    await clickByText(rendered, "Sample Health System");
+
+    mocks.requestHostedOnboardingJson.mockRejectedValueOnce(new Error("boom"));
+    await clickByText(rendered, "Continue");
+    expect(rendered.container.textContent).toContain("Start a new connection");
+
+    await clickByText(rendered, "Back to results");
+    expect(rendered.container.textContent).toContain("Start a new connection");
+  });
+
+  it("clears webLookupPending when normal search supersedes online lookup and ignores late office responses after leaving", async () => {
+    const { ProviderSearch } = await import("../app/records/connect/records-connect-client");
+    const rendered = await renderClientComponent(createElement(ProviderSearch, {
+      intentClaim: "cr_ffffffffffffffffffffffffffffffff",
+      onConsentRequired: () => {},
+    }));
+    cleanup = rendered.cleanup;
+
+    mocks.requestHostedOnboardingJson.mockResolvedValueOnce({
+      ok: true, directoryVersion: "v2", providers: [], doctors: [],
+    });
+    const input = rendered.container.querySelector<HTMLInputElement>('input[name="provider-search"]')!;
+    await act(async () => { setInput(rendered.window, input, "marin vale"); });
+    await submitSearch(rendered);
+
+    let resolveLookup!: (value: unknown) => void;
+    mocks.requestHostedOnboardingJson.mockImplementationOnce(() => new Promise((resolve) => { resolveLookup = resolve; }));
+    await clickByText(rendered, "Search online for");
+    expect(rendered.container.textContent).toContain("Searching online…");
+
+    const unsupported = makeDoctor({ id: "cms-late-1", practiceName: "Oak Clinic", status: "unsupported_office", portals: [] });
+    mocks.requestHostedOnboardingJson.mockResolvedValueOnce({
+      ok: true, directoryVersion: "v2", providers: [], doctors: [unsupported],
+    });
+    await submitSearch(rendered);
+    expect(rendered.container.textContent).not.toContain("Searching online…");
+    resolveLookup({ ok: true, status: "not_found", fallback: "web", doctors: [] });
+
+    await clickByText(rendered, "Oak Clinic");
+    let resolveOffice!: (value: unknown) => void;
+    mocks.requestHostedOnboardingJson.mockImplementationOnce(() => new Promise((resolve) => { resolveOffice = resolve; }));
+    await clickByText(rendered, "Request this office");
+    await clickByText(rendered, "Or try searching a hospital you've visited");
+    expect(rendered.container.textContent).toContain("Find your doctor or hospital.");
+
+    await act(async () => {
+      resolveOffice({ ok: true, requestId: "cor_late", alreadyRequested: false, requestedAt: "2026-12-01T23:05:00.000Z" });
+      await Promise.resolve();
+    });
+    // Late response must not reopen the dismissed unsupported office view
+    expect(rendered.container.textContent).toContain("Find your doctor or hospital.");
+  });
 });

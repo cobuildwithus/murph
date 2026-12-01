@@ -137,6 +137,22 @@ async function readAffiliations(affiliationFile?: string, facilityFile?: string)
   return { affiliations, unresolvedAffiliations };
 }
 
+const CLINICIAN_IDENTITY_HEADERS = ["NPI"];
+const CLINICIAN_NAME_HEADERS = [["Provider First Name", "frst_nm"], ["Provider Last Name", "lst_nm"]];
+const CLINICIAN_PRACTICE_HEADERS = [
+  "Pri_spec", "pri_spec", "Facility Name", "org_nm", "adr_ln_1", "City/Town", "City", "cty", "ZIP Code", "zip",
+];
+
+export function assertCmsClinicianHeaders(row: CmsRow): void {
+  const keys = new Set(Object.keys(row));
+  const hasIdentity = CLINICIAN_IDENTITY_HEADERS.every(header => keys.has(header));
+  const hasNames = CLINICIAN_NAME_HEADERS.every(group => group.some(header => keys.has(header)));
+  const hasClinicianColumns = CLINICIAN_PRACTICE_HEADERS.some(header => keys.has(header));
+  if (!hasIdentity || !hasNames || !hasClinicianColumns) {
+    throw new Error("CSV headers do not match the CMS Doctors & Clinicians National Downloadable File.");
+  }
+}
+
 export async function importCmsDoctors(args: string[]) {
   const { values } = parseArgs({ args, options: {
     clinicians: { type: "string" }, affiliations: { type: "string" }, facilities: { type: "string" }, "dry-run": { type: "boolean" },
@@ -148,6 +164,7 @@ export async function importCmsDoctors(args: string[]) {
   const match = createDoctorPortalMatcher([...parseClinicalProviderDirectory(directoryArtifact).entries, ...readAthenaDirectoryEntries()]);
   const prisma = values["dry-run"] ? null : (await import("../src/lib/prisma")).getPrisma();
   let imported = 0, unsupported = 0, skipped = 0;
+  let validatedHeaders = false;
   let batch: Prisma.ClinicalDoctorDirectoryCreateManyInput[] = [];
   const flush = async () => {
     if (prisma && batch.length) {
@@ -161,6 +178,10 @@ export async function importCmsDoctors(args: string[]) {
   };
   try {
     for await (const row of readCmsCsv(values.clinicians)) {
+      if (!validatedHeaders) {
+        assertCmsClinicianHeaders(row);
+        validatedHeaders = true;
+      }
       const doctor = parseCmsClinician(row, sourceVersion);
       if (!doctor) { skipped++; continue; }
       const portalCandidates = match(doctor, affiliations.get(doctor.npi));

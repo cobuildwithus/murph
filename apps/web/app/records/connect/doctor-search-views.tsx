@@ -192,25 +192,30 @@ export function WebLookupLoadingCard() {
 export function ConfirmDoctorPortalView({
   doctor,
   selectedPortalId,
+  lockedPortalId,
   pending,
   startError,
   onSelectPortal,
   onContinue,
   onBack,
   onSearchClinicName,
+  onRestart,
 }: {
   doctor: ClinicalDoctorSearchResultContract;
   selectedPortalId: string;
+  lockedPortalId?: string | null;
   pending: boolean;
   startError: string | null;
   onSelectPortal: (portalId: string) => void;
   onContinue: (portal: ClinicalDoctorPortalContract) => void;
   onBack: () => void;
   onSearchClinicName: () => void;
+  onRestart?: () => void;
 }) {
   const activePortal = doctor.portals.find((portal) => portal.id === selectedPortalId) ?? doctor.portals[0]!;
   const isWeb = doctor.source === "web_lookup";
   const subtitle = doctorSubtitle(doctor);
+  const portalLocked = Boolean(lockedPortalId && lockedPortalId !== activePortal.id);
 
   return (
     <LinkPageScreen
@@ -254,15 +259,16 @@ export function ConfirmDoctorPortalView({
             <div className="flex flex-col gap-2">
               {doctor.portals.map((portal) => {
                 const selected = portal.id === activePortal.id;
+                const disabled = pending || Boolean(lockedPortalId && lockedPortalId !== portal.id);
                 return (
                   <button
                     key={portal.id}
                     type="button"
-                    disabled={pending}
+                    disabled={disabled}
                     aria-pressed={selected}
                     onClick={() => onSelectPortal(portal.id)}
                     className={cn(
-                      "flex w-full items-center gap-3 rounded-[14px] p-2.5 text-left transition-colors",
+                      "flex w-full items-center gap-3 rounded-[14px] p-2.5 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
                       selected ? "bg-[#FFFCF6]/10 ring-1 ring-[#FFFCF6]/35" : "bg-[#191714]/50 hover:bg-[#FFFCF6]/5",
                     )}
                   >
@@ -295,14 +301,21 @@ export function ConfirmDoctorPortalView({
           ) : null}
 
           {startError ? (
-            <div className="pt-3">
+            <div className="flex flex-col items-center pt-3">
               <LinkPageError>{startError}</LinkPageError>
+              <a
+                className={LINK_PAGE_LINK_CLASS}
+                href="/records/connect?launch=clinical-records"
+                onClick={onRestart}
+              >
+                Start a new connection
+              </a>
             </div>
           ) : null}
 
           <button
             type="button"
-            disabled={pending}
+            disabled={pending || portalLocked}
             aria-busy={pending}
             onClick={() => onContinue(activePortal)}
             className="mt-6 flex h-[60px] w-full items-center justify-center gap-2 rounded-[18px] bg-[#FFFCF6] text-[19px] font-semibold text-[#191714] transition-opacity hover:opacity-95 disabled:pointer-events-none disabled:opacity-60"
@@ -320,7 +333,7 @@ export function ConfirmDoctorPortalView({
           <div className="mt-7 flex flex-col items-center">
             <button
               type="button"
-              disabled={pending}
+              disabled={pending || Boolean(lockedPortalId)}
               onClick={onSearchClinicName}
               className="text-[17px] font-medium text-[#FFFCF6]/90 underline underline-offset-4 hover:text-[#FFFCF6] disabled:opacity-50"
             >

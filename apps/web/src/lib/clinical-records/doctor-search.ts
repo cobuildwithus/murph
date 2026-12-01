@@ -77,9 +77,11 @@ async function hydrateOfficeRequests(doctors: ClinicalDoctorSearchResultContract
 
 export function doctorNameScore(row: Pick<ClinicalDoctorDirectory, "normalizedName" | "normalizedLastName">, query: DoctorQuery) {
   if (row.normalizedName === query.name) return 4;
+  if (row.normalizedLastName === query.name) return 3;
   const words = row.normalizedName.split(" ");
   const wanted = query.name.split(" ");
-  if (row.normalizedLastName === query.lastName && wanted.every(word => words.includes(word))) return 3;
+  const lastWords = row.normalizedLastName.split(" ");
+  if ((row.normalizedLastName === query.lastName || lastWords.at(-1) === query.lastName) && wanted.every(word => words.includes(word))) return 3;
   if (row.normalizedName.startsWith(query.name)) return 2;
   return row.normalizedLastName.startsWith(query.name) ? 1 : 0;
 }
@@ -94,23 +96,28 @@ export async function searchClinicalDoctors(input: DoctorSearchInput, audience: 
   const query = parseDoctorQuery(input);
   if (query.name.length < 2) return [];
   const origin: DirectoryPoint | null = postalCentroid(query.postalCode) ?? (input.near ? [input.near.lat, input.near.lon] : null);
+  const exactWhere: Prisma.ClinicalDoctorDirectoryWhereInput = { OR: [
+    { normalizedName: query.name },
+    { normalizedLastName: query.name },
+  ] };
   const names: Prisma.ClinicalDoctorDirectoryWhereInput = { OR: [
     { normalizedName: { startsWith: query.name } },
+    { normalizedLastName: { startsWith: query.name } },
     { normalizedLastName: query.lastName, AND: query.name.split(" ").map(word => ({ normalizedName: { contains: word } })) },
-    ...(query.name.includes(" ") ? [] : [{ normalizedLastName: { startsWith: query.name } }]),
   ] };
   const nearby: Prisma.ClinicalDoctorDirectoryWhereInput | null = origin ? {
     latitude: { gte: origin[0] - 2, lte: origin[0] + 2 }, longitude: { gte: origin[1] - 4, lte: origin[1] + 4 },
   } : null;
   const locality = { ...(query.state ? { state: query.state } : {}), ...(query.city ? { normalizedCity: query.city } : {}) };
   const table = getPrisma().clinicalDoctorDirectory;
-  const read = (where: Prisma.ClinicalDoctorDirectoryWhereInput) => table.findMany({ where, take: 100, orderBy: [{ normalizedName: "asc" }, { id: "asc" }] });
-  // An empty, not-yet-imported table is an ordinary empty result. DB failures remain observable.
-  const [preferred, general] = await Promise.all([
+  const read = (where: Prisma.ClinicalDoctorDirectoryWhereInput, take = 100) => table.findMany({ where, take, orderBy: [{ normalizedName: "asc" }, { id: "asc" }] });
+  // Prioritize exact name/surname matches independently of alphabetical prefix caps.
+  const [exact, preferred, general] = await Promise.all([
+    read(exactWhere, 40),
     (nearby || query.state || query.city) ? read({ AND: [names, locality, ...(nearby ? [nearby] : [])] }) : Promise.resolve([]),
     read(names),
   ]);
-  const rows = [...new Map([...preferred, ...general].map(row => [row.id, row])).values()];
+  const rows = [...new Map([...exact, ...preferred, ...general].map(row => [row.id, row])).values()];
   const ranked = rows.map(row => {
     const point = row.latitude !== null && row.longitude !== null ? [row.latitude, row.longitude] as const : postalCentroid(row.postalCode);
     const distance = origin && point ? milesBetween(origin, point) : Infinity;

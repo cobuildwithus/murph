@@ -21,7 +21,7 @@ beforeEach(() => {
 describe("bounded local doctor search", () => {
   it("accepts an unpopulated table and skips non-name/short input", async () => {
     expect(await searchClinicalDoctors({ query: "Marin Vale" }, audience)).toEqual([]);
-    expect(mocks.findMany.mock.calls[0]![0]).toMatchObject({ take: 100 });
+    expect(mocks.findMany.mock.calls.every(([args]) => args.take <= 100)).toBe(true);
     mocks.findMany.mockClear();
     expect(await searchClinicalDoctors({ query: "" }, audience)).toEqual([]);
     expect(mocks.findMany).not.toHaveBeenCalled();
@@ -36,7 +36,7 @@ describe("bounded local doctor search", () => {
     expect(doctors.map(doctor => doctor.id)).toEqual(["near", "far", "prefix"]);
     expect(doctors[0]).toMatchObject({ status: "unsupported_office", source: "cms", officeRequestedAt: null, portals: [] });
     expect(doctors[1]!.portals[0]).toMatchObject({ id: syntheticEpic.id, sourceSystem: "epic-fhir", matchBasis: "cms_address" });
-    expect(mocks.findMany.mock.calls.every(([args]) => args.take === 100)).toBe(true);
+    expect(mocks.findMany.mock.calls.every(([args]) => args.take <= 100)).toBe(true);
     expect(mocks.connections.mock.calls[0]![0]).toMatchObject({ take: 100 });
   });
   it("uses ZIP ahead of near and scopes city/state before the DB cap", async () => {
@@ -44,8 +44,28 @@ describe("bounded local doctor search", () => {
     const doctors = await searchClinicalDoctors({ query: "Marin Vale 02108", near: { lat: 45, lon: -123 }, city: "Sampleton", state: "MA" }, audience);
     expect(doctors[0]!.id).toBe("cms-synthetic");
     expect(doctors[0]!.approximateDistanceMiles).toBeLessThan(3);
-    expect(JSON.stringify(mocks.findMany.mock.calls[0])).toContain('"normalizedCity":"sampleton"');
-    expect(JSON.stringify(mocks.findMany.mock.calls[0])).toContain('"state":"MA"');
+    const serialized = JSON.stringify(mocks.findMany.mock.calls);
+    expect(serialized).toContain('"normalizedCity":"sampleton"');
+    expect(serialized).toContain('"state":"MA"');
+  });
+  it("prioritizes exact matches ahead of substring prefix caps and matches compound surnames", async () => {
+    mocks.findMany.mockImplementation(({ where }) => {
+      const text = JSON.stringify(where);
+      if (text.includes('"normalizedName":"ian vale"')) {
+        return [syntheticDoctor({ id: "exact-ian", normalizedName: "ian vale", normalizedLastName: "vale", displayName: "Dr. Ian Vale, MD" })];
+      }
+      return Array.from({ length: 100 }, (_, i) =>
+        syntheticDoctor({ id: `brian-${i}`, normalizedName: "brian vale", normalizedLastName: "vale" }),
+      );
+    });
+    const ian = await searchClinicalDoctors({ query: "Ian Vale" }, audience);
+    expect(ian[0]?.id).toBe("exact-ian");
+
+    mocks.findMany.mockResolvedValue([
+      syntheticDoctor({ id: "compound", normalizedName: "elena de la cruz", normalizedLastName: "de la cruz", displayName: "Dr. Elena De La Cruz, MD" }),
+    ]);
+    const compound = await searchClinicalDoctors({ query: "De La Cruz" }, audience);
+    expect(compound.map(d => d.id)).toEqual(["compound"]);
   });
   it("applies source negotiation, feature flags and current server ID resolution", async () => {
     const oracle: ClinicalProviderDirectoryEntry = { ...syntheticEpic, id: "oracle-synthetic", sourceSystem: "cerner-fhir", integration: "oracle-millennium-r4" };

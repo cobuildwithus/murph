@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createCmsCsvParser, parseCmsCsv, parseCmsClinician, parseCmsAffiliation, createDoctorPortalMatcher } from "../scripts/import-cms-clinical-doctors";
+import { assertCmsClinicianHeaders, createCmsCsvParser, parseCmsCsv, parseCmsClinician, parseCmsAffiliation, createDoctorPortalMatcher } from "../scripts/import-cms-clinical-doctors";
 import { normalizeDoctorText, parseDoctorQuery } from "../src/lib/clinical-records/doctor-query";
 import { syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
 
@@ -51,11 +51,23 @@ describe("public CMS clinician import", () => {
     expect(match(doctor, [affiliation])).toEqual([{ providerDirectoryEntryId: syntheticEpic.id, matchBasis: "cms_facility_affiliation", confidence: "medium" }]);
     expect(match(doctor, [{ ...affiliation, state: "OR" }])).toEqual([]);
   });
+  it("rejects affiliation-shaped CSV headers before importing or deleting clinicians", () => {
+    expect(() => assertCmsClinicianHeaders({
+      NPI: "0000000001", "Provider First Name": "MARIN", "Provider Last Name": "VALE",
+      "Facility Affiliations Certification Number": "000123",
+    })).toThrow(/CMS Doctors/u);
+    expect(() => assertCmsClinicianHeaders(parseCmsCsv(csv)[0]!)).not.toThrow();
+  });
 });
 
 describe("doctor query normalization", () => {
   it.each(["Dr. Marin Vale", "marin vale md", "Vale, Marin", "Marín Vale, M.D."])("normalizes %s", query => {
     expect(parseDoctorQuery({ query })).toMatchObject({ name: "marin vale", lastName: "vale", externalSafe: true });
+  });
+  it("preserves valid two-letter surnames like Ma and Do", () => {
+    expect(parseDoctorQuery({ query: "Dr. Elara Ma" })).toMatchObject({ name: "elara ma", lastName: "ma", state: "", externalSafe: true });
+    expect(parseDoctorQuery({ query: "Elara Do" })).toMatchObject({ name: "elara do", lastName: "do", state: "", externalSafe: true });
+    expect(parseDoctorQuery({ query: "Elara Do, DO" })).toMatchObject({ name: "elara do", lastName: "do", state: "", externalSafe: true });
   });
   it("separates trailing places/ZIPs without sending precise location", () => {
     expect(parseDoctorQuery({ query: "Marin Vale, Sampleton, MA 02108" })).toMatchObject({ name: "marin vale", city: "sampleton", state: "MA", postalCode: "02108" });
