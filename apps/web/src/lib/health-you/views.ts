@@ -424,73 +424,82 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
     return { have: 1, need: 2, text: "Add one more type of measurement, such as a lab result." };
   return null;
 }
-/** A watch or meal row compares with Murph's reading six months back, or from joining when that's later. */
-const BEFORE_DAYS = 182;
+/** A row compares with Murph's own reading this many weeks back: the age chart's weekly scores. */
+const BEFORE_WEEKS = 26;
 /** Never closer than four weeks: a shorter span is noise. */
-const BEFORE_MIN_DAYS = 28;
+const BEFORE_MIN_WEEKS = 4;
 
 /**
- * The day a row's earlier value was current: the day before its latest lab draw or answer, else up to
- * six months back. `scan` marks the fallback, whose source may need a few readings before it scores.
+ * Murph's weekly scores before today, newest first, from the member's first day of evidence. The age
+ * chart reads the same scores, so a row's earlier value costs no extra scoring.
  */
-function beforeDate(input: YouInputs, k: string) {
-  const draws = [...new Set(input.markers.filter((m) => m.modelKey === k).map((m) => m.date))].sort();
-  if (draws.length) return draws.length > 1 ? { date: offset(draws.at(-1)!, -1), scan: false } : null;
-  const answered = input.answers?.get(k)?.date;
-  if (answered) return { date: offset(answered.slice(0, 10), -1), scan: false };
-  const date = [offset(input.asOf, -BEFORE_DAYS), input.ageHistoryFrom ?? input.historyFrom].sort().at(-1)!;
-  return date <= offset(input.asOf, -BEFORE_MIN_DAYS) ? { date, scan: true } : null;
+function pastWeeks(input: YouInputs) {
+  const weeks: (Score | null)[] = [];
+  for (let i = 1; i <= 52; i++) {
+    const date = offset(input.asOf, -7 * i);
+    if (date < input.historyFrom) break;
+    weeks.push(score(input.evidence, date));
+  }
+  return weeks;
 }
 
-/** "down from 142": what changed since the row's earlier value, and whether that took years off. */
-export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
-  if (!before || now.value === before.value) return null;
+/** The factor keys of one group: a reading that joins or leaves it can reweigh its neighbours. */
+function groupKeys(rows: Score["rows"], group: Factor["group"]) {
+  return Object.keys(rows).filter((k) => factorGroup(k) === group).sort().join();
+}
+
+/**
+ * "down from 142": the row's value six months back, or in the oldest week since joining at least four
+ * weeks back, whether it went up or down, and whether that took years off. A number that moved under a
+ * tenth, a different measurement method, or an answer whose earlier wording can't be told shows nothing.
+ */
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined, sameGroup = true): Factor["change"] {
+  if (!before || now.value === before.value || now.unit !== before.unit) return null;
   const was = displayValue(k, before).value;
   if (was === displayValue(k, now).value) return null;
-  const numeric = typeof now.value === "number" && typeof before.value === "number";
-  // Up and down only along three or more ordered answers; a yes or no just reads "from no".
-  const order = Object.values(habitSpec(k)?.options ?? {}).filter((code) => code !== null);
-  const ranked = !numeric && order.length >= 3 && order.includes(now.value as never) && order.includes(before.value as never);
-  const rise = numeric
-    ? Number(now.value) - Number(before.value)
-    : ranked
-      ? order.indexOf(now.value as never) - order.indexOf(before.value as never)
-      : null;
-  // A number that moved under a tenth is noise: 7,315 to 7,430 steps says nothing.
-  if (rise === 0 || (numeric && Math.abs(rise!) < 0.1 * Math.abs(Number(before.value)))) return null;
+  const numeric = typeof now.value === "number" && typeof before.value === "number" && !["yes=1", "category"].includes(now.unit);
+  if (numeric) {
+    const rise = Number(now.value) - Number(before.value);
+    if (Math.abs(rise) < 0.1 * Math.abs(Number(before.value)) - 1e-9) return null;
+  } else {
+    // Several answers can share one code ("Rarely or never" and "Sometimes"): then the earlier wording is unknown.
+    const options = habitSpec(k)?.options ?? {};
+    if (Object.values(options).filter((code) => code === before.value).length > 1) return null;
+  }
   const moved = now.years - before.years;
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
-    direction: rise === null ? null : rise > 0 ? "up" : "down",
-    better: Math.abs(moved) < 0.05 ? null : moved < 0,
+    // Only a measured number goes up or down; an answer reads "from never".
+    direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
+    better: !sameGroup || Math.abs(moved) < 0.05 ? null : moved < 0,
   };
+}
+
+/** Each row's change against the weekly scores, by the model key the row came from. */
+function withChanges(factors: Factor[], current: Score, weeks: (Score | null)[]) {
+  const modelKey = new Map(Object.keys(current.rows).map((k) => [keys[k] ?? k, k]));
+  return factors.map((factor) => {
+    const k = modelKey.get(factor.key);
+    if (!k) return factor;
+    const last = Math.min(BEFORE_WEEKS, weeks.length);
+    for (let i = last; i >= BEFORE_MIN_WEEKS; i--) {
+      const past = weeks[i - 1];
+      const before = past?.rows[k];
+      if (!past || !before) continue;
+      const same = groupKeys(past.rows, factor.group) === groupKeys(current.rows, factor.group);
+      return { ...factor, change: factorChange(k, current.rows[k], before, same) };
+    }
+    return factor;
+  });
 }
 
 function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
-  // One past score per distinct day: a lab panel shares its draw, a quiz its sitting.
-  const pasts = new Map<string, Score | null>();
-  const at = (date: string) => {
-    if (!pasts.has(date)) pasts.set(date, score(input.evidence, date));
-    return pasts.get(date);
-  };
-  const earlier = (k: string) => {
-    const from = beforeDate(input, k);
-    if (!from?.scan) return from ? at(from.date)?.rows[k] : undefined;
-    // Sleep needs a few nights before it scores, so step a week at a time, at most five.
-    const last = offset(input.asOf, -BEFORE_MIN_DAYS);
-    for (let date = from.date, week = 0; date <= last && week < 5; date = offset(date, 7), week++) {
-      const row = at(date)?.rows[k];
-      if (row) return row;
-    }
-    return undefined;
-  };
   const factors = Object.entries(measured)
     .filter(([k]) => !adjustments.has(k))
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
-      change: factorChange(k, current.rows[k], earlier(k)),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
     }))
     .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key));
@@ -575,15 +584,25 @@ function currentHealth(input: YouInputs, previous?: Bundle) {
 }
 
 export function buildCurrentViews(input: YouInputs, previous?: Bundle) {
-  return currentHealth(input, previous).views;
+  const { views } = currentHealth(input, previous);
+  // The preview scores no history: a row keeps its last change while its value holds.
+  const earlier = new Map(previous?.you.factors.map((f) => [f.key, f]) ?? []);
+  views.you.factors = views.you.factors.map((f) => {
+    const last = earlier.get(f.key);
+    return last?.change && last.value === f.value && last.unit === f.unit ? { ...f, change: last.change } : f;
+  });
+  return views;
 }
 
 export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
   const { input, current, week, views } = currentHealth(raw, previous);
-  const { you } = views, factors = you.factors;
+  const { you } = views;
+  const pasts = current ? pastWeeks(input) : [];
+  if (current) you.factors = withChanges(you.factors, current, pasts);
+  const factors = you.factors;
   return {
     ...views,
-    age: current && you.age ? ageHistory(input, current, you.age) : null,
+    age: current && you.age ? ageHistory(input, current, you.age, pasts) : null,
     week: week && { ...week.detail, days: weekDays(input) },
     ...bloodViews(input, factors, you.notCounted),
     sleep: section(input, "sleep", factors, you.notCounted),
@@ -759,15 +778,16 @@ function ageHistory(
   input: YouInputs,
   current: NonNullable<ReturnType<typeof score>>,
   headline: NonNullable<YouView["age"]>,
+  pasts: (Score | null)[],
 ): NonNullable<Bundle["age"]> {
-  const { asOf, evidence } = input;
+  const { asOf } = input;
   const history: NonNullable<Bundle["age"]>["history"] = [],
     weeks: NonNullable<Bundle["age"]>["weeks"] = [];
   const earliest = input.ageHistoryFrom ?? input.historyFrom;
   for (let i = 0; i <= 52; i++) {
     const date = offset(asOf, -7 * i);
     if (date < earliest) break;
-    const past = i === 0 ? current : score(evidence, date);
+    const past = i === 0 ? current : pasts[i - 1];
     if (!past || withheld(input, date, past) || !Object.keys(past.parts).length) continue;
     history.unshift({ date, age: past.value, real: past.real });
     if (i < 12 && past.days !== null && offset(date, -7) >= earliest)

@@ -87,11 +87,21 @@ it("shows nothing when there is no earlier value or it reads the same", () => {
   expect(factorChange("ldl_c", reading(118, 0.2), reading(118, 0.3))).toBeNull();
 });
 
-it("moves along ordered answers but gives a yes or no answer no direction", () => {
+it("gives answers no direction, only what they were", () => {
   expect(factorChange("passive_smoke", reading("some_days", 0.3, "category"), reading("never_tobacco", 0, "category")))
-    .toMatchObject({ from: "never", direction: "up", better: false });
-  expect(factorChange("racquet_sport", reading("yes", -0.2, "yes=1"), reading("no", 0, "yes=1")))
-    .toMatchObject({ direction: null, better: true });
+    .toEqual({ from: "never", direction: null, better: false });
+  expect(factorChange("diabetes", reading(1, 0.8, "yes=1"), reading(0, 0, "yes=1")))
+    .toEqual({ from: "no", direction: null, better: false });
+});
+
+it("leaves out a change it can't state honestly", () => {
+  // A different measurement method: seated pulse then pulse asleep.
+  expect(factorChange("pulse", reading(57, -0.2, "bpm asleep"), reading(78, 0.3, "bpm"))).toBeNull();
+  // Exactly a tenth still counts, despite floating point.
+  expect(factorChange("a1c", reading(6.6, 0.4, "%"), reading(6, 0.2, "%"))).toMatchObject({ direction: "up" });
+  // Another reading joined the group and reweighed this one: the move stays uncoloured.
+  expect(factorChange("fasting_glucose", reading(160, 0.1, "mg/dL"), reading(140, 0.3, "mg/dL"), false))
+    .toEqual({ from: "140", direction: "up", better: null });
 });
 
 it("compares a watch row with its first scored week when the member joined under six months ago", () => {
