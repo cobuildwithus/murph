@@ -1895,6 +1895,8 @@ export function buildActivitySessionCandidate(
 
   return {
     ...createMetricCandidateBase(entity, provider, externalRef, date, "event", "activity_session"),
+    receivedAt: normalizeNullableString(readPlainRecord(entity.attributes.lifecycle)?.receivedAt)
+      ?? (entity.attributes.receivedAt === null ? null : normalizeNullableString(entity.attributes.receivedAt) ?? undefined),
     activityType: resolveActivitySessionActivityType(entity),
     heartRateZones: listWorkoutHeartRateZones(entity.attributes.workout),
     metric: "sessionMinutes",

@@ -33,6 +33,7 @@ export interface WearableMetricCandidate {
   /** Internal exact-partition key used only while reconciling stored rows. */
   reconciliationExactKey?: string;
   recordedAt: string | null;
+  receivedAt?: string | null;
   recordIds: string[];
   sessionEndAt?: string | null;
   sessionStartAt?: string | null;

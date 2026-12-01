@@ -426,6 +426,7 @@ export {
   readIntegrationEvidencePart,
   readIntegrationIngestById,
   readIntegrationIngestEntries,
+  readIntegrationIngestsForEvents,
   recoverInterruptedClosedIntegrationIngestArchives,
   stableSerializeIntegrationIngest,
   stageIntegrationIngestAppendPlan,

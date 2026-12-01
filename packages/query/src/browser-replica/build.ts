@@ -509,7 +509,7 @@ function projectSafeAttributes(entity: CanonicalEntity): Record<string, unknown>
     "summary",
     "unit",
     "value",
-    ...(entity.family === "condition" ? ["assertedOn", "verificationStatus"] : []),
+    ...(entity.family === "condition" ? ["assertedOn", "resolvedOn", "verificationStatus"] : []),
   ]);
 }
 

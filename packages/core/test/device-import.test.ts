@@ -6597,7 +6597,7 @@ test("importDeviceBatch handles mixed duplicate, changed, and new events in one 
   assert.equal(second.events[1]?.lifecycle?.revision, 2);
   assert.notEqual(second.events[2]?.id, first.events[0]?.id);
   assert.notEqual(second.events[2]?.id, first.events[1]?.id);
-  assert.equal(second.events[2]?.lifecycle, undefined);
+  assert.deepEqual(second.events[2]?.lifecycle, { revision: 1, receivedAt: second.importedAt });
   const secondIngest = await readRequiredIntegrationIngest(vaultRoot, second.ingestId);
   assert.deepEqual(
     secondIngest.parts.map((part) => part.role),
@@ -6687,7 +6687,7 @@ test("importDeviceBatch appends a new event when changed content arrives after a
   // The tombstoned spine is never reused: changed content mints a fresh event.
   assert.equal(second.events.length, 1);
   assert.notEqual(second.events[0]?.id, originalId);
-  assert.equal(second.events[0]?.lifecycle, undefined);
+  assert.deepEqual(second.events[0]?.lifecycle, { revision: 1, receivedAt: second.importedAt });
   assert.equal(eventRecords.length, 3);
   assert.equal(
     eventRecords.filter((record) => record.id === originalId).length,

@@ -1104,6 +1104,7 @@ const eventLifecycleSchema = z
   .object({
     revision: integerSchema(1),
     state: z.enum(["deleted"]).optional(),
+    receivedAt: isoDateTimeString().optional(),
   })
   .strict();
 

@@ -257,7 +257,7 @@ function contextValue(groups: Map<string, Group>, key: string) {
 export function reportedLifting(data: MemberEvidence, at: string, age: number, ci: Observation[]) {
   const key = "lifting_frequency";
   const [min, max] = habitQuestionsV1.lifting_frequency.ages;
-  if (age >= min && age < max + 1) {
+  if (age >= min && age < max + 1 && !ambiguousBirthYear(data.profile, at, min)) {
     const checkins = data.checkins?.filter(row => row.topic === key);
     if (checkins?.length) {
       const code = contextValue(observations({ profile: data.profile, checkins }, at), key);

@@ -496,7 +496,12 @@ function viewFactors(input: YouInputs, current: Score | null) {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
   const factors = Object.entries(measured)
-    .filter(([k]) => !adjustments.has(k))
+    .filter(([k]) => {
+      if (adjustments.has(k)) return false;
+      const floor = k === "lifting" ? habitSpec("lifting_frequency")?.ages?.[0]
+        : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
+      return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);
+    })
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
@@ -656,7 +661,7 @@ function answerLabel(k: string, row: Contribution, saved?: SavedChoice) {
     return quit || value === codes.former ? "Former" : value === codes.current ? "Current" : "Never";
   }
   if (k === "disease" || k === "diabetes") return value ? "Yes" : "No";
-  const question = habitSpec(k);
+  const question = habitSpec(k === "lifting" && typeof value === "string" ? "lifting_frequency" : k);
   if (!question) return undefined;
   if (saved && !saved.expired && typeof saved.value === "string") {
     const code = lookup(question.legacy ?? {}, saved.value)

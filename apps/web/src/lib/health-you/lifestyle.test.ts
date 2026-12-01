@@ -481,3 +481,24 @@ it("allows a pregnancy eligibility answer to be updated from the quiz during a p
   expect(lifestyle).toMatchObject({ answered: 1, total: 1, parts: [{ key: "health",
     questions: [{ key: "ageEligibility", answer: { value: "pregnant" } }] }] });
 });
+
+it("withholds counted lifting at both ambiguous birth-year boundaries", () => {
+  for (const [at, year] of [["2034-09-10", 2014], ["2034-01-06", 1954]] as const) {
+    const sample = input(42, "female", [], at);
+    const response = assessment({ key: "lifting_frequency", value: "Once or twice a week" }, 12, 12, at);
+    sample.evidence.checkins = adapt({ profile: {}, checkins: assessmentInputs([response], offset(at, -28), at, "UTC").checkins }).checkins;
+    sample.evidence.profile = adapt({ birth_year: year, sex: "female" }).profile;
+    expect(buildViews(sample).you.factors.map(f => f.key)).not.toContain("lifts");
+    sample.evidence.profile = { birth_date: (year - (at.endsWith("01-06") ? 0 : 1)) + "-12-10", sex: "female" };
+    expect(buildViews(sample).you.factors.map(f => f.key)).toContain("lifts");
+  }
+});
+
+it("shows member-facing lifting answer labels and the documented habit count", () => {
+  for (const label of Object.keys(habitQuestionsV1.lifting_frequency.options)) {
+    const sample = input(43, "male", [assessment({ key: "lifting_frequency", value: label })]);
+    expect(buildViews(sample).you.factors.find(f => f.key === "lifts")?.value).toBe(label);
+  }
+  const readme = readFileSync(new URL("./README.md", import.meta.url), "utf8");
+  expect(readme).toContain("36 visible habit");
+});

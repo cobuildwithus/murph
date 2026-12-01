@@ -27,9 +27,11 @@ export type DetailedWorkout = Omit<ProjectedActivitySession, "type"> & {
 
 /** Qualified source sessions retain their availability for private age history. */
 export interface StrengthSession {
+  type?: string;
   date: string;
   minutes: number;
   provider: string;
   id?: string;
   reportedAt?: string;
+  receivedAt?: string;
 }

@@ -13,7 +13,7 @@ import type {
 } from "../journal-view.ts";
 import { experimentOutcomeSchema } from "@murphai/contracts/experiment-outcome";
 import { parseJournalTiming } from "@murphai/contracts/journal-presentation";
-import { memoryDisplayNameSchema, memoryDemographicsSchema, companionMealsProjectionSchema } from "@murphai/contracts";
+import { isStrengthSession, isWritableIsoTimestamp, memoryDisplayNameSchema, memoryDemographicsSchema, companionMealsProjectionSchema } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 import {
   BROWSER_VAULT_REPLICA_POLICY_ID,
@@ -78,10 +78,14 @@ const sessionSchema = z.object({
     reportedAt: z.isoDateTime({offset:true}).optional(),
   }).strict().optional(),
 }).strict();
+// Reject a supplied bad release for this observation without losing its valid neighbours.
+const strengthRelease = z.string().refine(isWritableIsoTimestamp).optional().catch("");
 const strengthSessionsSchema = z.array(z.object({
+  type: z.string().refine(isStrengthSession).optional(),
   date: z.iso.date(), minutes: z.number().positive().max(1440), provider: z.string(),
-  id: z.string().optional(), reportedAt: z.string().optional(),
-}).strict());
+  id: z.string().optional(), reportedAt: strengthRelease, receivedAt: strengthRelease,
+}).strict()).transform(rows => rows.filter(row =>
+  row.reportedAt !== "" && row.receivedAt !== ""));
 const activitySessionsSchema = z.array(sessionSchema);
 const detailedWorkoutsSchema = z.array(sessionSchema.extend({ type: z.enum(DETAILED_WORKOUT_TYPES) }));
 

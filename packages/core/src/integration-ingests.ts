@@ -2252,6 +2252,26 @@ async function validateArchivedIntegrationIngestSource(
   };
 }
 
+/** Stream matching deliveries once across the specified monthly receipt shards. */
+export async function* readIntegrationIngestsForEvents(
+  vaultRoot: string,
+  eventIds: ReadonlySet<string>,
+  months: readonly string[],
+  signal?: AbortSignal,
+): AsyncGenerator<IntegrationIngestRecord> {
+  const paths = months.map(integrationIngestShardPath);
+  const sources = await listIntegrationIngestRowSourcesForLogicalPaths(vaultRoot, paths);
+  for await (const { raw, relativePath, sourcePath } of readIntegrationIngestJsonlRows(vaultRoot, sources, { signal })) {
+    signal?.throwIfAborted();
+    if (!isRecord(raw) || !isRecord(raw.outputs) || !Array.isArray(raw.outputs.events)) continue;
+    if (!raw.outputs.events.some(output => isRecord(output) && typeof output.id === "string" && eventIds.has(output.id))) continue;
+    const record = parseIntegrationIngestRecord(raw, sourcePath);
+    assertIntegrationIngestShard(record.id, record.importedAt, relativePath);
+    assertIntegrationIngestRecordIntegrity(record);
+    yield record;
+  }
+}
+
 export async function listIntegrationIngestsForEvent(
   vaultRoot: string,
   eventId: string,

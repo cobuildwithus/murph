@@ -43,13 +43,14 @@ function loggedSession(event: CanonicalEntity) {
   if (event.kind === "intervention_session") {
     const { sessionStatus, interventionType, sessionLocalDate } = event.attributes;
     if (sessionStatus !== "completed" || typeof interventionType !== "string") return null;
-    const type = sessionType(interventionType);
+    const type = isStrengthSession(interventionType) ? interventionType : sessionType(interventionType);
     if (type === "other") return null; // Unclassified interventions can describe private treatment.
     const session = buildActivitySessionCandidate(event, "manual", null);
     return (
       session && {
         ...session,
         activityType: type,
+        receivedAt: session.receivedAt ?? session.recordedAt,
         date: typeof sessionLocalDate === "string" ? sessionLocalDate : session.date,
       }
     );
@@ -99,28 +100,49 @@ function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["z
   };
 }
 
+const appleProviders = new Set(["apple", "apple_watch", "apple_health", "apple_health_kit", "apple_healthkit"]);
+export function strengthType(row: WearableMetricCandidate) {
+  if (row.activityType && isStrengthSession(row.activityType)) return row.activityType.trim().toLowerCase().replaceAll("-", "_");
+  const sport = row.activityType?.trim().toLowerCase().replace(/[ -]+/g, "_");
+  const provider = resolveActivitySessionCandidatePublicProvider(row).toLowerCase().replaceAll("-", "_");
+  if (provider === "strava" && sport === "weighttraining") return "weight_training";
+  const appleSport = sport?.replace(/^hkworkoutactivitytype\.?/, "");
+  if (appleProviders.has(provider) && appleSport && /^(?:traditional|functional)(?:strengthtraining|_strength_training)$/.test(appleSport))
+    return "strength_training";
+  return null;
+}
+
 /** The composer counts sessions this month. Retain enough for a delayed publication at a month boundary. */
 export function projectActivitySessions(vault: VaultReadModel, wearables: WearableDataset, today: string) {
   const from = addDaysToIsoDate(today, -62);
   const strengthFrom = addDaysToIsoDate(today, -183);
   const candidates = [...wearables.activitySessionCandidates];
   for (const event of vault.events) {
-    if (event.date && event.date < strengthFrom) continue;
+    if (event.kind !== "intervention_session" && event.date && event.date < strengthFrom) continue;
     const candidate = loggedSession(event);
     if (candidate) candidates.push(candidate);
   }
   const recent = candidates.filter(
     (row) =>
       isStrictIsoDate(row.date) &&
-      (row.date >= from || (row.date >= strengthFrom && isStrengthSession(row.activityType))) &&
+      row.date >= strengthFrom &&
       row.date <= today &&
       Number.isFinite(row.value) &&
       row.value > 0 &&
       row.value <= 1440,
   );
   const detailedWorkouts: DetailedWorkout[] = [];
-  const strengthSessions: StrengthSession[] = [];
-  const activitySessions = [...groupMetricCandidatesByDate(recent)]
+  // Keep originals and their own release times. The historical scorer reconciles
+  // the subset that was visible on the day being reconstructed.
+  const strengthSessions: StrengthSession[] = recent.flatMap(row => {
+    const type = strengthType(row);
+    if (!type || row.receivedAt === null) return [];
+    const id = row.recordIds[0] ?? row.sessionStartAt;
+    return [{ date: row.date, type, minutes: row.value, provider: resolveActivitySessionCandidatePublicProvider(row),
+      ...(id && { id }), ...(row.recordedAt && { reportedAt: row.recordedAt }),
+      ...(row.receivedAt && { receivedAt: row.receivedAt }) }];
+  }).sort((a, b) => a.date.localeCompare(b.date));
+  const activitySessions = [...groupMetricCandidatesByDate(recent.filter(row => row.date >= from))]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([date, rows]) => {
       // Use the winning original session. Mirrored aggregates can combine different devices' bins.
@@ -129,14 +151,6 @@ export function projectActivitySessions(vault: VaultReadModel, wearables: Wearab
         const type = sessionType(row.activityType);
         const detail = type === "other" && detailedType(row.activityType);
         const source = originals.get(row.candidateId);
-        if (source && isStrengthSession(source.activityType)) {
-          const id = source.recordIds[0] ?? source.sessionStartAt;
-          strengthSessions.push({
-            date, minutes: source.value, provider: resolveActivitySessionCandidatePublicProvider(source),
-            ...(id && { id }), ...(source.recordedAt && { reportedAt: source.recordedAt }),
-          });
-        }
-        if (date < from) return [];
         const zones = source && sessionZones(source);
         const session = {date, minutes:row.value, ...(zones && {zones})};
         if (detail) detailedWorkouts.push({ ...session, type: detail });

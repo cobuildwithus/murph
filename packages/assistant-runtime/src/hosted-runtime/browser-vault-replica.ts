@@ -225,6 +225,7 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
   input.signal?.throwIfAborted();
   const { metricPoints, vault } =
     await readBrowserVaultReplicaSource(input.vaultRoot, {
+      generatedAt: input.generatedAt,
       onSourceStep: input.onSourceStep,
       signal: input.signal,
     });
