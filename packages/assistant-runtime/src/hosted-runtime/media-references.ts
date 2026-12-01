@@ -673,23 +673,58 @@ async function collectHostedMediaEventInventory(
   latestEvents: EventRecord[];
 }> {
   const durableRawInboxRefs = new Set<string>();
-  const latestEvents = new Map<string, { record: EventRecord; relativePath: string }>();
-  // Every historical revision can preserve an inbox attachment. Its stored path is
-  // enough to decide retention; unrelated events need no typed revision selection.
+  const mediaEventIds = new Set<string>();
+  const shardPaths = await listEventLedgerShardPaths(vaultRoot);
+  // Every revision can preserve an inbox attachment, including an invalid event.
+  // Only events with capture or photo references can publish other media.
   const containing = receiptPaths ? ["inbox"] : undefined;
-  for (const relativePath of await listEventLedgerShardPaths(vaultRoot)) {
+  // Small vaults often have a single shard. Reuse its decoded rows for both passes.
+  assertHostedMediaReferenceLive(signal);
+  const singleShard = shardPaths.length === 1
+    ? await readEventLedgerShardRecords({ vaultRoot, relativePath: shardPaths[0]!, containing })
+    : null;
+  for (const relativePath of shardPaths) {
     assertHostedMediaReferenceLive(signal);
-    // Validate all JSON before inspecting event values, preserving malformed-row errors.
     let count = 0;
-    for (const rawRecord of await readEventLedgerShardRecords({ vaultRoot, relativePath, containing })) {
+    for (const rawRecord of singleShard ?? await readEventLedgerShardRecords({ vaultRoot, relativePath, containing })) {
       if (++count % 256 === 0) await yieldToEventLoop();
       for (const rawRef of collectEventRawReferencePaths(rawRecord)) {
-        const storedPath = normalizeHostedMediaVaultPath(rawRef, RAW_INBOX_PREFIX);
-        if (storedPath && (!receiptPaths || receiptPaths.has(storedPath))) {
+        const storedPath = normalizeHostedMediaVaultPath(rawRef, "");
+        if (!storedPath) continue;
+        if (storedPath.startsWith(RAW_INBOX_PREFIX) && (!receiptPaths || receiptPaths.has(storedPath))) {
           durableRawInboxRefs.add(storedPath);
         }
+        if (!receiptPaths && typeof rawRecord.id === "string"
+          && (storedPath.startsWith(RAW_CAPTURES_PREFIX) || isHostedCanonicalPhotoPath(storedPath))) {
+          mediaEventIds.add(rawRecord.id);
+        }
       }
-      if (receiptPaths) continue;
+    }
+  }
+  if (mediaEventIds.size === 0) return { durableRawInboxRefs, latestEvents: [] };
+
+  // The canonical write lock holds the ledger stable. A correction in another
+  // shard can remove a reference, so resolve every revision of each candidate.
+  return {
+    durableRawInboxRefs,
+    latestEvents: await readLatestHostedMediaEvents(vaultRoot, shardPaths, mediaEventIds, singleShard, signal),
+  };
+}
+
+async function readLatestHostedMediaEvents(
+  vaultRoot: string,
+  shardPaths: readonly string[],
+  mediaEventIds: ReadonlySet<string>,
+  singleShard: Awaited<ReturnType<typeof readEventLedgerShardRecords>> | null,
+  signal: AbortSignal | null | undefined,
+): Promise<EventRecord[]> {
+  const latestEvents = new Map<string, { record: EventRecord; relativePath: string }>();
+  for (const relativePath of shardPaths) {
+    assertHostedMediaReferenceLive(signal);
+    let count = 0;
+    for (const rawRecord of singleShard ?? await readEventLedgerShardRecords({ vaultRoot, relativePath })) {
+      if (++count % 256 === 0) await yieldToEventLoop();
+      if (typeof rawRecord.id !== "string" || !mediaEventIds.has(rawRecord.id)) continue;
       const parsed = safeParseContract<EventRecord>(eventRecordSchema, rawRecord);
       if (!parsed.success) {
         continue;
@@ -700,10 +735,7 @@ async function collectHostedMediaEventInventory(
       }
     }
   }
-  return {
-    durableRawInboxRefs,
-    latestEvents: [...latestEvents.values()].map(entry => entry.record),
-  };
+  return [...latestEvents.values()].map(entry => entry.record);
 }
 
 async function listInboxCaptureRecords(

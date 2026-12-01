@@ -60,7 +60,7 @@ for (const format of [
       try {
         const result = await publishHostedWorkspaceMediaReferencesForSnapshot({ vaultRoot, mediaStore });
         assert.ok(observedAt > 0 && observedAt <= 256, `observer ran after ${observedAt} validated rows`);
-        assert.equal(parsed, 1_024);
+        assert.equal(parsed, 512);
         assert.equal(result.uploadedMediaCount, 0);
         assert.deepEqual(await readHostedMediaReferenceCatalogue({ vaultRoot }), expected);
       } finally {
@@ -70,6 +70,32 @@ for (const format of [
     });
   });
 }
+
+test("a later shard can remove media and an invalid revision cannot displace valid media", async () => {
+  await withVault(async (vaultRoot) => {
+    const rawRef = "raw/captures/synthetic/swatch.png";
+    await fs.mkdir(path.dirname(path.join(vaultRoot, rawRef)), { recursive: true });
+    await fs.writeFile(path.join(vaultRoot, rawRef), "synthetic swatch");
+    const seed = await upsertEvent({ vaultRoot, payload: {
+      kind: "note", title: "Palette", note: "Archive the swatch.", occurredAt: "2026-01-02T00:00:00Z", rawRefs: [rawRef],
+    } });
+    const initial = JSON.parse(await fs.readFile(path.join(vaultRoot, seed.ledgerFile), "utf8"));
+    const revision = { ...initial, rawRefs: [], lifecycle: { revision: 2 } };
+    const correctionPath = path.join(vaultRoot, "ledger/events/2026-02.jsonl.gz");
+    const { mediaStore } = createMealMediaStore();
+    const publish = () => publishHostedWorkspaceMediaReferencesForSnapshot({ vaultRoot, mediaStore });
+
+    await fs.writeFile(correctionPath, gzipSync(JSON.stringify({ ...revision, kind: "invalid" }) + "\n"));
+    assert.equal((await publish()).referenceCount, 1);
+    await fs.writeFile(correctionPath, gzipSync(JSON.stringify(revision) + "\n"));
+    assert.equal((await publish()).referenceCount, 0);
+
+    // An earlier shard can also contain the winning correction.
+    await fs.writeFile(path.join(vaultRoot, seed.ledgerFile), JSON.stringify(revision) + "\n");
+    await fs.writeFile(correctionPath, gzipSync(JSON.stringify(initial) + "\n"));
+    assert.equal((await publish()).referenceCount, 0);
+  });
+});
 
 test("media inventory validates all JSON before inspecting malformed event values", async () => {
   await withVault(async (vaultRoot) => {

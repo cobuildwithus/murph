@@ -1,0 +1,16 @@
+{
+  "publishedOn": "2026-11-30",
+  "order": 100,
+  "item": {
+    "id": "wearable-sync-after-a-break",
+    "kind": "improvement",
+    "priority": 1,
+    "title": "Wearable sync after a break",
+    "summary": "If you take a break from Murph on a free plan, routine wearable checks move to six-hour intervals after three days. After two weeks, wearable updates are batched daily.",
+    "details": "New accounts keep their usual timing for the first two weeks, as do members with a paid personal or Family plan. When you return, new device updates follow the usual timing and the next sync check can pick up waiting data.",
+    "relevanceTags": [
+      "wearables"
+    ],
+    "sourcePullRequests": [5514]
+  }
+}

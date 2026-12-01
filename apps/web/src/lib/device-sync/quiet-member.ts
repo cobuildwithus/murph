@@ -12,10 +12,13 @@ type QuietMemberClient = PrismaClient | Prisma.TransactionClient;
 
 // Members with no message, group chat, app open or active paid plan for this
 // long sync their devices in one daily window. Their data still lands every day.
-export const HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS = 60;
+export const HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS = 14;
 /** A routine Junction daily-total batch waits this long before its wake. */
 export const HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS = 30 * 60_000;
 
+const SCHEDULED_POLL_QUIET_AFTER_DAYS = 3;
+type QuietWindowDays = typeof SCHEDULED_POLL_QUIET_AFTER_DAYS | typeof HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS;
+const OCCASIONAL_POLL_PERIOD_MS = 6 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 // The recovery sweep runs every 15 minutes, so an hour always services a
 // deadline at the window start inside the window.
@@ -31,8 +34,11 @@ export async function readHostedDeviceSyncMemberQuiet(input: {
   memberId: string;
   now: Date;
   prisma: QuietMemberClient;
+  windowDays?: QuietWindowDays;
 }): Promise<boolean> {
-  const since = new Date(input.now.getTime() - HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS * DAY_MS);
+  const windowDays = input.windowDays ?? HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS;
+  const since = new Date(input.now.getTime() - windowDays * DAY_MS);
+  const signupCutoff = new Date(input.now.getTime() - HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS * DAY_MS);
   const member = await input.prisma.hostedMember.findUnique({
     where: { id: input.memberId },
     select: {
@@ -51,13 +57,15 @@ export async function readHostedDeviceSyncMemberQuiet(input: {
       billingStatus: true,
       companionLastForegroundAt: true,
       createdAt: true,
+      runtimeLastInteractionAt: true,
       suspendedAt: true,
     },
   });
   if (
     !member
-    || member.createdAt > since
+    || member.createdAt > signupCutoff
     || (member.companionLastForegroundAt !== null && member.companionLastForegroundAt > since)
+    || (member.runtimeLastInteractionAt !== null && member.runtimeLastInteractionAt > since)
     || hasHostedMemberOwnPaidBilling(member)
     || (member.suspendedAt === null && member.accountGroupMemberships.length > 0)
   ) {
@@ -76,7 +84,7 @@ export async function readHostedDeviceSyncMemberQuiet(input: {
     memberId: input.memberId,
     now: input.now,
     prisma: input.prisma,
-    windowDays: HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS,
+    windowDays,
   })) {
     return false;
   }
@@ -88,20 +96,21 @@ export async function readHostedDeviceSyncMemberQuiet(input: {
 }
 
 /**
- * Each connection's daily window starts at its connection time of day (UTC),
- * which spreads quiet connections across the day without stored state.
+ * Anchor polling windows to the connection timestamp so connections spread out.
  */
 export function resolveHostedDeviceSyncQuietWindow(input: {
   connectedAt: Date | string;
   now: Date;
+  periodMs?: number;
 }): { inside: true } | { inside: false; lastStart: Date; nextStart: Date } {
   const nowMs = input.now.getTime();
-  const offsetMs = ((new Date(input.connectedAt).getTime() % DAY_MS) + DAY_MS) % DAY_MS;
-  let startMs = nowMs - (nowMs % DAY_MS) + offsetMs;
-  if (startMs > nowMs) startMs -= DAY_MS;
+  const period = input.periodMs ?? DAY_MS;
+  const offsetMs = ((new Date(input.connectedAt).getTime() % period) + period) % period;
+  let startMs = nowMs - (nowMs % period) + offsetMs;
+  if (startMs > nowMs) startMs -= period;
   return nowMs - startMs < QUIET_WINDOW_MS
     ? { inside: true }
-    : { inside: false, lastStart: new Date(startMs), nextStart: new Date(startMs + DAY_MS) };
+    : { inside: false, lastStart: new Date(startMs), nextStart: new Date(startMs + period) };
 }
 
 /** When a quiet connection's held webhook batch should wake, or null to keep today's rules. */
@@ -117,7 +126,7 @@ export async function resolveHostedDeviceSyncQuietDirtyReleaseAt(input: {
 }
 
 /**
- * Moves a quiet member's due scheduled reconcile to its next daily window.
+ * Moves a quiet member's due scheduled reconcile to its next polling window.
  * Returns false (wake as usual) inside the window, after a missed window, for
  * setup or history-retry work, for active members, or when another writer
  * changed the connection first.
@@ -135,16 +144,18 @@ export async function postponeHostedDeviceSyncQuietReconcile(input: {
 }): Promise<boolean> {
   const { connection } = input;
   const prisma = input.prisma ?? getPrisma();
-  const window = resolveHostedDeviceSyncQuietWindow({
-    connectedAt: connection.connectedAt,
-    now: input.now,
-  });
+  const timing = { connectedAt: connection.connectedAt, now: input.now };
+  const daily = resolveHostedDeviceSyncQuietWindow(timing);
+  const dueAt = new Date(connection.nextReconcileAt);
   // A schedule the last window never serviced (an outage) catches up now.
-  if (window.inside || new Date(connection.nextReconcileAt) <= window.lastStart) return false;
-  const quiet = (prisma: QuietMemberClient) =>
-    readHostedDeviceSyncMemberQuiet({ memberId: connection.userId, now: input.now, prisma });
-  // Most due connections belong to active members; only quiet ones take the lock.
-  if (!await quiet(prisma)) return false;
+  if (daily.inside || dueAt.getTime() < daily.lastStart.getTime() + QUIET_WINDOW_MS) return false;
+  const quiet = (db: QuietMemberClient, windowDays: QuietWindowDays) =>
+    readHostedDeviceSyncMemberQuiet({ memberId: connection.userId, now: input.now, prisma: db, windowDays });
+  // Active members avoid the longer history lookup and the admission lock.
+  if (!await quiet(prisma, SCHEDULED_POLL_QUIET_AFTER_DAYS)) return false;
+  const dailyOnly = await quiet(prisma, HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS);
+  const window = dailyOnly ? daily : resolveHostedDeviceSyncQuietWindow({ ...timing, periodMs: OCCASIONAL_POLL_PERIOD_MS });
+  if (window.inside || dueAt.getTime() < window.lastStart.getTime() + QUIET_WINDOW_MS) return false;
   const store = input.store ?? new PrismaDeviceSyncControlPlaneStore({ prisma });
   // Same member-then-connection lock and version guard as the preflight, so a
   // runtime apply or a returning member cannot interleave with this write.
@@ -158,7 +169,7 @@ export async function postponeHostedDeviceSyncQuietReconcile(input: {
       || record.nextReconcileAt?.toISOString() !== connection.nextReconcileAt
       // A Junction history retry owns this schedule until it settles.
       || readJunctionHistoricalBackfillProgress(jsonRecord(record.metadataJson))?.status === "retrying"
-      || !await quiet(tx)
+      || !await quiet(tx, dailyOnly ? HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS : SCHEDULED_POLL_QUIET_AFTER_DAYS)
     ) {
       return false;
     }
