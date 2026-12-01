@@ -34,6 +34,13 @@ for (const outcome of ["commit", "rollback"] as const) {
         try {
           await withHostedCanonicalWritePort({
             async persistCanonicalWrite() {
+              if (reader === "source-health-fresh") {
+                const { rebuildQueryProjection, summarizeWearableSourceHealthRuntime } = await import("@murphai/query");
+                if (!(await rebuildQueryProjection(vaultRoot)).fresh
+                  || !(await summarizeWearableSourceHealthRuntime(vaultRoot)).length) {
+                  throw new Error("The writer failed to read its tentative import");
+                }
+              }
               const release = once(process.stdin, "data");
               process.stdout.write("persistence-pending\\n");
               await release;

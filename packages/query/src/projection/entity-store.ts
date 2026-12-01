@@ -5,7 +5,7 @@ import type { QueryCanonicalEntityFilters } from "../query-projection-types.ts";
 import type { VaultSourceSnapshot } from "../vault-source.ts";
 import {
   expectString,
-  openQueryProjectionSection,
+  withSectionDatabase,
   parseJsonValue,
   readMeta,
   type DatabaseSync,
@@ -61,11 +61,9 @@ export function insertQueryEntities(
 }
 
 export function readStoredVaultSource(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
 ): VaultSourceSnapshot {
-  const database = openQueryProjectionSection(location, "entities");
-
-  try {
+  return withSectionDatabase(source, "entities", (database) => {
     const entityRows = database.prepare(`
       SELECT entity_json
       FROM query_entities
@@ -79,34 +77,16 @@ export function readStoredVaultSource(
         .filter((entity): entity is CanonicalEntity => entity !== null)
         .sort(compareCanonicalEntities),
     };
-  } finally {
-    database.close();
-  }
-}
-
-export function readStoredVaultMetadata(
-  location: QueryProjectionLocation,
-): QueryRecordData | null {
-  const database = openQueryProjectionSection(location, "entities");
-
-  try {
-    return parseJsonValue<QueryRecordData | null>(readMeta(database, "metadata_json"), null);
-  } finally {
-    database.close();
-  }
+  });
 }
 
 export function listStoredCanonicalEntities(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filters: QueryCanonicalEntityFilters,
 ): CanonicalEntity[] {
-  const database = openQueryProjectionSection(location, "entities");
-
-  try {
+  return withSectionDatabase(source, "entities", (database) => {
     return queryStoredCanonicalEntities(database, filters);
-  } finally {
-    database.close();
-  }
+  });
 }
 
 function queryStoredCanonicalEntities(

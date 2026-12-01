@@ -308,7 +308,7 @@ for (const scenario of parityCases) {
     try {
       const cold = await measuredSleepPattern(vaultRoot, filters);
       assertFocusedSleepWork(cold.counts, 1);
-      assert.equal(cold.counts["query-wait"], 2);
+      assert.equal(cold.counts["query-wait"], 1);
       assert.deepEqual(rows.mock.calls[0]?.[1], {
         from: addDaysToIsoDate(cold.summary.from, -1),
         providers: filters.providers,
@@ -417,7 +417,7 @@ for (const state of ["cold", "stale"] as const) {
         const result = await read;
         assertFocusedSleepWork(result.counts, 1);
         // Outer acquisition and the focused owner's reentrant recheck are named waits.
-        assert.equal(result.counts["query-wait"], 2);
+        assert.equal(result.counts["query-wait"], 1);
         assert.equal(result.summary.reportingTimeZone, "UTC");
         assert.equal(result.summary.reportingTimeZoneSource, "vault_metadata");
         assert.equal(result.summary.validNightCount, 1);

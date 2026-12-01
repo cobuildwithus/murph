@@ -25,7 +25,7 @@ import {
   expectNullableString,
   expectNumber,
   expectString,
-  openQueryProjectionSection,
+  withSectionDatabase,
   parseJsonValue,
   type DatabaseSync,
   type QueryProjectionLocation,
@@ -171,19 +171,17 @@ export function insertMetricTargets(
 }
 
 export function listStoredMetricPoints(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filters: QueryMetricPointFilters,
 ): MetricPoint[] {
-  return listStoredMetricPointsBatch(location, [filters]);
+  return listStoredMetricPointsBatch(source, [filters]);
 }
 
 export function listStoredMetricPointsBatch(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filtersList: readonly QueryMetricPointFilters[],
 ): MetricPoint[] {
-  const database = openQueryProjectionSection(location, "metrics");
-
-  try {
+  return withSectionDatabase(source, "metrics", (database) => {
     const pointsById = new Map<string, MetricPoint>();
     for (const filters of filtersList) {
       for (const point of queryStoredMetricPoints(database, filters)) {
@@ -191,9 +189,7 @@ export function listStoredMetricPointsBatch(
       }
     }
     return [...pointsById.values()];
-  } finally {
-    database.close();
-  }
+  });
 }
 
 function queryStoredMetricPoints(
@@ -291,9 +287,8 @@ export function metricPointFiltersForGoalTarget(
   return normalizeMetricPointFilters(filters);
 }
 
-export function listStoredMetricTargets(location: QueryProjectionLocation): QueryMetricTargetRow[] {
-  const database = openQueryProjectionSection(location, "metrics");
-  try {
+export function listStoredMetricTargets(source: QueryProjectionLocation | DatabaseSync): QueryMetricTargetRow[] {
+  return withSectionDatabase(source, "metrics", (database) => {
     const rows = database.prepare(`
       SELECT id, goal_id AS goalId, target_json AS targetJson
       FROM query_metric_targets
@@ -303,9 +298,7 @@ export function listStoredMetricTargets(location: QueryProjectionLocation): Quer
       const target = parseJsonValue<GoalMetricTarget | null>(row.targetJson, null);
       return target ? [{ goalId: row.goalId, id: row.id, target }] : [];
     });
-  } finally {
-    database.close();
-  }
+  });
 }
 
 export function extractMetricTargetsFromCanonicalEntities(
