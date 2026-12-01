@@ -5,14 +5,13 @@ import {
   EVENT_SOURCES,
   parseBloodType,
 } from '@murphai/contracts'
-import { appendBloodTest, withCanonicalWriteLock } from '@murphai/core'
 import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import {
   occurredAtOptionSchema,
   pathSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
-import { readCurrentBloodType, type CurrentBloodTypeRecord } from '@murphai/query'
+import type { CurrentBloodTypeRecord } from '@murphai/query'
 import { Cli, z } from 'incur'
 
 const rawVaultPathSchema = z
@@ -100,6 +99,10 @@ export async function setProfileBloodType(input: ProfileSetInput) {
     )
   }
 
+  const [{ appendBloodTest, withCanonicalWriteLock }, { readCurrentBloodType }] = await Promise.all([
+    import('@murphai/core'),
+    import('@murphai/query'),
+  ])
   return withCanonicalWriteLock(input.vault, async () => {
     const current = await readCurrentBloodType(input.vault)
     if (isExactRetry(input, bloodType.value, current)) {
@@ -144,6 +147,7 @@ export function registerProfileCommands(cli: Cli.Cli) {
     options: withBaseOptions(),
     output: profileShowResultSchema,
     async run({ options }) {
+      const { readCurrentBloodType } = await import('@murphai/query')
       const current = await readCurrentBloodType(options.vault)
       return {
         vault: options.vault,

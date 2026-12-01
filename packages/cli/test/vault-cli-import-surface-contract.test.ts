@@ -92,8 +92,6 @@ interface ScopedImportSurfaceProbe {
   readonly maxResolvedModules: number
 }
 
-// Remeasured on 2026-11-14 after narrowing contract imports, separating vault
-// selection from assistant configuration, and avoiding the usecases barrel.
 const scopedImportSurfaceProbes: readonly ScopedImportSurfaceProbe[] = [
   {
     args: ['wearables', 'day', '2026-01-01', '--format', 'json'],
@@ -101,7 +99,7 @@ const scopedImportSurfaceProbes: readonly ScopedImportSurfaceProbe[] = [
   },
   {
     args: ['meal', 'totals', '--from', '2026-01-01', '--to', '2026-01-01', '--format', 'json'],
-    maxResolvedModules: 293,
+    maxResolvedModules: 260,
   },
   {
     args: ['list', '--kind', 'meal', '--format', 'json'],

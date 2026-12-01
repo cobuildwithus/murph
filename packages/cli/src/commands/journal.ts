@@ -12,7 +12,7 @@ import {
 } from '@murphai/operator-config/vault-cli-contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import type { VaultServices } from '@murphai/vault-usecases'
-import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import {
   assertOrderedDateRange,
   commonDateRangeOptionDescriptions,

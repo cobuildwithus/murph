@@ -3,12 +3,10 @@ import {
   ID_PREFIXES,
   isContractId,
 } from "@murphai/contracts";
-import {
-  upsertFamilyMember,
-} from "@murphai/core";
+import type { upsertFamilyMember } from "@murphai/core";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import { pathSchema } from "@murphai/operator-config/vault-cli-contracts";
-import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
 import type { VaultServices } from "@murphai/vault-usecases";
 import {
   createHealthEntityCrudGroup,
@@ -135,6 +133,7 @@ export function registerFamilySaveCommand(family: Cli.Cli) {
     }),
     output: familySaveResultSchema,
     async run(context) {
+      const { upsertFamilyMember } = await import("@murphai/core");
       const result = await upsertFamilyMember(
         buildFamilySaveInput({
           familyMemberId: context.options.id,

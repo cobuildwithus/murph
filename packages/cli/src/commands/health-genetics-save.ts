@@ -5,13 +5,11 @@ import {
   VARIANT_SIGNIFICANCES,
   VARIANT_ZYGOSITIES,
 } from "@murphai/contracts";
-import { upsertGeneticVariant } from "@murphai/core";
+import type { upsertGeneticVariant } from "@murphai/core";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import { pathSchema } from "@murphai/operator-config/vault-cli-contracts";
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
+import type { VaultServices } from "@murphai/vault-usecases";
 import {
   createHealthEntityCrudGroup,
 } from "./health-entity-command-registry.js";
@@ -120,6 +118,7 @@ export function registerGeneticsCommands(
     }),
     output: geneticsSaveResultSchema,
     async run(context) {
+      const { upsertGeneticVariant } = await import("@murphai/core");
       const result = await upsertGeneticVariant({
         vaultRoot: context.options.vault,
         variantId: context.options.id,
