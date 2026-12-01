@@ -49,8 +49,8 @@ import {
   type RunnerContainerColdWaitDirectCause,
 } from "../src/runner-container-error-codes.ts";
 import {
+  DEPLOY_LIVE_MODEL_ADMISSION_PROBES,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-  DEPLOY_MODEL_ADMISSION_PROBES,
 } from "../src/deploy-smoke-live-model.ts";
 import {
   buildHostedRunnerRedactedErrorJson,
@@ -4586,7 +4586,7 @@ describe("RunnerContainer", () => {
     const webModelAdmission = scenario !== "serving";
     const measure = !["serving", "full"].includes(scenario);
     const probes = scenario === "same" ? [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" as const }]
-      : webModelAdmission ? DEPLOY_MODEL_ADMISSION_PROBES : [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: undefined }];
+      : webModelAdmission ? DEPLOY_LIVE_MODEL_ADMISSION_PROBES : [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: undefined }];
     const expectedModels = probes.map(probe => probe.model);
     const probedModels: string[] = [];
     let fenceActiveDuringTurn: boolean | null = null;
