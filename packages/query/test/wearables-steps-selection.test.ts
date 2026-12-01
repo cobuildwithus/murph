@@ -16,7 +16,7 @@ function steps(
   overrides: { partial?: boolean; recordedAt?: string; stream?: "activity" | "steps" } = {},
 ): WearableMetricCandidate {
   const stream = overrides.stream ?? "activity";
-  const candidateId = `junction:${source}:${stream}:${sourceType}`;
+  const candidateId = `junction:${source}:${stream}:${sourceType}:${value}`;
   return {
     candidateId,
     dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: source, sourceType },
@@ -55,6 +55,57 @@ test.each(["watch", "phone", "multiple_sources"])("merged steps win when %s sync
     recordedAt: type === newest ? `${date}T23:48:00Z` : `${date}T12:19:00Z`,
   }));
   assert.equal(selected(...suppressPartialJunctionActivityTotals(candidates).candidates), 5_984);
+});
+
+test.each([
+  ["08:41", "multiple_sources"],
+  ["10:36", "multiple_sources"],
+  ["16:09", "watch"],
+])("a higher watch count at %s replaces the merged count only if it is newer", (time, winner) => {
+  const merged = steps("health-connect", "multiple_sources", 2_784, { stream: "steps", recordedAt: `${date}T10:36:00Z` });
+  const watch = steps("health-connect", "watch", 5_568, { stream: "steps", recordedAt: `${date}T${time}:00Z` });
+  const result = suppressPartialJunctionActivityTotals([watch, merged]);
+  assert.deepEqual(result.candidates, [winner === "watch" ? watch : merged]);
+});
+
+test("the later of two tied challengers keeps its recency against another provider", () => {
+  const stream = (source: string, type: string, value: number, hour: string) =>
+    steps(source, type, value, { stream: "steps", recordedAt: `${date}T${hour}:17:00Z` });
+  const merged = stream("apple-health-kit", "multiple_sources", 1_932, "07");
+  const watch = stream("apple-health-kit", "watch", 5_716, "11");
+  const phone = stream("apple-health-kit", "phone", 5_716, "21");
+  const other = stream("health-connect", "watch", 3_821, "15");
+  const totals = [merged, watch, other, phone];
+  const result = suppressPartialJunctionActivityTotals(totals);
+  assert.deepEqual(result.candidates, [other, phone]);
+  assert.equal(selected(...totals), phone.value);
+  assert.equal(selected(...result.candidates), phone.value);
+});
+
+test("the highest newer challenger wins while invalid and undated rows pass through", () => {
+  const stream = (type: string, value: number, hour: string) =>
+    steps("health-connect", type, value, { stream: "steps", recordedAt: `${date}T${hour}:24:00Z` });
+  const baseline = stream("multiple_sources", 2_546, "09");
+  const lowerMerged = stream("multiple_sources", 1_275, "17");
+  const olderDevice = stream("watch", 8_223, "08");
+  const challenger = { ...stream("watch", 6_143, "14"), recordedAt: null, occurredAt: `${date}T14:24:00Z` };
+  const newerDevice = stream("phone", 3_687, "18");
+  const invalid = stream("watch", 1_251_664, "20");
+  const malformed = { ...stream("phone", 7_832, "21"), recordedAt: "unparseable" };
+  const result = suppressPartialJunctionActivityTotals([
+    baseline, lowerMerged, olderDevice, challenger, newerDevice, invalid, malformed,
+  ]);
+  assert.deepEqual(result.candidates, [challenger, invalid, malformed]);
+  assert.deepEqual(result.suppressionEvidence.map(row => row.recordIds),
+    [baseline, lowerMerged, olderDevice, newerDevice].map(row => row.recordIds));
+});
+
+test.each([0, 1_120_400])("the existing validity policy selects the device beside %i merged steps", invalid => {
+  const device = steps("apple-health-kit", "watch", 3_587, { stream: "steps" });
+  const merged = steps("apple-health-kit", "multiple_sources", invalid, { stream: "steps" });
+  const totals = [device, merged];
+  assert.deepEqual(suppressPartialJunctionActivityTotals(totals), { candidates: totals, suppressionEvidence: [] });
+  assert.equal(selected(...totals), device.value);
 });
 
 test("a merged stream with no valid count leaves the day's streams as they were", () => {

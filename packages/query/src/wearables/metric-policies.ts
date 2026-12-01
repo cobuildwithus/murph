@@ -22,26 +22,36 @@ export function isEligibleStepTotal(value: number): boolean {
   return value > 0 && value <= 1_000_000;
 }
 
-/**
- * When a source has a merged stream in a bucket, keep the highest eligible total. Merged wins ties.
- * A bucket with no eligible total is left as it is.
- */
-export function supersededJunctionTotals<T extends { bucket: string; sourceType?: string | null; value: number | null }>(
+/** A device can replace its source's merged readings only after it records a higher total. */
+export function supersededJunctionTotals<T extends {
+  bucket: string; sourceType?: string | null; timestamp: number; value: number | null;
+}>(
   totals: readonly T[],
   activitySummaryBuckets?: ReadonlySet<string>,
 ): T[] {
-  const mergedBuckets = new Set<string>();
-  const winners = new Map<string, T>();
+  const buckets = new Map<string, { total: T; value: number; merged: boolean }[]>();
+  const suppressed = new Set<T>();
   for (const total of totals) {
+    if (activitySummaryBuckets?.has(total.bucket)) {
+      suppressed.add(total);
+      continue;
+    }
+    if (total.value === null || !Number.isFinite(total.timestamp)) continue;
     const merged = normalizeWearableOriginSourceSlug(total.sourceType) === MERGED_WEARABLE_SOURCE_TYPE;
-    if (merged) mergedBuckets.add(total.bucket);
-    const highest = winners.get(total.bucket)?.value ?? -Infinity;
-    if (total.value !== null && (total.value > highest || (total.value === highest && merged))) {
-      winners.set(total.bucket, total);
+    const rows = buckets.get(total.bucket) ?? [];
+    rows.push({ total, value: total.value, merged });
+    buckets.set(total.bucket, rows);
+  }
+  for (const rows of buckets.values()) {
+    rows.sort((a, b) => b.value - a.value || b.total.timestamp - a.total.timestamp);
+    const merged = rows.find(row => row.merged);
+    if (!merged) continue;
+    const challenger = rows.find(row => row.value > merged.value && row.total.timestamp > merged.total.timestamp);
+    for (const row of rows) {
+      if (challenger ? row !== challenger : !row.merged) suppressed.add(row.total);
     }
   }
-  return totals.filter(total => activitySummaryBuckets?.has(total.bucket)
-    || (mergedBuckets.has(total.bucket) && winners.has(total.bucket) && winners.get(total.bucket) !== total));
+  return totals.filter(total => suppressed.has(total));
 }
 
 export function scoreMetricPolicy(

@@ -207,12 +207,10 @@ test.each([
   assert.equal(mergedDay?.[field].confidence.candidateCount, 1);
 });
 
-test.each([
-  ["active-calories", "calories-active", "derived_fact"],
-  ["basal-calories", "calories-basal", "summary"],
-])("%s keeps the highest overlapping stream and all uncovered buckets", async (metric, resource, grain) => {
-  const nextDay = "2026-05-04";
-  const reading = (source: string, type: string, value: number, day = date, time = "08:12", stream = resource) => {
+function energyReadings(metric: "active-calories" | "basal-calories") {
+  const resource = metric === "active-calories" ? "calories-active" : "calories-basal";
+  const grain = metric === "active-calories" ? "derived_fact" : "summary";
+  return (source: string, type: string, value: number, day = date, time = "08:12", stream = resource) => {
     const id = `evt_energy_${value}`;
     return {
       schemaVersion: "murph.event.v1", id, kind: "observation", occurredAt: `${day}T${time}:00Z`, recordedAt: `${day}T23:46:00Z`,
@@ -221,10 +219,17 @@ test.each([
       dataOrigin: { version: 1, aggregatorProvider: "junction", sourceProviderSlug: source, sourceType: type },
     };
   };
-  const otherEnergy = resource === "calories-active" ? "calories-basal" : "calories-active";
+}
+
+test.each(["active-calories", "basal-calories"] as const)("%s retains later increases and uncovered buckets", async metric => {
+  const reading = energyReadings(metric);
+  const nextDay = "2026-05-04";
+  const otherEnergy = metric === "active-calories" ? "calories-basal" : "calories-active";
+  const alias = metric === "active-calories" ? "calories_active" : "calories_basal";
   const readings = [
-    { ...reading("apple-health-kit", "phone", 23, date, "08:48"), metric: resource.replace("-", "_") },
+    { ...reading("apple-health-kit", "phone", 23, date, "08:48"), metric: alias },
     reading("apple-health-kit", "multiple_sources", 54),
+    reading("apple-health-kit", "watch", 83, date, "08:05"),
     reading("apple-health-kit", "watch", 32, date, "17:28"),
     reading("health-connect", "watch", 41, date, "08:54"),
     reading("health-connect", "multiple_sources", 26),
@@ -247,4 +252,26 @@ test.each([
   assert.deepEqual(rows.map(row => row.value).sort(), kept.sort());
   const sums = selectMetricSeries({ aggregation: "sum", metricKey: metric, points });
   assert.equal(sums.rows.find(row => row.date === date)?.value, metric === "active-calories" ? 162 : 95);
+});
+
+test("both merged-only readings in one energy hour stay available", async () => {
+  const reading = energyReadings("active-calories");
+  const root = await projectRecords([
+    reading("health-connect", "multiple_sources", 36, date, "09:13"),
+    reading("health-connect", "multiple-sources", 62, date, "09:35"),
+  ]);
+  const points = await listMetricPoints(root, { metricKey: "active-calories" });
+  assert.deepEqual(points.map(point => point.value).sort(), [36, 62]);
+});
+
+test("malformed energy timestamps on different dates both survive projection", async () => {
+  const reading = energyReadings("active-calories");
+  const nextDay = "2026-05-04";
+  const root = await projectRecords([
+    reading("health-connect", "multiple_sources", 28, date, "bad-time"),
+    reading("health-connect", "watch", 46, nextDay, "missing-hour"),
+  ]);
+  const points = await listMetricPoints(root, { metricKey: "active-calories" });
+  assert.deepEqual(points.map(point => [point.effectiveDate, point.value]).sort(), [[date, 28], [nextDay, 46]]);
+  assert.ok(points.every(point => Number.isNaN(Date.parse(point.observedAt))));
 });

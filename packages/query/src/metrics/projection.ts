@@ -479,9 +479,11 @@ function junctionEnergySuppressionEvidence(points: readonly MetricPoint[]): Wear
     if (!source || ref?.system !== "junction" || ref.resourceType !== `junction-${source}-${resource}`) continue;
 
     // The importer dates each active-energy hour by its last sample.
-    const period = resource === "calories-active" ? Math.floor(Date.parse(point.observedAt) / 3_600_000) : point.effectiveDate;
+    const timestamp = Date.parse(point.observedAt);
+    if (!Number.isFinite(timestamp)) continue;
+    const period = resource === "calories-active" ? Math.floor(timestamp / 3_600_000) : point.effectiveDate;
     totals.push({
-      bucket: `${source}|${point.metricKey}|${period}`, point,
+      bucket: `${source}|${point.metricKey}|${period}`, point, timestamp,
       sourceType: point.context.measurementMethodKey, value: point.canonicalValue,
     });
   }

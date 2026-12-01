@@ -6,8 +6,8 @@
     "kind": "improvement",
     "priority": 2,
     "title": "Apple Health daily totals",
-    "summary": "On days without an Apple Health activity summary, Murph compares the combined step count with the counts from your devices and keeps the highest valid one.",
-    "details": "Your iPhone or Apple Watch can fill in steps the combined count missed. A smaller reading that syncs later can’t lower that total. The same rule applies to distance and floors climbed.",
+    "summary": "Your day’s step total no longer drops when a smaller count syncs later from your iPhone or Apple Watch.",
+    "details": "When the daily activity summary is missing, a device reading can replace Apple Health’s combined count only if it’s both newer and higher. The same rule applies to distance and floors climbed.",
     "relevanceTags": ["wearables", "progress"],
     "sourcePullRequests": []
   }

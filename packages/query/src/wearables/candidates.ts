@@ -339,6 +339,7 @@ export function suppressPartialJunctionActivityTotals(
     } else if (JUNCTION_ACTIVITY_TIMESERIES_RESOURCES.has(resource)) {
       totals.push({
         bucket, candidate, metricKey, sourceType: candidate.dataOrigin?.sourceType,
+        timestamp: Date.parse(candidate.recordedAt ?? candidate.occurredAt ?? ""),
         value: metricKey === "steps" && !isEligibleStepTotal(candidate.value) ? null : candidate.value,
       });
     }
