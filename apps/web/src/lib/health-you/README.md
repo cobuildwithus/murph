@@ -52,7 +52,9 @@ Current device connections supply no measured step wear. Junction's Stand Hours 
 
 R26 uses the generation 22 habit-answer format and private-view cache schema 20. Members aged 20–79 can report their lifting frequency in Moving. The scorer compares the reported category with four weeks of strength sessions and verified game days. It selects the highest frequency category, preferring sessions on a tie, then verified days, then a report. An explicit never has zero effect. A missing proof leaves that day unknown.
 
-Fresh replicas include an optional list of qualified strength sessions with the provider, source identifier and recording time when supplied. The age reader uses that list in place of the strength summaries so a late import first counts on its release date. Earlier replicas use their existing canonical workout rows and the timing those rows carry. The additive field fits the existing replica generation. Publish a fresh replica to take advantage of source timing for sessions without zones.
+The age chart reconstructs lifting from the day of the workout, like steps and sleep. Fresh replicas carry the workout date, minutes, provider and optional session ID. A correction updates the dated measurement, and multiple lifts on the same day count as one lifting day. Older replicas use their existing explicit strength summaries by workout date. The scorer continues to honor release dates supplied by the frozen research fixtures.
+
+“Target not suitable” belongs to the future lists layer.
 
 R25 introduced the generation 22 habit answers. Deploy the expanded answer contracts to the Cloudflare mailbox decoder, runner, canonical assessment writer and browser-replica publisher before Web serves the R25 choices or accepts a bare quit year. Publish fresh replicas with the condition verification fields before enabling the updated scoring. Keep the expanded readers and publisher in place through a Web rollback so saved answers remain readable. A previous-model saved week cannot trigger an age-change notice.
 

@@ -138,7 +138,6 @@ export interface DeviceAuthoritativeEventSetPayload {
 }
 
 export interface DeviceBatchImportPayload {
-  receivedAt?: string;
   vaultRoot?: string;
   provider: string;
   accountId?: string;

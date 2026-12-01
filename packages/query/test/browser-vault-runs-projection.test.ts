@@ -159,21 +159,22 @@ test("deduplicated wearable strength workouts retain their minutes and provider 
 });
 
 
-test("qualified strength sessions retain source identity and late receipts through the core shard", async () => {
-  const date = "2026-11-09", reportedAt = "2026-11-17T19:00:00Z";
+test("qualified strength sessions retain only dated workout facts through the core shard", async () => {
+  const date = "2026-11-09";
   const older = "2026-08-18";
   const replica = await runDays([
-    watchRun("evt_verified_lift", date, "08", 0, "garmin", { activityType: " Resistance-Training ", recordedAt: reportedAt }),
+    watchRun("evt_verified_lift", date, "08", 0, "garmin", { activityType: " Resistance-Training " }),
     watchRun("evt_ambiguous_lift", date, "18", 0, "garmin", { activityType: "Weights or cardio" }),
     loggedRun("evt_older_lift", older, 0, "weightlifting"),
   ]);
   const { core } = await splitBrowserVaultReplica(replica);
   const decoded = assembleBrowserVaultCoreReplica(parseBrowserVaultCoreShard(core));
-  assert.deepEqual(decoded.strengthSessions?.map(r => [r.id, r.date, r.minutes]), [
-    ["evt_older_lift", older, 30], ["evt_verified_lift", date, 40],
-  ]);
-  assert.equal(decoded.strengthSessions?.[1].reportedAt, reportedAt);
-  assert.equal(decoded.strengthSessions?.[1].provider, "garmin");
+  const expected = [
+    { date: older, minutes: 30, provider: "manual", id: "evt_older_lift" },
+    { date, minutes: 40, provider: "garmin", id: "evt_verified_lift" },
+  ];
+  assert.deepEqual(decoded.strengthSessions, expected);
+  assert.deepEqual(parseBrowserVaultReplica(replica).strengthSessions, expected);
   assert.ok(decoded.activitySessions?.every(r => r.date !== older));
   const { strengthSessions: _strength, ...prior } = core;
   assert.equal(parseBrowserVaultCoreShard(prior).strengthSessions, undefined);
@@ -181,17 +182,15 @@ test("qualified strength sessions retain source identity and late receipts throu
 
 test("preserves qualifying originals before reconciling workout mirrors", async () => {
   const date = "2026-11-05";
-  const row = (id: string, activityType: string, provider: string, recordedAt: string) =>
-    watchRun(id, date, "12", 0, provider, { activityType, recordedAt });
-  const early = date + "T14:00:00Z";
-  const late = "2026-11-14T18:00:00Z";
-  const lifts = [row("evt_first", "strength", "manual", early), row("evt_later", "strength", "garmin", late)];
-  const generic = row("evt_untyped", "activity", "garmin", late);
+  const row = (id: string, activityType: string, provider: string) =>
+    watchRun(id, date, "12", 0, provider, { activityType });
+  const lifts = [row("evt_first", "strength", "manual"), row("evt_copy", "strength", "garmin")];
+  const generic = row("evt_untyped", "activity", "garmin");
   generic.attributes.workout = { heartRateZones: [{ zone: 1, durationMinutes: 40 }] };
   const mixed = await runDays([lifts[0], generic]);
   assert.deepEqual(mixed.strengthSessions?.map(r => r.id), ["evt_first"]);
   const copies = await runDays(lifts);
-  assert.deepEqual(copies.strengthSessions?.map(r => r.reportedAt).sort(), [early, late]);
+  assert.deepEqual(copies.strengthSessions?.map(r => r.id).sort(), ["evt_copy", "evt_first"]);
   assert.equal(copies.activitySessions?.length, 1);
 });
 
@@ -204,32 +203,22 @@ test("maps vetted provider strength sports on stored workout records", async () 
   ];
   const negatives = [["strava", "Workout"], ["apple_health", "Functional fitness"],
     ["manual", "WeightTraining"], ["garmin", "weights-or-cardio"], ["strava", "we ighttraining"]];
-  const rows = [...sports, ...negatives].map(([provider, activityType], i) =>
-    watchRun("evt_sport_" + i, "2026-09-14", "10", 0, provider, { activityType }));
+  const rows = [...sports, ...negatives].map(([provider, sport], i) =>
+    watchRun("evt_sport_" + i, "2026-09-14", "10", 0, provider, { activityType: sport, workout: { sport } }));
+  rows.push(watchRun("evt_title_only", "2026-09-14", "11", 0, "strava", { activityType: "WeightTraining" }));
   const sessions = (await runDays(rows)).strengthSessions;
-  assert.deepEqual(sessions?.map(r => [r.id, r.type]).sort(), sports.map(([provider], i) =>
-    ["evt_sport_" + i, provider === "strava" ? "weight_training" : "strength_training"]));
+  assert.deepEqual(sessions?.map(r => r.id).sort(), sports.map((_, i) => "evt_sport_" + i));
 });
 
 test("projects completed strength interventions on the session local day", async () => {
-  const date = "2026-10-16", recordedAt = "2026-11-03T07:00:00Z";
+  const date = "2026-10-16";
   const intervention = (id: string, interventionType: string, sessionStatus: string) => ({
     ...session(id, "2026-10-17", { interventionType, sessionStatus, sessionLocalDate: date,
-      durationMinutes: 33, recordedAt }), kind: "intervention_session",
+      durationMinutes: 33 }), kind: "intervention_session",
   });
   const types = ["strength", "strength-training", "resistance_training", "weight-training", "weightlifting"];
   const publication = await runDays([...types.map((type, i) => intervention("evt_done_" + i, type, "completed")),
     intervention("evt_missed", "strength", "missed"), intervention("evt_unknown", "gym session", "completed")]);
-  assert.deepEqual(publication.strengthSessions?.map(r => [r.id, r.date, r.minutes, r.reportedAt, r.receivedAt]).sort(),
-    types.map((_, i) => ["evt_done_" + i, date, 33, recordedAt, recordedAt]));
-});
-
-test("drops only strength rows with impossible release dates in full and core replicas", async () => {
-  const r = await runDays([]);
-  const good = { date: "2026-11-10", provider: "manual", minutes: 25, reportedAt: "2026-11-11T00:40:00+01:00" };
-  const rows = [good, { ...good, reportedAt: "2026-02-30" }, { ...good, reportedAt: "yesterday" },
-    { ...good, receivedAt: null }, { ...good, reportedAt: 1234 }];
-  const { core } = await splitBrowserVaultReplica(r);
-  assert.deepEqual(parseBrowserVaultReplica({ ...r, strengthSessions: rows }).strengthSessions, [good]);
-  assert.deepEqual(parseBrowserVaultCoreShard({ ...core, strengthSessions: rows }).strengthSessions, [good]);
+  assert.deepEqual(publication.strengthSessions?.map(r => [r.id, r.date, r.minutes]).sort(),
+    types.map((_, i) => ["evt_done_" + i, date, 33]));
 });

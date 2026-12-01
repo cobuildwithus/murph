@@ -1893,11 +1893,11 @@ export function buildActivitySessionCandidate(
     return null;
   }
 
+  const sport = normalizeNullableString(workout?.sport) ?? normalizeNullableString(workout?.sportName);
   return {
     ...createMetricCandidateBase(entity, provider, externalRef, date, "event", "activity_session"),
-    receivedAt: normalizeNullableString(readPlainRecord(entity.attributes.lifecycle)?.receivedAt)
-      ?? (entity.attributes.receivedAt === null ? null : normalizeNullableString(entity.attributes.receivedAt) ?? undefined),
-    activityType: resolveActivitySessionActivityType(entity),
+    activityType: normalizeNullableString(entity.attributes.activityType) ?? sport,
+    sport,
     heartRateZones: listWorkoutHeartRateZones(entity.attributes.workout),
     metric: "sessionMinutes",
     sessionEndAt:
@@ -1913,21 +1913,6 @@ export function buildActivitySessionCandidate(
     workoutMetricKeys: listWorkoutMetricKeys(entity.attributes.workout),
     workoutMetricValues: readActivitySessionWorkoutMetricValues(entity),
   };
-}
-
-function resolveActivitySessionActivityType(entity: CanonicalEntity): string | null {
-  return normalizeNullableString(entity.attributes.activityType)
-    ?? resolveWorkoutActivityType(entity.attributes.workout);
-}
-
-function resolveWorkoutActivityType(workout: unknown): string | null {
-  if (!workout || typeof workout !== "object" || Array.isArray(workout)) {
-    return null;
-  }
-
-  const workoutRecord = workout as Record<string, unknown>;
-  return normalizeNullableString(workoutRecord.sport)
-    ?? normalizeNullableString(workoutRecord.sportName);
 }
 
 function buildSleepWindowCandidate(

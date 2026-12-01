@@ -50,7 +50,6 @@ function loggedSession(event: CanonicalEntity) {
       session && {
         ...session,
         activityType: type,
-        receivedAt: session.receivedAt ?? session.recordedAt,
         date: typeof sessionLocalDate === "string" ? sessionLocalDate : session.date,
       }
     );
@@ -101,15 +100,15 @@ function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["z
 }
 
 const appleProviders = new Set(["apple", "apple_watch", "apple_health", "apple_health_kit", "apple_healthkit"]);
-export function strengthType(row: WearableMetricCandidate) {
-  if (row.activityType && isStrengthSession(row.activityType)) return row.activityType.trim().toLowerCase().replaceAll("-", "_");
-  const sport = row.activityType?.trim().toLowerCase().replace(/[ -]+/g, "_");
+function isStrengthWorkout(row: WearableMetricCandidate) {
+  const type = row.provider === "junction" ? row.sport : row.activityType;
+  if (isStrengthSession(type)) return true;
+  const sport = row.sport?.trim().toLowerCase().replace(/[ -]+/g, "_");
+  if (!sport) return false;
   const provider = resolveActivitySessionCandidatePublicProvider(row).toLowerCase().replaceAll("-", "_");
-  if (provider === "strava" && sport === "weighttraining") return "weight_training";
-  const appleSport = sport?.replace(/^hkworkoutactivitytype\.?/, "");
-  if (appleProviders.has(provider) && appleSport && /^(?:traditional|functional)(?:strengthtraining|_strength_training)$/.test(appleSport))
-    return "strength_training";
-  return null;
+  if (provider === "strava") return sport === "weighttraining";
+  return appleProviders.has(provider) &&
+    /^(?:hkworkoutactivitytype\.?)?(?:traditional|functional)(?:strengthtraining|_strength_training)$/.test(sport);
 }
 
 /** The composer counts sessions this month. Retain enough for a delayed publication at a month boundary. */
@@ -132,15 +131,10 @@ export function projectActivitySessions(vault: VaultReadModel, wearables: Wearab
       row.value <= 1440,
   );
   const detailedWorkouts: DetailedWorkout[] = [];
-  // Keep originals and their own release times. The historical scorer reconciles
-  // the subset that was visible on the day being reconstructed.
-  const strengthSessions: StrengthSession[] = recent.flatMap(row => {
-    const type = strengthType(row);
-    if (!type || row.receivedAt === null) return [];
+  const strengthSessions: StrengthSession[] = recent.filter(isStrengthWorkout).map(row => {
     const id = row.recordIds[0] ?? row.sessionStartAt;
-    return [{ date: row.date, type, minutes: row.value, provider: resolveActivitySessionCandidatePublicProvider(row),
-      ...(id && { id }), ...(row.recordedAt && { reportedAt: row.recordedAt }),
-      ...(row.receivedAt && { receivedAt: row.receivedAt }) }];
+    return { date: row.date, minutes: row.value, provider: resolveActivitySessionCandidatePublicProvider(row),
+      ...(id && { id }) };
   }).sort((a, b) => a.date.localeCompare(b.date));
   const activitySessions = [...groupMetricCandidatesByDate(recent.filter(row => row.date >= from))]
     .sort(([a], [b]) => a.localeCompare(b))

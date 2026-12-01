@@ -25,13 +25,10 @@ export type DetailedWorkout = Omit<ProjectedActivitySession, "type"> & {
   type: (typeof DETAILED_WORKOUT_TYPES)[number];
 };
 
-/** Qualified source sessions retain their availability for private age history. */
+/** Dated lifting evidence from the original sessions, before wearable reconciliation. */
 export interface StrengthSession {
-  type?: string;
   date: string;
   minutes: number;
   provider: string;
   id?: string;
-  reportedAt?: string;
-  receivedAt?: string;
 }

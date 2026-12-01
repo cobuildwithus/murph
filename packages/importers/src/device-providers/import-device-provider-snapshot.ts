@@ -162,9 +162,6 @@ export async function prepareDeviceProviderSnapshotImport(
     provider: normalized.provider,
     accountId: normalized.accountId ?? request.accountId,
     importedAt: observedAt,
-    // The stable delivery anchor can be a provider observation. Keep the actual
-    // intake clock separate so a retry cannot move a workout into earlier history.
-    receivedAt: request.observedAt ?? normalized.importedAt ?? new Date().toISOString(),
     source: normalized.source,
     dataOrigin: normalized.dataOrigin,
     events: normalized.events,

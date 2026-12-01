@@ -523,10 +523,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -1090,10 +1086,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -1721,10 +1713,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -2377,10 +2365,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -3179,10 +3163,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -3742,10 +3722,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -4571,10 +4547,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -5256,10 +5228,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -5905,10 +5873,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -6476,10 +6440,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -7052,10 +7012,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -7645,10 +7601,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -8219,10 +8171,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -8783,10 +8731,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -9365,10 +9309,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -10234,10 +10174,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -11194,10 +11130,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -11837,10 +11769,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -12420,10 +12348,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -13098,10 +13022,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [
@@ -13679,10 +13599,6 @@
               "enum": [
                 "deleted"
               ]
-            },
-            "receivedAt": {
-              "type": "string",
-              "format": "date-time"
             }
           },
           "required": [

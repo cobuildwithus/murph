@@ -1,9 +1,8 @@
-import { compareIsoTimestampsAscending, isStrictIsoDateTime } from "./time.ts";
+import { compareIsoTimestampsAscending } from "./time.ts";
 
 export interface EventLifecycle {
   revision: number;
   state?: "deleted";
-  receivedAt?: string;
 }
 
 export type EventLifecycleParseResult =
@@ -49,10 +48,6 @@ export function parseEventLifecycle(
     return { state: "invalid" };
   }
 
-  const receivedAt = value.receivedAt;
-  if (receivedAt !== undefined && (typeof receivedAt !== "string" || !isStrictIsoDateTime(receivedAt))) {
-    return { state: "invalid" };
-  }
   const state = normalizeOptionalString(value.state);
   if (state && state !== "deleted") {
     return { state: "invalid" };
@@ -62,7 +57,6 @@ export function parseEventLifecycle(
     state: "valid",
     lifecycle: {
       revision,
-      ...(receivedAt !== undefined && { receivedAt }),
       state: state as "deleted" | undefined,
     },
   };

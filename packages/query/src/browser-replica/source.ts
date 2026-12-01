@@ -1,4 +1,3 @@
-import { attachLegacyWorkoutReceipts } from "./workout-receipts.ts";
 import type { MetricPoint } from "../metrics/index.ts";
 import { buildMetricProjection } from "../metrics/projection.ts";
 import { isDefaultProjectedQueryEntity } from "../query-visibility.ts";
@@ -22,7 +21,6 @@ export async function readBrowserVaultReplicaSource(
     // Synchronous, best-effort operation boundaries; null marks completion.
     onSourceStep?: (step: BrowserVaultReplicaSourceStep | null) => void;
     signal?: AbortSignal;
-    generatedAt?: string;
   } = {},
 ): Promise<BrowserVaultReplicaSource> {
   const observe = (step: BrowserVaultReplicaSourceStep | null): void => {
@@ -51,7 +49,6 @@ export async function readBrowserVaultReplicaSource(
   await yieldToBrowserVaultSourceCancellation(options.signal);
   observe("default_entity_projection");
   const vault = createDefaultProjectedVault(sourceVault);
-  await attachLegacyWorkoutReceipts(vault, options);
   observe(null);
 
   return { metricPoints, vault };
@@ -59,18 +56,16 @@ export async function readBrowserVaultReplicaSource(
 
 export async function readBrowserVaultReplicaVault(
   vaultRoot: string,
-  options: { signal?: AbortSignal; generatedAt?: string } = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<VaultReadModel> {
   options.signal?.throwIfAborted();
   const snapshot = await readVaultSourceStrict(vaultRoot, options);
   options.signal?.throwIfAborted();
-  const vault = createDefaultProjectedVault(createVaultReadModel({
+  return createDefaultProjectedVault(createVaultReadModel({
     entities: snapshot.entities,
     metadata: snapshot.metadata,
     vaultRoot,
   }));
-  await attachLegacyWorkoutReceipts(vault, options);
-  return vault;
 }
 
 function createDefaultProjectedVault(vault: VaultReadModel): VaultReadModel {

@@ -362,7 +362,6 @@ interface DeviceAuthoritativeEventSetInput extends LooseRecord {
 }
 
 export interface ImportDeviceBatchInput {
-  receivedAt?: DateInput;
   vaultRoot: string;
   provider: string;
   accountId?: string;
@@ -6048,29 +6047,6 @@ function mapPreparedDeviceEventsToCanonicalIds(
   );
 }
 
-function stampWorkoutReceipts(
-  entries: readonly PreparedJsonlEntry<EventRecord>[],
-  deliveries: readonly IntegrationIngestRecord[],
-  receivedAt: DateInput | undefined,
-  importedAt: string,
-) {
-  const arrival = toIsoTimestamp(receivedAt ?? importedAt, "receivedAt");
-  const repairedReceipts = new Map<string, string>();
-  for (const delivery of deliveries) {
-    for (const output of delivery.outputs.events) {
-      const previous = repairedReceipts.get(output.id);
-      if (!previous || delivery.importedAt < previous) repairedReceipts.set(output.id, delivery.importedAt);
-    }
-  }
-  // Stamp only the new revision. Exact replays retain the original event and
-  // historical repairs use the first receipt for that delivery.
-  for (const entry of entries) {
-    if (entry.record.kind !== "activity_session") continue;
-    const receivedAt = repairedReceipts.get(entry.record.id) ?? arrival;
-    entry.record.lifecycle = { ...entry.record.lifecycle, revision: eventSpineRevision(entry.record), receivedAt };
-  }
-}
-
 function buildIntegrationEventOutputs(
   preparedEntries: readonly PreparedJsonlEntry<EventRecord>[],
   canonicalIdByPreparedId: ReadonlyMap<string, string>,
@@ -7357,7 +7333,6 @@ async function importDeviceBatchWithExecutionOptions({
   provider,
   accountId,
   importedAt = new Date(),
-  receivedAt,
   source = "device",
   events = [],
   samples = [],
@@ -8043,7 +8018,6 @@ timing: DeviceBatchImportTiming,
         ...persistenceProtectedPreparedEventIds,
       ]),
     };
-    stampWorkoutReceipts(eventReconciliation.appendEntries, exactStoredDeliveries, receivedAt, deviceBatchPlan.importedAt);
     const eventAppendPlan = await buildJsonlAppendPlan(vaultRoot, eventReconciliation.appendEntries, {
       dedupeWithinPlan: true,
       forceAppendIds: eventReconciliation.forceAppendIds,

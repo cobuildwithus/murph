@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as corePort from "@murphai/core";
+import { importWorkoutCsv } from "@murphai/vault-usecases/workouts";
 import { importDeviceProviderSnapshot } from "@murphai/importers";
 import { initializeVault, saveMemberCheckIn, upsertCondition } from "@murphai/core";
 import { readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
@@ -208,21 +209,22 @@ describe("game lifting titles", () => {
 });
 
 describe("dated private replica projections", () => {
-  it("replays strength receipts without letting older summary copies backdate them", () => {
+  it("uses dated strength summaries for legacy replicas and the qualified list for fresh replicas", () => {
     const r = replica();
     const dates = Array.from({ length: 9 }, (_, i) => offset(today, -4 * i));
-    r.detailedWorkouts = dates.map(date => ({ date, minutes: 36, type: "strength_training" }));
-    r.strengthSessions = dates.map(date => ({
-      date, minutes: 36, id: date, provider: "garmin", reportedAt: today + "T12:00:00Z",
-    }));
-    const evidence = read(r).evidence;
-    expect(evidence.workouts).toHaveLength(dates.length);
-    expect(score(evidence, offset(today, -1))?.rows.lifting).toBeUndefined();
-    expect(score(evidence, today)?.rows.lifting?.unit).toBe("days/week");
+    r.detailedWorkouts = dates.map(date => ({ date, minutes: 36, type: "strength_training",
+      zones: { provider: "whoop", first: 0, minutes: [36], reportedAt: clock.toISOString() } }));
+    const earlier = offset(today, -1);
+    const row = score(read(r).evidence, earlier)?.rows.lifting;
+    expect(row?.unit).toBe("days/week");
+
+    r.strengthSessions = dates.map(date => ({ date, minutes: 36, id: date, provider: "garmin" }));
+    r.strengthSessions.push({ date: dates[1], minutes: 20, id: "second-lift", provider: "manual" });
+    const input = read(r);
+    expect(input.evidence.workouts).toHaveLength(dates.length + 1);
+    expect(score(input.evidence, earlier)?.rows.lifting).toEqual(row);
     r.strengthSessions = [];
-    expect(score(read(r).evidence, today)?.rows.lifting).toBeUndefined();
-    delete r.strengthSessions;
-    expect(score(read(r).evidence, today)?.rows.lifting).toBeUndefined();
+    expect(score(read(r).evidence, earlier)?.rows.lifting).toBeUndefined();
   });
 
   it("uses the vault date, year precision, qualified sleep and the evidence horizon", () => {
@@ -1509,99 +1511,101 @@ describe("private age views", () => {
   });
 });
 
-it("keeps an imported workout revision behind its first local receipt", async () => {
-  const vaultRoot = await mkdtemp(join(tmpdir(), "synthetic-strength-import-"));
+it("publishes Strong and Hevy CSV sessions on their workout dates", async () => {
+  const root = await mkdtemp(join(tmpdir(), "strength-csv-"));
+  const vaultRoot = join(root, "vault");
   try {
-    await initializeVault({ vaultRoot, timezone: "America/New_York" });
-    const first = today + "T01:30:00.000Z", next = today + "T17:30:00.000Z";
-    const workouts = Array.from({ length: 11 }, (_, i) => {
-      const date = offset(today, -4 - 3*i);
-      return { id: "fixture-lift-" + i, sport_name: "strength", start: date + "T14:00:00Z",
-        end: date + "T14:37:00Z", updated_at: date + "T14:45:00Z" };
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    for (const [provider, date] of [["strong", "2026-11-12"], ["hevy", "2026-11-14"]] as const) {
+      const file = join(root, provider + ".csv");
+      await writeFile(file, "Workout Name,Date,Exercise Name,Duration,Set Order,Reps\n" +
+        `Session,${date} 14:30:00,Row,0:37:00,1,8\n`);
+      const result = await importWorkoutCsv({ vault: vaultRoot, file, source: provider });
+      expect(result.createdCount).toBe(1);
+    }
+    const publication = await createBrowserVaultReplica({
+      ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: "2026-11-20T12:00:00Z",
+      sourceBundleHash: "d".repeat(64),
     });
-    const ingest = (observedAt: string, rows: typeof workouts) => importDeviceProviderSnapshot<{ eventShardPaths: string[] }>(
-      { provider: "whoop", vaultRoot, observedAt, snapshot: { workouts: rows, importedAt: observedAt } }, { corePort });
-    await ingest(first, workouts);
-    await ingest(next, workouts);
-    const publish = async () => createBrowserVaultReplica({ ...await readBrowserVaultReplicaSource(vaultRoot, { generatedAt: clock.toISOString() }),
-      generatedAt: clock.toISOString(), sourceBundleHash: "e".repeat(64), demographics: replica().demographics });
-    const published = await publish();
-    const earlier = offset(today, -2);
-    const evidence = read(published).evidence;
-    expect(score(evidence, earlier)?.rows.lifting).toBeUndefined();
-    expect(score(evidence, offset(today, -1))?.rows.lifting).toBeDefined();
-    expect(evidence.workouts?.map(r => r.received_at)).toEqual(workouts.map(() => offset(today, -1)));
-    const changed = await ingest(next, [{ ...workouts[0], end: workouts[0].end.replace("14:37", "14:50"),
-      updated_at: workouts[0].end.replace("14:37", "16:10") }]);
-    const revised = read(await publish()).evidence.workouts?.find(r => r.minutes === 50);
-    expect(revised).toMatchObject({ received_at: today, reported_at: offset(today, -4) });
-    // Reopen a pre-receipt event shard. Legacy delivery journals remain authoritative.
-    for (const relativePath of changed.eventShardPaths) {
-      const path = join(vaultRoot, relativePath);
-      const rows = (await readFile(path, "utf8")).trimEnd().split("\n").map(line => {
-        const record = JSON.parse(line);
-        if (record.lifecycle) delete record.lifecycle.receivedAt;
-        return JSON.stringify(record);
-      });
-      await writeFile(path, rows.join("\n") + "\n");
-    }
-    expect(read(await publish()).evidence.workouts?.find(r => r.minutes === 50)).toMatchObject(revised!);
-    const other = { ...workouts[1], id: "fixture-additional", updated_at: workouts[1].end };
-    await importDeviceProviderSnapshot({ provider: "whoop", vaultRoot,
-      snapshot: { importedAt: next, workouts: [other] } }, { corePort });
-    const extra = read(await publish()).evidence.workouts?.filter(r => r.date === offset(today, -7));
-    expect(extra?.some(r => r.received_at === today)).toBe(true);
-  } finally { await rm(vaultRoot, { recursive: true, force: true }); }
-}, 60_000);
-
-it("applies confirmed activity restrictions to every lifting route on effective dates", () => {
-  const r = replica();
-  const start = offset(today, -4), end = offset(today, -2);
-  putAnswer(r, "lifting_frequency", "Once or twice a week", offset(today, -16));
-  const template = r.entities[0];
-  for (const title of ["Exercise restriction", "Adapted mobility", "Wheelchair user", "Post-exertional malaise"]) {
-    r.entities = [template, { ...template, id: "fixture-limit", family: "condition", kind: "condition", title,
-      status: "resolved", attributes: { assertedOn: start, resolvedOn: end, verificationStatus: "confirmed" } }];
-    const input = read(r);
-    const days = Array.from({ length: 30 }, (_, i) => offset(today, -i));
-    for (const route of [{}, { workouts: days.map(date => ({ date, type: "strength", minutes: 30 })) },
-      { habits: days.map(date => ({ date, type: "strength_training", done: true, verified_by: "photo" })) }]) {
-      const evidence = { ...input.evidence, ...route };
-      expect(score(evidence, offset(start,-1))?.rows.lifting).toBeDefined();
-      expect(score(evidence, start)?.rows.lifting).toBeUndefined();
-      expect(score(evidence, end)?.rows.lifting).toBeDefined();
-    }
-    r.entities[1].status = "active";
-    delete r.entities[1].attributes.resolvedOn;
-    r.entities[1].attributes.assertedOn = offset(today, -730);
-    expect(score(read(r).evidence, today)?.rows.lifting).toBeUndefined();
-    r.entities[1].status = "inactive";
-    expect(score(read(r).evidence, today)?.rows.lifting).toBeDefined();
-    r.entities[1].status = "active";
-    r.entities[1].attributes.verificationStatus = "provisional";
-    expect(score(read(r).evidence, start)?.rows.lifting).toBeDefined();
+    expect(publication.strengthSessions?.map(({ date, provider, minutes }) => [date, provider, minutes]))
+      .toEqual([["2026-11-12", "strong", 37], ["2026-11-14", "hevy", 37]]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
-it("reconciles legacy lifting copies without promoting ambiguous summaries", () => {
+it("qualifies Junction strength sports independently of workout titles", async () => {
+  const vaultRoot = await mkdtemp(join(tmpdir(), "strength-sports-"));
+  try {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const sports = [
+      ["strava", "Cardio", "WeightTraining"],
+      ["apple_health_kit", "Other", "Traditional Strength Training"],
+      ["strava", "WeightTraining", "Afternoon session"],
+      ["apple_health_kit", "Functional Strength Training", "Morning session"],
+    ];
+    await importDeviceProviderSnapshot({ provider: "junction", vaultRoot, snapshot: {
+      importedAt: "2026-11-19T12:00:00Z", summaries: { workouts: sports.map(([provider, sport_name, name], i) => ({
+        id: "sport-" + i, source: { provider, type: "wearable" }, sport_name, name,
+        start: `2026-11-${10+i}T14:00:00Z`, end: `2026-11-${10+i}T14:35:00Z`,
+      })) },
+    } }, { corePort });
+    const publication = await createBrowserVaultReplica({
+      ...await readBrowserVaultReplicaSource(vaultRoot), generatedAt: "2026-11-20T12:00:00Z",
+      sourceBundleHash: "b".repeat(64),
+    });
+    expect(publication.strengthSessions?.map(row => row.date)).toEqual(["2026-11-12", "2026-11-13"]);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+it("reconstructs lifting from the current workout type and duration on its original day", async () => {
+  const vaultRoot = await mkdtemp(join(tmpdir(), "dated-strength-"));
+  try {
+    await initializeVault({ vaultRoot, timezone: "America/New_York" });
+    const dates = Array.from({ length: 11 }, (_, i) => offset(today, -4 - 3 * i));
+    const publish = async (sport: string, minutes: number, updatedAt: string) => {
+      await importDeviceProviderSnapshot({
+        provider: "whoop", vaultRoot, snapshot: {
+          importedAt: updatedAt,
+          workouts: dates.map(date => ({ id: "dated-" + date, sport_name: sport,
+            start: date + "T14:00:00Z", end: date + `T14:${minutes}:00Z`, updated_at: updatedAt })),
+        },
+      }, { corePort });
+      return createBrowserVaultReplica({
+        ...await readBrowserVaultReplicaSource(vaultRoot), sourceBundleHash: "c".repeat(64),
+        generatedAt: clock.toISOString(), demographics: replica().demographics,
+      });
+    };
+    const earlier = offset(today, -2);
+    const first = await publish("strength", 32, today + "T09:00:00Z");
+    const lifting = score(read(first).evidence, earlier)?.rows.lifting;
+    expect(lifting?.unit).toBe("days/week");
+    const corrected = await publish("strength", 35, today + "T12:00:00Z");
+    expect(corrected.strengthSessions?.map(r => r.minutes)).toEqual(dates.map(() => 35));
+    expect(score(read(corrected).evidence, earlier)?.rows.lifting).toEqual(lifting);
+    const reclassified = await publish("running", 35, today + "T15:00:00Z");
+    expect(reclassified.strengthSessions).toEqual([]);
+    expect(score(read(reclassified).evidence, earlier)?.rows.lifting).toBeUndefined();
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+it("credits a reported lifting frequency regardless of condition titles", () => {
   const r = replica();
-  putAnswer(r, "smoking", "never", today);
-  const template = r.entities.pop()!;
-  const dates = Array.from({ length: 11 }, (_, i) => offset(today,-4-i*3));
-  r.detailedWorkouts = dates.map(date => ({ date, type: "strength_training", minutes: 39,
-    zones: { provider: "whoop", minutes: [0,39], first: 0, reportedAt: today + "T15:45:00Z" } }));
-  r.entities = dates.map((date, i) => ({ ...template, date, id: "fixture-session-" + i,
-    family: "event", kind: "activity_session", attributes: { source: "device", training: {
-      activityType: "strength-training", state: "completed", durationMinutes: 39, startedAt: date + "T09:00:00Z" } } }));
-  expect(score(read(r).evidence, offset(today,-1))?.rows.lifting).toBeUndefined();
-  expect(score(read(r).evidence, today)?.rows.lifting).toBeDefined();
-  const separate = { ...r.entities[0], id: "independent-session", attributes: { source: "manual",
-    training: { activityType: "strength", state: "completed", durationMinutes: 55 } } };
-  r.detailedWorkouts.push({ date: dates[0], type: "strength_training", minutes: 55 });
-  r.entities.push(separate);
-  expect(read(r).evidence.workouts?.find(row => row.id === separate.id)?.reported_at).toBeUndefined();
-  for (const row of r.entities) Object.assign(row.attributes.training!, { activityType: "weights-or-cardio" });
-  expect(score(read(r).evidence, today)?.rows.lifting).toBeUndefined();
+  putAnswer(r, "lifting_frequency", "Once or twice a week", offset(today, -6));
+  const answer = r.entities[0];
+  const expected = score(read(r).evidence, today)?.rows.lifting;
+  expect(expected).toBeDefined();
+  for (const title of ["Exercise restriction", "PEM"]) {
+    for (const assertedOn of [undefined, offset(today, -10)]) {
+      r.entities = [answer, { ...answer, family: "condition", kind: "condition", id: "fixture-condition",
+        status: "active", title, attributes: { assertedOn, verificationStatus: "confirmed" } }];
+      expect(score(read(r).evidence, today)?.rows.lifting).toEqual(expected);
+    }
+  }
 });
 
 it("retains lab history for a long-tenured member with one strength session 90 days back", () => {
@@ -1611,11 +1615,4 @@ it("retains lab history for a long-tenured member with one strength session 90 d
   const input = read(r);
   expect(input.ageHistoryFrom).toBe(offset(today,-156));
   expect(buildViews(input).age?.history.some(p => p.date < offset(today,-90))).toBe(true);
-});
-
-it("excludes malformed release days without rolling them into the following month", () => {
-  const r = replica();
-  r.strengthSessions = [{ date: "2032-02-16", provider: "manual", minutes: 27, reportedAt: "2032-02-30" },
-    { date: "2032-02-17", provider: "manual", minutes: 38, reportedAt: "2032-02-28" }];
-  expect(read(r).evidence.workouts?.map(row => row.minutes)).toEqual([38]);
 });

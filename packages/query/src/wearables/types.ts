@@ -18,6 +18,8 @@ export interface WearableExternalRef {
 
 export interface WearableMetricCandidate {
   activityType?: string | null;
+  /** Structured provider sport. Junction may derive activityType from the title. */
+  sport?: string | null;
   candidateId: string;
   dataOrigin?: DeviceDataOrigin | null;
   date: string;
@@ -33,7 +35,6 @@ export interface WearableMetricCandidate {
   /** Internal exact-partition key used only while reconciling stored rows. */
   reconciliationExactKey?: string;
   recordedAt: string | null;
-  receivedAt?: string | null;
   recordIds: string[];
   sessionEndAt?: string | null;
   sessionStartAt?: string | null;

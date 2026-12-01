@@ -16,7 +16,6 @@ export interface MemberEvidence {
   wear_days?: Observation[];
   sleep_sessions?: Observation[];
   checkins?: Observation[];
-  activityRestrictions?: { from: string; until?: string; flag: string }[];
   labs?: Observation[];
   body?: Observation[];
   bp?: Observation[];
@@ -24,7 +23,7 @@ export interface MemberEvidence {
   meals?: Observation[];
   fitness_tests?: Observation[];
 }
-export type Family = Exclude<keyof MemberEvidence, "profile" | "joined" | "activityRestrictions">;
+export type Family = Exclude<keyof MemberEvidence, "profile" | "joined">;
 export type Rows = Record<string, Contribution>;
 export interface Contribution {
   value: Scalar;

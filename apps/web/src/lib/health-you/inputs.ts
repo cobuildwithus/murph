@@ -1,7 +1,7 @@
 import "server-only";
 import { settleHealthReads } from "../health-wins/input-authority";
 
-import { isStrengthSession, isStrictIsoDate, isWritableIsoTimestamp, toLocalDayKey } from "@murphai/contracts";
+import { isStrengthSession, toLocalDayKey } from "@murphai/contracts";
 import {
   normalizeMetricValue,
   normalizeUnit,
@@ -97,8 +97,7 @@ export function projectYouInputs(
     accepted,
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
-  const conditionRows = client.entities.list({ families: ["condition"] });
-  const conditions = conditionRows.flatMap(row => {
+  const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
     const { assertedOn, verificationStatus } = row.attributes;
     const date = day(assertedOn);
     const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
@@ -148,7 +147,6 @@ export function projectYouInputs(
     checkins: [...assessments.checkins, ...conditions],
     fitness_tests: assessments.tests,
   });
-  evidence.activityRestrictions = conditionRows.flatMap(activityRestriction);
   const availability = inputAvailability(evidence, asOf, markers);
   const bedtime = bedtimeProgress(timing, asOf);
   if (bedtime)
@@ -188,22 +186,6 @@ export function projectYouInputs(
       .sort()
       .at(-1)!,
   };
-}
-
-const restrictionFlags = new Map([
-  ["exercise_restriction", "exercise_restriction"], ["adapted_mobility", "adapted_mobility"],
-  ["wheelchair_user", "wheelchair"], ["wheelchair", "wheelchair"],
-  ["post_exertional_malaise", "pem"], ["pem", "pem"],
-]);
-
-function activityRestriction(row: BrowserVaultEntity) {
-  const { assertedOn, resolvedOn, verificationStatus } = row.attributes;
-  const flag = restrictionFlags.get(row.title?.trim().toLowerCase().replace(/[ -]+/g, "_") ?? "");
-  if (!flag || verificationStatus !== "confirmed" || typeof assertedOn !== "string" || !isStrictIsoDate(assertedOn))
-    return [];
-  if (typeof resolvedOn === "string" && isStrictIsoDate(resolvedOn) && resolvedOn > assertedOn)
-    return [{ from: assertedOn, until: resolvedOn, flag }];
-  return row.status === "active" && resolvedOn == null ? [{ from: assertedOn, flag }] : [];
 }
 
 function sleepTimingEvidence(
@@ -247,7 +229,7 @@ function projectWorkouts(
     const z = r.zones;
     return [{date:r.date, minutes:r.minutes, type, id:String(index), ...(z && {
       provider:z.provider, zone_min: z.first === 0 || (z.provider !== "whoop" && z.first===1) ? z.minutes : undefined,
-      reported_at:z.reportedAt ? toLocalDayKey(z.reportedAt,timeZone) : undefined,
+      reported_at: type !== "strength_training" && z.reportedAt ? toLocalDayKey(z.reportedAt, timeZone) : undefined,
     })}];
   });
   const training = trainingRows.flatMap((r) => {
@@ -268,41 +250,14 @@ function projectWorkouts(
     }] : [];
   });
   const datedStrength = "strengthSessions" in replica ? replica.strengthSessions : undefined;
-  const strength = datedStrength === undefined
-    ? legacyStrengthWorkouts(training, sessions)
-    : datedStrength.flatMap(r => {
-        if (r.date < offset(publication, -183) || r.date > asOf ||
-          ![r.reportedAt, r.receivedAt].every(value => value === undefined || (typeof value === "string" && isWritableIsoTimestamp(value)))) return [];
-        return [{ date: r.date, type: r.type ?? "strength_training", minutes: r.minutes, provider: r.provider,
-          id: r.id, reported_at: metricReleaseDay(r.reportedAt, timeZone), received_at: metricReleaseDay(r.receivedAt, timeZone) }];
-      });
-  return { sessions: sessions.filter(r => r.type !== "strength_training"),
-    training: [...training.filter(r => r.type !== "strength_training"), ...strength] };
-}
-
-// Legacy summary types were inferred from broad activity titles. Use the structured
-// source type for classification and the matching detailed copy for release time.
-function legacyStrengthWorkouts(
-  training: { date: string; type: string; minutes: number; id: string; source: unknown; start: unknown }[],
-  summaries: { date: string; type: string; minutes: number; reported_at?: string; provider?: string }[],
-) {
-  const byDay = new Map<string, typeof summaries>();
-  for (const row of summaries) {
-    if (row.type !== "strength_training") continue;
-    const day = byDay.get(row.date);
-    if (day) day.push(row);
-    else byDay.set(row.date, [row]);
-  }
-  return training.filter(row => row.type === "strength_training").map(row => {
-    const day = byDay.get(row.date) ?? [];
-    const sameDuration = day.filter(summary => summary.minutes === row.minutes);
-    // Merged legacy summaries can have a different duration. If no exact copy
-    // survives, every same-day summary is a possible match.
-    const copies = sameDuration.length ? sameDuration : day;
-    const reported_at = copies.flatMap(copy => copy.reported_at ?? []).sort().at(-1);
-    const providers = new Set(copies.map(copy => copy.provider));
-    return { ...row, reported_at, provider: providers.size === 1 ? copies[0]?.provider : undefined };
-  });
+  if (datedStrength === undefined) return { sessions, training };
+  const strength = datedStrength
+    .filter(r => r.date >= offset(publication, -183) && r.date <= asOf)
+    .map(r => ({ ...r, type: "strength_training" }));
+  return {
+    sessions: sessions.filter(r => r.type !== "strength_training"),
+    training: [...training.filter(r => r.type !== "strength_training"), ...strength],
+  };
 }
 function workoutType(value: unknown) {
   if (typeof value !== "string") return null;

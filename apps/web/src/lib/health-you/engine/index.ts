@@ -72,9 +72,6 @@ function centerStandaloneWaist(result: Rows, year: number, age: number, sex: Sex
 }
 
 function withDatedConditions(data: MemberEvidence, at: string) {
-  const active = data.activityRestrictions?.filter(r => r.from <= at && (!r.until || at < r.until));
-  if (active?.length) data = { ...data, profile: { ...data.profile,
-    ...Object.fromEntries(active.map(r => [r.flag, true])) } };
   const conditions = dated(data, "checkins", at, model.policy.protocol.checkin_days).filter((r) =>
     Array.isArray(r.conditions),
   );
