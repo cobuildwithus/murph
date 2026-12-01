@@ -197,6 +197,7 @@ test("preserves qualifying originals before reconciling workout mirrors", async 
 test("a workout is a lift when its own recorded type says so, whatever the provider", async () => {
   const lifts = [
     ["strava", "WeightTraining"], ["strava", "weighttraining"], ["manual", "WeightTraining"],
+    ["junction", "weights"], ["junction", "HKWorkoutActivityType.functionalStrengthTraining"],
     ["apple_health_kit", "Traditional Strength Training"], ["apple_health", "functional-strength-training"],
     ["apple_watch", "traditionalStrengthTraining"], ["apple_health_kit", "functionalStrengthTraining"],
     ["apple_health", "HKWorkoutActivityTypeFunctionalStrengthTraining"], ["garmin", "strength_training"],
@@ -208,7 +209,7 @@ test("a workout is a lift when its own recorded type says so, whatever the provi
     ({ ...watchRun("evt_type_" + i, "2026-09-14", "10", 0, provider, { activityType, workout: { sport: "WeightTraining" } }),
       title: "Strength training" }));
   const sessions = (await runDays(rows)).strengthSessions;
-  assert.deepEqual(sessions?.map(r => r.id).sort(), lifts.map((_, i) => "evt_type_" + i));
+  assert.deepEqual(sessions?.map(r => r.id).sort(), lifts.map((_, i) => "evt_type_" + i).sort());
 });
 
 test("projects completed strength interventions on the session local day", async () => {
@@ -217,14 +218,18 @@ test("projects completed strength interventions on the session local day", async
     ...session(id, "2026-10-17", { interventionType, sessionStatus, sessionLocalDate: date,
       durationMinutes: 33 }), kind: "intervention_session",
   });
-  const types = ["strength", "strength-training", "resistance_training", "weight-training", "weightlifting"];
+  const types = ["strength", "strength-training", "resistance_training", "weight-training", "weightlifting",
+    "functional-strength-training", "weights"];
   const publication = await runDays([...types.map((type, i) => intervention("evt_done_" + i, type, "completed")),
     intervention("evt_missed", "strength", "missed"), intervention("evt_unknown", "gym session", "completed")]);
   assert.deepEqual(publication.strengthSessions?.map(r => [r.id, r.date, r.minutes]).sort(),
     types.map((_, i) => ["evt_done_" + i, date, 33]));
+  // The monthly feed keeps the inputs it had before lifting counted toward Age.
+  assert.deepEqual(publication.activitySessions, []);
+  assert.deepEqual(publication.detailedWorkouts, []);
 });
 
-test("counts standalone member-logged strength interventions with no status", async () => {
+test("counts member-logged strength interventions with no status", async () => {
   const date = "2026-10-23";
   const log = (id: string, fields: Record<string, unknown>) => ({
     ...session(id, date, { interventionType: "resistance-training", source: "manual", durationMinutes: 28, ...fields }),
@@ -234,5 +239,6 @@ test("counts standalone member-logged strength interventions with no status", as
     log("evt_linked", { experimentId: "fixture-experiment" }),
     log("evt_derived", { source: "derived" }), log("evt_derived_done", { source: "derived", sessionStatus: "completed" }),
     ...["partial", "missed", "skipped"].map(sessionStatus => log("evt_" + sessionStatus, { sessionStatus }))]);
-  assert.deepEqual(replica.strengthSessions, [{ date, minutes: 28, provider: "manual", id: "evt_standalone" }]);
+  // Belonging to an experiment does not change whether the lift happened.
+  assert.deepEqual(replica.strengthSessions?.map(r => r.id).sort(), ["evt_linked", "evt_standalone"]);
 });

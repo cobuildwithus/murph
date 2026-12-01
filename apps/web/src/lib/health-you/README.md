@@ -67,6 +67,7 @@ The age comparison for RDW, MCV, lymphocyte percentage, platelets and total bloo
 - Until a member’s replica refreshes, older logged-workout summaries retain the R25 title-word matching for lifting.
 - Cardio-only Strong and Hevy CSV sessions count when the importer classifies them as strength training, and any correction belongs in the importer.
 - A member’s scheduled strength logs count like other logged sessions in both Age and the weekly card.
+- A workout stored with moving minutes and no duration is not a session anywhere in Murph, so it earns no lifting credit; the fix belongs in the session builder.
 - The weekly card counts logged workouts and can show fewer sessions than Age when a member logs strength interventions.
 
 ## Views and history
