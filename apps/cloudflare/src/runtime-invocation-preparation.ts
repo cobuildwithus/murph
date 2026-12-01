@@ -14,6 +14,7 @@ import { MURPH_NATIVE_SLEEP_CARD_ENABLED_ENV } from "@murphai/assistant-runtime/
 import {
   HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
 } from "@murphai/hosted-execution/orchestration-control";
+import { parseHostedWorkspaceReadResponse } from "@murphai/hosted-execution/parsers";
 
 import type {
   HostedRuntimeLatencyPhaseBreakdown,
@@ -93,8 +94,15 @@ export type RuntimeInvocationInput = {
 };
 
 interface RuntimeInvocationPreparationInputs {
+  configSource: StringEnvSource;
+  preparedSnapshotRestore: Promise<{
+    result: Awaited<ReturnType<typeof runHostedWorkspaceSnapshotRestorePreparationWithinBudget>>;
+    unavailableErrors: unknown[];
+  }>;
+  runnerSecrets: Promise<Record<string, string>>;
   workspaceRead: HostedWorkspaceReadResponse;
   workspaceReadElapsedMs: number;
+  workspaceSnapshotPathHashSecret: Promise<string | null>;
   stores: RunnerUserStores;
   runtimeStoreEnsureElapsedMs: number;
 }
@@ -109,12 +117,17 @@ export interface PreparedRuntimeInvocation {
   workspaceVersion: string;
 }
 
+export interface RuntimeInvocationPreloadedInputs {
+  runtimeCryptoContext?: Record<string, unknown>;
+  workspaceRead?: Record<string, unknown>;
+}
+
 export class RuntimeInvocationPreparation {
   constructor(private readonly input: {
     env: HostedExecutionEnvironment;
     runnerContainerNamespace: HostedExecutionContainerNamespaceLike | null;
     runnerRuntimeEnvSource: Readonly<Record<string, unknown>>;
-    loadRunnerStores(userId: string, options: { webControlTimeoutMs: number }): Promise<RunnerUserStores>;
+    loadRunnerStores(userId: string, options: { runtimeCryptoContext?: unknown; webControlTimeoutMs: number }): Promise<RunnerUserStores>;
     assertWorkspaceBelongsToRunnerUser(workspace: HostedWorkspaceState | null, userId: string): void;
     readHostedWorkspaceFromWeb(userId: string, input?: { timeoutMs?: number }): Promise<HostedWorkspaceReadResponse>;
     bindInvocation(input: {
@@ -128,6 +141,7 @@ export class RuntimeInvocationPreparation {
   prepareForFreshStart(input: {
     commandBudget?: RuntimeProcessingCommandBudget;
     input: RuntimeInvocationInput;
+    preloaded?: RuntimeInvocationPreloadedInputs;
   }): (token: RunnerWriteFenceToken, verifiedSlotBinding?: HostedStandbySlotBinding) => Promise<PreparedRuntimeInvocation> {
     const preparationInputs = this.prepareInputs(input);
     // Allocation can fail before consuming the reads. Observe rejection while
@@ -139,6 +153,7 @@ export class RuntimeInvocationPreparation {
   private async prepareInputs(input: {
     commandBudget?: RuntimeProcessingCommandBudget;
     input: RuntimeInvocationInput;
+    preloaded?: RuntimeInvocationPreloadedInputs;
   }): Promise<RuntimeInvocationPreparationInputs> {
     const timeoutMs = input.commandBudget
       ? readRuntimeProcessingCommandStepTimeoutMs({
@@ -149,21 +164,80 @@ export class RuntimeInvocationPreparation {
     const startedAtMs = Date.now();
     let workspaceReadElapsedMs = 0;
     let runtimeStoreEnsureElapsedMs = 0;
+    let preloadedWorkspaceRead: HostedWorkspaceReadResponse | undefined;
+    if (input.preloaded?.workspaceRead !== undefined) {
+      try {
+        preloadedWorkspaceRead = parseHostedWorkspaceReadResponse(input.preloaded.workspaceRead);
+      } catch {
+        // Malformed optional preloaded workspace data falls back to the standalone Web GET.
+        preloadedWorkspaceRead = undefined;
+      }
+    }
+    const preloadedRuntimeCryptoContext = input.preloaded?.runtimeCryptoContext;
     // Both reads are admitted member inputs. Neither grants execution authority;
     // fenced preparation still requires the exact slot and write fence.
     const [workspaceRead, stores] = await Promise.all([
-      this.input.readHostedWorkspaceFromWeb(input.input.userId, { timeoutMs })
-        .finally(() => { workspaceReadElapsedMs = Math.max(0, Date.now() - startedAtMs); }),
-      this.input.loadRunnerStores(input.input.userId, { webControlTimeoutMs: timeoutMs })
+      preloadedWorkspaceRead
+        ? Promise.resolve(preloadedWorkspaceRead)
+        : this.input.readHostedWorkspaceFromWeb(input.input.userId, { timeoutMs })
+            .finally(() => { workspaceReadElapsedMs = Math.max(0, Date.now() - startedAtMs); }),
+      this.input.loadRunnerStores(input.input.userId, {
+        ...(preloadedRuntimeCryptoContext !== undefined ? { runtimeCryptoContext: preloadedRuntimeCryptoContext } : {}),
+        webControlTimeoutMs: timeoutMs,
+      })
         .finally(() => { runtimeStoreEnsureElapsedMs = Math.max(0, Date.now() - startedAtMs); }),
     ]);
     this.input.assertWorkspaceBelongsToRunnerUser(workspaceRead.workspace, input.input.userId);
     if (stores.userId !== input.input.userId) {
       throw new Error("Hosted runtime preparation stores belong to another user.");
     }
+    // Start target-independent read-only preparation (R2 secrets, path-hash key,
+    // and snapshot restore presigning) immediately so it overlaps with standby
+    // claim, select_target, bindStandbySlot, and container readiness.
+    const configSource: StringEnvSource = {
+      ...toStringEnvSource(this.input.runnerRuntimeEnvSource),
+      HOSTED_EXECUTION_ALLOWED_RUNNER_SECRET_KEYS:
+        this.input.env.allowedRunnerSecretKeys ?? undefined,
+    };
+    const readRunnerSecrets = async () => await stores.readRunnerSecrets();
+    const runnerSecrets = input.commandBudget
+      ? runRuntimeProcessingCommandStep({
+          budget: input.commandBudget,
+          operation: readRunnerSecrets,
+          stepTimeoutMs: this.input.env.webControlTimeoutMs,
+        })
+      : readRunnerSecrets();
+    const workspaceSnapshotPathHashSecret =
+      deriveHostedWorkspaceSnapshotPathHashSecret(configSource);
+    const unavailableErrors: unknown[] = [];
+    const recordUnavailableError = (error: unknown): void => {
+      unavailableErrors.push(error);
+    };
+    const preparedSnapshotRestore = runHostedWorkspaceSnapshotRestorePreparationWithinBudget({
+      budget: input.commandBudget ?? null,
+      onBudgetTimeout: recordUnavailableError,
+      operation: async () =>
+        await prepareHostedWorkspaceSnapshotRestore({
+          configSource,
+          crypto: stores.crypto,
+          onPreparationUnavailable: recordUnavailableError,
+          userId: input.input.userId,
+          workspace: workspaceRead.workspace,
+        }),
+      stepTimeoutMs: this.input.env.webControlTimeoutMs,
+    }).then((result) => ({ result, unavailableErrors }));
+    // Allocation can fail before prepareWithInputs awaits these promises; observe
+    // rejections so they never surface as unhandled while keeping original rejections.
+    void runnerSecrets.catch(() => undefined);
+    void workspaceSnapshotPathHashSecret.catch(() => undefined);
+    void preparedSnapshotRestore.catch(() => undefined);
     return {
+      configSource,
+      preparedSnapshotRestore,
+      runnerSecrets,
       workspaceRead,
       workspaceReadElapsedMs,
+      workspaceSnapshotPathHashSecret,
       stores,
       runtimeStoreEnsureElapsedMs,
     };
@@ -205,7 +279,10 @@ export class RuntimeInvocationPreparation {
     const fenceBoundAtMs = Date.now();
     const workspaceRunnerInvocation = await this.prepareWorkspaceRunnerInvocation({
       voiceCallId: input.input.voiceCallId,
-      stores,
+      configSource: preparation.configSource,
+      preparedSnapshotRestore: preparation.preparedSnapshotRestore,
+      runnerSecrets: preparation.runnerSecrets,
+      workspaceSnapshotPathHashSecret: preparation.workspaceSnapshotPathHashSecret,
       verifiedSlotBinding,
       commandBudget: input.commandBudget,
       hostedAssistantPriorityUntil: workspaceRead.hostedAssistantPriorityUntil,
@@ -256,17 +333,20 @@ export class RuntimeInvocationPreparation {
     voiceCallId?: string;
     assistantExecutionBlocked: boolean;
     commandBudget?: RuntimeProcessingCommandBudget;
+    configSource: StringEnvSource;
     hostedAssistantPriorityUntil?: string;
     hostedAssistantModelOverride: HostedAssistantModelOverride | null;
     hostedAssistantReasoningEffortOverride:
       HostedAssistantReasoningEffortOverride | null;
     hostedAssistantSubagentModelOverridesAllowed: boolean;
+    preparedSnapshotRestore: RuntimeInvocationPreparationInputs["preparedSnapshotRestore"];
     processingMode?: HostedWorkspaceInvocationProcessingMode | null;
-    stores: RunnerUserStores;
+    runnerSecrets: RuntimeInvocationPreparationInputs["runnerSecrets"];
     verifiedSlotBinding?: HostedStandbySlotBinding;
     token: RunnerWriteFenceToken;
     userId: string;
     workspace: HostedWorkspaceState | null;
+    workspaceSnapshotPathHashSecret: RuntimeInvocationPreparationInputs["workspaceSnapshotPathHashSecret"];
     workspaceVersion: string;
   }): Promise<{
     job: HostedExecutionWorkspaceInvocationJobInput;
@@ -288,20 +368,25 @@ export class RuntimeInvocationPreparation {
       forwardedEnv.HOSTED_ASSISTANT_REASONING_EFFORT =
         input.hostedAssistantReasoningEffortOverride;
     }
-    const configSource: StringEnvSource = {
-      ...toStringEnvSource(this.input.runnerRuntimeEnvSource),
-      HOSTED_EXECUTION_ALLOWED_RUNNER_SECRET_KEYS:
-        this.input.env.allowedRunnerSecretKeys ?? undefined,
-    };
+    const { configSource } = input;
     // Worker-only allowlist: only the per-member boolean reaches the runner.
     if (configSource.MURPH_NATIVE_SLEEP_CARD_MEMBER_IDS
       ?.split(",").some((memberId) => memberId.trim() === input.userId)) {
       forwardedEnv[MURPH_NATIVE_SLEEP_CARD_ENABLED_ENV] = "1";
     }
-    const stores = input.stores;
-    const readRunnerSecrets = async () =>
-      await stores.readRunnerSecrets();
-    const emitSnapshotRestorePreparationUnavailableLog = (error: unknown): void => {
+    const [runnerSecrets, workspaceSnapshotPathHashSecret, snapshotRestoreOutcome, runnerContainerName] =
+      await Promise.all([
+        input.runnerSecrets,
+        input.workspaceSnapshotPathHashSecret,
+        input.preparedSnapshotRestore,
+        this.resolveInvocationRunnerContainerName({
+          verifiedSlotBinding: input.verifiedSlotBinding,
+          commandBudget: input.commandBudget ?? null,
+          runnerContainerName: input.token.runnerContainerName,
+          userId: input.userId,
+        }),
+      ]);
+    for (const error of snapshotRestoreOutcome.unavailableErrors) {
       emitHostedExecutionStructuredLog({
         component: "runner",
         details: {
@@ -315,38 +400,8 @@ export class RuntimeInvocationPreparation {
         phase: "wake.running",
         userId: input.userId,
       });
-    };
-    const prepareSnapshotRestore = async () =>
-      await prepareHostedWorkspaceSnapshotRestore({
-        configSource,
-        crypto: stores.crypto,
-        onPreparationUnavailable: emitSnapshotRestorePreparationUnavailableLog,
-        userId: input.userId,
-        workspace: input.workspace,
-      });
-    const [runnerSecrets, workspaceSnapshotPathHashSecret, preparedSnapshotRestore, runnerContainerName] =
-      await Promise.all([
-        input.commandBudget
-          ? runRuntimeProcessingCommandStep({
-              budget: input.commandBudget,
-              operation: readRunnerSecrets,
-              stepTimeoutMs: this.input.env.webControlTimeoutMs,
-            })
-          : readRunnerSecrets(),
-        deriveHostedWorkspaceSnapshotPathHashSecret(configSource),
-        runHostedWorkspaceSnapshotRestorePreparationWithinBudget({
-          budget: input.commandBudget ?? null,
-          onBudgetTimeout: emitSnapshotRestorePreparationUnavailableLog,
-          operation: prepareSnapshotRestore,
-          stepTimeoutMs: this.input.env.webControlTimeoutMs,
-        }),
-        this.resolveInvocationRunnerContainerName({
-          verifiedSlotBinding: input.verifiedSlotBinding,
-          commandBudget: input.commandBudget ?? null,
-          runnerContainerName: input.token.runnerContainerName,
-          userId: input.userId,
-        }),
-      ]);
+    }
+    const preparedSnapshotRestore = snapshotRestoreOutcome.result;
     for (const envKey of HOSTED_RUNNER_NATIVE_PROVIDER_EGRESS_ENV) {
       if (forwardedEnv[envKey]) forwardedEnv[envKey] = HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL;
     }

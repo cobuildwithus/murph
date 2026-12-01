@@ -31,8 +31,10 @@ import {
 } from "@murphai/hosted-execution/workspace-snapshot-v2";
 import {
   HostedColdHistoryUnavailableError,
-  resolveAssistantStatePaths,
   pruneHostedCodexHomeToSessionReferencedRollouts,
+  readHostedCodexSessionResumeRequirementsFromRecord,
+  resolveAssistantStatePaths,
+  type HostedCodexSessionResumeRequirement,
 } from "@murphai/runtime-state/node";
 import {
   normalizeCodexResumeState,
@@ -225,16 +227,19 @@ export async function restoreHostedWorkspaceRuntimeJobWorkspace(input: {
       createHostedWorkspaceRuntimePrivateDirectory(restored.assistantStateRoot),
       createHostedWorkspaceRuntimePrivateDirectory(restored.operatorHomeRoot),
     ]);
-    await sanitizeRestoredHostedCodexResumeState({
-      assistantStateRoot: restored.assistantStateRoot,
-      operatorHomeRoot: restored.operatorHomeRoot,
-    });
     const materializeWorkspaceArtifacts = createHostedWorkspaceRuntimeArtifactMaterializer({
       platform: input.platform,
       restored,
     });
+    await sanitizeRestoredHostedCodexResumeState({
+      assistantStateRoot: restored.assistantStateRoot,
+      operatorHomeRoot: restored.operatorHomeRoot,
+    });
+    // Receipt recovery can wipe and recursively re-restore both local roots on
+    // unsafe/retryable receipts, so it runs only after sanitization completes.
     const receiptRecovery = await recoverCanonicalWriteReceipts(
-      restored.vaultRoot, materializeWorkspaceArtifacts,
+      restored.vaultRoot,
+      materializeWorkspaceArtifacts,
     );
     if (receiptRecovery.restored) {
       return receiptRecovery.restored;
@@ -588,8 +593,11 @@ async function sanitizeRestoredHostedCodexResumeState(input: {
   operatorHomeRoot: string;
 }): Promise<void> {
   const sessionsRoot = path.join(input.assistantStateRoot, "sessions");
+  const sessionResumeRequirements: HostedCodexSessionResumeRequirement[] = [];
+  const pathStatCache = new Map<string, Promise<Awaited<ReturnType<typeof lstat>> | null>>();
+  const sessionFilePaths: string[] = [];
 
-  async function visit(directoryPath: string): Promise<void> {
+  async function collectSessionFiles(directoryPath: string): Promise<void> {
     let entries;
     try {
       entries = await readdir(directoryPath, { withFileTypes: true });
@@ -603,64 +611,106 @@ async function sanitizeRestoredHostedCodexResumeState(input: {
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
       const absolutePath = path.join(directoryPath, entry.name);
       if (entry.isDirectory()) {
-        await visit(absolutePath);
+        await collectSessionFiles(absolutePath);
         continue;
       }
       if (!entry.isFile()) {
         continue;
       }
-
-      await sanitizeHostedAssistantSessionCodexResumeFile({
-        filePath: absolutePath,
-        operatorHomeRoot: input.operatorHomeRoot,
-      });
+      sessionFilePaths.push(absolutePath);
     }
   }
 
-  await visit(sessionsRoot);
+  await collectSessionFiles(sessionsRoot);
+  const sanitizeConcurrency = 16;
+  for (let offset = 0; offset < sessionFilePaths.length; offset += sanitizeConcurrency) {
+    const batch = sessionFilePaths.slice(offset, offset + sanitizeConcurrency);
+    // Drain every started sanitizer in the batch before propagating any error so
+    // no in-flight file write can outlive a rejection into a fallback restore.
+    const settledBatch = await Promise.allSettled(
+      batch.map((filePath) =>
+        sanitizeHostedAssistantSessionCodexResumeFile({
+          filePath,
+          operatorHomeRoot: input.operatorHomeRoot,
+          pathStatCache,
+        }),
+      ),
+    );
+    let firstError: unknown = null;
+    for (const outcome of settledBatch) {
+      if (outcome.status === "rejected") {
+        firstError ??= outcome.reason;
+        continue;
+      }
+      for (const requirement of outcome.value) {
+        sessionResumeRequirements.push(requirement);
+      }
+    }
+    if (firstError !== null) {
+      throw firstError;
+    }
+  }
   await pruneHostedCodexHomeToSessionReferencedRollouts({
     assistantStateRoot: input.assistantStateRoot,
     nativeMemoryRetention: "read-artifacts",
     operatorHomeRoot: input.operatorHomeRoot,
+    sessionResumeRequirements,
   });
 }
 
 async function sanitizeHostedAssistantSessionCodexResumeFile(input: {
   filePath: string;
   operatorHomeRoot: string;
-}): Promise<void> {
+  pathStatCache: Map<string, Promise<Awaited<ReturnType<typeof lstat>> | null>>;
+}): Promise<HostedCodexSessionResumeRequirement[]> {
+  let rawText: string;
+  try {
+    rawText = await readFile(input.filePath, "utf8");
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return [];
+    }
+    // Propagate filesystem read failures (e.g. EIO) so pruning aborts instead of
+    // deleting a valid rollout whose session file could not be read.
+    throw error;
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await readFile(input.filePath, "utf8"));
+    parsed = JSON.parse(rawText);
   } catch {
-    return;
+    return [];
   }
-  if (!await shouldClearHostedAssistantSessionCodexResumeRecord({
-    operatorHomeRoot: input.operatorHomeRoot,
-    value: parsed,
-  })) {
-    return;
+  if (
+    await inspectHostedAssistantSessionCodexResumeRecord({
+      operatorHomeRoot: input.operatorHomeRoot,
+      pathStatCache: input.pathStatCache,
+      value: parsed,
+    }) === "keep"
+  ) {
+    return readHostedCodexSessionResumeRequirementsFromRecord(parsed);
   }
   const cleared = clearHostedAssistantSessionCodexResumeRecord(parsed);
   if (!cleared.changed) {
-    return;
+    return readHostedCodexSessionResumeRequirementsFromRecord(parsed);
   }
   await writeFile(input.filePath, `${JSON.stringify(cleared.value)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
   await chmod(input.filePath, 0o600);
+  return [];
 }
 
-async function shouldClearHostedAssistantSessionCodexResumeRecord(input: {
+async function inspectHostedAssistantSessionCodexResumeRecord(input: {
   operatorHomeRoot: string;
+  pathStatCache: Map<string, Promise<Awaited<ReturnType<typeof lstat>> | null>>;
   value: unknown;
-}): Promise<boolean> {
+}): Promise<"clear" | "keep"> {
   if (!isPlainObject(input.value) || !isHostedAssistantSessionCodexTarget(input.value)) {
-    return false;
+    return "keep";
   }
   if (!hasRawHostedAssistantSessionCodexResumeCandidate(input.value)) {
-    return false;
+    return "keep";
   }
 
   const resumeSource =
@@ -673,19 +723,21 @@ async function shouldClearHostedAssistantSessionCodexResumeRecord(input: {
     resumeState?.rolloutRelativePath,
   );
   if (!resumeState || !rolloutRelativePath) {
-    return true;
+    return "clear";
   }
   if (!hostedCodexRolloutPathMatchesThreadId({
     rolloutRelativePath,
     threadId: resumeState.threadId,
   })) {
-    return true;
+    return "clear";
   }
 
-  return !await isRestoredHostedCodexRolloutRegularFile({
+  const exists = await isRestoredHostedCodexRolloutRegularFile({
     operatorHomeRoot: input.operatorHomeRoot,
+    pathStatCache: input.pathStatCache,
     rolloutRelativePath,
   });
+  return exists ? "keep" : "clear";
 }
 
 function hostedCodexRolloutPathMatchesThreadId(input: {
@@ -769,8 +821,23 @@ function hasNonNullRecordProperty(
   return Object.hasOwn(record, propertyName) && record[propertyName] != null;
 }
 
+async function readCachedLstat(
+  targetPath: string,
+  cache: Map<string, Promise<Awaited<ReturnType<typeof lstat>> | null>>,
+): Promise<Awaited<ReturnType<typeof lstat>> | null> {
+  const existing = cache.get(targetPath);
+  if (existing) return existing;
+  const pending = lstat(targetPath).catch((error) => {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  });
+  cache.set(targetPath, pending);
+  return pending;
+}
+
 async function isRestoredHostedCodexRolloutRegularFile(input: {
   operatorHomeRoot: string;
+  pathStatCache: Map<string, Promise<Awaited<ReturnType<typeof lstat>> | null>>;
   rolloutRelativePath: string;
 }): Promise<boolean> {
   const rolloutRelativePath = normalizeCodexRolloutRelativePath(input.rolloutRelativePath);
@@ -789,32 +856,16 @@ async function isRestoredHostedCodexRolloutRegularFile(input: {
     return false;
   }
 
-  let codexHomeStat;
-  try {
-    codexHomeStat = await lstat(codexHomeRoot);
-  } catch (error) {
-    if (isMissingPathError(error)) {
-      return false;
-    }
-    throw error;
-  }
-  if (codexHomeStat.isSymbolicLink() || !codexHomeStat.isDirectory()) {
+  const codexHomeStat = await readCachedLstat(codexHomeRoot, input.pathStatCache);
+  if (!codexHomeStat || codexHomeStat.isSymbolicLink() || !codexHomeStat.isDirectory()) {
     return false;
   }
 
   let currentPath = codexHomeRoot;
   for (const segment of rolloutRelativePath.split("/")) {
     currentPath = path.join(currentPath, segment);
-    let stat;
-    try {
-      stat = await lstat(currentPath);
-    } catch (error) {
-      if (isMissingPathError(error)) {
-        return false;
-      }
-      throw error;
-    }
-    if (stat.isSymbolicLink()) {
+    const stat = await readCachedLstat(currentPath, input.pathStatCache);
+    if (!stat || stat.isSymbolicLink()) {
       return false;
     }
     const isLeaf = currentPath === rolloutPath;

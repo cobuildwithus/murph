@@ -1477,11 +1477,11 @@ describe("hosted runtime internal web routes", () => {
     expect(response.status).toBe(200);
     expect(payload.hostedAssistantSubagentModelOverridesAllowed).toBe(false);
     expect(payload.platformAiUsageAllowed).toBe(false);
-    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
+    expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith(expect.objectContaining({
       mode: "read_only",
       prisma: expect.any(Object),
       userId: "member_routes_1",
-    });
+    }));
   });
 
   it.each([
@@ -1876,10 +1876,10 @@ describe("hosted runtime internal web routes", () => {
           version: "4",
         },
       });
-    expect(mocks.readHostedMemberAssistantModelPreference).toHaveBeenCalledWith({
+    expect(mocks.readHostedMemberAssistantModelPreference).toHaveBeenCalledWith(expect.objectContaining({
       memberId: "member_routes_1",
       prisma: expect.any(Object),
-    });
+    }));
 
     const checkpointResponse = await workspaceCheckpointRoute.POST(jsonRequest(
       "/api/internal/hosted-workspace/checkpoint",

@@ -1,8 +1,10 @@
+import { buildHostedExecutionSafeErrorDiagnostics, emitHostedExecutionStructuredLog } from "@murphai/hosted-execution";
 import { createHostedRunnerSecretsReader, type R2BucketLike } from "../bundle-store.ts";
 import type { HostedExecutionEnvironment } from "../env.ts";
 import { readHostedRunnerAllowedSecretKeys } from "../hosted-env-policy.ts";
 import {
   requireHostedUserCryptoContextFromEnvironment,
+  requireHostedUserCryptoContextFromResponse,
   type HostedUserCryptoContext,
 } from "../hosted-crypto/runtime-user-crypto-context.ts";
 import { decodeHostedRunnerSecretsPayload } from "../runner-secrets.ts";
@@ -17,18 +19,43 @@ export interface RunnerUserStores {
 export async function loadRunnerStores(input: {
   bucket: R2BucketLike;
   env: HostedExecutionEnvironment;
+  runtimeCryptoContext?: unknown;
   userId: string;
   webControlTimeoutMs?: number;
 }): Promise<RunnerUserStores> {
-  const crypto = await requireHostedUserCryptoContextFromEnvironment({
-    bucket: input.bucket,
-    domain: "runtime",
-    environment: input.webControlTimeoutMs === undefined
-      ? input.env
-      : { ...input.env, webControlTimeoutMs: input.webControlTimeoutMs },
-    reason: "runner-store-refresh",
-    userId: input.userId,
-  });
+  const environment = input.webControlTimeoutMs === undefined
+    ? input.env
+    : { ...input.env, webControlTimeoutMs: input.webControlTimeoutMs };
+  const crypto = input.runtimeCryptoContext !== undefined
+    ? await requireHostedUserCryptoContextFromResponse({
+        context: input.runtimeCryptoContext,
+        domain: "runtime",
+        environment,
+        userId: input.userId,
+      }).catch((error: unknown) => {
+        emitHostedExecutionStructuredLog({
+          component: "worker",
+          details: buildHostedExecutionSafeErrorDiagnostics(error),
+          level: "warn",
+          message: "Bundled runtime crypto context verification failed; falling back to Web.",
+          phase: "runtime.starting",
+          userId: input.userId,
+        });
+        return requireHostedUserCryptoContextFromEnvironment({
+          bucket: input.bucket,
+          domain: "runtime",
+          environment,
+          reason: "runner-store-refresh",
+          userId: input.userId,
+        });
+      })
+    : await requireHostedUserCryptoContextFromEnvironment({
+        bucket: input.bucket,
+        domain: "runtime",
+        environment,
+        reason: "runner-store-refresh",
+        userId: input.userId,
+      });
   const allowedSecrets = {
     HOSTED_EXECUTION_ALLOWED_RUNNER_SECRET_KEYS: input.env.allowedRunnerSecretKeys ?? undefined,
   };

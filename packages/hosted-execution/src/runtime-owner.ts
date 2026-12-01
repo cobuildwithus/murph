@@ -38,7 +38,8 @@ export type HostedRuntimeOwnerCommand =
   | { operation: "deletion_ready" }
   | { operation: "target_retired"; runnerContainerName: string }
   | { operation: "authorize_provider"; runnerContainerName: string | null; providerEgressTokenHash: string | null; providerKind: string }
-  | { operation: "claim"; processingMode: HostedWorkspaceInvocationProcessingMode }
+  | { operation: "claim"; processingMode: HostedWorkspaceInvocationProcessingMode;
+      includeWorkspace?: boolean; includeRuntimeCryptoContext?: boolean }
   | ({ operation: "select_target"; runnerContainerName: string } & HostedRuntimeOwnerIdentity)
   | ({ operation: "prepare_launch"; runnerContainerName: string; workspaceVersion: string;
       providerEgressTokenHash: string | null;
@@ -59,6 +60,10 @@ export interface HostedRuntimeOwnerResponse {
   blockedReason?: (typeof HOSTED_RUNTIME_OWNER_BLOCKED_REASONS)[number];
   /** ISO retry time for a blocked start_budget claim; unreadable values are omitted. */
   retryAt?: string;
+  /** Optional read-only workspace snapshot bundled with a fresh claim; parsed at consumer. */
+  workspaceRead?: Record<string, unknown>;
+  /** Optional signed runtime crypto context bundled with a fresh claim on cache miss. */
+  runtimeCryptoContext?: Record<string, unknown>;
 }
 
 export function isHostedStandbyClaimId(value: unknown): value is string {
@@ -71,7 +76,12 @@ export function parseHostedRuntimeOwnerCommand(value: unknown): HostedRuntimeOwn
   const operation = requireString(r.operation, "Runtime ownership operation");
   if (operation === "reconcile" || operation === "deletion_ready") return { operation };
   if (operation === "target_retired") return { operation, runnerContainerName: requireString(r.runnerContainerName, "Retired target") };
-  if (operation === "claim") return { operation, processingMode: parseAllowedString(r.processingMode, "Runtime processing mode", HOSTED_WORKSPACE_INVOCATION_PROCESSING_MODES) };
+  if (operation === "claim") return {
+    operation,
+    processingMode: parseAllowedString(r.processingMode, "Runtime processing mode", HOSTED_WORKSPACE_INVOCATION_PROCESSING_MODES),
+    ...(r.includeWorkspace === undefined ? {} : { includeWorkspace: requireBoolean(r.includeWorkspace, "Runtime claim workspace inclusion") }),
+    ...(r.includeRuntimeCryptoContext === undefined ? {} : { includeRuntimeCryptoContext: requireBoolean(r.includeRuntimeCryptoContext, "Runtime claim crypto context inclusion") }),
+  };
   if (operation === "authorize_provider") return parseProviderAuthorization(r);
   return parseInvocationCommand(r, operation);
 }
@@ -128,6 +138,12 @@ export function parseHostedRuntimeOwnerResponse(value: unknown): HostedRuntimeOw
   const blockedReason = status === "blocked"
     ? HOSTED_RUNTIME_OWNER_BLOCKED_REASONS.find((reason) => reason === r.blockedReason)
     : undefined;
+  const workspaceRead = status === "claimed" && isPlainRecord(r.workspaceRead)
+    ? r.workspaceRead
+    : undefined;
+  const runtimeCryptoContext = status === "claimed" && isPlainRecord(r.runtimeCryptoContext)
+    ? r.runtimeCryptoContext
+    : undefined;
   return {
     cutover: parseAllowedString(r.cutover, "Runtime cutover phase", HOSTED_RUNTIME_CUTOVER_PHASES),
     status,
@@ -135,7 +151,13 @@ export function parseHostedRuntimeOwnerResponse(value: unknown): HostedRuntimeOw
     ...(blockedReason ? { blockedReason } : {}),
     ...(blockedReason === "start_budget" && typeof r.retryAt === "string" && Number.isFinite(Date.parse(r.retryAt))
       ? { retryAt: r.retryAt } : {}),
+    ...(workspaceRead ? { workspaceRead } : {}),
+    ...(runtimeCryptoContext ? { runtimeCryptoContext } : {}),
   };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function parseHostedRuntimeOwnerIdentity(value: unknown): HostedRuntimeOwnerIdentity {
