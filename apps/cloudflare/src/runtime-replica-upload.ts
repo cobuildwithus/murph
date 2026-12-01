@@ -55,7 +55,7 @@ export function createRuntimeReplicaWriteBucket(input: {
           signal: input.signal,
         });
         await retryCloudflareR2TransientOperation({
-          operationPrefix: "complete",
+          operationPrefix: "completeMultipartUpload",
           run: () => write.upload.complete([part]),
           signal: input.signal,
         });

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRuntimeReplicaWriteBucket } from "../src/runtime-replica-upload.ts";
+import { writeRecoverableRuntimeObject } from "../src/runtime-object-upload.ts";
 import { purgeHostedRuntimeResource } from "../src/worker/route-handlers/runtime-resource-purge.ts";
 import { hostedBrowserVaultReplicaUserPrefix, listHostedBrowserVaultReplicaSiblingObjectKeys } from "../src/storage-paths.ts";
 import * as resourceClient from "../src/runtime-resource-client.ts";
@@ -158,7 +159,7 @@ describe("recoverable replica shards", () => {
             completeCalls.set(objectKey, (completeCalls.get(objectKey) ?? 0) + 1);
             if (objectKey === root && !completeFailedOnce) {
               completeFailedOnce = true;
-              throw new Error("complete: We encountered an internal error. Please try again. (10001)");
+              throw new Error("completeMultipartUpload: We encountered an internal error. Please try again. (10001)");
             }
           },
           abort: async () => {},
@@ -212,5 +213,37 @@ describe("recoverable replica shards", () => {
     await expect(writes.bucket.put(root, stream)).rejects.toThrow("10001");
     expect(uploadPart).toHaveBeenCalledTimes(1);
     await writes.settle();
+  });
+
+  it("cancels media multipart R2 retry when the caller request signal aborts during backoff", async () => {
+    const controller = new AbortController();
+    const uploadPart = vi.fn(async () => {
+      queueMicrotask(() => controller.abort(new DOMException("Client disconnected", "AbortError")));
+      throw new Error("uploadPart: We encountered an internal error. Please try again. (10001)");
+    });
+    const abort = vi.fn(async () => {});
+    const release = vi.fn(async () => {});
+    const bucket = {
+      get: async () => null,
+      put: async () => {},
+      resumeMultipartUpload: vi.fn(),
+      createMultipartUpload: async () => ({
+        uploadId: "synthetic-media-upload",
+        uploadPart,
+        complete: vi.fn(async () => {}),
+        abort,
+      }),
+    };
+    await expect(writeRecoverableRuntimeObject({
+      admit: async () => true,
+      bucket,
+      objectKey: "synthetic/media-key",
+      release,
+      signal: controller.signal,
+      value: new Uint8Array([1, 2, 3]),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(uploadPart).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
   });
 });

@@ -593,7 +593,7 @@ async function handleRunnerMediaRequest(input: {
       });
     }
 
-    const storeInput = { ...input, descriptor, writeAuthority };
+    const storeInput = { ...input, descriptor, signal: input.request.signal, writeAuthority };
     if (input.request.method === "GET") {
       return await handleRunnerMediaGetRequest({ ...storeInput, emitCompleted });
     }
@@ -691,6 +691,7 @@ type RunnerMediaStoreInput = {
   env: RunnerOutboundEnvironmentSource;
   environment: ReturnType<typeof readHostedExecutionEnvironment>;
   descriptor: HostedRunnerMediaDescriptor;
+  signal?: AbortSignal;
   userId: string;
   writeAuthority: RunnerRuntimeWriteFenceHeaders;
 };
@@ -707,6 +708,7 @@ async function createRunnerMediaStore(input: RunnerMediaStoreInput): Promise<Run
     bucket: createRuntimeMediaWriteBucket({
       source: input.env, userId: input.userId, attemptId: input.writeAuthority.attemptId,
       generation: input.writeAuthority.generation, media: { descriptor: input.descriptor },
+      signal: input.signal,
     }),
     key: crypto.rootKey,
     keyId: crypto.rootKeyId,

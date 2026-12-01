@@ -6,7 +6,7 @@ export type CloudflareR2TransientOperationPrefix =
   | "put"
   | "createMultipartUpload"
   | "uploadPart"
-  | "complete"
+  | "completeMultipartUpload"
   | "delete";
 
 export const CLOUDFLARE_R2_TRANSIENT_RETRY_DELAY_MS = 100;
@@ -23,7 +23,7 @@ export function readCloudflareR2TransientServiceCode(
   if (operationPrefix && !error.message.startsWith(`${operationPrefix}: `)) {
     return null;
   }
-  if (!operationPrefix && !/^(put|createMultipartUpload|uploadPart|complete|delete): /u.test(error.message)) {
+  if (!operationPrefix && !/^(put|createMultipartUpload|uploadPart|completeMultipartUpload|delete): /u.test(error.message)) {
     return null;
   }
   const match = /\((10001|10043)\)$/u.exec(error.message);
@@ -97,7 +97,7 @@ export async function writeRecoverableRuntimeObject(input: {
       signal: input.signal,
     });
     await retryCloudflareR2TransientOperation({
-      operationPrefix: "complete",
+      operationPrefix: "completeMultipartUpload",
       run: () => upload.complete([part]),
       signal: input.signal,
     });

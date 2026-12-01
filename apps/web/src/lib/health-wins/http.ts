@@ -45,6 +45,13 @@ function isAbortLikeError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
+function isRequestAbortError(error: unknown, signal: AbortSignal): boolean {
+  if (signal.reason !== undefined && error === signal.reason) {
+    return true;
+  }
+  return isAbortLikeError(error);
+}
+
 /** Gate before parsing even an upload. Every response, including denials, is private. */
 export function withHealthRoute<Args extends unknown[]>(
   handler: (request: Request, auth: HostedNativeMemberAuth, ...args: Args) => Promise<Response>,
@@ -61,7 +68,7 @@ export function withHealthRoute<Args extends unknown[]>(
       if (isHostedOnboardingError(error) || error instanceof RequestInputError || error instanceof RequestBodyTooLargeError) {
         throw error;
       }
-      if (request.signal.aborted && isAbortLikeError(error)) {
+      if (request.signal.aborted && isRequestAbortError(error, request.signal)) {
         return new Response(null, { status: 499 });
       }
       const errorName = readSafeDomExceptionName(error);

@@ -39,7 +39,7 @@ Health notification visibility, read marks and milestone publication are describ
 | `agent-docs/product-marketing-context.md` | Product/marketing decisions and account-only Web scope. | Product/marketing decisions | High | 2026-07-15 |
 | `agent-docs/user-interviews.md` | User research method. | User research method | Medium | 2026-07-12 |
 | `agent-docs/QUALITY_SCORE.md` | Current quality posture by area. | Current repo quality posture | Medium | 2026-04-06 |
-| `agent-docs/RELIABILITY.md` | Reliability rules for retries, queues, ordering, idempotency, delivery and failure recovery across the hosted runtime. | Runtime reliability policy | High | 2026-11-25 |
+| `agent-docs/RELIABILITY.md` | Reliability rules for retries, queues, ordering, idempotency, delivery and failure recovery across the hosted runtime. | Runtime reliability policy | High | 2026-12-01 |
 | `agent-docs/operations/stripe-effect-compatibility-cutover.md` | Hosted billing operations. | Hosted billing operations | High | 2026-08-28 |
 | `agent-docs/SECURITY.md` | Private check-in admission, security constraints, companion connected-app ownership, removal and start limits, Health wins recording, route-path disclosure and opaque painting keys, Epic signer isolation, custom MCP OAuth, gateway and passkey-confirmed write boundaries (phone- or Telegram-established accounts only), secret and auth rules, private moderation flags, and escalation. | Security policy | High | 2026-11-27 |
 | `agent-docs/compliance/README.md` | Compliance reference-pack overview, launch minimums, and official source links for consumer health-data obligations. | Compliance docs index | High | 2026-04-29 |
