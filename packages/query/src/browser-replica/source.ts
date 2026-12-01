@@ -3,11 +3,8 @@ import { buildMetricProjection } from "../metrics/projection.ts";
 import { isDefaultProjectedQueryEntity } from "../query-visibility.ts";
 import { createVaultReadModel, type VaultReadModel } from "../read-model.ts";
 import { readVaultSourceStrict } from "../vault-source.ts";
-import { collectWearableDataset } from "../wearables/candidates.ts";
-import type { WearableDataset } from "../wearables/types.ts";
 
 export interface BrowserVaultReplicaSource {
-  wearableDataset: WearableDataset;
   metricPoints: MetricPoint[];
   vault: VaultReadModel;
 }
@@ -51,11 +48,10 @@ export async function readBrowserVaultReplicaSource(
   observe(null);
   await yieldToBrowserVaultSourceCancellation(options.signal);
   observe("default_entity_projection");
-  const wearableDataset = collectWearableDataset(sourceVault, {}, isDefaultProjectedQueryEntity);
   const vault = createDefaultProjectedVault(sourceVault);
   observe(null);
 
-  return { metricPoints, vault, wearableDataset };
+  return { metricPoints, vault };
 }
 
 export async function readBrowserVaultReplicaVault(

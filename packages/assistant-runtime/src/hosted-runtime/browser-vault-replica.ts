@@ -223,28 +223,30 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
   } = await import("@murphai/query/browser-replica-server");
   input.onRefreshStep?.("replica_construction_source_read");
   input.signal?.throwIfAborted();
-  const source = await readBrowserVaultReplicaSource(input.vaultRoot, {
-    onSourceStep: input.onSourceStep,
-    signal: input.signal,
-  });
+  const { metricPoints, vault } =
+    await readBrowserVaultReplicaSource(input.vaultRoot, {
+      onSourceStep: input.onSourceStep,
+      signal: input.signal,
+    });
   input.onRefreshStep?.("replica_construction_experiment_outcome_read");
   input.signal?.throwIfAborted();
   const outcomeProjection = await readHostedBrowserVaultExperimentOutcomes(
     input.vaultRoot,
-    source.vault.experiments,
+    vault.experiments,
     input.signal,
   );
   input.signal?.throwIfAborted();
 
   input.onRefreshStep?.("replica_construction_projection");
   return await createBrowserVaultReplica({
-    ...source,
     demographics: (await readReplicaDemographics(input.vaultRoot)) ?? undefined,
     displayName: await readReplicaDisplayName(input.vaultRoot),
     experimentOutcomes: outcomeProjection.outcomes,
     generatedAt: input.generatedAt,
+    metricPoints,
     signal: input.signal,
     sourceBundleHash: input.sourceStateHash,
+    vault,
   });
 }
 

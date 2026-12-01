@@ -17,7 +17,12 @@ function isAppleHealthSource(source: string): boolean {
   return provider === "apple-health" || provider === "apple-health-kit";
 }
 
-function appleHealthStream(entity: CanonicalEntity) {
+function isCombinedStream(entity: CanonicalEntity): boolean {
+  const origin = entity.attributes.dataOrigin;
+  return isRecord(origin) && normalizeWearableOriginSourceSlug(origin.sourceType) === MERGED_WEARABLE_SOURCE_TYPE;
+}
+
+function appleHealthStreamBucket(entity: CanonicalEntity): string | null {
   if (entity.family !== "sample" && !(entity.family === "event" && entity.kind === "observation")) return null;
   const { dataOrigin, externalRef } = entity.attributes;
   if (!isRecord(externalRef) || normalizeLowercaseString(externalRef.system) !== "junction") return null;
@@ -27,36 +32,40 @@ function appleHealthStream(entity: CanonicalEntity) {
   if (!match) return null;
   const [, refSource, resource] = match;
   if (!isAppleHealthSource(refSource)) return null;
-  const origin = isRecord(dataOrigin) ? dataOrigin : null;
-  const source = normalizeWearableOriginSourceSlug(origin?.sourceProviderSlug);
+  const source = normalizeWearableOriginSourceSlug(isRecord(dataOrigin) ? dataOrigin.sourceProviderSlug : null);
   if (source && source !== refSource && !isAppleHealthSource(source)) return null;
 
   const day = entity.family === "sample"
     ? deriveWearableDate(entity, null, { preferSleepEndAt: true })
     : normalizeNullableString(entity.attributes.dayKey);
-  if (!day) return null;
-  return {
-    bucket: `${resource}/${day}`,
-    merged: normalizeWearableOriginSourceSlug(origin?.sourceType) === MERGED_WEARABLE_SOURCE_TYPE,
-  };
+  return day ? `${resource}/${day}` : null;
 }
 
-/** A combined Apple Health stream already includes its individual observations for the UTC day. */
+/**
+ * A combined Apple Health stream already includes its individual observations for the UTC day.
+ * Individual streams are rare, so they are found first and combined rows are only bucketed when one exists.
+ */
 export function excludeShadowedAppleHealthStreams(entities: readonly CanonicalEntity[]): readonly CanonicalEntity[] {
-  if (entities.length < 2) return entities;
-  const merged = new Set<string>();
   const individual = new Map<CanonicalEntity, string>();
   for (const entity of entities) {
-    const stream = appleHealthStream(entity);
-    if (!stream) continue;
-    if (stream.merged) merged.add(stream.bucket);
-    else if (entity.family === "event") individual.set(entity, stream.bucket);
+    if (entity.family !== "event" || entity.kind !== "observation" || isCombinedStream(entity)) continue;
+    const bucket = appleHealthStreamBucket(entity);
+    if (bucket) individual.set(entity, bucket);
   }
-  if (!merged.size) return entities;
-  for (const [entity, bucket] of individual) {
-    if (!merged.has(bucket)) individual.delete(entity);
+  if (!individual.size) return entities;
+
+  const wanted = new Set(individual.values());
+  const combined = new Set<string>();
+  for (const entity of entities) {
+    if (!isCombinedStream(entity)) continue;
+    const bucket = appleHealthStreamBucket(entity);
+    if (bucket && wanted.has(bucket)) combined.add(bucket);
   }
-  return individual.size ? entities.filter(entity => !individual.has(entity)) : entities;
+  if (!combined.size) return entities;
+  return entities.filter(entity => {
+    const bucket = individual.get(entity);
+    return bucket === undefined || !combined.has(bucket);
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

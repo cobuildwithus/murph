@@ -172,7 +172,7 @@ test("the stored projection keeps one steps candidate and one steps point when a
   assert.equal(summary?.steps.confidence.candidateCount, 1);
 
   const points = await listMetricPoints(ledger.root, { metricKey: "steps" });
-  const valuesOn = (day: string) => points.filter(point => point.effectiveDate === day).map(point => point.value);
+  const valuesOn = (day: string) => points.filter(point => point.effectiveDate.slice(0, 10) === day).map(point => point.value);
   assert.deepEqual(valuesOn(date), [7_700]);
   assert.deepEqual(valuesOn(fallbackDate), [3_300]);
 });
@@ -245,7 +245,7 @@ test.each([6_271, 0, 1_037_251])("adding individual streams leaves the full proj
       ] as const) {
         const row = observation(resource, type, value, day, time);
         additions.push({
-          ...row, visibility: "display",
+          ...row,
           occurredAt: type === "app" ? "2026-05-09T00:09:00Z" : row.occurredAt,
           recordedAt: type === "phone" ? "2026-05-09T06:16:00Z" : row.recordedAt,
         });

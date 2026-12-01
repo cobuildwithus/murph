@@ -101,18 +101,16 @@ const SPARSE_BODY_OBSERVATION_METRICS = new Set<WearableMetricKey>([
   "weightKg",
 ]);
 
-function* wearableRecords(vault: VaultReadModel, includeEntity?: (entity: CanonicalEntity) => boolean) {
+function* wearableRecords(vault: VaultReadModel) {
   const records = vault.samples.length ? vault.events.concat(vault.samples) : vault.events;
   for (const entity of excludeShadowedAppleHealthStreams(records)) {
-    if (entity.family === "sample" && entity.kind === "metric_sample") continue;
-    if (!includeEntity || includeEntity(entity)) yield entity;
+    if (entity.family !== "sample" || entity.kind !== "metric_sample") yield entity;
   }
 }
 
 export function collectWearableDataset(
   vault: VaultReadModel,
   filters: WearableFilters,
-  includeEntity?: (entity: CanonicalEntity) => boolean,
 ): WearableDataset {
   const rawMetricCandidates: WearableMetricCandidate[] = [];
   const activitySessions: WearableMetricCandidate[] = [];
@@ -128,7 +126,7 @@ export function collectWearableDataset(
       )
     : null;
 
-  for (const entity of wearableRecords(vault, includeEntity)) {
+  for (const entity of wearableRecords(vault)) {
     const externalRef = readWearableExternalRef(entity.attributes.externalRef);
     const provider = normalizeLowercaseString(externalRef?.system);
     // Manual observations remain their own canonical metric evidence. Letting
