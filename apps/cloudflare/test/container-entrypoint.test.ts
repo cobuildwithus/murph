@@ -245,6 +245,7 @@ async function sendHostedContainerJsonRequest(input: {
 }
 
 async function sendHostedContainerGetRequest(input: {
+  headers?: Record<string, string>;
   path: string;
   port: number;
 }): Promise<{ json: unknown; status: number }> {
@@ -252,6 +253,7 @@ async function sendHostedContainerGetRequest(input: {
     const request = httpRequest({
       headers: {
         "connection": "close",
+        ...input.headers,
       },
       host: "127.0.0.1",
       method: "GET",
@@ -537,6 +539,131 @@ describe("startHostedContainerEntrypoint", () => {
     expect(shouldWarmHostedContainerCodexBinary({ processingMode: "system_mailbox" })).toBe(false);
     expect(shouldWarmHostedContainerCodexBinary({ processingMode: "inbox_media_retention" })).toBe(false);
     expect(shouldWarmHostedContainerCodexBinary({ assistantExecutionBlocked: true, processingMode: "default" })).toBe(false);
+  });
+
+  it("warms Codex on /health with x-murph-warm-codex: 1 (standby and cold-default) but not plain /health", async () => {
+    const warmCodexBinary = vi.fn(async (_input: { signal: AbortSignal }) => undefined);
+    const loadHeavyRuntime = vi.fn(async () => ({
+      ...hostedContainerHeavyRuntime,
+      warmCodexBinary,
+    }));
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: {
+        loadHeavyRuntime,
+        prepareWorkspaceRestore: vi.fn().mockResolvedValue(
+          createTestHostedWorkspaceRestorePreparation(),
+        ),
+      },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const plainHealth = await sendHostedContainerGetRequest({
+      path: "/health",
+      port: address.port,
+    });
+    expect(plainHealth.status).toBe(200);
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    const warmHealth = await sendHostedContainerGetRequest({
+      headers: { "x-murph-warm-codex": "1" },
+      path: "/health",
+      port: address.port,
+    });
+    expect(warmHealth.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(warmCodexBinary).toHaveBeenCalledTimes(1);
+    });
+
+    // Repeated warm health or later default invocation does not re-warm.
+    await sendHostedContainerGetRequest({
+      headers: { "x-murph-warm-codex": "1" },
+      path: "/health",
+      port: address.port,
+    });
+    const invocation = await sendHostedContainerJsonRequest({
+      body: JSON.stringify(buildWorkspaceJobBody()),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+    expect(invocation.status).toBe(200);
+    expect(warmCodexBinary).toHaveBeenCalledTimes(1);
+  });
+
+  it("warms Codex when an unblocked system_mailbox job is promoted via default runtime wake", async () => {
+    const warmCodexBinary = vi.fn(async (_input: { signal: AbortSignal }) => undefined);
+    const invocationGate = createDeferred();
+    mocks.runHostedWorkspaceInvocation.mockImplementationOnce(async (_job, options) => {
+      options?.onRuntimeWakeReady?.(() => true);
+      await invocationGate.promise;
+      return { nextWakeAt: null, redactedStatus: null, status: "idle" };
+    });
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: {
+        loadHeavyRuntime: vi.fn(async () => ({
+          ...hostedContainerHeavyRuntime,
+          warmCodexBinary,
+        })),
+        prepareWorkspaceRestore: vi.fn().mockResolvedValue(
+          createTestHostedWorkspaceRestorePreparation(),
+        ),
+      },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const body = buildWorkspaceJobBody({ attemptId: "attempt_sys_promoted", leaseGeneration: "9" });
+    Object.assign(body.job.request, { processingMode: "system_mailbox" });
+    const pendingInvocation = sendHostedContainerJsonRequest({
+      body: JSON.stringify(body),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+    await vi.waitFor(() => {
+      expect(mocks.runHostedWorkspaceInvocation).toHaveBeenCalledTimes(1);
+    });
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    // System-only wake keeps warmup skipped.
+    const systemWake = await sendHostedContainerJsonRequest({
+      body: JSON.stringify({
+        attemptId: "attempt_sys_promoted",
+        leaseGeneration: "9",
+        requestedProcessingMode: "system_mailbox",
+        userId: "u_container_workspace",
+      }),
+      path: "/internal/runtime-wake",
+      port: address.port,
+    });
+    expect(systemWake.status).toBe(204);
+    expect(warmCodexBinary).not.toHaveBeenCalled();
+
+    // Foreground promotion wake triggers warmup once.
+    const defaultWake = await sendHostedContainerJsonRequest({
+      body: JSON.stringify({
+        attemptId: "attempt_sys_promoted",
+        leaseGeneration: "9",
+        requestedProcessingMode: "default",
+        userId: "u_container_workspace",
+      }),
+      path: "/internal/runtime-wake",
+      port: address.port,
+    });
+    expect(defaultWake.status).toBe(204);
+    await vi.waitFor(() => {
+      expect(warmCodexBinary).toHaveBeenCalledTimes(1);
+    });
+
+    invocationGate.resolve();
+    await expect(pendingInvocation).resolves.toMatchObject({ status: 200 });
   });
 
   it("starts workspace restore preparation while one heavy hydration remains pending", async () => {

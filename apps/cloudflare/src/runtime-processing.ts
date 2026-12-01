@@ -311,6 +311,7 @@ async function startClaimedRuntime(ctx: ProcessingContext, initialOwner: HostedR
   const container = ctx.namespace.getByName(binding.slotName);
   if (!container.ensureReadyForProcessing || !container.startSupervisedInvocation) throw new Error("Native runtime supervision is unavailable.");
   const readiness = ctx.step("container_readiness", () => container.ensureReadyForProcessing!({ userId: ctx.input.userId, orchestrationAttemptId: ctx.input.orchestrationAttemptId,
+    processingMode: ctx.mode,
     timeoutMs: readRuntimeProcessingCommandStepTimeoutMs({ budget: ctx.budget, stepTimeoutMs: 15_000 }) }), 15_000);
   // Recover in place only when a rejection is this command's own failure. Foreground
   // priority rejects a background start's readiness on purpose, and a supplied claim

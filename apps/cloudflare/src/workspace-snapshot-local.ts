@@ -36,15 +36,23 @@ import {
 } from "@murphai/hosted-execution/workspace-snapshot-v2";
 
 const HOSTED_WORKSPACE_SNAPSHOT_AUTH_TAG_BYTES = 16;
-const HOSTED_WORKSPACE_SNAPSHOT_ZSTD_ARGS = [
-  // Level 3 balances checkpoint CPU/wall-time against transfer size while
-  // `--long=27` still deduplicates distant cache/ledger content within the
-  // existing decoder's 128 MiB window limit (no archive or ref format change).
-  "-3",
-  "--long=27",
-  "--no-progress",
-  "-T2",
-] as const;
+// Use level 3 for ordinary checkpoints to cut CPU/wall-time while keeping
+// `--long=27` for distant cache/ledger deduplication. Fall back to level 9
+// once unpacked input reaches half the encrypted cap so near-limit workspaces
+// stay checkpointable without changing the archive or ref format.
+const HOSTED_WORKSPACE_SNAPSHOT_HIGH_COMPRESSION_RATIO = 0.5;
+
+export function buildHostedWorkspaceSnapshotZstdArgs(input: {
+  maxEncryptedBytes: number;
+  totalPlainBytes: number;
+}): readonly string[] {
+  const level = input.totalPlainBytes >= Math.floor(
+    input.maxEncryptedBytes * HOSTED_WORKSPACE_SNAPSHOT_HIGH_COMPRESSION_RATIO,
+  )
+    ? "-9"
+    : "-3";
+  return [level, "--long=27", "--no-progress", "-T2"];
+}
 const HOSTED_WORKSPACE_SNAPSHOT_MAX_TAR_ENTRIES = 20_000;
 // Direct Web reads supersede these cross-member copies. Drop legacy bytes while
 // extracting instead of scanning or deleting the foreground workspace later.
@@ -144,7 +152,11 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
     });
     // Let zstd read the archive pipe directly instead of copying the expanded
     // archive through Node. The child duplicates the descriptor during spawn.
-    const zstd = spawn("zstd", [...HOSTED_WORKSPACE_SNAPSHOT_ZSTD_ARGS], {
+    const zstdArgs = buildHostedWorkspaceSnapshotZstdArgs({
+      maxEncryptedBytes: input.maxEncryptedBytes,
+      totalPlainBytes: preflight.totalPlainBytes,
+    });
+    const zstd = spawn("zstd", [...zstdArgs], {
       stdio: [tar.stdout, "pipe", "pipe"],
     });
     tar.stdout?.destroy();

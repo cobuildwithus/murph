@@ -11066,6 +11066,66 @@ describe("RunnerContainer", () => {
     expect(getByName).toHaveBeenNthCalledWith(2, "member_789--v-version-123");
     expect(destroyInstance).toHaveBeenCalledTimes(2);
   });
+
+  it("forwards HOSTED_CONTAINER_CPU_PROFILER_ENABLED only when explicitly set to 1", () => {
+    const absent = createContainerDouble({});
+    expect(absent.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const disabled = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "0" },
+    });
+    expect(disabled.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const nonCanonical = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "true" },
+    });
+    expect(nonCanonical.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const enabled = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: " 1 " },
+    });
+    expect(enabled.container.envVars).toEqual({
+      ...EXPECTED_RUNNER_CONTAINER_ENV,
+      HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "1",
+    });
+  });
+
+  it("sends x-murph-warm-codex on readiness health probes for default runs only", async () => {
+    for (const [processingMode, expectWarmHeader] of [
+      [undefined, true],
+      ["default", true],
+      ["system_mailbox", false],
+      ["inbox_media_retention", false],
+    ] as const) {
+      const containerFetch = vi.fn(async () => new Response(JSON.stringify(createRunnerHealthResult()), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      }));
+      const { container } = createContainerDouble({
+        containerFetch,
+        initialStatus: "stopped",
+      });
+
+      const result = await container.ensureReadyForProcessing({
+        ...(processingMode === undefined ? {} : { processingMode }),
+        timeoutMs: 15_000,
+        userId: "member_123",
+      });
+
+      expect(result).toMatchObject({ action: "started", kind: "ready" });
+      expect(containerFetch).toHaveBeenCalledWith(
+        "http://container/health",
+        expectWarmHeader
+          ? expect.objectContaining({
+              headers: { "x-murph-warm-codex": "1" },
+              method: "GET",
+            })
+          : expect.not.objectContaining({
+              headers: expect.anything(),
+            }),
+      );
+    }
+  });
 });
 
 interface CreateContainerDoubleInput {

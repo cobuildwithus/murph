@@ -3594,7 +3594,8 @@ an existing skip or deferral and do not change retry, reply, or alert decisions.
 
 The container entrypoint starts `entrypoint-cpu-watchdog` before serving
 requests, and starts the V8 sampling profiler when
-`HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1` is set in the container environment.
+`HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1` is configured on the Worker (which
+`RunnerContainer` forwards into newly started container environments).
 These events use structured container stdout and Cloudflare logs; they are not
 new `hosted_runtime_log` database records or a runtime-control protocol
 extension. Neither opens an inspector TCP port or writes a raw CPU profile.

@@ -341,6 +341,7 @@ type HostedContainerRuntimeWakeSender =
 // can enter while the predecessor's callback settles.
 interface HostedContainerAdmittedJob {
   abort(reason: Error): void;
+  assistantExecutionBlocked: boolean;
   attemptId: string;
   leaseGeneration: string;
   userId: string;
@@ -432,6 +433,28 @@ export async function startHostedContainerEntrypoint(input: {
         });
       })
       .catch(() => undefined);
+  };
+  const maybeStartCodexBinaryWarmupForHealth = (headers: IncomingMessage["headers"]): void => {
+    if (headers["x-murph-warm-codex"] !== "1") {
+      return;
+    }
+    maybeStartCodexBinaryWarmup({ processingMode: "default" }, hydrateHeavyRuntime());
+  };
+  const maybeStartCodexBinaryWarmupForWake = (
+    job: HostedContainerAdmittedJob | null,
+    wakeRequest: HostedContainerRuntimeWakeRequest | null,
+    admitted: boolean,
+  ): void => {
+    if (!admitted || !job || wakeRequest?.requestedProcessingMode !== "default") {
+      return;
+    }
+    maybeStartCodexBinaryWarmup(
+      {
+        assistantExecutionBlocked: job.assistantExecutionBlocked ? true : undefined,
+        processingMode: "default",
+      },
+      hydrateHeavyRuntime(),
+    );
   };
   let codexShellPreflightCompletedAtEpochMs: number | null = null;
   let codexShellPreflightStatus: "failed" | "pending" | "ready" | "running" = "pending";
@@ -566,6 +589,7 @@ export async function startHostedContainerEntrypoint(input: {
     } else if (wakeRequest) {
       absent = job === null;
     }
+    maybeStartCodexBinaryWarmupForWake(job, wakeRequest, accepted);
     emitHostedExecutionStructuredLog({
       component: "container",
       details: {
@@ -622,6 +646,7 @@ export async function startHostedContainerEntrypoint(input: {
       requestDiagnostics.requestKind = requestKind ?? "unknown";
 
       if (request.method === "GET" && requestUrl.pathname === "/health") {
+        maybeStartCodexBinaryWarmupForHealth(request.headers);
         response.statusCode = 200;
         response.setHeader("content-type", "application/json; charset=utf-8");
         response.end(JSON.stringify({
@@ -924,6 +949,7 @@ export async function startHostedContainerEntrypoint(input: {
           }
         },
         attemptId: job.request.attemptId,
+        assistantExecutionBlocked: job.request.assistantExecutionBlocked === true,
         leaseGeneration: job.request.leaseGeneration,
         userId: readHostedExecutionRunnerJobUserId(job),
         pendingWake: null,
@@ -967,6 +993,7 @@ export async function startHostedContainerEntrypoint(input: {
 
       const result = await heavyRuntime.runWorkspaceInvocation(job, {
         onConversationActivityObserved(receivedAtEpochMs) {
+          codexBinaryWarmupStarted = true;
           if (Number.isSafeInteger(receivedAtEpochMs)
             && receivedAtEpochMs >= 0 && receivedAtEpochMs <= Date.now()) {
             conversationActivityReceivedAtEpochMs = Math.max(
