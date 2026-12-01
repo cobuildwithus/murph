@@ -245,10 +245,12 @@ async function assertLinqGroupMoveAliasTx(input: Parameters<typeof assertHostedL
       status: { in: ["adopted", "left"] }, fromThreadIdentityLookupKey: { in: createHostedExternalThreadIdentityLookupKeyReadCandidates({ channel: "linq", threadId: input.target }) } }, select: { id: true } });
     if (!move || await readHostedThreadRouteByThreadIdentity({ channel: "linq", threadId: input.target, prisma: input.prisma }))
       await throwHostedLinqRouteMismatchOrGroupRouteChanged({
+        alias,
         authorityCheckOnly: true,
         memberId: input.memberId,
         prisma: input.prisma,
         reason: "durable_thread_container_mismatch",
+        target: input.target,
       });
   }
 }
@@ -321,10 +323,12 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
     // and the owning container is not held to a home route it cannot have.
     if (targetThreadRoute.containerMemberId !== input.memberId) {
       await throwHostedLinqRouteMismatchOrGroupRouteChanged({
+        alias,
         authorityCheckOnly: input.authorityCheckOnly,
         memberId: input.memberId,
         prisma: input.prisma,
         reason: "durable_thread_container_mismatch",
+        target: input.target,
       });
     }
 
@@ -334,10 +338,12 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
     }
     if (alias && targetThreadRoute.accountLookupKey !== alias.authority.accountLookupKey) {
       await throwHostedLinqRouteMismatchOrGroupRouteChanged({
+        alias,
         authorityCheckOnly: input.authorityCheckOnly,
         memberId: input.memberId,
         prisma: input.prisma,
         reason: "durable_thread_container_mismatch",
+        target: input.target,
       });
     }
     const conversationThreadId = await resolveGroupMoveConversationThreadId({ alias, prisma: input.prisma,
@@ -365,10 +371,12 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
 
   if (alias) {
     await throwHostedLinqRouteMismatchOrGroupRouteChanged({
+      alias,
       authorityCheckOnly: input.authorityCheckOnly,
       memberId: input.memberId,
       prisma: input.prisma,
       reason: "durable_target_missing",
+      target: input.target,
     });
   }
 
@@ -736,6 +744,7 @@ async function assertHostedMemberLinqRouteMatchesEgressTarget(input: {
       memberId: input.memberId,
       prisma: input.prisma,
       reason: "member_routing_missing",
+      target: input.chatId,
     });
   }
 
@@ -1149,25 +1158,79 @@ function canResolveHostedLinqHomeRouteOverride(input: {
 }
 
 async function throwHostedLinqRouteMismatchOrGroupRouteChanged(input: {
+  alias?: HostedLinqGroupMoveEgressAlias | null;
   authorityCheckOnly: boolean;
   memberId: string;
   prisma: HostedLinqEngagementClient;
   reason: HostedLinqRouteAuthorityMismatchReason;
+  target?: string | null;
 }): Promise<never> {
   if (input.authorityCheckOnly) {
-    const liveRoutes = await input.prisma.hostedThreadRoute.findMany({
-      select: { channel: true, containerMemberId: true },
-      take: 1,
-      where: { channel: "linq", containerMemberId: input.memberId },
+    const container = await input.prisma.hostedThreadContainer.findUnique({
+      select: { memberId: true },
+      where: { memberId: input.memberId },
     });
-    if (liveRoutes.some((row) => row.channel === "linq" && row.containerMemberId === input.memberId)) {
-      throw hostedOnboardingError({
-        code: "HOSTED_LINQ_GROUP_ROUTE_CHANGED",
-        httpStatus: 409,
-        message: "Hosted Linq group route changed during authorization; retry with the current route.",
-        retryable: true,
+    if (container) {
+      await throwHostedLinqGroupContainerMismatch({
+        alias: input.alias,
+        memberId: input.memberId,
+        prisma: input.prisma,
+        reason: input.reason,
+        target: input.target,
       });
     }
+  }
+  throwHostedLinqRouteAuthorityMismatch(input.reason);
+}
+
+async function throwHostedLinqGroupContainerMismatch(input: {
+  alias?: HostedLinqGroupMoveEgressAlias | null;
+  memberId: string;
+  prisma: HostedLinqEngagementClient;
+  reason: HostedLinqRouteAuthorityMismatchReason;
+  target?: string | null;
+}): Promise<never> {
+  const liveRoutes = await input.prisma.hostedThreadRoute.findMany({
+    select: { channel: true, containerMemberId: true },
+    take: 1,
+    where: { channel: "linq", containerMemberId: input.memberId },
+  });
+  const hasLiveLinqRoute = liveRoutes.some(
+    (row) => row.channel === "linq" && row.containerMemberId === input.memberId,
+  );
+  if (!hasLiveLinqRoute) {
+    throw hostedOnboardingError({
+      code: "HOSTED_LINQ_GROUP_ROUTE_ORPHANED",
+      httpStatus: 403,
+      message: "Hosted Linq group container no longer owns an active Linq route.",
+      retryable: false,
+      linqRouteAuthorityMismatchReason: input.reason,
+    });
+  }
+  const target = normalizeNullable(input.target);
+  const movedFromTarget = Boolean(input.alias) || (target !== null && (
+    await input.prisma.hostedLinqGroupLineMove.findMany({
+      select: { id: true },
+      take: 1,
+      where: {
+        containerMemberId: input.memberId,
+        fromThreadIdentityLookupKey: {
+          in: createHostedExternalThreadIdentityLookupKeyReadCandidates({
+            channel: "linq",
+            threadId: target,
+          }),
+        },
+        status: { in: ["adopted", "left"] },
+      },
+    })
+  ).length > 0);
+  if (movedFromTarget) {
+    throw hostedOnboardingError({
+      code: "HOSTED_LINQ_GROUP_ROUTE_CHANGED",
+      httpStatus: 409,
+      message: "Hosted Linq group route changed during authorization; retry with the current route.",
+      retryable: true,
+    });
   }
   throwHostedLinqRouteAuthorityMismatch(input.reason);
 }

@@ -655,15 +655,11 @@ function parseHostedMemberDirectThreadNotificationRoutesPayload(
       parseHostedExecutionAssistantNotificationRoute(entry, description),
     );
   }
-  if ("directThreadRoute" in payload) {
-    return payload.directThreadRoute === null
-      ? []
-      : [parseHostedExecutionAssistantNotificationRoute(payload.directThreadRoute, description)];
-  }
-  const route = payload.route === null
+  const rawRoute = "directThreadRoute" in payload ? payload.directThreadRoute : payload.route;
+  const route = rawRoute === null
     ? null
-    : parseHostedExecutionAssistantNotificationRoute(payload.route, description);
-  if (route?.delivery.kind === "participant") {
+    : parseHostedExecutionAssistantNotificationRoute(rawRoute, description);
+  if (route?.channel === "linq") {
     throw Object.assign(
       new Error("Hosted member direct thread route projection is unavailable."),
       { code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE", retryable: true },

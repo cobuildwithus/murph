@@ -290,6 +290,38 @@ describe("hosted assistant notification destination", () => {
     expect(participantWithTelegram.directThreadRoutes).toEqual([
       participantWithTelegram.directThreadRoute,
     ]);
+
+    destinationMocks.readHostedMemberAssistantNotificationState.mockClear();
+    destinationMocks.readHostedMemberAssistantNotificationState.mockResolvedValue({
+      identity: {
+        phoneLookupKey: null,
+        phoneNumber: null,
+      },
+      routing: {
+        linqChatId: "email-bound-home-linq-chat",
+        linqParticipantContact: {
+          kind: "email",
+          lookupKey: "email-contact-lookup-key",
+        },
+        linqRecipientPhone: "+15555550999",
+        pendingLinqChatId: null,
+        pendingLinqParticipantContact: null,
+        pendingLinqRecipientPhone: null,
+        telegramThreadId: null,
+        telegramUserId: null,
+      },
+    });
+    const emailBoundLinqHome = await resolveHostedMemberDirectNotificationRoutes({
+      memberId: "direct-member",
+      prisma,
+    });
+    expect(emailBoundLinqHome.directThreadRoutes).toEqual([
+      expect.objectContaining({
+        channel: "linq",
+        delivery: { kind: "thread", target: "email-bound-home-linq-chat" },
+        threadIsDirect: true,
+      }),
+    ]);
   });
 
   it("rejects a thread-container route when an exact direct channel is required", async () => {

@@ -273,14 +273,26 @@ function projectHostedMemberNotificationRouteFromState(input: {
   memberId: string;
   messaging: ReturnType<typeof resolveHostedMemberMessagingState>;
 }): HostedExecutionAssistantNotificationRoute | null {
+  const routing = input.member.routing;
+  const hasHomeLinqChat = Boolean(routing?.linqChatId);
+  const linqChatId = routing
+    ? (routing.linqChatId ?? routing.pendingLinqChatId ?? null)
+    : null;
+  const linqContactLookupKey = routing
+    ? (hasHomeLinqChat
+        ? routing.linqParticipantContact?.lookupKey ?? null
+        : routing.pendingLinqParticipantContact?.lookupKey ?? null)
+    : null;
+  const linqRecipientPhone = routing
+    ? (hasHomeLinqChat
+        ? routing.linqRecipientPhone ?? null
+        : routing.pendingLinqRecipientPhone ?? routing.linqRecipientPhone ?? null)
+    : null;
   return resolveHostedMemberAssistantNotificationRoute({
     ...(input.directChannel ? { channel: input.directChannel } : {}),
-    linqChatId: input.member.routing?.linqChatId ?? input.member.routing?.pendingLinqChatId ?? null,
-    linqContactLookupKey: input.member.routing?.pendingLinqParticipantContact?.lookupKey ?? null,
-    linqRecipientPhone:
-      input.member.routing?.linqRecipientPhone
-      ?? input.member.routing?.pendingLinqRecipientPhone
-      ?? null,
+    linqChatId,
+    linqContactLookupKey,
+    linqRecipientPhone,
     memberId: input.memberId,
     memberPhoneNumber: input.member.identity?.phoneNumber ?? null,
     messaging: input.messaging,

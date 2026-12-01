@@ -5409,7 +5409,7 @@ describe('assistant cron runtime orchestration', () => {
     )
   })
 
-  it('skips group room-model maintenance when the web refuses its left Linq group', async () => {
+  it('skips without archiving on generic Linq mismatch and archives only on confirmed orphaned group route', async () => {
     const { vaultRoot } = await createRuntimeContext(
       'assistant-cron-runtime-group-room-model-left-linq-',
     )
@@ -5421,12 +5421,17 @@ describe('assistant cron runtime orchestration', () => {
       deliveryTarget: 'left-linq-group',
       threadId: 'left-linq-group',
     }
-    const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
-      new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
-      { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
-    ))
+    const resolveScheduledLinqRoute = vi.fn()
+      .mockRejectedValueOnce(Object.assign(
+        new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
+        { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
+      ))
+      .mockRejectedValueOnce(Object.assign(
+        new Error('Hosted Linq group container no longer owns an active Linq route.'),
+        { code: 'HOSTED_LINQ_GROUP_ROUTE_ORPHANED', retryable: false, status: 403 },
+      ))
 
-    const result = await runAssistantCronJobNow({
+    const genericRefusal = await runAssistantCronJobNow({
       executionContext: {
         hosted: {
           memberId: 'member-group-runtime',
@@ -5438,14 +5443,34 @@ describe('assistant cron runtime orchestration', () => {
       vault: vaultRoot,
     })
 
-    expect(result.run).toMatchObject({
+    expect(genericRefusal.run).toMatchObject({
       outcome: 'skipped_gate',
       reason: 'managed_owner_scope_mismatch',
       status: 'skipped',
     })
-    expect(result.removedAfterRun).toBe(true)
+    expect(genericRefusal.removedAfterRun).toBe(false)
+    expect(automation.status).toBe('active')
+
+    const orphanedRefusal = await runAssistantCronJobNow({
+      executionContext: {
+        hosted: {
+          memberId: 'member-group-runtime',
+          resolveScheduledLinqRoute,
+          userEnvKeys: [],
+        },
+      },
+      job: MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
+      vault: vaultRoot,
+    })
+
+    expect(orphanedRefusal.run).toMatchObject({
+      outcome: 'skipped_gate',
+      reason: 'managed_owner_scope_mismatch',
+      status: 'skipped',
+    })
+    expect(orphanedRefusal.removedAfterRun).toBe(true)
     expect(automation.status).toBe('archived')
-    expect(resolveScheduledLinqRoute).toHaveBeenCalledOnce()
+    expect(resolveScheduledLinqRoute).toHaveBeenCalledTimes(2)
     expect(cronMocks.sendAssistantMessageLocal).not.toHaveBeenCalled()
   })
 
@@ -11624,8 +11649,8 @@ describe('assistant cron runtime orchestration', () => {
         { code: 'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH', retryable: false, status: 403 },
       ))
       .mockResolvedValue({
-        conversationThreadId: 'hid_pending_linq_chat',
-        target: 'pending-linq-chat',
+        conversationThreadId: 'hid_verified_home_linq_chat',
+        target: 'verified-home-linq-chat',
         threadIsDirect: true,
       })
     const resolveMemberNotificationRoute = vi.fn().mockResolvedValueOnce({
@@ -11672,7 +11697,8 @@ describe('assistant cron runtime orchestration', () => {
     expect(persisted?.status).toBe('active')
     expect(persisted?.route).toMatchObject({
       channel: 'linq',
-      deliveryTarget: 'pending-linq-chat',
+      deliveryTarget: 'verified-home-linq-chat',
+      threadId: 'hid_verified_home_linq_chat',
       threadIsDirect: true,
     })
   })
@@ -11950,7 +11976,7 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.pauseAutomationForUnavailableRoute).not.toHaveBeenCalled()
   })
 
-  it('preserves host-pause ownership during a manual run that uses a live replacement thread', async () => {
+  it('preserves host-pause ownership and saved continuity session during a manual run that uses a live replacement thread', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-12T18:10:00.000Z'))
     const { vaultRoot } = await createRuntimeContext(
@@ -11958,7 +11984,7 @@ describe('assistant cron runtime orchestration', () => {
     )
     getVaultAutomationStore(vaultRoot).push({
       automationId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
-      continuityPolicy: 'fresh',
+      continuityPolicy: 'preserve',
       createdAt: '2026-04-12T16:00:00.000Z',
       instructions: 'Send the weekly health digest.',
       route: {
@@ -11977,6 +12003,32 @@ describe('assistant cron runtime orchestration', () => {
       tags: ['assistant', 'scheduled', 'murph-managed', 'system:managed-automation:route-unavailable-pause'],
       title: 'Weekly health digest',
       updatedAt: '2026-04-12T16:00:00.000Z',
+    })
+    const paths = resolveAssistantStatePaths(vaultRoot)
+    await writeAssistantCronCanonicalRuntimeStore(paths, {
+      jobs: [{
+        alias: 'saved-linq-alias',
+        createdAt: '2026-04-12T16:00:00.000Z',
+        jobId: MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+        schema: 'murph.assistant-canonical-cron-runtime-state.v1',
+        sessionId: 'asst_saved_linq_session',
+        state: {
+          activatedAt: '2026-04-12T16:00:00.000Z',
+          consecutiveFailures: 0,
+          lastError: null,
+          lastFailedAt: null,
+          lastRunAt: null,
+          lastSucceededAt: null,
+          pendingDeliveryIntentId: null,
+          pendingOccurrenceAt: null,
+          retryAfterAt: null,
+          runningAt: null,
+          runningClaimId: null,
+          runningPid: null,
+        },
+        updatedAt: '2026-04-12T16:00:00.000Z',
+      }],
+      version: 1,
     })
     const resolveScheduledLinqRoute = vi.fn().mockRejectedValueOnce(Object.assign(
       new Error('Hosted Linq egress authority assertion failed with HTTP 403.'),
@@ -11999,6 +12051,10 @@ describe('assistant cron runtime orchestration', () => {
         threadIsDirect: true,
       },
     ])
+    cronMocks.sendAssistantMessageLocal.mockResolvedValueOnce({
+      response: 'Sent manual fallback.',
+      session: { sessionId: 'asst_manual_telegram_session' },
+    })
 
     const result = await runAssistantCronJobNow({
       executionContext: {
@@ -12019,6 +12075,12 @@ describe('assistant cron runtime orchestration', () => {
     expect(persisted?.status).toBe('paused')
     expect(persisted?.tags).toContain('system:managed-automation:route-unavailable-pause')
     expect(persisted?.route.channel).toBe('linq')
+    const runtimeStore = await readAssistantCronCanonicalRuntimeStore(paths)
+    const runtimeRecord = runtimeStore.jobs.find(
+      (record) => record.jobId === MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+    )
+    expect(runtimeRecord?.alias).toBe('saved-linq-alias')
+    expect(runtimeRecord?.sessionId).toBe('asst_saved_linq_session')
   })
 
   it('expires an overdue occurrence instead of retrying forever when route recovery lookup fails transiently', async () => {

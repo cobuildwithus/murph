@@ -82,6 +82,12 @@ describe("member notification route bridge", () => {
       threadId: "hid_linq_chat",
       threadIsDirect: true,
     };
+    mocks.fetch.mockResolvedValueOnce({ route: linqThreadRoute });
+    await expect(port().resolveMemberDirectThreadNotificationRoutes?.()).rejects.toMatchObject({
+      code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+      retryable: true,
+    });
+
     mocks.fetch.mockResolvedValueOnce({
       directThreadRoute: linqThreadRoute,
       directThreadRoutes: [linqThreadRoute, route],

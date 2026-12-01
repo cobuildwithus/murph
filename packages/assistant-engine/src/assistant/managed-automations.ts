@@ -2176,6 +2176,13 @@ async function persistRecoveredRouteUnavailableManagedAutomation(
         vaultRoot: string
       },
 ): Promise<'updated' | 'skipped'> {
+  // Clear stale continuity bindings before reactivating the automation so a
+  // lock/write failure keeps the host-pause marker intact for the next retry.
+  await clearAssistantCronCanonicalContinuityBindings({
+    jobId: input.existing.automationId,
+    now: input.now,
+    paths: resolveAssistantStatePaths(input.vaultRoot),
+  })
   try {
     if (input.preserveQueuedOneShot === true) {
       await patchAutomation({
@@ -2199,11 +2206,6 @@ async function persistRecoveredRouteUnavailableManagedAutomation(
         vaultRoot: input.vaultRoot,
       })
     }
-    await clearAssistantCronCanonicalContinuityBindings({
-      jobId: input.existing.automationId,
-      now: input.now,
-      paths: resolveAssistantStatePaths(input.vaultRoot),
-    })
     return 'updated'
   } catch (error) {
     if (
