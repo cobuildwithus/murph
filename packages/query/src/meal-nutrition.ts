@@ -388,11 +388,14 @@ export async function readMealNutrientTotals(
 }
 
 async function readMealNutritionModel(vaultRoot: string, options: MealNutritionTotalsOptions): Promise<VaultReadModel> {
-  const { listCanonicalEventEntitiesRuntime } = await import("./query-projection.ts");
+  const { tryListFreshCanonicalEventEntitiesRuntime } = await import("./query-projection.ts");
+  const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, {
+    kinds: ["meal"], from: options.from, to: options.to, includeDeviceMealRevisions: true,
+  });
   return createVaultReadModel({
     vaultRoot,
-    entities: await listCanonicalEventEntitiesRuntime(vaultRoot, {
-      kinds: ["meal"], from: options.from, to: options.to, includeDeviceMealRevisions: true,
+    entities: indexed ?? await readCanonicalEntityFamilySource(vaultRoot, "event", {
+      eventKinds: ["meal"],
     }),
   });
 }

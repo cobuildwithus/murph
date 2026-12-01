@@ -1,3 +1,4 @@
+import { withCanonicalWriteLock } from "@murphai/core";
 import {
   normalizeMetricKey,
   resolveMetricInputKey,
@@ -5,7 +6,11 @@ import {
 
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import { isDeletionSentinelObservation } from "./observation-sentinels.ts";
-import { readCanonicalEntityFamilySource, readEventLedgerEntitiesOfKinds } from "./vault-source.ts";
+import {
+  readEventLedgerEntitiesOfKinds,
+  readMetricSampleEntities,
+  readVaultMetadataSource,
+} from "./vault-source.ts";
 import { createVaultReadModel, listEntities } from "./read-model.ts";
 import { isDefaultProjectedQueryEntity } from "./query-visibility.ts";
 import {
@@ -92,6 +97,7 @@ export async function listCanonicalObservationMetricEntries(
   vaultRoot: string,
   filters: CanonicalObservationMetricEntryFilters = {},
 ): Promise<CanonicalObservationMetricEntry[]> {
+  await readVaultMetadataSource(vaultRoot);
   const observations = await readEventLedgerEntitiesOfKinds(vaultRoot, ["observation"]);
   return selectObservationEntries(vaultRoot, observations, filters);
 }
@@ -102,12 +108,15 @@ export async function readMeasurementEntrySource(
   measurementKinds: readonly string[],
   filters: CanonicalObservationMetricEntryFilters,
 ) {
-  const entities = await readEventLedgerEntitiesOfKinds(vaultRoot, [...measurementKinds, "observation"]);
-  const records = entities.filter((entity) => entity.kind !== "observation" && isDefaultProjectedQueryEntity(entity));
-  return {
-    records: listEntities(createVaultReadModel({ vaultRoot, entities: records }), { from: filters.from, to: filters.to }),
-    observationEntries: await selectObservationEntries(vaultRoot, entities, filters),
-  };
+  return withCanonicalWriteLock(vaultRoot, async () => {
+    await readVaultMetadataSource(vaultRoot);
+    const entities = await readEventLedgerEntitiesOfKinds(vaultRoot, [...measurementKinds, "observation"]);
+    const records = entities.filter((entity) => entity.kind !== "observation" && isDefaultProjectedQueryEntity(entity));
+    return {
+      records: listEntities(createVaultReadModel({ vaultRoot, entities: records }), { from: filters.from, to: filters.to }),
+      observationEntries: await selectObservationEntries(vaultRoot, entities, filters),
+    };
+  });
 }
 
 async function selectObservationEntries(
@@ -120,10 +129,10 @@ async function selectObservationEntries(
     .filter((metric) => metric.length > 0);
   const metricSet = metrics && metrics.length > 0 ? new Set(metrics) : null;
   // Legacy Apple Health combined metric samples can shadow individual watch
-  // observations for the same UTC day; only read sample shards when an
-  // individual Apple Health observation is actually present.
+  // observations for the same UTC day; only read unfiltered sample shards when
+  // an individual Apple Health observation is actually present.
   const shadowingCandidates = hasIndividualAppleHealthStreamObservation(entities)
-    ? [...entities, ...(await readCanonicalEntityFamilySource(vaultRoot, "sample"))]
+    ? [...entities, ...(await readMetricSampleEntities(vaultRoot))]
     : entities;
   const entries = excludeShadowedAppleHealthStreams(shadowingCandidates)
     .map((entity) => observationEntry(entity, metricSet, filters))

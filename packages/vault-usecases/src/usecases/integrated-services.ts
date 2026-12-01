@@ -994,6 +994,9 @@ function createIntegratedQueryServices(): QueryServices {
       const streams = normalizeRepeatableFlagOption(stream, "stream") ?? []
       const tags = normalizeRepeatableFlagOption(tag, "tag") ?? []
       const filters = genericListIndexedFilters(recordTypes.length ? recordTypes : ALL_QUERY_ENTITY_FAMILIES, kind)
+      if (!filters.families.length) {
+        await query.readVaultMetadataSource(vault)
+      }
       const entities = filters.families.length ? await query.listCanonicalEntities(vault, {
         families: filters.families,
         kinds: filters.kinds,

@@ -133,6 +133,7 @@ export async function listMeasurementRecords(input: {
   limit?: number
 }) {
   const query = await loadQueryRuntime('measurement query reads')
+  await query.readVaultMetadataSource(input.vault)
   const records = await query.listCanonicalEventEntities(input.vault, {
     kinds: TRACKED_MEASUREMENT_EVENT_KINDS, from: input.from, to: input.to,
   })

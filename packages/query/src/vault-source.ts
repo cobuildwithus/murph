@@ -1050,7 +1050,7 @@ function eventLedgerRowHeadRevisionFields(head: JsonlLedgerRowHead) {
   });
 }
 
-async function readMetricSampleEntities(
+export async function readMetricSampleEntities(
   vaultRoot: string,
   signal?: AbortSignal,
 ): Promise<CanonicalEntity[]> {

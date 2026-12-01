@@ -186,6 +186,21 @@ export async function listCanonicalEntitiesRuntime(
   return listStoredCanonicalEntities(location, filters);
 }
 
+/** Read-only unlocked fast path for callers that can fall back to direct family reads without taking the canonical write lock. */
+export async function tryListFreshCanonicalEventEntitiesRuntime(
+  vaultRoot: string,
+  filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
+): Promise<import("./canonical-entities.ts").CanonicalEntity[] | null> {
+  const location = currentQueryProjectionLocation(vaultRoot);
+  const fresh = await timeCliPhase("query-freshness", async () => {
+    const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
+    return timeCliPhase("query-status", () => readFreshQueryProjectionSections(location, manifest));
+  });
+  return fresh.has("entities")
+    ? listStoredCanonicalEntities(location, { ...filters, family: "event", limit: null })
+    : null;
+}
+
 /** An event list never publishes: it uses the entities section when that is
  * fresh and otherwise reads only the event sources, so a malformed record of
  * another family cannot fail it. Limits follow tag/experiment filters in the
@@ -195,17 +210,7 @@ export async function listCanonicalEventEntitiesRuntime(
   vaultRoot: string,
   filters: Pick<QueryCanonicalEntityFilters, "kinds" | "from" | "to" | "includeDeviceMealRevisions"> = {},
 ): Promise<import("./canonical-entities.ts").CanonicalEntity[]> {
-  const location = currentQueryProjectionLocation(vaultRoot);
-  const readFreshEntities = async () => {
-    const fresh = await timeCliPhase("query-freshness", async () => {
-      const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-      return timeCliPhase("query-status", () => readFreshQueryProjectionSections(location, manifest));
-    });
-    return fresh.has("entities")
-      ? listStoredCanonicalEntities(location, { ...filters, family: "event", limit: null })
-      : null;
-  };
-  const indexed = await readFreshEntities();
+  const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, filters);
   if (indexed !== null) return indexed;
 
   // Do not join a pending reader: it may be waiting for our reentrant lock.
@@ -214,7 +219,7 @@ export async function listCanonicalEventEntitiesRuntime(
     return await withCanonicalWriteLock(vaultRoot, async () => {
       endWait();
       // An entity reader may have published while this reader waited.
-      const indexed = await readFreshEntities();
+      const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, filters);
       if (indexed !== null) return indexed;
       // A kind filter scopes the source read itself; the filter below still
       // applies, so both paths return the same entities.

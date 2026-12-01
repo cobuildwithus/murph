@@ -384,13 +384,18 @@ export function registerSearchCommands(cli: Cli.Cli) {
         const query = await loadQueryRuntime()
         const includeDailySampleSummaries = !entryTypeSet || entryTypeSet.has('sample_summary')
         // Assessments have no experiment affiliation and buildTimeline includes
-        // them even when an experiment filter is supplied.
+        // them even when an experiment filter is supplied. Journals and
+        // assessments also store entity.kind === null and derive timeline kind
+        // in buildTimeline, so only push kinds to SQL for event-only reads.
+        const pushDownKinds = Boolean(
+          entryTypeSet && !entryTypeSet.has('journal') && !entryTypeSet.has('assessment'),
+        )
         const vault = includeDailySampleSummaries ? await query.readVault(options.vault)
           : query.createVaultReadModel({
             vaultRoot: options.vault,
             entities: await query.listCanonicalEntities(options.vault, {
               families: entryTypes,
-              kinds,
+              kinds: pushDownKinds ? kinds : undefined,
               experimentSlug: entryTypeSet?.has('assessment') ? undefined : options.experiment,
               from: options.from,
               to: options.to,
