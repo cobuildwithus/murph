@@ -44,9 +44,21 @@ export function readProjectionStatus(
   location: QueryProjectionLocation,
   currentManifest: readonly QuerySourceManifestEntry[],
   locked = false,
+  options: { allowTentativeFresh?: boolean } = {},
 ): QueryProjectionStatus {
+  return readProjectionStatusWithTentative(location, currentManifest, locked, options).status;
+}
+
+export function readProjectionStatusWithTentative(
+  location: QueryProjectionLocation,
+  currentManifest: readonly QuerySourceManifestEntry[],
+  locked = false,
+  options: { allowTentativeFresh?: boolean } = {},
+): { status: QueryProjectionStatus; tentativeEntities: boolean } {
+  const allowTentativeFresh = options.allowTentativeFresh ?? locked;
   const status = emptyQueryProjectionStatus();
   status.fresh = true;
+  let tentativeEntities = false;
   for (const section of QUERY_PROJECTION_SECTION_NAMES) {
     const opened = openCertifiedSection(location, section);
     if (!opened) {
@@ -56,11 +68,20 @@ export function readProjectionStatus(
     try {
       status.exists = true;
       status.schemaVersion = QUERY_PROJECTION_SCHEMA_ID;
-      if (opened.tentative && !locked) {
+      const matches = opened.certificate === sectionCertificate(currentManifest, section);
+      if (opened.tentative) {
+        if (!allowTentativeFresh) status.fresh = false;
+        if (!locked) {
+          if (section === "entities") tentativeEntities = true;
+          continue;
+        }
+        if (!matches) {
+          status.fresh = false;
+          continue;
+        }
+      } else if (!matches) {
         status.fresh = false;
-        continue;
       }
-      if (opened.certificate !== sectionCertificate(currentManifest, section)) status.fresh = false;
       if (section === "entities") {
         status.builtAt = readMeta(opened.database, "built_at");
         status.entityCount = countRows(opened.database, "query_entities");
@@ -72,7 +93,7 @@ export function readProjectionStatus(
       opened.database.close();
     }
   }
-  return status;
+  return { status, tentativeEntities };
 }
 
 export function readSectionFreshness(

@@ -481,3 +481,22 @@ test("a shard disappearing during unlocked discovery gets a locked recheck", asy
   assert.equal(locked.mock.calls.length, 1);
   assert.equal(rebuild.mock.calls.length, 0);
 });
+
+test("projection status reports committed tentative entity counts and hides mismatched tentative rollback rows", async () => {
+  const { root } = await fixture();
+  await withCanonicalWriteLock(root, () => query.listCanonicalEntitiesRuntime(root));
+  const committed = await query.getQueryProjectionStatus(root);
+  assert.equal(committed.exists, true);
+  assert.equal(committed.fresh, false);
+  assert.ok(committed.builtAt);
+  assert.ok(committed.entityCount > 0);
+  assert.ok(committed.searchDocumentCount > 0);
+
+  await writeFile(path.join(root, "journal/rollback-mismatch.md"), "# Synthetic mismatch");
+  const mismatched = await query.getQueryProjectionStatus(root);
+  assert.equal(mismatched.exists, true);
+  assert.equal(mismatched.fresh, false);
+  assert.equal(mismatched.builtAt, null);
+  assert.equal(mismatched.entityCount, 0);
+  assert.equal(mismatched.searchDocumentCount, 0);
+});

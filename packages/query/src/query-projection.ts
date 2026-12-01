@@ -1,4 +1,7 @@
-import { withCanonicalWriteLock } from "@murphai/core";
+import { statSync } from "node:fs";
+import path from "node:path";
+
+import { CANONICAL_WRITE_LOCK_DIRECTORY, normalizeVaultRoot, withCanonicalWriteLock } from "@murphai/core";
 import { startCliPhase, timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 import {
   extractIsoDatePrefix,
@@ -59,6 +62,7 @@ import {
 } from "./projection/entity-store.ts";
 import {
   readProjectionStatus,
+  readProjectionStatusWithTentative,
 } from "./projection/freshness.ts";
 import {
   composePublicWearableSummaryBundleFromStoredRows,
@@ -114,8 +118,16 @@ async function readFreshPublicWearableSummaryBundle(
 export async function getQueryProjectionStatus(
   vaultRoot: string,
 ): Promise<QueryProjectionStatus> {
+  const location = currentQueryProjectionLocation(vaultRoot);
   const currentManifest = await listCanonicalSourceManifest(vaultRoot);
-  return readProjectionStatus(currentQueryProjectionLocation(vaultRoot), currentManifest);
+  const { status, tentativeEntities } = readProjectionStatusWithTentative(location, currentManifest);
+  if (!tentativeEntities) return status;
+  const lockPath = path.join(normalizeVaultRoot(vaultRoot), CANONICAL_WRITE_LOCK_DIRECTORY);
+  if (statSync(lockPath, { throwIfNoEntry: false })) return status;
+  return await withCanonicalWriteLock(vaultRoot, async () => {
+    const lockedManifest = await listCanonicalSourceManifest(vaultRoot);
+    return readProjectionStatus(location, lockedManifest, true, { allowTentativeFresh: false });
+  });
 }
 
 export async function rebuildQueryProjection(
