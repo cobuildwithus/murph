@@ -27,15 +27,15 @@ export async function runMurphCliEntrypoint(
   argv: string[] = process.argv.slice(2),
   options: MurphCliRunOptions = {},
 ): Promise<void> {
+  installBrokenPipeHandler()
+  installSqliteExperimentalWarningFilter()
+  loadCliEnvFiles()
   // Keep the timing wire/catalog out of the runner's static startup closure.
   // Native import caching shares the same ALS owner with middleware and queries.
   const { finishCliTimingAction, startCliPhase, withCliTiming } = await import(
     '@murphai/runtime-state/node/cli-timing'
   )
   return withCliTiming(async () => {
-    installBrokenPipeHandler()
-    installSqliteExperimentalWarningFilter()
-    loadCliEnvFiles()
     let actionCompleted = false
     try {
       await runMurphCliActionInternal(argv, options)

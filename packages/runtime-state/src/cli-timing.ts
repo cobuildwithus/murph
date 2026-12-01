@@ -36,6 +36,9 @@ export const CLI_TIMING_PRODUCER_PHASES = [
   "event-owner-revisions-decode", "event-owner-revisions-parse", "event-owner-revisions-select",
 ] as const;
 export type CliTimingProducerPhase = typeof CLI_TIMING_PRODUCER_PHASES[number];
+export function isCliTimingProducerPhase(value: unknown): value is CliTimingProducerPhase {
+  return CLI_TIMING_PRODUCER_PHASES.some((name) => name === value);
+}
 export const CLI_TIMING_PHASES = [
   ...CLI_TIMING_PRODUCER_PHASES,
   // Append-only, reader admission first. Move these to the producer catalog
@@ -532,10 +535,10 @@ function bucketIndex(us: number): number {
 export function addCliPhaseSample(
   phases: CliPhaseTiming[], phase: CliTimingPhase, us: number, cpuUs?: number,
 ): boolean {
-  if (!CLI_TIMING_PRODUCER_PHASES.some(name => name === phase) || !integer(us)) return false;
+  if (!CLI_TIMING_PHASES.includes(phase) || !integer(us)) return false;
   let target = phases.find((entry) => entry.phase === phase);
   if (!target) {
-    if (phases.length >= CLI_TIMING_PRODUCER_PHASES.length) return false;
+    if (phases.length >= CLI_TIMING_PHASES.length) return false;
     target = { phase, count: 0, sumUs: 0, maxUs: 0, buckets: Array<number>(8).fill(0) };
     phases.push(target);
   }

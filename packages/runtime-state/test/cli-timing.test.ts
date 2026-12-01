@@ -1279,13 +1279,28 @@ test("producer phases stay at the deployed catalog while readers admit additiona
     assert.equal(addCliPhaseSample(report.commands[0]!.phases, phase, 37_000_000), true);
   }
   assert.deepEqual(normalizeCliTiming(report), report);
-  for (const phase of CLI_TIMING_PHASES.slice(CLI_TIMING_PRODUCER_PHASES.length)) {
-    const phases = report.commands[0]!.phases;
-    assert.equal(addCliPhaseSample([], phase, 500), false);
-    phases.push({ ...phases[0]!, phase });
+  const readerOnlyPhases = CLI_TIMING_PHASES.slice(CLI_TIMING_PRODUCER_PHASES.length);
+  for (const phase of readerOnlyPhases) {
+    assert.equal(addCliPhaseSample(report.commands[0]!.phases, phase, 500), true);
   }
   assert.equal(report.commands[0]!.phases.length, CLI_TIMING_PHASES.length);
   assert.deepEqual(normalizeCliTiming(report), report);
+  await clocked(async advance => {
+    let emitted!: CliTiming;
+    await withCliTiming(() => timeCliDispatch("search query", async () => {
+      for (const phase of readerOnlyPhases) {
+        const end = Reflect.apply(startCliPhase, undefined, [phase]) as () => void;
+        advance(5);
+        end();
+        Reflect.apply(recordCliPhase, undefined, [phase, 5]);
+      }
+    }), value => { emitted = value; });
+    assert.equal(emitted.droppedSpans, readerOnlyPhases.length * 2);
+    assert.deepEqual(
+      emitted.commands[0]!.phases.filter(entry => readerOnlyPhases.some(name => name === entry.phase)),
+      [],
+    );
+  });
   // Unknown labels are rejected, not pattern-admitted or serialized as paths.
   for (const phase of ["query-publication/PRIVATE_SENTINEL", "QUERY-SOURCE-READ", "query-source-read "]) {
     assert.equal(normalizeCliTiming({ ...report, commands: [{ ...report.commands[0], phases: [

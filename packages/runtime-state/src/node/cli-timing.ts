@@ -4,7 +4,7 @@ import { writeSync } from "node:fs";
 import { types } from "node:util";
 import {
   CLI_TIMING_CPU_PHASES, CLI_TIMING_ENDPOINT_ENV, addCliPhaseSample, cliTimingCommand, CLI_TIMING_MAX_REPORT_BYTES, CLI_TIMING_MAX_SPANS,
-  emptyCliTiming, incrementCliTimingDrop, mergeCliTiming, normalizeCliTiming,
+  emptyCliTiming, incrementCliTimingDrop, isCliTimingProducerPhase, mergeCliTiming, normalizeCliTiming,
   cliTimingFailureCode, cliTimingFailureStage, cliTimingRejectionFailure, cliTimingValidationFailure, cliTimingSourceCauseFailure,
   readCliTimingOwnData, type CliFailureTiming,
   type CliPhaseTiming, type CliTiming, type CliTimingOutcome, type CliTimingProducerPhase,
@@ -49,7 +49,7 @@ function readProcessCpu(previous?: NodeJS.CpuUsage): NodeJS.CpuUsage | undefined
 export function startCliPhase(phase: CliTimingProducerPhase): () => void {
   const invocation = invocations.getStore();
   if (!invocation || invocation.closed || invocation.collection.closed) return noop;
-  if (invocation.spans >= CLI_TIMING_MAX_SPANS) {
+  if (!isCliTimingProducerPhase(phase) || invocation.spans >= CLI_TIMING_MAX_SPANS) {
     invocation.collection.report.droppedSpans = incrementCliTimingDrop(invocation.collection.report.droppedSpans);
     return noop;
   }
@@ -77,7 +77,7 @@ export function startCliPhase(phase: CliTimingProducerPhase): () => void {
 export function recordCliPhase(phase: CliTimingProducerPhase, durationUs: number): void {
   const invocation = invocations.getStore();
   if (!invocation || invocation.closed || invocation.collection.closed) return;
-  if (invocation.spans >= CLI_TIMING_MAX_SPANS) {
+  if (!isCliTimingProducerPhase(phase) || invocation.spans >= CLI_TIMING_MAX_SPANS) {
     invocation.collection.report.droppedSpans = incrementCliTimingDrop(invocation.collection.report.droppedSpans);
     return;
   }
@@ -257,6 +257,26 @@ function formatLocalSummary(summary: ReturnType<typeof localSummary>): string {
   return [summary.command, summary.outcome, `total=${summary.totalMs}ms`, ...phases].join(" ");
 }
 
+function writeStderrLine(line: string): void {
+  const buffer = Buffer.from(`${line}\n`, "utf8");
+  let offset = 0;
+  let retries = 0;
+  while (offset < buffer.length) {
+    try {
+      const written = writeSync(2, buffer, offset, buffer.length - offset);
+      if (written <= 0) return;
+      offset += written;
+      retries = 0;
+    } catch (error) {
+      if (ownData(error, "code") === "EAGAIN" && retries < 8) {
+        retries += 1;
+        continue;
+      }
+      return;
+    }
+  }
+}
+
 function createCliTimingSender(): Collection["publish"] | null {
   const send = createUdpSender();
   const stderr = process.env.MURPH_CLI_TIMING_STDERR;
@@ -270,7 +290,7 @@ function createCliTimingSender(): Collection["publish"] | null {
     // line synchronously, projecting only command, outcome and wall timings.
     const line = stderr === "json" ? JSON.stringify({ ...summary, children })
       : [summary, ...(children ?? [])].map(formatLocalSummary).join(" | ");
-    writeSync(2, line + "\n");
+    writeStderrLine(line);
   };
 }
 
