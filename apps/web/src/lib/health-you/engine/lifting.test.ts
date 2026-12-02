@@ -85,3 +85,15 @@ it("uses the published reference and eligible peer bands for the standalone cont
   for (const type of ["strength training", "weights", "resistance workout", "gym", "weightlifting class"])
     expect(isStrengthSession(type)).toBe(false);
 });
+
+it("keeps credit earned before a four-week gap when lifting restarts", () => {
+  const session = (lag: number) => ({ date: offset(at, -lag), id: `set-${lag}`, type: "strength", minutes: 40 });
+  // A session every other day until 30 days ago, then nothing.
+  const before = Array.from({ length: 14 }, (_, i) => session(30 + 2 * i));
+  const stopped = row({ workouts: before });
+  expect(stopped).toMatchObject({ unit: "days/week", value: 2.75, lifting_category: "1–2/week" });
+  expect(row({ workouts: [...before, session(0)] })).toEqual(stopped);
+  expect(row({ workouts: [...before, session(2), session(0)] })).toEqual(stopped);
+  // Once the gap's end is itself 27 days back, nothing before it is in reach.
+  expect(row({ workouts: [...before.map((s, i) => session(58 + 2 * i)), session(27)] })).toBeUndefined();
+});

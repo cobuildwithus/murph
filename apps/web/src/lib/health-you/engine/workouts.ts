@@ -127,7 +127,10 @@ export function workoutFactors(
       rec: Contribution | null = null,
       best: Contribution | null = null;
     let first = offset(dates[0], 27);
-    for (let i = 1; i < dates.length; i++) if (distance(dates[i], dates[i - 1]) >= 28) first = dates[i];
+    // Nothing before a four-week gap can count afterwards. Lifting reads the last 28 days, so only a gap
+    // that ended before them is skipped.
+    for (let i = 1; i < dates.length; i++)
+      if (distance(dates[i], dates[i - 1]) >= 28 && (!lifting || distance(at, dates[i]) >= 27)) first = dates[i];
     for (let date = first; date <= at; date = offset(date, 1)) {
       while (right < dates.length && dates[right] <= date) right++;
       while (left < right && distance(date, dates[left]) >= 28) left++;
