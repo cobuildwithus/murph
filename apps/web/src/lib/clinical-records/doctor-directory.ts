@@ -45,30 +45,40 @@ const COLUMNS = `id, npi, normalized_name AS "normalizedName", normalized_last_n
   display_name AS "displayName", credentials, primary_specialty AS "primarySpecialty", practice_name AS "practiceName",
   street, city, normalized_city AS "normalizedCity", state, postal_code AS "postalCode", latitude, longitude,
   portal_candidates AS "portalCandidates"`;
-const ORDER = "ORDER BY normalized_name, id";
+const LIMIT = 100;
 
 /**
- * One round trip: exact names (so a long alphabetical prefix run cannot hide them), the name
- * match scoped to the searched place when there is one, and the general name match.
+ * Each name form walks a name index in key order and stops at its LIMIT, filtering place on
+ * columns the index carries, so a two-letter prefix matching 90k doctors reads about 100 index
+ * entries instead of fetching and sorting every match from disk. Exact names need no part of
+ * their own: the ordered prefix walk reaches them first. Rows are fetched once, by id, at the end.
  */
 export function doctorDirectoryQuery(filter: DoctorDirectoryFilter): { text: string; values: unknown[] } {
-  const values: unknown[] = [filter.name, `${filter.name}%`, filter.lastName, filter.name.split(" ").map(word => `%${word}%`)];
-  const names = `(normalized_name LIKE $2 OR normalized_last_name LIKE $2
-    OR (normalized_last_name = $3 AND normalized_name LIKE ALL ($4::text[])))`;
-  const place: string[] = [];
+  const values: unknown[] = [`${filter.name}%`];
   const bind = (value: unknown) => { values.push(value); return `$${values.length}`; };
+  const forms = [
+    { where: "normalized_name LIKE $1", order: "normalized_name USING ~<~, id" },
+    { where: "normalized_last_name LIKE $1", order: "normalized_last_name USING ~<~, normalized_name USING ~<~, id" },
+  ];
+  // "john smith" also finds "john a smith"; for one word this is already inside the last-name prefix.
+  if (filter.lastName && filter.lastName !== filter.name) {
+    forms.push({
+      where: `normalized_last_name = ${bind(filter.lastName)} AND normalized_name LIKE ALL (${bind(filter.name.split(" ").map(word => `%${word}%`))}::text[])`,
+      order: "normalized_name USING ~<~, id",
+    });
+  }
+  const place: string[] = [];
   if (filter.state) place.push(`state = ${bind(filter.state)}`);
   if (filter.city) place.push(`normalized_city = ${bind(filter.city)}`);
   if (filter.box) {
     place.push(`latitude BETWEEN ${bind(filter.box.minLat)} AND ${bind(filter.box.maxLat)}`,
       `longitude BETWEEN ${bind(filter.box.minLon)} AND ${bind(filter.box.maxLon)}`);
   }
-  const parts = [
-    `(SELECT ${COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE normalized_name = $1 OR normalized_last_name = $1 ${ORDER} LIMIT 40)`,
-    ...(place.length ? [`(SELECT ${COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE ${names} AND ${place.join(" AND ")} ${ORDER} LIMIT 100)`] : []),
-    `(SELECT ${COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE ${names} ${ORDER} LIMIT 100)`,
-  ];
-  return { text: parts.join("\nUNION ALL\n"), values };
+  // Nearby matches get their own window so a common name still surfaces doctors in the searched place.
+  const scopes = place.length ? ["", ` AND ${place.join(" AND ")}`] : [""];
+  const parts = scopes.flatMap(scope => forms.map(form =>
+    `(SELECT id FROM ${DOCTOR_DIRECTORY_TABLE} WHERE ${form.where}${scope} ORDER BY ${form.order} LIMIT ${LIMIT})`));
+  return { text: `SELECT ${COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE id IN (\n${parts.join("\nUNION ALL\n")}\n)`, values };
 }
 
 const STATEMENT_TIMEOUT = "4s";

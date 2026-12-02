@@ -490,9 +490,10 @@ Name`, and `State` resolves those numbers offline. Named affiliation exports are
 also accepted. Unresolved affiliations stay unmatched. The importer streams
 bounded CSV records, hashes source files, pre-indexes the bundled
 Epic/Oracle/athenahealth directories, and inserts batches of 500 into an
-unindexed `clinical_doctor_directory_next` copy. After a complete load it builds
-the two name indexes, analyzes, and swaps the copy in within one short
-transaction, so searches always read one whole snapshot. An interrupted or
+unindexed `clinical_doctor_directory_next` copy. After a complete load it
+vacuums and analyzes the copy, builds the two covering name indexes, and swaps
+the copy in within one short transaction, so searches always read one whole
+snapshot. An interrupted or
 undersized load leaves the live snapshot untouched. Dry runs read files and
 report counts without opening Postgres or making HTTP calls.
 
@@ -503,10 +504,13 @@ state-only organization match is medium. Hospital affiliation evidence is
 portal coverage. A recognized clinician without an enabled portal is
 `unsupported_office`. Each row stores at most eight candidates.
 
-Typing searches use only the local index: one statement reads up to 40 exact
-name matches plus up to 100 place-scoped and 100 general name candidates,
-ranked by name, coarse place, distance and supported portal, returning at most
-20 doctors. A ZIP outranks `near` for distance; neither selector is persisted.
+Typing searches use only the local index. One statement walks each name form
+(full-name prefix, last-name prefix, and first-plus-last for two or more words)
+in index order, up to 100 candidates each, plus the same windows scoped to the
+searched place. The indexes carry state, city and coordinates, so a common
+two-letter prefix reads index entries only and fetches just the chosen rows;
+exact names come first in each walk. Candidates are ranked by name, coarse
+place, distance and supported portal, returning at most 20 doctors. A ZIP outranks `near` for distance; neither selector is persisted.
 Browser v1–v3 keep exactly `{ ok, directoryVersion, providers }`. Version 4 adds
 `doctors`, preserving v3 provider behavior and source negotiation. Companion
 search adds doctors while preserving every existing provider field. Each doctor

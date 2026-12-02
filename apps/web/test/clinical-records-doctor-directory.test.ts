@@ -19,17 +19,22 @@ afterEach(() => {
 });
 
 describe("doctor directory store", () => {
-  it("reads exact names and the name match in one statement, adding the place-scoped match only for a place", async () => {
+  it("reads bounded ordered windows per name form in one statement, adding place-scoped windows only for a place", async () => {
     const { doctorDirectoryQuery } = await import("../src/lib/clinical-records/doctor-directory");
+    const windows = (text: string) => text.match(/ORDER BY [^)]+ LIMIT 100\)/gu)?.length;
     const plain = doctorDirectoryQuery(filter);
-    expect(plain.text.match(/UNION ALL/gu)).toHaveLength(1);
-    expect(plain.text).toContain("LIMIT 40");
-    expect(plain.values).toEqual(["marin vale", "marin vale%", "vale", ["%marin%", "%vale%"]]);
+    expect(windows(plain.text)).toBe(3);
+    expect(plain.values).toEqual(["marin vale%", "vale", ["%marin%", "%vale%"]]);
+
+    // One word: the first-and-last form is already inside the last-name prefix.
+    const single = doctorDirectoryQuery({ ...filter, name: "vale" });
+    expect(windows(single.text)).toBe(2);
+    expect(single.values).toEqual(["vale%"]);
 
     const scoped = doctorDirectoryQuery({ ...filter, state: "MA", city: "sampleton", box: { minLat: 40, maxLat: 44, minLon: -75, maxLon: -67 } });
-    expect(scoped.text.match(/UNION ALL/gu)).toHaveLength(2);
-    expect(scoped.text).toContain("state = $5 AND normalized_city = $6 AND latitude BETWEEN $7 AND $8 AND longitude BETWEEN $9 AND $10");
-    expect(scoped.values.slice(4)).toEqual(["MA", "sampleton", 40, 44, -75, -67]);
+    expect(windows(scoped.text)).toBe(6);
+    expect(scoped.text.split("AND state = $4 AND normalized_city = $5 AND latitude BETWEEN $6 AND $7 AND longitude BETWEEN $8 AND $9")).toHaveLength(4);
+    expect(scoped.values.slice(3)).toEqual(["MA", "sampleton", 40, 44, -75, -67]);
   });
 
   it("returns no doctors without a configured database", async () => {
@@ -54,7 +59,7 @@ describe("doctor directory store", () => {
 
     pg.query.mockReset().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [{ id: "cms-synthetic" }] }).mockResolvedValueOnce({ rows: [] });
     expect(await readDoctorDirectory(filter)).toEqual([{ id: "cms-synthetic" }]);
-    expect(pg.query.mock.calls.map(([text]) => String(text).split(" ")[0])).toEqual(["BEGIN", "(SELECT", "COMMIT"]);
+    expect(pg.query.mock.calls.map(([text]) => String(text).split(" ")[0])).toEqual(["BEGIN", "SELECT", "COMMIT"]);
     expect(pg.query.mock.calls[0]![0]).toContain("SET LOCAL statement_timeout = '4s'");
     expect(pg.release).toHaveBeenLastCalledWith();
     expect(pg.options).toHaveLength(1);
