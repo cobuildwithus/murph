@@ -1411,7 +1411,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
         const pending = (await readHostedSystemMailboxState(vaultRoot)).pending;
         assert.equal(pending.length, 2);
         assert.deepEqual(pending.find((item) => item.itemId === deviceItem.id), {
-          ...retainedBefore, attemptCount: 2,
+          ...retainedBefore, attemptCount: 2, consecutiveFailureCount: 1,
           lastErrorCode: "HOSTED_SYSTEM_MAILBOX_AMBIGUOUS",
           lastErrorMessage: "Hosted device-sync control-plane sync requires a configured hosted device-sync control-plane port.",
           nextAttemptAt: "2026-04-27T00:01:00.000Z",

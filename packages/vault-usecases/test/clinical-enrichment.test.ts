@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -633,5 +633,46 @@ describe("clinical extraction lookahead", () => {
     expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: { ...cursor!, key: "forged/1.json" }, totalPages: 3, outputs: vitals(1) })).toBe("stale");
     expect(await saveClinicalExtraction({ vaultRoot: input.vaultRoot, unit: { ...cursor!, source: { ...cursor!.source, sha256: "f".repeat(64) } }, totalPages: 3, outputs: vitals(1) })).toBe("stale");
     expect((await plan(input)).map((unit) => unit.page)).toEqual([1, 2, 3]);
+  });
+
+  it("holds whitespace-only proposal text instead of crashing canonical event batch import", async () => {
+    const input = await fixture();
+    await prepare(input, {
+      outputs: {
+        labs: empty,
+        measurements: {
+          status: "complete",
+          records: [
+            { dateBasis: "document", dateEvidence: occurredAt, payload: { ...measurement(), title: "   " } },
+            { dateBasis: "document", dateEvidence: "2020-03-12T16:00:00Z", payload: measurement("2020-03-12T16:00:00.000Z") },
+          ],
+        },
+        history: empty,
+      },
+    });
+    const applied = await applyClinicalEnrichmentProposals(input);
+    expect(applied.counts).toMatchObject({ created: 1, held: 1 });
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({
+      status: "pending",
+      holdReasons: expect.arrayContaining(["Clinical fact lacks required non-empty text."]),
+    });
+    expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(1);
+  });
+
+  it("does not commit an accepted job canonical write when planning throws before import", async () => {
+    const input = await fixture();
+    await prepare(input);
+    // Corrupt vault metadata so planClinicalEnrichmentPage throws before importEventBatch.
+    await writeFile(path.join(input.vaultRoot, "vault.json"), "{invalid");
+    await expect(applyClinicalEnrichmentProposals(input)).rejects.toThrow();
+    const operationsDir = path.join(input.vaultRoot, ".runtime/operations");
+    const files = await readdir(operationsDir).catch(() => []);
+    const acceptOps = [];
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const content = await readFile(path.join(operationsDir, file), "utf8");
+      if (content.includes("clinical_enrichment_accept")) acceptOps.push(file);
+    }
+    expect(acceptOps).toEqual([]);
   });
 });

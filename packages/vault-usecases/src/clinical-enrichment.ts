@@ -944,6 +944,9 @@ async function planClinicalEnrichmentPage(
     }
     const rows = dayReads.get(day)!;
     if (rows.length >= 501) return hold("Clinical date exceeds the bounded canonical overlap lookup.");
+    if (!payload.title.trim() || (payload.kind === "note" && !payload.note.trim())) {
+      return hold("Clinical fact lacks required non-empty text.");
+    }
     const result = overlap(payload, rows);
     if (result === "existing") { existing++; overlapping++; return; }
     if (result === "held") return hold("Clinical fact overlaps canonical data without a unique equivalent identity.");
@@ -991,8 +994,14 @@ export async function applyClinicalEnrichmentProposals(input: { vaultRoot: strin
     const attested = await attestSource(input.vaultRoot, job);
     const identity = enrichmentReceiptIdentity(job, attested);
     const saved = await readClinicalChangeReceipt(input.vaultRoot, identity);
-    if (!saved) await commitAcceptedJob(input.vaultRoot, job.jobId);
+    let acceptedJobCommitted = saved !== null;
+    const ensureAcceptedJobCommitted = async () => {
+      if (acceptedJobCommitted) return;
+      await commitAcceptedJob(input.vaultRoot, job.jobId);
+      acceptedJobCommitted = true;
+    };
     const completeHeld = async (reason: string) => {
+      await ensureAcceptedJobCommitted();
       const receipt = saved ?? (await importEventBatch({
         vaultRoot: input.vaultRoot, apply: true, decisions: [], receiptIdentity: identity,
       })).receipt;
@@ -1004,6 +1013,7 @@ export async function applyClinicalEnrichmentProposals(input: { vaultRoot: strin
     const { accepted, existing, held, verifiedIds } = await planClinicalEnrichmentPage(input.vaultRoot, job, job.prepared, job.source, attested.parent, attested.extractedText);
     let canonical;
     try {
+      await ensureAcceptedJobCommitted();
       canonical = saved ? null : await importEventBatch({
         vaultRoot: input.vaultRoot, apply: true, receiptIdentity: identity, decisions: accepted.map((entry) => entry.decision),
       });

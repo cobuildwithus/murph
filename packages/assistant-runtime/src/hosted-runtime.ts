@@ -3043,6 +3043,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
       nextWakeAt: committedWorkspace?.nextWakeAt ?? null,
       nextWakeReason: committedWorkspace?.nextWakeReason ?? null,
     };
+    // Background system-work completions report a snapshot of the mailbox queue
+    // while sibling items may still be due. Keep that wake separate so draining
+    // or deferring siblings replaces it instead of latching a stale due time.
+    let latestSystemWorkWake: HostedRuntimePendingWake | null = null;
     // Hold a later durable wake while its earlier assistant predecessor is
     // checkpointed and serviced.
     let pendingWakeAfterDueAssistantService: HostedRuntimeHeldDurableWake | null = null;
@@ -3176,10 +3180,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         }
         committedWorkspace = checkpointRequestBuilder.latestWorkspace() ?? committedWorkspace;
         redactedStatus = { ...redactedStatus, ...checkpointRequestBuilder.readRedactedStatus() };
-        pendingWake = selectEarliestHostedRuntimeWake([
-          { at: pendingWake.nextWakeAt, reason: pendingWake.nextWakeReason },
-          { at: completion.nextWakeAt ?? null, reason: completion.nextWakeReason ?? null },
-        ]);
+        latestSystemWorkWake = updateHostedLatestSystemWorkWake(latestSystemWorkWake, completion);
         if (notify && (!systemMailboxProcessingMode || hostedCodexRuntime !== null)) options.runtimeWakeSignal?.notify({ internal: true });
         recheckPlanningWait();
       },
@@ -5414,6 +5415,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         nextWakeAt: workspace.nextWakeAt ?? null,
         nextWakeReason: workspace.nextWakeReason ?? null,
       };
+      latestSystemWorkWake = null;
       invocationLocalProjectedAssistantWakeKey = null;
       redactedStatus = workspace.redactedStatus
         ?? omitHostedCanonicalWriteReceiptLogStatusFields(redactedStatus)
@@ -7474,13 +7476,17 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           }
           checkpointWakeLatencySeed ??= pendingWakeLatencySeed;
         }
+        const effectiveIdlePendingWake = mergeHostedPendingWakeWithSystemWorkWake(
+          pendingWake,
+          latestSystemWorkWake,
+        );
         const idleMaintenancePendingWork =
           runtimeOwnerHandoffRequested
           || pendingDurableCheckpointEffects.length > 0
           || durableCheckpointFollowUpPending
           || invocationStatus === "budget_exhausted"
-          || (pendingWake.nextWakeAt !== null
-            && Date.parse(pendingWake.nextWakeAt) - Date.now()
+          || (effectiveIdlePendingWake.nextWakeAt !== null
+            && Date.parse(effectiveIdlePendingWake.nextWakeAt) - Date.now()
               < HOSTED_IDLE_COMPACT_TIMEOUT_MS);
         let idleMaintenance: HostedIdleMaintenanceOutcome;
         try {
@@ -7708,7 +7714,13 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             );
             checkpointWakeInterruption.signal?.throwIfAborted();
             const quiescentMailboxWake = await resolveHostedIdleBoundarySystemMailboxWake({ vaultRoot: restored.vaultRoot });
-            const idleWake = checkpointInput.idleCheckpointWake;
+            const idleWake = await resolveHostedQuiescentIdleWakeWithSystemWork({
+              assistantExecutionBlocked,
+              clinicalEnrichmentWorkObserved,
+              idleWake: checkpointInput.idleCheckpointWake,
+              latestSystemWorkWake,
+              vaultRoot: restored.vaultRoot,
+            });
             redactedStatus = { ...redactedStatus, ...checkpointRequestBuilder.readRedactedStatus() };
             const checkpointNowMs = Date.now();
             const autonomousWakeWindow = readHostedAutonomousWakeWindow(
@@ -10205,6 +10217,76 @@ async function resolveHostedAssistantCronWakeAfterInitialImport(input: {
     at,
     dueNow,
     reason: at ? HOSTED_ASSISTANT_WAKE_REASON : null,
+  };
+}
+
+function updateHostedLatestSystemWorkWake(
+  current: HostedRuntimePendingWake | null,
+  completion: { alreadyCheckpointed?: true; nextWakeAt?: string | null; nextWakeReason?: string | null },
+): HostedRuntimePendingWake | null {
+  if (completion.alreadyCheckpointed) {
+    return current;
+  }
+  return {
+    nextWakeAt: completion.nextWakeAt ?? null,
+    nextWakeReason: completion.nextWakeReason ?? null,
+  };
+}
+
+function mergeHostedPendingWakeWithSystemWorkWake(
+  pendingWake: HostedRuntimePendingWake,
+  latestSystemWorkWake: HostedRuntimePendingWake | null,
+): HostedRuntimePendingWake {
+  if (!latestSystemWorkWake?.nextWakeAt) {
+    return pendingWake;
+  }
+  return selectEarliestHostedRuntimeWake([
+    {
+      at: pendingWake.nextWakeAt,
+      reason: pendingWake.nextWakeReason,
+      autonomous: pendingWake.autonomous,
+    },
+    {
+      at: latestSystemWorkWake.nextWakeAt,
+      reason: latestSystemWorkWake.nextWakeReason,
+    },
+  ]);
+}
+
+async function resolveHostedQuiescentIdleWakeWithSystemWork(input: {
+  assistantExecutionBlocked: boolean;
+  clinicalEnrichmentWorkObserved: boolean;
+  idleWake: ReturnType<typeof selectHostedIdleCheckpointWake>;
+  latestSystemWorkWake: HostedRuntimePendingWake | null;
+  vaultRoot: string;
+}): Promise<ReturnType<typeof selectHostedIdleCheckpointWake>> {
+  if (input.latestSystemWorkWake === null && !input.clinicalEnrichmentWorkObserved) {
+    return input.idleWake;
+  }
+  const systemWorkWake = await resolveHostedSystemMailboxNextWakeCandidate({
+    assistantExecutionBlocked: input.assistantExecutionBlocked,
+    vaultRoot: input.vaultRoot,
+  });
+  if (
+    !systemWorkWake.at
+    || (systemWorkWake.reason === HOSTED_DEVICE_SYNC_RECONCILE_WAKE_REASON
+      && systemWorkWake.executionClass !== "default_owned")
+  ) {
+    return input.idleWake;
+  }
+  return {
+    ...input.idleWake,
+    ...selectEarliestHostedRuntimeWake([
+      {
+        at: input.idleWake.nextWakeAt,
+        reason: input.idleWake.nextWakeReason,
+        autonomous: input.idleWake.autonomous,
+      },
+      {
+        at: systemWorkWake.at,
+        reason: systemWorkWake.reason,
+      },
+    ]),
   };
 }
 
