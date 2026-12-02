@@ -47,7 +47,7 @@ const DEFAULT_OPTIONS: AssistantRealCodexRunOptions = {
 const REAL_CODEX_E2E_TAG = 'real-codex-live'
 const LIVE_TEST_DISCOVERY_HINT = [
   'List exact names without running a journey:',
-  'MURPH_RUN_REAL_CODEX_E2E=1 pnpm --dir packages/assistant-engine exec vitest list',
+  'MURPH_RUN_REAL_CODEX_E2E=1 pnpm --dir packages/assistant-engine exec vitest list --no-static-parse',
   '--config vitest.config.ts test/assistant-codex-real-e2e.test.ts',
   `--tagsFilter ${REAL_CODEX_E2E_TAG} --json`,
 ].join(' ')
@@ -180,6 +180,7 @@ export function buildAssistantRealCodexListArgs(
     'exec',
     'vitest',
     'list',
+    '--no-static-parse',
     '--config',
     'vitest.config.ts',
     'test/assistant-codex-real-e2e.test.ts',

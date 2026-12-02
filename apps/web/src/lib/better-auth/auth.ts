@@ -1,4 +1,5 @@
 import "server-only";
+import { randomUUID } from "node:crypto";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { bearer, emailOTP, phoneNumber } from "better-auth/plugins";
 import type { PrismaClient } from "@prisma/client";
@@ -51,7 +52,9 @@ export function hostedBetterAuthOptions(input: {
       // Set the secure attribute explicitly so the browser enforces host scope.
       cookiePrefix: "murph-auth", useSecureCookies: false,
       cookies: { session_token: { name: hostedAuthCookieName(process.env.NODE_ENV === "production") } },
-      database: { generateId: input.generateId },
+      // Verification IDs are plaintext primary keys. Keep them independent of
+      // contact identifiers. The unique keyed lookup handles concurrent issuance.
+      database: { generateId: input.generateId ?? (() => randomUUID()) },
       crossSubDomainCookies: { enabled: false },
       defaultCookieAttributes: { secure: new URL(input.baseURL).protocol === "https:", httpOnly: true, sameSite: "lax", path: "/" },
     },

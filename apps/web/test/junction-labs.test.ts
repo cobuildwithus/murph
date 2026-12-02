@@ -37,7 +37,7 @@ describe("Junction labs provider boundary", () => {
       const headers = new Headers(init?.headers);
       expect(headers.get("x-vital-api-key")).toBe(FIXTURE_API_KEY);
       expect(headers.get("x-fern-sdk-name")).toBe("@junction-api/sdk");
-      expect(headers.get("x-fern-sdk-version")).toBe("1.2.0");
+      expect(headers.get("x-fern-sdk-version")).toBe("2.0.0");
       expect(init).toMatchObject({
         cache: "no-store",
         method: "GET",

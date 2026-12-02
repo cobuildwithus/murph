@@ -174,8 +174,10 @@ describe("retired inference secret upload", () => {
     const secretsFilePath = mode === "disabled" ? undefined : input.secretsFilePath;
     await readExpectedWorkerSecrets({ ...input, secretsFilePath, currentVersion: baseline, currentVersionId: baseline.id });
     const outfile = path.join(path.dirname(input.configPath), "upload.multipart");
+    const manifest = createRequire(import.meta.url).resolve("wrangler/package.json");
+    const { bin } = JSON.parse(await readFile(manifest, "utf8"));
     await promisify(execFile)(process.execPath, [
-      createRequire(import.meta.url).resolve("wrangler/bin/wrangler.js"),
+      path.resolve(path.dirname(manifest), bin.wrangler),
       "versions", "upload", "--dry-run", "--config", input.configPath,
       ...(secretsFilePath ? ["--secrets-file", secretsFilePath] : []), "--outfile", outfile,
     ], {
@@ -194,7 +196,7 @@ describe("retired inference secret upload", () => {
       { name: "SOURCE_RECEIPT", type: "plain_text", text: "synthetic-source" },
     ]));
     expect(metadata.bindings.some((binding: { name: string }) => retired.some(entry => entry.name === binding.name))).toBe(false);
-    expect(metadata.containers).toEqual([{ class_name: "RunnerContainer" }]);
+    expect(metadata.containers).toEqual([{ class_name: "RunnerContainer", name: "synthetic-worker-runnercontainer" }]);
     expect(metadata.main_module).toBe("worker.js");
     expect(JSON.parse(await readFile(input.configPath, "utf8"))).toEqual(input.config);
   });
