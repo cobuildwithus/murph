@@ -24,6 +24,7 @@ import type {
   AutomationAssistantTargetOverride,
   AutomationContextReference,
   AutomationContinuityPolicy,
+  AutomationRoute,
   AutomationSchedule,
   AutomationStatus,
   AutomationSupportKind,
@@ -683,6 +684,12 @@ export interface AssistantHostedExecutionContext {
   phoneCalls?: AssistantPhoneCallPort | null
   publicInternetFetch?: typeof fetch | null
   releaseSha?: string | null
+  resolveMemberNotificationRoute?(input?: {
+    signal?: AbortSignal | null
+  }): Promise<AutomationRoute | null>
+  resolveMemberNotificationRoutes?(input?: {
+    signal?: AbortSignal | null
+  }): Promise<readonly AutomationRoute[]>
   resolveScheduledLinqRoute?(input: {
     idempotencyKey?: string
     fromPhoneNumber?: string | null
@@ -905,6 +912,7 @@ export function normalizeAssistantExecutionContext(
       ...(typeof hosted.publicInternetFetch === 'function'
         ? { publicInternetFetch: hosted.publicInternetFetch }
         : {}),
+      ...readHostedMemberNotificationRouteFields(hosted),
       ...(typeof hosted.resolveScheduledLinqRoute === 'function'
         ? { resolveScheduledLinqRoute: hosted.resolveScheduledLinqRoute }
         : {}),
@@ -960,6 +968,28 @@ function normalizeAssistantActionApprovalPort(
   return {
     read: input.read.bind(input),
     request: input.request.bind(input),
+  }
+}
+
+function readHostedMemberNotificationRouteFields(
+  hosted: AssistantHostedExecutionContext,
+): Pick<
+  AssistantHostedExecutionContext,
+  'resolveMemberNotificationRoute' | 'resolveMemberNotificationRoutes'
+> {
+  return {
+    ...(typeof hosted.resolveMemberNotificationRoute === 'function'
+      ? {
+          resolveMemberNotificationRoute:
+            hosted.resolveMemberNotificationRoute,
+        }
+      : {}),
+    ...(typeof hosted.resolveMemberNotificationRoutes === 'function'
+      ? {
+          resolveMemberNotificationRoutes:
+            hosted.resolveMemberNotificationRoutes,
+        }
+      : {}),
   }
 }
 

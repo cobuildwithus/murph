@@ -49,4 +49,53 @@ describe("member notification route bridge", () => {
       await expect(port().resolveMemberNotificationRoute?.()).rejects.toThrow();
     },
   );
+  it("reads directThreadRoute when present and fails retryably on legacy participant-only responses", async () => {
+    const participantRoute = {
+      actorId: "actor-1",
+      channel: "linq",
+      delivery: {
+        kind: "participant",
+        source: { fromPhoneNumber: "+15550100001", kind: "linq" },
+        target: "+15550100002",
+      },
+      identityId: "hid_member",
+      threadId: null,
+      threadIsDirect: true,
+    };
+    mocks.fetch.mockResolvedValueOnce({ directThreadRoute: route, route: participantRoute });
+    await expect(port().resolveMemberDirectThreadNotificationRoute?.()).resolves.toMatchObject(route);
+
+    mocks.fetch.mockResolvedValueOnce({ directThreadRoute: null, route: participantRoute });
+    await expect(port().resolveMemberDirectThreadNotificationRoute?.()).resolves.toBeNull();
+
+    mocks.fetch.mockResolvedValueOnce({ route: participantRoute });
+    await expect(port().resolveMemberDirectThreadNotificationRoute?.()).rejects.toMatchObject({
+      code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+      retryable: true,
+    });
+
+    const linqThreadRoute = {
+      actorId: "actor-1",
+      channel: "linq",
+      delivery: { kind: "thread", target: "linq-direct-chat" },
+      identityId: "hid_member",
+      threadId: "hid_linq_chat",
+      threadIsDirect: true,
+    };
+    mocks.fetch.mockResolvedValueOnce({ route: linqThreadRoute });
+    await expect(port().resolveMemberDirectThreadNotificationRoutes?.()).rejects.toMatchObject({
+      code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+      retryable: true,
+    });
+
+    mocks.fetch.mockResolvedValueOnce({
+      directThreadRoute: linqThreadRoute,
+      directThreadRoutes: [linqThreadRoute, route],
+      route: linqThreadRoute,
+    });
+    await expect(port().resolveMemberDirectThreadNotificationRoutes?.()).resolves.toMatchObject([
+      linqThreadRoute,
+      route,
+    ]);
+  });
 });

@@ -2189,6 +2189,137 @@ describe("runHostedWorkspaceAssistantPhase runtime logs", () => {it("checkpoints
     }
   });
 
+  it("exposes live direct thread member notification routes on executionContext.hosted and filters out non-thread or non-direct routes", async () => {
+    const parentRoot = await mkdtemp(path.join(tmpdir(), "hosted-member-route-recovery-"));
+    const vaultRoot = path.join(parentRoot, "vault");
+    const resolveRoute = vi.fn<NonNullable<
+      HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"]["resolveMemberNotificationRoute"]
+    >>();
+    try {
+      await initializeVault({ createdAt: "2026-09-21T00:00:00.000Z", vaultRoot });
+      const phase = createPhaseInput({ vaultRoot });
+      phase.runtime.platform.effectsPort.resolveMemberNotificationRoute = resolveRoute;
+      await runHostedWorkspaceAssistantPhase(phase);
+      const lane = mocks.runHostedAssistantAutomationLane.mock.calls.at(-1)?.[0];
+      const resolver = lane?.executionContext?.hosted?.resolveMemberNotificationRoute;
+      expect(typeof resolver).toBe("function");
+
+      resolveRoute.mockResolvedValueOnce({
+        actorId: null,
+        channel: "telegram",
+        delivery: { kind: "thread", target: "tg-direct-99" },
+        identityId: null,
+        threadId: "hid_tg_99",
+        threadIsDirect: true,
+      });
+      await expect(resolver?.()).resolves.toEqual({
+        channel: "telegram",
+        deliverySource: null,
+        deliveryTarget: "tg-direct-99",
+        identityId: null,
+        participantId: null,
+        threadId: "hid_tg_99",
+        threadIsDirect: true,
+      });
+
+      resolveRoute.mockResolvedValueOnce({
+        actorId: "actor-1",
+        channel: "linq",
+        delivery: { kind: "thread", target: "linq-pending-chat" },
+        identityId: "hid_linq_member",
+        threadId: "hid_linq_chat",
+        threadIsDirect: true,
+      });
+      await expect(resolver?.()).resolves.toEqual({
+        channel: "linq",
+        deliverySource: null,
+        deliveryTarget: "linq-pending-chat",
+        identityId: "hid_linq_member",
+        participantId: null,
+        threadId: null,
+        threadIsDirect: true,
+      });
+
+      // Participant-only Linq routes from a legacy resolver without directThreadRoute must fail retryably rather than look unavailable.
+      resolveRoute.mockResolvedValueOnce({
+        actorId: "actor-1",
+        channel: "linq",
+        delivery: {
+          kind: "participant",
+          source: { fromPhoneNumber: "+15550102021", kind: "linq" },
+          target: "+15550102020",
+        },
+        identityId: "hid_linq_member",
+        threadId: null,
+        threadIsDirect: true,
+      });
+      await expect(resolver?.()).rejects.toMatchObject({
+        code: "ASSISTANT_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+        retryable: true,
+      });
+
+      resolveRoute.mockResolvedValueOnce({
+        actorId: null,
+        channel: "telegram",
+        delivery: { kind: "thread", target: "tg-group-1" },
+        identityId: null,
+        threadId: "hid_tg_group_1",
+        threadIsDirect: false,
+      });
+      await expect(resolver?.()).resolves.toBeNull();
+
+      resolveRoute.mockResolvedValueOnce(null);
+      await expect(resolver?.()).resolves.toBeNull();
+
+      const resolveDirectRoutes = vi.fn<NonNullable<
+        HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"]["resolveMemberDirectThreadNotificationRoutes"]
+      >>().mockResolvedValueOnce([
+        {
+          actorId: "actor-1",
+          channel: "linq",
+          delivery: { kind: "thread", target: "linq-primary-chat" },
+          identityId: "hid_linq_member",
+          threadId: "hid_linq_chat",
+          threadIsDirect: true,
+        },
+        {
+          actorId: null,
+          channel: "telegram",
+          delivery: { kind: "thread", target: "tg-fallback-99" },
+          identityId: null,
+          threadId: "hid_tg_99",
+          threadIsDirect: true,
+        },
+      ]);
+      const multiPhase = createPhaseInput({ vaultRoot });
+      multiPhase.runtime.platform.effectsPort.resolveMemberDirectThreadNotificationRoutes = resolveDirectRoutes;
+      await runHostedWorkspaceAssistantPhase(multiPhase);
+      const multiLane = mocks.runHostedAssistantAutomationLane.mock.calls.at(-1)?.[0];
+      await expect(multiLane?.executionContext?.hosted?.resolveMemberNotificationRoutes?.()).resolves.toEqual([
+        {
+          channel: "linq",
+          deliverySource: null,
+          deliveryTarget: "linq-primary-chat",
+          identityId: "hid_linq_member",
+          participantId: null,
+          threadId: null,
+          threadIsDirect: true,
+        },
+        {
+          channel: "telegram",
+          deliverySource: null,
+          deliveryTarget: "tg-fallback-99",
+          identityId: null,
+          participantId: null,
+          threadId: "hid_tg_99",
+          threadIsDirect: true,
+        },
+      ]);
+    } finally {
+      await rm(parentRoot, { force: true, recursive: true });
+    }
+  });
+
   it("scopes automation and group mutation authority to each durable accepted input", async () => {
     const parentRoot = await mkdtemp(path.join(tmpdir(), "hosted-automation-tool-"));
     const vaultRoot = path.join(parentRoot, "vault");

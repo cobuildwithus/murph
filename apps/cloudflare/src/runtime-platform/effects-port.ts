@@ -8,6 +8,7 @@ import type {
 import {
   emitHostedExecutionStructuredLog,
   parseHostedOperatorTaskControlResponse,
+  type HostedExecutionAssistantNotificationRoute,
 } from "@murphai/hosted-execution";
 import {
   parseHostedExternalThreadRouteAuthorityResponse,
@@ -338,27 +339,42 @@ export function createCloudflareEffectsPort(input: {
             }
             return deliveryTarget;
           },
-          async resolveMemberNotificationRoute(context) {
-            const description = "Hosted member notification route";
-            const payload = await fetchHostedWebControlPlaneJson({
-              body: {},
+          async resolveMemberDirectThreadNotificationRoute(context) {
+            const payload = await fetchHostedMemberNotificationRoutePayload({
               boundUserId: input.boundUserId,
-              description,
               fetchImpl: input.fetchImpl,
-              headers: await requireHostedEffectsRuntimeWriteFenceHeaders({
-                description,
-                workspaceCheckpointBridge: input.workspaceCheckpointBridge ?? null,
-              }),
-              route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.memberNotificationRoute,
               signal: context?.signal ?? null,
               timeoutMs: input.timeoutMs,
-              transport: webControlTransport,
+              webControlTransport,
+              workspaceCheckpointBridge: input.workspaceCheckpointBridge ?? null,
             });
-            if (!payload || typeof payload !== "object" || !("route" in payload)) {
-              throw new TypeError("Hosted member notification route response is invalid.");
-            }
+            return parseHostedMemberDirectThreadNotificationRoutesPayload(payload)[0] ?? null;
+          },
+          async resolveMemberDirectThreadNotificationRoutes(context) {
+            const payload = await fetchHostedMemberNotificationRoutePayload({
+              boundUserId: input.boundUserId,
+              fetchImpl: input.fetchImpl,
+              signal: context?.signal ?? null,
+              timeoutMs: input.timeoutMs,
+              webControlTransport,
+              workspaceCheckpointBridge: input.workspaceCheckpointBridge ?? null,
+            });
+            return parseHostedMemberDirectThreadNotificationRoutesPayload(payload);
+          },
+          async resolveMemberNotificationRoute(context) {
+            const payload = await fetchHostedMemberNotificationRoutePayload({
+              boundUserId: input.boundUserId,
+              fetchImpl: input.fetchImpl,
+              signal: context?.signal ?? null,
+              timeoutMs: input.timeoutMs,
+              webControlTransport,
+              workspaceCheckpointBridge: input.workspaceCheckpointBridge ?? null,
+            });
             return payload.route === null ? null
-              : parseHostedExecutionAssistantNotificationRoute(payload.route, description);
+              : parseHostedExecutionAssistantNotificationRoute(
+                  payload.route,
+                  "Hosted member notification route",
+                );
           },
           async assertLinqRecentInboundEngagement(request, context) {
             const payload = await fetchHostedWebControlPlaneJson({
@@ -596,6 +612,60 @@ function readHostedEmailDeliveryCount(value: unknown, field: string): number {
     throw new TypeError(`Hosted email send delivery ${field} must be a non-negative integer.`);
   }
   return value;
+}
+
+async function fetchHostedMemberNotificationRoutePayload(input: {
+  boundUserId: string;
+  fetchImpl: typeof fetch;
+  signal: AbortSignal | null;
+  timeoutMs: number;
+  webControlTransport: HostedWebControlTransport;
+  workspaceCheckpointBridge: HostedWorkspaceCheckpointBridgeAuthority | null;
+}): Promise<Record<string, unknown>> {
+  const description = "Hosted member notification route";
+  const payload = await fetchHostedWebControlPlaneJson({
+    body: {},
+    boundUserId: input.boundUserId,
+    description,
+    fetchImpl: input.fetchImpl,
+    headers: await requireHostedEffectsRuntimeWriteFenceHeaders({
+      description,
+      workspaceCheckpointBridge: input.workspaceCheckpointBridge,
+    }),
+    route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.memberNotificationRoute,
+    signal: input.signal,
+    timeoutMs: input.timeoutMs,
+    transport: input.webControlTransport,
+  });
+  if (!payload || typeof payload !== "object" || !("route" in payload)) {
+    throw new TypeError("Hosted member notification route response is invalid.");
+  }
+  return payload as Record<string, unknown>;
+}
+
+function parseHostedMemberDirectThreadNotificationRoutesPayload(
+  payload: Record<string, unknown>,
+): HostedExecutionAssistantNotificationRoute[] {
+  const description = "Hosted member notification route";
+  if ("directThreadRoutes" in payload) {
+    if (!Array.isArray(payload.directThreadRoutes)) {
+      throw new TypeError("Hosted member notification directThreadRoutes response is invalid.");
+    }
+    return payload.directThreadRoutes.map((entry) =>
+      parseHostedExecutionAssistantNotificationRoute(entry, description),
+    );
+  }
+  const rawRoute = "directThreadRoute" in payload ? payload.directThreadRoute : payload.route;
+  const route = rawRoute === null
+    ? null
+    : parseHostedExecutionAssistantNotificationRoute(rawRoute, description);
+  if (route?.channel === "linq") {
+    throw Object.assign(
+      new Error("Hosted member direct thread route projection is unavailable."),
+      { code: "HOSTED_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE", retryable: true },
+    );
+  }
+  return route ? [route] : [];
 }
 
 async function requireHostedEffectsRuntimeWriteFenceHeaders(input: {
