@@ -67,6 +67,10 @@ vi.mock("@/src/lib/hosted-execution/runtime-owner", () => ({
   lockHostedRuntimeOwnerRowTx: mocks.lockHostedRuntimeOwnerRowTx,
   retireHostedRuntimeTx: mocks.retireHostedRuntimeTx,
 }));
+vi.mock("@/src/lib/hosted-execution/runtime-owner-tx", () => ({
+  lockHostedRuntimeOwnerRowTx: mocks.lockHostedRuntimeOwnerRowTx,
+  retireHostedRuntimeTx: mocks.retireHostedRuntimeTx,
+}));
 vi.mock("@/src/lib/hosted-execution/cloudflare-callback-auth", () => ({
   requireHostedCloudflareCallbackRequest: mocks.requireHostedCloudflareCallbackRequest,
 }));

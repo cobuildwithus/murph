@@ -1,6 +1,6 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
-import { lockHostedRuntimeOwnerRowTx, retireHostedRuntimeTx } from "../hosted-execution/runtime-owner";
+import { lockHostedRuntimeOwnerRowTx, retireHostedRuntimeTx } from "../hosted-execution/runtime-owner-tx";
 
 // Caller holds the member lock. Retire an attempt that has received this generation's
 // plaintext before it can publish another checkpoint. Queued wakes become inert.

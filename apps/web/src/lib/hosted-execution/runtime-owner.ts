@@ -2,35 +2,35 @@ import { HOSTED_RUNTIME_REPLICA_POST_STOP_DRAIN_MS } from "@murphai/hosted-execu
 import { HOSTED_RUNTIME_START_BUDGET_BURST, HOSTED_RUNTIME_START_BUDGET_INTERVAL_MS } from "@murphai/hosted-execution/runtime-owner";
 import { randomUUID } from "node:crypto";
 
-import { Prisma, type HostedRuntimeOwner as StoredHostedRuntimeOwner, type PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import type { HostedWorkspaceInvocationProcessingMode } from "@murphai/hosted-execution/runtime-control";
 
 import { activeHostedMemberAccessWithParticipantsWhere, hostedRuntimeMemberEligibleWhere, readGameChatAllowanceBeneficiary } from "../hosted-onboarding/member-access";
 import { markDormantRuntimeAfterStop } from "./runtime-dormancy";
+import {
+  COLD_RETIREMENT,
+  WARM_RETIREMENT,
+  identityWhere,
+  lockHostedRuntimeOwnerRowTx,
+  retireHostedRuntimeTx,
+  runtimeOwnerColumns,
+  type HostedRuntimeIdentity,
+  type HostedRuntimeOwner,
+} from "./runtime-owner-tx";
 import { isGameEnabled } from "../game/access";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
 
-export type HostedRuntimeOwner = StoredHostedRuntimeOwner;
-
-export interface HostedRuntimeIdentity {
-  userId: string;
-  attemptId: string;
-  generation: string;
-}
+export {
+  lockHostedRuntimeOwnerRowTx,
+  retireHostedRuntimeTx,
+  type HostedRuntimeIdentity,
+  type HostedRuntimeOwner,
+};
 
 type OwnerTransaction = Prisma.TransactionClient;
 const OWNER_TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 5_000 };
 
-/** Retirement disposition for one exact attempt and generation. Retiring is warm
- * with completedAt and cold without it; read phase first because idle rows keep
- * a historical completedAt. Warm may become cold, which clears completedAt so a
- * delayed warm release loses. Cold never becomes warm: its stop may still be in
- * flight and would interrupt a successor reusing the slot. Warm cannot veto
- * destruction: a completed child with a lost outer response still needs a stop
- * to clear its native fence. */
-const COLD_RETIREMENT = { phase: "retiring", completedAt: null, platformAiUsageAllowed: false } as const;
-const WARM_RETIREMENT = { phase: "retiring", completedAt: { not: null } } as const;
 const IDLE_OWNER = {
   phase: "idle", appleClinicalEnrollmentId: null, attemptId: null, processingMode: null, workspaceVersion: null,
   providerEgressTokenHash: null, platformAiUsageAllowed: false,
@@ -269,25 +269,6 @@ export async function retireHostedRuntime(input: {
   return input.prisma.$transaction(tx => retireHostedRuntimeTx(tx, input), OWNER_TRANSACTION_OPTIONS);
 }
 
-export async function retireHostedRuntimeTx(
-  tx: Prisma.TransactionClient,
-  input: { identity: HostedRuntimeIdentity; completed?: boolean },
-): Promise<boolean> {
-  const exact = identityWhere(input.identity);
-  if (!input.completed) {
-    const retired = await tx.hostedRuntimeOwner.updateMany({
-      where: { ...exact, phase: { in: ["starting", "active", "retiring"] } }, data: COLD_RETIREMENT,
-    });
-    return retired.count === 1;
-  }
-  const entered = await tx.hostedRuntimeOwner.updateMany({
-    where: { ...exact, phase: { in: ["starting", "active"] } },
-    data: { phase: "retiring", completedAt: new Date(), platformAiUsageAllowed: false },
-  });
-  return entered.count === 1
-    || await tx.hostedRuntimeOwner.count({ where: { ...exact, ...WARM_RETIREMENT } }) === 1;
-}
-
 /** Early completion, with a null target, leaves the attempt warm. A settled report
  * also releases it in this transaction; a wrong target changes nothing. */
 export async function completeHostedRuntime(input: {
@@ -402,27 +383,6 @@ async function readRuntimeAdmissionTx(
   return allowanceBeneficiaryMemberId === null ? null : { allowanceBeneficiaryMemberId };
 }
 
-const runtimeOwnerColumns = Prisma.sql`
-  owner.user_id AS "userId", owner.generation, owner.attempt_id AS "attemptId", owner.phase,
-  owner.processing_mode AS "processingMode", owner.allocation_id AS "allocationId",
-  owner.apple_clinical_enrollment_id AS "appleClinicalEnrollmentId",
-  owner.runner_container_name AS "runnerContainerName", owner.workspace_version AS "workspaceVersion",
-  owner.provider_egress_token_hash AS "providerEgressTokenHash",
-  owner.platform_ai_usage_allowed AS "platformAiUsageAllowed", owner.started_at AS "startedAt",
-  owner.allowance_beneficiary_member_id AS "allowanceBeneficiaryMemberId",
-  owner.start_debt_until AS "startDebtUntil",
-  owner.accepted_at AS "acceptedAt", owner.completed_at AS "completedAt",
-  owner.failure_count AS "failureCount", owner.last_error_code AS "lastErrorCode", owner.updated_at AS "updatedAt"
-`;
-
-export async function lockHostedRuntimeOwnerRowTx(tx: OwnerTransaction, userId: string): Promise<HostedRuntimeOwner | null> {
-  const owners = await tx.$queryRaw<HostedRuntimeOwner[]>`
-    SELECT ${runtimeOwnerColumns}
-    FROM hosted_runtime_owner AS owner WHERE owner.user_id = ${userId} FOR UPDATE
-  `;
-  return owners[0] ?? null;
-}
-
 /** External effects cannot hold a database lock through provider I/O. Read their
  * authority in one statement snapshot; canonical publications still lock it. */
 async function readRuntimeEffectOwner(prisma: PrismaClient, userId: string) {
@@ -445,10 +405,6 @@ export async function authorizeHostedRuntimeEffect(input: {
   return { cutover: "postgres", owner: owner && (input.runnerContainerName === null
     || owner.runnerContainerName === input.runnerContainerName)
     && (!input.managedAi || owner.platformAiUsageAllowed) ? owner : null };
-}
-
-function identityWhere(identity: HostedRuntimeIdentity) {
-  return { userId: identity.userId, attemptId: identity.attemptId, generation: BigInt(identity.generation) };
 }
 
 function staleRuntimeError() {
