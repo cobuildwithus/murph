@@ -355,6 +355,8 @@ export function buildHostedWebNextConfig(
       "/api/ops/app-review-game": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,
       "/api/game/v1/home": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,
       "/imessage/card/v1/[payload]": OG_SHARE_ASSET_TRACE_INCLUDES,
+      "/api/game/v1/health/posts/*/cards/*/picture": OG_SHARE_ASSET_TRACE_INCLUDES,
+      "/api/game/v1/health/wins/*/picture": OG_SHARE_ASSET_TRACE_INCLUDES,
     },
     outputFileTracingRoot: path.resolve(appDir, "../.."),
     // Temporal clients use process-bound transport state. Keep one physical

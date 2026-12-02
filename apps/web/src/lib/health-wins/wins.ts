@@ -7,7 +7,7 @@ import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import type { ClientUnits } from "../companion/client-info";
 import { assertGameMemberAuthCurrentForRead, assertGameMemberAuthCurrentTx } from "../game/http/auth";
-import { gameHttpError } from "../game/http/errors";
+import { gameHttpError, gameNotFound } from "../game/http/errors";
 import { createHostedOpaqueIdentifier } from "../hosted-onboarding/contact-privacy";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { getPrisma } from "../prisma";
@@ -206,10 +206,11 @@ export async function readHealthWins(auth: HostedNativeMemberAuth, options: WinR
   return present(auth, published, options);
 }
 
-async function openSelectedSet(auth: HostedNativeMemberAuth, expectedRevision: string) {
+async function openSelectedSet(auth: HostedNativeMemberAuth, expectedRevision: string | undefined, signal?: AbortSignal) {
   const { row } = await readCurrent(auth);
-  if (!row || row.revision !== expectedRevision) throw staleSet();
-  const candidates = await openSet(row);
+  if (!row) throw expectedRevision === undefined ? gameNotFound() : staleSet();
+  if (expectedRevision !== undefined && row.revision !== expectedRevision) throw staleSet();
+  const candidates = await openSet(row, signal);
   // Re-evaluate both content authority and set identity after decrypting. Post writes
   // repeat the revision check under the shared publication lock in their own transaction.
   await getPrisma().$transaction(async tx => {
@@ -217,6 +218,11 @@ async function openSelectedSet(auth: HostedNativeMemberAuth, expectedRevision: s
     await assertHealthSetCurrent(tx, auth.member.id, row.day, row.revision, "preview");
   });
   return { day: row.day, candidates };
+}
+
+export async function readCurrentCandidateSpec(auth: HostedNativeMemberAuth, candidateId: string, signal: AbortSignal) {
+  const { candidates } = await openSelectedSet(auth, undefined, signal);
+  return findCandidate(candidates, candidateId, gameNotFound).display.variants[0].spec;
 }
 
 export async function resolveHealthCards(auth: HostedNativeMemberAuth, setRevision: string, selections: readonly HealthCardSelection[]) {
