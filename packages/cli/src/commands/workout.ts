@@ -12,8 +12,8 @@ import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import {
   inputFileOptionSchema,
   normalizeInputFileOption,
-  normalizeRepeatableFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/json-input'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   deleteResultSchema,

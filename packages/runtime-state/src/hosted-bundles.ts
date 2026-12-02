@@ -34,6 +34,11 @@ const HOSTED_CODEX_DURABLE_MEMORY_READ_ARTIFACT_RELATIVE_PATHS = new Set([
 const HOSTED_WORKSPACE_SNAPSHOT_DIAGNOSTIC_LIST_LIMIT = 16;
 const HOSTED_CODEX_ROLLOUT_SCAN_MAX_FILES = 5_000;
 
+export interface HostedCodexSessionResumeRequirement {
+  codexRolloutRelativePath: string | null;
+  providerSessionId: string;
+}
+
 export interface HostedCodexHomeSnapshotDiagnostics {
   codexResumeArchivedUnsupportedCount: number;
   codexResumeInvalidPathCount: number;
@@ -165,8 +170,11 @@ export async function pruneHostedCodexHomeToSessionReferencedRollouts(input: {
   assistantStateRoot: string;
   nativeMemoryRetention?: "none" | "read-artifacts";
   operatorHomeRoot: string;
+  sessionResumeRequirements?: readonly HostedCodexSessionResumeRequirement[];
 }): Promise<void> {
-  const requirements = await readAssistantSessionProviderResumeRequirements(input.assistantStateRoot);
+  const requirements = input.sessionResumeRequirements
+    ? dedupeAssistantSessionProviderResumeRequirements([...input.sessionResumeRequirements])
+    : await readAssistantSessionProviderResumeRequirements(input.assistantStateRoot);
   const retainedRelativePaths = new Set<string>(
     input.nativeMemoryRetention === "read-artifacts"
       ? HOSTED_CODEX_DURABLE_MEMORY_READ_ARTIFACT_RELATIVE_PATHS
@@ -685,20 +693,9 @@ function fingerprintHostedWorkspaceSnapshotRelativePath(input: {
   return `h1_${hash.slice(0, 24)}`;
 }
 
-function readAssistantSessionProviderResumeRequirementsFromText(text: string): Array<{
-  codexRolloutRelativePath: string | null;
-  providerSessionId: string | null;
-}> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return [{
-      codexRolloutRelativePath: null,
-      providerSessionId: null,
-    }];
-  }
-
+export function readHostedCodexSessionResumeRequirementsFromRecord(
+  parsed: unknown,
+): HostedCodexSessionResumeRequirement[] {
   const resumeState =
     recordProperty(parsed, "codexResume") ?? recordProperty(parsed, "resumeState");
   const providerSessionId =
@@ -730,6 +727,23 @@ function readAssistantSessionProviderResumeRequirementsFromText(text: string): A
       ?? recordStringProperty(resumeState, "codexRolloutRelativePath"),
     providerSessionId,
   }];
+}
+
+function readAssistantSessionProviderResumeRequirementsFromText(text: string): Array<{
+  codexRolloutRelativePath: string | null;
+  providerSessionId: string | null;
+}> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [{
+      codexRolloutRelativePath: null,
+      providerSessionId: null,
+    }];
+  }
+
+  return readHostedCodexSessionResumeRequirementsFromRecord(parsed);
 }
 
 function recordProperty(value: unknown, propertyName: string): unknown {
@@ -1066,9 +1080,11 @@ async function pruneHostedCodexHomeRoot(input: {
     return;
   }
 
+  const retainedParentDirectories = buildStrictAncestorPathSet(input.retainedRelativePaths);
   const keptAny = await pruneHostedCodexHomeDirectory({
     directoryPath: codexHomeRoot,
     relativePath: "",
+    retainedParentDirectories,
     retainedRelativePaths: input.retainedRelativePaths,
   });
   if (!keptAny) {
@@ -1076,9 +1092,29 @@ async function pruneHostedCodexHomeRoot(input: {
   }
 }
 
+function buildStrictAncestorPathSet(relativePaths: ReadonlySet<string>): Set<string> {
+  const ancestors = new Set<string>();
+  for (const relativePath of relativePaths) {
+    let cursor = relativePath;
+    while (true) {
+      const separatorIndex = cursor.lastIndexOf(path.posix.sep);
+      if (separatorIndex <= 0) {
+        break;
+      }
+      cursor = cursor.slice(0, separatorIndex);
+      if (ancestors.has(cursor)) {
+        break;
+      }
+      ancestors.add(cursor);
+    }
+  }
+  return ancestors;
+}
+
 async function pruneHostedCodexHomeDirectory(input: {
   directoryPath: string;
   relativePath: string;
+  retainedParentDirectories: ReadonlySet<string>;
   retainedRelativePaths: ReadonlySet<string>;
 }): Promise<boolean> {
   let entries;
@@ -1097,15 +1133,11 @@ async function pruneHostedCodexHomeDirectory(input: {
     const entryRelativePath = input.relativePath
       ? `${input.relativePath}${path.posix.sep}${entry.name}`
       : entry.name;
-    if (
-      entry.isDirectory()
-      && [...input.retainedRelativePaths].some((retainedPath) =>
-        isStrictAncestorPath(entryRelativePath, retainedPath)
-      )
-    ) {
+    if (entry.isDirectory() && input.retainedParentDirectories.has(entryRelativePath)) {
       if (await pruneHostedCodexHomeDirectory({
         directoryPath: entryPath,
         relativePath: entryRelativePath,
+        retainedParentDirectories: input.retainedParentDirectories,
         retainedRelativePaths: input.retainedRelativePaths,
       })) {
         keptAny = true;

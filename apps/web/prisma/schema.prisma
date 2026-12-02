@@ -279,6 +279,73 @@ model DeviceBrowserAssertionNonce {
   @@map("device_browser_assertion_nonce")
 }
 
+// Rebuildable public CMS projection, one clinician/practice/address per row.
+model ClinicalDoctorDirectory {
+  id                 String   @id
+  npi                String
+  normalizedName     String   @map("normalized_name")
+  normalizedLastName String   @map("normalized_last_name")
+  displayName        String   @map("display_name")
+  credentials        String?
+  primarySpecialty   String?  @map("primary_specialty")
+  practiceName       String?  @map("practice_name")
+  street             String[]
+  city               String?
+  normalizedCity     String   @map("normalized_city")
+  state              String?
+  postalCode         String?  @map("postal_code")
+  latitude           Float?
+  longitude          Float?
+  portalCandidates   Json     @map("portal_candidates")
+  sourceVersion      String   @map("source_version")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  @@index([npi])
+  @@index([normalizedName])
+  @@index([normalizedLastName, state, normalizedCity], map: "clinical_doctor_name_state_city_idx")
+  @@index([normalizedLastName, postalCode], map: "clinical_doctor_name_zip_idx")
+  @@index([normalizedName(ops: raw("text_pattern_ops"))], map: "clinical_doctor_name_prefix_idx")
+  @@index([normalizedLastName(ops: raw("text_pattern_ops"))], map: "clinical_doctor_last_name_prefix_idx")
+  @@index([sourceVersion])
+  @@map("clinical_doctor_directory")
+}
+
+// Public discovery facts only; no member identity, query text, or location cell.
+model ClinicalDoctorLookupCache {
+  queryHash String   @id @map("query_hash")
+  status    String
+  result    Json
+  expiresAt DateTime @map("expires_at")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([expiresAt])
+  @@map("clinical_doctor_lookup_cache")
+}
+
+model ClinicalDoctorOfficeRequest {
+  id                String       @id
+  memberId          String       @map("member_id")
+  officeKey         String       @map("office_key")
+  doctorDisplayName String       @map("doctor_display_name")
+  npi               String?
+  practiceName      String?      @map("practice_name")
+  city              String?
+  state             String?
+  postalCode        String?      @map("postal_code")
+  websiteUrl        String?      @map("website_url")
+  matchSource       String       @map("match_source")
+  alertSentAt       DateTime?    @map("alert_sent_at")
+  createdAt         DateTime     @default(now()) @map("created_at")
+  member            HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, officeKey])
+  @@index([createdAt])
+  @@index([memberId, createdAt])
+  @@map("clinical_doctor_office_request")
+}
+
 model ClinicalRecordConnectIntent {
   claimHash                String       @id @map("claim_hash")
   memberId                 String       @map("member_id")
@@ -729,6 +796,7 @@ model HostedMember {
   connectedAppsSession           HostedConnectedAppsSession?
   connectedAppConnectIntents     HostedConnectedAppConnectIntent[]
   clinicalRecordConnectIntents       ClinicalRecordConnectIntent[]
+  clinicalDoctorOfficeRequests       ClinicalDoctorOfficeRequest[]
   clinicalRecordOauthSessions        ClinicalRecordOauthSession[]
   clinicalRecordConnections          ClinicalRecordConnection[]
   clinicalRecordRetrievalRuns        ClinicalRecordRetrievalRun[]

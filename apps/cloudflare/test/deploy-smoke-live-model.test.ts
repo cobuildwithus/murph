@@ -2,20 +2,27 @@ import { HOSTED_ASSISTANT_PRODUCT_MODELS } from "@murphai/hosted-execution/assis
 import { describe, expect, it } from "vitest";
 
 import {
+  DEPLOY_LIVE_MODEL_ADMISSION_PROBES,
   DEPLOY_MODEL_ADMISSION_PROBES,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
+  deployAdmissionProbes,
   readDeployLiveModelTurnSmokeCodexOutputText,
   readDeployLiveModelTurnSmokeRequest,
 } from "../src/deploy-smoke-live-model.ts";
 
 describe("deploy live model turn smoke", () => {
-  it("exercises each foreground model and both scheduled Flex targets", () => {
+  it("exercises each foreground model and both scheduled Flex targets locally, and skips Flex for live admission", () => {
     for (const model of HOSTED_ASSISTANT_PRODUCT_MODELS) {
       expect(DEPLOY_MODEL_ADMISSION_PROBES.filter(probe => probe.model === model && probe.serviceTier !== "flex").map(probe => probe.serviceTier))
         .toEqual(["default", "priority"]);
     }
     expect(DEPLOY_MODEL_ADMISSION_PROBES.filter(probe => probe.serviceTier === "flex").map(probe => probe.model).sort())
       .toEqual(["gpt-6.1-sol", "gpt-6.1-terra"]);
+    expect(DEPLOY_LIVE_MODEL_ADMISSION_PROBES.map(probe => probe.serviceTier)).not.toContain("flex");
+    expect(deployAdmissionProbes(false)).toEqual(DEPLOY_LIVE_MODEL_ADMISSION_PROBES);
+    expect(deployAdmissionProbes(true)).toEqual([
+      { model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" },
+    ]);
   });
 
   it("uses Luna for the bounded live deploy smoke", () => {

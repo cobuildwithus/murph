@@ -76,6 +76,33 @@ export function approvedSnapshot(tools: StoredTool[], server: string): ToolDefin
   return tools.filter((tool) => currentState(tool) === "on").map((tool) => servedDefinition(tool.definition, server))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
+
+export const EMPTY_APPROVED_CATALOG_DIGEST = digest([]);
+
+export const HOSTED_CUSTOM_CONNECTION_MANIFEST_WHERE = {
+  catalog: { not: EMPTY_APPROVED_CATALOG_DIGEST },
+  status: "on",
+} as const;
+
+export const HOSTED_CUSTOM_CONNECTION_MANIFEST_ROW_SELECT = {
+  catalog: true,
+  generation: true,
+  id: true,
+  slug: true,
+} as const;
+
+export function projectConnectionManifestRows(
+  rows: ReadonlyArray<{
+    catalog: string;
+    generation: number;
+    id: string;
+    slug: string;
+  }>,
+) {
+  return rows
+    .filter((row) => row.catalog !== EMPTY_APPROVED_CATALOG_DIGEST)
+    .map(({ id, slug, generation, catalog }) => ({ id, slug, generation, catalog }));
+}
 export function reconcileTools(previous: StoredTool[], definitions: unknown[]): StoredTool[] {
   if (definitions.length > 100) throw new ConnectionError("limit");
   const names = new Set<string>();

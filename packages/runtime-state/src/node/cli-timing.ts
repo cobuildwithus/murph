@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createSocket, type Socket } from "node:dgram";
+import { writeSync } from "node:fs";
 import { types } from "node:util";
 import {
   CLI_TIMING_CPU_PHASES, CLI_TIMING_ENDPOINT_ENV, addCliPhaseSample, cliTimingCommand, CLI_TIMING_MAX_REPORT_BYTES, CLI_TIMING_MAX_SPANS,
-  emptyCliTiming, incrementCliTimingDrop, mergeCliTiming, normalizeCliTiming,
+  emptyCliTiming, incrementCliTimingDrop, isCliTimingProducerPhase, mergeCliTiming, normalizeCliTiming,
   cliTimingFailureCode, cliTimingFailureStage, cliTimingRejectionFailure, cliTimingValidationFailure, cliTimingSourceCauseFailure,
   readCliTimingOwnData, type CliFailureTiming,
-  type CliPhaseTiming, type CliTiming, type CliTimingOutcome, type CliTimingPhase,
+  type CliPhaseTiming, type CliTiming, type CliTimingOutcome, type CliTimingProducerPhase,
 } from "../cli-timing.ts";
 
 export { CLI_TIMING_ENDPOINT_ENV } from "../cli-timing.ts";
@@ -45,10 +46,10 @@ function readProcessCpu(previous?: NodeJS.CpuUsage): NodeJS.CpuUsage | undefined
 /** Inclusive spans, summed per fixed name. Overlapping/nested spans are NOT additive.
  * No samples from another invocation, completed scope, or unawaited late work escape.
  */
-export function startCliPhase(phase: CliTimingPhase): () => void {
+export function startCliPhase(phase: CliTimingProducerPhase): () => void {
   const invocation = invocations.getStore();
   if (!invocation || invocation.closed || invocation.collection.closed) return noop;
-  if (invocation.spans >= CLI_TIMING_MAX_SPANS) {
+  if (!isCliTimingProducerPhase(phase) || invocation.spans >= CLI_TIMING_MAX_SPANS) {
     invocation.collection.report.droppedSpans = incrementCliTimingDrop(invocation.collection.report.droppedSpans);
     return noop;
   }
@@ -73,10 +74,10 @@ export function startCliPhase(phase: CliTimingPhase): () => void {
 /** Publish one accumulated wall sample for work already awaited in this scope.
  * The caller owns its fixed operation boundary; no work count or CPU is inferred.
  */
-export function recordCliPhase(phase: CliTimingPhase, durationUs: number): void {
+export function recordCliPhase(phase: CliTimingProducerPhase, durationUs: number): void {
   const invocation = invocations.getStore();
   if (!invocation || invocation.closed || invocation.collection.closed) return;
-  if (invocation.spans >= CLI_TIMING_MAX_SPANS) {
+  if (!isCliTimingProducerPhase(phase) || invocation.spans >= CLI_TIMING_MAX_SPANS) {
     invocation.collection.report.droppedSpans = incrementCliTimingDrop(invocation.collection.report.droppedSpans);
     return;
   }
@@ -86,13 +87,13 @@ export function recordCliPhase(phase: CliTimingPhase, durationUs: number): void 
   }
 }
 
-export async function timeCliPhase<T>(phase: CliTimingPhase, run: () => Promise<T>): Promise<T> {
+export async function timeCliPhase<T>(phase: CliTimingProducerPhase, run: () => Promise<T>): Promise<T> {
   const end = startCliPhase(phase);
   try { return await run(); } finally { end(); }
 }
 
 /** Time synchronous query work without inserting an asynchronous boundary. */
-export function timeCliPhaseSync<T>(phase: CliTimingPhase, run: () => T): T {
+export function timeCliPhaseSync<T>(phase: CliTimingProducerPhase, run: () => T): T {
   const end = startCliPhase(phase);
   try { return run(); } finally { end(); }
 }
@@ -243,12 +244,62 @@ function finishInvocation(invocation: Invocation): void {
   }] });
 }
 
+function localSummary({ command, outcome, phases }: Pick<Invocation, "command" | "outcome" | "phases">) {
+  const total = phases.find(entry => entry.phase === "total")!;
+  return { command, outcome, totalMs: total.sumUs / 1_000,
+    phases: Object.fromEntries(phases.filter(entry => entry !== total)
+      .map(({ phase, sumUs, count }) => [phase, { ms: sumUs / 1_000, count }] as const)) };
+}
+
+function formatLocalSummary(summary: ReturnType<typeof localSummary>): string {
+  const phases = Object.entries(summary.phases).map(([phase, { ms, count }]) =>
+    `${phase}=${ms}ms(${count})`);
+  return [summary.command, summary.outcome, `total=${summary.totalMs}ms`, ...phases].join(" ");
+}
+
+function writeStderrLine(line: string): void {
+  const buffer = Buffer.from(`${line}\n`, "utf8");
+  let offset = 0;
+  let retries = 0;
+  while (offset < buffer.length) {
+    try {
+      const written = writeSync(2, buffer, offset, buffer.length - offset);
+      if (written <= 0) return;
+      offset += written;
+      retries = 0;
+    } catch (error) {
+      if (ownData(error, "code") === "EAGAIN" && retries < 8) {
+        retries += 1;
+        continue;
+      }
+      return;
+    }
+  }
+}
+
+function createCliTimingSender(): Collection["publish"] | null {
+  const send = createUdpSender();
+  const stderr = process.env.MURPH_CLI_TIMING_STDERR;
+  if (stderr !== "1" && stderr !== "json") return send;
+  return report => {
+    send?.(report);
+    const invocation = invocations.getStore()!;
+    const summary = localSummary(invocation);
+    const children = invocation.command === "batch" ? report.commands.map(localSummary) : undefined;
+    // A terminating Incur exit can follow immediately. Write the one local
+    // line synchronously, projecting only command, outcome and wall timings.
+    const line = stderr === "json" ? JSON.stringify({ ...summary, children })
+      : [summary, ...(children ?? [])].map(formatLocalSummary).join(" | ");
+    writeStderrLine(line);
+  };
+}
+
 /** One loopback datagram per subprocess; no await, filesystem, result-channel
  * output, retry or keepalive. Fixed synchronous lookup lets native bind/send
  * reach the kernel even immediately before process.exit. Delivery is still
  * best-effort (including native send-buffer pressure); exits never wait on it.
  */
-function createCliTimingSender(): ((report: CliTiming) => void) | null {
+function createUdpSender(): ((report: CliTiming) => void) | null {
   const endpoint = process.env[CLI_TIMING_ENDPOINT_ENV];
   const match = endpoint?.match(/^(\d{1,5}):([a-f0-9]{32})$/u);
   if (!match || Number(match[1]) < 49_152 || Number(match[1]) > 65_535) return null;

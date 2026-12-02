@@ -1,3 +1,4 @@
+import { timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 import { mealDate, selectMealNutritionRecords } from "./meal-selection.ts";
 import { resolveMealNutritionGoals, type MealNutritionGoalContext } from "./meal-nutrition-goals.ts";
 import {
@@ -370,8 +371,10 @@ export async function readMealNutritionTotals(
     throw new Error("Goal resolution requires identical explicit from and to dates.");
   }
   const [readModel, goals] = await Promise.all([
-    readMealNutritionModel(vaultRoot),
-    options.resolveGoals ? readCanonicalEntityFamilySource(vaultRoot, "goal") : Promise.resolve(null),
+    readMealNutritionModel(vaultRoot, options),
+    options.resolveGoals
+      ? timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "goal"))
+      : Promise.resolve(null),
   ]);
   return {
     ...summarizeMealNutritionTotals(readModel, options),
@@ -383,15 +386,19 @@ export async function readMealNutrientTotals(
   vaultRoot: string,
   options: MealNutritionTotalsOptions = {},
 ): Promise<MealNutrientTotalsResult> {
-  const readModel = await readMealNutritionModel(vaultRoot);
+  const readModel = await readMealNutritionModel(vaultRoot, options);
   return summarizeMealNutrientTotals(readModel, options);
 }
 
-async function readMealNutritionModel(vaultRoot: string): Promise<VaultReadModel> {
+async function readMealNutritionModel(vaultRoot: string, options: MealNutritionTotalsOptions): Promise<VaultReadModel> {
+  const { tryListFreshCanonicalEventEntitiesRuntime } = await import("./query-projection.ts");
+  const indexed = await tryListFreshCanonicalEventEntitiesRuntime(vaultRoot, {
+    kinds: ["meal"], from: options.from, to: options.to, includeDeviceMealRevisions: true,
+  });
   return createVaultReadModel({
     vaultRoot,
-    entities: await readCanonicalEntityFamilySource(vaultRoot, "event", {
+    entities: indexed ?? await timeCliPhase("query-source-read", () => readCanonicalEntityFamilySource(vaultRoot, "event", {
       eventKinds: ["meal"],
-    }),
+    })),
   });
 }

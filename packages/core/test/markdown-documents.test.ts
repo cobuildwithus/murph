@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   automationFrontmatterSchema,
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
   AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
   buildAutomationSupportSeriesTag,
 } from "@murphai/contracts";
@@ -24,6 +25,7 @@ import {
   buildAutomationMarkdownPreview,
   listAutomations,
   patchAutomation,
+  pauseAutomationForUnavailableRoute,
   readAutomation,
   readAutomationMarkdown,
   reconcileAutomationSupportSeriesNamespace,
@@ -987,6 +989,57 @@ describe("markdown document primitives", () => {
     expect(explicitlyArchived.record.tags).not.toContain(
       AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
     );
+  });
+
+  it("reserves route-unavailable pause authority to pauseAutomationForUnavailableRoute and revokes it on explicit member pause", async () => {
+    const vaultRoot = await makeVaultRoot();
+    const created = await upsertAutomation({
+      vaultRoot,
+      ...createAutomationPayload({
+        automationId: "automation_01K00000000000000000000004",
+        slug: "route-unavailable-pause-test",
+        tags: ["assistant", "scheduled"],
+      }),
+    });
+
+    await expect(patchAutomation({
+      vaultRoot,
+      lookup: created.record.automationId,
+      status: "paused",
+      tags: [...created.record.tags, AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG],
+    })).rejects.toThrow("reserved for internal reconciliation");
+
+    await expect(pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: "2020-01-01T00:00:00.000Z",
+      lookup: created.record.automationId,
+      vaultRoot,
+    })).resolves.toBeNull();
+
+    const hostPaused = await pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: created.record.updatedAt,
+      lookup: created.record.automationId,
+      now: new Date("2026-07-15T00:00:00.000Z"),
+      vaultRoot,
+    });
+    expect(hostPaused?.status).toBe("paused");
+    expect(hostPaused?.tags).toContain(AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG);
+
+    const explicitlyPaused = await patchAutomation({
+      vaultRoot,
+      lookup: created.record.automationId,
+      status: "paused",
+      now: new Date("2026-07-16T00:00:00.000Z"),
+    });
+    expect(explicitlyPaused.record.status).toBe("paused");
+    expect(explicitlyPaused.record.tags).not.toContain(
+      AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
+    );
+
+    await expect(pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: explicitlyPaused.record.updatedAt,
+      lookup: created.record.automationId,
+      vaultRoot,
+    })).resolves.toBeNull();
   });
 
   it("patches one automation field while preserving omitted fields", async () => {

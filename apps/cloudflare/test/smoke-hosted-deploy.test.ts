@@ -32,8 +32,8 @@ import {
   readBearerAuthorizationToken,
 } from "../src/auth-adapter.js";
 import {
+  DEPLOY_LIVE_MODEL_ADMISSION_PROBES,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-  DEPLOY_MODEL_ADMISSION_PROBES,
 } from "../src/deploy-smoke-live-model.ts";
 
 import {
@@ -226,7 +226,7 @@ describe("runSmokeHostedDeploy", () => {
           if (++artifactRequests === 1) return new Response("Old Worker route missing", { status: 404 });
           expect(url.searchParams.get("liveModelTurn")).toBe("1");
           const onlyLuna = ["reuse", "changed contract", "absent proof"].includes(scenario);
-          const probes = onlyLuna ? [{ model: "gpt-6-luna", serviceTier: "default" as const }] : DEPLOY_MODEL_ADMISSION_PROBES;
+          const probes = onlyLuna ? [{ model: "gpt-6-luna", serviceTier: "default" as const }] : DEPLOY_LIVE_MODEL_ADMISSION_PROBES;
           const turns = probes.map(({ model, serviceTier }) => ({
             serviceTier,
             durationMs: 1, egressGrantConsumed: true, model, stdoutBytes: 1,

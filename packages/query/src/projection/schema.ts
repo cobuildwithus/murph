@@ -1,4 +1,4 @@
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { constants, copyFileSync, existsSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 
 import {
@@ -41,7 +41,9 @@ export const QUERY_PROJECTION_SCHEMA_ID = "murph.query-projection";
 // 39: One write-once SQLite file per section, replaced by rename.
 // 40: Rebuild steps selections with each stored total's day-end freshness.
 // 41: Rebuild daily steps after excluding invalid competing totals.
-export const QUERY_PROJECTION_SQLITE_VERSION = 41;
+// 42: Rebuild projections without individual Apple Health streams on combined-count days.
+// 43: Section-scoped source manifests and the reporting timezone in wearable generations.
+export const QUERY_PROJECTION_SQLITE_VERSION = 43;
 
 /** The absolute vault root whose projection section files are read or published. */
 export interface QueryProjectionLocation {
@@ -130,6 +132,22 @@ export function openQueryProjectionSection(
   return openSqliteRuntimeDatabase(sectionPath, { create: false, readOnly: true });
 }
 
+/** A freshness-checked reader already owns its open generation. Direct store
+ * callers open the section at their supplied location for the duration of the read. */
+export function withSectionDatabase<T>(
+  source: QueryProjectionLocation | DatabaseSync,
+  section: QueryProjectionSection,
+  read: (database: DatabaseSync) => T,
+): T {
+  if (!("vaultRoot" in source)) return read(source);
+  const database = openQueryProjectionSection(source, section);
+  try {
+    return read(database);
+  } finally {
+    database.close();
+  }
+}
+
 /** Whether this build wrote the open section file. */
 export function isCurrentQueryProjectionSection(database: DatabaseSync): boolean {
   return readSqliteRuntimeUserVersion(database) === QUERY_PROJECTION_SQLITE_VERSION
@@ -168,6 +186,28 @@ export function publishQueryProjectionSection(
     database.close();
   }
   renameSync(buildPath, sectionPath);
+}
+
+// Only a publisher holding a new lock generation can certify a matching
+// tentative file for unlocked reads. Keep pinned readers on their old inode.
+export const TENTATIVE_CERTIFICATE_PREFIX = "tentative:";
+
+export function certifyQueryProjectionSection(
+  location: QueryProjectionLocation,
+  section: QueryProjectionSection,
+  certificate: string,
+): void {
+  const published = queryProjectionSectionPath(location, section);
+  const buildPath = `${published}.tmp`;
+  rmSync(buildPath, { force: true });
+  copyFileSync(published, buildPath, constants.COPYFILE_FICLONE);
+  const database = openSqliteRuntimeDatabase(buildPath, { journalMode: "MEMORY" });
+  try {
+    writeMeta(database, QUERY_PROJECTION_CERTIFICATE_KEY, certificate);
+  } finally {
+    database.close();
+  }
+  renameSync(buildPath, published);
 }
 
 export function emptyQueryProjectionStatus(): QueryProjectionStatus {

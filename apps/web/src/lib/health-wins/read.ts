@@ -16,6 +16,7 @@ import { isHealthYouEnabled } from "./flag";
 import { prepareExtendedProfile } from "../health-profile/profile";
 import { openHealthPostPageTexts, openHealthTexts } from "./crypto";
 import type { FrozenHealthCard } from "./card-options";
+import { withCardPicture } from "./pictures";
 import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./cursor";
 
 const PAGE_SIZE = 20;
@@ -132,7 +133,7 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
     return { receipt, post: {
       ...receipt, authorMemberId: row.authorMemberId, ...identities.get(row.authorMemberId)!,
       attachmentId: row.attachmentId, cheered: row.cheered,
-      caption, cards,
+      caption, cards: cards.map(card => ({ ...card, spec: withCardPicture(card.spec, card.id, row.id) })),
     } };
   });
   const available = posts.filter(row => row !== null);

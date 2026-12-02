@@ -84,3 +84,9 @@ export function daysBetweenIsoDates(left: string, right: string): number {
 
   return Math.round((rightTime - leftTime) / 86_400_000);
 }
+
+export const MERGED_WEARABLE_SOURCE_TYPE = "multiple-sources";
+
+export function normalizeWearableOriginSourceSlug(value: unknown): string | null {
+  return normalizeLowercaseString(value)?.replace(/_/gu, "-") ?? null;
+}

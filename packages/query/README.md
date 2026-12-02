@@ -8,13 +8,12 @@ perform a separate filesystem read.
 
 Stale projection readers acquire the existing reentrant canonical write lock,
 recheck freshness, and rebuild only when needed. Source capture and publication
-stay inside that boundary. Ordinary fresh indexed reads take no lock (the
-focused wearable snapshot exceptions are below). Do not coalesce rebuilds
+stay inside that boundary. Fresh indexed reads take no lock. Do not coalesce rebuilds
 with a separate pending promise: a lock owner could join a reader waiting for
 that same lock. The `query-wait` timing span measures acquisition;
 `query-rebuild` measures actual rebuilding.
 
-SQLite version **40** publishes three independent section files. Their definitions
+SQLite version **43** publishes three independent section files. Their definitions
 live in `src/projection/schema.ts`; paths come from
 `QUERY_PROJECTION_SECTION_RELATIVE_PATHS` in `@murphai/runtime-state/node`.
 
@@ -24,9 +23,21 @@ live in `src/projection/schema.ts`; paths come from
 | `query-metrics.sqlite` | `query_metric_payloads`, `query_metric_points`, `query_metric_targets` |
 | `query-wearables.sqlite` | `query_wearable_summary_shapes`, `query_wearable_summaries` |
 
-Every file owns `query_meta`, with `schema_version` and `source_manifest`.
-Entities also own `metadata_json` and `built_at`. Certificates encode the ordered
-canonical manifest of paths, sizes and mtimes. A section file exists only after
+Every section stores its schema and ordered source certificate in `query_meta`.
+Version 43 records each source's relative path, size and mtime for each section's inputs.
+
+| Section | Certified inputs |
+| --- | --- |
+| Entities and search | All canonical query sources from `VAULT_QUERY_SOURCE`, including the samples used for daily search summaries. Audit files are excluded. |
+| Metrics and targets | Vault metadata, event shards, metric samples and goal documents. Observations, measurements, tests, sample summaries and wearable selections feed points. Goals supply targets. |
+| Wearables | Vault metadata, event shards and metric samples. Samples participate in combined-stream selection. The section stores the reporting timezone for sleep patterns alongside the provider rows. |
+
+Strict reads validate the vault format for every section. A journal or food
+edit affects only entities, while a goal edit also affects metrics. An edit to
+any shared event shard, including a meal or note, changes the file certificate.
+Standalone memory and preference documents are outside the canonical query manifest.
+
+Entities also own `metadata_json` and `built_at`. A section file exists only after
 publication: the builder replaces any leftover `<file>.tmp`, creates its tables,
 inserts rows and writes its certificate and version in one immediate transaction,
 then closes and renames the build file over the published file. Builds use
@@ -51,17 +62,19 @@ canonical write lock, reads one strict source snapshot, derives stale sections,
 then publishes and captures the caller's rows before releasing the lock.
 Validation and derivation finish before any section file is replaced. Entity
 readers publish only entities; generic metric readers publish only metrics.
-Provider-specific metric points come from wearable rows and use locked wearable
-capture. Search summarizes display-grade samples directly when metrics are not
+Provider-specific metric points read from one certified wearable generation.
+Search summarizes display-grade samples directly when metrics are not
 being built. A combined publication shares sample summaries and collects the
 wearable dataset once for metrics and wearables.
 
 Explicit `rebuildQueryProjection()` forces all three sections, including fresh
 ones. Ordinary publication reuses requested sections whose certificates match.
-Entity and metric readers do one unlocked manifest/status check and, when stale,
-one locked recheck and publication. CLI phase names stay unchanged: entities
-record source read, search documents and publication; metrics add the dataset
-and metric phases; wearables add the dataset and summary phases. Separate entity
+The strict read reuses the locked event and sample file listings.
+A fresh read checks only its requested section. A missing file goes straight
+to the locked manifest walk. An existing stale file requires a new canonical
+observation after waiting, since another writer may have changed the inputs,
+rolled back, or published a fresh generation. CLI timing covers the manifest,
+status, wait, strict read, derivation and publication as applicable. Separate entity
 and metric reads can each read source and publish their own file.
 
 Query SQLite version 30 rebuilds the derived cache with a partial biomarker
@@ -193,6 +206,17 @@ the existing projection owner; canonical records are unchanged.
 
 ### Daily steps
 
+For steps, distance, floors climbed, active energy and basal energy, derived numbers and the observation metric entry list omit
+individual Apple Health streams from Junction whenever a combined (`multiple_sources`)
+stream exists for the same resource and UTC day. On days without a combined
+stream for that resource, individual readings remain eligible. Raw reads still return individual rows by ID.
+
+An experiment baseline anchored to a device row loses its anchor when a combined row arrives for that day.
+Appending device rows changes the hosted replica’s data version, as any new ledger bytes do.
+Device rows use storage and count toward ledger scan limits.
+The importer writes combined and individual rows with the same visibility; a row hand-marked display-visible beside a hidden combined row is not matched in default views.
+Matching uses the importer's stored UTC day and the event ledger, so rows written by older importers under a local day key or as legacy samples are not matched.
+
 A worn device's own daily total (source type `watch` or `ring`) is the day's
 steps when it is at least half of the merged health-store total. Below half,
 or at 0, the device came off or reported nothing and the merged total stands.
@@ -223,22 +247,21 @@ selections with this evidence.
 
 ### Ordinary wearable reads
 
-Day, latest, metric latest/trend, drift, activity, body and recovery runtime
-readers use the private `readFreshPublicWearableSummaryBundle()` helper. Its
-unlocked preflight uses the same `readProjectionStatus()` predicate as the old
-ordinary path: current schema/version and all three sections with matching
-certificates and complete tables. Only when that full predicate is fresh does it use the old stored bundle read without
-acquiring or waiting for the canonical writer lock.
+Day, latest, metric latest/trend, drift, activity, body, recovery, sleep,
+sleep-pattern, source-health and per-provider metric readers all use the
+wearable certificate. On a hit, the reader captures its filtered rows from
+the same open SQLite file it checked. This also pins the shape dictionary
+and reporting timezone, even if another process replaces the section.
 
-Otherwise `readFreshWearableSummaryRows()` remains the synchronous owner of the
-locked recheck, strict source validation, wearable-only publication and capture.
-Wearable-only freshness does not authorize an unlocked read: even an atomic
-wearable publication can occur inside an outer reentrant writer before that
-writer commits. Sleep-list retains its pre-task direct focused-row read and
-normal composition, including on fresh global state; source-health retains its
-focused owner and specialized `sourceHealthOnly` composition. Neither gets the
-ordinary fast path. Ordinary readers keep their original normal composer and
-summarizers, including public days and source health.
+A canonical writer may query its own tentative data before persistence. When
+publication reenters the same canonical lock directory generation, its section
+certificate carries a tentative prefix. Every unlocked reader rejects that
+generation before walking the manifest. Under the lock, a reader may use it
+only if the canonical inputs still match. A publisher that acquires a new
+lock generation can certify a matching tentative file by copying it, updating
+its certificate and renaming the copy into place. Rollback or a subsequent edit
+that changes the inputs requires a strict rebuild. An unrelated parked writer
+can coexist with reads of a previously committed, matching generation.
 
 Ordinary readers push only provider selection into the stored-row read.
 Sleep-list additionally pushes its day-prefixed `date`/`from`/`to` bounds, but
@@ -262,49 +285,14 @@ proxies, and the copy makes no promise about them. Stored rows, the stored
 codec and the stringify function itself are unchanged, so persisted and public
 bytes are identical.
 
-The exact ordered path/size/mtime manifest, strict current canonical validation,
-atomic row/dictionary/manifest publication and failure behavior below apply to
-all these readers. Corrections, deletions, unrelated ledger edits and timestamp-
-only manifest changes still invalidate freshness. This preserves the timestamp
-contract; it does not assert how frequently timestamp-only changes occur in
-production or introduce a restore workaround. Even an empty selected provider
-scope must validate stale canonical input. Every canonical manifest change
-invalidates section freshness.
+Corrections, deletions and timestamp-only changes to wearable inputs
+invalidate the wearable file. Even an empty provider filter validates a stale
+source. Malformed relevant records propagate their canonical error. A write
+after the freshness observation can leave the current request reading a prior
+committed generation. The next request checks again.
 
-Cold/stale ordinary reads publish no global metrics/targets, entities/search,
-entity metadata. Later entity and metric reads still publish their own files,
-reusing current wearable rows. An explicit full rebuild
-forces all sections. This
-avoids global work for wearable-only workflows and defers it for mixed workflows;
-complete mixed costs must include that later work. Fresh global rows remain
-reusable without the new lock wait introduced by the first implementation packet.
-
-The fresh-global check and stored read are not one canonical transaction, just
-as before this task. A canonical write after the fresh observation may leave
-that request reading the prior projection; the next request checks again. The
-stored reader's open immutable file captures its dictionary and rows in one
-generation. A missing or malformed section file after the check retains the
-direct reader's error behavior and empty-provider short-circuit. There is no catch-and-retry, optimistic wearable-only
-branch, schema-race repair protocol or stronger commit guarantee.
-
-Refresh remains synchronous when the checks require it; there is no new stale-
-while-refresh policy. The existing CLI process already keeps this CPU work off
-the hosted conversation event loop. The canonical lock remains the focused
-source/publication boundary, not a claim that every fresh read is nonblocking.
-There is no background owner, daemon, pending-promise coordinator, monitor or
-member-fact cache. A stale focused refresh still reads the
-strict canonical snapshot required by the existing wearable owner, rather than
-pretending unrelated malformed input can be ignored.
-
-Timing charges the global preflight and any focused recheck separately: one
-`query-freshness` span containing manifest/status on the fast path, or two
-non-overlapping freshness spans on fallback, with the latter including lock wait
-and required refresh work. Manifest/status subspans remain inclusive; do not add
-them to their parent spans or omit the extra preflight from workflow costs.
-
-Sleep-pattern also captures current timezone metadata. It uses stored entity
-metadata only when all sections are fresh; otherwise it reads canonical metadata
-and captures wearable rows under one reentrant lock, without publishing entities.
+One `query-freshness` span covers the reader's preflight and any required
+locked refresh. Manifest and status subspans are included in that duration.
 See the
 [ordinary-read and whole-rebuild proof](../vault-usecases/bench/global-projection.md)
 for the eight-reader oracle, real CLI/assistant gates, exact byte comparisons,
@@ -364,21 +352,9 @@ rich, conflict and fallback coverage.
 
 `summarizeWearableSourceHealthRuntime()` (including `wearables sources list`)
 reuses `query_wearable_summaries` in the existing
-`.runtime/projections/query-wearables.sqlite`. Its independently checked freshness is the
-exact ordered canonical manifest (path, size and mtime), encoded in the existing
-`query_meta.source_manifest` entry. This is derived projection metadata,
-owned by the wearable section file, not canonical truth or a background task. Every
-canonical manifest change still invalidates wearable freshness, including an
-unrelated note in the same ledger; there is no narrowed invalidation heuristic.
-
-Under core's existing cross-process reentrant canonical lock, a source read checks
-one manifest. When stale it reads one strict canonical snapshot, derives and
-encodes the ordinary provider rows, and builds their rows and manifest in one
-temporary-file transaction. It closes the file and publishes it by rename, then
-captures the stored rows before releasing the
-lock. Subsequent reads reuse them without rereading canonical records or
-rebuilding provider bundles. Composition runs after capture; an outer lock owner
-retains its own lock. No reader joins a shared pending promise.
+`.runtime/projections/query-wearables.sqlite`. Its section certificate and strict source scope are described above.
+After capturing the stored provider rows, the reader composes source health
+outside the publication lock.
 
 Source-only publication replaces wearable rows, their shape dictionary and the
 wearable certificate together in a new file. Entity and metric files, including

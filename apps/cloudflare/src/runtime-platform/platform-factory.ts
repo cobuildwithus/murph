@@ -1,4 +1,5 @@
 import { createHostedWebCustomConnectionsPort } from "./custom-connections-port.ts";
+import type { HostedCustomConnectionManifestEntry } from "@murphai/hosted-execution";
 import { createHostedRuntimePollToolPort } from "./poll-tool-port.ts";
 import {
   readHostedRunnerCommitTimeoutMs,
@@ -59,6 +60,7 @@ export function buildHostedExecutionRuntimePlatform(input: {
   commitTimeoutMs?: number | null;
   fetchImpl?: typeof fetch;
   physicalNotesEnabled?: boolean | null;
+  preloadedCustomConnections?: readonly HostedCustomConnectionManifestEntry[];
   privateMediaDeliveryOrigin?: string | null;
   preparedSnapshotRestore?: HostedWorkspaceSnapshotPreparedRestore | null;
   providerFetchBaseUrlSource?: Readonly<Record<string, unknown>> | null;
@@ -174,7 +176,11 @@ export function buildHostedExecutionRuntimePlatform(input: {
               transport,
             }),
           customConnections: createHostedWebCustomConnectionsPort({
-            boundUserId: input.boundUserId, fetchImpl, timeoutMs, transport,
+            boundUserId: input.boundUserId,
+            fetchImpl,
+            preloadedManifest: input.preloadedCustomConnections,
+            timeoutMs,
+            transport,
           }),
           connectedApps: createHostedWebConnectedAppsPort({
             boundUserId: input.boundUserId,

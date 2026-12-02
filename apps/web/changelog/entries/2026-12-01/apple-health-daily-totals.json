@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-01",
+  "order": 100,
+  "item": {
+    "id": "apple-health-daily-totals",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Apple Health daily totals",
+    "summary": "Your day’s steps, distance and floors climbed in Murph no longer change when a single device syncs after Apple Health’s combined count.",
+    "details": "If Apple Health sends only an individual device’s count, Murph can still use it.",
+    "relevanceTags": ["wearables", "progress"],
+    "sourcePullRequests": [5527]
+  }
+}

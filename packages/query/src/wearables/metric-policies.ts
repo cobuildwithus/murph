@@ -6,7 +6,7 @@ import {
   resolveFloatingIsoTimestampInTimeZone,
 } from "@murphai/contracts";
 
-import { normalizeWearableOriginSourceSlug } from "./origin.ts";
+import { MERGED_WEARABLE_SOURCE_TYPE, normalizeWearableOriginSourceSlug } from "./origin.ts";
 import { isActivitySummaryResource } from "./provider-policy.ts";
 import { compareIsoDesc, normalizeLowercaseString } from "./shared.ts";
 import type { WearableMetricCandidate, WearableMetricKey } from "./types.ts";
@@ -15,7 +15,7 @@ const WHOOP_DAY_STRAIN_FRAGMENT_PENALTY = -8;
 // Outranks every other score, including the Junction duplicate penalty.
 const PASSED_OVER_STEPS_PENALTY = -10_000;
 const WORN_SOURCE_TYPES: ReadonlySet<string> = new Set(["ring", "watch"]);
-const MERGED_SOURCE_TYPES: ReadonlySet<string> = new Set(["multiple-sources"]);
+const MERGED_SOURCE_TYPES: ReadonlySet<string> = new Set([MERGED_WEARABLE_SOURCE_TYPE]);
 const MINIMUM_WORN_SHARE_OF_MERGED_STEPS = 0.5;
 
 export function scoreMetricPolicy(

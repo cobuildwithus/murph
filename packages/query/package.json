@@ -56,6 +56,16 @@
       "types": "./dist/query-visibility.d.ts",
       "import": "./dist/query-visibility.js",
       "default": "./dist/query-visibility.js"
+    },
+    "./scheduled-logs": {
+      "types": "./dist/scheduled-logs.d.ts",
+      "import": "./dist/scheduled-logs.js",
+      "default": "./dist/scheduled-logs.js"
+    },
+    "./automation": {
+      "types": "./dist/automation.d.ts",
+      "import": "./dist/automation.js",
+      "default": "./dist/automation.js"
     }
   },
   "files": [

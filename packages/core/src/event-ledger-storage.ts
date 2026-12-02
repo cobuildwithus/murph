@@ -6,6 +6,7 @@ export {
 } from "./jsonl-shard-storage.ts";
 export type {
   JsonlShardSource as EventLedgerShardSource,
+  JsonlShardFileVersion as EventLedgerShardFileVersion,
   JsonlShardContentReceipt as EventLedgerShardContentReceipt,
   ArchiveClosedJsonlShardsResult as ArchiveClosedEventLedgerShardsResult,
 } from "./jsonl-shard-storage.ts";

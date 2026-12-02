@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRuntimeReplicaWriteBucket } from "../src/runtime-replica-upload.ts";
+import { writeRecoverableRuntimeObject } from "../src/runtime-object-upload.ts";
 import { purgeHostedRuntimeResource } from "../src/worker/route-handlers/runtime-resource-purge.ts";
 import { hostedBrowserVaultReplicaUserPrefix, listHostedBrowserVaultReplicaSiblingObjectKeys } from "../src/storage-paths.ts";
 import * as resourceClient from "../src/runtime-resource-client.ts";
@@ -113,5 +114,168 @@ describe("recoverable replica shards", () => {
     expect(bucket.delete).not.toHaveBeenCalled();
     await expect(purgeHostedRuntimeResource({ source: { BUNDLES: bucket }, userId: "another_synthetic_member", resource })).rejects.toThrow("member namespace");
     expect(abort).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries transient R2 10001/10043 failures once on replica createMultipartUpload, uploadPart, complete, and purge delete", async () => {
+    const userId = "synthetic_r2_retry_member";
+    const root = `${await hostedBrowserVaultReplicaUserPrefix({ userId })}synthetic-root.json`;
+    const objectKeys = [root, ...listHostedBrowserVaultReplicaSiblingObjectKeys(root)];
+    vi.spyOn(resourceClient, "commandHostedRuntimeReplicaPut").mockResolvedValue(true);
+    let createFailedOnce = false;
+    let partFailedOnce = false;
+    let completeFailedOnce = false;
+    let deleteFailedOnce = false;
+    const createCalls = new Map<string, number>();
+    const partCalls = new Map<string, number>();
+    const completeCalls = new Map<string, number>();
+    const del = vi.fn(async () => {
+      if (!deleteFailedOnce) {
+        deleteFailedOnce = true;
+        throw new Error("delete: We encountered an internal error. Please try again. (10001)");
+      }
+    });
+    const bucket = {
+      get: async () => null,
+      put: vi.fn(async () => {}),
+      delete: del,
+      resumeMultipartUpload: vi.fn(),
+      createMultipartUpload: async (objectKey: string) => {
+        createCalls.set(objectKey, (createCalls.get(objectKey) ?? 0) + 1);
+        if (objectKey === root && !createFailedOnce) {
+          createFailedOnce = true;
+          throw new Error("createMultipartUpload: We encountered an internal error. Please try again. (10001)");
+        }
+        return {
+          uploadId: `upload-${objectKeys.indexOf(objectKey)}`,
+          uploadPart: async () => {
+            partCalls.set(objectKey, (partCalls.get(objectKey) ?? 0) + 1);
+            if (objectKey === root && !partFailedOnce) {
+              partFailedOnce = true;
+              throw new Error("uploadPart: We encountered an internal error. Please try again. (10043)");
+            }
+            return { partNumber: 1, etag: "synthetic-etag" };
+          },
+          complete: async () => {
+            completeCalls.set(objectKey, (completeCalls.get(objectKey) ?? 0) + 1);
+            if (objectKey === root && !completeFailedOnce) {
+              completeFailedOnce = true;
+              throw new Error("completeMultipartUpload: We encountered an internal error. Please try again. (10001)");
+            }
+          },
+          abort: async () => {},
+        };
+      },
+    };
+
+    const writes = createRuntimeReplicaWriteBucket({
+      source: { BUNDLES: bucket }, userId, attemptId: "synthetic-attempt", generation: "4",
+    });
+    await writes.admit(root);
+    for (const key of objectKeys) await writes.bucket.put(key, "encrypted");
+    await writes.settle();
+    expect(createCalls.get(root)).toBe(2);
+    expect(partCalls.get(root)).toBe(2);
+    expect(completeCalls.get(root)).toBe(2);
+
+    await purgeHostedRuntimeResource({
+      source: { BUNDLES: bucket },
+      userId,
+      resource: { kind: "replica", objectKey: root },
+    });
+    expect(del).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry ReadableStream uploadPart values on R2 10001", async () => {
+    const userId = "synthetic_stream_member";
+    const root = `${await hostedBrowserVaultReplicaUserPrefix({ userId })}synthetic-root.json`;
+    vi.spyOn(resourceClient, "commandHostedRuntimeReplicaPut").mockResolvedValue(true);
+    const uploadPart = vi.fn(async () => {
+      throw new Error("uploadPart: We encountered an internal error. Please try again. (10001)");
+    });
+    const bucket = {
+      get: async () => null,
+      put: vi.fn(async () => {}),
+      resumeMultipartUpload: vi.fn(),
+      createMultipartUpload: async (objectKey: string) => ({
+        uploadId: `upload-${objectKey}`,
+        uploadPart,
+        complete: async () => {},
+        abort: async () => {},
+      }),
+    };
+    const writes = createRuntimeReplicaWriteBucket({
+      source: { BUNDLES: bucket }, userId, attemptId: "synthetic-attempt", generation: "4",
+    });
+    await writes.admit(root);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); controller.close(); },
+    });
+    await expect(writes.bucket.put(root, stream)).rejects.toThrow("10001");
+    expect(uploadPart).toHaveBeenCalledTimes(1);
+    await writes.settle();
+  });
+
+  it("cancels media multipart R2 retry when the caller request signal aborts during backoff", async () => {
+    const controller = new AbortController();
+    const uploadPart = vi.fn(async () => {
+      queueMicrotask(() => controller.abort(new DOMException("Client disconnected", "AbortError")));
+      throw new Error("uploadPart: We encountered an internal error. Please try again. (10001)");
+    });
+    const abort = vi.fn(async () => {});
+    const release = vi.fn(async () => {});
+    const bucket = {
+      get: async () => null,
+      put: async () => {},
+      resumeMultipartUpload: vi.fn(),
+      createMultipartUpload: async () => ({
+        uploadId: "synthetic-media-upload",
+        uploadPart,
+        complete: vi.fn(async () => {}),
+        abort,
+      }),
+    };
+    await expect(writeRecoverableRuntimeObject({
+      admit: async () => true,
+      bucket,
+      objectKey: "synthetic/media-key",
+      release,
+      signal: controller.signal,
+      value: new Uint8Array([1, 2, 3]),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(uploadPart).toHaveBeenCalledTimes(1);
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops before completeMultipartUpload when the caller signal aborts during uploadPart", async () => {
+    const controller = new AbortController();
+    const complete = vi.fn(async () => {});
+    const abort = vi.fn(async () => {});
+    const release = vi.fn(async () => {});
+    const bucket = {
+      get: async () => null,
+      put: async () => {},
+      resumeMultipartUpload: vi.fn(),
+      createMultipartUpload: async () => ({
+        uploadId: "synthetic-media-upload-2",
+        uploadPart: async () => {
+          controller.abort(new DOMException("Client disconnected", "AbortError"));
+          return { partNumber: 1, etag: "synthetic-etag" };
+        },
+        complete,
+        abort,
+      }),
+    };
+    await expect(writeRecoverableRuntimeObject({
+      admit: async () => true,
+      bucket,
+      objectKey: "synthetic/media-key-2",
+      release,
+      signal: controller.signal,
+      value: new Uint8Array([1, 2, 3]),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(complete).not.toHaveBeenCalled();
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
   });
 });

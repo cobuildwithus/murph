@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-01",
+  "order": 200,
+  "item": {
+    "id": "clinical-doctor-name-search",
+    "kind": "feature",
+    "priority": 4,
+    "title": "Search records by doctor name",
+    "summary": "You can now search by your doctor's name when connecting medical records, confirm which patient portal they use before signing in, and request offices Murph cannot reach yet.",
+    "details": "Doctor matches connect only through Murph's verified portal directory and never sign you into an unverified site. Hospital and clinic search also runs faster by pre-indexing the provider directories.",
+    "relevanceTags": ["records", "clinical-records", "search"],
+    "sourcePullRequests": [5534]
+  }
+}

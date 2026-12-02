@@ -3083,6 +3083,7 @@ describe("handleRunnerOutboundRequest", () => {
       bytes: pngBytes,
       contentType: "image/png",
       generation: "9",
+      signal: expect.any(AbortSignal),
       userId: "member_123",
     });
     const payload = await response.json() as {
@@ -3130,9 +3131,11 @@ describe("handleRunnerOutboundRequest", () => {
     expect(first.status).toBe(200);
     expect(retry.status).toBe(200);
     expect(publishHostedPrivateMedia).toHaveBeenCalledTimes(2);
-    expect(publishHostedPrivateMedia.mock.calls[0]?.[0]).toEqual(
-      publishHostedPrivateMedia.mock.calls[1]?.[0],
-    );
+    const { signal: firstSignal, ...firstPayload } = publishHostedPrivateMedia.mock.calls[0]![0];
+    const { signal: retrySignal, ...retryPayload } = publishHostedPrivateMedia.mock.calls[1]![0];
+    expect(firstSignal).toBeInstanceOf(AbortSignal);
+    expect(retrySignal).toBeInstanceOf(AbortSignal);
+    expect(firstPayload).toEqual(retryPayload);
   });
 
   it("rejects email sends when the live invocation lease is stale", async () => {
@@ -3878,7 +3881,7 @@ describe("handleRunnerOutboundRequest", () => {
     "does not renew the recovery window after slow %s", async (stage) => {
       const test = await createArtifactPutRecoveryFixture();
       const first = new Error("put: Synthetic service failure (10001)");
-      const expire = () => test.clock.mockReturnValue(test.now + 1_000);
+      const expire = () => test.clock.mockReturnValue(test.now + 10_000);
       if (stage === "fence") test.validate.mockImplementationOnce(async () => { expire(); return true; });
       if (stage === "crypto") {
         const encrypt = hostedCrypto.encryptHostedStorageEnvelope;
@@ -3914,6 +3917,21 @@ describe("handleRunnerOutboundRequest", () => {
     },
   );
 
+  it("retries a slow (~2.2s) R2 10001 failure within the 10s local recovery window", async () => {
+    const test = await createArtifactPutRecoveryFixture();
+    test.request.headers.set(HOSTED_RUNTIME_ARTIFACT_UPLOAD_DEADLINE_HEADER, String(test.now + 30_000));
+    test.put
+      .mockImplementationOnce(async () => {
+        test.clock.mockReturnValue(test.now + 2_200);
+        throw new Error("put: We encountered an internal error. Please try again. (10001)");
+      })
+      .mockResolvedValueOnce(undefined);
+    await expect(handleRunnerOutboundRequest(test.request, test.env, "member_123"))
+      .resolves.toMatchObject({ status: 200 });
+    expect(test.put).toHaveBeenCalledTimes(2);
+    expect(test.validate).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["expired", "too short", "malformed", "non-finite"])(
     "does not retry with an %s caller upload deadline", async (kind) => {
       const test = await createArtifactPutRecoveryFixture();
@@ -3935,7 +3953,7 @@ describe("handleRunnerOutboundRequest", () => {
     test.request.headers.set(HOSTED_RUNTIME_ARTIFACT_UPLOAD_DEADLINE_HEADER, String(test.now + 60_000));
     const first = new Error("put: Synthetic service failure (10001)");
     test.put.mockImplementationOnce(async () => {
-      test.clock.mockReturnValue(test.now + 1_000);
+      test.clock.mockReturnValue(test.now + 10_000);
       throw first;
     });
     await expect(handleRunnerOutboundRequest(test.request, test.env, "member_123"))

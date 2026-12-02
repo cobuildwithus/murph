@@ -1647,10 +1647,19 @@ Warm loaded threads may ignore resume overrides, so the endpoint lasts for the
 existing process, not one thread/resume. There is no awaited bind/send/flush,
 filesystem spool, retry, external request, daemon, collector service or keepalive.
 One best-effort datagram is sent when a root CLI scope naturally finishes. Neither
-stdout, stderr, native results nor prompts carry diagnostic text. An attempt with
+stdout, stderr, native results nor prompts carry diagnostic text in the hosted configuration. An attempt with
 no native source events does not receive a diagnostic-only event: telemetry cannot
 turn an empty startup failure into provider activity. No caller flag
-or `--full-output` is required. Without the endpoint, the scope is a no-op.
+or `--full-output` is required.
+
+For a local invocation, `MURPH_CLI_TIMING_STDERR=1` writes one compact timing
+line to stderr on completion or an observed terminating exit. Use `json` for
+the same fields in JSON. The local reporter works with
+or without UDP. With both sinks disabled the scope is a no-op. The local line
+contains the registered command, outcome, total milliseconds and each completed
+phase's inclusive milliseconds and count. A completed batch also lists its
+bounded child summaries grouped by command and outcome. The hosted shell
+allowlist admits only the UDP endpoint.
 
 The complete route is:
 
@@ -1678,7 +1687,8 @@ unchanged; there is no new subject/correlation label.
 ### Shared lazy load phases
 
 `service-runtime-load` measures the native integrated-services import for the
-call that creates its cached promise. `query-runtime-load` measures the native
+call that creates its cached promise and each native import in the general
+core service loader, including module-cache hits. `query-runtime-load` measures the native
 query import for the call that creates that process-scoped promise. Waiters
 have absent samples, not zero wait. Failed imports preserve the original error
 and the existing retry/reset behavior. These shared phases remain independent
@@ -1686,6 +1696,18 @@ of individual commands; they add no cache, retry owner, or persisted state.
 Legacy Patterns phase names remain accepted only for draining older runtimes'
 optional timing reports; no current producer emits them. Remove those names
 after all old runtime/CLI producers have been replaced.
+
+Direct experiment reads measure canonical lock acquisition in `query-wait` and
+the strict snapshot in `query-source-read`. The first metric request for that
+snapshot measures projection and its nested steps. Observation, meal and goal
+family reads, tolerant snapshots, exact event-ID shard reads and raw sample
+ledger scans also contribute to `query-source-read`. The streaming sample span
+includes the caller's row processing between yields.
+
+The reader catalog also admits command registration, full manifest loading,
+entity SQL, meal, sample and experiment reads, and external HTTP. Producers
+remain limited to the previously deployed catalog until all readers have rolled
+out. A pre-admission reader drops a whole timing report containing a new name.
 
 ### Timing semantics and completeness
 
@@ -3592,24 +3614,29 @@ an existing skip or deferral and do not change retry, reply, or alert decisions.
 
 ## Container CPU attribution
 
-The container entrypoint starts two process-lifetime diagnostics before serving
-requests. These events use structured container stdout and Cloudflare logs;
-they are not new `hosted_runtime_log` database records or a runtime-control
-protocol extension. Neither opens an inspector TCP port or writes a raw CPU profile.
+The container entrypoint starts `entrypoint-cpu-watchdog` before serving
+requests, and starts the V8 sampling profiler when
+`HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1` is configured on the Worker (which
+`RunnerContainer` forwards into newly started container environments).
+These events use structured container stdout and Cloudflare logs; they are not
+new `hosted_runtime_log` database records or a runtime-control protocol
+extension. Neither opens an inspector TCP port or writes a raw CPU profile.
 
-- `entrypoint-cpu-watchdog` retains the existing cgroup CPU/throttling counters
-  and top three per-process CPU deltas. Use it to distinguish Node, Codex and
-  other allowlisted executables, including CPU outside the main Node process.
-  Processes that start and exit between scans remain unattributed; cgroup totals
-  still include their work.
-- `entrypoint-cpu-profiler-started` confirms V8 sampling at 10,000 microseconds
-  (100 Hz), with nominal ten-second windows. `entrypoint-cpu-profile` reports a
-  window with at least 500 ms of Node process CPU or 100 ms maximum event-loop
-  delay. A quiet container emits its latest window roughly once per minute
-  while the event loop is running; this is not a cumulative minute profile.
-- `entrypoint-cpu-profiler-unavailable` marks setup or rotation failure. The
-  sampler disconnects its own session and stops; serving continues. A new
-  container process starts a fresh sampler.
+- `entrypoint-cpu-watchdog` retains the existing always-on cgroup CPU/throttling
+  counters and top three per-process CPU deltas. Use it to distinguish Node,
+  Codex and other allowlisted executables, including CPU outside the main Node
+  process. Processes that start and exit between scans remain unattributed;
+  cgroup totals still include their work.
+- `entrypoint-cpu-profiler-started` (opt-in via
+  `HOSTED_CONTAINER_CPU_PROFILER_ENABLED=1`) confirms V8 sampling at 10,000
+  microseconds (100 Hz), with nominal ten-second windows.
+  `entrypoint-cpu-profile` reports a window with at least 500 ms of Node process
+  CPU or 100 ms maximum event-loop delay. A quiet container emits its latest
+  window roughly once per minute while the event loop is running; this is not a
+  cumulative minute profile.
+- `entrypoint-cpu-profiler-unavailable` marks setup or rotation failure when
+  profiling is enabled. The sampler disconnects its own session and stops;
+  serving continues. A new container process starts a fresh sampler.
 
 Correlate container placement and timestamp, then `pid` and `windowStartedAt`
 with adjacent job/wake/checkpoint logs. Reports include `intervalMs`, actual

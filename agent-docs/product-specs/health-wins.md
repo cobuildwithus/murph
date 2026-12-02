@@ -40,8 +40,9 @@ Progress route painting when available.
 New suggestions use the phone's units for distances and skyline heights.
 US members see miles and feet, UK members see miles and metres, and metric
 members see kilometres and metres. Published cards keep the units from their preview.
-If a client encounters an unfamiliar chart, it shows the title, subtitle and
-a prompt to update Murph.
+Every chart type introduced after the iOS picture bridge must ship a server
+picture renderer. A bridge build draws the card's `picture` when it encounters
+an unfamiliar chart. Older builds keep the title, subtitle and update prompt.
 
 ## Diet wins
 
@@ -225,6 +226,7 @@ when recording is disabled.
 | `GET wins` | Returns `{day, setRevision, candidates}`. Ordinary reads reuse today's set for an hour. `?refresh=1` recomputes immediately, once per minute per member. Additional refreshes during that minute return the stored set. A timeout can return a previous day's set. Use the returned day and revision together. |
 | `GET payoffs` | Returns `{cards}` with up to 24 eligible original-only game previews, newest settlement first. A feed member outside the payoff allowlist receives an empty list. Each preview includes its `candidateId` and `specRevision`. |
 | `POST wins/{candidateId}/change` | Send `{setRevision, option}` using an ID from the candidate's `change_options`. Returns `{card}` for preview. |
+| `GET wins/{candidateId}/picture` | Returns the signed-in member's candidate as a PNG when it has a renderer. An unknown candidate or a chart without a renderer returns 404. |
 | `PUT photos/{id}` | Upload a JPEG up to 2 MiB and 2048 pixels per side under a client-generated UUID. Each member can have 20 unpublished uploads. A new upload over the limit returns 409. Use the returned `attachmentId` at publication. `DELETE` discards an unpublished upload. `GET` reads an authorized published photo. |
 | `POST activities/kind` | Send `{name}` when the member chooses a custom name. Returns `{name, kind, timer, decided}` with the cleaned name. Send that name back unchanged on preview, save and post. |
 | `POST activities/cards` | Send `{activity}` to preview without saving. Returns `{suggestedTitle, cards}`. Each card includes the flat spec, `candidateId`, `specRevision` and `change_options`. Each option carries its own revision. Alternate options include the exact display spec, or `null` for map removal. |
@@ -232,6 +234,7 @@ when recording is disabled.
 | `POST posts` | Send a client UUID in `id` and at least one of `caption`, `cards` or `attachmentId`. Send up to 12 distinct picks in display order. Include `setRevision` for suggested cards and send `{candidateId, option}`. For recorded and See yours cards, send `{candidateId, option, specRevision}` for the chosen option. Recorded picks also require the previewed `activity`. Send `original` for the unmodified card. Returns `{id, version}`. Retry with the same UUID. |
 | `GET / PATCH / DELETE posts/{id}` | GET returns `{post}`. PATCH takes `expectedVersion`. Authors can edit the caption on any live post they own. Payoff posts accept only caption edits. On other posts, send `removeCardIds` to remove specific frozen cards or `cards: []` to clear the selection. Ordinary posts also accept a replacement selection from the current set. Both `mine:` and `game:` picks require a new post. Keep at least a caption, card or photo. PATCH returns `{id, version}`. A revision conflict returns 409. DELETE returns 204. |
 | `GET posts/{id}/see-yours?card={frozenCardId}` | Returns `{measure, card, reason, friend}` in the viewer’s client units. An inaccessible post or missing card returns 404. The viewer’s own post or a card without a measure returns 400. The limit is 10 reads per viewer per minute, then 429. |
+| `GET posts/{id}/cards/{cardId}/picture` | Renders the visible frozen card as a PNG. A missing card, missing renderer, change of post version or loss of post visibility returns 404. |
 | `GET feed` | Returns `{posts, nextCursor}`. Pass `nextCursor` in `?cursor=` until it is null. An intervening removal can leave an empty page with a continuation. |
 | `PUT / DELETE posts/{id}/cheer` | Set or clear the viewer's cheer. Both return 204. |
 | `GET / POST posts/{id}/comments` | GET returns `{comments, ancestors, nextCursor}`. POST takes a client UUID in `id`, `body`, optional `visibility` (`everyone` or `poster`) and an optional same-post parent UUID in `replyTo`. The parent determines the reply audience. Explicit `poster` on a public reply returns 400. POST returns `{id}`. |
@@ -393,7 +396,16 @@ summary remains available in Settings export.
 
 Posts include `id`, `authorMemberId`, `firstName`, `avatarUrl`, `createdAt`,
 `version`, `caption`, `cards`, `attachmentId` and `cheered`. Each published
-card carries `{id, specRevision, spec}`. Readable comments include their `id`,
+card carries `{id, specRevision, spec}`. When a renderer exists, Web adds
+`picture` inside the spec at read time. The value is an authenticated API path
+with the card ID encoded as one path segment. Candidate previews use the
+candidate ID and the wins route. Web generates each PNG on request and serves
+it with `Cache-Control: private, no-store`. Encryption and revision calculation
+use the original spec. Recording previews are stateless and today's recording
+charts all render natively. A recording ID can retrieve the exact card once
+the member has published it. Until then its picture URL returns 404.
+
+Readable comments include their `id`,
 `postId`, nullable `parentId`, author ID, first name, avatar URL, creation
 time, visibility and body. A private answer from the poster identifies its
 partner in `recipientMemberId`. The partner's answer leaves that field null.
@@ -409,6 +421,9 @@ for their own posts. A cumulative distance card’s map chart may contain
 ## Notifications and milestone cards
 
 Under `api/game/v1/health`, `GET notifications` returns `{ unread, highlights, items }` for the signed-in feed member. It covers the last 30 days, with up to three personal highlights and 80 other items. Cheers on a post or Working on selection share one row per member-local day. A row carries up to two faces and a distinct actor count. Hidden, blocked and ineligible actors drop out of both the row and the badge. Older Working on cheers without a recorded date stay out.
+
+A post thumbnail carries `{kind: "post", postId}`. Reading that post supplies
+the card spec and its optional `picture`.
 
 `GET notifications/unread` returns the count capped at 99. `POST notifications/seen` takes an ISO `through` timestamp and returns the remaining unread count. An older or repeated mark is safe.
 

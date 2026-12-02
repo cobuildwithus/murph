@@ -1641,6 +1641,21 @@ describe("buildWranglerLocalDevConfig", () => {
     expect(envFile).not.toContain("CF_LEGACY_STANDBY_CONTAINER_MAX_INSTANCES");
   });
 
+  it("preserves HOSTED_CONTAINER_CPU_PROFILER_ENABLED opt-in overrides", () => {
+    const source = {
+      HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "1",
+    };
+    expect(buildWranglerLocalDevConfig(source).vars).toMatchObject({
+      HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "1",
+    });
+    expect(buildWranglerVarArgs(source)).toEqual([
+      "--var", "HOSTED_CONTAINER_CPU_PROFILER_ENABLED:1",
+    ]);
+    expect(buildWranglerEnvFileText(source)).toContain(
+      'HOSTED_CONTAINER_CPU_PROFILER_ENABLED="1"',
+    );
+  });
+
   it("passes an explicit account to Wrangler local dev", () => {
     expect(
       buildWranglerLocalDevConfig({

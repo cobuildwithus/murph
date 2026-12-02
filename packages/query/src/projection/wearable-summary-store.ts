@@ -3,7 +3,7 @@ import {
   expectNullableString,
   expectNumber,
   expectString,
-  openQueryProjectionSection,
+  withSectionDatabase,
   type DatabaseSync,
   type QueryProjectionLocation,
   type SqliteRow,
@@ -82,7 +82,7 @@ export function insertWearableSummaryRows(
 }
 
 export function readWearableSummaryRows(
-  location: QueryProjectionLocation,
+  source: QueryProjectionLocation | DatabaseSync,
   filters: ReadWearableSummaryRowsFilters = {},
 ): QueryWearableSummaryRowSet {
   const providerFilterWasProvided = filters.providers !== undefined;
@@ -102,9 +102,7 @@ export function readWearableSummaryRows(
     };
   }
 
-  const database = openQueryProjectionSection(location, "wearables");
-
-  try {
+  return withSectionDatabase(source, "wearables", (database) => {
     // Dictionary and rows come from this one open file, which is one generation.
     return {
       providerFilterWasProvided,
@@ -116,9 +114,7 @@ export function readWearableSummaryRows(
         to: filters.to,
       }),
     };
-  } finally {
-    database.close();
-  }
+  });
 }
 
 function readRows(

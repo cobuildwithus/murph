@@ -49,8 +49,8 @@ import {
   type RunnerContainerColdWaitDirectCause,
 } from "../src/runner-container-error-codes.ts";
 import {
+  DEPLOY_LIVE_MODEL_ADMISSION_PROBES,
   DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL,
-  DEPLOY_MODEL_ADMISSION_PROBES,
 } from "../src/deploy-smoke-live-model.ts";
 import {
   buildHostedRunnerRedactedErrorJson,
@@ -3794,6 +3794,116 @@ describe("RunnerContainer", () => {
     },
   );
 
+  it("reuses readiness proof across ensureReadyForProcessing and invoke when the container reports healthy", async () => {
+    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "healthy",
+    });
+
+    await expect(container.ensureReadyForProcessing({
+      timeoutMs: 7_500,
+      userId: "member_123",
+    })).resolves.toEqual({
+      action: "already_warm",
+      kind: "ready",
+      preparesSupervisedLaunch: true,
+    });
+
+    await expect(container.invoke({
+      job: createRunnerInvocationJob("evt_after_healthy_confirm"),
+      timeoutMs: 60_000,
+      userId: "member_123",
+    })).resolves.toEqual(createRunnerResult());
+
+    expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/health")))
+      .toHaveLength(1);
+    expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/internal/workspace-invocation")))
+      .toHaveLength(1);
+    expect(startAndWaitForPorts).not.toHaveBeenCalled();
+    expect(mocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        component: "container",
+        details: expect.objectContaining({
+          readinessProofReused: true,
+          statusBeforeStart: "healthy",
+        }),
+        message: "Hosted execution container is ready.",
+        phase: "container.ready",
+      }),
+    );
+  });
+
+  it("clears healthy readiness proof and runs cold start when platform running becomes false before SDK status updates", async () => {
+    let platformRunning = true;
+    const { container, containerFetch, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "healthy",
+    });
+    Object.defineProperty((container as unknown as { ctx: { container: { running?: boolean } } }).ctx.container, "running", {
+      configurable: true,
+      get: () => platformRunning,
+    });
+
+    await expect(container.ensureReadyForProcessing({
+      timeoutMs: 7_500,
+      userId: "member_123",
+    })).resolves.toEqual({
+      action: "already_warm",
+      kind: "ready",
+      preparesSupervisedLaunch: true,
+    });
+
+    // Simulate process exit before the Containers SDK refreshes cached status.
+    platformRunning = false;
+    startAndWaitForPorts.mockImplementationOnce(async () => {
+      platformRunning = true;
+    });
+
+    await expect(container.invoke({
+      job: createRunnerInvocationJob("evt_after_silent_exit"),
+      timeoutMs: 60_000,
+      userId: "member_123",
+    })).resolves.toEqual(createRunnerResult());
+
+    expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+    expect(containerFetch.mock.calls.filter(([url]) => String(url).endsWith("/health")))
+      .toHaveLength(2);
+    expect(mocks.emitHostedExecutionStructuredLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        details: expect.objectContaining({ readinessProofReused: true }),
+      }),
+    );
+  });
+
+  it("keeps the unsettled-destruction guard when SDK status reports stopped while the platform container is still running", async () => {
+    let platformRunning = true;
+    const { container, destroy, startAndWaitForPorts } = createContainerDouble({
+      initialStatus: "stopped",
+      platformRunning: true,
+    });
+    Object.defineProperty((container as unknown as { ctx: { container: { running?: boolean } } }).ctx.container, "running", {
+      configurable: true,
+      get: () => platformRunning,
+    });
+    destroy.mockImplementationOnce(async () => {
+      platformRunning = false;
+    });
+    startAndWaitForPorts.mockImplementationOnce(async () => {
+      platformRunning = true;
+    });
+    (container as unknown as { warmShellInvalidatedByUnsettledDestroy: boolean })
+      .warmShellInvalidatedByUnsettledDestroy = true;
+
+    await expect(container.ensureReadyForProcessing({
+      timeoutMs: 7_500,
+      userId: "member_123",
+    })).resolves.toMatchObject({ kind: "ready" });
+
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(startAndWaitForPorts).toHaveBeenCalledOnce();
+    expect(destroy.mock.invocationCallOrder[0]).toBeLessThan(
+      startAndWaitForPorts.mock.invocationCallOrder[0]!,
+    );
+  });
+
   it("does not reuse readiness proof across users", async () => {
     const { container, containerFetch, startAndWaitForPorts } = createContainerDouble();
 
@@ -4586,7 +4696,7 @@ describe("RunnerContainer", () => {
     const webModelAdmission = scenario !== "serving";
     const measure = !["serving", "full"].includes(scenario);
     const probes = scenario === "same" ? [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: "default" as const }]
-      : webModelAdmission ? DEPLOY_MODEL_ADMISSION_PROBES : [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: undefined }];
+      : webModelAdmission ? DEPLOY_LIVE_MODEL_ADMISSION_PROBES : [{ model: DEPLOY_LIVE_MODEL_TURN_SMOKE_MODEL, serviceTier: undefined }];
     const expectedModels = probes.map(probe => probe.model);
     const probedModels: string[] = [];
     let fenceActiveDuringTurn: boolean | null = null;
@@ -11066,6 +11176,66 @@ describe("RunnerContainer", () => {
     expect(getByName).toHaveBeenNthCalledWith(2, "member_789--v-version-123");
     expect(destroyInstance).toHaveBeenCalledTimes(2);
   });
+
+  it("forwards HOSTED_CONTAINER_CPU_PROFILER_ENABLED only when explicitly set to 1", () => {
+    const absent = createContainerDouble({});
+    expect(absent.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const disabled = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "0" },
+    });
+    expect(disabled.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const nonCanonical = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "true" },
+    });
+    expect(nonCanonical.container.envVars).toEqual(EXPECTED_RUNNER_CONTAINER_ENV);
+
+    const enabled = createContainerDouble({
+      env: { HOSTED_CONTAINER_CPU_PROFILER_ENABLED: " 1 " },
+    });
+    expect(enabled.container.envVars).toEqual({
+      ...EXPECTED_RUNNER_CONTAINER_ENV,
+      HOSTED_CONTAINER_CPU_PROFILER_ENABLED: "1",
+    });
+  });
+
+  it("sends x-murph-warm-codex on readiness health probes for default runs only", async () => {
+    for (const [processingMode, expectWarmHeader] of [
+      [undefined, true],
+      ["default", true],
+      ["system_mailbox", false],
+      ["inbox_media_retention", false],
+    ] as const) {
+      const containerFetch = vi.fn(async () => new Response(JSON.stringify(createRunnerHealthResult()), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      }));
+      const { container } = createContainerDouble({
+        containerFetch,
+        initialStatus: "stopped",
+      });
+
+      const result = await container.ensureReadyForProcessing({
+        ...(processingMode === undefined ? {} : { processingMode }),
+        timeoutMs: 15_000,
+        userId: "member_123",
+      });
+
+      expect(result).toMatchObject({ action: "started", kind: "ready" });
+      expect(containerFetch).toHaveBeenCalledWith(
+        "http://container/health",
+        expectWarmHeader
+          ? expect.objectContaining({
+              headers: { "x-murph-warm-codex": "1" },
+              method: "GET",
+            })
+          : expect.not.objectContaining({
+              headers: expect.anything(),
+            }),
+      );
+    }
+  });
 });
 
 interface CreateContainerDoubleInput {
@@ -11074,7 +11244,7 @@ interface CreateContainerDoubleInput {
   destroy?: ReturnType<typeof vi.fn>;
   env?: Record<string, unknown>;
   getState?: ReturnType<typeof vi.fn>;
-  initialStatus?: "running" | "stopped" | "stopped_with_code";
+  initialStatus?: "healthy" | "running" | "stopped" | "stopped_with_code";
   platformRunning?: boolean;
   start?: ReturnType<typeof vi.fn>;
   storage?: ContainerStorageDouble;

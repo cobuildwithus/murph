@@ -7,13 +7,20 @@ import {
   UnavailableIntentState,
 } from "@/app/records/connect/records-connect-client";
 
+import {
+  ConfirmDoctorPortalView,
+  UnsupportedDoctorOfficeView,
+} from "@/app/records/connect/doctor-search-views";
 import { ProviderSearchView, type ProviderSearchViewProps } from "@/app/records/connect/provider-search-view";
 
 import { ConnectionRow, DisconnectDialog, RecordsPageClient, RecordsPrivacyControls } from "@/app/(dashboard)/records/records-page-client";
 import { AuthProvider } from "@/src/components/hosted-onboarding/auth-dialog-provider";
 import { HostedLaunchConsentPrompt } from "@/src/components/legal/hosted-legal-consent-card";
 import { LINK_PAGE_NIGHT_TOKENS } from "@/src/components/link-page/link-page-shell";
-import type { ClinicalRecordConnectionContract } from "@/src/lib/clinical-records/client-contracts";
+import type {
+  ClinicalDoctorSearchResultContract,
+  ClinicalRecordConnectionContract,
+} from "@/src/lib/clinical-records/client-contracts";
 
 import { athenaLoginHtml } from "@/src/lib/clinical-records/athena-login-page";
 import { LinkPageStudyState } from "./link-page-study-state";
@@ -41,6 +48,67 @@ const savedSource: ClinicalRecordConnectionContract = {
   },
 };
 
+const sampleMatchedDoctor: ClinicalDoctorSearchResultContract = {
+  id: "cms-design-1",
+  source: "cms",
+  officeRequestedAt: null,
+  npi: "1000000001",
+  displayName: "Dr. Marin Vale",
+  credentials: "MD",
+  primarySpecialty: "Internal Medicine",
+  practiceName: "Harborview Primary Care",
+  street: ["42 Cove Road"],
+  city: "Elm Bay",
+  state: "ME",
+  postalCode: "04210",
+  approximateDistanceMiles: 2,
+  status: "matched",
+  portals: [{
+    id: "epic-320",
+    name: "Cleveland Clinic",
+    place: "Elm Bay, ME",
+    logoPath: null,
+    sourceSystem: "epic-fhir",
+    possiblyIncludedThrough: null,
+    matchBasis: "cms_address",
+    confidence: "high",
+  }],
+};
+
+const sampleWebDoctor: ClinicalDoctorSearchResultContract = {
+  ...sampleMatchedDoctor,
+  id: "web-design-2",
+  source: "web_lookup",
+  npi: null,
+  credentials: null,
+  primarySpecialty: "Pediatrics",
+  city: "Brooklyn",
+  state: "NY",
+  approximateDistanceMiles: null,
+  portals: [{
+    id: "epic-958",
+    name: "Mayo Clinic",
+    place: "Brooklyn, NY",
+    logoPath: null,
+    sourceSystem: "epic-fhir",
+    possiblyIncludedThrough: null,
+    matchBasis: "web_org_name",
+    confidence: "medium",
+  }],
+};
+
+const sampleUnsupportedDoctor: ClinicalDoctorSearchResultContract = {
+  ...sampleMatchedDoctor,
+  id: "cms-design-3",
+  primarySpecialty: "Family Medicine",
+  practiceName: "Cedar Creek Family Practice",
+  city: "Austin",
+  state: "TX",
+  approximateDistanceMiles: null,
+  status: "unsupported_office",
+  portals: [],
+};
+
 const searchPreview: ProviderSearchViewProps = {
   query: "Clinic", providers: [
     { id: "epic-320", brandName: "Cleveland Clinic", facilities: [{ city: "Cleveland", state: "OH", name: null, postalCode: null }], sourceSystem: "epic-fhir" },
@@ -51,7 +119,7 @@ const searchPreview: ProviderSearchViewProps = {
   ],
   hasSearched: true, searchPending: false, searchError: null, startError: null,
   startingProviderId: null, selectedProviderId: null,
-  onUseLocation: () => {}, onQueryChange: () => {}, onSearch: () => {}, onSelect: () => {}, onRestart: () => {},
+  onUseLocation: () => {}, onQueryChange: () => {}, onSearch: () => {}, onSelect: () => {}, onSelectDoctor: () => {}, onRestart: () => {},
 };
 
 export function ClinicalRecordsConnectLauncherStudy() {
@@ -109,6 +177,55 @@ export function ClinicalRecordsConnectLauncherStudy() {
       </LinkPageStudyState>
       <LinkPageStudyState label="Opening a portal">
         <ProviderSearchView {...searchPreview} selectedProviderId="epic-958" startingProviderId="epic-958" />
+      </LinkPageStudyState>
+      <LinkPageStudyState label="Doctor search results">
+        <ProviderSearchView
+          {...searchPreview}
+          query="marin vale"
+          providers={[]}
+          doctors={[
+            sampleMatchedDoctor,
+            { ...sampleMatchedDoctor, id: "cms-design-1b", credentials: "DO", primarySpecialty: "Family Medicine", city: "Denver", state: "CO" },
+          ]}
+        />
+      </LinkPageStudyState>
+      <LinkPageStudyState label="Confirm doctor portal">
+        <ConfirmDoctorPortalView
+          doctor={sampleMatchedDoctor}
+          selectedPortalId={sampleMatchedDoctor.portals[0]!.id}
+          pending={false}
+          startError={null}
+          onSelectPortal={() => {}}
+          onContinue={() => {}}
+          onBack={() => {}}
+          onSearchClinicName={() => {}}
+        />
+      </LinkPageStudyState>
+      <LinkPageStudyState label="Web lookup loading">
+        <ProviderSearchView {...searchPreview} query="marin vale" providers={[]} doctors={[]} webLookupPending />
+      </LinkPageStudyState>
+      <LinkPageStudyState label="Found online">
+        <ProviderSearchView {...searchPreview} query="marin vale" providers={[]} doctors={[sampleWebDoctor]} />
+      </LinkPageStudyState>
+      <LinkPageStudyState label="Unsupported office">
+        <UnsupportedDoctorOfficeView
+          doctor={sampleUnsupportedDoctor}
+          requestPending={false}
+          requestError={null}
+          onRequestOffice={() => {}}
+          onBack={() => {}}
+          onSearchHospital={() => {}}
+        />
+      </LinkPageStudyState>
+      <LinkPageStudyState label="Office requested">
+        <UnsupportedDoctorOfficeView
+          doctor={{ ...sampleUnsupportedDoctor, officeRequestedAt: "2026-12-01T21:00:00.000Z" }}
+          requestPending={false}
+          requestError={null}
+          onRequestOffice={() => {}}
+          onBack={() => {}}
+          onSearchHospital={() => {}}
+        />
       </LinkPageStudyState>
       <StudyState label="Saved lab results">
         <ul>

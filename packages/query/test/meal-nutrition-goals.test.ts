@@ -140,19 +140,20 @@ describe("canonical daily nutrition goal resolution", () => {
     } finally { await rm(vaultRoot, { recursive: true, force: true }); }
   });
   it("reads canonical events and goals once and preserves ordinary totals result shape", async () => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "meal-goal-source-"));
     const spy = vi.spyOn(source, "readCanonicalEntityFamilySource").mockImplementation(async (_, family) => family === "goal" ? [goal("accepted")] : []);
     try {
-      const ordinary = await readMealNutritionTotals("synthetic-vault", { from: date, to: date });
+      const ordinary = await readMealNutritionTotals(vaultRoot, { from: date, to: date });
       expect(ordinary).not.toHaveProperty("goalContext");
       expect(spy).toHaveBeenCalledTimes(1);
       spy.mockClear();
-      const resolved = await readMealNutritionTotals("synthetic-vault", { from: date, to: date, resolveGoals: true });
+      const resolved = await readMealNutritionTotals(vaultRoot, { from: date, to: date, resolveGoals: true });
       expect(spy.mock.calls.map((call) => call[1]).sort()).toEqual(["event", "goal"]);
       expect(resolved.goalContext?.status).toBe("ready");
       const { goalContext, ...totals } = resolved;
       expect(totals).toEqual(ordinary);
       expect(goalContext?.localDate).toBe(date);
-    } finally { spy.mockRestore(); }
+    } finally { spy.mockRestore(); await rm(vaultRoot, { recursive: true, force: true }); }
   });
   it("rejects broad or implicit dates before canonical IO", async () => {
     const spy = vi.spyOn(source, "readCanonicalEntityFamilySource");

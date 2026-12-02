@@ -605,6 +605,10 @@ test("canonical observation reads preserve every same-day metabolic record", asy
 
   try {
     await mkdir(path.join(vaultRoot, "ledger/events/2026"), { recursive: true });
+    for (const directory of ["audit/2026", "ledger/assessments/2026", "ledger/metric-samples/weight/2026"]) {
+      await mkdir(path.join(vaultRoot, directory), { recursive: true });
+      await writeFile(path.join(vaultRoot, directory, "2026-04.jsonl"), "invalid unrelated fixture\n");
+    }
     const observations = [
       {
         id: "evt_carbohydrates_03",
@@ -8392,10 +8396,10 @@ Steady energy after saffron tea.
     assert.equal(searchResult.hits[0]?.recordId, "journal:2026-03-10");
 
     const statusAfterSearch = await getQueryProjectionStatus(vaultRoot);
-    assert.equal(statusAfterSearch.fresh, false);
+    assert.equal(statusAfterSearch.fresh, true);
     assert.deepEqual([...await readFreshQueryProjectionSections(
       currentQueryProjectionLocation(vaultRoot), await listCanonicalSourceManifest(vaultRoot),
-    )], ["entities"]);
+    )], ["entities", "metrics", "wearables"]);
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }

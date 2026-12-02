@@ -983,6 +983,61 @@ function saveHostedAutomation(
   });
 }
 
+function buildHostedMemberNotificationRouteResolverField(
+  effectsPort: Pick<
+    HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["effectsPort"],
+    | "resolveMemberDirectThreadNotificationRoute"
+    | "resolveMemberDirectThreadNotificationRoutes"
+    | "resolveMemberNotificationRoute"
+  >,
+): Pick<
+  NonNullable<AssistantExecutionContext["hosted"]>,
+  "resolveMemberNotificationRoute" | "resolveMemberNotificationRoutes"
+> {
+  const resolveDirectThreads = effectsPort.resolveMemberDirectThreadNotificationRoutes;
+  const resolveDirectThread = effectsPort.resolveMemberDirectThreadNotificationRoute;
+  const resolveMemberRoute = effectsPort.resolveMemberNotificationRoute;
+  if (!resolveDirectThreads && !resolveDirectThread && !resolveMemberRoute) {
+    return {};
+  }
+  const resolveMemberNotificationRoutes = async (context?: {
+    signal?: AbortSignal | null;
+  }) => {
+    const rawRoutes = resolveDirectThreads
+      ? await resolveDirectThreads(context)
+      : resolveDirectThread
+        ? [await resolveDirectThread(context)]
+        : [await resolveMemberRoute?.(context)];
+    if (
+      !resolveDirectThreads
+      && !resolveDirectThread
+      && rawRoutes.some((route) => route?.delivery.kind === "participant")
+    ) {
+      throw Object.assign(
+        new VaultCliError(
+          "ASSISTANT_MEMBER_DIRECT_THREAD_ROUTE_UNAVAILABLE",
+          "Hosted member direct thread route could not be verified from a participant-only destination.",
+        ),
+        { retryable: true },
+      );
+    }
+    return rawRoutes.flatMap((route) =>
+      route
+      && route.threadIsDirect === true
+      && route.delivery.kind === "thread"
+      && (route.channel === "linq" || route.channel === "telegram")
+        ? [automationRouteSchema.parse(buildHostedNotificationAutomationRoute(route))]
+        : [],
+    );
+  };
+  return {
+    resolveMemberNotificationRoute: async (context?: {
+      signal?: AbortSignal | null;
+    }) => (await resolveMemberNotificationRoutes(context))[0] ?? null,
+    resolveMemberNotificationRoutes,
+  };
+}
+
 function createHostedAssistantAutomationTool(input: {
   resolveMemberNotificationRoute: MemberNotificationRouteResolver;
   redactedLogEntries: HostedExecutionRedactedLogEntry[];
@@ -1897,6 +1952,9 @@ export async function runHostedWorkspaceAssistantPhase(
           }),
         providerFetch: input.runtime.platform.providerFetch ?? null,
         publicInternetFetch: input.runtime.platform.publicInternetFetch ?? null,
+        ...buildHostedMemberNotificationRouteResolverField(
+          input.runtime.platform.effectsPort,
+        ),
         resolveScheduledExternalThreadRoute: async ({
           channel,
           signal,

@@ -126,8 +126,16 @@ export function readWinsRefresh(request: Request) {
 export async function healthRowId(context: HealthIdContext) {
   return parse(uuid, (await context.params).id);
 }
+export function recordedCandidateActivityId(candidateId: string) {
+  const [prefix, id, kind, ...rest] = candidateId.split(":");
+  if (prefix !== "activity" || !kind || rest.length) return null;
+  return uuid.safeParse(id).data ?? null;
+}
 export async function healthCandidateId(context: HealthIdContext) {
   return parse(candidateId, (await context.params).id);
+}
+export async function healthPostCardId(context: { params: Promise<{ cardId: string }> }) {
+  return parse(candidateId, (await context.params).cardId);
 }
 export async function healthMemberId(context: HealthMemberContext) {
   return parse(memberId, (await context.params).memberId);

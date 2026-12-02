@@ -194,16 +194,10 @@ export async function resolveHostedAssistantNotificationDestination(input: {
     identity: member.identity,
     routing: member.routing,
   });
-  const route = resolveHostedMemberAssistantNotificationRoute({
-    ...(input.directChannel ? { channel: input.directChannel } : {}),
-    linqChatId: member.routing?.linqChatId ?? member.routing?.pendingLinqChatId ?? null,
-    linqContactLookupKey: member.routing?.pendingLinqParticipantContact?.lookupKey ?? null,
-    linqRecipientPhone:
-      member.routing?.linqRecipientPhone
-      ?? member.routing?.pendingLinqRecipientPhone
-      ?? null,
+  const route = projectHostedMemberNotificationRouteFromState({
+    directChannel: input.directChannel,
+    member,
     memberId: input.memberId,
-    memberPhoneNumber: member.identity?.phoneNumber ?? null,
     messaging,
   });
   return route
@@ -213,6 +207,96 @@ export async function resolveHostedAssistantNotificationDestination(input: {
         route,
       }
     : null;
+}
+
+export async function resolveHostedMemberDirectNotificationRoutes(input: {
+  memberId: string;
+  prisma?: HostedOnboardingReadClient;
+  signal?: AbortSignal;
+}): Promise<{
+  directThreadRoute: HostedExecutionAssistantNotificationRoute | null;
+  directThreadRoutes: HostedExecutionAssistantNotificationRoute[];
+  route: HostedExecutionAssistantNotificationRoute | null;
+}> {
+  const prisma = input.prisma ?? getPrisma();
+  const container = await prisma.hostedThreadContainer.findUnique({
+    select: { memberId: true },
+    where: { memberId: input.memberId },
+  });
+  if (container) {
+    return { directThreadRoute: null, directThreadRoutes: [], route: null };
+  }
+
+  const member = await readHostedMemberAssistantNotificationState({
+    memberId: input.memberId,
+    prisma,
+  });
+  if (!member) {
+    return { directThreadRoute: null, directThreadRoutes: [], route: null };
+  }
+
+  const messaging = resolveHostedMemberMessagingState({
+    identity: member.identity,
+    routing: member.routing,
+  });
+  const primary = projectHostedMemberNotificationRouteFromState({
+    member,
+    memberId: input.memberId,
+    messaging,
+  });
+  const route = primary?.threadIsDirect === true ? primary : null;
+  const directThreadRoutes: HostedExecutionAssistantNotificationRoute[] = [];
+  if (route?.delivery.kind === "thread") {
+    directThreadRoutes.push(route);
+  }
+  if (route?.channel !== "telegram") {
+    const telegram = projectHostedMemberNotificationRouteFromState({
+      directChannel: "telegram",
+      member,
+      memberId: input.memberId,
+      messaging,
+    });
+    if (telegram?.threadIsDirect === true && telegram.delivery.kind === "thread") {
+      directThreadRoutes.push(telegram);
+    }
+  }
+  return {
+    directThreadRoute: directThreadRoutes[0] ?? null,
+    directThreadRoutes,
+    route,
+  };
+}
+
+function projectHostedMemberNotificationRouteFromState(input: {
+  directChannel?: "linq" | "telegram";
+  member: NonNullable<Awaited<ReturnType<typeof readHostedMemberAssistantNotificationState>>>;
+  memberId: string;
+  messaging: ReturnType<typeof resolveHostedMemberMessagingState>;
+}): HostedExecutionAssistantNotificationRoute | null {
+  const routing = input.member.routing;
+  const hasHomeLinqChat = Boolean(routing?.linqChatId);
+  const linqChatId = routing
+    ? (routing.linqChatId ?? routing.pendingLinqChatId ?? null)
+    : null;
+  const linqContactLookupKey = routing
+    ? (hasHomeLinqChat
+        ? routing.linqParticipantContact?.lookupKey ?? null
+        : routing.pendingLinqParticipantContact?.lookupKey ?? null)
+    : null;
+  const linqRecipientPhone = routing
+    ? (hasHomeLinqChat
+        ? routing.linqRecipientPhone ?? null
+        : routing.pendingLinqRecipientPhone ?? routing.linqRecipientPhone ?? null)
+    : null;
+  return resolveHostedMemberAssistantNotificationRoute({
+    ...(input.directChannel ? { channel: input.directChannel } : {}),
+    linqChatId,
+    linqContactLookupKey,
+    linqRecipientPhone,
+    memberId: input.memberId,
+    memberPhoneNumber: input.member.identity?.phoneNumber ?? null,
+    messaging: input.messaging,
+  });
 }
 
 export async function requireHostedAssistantNotificationDestination(input: {

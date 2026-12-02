@@ -1,5 +1,5 @@
 import { RECIPE_STATUSES } from '@murphai/contracts'
-import { upsertRecipe } from '@murphai/core'
+import type { upsertRecipe } from '@murphai/core'
 import { Cli, z } from 'incur'
 
 import { withBaseOptions } from '@murphai/operator-config/command-helpers'
@@ -9,10 +9,8 @@ import {
   pathSchema,
   showResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
+import type { VaultServices } from '@murphai/vault-usecases'
 import {
   deleteRecipeRecord,
   editRecipeRecord,
@@ -483,6 +481,7 @@ export function registerRecipeCommands(cli: Cli.Cli, services: VaultServices) {
     }),
     output: recipeUpsertResultSchema,
     async run(context) {
+      const { upsertRecipe } = await import('@murphai/core')
       const result = await upsertRecipe(
         buildRecipeSaveInput({
           recipeId: context.options.id,

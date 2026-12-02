@@ -897,7 +897,7 @@ describe("Postgres runtime orchestration", () => {
       .toMatchObject({ kind: "retry_later" });
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([input]) => input.command)).toEqual([
       { operation: "retire", attemptId: "attempt-a", generation: "1", completed: false },
-      { operation: "claim", processingMode: "default" },
+      { operation: "claim", processingMode: "default", includeWorkspace: true, includeRuntimeCryptoContext: true },
     ]);
     expect(container.retireStandbySlot).not.toHaveBeenCalled();
     expect(container.startSupervisedInvocation).not.toHaveBeenCalled();
@@ -916,7 +916,7 @@ describe("Postgres runtime orchestration", () => {
       .toMatchObject({ kind: "runtime_processing_accepted", action: "woken", runtimeAttemptId: "attempt-b" });
     expect(vi.mocked(commandHostedRuntimeOwner).mock.calls.map(([value]) => value.command)).toEqual([
       { operation: "retire", attemptId: "attempt-a", generation: "1", completed: false },
-      { operation: "claim", processingMode: "default" },
+      { operation: "claim", processingMode: "default", includeWorkspace: true, includeRuntimeCryptoContext: true },
     ]);
     expect(container.ensureProcessing).toHaveBeenNthCalledWith(1, expect.objectContaining({
       activeRuntime: expect.objectContaining({ attemptId: "attempt-a", leaseGeneration: "1" }),

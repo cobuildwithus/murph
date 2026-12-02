@@ -89,6 +89,8 @@ import { RunnerInvocationReceiptStore, type RunnerInvocationReceipt, type Runner
 const RUNNER_PORT = 8080;
 const RUNNER_PING_ENDPOINT = "container/health";
 const RUNNER_HEALTH_URL = "http://container/health";
+const RUNNER_HEALTH_WARM_CODEX_HEADER = "x-murph-warm-codex";
+const HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV = "HOSTED_CONTAINER_CPU_PROFILER_ENABLED";
 const RUNNER_EXECUTE_URL = "http://container/internal/workspace-invocation";
 const RUNNER_ABORT_WORKSPACE_INVOCATION_URL =
   "http://container/internal/workspace-invocation/abort";
@@ -248,6 +250,7 @@ type HostedExecutionContainerInvokeInput = HostedExecutionContainerInvokeRequest
 
 export interface RunnerContainerEnsureReadyForProcessingInput {
   orchestrationAttemptId?: string;
+  processingMode?: HostedWorkspaceInvocationProcessingMode | null;
   timeoutMs: number;
   userId: string;
 }
@@ -683,7 +686,7 @@ export class RunnerContainer extends Container {
     super(state as never, env as never);
     this.environment = env;
     this.durableObjectName = readRunnerDurableObjectName(state);
-    this.envVars = buildRunnerContainerEnvVars();
+    this.envVars = buildRunnerContainerEnvVars(env);
     const releaseId = readHostedStandbyReleaseId(env);
     if (releaseId) this.envVars.HOSTED_EXECUTION_WORKER_RELEASE_ID = releaseId;
     // Keep fail-fast validation now that the two defaults are independent.
@@ -740,7 +743,7 @@ export class RunnerContainer extends Container {
       await this.ensureContainerReady({
         timeoutMs: requireRunnerSlotRemainingTime(deadlineAtEpochMs),
         userId: "standby-unbound",
-      }, signal, { surfaceCleanupUnsettled: true });
+      }, signal, { surfaceCleanupUnsettled: true, warmCodex: true });
       const health = await this.readStandbyHealth(deadlineAtEpochMs);
       const runnerImage = this.assertPristineStandbyHealth(health, input);
       const after = store.read();
@@ -1403,6 +1406,7 @@ export class RunnerContainer extends Container {
             {
               startupFailureObservation,
               surfaceCleanupUnsettled: true,
+              warmCodex: normalizeRunnerRuntimeProcessingMode(input.processingMode) === "default",
             },
           );
         } catch (error) {
@@ -1963,6 +1967,13 @@ export class RunnerContainer extends Container {
   /** SDK status can lag the platform, which overrides a stale stopped status. */
   private statusProvesRunnerStopped(status: string | null): boolean {
     return isRunnerContainerStopped(status) && !this.isPlatformContainerDefinitelyRunning();
+  }
+
+  private shouldSkipWarmHealthForStoppedContainer(status: string | null): boolean {
+    if (isRunnerContainerStopped(status)) {
+      return !(this.warmShellInvalidatedByUnsettledDestroy && this.isPlatformContainerDefinitelyRunning());
+    }
+    return this.isPlatformContainerDefinitelyStopped();
   }
 
   async smokeHealth(input: HostedExecutionContainerSmokeHealthInput = {}): Promise<HostedExecutionContainerSmokeHealthResult> {
@@ -3025,6 +3036,7 @@ export class RunnerContainer extends Container {
     options: {
       startupFailureObservation?: RunnerContainerStartupFailureObservation;
       surfaceCleanupUnsettled?: boolean;
+      warmCodex?: boolean;
     } = {},
   ): Promise<RunnerContainerEnsureReadyResult> {
     const readinessStartedAt = Date.now();
@@ -3039,7 +3051,7 @@ export class RunnerContainer extends Container {
     const readinessBudgetMs = input.timeoutMs ?? readyTimeoutMs;
     throwIfRunnerContainerOperationAborted(operationAbortSignal);
 
-    if (isRunnerContainerStopped(status)) {
+    if (this.shouldSkipWarmHealthForStoppedContainer(status)) {
       this.recordCurrentContainerStopped();
       this.warmShellInvalidatedByUnsettledDestroy = false;
     } else if (this.warmShellInvalidatedByUnsettledDestroy) {
@@ -3115,6 +3127,7 @@ export class RunnerContainer extends Container {
           readinessTimeoutMs,
           this.environment,
           operationAbortSignal,
+          { warmCodex: options.warmCodex === true },
         );
         const readyStart = this.recordContainerReady(
           "cold-start-ready",
@@ -3281,6 +3294,7 @@ export class RunnerContainer extends Container {
         readinessTimeoutMs,
         this.environment,
         operationAbortSignal,
+        { warmCodex: options.warmCodex === true },
       );
       const readyStart = this.recordContainerReady(
         "cold-start-ready",
@@ -4834,6 +4848,11 @@ function parseRunnerContainerEnsureReadyForProcessingInput(
             "payload.orchestrationAttemptId",
           ),
         }),
+    ...(payload.processingMode === undefined || payload.processingMode === null
+      ? {}
+      : {
+          processingMode: normalizeRunnerRuntimeProcessingMode(payload.processingMode),
+        }),
     timeoutMs: readTimeoutMs(payload.timeoutMs, DEFAULT_RUNNER_READY_TIMEOUT_MS),
     userId: requireString(payload.userId, "payload.userId"),
   };
@@ -4896,6 +4915,7 @@ async function assertRunnerHealthy(
   timeoutMs: number,
   environment: RunnerContainerEnvironmentSource,
   signal?: AbortSignal,
+  options: { warmCodex?: boolean } = {},
 ): Promise<RunnerContainerHealthMetadata> {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const abortSignal = signal
@@ -4904,6 +4924,7 @@ async function assertRunnerHealthy(
   let response: Response;
   try {
     response = await container.containerFetch(RUNNER_HEALTH_URL, {
+      ...(options.warmCodex ? { headers: { [RUNNER_HEALTH_WARM_CODEX_HEADER]: "1" } } : {}),
       method: "GET",
       signal: abortSignal,
     });
@@ -5145,7 +5166,7 @@ function isRunnerContainerStopped(status: string | null): boolean {
 }
 
 function isRunnerContainerRunning(status: string | null): boolean {
-  return status === "running";
+  return status === "running" || status === "healthy";
 }
 
 async function watchWorkspaceRequestContainerStop(input: {
@@ -5427,9 +5448,14 @@ function buildRunnerContainerProcessingFailure(
   };
 }
 
-function buildRunnerContainerEnvVars(): Record<string, string> {
+function buildRunnerContainerEnvVars(
+  env?: RunnerContainerEnvironmentSource,
+): Record<string, string> {
+  const profilerRaw = env?.[HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV];
+  const profilerEnabled = typeof profilerRaw === "string" && profilerRaw.trim() === "1";
   return {
     ...BASE_RUNNER_CONTAINER_ENV_VARS,
+    ...(profilerEnabled ? { [HOSTED_CONTAINER_CPU_PROFILER_ENABLED_ENV]: "1" } : {}),
   };
 }
 

@@ -514,6 +514,30 @@ function hasHostedVaultMetadata(vaultRoot: string): boolean {
   return existsSync(path.join(vaultRoot, VAULT_LAYOUT.metadata));
 }
 
+async function prepareHostedVaultAndRecoverSystemMailbox(input: {
+  assertRuntimeNotAborted: () => void;
+  checkpointedSystemHandledThrough: bigint | undefined;
+  vaultRoot: string;
+}): Promise<HostedVaultStartupPreparationResult> {
+  const [vaultPrepSettlement, mailboxRecoverySettlement] = await Promise.allSettled([
+    prepareHostedVaultForRuntime({
+      assertRuntimeNotAborted: input.assertRuntimeNotAborted,
+      vaultRoot: input.vaultRoot,
+    }),
+    recoverHostedSystemMailboxClaims(
+      input.vaultRoot,
+      input.checkpointedSystemHandledThrough,
+    ),
+  ]);
+  if (vaultPrepSettlement.status === "rejected") {
+    throw vaultPrepSettlement.reason;
+  }
+  if (mailboxRecoverySettlement.status === "rejected") {
+    throw mailboxRecoverySettlement.reason;
+  }
+  return vaultPrepSettlement.value;
+}
+
 async function prepareHostedVaultForRuntime(input: {
   assertRuntimeNotAborted: () => void;
   vaultRoot: string;
@@ -2120,13 +2144,13 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         },
       };
     assertRuntimeNotAborted();
-    const hostedVaultStartupPreparation = await prepareHostedVaultForRuntime({
+    let activeWorkspace = workspaceRead.workspace;
+    const hostedVaultStartupPreparation = await prepareHostedVaultAndRecoverSystemMailbox({
       assertRuntimeNotAborted,
+      checkpointedSystemHandledThrough: readCheckpointedSystemHandledThrough(activeWorkspace),
       vaultRoot: restored.vaultRoot,
     });
     assertRuntimeNotAborted();
-    let activeWorkspace = workspaceRead.workspace;
-    await recoverHostedSystemMailboxClaims(restored.vaultRoot, readCheckpointedSystemHandledThrough(activeWorkspace));
     let pendingCanonicalReceiptCount = restored.canonicalWriteReceiptCount;
     // A restored log's metadata size is unknown until this invocation appends.
     let pendingCanonicalReceiptBytes: number | null = null;

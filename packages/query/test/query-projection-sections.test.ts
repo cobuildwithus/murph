@@ -379,3 +379,124 @@ test("a legacy shared query.sqlite is ignored and left byte-identical", async ()
   assert.deepEqual(await fresh(root), QUERY_PROJECTION_SECTION_NAMES);
   assert.deepEqual(await readFile(legacy), before);
 });
+
+test("each manifest tracks exactly its canonical file families, including shared event archives", async () => {
+  const { VAULT_LAYOUT: layout, VAULT_QUERY_SOURCE: sources } = await import("@murphai/contracts");
+  const root = await tempRoot();
+  const events = ["2026-07.jsonl", "2026-08.jsonl.gz", "2026-09.jsonl.br"]
+    .map(name => path.posix.join(layout.eventLedgerDirectory, "2026", name));
+  const sample = path.posix.join(layout.metricSampleLedgerDirectory, "glucose", "2026-07.jsonl");
+  const assessment = path.posix.join(layout.assessmentLedgerDirectory, "2026-07.jsonl");
+  const markdown = sources.markdownRoots.map(dir => path.posix.join(dir, "fixture.md"));
+  const files = [...sources.optionalFiles, ...events, sample, assessment, ...markdown];
+  for (const file of [...files, layout.memoryDocument, layout.preferencesDocument, "audit/2026/2026-07.jsonl"]) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), "");
+  }
+  const wearable = [layout.metadata, ...events, sample];
+  const expected = {
+    entities: files,
+    metrics: [...wearable, path.posix.join(layout.goalsDirectory, "fixture.md")],
+    wearables: wearable,
+  };
+  for (const section of QUERY_PROJECTION_SECTION_NAMES) {
+    const manifest = await source.listCanonicalSourceManifest(root, { section });
+    assert.deepEqual(manifest.map(entry => entry.relativePath), expected[section].sort());
+    assert.deepEqual(source.manifestForSection(await source.listCanonicalSourceManifest(root), section), manifest);
+  }
+});
+
+test("unrelated malformed documents leave wearable and metric generations readable; goals affect only metrics and entities", async () => {
+  const { root } = await fixture();
+  await query.rebuildQueryProjection(root);
+  const before = await Promise.all([readers.wearables(root), readers.metrics(root)]);
+  const file = path.join(root, "bank/foods/broken.md");
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, "---\ntitle: Unclosed fixture\n");
+  const read = vi.spyOn(source, "readVaultSourceStrict");
+  assert.deepEqual(await fresh(root), ["metrics", "wearables"]);
+  assert.deepEqual(await Promise.all([readers.wearables(root), readers.metrics(root)]), before);
+  assert.equal(read.mock.calls.length, 0);
+  await assert.rejects(readers.entities(root));
+  const location = currentQueryProjectionLocation(root);
+  for (const section of ["wearables", "metrics"] as const) {
+    await rm(queryProjectionSectionPath(location, section));
+    assert.deepEqual(await readers[section](root), before[section === "wearables" ? 0 : 1]);
+  }
+  const goal = path.join(root, "bank/goals/broken.md");
+  await mkdir(path.dirname(goal), { recursive: true });
+  await writeFile(goal, "---\ntitle: Unclosed fixture\n");
+  assert.deepEqual(await fresh(root), ["wearables"]);
+  await assert.rejects(readers.metrics(root));
+  assert.deepEqual(await readers.wearables(root), before[0]);
+});
+
+test("a certified provider batch opens one wearable file across all providers and a journal edit", async () => {
+  const { root } = await fixture();
+  await query.rebuildQueryProjection(root);
+  const batch = () => query.listMetricPointsByPublicSourceRuntime(root, {
+    metricKeys: ["steps"], providers: ["oura", "garmin"],
+  });
+  const expected = await batch();
+  await writeFile(path.join(root, "journal/changed.md"), "# Synthetic edit");
+  const runtime = await import("@murphai/runtime-state/node");
+  const open = vi.spyOn(runtime, "openSqliteRuntimeDatabase");
+  const build = vi.spyOn(source, "readVaultSourceStrict");
+  assert.deepEqual(await batch(), expected);
+  assert.deepEqual(open.mock.calls.map(([file]) => path.basename(file)), ["query-wearables.sqlite"]);
+  assert.equal(build.mock.calls.length, 0);
+});
+
+test("failed post-commit certification preserves tentative bytes and retries without rederiving rows", async () => {
+  const { root } = await fixture();
+  const expected = await withCanonicalWriteLock(root, () => readers.wearables(root));
+  const file = queryProjectionSectionPath(currentQueryProjectionLocation(root), "wearables");
+  const tentative = await readFile(file);
+  assert.deepEqual(await fresh(root), []);
+  const runtime = await import("@murphai/runtime-state/node");
+  const open = runtime.openSqliteRuntimeDatabase;
+  const failure = new Error("Synthetic certificate failure");
+  const fail = vi.spyOn(runtime, "openSqliteRuntimeDatabase").mockImplementation((file, options) => {
+    if (file.endsWith(".tmp")) throw failure;
+    return open(file, options);
+  });
+  const build = vi.spyOn(source, "readVaultSourceStrict");
+  await assert.rejects(readers.wearables(root), error => error === failure);
+  assert.deepEqual(await readFile(file), tentative);
+  fail.mockRestore();
+  assert.deepEqual(await readers.wearables(root), expected);
+  assert.deepEqual(await fresh(root), ["wearables"]);
+  assert.equal(build.mock.calls.length, 0);
+});
+
+test("a shard disappearing during unlocked discovery gets a locked recheck", async () => {
+  const { root } = await fixture();
+  const expected = await readers.wearables(root);
+  vi.spyOn(source, "listCanonicalSourceManifest").mockRejectedValueOnce(
+    Object.assign(new Error("Synthetic shard rotation"), { code: "ENOENT" }),
+  );
+  const locked = vi.spyOn(source, "listLockedProjectionSources");
+  const rebuild = vi.spyOn(source, "readVaultSourceStrict");
+  assert.deepEqual(await readers.wearables(root), expected);
+  assert.equal(locked.mock.calls.length, 1);
+  assert.equal(rebuild.mock.calls.length, 0);
+});
+
+test("projection status reports committed tentative entity counts and hides mismatched tentative rollback rows", async () => {
+  const { root } = await fixture();
+  await withCanonicalWriteLock(root, () => query.listCanonicalEntitiesRuntime(root));
+  const committed = await query.getQueryProjectionStatus(root);
+  assert.equal(committed.exists, true);
+  assert.equal(committed.fresh, false);
+  assert.ok(committed.builtAt);
+  assert.ok(committed.entityCount > 0);
+  assert.ok(committed.searchDocumentCount > 0);
+
+  await writeFile(path.join(root, "journal/rollback-mismatch.md"), "# Synthetic mismatch");
+  const mismatched = await query.getQueryProjectionStatus(root);
+  assert.equal(mismatched.exists, true);
+  assert.equal(mismatched.fresh, false);
+  assert.equal(mismatched.builtAt, null);
+  assert.equal(mismatched.entityCount, 0);
+  assert.equal(mismatched.searchDocumentCount, 0);
+});

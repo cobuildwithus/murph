@@ -5,6 +5,7 @@ import {
   initializeVault,
   loadVault,
   patchAutomation,
+  pauseAutomationForUnavailableRoute,
   showAutomation,
   upsertAutomation,
 } from '@murphai/core'
@@ -2725,4 +2726,90 @@ describe('morning Journal spread cadence through core and cron projection', () =
       expect(await showAutomation({ automationId: seed.automationId, vaultRoot })).toEqual(record)
     },
   )
+
+  it('clears stale cron continuity bindings while keeping occurrence history on foreground route recovery', async () => {
+    const vaultRoot = await createVaultRoot()
+    const staleLinqRoute = {
+      channel: 'linq',
+      deliverySource: null,
+      deliveryTarget: 'chat-stale-1',
+      identityId: null,
+      participantId: null,
+      threadId: null,
+      threadIsDirect: true,
+    }
+    const liveTelegramRoute = {
+      channel: 'telegram',
+      deliverySource: null,
+      deliveryTarget: 'tg-live-42',
+      identityId: null,
+      participantId: null,
+      threadId: 'hid_tg_live_42',
+      threadIsDirect: true,
+    }
+    const seed = MURPH_MANAGED_AUTOMATIONS.find(
+      (entry) => entry.automationId === MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+    )!
+    const createdAt = new Date('2026-11-16T12:00:00.000Z')
+    await applyMurphManagedAutomations({
+      defaultRoute: staleLinqRoute,
+      now: createdAt,
+      routeValidationProfile: 'hosted',
+      runtimeEnv: { [HOSTED_RUNTIME_PROCESS_ENV]: '1' },
+      seeds: [seed],
+      vaultRoot,
+    })
+    const created = (await showAutomation({
+      automationId: seed.automationId,
+      vaultRoot,
+    }))!
+    const paused = await pauseAutomationForUnavailableRoute({
+      expectedUpdatedAt: created.updatedAt,
+      lookup: seed.automationId,
+      now: new Date('2026-11-17T12:00:00.000Z'),
+      vaultRoot,
+    })
+    expect(paused?.status).toBe('paused')
+
+    const runtime = assistantCronRuntimeState.createAssistantCronCanonicalRuntimeRecord({
+      alias: 'linq-stale-alias',
+      jobId: seed.automationId,
+      now: '2026-11-16T12:00:00.000Z',
+      sessionId: 'asst_stale_linq_session',
+    })
+    runtime.state.lastSucceededAt = '2026-11-16T18:00:00.000Z'
+    await assistantCronRuntimeState.writeAssistantCronCanonicalRuntimeStore(
+      resolveAssistantStatePaths(vaultRoot),
+      { version: 1, jobs: [runtime] },
+    )
+
+    await applyMurphManagedAutomations({
+      defaultRoute: liveTelegramRoute,
+      now: new Date('2026-11-18T12:00:00.000Z'),
+      routeValidationProfile: 'hosted',
+      runtimeEnv: { [HOSTED_RUNTIME_PROCESS_ENV]: '1' },
+      seeds: [seed],
+      vaultRoot,
+    })
+
+    const recoveredRecord = await showAutomation({
+      automationId: seed.automationId,
+      vaultRoot,
+    })
+    expect(recoveredRecord?.status).toBe('active')
+    expect(recoveredRecord?.route).toEqual(liveTelegramRoute)
+
+    const updatedRuntimeStore =
+      await assistantCronRuntimeState.readAssistantCronCanonicalRuntimeStore(
+        resolveAssistantStatePaths(vaultRoot),
+      )
+    const updatedRuntime =
+      assistantCronRuntimeState.findAssistantCronCanonicalRuntimeRecord(
+        updatedRuntimeStore,
+        seed.automationId,
+      )
+    expect(updatedRuntime?.alias).toBeNull()
+    expect(updatedRuntime?.sessionId).toBeNull()
+    expect(updatedRuntime?.state.lastSucceededAt).toBe('2026-11-16T18:00:00.000Z')
+  })
 })

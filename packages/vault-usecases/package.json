@@ -81,6 +81,14 @@
       "types": "./dist/health-cli-descriptors.d.ts",
       "import": "./dist/health-cli-descriptors.js",
       "default": "./dist/health-cli-descriptors.js"
+    },
+    "./clinical-imports": {
+      "types": "./dist/clinical-imports.d.ts",
+      "default": "./dist/clinical-imports.js"
+    },
+    "./experiment-onboarding-options": {
+      "types": "./dist/experiment-onboarding-options.d.ts",
+      "default": "./dist/experiment-onboarding-options.js"
     }
   },
   "files": [

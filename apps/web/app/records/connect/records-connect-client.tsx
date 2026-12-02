@@ -28,14 +28,22 @@ import {
   takeClinicalRecordsConnectIntentFromBrowser,
 } from "@/src/lib/clinical-records/browser-connect-intent";
 import {
-  CLINICAL_PROVIDER_SEARCH_HEADERS,
+  CLINICAL_DOCTOR_LOOKUP_PATH,
+  CLINICAL_DOCTOR_OFFICE_REQUEST_PATH,
+  CLINICAL_PROVIDER_SEARCH_V4_HEADERS,
   CLINICAL_RECORD_CONNECT_START_PATH,
+  parseClinicalDoctorLookupResponse,
+  parseClinicalDoctorOfficeRequestResponse,
   parseClinicalProviderSearchResponse,
+  parseClinicalProviderSearchV4Response,
   parseClinicalRecordConnectIntentResponse,
   parseClinicalRecordConnectStartResponse,
+  type ClinicalDoctorPortalContract,
+  type ClinicalDoctorSearchResultContract,
   type ClinicalProviderSearchResultContract,
 } from "@/src/lib/clinical-records/client-contracts";
 
+import { ConfirmDoctorPortalView, UnsupportedDoctorOfficeView } from "./doctor-search-views";
 import { ProviderSearchView } from "./provider-search-view";
 
 const PROVIDER_SEARCH_PATH = "/api/clinical-records/providers/search";
@@ -160,6 +168,24 @@ export function RecordsConnectClient({
   );
 }
 
+function parseProviderSearchPayload(response: unknown): {
+  providers: readonly ClinicalProviderSearchResultContract[];
+  doctors: readonly ClinicalDoctorSearchResultContract[];
+} {
+  if (response && typeof response === "object" && "doctors" in response) {
+    const parsed = parseClinicalProviderSearchV4Response(response);
+    return { providers: parsed.providers, doctors: parsed.doctors };
+  }
+  const parsed = parseClinicalProviderSearchResponse(response);
+  return { providers: parsed.providers, doctors: [] };
+}
+
+function webLookupFallbackMessage(fallback: ReturnType<typeof parseClinicalDoctorLookupResponse>["fallback"]): string | null {
+  if (fallback === "rate_limited") return "Online lookup limit reached for now. Try searching your clinic or hospital name.";
+  if (fallback === "unavailable") return "Online doctor lookup is unavailable right now. Try searching your clinic or hospital name.";
+  return null;
+}
+
 export function ProviderSearch({
   intentClaim,
   onConsentRequired,
@@ -168,13 +194,26 @@ export function ProviderSearch({
   onConsentRequired: () => void;
 }) {
   const [providers, setProviders] = useState<readonly ClinicalProviderSearchResultContract[]>([]);
+  const [doctors, setDoctors] = useState<readonly ClinicalDoctorSearchResultContract[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [searchPending, setSearchPending] = useState(false);
+  const [webLookupPending, setWebLookupPending] = useState(false);
+  const [webLookupDone, setWebLookupDone] = useState(false);
+  const [webLookupMessage, setWebLookupMessage] = useState<string | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [startingProviderId, setStartingProviderId] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [intentUnavailable, setIntentUnavailable] = useState(false);
   const [query, setQuery] = useState("");
+  const [activeDoctor, setActiveDoctor] = useState<ClinicalDoctorSearchResultContract | null>(null);
+  const activeDoctorIdRef = useRef<string | null>(null);
+  const [selectedPortalId, setSelectedPortalId] = useState<string>("");
+  const [officeRequestPending, setOfficeRequestPending] = useState(false);
+  const [officeRequestError, setOfficeRequestError] = useState<string | null>(null);
+  const selectActiveDoctor = useCallback((doctor: ClinicalDoctorSearchResultContract | null) => {
+    activeDoctorIdRef.current = doctor?.id ?? null;
+    setActiveDoctor(doctor);
+  }, []);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -205,6 +244,7 @@ export function ProviderSearch({
       searchInFlightRef.current = false;
       startInFlightRef.current = false;
       setSearchPending(false);
+      setWebLookupPending(false);
       setStartingProviderId(null);
       if (startCommittedRef.current) {
         setIntentUnavailable(true);
@@ -230,6 +270,11 @@ export function ProviderSearch({
     setSearchError(null);
     setHasSearched(false);
     setProviders([]);
+    setDoctors([]);
+    setWebLookupPending(false);
+    setWebLookupDone(false);
+    setWebLookupMessage(null);
+    selectActiveDoctor(null);
     const shouldSearch = value.trim().length >= 2 && !composing;
     setSearchPending(shouldSearch);
     if (shouldSearch) searchTimerRef.current = setTimeout(() => { void searchProviders(); }, 300);
@@ -239,8 +284,12 @@ export function ProviderSearch({
     if (searchInFlightRef.current || startInFlightRef.current) return;
     const generation = ++operationGenerationRef.current;
     setProviders([]);
+    setDoctors([]);
     setHasSearched(false);
     setSearchError(null);
+    setWebLookupPending(false);
+    setWebLookupDone(false);
+    setWebLookupMessage(null);
     setSearchPending(true);
     const unavailable = () => {
       if (generation !== operationGenerationRef.current) return;
@@ -278,28 +327,33 @@ export function ProviderSearch({
     const operationGeneration = operationGenerationRef.current + 1;
     operationGenerationRef.current = operationGeneration;
     setSearchPending(true);
+    setWebLookupPending(false);
     setSearchError(null);
     setStartError(null);
+    setWebLookupDone(false);
+    setWebLookupMessage(null);
 
     try {
       const response = await requestHostedOnboardingJson<unknown>({
         method: "POST",
-        headers: CLINICAL_PROVIDER_SEARCH_HEADERS,
+        headers: CLINICAL_PROVIDER_SEARCH_V4_HEADERS,
         payload: { query: normalizedQuery, near },
         signal: searchAbort.signal,
         url: PROVIDER_SEARCH_PATH,
       });
-      const parsed = parseClinicalProviderSearchResponse(response);
+      const parsed = parseProviderSearchPayload(response);
       if (operationGenerationRef.current !== operationGeneration) {
         return;
       }
       setProviders(parsed.providers);
+      setDoctors(parsed.doctors);
       setHasSearched(true);
     } catch {
       if (operationGenerationRef.current !== operationGeneration) {
         return;
       }
       setProviders([]);
+      setDoctors([]);
       setHasSearched(false);
       setSearchError(near ? "Nearby search is unavailable. Type your ZIP instead."
         : "Hospitals and clinics could not be searched right now. Try again.");
@@ -311,7 +365,95 @@ export function ProviderSearch({
     }
   }
 
-  async function startConnection(provider: ClinicalProviderSearchResultContract) {
+  async function searchDoctorOnline() {
+    const normalizedQuery = (searchInputRef.current?.value ?? query).trim();
+    if (normalizedQuery.length < 3 || searchInFlightRef.current || startInFlightRef.current || webLookupPending) return;
+    searchAbortRef.current?.abort();
+    const lookupAbort = new AbortController();
+    searchAbortRef.current = lookupAbort;
+    const operationGeneration = operationGenerationRef.current + 1;
+    operationGenerationRef.current = operationGeneration;
+    setWebLookupPending(true);
+    setWebLookupMessage(null);
+
+    try {
+      const response = await requestHostedOnboardingJson<unknown>({
+        method: "POST",
+        headers: CLINICAL_PROVIDER_SEARCH_V4_HEADERS,
+        payload: { query: normalizedQuery },
+        signal: lookupAbort.signal,
+        url: CLINICAL_DOCTOR_LOOKUP_PATH,
+      });
+      const parsed = parseClinicalDoctorLookupResponse(response);
+      if (operationGenerationRef.current !== operationGeneration) return;
+      setDoctors(parsed.doctors);
+      setWebLookupDone(true);
+      setWebLookupMessage(webLookupFallbackMessage(parsed.fallback));
+      if (parsed.doctors.length === 1 && parsed.doctors[0]!.status === "unsupported_office") {
+        selectActiveDoctor(parsed.doctors[0]!);
+      }
+    } catch {
+      if (operationGenerationRef.current !== operationGeneration) return;
+      setWebLookupDone(true);
+      setWebLookupMessage("Online doctor lookup is unavailable right now. Try searching your clinic or hospital name.");
+    } finally {
+      if (operationGenerationRef.current === operationGeneration) {
+        setWebLookupPending(false);
+      }
+    }
+  }
+
+  async function requestDoctorOffice(doctor: ClinicalDoctorSearchResultContract) {
+    if (officeRequestPending || doctor.officeRequestedAt) return;
+    const requestedDoctorId = doctor.id;
+    setOfficeRequestPending(true);
+    setOfficeRequestError(null);
+    try {
+      const response = await requestHostedOnboardingJson<unknown>({
+        method: "POST",
+        payload: {
+          doctorDisplayName: doctor.displayName,
+          npi: doctor.npi,
+          practiceName: doctor.practiceName,
+          city: doctor.city,
+          state: doctor.state,
+          postalCode: doctor.postalCode,
+          matchSource: doctor.source,
+        },
+        url: CLINICAL_DOCTOR_OFFICE_REQUEST_PATH,
+      });
+      const parsed = parseClinicalDoctorOfficeRequestResponse(response);
+      const updated = { ...doctor, officeRequestedAt: parsed.requestedAt };
+      setActiveDoctor((current) => (current?.id === requestedDoctorId ? updated : current));
+      setDoctors((prev) => prev.map((item) => (item.id === requestedDoctorId ? updated : item)));
+    } catch (error) {
+      if (activeDoctorIdRef.current === requestedDoctorId) {
+        setOfficeRequestError(
+          error instanceof HostedOnboardingApiError
+            ? error.message
+            : "Couldn't send your request right now. Try again.",
+        );
+      }
+    } finally {
+      setOfficeRequestPending(false);
+    }
+  }
+
+  function openDoctor(doctor: ClinicalDoctorSearchResultContract) {
+    if (!selectedProviderId) setStartError(null);
+    setOfficeRequestError(null);
+    setSelectedPortalId(doctor.portals[0]?.id ?? "");
+    selectActiveDoctor(doctor);
+  }
+
+  function returnToClinicSearch() {
+    selectActiveDoctor(null);
+    setOfficeRequestError(null);
+    if (!selectedProviderId) setStartError(null);
+    setTimeout(() => { searchInputRef.current?.focus(); }, 0);
+  }
+
+  async function startConnection(provider: Pick<ClinicalProviderSearchResultContract, "id" | "brandName">) {
     if (selectedProviderId && selectedProviderId !== provider.id) return;
     if (searchInFlightRef.current || startInFlightRef.current) {
       return;
@@ -391,12 +533,55 @@ export function ProviderSearch({
     return <UnavailableIntentState />;
   }
 
+  if (activeDoctor) {
+    if (activeDoctor.status === "matched" && activeDoctor.portals.length > 0) {
+      return (
+        <ConfirmDoctorPortalView
+          doctor={activeDoctor}
+          selectedPortalId={selectedPortalId}
+          lockedPortalId={selectedProviderId}
+          pending={Boolean(startingProviderId)}
+          startError={startError}
+          onSelectPortal={setSelectedPortalId}
+          onContinue={(portal: ClinicalDoctorPortalContract) => {
+            void startConnection({ id: portal.id, brandName: portal.name });
+          }}
+          onBack={() => { selectActiveDoctor(null); if (!selectedProviderId) setStartError(null); }}
+          onSearchClinicName={returnToClinicSearch}
+          onRestart={clearClinicalRecordsConnectIntentFromBrowser}
+        />
+      );
+    }
+    return (
+      <UnsupportedDoctorOfficeView
+        doctor={activeDoctor}
+        requestPending={officeRequestPending}
+        requestError={officeRequestError}
+        onRequestOffice={(doctor) => { void requestDoctorOffice(doctor); }}
+        onBack={() => { selectActiveDoctor(null); setOfficeRequestError(null); }}
+        onSearchHospital={returnToClinicSearch}
+      />
+    );
+  }
+
+  const canSearchOnline = hasSearched
+    && !searchPending
+    && !webLookupDone
+    && !searchError
+    && query.trim().length >= 3
+    && providers.length === 0
+    && !doctors.some((doctor) => doctor.portals.some((portal) => portal.confidence === "high"));
+
   return (
     <ProviderSearchView
       query={query}
       providers={providers}
+      doctors={doctors}
       hasSearched={hasSearched}
       searchPending={searchPending}
+      webLookupPending={webLookupPending}
+      canSearchOnline={canSearchOnline}
+      webLookupMessage={webLookupMessage}
       searchError={searchError}
       startError={startError}
       startingProviderId={startingProviderId}
@@ -405,7 +590,9 @@ export function ProviderSearch({
       onQueryChange={changeQuery}
       onUseLocation={useLocation}
       onSearch={() => { void searchProviders(); }}
+      onSearchOnline={() => { void searchDoctorOnline(); }}
       onSelect={(provider) => { void startConnection(provider); }}
+      onSelectDoctor={openDoctor}
       onRestart={clearClinicalRecordsConnectIntentFromBrowser}
     />
   );

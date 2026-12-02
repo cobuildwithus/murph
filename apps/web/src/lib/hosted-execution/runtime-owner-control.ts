@@ -11,7 +11,9 @@ import {
 
 type CommandInput = { prisma: PrismaClient; userId: string; command: HostedRuntimeOwnerCommand };
 type CommandResult = { cutover?: HostedRuntimeOwnerResponse["cutover"]; status: HostedRuntimeOwnerResponse["status"]; owner: HostedRuntimeOwner | null;
-  blockedReason?: HostedRuntimeOwnerResponse["blockedReason"]; retryAt?: string };
+  blockedReason?: HostedRuntimeOwnerResponse["blockedReason"]; retryAt?: string;
+  workspaceRead?: HostedRuntimeOwnerResponse["workspaceRead"];
+  runtimeCryptoContext?: HostedRuntimeOwnerResponse["runtimeCryptoContext"] };
 type IdentityCommand = Exclude<Extract<HostedRuntimeOwnerCommand, { attemptId: string }>, { operation: "authorize_effect" }>;
 
 /** Durable ownership commands. The HTTP boundary owns advisory completion hints. */
@@ -26,7 +28,9 @@ export async function executeHostedRuntimeOwnerCommand(input: CommandInput): Pro
   const result = await executeCommand({ ...input, command: input.command });
   const cutover = "postgres";
   return parseHostedRuntimeOwnerResponse({ cutover, status: result.status, owner: projectHostedRuntimeOwner(result.owner),
-    blockedReason: result.blockedReason, retryAt: result.retryAt });
+    blockedReason: result.blockedReason, retryAt: result.retryAt,
+    ...(result.workspaceRead ? { workspaceRead: result.workspaceRead } : {}),
+    ...(result.runtimeCryptoContext ? { runtimeCryptoContext: result.runtimeCryptoContext } : {}) });
 }
 
 async function executeCommand(input: Omit<CommandInput, "command"> & { command: Exclude<HostedRuntimeOwnerCommand, { operation: "authorize_provider" | "authorize_effect" }> }): Promise<CommandResult> {
@@ -41,10 +45,20 @@ async function executeCommand(input: Omit<CommandInput, "command"> & { command: 
     }
     case "claim": {
       const result = await claimHostedRuntime({ prisma, userId, processingMode: command.processingMode });
-      return result.status === "blocked"
-        ? { cutover: result.cutover, status: result.status, owner: null, blockedReason: result.reason,
-          ...(result.reason === "start_budget" ? { retryAt: result.retryAt } : {}) }
-        : { cutover: result.cutover, status: result.status, owner: result.owner };
+      if (result.status === "blocked") {
+        return { cutover: result.cutover, status: result.status, owner: null, blockedReason: result.reason,
+          ...(result.reason === "start_budget" ? { retryAt: result.retryAt } : {}) };
+      }
+      if (result.status === "claimed" && (command.includeWorkspace === true || command.includeRuntimeCryptoContext === true)) {
+        const bundled = await readClaimStartInputsBestEffort({
+          includeRuntimeCryptoContext: command.includeRuntimeCryptoContext === true,
+          includeWorkspace: command.includeWorkspace === true,
+          prisma,
+          userId,
+        });
+        return { cutover: result.cutover, status: result.status, owner: result.owner, ...bundled };
+      }
+      return { cutover: result.cutover, status: result.status, owner: result.owner };
     }
     case "target_retired":
       return mutated(await recordHostedRuntimeTargetRetired({ ...command, prisma, userId }));
@@ -86,4 +100,79 @@ function mutated(applied: boolean): CommandResult {
 }
 function authorized(allowed: boolean): CommandResult {
   return { status: allowed ? "authorized" : "blocked", owner: null };
+}
+
+const HOSTED_RUNTIME_CLAIM_ENRICHMENT_TIMEOUT_MS = 1_000;
+const HOSTED_RUNTIME_CLAIM_ENRICHMENT_MAX_BYTES = 512 * 1024;
+const HOSTED_RUNTIME_CLAIM_ENRICHMENT_TOTAL_MAX_BYTES = 768 * 1024;
+
+/**
+ * Best-effort read-only start inputs bundled onto a committed `claim` response.
+ * Any failure, timeout, or oversized payload omits the optional extension so the
+ * committed claim always returns promptly and the Worker falls back cleanly.
+ */
+async function readClaimStartInputsBestEffort(input: {
+  includeRuntimeCryptoContext: boolean;
+  includeWorkspace: boolean;
+  prisma: PrismaClient;
+  userId: string;
+}): Promise<Pick<CommandResult, "runtimeCryptoContext" | "workspaceRead">> {
+  if (!input.includeWorkspace) {
+    return {};
+  }
+  const workspacePromise = import("../hosted-workspace/read-response")
+    .then(({ readHostedWorkspaceStartPayload }) =>
+      readHostedWorkspaceStartPayload({
+        includeCustomConnections: true,
+        prisma: input.prisma,
+        userId: input.userId,
+      }),
+    )
+    .catch(() => null);
+
+  const cryptoPromise = input.includeRuntimeCryptoContext
+    ? import("../hosted-crypto/domain-root-store")
+        .then(({ readHostedRuntimeCryptoContextForWorker }) =>
+          readHostedRuntimeCryptoContextForWorker({ prisma: input.prisma, userId: input.userId }),
+        )
+        .then((context): Record<string, unknown> => ({ ...context, fetchedAt: new Date().toISOString() }))
+        .catch(() => undefined)
+    : Promise.resolve(undefined);
+
+  // Never let slow optional enrichment delay or time out a committed claim.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = Symbol("claim_enrichment_timeout");
+  const raced = await Promise.race([
+    Promise.all([workspacePromise, cryptoPromise]),
+    new Promise<typeof timedOut>((resolve) => {
+      timer = setTimeout(() => resolve(timedOut), HOSTED_RUNTIME_CLAIM_ENRICHMENT_TIMEOUT_MS);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (raced === timedOut) {
+    return {};
+  }
+
+  const [workspaceResult, runtimeCryptoContext] = raced;
+  const workspaceProvisioned = workspaceResult?.workspace !== null && workspaceResult !== null;
+  const candidateWorkspace = workspaceResult?.workspaceRead;
+  const candidateCrypto = workspaceProvisioned ? runtimeCryptoContext : undefined;
+  const workspaceBytes = candidateWorkspace ? measureSerializedUtf8Bytes(candidateWorkspace) : null;
+  const cryptoBytes = candidateCrypto ? measureSerializedUtf8Bytes(candidateCrypto) : null;
+  const includeWorkspace = workspaceBytes !== null && workspaceBytes <= HOSTED_RUNTIME_CLAIM_ENRICHMENT_MAX_BYTES;
+  const includeCrypto = cryptoBytes !== null
+    && cryptoBytes <= HOSTED_RUNTIME_CLAIM_ENRICHMENT_MAX_BYTES
+    && (includeWorkspace ? workspaceBytes + cryptoBytes : cryptoBytes) <= HOSTED_RUNTIME_CLAIM_ENRICHMENT_TOTAL_MAX_BYTES;
+  return {
+    ...(includeWorkspace && candidateWorkspace ? { workspaceRead: { ...candidateWorkspace } } : {}),
+    ...(includeCrypto && candidateCrypto ? { runtimeCryptoContext: candidateCrypto } : {}),
+  };
+}
+
+function measureSerializedUtf8Bytes(value: unknown): number | null {
+  try {
+    return Buffer.byteLength(JSON.stringify(value), "utf8");
+  } catch {
+    return null;
+  }
 }

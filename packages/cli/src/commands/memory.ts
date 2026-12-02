@@ -12,17 +12,6 @@ import {
   type MemoryRecord,
   type MemorySection,
 } from "@murphai/contracts";
-import {
-  forgetMemory,
-  getMemoryRecord,
-  MemoryPersistenceError,
-  MemoryRecordNotFoundError,
-  readMemoryDocument,
-  setMemoryDisplayName,
-  setMemoryDemographics,
-  updateMemory,
-  upsertMemory,
-} from "@murphai/core";
 
 const vaultOptionSchema = z.object({
   vault: z.string().min(1).describe("Vault root."),
@@ -146,7 +135,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryShowOptionsSchema,
     output: memoryShowResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ getMemoryRecord, MemoryRecordNotFoundError, readMemoryDocument }) => {
         if (options.recordOnly && !args.memoryId) {
           throw new VaultCliError("invalid_option", "--record-only requires a memory id.", {
             retryable: false,
@@ -199,7 +188,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryWriteOptionsSchema,
     output: memoryUpsertResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ setMemoryDisplayName }) => {
         const result = await setMemoryDisplayName(options.vault, {
           displayName: args.displayName,
         });
@@ -228,7 +217,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
       demographics: memoryDemographicsSchema,
     }),
     async run({ options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ setMemoryDemographics }) => {
         if ((options.age !== undefined && !options.asOf)
           || (options.clearBirth && (options.age !== undefined || options.birthYear !== undefined))
           || (options.clearSex && options.biologicalSex !== undefined)) {
@@ -254,7 +243,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryUpsertOptionsSchema,
     output: memoryUpsertResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ upsertMemory }) => {
         const result = await upsertMemory(options.vault, {
           section: options.section as MemorySection,
           text: args.text,
@@ -276,7 +265,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryUpdateOptionsSchema,
     output: memoryUpsertResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ updateMemory }) => {
         const result = await updateMemory(options.vault, {
           recordId: args.memoryId,
           section: options.section ?? null,
@@ -298,7 +287,7 @@ export function registerMemoryCommands(cli: Cli.Cli) {
     options: memoryWriteOptionsSchema,
     output: memoryForgetResultSchema,
     async run({ args, options }) {
-      return runMemoryCommand(async () => {
+      return runMemoryCommand(async ({ forgetMemory }) => {
         const result = await forgetMemory(options.vault, {
           recordId: args.memoryId,
         });
@@ -327,9 +316,12 @@ function memoryWriteReceipt<TRecord extends MemoryRecord | null>(
   };
 }
 
-async function runMemoryCommand<TResult>(run: () => Promise<TResult>): Promise<TResult> {
+async function runMemoryCommand<TResult>(
+  run: (memory: typeof import("@murphai/core/memory")) => Promise<TResult>,
+): Promise<TResult> {
+  const memory = await import("@murphai/core/memory");
   try {
-    return await run();
+    return await run(memory);
   } catch (error) {
     if (error instanceof VaultCliError) {
       throw error;
@@ -357,14 +349,14 @@ async function runMemoryCommand<TResult>(run: () => Promise<TResult>): Promise<T
         },
       );
     }
-    if (error instanceof MemoryRecordNotFoundError) {
+    if (error instanceof memory.MemoryRecordNotFoundError) {
       throw new VaultCliError(
         "memory_not_found",
         "The requested canonical memory record does not exist.",
         { retryable: false, stage: "read" },
       );
     }
-    if (error instanceof MemoryPersistenceError) {
+    if (error instanceof memory.MemoryPersistenceError) {
       throw new VaultCliError(
         "memory_persistence_invalid",
         "The canonical memory write completed but could not be verified. Inspect canonical memory before deciding whether another write is necessary.",

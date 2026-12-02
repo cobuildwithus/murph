@@ -5,6 +5,7 @@ import path from 'node:path'
 import { VAULT_LAYOUT } from '@murphai/contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import { summarizeSampleSeries } from '@murphai/health-metrics'
+import { startCliPhase } from '@murphai/runtime-state/node/cli-timing'
 import {
   applyLimit,
   isMissingPathError,
@@ -119,13 +120,18 @@ async function* readRawSampleRecords(
   vaultRoot: string,
   options: Pick<SampleListOptions, 'stream' | 'from' | 'to'> = {},
 ): AsyncGenerator<QueryRecord> {
-  const files = await walkSampleLedgerFiles(vaultRoot)
-  for (const relativePath of files) {
-    if (!sampleShardMatches(relativePath, options)) continue
-    // Keep file reads bounded; a narrow query never parses unrelated shards.
-    for await (const record of readSampleLedgerFile(vaultRoot, relativePath)) {
-      if (!options.stream || record.stream === options.stream) yield record
+  const endScan = startCliPhase('query-source-read')
+  try {
+    const files = await walkSampleLedgerFiles(vaultRoot)
+    for (const relativePath of files) {
+      if (!sampleShardMatches(relativePath, options)) continue
+      // Keep file reads bounded; a narrow query never parses unrelated shards.
+      for await (const record of readSampleLedgerFile(vaultRoot, relativePath)) {
+        if (!options.stream || record.stream === options.stream) yield record
+      }
     }
+  } finally {
+    endScan()
   }
 }
 
