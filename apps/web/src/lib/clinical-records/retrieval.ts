@@ -191,7 +191,7 @@ export async function readClinicalRetrievalRun(input: {
     sourceSystem: run.connection.sourceSystem,
   } as const;
   return {
-    run: { ...runDescriptorBase, retrievalProtocol: run.retrievalProtocol, retrievalSlices: run.retrievalPlan.slices },
+    run: { ...runDescriptorBase, ...(run.retrievalPlan.evidenceRepresentation && { evidenceRepresentation: run.retrievalPlan.evidenceRepresentation }), retrievalProtocol: run.retrievalProtocol, retrievalSlices: run.retrievalPlan.slices },
     status: "ready",
   };
 }
@@ -505,7 +505,7 @@ async function sanitizeClinicalPageResponse(input: {
   claimed: Extract<Awaited<ReturnType<typeof claimRetrievalPageRequest>>, { claimed: true }>;
 }): Promise<Awaited<ReturnType<typeof readSanitizedFhirPage>>> {
   try {
-    return await readSanitizedFhirPage({ fhirBaseUrl: input.fhirBaseUrl,
+    return await readSanitizedFhirPage({ originalText: input.run.retrievalPlan.evidenceRepresentation === "original-json-v1", fhirBaseUrl: input.fhirBaseUrl,
       resourceType: input.input.request.resourceType, response: input.response });
   } catch (error) {
     if (!isInvalidClinicalResponse(error)) throw error;
@@ -1087,6 +1087,7 @@ async function fetchFhirPage(input: {
 }
 
 async function readSanitizedFhirPage(input: {
+  originalText: boolean;
   fhirBaseUrl: string;
   resourceType: string;
   response: Response;
@@ -1110,8 +1111,10 @@ async function readSanitizedFhirPage(input: {
     });
   }
   let raw: unknown;
+  let text: string;
   try {
-    raw = JSON.parse(decodeClinicalResponseUtf8(bytes));
+    text = decodeClinicalResponseUtf8(bytes);
+    raw = JSON.parse(text);
   } catch (cause) {
     throw clinicalRecordsError({
       cause,
@@ -1141,7 +1144,7 @@ async function readSanitizedFhirPage(input: {
     nextUrl = readNextFhirUrl(record.link, input.fhirBaseUrl, input.resourceType);
     validated = record;
   }
-  const body = JSON.stringify(validated);
+  const body = input.originalText ? text : JSON.stringify(validated);
   const bodyBytes = new TextEncoder().encode(body).byteLength;
   if (body.length > HOSTED_CLINICAL_RECORDS_MAX_PAGE_BODY_CHARS || bodyBytes > HOSTED_CLINICAL_RECORDS_MAX_PAGE_BODY_CHARS) {
     throw invalidFhirResponseError();

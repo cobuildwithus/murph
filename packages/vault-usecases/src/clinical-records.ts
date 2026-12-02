@@ -111,6 +111,7 @@ export interface ClinicalFhirPendingDocument {
 }
 
 interface ClinicalSnapshotInput {
+  evidenceRepresentation?: "original-json-v1";
   generation?: number;
   batch?: {
     runId: string; index: number;
@@ -150,6 +151,7 @@ export interface ClinicalFhirSnapshotImportInput extends ClinicalSnapshotInput {
 }
 
 export interface ClinicalFhirRetrievalCheckpointIdentity {
+  evidenceRepresentation?: "original-json-v1";
   connectionId: string;
   fetchedAt: string;
   fhirBaseUrlHash: string;
@@ -233,6 +235,7 @@ export class ClinicalFhirRetrievalCheckpointError extends Error {
 
 const clinicalFhirRetrievalCheckpointIdentitySchema = z
   .object({
+    evidenceRepresentation: z.literal("original-json-v1").optional(),
     connectionId: z
       .string()
       .min(1)
@@ -683,6 +686,7 @@ function hashClinicalFhirRetrievalCheckpointIdentity(
   identity: ClinicalFhirRetrievalCheckpointIdentity,
 ): string {
   const normalized = {
+    ...(identity.evidenceRepresentation && { evidenceRepresentation: identity.evidenceRepresentation }),
     connectionId: identity.connectionId,
     fetchedAt: identity.fetchedAt,
     fhirBaseUrlHash: identity.fhirBaseUrlHash,

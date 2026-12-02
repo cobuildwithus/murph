@@ -140,6 +140,7 @@ const hostedClinicalRecordsRunDescriptorBaseShape = {
 
 export const hostedClinicalRecordsRunDescriptorSchema = z.object({
   ...hostedClinicalRecordsRunDescriptorBaseShape,
+  evidenceRepresentation: z.literal("original-json-v1").optional(),
   changeReceipts: z.literal(true).optional(),
   retrievalProtocol: z.enum(clinicalRetrievalProtocols),
   retrievalSlices: clinicalFhirRetrievalSlicesSchema,

@@ -166,6 +166,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     assertRunMatchesWake(run, input.wake);
     throwIfPreempted(input);
     checkpointIdentity = {
+      ...(run.evidenceRepresentation && { evidenceRepresentation: run.evidenceRepresentation }),
       connectionId: run.connectionId,
       fetchedAt: run.fetchedAt,
       fhirBaseUrlHash: run.fhirBaseUrlHash,
@@ -240,6 +241,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       ...(checkpointIdentity.providerDirectoryEntryId ? { providerDirectoryEntryId: checkpointIdentity.providerDirectoryEntryId } : {}),
       requestedScopes: checkpointIdentity.requestedScopes,
       retrievalJobId: `${checkpointIdentity.retrievalJobId}-batch-${checkpoint.batchIndex}`,
+      evidenceRepresentation: checkpointIdentity.evidenceRepresentation,
       retrievalProtocol: checkpointIdentity.retrievalProtocol,
       retrievalSlices: [scope],
       signal: input.signal,
