@@ -104,6 +104,63 @@ function repeatedAerobicDose(days: Map<string, number>, at: string) {
   }
   return true;
 }
+/**
+ * The first day worth replaying. Nothing before a four-week gap can count afterwards. Lifting reads the last
+ * 28 days, so it skips only a gap that ended before them.
+ */
+function replayFrom(dates: string[], at: string, lifting: boolean) {
+  let first = offset(dates[0], 27);
+  for (let i = 1; i < dates.length; i++)
+    if (distance(dates[i], dates[i - 1]) >= 28 && (!lifting || distance(at, dates[i]) >= 27)) first = dates[i];
+  return first;
+}
+/** Four weeks of sessions count once they hold enough dates over a long enough span and are still current. */
+function windowCounts(dates: string[], left: number, right: number, date: string) {
+  return (
+    right - left >= config.workout_min_dates &&
+    distance(dates[right - 1], dates[left]) >= config.workout_span &&
+    distance(date, dates[right - 1]) <= 7
+  );
+}
+/** The later day wins a tie. */
+function moreProtective(best: Contribution | null, row: Contribution) {
+  return !best || row.years <= best.years ? row : best;
+}
+function sessionRow(key: string, days: Map<string, number>, at: string, age: number, sex: Sex, mult: number,
+  swap?: FactorSwap): Contribution | null {
+  const dates = [...days.keys()].sort();
+  const lifting = key === "lifting";
+  if (!lifting && distance(at, dates.at(-1)!) > 7) return null;
+  let left = 0,
+    right = 0,
+    start = "",
+    level: number | null = null,
+    rec: Contribution | null = null,
+    best: Contribution | null = null;
+  for (let date = replayFrom(dates, at, lifting); date <= at; date = offset(date, 1)) {
+    while (right < dates.length && dates[right] <= date) right++;
+    while (left < right && distance(date, dates[left]) >= 28) left++;
+    if (!windowCounts(dates, left, right, date)) {
+      level = null;
+      continue;
+    }
+    const sum = sumYears(dates.slice(left, right).map((d) => days.get(d)!));
+    rec = sessionFactor(key, sum / config.workout_weeks, age, sex, mult, swap);
+    if (!rec) return null;
+    if (level === null) start = date;
+    // Lifting is a category, so it takes the best four-week frequency of the last 28 days as it stands.
+    // A slowed level would give an added session less credit than a gap that restarts the level.
+    level = lifting ? rec.years : updateLevel(level, rec.years);
+    if (lifting && distance(at, date) < 28) best = moreProtective(best, rec);
+  }
+  if (lifting) {
+    rec = best;
+    level = best?.years ?? null;
+  }
+  return rec && level !== null
+    ? { ...rec, years: level, level, confidence: 1, series: JSON.stringify([key, start]) }
+    : null;
+}
 export function workoutFactors(
   data: MemberEvidence,
   at: string,
@@ -115,53 +172,11 @@ export function workoutFactors(
 ) {
   const result: Rows = {};
   if (restrictions(data.profile).restricted) return result;
-  const streams = workoutDoses(data, at, age, sex, core);
-  for (const [key, days] of streams) {
-    const dates = [...days.keys()].sort();
-    const lifting = key === "lifting";
-    if (!lifting && distance(at, dates.at(-1)!) > 7) continue;
-    let left = 0,
-      right = 0,
-      start = "",
-      level: number | null = null,
-      rec: Contribution | null = null,
-      best: Contribution | null = null;
-    let first = offset(dates[0], 27);
-    // Nothing before a four-week gap can count afterwards. Lifting reads the last 28 days, so only a gap
-    // that ended before them is skipped.
-    for (let i = 1; i < dates.length; i++)
-      if (distance(dates[i], dates[i - 1]) >= 28 && (!lifting || distance(at, dates[i]) >= 27)) first = dates[i];
-    for (let date = first; date <= at; date = offset(date, 1)) {
-      while (right < dates.length && dates[right] <= date) right++;
-      while (left < right && distance(date, dates[left]) >= 28) left++;
-      if (
-        right - left < config.workout_min_dates ||
-        distance(dates[right - 1], dates[left]) < config.workout_span ||
-        distance(date, dates[right - 1]) > 7
-      ) {
-        level = null;
-        continue;
-      }
-      const sum = sumYears(dates.slice(left, right).map((d) => days.get(d)!));
-      rec = sessionFactor(key, sum / config.workout_weeks, age, sex, mult, swap);
-      if (!rec) break;
-      if (level === null) start = date;
-      if (lifting) {
-        // Lifting is a category, so it takes the best four-week frequency of the last 28 days as it stands.
-        // A slowed level would give an added session less credit than a gap that restarts the level.
-        level = rec.years;
-        if (distance(at, date) < 28 && (!best || rec.years <= best.years)) best = rec;
-      } else level = updateLevel(level, rec.years);
-    }
-    if (lifting && rec) {
-      if (!best) continue;
-      rec = best;
-      level = best.years;
-    }
-    if (rec && level !== null) {
-      result[key] = { ...rec, years: level, level, confidence: 1, series: JSON.stringify([key, start]) };
-      if (key === "aerobic" && repeatedAerobicDose(days, at)) result[key].session_pace = 0;
-    }
+  for (const [key, days] of workoutDoses(data, at, age, sex, core)) {
+    const row = sessionRow(key, days, at, age, sex, mult, swap);
+    if (!row) continue;
+    result[key] = row;
+    if (key === "aerobic" && repeatedAerobicDose(days, at)) row.session_pace = 0;
   }
   return result;
 }
@@ -243,6 +258,26 @@ function verifiedHabitDays(data: MemberEvidence, at: string, strengthOnly: boole
   }
   return streams;
 }
+/**
+ * The same rule as logged sessions: the best of the last 28 days, each weighted by how many of its own 28
+ * dates are known.
+ */
+function bestStrengthDay(dates: string[], at: string, score: (known: string[]) => Contribution | undefined) {
+  let best: { years: number; row: Contribution; weight: number } | null = null;
+  for (let lag = 0; lag < config.habit_days; lag++) {
+    const day = offset(at, -lag);
+    const known = dates.filter((d) => d <= day && distance(day, d) < config.habit_days);
+    if (known.length < config.habit_min_days) continue;
+    const row = score(known);
+    if (!row) continue;
+    // No lifting is a claim about today's 28 dates. Credit may come from any of the last 28 days.
+    const today = lag === 0 && known.length >= model.catalog.lifting.peer_comparison.complete_negative_days;
+    if (row.lifting_category === "never" && !today) continue;
+    const weight = known.length / config.habit_days;
+    if (!best || row.years * weight < best.years) best = { years: row.years * weight, row, weight };
+  }
+  return best;
+}
 export function verifiedHabits(
   data: MemberEvidence,
   at: string,
@@ -257,6 +292,9 @@ export function verifiedHabits(
   for (const [key, stream] of streams) {
     const dates = [...stream.keys()].filter((d) => stream.get(d)!.size === 1).sort();
     if (!dates.length || distance(at, dates.at(-1)!) > 3) continue;
+    const score = (known: string[]) =>
+      habitFactor(key, known.map((d) => [...stream.get(d)!][0]), data, age, sex, core, mult, options.legacy === true,
+        options.swap);
     let last = "",
       start = "",
       level: number | null = null,
@@ -265,17 +303,7 @@ export function verifiedHabits(
     for (const [i, date] of dates.entries()) {
       while (distance(date, dates[left]) >= config.habit_days) left++;
       if (distance(date, dates[0]) < config.habit_days - 1 || i - left + 1 < config.habit_min_days) continue;
-      rec = habitFactor(
-        key,
-        dates.slice(left, i + 1).map((d) => [...stream.get(d)!][0]),
-        data,
-        age,
-        sex,
-        core,
-        mult,
-        options.legacy === true,
-        options.swap,
-      );
+      rec = score(dates.slice(left, i + 1));
       if (!rec) {
         level = null;
         continue;
@@ -299,21 +327,7 @@ export function verifiedHabits(
     let row = rec[1],
       confidence = n / config.habit_days;
     if (key === "strength_training") {
-      // The same rule as logged sessions: the best of the last 28 days, each weighted by how many of its
-      // own 28 dates are known.
-      let best: { years: number; row: Contribution; weight: number } | null = null;
-      for (let lag = 0; lag < config.habit_days; lag++) {
-        const day = offset(at, -lag);
-        const known = dates.filter((d) => d <= day && distance(day, d) < config.habit_days);
-        if (known.length < config.habit_min_days) continue;
-        const dayRow = habitFactor(key, known.map((d) => [...stream.get(d)!][0]), data, age, sex, core, mult,
-          options.legacy === true, options.swap)?.[1];
-        // No lifting is a claim about today's 28 dates. Credit may come from any of the last 28 days.
-        if (!dayRow || (dayRow.lifting_category === "never"
-          && (lag > 0 || known.length < model.catalog.lifting.peer_comparison.complete_negative_days))) continue;
-        const weight = known.length / config.habit_days;
-        if (!best || dayRow.years * weight < best.years) best = { years: dayRow.years * weight, row: dayRow, weight };
-      }
+      const best = bestStrengthDay(dates, at, (known) => score(known)?.[1]);
       if (!best) continue;
       ({ row, weight: confidence } = best);
       level = row.years;

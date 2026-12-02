@@ -497,15 +497,23 @@ function gainAtTarget(input: YouInputs, current: Score, key: string, value: Cont
   return tenths > 0 ? tenths / 10 : null;
 }
 
+/** Closer to healthy is better. A move inside healthy is neither. */
+function movedCloser(now?: { distance: number } | null, past?: { distance: number } | null) {
+  return now && past && now.distance !== past.distance ? now.distance < past.distance : null;
+}
+
+/** A healthy edge written the way the row writes its own value. */
+function edgeLabel(k: string, row: Contribution, value: Contribution["value"]) {
+  const shown = displayValue(k, { ...row, value, quit: undefined });
+  if (shown.unit === "%") return shown.value + "%";
+  return shown.value.replace(/h 0m$/, "h");
+}
+
 /** Compare against the same model ID before any rows acquire shared public keys. */
 function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: (Score | null)[], showAge: boolean,
   kept: DateReadings) {
   const now = current.rows[k];
-  const scale = factorScale(k, now, current.age, current.sex, value => {
-    const shown = displayValue(k, { ...now, value, quit: undefined });
-    if (shown.unit === "%") return shown.value + "%";
-    return shown.value.replace(/h 0m$/, "h");
-  });
+  const scale = factorScale(k, now, current.age, current.sex, value => edgeLabel(k, now, value));
   const saved = input.answers?.get(k);
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
@@ -517,9 +525,7 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const before = earlierReading(k, weeks);
   if (before) {
     const past = scale?.read(before);
-    // Closer to healthy is better. A move inside healthy is neither.
-    const better = point && past && point.distance !== past.distance ? point.distance < past.distance : null;
-    fields.change = factorChange(k, now, before, better);
+    fields.change = factorChange(k, now, before, movedCloser(point, past));
     if (fields.change && past && fields.bar) fields.bar.from = past.at;
   }
   return fields;

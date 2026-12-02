@@ -161,6 +161,17 @@ function bodyRatios(data: MemberEvidence, at: string, swap?: FactorSwap) {
 /** A value Murph works out from another reading, and the row that reading has. */
 export const derivedFrom: Record<string, string> = { egfr: "creatinine", homa_ir: "fasting_glucose", whtr: "waist" };
 
+/** Sets the filtration rate from a creatinine newer than any reported rate. Returns the creatinine-only year. */
+function estimateFiltration(values: Record<string, number>, draws: ReturnType<typeof latestLabValues>["draws"], age: number,
+  sex: Sex) {
+  if (!draws.creatinine || (draws.egfr && !collectedAfter(draws.creatinine, draws.egfr))) return undefined;
+  const cystatin = sameLabSample(draws.creatinine, draws.cystatin_c) ? values.cystatin_c : undefined;
+  const egfr = filtration(age, sex, values.creatinine, cystatin);
+  if (!between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) return undefined;
+  values.egfr = egfr;
+  return cystatin === undefined ? Number(draws.creatinine.date.slice(0, 4)) : undefined;
+}
+
 /**
  * A comparison changes the member's own reading, so whatever is worked out from it follows. A worked-out
  * value is compared directly only to place its own row.
@@ -180,15 +191,7 @@ function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl
     )
       values.homa_ir = (values.glucose * values.insulin) / 405;
   }
-  let egfrCreatinineYear: number | undefined;
-  if (draws.creatinine && (!draws.egfr || collectedAfter(draws.creatinine, draws.egfr))) {
-    const cystatin = sameLabSample(draws.creatinine, draws.cystatin_c) ? values.cystatin_c : undefined;
-    const egfr = filtration(age, sex, values.creatinine, cystatin);
-    if (between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) {
-      values.egfr = egfr;
-      if (cystatin === undefined) egfrCreatinineYear = Number(draws.creatinine.date.slice(0, 4));
-    }
-  }
+  const egfrCreatinineYear = estimateFiltration(values, draws, age, sex);
   const all = { ...values, ...bodyRatios(data, at, swap) };
   if (swap && !reading && Object.hasOwn(all, swap.key)) all[swap.key] = swappedNumber(swap, swap.key, all[swap.key]);
   return { values: all, egfrCreatinineYear };
