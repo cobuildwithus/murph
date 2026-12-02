@@ -1,6 +1,7 @@
 import "server-only";
 import { parseHostedExecutionWake } from "@murphai/hosted-execution/parsers";
-import { decodeHostedMailboxStoredPayloads, HOSTED_MAILBOX_RETENTION_MS } from "../hosted-mailbox/store";
+import { decodeHostedMailboxStoredPayloads, HOSTED_MAILBOX_RETENTION_MS, readHostedMailboxWakeByDedupeKey } from "../hosted-mailbox/store";
+import { readMemberActionStatus } from "../member-actions/outcome";
 import { getPrisma } from "../prisma";
 import type { AcceptedAnswer } from "./checkins";
 
@@ -71,4 +72,18 @@ export async function readAcceptedQuizAnswers(memberId: string, generatedAt: str
   }
   return requests.filter(({ row, choice }) => !row.hasOutcome || successful.get(row.requestId) === choice.id)
     .map(({ choice }) => choice);
+}
+
+/**
+ * A Combine the member submitted that the vault may not have published yet: their own request,
+ * still in mailbox retention, with no rejected outcome.
+ */
+export async function readAcceptedCombine(memberId: string, actionId: string) {
+  const prisma = getPrisma();
+  const wake = await readHostedMailboxWakeByDedupeKey({ dedupeKey: `member.action.requested:${actionId}`, prisma, userId: memberId });
+  if (wake?.kind !== "member.action.requested" || wake.userId !== memberId || wake.request.actionId !== actionId) return null;
+  const { action } = wake.request;
+  if (action.kind !== "assessment.respond" || action.response.instrument !== "combine") return null;
+  const status = await readMemberActionStatus({ actionId, memberId, prisma });
+  return status.status === "rejected" ? null : action.response;
 }

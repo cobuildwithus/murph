@@ -1,5 +1,6 @@
 import type { ReactElement } from "react";
 import type { FrozenHealthCard } from "../card-options";
+import { combineShapePicture, combineTestsPicture } from "./combine";
 
 export type PictureSpec = FrozenHealthCard["spec"];
 export type ChartType = PictureSpec["chart"]["type"];
@@ -17,4 +18,7 @@ export type CardPictureRenderer<T extends ChartType> = (
   spec: PictureSpec & { chart: { type: T } },
 ) => { element: ReactElement; width: number; height: number };
 
-export const cardPictureRenderers: { [T in PictureChartType]: CardPictureRenderer<T> } = {};
+export const cardPictureRenderers: { [T in PictureChartType]: CardPictureRenderer<T> } = {
+  combine_shape: spec => combineShapePicture(spec.chart),
+  combine_tests: spec => combineTestsPicture(spec.chart),
+};

@@ -9,7 +9,7 @@ import { hasCardPicture, withCardPicture } from "./index";
 import { renderCardPicture } from "./render";
 
 const service = vi.hoisted(() => ({
-  frozen: vi.fn(), recheck: vi.fn(), candidate: vi.fn(), payoff: vi.fn(), mine: vi.fn(), authority: vi.fn(), draw: vi.fn(),
+  frozen: vi.fn(), recheck: vi.fn(), candidate: vi.fn(), payoff: vi.fn(), mine: vi.fn(), combine: vi.fn(), authority: vi.fn(), draw: vi.fn(),
   activity: vi.fn(), sessionRead: vi.fn(), vaultRead: vi.fn(),
 }));
 const auth = { member: { id: "picture-reader" } };
@@ -22,6 +22,7 @@ vi.mock("../read", () => ({ readVisibleFrozenCard: service.frozen, assertVisible
 vi.mock("../wins", () => ({ readCurrentCandidateSpec: service.candidate }));
 vi.mock("../payoff", () => ({ readPayoffCandidateSpec: service.payoff }));
 vi.mock("../see-yours", () => ({ readSeeYoursCandidateSpec: service.mine }));
+vi.mock("../combine", () => ({ readCombineCandidateSpec: service.combine }));
 vi.mock("../input-authority", () => ({ assertPrivateHealthAuthority: service.authority }));
 // Use a real engine spec as the synthetic picture type so the fixture also goes through normal previews and freezing.
 vi.mock("./registry", async importOriginal => ({
@@ -127,9 +128,13 @@ it("renders only the authenticated member's candidate", async () => {
   expect((await getWin("unlisted")).status).toBe(404);
 });
 
-it("resolves payoff and See yours pictures from their own previews", async () => {
+it("resolves payoff, See yours and Combine pictures from their own previews", async () => {
   service.payoff.mockResolvedValue(fixture);
   service.mine.mockResolvedValue(fixture);
+  service.combine.mockResolvedValue(fixture);
+  const combine = "combine:6c5b4a39-2817-4f06-9e5d-4c3b2a190807:strength";
+  expect((await getWin(combine)).status).toBe(200);
+  expect(service.combine).toHaveBeenCalledExactlyOnceWith(auth, combine, expect.any(AbortSignal));
   expect((await getWin("game:fixture")).status).toBe(200);
   expect(service.payoff).toHaveBeenCalledExactlyOnceWith(auth, "game:fixture", expect.any(AbortSignal));
   expect((await getWin("mine:steps:trend_change")).status).toBe(200);

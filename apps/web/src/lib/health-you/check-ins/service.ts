@@ -17,8 +17,9 @@ import { getPrisma } from "../../prisma";
 import { model } from "../engine/model";
 import { bpValue } from "../engine/observations";
 import { combineAgeEffect, localPressureTime, pressureInputs } from "../checkins";
+import { readAcceptedCombine } from "../accepted-answers";
 import { readYouInputs } from "../inputs";
-import { combineResult, combineStations } from "./combine";
+import { combineResult, combineStationGroup, combineStations } from "./combine";
 import { foodWeekQuestions } from "./food-week";
 
 function error(httpStatus: number, message: string) {
@@ -46,7 +47,7 @@ function validate<T>(schema: z.ZodType<T>, value: unknown) {
   return parsed.data;
 }
 
-async function checkInReplica(request: Request, auth: HostedNativeMemberAuth, metricKeys: string[] = []) {
+async function checkInReplica(request: Pick<Request, "method" | "signal">, auth: HostedNativeMemberAuth, metricKeys: string[] = []) {
   const memberId = auth.member.id;
   return withInputAuthority(() => assertPrivateHealthAuthority(auth), async () => {
     const loaded = await loadPublishedCompanionMetricReplica({
@@ -175,4 +176,28 @@ export async function saveCombine(request: Request, auth: HostedNativeMemberAuth
   const preview = await scoreSession(request, auth, replica, id, response);
   const saved = await submit(auth, id, { kind: "assessment.respond", version: 1, response });
   return { ...preview, saveState: saved.state, countsBy: saved.countsBy };
+}
+
+/**
+ * The member's own Combine session for sharing, by its action ID: published, else still waiting to be.
+ * The ranks are the results page's; the modeled years are not shared.
+ */
+export async function readCombineShare(auth: HostedNativeMemberAuth, id: string, signal: AbortSignal) {
+  const { replica, meals } = await checkInReplica({ method: "POST", signal }, auth);
+  const published = replica.entities.filter(row => row.family === "assessment")
+    .map(row => projectedCheckInSchema.safeParse(row.attributes.checkIn).data)
+    .find(row => row?.id === id && row.response.instrument === "combine")?.response;
+  const session = published?.instrument === "combine" ? published : await readAcceptedCombine(auth.member.id, id);
+  if (!session) return null;
+  const result = combineResult(id, session, replica.demographics);
+  const sex = replica.demographics?.status === "resolved" ? replica.demographics.biologicalSex : null;
+  const ranked = result.tests.some(test => test.percentile !== undefined);
+  return {
+    today: toLocalDayKey(Date.now(), meals.timeZone),
+    session: {
+      id, date: result.date, rank: result.rank ? { percentile: result.rank.percentile, label: result.rank.label } : null,
+      against: ranked && sex ? `${sex === "male" ? "men" : "women"} of similar age` : null,
+      tests: result.tests.map(test => ({ ...test, part: combineStationGroup(test.key) })),
+    },
+  };
 }
