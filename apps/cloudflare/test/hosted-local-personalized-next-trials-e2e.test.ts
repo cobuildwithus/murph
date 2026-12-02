@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -10,6 +10,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -221,27 +222,15 @@ async function readProtectedCanonicalState(
   });
 }
 
-async function postSignedLinqWebhook(
+function postSignedLinqWebhook(
   event: Record<string, unknown>,
 ): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1_000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 function questionCount(text: string): number {

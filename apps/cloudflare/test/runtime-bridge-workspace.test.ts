@@ -2281,58 +2281,6 @@ function createCheckpointInput<
   };
 }
 
-async function writeExperimentMarkdown(inputVaultRoot: string, input: {
-  includeProtocolFields: boolean;
-  relativePath: string;
-}): Promise<void> {
-  await mkdir(path.dirname(path.join(inputVaultRoot, input.relativePath)), {
-    recursive: true,
-  });
-  await writeFile(
-    path.join(inputVaultRoot, input.relativePath),
-    createExperimentMarkdown({ includeProtocolFields: input.includeProtocolFields }),
-    "utf8",
-  );
-}
-
-function createExperimentMarkdown(input: { includeProtocolFields: boolean }): string {
-  const protocolFields = input.includeProtocolFields
-    ? `commonsProtocolRef:
-  key: protocol_variant:dry-sauna/murph-finnish-standard-3x-week
-  pageRevisionId: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-  runSpecRevisionId: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-  testPlanId: rhr-21d
-effectiveProtocolSnapshot:
-  effectiveSpecHash: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  doseSignature: 15-20 min dry sauna, 3 sessions/week
-  modality: dry sauna
-  frequency:
-    sessionsPerWeek: 3
-  durationMinutes:
-    min: 15
-    max: 20
-  targetSessions: 9
-  minimumUsefulSessions: 6
-`
-    : "";
-
-  return `---
-schemaVersion: murph.frontmatter.experiment.v1
-docType: experiment
-experimentId: exp_01KQQYJGP8XF78MBXD9R2RAG14
-slug: finnish-dry-sauna-may-2026
-status: active
-title: Finnish Dry Sauna May 2026
-startedOn: "2026-05-01"
-${protocolFields}---
-# Finnish Dry Sauna May 2026
-
-## Plan
-
-Run the sauna protocol and review the resulting biomarker trend.
-`;
-}
-
 function createPlatform(input: {
   getArtifact?: (hash: string) => Promise<Uint8Array | null>;
   latencyTracePort?: NonNullable<HostedWorkspaceRuntimeJobOptions["platform"]["latencyTracePort"]>;
