@@ -5,7 +5,7 @@ import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import type { ClientUnits } from "../companion/client-info";
 import { assertGameMemberAuthCurrentForRead, assertGameMemberAuthCurrentTx } from "../game/http/auth";
-import { gameHttpError } from "../game/http/errors";
+import { gameHttpError, gameNotFound } from "../game/http/errors";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { getPrisma } from "../prisma";
 import { admitActivityName } from "./activity-name";
@@ -14,6 +14,8 @@ import { sealHealthTexts } from "./crypto";
 import { activitySummaryTarget, openRecordedActivitySummaries } from "./recorded-summary";
 import { buildRecordedCards, recordedActivitySummary, validateRecordedActivity } from "./engine/recorded";
 import type { RecordedActivity, RecordedActivitySummary } from "./engine/types";
+import { assertHealthRecordEnabled } from "./flag";
+import { recordedCandidateActivityId } from "./request";
 
 type Tx = Prisma.TransactionClient;
 type SealedSummary = Pick<HealthActivity, "id" | "memberId" | "summaryEncrypted">;
@@ -64,6 +66,22 @@ export async function previewRecordedActivity(auth: HostedNativeMemberAuth, acti
   const { suggestedTitle, candidates } = buildRecordedCards(activity, { ...time, previous, units });
   await readAuthority(auth, db);
   return { suggestedTitle, cards: candidates.map(previewRecordedCandidate) };
+}
+
+/** Only a published selection retains the exact display. Private saves omit paths and minute readings. */
+export async function readRecordedCandidatePostId(auth: HostedNativeMemberAuth, candidateId: string) {
+  const id = recordedCandidateActivityId(candidateId);
+  if (!id) throw gameNotFound();
+  const db = getPrisma(), memberId = auth.member.id;
+  const route = candidateId.endsWith(":activity_route") || candidateId.endsWith(":activity_splits");
+  assertHealthRecordEnabled(memberId, route ? "route" : "timed");
+  await readAuthority(auth, db);
+  const row = await db.healthActivity.findFirst({
+    where: { id, memberId, deletedAt: null, post: { authorMemberId: memberId, deletedAt: null } },
+    select: { postId: true },
+  });
+  if (!row?.postId) throw gameNotFound();
+  return row.postId;
 }
 
 async function sealSummary(memberId: string, day: string, activity: RecordedActivity): Promise<PreparedSummary> {

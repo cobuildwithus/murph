@@ -79,16 +79,30 @@ const cardChanged = () => hostedOnboardingError({
   code: "HEALTH_SEE_YOURS_CHANGED", httpStatus: 409, message: "Open your card again before posting.",
 });
 
+async function rebuildSeeYoursCandidate(
+  auth: HostedNativeMemberAuth, candidateId: string, units: ClientUnits, signal: AbortSignal,
+  invalidId: () => Error,
+) {
+  const [prefix, measure, kind, ...extra] = candidateId.split(":");
+  if (prefix !== "mine" || !isMeasure(measure) || !kind || extra.length) throw invalidId();
+  const { input } = await readViewerMeasure(auth, measure, signal);
+  const card = seeYoursCard(input, measure, kind);
+  return { old: seeYoursIsOld(input, measure), candidate: card && prepareSeeYoursCandidate(auth.member.id, card, units) };
+}
+
+export async function readSeeYoursCandidateSpec(auth: HostedNativeMemberAuth, id: string, units: ClientUnits, signal: AbortSignal) {
+  const { candidate } = await rebuildSeeYoursCandidate(auth, id, units, signal, gameNotFound);
+  if (!candidate) throw gameNotFound();
+  return candidate.variants[0].spec;
+}
+
 export async function resolveSeeYoursSelection(
   auth: HostedNativeMemberAuth, pick: HealthCardSelection, units: ClientUnits, signal = new AbortController().signal,
 ) {
-  const [prefix, measure, kind, ...extra] = pick.candidateId.split(":");
-  if (prefix !== "mine" || !isMeasure(measure) || !kind || extra.length) throw invalidGameRequest("Choose a See yours card.");
-  const { input } = await readViewerMeasure(auth, measure, signal);
-  if (seeYoursIsOld(input, measure)) throw invalidGameRequest("That test is over a year old. See yours keeps it just for you.");
-  const card = seeYoursCard(input, measure, kind);
-  if (!card) throw cardChanged();
-  const candidate = prepareSeeYoursCandidate(auth.member.id, card, units);
+  const { old, candidate } = await rebuildSeeYoursCandidate(auth, pick.candidateId, units, signal,
+    () => invalidGameRequest("Choose a See yours card."));
+  if (old) throw invalidGameRequest("That test is over a year old. See yours keeps it just for you.");
+  if (!candidate) throw cardChanged();
   const frozen = resolveRecordedSelection([candidate], pick, cardChanged);
   if (!frozen) throw cardChanged();
   return frozen;

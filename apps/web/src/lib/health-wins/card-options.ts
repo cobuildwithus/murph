@@ -7,6 +7,7 @@ import type { CardSpec, HealthWinAchievement } from "./engine";
 import { gameClimbMetricDisplay } from "./engine/activities";
 import { convertTrend, dailyDistanceAlternative } from "./engine/daily-distance";
 import { formatNumber, milesFromKm } from "./engine/shared";
+import { withCardPicture } from "./pictures";
 
 type Option = "original" | "hide_numbers" | "hide_map" | "hours";
 const labels: Record<Option, string> = {
@@ -201,7 +202,7 @@ function defaultCaptionTips(kind: string): string[] {
 export function previewHealthCandidate(candidate: CachedHealthCandidate, option = "original") {
   const { spec, specRevision } = chooseVariant(candidate, option);
   if (spec === null) throw invalidGameRequest("This option removes the card.");
-  return { ...spec, specRevision,
+  return { ...withCardPicture(spec, candidate.id), specRevision,
     change_options: candidate.variants.map(item => ({ id: item.option, label: labels[item.option] })),
     caption_tips: spec.share.caption_tips.length ? spec.share.caption_tips : defaultCaptionTips(spec.kind) };
 }
@@ -217,17 +218,21 @@ function recordedPreviewDisplay<T extends FrozenHealthCard["spec"]>(spec: T) {
 export function previewRecordedCandidate(candidate: CachedHealthCandidate) {
   return { ...recordedPreviewDisplay(previewHealthCandidate(candidate)), candidateId: candidate.id,
     change_options: candidate.variants.map(({ option, specRevision, spec }) => ({
-      id: option, label: labels[option], specRevision, ...(option === "original" ? {} : { spec: spec && recordedPreviewDisplay(spec) }),
+      id: option, label: labels[option], specRevision,
+      ...(option === "original" ? {} : { spec: spec && recordedPreviewDisplay(withCardPicture(spec, candidate.id)) }),
     })),
   };
 }
 
-export function findCandidate(candidates: CachedHealthCandidate[], candidateId: string) {
+export function findCandidate(
+  candidates: CachedHealthCandidate[], candidateId: string,
+  missing = () => invalidGameRequest("Choose a card from this set."),
+) {
   for (const candidate of candidates) {
     const display = [candidate, candidate.miles, candidate.kilometers, candidate.meters].find(item => item?.id === candidateId);
     if (display) return { claimId: candidate.id, display };
   }
-  throw invalidGameRequest("Choose a card from this set.");
+  throw missing();
 }
 
 export function freezeHealthSelections(candidates: CachedHealthCandidate[], selections: readonly HealthCardSelection[]): FrozenHealthCard[] {
