@@ -1,4 +1,5 @@
 import { clientUnits } from "@/src/lib/companion/client-info";
+import { readCombineCandidateSpec } from "@/src/lib/health-wins/combine";
 import { withHealthRoute } from "@/src/lib/health-wins/http";
 import { assertPrivateHealthAuthority } from "@/src/lib/health-wins/input-authority";
 import { readPayoffCandidateSpec } from "@/src/lib/health-wins/payoff";
@@ -22,6 +23,8 @@ export const GET = withHealthRoute(async (request, auth, context: HealthIdContex
   let spec;
   if (id.startsWith("mine:")) {
     spec = await readSeeYoursCandidateSpec(auth, id, clientUnits(request), signal);
+  } else if (id.startsWith("combine:")) {
+    spec = await readCombineCandidateSpec(auth, id, signal);
   } else if (id.startsWith("game:")) {
     spec = await readPayoffCandidateSpec(auth, id, signal);
   } else {

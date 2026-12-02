@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { encodePolyline } from "../../game/progress/route-geometry";
 import { addDays } from "../../game/time";
 import { milestoneCard } from "../milestones";
+import { buildCombineCards } from "./combine";
 import { buildGameResultCard } from "./game-result";
 import { detectHealthWins, type CardKind, type CardSpec, type DailySample, type HealthWinsInput } from "./index";
 import { newestHealthWinsFirst } from "./ranking";
@@ -32,6 +33,7 @@ const chartsByKind = {
   activity_time: ["duration"],
   activity_route: ["route_map"],
   activity_splits: ["splits"],
+  combine: ["combine_shape", "combine_tests", "combine_tests"],
 } satisfies { [K in CardKind]: Extract<CardSpec, { kind: K }>["chart"]["type"][] };
 
 function syntheticInput(): HealthWinsInput {
@@ -174,16 +176,27 @@ it("exports synthetic examples of every rendered shape", () => {
     ],
     stake: { kind: "dare", item: "wear a paper crown to brunch" },
   });
+  const combine = buildCombineCards({
+    id: "8d6f0b1e-3c1a-4f7e-9b2a-5e4c3d2b1a09", date: "2036-11-15", against: "women of similar age",
+    rank: { percentile: 71, label: "Top 29%" },
+    tests: [
+      { part: "strength", key: "grip_strength", title: "Grip strength", value: 31, unit: "kg", percentile: 68.2, label: "Top 32%" },
+      { part: "strength", key: "pullups_max", title: "Pull-ups", value: 3, unit: "reps" },
+      { part: "movement", key: "sitting_rising", title: "Sitting-rising score", value: 8.5, unit: "points", percentile: 91.4, label: "Top 9%" },
+      { part: "movement", key: "seated_reach", title: "Seated reach", value: 34, unit: "cm", percentile: 52.7 },
+    ],
+  }, "2036-11-18");
   const cards = [
     ...newestHealthWinsFirst(detected.selected),
     ...recorded.map(candidate => candidate.variants[0].spec),
     ...newestHealthWinsFirst(diet.selected),
     gameResult,
+    ...combine,
     milestoneCard({ id: "synthetic-coin", key: "fixture-crossing", kind: "total", measureId: "squats.reps",
       subjectMemberId: null, on: "2036-11-18", createdAt: new Date(0), seenAt: null,
       data: { value: 600, unit: "reps", noun: "squats" } })!,
   ];
-  expect(cards).toHaveLength(24);
+  expect(cards).toHaveLength(27);
   for (const [kind, charts] of Object.entries(chartsByKind)) {
     expect(cards.filter(card => card.kind === kind).map(card => card.chart.type).sort(), kind).toEqual(charts);
   }

@@ -1532,6 +1532,142 @@
     }
   },
   {
+    "kind": "combine",
+    "filter": "Fitness",
+    "theme": "fitness",
+    "source_note": "Murph Combine, Nov 15. Ranks compare with published norms for women of similar age.",
+    "share": {
+      "caption_tips": [
+        "Which test was hardest?",
+        "Who wants to try it?"
+      ]
+    },
+    "id": "combine:8d6f0b1e-3c1a-4f7e-9b2a-5e4c3d2b1a09:shape",
+    "title": {
+      "number": "Top 29%",
+      "measure": "Murph Combine"
+    },
+    "subtitle": "vs women of similar age",
+    "chart": {
+      "type": "combine_shape",
+      "rank": {
+        "percentile": 71,
+        "label": "Top 29%"
+      },
+      "against": "women of similar age",
+      "tests": [
+        {
+          "key": "grip_strength",
+          "title": "Grip strength",
+          "value": 31,
+          "unit": "kg",
+          "percentile": 68.2,
+          "label": "Top 32%"
+        },
+        {
+          "key": "pullups_max",
+          "title": "Pull-ups",
+          "value": 3,
+          "unit": "reps"
+        },
+        {
+          "key": "sitting_rising",
+          "title": "Sitting-rising score",
+          "value": 8.5,
+          "unit": "points",
+          "percentile": 91.4,
+          "label": "Top 9%"
+        },
+        {
+          "key": "seated_reach",
+          "title": "Seated reach",
+          "value": 34,
+          "unit": "cm",
+          "percentile": 52.7
+        }
+      ]
+    }
+  },
+  {
+    "kind": "combine",
+    "filter": "Fitness",
+    "theme": "fitness",
+    "source_note": "Murph Combine, Nov 15. Ranks compare with published norms for women of similar age.",
+    "share": {
+      "caption_tips": [
+        "Which test was hardest?",
+        "Who wants to try it?"
+      ]
+    },
+    "id": "combine:8d6f0b1e-3c1a-4f7e-9b2a-5e4c3d2b1a09:strength",
+    "title": {
+      "number": "Top 32%",
+      "measure": "Grip strength"
+    },
+    "subtitle": "Strength · Murph Combine",
+    "chart": {
+      "type": "combine_tests",
+      "part": "strength",
+      "against": "women of similar age",
+      "tests": [
+        {
+          "key": "grip_strength",
+          "title": "Grip strength",
+          "value": 31,
+          "unit": "kg",
+          "percentile": 68.2,
+          "label": "Top 32%"
+        },
+        {
+          "key": "pullups_max",
+          "title": "Pull-ups",
+          "value": 3,
+          "unit": "reps"
+        }
+      ]
+    }
+  },
+  {
+    "kind": "combine",
+    "filter": "Fitness",
+    "theme": "fitness",
+    "source_note": "Murph Combine, Nov 15. Ranks compare with published norms for women of similar age.",
+    "share": {
+      "caption_tips": [
+        "Which test was hardest?",
+        "Who wants to try it?"
+      ]
+    },
+    "id": "combine:8d6f0b1e-3c1a-4f7e-9b2a-5e4c3d2b1a09:movement",
+    "title": {
+      "number": "Top 9%",
+      "measure": "Sitting-rising score"
+    },
+    "subtitle": "Movement · Murph Combine",
+    "chart": {
+      "type": "combine_tests",
+      "part": "movement",
+      "against": "women of similar age",
+      "tests": [
+        {
+          "key": "sitting_rising",
+          "title": "Sitting-rising score",
+          "value": 8.5,
+          "unit": "points",
+          "percentile": 91.4,
+          "label": "Top 9%"
+        },
+        {
+          "key": "seated_reach",
+          "title": "Seated reach",
+          "value": 34,
+          "unit": "cm",
+          "percentile": 52.7
+        }
+      ]
+    }
+  },
+  {
     "id": "milestone:synthetic-coin",
     "kind": "milestone",
     "filter": "milestones",
