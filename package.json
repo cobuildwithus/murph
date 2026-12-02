@@ -80,6 +80,7 @@
     "verify:repo": "pnpm verify:acceptance",
     "verify:workspace-boundaries": "node scripts/verify-workspace-boundaries.mjs",
     "verify:workspace-package-cycles": "node scripts/check-workspace-package-cycles.mjs",
+    "verify:module-cycles": "tsx scripts/check-module-cycles.ts",
     "build:test-runtime:prepared": "node scripts/build-test-runtime-prepared.mjs"
   },
   "devDependencies": {

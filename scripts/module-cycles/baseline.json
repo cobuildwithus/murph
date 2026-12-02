@@ -1,0 +1,37 @@
+{
+  "cycles": [
+    [
+      "apps/web/src/lib/game/chat-delivery-authority.ts",
+      "apps/web/src/lib/game/chat-delivery.ts",
+      "apps/web/src/lib/game/direct-tool.ts",
+      "apps/web/src/lib/game/evening-check-in.ts",
+      "apps/web/src/lib/game/group-missed-day.ts",
+      "apps/web/src/lib/game/private-kickoff.ts",
+      "apps/web/src/lib/game/private-notification.ts",
+      "apps/web/src/lib/game/recap-asset-access.ts",
+      "apps/web/src/lib/game/recap-media.ts",
+      "apps/web/src/lib/game/recap-video.ts",
+      "apps/web/src/lib/game/service.ts"
+    ],
+    [
+      "apps/web/src/lib/hosted-onboarding/linq-terminal-retry-workflow-step.ts",
+      "apps/web/src/lib/hosted-onboarding/linq-terminal-retry-workflow.ts",
+      "apps/web/src/lib/hosted-onboarding/linq-terminal-retry.ts"
+    ],
+    [
+      "packages/assistant-engine/src/assistant/outbox.ts",
+      "packages/assistant-engine/src/outbound-channel.ts"
+    ],
+    [
+      "packages/core/src/audit.ts",
+      "packages/core/src/audited-write.ts",
+      "packages/core/src/domains/shared.ts",
+      "packages/core/src/markdown-documents.ts",
+      "packages/core/src/vault.ts"
+    ],
+    [
+      "packages/operator-config/src/hosted-assistant-config.ts",
+      "packages/operator-config/src/operator-config.ts"
+    ]
+  ]
+}
