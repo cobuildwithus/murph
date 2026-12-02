@@ -1,6 +1,6 @@
 # Doctor search speed: rank from the indexes, read only the rows shown
 
-Status: active
+Status: completed
 
 ## Why
 
@@ -79,3 +79,30 @@ search reads about 30 rows instead of up to 600.
   every walk; the batched proof gets exactness without it.
 - **Accepted as designed:** the one-letter surname cut loses "john a smith"
   for "john s" until the next letter is typed.
+
+## As built
+
+- **Step 1 (#5570).** One-letter surname cut; `portal_systems`; covering
+  indexes; bootstrap creates only the empty table. The forced sync after it
+  set `portal_systems` on exactly the 2,687,149 rows with portal candidates
+  (Epic 1.85M, athena 2.10M, Oracle 155k). The name index grew from 354 to
+  410 MB and the surname index from 382 to 410 MB; all pages are visible to
+  index-only scans.
+- **Step 2 (#5571).** `readDoctorDirectory(filter, choose)` reads the windows'
+  index columns, then hands `choose` a reader for full rows in the same
+  read-only transaction. Ranking estimates each row's best rank, reads 30 rows
+  best first (then 60, 120 ...), and stops once the 20th exact row ranks ahead
+  of the best unread estimate.
+- **Measured on the live directory**, 274 typed searches (12 names, each
+  prefix from two letters, with and without a nearby box), server-side. The
+  old read ran second each time, on a cache the new read had warmed.
+
+  | | p50 | p90 | p99 | max | rows read p50 / max |
+  |---|---|---|---|---|---|
+  | Before this plan | 41 ms | 183 ms | 342 ms | 382 ms | |
+  | Step 1 only (one read, all rows) | 25.4 ms | 138 ms | 171 ms | 229 ms | 190 / 400 |
+  | Step 1 + step 2 | 12.9 ms | 32.5 ms | 75.5 ms | 99.9 ms | 30 / 90 |
+
+  All 274 searches returned the same top 20 as the old ranking.
+Updated: 2026-12-02
+Completed: 2026-12-02
