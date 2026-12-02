@@ -499,7 +499,9 @@ also accepted. Unresolved affiliations stay unmatched. The importer streams
 bounded CSV records, hashes source files, pre-indexes the bundled
 Epic/Oracle/athenahealth directories, and inserts batches of 500 into an
 unindexed `clinical_doctor_directory_next` copy. After a complete load it
-vacuums and analyzes the copy, builds the two covering name indexes, builds
+vacuums and analyzes the copy, builds the two covering name indexes (they
+carry surname, state, city, coordinates and `portal_systems`, a bitmask of the
+systems each doctor's portal candidates use: Epic 1, athena 2, Oracle 4), builds
 `clinical_doctor_last_name` (one row per surname with a `pg_trgm` index,
 340k rows, 35 MB), and swaps both in within one short transaction, so searches
 always read one whole snapshot. `pg_trgm` lives in `public`, and every use
@@ -519,9 +521,12 @@ portal coverage. A recognized clinician without an enabled portal is
 then direct address or name evidence before affiliation guesses.
 
 Typing searches use only the local index. One statement walks each name form
-(full-name prefix, last-name prefix, and, for two or more words, a last-name
-prefix holding every typed word) in index order, up to 100 candidates each,
-plus the same windows scoped to the searched place. Whole words rank above
+(full-name prefix, last-name prefix, and, for two or more words with a surname
+of two or more letters, a last-name prefix holding every typed word) in index
+order, up to 100 candidates each. A one-letter surname skips that last form,
+which would walk every surname under the letter; the full-name prefix still
+finds the exact first name. Each form also gets a window scoped to the
+searched place. Whole words rank above
 short forms, initials and a surname still being typed ("jon marl" finds
 Jonathan Marlow), and those count only when the typed surname starts the
 doctor's surname. The indexes carry state, city and coordinates, so a common

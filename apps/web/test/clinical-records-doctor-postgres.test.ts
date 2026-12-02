@@ -37,7 +37,7 @@ function doctor(id: string, name: string, lastName: string, sourceVersion: strin
     street: ['100 Main St, Ste "A"', "Floor 2"], city: "Sampleton", normalizedCity: "sampleton", state: "MA",
     postalCode: "02108", latitude: 42.36, longitude: -71.06,
     portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
-    sourceVersion, ...overrides,
+    portalSystems: 1, sourceVersion, ...overrides,
   };
 }
 
@@ -175,11 +175,48 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
         "clinical_doctor_directory_name_prefix_idx", "clinical_doctor_directory_pkey",
         "clinical_doctor_last_name", "clinical_doctor_last_name_pkey", "clinical_doctor_last_name_trgm_idx",
       ]);
+      // Both search indexes carry everything ranking reads, so it can rank before reading rows.
+      const included = await db.query<{ name: string; def: string }>(`
+        SELECT c.relname AS name, pg_get_indexdef(i.indexrelid) AS def FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE '%prefix_idx' ORDER BY 1
+      `, [schemaName]);
+      expect(included.rows.map(row => [row.name, row.def.replace(/^.*INCLUDE /u, "").replace(/ WITH .*$/u, "")])).toEqual([
+        ["clinical_doctor_directory_last_name_prefix_idx", "(state, normalized_city, latitude, longitude, portal_systems)"],
+        ["clinical_doctor_directory_name_prefix_idx", "(normalized_last_name, state, normalized_city, latitude, longitude, portal_systems)"],
+      ]);
+      expect((await db.query<{ portal_systems: number }>("SELECT portal_systems FROM clinical_doctor_directory WHERE id = 'cms-marlow'")).rows)
+        .toEqual([{ portal_systems: 1 }]);
     } finally {
       await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
       await db.end();
     }
   });
+  it("refreshes a directory published before the ranking columns existed", async () => {
+    const schemaName = `doctor_upgrade_${randomUUID().replaceAll("-", "")}`;
+    const db = new pg.Pool({ connectionString: databaseUrl, max: 1, options: `-c search_path=${schemaName}` });
+    await db.query(`CREATE SCHEMA ${schemaName}`);
+    try {
+      // The live table as an earlier importer left it: no portal_systems, narrower indexes.
+      await db.query(`CREATE TABLE clinical_doctor_directory (id TEXT PRIMARY KEY, normalized_name TEXT NOT NULL,
+        normalized_last_name TEXT NOT NULL, state TEXT, normalized_city TEXT NOT NULL, latitude DOUBLE PRECISION, longitude DOUBLE PRECISION)`);
+      await db.query(`CREATE INDEX clinical_doctor_directory_name_prefix_idx ON clinical_doctor_directory (normalized_name text_pattern_ops, id)
+        INCLUDE (state, normalized_city, latitude, longitude)`);
+      await db.query("INSERT INTO clinical_doctor_directory VALUES ('cms-old', 'marin vale', 'vale', 'MA', 'sampleton', 42.36, -71.06)");
+      await ensureDoctorDirectory(db);
+      await prepareNextDoctorTable(db);
+      expect(await insertCmsDoctorBatch(db, [doctor("cms-marlow", "jonathan q marlow", "marlow", "v2")])).toBe(1);
+      // The old snapshot serves until the new one is published.
+      expect((await db.query("SELECT id FROM clinical_doctor_directory")).rows).toEqual([{ id: "cms-old" }]);
+      await publishNextDoctorTable(db);
+      expect((await db.query("SELECT id, portal_systems FROM clinical_doctor_directory")).rows).toEqual([{ id: "cms-marlow", portal_systems: 1 }]);
+      const definition = await db.query<{ def: string }>("SELECT pg_get_indexdef('clinical_doctor_directory_name_prefix_idx'::regclass) AS def");
+      expect(definition.rows[0]!.def).toContain("INCLUDE (normalized_last_name, state, normalized_city, latitude, longitude, portal_systems)");
+    } finally {
+      await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
+      await db.end();
+    }
+  });
+
   it("publishes through the real entry point and discards a failed load instead of keeping a second copy", async () => {
     const schemaName = `doctor_import_${randomUUID().replaceAll("-", "")}`;
     const scoped = new URL(databaseUrl);

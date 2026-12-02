@@ -64,7 +64,9 @@ export function doctorDirectoryQuery(filter: DoctorDirectoryFilter): { text: str
   ];
   // "john smith" also finds "john a smith" and "jonathan smith", and "jon smi" works while the
   // surname is still being typed; for one word this is already inside the last-name prefix.
-  if (filter.lastName && filter.lastName !== filter.name) {
+  // A one-letter surname would walk every surname under that letter (up to 280 ms on the live
+  // directory, against 14 ms for four letters); "john s%" above still finds the exact first name.
+  if (filter.lastName.length >= 2 && filter.lastName !== filter.name) {
     forms.push({
       where: `normalized_last_name LIKE ${bind(`${filter.lastName}%`)} AND normalized_name LIKE ALL (${bind(filter.name.split(" ").map(word => `%${word}%`))}::text[])`,
       order: "normalized_last_name USING ~<~, normalized_name USING ~<~, id",
