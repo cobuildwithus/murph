@@ -10,7 +10,7 @@ import { isGameEnabled } from "./access";
 import { dayIndexAt, eligibleFromDay, hasUnlockedDay, indexGameEntries, isScheduledDay, liveEntry, parseStoredTerms, type RuleState } from "./rules";
 import { addDays, dayStartInstant, gameLocalDate } from "./time";
 
-import { deliverGamePush, readGamePushRoutes } from "./push-delivery";
+import { deliverGamePush, gamePostReceiptKeys, readGamePushRoutes } from "./push-delivery";
 import { readPushName } from "./viewer-names";
 
 type Slot = "first" | "completion";
@@ -70,18 +70,16 @@ export async function claimGamePostNotification(tx: NotificationTx, input: {
     const progress = milestone(state, recipient.memberId, actor, dayIndex, hidden);
     if (!progress.first) return [];
     // Real 03:00-to-03:00 day, independent of offline capture and dev clock offsets.
-    const day = gameLocalDate(clock, recipient.timeZone);
-    const key = `game-post:${sha256Hex(JSON.stringify([state.game.id, recipient.memberId, day]))}`;
-    return [{ recipient, route, target: target.data, progress, day, key }];
+    return [{ recipient, route, target: target.data, progress, ...gamePostReceiptKeys(state.game.id, recipient, clock) }];
   });
   if (!pending.length) return [];
-  const previous = await tx.gameEvent.findMany({ where: { commandKey: { in: pending.flatMap(item => [item.key, `${item.key}:first`, `${item.key}:completion`]) } }, select: { commandKey: true } });
+  const previous = await tx.gameEvent.findMany({ where: { commandKey: { in: pending.flatMap(item => Object.values(item.keys)) } }, select: { commandKey: true } });
   const consumed = new Set(previous.map(event => event.commandKey));
   const notifications: ClaimedPostNotification[] = [];
   for (const item of pending) {
-    if (consumed.has(item.key)) continue; // Legacy daily receipt consumes both slots.
-    const claims = (["first", "completion"] as const).filter(slot => item.progress[slot] && !consumed.has(`${item.key}:${slot}`))
-      .map(slot => ({ slot, commandKey: `${item.key}:${slot}` }));
+    if (consumed.has(item.keys.legacy)) continue; // Legacy daily receipt consumes both slots.
+    const claims = (["first", "completion"] as const).filter(slot => item.progress[slot] && !consumed.has(item.keys[slot]))
+      .map(slot => ({ slot, commandKey: item.keys[slot] }));
     if (!claims.length) continue;
     const completion = claims.some(claim => claim.slot === "completion");
     const claimed = await tx.gameEvent.createMany({ skipDuplicates: true, data: claims.map(claim => ({

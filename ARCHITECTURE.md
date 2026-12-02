@@ -7891,17 +7891,23 @@ owns `game_reminders` capability, default false and cleared by old game clients.
 Wearable refreshes preserve it only for the same address.
 
 The minute lifecycle drain runs `sendDueGameReminders` alongside missed-day
-reservation. Thirty minute shards page five members at a time, at most 200
-per run, with a
-20-second start budget bounded by the drain's real deadline and abort signal.
-Each projection admits at most 20 live seats per member and 1,095 own attempts
-per seat, skipping overflow. Reads batch seats and own histories; peer posts
-and blocks need two bounded reads only for single-game wording. Only final own
-task words are opened, at most 20 fields per attempt, outside transactions.
-`reminderOpenDay` composes game rules and score credit; profile time zone and each
-seat's effective time control the 30-minute window, while frozen seat time controls
-game days. The page query returns each member's distinct effective times; each due
-time is a slot that reads only its own games.
+reservation. Each minute it visits one of five member shards in pages of up to
+500 profiles. It stops starting new work after 20 seconds, at the drain's
+earlier deadline or on cancellation. Each profile contributes its distinct reminder
+times. The drain reads up to five due slots concurrently and sends sequentially.
+
+Within each slot, the scheduler reads the member's live seats in pages of 20
+until it finds 20 eligible games or runs out of seats. It skips seats with
+more than 1,095 own attempts. `reminderOpenDay` combines game rules and score
+credit. The profile zone and each seat's effective time define the 30-minute
+reminder window. The frozen seat zone defines the player's game day.
+
+For each page of candidates, one indexed lookup checks at most 60 post
+notification keys for that recipient and 03:00-to-03:00 game day. A claimed
+or sent post alert removes its game before the 20-game limit applies. A known
+failed or skipped alert leaves the game eligible. The final projection opens
+up to 20 own task fields outside transactions. Only single-game wording
+requires the two bounded peer-post and block reads.
 
 The unique `game-reminder:<sha256(member, localDate, minutes)>` event key owns a
 daily claim per member and time, regardless of its anchor game. Games at one time

@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-02",
+  "order": 100,
+  "item": {
+    "id": "fewer-repeat-game-reminders",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Fewer repeat game reminders",
+    "summary": "Once Murph sends you a post alert, it skips that game in your scheduled reminder for the same game day.",
+    "details": "If another game is still due at that time, your reminder can still include it.",
+    "relevanceTags": ["games", "reminders"],
+    "sourcePullRequests": []
+  }
+}

@@ -4,6 +4,15 @@ import type { Prisma } from "@prisma/client";
 import { prepareApplePushProviderToken, sendApplePush, type ApplePushRequest } from "../apple-push/send";
 import { forgetCompanionPushRoute } from "../companion/push-route";
 import { getPrisma } from "../prisma";
+import { sha256Hex } from "../primitives";
+import { gameLocalDate } from "./time";
+
+/** Post alerts use the recipient's real game day, including the older unsuffixed receipt. */
+export function gamePostReceiptKeys(gameId: string, recipient: { memberId: string; timeZone: string }, now: Date) {
+  const day = gameLocalDate(now, recipient.timeZone);
+  const legacy = `game-post:${sha256Hex(JSON.stringify([gameId, recipient.memberId, day]))}`;
+  return { day, keys: { legacy, first: `${legacy}:first`, completion: `${legacy}:completion` } };
+}
 
 export function readGamePushRoutes(db: { companionPushRoute: Pick<Prisma.TransactionClient["companionPushRoute"], "findMany"> }, members: string[], reminders = false) {
   return db.companionPushRoute.findMany({

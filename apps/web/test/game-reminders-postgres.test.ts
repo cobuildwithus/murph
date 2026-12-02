@@ -19,6 +19,7 @@ vi.mock("@/src/lib/game/http/auth", () => ({
 }));
 
 import { getPrisma } from "@/src/lib/prisma";
+import { sha256Hex } from "@/src/lib/primitives";
 import { labelTarget, sealGameText } from "@/src/lib/game/crypto";
 import { sendDueGameReminders } from "@/src/lib/game/reminder-notification";
 import { deliverGamePush } from "@/src/lib/game/push-delivery";
@@ -61,6 +62,11 @@ async function game(owner: string, task = "Walk", peer?: string | string[], grou
 async function post(gameId: string, memberId: string) {
   return db.gameEntry.create({ data: { id: randomUUID(), gameId, memberId, dayIndex: 0, attempt: 1, kind: "words", receivedAt: now } });
 }
+function postReceipt(gameId: string, recipientMemberId: string, day: string, slot: "first" | "completion" | null, outcome: "claimed" | "sent" | "failed") {
+  const key = `game-post:${sha256Hex(JSON.stringify([gameId, recipientMemberId, day]))}`;
+  return db.gameEvent.create({ data: { gameId, actor: "system", type: "post_notification",
+    commandKey: slot ? `${key}:${slot}` : key, payload: { ...(slot ? { v: 2, slot } : { v: 1 }), recipientMemberId, day, outcome } } });
+}
 const claims = () => db.gameEvent.findMany({ where: { type: "reminder_notification", game: { wordsOwnerMemberId: { in: members } } } });
 const request = (body?: unknown) => new Request("https://backend.test/api/game/v1/me/reminders", {
   method: body ? "PUT" : "GET", ...(body ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}),
@@ -79,11 +85,13 @@ describe.skipIf(!enabled)("game reminders PostgreSQL", () => {
     vi.useRealTimers(); vi.unstubAllEnvs();
   });
 
-  it("finds a push reminder after twenty already posted games", async () => {
+  it("finds the next due game after a full page of posts and post alerts", async () => {
     const owner = await member(), ids = [];
     for (let i = 0; i < 21; i++) ids.push(await game(owner));
     ids.sort();
-    for (const gameId of ids.slice(0, 20)) await post(gameId, owner);
+    for (const id of ids.slice(0, 10)) await post(id, owner);
+    await postReceipt(ids[10]!, owner, "2026-11-06", null, "sent"); // Legacy daily receipt.
+    for (const id of ids.slice(11, 20)) await postReceipt(id, owner, "2026-11-06", "first", "sent");
     await sendDueGameReminders(now);
     expect(m.send).toHaveBeenCalledOnce();
     expect(m.send.mock.calls[0]![0].data.gameId).toBe(ids[20]);
@@ -204,6 +212,31 @@ describe.skipIf(!enabled)("game reminders PostgreSQL", () => {
       commandKey: receipts[0]!.commandKey, payload: { outcome: "claimed" } }] })).toEqual({ count: 0 });
     await sendDueGameReminders(now);
     expect(m.send).toHaveBeenCalledOnce();
+  });
+  it.each(["sent", "claimed"] as const)("skips the scheduled push when the seat's current game day has a %s post alert", async outcome => {
+    const owner = await member("Asia/Tokyo"), peer = await member("UTC", false);
+    const id = await game(owner, "Practice scales", peer);
+    // The reminder is due at 04:00 on the 7th. The seat is at 02:00, still on the 6th's game day.
+    await db.gameProfile.update({ where: { memberId: owner }, data: { reminderMinutes: 240 } });
+    await db.gamePlayer.update({ where: { gameId_memberId: { gameId: id, memberId: owner } }, data: { timeZone: "Asia/Bangkok" } });
+    await post(id, peer);
+    await postReceipt(id, owner, "2026-11-06", "first", outcome);
+    await sendDueGameReminders(now);
+    expect(m.send).not.toHaveBeenCalled();
+  });
+  it("rechecks new post alerts per game and still reminds for a failed alert", async () => {
+    const owner = await member(), peer = await member("UTC", false);
+    const covered = await game(owner, "Practice scales", peer), due = await game(owner, "Water herbs", peer);
+    await post(covered, peer);
+    await post(due, peer);
+    await postReceipt(due, owner, "2026-11-06", "first", "failed");
+    await postReceipt(due, owner, "2026-11-05", "first", "sent");
+    await postReceipt(due, peer, "2026-11-06", "first", "sent");
+    m.beforeSend.mockImplementationOnce(() => postReceipt(covered, owner, "2026-11-06", "completion", "claimed"));
+    await sendDueGameReminders(now);
+    expect(m.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      data: { gameId: due, notification: "game_reminder" }, message: expect.objectContaining({ title: "Water herbs" }),
+    }), expect.anything());
   });
   it("rechecks posting after claiming and never releases the superseded claim", async () => {
     const owner = await member(), id = await game(owner);
