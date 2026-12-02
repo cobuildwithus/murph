@@ -105,7 +105,7 @@ assert(
   'package.json must keep incur pinned to the reviewed runtime with Murph error-envelope and canonical skill-hash patches.',
 )
 assert(
-  packageJson.dependencies?.zod === '^4.5.4',
+  packageJson.dependencies?.zod === '^4.6.7',
   'package.json must install Zod because the hosted CLI bundles private declarations that name zod/v4.',
 )
 assert(

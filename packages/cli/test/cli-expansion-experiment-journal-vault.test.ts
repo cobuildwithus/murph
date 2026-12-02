@@ -15,8 +15,8 @@ test('experiment help uses generic id selectors while journal keeps date selecto
   assert.match(journalShowHelp, /Usage: vault-cli journal show <date> \[options\]/u)
 })
 
-test.sequential(
-  'experiment start accepts typed frontmatter options and experiment reads resolve by slug or id',
+test(
+  'experiment start accepts typed frontmatter options and experiment reads resolve by slug or id', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-'))
 
@@ -166,8 +166,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'journal show and list read journal pages by day and date range',
+test(
+  'journal show and list read journal pages by day and date range', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-journal-'))
 

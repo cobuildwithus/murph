@@ -118,7 +118,7 @@ afterEach(async () => {
   assert.equal(probes.activePreparations, 0);
 });
 
-describe.sequential("hosted consecutive audio preparation", () => {
+describe("hosted consecutive audio preparation", { concurrent: false }, () => {
   test.each([1, 3])("recovers an ownerless claim from retained SQLite with %i ordered inputs", async (count) => {
     const fixture = await createFixture(count);
     fixture.releaseAll();

@@ -288,6 +288,7 @@ function installGlobals(
   vi.stubGlobal("navigator", window.navigator);
   vi.stubGlobal("Element", window.Element);
   vi.stubGlobal("HTMLElement", window.HTMLElement);
+  vi.stubGlobal("getComputedStyle", (element: HTMLElement) => element.style);
   vi.stubGlobal("Node", window.Node);
   vi.stubGlobal("Event", window.Event);
   vi.stubGlobal("MouseEvent", window.MouseEvent);

@@ -52,7 +52,7 @@ it('selects complete live titles while preserving ordinary display and ambiguous
     delete sourceEnv.MURPH_RUN_REAL_CODEX_E2E
     // Ordinary package invocations retain Vitest's existing title/display limit.
     const ordinary = runCommand({
-      args: ['vitest', 'list', '--config', configPath, '--testNamePattern', selected, '--json'],
+      args: ['vitest', 'list', '--no-static-parse', '--config', configPath, '--testNamePattern', selected, '--json'],
       command: 'pnpm', env: sourceEnv, stdio: 'capture',
     })
     expect(JSON.parse(ordinary.stdout ?? '')).toEqual([])
@@ -62,7 +62,7 @@ it('selects complete live titles while preserving ordinary display and ambiguous
       runCommand, sourceEnv, writeStderr: (value: string) => errors.push(value),
       writeStdout: () => undefined,
     }
-    expect(executeAssistantRealCodexRun(parseAssistantRealCodexRunArgs([selected]), dependencies)).toBe(0)
+    expect(executeAssistantRealCodexRun(parseAssistantRealCodexRunArgs([selected]), dependencies), errors.join("\n")).toBe(0)
     expect(requests.map((request) => request.stdio)).toEqual(['capture', 'ignore', 'inherit'])
     expect(await readFile(receiptPath, 'utf8')).toBe(`${selected}\n`)
     requests.length = 0

@@ -1,6 +1,6 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { type Stats, createReadStream, createWriteStream } from "node:fs";
 import { appendFile, lstat, open as openFile, readFile, stat, unlink } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Readable, Transform } from "node:stream";
@@ -1839,8 +1839,8 @@ async function archiveClosedIntegrationIngestShardLocked(input: {
 }
 
 function assertIntegrationIngestArchiveSourceUnchanged(
-  before: Awaited<ReturnType<typeof stat>>,
-  after: Awaited<ReturnType<typeof stat>>,
+  before: Stats,
+  after: Stats,
   relativePath: string,
 ): void {
   if (

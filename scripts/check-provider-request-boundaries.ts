@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { parse, type ParserPlugin } from "@babel/parser";
-import traverseImport, { type NodePath } from "@babel/traverse";
+import traverse, { type NodePath } from "@babel/traverse";
 import type {
   CallExpression,
   Expression,
@@ -13,14 +13,6 @@ import type {
   Node,
   OptionalCallExpression,
 } from "@babel/types";
-
-type Traverse = typeof import("@babel/traverse").default;
-const traverseModule = traverseImport as unknown as Traverse | { default: Traverse };
-const traverse: Traverse = (
-  typeof traverseImport === "function"
-    ? traverseModule as Traverse
-    : (traverseModule as { default: Traverse }).default
-);
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const execFileAsync = promisify(execFile);
@@ -800,11 +792,9 @@ function isLowLevelTransportExpression(
     return false;
   }
 
+  if (readLoaderModuleName(expressionPath.node) !== null) return true;
   if (expressionPath.isCallExpression() || expressionPath.isOptionalCallExpression()) {
     const innerCallee = expressionPath.get("callee") as NodePath<Node>;
-    if (readLoaderModuleName(expressionPath.node)) {
-      return true;
-    }
     return readStaticMemberName(innerCallee.node) === "bind" &&
       isLowLevelTransportExpression(innerCallee, contents, resolvingBindings);
   }
@@ -823,10 +813,8 @@ function isTransportNamespace(
       resolvingBindings,
     );
   }
-  if (expressionPath.isCallExpression() || expressionPath.isOptionalCallExpression()) {
-    const moduleName = readLoaderModuleName(expressionPath.node);
-    return moduleName !== null && lowLevelTransportModules.has(moduleName);
-  }
+  const moduleName = readLoaderModuleName(expressionPath.node);
+  if (moduleName !== null) return lowLevelTransportModules.has(moduleName);
   if (!expressionPath.isIdentifier()) {
     return false;
   }
@@ -886,7 +874,7 @@ function readDestructuredTransportBinding(
   if (!initPath?.node) {
     return false;
   }
-  const moduleName = readLoaderModuleName(unwrapExpressionPath(initPath).node);
+  const moduleName = readAwaitedLoaderModuleName(unwrapExpressionPath(initPath).node);
   const globalObject = readMemberPath(unwrapExpressionPath(initPath).node)?.join(".");
   for (const property of declarator.node.id.properties) {
     if (property.type !== "ObjectProperty") {
@@ -946,7 +934,7 @@ function collectRuntimeModules(sourceFile: File): Set<string> {
         modules.add(reference.expression.value);
       }
     },
-    CallExpression(callPath) {
+    "CallExpression|ImportExpression"(callPath) {
       const moduleName = readLoaderModuleName(callPath.node);
       if (moduleName) {
         modules.add(moduleName);
@@ -1180,16 +1168,20 @@ function unwrapExpressionPath(originalPath: NodePath<Node>): NodePath<Node> {
   return current;
 }
 
+function readAwaitedLoaderModuleName(node: Node): string | null {
+  return node.type === "AwaitExpression"
+    ? readAwaitedLoaderModuleName(node.argument)
+    : readLoaderModuleName(node);
+}
+
 function readLoaderModuleName(node: Node): string | null {
-  if (node.type === "AwaitExpression") {
-    return readLoaderModuleName(node.argument);
+  if (node.type === "ImportExpression") {
+    return node.source.type === "StringLiteral" ? node.source.value : null;
   }
   if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") {
     return null;
   }
-  const calleeIsLoader =
-    (node.callee.type === "Identifier" && node.callee.name === "require") ||
-    node.callee.type === "Import";
+  const calleeIsLoader = node.callee.type === "Identifier" && node.callee.name === "require";
   const argument = node.arguments[0];
   return calleeIsLoader && argument?.type === "StringLiteral"
     ? argument.value
@@ -1364,7 +1356,7 @@ async function mapWithConcurrency<T, R>(
 }
 
 function parserPlugins(relativePath: string): ParserPlugin[] {
-  const plugins: ParserPlugin[] = [["decorators", { decoratorsBeforeExport: true }], "typescript"];
+  const plugins: ParserPlugin[] = ["decorators", "typescript"];
   if (/\.[jt]sx$/u.test(relativePath)) {
     plugins.push("jsx");
   }

@@ -6,16 +6,8 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 
 import { parse, type ParserPlugin } from "@babel/parser";
-import traverseImport, { type NodePath } from "@babel/traverse";
+import traverse, { type NodePath } from "@babel/traverse";
 import * as t from "@babel/types";
-
-type Traverse = typeof import("@babel/traverse").default;
-const traverseModule = traverseImport as unknown as Traverse | { default: Traverse };
-const traverse: Traverse = (
-  typeof traverseImport === "function"
-    ? traverseModule as Traverse
-    : (traverseModule as { default: Traverse }).default
-);
 
 const repoRoot = resolveRepositoryRoot();
 
@@ -222,18 +214,8 @@ export function analyzeCyclomaticComplexity(
         increaseComplexity();
       }
     },
-    MemberExpression(memberPath) {
-      if (memberPath.node.optional === true) {
-        increaseComplexity();
-      }
-    },
     OptionalMemberExpression(memberPath) {
       if (memberPath.node.optional === true) {
-        increaseComplexity();
-      }
-    },
-    CallExpression(callPath) {
-      if (callPath.node.optional === true) {
         increaseComplexity();
       }
     },
@@ -680,7 +662,7 @@ function readPropertyName(property: t.Node): string {
 }
 
 function parserPlugins(relativePath: string): ParserPlugin[] {
-  const plugins: ParserPlugin[] = [["decorators", { decoratorsBeforeExport: true }]];
+  const plugins: ParserPlugin[] = ["decorators"];
   if (/\.[cm]?tsx?$/u.test(relativePath)) {
     plugins.push("typescript");
   }

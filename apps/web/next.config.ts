@@ -336,6 +336,8 @@ export function buildHostedWebNextConfig(
       ].map((pathname) => ({ pathname, search: "" })),
     },
     experimental: {
+      // Next 16.5 manages upgrade reminders independently of agentRules.
+      agentUpgrade: false,
       cpus: HOSTED_WEB_PRODUCTION_BUILD_CPUS,
       // Next otherwise renders up to eight static pages in each of two export
       // workers. Cap each worker at two pages, for four composed renders.

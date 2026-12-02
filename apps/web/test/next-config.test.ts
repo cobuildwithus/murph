@@ -232,7 +232,7 @@ test("hosted web build tsconfig keeps tests out of Next production checks", () =
   assert.ok(tsconfig.exclude?.includes("test"));
 });
 
-test("hosted web keeps Next on TypeScript 5 while workspace checks use TypeScript 7", () => {
+test("hosted web keeps Next on TypeScript 6 while workspace checks use TypeScript 7", () => {
   const rootRequire = createRequire(path.join(repoRoot, "package.json"));
   const hostedWebRequire = createRequire(path.join(repoRoot, "apps/web/package.json"));
 
@@ -250,7 +250,7 @@ test("hosted web keeps Next on TypeScript 5 while workspace checks use TypeScrip
   };
 
   assert.match(readTypeScriptVersion(rootRequire), /^7\./u);
-  assert.match(readTypeScriptVersion(hostedWebRequire), /^5\./u);
+  assert.match(readTypeScriptVersion(hostedWebRequire), /^6\./u);
 });
 
 test("hosted web dist-dir selection reserves a dedicated artifact directory for interactive dev", () => {
@@ -453,6 +453,7 @@ test("production build skips only the duplicate typecheck after the runner prove
 
 test("next.config leaves agent guidance under repository ownership", () => {
   assert.equal(productionNextConfig.agentRules, false);
+  assert.equal(productionNextConfig.experimental?.agentUpgrade, false);
 });
 
 test("production build config isolates Webpack compilation from static generation", () => {

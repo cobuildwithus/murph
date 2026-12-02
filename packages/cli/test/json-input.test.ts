@@ -48,7 +48,7 @@ test('loadJsonInputObject surfaces the stdin hint when stdin is interactive', as
   }
 })
 
-test.sequential('loadJsonInputObject keeps @- bound to a literal file path', async () => {
+test('loadJsonInputObject keeps @- bound to a literal file path', { concurrent: false }, async () => {
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'murph-json-input-'))
   const hyphenPath = path.join(tempRoot, '-')
 

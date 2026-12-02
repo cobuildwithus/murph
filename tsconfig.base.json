@@ -399,6 +399,9 @@
       "@murphai/operator-config/*": [
         "./packages/operator-config/src/*.ts"
       ],
+      "@murphai/recap-video": [
+        "./packages/recap-video/src/index.ts"
+      ],
       "@murphai/assistant-engine": [
         "./packages/assistant-engine/src/index.ts"
       ],
@@ -422,6 +425,9 @@
       ],
       "@murphai/assistant-engine/knowledge": [
         "./packages/assistant-engine/src/knowledge.ts"
+      ],
+      "@murphai/assistant-engine/recap-video-render": [
+        "./packages/assistant-engine/src/assistant/recap-video-render.ts"
       ],
       "@murphai/assistant-engine/assistant/*": [
         "./packages/assistant-engine/src/assistant/*.ts"

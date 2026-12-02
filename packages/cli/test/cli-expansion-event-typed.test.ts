@@ -160,7 +160,7 @@ test('typed event write schemas expose concrete fields and keep JSON input on ex
   assertRequiredOptions(importJsonSchema, ['vault', 'input'])
 })
 
-test.sequential('typed event write commands persist common event records without JSON input', async () => {
+test('typed event write commands persist common event records without JSON input', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-event-typed-'))
 
   try {

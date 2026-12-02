@@ -138,8 +138,8 @@ function assertEntityExperimentLink(
   )
 }
 
-test.sequential(
-  'intervention add captures intervention_session events and fails fast on ambiguous types and durations',
+test(
+  'intervention add captures intervention_session events and fails fast on ambiguous types and durations', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-'),
@@ -291,8 +291,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add auto-links exactly one active matching experiment',
+test(
+  'intervention add auto-links exactly one active matching experiment', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-experiment-'),
@@ -361,8 +361,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add fails before write on ambiguous automatic experiment matches',
+test(
+  'intervention add fails before write on ambiguous automatic experiment matches', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-ambiguous-'),
@@ -403,8 +403,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add supports explicit experiment links and opt-out',
+test(
+  'intervention add supports explicit experiment links and opt-out', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-explicit-'),
@@ -490,8 +490,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add requires an override for explicit out-of-window links',
+test(
+  'intervention add requires an override for explicit out-of-window links', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-window-'),
@@ -614,8 +614,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'experiment session attach, replace, detach preserve non-experiment intervention links',
+test(
+  'experiment session attach, replace, detach preserve non-experiment intervention links', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-attach-'),
@@ -862,8 +862,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention add surfaces invalid timestamps without needing a custom intervention read surface',
+test(
+  'intervention add surfaces invalid timestamps without needing a custom intervention read surface', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-'),
@@ -896,8 +896,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention edit/delete mutate and remove the saved intervention_session event',
+test(
+  'intervention edit/delete mutate and remove the saved intervention_session event', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-edit-'),
@@ -972,8 +972,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'intervention edit repairs stale regimen links when clearing regimen state',
+test(
+  'intervention edit repairs stale regimen links when clearing regimen state', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-intervention-regimen-repair-'),

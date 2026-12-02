@@ -15,6 +15,8 @@ export async function persistInterruptedInboxCapture(input: Parameters<typeof pe
   const appendFile = fs.appendFile.bind(fs);
   const spy = vi.spyOn(fs, "appendFile").mockImplementation(async (...args) => {
     if (String(args[0]) === path.join(input.vaultRoot, appendPath)) {
+      const bytes = typeof args[1] === "string" ? Buffer.from(args[1]) : args[1];
+      assert.ok(bytes instanceof Uint8Array, "canonical JSONL append writes text or bytes");
       for (const relativePath of await listWriteOperationMetadataPaths(input.vaultRoot)) {
         const operation = await readStoredWriteOperation(input.vaultRoot, relativePath);
         if (operation.operationType !== "inbox_capture_persist" || operation.status !== "committing") continue;
@@ -22,7 +24,7 @@ export async function persistInterruptedInboxCapture(input: Parameters<typeof pe
           && action.targetRelativePath === appendPath && action.state === "staged");
         if (!action || action.kind !== "jsonl_append") continue;
         const payload = await fs.readFile(path.join(input.vaultRoot, action.stageRelativePath));
-        if (!payload.equals(typeof args[1] === "string" ? Buffer.from(args[1]) : args[1])) continue;
+        if (!payload.equals(bytes)) continue;
         assert.equal(files.size, 0, "exactly one active operation must match the append");
         files.set(relativePath, await fs.readFile(path.join(input.vaultRoot, relativePath)));
         for (const action of operation.actions) {

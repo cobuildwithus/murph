@@ -8,6 +8,8 @@ import { YouReadTiming, type ReadKind } from "./read-timing";
 const markerKey = z.string().regex(/^[a-z0-9-]{1,96}$/);
 type Context = { params: Promise<{ key?: string }> };
 
+export function privateYouRoute(kind: "marker"): (request: Request, context: Context) => Promise<Response>;
+export function privateYouRoute(kind: Exclude<ReadKind, "marker">): (request: Request) => Promise<Response>;
 export function privateYouRoute(kind: ReadKind) {
   const route = withHealthRoute(async (request, auth, timing: YouReadTiming, start: number, context?: Context) => {
     timing.phaseMs.auth = Math.round(performance.now() - start);

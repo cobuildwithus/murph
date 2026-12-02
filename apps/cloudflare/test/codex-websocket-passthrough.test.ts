@@ -18,7 +18,7 @@ it("keeps native Codex on one workerd pass-through across idle turns and recover
       config: fileURLToPath(new URL("./fixtures/responses-passthrough.wrangler.json", import.meta.url)),
       vars: { ...createHostedExecutionTestEnv(), OPENAI_API_KEY: "synthetic-provider-key", TEST_OWNER: JSON.stringify(createPostgresTestOwner()) },
       envFiles: [], ip: "127.0.0.1", port: 0, inspectorPort: 0, local: true, persist: false, logLevel: "none",
-      experimental: { disableDevRegistry: true, disableExperimentalWarning: true, enableContainers: false, forceLocal: true, testMode: true, watch: false },
+      experimental: { disableDevRegistry: true, disableExperimentalWarning: true, enableContainers: false, forceLocal: true, watch: false },
     });
     const baseUrl = `http://${worker.address}:${worker.port}/v1`;
     const codexHome = path.join(directory, "codex");

@@ -437,7 +437,7 @@ test('encounter import-json writes schema-max bundle boundaries accepted by core
   assert.equal(test?.results?.length, 500)
 })
 
-vitestTest.sequential('encounter import-json accepts a stdin JSON payload', async () => {
+vitestTest('encounter import-json accepts a stdin JSON payload', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('murph-encounter-import-json-stdin-')
   cleanupPaths.push(parentRoot)
   const cli = createEncounterCli()

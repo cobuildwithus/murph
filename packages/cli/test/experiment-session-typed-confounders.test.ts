@@ -90,8 +90,8 @@ test('experiment session log schema exposes typed confounder map entries', async
   assert.equal('input' in schema.options.properties, false)
 })
 
-test.sequential(
-  'experiment session log persists typed confounder map values and rejects ambiguous forms',
+test(
+  'experiment session log persists typed confounder map values and rejects ambiguous forms', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-session-confounders-'),
@@ -215,8 +215,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'experiment session fields flow from run declaration through outcome completion exactly once',
+test(
+  'experiment session fields flow from run declaration through outcome completion exactly once', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-session-fields-'),
@@ -638,8 +638,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'experiment outcome writes preserve paused lifecycle state after the intervention window',
+test(
+  'experiment outcome writes preserve paused lifecycle state after the intervention window', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(
       path.join(tmpdir(), 'murph-cli-paused-experiment-outcome-'),

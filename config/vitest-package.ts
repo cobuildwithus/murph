@@ -3,10 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { defineConfig, type TestUserConfig } from "vitest/config";
 
-import {
-  createMurphVitestCoverage,
-  resolveMurphVitestCoverageProviderModule,
-} from "./vitest-coverage.js";
+import { createMurphVitestCoverage } from "./vitest-coverage.js";
 import {
   resolveMurphVitestConcurrency,
   resolveMurphVitestMaxWorkers,
@@ -55,7 +52,6 @@ export function createMurphPackageVitestConfig(input: MurphPackageVitestConfigIn
       coverage:
         input.coverage ??
         createMurphVitestCoverage({
-          customProviderModule: resolveMurphVitestCoverageProviderModule(packageDir),
           include: [...(input.coverageInclude ?? ["src/**/*.ts"])],
           ...(input.coverageExclude ? { exclude: [...input.coverageExclude] } : {}),
         }),

@@ -69,7 +69,7 @@ async function runSliceCli<TData>(args: string[]): Promise<CliEnvelope<TData>> {
   return JSON.parse(output.join('').trim()) as CliEnvelope<TData>
 }
 
-test.sequential('clinical assertion events write and read through generic event import-json', async () => {
+test('clinical assertion events write and read through generic event import-json', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-clinical-assertion-'))
   const payloadPath = path.join(vaultRoot, 'clinical-assertion.json')
 

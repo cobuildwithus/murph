@@ -5,13 +5,23 @@ import Composio, {
   APIConnectionTimeoutError,
   APIError,
   APIUserAbortError,
+  Auth,
+  createFetchTransport,
 } from "@composio/client";
 import type {
   SessionCreateParams,
   SessionExecuteParams,
   SessionLinkParams,
   SessionSearchParams,
-} from "@composio/client/resources/tool-router/session/session";
+} from "@composio/client/resources/tool-router/session";
+
+import type {
+  ConnectedAccountDeleteParams,
+  ConnectedAccountListParams,
+  ConnectedAccountListResponse,
+  ConnectedAccountPatchParams,
+} from "@composio/client/resources/connected-accounts";
+import type { ToolExecuteParams, ToolExecuteResponse } from "@composio/client/resources/tools";
 
 import {
   HOSTED_CONNECTED_APPS_SERVICE_TOOLS,
@@ -29,11 +39,11 @@ const COMPOSIO_ERROR_RESPONSE_LIMIT_BYTES = 64 * 1024;
 const COMPOSIO_RESPONSE_LIMIT_BYTES = 4 * 1024 * 1024;
 
 type ComposioConnectedAccountStatus = NonNullable<
-  Composio.ConnectedAccountListParams["statuses"]
+  ConnectedAccountListParams["statuses"]
 >[number];
 
-type ComposioDirectExecuteParams = Composio.ToolExecuteParams & Required<Pick<
-  Composio.ToolExecuteParams,
+type ComposioDirectExecuteParams = ToolExecuteParams & Required<Pick<
+  ToolExecuteParams,
   "arguments" | "user_id" | "version"
 >>;
 
@@ -92,9 +102,9 @@ export function createComposioConnectedAppsClient(input: {
 }) {
   const fetchImpl = input.fetchImpl ?? fetch;
   const provider = new Composio({
-    apiKey: input.config.apiKey,
+    auth: Auth.project(input.config.apiKey),
     baseURL: input.config.baseUrl,
-    fetch: createBoundedComposioFetch(fetchImpl),
+    transport: createFetchTransport({ fetch: createBoundedComposioFetch(fetchImpl) }),
     logLevel: "off",
     maxRetries: 0,
     timeout: COMPOSIO_REQUEST_TIMEOUT_MS,
@@ -250,7 +260,7 @@ export function createComposioConnectedAppsClient(input: {
       const accounts: ComposioConnectedAccount[] = [];
       let cursor: string | null = null;
       do {
-        const params: Composio.ConnectedAccountListParams = {
+        const params: ConnectedAccountListParams = {
           account_type: "PRIVATE",
           limit: 100,
           user_ids: [inputList.userId],
@@ -299,7 +309,7 @@ export function createComposioConnectedAppsClient(input: {
     },
 
     async renameAccount(accountId: string, alias: string): Promise<void> {
-      const params: Composio.ConnectedAccountPatchParams = { alias };
+      const params: ConnectedAccountPatchParams = { alias };
       await requestComposio(() =>
         provider.connectedAccounts.patch(accountId, params)
       );
@@ -307,14 +317,12 @@ export function createComposioConnectedAppsClient(input: {
 
     async disconnectAccount(accountId: string): Promise<void> {
       await requestComposio(() =>
-        provider.post(
-          `/api/v3.1/connected_accounts/${encodeURIComponent(accountId)}/revoke`,
-        )
+        provider.connectedAccounts.revoke(accountId)
       );
     },
 
     async deleteAccount(accountId: string): Promise<void> {
-      const params: Composio.ConnectedAccountDeleteParams = {};
+      const params: ConnectedAccountDeleteParams = {};
       await requestComposio(() =>
         provider.connectedAccounts.delete(accountId, params)
       );
@@ -337,7 +345,7 @@ function buildComposioSessionTools(): NonNullable<SessionCreateParams["tools"]> 
 }
 
 function readSuccessfulDirectExecutePayload(
-  payload: Composio.ToolExecuteResponse,
+  payload: ToolExecuteResponse,
 ): unknown {
   const record = asRecord(payload);
   if (record?.successful !== true) {
@@ -354,7 +362,7 @@ function readSuccessfulDirectExecutePayload(
 }
 
 function parseConnectedAccount(
-  item: Composio.ConnectedAccountListResponse["items"][number],
+  item: ConnectedAccountListResponse["items"][number],
   userId: string,
 ): ComposioConnectedAccount | null {
   // Composio deprecates the returned user_id. When omitted, the scoped query supplies ownership.
@@ -404,7 +412,9 @@ async function requestComposio<T>(request: () => Promise<T>): Promise<T> {
       `Composio is temporarily unavailable. Transport diagnostic: ${describeComposioTransportFailure(error)}.`,
       null,
       {
-        cause: error instanceof APIConnectionError && error.cause
+        cause: error instanceof APIConnectionTimeoutError
+          ? new APIConnectionTimeoutError({ message: "Request timed out." })
+          : error instanceof APIConnectionError && error.cause
           ? error.cause
           : error,
         type: "composio_transport_error",

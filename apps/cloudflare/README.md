@@ -773,10 +773,10 @@ with a bare `cf deploy`.
 
 `cf migrate apps/cloudflare/wrangler.jsonc --dry-run --no-install` provides a
 non-writing migration preview. With the reviewed beta, its Wrangler-bundler path
-requires Wrangler 4.100.0 or newer for `wrangler/experimental-config`; Murph
-currently pins 4.93.0. A full migration must update that dependency and lockfile,
-prove generated-config and binding parity, then validate the hosted-local and
-private Murph Cloud deployment flows. Cloudflare supports Wrangler delegation
+requires Wrangler 4.100.0 or newer for `wrangler/experimental-config`. The
+workspace pin satisfies that requirement. A full migration must prove generated
+config and binding parity, then validate the hosted-local and private Murph
+Cloud deployment flows. Cloudflare supports Wrangler delegation
 for existing esbuild builds during the beta. This CLI preference does not claim
 that those workflows have already migrated.
 

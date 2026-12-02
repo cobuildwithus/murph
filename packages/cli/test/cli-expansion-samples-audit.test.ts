@@ -160,7 +160,7 @@ test('samples batch show help and model metadata describe the list-to-show id co
   assert.doesNotMatch(llms, /by transform id|transform batch id|xfm_<ULID>/iu)
 })
 
-test.sequential('sample CSV failures expose value-free guidance without multiplying physical row counts across streams', async () => {
+test('sample CSV failures expose value-free guidance without multiplying physical row counts across streams', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-sample-csv-repair-'))
   const invalidRowsPath = path.join(vaultRoot, 'invalid-rows.csv')
   const timestampInferencePath = path.join(vaultRoot, 'timestamp-inference.csv')
@@ -377,7 +377,7 @@ test.sequential('sample CSV failures expose value-free guidance without multiply
   }
 })
 
-test.sequential.each([
+test.each([
     {
       command: ['samples', 'import-csv'] as const,
       fileName: 'negative-heart-rate.csv',
@@ -416,7 +416,7 @@ test.sequential.each([
       sentinels: ['private-heart-rate-unit'],
       streams: ['heart_rate'] as const,
     },
-])('sample CSV semantic failure $fileName retains fixed repair hints without writes or value echo', async (semanticCase) => {
+])('sample CSV semantic failure $fileName retains fixed repair hints without writes or value echo', { concurrent: false }, async (semanticCase) => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-sample-csv-semantics-'))
     try {
       await initializeVault({ vaultRoot })
@@ -508,7 +508,7 @@ test.sequential.each([
     }
 })
 
-test.sequential('samples batch show accepts every exact id emitted by batch list', async () => {
+test('samples batch show accepts every exact id emitted by batch list', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-sample-batch-roundtrip-'))
   const manifestDirectory = path.join(
     vaultRoot,
@@ -555,7 +555,7 @@ test.sequential('samples batch show accepts every exact id emitted by batch list
   }
 })
 
-test.sequential('samples add records typed manual samples and validates stream-specific fields', async () => {
+test('samples add records typed manual samples and validates stream-specific fields', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-add-'))
 
   try {
@@ -673,7 +673,7 @@ test.sequential('samples add records typed manual samples and validates stream-s
   }
 })
 
-test.sequential('samples add reports its direct value field without writes or value echo', async () => {
+test('samples add reports its direct value field without writes or value echo', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-add-repair-'))
 
   try {
@@ -726,7 +726,7 @@ test.sequential('samples add reports its direct value field without writes or va
   }
 })
 
-test.sequential('samples commands support richer import options plus show/list/batch follow-up flows', async () => {
+test('samples commands support richer import options plus show/list/batch follow-up flows', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-'))
   const csvPath = path.join(vaultRoot, 'samples-semicolon.csv')
 
@@ -1026,7 +1026,7 @@ test.sequential('samples commands support richer import options plus show/list/b
   }
 })
 
-test.sequential('audit commands show, filter, and tail canonical audit records', async () => {
+test('audit commands show, filter, and tail canonical audit records', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-audit-'))
 
   try {
@@ -1303,7 +1303,7 @@ test.sequential('audit commands show, filter, and tail canonical audit records',
   }
 })
 
-test.sequential('audit commands are reachable through the top-level CLI registration', async () => {
+test('audit commands are reachable through the top-level CLI registration', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-audit-runtime-'))
 
   try {

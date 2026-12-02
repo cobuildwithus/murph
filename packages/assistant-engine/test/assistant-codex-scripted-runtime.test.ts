@@ -1572,7 +1572,7 @@ text(result.output);
     await expectWorkoutCsvScratchCleanedAndExcluded(workdir)
   })
 
-  it.sequential.each([
+  it.each([
     {
       evidenceState: '{"canonicalDocumentExists":true,"requiredManifestPresent":false}\n',
       name: 'missing manifest',
@@ -1593,7 +1593,7 @@ grep -q '"rawArtifactVerified":true' source-evidence-state.json`,
 grep -q '"guardedCompletionReceiptPresent":true' source-evidence-state.json
 grep -q '"workoutProvenancePresent":true' source-evidence-state.json`,
     },
-  ])('stops before transformation when preserved exact-source evidence is damaged ($name)', {
+  ])('stops before transformation when preserved exact-source evidence is damaged ($name)', { concurrent: false,
     timeout: TURN_TIMEOUT_MS,
   }, async ({ evidenceState, stateAssertions }) => {
     const scenario = await prepareScriptedTurnScenario()

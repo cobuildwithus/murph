@@ -76,7 +76,7 @@ function builtResult(): string {
   return execFileSync(process.execPath, ['--input-type=module', '-e', 'import { result } from "./dist/commands/assistant-onboarding.js"; process.stdout.write(result)'], { cwd: fixture.root, encoding: 'utf8' })
 }
 
-describe.sequential('built assistant command artifacts', () => {
+describe('built assistant command artifacts', { concurrent: false }, () => {
   beforeEach(async () => {
     vi.resetModules()
     vi.stubEnv('MURPH_PREPARED_CLI_RUNTIME_ARTIFACTS', '')

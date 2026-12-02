@@ -2569,7 +2569,10 @@ the root native compiler and runs outside V8.
 The production runner first performs route type generation and an explicit
 native generated-contract TypeScript check through the root `web` lane. It marks
 only that prepared check complete before starting Webpack. The Next CLI parent
-uses a 1 GiB old-space limit and the isolated Webpack worker uses 3 GiB. The
+uses a 1 GiB old-space limit and the isolated Webpack worker uses 3 GiB. The runner sets the
+parent limit at Node startup and supplies the worker limit through `NODE_OPTIONS`
+before loading the Next CLI. Next 16.5 propagates command-line flags
+to its workers, where they take precedence over environment options. The
 worker exits and releases compiler memory before static-generation workers
 start. The runner preserves unrelated inherited Node options while replacing
 inherited old-space flags. TypeScript, Webpack compilation, and static
