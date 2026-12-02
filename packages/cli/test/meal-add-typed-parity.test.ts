@@ -957,8 +957,13 @@ test.sequential('meal save composes fresh totals and goals for its canonical loc
     assert.equal(saved.dailyTotals.data.mealCount, 2)
     assert.deepEqual(saved.dailyTotals.data.totals.calories, { total: 700, mealCount: 2 })
     assert.equal(saved.dailyTotals.data.goalContext?.status, 'missing')
+    assert.equal('vault' in saved.dailyTotals.data, false)
+    assert.equal('days' in saved.dailyTotals.data, false)
+    assert.equal('photoPath' in saved, false)
+    assert.equal('audioPath' in saved, false)
     const fresh = await services.query.showMealNutritionTotals({ vault: vaultRoot, requestId: null, from: '2026-04-10', to: '2026-04-10', resolveGoals: true })
-    assert.deepEqual(saved.dailyTotals.data, fresh)
+    const { vault: _freshVault, days: _freshDays, ...expectedDailyTotals } = fresh
+    assert.deepEqual(saved.dailyTotals.data, expectedDailyTotals)
     assert.deepEqual(saved.dailyTotals.totalsOnlyCard, {
       kind: 'daily_nutrition', version: 2, localDate: '2026-04-10', mealCount: 2,
       totals: {

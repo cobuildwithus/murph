@@ -106,7 +106,7 @@ export const vaultCliBatchCommandResultEnvelopeSchema = z.object({
   outputChars: z.number().int().nonnegative().describe(
     'Legacy UTF-16 code-unit length of captured child stdout before compact mode may clear stdout.',
   ),
-  stdout: z.string(),
+  stdout: z.string().optional(),
   data: z.unknown().optional(),
   error: vaultCliBatchCommandErrorSchema.optional(),
 })
@@ -266,8 +266,8 @@ export const mealAddResultSchema = z.object({
   eventId: z.string().min(1),
   lookupId: z.string().min(1),
   occurredAt: isoTimestampSchema.nullable(),
-  photoPath: pathSchema.nullable(),
-  audioPath: pathSchema.nullable(),
+  photoPath: pathSchema.nullable().optional(),
+  audioPath: pathSchema.nullable().optional(),
   manifestFile: pathSchema,
   note: z.string().nullable(),
   source: eventSourceSchema.nullable(),
@@ -834,6 +834,12 @@ export const entityRefSchema = z.object({
   queryable: z.boolean(),
 })
 
+export const recordLinkRefSchema = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  queryable: z.boolean().optional(),
+})
+
 export const readEntitySchema = z.object({
   id: z.string().min(1),
   kind: z.string().min(1),
@@ -879,7 +885,7 @@ export const recordReadEntitySchema = z.object({
   path: pathSchema.optional(),
   markdown: z.string().optional(),
   data: z.record(z.string(), z.unknown()),
-  links: z.array(entityRefSchema).optional(),
+  links: z.array(recordLinkRefSchema).optional(),
 })
 
 export const recordListEntitySchema = recordReadEntitySchema

@@ -222,7 +222,7 @@ member's saved home timezone.
 Every morning, even with no new plans or accounts, review the whole private
 reminder inventory:
 `vault-cli automation list --status active --status paused --exclude-maintenance --include-instructions --limit 20 --format json`,
-following `nextCursor` with the same filters until null and checking
+following `nextCursor` with the same filters until omitted and checking
 `totalCount`. Pages carry full instructions, references, schedule, lifecycle,
 and audience; read a record on its own only when `instructionsComplete=false`
 or it needs a repair. A failed page is an incomplete review, not a deletion,

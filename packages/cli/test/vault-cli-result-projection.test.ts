@@ -18,6 +18,7 @@ test('vault cli results drop echoed vault roots, storage paths, duplicate ids, a
       lookupId: 'evt_1',
       ledgerFile: 'ledger/events/2026/2026-11.jsonl',
       manifestFile: null,
+      nextCursor: null,
       created: true,
       filters: { kind: null, from: null, tag: [], text: '', limit: 20, windowDays: 28 },
     }),
@@ -25,6 +26,19 @@ test('vault cli results drop echoed vault roots, storage paths, duplicate ids, a
       eventId: 'evt_1',
       created: true,
       filters: { limit: 20, windowDays: 28 },
+    },
+  )
+
+  assert.deepEqual(
+    projectVaultCliRunResult({
+      count: 2,
+      nextCursor: 'cursor_abc',
+      items: [],
+    }),
+    {
+      count: 2,
+      nextCursor: 'cursor_abc',
+      items: [],
     },
   )
 

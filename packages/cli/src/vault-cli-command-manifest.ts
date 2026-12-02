@@ -128,7 +128,11 @@ import { registerRouteCommands } from './commands/route.js'
 import {
   knowledgeChallengeScoreCommandDescription,
 } from './commands/knowledge-challenge-score.js'
-import { registerKnowledgeCommands } from './commands/knowledge.js'
+import {
+  knowledgeCliListResultSchema,
+  knowledgeCliSearchResultSchema,
+  registerKnowledgeCommands,
+} from './commands/knowledge.js'
 import { mapboxRouteEstimateResultSchema } from './mapbox-route.js'
 import {
   supplementLabelBatchSearchResultSchema,
@@ -140,9 +144,7 @@ import {
 import {
   knowledgeIndexRebuildResultSchema,
   knowledgeLintResultSchema,
-  knowledgeListResultSchema,
   knowledgeLogTailResultSchema,
-  knowledgeSearchResultSchema,
   knowledgeShowResultSchema,
   knowledgeUpsertResultSchema,
 } from '@murphai/query'
@@ -689,7 +691,7 @@ export const vaultCliCommandDescriptors = [
       },
       {
         path: ['scheduled-log', 'show'],
-        description: 'Show one scheduled log by id or slug.',
+        description: 'Show one scheduled log by id or slug. Use --raw to also include the exact stored Markdown.',
         output: scheduledLogShowResultSchema,
       },
       {
@@ -1710,13 +1712,13 @@ export const vaultCliCommandDescriptors = [
       {
         path: ['knowledge', 'list'],
         description: 'List derived knowledge pages currently compiled under derived/knowledge/pages/**.',
-        output: knowledgeListResultSchema,
+        output: knowledgeCliListResultSchema,
       },
       {
         path: ['knowledge', 'search'],
         description:
           'Search derived knowledge pages by lexical match across titles, summaries, body text, related slugs, and source paths.',
-        output: knowledgeSearchResultSchema,
+        output: knowledgeCliSearchResultSchema,
       },
       {
         path: ['knowledge', 'show'],

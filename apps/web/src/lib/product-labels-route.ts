@@ -51,6 +51,7 @@ type ProductLabelsRouteConfig<TItem> = ProductLabelsRouteQueries<TItem> & {
   };
   isUnconfiguredError?: (error: unknown) => boolean;
   numericExactIdPrefix?: `${string}:`;
+  projectCompactItem?: (item: TItem) => unknown;
   projectNutritionItem?: (item: TItem) => unknown;
   supportsGenericOnly?: boolean;
 };
@@ -106,6 +107,10 @@ export function createProductLabelsRouteHandlers<TItem>(
     const nutritionOnly =
       config.projectNutritionItem !== undefined &&
       params.get("nutritionOnly") === "true";
+    const compact =
+      !nutritionOnly &&
+      config.projectCompactItem !== undefined &&
+      params.get("compact") === "true";
     const startedAt = performance.now();
 
     try {
@@ -120,7 +125,7 @@ export function createProductLabelsRouteHandlers<TItem>(
         }
 
         return json({
-          item: projectProductLabelItem(config, item, nutritionOnly),
+          item: projectProductLabelItem(config, item, { compact, nutritionOnly }),
         });
       }
 
@@ -135,7 +140,7 @@ export function createProductLabelsRouteHandlers<TItem>(
         }
 
         return json({
-          item: projectProductLabelItem(config, item, nutritionOnly),
+          item: projectProductLabelItem(config, item, { compact, nutritionOnly }),
         });
       }
 
@@ -156,10 +161,11 @@ export function createProductLabelsRouteHandlers<TItem>(
 
       return json({
         items: items.map((item) =>
-          projectProductLabelItem(config, item, nutritionOnly)),
+          projectProductLabelItem(config, item, { compact, nutritionOnly })),
       });
     } catch (error) {
       return apiFailed(error, {
+        ...(compact ? { compact: true } : {}),
         durationMs: roundedDurationMs(startedAt),
         genericOnly,
         includeOffMarket,
@@ -212,6 +218,10 @@ export function createProductLabelsRouteHandlers<TItem>(
     const nutritionOnly =
       config.projectNutritionItem !== undefined &&
       payload.nutritionOnly === true;
+    const compact =
+      !nutritionOnly &&
+      config.projectCompactItem !== undefined &&
+      payload.compact === true;
     const uniqueQueries = dedupeBatchQueries(queries);
     const startedAt = performance.now();
 
@@ -242,11 +252,12 @@ export function createProductLabelsRouteHandlers<TItem>(
         return {
           query,
           items: items.map((item) =>
-            projectProductLabelItem(config, item, nutritionOnly)),
+            projectProductLabelItem(config, item, { compact, nutritionOnly })),
         };
       });
 
       return json({
+        ...(compact ? { compact: true } : {}),
         ...(genericOnly ? { genericOnly } : {}),
         includeOffMarket,
         limit,
@@ -256,6 +267,7 @@ export function createProductLabelsRouteHandlers<TItem>(
     } catch (error) {
       return apiFailed(error, {
         batchConcurrency: BATCH_SEARCH_CONCURRENCY,
+        ...(compact ? { compact: true } : {}),
         durationMs: roundedDurationMs(startedAt),
         genericOnly,
         includeOffMarket,
@@ -366,11 +378,15 @@ async function lookupProductLabels<TItem>(
 function projectProductLabelItem<TItem>(
   config: ProductLabelsRouteConfig<TItem>,
   item: TItem,
-  nutritionOnly: boolean,
+  options: { compact: boolean; nutritionOnly: boolean },
 ): unknown {
-  return nutritionOnly && config.projectNutritionItem
-    ? config.projectNutritionItem(item)
-    : item;
+  if (options.nutritionOnly && config.projectNutritionItem) {
+    return config.projectNutritionItem(item);
+  }
+  if (options.compact && config.projectCompactItem) {
+    return config.projectCompactItem(item);
+  }
+  return item;
 }
 
 function resolveLabelLookupParams<TItem>(

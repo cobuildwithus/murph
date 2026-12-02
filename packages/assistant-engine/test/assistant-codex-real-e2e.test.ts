@@ -2143,11 +2143,13 @@ onboardingGuidance: false, turnTrigger: null,
 function expectFocusedExperimentListOutput(output: string): void {
   if (output.trimStart().startsWith('{')) {
     const document = readRecord(JSON.parse(output))
-    expect(document?.ok === true ? document.data : document).toMatchObject({
-      filters: { status: 'active', limit: 2 }, count: 2, nextCursor: null,
+    const payload = document?.ok === true ? readRecord(document.data) : document
+    expect(payload).toMatchObject({
+      filters: { status: 'active', limit: 2 }, count: 2,
       items: [{ title: 'Evening walk', data: { status: 'active' } },
         { title: 'Reading before bed', data: { status: 'active' } }],
     })
+    expect(payload?.nextCursor ?? null).toBeNull()
   } else {
     // Default TOON is not JSON. Accept its nested/table array representation.
     expect(output).toMatch(/^\s*count: 2$/mu)
@@ -6601,7 +6603,7 @@ describe('real Codex live fixture contracts', () => {
           },
         },
       )).resolves.toMatchObject({
-        stdout: expect.stringContaining('"candidates"'),
+        stdout: expect.stringContaining('"items"'),
       })
     } finally {
       await removeRealCodexTemporaryPath(workingDirectory)
@@ -26941,10 +26943,25 @@ describeRealCodex('real Codex public goal setup e2e', () => {
         }
         const freshTerminalSupportInventory = [
           ...freshSupportInventoryActions,
-        ].reverse().find((action) =>
-          action.kind === 'command'
-          && /"nextCursor"\s*:\s*null/u.test(action.output)
-        )
+        ].reverse().find((action) => {
+          if (action.kind !== 'command') {
+            return false
+          }
+          try {
+            const parsed = JSON.parse(action.output) as {
+              items?: unknown
+              nextCursor?: unknown
+            }
+            return (
+              parsed !== null
+              && typeof parsed === 'object'
+              && Array.isArray(parsed.items)
+              && parsed.nextCursor == null
+            )
+          } catch {
+            return false
+          }
+        })
         if (freshTerminalSupportInventory?.kind !== 'command') {
           throw new Error(
             'Expected fresh-session support inventory through its terminal page.',
@@ -45975,7 +45992,7 @@ function readBatchCapabilityRoutingActions(input: {
     eventIndex: input.eventIndex,
     kind: 'command' as const,
     ok: command.ok,
-    output: command.stdout !== ''
+    output: typeof command.stdout === 'string' && command.stdout !== ''
       ? command.stdout
       : command.data !== undefined
         ? JSON.stringify(command.data)

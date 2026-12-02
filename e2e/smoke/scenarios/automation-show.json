@@ -1,6 +1,6 @@
 {
   "id": "automation-show",
-  "command": "vault-cli automation show <lookup> --vault <path>",
+  "command": "vault-cli automation show <lookup> --vault <path> [--raw]",
   "vaultFixture": "fixtures/minimal-vault",
   "inputs": [
     "fixtures/minimal-vault/CORE.md"

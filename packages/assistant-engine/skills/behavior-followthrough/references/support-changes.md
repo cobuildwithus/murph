@@ -48,7 +48,7 @@ when they reopen the topic.
 vault-cli automation list --support-series-id habit:<regimen-id> --compact --limit 200
 ```
 
-Follow each `nextCursor` with `--cursor` until it is null. If you cannot get the
+Follow each `nextCursor` with `--cursor` until omitted. If you cannot get the
 full list, change nothing and say so. Use `vault-cli automation show <automationId>`
 only for a detail the compact list lacks. Decide membership from the series id,
 never from a title or the reminder's text.

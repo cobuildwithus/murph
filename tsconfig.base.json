@@ -36,6 +36,9 @@
       "@murphai/contracts/journal-presentation": [
         "./packages/contracts/src/journal-presentation.ts"
       ],
+      "@murphai/contracts/supplement-label": [
+        "./packages/contracts/src/supplement-label.ts"
+      ],
       "@murphai/contracts/generated/*": [
         "./packages/contracts/generated/*"
       ],

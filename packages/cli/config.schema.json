@@ -1042,6 +1042,10 @@
                           "type": "string",
                           "minLength": 1,
                           "maxLength": 128
+                        },
+                        "raw": {
+                          "description": "Also include the exact stored Markdown, including YAML frontmatter, in automation.markdown.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -1216,8 +1220,13 @@
                   }
                 },
                 "compact": {
+                  "default": true,
+                  "description": "Omit duplicate raw JSON stdout and injected default flags after successful parsing. Enabled by default.",
+                  "type": "boolean"
+                },
+                "includeStdout": {
                   "default": false,
-                  "description": "Replace duplicate raw JSON output with an empty stdout string after successful parsing.",
+                  "description": "Include duplicate raw child stdout and injected default flags in batch results.",
                   "type": "boolean"
                 },
                 "stopOnError": {
@@ -2407,6 +2416,10 @@
                           "type": "string",
                           "minLength": 1,
                           "maxLength": 128
+                        },
+                        "raw": {
+                          "description": "Also include the exact stored Markdown, including YAML frontmatter, in scheduledLog.markdown.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -3820,6 +3833,10 @@
                         "compact": {
                           "description": "Return only document existence plus each record's id, section, and text.",
                           "type": "boolean"
+                        },
+                        "full": {
+                          "description": "Include raw document.markdown, sourcePath, and sourceLine storage metadata.",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -4537,6 +4554,11 @@
                           "description": "Optional inclusive upper date bound in YYYY-MM-DD form.",
                           "type": "string",
                           "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                        },
+                        "includeEmpty": {
+                          "default": false,
+                          "description": "Include nutrients with zero contributing meals (null totals).",
+                          "type": "boolean"
                         }
                       }
                     }
@@ -15231,10 +15253,14 @@
                       "additionalProperties": false,
                       "properties": {
                         "limit": {
-                          "description": "Maximum label matches to return. Defaults to 5.",
+                          "description": "Maximum label matches to return. Defaults to 2.",
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 50
+                        },
+                        "fullLabel": {
+                          "description": "Return the complete source label and raw contaminant observations instead of the compact projection.",
+                          "type": "boolean"
                         },
                         "includeOffMarket": {
                           "description": "Include labels marked off-market.",
@@ -15264,10 +15290,14 @@
                           "description": "Supplement product, brand, or ingredient search text. Repeat --query for multiple values."
                         },
                         "limit": {
-                          "description": "Maximum label matches to return per query. Defaults to 5.",
+                          "description": "Maximum label matches to return per query. Defaults to 1.",
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 50
+                        },
+                        "fullLabel": {
+                          "description": "Return complete source labels and raw contaminant observations instead of compact projections.",
+                          "type": "boolean"
                         },
                         "includeOffMarket": {
                           "description": "Include labels marked off-market.",

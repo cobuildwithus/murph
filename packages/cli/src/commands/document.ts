@@ -5,9 +5,9 @@ import type { InboxServices } from '@murphai/inbox-services'
 import {
   documentImportResultSchema,
   occurredAtOptionSchema,
-  listResultSchema,
   pathSchema,
-  showResultSchema,
+  recordListResultSchema,
+  recordShowResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import type { VaultServices } from '@murphai/vault-usecases'
@@ -27,6 +27,10 @@ import {
   createEventBackedEntityEditCommandConfig,
 } from './record-mutation-command-helpers.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const workoutImportStatusResultSchema = z.object({
   vault: pathSchema,
@@ -158,27 +162,27 @@ export function registerDocumentCommands(
       description: 'Show one imported document event by document id.',
       argName: 'id',
       argSchema: documentLookupSchema,
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return services.query.showDocument({
+        return projectRecordShowResult(await services.query.showDocument({
           id: input.id,
           vault: input.vault,
           requestId: input.requestId,
-        })
+        }))
       },
     },
     list: {
       description: 'List imported document events with optional date bounds.',
       limitOption: commonListLimitOptionSchema,
-      output: listResultSchema,
+      output: recordListResultSchema,
       async run(input) {
-        return services.query.listDocuments({
+        return projectRecordListResult(await services.query.listDocuments({
           vault: input.vault,
           requestId: input.requestId,
           from: input.from,
           limit: input.limit,
           to: input.to,
-        })
+        }))
       },
     },
     manifest: {

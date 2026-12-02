@@ -1135,14 +1135,14 @@ test.sequential('audit commands show, filter, and tail canonical audit records',
     assert.equal(requireData(listResult).items[0]?.kind, 'audit')
     assert.equal(requireData(listResult).items[0]?.title, 'Missing lookup id.')
     assert.equal(requireData(listResult).items[0]?.occurredAt, '2026-03-12T09:15:00Z')
-    assert.equal(requireData(listResult).items[0]?.path, 'audit/2026/2026-03.jsonl')
+    assert.equal('path' in (requireData(listResult).items[0] ?? {}), false)
     assert.equal(requireData(listResult).items[0]?.action, 'show')
     assert.equal(requireData(listResult).items[0]?.actor, 'query')
     assert.equal(requireData(listResult).items[0]?.status, 'failure')
     assert.equal(requireData(listResult).items[0]?.commandName, 'vault-cli show')
     assert.equal(requireData(listResult).items[0]?.summary, 'Missing lookup id.')
     assert.equal(requireData(listResult).items[0]?.data.summary, 'Missing lookup id.')
-    assert.equal(requireData(listResult).items[0]?.links.length, 0)
+    assert.equal(requireData(listResult).items[0]?.links, undefined)
 
     const ascendingListResult = await runSliceCli<{
       count: number

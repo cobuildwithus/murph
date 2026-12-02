@@ -5,26 +5,29 @@ import {
   withBaseOptions,
 } from '@murphai/operator-config/command-helpers'
 import {
-  listItemSchema,
   localDateSchema,
   pathSchema,
-  showResultSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import {
   type AuditSortOrder,
-  type AuditCommandListItem,
   listAudits,
   showAudit,
 } from './audit-command-helpers.js'
 import type { VaultServices } from '@murphai/vault-usecases'
 import { assertOrderedDateRange } from './command-factory-primitives.js'
+import {
+  projectRecordListEntity,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 import { assertInitializedVaultRoot } from './vault-root-validation.js'
 
 const auditIdSchema = z
   .string()
   .regex(/^aud_[0-9A-Za-z]+$/u, 'Expected a canonical audit id in aud_* form.')
 
-const auditListItemSchema = listItemSchema.extend({
+const auditListItemSchema = recordListEntitySchema.extend({
   action: z.string().min(1).nullable(),
   actor: z.string().min(1).nullable(),
   status: z.string().min(1).nullable(),
@@ -77,12 +80,12 @@ export function registerAuditCommands(
       id: auditIdSchema.describe('Audit record id such as aud_<ULID>.'),
     }),
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return {
+      return projectRecordShowResult({
         vault: options.vault,
         entity: await showAudit(options.vault, args.id),
-      }
+      })
     },
   })
 
@@ -186,7 +189,14 @@ async function listAuditRecords(
       sort: filters.sort,
       limit: filters.limit,
     },
-    items: items satisfies AuditCommandListItem[],
+    items: items.map((item) => ({
+      ...projectRecordListEntity(item),
+      action: item.action,
+      actor: item.actor,
+      status: item.status,
+      commandName: item.commandName,
+      summary: item.summary,
+    })),
     count: items.length,
     nextCursor: null,
   }

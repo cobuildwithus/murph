@@ -691,6 +691,23 @@ test("automation save persists a weekly wall-clock cron with an explicit timezon
       timeZone: "America/New_York",
     });
     assert.equal(shown.envelope.data?.automation?.supportKind, "check_in");
+    assert.equal("markdown" in (shown.envelope.data?.automation ?? {}), false);
+
+    const shownRaw = await runInProcessJsonCli<{
+      automation: {
+        markdown?: string;
+      } | null;
+    }>(cli, [
+      "automation",
+      "show",
+      "sunday-status-pulse",
+      "--raw",
+      "--vault",
+      vaultRoot,
+    ]);
+    assert.equal(shownRaw.envelope.ok, true);
+    assert.equal(typeof shownRaw.envelope.data?.automation?.markdown, "string");
+    assert.match(shownRaw.envelope.data?.automation?.markdown ?? "", /sunday-status-pulse/u);
   } finally {
     await rm(parentRoot, { recursive: true, force: true });
   }

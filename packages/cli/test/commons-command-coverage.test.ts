@@ -43,13 +43,14 @@ test("deleted generic Commons commands are no longer registered", async () => {
 test("commons knowledge search returns a bounded source-backed biomarker packet", async () => {
   const cli = createCommonsSliceCli();
   const result = await runInProcessJsonCli<{
-    candidates: Array<{ key: string; title: string }>;
+    candidates?: Array<{ key: string; title: string }>;
     items: Array<Record<string, unknown> & {
       kind: string;
-      sources: Array<Record<string, unknown>>;
+      sourceIds: number[];
       text: string;
     }>;
-    safety: { kind: string } | null;
+    safety: { kind: string; sourceIds: number[] } | null;
+    sources?: Array<Record<string, unknown> & { id: number; url?: string }>;
     topic: { key: string; title: string } | null;
   }>(cli, [
     "commons",
@@ -62,22 +63,21 @@ test("commons knowledge search returns a bounded source-backed biomarker packet"
 
   assert.equal(result.envelope.ok, true);
   const data = requireData(result.envelope);
-  assert.deepEqual(Object.keys(data).sort(), ["candidates", "items", "safety", "topic"]);
+  assert.deepEqual(Object.keys(data).sort(), ["items", "safety", "sources", "topic"]);
   assert.equal(data.topic?.key, "biomarker:deep-sleep-minutes");
-  assert.deepEqual(data.candidates, []);
+  assert.equal(data.candidates, undefined);
   assert.ok(data.items.length > 0 && data.items.length <= 3);
+  const sourceIds = new Set((data.sources ?? []).map((source) => source.id));
+  assert.ok(sourceIds.size > 0);
   for (const item of data.items) {
-    assert.deepEqual(
-      Object.keys(item).sort(),
-      ["caveat", "kind", "sources", "strength", "text"],
-    );
-    for (const source of item.sources) {
-      assert.deepEqual(Object.keys(source).sort(), ["designKind", "title", "url", "year"]);
+    assert.ok(item.sourceIds.length >= 1 && item.sourceIds.length <= 3);
+    assert.equal(item.caveat === null, false);
+    assert.equal(item.strength === null, false);
+    for (const sourceId of item.sourceIds) {
+      assert.equal(sourceIds.has(sourceId), true);
     }
   }
-  assert.ok(data.items.every((item) =>
-    item.sources.every((source) => typeof source.url === "string")
-  ));
+  assert.ok((data.sources ?? []).every((source) => typeof source.url === "string"));
 });
 
 test("commons knowledge search rejects a result limit larger than three items", async () => {
@@ -129,7 +129,7 @@ test("commons knowledge search stays non-blocking when its generated index is mi
 
     assert.equal(result.envelope.ok, true);
     const data = requireData(result.envelope);
-    assert.deepEqual(data.candidates, []);
+    assert.equal(data.candidates, undefined);
     assert.deepEqual(data.items, []);
     assert.equal(data.topic, null);
     assert.match(data.warning ?? "", /continue without corpus context/u);

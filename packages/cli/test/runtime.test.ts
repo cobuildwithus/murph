@@ -265,7 +265,8 @@ test(
       const noteOnlyMeal = await runCli<{
         mealId: string
         manifestFile: string
-        photoPath: string | null
+        photoPath?: string | null
+        audioPath?: string | null
         note: string | null
         source: string | null
         ingredients: string[] | null
@@ -282,7 +283,8 @@ test(
       assert.equal(noteOnlyMeal.ok, true)
       assert.equal(noteOnlyMeal.meta?.command, 'meal add')
       assert.match(requireData(noteOnlyMeal).mealId, /^meal_/u)
-      assert.equal(requireData(noteOnlyMeal).photoPath, null)
+      assert.equal('photoPath' in requireData(noteOnlyMeal), false)
+      assert.equal('audioPath' in requireData(noteOnlyMeal), false)
       assert.equal(requireData(noteOnlyMeal).note, 'Coffee and toast.')
       assert.equal(requireData(noteOnlyMeal).source, 'manual')
       assert.equal(requireData(noteOnlyMeal).ingredients, null)

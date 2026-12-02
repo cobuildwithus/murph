@@ -10,15 +10,96 @@ import {
 import {
   knowledgeIndexRebuildResultSchema,
   knowledgeLintResultSchema,
-  knowledgeListResultSchema,
   knowledgeLogTailResultSchema,
-  knowledgeSearchResultSchema,
+  knowledgeReadDegradationSchema,
   knowledgeShowResultSchema,
   knowledgeUpsertResultSchema,
+  type KnowledgeListResult,
+  type KnowledgePageReference,
+  type KnowledgeSearchResult,
 } from '@murphai/query'
 import {
   createKnowledgeChallengeScoreCommandDefinition,
 } from './knowledge-challenge-score.js'
+
+const knowledgeCliPageReferenceSchema = z.object({
+  slug: slugSchema,
+  title: z.string().min(1),
+  pageType: z.string().min(1).optional(),
+  status: z.string().min(1).optional(),
+  summary: z.string().min(1).optional(),
+  compiledAt: z.string().min(1).optional(),
+  librarySlugs: z.array(slugSchema).min(1).optional(),
+  relatedSlugs: z.array(slugSchema).min(1).optional(),
+  sourcePaths: z.array(pathSchema).min(1).optional(),
+})
+
+export const knowledgeCliListResultSchema = z.object({
+  degradation: knowledgeReadDegradationSchema.optional(),
+  pageType: z.string().min(1).optional(),
+  status: z.string().min(1).optional(),
+  limit: z.number().int().positive(),
+  totalCount: z.number().int().nonnegative(),
+  truncated: z.literal(true).optional(),
+  pages: z.array(knowledgeCliPageReferenceSchema),
+})
+
+const knowledgeCliSearchHitSchema = knowledgeCliPageReferenceSchema.extend({
+  matchedTerms: z.array(z.string().min(1)).min(1).optional(),
+  snippet: z.string().min(1),
+})
+
+export const knowledgeCliSearchResultSchema = z.object({
+  degradation: knowledgeReadDegradationSchema.optional(),
+  query: z.string().min(1),
+  pageType: z.string().min(1).optional(),
+  status: z.string().min(1).optional(),
+  total: z.number().int().nonnegative(),
+  truncated: z.literal(true).optional(),
+  hits: z.array(knowledgeCliSearchHitSchema),
+})
+
+function projectKnowledgePageReference(page: KnowledgePageReference) {
+  return {
+    slug: page.slug,
+    title: page.title,
+    ...(page.pageType !== null ? { pageType: page.pageType } : {}),
+    ...(page.status !== null ? { status: page.status } : {}),
+    ...(page.summary !== null ? { summary: page.summary } : {}),
+    ...(page.compiledAt !== null ? { compiledAt: page.compiledAt } : {}),
+    ...(page.librarySlugs.length > 0 ? { librarySlugs: page.librarySlugs } : {}),
+    ...(page.relatedSlugs.length > 0 ? { relatedSlugs: page.relatedSlugs } : {}),
+    ...(page.sourcePaths.length > 0 ? { sourcePaths: page.sourcePaths } : {}),
+  }
+}
+
+function projectKnowledgeListResult(result: KnowledgeListResult) {
+  return {
+    ...(result.degradation !== null ? { degradation: result.degradation } : {}),
+    ...(result.pageType !== null ? { pageType: result.pageType } : {}),
+    ...(result.status !== null ? { status: result.status } : {}),
+    limit: result.limit,
+    totalCount: result.totalCount,
+    ...(result.truncated ? { truncated: true as const } : {}),
+    pages: result.pages.map(projectKnowledgePageReference),
+  }
+}
+
+function projectKnowledgeSearchResult(result: KnowledgeSearchResult) {
+  return {
+    ...(result.degradation !== null ? { degradation: result.degradation } : {}),
+    query: result.query,
+    ...(result.pageType !== null ? { pageType: result.pageType } : {}),
+    ...(result.status !== null ? { status: result.status } : {}),
+    total: result.total,
+    ...(result.truncated ? { truncated: true as const } : {}),
+    hits: result.hits.map((hit) => ({
+      ...projectKnowledgePageReference(hit),
+      ...(hit.matchedTerms.length > 0 ? { matchedTerms: hit.matchedTerms } : {}),
+      snippet: hit.snippet,
+    })),
+  }
+}
 
 export function registerKnowledgeCommands(cli: Cli.Cli) {
   const knowledge = Cli.create('knowledge', {
@@ -159,15 +240,15 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
         .default(10)
         .describe('Maximum number of knowledge pages to return.'),
     }),
-    output: knowledgeListResultSchema,
+    output: knowledgeCliListResultSchema,
     async run({ options }) {
       const { listKnowledgePages } = await import('@murphai/assistant-engine/knowledge')
-      return listKnowledgePages({
+      return projectKnowledgeListResult(await listKnowledgePages({
         vault: options.vault,
         pageType: options.pageType,
         status: options.status,
         limit: options.limit,
-      })
+      }))
     },
   })
 
@@ -199,16 +280,16 @@ export function registerKnowledgeCommands(cli: Cli.Cli) {
         .default(10)
         .describe('Maximum number of knowledge search hits to return.'),
     }),
-    output: knowledgeSearchResultSchema,
+    output: knowledgeCliSearchResultSchema,
     async run({ args, options }) {
       const { searchKnowledgePages } = await import('@murphai/assistant-engine/knowledge')
-      return searchKnowledgePages({
+      return projectKnowledgeSearchResult(await searchKnowledgePages({
         vault: options.vault,
         query: args.query,
         limit: options.limit,
         pageType: options.pageType,
         status: options.status,
-      })
+      }))
     },
   })
 

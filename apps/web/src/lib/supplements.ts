@@ -17,6 +17,10 @@ export type {
   ProductLabelSearchItem,
 } from "./product-labels";
 export { createProductLabelsQueries } from "./product-labels";
+export {
+  toCompactSupplementSearchItem,
+  type CompactSupplementSearchItem,
+} from "./supplement-label-projection";
 
 const SUPPLEMENT_SEARCH_WEAK_QUERY_TOKENS = [
   "supplement",

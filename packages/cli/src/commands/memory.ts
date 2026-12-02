@@ -61,15 +61,26 @@ const compactMemoryRecordSchema = memoryRecordSchema.pick({
   text: true,
 });
 
+const memoryShowRecordSchema = memoryRecordSchema.extend({
+  sourceLine: memoryRecordSchema.shape.sourceLine.optional(),
+  sourcePath: memoryRecordSchema.shape.sourcePath.optional(),
+});
+
 const compactMemoryDocumentSchema = z.object({
   exists: z.boolean(),
   records: z.array(compactMemoryRecordSchema),
 });
 
-const fullMemoryShowResultSchema = z.object({
+const memoryShowDocumentSchema = memoryDocumentSnapshotSchema.extend({
+  markdown: memoryDocumentSnapshotSchema.shape.markdown.optional(),
+  sourcePath: memoryDocumentSnapshotSchema.shape.sourcePath.optional(),
+  records: z.array(memoryShowRecordSchema),
+});
+
+const standardMemoryShowResultSchema = z.object({
   vault: z.string().min(1),
-  document: memoryDocumentSnapshotSchema,
-  memory: memoryRecordSchema.nullable(),
+  document: memoryShowDocumentSchema,
+  memory: memoryShowRecordSchema.nullable(),
 });
 
 const compactMemoryShowResultSchema = z.object({
@@ -78,11 +89,11 @@ const compactMemoryShowResultSchema = z.object({
 });
 
 const memoryRecordOnlyResultSchema = z.object({
-  memory: memoryRecordSchema,
+  memory: memoryShowRecordSchema,
 });
 
 const memoryShowResultSchema = z.union([
-  fullMemoryShowResultSchema,
+  standardMemoryShowResultSchema,
   compactMemoryShowResultSchema,
   memoryRecordOnlyResultSchema,
 ]);
@@ -93,6 +104,9 @@ const memoryShowOptionsSchema = vaultOptionSchema.extend({
   ),
   compact: z.boolean().optional().describe(
     "Return only document existence plus each record's id, section, and text.",
+  ),
+  full: z.boolean().optional().describe(
+    "Include raw document.markdown, sourcePath, and sourceLine storage metadata.",
   ),
 });
 
@@ -148,7 +162,11 @@ export function registerMemoryCommands(cli: Cli.Cli) {
         }
 
         if (options.recordOnly && memory) {
-          return { memory };
+          return {
+            memory: options.full
+              ? memory
+              : projectMemoryRecordWithoutSource(memory),
+          };
         }
         const document = await readMemoryDocument(options.vault);
         if (options.compact) {
@@ -171,10 +189,18 @@ export function registerMemoryCommands(cli: Cli.Cli) {
           };
         }
 
+        if (options.full) {
+          return {
+            vault: options.vault,
+            document,
+            memory,
+          };
+        }
+
         return {
           vault: options.vault,
-          document,
-          memory,
+          document: projectMemoryDocumentWithoutSource(document),
+          memory: memory ? projectMemoryRecordWithoutSource(memory) : null,
         };
       });
     },
@@ -300,6 +326,19 @@ export function registerMemoryCommands(cli: Cli.Cli) {
   });
 
   cli.command(memory);
+}
+
+function projectMemoryRecordWithoutSource(record: MemoryRecord) {
+  const { sourceLine: _sourceLine, sourcePath: _sourcePath, ...projected } = record;
+  return projected;
+}
+
+function projectMemoryDocumentWithoutSource(document: MemoryDocumentSnapshot) {
+  const { markdown: _markdown, sourcePath: _sourcePath, records, ...rest } = document;
+  return {
+    ...rest,
+    records: records.map(projectMemoryRecordWithoutSource),
+  };
 }
 
 // The record is the readback; the whole document grows with memory, so it is opt-in.

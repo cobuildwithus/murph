@@ -341,9 +341,16 @@ test("memory show compact preserves all canonical facts while materially reducin
   registerMemoryCommands(cli);
 
   const expectedRecords = await seedPrivateFreeMemoryFixture(vaultRoot);
+  const defaultShown = await runInProcessJsonCli(cli, [
+    "memory",
+    "show",
+    "--vault",
+    vaultRoot,
+  ]);
   const full = await runInProcessJsonCli(cli, [
     "memory",
     "show",
+    "--full",
     "--vault",
     vaultRoot,
   ]);
@@ -355,10 +362,37 @@ test("memory show compact preserves all canonical facts while materially reducin
     vaultRoot,
   ]);
 
+  assert.equal(defaultShown.exitCode, null);
+  assert.equal(defaultShown.envelope.ok, true);
   assert.equal(full.exitCode, null);
   assert.equal(full.envelope.ok, true);
   assert.equal(compact.exitCode, null);
   assert.equal(compact.envelope.ok, true);
+
+  const defaultData = defaultShown.envelope.data as {
+    document: {
+      exists: boolean;
+      frontmatter: Record<string, unknown>;
+      records: Array<Record<string, unknown>>;
+      updatedAt: string | null;
+    };
+    memory: unknown;
+    vault: string;
+  };
+  assert.deepEqual(Object.keys(defaultData.document).sort(), [
+    "exists",
+    "frontmatter",
+    "records",
+    "updatedAt",
+  ]);
+  assert.deepEqual(Object.keys(defaultData.document.records[0] ?? {}).sort(), [
+    "createdAt",
+    "id",
+    "section",
+    "text",
+    "updatedAt",
+  ]);
+  assert.doesNotMatch(JSON.stringify(defaultData), /"(?:markdown|sourcePath|sourceLine)"/u);
 
   const fullData = full.envelope.data as {
     document: {

@@ -14,8 +14,9 @@ import { requestIdFromOptions, withBaseOptions } from '@murphai/operator-config/
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   isoTimestampSchema,
-  listItemSchema,
   pathSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
   showResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import {
@@ -43,6 +44,10 @@ import {
   stringArrayOption,
   stringOption,
 } from './record-mutation-command-helpers.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const foodStatusSchema = z.enum(FOOD_STATUSES)
 const nutritionProvenanceSourceSchema = z.enum(NUTRITION_PROVENANCE_SOURCES)
@@ -89,7 +94,7 @@ const foodListResultSchema = z.object({
     status: foodStatusSchema.nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listItemSchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -523,13 +528,13 @@ export function registerFoodCommands(cli: Cli.Cli, services: VaultServices) {
       description: 'Show one food by canonical id or slug.',
       argName: 'id',
       argSchema: z.string().min(1).describe('Food id or slug to show.'),
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run(input) {
-        return services.query.showFood({
+        return projectRecordShowResult(await services.query.showFood({
           lookup: input.id,
           vault: input.vault,
           requestId: input.requestId,
-        })
+        }))
       },
     },
     list: {
@@ -537,12 +542,12 @@ export function registerFoodCommands(cli: Cli.Cli, services: VaultServices) {
       output: foodListResultSchema,
       statusOption: foodStatusSchema.optional(),
       async run(input) {
-        return services.query.listFoods({
+        return projectRecordListResult(await services.query.listFoods({
           vault: input.vault,
           requestId: input.requestId,
           status: input.status,
           limit: input.limit ?? 10,
-        })
+        }))
       },
     },
   })

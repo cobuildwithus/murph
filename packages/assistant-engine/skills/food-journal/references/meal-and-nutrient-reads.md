@@ -67,10 +67,11 @@ comes back, say none was recorded.
 
 Use one day or a short range:
 `vault-cli meal nutrients --from <date> --to <date> --format json`.
-The response lists every supported nutrient.
+By default, zero-contributing nutrients are omitted and counted in
+`omittedEmptyCount`; pass `--include-empty` to list every supported nutrient.
 
-- A `null` total with zero contributing meals means no recorded value. Never
-  report it as zero.
+- An omitted nutrient (or a `null` total with zero contributing meals under
+  `--include-empty`) means no recorded value. Never report it as zero.
 - A `contributingMealCount` below the enclosing `mealCount` means the total is
   partial. Do not extrapolate the missing meals.
 - Equal counts mean every saved meal supplied that value. Meals the member

@@ -693,7 +693,7 @@ test.sequential(
       assert.equal(requireData(showByDocumentId).entity.occurredAt, '2026-03-12T09:30:00.000Z')
       assert.equal(requireData(showByDocumentId).entity.data.source, 'device')
       assert.equal(requireData(showByDocumentId).entity.data.note, 'Fasted lipid panel.')
-      assert.deepEqual(requireData(showByDocumentId).entity.links, [])
+      assert.equal(requireData(showByDocumentId).entity.links, undefined)
 
       const listedDocuments = await runSourceCli<ListEnvelope>([
         'document',
@@ -716,10 +716,11 @@ test.sequential(
         requireData(listedDocuments).items.map((item) => item.id),
         [currentDocument.documentId],
       )
-      assert.match(requireData(listedDocuments).items[0]?.excerpt ?? '', /Fasted lipid panel/u)
+      assert.equal(requireData(listedDocuments).items[0]?.excerpt, undefined)
       assert.equal('markdown' in (requireData(listedDocuments).items[0] ?? {}), false)
       assert.equal(requireData(listedDocuments).items[0]?.data.source, 'device')
-      assert.deepEqual(requireData(listedDocuments).items[0]?.links, [])
+      assert.equal(requireData(listedDocuments).items[0]?.data.note, 'Fasted lipid panel.')
+      assert.equal(requireData(listedDocuments).items[0]?.links, undefined)
       assert.equal(
         requireData(listedDocuments).items.some((item) => item.id === olderDocument.documentId),
         false,
@@ -953,7 +954,21 @@ test.sequential(
         fatGrams: { total: 14, mealCount: 1 },
         fiberGrams: { total: 9, mealCount: 1 },
       })
-      assert.deepEqual(requireData(mealTotals).days, [
+      // Single-day totals omit duplicate `days`.
+      assert.equal(requireData(mealTotals).days, undefined)
+
+      const multiDayMealTotals = await runSourceCli<MealTotalsEnvelope>([
+        'meal',
+        'totals',
+        '--from',
+        '2026-03-11',
+        '--to',
+        '2026-03-12',
+        '--vault',
+        vaultRoot,
+      ])
+      assert.equal(multiDayMealTotals.ok, true)
+      assert.deepEqual(requireData(multiDayMealTotals).days, [
         {
           date: '2026-03-12',
           mealCount: 1,
@@ -1321,7 +1336,27 @@ test.sequential(
         from: '2026-03-14',
         to: '2026-03-14',
       })
-      assert.equal(requireData(mealNutrients).days[0]?.nutrients.length, 29)
+      assert.equal(requireData(mealNutrients).nutrients.length, 4)
+      assert.equal(
+        (requireData(mealNutrients) as MealNutrientEnvelope & { omittedEmptyCount?: number }).omittedEmptyCount,
+        25,
+      )
+      assert.equal(requireData(mealNutrients).days, undefined)
+
+      const fullMealNutrients = await runSourceCli<MealNutrientEnvelope>([
+        'meal',
+        'nutrients',
+        '--from',
+        '2026-03-13',
+        '--to',
+        '2026-03-14',
+        '--include-empty',
+        '--vault',
+        vaultRoot,
+      ])
+      assert.equal(fullMealNutrients.ok, true)
+      assert.equal(requireData(fullMealNutrients).nutrients.length, 29)
+      assert.equal(requireData(fullMealNutrients).days[0]?.nutrients.length, 29)
 
       const micronutrientOnlyMeal = await runSourceCli<MealAddEnvelope>(
         [
