@@ -51,7 +51,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cms-doctors"
-          pnpm --dir apps/web clinical-records:doctors:fetch -- --out-dir "$RUNNER_TEMP/cms-doctors" \
+          pnpm --dir apps/web --silent exec node --import tsx scripts/fetch-cms-clinical-doctors.ts \
+            --out-dir "$RUNNER_TEMP/cms-doctors" \
             > "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
           cat "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
 
@@ -80,7 +81,8 @@ jobs:
             args+=(--skip-if-unchanged)
           fi
 
-          pnpm --dir apps/web clinical-records:doctors:import -- "${args[@]}" \
+          pnpm --dir apps/web --silent exec node --conditions=react-server --import tsx \
+            scripts/import-cms-clinical-doctors.ts "${args[@]}" \
             > "$RUNNER_TEMP/cms-doctors/import-summary.json"
           cat "$RUNNER_TEMP/cms-doctors/import-summary.json"
 
