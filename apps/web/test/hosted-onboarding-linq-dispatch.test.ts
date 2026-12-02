@@ -182,10 +182,6 @@ const mocks = vi.hoisted(() => {
     readHostedMailboxItemByDedupeKey: vi.fn(
       async (): Promise<{ id: string } | null> => null,
     ),
-    readHostedMailboxItemOwnerById: vi.fn(async (input: { mailboxItemId: string }) => ({
-      id: input.mailboxItemId,
-      userId: "member_123",
-    })),
     planHostedLinqMessageEditedWebhook: vi.fn(),
     appendHostedMailboxEnvelopeTx: vi.fn(async (input: {
       envelope: { eventId: string; message?: unknown };
@@ -277,7 +273,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", async () => {
     appendHostedMailboxEnvelopeWithPreparedCryptoTx:
       mocks.appendHostedMailboxEnvelopeWithPreparedCryptoTx,
     readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-    readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
   };
 });
 
@@ -7315,10 +7310,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       },
       hostedMemberRouting,
     });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValueOnce({
-      id: "mailbox_item_123",
-      userId: memberId,
-    });
     mocks.appendHostedMailboxEnvelopeWithSourceMessageTx.mockImplementation(
       async (input: { envelope: { eventId: string }; tx: unknown }) => {
         durableMailboxDedupeKeys.add(input.envelope.eventId);
@@ -7485,10 +7476,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         update: vi.fn(),
       },
       hostedMemberRouting,
-    });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValueOnce({
-      id: "mailbox_item_123",
-      userId: memberId,
     });
     const typingResult = createDeferred<{ ok: boolean; status: number }>();
     mocks.getPrisma.mockReturnValue(prisma);
@@ -7907,10 +7894,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       },
       hostedMemberRouting,
     });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValueOnce({
-      id: "mailbox_item_123",
-      userId: memberId,
-    });
     mocks.ensureHostedLinqInstantStartStarterUsageEnrollment.mockImplementationOnce(
       async () => {
         trialActive = true;
@@ -8296,12 +8279,6 @@ describe("handleHostedOnboardingLinqWebhook", () => {
         transactionOpen = false;
       }
     });
-    mocks.readHostedMailboxItemOwnerById.mockImplementationOnce(
-      async ({ mailboxItemId }: { mailboxItemId: string }) => ({
-        id: mailboxItemId,
-        userId: createdMemberId ?? "member_123",
-      }),
-    );
     mocks.ensureHostedLinqInstantStartStarterUsageEnrollment.mockImplementationOnce(
       async ({ inviteCode, memberId, prisma: enrollmentPrisma }) => {
         expect(transactionOpen).toBe(false);

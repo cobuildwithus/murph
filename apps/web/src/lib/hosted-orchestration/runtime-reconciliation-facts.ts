@@ -280,7 +280,6 @@ export async function readHostedRuntimeReconciliationFacts(
         request: input,
         usageGateRequired: true,
         usageGateStatus: gate.status,
-        usageLimitExceeded: gate.decision.reason === "ai_usage_limit_exceeded",
       });
       return facts;
     }
@@ -629,7 +628,6 @@ function emitHostedRuntimeReconciliationFacts(event: {
   facts: HostedRuntimeReconciliationFacts;
   request: Parameters<typeof readHostedRuntimeReconciliationFacts>[0];
   usageGateRequired: boolean;
-  usageLimitExceeded?: boolean;
   usageGateStatus: HostedRuntimeReconciliationUsageGateStatus;
 }): void {
   const { blocked, mailboxLag, workspace } = event.facts;
@@ -675,28 +673,16 @@ function emitHostedRuntimeReconciliationFacts(event: {
   });
 }
 
+const LOGGABLE_WAKE_REASONS = new Set<string | null>([
+  null, "alarm", "assistant", "assistant_due", HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON,
+  "device-sync.reconcile", "mailbox",
+]);
+
 function describeHostedRuntimeWakeReasonForLog(reason: string | null): string | null {
-  switch (reason) {
-    case null:
-      return null;
-    case "alarm":
-    case "assistant":
-    case "assistant_due":
-    case HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON:
-    case "device-sync.reconcile":
-    case "mailbox":
-      return reason;
-    default:
-      return "other";
-  }
+  return LOGGABLE_WAKE_REASONS.has(reason) ? reason : "other";
 }
 
-function isHostedRuntimeModelCapableWorkspaceWakeReason(
-  reason: string | null,
-): boolean {
-  if (reason === HOSTED_RUNTIME_ASSISTANT_DELIVERY_WAKE_REASON) {
-    return false;
-  }
+function isHostedRuntimeModelCapableWorkspaceWakeReason(reason: string | null): boolean {
   return reason === "assistant" || reason === "assistant_due";
 }
 
@@ -743,30 +729,20 @@ function readHostedRuntimeReconciliationTimestamp(value: string | null): number 
 function projectHostedRuntimeReconciliationWorkspace(
   workspace: HostedWorkspaceRecord | null,
 ): HostedRuntimeReconciliationFactsWorkspace | null {
-  const handledThroughSeq = workspace
-    ? readHostedRuntimeSystemHandledThroughSeq(workspace.redactedStatusJson)
-    : undefined;
-  return workspace
-    ? {
-        ...(handledThroughSeq === undefined
-          ? {}
-          : { hostedMailboxSystemHandledThroughSeq: handledThroughSeq }),
-        inboxMediaRetentionWakeAt: workspace.inboxMediaRetentionWakeAt,
-        ...(workspace.systemMailboxProgressGeneration === null
-          ? {}
-          : {
-              nextDefaultProcessingWakeAt:
-                workspace.nextDefaultProcessingWakeAt,
-              nextDefaultProcessingWakeReason:
-                workspace.nextDefaultProcessingWakeReason,
-              systemMailboxProgressGeneration:
-                workspace.systemMailboxProgressGeneration,
-            }),
-        nextWakeAt: workspace.nextWakeAt,
-        nextWakeReason: workspace.nextWakeReason,
-        version: workspace.version,
-      }
-    : null;
+  if (!workspace) return null;
+  const handledThroughSeq = readHostedRuntimeSystemHandledThroughSeq(workspace.redactedStatusJson);
+  return {
+    ...(handledThroughSeq === undefined ? {} : { hostedMailboxSystemHandledThroughSeq: handledThroughSeq }),
+    inboxMediaRetentionWakeAt: workspace.inboxMediaRetentionWakeAt,
+    ...(workspace.systemMailboxProgressGeneration === null ? {} : {
+      nextDefaultProcessingWakeAt: workspace.nextDefaultProcessingWakeAt,
+      nextDefaultProcessingWakeReason: workspace.nextDefaultProcessingWakeReason,
+      systemMailboxProgressGeneration: workspace.systemMailboxProgressGeneration,
+    }),
+    nextWakeAt: workspace.nextWakeAt,
+    nextWakeReason: workspace.nextWakeReason,
+    version: workspace.version,
+  };
 }
 
 function readHostedRuntimeDefaultProcessingWake(

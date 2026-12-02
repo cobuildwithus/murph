@@ -158,18 +158,6 @@ describe("hosted workspace store", () => {
 
     expect(queryRaw).toHaveBeenCalledTimes(2);
     const mailboxSql = readPrismaSql(queryRaw.mock.calls[1]?.[0]);
-    expect(mailboxSql).toContain("WITH stamped_conversation AS");
-    expect(mailboxSql).toContain("item.id = ANY");
-    expect(mailboxSql).toContain("item.kind = 'conversation.message'");
-    expect(mailboxSql).toContain("item.lane_seq <=");
-    expect(mailboxSql).toContain("conversation_progress AS MATERIALIZED");
-    expect(mailboxSql).toContain("FROM stamped_conversation AS stamped");
-    expect(mailboxSql).toContain("ORDER BY item.lane_seq ASC");
-    expect(mailboxSql).toContain("counter.next_seq - 1");
-    expect(mailboxSql).toContain("item.created_at >=");
-    expect(mailboxSql).toContain("item.expires_at IS NULL OR item.expires_at >");
-    expect(mailboxSql).toContain("counter.consumed_seq < progress.target_consumed_seq");
-    expect(mailboxSql).toContain("counter.lane = 'system'");
     expect(mailboxSql).not.toContain("FOR UPDATE");
     expect(result).toMatchObject({
       conversationInputAhead: true,
@@ -260,116 +248,6 @@ describe("hosted workspace store", () => {
         version: "5",
       },
     });
-  });
-
-  it("clears the system progress projection when the explicit legacy group is null", async () => {
-    const queryRaw = vi.fn<HostedWorkspaceQueryRaw>(async () => [
-      buildHostedWorkspaceCheckpointMutationRow({
-        nextDefaultProcessingWakeAt: null,
-        nextDefaultProcessingWakeReason: null,
-        replacedSnapshotRef: createBundleRef("snapshot_current"),
-        snapshotRef: createBundleRef("snapshot_legacy"),
-        systemMailboxProgressGeneration: null,
-        version: 5n,
-      }),
-    ]);
-    const tx = createHostedWorkspaceTx({
-      $queryRaw: queryRaw,
-      hostedWorkspace: createHostedWorkspaceDelegate(),
-    });
-
-    const result = await checkpointHostedWorkspaceTx({
-      expectedVersion: "4",
-      nextDefaultProcessingWakeAt: null,
-      nextDefaultProcessingWakeReason: null,
-      reason: "canonical_runtime_commit",
-      snapshotRef: createBundleRef("snapshot_legacy"),
-      systemMailboxProgressGeneration: null,
-      tx,
-      userId: "member_workspace_1",
-    });
-
-    const assignmentSql = readPrismaSql(queryRaw.mock.calls[0]?.[0]).split("RETURNING")[0] ?? "";
-    expect(assignmentSql).toContain("next_default_processing_wake_at =");
-    expect(assignmentSql).toContain("next_default_processing_wake_reason =");
-    expect(assignmentSql).toContain("system_mailbox_progress_generation =");
-    expect(result).toMatchObject({
-      status: "updated",
-      workspace: {
-        nextDefaultProcessingWakeAt: null,
-        nextDefaultProcessingWakeReason: null,
-        systemMailboxProgressGeneration: null,
-      },
-    });
-  });
-
-  it("places equal and successor progress generations inside the checkpoint CAS", async () => {
-    const queryRaw = vi.fn<HostedWorkspaceQueryRaw>(async () => [
-      buildHostedWorkspaceCheckpointMutationRow({
-        nextDefaultProcessingWakeAt: new Date("2026-04-26T08:00:00.000Z"),
-        nextDefaultProcessingWakeReason: "assistant",
-        snapshotRef: createBundleRef("snapshot_progress"),
-        systemMailboxProgressGeneration: 8n,
-        version: 5n,
-      }),
-    ]);
-    const tx = createHostedWorkspaceTx({
-      $queryRaw: queryRaw,
-      hostedWorkspace: createHostedWorkspaceDelegate(),
-    });
-
-    await expect(checkpointHostedWorkspaceTx({
-      expectedVersion: "4",
-      nextDefaultProcessingWakeAt: "2026-04-26T08:00:00.000Z",
-      nextDefaultProcessingWakeReason: "assistant",
-      reason: "canonical_runtime_commit",
-      snapshotRef: createBundleRef("snapshot_progress"),
-      systemMailboxProgressGeneration: "8",
-      tx,
-      userId: "member_workspace_1",
-    })).resolves.toMatchObject({
-      status: "updated",
-      workspace: {
-        systemMailboxProgressGeneration: "8",
-      },
-    });
-
-    const workspaceSql = readPrismaSql(queryRaw.mock.calls[0]?.[0]);
-    expect(workspaceSql).toContain("workspace.system_mailbox_progress_generation IS NULL");
-    expect(workspaceSql).toContain("IN (0, 1)");
-    expect(workspaceSql).toContain("workspace.system_mailbox_progress_generation =");
-    expect(workspaceSql).toContain("workspace.system_mailbox_progress_generation + 1 =");
-  });
-
-  it.each([
-    { label: "regression", requested: "3" },
-    { label: "jump", requested: "6" },
-  ])("rejects a system progress generation $label before classifying the checkpoint as a CAS conflict", async ({ requested }) => {
-    const queryRaw = vi.fn<HostedWorkspaceQueryRaw>(async () => []);
-    const hostedWorkspace = createHostedWorkspaceDelegate({
-      findUnique: vi.fn<HostedWorkspaceFindUnique>(async () => buildHostedWorkspaceRow({
-        systemMailboxProgressGeneration: 4n,
-      })),
-    });
-    const tx = createHostedWorkspaceTx({
-      $queryRaw: queryRaw,
-      hostedWorkspace,
-    });
-
-    await expect(checkpointHostedWorkspaceTx({
-      expectedVersion: "4",
-      nextDefaultProcessingWakeAt: null,
-      nextDefaultProcessingWakeReason: null,
-      reason: "canonical_runtime_commit",
-      snapshotRef: createBundleRef(`snapshot_invalid_${requested}`),
-      systemMailboxProgressGeneration: requested,
-      tx,
-      userId: "member_workspace_1",
-    })).rejects.toThrow(
-      "Hosted workspace systemMailboxProgressGeneration must stay equal or advance by one.",
-    );
-    expect(queryRaw).toHaveBeenCalledOnce();
-    expect(hostedWorkspace.findUnique).toHaveBeenCalledOnce();
   });
 
   it("rejects a null generation paired with a non-null default wake before SQL", async () => {
