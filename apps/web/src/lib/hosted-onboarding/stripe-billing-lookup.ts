@@ -174,22 +174,6 @@ async function filterExistingHostedMemberIds(input: {
   return listHostedStripeUniqueMemberIds(members.map((member) => member.id));
 }
 
-export async function listHostedStripeCheckoutSessionDirectMemberIds(input: {
-  prisma: HostedOnboardingReadClient;
-  session: Stripe.Checkout.Session;
-}): Promise<string[]> {
-  return filterExistingHostedMemberIds({
-    memberIds: listHostedStripeDirectMemberIds({
-      clientReferenceId: normalizeNullableString(input.session.client_reference_id),
-      memberId: normalizeNullableString(input.session.metadata?.memberId),
-      ownerMemberId: normalizeNullableString(
-        input.session.metadata?.ownerMemberId,
-      ),
-    }),
-    prisma: input.prisma,
-  });
-}
-
 export async function findMemberForStripeCheckoutSession(input: {
   prisma: HostedOnboardingReadClient;
   session: Stripe.Checkout.Session;

@@ -65,74 +65,6 @@ interface HostedLocalE2eRunnerCleanupOptions {
   runnerCleanupTimeoutMs: number;
 }
 
-export type HostedLocalE2eScenarioName =
-  | "all"
-  | "analyze-video-roundtrip"
-  | "active-turn-latency"
-  | "hot-admission-latency"
-  | "canonical-receipt-lost-ack-recovery"
-  | "checkpoint-baseline"
-  | "cold-start-benchmark"
-  | "codex-container-continuity"
-  | "codex-gateway-prefix"
-  | "codex-image-media-delivery"
-  | "codex-long-thread"
-  | "computer-handoff-linq-roundtrip"
-  | "container-continuity"
-  | "device-connect"
-  | "device-sync-junction-wearable-direct-resource-replay"
-  | "device-sync-wake"
-  | "direct-r2-presigned-put"
-  | "family-sponsored-group-roundtrip"
-  | "group-email-newsletter"
-  | "group-sleep-source-sharing"
-  | "foreground-reply-priority"
-  | "hosted-web-browser-smoke"
-  | "idle-checkpoint-deferred-progress"
-  | "idle-checkpoint-runtime-handoff"
-  | "imessage-member-action-timestamp"
-  | "junction-link-connect"
-  | "junction-wearable-fixture"
-  | "mailbox-platform-env"
-  | "linq-first-contact"
-  | "linq-group-ios-app-download"
-  | "linq-group-route-drift"
-  | "linq-home-line-reroute-retry"
-  | "linq-unknown-first-contact-fallback"
-  | "openai-egress-authority"
-  | "personalized-next-trials"
-  | "provider-egress-token-bridge"
-  | "recap-show-files"
-  | "retell-call-result-roundtrip"
-  | "retryable-outbox-foreground-restart"
-  | "shutdown-checkpoint-conversation-ahead"
-  | "warm-reuse-egress"
-  | "linq-delivery"
-  | "linq-lost-active-operation"
-  | "linq-onboarding-followup"
-  | "linq-first-contact-test-controls"
-  | "linq-reminder-device-sync-non-starvation"
-  | "linq-scheduled-reminder"
-  | "linq-same-wake-batching"
-  | "linq-first-turn-held"
-  | "linq-webhook"
-  | "linq-webhook-audio"
-  | "runner-warm-reuse"
-  | "postgres-runtime-warm-reuse"
-  | "snapshot-publication-fallback"
-  | "snapshot-stress"
-  | "stripe-billing-browser-matrix"
-  | "stale-deferred-replay"
-  | "stuck-invocation-recovery"
-  | "timezone-injection"
-  | "usage-limit-ambiguous-send"
-  | "temporal-orchestration"
-  | "telegram"
-  | "telegram-first-contact"
-  | "telegram-scheduled-reminder"
-  | "vault-file-approval-resume"
-  | "vault-persistence";
-
 export type HostedLocalE2eScenarioSelection = string | readonly string[];
 
 export interface HostedLocalE2eScenario {
@@ -184,7 +116,7 @@ const linqDeliveryProcessShardPatterns = [
   ].join("|"),
 ] as const;
 
-export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
+const scenarioRegistry = [
   {
     file: "apps/cloudflare/test/hosted-local-recap-files-e2e.test.ts",
     name: "recap-show-files",
@@ -193,170 +125,80 @@ export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
     dedicatedVitestProcess: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-hot-admission-latency-e2e.test.ts",
     manualOnly: true,
     name: "hot-admission-latency",
     testControls: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-active-turn-latency-e2e.test.ts",
     manualOnly: true,
     name: "active-turn-latency",
     testControls: true,
   },
+  { name: "checkpoint-baseline", file: "apps/cloudflare/test/hosted-runtime-checkpoint-baseline-e2e.test.ts" },
   {
-    file: "apps/cloudflare/test/hosted-runtime-checkpoint-baseline-e2e.test.ts",
-    name: "checkpoint-baseline",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-cold-start-benchmark-e2e.test.ts",
     manualOnly: true,
     name: "cold-start-benchmark",
     testControls: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-container-continuity-e2e.test.ts",
     manualOnly: true,
     name: "container-continuity",
     testControls: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-codex-container-continuity-e2e.test.ts",
     manualOnly: true,
     name: "codex-container-continuity",
     testControls: true,
   },
-  {
-    file: "apps/cloudflare/test/hosted-local-codex-gateway-prefix-e2e.test.ts",
-    manualOnly: true,
-    name: "codex-gateway-prefix",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-codex-long-thread-e2e.test.ts",
-    manualOnly: true,
-    name: "codex-long-thread",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-device-connect-e2e.test.ts",
-    name: "device-connect",
-  },
+  { name: "codex-gateway-prefix", manualOnly: true },
+  { name: "codex-long-thread", manualOnly: true },
+  { name: "device-connect" },
   {
     dedicatedVitestProcess: true,
     file: "apps/cloudflare/test/hosted-local-web-browser-smoke-e2e.test.ts",
     manualOnly: true,
     name: "hosted-web-browser-smoke",
   },
+  { name: "device-sync-wake", manualOnly: true },
   {
-    file: "apps/cloudflare/test/hosted-local-device-sync-wake-e2e.test.ts",
-    manualOnly: true,
-    name: "device-sync-wake",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-device-sync-junction-wearable-direct-resource-replay-e2e.test.ts",
     manualOnly: true,
     name: "device-sync-junction-wearable-direct-resource-replay",
     dedicatedVitestProcess: true,
   },
-  {
-    file: "apps/cloudflare/test/hosted-local-direct-r2-presigned-put-e2e.test.ts",
-    name: "direct-r2-presigned-put",
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-canonical-receipt-lost-ack-recovery-e2e.test.ts",
-    name: "canonical-receipt-lost-ack-recovery",
-    testControls: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-idle-checkpoint-deferred-progress-e2e.test.ts",
-    name: "idle-checkpoint-deferred-progress",
-    testControls: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-idle-checkpoint-runtime-handoff-e2e.test.ts",
-    name: "idle-checkpoint-runtime-handoff",
-    testControls: true,
-  },
-  {
-    dedicatedVitestProcess: true,
-    file: "apps/cloudflare/test/hosted-local-group-email-newsletter-e2e.test.ts",
-    name: "group-email-newsletter",
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-group-sleep-source-sharing-e2e.test.ts",
-    name: "group-sleep-source-sharing",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-junction-link-connect-e2e.test.ts",
-    name: "junction-link-connect",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-junction-wearable-fixture-e2e.test.ts",
-    manualOnly: true,
-    name: "junction-wearable-fixture",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-mailbox-platform-env-e2e.test.ts",
-    name: "mailbox-platform-env",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-imessage-member-action-timestamp-e2e.test.ts",
-    manualOnly: true,
-    name: "imessage-member-action-timestamp",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-temporal-orchestration-e2e.test.ts",
-    name: "temporal-orchestration",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-timezone-injection-e2e.test.ts",
-    name: "timezone-injection",
-  },
+  { name: "direct-r2-presigned-put" },
+  { name: "canonical-receipt-lost-ack-recovery", testControls: true },
+  { name: "idle-checkpoint-deferred-progress", testControls: true },
+  { name: "idle-checkpoint-runtime-handoff", testControls: true },
+  { name: "group-email-newsletter", dedicatedVitestProcess: true },
+  { name: "group-sleep-source-sharing" },
+  { name: "junction-link-connect" },
+  { name: "junction-wearable-fixture", manualOnly: true },
+  { name: "mailbox-platform-env" },
+  { name: "imessage-member-action-timestamp", manualOnly: true },
+  { name: "temporal-orchestration" },
+  { name: "timezone-injection" },
   {
     aliases: ["linq-delivery"],
-    file: "apps/cloudflare/test/hosted-local-linq-first-contact-e2e.test.ts",
     name: "linq-first-contact",
     ...(process.env.MURPH_RUN_REAL_LINQ_FIRST_TURN_E2E === "1"
       ? {
           vitestProcessTestNamePatterns: [
             "continues a real Web-model first turn through the hosted runtime",
-          ],
+          ] as const,
         }
       : { vitestShardOnlyTestNamePatterns: linqDeliveryProcessShardPatterns }),
   },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-linq-group-ios-app-download-e2e.test.ts",
-    manualOnly: true,
-    name: "linq-group-ios-app-download",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-linq-group-route-drift-e2e.test.ts",
-    name: "linq-group-route-drift",
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-linq-home-line-reroute-retry-e2e.test.ts",
-    name: "linq-home-line-reroute-retry",
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-family-sponsored-group-roundtrip-e2e.test.ts",
-    name: "family-sponsored-group-roundtrip",
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-linq-unknown-first-contact-fallback-e2e.test.ts",
-    name: "linq-unknown-first-contact-fallback",
-  },
+  { name: "linq-group-ios-app-download", manualOnly: true },
+  { name: "linq-group-route-drift" },
+  { name: "linq-home-line-reroute-retry" },
+  { name: "family-sponsored-group-roundtrip" },
+  { name: "linq-unknown-first-contact-fallback" },
   {
     file: "apps/cloudflare/test/hosted-local-linq-first-contact-e2e.test.ts",
     name: "linq-first-contact-test-controls",
     testControls: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-linq-lost-active-operation-e2e.test.ts",
     manualOnly: true,
     name: "linq-lost-active-operation",
     testControls: true,
@@ -366,30 +208,16 @@ export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
     name: "linq-onboarding-followup",
     dedicatedVitestProcess: true,
   },
-  {
-    file: "apps/cloudflare/test/hosted-local-openai-egress-authority-e2e.test.ts",
-    name: "openai-egress-authority",
-    dedicatedVitestProcess: true,
-  },
+  { name: "openai-egress-authority", dedicatedVitestProcess: true },
   {
     dedicatedVitestProcess: true,
-    file: "apps/cloudflare/test/hosted-local-personalized-next-trials-e2e.test.ts",
     manualOnly: true,
     name: "personalized-next-trials",
     testControls: true,
   },
+  { name: "provider-egress-token-bridge", dedicatedVitestProcess: true },
+  { name: "warm-reuse-egress", dedicatedVitestProcess: true },
   {
-    file: "apps/cloudflare/test/hosted-local-provider-egress-token-bridge-e2e.test.ts",
-    name: "provider-egress-token-bridge",
-    dedicatedVitestProcess: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-warm-reuse-egress-e2e.test.ts",
-    name: "warm-reuse-egress",
-    dedicatedVitestProcess: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-linq-scheduled-reminder-e2e.test.ts",
     name: "linq-scheduled-reminder",
     dedicatedVitestProcess: true,
     vitestProcessTestNamePatterns: [
@@ -400,37 +228,19 @@ export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
   },
   {
     dedicatedVitestProcess: true,
-    file:
-      "apps/cloudflare/test/hosted-local-linq-reminder-device-sync-non-starvation-e2e.test.ts",
     manualOnly: true,
     name: "linq-reminder-device-sync-non-starvation",
     testControls: true,
   },
+  { name: "telegram-scheduled-reminder", dedicatedVitestProcess: true },
   {
-    file: "apps/cloudflare/test/hosted-local-telegram-scheduled-reminder-e2e.test.ts",
-    name: "telegram-scheduled-reminder",
-    dedicatedVitestProcess: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-linq-webhook-audio-e2e.test.ts",
     name: "linq-webhook-audio",
     requiresParserToolchain: true,
     testControls: true,
   },
-  {
-    file: "apps/cloudflare/test/hosted-local-linq-webhook-e2e.test.ts",
-    name: "linq-webhook",
-    requiresParserToolchain: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-linq-same-wake-batching-e2e.test.ts",
-    name: "linq-same-wake-batching",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-linq-first-turn-held-e2e.test.ts",
-    manualOnly: true,
-    name: "linq-first-turn-held",
-  },
+  { name: "linq-webhook", requiresParserToolchain: true },
+  { name: "linq-same-wake-batching" },
+  { name: "linq-first-turn-held", manualOnly: true },
   {
     file: "apps/cloudflare/test/hosted-local-postgres-runtime-e2e.test.ts",
     manualOnly: true,
@@ -444,7 +254,6 @@ export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
     testControls: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-snapshot-stress-e2e.test.ts",
     manualOnly: true,
     name: "snapshot-stress",
     testControls: true,
@@ -457,72 +266,31 @@ export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
     name: HOSTED_STRIPE_BILLING_LIVE_SCENARIO,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-stuck-invocation-recovery-e2e.test.ts",
     manualOnly: true,
     name: "stuck-invocation-recovery",
     testControls: true,
   },
   {
-    file: "apps/cloudflare/test/hosted-local-vault-persistence-e2e.test.ts",
     manualOnly: true,
     name: "vault-persistence",
     testControls: true,
   },
+  { name: "telegram-first-contact", aliases: ["telegram"] },
+  { name: "snapshot-publication-fallback", testControls: true },
+  { name: "computer-handoff-linq-roundtrip" },
+  { name: "retell-call-result-roundtrip", testControls: true },
+  { name: "usage-limit-ambiguous-send" },
+  { name: "codex-image-media-delivery", testControls: true },
+  { name: "retryable-outbox-foreground-restart", testControls: true },
+  { name: "shutdown-checkpoint-conversation-ahead", testControls: true },
+  { name: "vault-file-approval-resume", testControls: true },
   {
-    aliases: ["telegram"],
-    file: "apps/cloudflare/test/hosted-local-telegram-first-contact-e2e.test.ts",
-    name: "telegram-first-contact",
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-snapshot-publication-fallback-e2e.test.ts",
-    name: "snapshot-publication-fallback",
-    testControls: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-computer-handoff-linq-roundtrip-e2e.test.ts",
-    name: "computer-handoff-linq-roundtrip",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-retell-call-result-roundtrip-e2e.test.ts",
-    name: "retell-call-result-roundtrip",
-    testControls: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-usage-limit-ambiguous-send-e2e.test.ts",
-    name: "usage-limit-ambiguous-send",
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-codex-image-media-delivery-e2e.test.ts",
-    name: "codex-image-media-delivery",
-    testControls: true,
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-retryable-outbox-foreground-restart-e2e.test.ts",
-    name: "retryable-outbox-foreground-restart",
-    testControls: true,
-  },
-  {
-    file:
-      "apps/cloudflare/test/hosted-local-shutdown-checkpoint-conversation-ahead-e2e.test.ts",
-    name: "shutdown-checkpoint-conversation-ahead",
-    testControls: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-vault-file-approval-resume-e2e.test.ts",
-    name: "vault-file-approval-resume",
-    testControls: true,
-  },
-  {
-    file: "apps/cloudflare/test/hosted-local-analyze-video-roundtrip-e2e.test.ts",
     name: "analyze-video-roundtrip",
     requiresParserToolchain: true,
     testControls: true,
   },
   {
     dedicatedVitestProcess: true,
-    file: "apps/cloudflare/test/hosted-local-foreground-reply-priority-e2e.test.ts",
     name: "foreground-reply-priority",
     testControls: true,
     vitestProcessTestNamePatterns: [
@@ -530,12 +298,21 @@ export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = [
       "^hosted local foreground checkpoint ordering e2e",
     ],
   },
-  {
-    file: "apps/cloudflare/test/hosted-local-stale-deferred-replay-e2e.test.ts",
-    name: "stale-deferred-replay",
-    testControls: true,
-  },
+  { name: "stale-deferred-replay", testControls: true },
 ] as const;
+
+type ScenarioDefinition = (typeof scenarioRegistry)[number];
+export type HostedLocalE2eScenarioName =
+  | "all"
+  | ScenarioDefinition["name"]
+  | Extract<ScenarioDefinition, { aliases: readonly string[] }>["aliases"][number];
+
+export const hostedLocalE2eScenarios: readonly HostedLocalE2eScenario[] = scenarioRegistry.map(
+  (scenario) => ({
+    file: `apps/cloudflare/test/hosted-local-${scenario.name}-e2e.test.ts`,
+    ...scenario,
+  }),
+);
 
 export interface HostedLocalE2eSuiteInput {
   env?: NodeJS.ProcessEnv;
@@ -972,9 +749,7 @@ function formatHostedLocalVitestBatchLabel(input: {
   batchIndex: number;
   scenarios: readonly HostedLocalE2eScenario[];
 }): string {
-  const prefix = input.batchCount > 1
-    ? `${input.batchIndex + 1}/${input.batchCount}`
-    : "1/1";
+  const prefix = `${input.batchIndex + 1}/${input.batchCount}`;
 
   if (input.scenarios.length === 1) {
     return [
@@ -1011,11 +786,8 @@ async function runHostedLocalVitestForScenarios(input: {
   label: string;
   scenarios: readonly HostedLocalE2eScenario[];
 }): Promise<void> {
-  const testNamePatterns = input.scenarios.length === 1
-    ? input.scenarios[0]?.vitestProcessTestNamePatterns ?? [null]
-    : [null];
-
   const scenario = input.scenarios.length === 1 ? input.scenarios[0] : undefined;
+  const testNamePatterns = scenario?.vitestProcessTestNamePatterns ?? [null];
   if (scenario?.vitestProcessTestNamePatterns) {
     await assertHostedLocalVitestSelection({
       config: "apps/cloudflare/vitest.e2e.config.ts",

@@ -26,9 +26,7 @@ import {
   claimHostedMailboxConversationSubscriptionAction,
   decodeHostedMailboxStoredPayload,
   fetchHostedMailboxPayload,
-  fetchHostedMailboxItemsAfterLaneCursors,
   fetchHostedRuntimeMailboxProjection,
-  hasHostedMailboxItemByKind,
   HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA,
   HOSTED_MAILBOX_PAYLOAD_SCHEMA,
   projectHostedMailboxItem,
@@ -45,9 +43,9 @@ import {
   readHostedMailboxUserIdsByKind,
   readHostedMailboxWakeAfterDedupeLockTx,
   readHostedMailboxWakeByItemId,
-  resolveHostedMailboxRuntimeFetchLaneCursors,
   tryMarkHostedMailboxConversationAiUsageDenied,
   type HostedMailboxItemRow,
+  type HostedMailboxStoreClient,
   type HostedMailboxPayloadRow,
 } from "@/src/lib/hosted-mailbox/store";
 import {
@@ -1444,264 +1442,7 @@ describe("appendHostedMailboxEnvelopeTx", () => {
   });
 });
 
-describe("fetchHostedMailboxItemsAfterLaneCursors", () => {
-  it("fetches each lane after the imported cursor without hydrating sidecar payloads", async () => {
-    const conversationRef = buildHostedMailboxItemRow({
-      consumedAt: new Date("2026-04-26T00:00:04.000Z"),
-      id: "mailbox_ref_1",
-      lane: "conversation",
-      laneSeq: 12n,
-      payloadInlineCiphertext: null,
-      payloadRef: MAILBOX_REF_1_PAYLOAD_REF,
-    });
-    const conversationInline = buildHostedMailboxItemRow({
-      id: "mailbox_inline_2",
-      lane: "conversation",
-      laneSeq: 13n,
-      payloadInlineCiphertext: "cipher_inline_2",
-      payloadRef: null,
-    });
-    const systemItem = buildHostedMailboxItemRow({
-      id: "mailbox_system_1",
-      kind: "member.activated",
-      lane: "system",
-      laneSeq: 3n,
-      payloadInlineCiphertext: "cipher_system_1",
-      payloadRef: null,
-    });
-    const hostedMailboxItem = createHostedMailboxItemDelegate({
-      findMany: vi.fn<HostedMailboxFindMany>(async (args) => {
-        if (args.where.lane === "conversation") {
-          return [conversationRef, conversationInline];
-        }
-
-        return [systemItem];
-      }),
-    });
-    const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const prisma = createHostedMailboxClient({
-      hostedMailboxItem,
-      hostedMailboxPayload,
-    });
-
-    const result = await fetchHostedMailboxItemsAfterLaneCursors({
-      lanes: [
-        {
-          afterSeq: "11",
-          lane: "conversation",
-        },
-        {
-          afterSeq: 2n,
-          lane: "system",
-        },
-      ],
-      limitPerLane: 2,
-      now: FIXED_NOW,
-      prisma,
-      userId: "member_mailbox_1",
-    });
-
-    expect(hostedMailboxItem.findMany).toHaveBeenNthCalledWith(1, {
-      orderBy: {
-        laneSeq: "asc",
-      },
-      take: 2,
-      where: expectLiveHostedMailboxWhere({
-        lane: "conversation",
-        laneSeq: {
-          gt: 11n,
-        },
-        userId: "member_mailbox_1",
-      }),
-    });
-    expect(hostedMailboxItem.findMany).toHaveBeenNthCalledWith(2, {
-      orderBy: {
-        laneSeq: "asc",
-      },
-      take: 2,
-      where: expectLiveHostedMailboxWhere({
-        lane: "system",
-        laneSeq: {
-          gt: 2n,
-        },
-        userId: "member_mailbox_1",
-      }),
-    });
-    expect(result.items.map((item) => ({
-      consumedAt: item.consumedAt,
-      id: item.id,
-      payloadInlineCiphertext: item.payloadInlineCiphertext,
-      payloadRef: item.payloadRef,
-    }))).toEqual([
-      {
-        consumedAt: "2026-04-26T00:00:04.000Z",
-        id: "mailbox_ref_1",
-        payloadInlineCiphertext: null,
-        payloadRef: MAILBOX_REF_1_PAYLOAD_REF,
-      },
-      {
-        consumedAt: null,
-        id: "mailbox_inline_2",
-        payloadInlineCiphertext: "cipher_inline_2",
-        payloadRef: null,
-      },
-      {
-        consumedAt: null,
-        id: "mailbox_system_1",
-        payloadInlineCiphertext: "cipher_system_1",
-        payloadRef: null,
-      },
-    ]);
-    expect(hostedMailboxPayload.findFirst).not.toHaveBeenCalled();
-    expect(hostedMailboxPayload.findMany).not.toHaveBeenCalled();
-    expect(hostedMailboxPayload.findUnique).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    {
-      scenario: "explicit imported cursor ahead of consume",
-      cursorMode: "imported_seq",
-      lane: "conversation",
-      importedSeq: "250",
-      consumedSeq: "13",
-      afterSeq: "250",
-    },
-    {
-      scenario: "legacy conversation replays from consume",
-      cursorMode: undefined,
-      lane: "conversation",
-      importedSeq: "250",
-      consumedSeq: "13",
-      afterSeq: "13",
-    },
-    {
-      scenario: "legacy system keeps imported progress",
-      cursorMode: undefined,
-      lane: "system",
-      importedSeq: "8",
-      consumedSeq: "1",
-      afterSeq: "8",
-    },
-    {
-      scenario: "consumed-ahead context starts at local import",
-      cursorMode: undefined,
-      lane: "conversation",
-      importedSeq: "0",
-      consumedSeq: "250",
-      afterSeq: "0",
-    },
-    {
-      scenario: "missing consumed floor keeps local import",
-      cursorMode: undefined,
-      lane: "conversation",
-      importedSeq: "8",
-      consumedSeq: null,
-      afterSeq: "8",
-    },
-  ] as const)("resolves the runtime cursor: $scenario", ({ cursorMode, lane, importedSeq, consumedSeq, afterSeq }) => {
-    expect(resolveHostedMailboxRuntimeFetchLaneCursors({
-      consumedSeqByLane: consumedSeq === null ? [] : [{ lane, consumedSeq }],
-      cursorMode,
-      lanes: [{ lane, importedSeq }],
-    })).toEqual([{ lane, afterSeq }]);
-  });
-
-  it("fetches only live rows after the requested lane cursor", async () => {
-    const expiredInlineSeq1 = buildHostedMailboxItemRow({
-      expiresAt: new Date("2026-04-25T00:00:00.000Z"),
-      id: "mailbox_expired_inline_1",
-      lane: "conversation",
-      laneSeq: 1n,
-      payloadInlineCiphertext: "cipher_expired_1",
-    });
-    const expiredSidecarSeq2 = buildHostedMailboxItemRow({
-      expiresAt: new Date("2026-04-25T00:00:00.000Z"),
-      id: "mailbox_expired_sidecar_2",
-      lane: "conversation",
-      laneSeq: 2n,
-      payloadInlineCiphertext: null,
-      payloadRef: "hosted-mailbox-payload:mailbox_expired_sidecar_2",
-    });
-    const agedInlineSeq3 = buildHostedMailboxItemRow({
-      createdAt: new Date(FIXED_NOW.getTime() - HOSTED_MAILBOX_TEST_RETENTION_MS - 1),
-      expiresAt: null,
-      id: "mailbox_aged_inline_3",
-      lane: "conversation",
-      laneSeq: 3n,
-      payloadInlineCiphertext: "cipher_aged_3",
-    });
-    const liveSeq4 = buildHostedMailboxItemRow({
-      expiresAt: new Date("2026-04-27T00:00:00.000Z"),
-      id: "mailbox_live_4",
-      lane: "conversation",
-      laneSeq: 4n,
-      payloadInlineCiphertext: "cipher_live_4",
-    });
-    const hostedMailboxItem = createHostedMailboxItemDelegate({
-      findMany: vi.fn<HostedMailboxFindMany>(async () =>
-        [
-          expiredInlineSeq1,
-          expiredSidecarSeq2,
-          agedInlineSeq3,
-          liveSeq4,
-        ].filter((row) =>
-          row.createdAt.getTime() > FIXED_NOW.getTime() - HOSTED_MAILBOX_TEST_RETENTION_MS
-          && (row.expiresAt === null || row.expiresAt > FIXED_NOW)
-        )
-      ),
-    });
-    const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const prisma = createHostedMailboxClient({
-      hostedMailboxItem,
-      hostedMailboxPayload,
-    });
-
-    const result = await fetchHostedMailboxItemsAfterLaneCursors({
-      lanes: [
-        {
-          afterSeq: 0,
-          lane: "conversation",
-        },
-      ],
-      limitPerLane: 10,
-      now: FIXED_NOW,
-      prisma,
-      userId: "member_mailbox_1",
-    });
-
-    expect(hostedMailboxItem.findMany).toHaveBeenCalledWith({
-      orderBy: {
-        laneSeq: "asc",
-      },
-      take: 10,
-      where: expectLiveHostedMailboxWhere({
-        lane: "conversation",
-        laneSeq: {
-          gt: 0n,
-        },
-        userId: "member_mailbox_1",
-      }),
-    });
-    expect(result.items.map((item) => ({
-      expiresAt: item.expiresAt,
-      id: item.id,
-      laneSeq: item.laneSeq,
-      payloadInlineCiphertext: item.payloadInlineCiphertext,
-      payloadRef: item.payloadRef,
-    }))).toEqual([
-      {
-        expiresAt: "2026-04-27T00:00:00.000Z",
-        id: "mailbox_live_4",
-        laneSeq: "4",
-        payloadInlineCiphertext: "cipher_live_4",
-        payloadRef: null,
-      },
-    ]);
-    expect(hostedMailboxPayload.findFirst).not.toHaveBeenCalled();
-    expect(hostedMailboxPayload.findMany).not.toHaveBeenCalled();
-    expect(hostedMailboxPayload.findUnique).not.toHaveBeenCalled();
-  });
-
+describe("mailbox progress and payload reads", () => {
   it("reads max lane sequence from live mailbox rows", async () => {
     const liveSeq2 = buildHostedMailboxItemRow({
       expiresAt: new Date("2026-04-27T00:00:00.000Z"),
@@ -1832,37 +1573,6 @@ describe("fetchHostedMailboxItemsAfterLaneCursors", () => {
       expect(branch).toContain('"startsWith":');
       expect(branch).toContain('"not":');
     }
-  });
-
-  it("checks whether a member has any mailbox item for a given kind", async () => {
-    const hostedMailboxItem = createHostedMailboxItemDelegate({
-      findFirst: vi.fn<HostedMailboxItemFindFirst>(async () => buildHostedMailboxItemRow({
-        id: "mailbox_activation_1",
-        kind: "member.activated",
-        lane: "system",
-      })),
-    });
-    const hostedMailboxPayload = createHostedMailboxPayloadDelegate();
-    const prisma = createHostedMailboxClient({
-      hostedMailboxItem,
-      hostedMailboxPayload,
-    });
-
-    await expect(hasHostedMailboxItemByKind({
-      kind: "member.activated",
-      prisma,
-      userId: "member_mailbox_1",
-    })).resolves.toBe(true);
-
-    expect(hostedMailboxItem.findFirst).toHaveBeenCalledWith({
-      select: {
-        id: true,
-      },
-      where: {
-        kind: "member.activated",
-        userId: "member_mailbox_1",
-      },
-    });
   });
 
   it("reads activation mailbox facts for a maximum member set in one narrow query", async () => {
@@ -2659,7 +2369,7 @@ function createHostedMailboxClient(input: {
     ...(input.transaction ? { $transaction: input.transaction } : {}),
     hostedMailboxItem: input.hostedMailboxItem,
     hostedMailboxPayload: input.hostedMailboxPayload,
-  }) as Parameters<typeof fetchHostedMailboxItemsAfterLaneCursors>[0]["prisma"];
+  }) as HostedMailboxStoreClient;
 }
 
 function installAadCheckingHostedSecureBoxTestCodec(): void {

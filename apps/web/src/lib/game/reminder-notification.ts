@@ -6,7 +6,7 @@ import { getPrisma } from "../prisma";
 import { sha256Hex } from "../primitives";
 import { isGameEnabled } from "./access";
 import { openGameTexts } from "./crypto";
-import { deliverGamePush, readGamePushRoutes } from "./push-delivery";
+import { deliverGamePush, gamePostReceiptKeys, readGamePushRoutes } from "./push-delivery";
 import { collectReminderGames, REMINDER_GAME_LIMIT, reminderSeatsAt, gameReminderWindow, reminderOpenDay } from "./reminders";
 import { effectiveTermWords, eligibleFromDay, liveEntry, parseTermWords, termsForDay } from "./rules";
 import { toRuleState } from "./row";
@@ -35,15 +35,25 @@ async function readOpenGames(slots: readonly ReminderSlot[], now: Date) {
     const open = await collectReminderGames(after => db.gamePlayer.findMany({
       where: reminderSeatsAt(memberId, minutes, profile.reminderMinutes, after), orderBy: { gameId: "asc" }, take: REMINDER_GAME_LIMIT,
       include: { entries: { select: entrySelect, take: ENTRIES_PER_SEAT + 1 }, game: { include: { players: true, invitees: true } } },
-    }), async seats => seats.flatMap(seat => {
-      if (seat.entries.length > ENTRIES_PER_SEAT) return [];
-      try {
-        const state = toRuleState(seat.game, seat.entries);
-        const player = state.players.find(player => player.memberId === memberId);
-        const day = player ? reminderOpenDay(state, player, new Date(now.getTime() + Number(seat.game.devClockOffsetMs)), seat.reminderEveryDay) : null;
-        return day === null || !player ? [] : [{ row: seat.game, state, player, day }];
-      } catch { return []; }
-    }));
+    }), async seats => {
+      const candidates = seats.flatMap(seat => {
+        if (seat.entries.length > ENTRIES_PER_SEAT) return [];
+        try {
+          const state = toRuleState(seat.game, seat.entries);
+          const player = state.players.find(player => player.memberId === memberId);
+          const day = player ? reminderOpenDay(state, player, new Date(now.getTime() + Number(seat.game.devClockOffsetMs)), seat.reminderEveryDay) : null;
+          return day === null || !player ? [] : [{ row: seat.game, state, player, day }];
+        } catch { return []; }
+      });
+      if (!candidates.length) return [];
+      // Filter each page before the subject limit and again on the final delivery projection.
+      const keys = candidates.flatMap(({ row, player }) => Object.values(gamePostReceiptKeys(row.id, player, now).keys));
+      const receipts = await db.gameEvent.findMany({ where: { commandKey: { in: keys }, OR: [
+        { payload: { path: ["outcome"], equals: "sent" } }, { payload: { path: ["outcome"], equals: "claimed" } },
+      ] }, select: { gameId: true } });
+      const covered = new Set(receipts.map(receipt => receipt.gameId));
+      return candidates.filter(({ row }) => !covered.has(row.id));
+    });
     return open.length ? [{ memberId, minutes, window, open }] : [];
   }));
   return members.flat();

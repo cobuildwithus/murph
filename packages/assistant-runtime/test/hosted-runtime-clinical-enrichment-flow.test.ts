@@ -8,7 +8,7 @@ import type { ClinicalDocumentExtractionOutput } from "@murphai/clinical-records
 import { initializeVault } from "@murphai/core";
 import { listCanonicalEntities, listMetricPoints } from "@murphai/query";
 import { minimizeClinicalDocumentImages } from "@murphai/vault-usecases/clinical-records";
-import { applyClinicalEnrichmentProposals, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "@murphai/vault-usecases/clinical-enrichment";
+import { deferClinicalEnrichment, applyClinicalEnrichmentProposals, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "@murphai/vault-usecases/clinical-enrichment";
 import { describe, expect, it, vi } from "vitest";
 
 import { countClinicalEnrichmentDocumentPages, prepareClinicalEnrichmentDocument } from "../src/hosted-runtime/clinical-enrichment-document.ts";
@@ -69,6 +69,23 @@ function runtime(): HostedSystemMailboxRuntime {
 }
 
 describe("clinical enrichment import-to-query flow", () => {
+  it("schedules a fresh cache wait after an extraction retry expires", async () => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-retry-deadline-");
+    try {
+      const { vaultRoot } = workspace;
+      await initializeVault({ vaultRoot, timezone: "UTC", createdAt: OCCURRED_AT });
+      const { jobId } = await importClinicalEnrichmentSource(vaultRoot);
+      await deferClinicalEnrichment({ vaultRoot, jobId, reason: "Synthetic extraction retry", nextAttemptAt: OCCURRED_AT });
+      const selection = { vaultRoot, runtime: runtime(), runtimeEnv: {}, allowedRouteActions: ["apply-clinical-enrichment"] as const };
+      const before = Date.now();
+      const result = await prepareHostedSystemMailboxItemForCheckpoint(selection);
+      expect(result?.status).toBe("preempted");
+      const [item] = (await readHostedSystemMailboxState(vaultRoot)).pending;
+      expect(Date.parse(item!.nextAttemptAt!)).toBeGreaterThanOrEqual(before + 60_000);
+      expect(await prepareHostedSystemMailboxItemForCheckpoint(selection)).toBeNull();
+    } finally { await workspace.cleanup(); }
+  });
+
   it.each([false, true])("waits for source publication during image repair (previous repair: %s)", async (previousRepair) => {
     const workspace = await createHostedRuntimeWorkspace("clinical-enrichment-repair-");
     const { vaultRoot } = workspace;

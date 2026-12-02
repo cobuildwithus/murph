@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +31,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -388,18 +388,12 @@ function createBrowserVaultReplicaRef(input: {
   };
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const body = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, body, timestamp);
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
 }
 
@@ -416,13 +410,6 @@ function buildActivationWake(userId: string) {
   });
 }
 
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
-}
 
 function requireScenario(): HostedLocalFullStackScenario {
   if (!scenario) {

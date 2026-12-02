@@ -6,17 +6,8 @@ export function normalizePhoneNumber(value: string | null | undefined): string |
   }
 
   const compact = normalized.replace(/[\s().-]+/gu, "");
-  const prefixed = compact.startsWith("00") ? `+${compact.slice(2)}` : compact;
-
-  if (/^\+[1-9]\d{6,14}$/u.test(prefixed)) {
-    return prefixed;
-  }
-
-  if (/^[1-9]\d{6,14}$/u.test(prefixed)) {
-    return `+${prefixed}`;
-  }
-
-  return null;
+  const digits = compact.replace(/^(?:00|\+)/u, "");
+  return /^[1-9]\d{6,14}$/u.test(digits) ? `+${digits}` : null;
 }
 
 export function normalizePhoneNumberForCountry(
@@ -29,61 +20,30 @@ export function normalizePhoneNumberForCountry(
     return null;
   }
 
-  if (normalized.startsWith("+") || normalized.startsWith("00")) {
-    const explicitNumber = normalizePhoneNumber(normalized);
-
-    if (!explicitNumber) {
-      return null;
-    }
-
-    if (
-      normalizeCountryDialCode(countryDialCode) === "+1"
-      && explicitNumber.startsWith("+1")
-    ) {
-      return /^\+1\d{10}$/u.test(explicitNumber) ? explicitNumber : null;
-    }
-
-    return explicitNumber;
-  }
-
-  const normalizedDialCode = normalizeCountryDialCode(countryDialCode);
-
-  if (!normalizedDialCode) {
+  const dialCode = normalizeCountryDialCode(countryDialCode);
+  if (!dialCode) {
     return normalizePhoneNumber(normalized);
   }
 
+  if (normalized.startsWith("+") || normalized.startsWith("00")) {
+    return validateCountryPhoneLength(normalizePhoneNumber(normalized), dialCode);
+  }
+
   const digits = normalized.replace(/[^\d]+/gu, "");
+  const internationalNumber = normalizePhoneNumber(`+${digits}`);
+  if (internationalNumber?.startsWith(dialCode)) {
+    return validateCountryPhoneLength(internationalNumber, dialCode);
+  }
 
-  if (!digits) {
+  const nationalDigits = dialCode === "+1" ? digits : digits.replace(/^0+/u, "");
+  return validateCountryPhoneLength(normalizePhoneNumber(`${dialCode}${nationalDigits}`), dialCode);
+}
+
+function validateCountryPhoneLength(number: string | null, dialCode: string): string | null {
+  if (dialCode === "+1" && number?.startsWith("+1") && number.length !== 12) {
     return null;
   }
-
-  const explicitCountryNumber = normalizePhoneNumber(`+${digits}`);
-
-  if (explicitCountryNumber && explicitCountryNumber.startsWith(normalizedDialCode)) {
-    if (normalizedDialCode === "+1") {
-      return /^\+1\d{10}$/u.test(explicitCountryNumber) ? explicitCountryNumber : null;
-    }
-
-    return explicitCountryNumber;
-  }
-
-  if (normalizedDialCode === "+1") {
-    if (digits.length === 11 && digits.startsWith("1")) {
-      return normalizePhoneNumber(`+${digits}`);
-    }
-
-    return digits.length === 10 ? normalizePhoneNumber(`${normalizedDialCode}${digits}`) : null;
-  }
-
-  const nationalDigits =
-    digits.replace(/^0+/u, "");
-
-  if (!nationalDigits) {
-    return null;
-  }
-
-  return normalizePhoneNumber(`${normalizedDialCode}${nationalDigits}`);
+  return number;
 }
 
 export function maskPhoneNumber(value: string | null | undefined): string {

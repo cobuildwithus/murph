@@ -91,7 +91,7 @@ const blockedLockfileVersionRanges = [
   {
     name: "ws",
     minimumInclusive: "8.0.0",
-    maximumExclusive: "8.20.1",
+    maximumExclusive: "8.23.0",
     reason: "Dependabot security patch floor",
   },
 ];

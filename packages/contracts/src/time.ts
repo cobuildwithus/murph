@@ -54,23 +54,11 @@ export function isStrictIsoDate(value: string): boolean {
 }
 
 export function isStrictIsoDateTime(value: string): boolean {
-  const parsed = parseIsoDateTime(value);
-
-  if (!parsed) {
-    return false;
-  }
-
-  return hasMatchingOffsetDateTime(parsed);
+  return parseIsoDateTime(value, ISO_DATE_TIME_PATTERN) !== null;
 }
 
 export function isWritableIsoDateTime(value: string): boolean {
-  const parsed = parseWritableIsoDateTime(value);
-
-  if (!parsed) {
-    return false;
-  }
-
-  return hasMatchingOffsetDateTime(parsed);
+  return parseIsoDateTime(value, WRITABLE_ISO_DATE_TIME_PATTERN) !== null;
 }
 
 export function isWritableIsoTimestamp(value: string): boolean {
@@ -550,23 +538,9 @@ function resolveFloatingDateTimePartsInTimeZone(
   }
 }
 
-function parseIsoDateTime(
-  value: string,
-): {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-  millisecond: number;
-  offsetMinutes: number;
-} | null {
-  const match = ISO_DATE_TIME_PATTERN.exec(value);
-
-  if (!match) {
-    return null;
-  }
+function parseIsoDateTime(value: string, pattern: RegExp): { milliseconds: number; fractional: string } | null {
+  const match = pattern.exec(value);
+  if (!match) return null;
 
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -575,149 +549,30 @@ function parseIsoDateTime(
   const minute = Number(match[5]);
   const second = Number(match[6]);
   const fractional = match[8] ?? "";
-  const timezone = match[9];
-  const offsetSign = match[10] === "-" ? -1 : 1;
-  const offsetHours = match[11] ? Number(match[11]) : 0;
-  const offsetMinutesPart = match[12] ? Number(match[12]) : 0;
-
-  if (
-    !Number.isInteger(year) ||
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
-    hour < 0 ||
-    hour > 23 ||
-    minute < 0 ||
-    minute > 59 ||
-    second < 0 ||
-    second > 59 ||
-    offsetHours < 0 ||
-    offsetHours > 23 ||
-    offsetMinutesPart < 0 ||
-    offsetMinutesPart > 59
-  ) {
-    return null;
-  }
-
-  const millisecond = Number(fractional.padEnd(3, "0"));
-  const offsetMinutes =
-    timezone === "Z"
-      ? 0
-      : offsetSign * (offsetHours * 60 + offsetMinutesPart);
-
-  return {
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    millisecond,
-    offsetMinutes,
-  };
-}
-
-function parseWritableIsoDateTime(value: string): {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-  fractional: string;
-  millisecond: number;
-  offsetMinutes: number;
-} | null {
-  const match = WRITABLE_ISO_DATE_TIME_PATTERN.exec(value);
-
-  if (!match) {
-    return null;
-  }
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  const fractional = match[8] ?? "";
-  const timezone = match[9];
-  const offsetSign = match[10] === "-" ? -1 : 1;
-  const offsetHours = match[11] ? Number(match[11]) : 0;
-  const offsetMinutesPart = match[12] ? Number(match[12]) : 0;
-
-  if (
-    !Number.isInteger(year) ||
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
-    hour < 0 ||
-    hour > 23 ||
-    minute < 0 ||
-    minute > 59 ||
-    second < 0 ||
-    second > 59 ||
-    offsetHours < 0 ||
-    offsetHours > 23 ||
-    offsetMinutesPart < 0 ||
-    offsetMinutesPart > 59
-  ) {
-    return null;
-  }
+  const offsetHours = Number(match[11] ?? 0);
+  const offsetMinutes = Number(match[12] ?? 0);
+  if (offsetHours > 23 || offsetMinutes > 59) return null;
 
   const millisecond = Number(fractional.slice(0, 3).padEnd(3, "0"));
-  const offsetMinutes =
-    timezone === "Z"
-      ? 0
-      : offsetSign * (offsetHours * 60 + offsetMinutesPart);
+  const localMs = utcMillisecondsFromParts(year, month - 1, day, hour, minute, second, millisecond);
+  const local = new Date(localMs);
+  if (
+    local.getUTCFullYear() !== year || local.getUTCMonth() + 1 !== month || local.getUTCDate() !== day
+    || local.getUTCHours() !== hour || local.getUTCMinutes() !== minute || local.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
 
-  return {
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    fractional,
-    millisecond,
-    offsetMinutes,
-  };
+  const sign = match[10] === "-" ? -1 : 1;
+  return { milliseconds: localMs - sign * (offsetHours * 60 + offsetMinutes) * 60_000, fractional };
 }
 
 function compareWritableIsoDateTimesAscending(left: string, right: string): number | null {
-  const leftParsed = parseWritableIsoDateTime(left);
-  const rightParsed = parseWritableIsoDateTime(right);
-  if (
-    !leftParsed
-    || !rightParsed
-    || !hasMatchingOffsetDateTime(leftParsed)
-    || !hasMatchingOffsetDateTime(rightParsed)
-  ) {
-    return null;
-  }
-
-  const leftMilliseconds = utcMillisecondsFromParts(
-    leftParsed.year,
-    leftParsed.month - 1,
-    leftParsed.day,
-    leftParsed.hour,
-    leftParsed.minute,
-    leftParsed.second,
-    leftParsed.millisecond,
-  ) - leftParsed.offsetMinutes * 60_000;
-  const rightMilliseconds = utcMillisecondsFromParts(
-    rightParsed.year,
-    rightParsed.month - 1,
-    rightParsed.day,
-    rightParsed.hour,
-    rightParsed.minute,
-    rightParsed.second,
-    rightParsed.millisecond,
-  ) - rightParsed.offsetMinutes * 60_000;
-  if (leftMilliseconds !== rightMilliseconds) {
-    return leftMilliseconds < rightMilliseconds ? -1 : 1;
+  const leftParsed = parseIsoDateTime(left, WRITABLE_ISO_DATE_TIME_PATTERN);
+  const rightParsed = parseIsoDateTime(right, WRITABLE_ISO_DATE_TIME_PATTERN);
+  if (!leftParsed || !rightParsed) return null;
+  if (leftParsed.milliseconds !== rightParsed.milliseconds) {
+    return leftParsed.milliseconds < rightParsed.milliseconds ? -1 : 1;
   }
 
   const fractionalLength = Math.max(leftParsed.fractional.length, rightParsed.fractional.length);
@@ -727,46 +582,6 @@ function compareWritableIsoDateTimesAscending(left: string, right: string): numb
     return 0;
   }
   return leftFractional < rightFractional ? -1 : 1;
-}
-
-function hasMatchingOffsetDateTime(parsed: {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-  millisecond: number;
-  offsetMinutes: number;
-}): boolean {
-  const utcMilliseconds =
-    utcMillisecondsFromParts(
-      parsed.year,
-      parsed.month - 1,
-      parsed.day,
-      parsed.hour,
-      parsed.minute,
-      parsed.second,
-      parsed.millisecond,
-    ) -
-    parsed.offsetMinutes * 60_000;
-  const date = new Date(utcMilliseconds);
-
-  if (Number.isNaN(date.valueOf())) {
-    return false;
-  }
-
-  const offsetDate = new Date(date.getTime() + parsed.offsetMinutes * 60_000);
-
-  return (
-    offsetDate.getUTCFullYear() === parsed.year &&
-    offsetDate.getUTCMonth() + 1 === parsed.month &&
-    offsetDate.getUTCDate() === parsed.day &&
-    offsetDate.getUTCHours() === parsed.hour &&
-    offsetDate.getUTCMinutes() === parsed.minute &&
-    offsetDate.getUTCSeconds() === parsed.second &&
-    offsetDate.getUTCMilliseconds() === parsed.millisecond
-  );
 }
 
 function hasMatchingUtcDate(year: number, month: number, day: number): boolean {

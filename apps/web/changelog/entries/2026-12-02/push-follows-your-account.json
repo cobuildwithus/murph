@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-02",
+  "order": 200,
+  "item": {
+    "id": "push-follows-your-account",
+    "kind": "improvement",
+    "priority": 3,
+    "title": "Notifications follow your account when you switch",
+    "summary": "When you switch Murph accounts on an iPhone, registering that phone for the new account stops Murph from sending it new game and Apple Health reminders for the previous account.",
+    "details": "Turning off alerts on the phone you switched still lets you keep alerts enabled on another iPhone.",
+    "relevanceTags": ["notifications", "privacy", "account"],
+    "sourcePullRequests": [5573]
+  }
+}

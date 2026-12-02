@@ -15,7 +15,6 @@ import {
   type AssistantProviderProgressEvent,
   createAssistantProviderToolProgressEvent,
   mergeAssistantProviderActivityLabels,
-  summarizeAssistantProviderActivityLabels,
 } from '../src/assistant/provider-progress.ts'
 import {
   isAssistantProviderConnectionLostError,
@@ -448,7 +447,7 @@ describe('assistant Codex seam helpers', () => {
     })
 
     expect(merged).toEqual(['Existing Label', 'Search Web', 'Read File'])
-    expect(summarizeAssistantProviderActivityLabels([], 0)).toEqual([])
+    expect(mergeAssistantProviderActivityLabels({ labels: ['Lookup'], maxLabels: 0 })).toEqual([])
   })
 
   it('reads Codex resume state and serializes assistant conversations', () => {

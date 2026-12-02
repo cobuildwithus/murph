@@ -32,10 +32,6 @@ export async function visitGameMissedCheckInPages(input: {
   }
 }
 
-export function canScheduleMissedDayCheckIn(input: { boundRoomId: string | null; gameStatus: string; schedule: { days: readonly number[] } | { count: number } }): boolean {
-  return input.boundRoomId !== null && input.gameStatus === "live" && "days" in input.schedule;
-}
-
 export function firstDatesOfMissRuns(days: readonly MissedCheckInDay[]): Array<{ firstMissedDate: string; missedDates: string[] }> {
   const runs: Array<{ firstMissedDate: string; missedDates: string[] }> = [];
   let current: { firstMissedDate: string; missedDates: string[] } | null = null;

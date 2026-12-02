@@ -55,7 +55,6 @@ const turnPlanMocks = vi.hoisted(() => ({
   resolveAssistantCliAccessContext: vi.fn(),
   resolveAssistantConversationPolicy: vi.fn(),
   resolveAssistantFirstContactStateDocIds: vi.fn(),
-  resolveAssistantOperatorAuthority: vi.fn(),
 }))
 
 vi.mock('../src/assistant/store.js', async () => {
@@ -121,17 +120,6 @@ vi.mock('../src/assistant/diagnostics.js', async () => {
 vi.mock('../src/assistant-cli-access.js', () => ({
   resolveAssistantCliAccessContext: turnPlanMocks.resolveAssistantCliAccessContext,
 }))
-
-vi.mock('../src/assistant/operator-authority.js', async () => {
-  const actual = await vi.importActual<
-    typeof import('../src/assistant/operator-authority.ts')
-  >('../src/assistant/operator-authority.ts')
-
-  return {
-    ...actual,
-    resolveAssistantOperatorAuthority: turnPlanMocks.resolveAssistantOperatorAuthority,
-  }
-})
 
 vi.mock('../src/assistant/conversation-policy.js', async () => {
   const actual = await vi.importActual<
@@ -769,7 +757,6 @@ describe('assistant turn shared plan', () => {
       },
       operatorAuthority: 'direct-operator',
     })
-    turnPlanMocks.resolveAssistantOperatorAuthority.mockReturnValue('direct-operator')
 
     const plan = await resolveAssistantTurnSharedPlan(
       {
@@ -840,9 +827,6 @@ describe('assistant turn shared plan', () => {
       'onboarding/first-contact/doc-1',
     ])
     turnPlanMocks.isAssistantOnboardingOpen.mockResolvedValue(true)
-    turnPlanMocks.resolveAssistantOperatorAuthority.mockReturnValue(
-      'direct-operator',
-    )
 
     const resolved = {
       created: false,
@@ -910,7 +894,6 @@ describe('assistant turn shared plan', () => {
     })
     turnPlanMocks.resolveAssistantFirstContactStateDocIds.mockReturnValue([])
     turnPlanMocks.isAssistantOnboardingOpen.mockResolvedValue(true)
-    turnPlanMocks.resolveAssistantOperatorAuthority.mockReturnValue('direct-operator')
 
     const plan = await resolveAssistantTurnSharedPlan(
       {
@@ -982,7 +965,6 @@ describe('assistant turn shared plan', () => {
       'onboarding/first-contact/doc-1',
     ])
     turnPlanMocks.isAssistantOnboardingOpen.mockResolvedValue(false)
-    turnPlanMocks.resolveAssistantOperatorAuthority.mockReturnValue('direct-operator')
 
     const plan = await resolveAssistantTurnSharedPlan(
       {

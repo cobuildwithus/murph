@@ -3833,217 +3833,57 @@ test("Junction completeConnection rejects a callback user_id that differs from t
   );
 });
 
-test("Junction completeConnection rejects failed Link callbacks", async () => {
+test("Junction completeConnection emits fixed Link failure classifications", async () => {
   const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        state: "failed",
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) =>
-      error instanceof DeviceSyncError
-      && error.code === "JUNCTION_LINK_FAILED"
-      && error.message.includes("state=failed"),
-  );
-});
-
-test("Junction completeConnection preserves the sanitized Link failure reason", async () => {
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        error: "provider_connection_error",
-        error_type: "provider_credential_error",
-        error_description: "User denied access",
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(error.message.includes("error=provider_connection_error"));
-      assert.ok(error.message.includes("error_type=provider_credential_error"));
-      assert.ok(error.message.includes("error_description=User denied access"));
-      return true;
+  const cases: Array<{ query: Record<string, string>; message: string }> = [
+    {
+      query: { state: "failed" },
+      message: "Junction Link callback reported a failed link state.",
     },
-  );
-});
-
-test("Junction completeConnection drops JSON-array Link failure descriptions", async () => {
-  // A provider-controlled error_description carrying a structured dump must
-  // fail closed out of the reason instead of surfacing its entries.
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        error: "provider_connection_error",
-        error_description: '["junction-user-1"]',
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(error.message.includes("error=provider_connection_error"));
-      assert.ok(!error.message.includes("junction-user-1"));
-      assert.ok(!error.message.includes("error_description="));
-      return true;
+    {
+      query: { success: "synthetic-value", state: "pending" },
+      message: "Junction Link callback did not report a successful link outcome.",
     },
-  );
-});
-
-test("Junction completeConnection drops bracketed comma-list Link failure descriptions", async () => {
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        error: "provider_connection_error",
-        error_description: "[junction-user-1, Jane Doe]",
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(error.message.includes("error=provider_connection_error"));
-      assert.ok(!error.message.includes("junction-user-1"));
-      assert.ok(!error.message.includes("Jane"));
-      assert.ok(!error.message.includes("Doe"));
-      assert.ok(!error.message.includes("error_description="));
-      return true;
+    {
+      query: { error: "access_denied", error_description: "synthetic private detail" },
+      message: "Junction Link authorization was denied.",
     },
-  );
-});
-
-test("Junction completeConnection masks secret-bearing Link failure reason values", async () => {
-  // sanitizeHostedRuntimeDiagnosticText masks the secret span so the rest of
-  // the provider's explanation stays available for debugging.
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        error: "provider_connection_error",
-        error_description: "User denied access access_token=secret-value-1",
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(error.message.includes("error=provider_connection_error"));
-      assert.ok(!error.message.includes("secret-value-1"));
-      assert.ok(error.message.includes("error_description=User denied access"));
-      assert.ok(!error.message.includes("access_token"));
-      return true;
+    {
+      query: { error: "synthetic-error", error_type: "provider_credential_error" },
+      message: "Junction Link reported a provider credential failure.",
     },
-  );
-});
-
-test("Junction completeConnection masks colon-form token Link failure reasons", async () => {
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        error: "provider_connection_error",
-        error_description: "refresh token: abcdefghijklmnopqrst expired",
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(error.message.includes("error=provider_connection_error"));
-      assert.ok(error.message.includes("error_description=refresh token: <redacted-token> expired"));
-      assert.ok(!error.message.includes("abcdefghijklmnopqrst"));
-      return true;
+    {
+      query: {
+        error: "synthetic-error",
+        error_type: "synthetic-private-type",
+        error_description: "synthetic private detail",
+        state: "synthetic-private-state",
+        status: "synthetic-private-status",
+        success: "synthetic-private-value",
+      },
+      message: "Junction Link callback reported a failed link outcome.",
     },
-  );
-});
-
-test("Junction completeConnection rejects non-truthy success callbacks with the outcome suffix", async () => {
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        success: "false",
-        state: "pending",
-      }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(error.message.includes("did not report a successful link outcome"));
-      assert.ok(error.message.includes("(state=pending, success=false)"));
-      return true;
+    {
+      query: { error_description: "synthetic description without a code" },
+      message: "Junction Link callback reported a failed link outcome.",
     },
-  );
-});
+  ];
 
-test("Junction completeConnection masks token-shaped Link callback values in failure reasons", async () => {
-  // JWT-shaped and long opaque token values are masked in place, so the
-  // failure reason keeps its shape without leaking either value.
-  const jwtDescription = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLXBhcnQ";
-  const opaqueState = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8";
-  const provider = createJunctionProvider(async () => createJsonResponse({ providers: [] }));
-
-  await assert.rejects(
-    requireJunctionConnectionHandler(provider).completeConnection({
-      callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
-      state: "state-1",
-      query: new URLSearchParams({
-        murph_state: "state-1",
-        error_description: jwtDescription,
-        state: opaqueState,
+  for (const { query, message } of cases) {
+    await assert.rejects(
+      requireJunctionConnectionHandler(provider).completeConnection({
+        callbackUrl: "https://sync.example.test/device-sync/connect/junction/callback",
+        state: "synthetic-link-state",
+        query: new URLSearchParams(query),
+        now: "2026-04-03T00:00:00.000Z",
+        grantedScopes: [],
       }),
-      now: "2026-04-03T00:00:00.000Z",
-      grantedScopes: [],
-    }),
-    (error) => {
-      assert.ok(error instanceof DeviceSyncError);
-      assert.equal(error.code, "JUNCTION_LINK_FAILED");
-      assert.ok(!error.message.includes(jwtDescription));
-      assert.ok(!error.message.includes(opaqueState));
-      assert.ok(error.message.includes("error_description=[redacted.jwt]"));
-      assert.ok(error.message.includes("state=<redacted-token>"));
-      return true;
-    },
-  );
+      (error) => {
+        assert.ok(error instanceof DeviceSyncError);
+        assert.equal(error.code, "JUNCTION_LINK_FAILED");
+        assert.equal(error.message, message);
+        return true;
+      },
+    );
+  }
 });

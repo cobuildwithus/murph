@@ -45,7 +45,7 @@ test("stale launch-document versions do not stop historically authorized device 
     );
     assert.match(
       source,
-      /requireHostedCompanionMemberIdFromRequest/u,
+      /requireHostedCompanionMember(?:Id|Auth)FromRequest/u,
       `${relativePath} must admit members through the companion member-access owner`,
     );
   }

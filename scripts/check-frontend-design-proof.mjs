@@ -13,6 +13,8 @@ import {
 const FRONTEND_ASSET_PATTERN = /\.(?:avif|gif|ico|jpe?g|png|svg|webp)$/iu;
 const NEXT_ROUTE_MODULE_PATTERN =
   /^apps\/web\/app\/(?:.*\/)?(?:layout|page)\.tsx$/u;
+const QUOTE_CHARACTERS = new Set(['"', "'", "`"]);
+const STATIC_LITERAL_IDENTIFIERS = new Set(["false", "null", "true"]);
 const STATIC_METADATA_START_PATTERN =
   /^export const metadata(?:\s*:\s*Metadata)?\s*=\s*(?=\{)/gmu;
 const TYPE_ONLY_IMPORT_PATTERN = /^import\s+type\b[^\n;]*;[ \t]*(?:\n|$)/gmu;
@@ -131,6 +133,46 @@ function readNumberToken(source, cursor) {
   return { end: cursor + match[0].length, value: match[0] };
 }
 
+function parseStaticMetadataCollection(source, start, keys, depth) {
+  const isObject = source[start] === "{";
+  const closing = isObject ? "}" : "]";
+  let index = skipTrivia(source, start + 1);
+
+  while (index >= 0 && index < source.length) {
+    if (source[index] === closing) {
+      return index + 1;
+    }
+    if (isObject) {
+      const key = QUOTE_CHARACTERS.has(source[index])
+        ? readQuotedToken(source, index)
+        : readIdentifierToken(source, index) ?? readNumberToken(source, index);
+      if (!key || key.escaped) {
+        return null;
+      }
+      keys.add(key.value);
+      const colon = skipTrivia(source, key.end);
+      if (source[colon] !== ":") {
+        return null;
+      }
+      index = colon + 1;
+    }
+
+    const valueEnd = parseStaticMetadataValue(source, index, keys, depth + 1);
+    if (valueEnd === null) {
+      return null;
+    }
+    index = skipTrivia(source, valueEnd);
+    if (source[index] === closing) {
+      return index + 1;
+    }
+    if (source[index] !== ",") {
+      return null;
+    }
+    index = skipTrivia(source, index + 1);
+  }
+  return null;
+}
+
 function parseStaticMetadataValue(source, cursor, keys, depth = 0) {
   if (depth > 64) {
     return null;
@@ -141,16 +183,8 @@ function parseStaticMetadataValue(source, cursor, keys, depth = 0) {
   }
 
   const character = source[index];
-  if (character === '"' || character === "'" || character === "`") {
+  if (QUOTE_CHARACTERS.has(character)) {
     return readQuotedToken(source, index)?.end ?? null;
-  }
-  if (character === "+" || character === "-") {
-    const numberStart = skipTrivia(source, index + 1);
-    if (numberStart < 0) {
-      return null;
-    }
-    const number = readNumberToken(source, numberStart);
-    return number?.end ?? null;
   }
   if (character === "(") {
     const valueEnd = parseStaticMetadataValue(source, index + 1, keys, depth + 1);
@@ -160,90 +194,19 @@ function parseStaticMetadataValue(source, cursor, keys, depth = 0) {
     index = skipTrivia(source, valueEnd);
     return source[index] === ")" ? index + 1 : null;
   }
-  if (character === "[") {
-    index = skipTrivia(source, index + 1);
-    if (source[index] === "]") {
-      return index + 1;
-    }
-    while (index >= 0 && index < source.length) {
-      const valueEnd = parseStaticMetadataValue(source, index, keys, depth + 1);
-      if (valueEnd === null) {
-        return null;
-      }
-      index = skipTrivia(source, valueEnd);
-      if (source[index] === "]") {
-        return index + 1;
-      }
-      if (source[index] !== ",") {
-        return null;
-      }
-      index = skipTrivia(source, index + 1);
-      if (source[index] === "]") {
-        return index + 1;
-      }
-    }
-    return null;
-  }
-  if (character === "{") {
-    index = skipTrivia(source, index + 1);
-    if (source[index] === "}") {
-      return index + 1;
-    }
-    while (index >= 0 && index < source.length) {
-      let key;
-      if (
-        source[index] === '"' ||
-        source[index] === "'" ||
-        source[index] === "`"
-      ) {
-        const quoted = readQuotedToken(source, index);
-        if (!quoted || quoted.escaped) {
-          return null;
-        }
-        key = quoted.value;
-        index = quoted.end;
-      } else {
-        const identifier = readIdentifierToken(source, index);
-        const number = identifier ? null : readNumberToken(source, index);
-        const token = identifier ?? number;
-        if (!token) {
-          return null;
-        }
-        key = token.value;
-        index = token.end;
-      }
-      keys.add(key);
-      index = skipTrivia(source, index);
-      if (source[index] !== ":") {
-        return null;
-      }
-      const valueEnd = parseStaticMetadataValue(source, index + 1, keys, depth + 1);
-      if (valueEnd === null) {
-        return null;
-      }
-      index = skipTrivia(source, valueEnd);
-      if (source[index] === "}") {
-        return index + 1;
-      }
-      if (source[index] !== ",") {
-        return null;
-      }
-      index = skipTrivia(source, index + 1);
-      if (source[index] === "}") {
-        return index + 1;
-      }
-    }
-    return null;
+  if (character === "[" || character === "{") {
+    return parseStaticMetadataCollection(source, index, keys, depth);
   }
 
   const identifier = readIdentifierToken(source, index);
-  if (
-    identifier &&
-    (identifier.value === "false" ||
-      identifier.value === "null" ||
-      identifier.value === "true")
-  ) {
-    return identifier.end;
+  if (identifier) {
+    return STATIC_LITERAL_IDENTIFIERS.has(identifier.value) ? identifier.end : null;
+  }
+  if (character === "+" || character === "-") {
+    index = skipTrivia(source, index + 1);
+    if (index < 0) {
+      return null;
+    }
   }
   const number = readNumberToken(source, index);
   return number?.end ?? null;

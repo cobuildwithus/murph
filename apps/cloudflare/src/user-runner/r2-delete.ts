@@ -23,23 +23,6 @@ export async function deleteR2ObjectRequired(
   return { deletedCount: existing ? 1 : 0 };
 }
 
-export async function deleteR2ObjectIfSupported(
-  bucket: R2BucketLike,
-  key: string,
-): Promise<{ deleted: boolean; deletedCount: number }> {
-  if (!bucket.delete) {
-    return { deleted: false, deletedCount: 0 };
-  }
-
-  const existingObject = await bucket.get(key);
-  if (!existingObject) {
-    return { deleted: false, deletedCount: 0 };
-  }
-
-  await bucket.delete(key);
-  return { deleted: true, deletedCount: 1 };
-}
-
 export async function deleteR2ObjectsWithPrefix(
   bucket: R2BucketLike,
   prefix: string,

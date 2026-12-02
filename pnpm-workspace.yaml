@@ -26,6 +26,7 @@ engineStrict: true
 managePackageManagerVersions: true
 minimumReleaseAge: 1440
 overrides:
+  "terser@>=5.0.0 <5.51.3": 5.51.4
   "cross-spawn@>=7.0.0 <7.1.2": 7.1.2
   "effect@>=3.0.0 <3.22.5": 3.22.5
   "ws@>=8.0.0 <8.23.1": 8.23.1

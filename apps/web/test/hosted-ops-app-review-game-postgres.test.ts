@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -369,7 +369,7 @@ describe.skipIf(!enabled)("App Review game seed against PostgreSQL", () => {
     await seedHostedOpsAppReviewGame({ mode: "apply", readPhoto });
     const before = await getPrisma().game.findMany({ where: { players: { some: { memberId: partner } } }, select: { id: true } });
     await getPrisma().companionPushRoute.create({ data: { alertsAllowed: true, environment: "development", installationId: randomUUID(),
-      token: "ab".repeat(32), topic: "ai.withmurph.app.dev", updatedAt: new Date(), userId: partner } });
+      token: randomBytes(32).toString("hex"), topic: "ai.withmurph.app.dev", updatedAt: new Date(), userId: partner } });
 
     expect((await seedHostedOpsAppReviewGame({ mode: "dry-run" })).blockers).toEqual(["partner_reachable_push"]);
     await expect(seedHostedOpsAppReviewGame({ mode: "apply", readPhoto })).rejects.toMatchObject({ code: "APP_REVIEW_GAME_BLOCKED" });

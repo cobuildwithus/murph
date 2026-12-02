@@ -71,12 +71,6 @@ export function parseHostedExecutionRunnerJobInput(
   };
 }
 
-export function isHostedExecutionWorkspaceInvocationJob(
-  job: HostedExecutionRunnerJobInput,
-): job is HostedExecutionWorkspaceInvocationJobInput {
-  return job.kind === HOSTED_EXECUTION_WORKSPACE_INVOCATION_JOB_KIND;
-}
-
 export function readHostedExecutionRunnerJobUserId(
   job: HostedExecutionRunnerJobInput,
 ): string {

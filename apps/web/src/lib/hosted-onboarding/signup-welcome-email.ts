@@ -15,7 +15,6 @@ import {
   claimHostedMemberSignupWelcomeEmailAttempt,
   readHostedMemberCoreState,
   readHostedMemberEmailAuthorization,
-  type HostedMemberCoreState,
 } from "./hosted-member-store";
 import {
   HostedResendPlainTextEmailError,
@@ -25,100 +24,25 @@ import {
 } from "./resend-plain-text-email";
 
 const HOSTED_SIGNUP_WELCOME_EMAIL_SUBJECT = "Welcome to Murph";
-const HOSTED_SIGNUP_WELCOME_EMAIL_RECENT_MEMBER_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1_000;
 
 type HostedSignupWelcomeEmailEnv = Readonly<Record<string, string | undefined>>;
 
-export type HostedSignupWelcomeEmailResult =
-  | {
-      reason:
-        | "already_attempted"
-        | "member_not_active"
-        | "member_not_found"
-        | "member_too_old"
-        | "no_welcome_email_recipient"
-        | "not_configured";
-      status: "skipped";
-    }
-  | {
-      providerMessageId: string | null;
-      status: "sent";
-    };
-
-export const HostedSignupWelcomeEmailError = HostedResendPlainTextEmailError;
-export type HostedSignupWelcomeEmailError = HostedResendPlainTextEmailError;
-
-export async function sendHostedSignupWelcomeEmailForRecentMember(input: {
+type WelcomeEmailInput = {
   env?: HostedSignupWelcomeEmailEnv;
   fetchImpl?: typeof fetch;
-  maxAccountAgeMs?: number;
   memberId: string;
-  now?: Date;
-  prisma?: Parameters<typeof readHostedMemberCoreState>[0]["prisma"];
-}): Promise<HostedSignupWelcomeEmailResult> {
+  prisma?: Parameters<typeof readHostedMemberEmailAuthorization>[0]["prisma"];
+};
+
+async function sendHostedSignupWelcomeEmailForMember(input: WelcomeEmailInput): Promise<void> {
   const prisma = input.prisma ?? getPrisma();
   const member = await readHostedMemberCoreState({
     memberId: input.memberId,
     prisma,
   });
 
-  if (!member) {
-    return {
-      reason: "member_not_found",
-      status: "skipped",
-    };
-  }
-
-  if (
-    !isHostedSignupWelcomeEmailRecentMember({
-      maxAccountAgeMs: input.maxAccountAgeMs
-        ?? HOSTED_SIGNUP_WELCOME_EMAIL_RECENT_MEMBER_MAX_AGE_MS,
-      memberCreatedAt: member.createdAt,
-      now: input.now ?? new Date(),
-    })
-  ) {
-    return {
-      reason: "member_too_old",
-      status: "skipped",
-    };
-  }
-
-  return sendHostedSignupWelcomeEmailForMember({
-    env: input.env,
-    fetchImpl: input.fetchImpl,
-    member,
-    memberId: input.memberId,
-    now: input.now,
-    prisma,
-  });
-}
-
-export async function sendHostedSignupWelcomeEmailForMember(input: {
-  env?: HostedSignupWelcomeEmailEnv;
-  fetchImpl?: typeof fetch;
-  member?: HostedMemberCoreState;
-  memberId: string;
-  now?: Date;
-  prisma?: Parameters<typeof readHostedMemberEmailAuthorization>[0]["prisma"];
-}): Promise<HostedSignupWelcomeEmailResult> {
-  const prisma = input.prisma ?? getPrisma();
-  const member = input.member ?? await readHostedMemberCoreState({
-    memberId: input.memberId,
-    prisma,
-  });
-
-  if (!member) {
-    return {
-      reason: "member_not_found",
-      status: "skipped",
-    };
-  }
-
-  if (member.billingStatus !== HostedBillingStatus.active || member.suspendedAt) {
-    return {
-      reason: "member_not_active",
-      status: "skipped",
-    };
+  if (!member || member.billingStatus !== HostedBillingStatus.active || member.suspendedAt) {
+    return;
   }
 
   const emailAuthorization = await readHostedMemberEmailAuthorization({
@@ -128,19 +52,13 @@ export async function sendHostedSignupWelcomeEmailForMember(input: {
   const recipient = readHostedSignupWelcomeEmailRecipient(emailAuthorization);
 
   if (!recipient) {
-    return {
-      reason: "no_welcome_email_recipient",
-      status: "skipped",
-    };
+    return;
   }
 
   const config = readHostedSignupWelcomeEmailConfig(input.env ?? process.env);
 
   if (!config) {
-    return {
-      reason: "not_configured",
-      status: "skipped",
-    };
+    return;
   }
 
   const routing = await readHostedMemberRoutingState({
@@ -154,63 +72,34 @@ export async function sendHostedSignupWelcomeEmailForMember(input: {
   });
 
   const claimed = await claimHostedMemberSignupWelcomeEmailAttempt({
-    attemptedAt: input.now ?? new Date(),
+    attemptedAt: new Date(),
     memberId: input.memberId,
     prisma,
   });
 
   if (!claimed) {
-    return {
-      reason: "already_attempted",
-      status: "skipped",
-    };
+    return;
   }
 
-  return sendHostedSignupWelcomeEmailWithConfig({
-    config,
+  await sendHostedResendPlainTextEmail({
+    config: config.resend,
     fetchImpl: input.fetchImpl,
-    memberId: input.memberId,
-    murphStartLine,
-    recipientEmail: recipient.address,
+    idempotencyKey: buildHostedSignupWelcomeEmailIdempotencyKey(input.memberId),
+    subject: HOSTED_SIGNUP_WELCOME_EMAIL_SUBJECT,
+    text: buildHostedSignupWelcomeEmailText({
+      founderName: config.founderName,
+      murphStartLine,
+    }),
+    to: [recipient.address],
   });
 }
 
-export async function sendHostedSignupWelcomeEmail(input: {
-  env?: HostedSignupWelcomeEmailEnv;
-  fetchImpl?: typeof fetch;
-  memberId: string;
-  murphStartLine?: string | null;
-  recipientEmail: string;
-}): Promise<HostedSignupWelcomeEmailResult> {
-  const config = readHostedSignupWelcomeEmailConfig(input.env ?? process.env);
-
-  if (!config) {
-    return {
-      reason: "not_configured",
-      status: "skipped",
-    };
-  }
-
-  return sendHostedSignupWelcomeEmailWithConfig({
-    config,
-    fetchImpl: input.fetchImpl,
-    memberId: input.memberId,
-    murphStartLine: input.murphStartLine,
-    recipientEmail: input.recipientEmail,
-  });
-}
-
-export async function sendHostedSignupWelcomeEmailForMemberBestEffort(input: {
-  env?: HostedSignupWelcomeEmailEnv;
-  fetchImpl?: typeof fetch;
-  memberId: string;
-  prisma?: Parameters<typeof readHostedMemberEmailAuthorization>[0]["prisma"];
-}): Promise<void> {
+export async function sendHostedSignupWelcomeEmailForMemberBestEffort(input: WelcomeEmailInput): Promise<void> {
   try {
     await sendHostedSignupWelcomeEmailForMember(input);
   } catch (error) {
     console.warn("Hosted signup welcome email send failed.", {
-      ...(error instanceof HostedSignupWelcomeEmailError
+      ...(error instanceof HostedResendPlainTextEmailError
         ? {
             errorCode: error.code,
             providerStatus: error.providerStatus,
@@ -220,31 +109,6 @@ export async function sendHostedSignupWelcomeEmailForMemberBestEffort(input: {
           }),
     });
   }
-}
-
-async function sendHostedSignupWelcomeEmailWithConfig(input: {
-  config: HostedSignupWelcomeEmailConfig;
-  fetchImpl?: typeof fetch;
-  memberId: string;
-  murphStartLine?: string | null;
-  recipientEmail: string;
-}): Promise<HostedSignupWelcomeEmailResult> {
-  const result = await sendHostedResendPlainTextEmail({
-    config: input.config.resend,
-    fetchImpl: input.fetchImpl,
-    idempotencyKey: buildHostedSignupWelcomeEmailIdempotencyKey(input.memberId),
-    subject: HOSTED_SIGNUP_WELCOME_EMAIL_SUBJECT,
-    text: buildHostedSignupWelcomeEmailText({
-      founderName: input.config.founderName,
-      murphStartLine: input.murphStartLine,
-    }),
-    to: [input.recipientEmail],
-  });
-
-  return {
-    providerMessageId: result.providerMessageId,
-    status: "sent",
-  };
 }
 
 type HostedSignupWelcomeEmailConfig = {
@@ -291,14 +155,6 @@ function readHostedSignupWelcomeEmailConfig(
     founderName,
     resend,
   };
-}
-
-function isHostedSignupWelcomeEmailRecentMember(input: {
-  maxAccountAgeMs: number;
-  memberCreatedAt: Date;
-  now: Date;
-}): boolean {
-  return input.now.getTime() - input.memberCreatedAt.getTime() < input.maxAccountAgeMs;
 }
 
 function buildHostedSignupWelcomeEmailText(input: {

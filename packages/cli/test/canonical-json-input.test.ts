@@ -18,7 +18,6 @@ const configSchema = JSON.parse(readRepoFile("packages/cli/config.schema.json"))
     };
   };
 };
-const commandManifestSource = readRepoFile("packages/cli/src/vault-cli-command-manifest.ts");
 const captureSource = readRepoFile("packages/cli/src/commands/capture.ts");
 const encounterSource = readRepoFile("packages/cli/src/commands/encounter.ts");
 const mealSource = readRepoFile("packages/cli/src/commands/meal.ts");
@@ -207,26 +206,6 @@ describe("canonical CLI JSON input split", () => {
     );
     expect(upsertCommands.sort()).toEqual(["knowledge upsert", "memory upsert"]);
 
-    const legacyRawHealthRoots = [
-      "allergy",
-      "blood-test",
-      "condition",
-      "family",
-      "genetics",
-      "goal",
-      "event",
-      "food",
-      "provider",
-      "recipe",
-      "supplement",
-    ];
-
-    for (const root of legacyRawHealthRoots) {
-      expect(generatedTypes, `${root} generated upsert`).not.toContain(`'${root} upsert'`);
-      expect(commandManifestSource, `${root} manifest upsert`).not.toContain(
-        `path: ['${root}', 'upsert']`,
-      );
-    }
   });
 
   it("does not expose the removed intake raw leaf command in generated metadata", () => {
@@ -236,19 +215,4 @@ describe("canonical CLI JSON input split", () => {
     ).not.toContain("raw");
   });
 
-  it("keeps command discovery aligned with newly discoverable JSON escape hatches", () => {
-    for (const pathLiteral of [
-      "path: ['capture', 'import-json']",
-      "path: ['capture', 'payload-schema']",
-      "path: ['encounter', 'scaffold']",
-      "path: ['encounter', 'import-json']",
-      "path: ['measurement', 'import-json']",
-      "path: ['scheduled-log', 'import-json']",
-      "path: ['workout', 'import-json']",
-      "path: ['workout', 'payload-schema']",
-      "path: ['workout', 'format', 'import-json']",
-    ]) {
-      expect(commandManifestSource).toContain(pathLiteral);
-    }
-  });
 });

@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   extractBankEntityRegistryLinks,
   type FoodUpsertPayload,
@@ -42,7 +43,6 @@ import type {
   DeleteFoodInput,
   DeleteFoodResult,
   FoodLink,
-  FoodLinkType,
   FoodRecord,
   FoodStatus,
   ReadFoodInput,
@@ -97,74 +97,22 @@ function buildBody(record: FoodRecord): string {
   );
 }
 
-function normalizeFoodLinkType(value: string): FoodLinkType | null {
-  return value === "related_regimen" ? value : null;
-}
+const foodLinks = createRegistryLinks(["related_regimen"]);
 
-function compareFoodLinks(left: FoodLink, right: FoodLink): number {
-  return left.targetId.localeCompare(right.targetId);
-}
-
-function buildFoodLinksFromFields(input: {
-  attachedRegimenIds?: string[];
-}): FoodLink[] {
-  return (input.attachedRegimenIds ?? []).map((targetId) => ({
-    type: "related_regimen",
-    targetId,
-  }) satisfies FoodLink);
-}
-
-function normalizeFoodLinks(rawLinks: readonly FoodLink[]): FoodLink[] {
-  const sortedLinks = [...rawLinks].sort(compareFoodLinks);
-  const links: FoodLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
-
-function parseFoodLinks(attributes: FrontmatterObject): FoodLink[] {
-  return normalizeFoodLinks(
-    extractBankEntityRegistryLinks("food", attributes).flatMap((link) => {
-      const type = normalizeFoodLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies FoodLink] : [];
-    }),
-  );
-}
-
-function foodRelationsFromLinks(
-  links: readonly FoodLink[],
-): Pick<FoodRecord, "attachedRegimenIds" | "links"> {
-  const attachedRegimenIds = links.map((link) => link.targetId);
-
-  return {
-    attachedRegimenIds: attachedRegimenIds.length > 0 ? attachedRegimenIds : undefined,
-    links: [...links],
-  };
+function parseFoodLinks(attributes: FrontmatterObject) {
+  return foodLinks.read(extractBankEntityRegistryLinks("food", attributes));
 }
 
 function canonicalizeFoodRelations(input: {
   links?: readonly FoodLink[];
   attachedRegimenIds?: string[];
 }): Pick<FoodRecord, "attachedRegimenIds" | "links"> {
-  const links = normalizeFoodLinks(
-    input.links !== undefined
-      ? [...input.links]
-      : buildFoodLinksFromFields({
-          attachedRegimenIds: input.attachedRegimenIds,
-        }),
-  );
-
-  return foodRelationsFromLinks(links);
+  const source = input.links === undefined ? linksFromIds("related_regimen", input.attachedRegimenIds) : input.links;
+  const links = foodLinks.sortedUnique(source);
+  return {
+    attachedRegimenIds: linkTargetIds(links),
+    links,
+  };
 }
 
 function parseFoodRecord(

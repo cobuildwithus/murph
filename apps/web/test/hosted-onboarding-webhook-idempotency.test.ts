@@ -36,7 +36,6 @@ const mocks = vi.hoisted(() => ({
   countHostedMemberHomeLinqBindingsByRecipientPhone: vi.fn(),
   appendHostedMailboxEnvelopeTx: vi.fn(),
   readHostedMailboxItemByDedupeKey: vi.fn(),
-  readHostedMailboxItemOwnerById: vi.fn(),
   readHostedMemberHomeLinqRoute: vi.fn(),
   readHostedMemberRoutingRecord: vi.fn(),
   readHostedMemberRoutingState: vi.fn(),
@@ -146,7 +145,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", () => ({
       tx: input.tx,
     }),
   readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-  readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
 }));
 
 vi.mock("@/src/lib/hosted-groups/group-join-confirmation", () => ({
@@ -396,10 +394,6 @@ describe("hosted onboarding Linq webhook hard-cut flows", () => {
       item: {
         id: "mailbox_evt_123",
       },
-    });
-    mocks.readHostedMailboxItemOwnerById.mockResolvedValue({
-      id: "mailbox_evt_123",
-      userId: "member_123",
     });
     mocks.sendHostedLinqChatMessage.mockResolvedValue({
       chatId: "chat_123",

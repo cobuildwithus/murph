@@ -1,8 +1,3 @@
-import { respondToGameCommand } from "@/src/lib/game/http/command-route";
-import { withJsonError } from "@/src/lib/hosted-onboarding/http";
-import { resolveDecodedRouteParam } from "@/src/lib/http";
+import { gameCommandRoute } from "@/src/lib/game/http/command-route";
 
-export const POST = withJsonError(async (request: Request, context: { params: Promise<{ id: string }> }) => {
-  const gameId = await resolveDecodedRouteParam(context.params, "id");
-  return respondToGameCommand(request, () => ({ type: "dismissInvite", gameId }), { body: false });
-});
+export const POST = gameCommandRoute("id", gameId => ({ type: "dismissInvite", gameId }), { body: false });

@@ -118,42 +118,6 @@ function testRecordFromEventEntity<TKind extends "blood_test" | "test">(
   };
 }
 
-export function toBloodTestRecord(
-  value: unknown,
-  relativePath: string,
-): BloodTestQueryRecord | null {
-  const data = asObject(value);
-  if (!data) {
-    return null;
-  }
-
-  return bloodTestRecordFromEventEntity({
-    entityId: firstString(data, ["id"]) ?? "",
-    primaryLookupId: firstString(data, ["id"]) ?? "",
-    lookupIds: [firstString(data, ["id"]) ?? ""].filter(Boolean),
-    family: "event",
-    recordClass: "ledger",
-    kind: firstString(data, ["kind"]) ?? "",
-    status: firstString(data, ["resultStatus", "status"]),
-    occurredAt: firstString(data, ["occurredAt"]),
-    date: firstString(data, ["dayKey"]),
-    path: relativePath,
-    title: firstString(data, ["title"]),
-    body: firstString(data, ["note", "summary"]),
-    attributes: data,
-    frontmatter: null,
-    links: [],
-    relatedIds: Array.isArray(data.relatedIds)
-      ? data.relatedIds.filter((entry): entry is string => typeof entry === "string")
-      : [],
-    stream: null,
-    experimentSlug: null,
-    tags: Array.isArray(data.tags)
-      ? data.tags.filter((entry): entry is string => typeof entry === "string")
-      : [],
-  });
-}
-
 function matchesTestOptions(
   record: TestQueryRecord<"blood_test" | "test">,
   options: BloodTestListOptions,

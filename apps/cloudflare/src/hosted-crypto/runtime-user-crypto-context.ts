@@ -74,17 +74,6 @@ export class HostedUserCryptoRepairNeededError extends Error {
   }
 }
 
-export function isHostedUserCryptoContextExpired(
-  context: Pick<HostedUserCryptoContext, "cacheMaxAgeMs" | "fetchedAtMs">,
-  nowMs = Date.now(),
-): boolean {
-  if (!Number.isFinite(context.fetchedAtMs) || context.cacheMaxAgeMs <= 0) {
-    return true;
-  }
-
-  return nowMs - context.fetchedAtMs >= context.cacheMaxAgeMs;
-}
-
 export function clearHostedRuntimeCryptoContextEnvelopeCacheForTests(): void {
   hostedRuntimeCryptoContextEnvelopeCache.clear();
   hostedRuntimeCryptoContextEnvelopeCacheTotalBytes = 0;

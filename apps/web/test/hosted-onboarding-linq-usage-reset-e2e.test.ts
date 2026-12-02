@@ -89,10 +89,6 @@ const mocks = vi.hoisted(() => {
     lookupHostedMemberRoutingByPendingLinqParticipantContact: vi.fn(),
     projectHostedMemberRoutingState: vi.fn(),
     readHostedMailboxItemByDedupeKey: vi.fn(async () => null),
-    readHostedMailboxItemOwnerById: vi.fn(async (input: { mailboxItemId: string }) => ({
-      id: input.mailboxItemId,
-      userId: "member_usage_reset",
-    })),
     readHostedMemberHomeLinqRoute: vi.fn(),
     readHostedMemberRoutingRecord: vi.fn(),
     readHostedMemberRoutingState: vi.fn(),
@@ -204,7 +200,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", async () => {
         tx: input.tx,
       }),
     readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-    readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
   };
 });
 

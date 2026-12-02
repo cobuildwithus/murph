@@ -4,7 +4,7 @@ const m = vi.hoisted(() => ({ after: vi.fn(), routes: vi.fn(), route: vi.fn(), g
 vi.mock("next/server", () => ({ after: m.after }));
 vi.mock("@/src/lib/apple-push/send", async original => ({ ...await original<typeof import("@/src/lib/apple-push/send")>(), prepareApplePushProviderToken: async () => ({ issuedAt: Date.now(), value: "test-provider-token" }), sendApplePush: m.send }));
 vi.mock("@/src/lib/companion/push-route", async original => ({ ...await original<typeof import("@/src/lib/companion/push-route")>(), forgetCompanionPushRoute: m.forget }));
-vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ companionPushRoute: { findFirst: m.route }, game: { findUnique: m.game }, gameBlock: { findFirst: m.block },
+vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ companionPushRoute: { findMany: m.route }, game: { findUnique: m.game }, gameBlock: { findFirst: m.block },
   gameProfile: { findMany: m.profiles }, gameContactLabel: { findMany: m.labels } }) }));
 vi.mock("@/src/lib/game/crypto", async original => ({ ...await original<typeof import("@/src/lib/game/crypto")>(), openGameTexts: m.open }));
 import { applePushWireAps } from "./support/apple-push-wire";
@@ -25,7 +25,7 @@ describe("pair invite acceptance push", () => {
     vi.resetAllMocks(); vi.useFakeTimers(); vi.setSystemTime(clock);
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
     m.routes.mockResolvedValue([{ userId: "ava", ...target, gameSessionId: "session-ava" }]);
-    m.route.mockResolvedValue({ userId: "ava" }); m.game.mockResolvedValue(liveGame());
+    m.route.mockResolvedValue([{ userId: "ava" }]); m.game.mockResolvedValue(liveGame());
     m.block.mockResolvedValue(null); m.send.mockResolvedValue("sent");
     m.profiles.mockResolvedValue([{ memberId: "leo", firstNameEncrypted: "Leo" }]); m.labels.mockResolvedValue([]);
     m.open.mockImplementation(async (entries: { value: string | null }[]) => entries.map(entry => entry.value));
@@ -85,8 +85,9 @@ describe("pair invite acceptance push", () => {
     expect(m.routes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ where: {
       userId: { in: ["ava"] }, alertsAllowed: true, gameSessionId: { not: null }, member: { suspendedAt: null },
     } }));
-    expect(m.route.mock.calls[0][0].where).toMatchObject({ ...target, alertsAllowed: true, gameSessionId: "session-ava", member: { suspendedAt: null, authRecords: { some: { id: "session-ava" } } } });
-    expect(m.route.mock.calls[0][0].where).not.toHaveProperty("gameReminders");
+    expect(m.route.mock.calls[0][0].where).toMatchObject(target);
+    expect(m.route.mock.calls[0][0].where.OR[1]).toMatchObject({ alertsAllowed: true, gameSessionId: "session-ava", member: { suspendedAt: null, authRecords: { some: { id: "session-ava" } } } });
+    expect(m.route.mock.calls[0][0].where.OR[1]).not.toHaveProperty("gameReminders");
   });
 
   it("prepares nothing for a group", async () => {
@@ -108,7 +109,7 @@ describe("pair invite acceptance push", () => {
     if (reason === "left") m.game.mockResolvedValue({ ...liveGame(), players: [{ memberId: "ava", leftAt: clock }] });
     if (reason === "removed") m.game.mockResolvedValue({ ...liveGame(), players: [{ memberId: "leo", leftAt: null }] });
     if (reason === "blocked") m.block.mockResolvedValue({ blockerMemberId: "ava" });
-    if (reason === "route") m.route.mockResolvedValue(null);
+    if (reason === "route") m.route.mockResolvedValue([]);
     if (reason === "expired") vi.setSystemTime(notification!.request.expiresAt);
     if (reason === "read-failed") m.game.mockRejectedValue(new Error("unavailable"));
     await expect(deliverGameAcceptNotification(notification!)).resolves.toBeUndefined();
@@ -129,6 +130,6 @@ describe("pair invite acceptance push", () => {
     m.after.mockImplementation(() => { throw new Error("no request context"); });
     m.send.mockResolvedValue("unregistered");
     expect(() => sendGameAcceptNotificationAfterResponse(notification)).not.toThrow();
-    await vi.waitFor(() => expect(m.forget).toHaveBeenCalledExactlyOnceWith("ava", target.token));
+    await vi.waitFor(() => expect(m.forget).toHaveBeenCalledExactlyOnceWith("ava", target));
   });
 });

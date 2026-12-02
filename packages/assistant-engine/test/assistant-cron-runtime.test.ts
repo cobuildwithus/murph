@@ -84,7 +84,6 @@ const cronMocks = vi.hoisted(() => ({
   canSkipManagedJournalConnectedContext: vi.fn(),
   applyAssistantSelfDeliveryTargetDefaults: vi.fn(),
   automationsByVault: new Map<string, MockAutomationRecord[]>(),
-  buildExperimentFinalResultsSeeds: vi.fn(),
   executeScheduledLogOccurrence: vi.fn(),
   getAssistantChannelAdapter: vi.fn(),
   listCanonicalScheduledLogs: vi.fn(),
@@ -95,7 +94,6 @@ const cronMocks = vi.hoisted(() => ({
   nextAutomationId: 1,
   patchAutomation: vi.fn(),
   pauseAutomationForUnavailableRoute: vi.fn(),
-  persistDueExperimentOutcomes: vi.fn(),
   prepareExperimentLifecycleAutomations: vi.fn(),
   readAutomationByRelativePath: vi.fn(),
   resolveAssistantBindingDelivery: vi.fn(),
@@ -140,8 +138,6 @@ vi.mock('@murphai/core', async (importOriginal) => ({
 }))
 
 vi.mock('../src/assistant/experiment-support-automations.ts', () => ({
-  buildExperimentFinalResultsSeeds: cronMocks.buildExperimentFinalResultsSeeds,
-  persistDueExperimentOutcomes: cronMocks.persistDueExperimentOutcomes,
   prepareExperimentLifecycleAutomations:
     cronMocks.prepareExperimentLifecycleAutomations,
   runExperimentLifecycleDeliveryAuthorityPrecondition:
@@ -355,10 +351,6 @@ beforeEach(() => {
       record.updatedAt = (input.now ?? new Date()).toISOString()
       return { archived: true, record }
     })
-  cronMocks.buildExperimentFinalResultsSeeds.mockReset().mockResolvedValue([])
-  cronMocks.persistDueExperimentOutcomes
-    .mockReset()
-    .mockResolvedValue({ processedCount: 0 })
   cronMocks.prepareExperimentLifecycleAutomations
     .mockReset()
     .mockResolvedValue({ processedCount: 0, seeds: [] })

@@ -1471,27 +1471,6 @@ function isHostedSignupWelcomeDeliveryIdempotencyKey(
   return isHostedMemberSignupWelcomeDeliveryIdentity(idempotencyKey);
 }
 
-function hostedAssistantDeliveryRecipientKeysOverlap(
-  payload: HostedAssistantDeliveryPayload,
-  keys: ReadonlySet<string>,
-): boolean {
-  return buildHostedAssistantDeliveryRecipientKeys(payload).some((key) => keys.has(key));
-}
-
-function buildHostedAssistantDeliveryRecipientKeys(
-  payload: HostedAssistantDeliveryPayload,
-): string[] {
-  const channel = payload.channel?.trim() || null;
-  if (!channel) {
-    return [];
-  }
-
-  return [
-    ...buildHostedAssistantDeliveryRouteKeys(payload),
-    payload.actorId ? `${channel}:actor:${payload.actorId}` : null,
-  ].filter((key): key is string => key !== null);
-}
-
 function buildHostedAssistantDeliveryRouteKeys(
   payload: HostedAssistantDeliveryPayload,
 ): string[] {

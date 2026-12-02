@@ -65,12 +65,6 @@ export function resolveAssistantConversationLookupKey(
   return resolveAssistantConversationKey(bindingInputFromLocator(input))
 }
 
-export function resolveAssistantConversationLookupKeys(
-  input: AssistantSessionLocator,
-): string[] {
-  return resolveAssistantConversationLookupKeyEntries(input).map((entry) => entry.key)
-}
-
 export function resolveAssistantConversationLookupKeyEntries(
   input: AssistantSessionLocator,
 ): AssistantConversationLookupKeyEntry[] {

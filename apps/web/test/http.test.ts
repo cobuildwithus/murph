@@ -666,7 +666,10 @@ describe("json route helper factory", () => {
       }),
     });
 
-    const response = helpers.jsonError(new httpModule.InvalidJsonBodyError("bad json"));
+    const handler = helpers.withJsonError(async () => {
+      return helpers.jsonOk(httpModule.parseRequestJson("synthetic-private-note"));
+    });
+    const response = await handler();
 
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toEqual({
@@ -676,7 +679,7 @@ describe("json route helper factory", () => {
       },
     });
     expect(warnSpy).toHaveBeenCalledWith("route failed", {
-      errorMessage: "bad json",
+      errorMessage: "Request body is not valid JSON.",
       errorResponseCode: "INVALID_JSON",
       errorType: "InvalidJsonBodyError",
       internalMessage: "route failed unexpectedly",

@@ -60,7 +60,6 @@ import {
   type RunnerContainerColdWaitDirectCause,
 } from "./runner-container-error-codes.ts";
 import {
-  readHostedRunnerContainerIdentity,
   resolveHostedExecutionRunnerContainerName as resolveHostedExecutionRunnerContainerNameFromIdentity,
   type HostedRunnerContainerIdentitySource,
 } from "./hosted-runner-container-identity.js";
@@ -4188,10 +4187,6 @@ RunnerContainer.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
 NextRunnerContainer.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
 DeploySmokeRunnerContainer.outboundByHost = HOSTED_RUNNER_OUTBOUND_BY_HOST;
 
-export async function refreshHostedExecutionContainerBrowserVaultReplica(_input?: unknown): Promise<never> {
-  throw new Error("Hosted runner browser-vault refresh side path has been removed.");
-}
-
 async function raceRunnerContainerOperationAbort<T>(
   operation: Promise<T>,
   signal: AbortSignal,
@@ -4269,32 +4264,6 @@ function isRunnerContainerFatalReadinessError(error: unknown): boolean {
   return error instanceof HostedRunnerContainerArchitectureMismatchError
     || error instanceof HostedRunnerContainerBundleMismatchError
     || error instanceof HostedRunnerContainerPoisonedError;
-}
-
-async function waitForRunnerContainerOperationCompletion(
-  completion: Promise<void> | null,
-  timeoutMs: number,
-): Promise<boolean> {
-  if (!completion) {
-    return true;
-  }
-
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      completion.then(
-        () => true,
-        () => true,
-      ),
-      new Promise<false>((resolve) => {
-        timeoutId = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
-    }
-  }
 }
 
 function throwIfRunnerContainerOperationAborted(signal: AbortSignal): void {
@@ -4797,13 +4766,6 @@ export function resolveHostedExecutionRunnerContainerName(input: {
   userId: string;
 }): string {
   return resolveHostedExecutionRunnerContainerNameFromIdentity(input);
-}
-
-export function resolveHostedExecutionRunnerUserIdFromContainerName(input: {
-  containerName: string;
-  source: RunnerContainerNameSource;
-}): string {
-  return readHostedRunnerContainerIdentity(input)?.userId ?? input.containerName.trim();
 }
 
 function assertRunnerContainerEnsureProcessingUserIds(

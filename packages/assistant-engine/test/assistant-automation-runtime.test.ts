@@ -32,7 +32,6 @@ import {
 import {
   createAssistantInputEventId,
   compareAssistantInputCursors,
-  type AssistantInputAttachmentDescriptor,
   upsertAssistantInputEvent,
 } from '../src/assistant/input-store.ts'
 import {
@@ -163,16 +162,6 @@ vi.mock('../src/assistant/automation/grouping.ts', async (importOriginal) => {
     collectAssistantAutoReplyGroup: groupingMocks.collectAssistantAutoReplyGroup,
   }
 })
-
-async function writeVaultFile(
-  vaultRoot: string,
-  relativePath: string,
-  bytes: Buffer,
-): Promise<void> {
-  const absolutePath = path.join(vaultRoot, relativePath)
-  await mkdir(path.dirname(absolutePath), { recursive: true })
-  await writeFile(absolutePath, bytes)
-}
 
 vi.mock('../src/assistant/automation/scanner.ts', () => ({
   scanAssistantAutomationOnce: runLoopMocks.scanAssistantAutomationOnce,
@@ -573,35 +562,6 @@ function createAutomationState(
   }
 }
 
-function createAutoReplyEntries(
-  channels: readonly string[],
-  cursor: AssistantInputCursor | null = null,
-): AssistantAutomationState['autoReply'] {
-  return [...new Set(channels)].map((channel) => ({
-    channel,
-    eligibleAfter: cursor,
-    enabledAt: '2026-04-08T00:00:00.000Z',
-  }))
-}
-
-function createAssistantInputCursor(input: {
-  createdAt?: string | null
-  inputId: string
-  occurredAt: string
-  sourceKind?: 'inbox-capture' | 'hosted-mailbox'
-  sourcePosition?: string | null
-}): AssistantInputCursor {
-  return {
-    createdAt: input.createdAt ?? null,
-    inputId: input.inputId,
-    occurredAt: input.occurredAt,
-    sourceKind: input.sourceKind ?? 'inbox-capture',
-    ...(input.sourcePosition !== undefined
-      ? { sourcePosition: input.sourcePosition }
-      : {}),
-  }
-}
-
 function readAutoReplyCursor(
   state: Pick<AssistantAutomationState, 'autoReply'>,
   channel: string,
@@ -837,47 +797,6 @@ function createCapturelessAssistantInputCandidate(input: {
       status: 'failed',
     },
   }
-}
-
-async function stageInboxCaptureAssistantInputEvent(input: {
-  attachmentDescriptors?: AssistantInputAttachmentDescriptor[]
-  capture: InboxShowResult['capture'] | ReturnType<typeof createCaptureSummary>
-  vault: string
-}) {
-  return upsertAssistantInputEvent({
-    vault: input.vault,
-    event: {
-      content: {
-        attachmentDescriptors: input.attachmentDescriptors,
-        text: input.capture.text,
-        transcriptText: input.capture.text,
-        userMessageContent: input.capture.text
-          ? [
-              {
-                text: input.capture.text,
-                type: 'text',
-              },
-            ]
-          : null,
-      },
-      conversation: {
-        accountId: input.capture.accountId,
-        actorId: input.capture.actorId,
-        actorIsSelf: input.capture.actorIsSelf,
-        source: input.capture.source,
-        threadId: input.capture.threadId,
-        threadIsDirect: input.capture.threadIsDirect,
-      },
-      occurredAt: input.capture.occurredAt,
-      receivedAt: input.capture.receivedAt,
-      sourceRef: {
-        captureId: input.capture.captureId,
-        kind: 'inbox-capture',
-        source: input.capture.source,
-        version: null,
-      },
-    },
-  })
 }
 
 function createAutoReplyContextForTest(
@@ -1298,42 +1217,6 @@ describe('assistant automation shared helpers', () => {
       typeof import('../src/assistant/automation/auto-reply-retry.ts')
     >('../src/assistant/automation/auto-reply-retry.ts')
 
-    const earlier = {
-      captureId: 'capture-1',
-      createdAt: '2026-04-08T00:00:01.000Z',
-      occurredAt: '2026-04-08T00:00:00.000Z',
-    }
-    const later = {
-      captureId: 'capture-2',
-      createdAt: '2026-04-08T00:00:02.000Z',
-      occurredAt: '2026-04-08T00:00:00.000Z',
-    }
-
-    expect(shared.compareAssistantCaptureOrder(later, earlier)).toBeGreaterThan(0)
-    expect(
-      shared.compareAssistantCaptureOrder(
-        {
-          captureId: 'capture-3',
-          createdAt: '2026-04-08T00:00:03.000Z',
-          occurredAt: '2026-04-07T23:59:59.000Z',
-        },
-        later,
-      ),
-    ).toBeGreaterThan(0)
-    expect(
-      shared.compareAssistantCaptureOrder(
-        {
-          captureId: 'capture-offset-earlier',
-          createdAt: '2026-04-08T00:30:00+01:00',
-          occurredAt: '2026-04-08T00:30:00+01:00',
-        },
-        {
-          captureId: 'capture-utc-later',
-          createdAt: '2026-04-08T00:00:00.000Z',
-          occurredAt: '2026-04-08T00:00:00.000Z',
-        },
-      ),
-    ).toBeLessThan(0)
     expect(
       inputSummary.compareAssistantInputSummaryOrder(
         createAutomationInputSummary({
@@ -1362,10 +1245,6 @@ describe('assistant automation shared helpers', () => {
         }),
       ),
     ).toBeLessThan(0)
-    expect(shared.normalizeEnabledChannels([' telegram ', '', 'telegram', 'linq '])).toEqual([
-      'telegram',
-      'linq',
-    ])
     expect(
       shared.computeAssistantAutomationRetryAt(
         5_000,

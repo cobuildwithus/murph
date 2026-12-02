@@ -30,42 +30,23 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   initializeVault,
-  withHostedCanonicalWritePort,
-  type HostedCanonicalWritePort,
 } from '@murphai/core'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
-  buildCodexAppServerSteerRequest,
-  buildCodexAppServerArgs,
-  compactWarmCodexThread,
-  executeCodexAppServerTurn as executeCodexAppServerTurnUnchecked,
-  preinitializeCodexAppServer,
   readCodexAppServerTurnFailureContext,
-  stopWarmCodexAppServer,
   waitForWarmCodexBackgroundWork,
 } from '../src/assistant-codex.ts'
 import type {
-  CodexAppServerLiveTurn,
   CodexAppServerTurnInput,
 } from '../src/assistant-codex.ts'
 import {
-  GROUP_ACCESS_FRESH_NATIVE_RESPONSE_HANDLING,
   resolveMurphDynamicTools,
 } from '../src/assistant-codex/dynamic-tools.ts'
 import {
-  CODEX_CONTEXT_COMPACTION_PROGRESS_TEXTS,
-  extractAssistantMessageFallback,
-  extractCodexErrorInfo,
   extractCodexErrorMessage,
   extractCodexProgressEventFromNormalized,
-  extractCodexSessionId,
-  extractCodexStatusEventFromStderrLine,
-  extractCodexTraceUpdates,
   extractCodexTraceUpdatesFromNormalized,
-  isCodexConnectionLossText,
   normalizeCodexEvent,
-  normalizeStatusText,
-  type CodexNormalizedEvent,
 } from '../src/assistant-codex-events.ts'
 
 describe('assistant codex event shaping', () => {

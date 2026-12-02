@@ -72,6 +72,33 @@ test("next.config transpiles hosted workspace source packages instead of pinning
   assert.deepEqual(productionNextConfig.transpilePackages, [...WORKSPACE_SOURCE_PACKAGE_NAMES]);
 });
 
+test("image optimization accepts public asset paths and excludes private routes", () => {
+  const { hasLocalMatch }: typeof import("next/dist/shared/lib/match-local-pattern") =
+    require("next/dist/shared/lib/match-local-pattern");
+  const patterns = productionNextConfig.images?.localPatterns;
+  for (const src of [
+    "/doorstep-delivery.jpg",
+    "/meal-snap-2.jpg",
+    "/design-assets/cold-plunge-tub.jpeg",
+    "/brand-logos/connect/oura.png",
+    "/brand-logos/murph-logo-avatar-light.png",
+    "/compare/logos/whoop.png",
+    "/personas/sleeper-avatar.avif",
+    "/logo-mark.svg",
+  ]) {
+    assert.equal(hasLocalMatch(patterns, src), true, src);
+  }
+  for (const src of [
+    "/imessage/card/v1/example.png",
+    "/recap/example/cover/example",
+    "/api/game/v1/media/example",
+    "/g/example/opengraph-image",
+    "/meal-snap-2.jpg?context=example",
+  ]) {
+    assert.equal(hasLocalMatch(patterns, src), false, src);
+  }
+});
+
 test("next.config stays out of hosted web runtime source modules", () => {
   const source = readFileSync(path.join(repoRoot, "apps/web/next.config.ts"), "utf8");
 

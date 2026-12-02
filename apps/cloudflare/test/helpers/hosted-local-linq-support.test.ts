@@ -46,6 +46,13 @@ describe("hosted local Linq webhook redelivery", () => {
     expect(send.mock.calls[0]?.[1]?.body).toBe(JSON.stringify(input.event));
   });
 
+  it("returns the first route failure to a single-attempt scenario", async () => {
+    const firstFailure = staleRoute();
+    const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(firstFailure);
+    expect(await postHostedLocalLinqWebhook({ ...input, retryRoutePreparation: false })).toBe(firstFailure);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("returns a persistent route failure after one redelivery", async () => {
     const finalFailure = staleRoute();
     const send = vi.spyOn(globalThis, "fetch")

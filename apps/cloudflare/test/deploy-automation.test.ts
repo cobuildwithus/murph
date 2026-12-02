@@ -120,71 +120,6 @@ function expectedRequiredHostedCryptoWorkerVars(): Record<string, string> {
   );
 }
 
-function findRunCommandsWithGitHubInputInterpolation(
-  workflow: string,
-): Array<{ body: string; line: number }> {
-  const lines = workflow.split("\n");
-  const findings: Array<{ body: string; line: number }> = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const runMatch = /^(\s*)run:\s*(.*)$/u.exec(line);
-    if (!runMatch) {
-      continue;
-    }
-
-    const runIndent = runMatch[1]?.length ?? 0;
-    const rest = runMatch[2]?.trimEnd() ?? "";
-    let body = rest;
-
-    if (rest === "|" || rest === ">") {
-      const bodyLines: string[] = [];
-      for (let bodyIndex = index + 1; bodyIndex < lines.length; bodyIndex += 1) {
-        const bodyLine = lines[bodyIndex] ?? "";
-        const bodyIndent = bodyLine.match(/^\s*/u)?.[0].length ?? 0;
-        if (bodyLine.trim() !== "" && bodyIndent <= runIndent) {
-          break;
-        }
-        bodyLines.push(bodyLine);
-      }
-      body = bodyLines.join("\n");
-    }
-
-    if (body.includes("${{ inputs.")) {
-      findings.push({
-        body,
-        line: index + 1,
-      });
-    }
-  }
-
-  return findings;
-}
-
-function findMutableActionRefs(workflow: string): Array<{ line: number; ref: string; uses: string }> {
-  const findings: Array<{ line: number; ref: string; uses: string }> = [];
-  const lines = workflow.split("\n");
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    const match = /^\s*-?\s*uses:\s+([^@\s]+)@([^\s#]+)/u.exec(line);
-    if (!match) {
-      continue;
-    }
-
-    const ref = match[2] ?? "";
-    if (!/^[a-f0-9]{40}$/u.test(ref)) {
-      findings.push({
-        line: index + 1,
-        ref,
-        uses: match[1] ?? "",
-      });
-    }
-  }
-
-  return findings;
-}
-
 describe("hosted deploy automation helpers", () => {
   it("exports the exact deploy-only contract inputs", () => {
     expect(HOSTED_DEPLOY_AUTOMATION_OPTIONAL_VAR_NAMES).toEqual([
@@ -277,11 +212,7 @@ describe("hosted deploy automation helpers", () => {
           invocation_logs: boolean;
           persist: boolean;
         };
-        traces: {
-          enabled: boolean;
-          head_sampling_rate: number;
-          persist: boolean;
-        };
+        traces: { enabled: boolean };
       };
       placement: {
         mode: string;
@@ -492,11 +423,7 @@ describe("hosted deploy automation helpers", () => {
         persist: true,
         head_sampling_rate: 1,
       },
-      traces: {
-        enabled: true,
-        persist: true,
-        head_sampling_rate: 1,
-      },
+      traces: { enabled: false },
     });
     expect(config.vars.HOSTED_EXECUTION_RUNNER_COMMIT_TIMEOUT_MS).toBe("45000");
     expect(config.vars.HOSTED_EXECUTION_RUNNER_READY_TIMEOUT_MS).toBe("65000");
@@ -737,6 +664,7 @@ describe("hosted deploy automation helpers", () => {
         new_sqlite_classes: string[];
         tag: string;
       }>;
+      observability: unknown;
       placement: {
         mode: string;
       };
@@ -785,6 +713,7 @@ describe("hosted deploy automation helpers", () => {
         new_sqlite_classes: string[];
         tag: string;
       }>;
+      observability: unknown;
       placement: {
         mode: string;
       };
@@ -846,6 +775,7 @@ describe("hosted deploy automation helpers", () => {
       generatedConfig.analytics_engine_datasets,
     );
     expect(checkedInConfig.migrations).toEqual(generatedConfig.migrations);
+    expect(checkedInConfig.observability).toEqual(generatedConfig.observability);
     expect(checkedInConfig.placement).toEqual(generatedConfig.placement);
     expect(checkedInConfig.r2_buckets).toEqual(generatedConfig.r2_buckets);
     expect(checkedInConfig.queues).toEqual(generatedConfig.queues);

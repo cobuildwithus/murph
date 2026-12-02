@@ -36,23 +36,15 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   HOSTED_RUNTIME_CODEX_APP_SERVER_COMMAND_ENV,
-  HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV,
 } from '@murphai/hosted-execution/env'
 import {
   initializeVault,
   withHostedCanonicalWritePort,
   type HostedCanonicalWritePort,
 } from '@murphai/core'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
-  buildCodexAppServerSteerRequest,
-  buildCodexAppServerArgs,
-  compactWarmCodexThread,
-  executeCodexAppServerTurn as executeCodexAppServerTurnUnchecked,
-  preinitializeCodexAppServer,
-  readCodexAppServerTurnFailureContext,
   stopWarmCodexAppServer,
-  waitForWarmCodexBackgroundWork,
 } from '../src/assistant-codex.ts'
 import type {
   AssistantRuntimeIssueInput,
@@ -73,19 +65,7 @@ import {
   MURPH_READ_GAME_TOOL,
 } from '../src/assistant-codex/dynamic-tools/games.ts'
 import {
-  CODEX_CONTEXT_COMPACTION_PROGRESS_TEXTS,
-  extractAssistantMessageFallback,
-  extractCodexErrorInfo,
-  extractCodexErrorMessage,
-  extractCodexProgressEventFromNormalized,
-  extractCodexSessionId,
-  extractCodexStatusEventFromStderrLine,
-  extractCodexTraceUpdates,
-  extractCodexTraceUpdatesFromNormalized,
-  isCodexConnectionLossText,
   normalizeCodexEvent,
-  normalizeStatusText,
-  type CodexNormalizedEvent,
 } from '../src/assistant-codex-events.ts'
 
 describe('assistant codex runtime', () => {it('rejects alternate current-turn id shapes on reused warm processes', async () => {

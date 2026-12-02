@@ -519,22 +519,6 @@ export function createHostedBrowserVaultReplicaStore(input: {
   };
 }
 
-export function parseHostedBrowserVaultReplicaOrphanCandidate(
-  value: unknown,
-  label = "Hosted browser vault replica orphan candidate",
-): HostedBrowserVaultReplicaOrphanCandidate {
-  const record = requireRecord(value, label);
-  if (record.schema !== HOSTED_BROWSER_VAULT_REPLICA_ORPHAN_CANDIDATE_SCHEMA) {
-    throw new ContractValidationError(`${label} schema is invalid.`);
-  }
-  return {
-    createdAt: requireIsoTimestampString(record.createdAt, `${label} createdAt`),
-    objectKey: requireString(record.objectKey, `${label} objectKey`),
-    schema: HOSTED_BROWSER_VAULT_REPLICA_ORPHAN_CANDIDATE_SCHEMA,
-    userId: requireString(record.userId, `${label} userId`),
-  };
-}
-
 async function assertHostedBrowserVaultReplicaOwnedByUser(
   input: {
     userId?: string | null;

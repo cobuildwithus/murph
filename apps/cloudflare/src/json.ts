@@ -1,12 +1,18 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
-export class InvalidJsonInputError extends RequestInputError {}
+export class InvalidJsonInputError extends RequestInputError {
+  // Preserve the parser classification without retaining body-bearing native errors.
+  override name = "SyntaxError";
+}
 
 export function parseJsonInput(value: string): unknown {
   try {
     return JSON.parse(value);
   } catch (error) {
-    if (error instanceof SyntaxError) throw new InvalidJsonInputError(error.message, { cause: error });
+    if (error instanceof SyntaxError) {
+      // Parser messages can quote the submitted body. Worker errors enter structured logs.
+      throw new InvalidJsonInputError("Request body is not valid JSON.");
+    }
     throw error;
   }
 }

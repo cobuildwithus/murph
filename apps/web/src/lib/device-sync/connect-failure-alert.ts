@@ -1,7 +1,11 @@
 import "server-only";
 
 import { after } from "next/server";
-import { resolveConfiguredDeviceSyncProviderManifest } from "@murphai/device-syncd/config";
+import {
+  resolveConfiguredDeviceSyncProviderManifest,
+  resolveDeviceConnectSourceById,
+} from "@murphai/device-syncd/config";
+import { sha256Hex } from "../primitives";
 import { writeHostedRuntimeLogs } from "../hosted-runtime-log/write";
 import type { HostedDeviceSyncCallbackProofError } from "./browser-callback-proof";
 
@@ -11,10 +15,46 @@ import { sendHostedResendPlainTextEmail } from "../hosted-onboarding/resend-plai
 const HOSTED_DEVICE_CONNECT_FAILURE_ALERT_RECIPIENTS_ENV =
   "HOSTED_PRODUCT_FEEDBACK_DIGEST_EMAILS";
 
-// A member retrying the same broken connect (the common shape of a real
-// outage) should not fan out one email per attempt; one alert per member,
-// provider, and error code per hour keeps the signal without the noise.
-const HOSTED_DEVICE_CONNECT_FAILURE_ALERT_BUCKET_HOURS = 1;
+// Only application-owned callback codes can leave the service in diagnostics.
+const CALLBACK_DIAGNOSTIC_CODES = new Set([
+  "CONNECTION_ALREADY_DISCONNECTED",
+  "CONNECTION_CALLBACK_NOT_SUPPORTED",
+  "CONNECTION_CALLBACK_URL_REQUIRED",
+  "CONNECTION_CREDENTIAL_AMBIGUOUS",
+  "CONNECTION_CREDENTIAL_MISSING",
+  "CONNECTION_CREDENTIAL_POLICY_MISMATCH",
+  "CONNECTION_SEEDED_ACCOUNT_CHANGED",
+  "CONNECTION_SEEDED_ACCOUNT_MISMATCH",
+  "CONNECTION_SETUP_CLEANUP_FAILED",
+  "CONNECTION_SOURCE_ADMISSION_NOT_COMMITTED",
+  "CONNECTION_SOURCE_START_STALE",
+  "DEVICE_SYNC_JOB_PAYLOAD_INVALID",
+  "JUNCTION_API_REQUEST_FAILED",
+  "JUNCTION_LINK_FAILED",
+  "JUNCTION_LINK_USER_MISMATCH",
+  "JUNCTION_LINK_USER_MISSING",
+  "JUNCTION_REQUIRED_SOURCE_NOT_ACTIVE",
+  "JUNCTION_USER_ID_MISSING",
+  "OAUTH_CALLBACK_RECOVERY_REQUIRED",
+  "OAUTH_CALLBACK_REJECTED",
+  "OAUTH_CODE_MISSING",
+  "OAUTH_PROVIDER_MISMATCH",
+  "OAUTH_SETUP_CLEANUP_FAILED",
+  "OAUTH_STATE_INVALID",
+  "OAUTH_STATE_MISSING",
+  "OAUTH_STATE_OWNER_MISMATCH",
+  "OAUTH_STATE_REPLAYED",
+  "PROVIDER_CONFIG_KEY_MISMATCH",
+  "PROVIDER_NOT_REGISTERED",
+  "UNEXPECTED_CALLBACK_ERROR",
+]);
+
+export function deviceCallbackDiagnosticFields(provider: string | null, code: string) {
+  return {
+    provider: resolveConfiguredDeviceSyncProviderManifest(provider ?? "")?.provider ?? "unknown",
+    errorCode: CALLBACK_DIAGNOSTIC_CODES.has(code) ? code : "CALLBACK_FAILED",
+  };
+}
 
 // Replays and unverified browser returns are not connection-failure evidence.
 // Proof rejections have their own bounded runtime diagnostics.
@@ -52,36 +92,29 @@ export async function sendHostedDeviceConnectFailureAlert(input: {
   }
 
   const now = input.now ?? new Date();
-  const hourBucket = now.toISOString().slice(
-    0,
-    13 - (HOSTED_DEVICE_CONNECT_FAILURE_ALERT_BUCKET_HOURS - 1),
-  );
-  const provider = input.provider ?? "unknown";
-  const surface = input.connectSourceId ?? provider;
+  const hourBucket = now.toISOString().slice(0, 13);
+  const { errorCode, provider } = deviceCallbackDiagnosticFields(input.provider, input.errorCode);
+  const source = resolveDeviceConnectSourceById(input.connectSourceId ?? "")?.connectSourceId;
+  const surface = source ?? provider;
+  const failureDigest = sha256Hex(JSON.stringify([
+    input.memberId ?? null, provider, source ?? null, errorCode, hourBucket,
+  ]));
 
   await (input.sendEmail ?? sendHostedResendPlainTextEmail)({
     config: emailConfig.resend,
-    idempotencyKey: [
-      "hosted-device-connect-failure",
-      provider,
-      input.connectSourceId ?? "",
-      input.memberId ?? "",
-      input.errorCode,
-      hourBucket,
-    ].join("/"),
+    idempotencyKey: `hosted-device-connect-failure/${failureDigest}`,
     ...(input.signal ? { signal: input.signal } : {}),
-    subject: `Murph device connection failed — ${surface}: ${input.errorCode}`,
+    subject: `Murph device connection failed — ${surface}: ${errorCode}`,
     text: [
       "A member's device connection failed.",
       "",
       `at: ${now.toISOString()}`,
-      `member: ${input.memberId ?? "unknown"}`,
       `provider: ${provider}`,
-      `connect source: ${input.connectSourceId ?? "unknown"}`,
-      `error code: ${input.errorCode}`,
+      `connect source: ${source ?? "unknown"}`,
+      `error code: ${errorCode}`,
       `http status: ${input.httpStatus ?? "unknown"}`,
       "",
-      "Inspect callback request logs and current device_connection status. A callback failure may leave no stored connection error.",
+      "Inspect callback diagnostics for this provider around the reported time.",
     ].join("\n"),
     to: emailConfig.recipients,
   });
@@ -92,18 +125,11 @@ export async function sendHostedDeviceConnectFailureAlert(input: {
 export async function reportHostedDeviceConnectFailure(
   input: Parameters<typeof sendHostedDeviceConnectFailureAlert>[0],
 ): Promise<void> {
-  // Only the failure's own identifiers are safe to log; keep them as explicit
-  // locals so no raw payload field can reach the log call.
-  const errorCode = input.errorCode;
-  const provider = input.provider ?? "unknown";
-
   try {
     await sendHostedDeviceConnectFailureAlert(input);
   } catch {
-    console.warn("Hosted device connect failure alert email failed.", {
-      errorCode,
-      provider,
-    });
+    const diagnostic = deviceCallbackDiagnosticFields(input.provider, input.errorCode);
+    console.warn("Hosted device connect failure alert email failed.", diagnostic);
   }
 }
 

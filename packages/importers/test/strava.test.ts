@@ -1,19 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  defaultDeviceProviderAdapters,
-  prepareDeviceProviderSnapshotImport,
-  resolveDeviceProviderDescriptor,
-  stravaProviderAdapter,
-} from "../src/index.ts";
+import { prepareDeviceProviderSnapshotImport } from "../src/index.ts";
 
 describe("Strava importer adapter", () => {
-  it("registers Strava through the shared descriptor and adapter seams", () => {
-    expect(resolveDeviceProviderDescriptor("strava")?.provider).toBe("strava");
-    expect(defaultDeviceProviderAdapters.some((adapter) => adapter.provider === "strava")).toBe(true);
-    expect(stravaProviderAdapter.provider).toBe("strava");
-  });
-
   it("normalizes Strava activity snapshots into the canonical device batch shape", async () => {
     const payload = await prepareDeviceProviderSnapshotImport({
       provider: "strava",

@@ -55,7 +55,6 @@ import {
   priceHostedAiUsageForAllowance,
   readHostedAiUsageGate,
   readHostedAiUsageGateSnapshots,
-  reconcileHostedAiUsageAllowancePeriodForMemberTx,
   reconcileHostedAiUsageGateForBillingModeChangeTx,
   resolveHostedAiUsageGate,
   settleHostedAiUsageForAllowanceTx,
@@ -2528,7 +2527,7 @@ function countPeriodMetadataUpdateCalls(tx: { $executeRaw: ReturnType<typeof vi.
   }).length;
 }
 
-describe("reconcileHostedAiUsageAllowancePeriodForMemberTx", () => {
+describe("reconcileHostedAiUsageGateForBillingModeChangeTx", () => {
   const periodStart = new Date(0);
   const periodEnd = new Date("2099-12-31T23:59:59.999Z");
   const now = new Date("2026-07-09T12:00:00.000Z");
@@ -2545,7 +2544,7 @@ describe("reconcileHostedAiUsageAllowancePeriodForMemberTx", () => {
       usageCreditLedgerVersion: 1n,
     });
 
-    await expect(reconcileHostedAiUsageAllowancePeriodForMemberTx({
+    await expect(reconcileHostedAiUsageGateForBillingModeChangeTx({
       memberId: "member_123",
       now,
       tx: tx as never,
@@ -2614,7 +2613,7 @@ describe("reconcileHostedAiUsageAllowancePeriodForMemberTx", () => {
       usageCreditLedgerVersion: 2n,
     });
 
-    await expect(reconcileHostedAiUsageAllowancePeriodForMemberTx({
+    await expect(reconcileHostedAiUsageGateForBillingModeChangeTx({
       memberId: "member_123",
       now,
       tx: tx as never,

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encryptHostedWebNullableString } from "@/src/lib/hosted-web/encryption";
 import {
-  ensureHostedMemberForPhone,
+  ensureHostedMemberForPhoneTx,
 } from "@/src/lib/hosted-onboarding/member-identity-service";
 import { upsertHostedMemberHomeLinqBindingTx } from "@/src/lib/hosted-onboarding/hosted-member-routing-store";
 
@@ -53,7 +53,7 @@ vi.mock("@/src/lib/hosted-crypto/domain-root-store", async (importOriginal) => {
 
 const NOW = new Date("2026-04-07T01:00:00.000Z");
 
-describe("ensureHostedMemberForPhone", () => {
+describe("ensureHostedMemberForPhoneTx", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -109,7 +109,7 @@ describe("ensureHostedMemberForPhone", () => {
 
       return null;
     });
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(existingMember),
       },
@@ -120,7 +120,7 @@ describe("ensureHostedMemberForPhone", () => {
       },
     });
 
-    await ensureHostedMemberForPhone({
+    await ensureHostedMemberForPhoneTx({
       phoneNumber: "+15551234567",
       prisma: prisma as never,
     });
@@ -169,7 +169,7 @@ describe("ensureHostedMemberForPhone", () => {
       id: data.id,
       suspendedAt: null,
     }));
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       hostedMember: {
         create,
         findUnique: vi.fn().mockResolvedValue(null),
@@ -181,7 +181,7 @@ describe("ensureHostedMemberForPhone", () => {
       },
     });
 
-    await ensureHostedMemberForPhone({
+    await ensureHostedMemberForPhoneTx({
       phoneNumber: "+15551234567",
       prisma: prisma as never,
     });
@@ -244,7 +244,7 @@ describe("ensureHostedMemberForPhone", () => {
       suspendedAt: null,
     }));
     const identityCreateMany = vi.fn().mockResolvedValue({ count: 0 });
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       hostedMember: {
         create,
         findUnique: vi.fn()
@@ -259,7 +259,7 @@ describe("ensureHostedMemberForPhone", () => {
       },
     });
 
-    await ensureHostedMemberForPhone({
+    await ensureHostedMemberForPhoneTx({
       phoneNumber: "+15551234567",
       prisma: prisma as never,
     });
@@ -287,7 +287,7 @@ describe("ensureHostedMemberForPhone", () => {
       signupPhoneNumber: "+15550001111",
     });
     const identityUpsert = vi.fn().mockResolvedValue(currentIdentity);
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       hostedMember: {
         findUnique: vi.fn().mockResolvedValue(suspendedMember),
       },
@@ -305,7 +305,7 @@ describe("ensureHostedMemberForPhone", () => {
       "@/src/lib/hosted-crypto/domain-root-store"
     );
 
-    await expect(ensureHostedMemberForPhone({
+    await expect(ensureHostedMemberForPhoneTx({
       phoneNumber: "+15551234567",
       prisma: prisma as never,
     })).rejects.toMatchObject({
@@ -317,14 +317,14 @@ describe("ensureHostedMemberForPhone", () => {
   });
 
   it("rejects invalid phone numbers", async () => {
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       hostedMember: {
         findUnique: vi.fn(),
       },
     });
 
     await expect(
-      ensureHostedMemberForPhone({
+      ensureHostedMemberForPhoneTx({
         phoneNumber: "not-a-phone",
         prisma: prisma as never,
       }),
@@ -341,7 +341,7 @@ describe("upsertHostedMemberHomeLinqBinding", () => {
     const findUnique = vi.fn().mockResolvedValue(null);
     const updateMany = vi.fn().mockResolvedValue({ count: 0 });
     const upsert = vi.fn().mockResolvedValue({});
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       $executeRaw: executeRaw,
       hostedThreadRoute: {
         findFirst: vi.fn().mockResolvedValue(null),
@@ -414,7 +414,7 @@ describe("upsertHostedMemberHomeLinqBinding", () => {
     const findFirst = vi.fn().mockResolvedValue({ memberId: "member_other" });
     const updateMany = vi.fn().mockResolvedValue({ count: 0 });
     const upsert = vi.fn().mockResolvedValue({});
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       $executeRaw: vi.fn().mockResolvedValue(0),
       hostedThreadRoute: {
         findFirst: vi.fn().mockResolvedValue(null),
@@ -444,7 +444,7 @@ describe("upsertHostedMemberHomeLinqBinding", () => {
   it("rejects empty chat ids", async () => {
     const upsert = vi.fn();
     const updateMany = vi.fn();
-    const prisma = asRootPrisma({
+    const prisma = asTransactionPrisma({
       $executeRaw: vi.fn(),
       hostedMemberRouting: {
         updateMany,
@@ -475,20 +475,6 @@ function makeMember(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeInviteRecord() {
-  return {
-    expiresAt: new Date("2026-04-08T00:00:00.000Z"),
-    inviteCode: "invite-code",
-    member: {
-      id: "member_123",
-      identity: {
-        maskedPhoneNumberHint: "*** 4567",
-      },
-    },
-    memberId: "member_123",
-  };
-}
-
 interface HostedMemberIdentityFindInput {
   include?: Record<string, unknown>;
   where: Record<string, unknown>;
@@ -500,10 +486,9 @@ interface HostedMemberIdentityTestDelegate {
   findMany?: (input: HostedMemberIdentityFindInput) => Promise<unknown[]> | unknown[];
 }
 
-function asRootPrisma<T extends object>(tx: T): T & {
+function asTransactionPrisma<T extends object>(tx: T): T & {
   $executeRaw: ReturnType<typeof vi.fn>;
   $queryRaw: ReturnType<typeof vi.fn>;
-  $transaction: ReturnType<typeof vi.fn>;
 } {
   const prisma = tx as T & {
     $executeRaw?: ReturnType<typeof vi.fn>;
@@ -543,7 +528,6 @@ function asRootPrisma<T extends object>(tx: T): T & {
     ...prisma,
     $executeRaw: executeRaw,
     $queryRaw: queryRaw,
-    $transaction: vi.fn(async (callback: (innerTx: T) => Promise<unknown>) => callback(prisma)),
   };
 }
 

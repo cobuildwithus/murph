@@ -1,8 +1,12 @@
-import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 
 import type { PrismaClient } from "@prisma/client";
 import {
+  createDeviceWebhookTransportPrivateKeyring,
   DEVICE_WEBHOOK_QUEUE_PAYLOAD_SCHEMA,
+  DEVICE_WEBHOOK_TRANSPORT_USER_ID,
+  openDeviceWebhookQueueEnvelope,
+  sealDeviceWebhookQueueEnvelope,
   type DeviceWebhookQueuePayloadV1,
 } from "@murphai/cloudflare-hosted-control/device-webhook-queue";
 import {
@@ -22,6 +26,11 @@ import {
 } from "@murphai/device-syncd/junction-historical-backfill-progress";
 import type { PreparedDeviceSyncWebhookV1 } from "@murphai/device-syncd/prepared-webhook";
 import type { DeviceSyncRegistry } from "@murphai/device-syncd/types";
+import {
+  buildHostedSecureBoxAad,
+  sealHostedSecureBox,
+  unwrapHostedDomainRootKeyWithP256Ecdh,
+} from "@murphai/runtime-state";
 import { describe, expect, it, vi } from "vitest";
 
 import type { HostedDeviceSyncControlPlaneContext } from "@/src/lib/device-sync/control-plane-context";
@@ -417,6 +426,47 @@ function queuePreparedWebhook(
   };
 }
 
+async function openRetainedQueueEntry(preparedWebhook: PreparedDeviceSyncWebhookV1) {
+  const keys = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+    privateKeyEncoding: { format: "jwk" },
+    publicKeyEncoding: { format: "jwk" },
+  });
+  const recipientKeyId = "automation:retained-fixture";
+  const envelope = await sealDeviceWebhookQueueEnvelope({
+    env: "test", preparedWebhook, recipientKeyId, recipientPublicJwk: keys.publicKey,
+  });
+  // Today's writer projects away the legacy field before sealing. Seal its V1
+  // plaintext directly to model ciphertext that was already on the queue.
+  const { domain, lane, rootKeyId, scope } = envelope.encryptedPayload;
+  const rootKey = await unwrapHostedDomainRootKeyWithP256Ecdh({ privateJwk: keys.privateKey, wrap: envelope.rootKeyWrap });
+  const valueHash = createHash("sha256").update(preparedWebhook.externalAccountId).digest("hex");
+  const legacyDiagnostic = {
+    candidates: [{ kind: "external_account_id", path: "$.user_id", selected: true, valueHash }],
+    selectedExternalAccountIdHash: valueHash,
+    selectedPath: "$.user_id",
+  };
+  try {
+    envelope.encryptedPayload = await sealHostedSecureBox({
+      aad: buildHostedSecureBoxAad({
+        domain, lane, scope, purpose: "device-webhook-queue-transport", userId: DEVICE_WEBHOOK_TRANSPORT_USER_ID,
+      }),
+      domain, lane, rootKey, rootKeyId, scope,
+      plaintext: new TextEncoder().encode(JSON.stringify({
+        schema: DEVICE_WEBHOOK_QUEUE_PAYLOAD_SCHEMA,
+        transportId: envelope.transportId,
+        preparedWebhook: { ...preparedWebhook, externalAccountDiagnostic: legacyDiagnostic },
+      })),
+    });
+  } finally {
+    rootKey.fill(0);
+  }
+  return openDeviceWebhookQueueEnvelope({
+    env: "test", envelope,
+    privateKeyring: createDeviceWebhookTransportPrivateKeyring({ activePrivateJwk: keys.privateKey, activeRecipientKeyId: recipientKeyId }),
+  });
+}
+
 async function expectNoWebhookEffects(
   fixture: Fixture,
   input: {
@@ -619,7 +669,7 @@ describe.skipIf(!runPostgresProof)(
       },
     );
 
-    it("acknowledges an empty signed Junction webhook and its batch redelivery without runtime work", async () => {
+    it("admits a retained encrypted empty Junction webhook and suppresses redelivery without runtime work", async () => {
       const fixture = await createFixture({
         setupPhase: "pending_link",
         sourceLastErrorCode: null,
@@ -661,8 +711,11 @@ describe.skipIf(!runPostgresProof)(
         fixture.traceIds.push(prepared.traceId);
         expect(prepared.jobs).toEqual([]);
 
+        const retained = await openRetainedQueueEntry(prepared);
+        expect(retained.preparedWebhook).toEqual(prepared);
+        expect(retained.preparedWebhook).not.toHaveProperty("externalAccountDiagnostic");
         const result = await admitHostedDeviceWebhookBatch({
-          entries: [queuePreparedWebhook(prepared), queuePreparedWebhook(prepared)],
+          entries: [retained, queuePreparedWebhook(prepared)],
           handle: (entry) => service.handlePreparedWebhook(entry.preparedWebhook),
         });
         expect(result.entries.map((entry) => entry.disposition)).toEqual(["accepted", "duplicate"]);

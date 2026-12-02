@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { sendHostedDeviceConnectFailureAlert } from "@/src/lib/device-sync/connect-failure-alert";
+import { reportHostedDeviceConnectFailure, sendHostedDeviceConnectFailureAlert } from "@/src/lib/device-sync/connect-failure-alert";
 import type { sendHostedResendPlainTextEmail } from "@/src/lib/hosted-onboarding/resend-plain-text-email";
 
 type SendAlertEmailInput = Parameters<typeof sendHostedResendPlainTextEmail>[0];
@@ -39,22 +39,25 @@ describe("hosted device connect failure alert", () => {
     expect(call.subject).toBe(
       "Murph device connection failed — eight-sleep: DEVICE_SYNC_JOB_PAYLOAD_INVALID",
     );
-    expect(call.text).toContain("member: hbm_member_1");
+    expect(JSON.stringify(call)).not.toContain("hbm_member_1");
     expect(call.text).toContain("error code: DEVICE_SYNC_JOB_PAYLOAD_INVALID");
-    expect(call.idempotencyKey).toBe(
-      "hosted-device-connect-failure/junction/eight-sleep/hbm_member_1/DEVICE_SYNC_JOB_PAYLOAD_INVALID/2026-07-31T16",
-    );
+    expect(call.idempotencyKey).toMatch(/^hosted-device-connect-failure\/[a-f0-9]{64}$/u);
   });
 
   it("dedupes retries within the hour through the idempotency key", async () => {
     const keys: string[] = [];
 
-    for (const minute of ["16:19", "16:45"]) {
+    for (const [memberId, minute] of [
+      ["synthetic-member-a", "16:19"],
+      ["synthetic-member-a", "16:45"],
+      ["synthetic-member-b", "16:45"],
+      ["synthetic-member-a", "17:10"],
+    ] as const) {
       await sendHostedDeviceConnectFailureAlert({
         connectSourceId: "eight-sleep",
         env: alertEnv,
         errorCode: "DEVICE_SYNC_JOB_PAYLOAD_INVALID",
-        memberId: "hbm_member_1",
+        memberId,
         now: new Date(`2026-07-31T${minute}:00.000Z`),
         provider: "junction",
         sendEmail: async (input) => {
@@ -64,7 +67,35 @@ describe("hosted device connect failure alert", () => {
       });
     }
 
-    expect(new Set(keys).size).toBe(1);
+    expect(keys[0]).toBe(keys[1]);
+    expect(new Set(keys).size).toBe(3);
+  });
+
+  it("discards unrecognized callback fields from email and failure logs", async () => {
+    const sendEmail = vi.fn(async (_input: SendAlertEmailInput) => {
+      throw new Error("synthetic delivery detail");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await reportHostedDeviceConnectFailure({
+        connectSourceId: "synthetic-private-source",
+        env: alertEnv,
+        errorCode: "SYNTHETIC_PRIVATE_CODE",
+        httpStatus: 500,
+        memberId: "synthetic-private-member",
+        provider: "synthetic-private-provider",
+        sendEmail,
+      });
+      expect(sendEmail).toHaveBeenCalledOnce();
+      expect(sendEmail.mock.calls[0]?.[0].subject).toBe("Murph device connection failed — unknown: CALLBACK_FAILED");
+      expect(JSON.stringify(sendEmail.mock.calls)).not.toMatch(/synthetic.private/iu);
+      expect(warn.mock.calls).toEqual([[
+        "Hosted device connect failure alert email failed.",
+        { errorCode: "CALLBACK_FAILED", provider: "unknown" },
+      ]]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it.each(["OAUTH_STATE_REPLAYED", "CALLBACK_PROOF_INVALID"])("skips callback recovery %s", async (errorCode) => {

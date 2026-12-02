@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   buildCalendarEventUrl,
@@ -12,7 +12,8 @@ import {
   CalendarEventPage,
   CalendarLinkUnavailable,
 } from "../src/components/calendar/calendar-event-page";
-import { buildICalendar } from "../src/lib/calendar-event";
+import { buildICalendar, calendarEventUid } from "../src/lib/calendar-event";
+import { createMemoryStorage, renderClientComponent } from "./render-client-component";
 
 const EVENT = {
   title: "Care, appointment; follow-up",
@@ -47,6 +48,59 @@ describe("calendar link Web experience", () => {
     );
     expect(markup.match(/Add to Calendar/gu)).toHaveLength(1);
     expect(markup).toContain(`/calendar/${payload}/appointment.ics`);
+  });
+
+  it("opens each event once per tab and stores only the iCalendar UID", async () => {
+    const storage = createMemoryStorage();
+    const payload = buildCalendarEventUrl(EVENT).slice(CALENDAR_LINK_URL_PREFIX.length);
+    const href = `/calendar/${payload}/appointment.ics`;
+    const page = <CalendarEventPage downloadHref={href} event={EVENT} payload={payload} />;
+    const options = {
+      location: { href: buildCalendarEventUrl(EVENT) },
+      requireButton: false,
+      sessionStorage: storage,
+    } as const;
+    const first = await renderClientComponent(page, options);
+    try {
+      expect(first.assign).toHaveBeenCalledExactlyOnceWith(href);
+      expect(storage.length).toBe(1);
+      expect(storage.key(0)).toMatch(/^murph-calendar-uid:[0-9a-f]{64}$/u);
+      expect(storage.getItem(`murph-calendar-uid:${calendarEventUid(EVENT)}`)).toBe("1");
+    } finally {
+      await first.cleanup();
+    }
+
+    for (const migrateLegacyMarker of [false, true]) {
+      if (migrateLegacyMarker) {
+        storage.clear();
+        storage.setItem(`murph-calendar-opened:${payload}`, "1");
+      }
+      const revisit = await renderClientComponent(page, options);
+      try {
+        expect(revisit.assign).not.toHaveBeenCalled();
+        expect(storage.length).toBe(1);
+        expect(storage.getItem(`murph-calendar-uid:${calendarEventUid(EVENT)}`)).toBe("1");
+      } finally {
+        await revisit.cleanup();
+      }
+    }
+  });
+
+  it("keeps manual download available when the browser rejects storage", async () => {
+    const storage = createMemoryStorage();
+    vi.spyOn(storage, "setItem").mockImplementation(() => { throw new Error("Storage unavailable"); });
+    const payload = buildCalendarEventUrl(EVENT).slice(CALENDAR_LINK_URL_PREFIX.length);
+    const href = `/calendar/${payload}/appointment.ics`;
+    const rendered = await renderClientComponent(
+      <CalendarEventPage downloadHref={href} event={EVENT} payload={payload} />,
+      { location: { href: buildCalendarEventUrl(EVENT) }, requireButton: false, sessionStorage: storage },
+    );
+    try {
+      expect(rendered.assign).not.toHaveBeenCalled();
+      expect(rendered.container.querySelector(`a[href="${href}"]`)).not.toBeNull();
+    } finally {
+      await rendered.cleanup();
+    }
   });
 
   it("wraps contract-valid unbroken event text on narrow screens", () => {

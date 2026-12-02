@@ -31,18 +31,15 @@ import {
   waitForRpcMethod,
   waitForRpcMethodCount,
   waitForRpcResponse,
-  writeWarmTurnStarted,
 } from "./assistant-codex-runtime.harness.ts";
 
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
-  HOSTED_RUNTIME_CODEX_APP_SERVER_COMMAND_ENV,
   HOSTED_RUNTIME_CODEX_MODEL_CATALOG_JSON_ENV,
 } from '@murphai/hosted-execution/env'
 import {
-  MURPH_MEMBER_READ_PERMISSION_PROFILE,
   MURPH_MEMBER_WORKSPACE_PERMISSION_PROFILE,
 } from '@murphai/hosted-execution/assistant-permissions'
 import {
@@ -56,23 +53,16 @@ import {
 import {
   initializeVault,
   withHostedCanonicalWritePort,
-  type HostedCanonicalWritePort,
 } from '@murphai/core'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   buildCodexAppServerSteerRequest,
   buildCodexAppServerArgs,
-  compactWarmCodexThread,
-  executeCodexAppServerTurn as executeCodexAppServerTurnUnchecked,
-  preinitializeCodexAppServer,
   readCodexAppServerTurnFailureContext,
-  stopWarmCodexAppServer,
-  waitForWarmCodexBackgroundWork,
 } from '../src/assistant-codex.ts'
 import type {
   CodexAppServerLiveTurn,
-  CodexAppServerTurnInput,
 } from '../src/assistant-codex.ts'
 import {
   buildCodexThreadResumeParams,
@@ -81,12 +71,9 @@ import {
   type CodexAppServerInputItem,
 } from '../src/assistant-codex/app-server-requests.ts'
 import {
-  attachCodexAppServerProcessExitCleanup,
-  stopCodexAppServerChild,
   withCodexRpcTimeout,
 } from '../src/assistant-codex/app-server-rpc.ts'
 import {
-  GROUP_ACCESS_FRESH_NATIVE_RESPONSE_HANDLING,
   resolveMurphDynamicTools,
 } from '../src/assistant-codex/dynamic-tools.ts'
 import type {

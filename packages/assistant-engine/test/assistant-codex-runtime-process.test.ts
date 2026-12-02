@@ -35,17 +35,12 @@ import { CLI_TIMING_EVENT_METHOD, emptyCliTiming } from '@murphai/runtime-state/
 import * as cliTimingTransport from '../src/assistant-codex/cli-timing.ts'
 import {
   MURPH_MEMBER_READ_PERMISSION_PROFILE,
-  MURPH_MEMBER_WORKSPACE_PERMISSION_PROFILE,
 } from '@murphai/hosted-execution/assistant-permissions'
 import { normalizeAssistantProviderConfig } from '@murphai/operator-config/assistant/provider-config'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
-  buildCodexAppServerSteerRequest,
-  buildCodexAppServerArgs,
   compactWarmCodexThread,
-  executeCodexAppServerTurn as executeCodexAppServerTurnUnchecked,
   preinitializeCodexAppServer,
-  readCodexAppServerTurnFailureContext,
   stopWarmCodexAppServer,
   waitForWarmCodexBackgroundWork,
 } from '../src/assistant-codex.ts'

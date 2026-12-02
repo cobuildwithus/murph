@@ -1,24 +1,7 @@
-import { access, mkdir } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { writeJsonFileAtomic } from '../shared.js'
 import { resolveAssistantInboxArtifactPath } from '@murphai/vault-usecases/assistant-vault-paths'
 import type { AssistantAutoReplyFailureSnapshot } from './failure-observability.js'
-
-export async function assistantResultArtifactExists(
-  vaultRoot: string,
-  captureId: string,
-): Promise<boolean> {
-  try {
-    const artifactPath = await resolveAssistantInboxArtifactPath(
-      vaultRoot,
-      captureId,
-      'result.json',
-    )
-    await access(artifactPath.absolutePath)
-    return true
-  } catch {
-    return false
-  }
-}
 
 export async function writeAssistantChatErrorArtifacts(input: {
   captureIds: readonly string[]

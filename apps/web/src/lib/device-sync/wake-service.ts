@@ -1328,23 +1328,15 @@ export async function disconnectHostedDeviceSyncConnection(input: {
 }
 
 export function handleHostedDeviceSyncUnknownWebhook({
-  externalAccountId,
   provider,
-  traceId,
   webhook,
 }: {
-  externalAccountId: string;
-  now: string;
   provider: { provider: string };
-  traceId: string;
   webhook: DeviceSyncIngressWebhook;
 }): void {
   console.warn("Accepted orphan hosted device-sync webhook.", {
     provider: provider.provider,
-    externalAccountIdHash: sha256Hex(externalAccountId),
-    eventType: webhook.eventType,
-    resourceCategory: normalizeNullableString(webhook.resourceCategory),
-    traceIdPresent: normalizeNullableString(traceId) !== null,
+    acceptanceMode: webhook.acceptanceMode,
   });
 }
 

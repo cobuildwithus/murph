@@ -248,109 +248,69 @@ test("AuthProvider reloads a document that receives a cross-tab session transiti
   await rendered.cleanup();
 });
 
-test("AuthProvider keeps a pending device connect intent ahead of the first-visit redirect", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-  const claim = "dc_12345678901234567890123456789012";
-
-  function OpenAuthButton() {
+test.each([
+  ["/connect", true],
+  ["/connect#deviceConnectIntent=dc_12345678901234567890123456789012&connectSource=whoop", true],
+  ["/records", true],
+  ["/records/connect", false],
+  ["/records/connect?launch=clinical-records", true],
+  ["/computer/handoff/sample-token", true],
+  ["/settings?startGroup=payment_method_saved#subscription", true],
+  ["/settings?usageCheckout=success&usagePurchase=hucp_abcdefghijklmnop#subscription", true],
+  ["/settings?action=start_pulse_now", false],
+  ["/compare", false],
+  ["/settings?usageRecovery=true#subscription", true],
+  ["/settings?usageRecovery=true&context=extra#subscription", false],
+  ["/settings?usageRecovery=true&usageRecovery=true#subscription", false],
+  ["/settings?familyRecovery=true#family", true],
+  ["/settings?familyRecovery=true#subscription", false],
+  ["/settings?familyRecovery=true&context=extra#family", false],
+  ["/settings?familyRecovery=true&familyRecovery=true#family", false],
+  ["/settings?familyInviteReturn=%2Ffamily%2Faccept%2Fcurrent_username_invite#subscription", true],
+  ["/settings?familyInviteReturn=https%3A%2F%2Fexample.test%2Ffamily%2Faccept%2Finvite_123#subscription", false],
+  ["/settings?familyInviteReturn=%2Ffamily%2Faccept%2Finvite%20123#subscription", false],
+  ["/settings?familyInviteReturn=%2Ffamily%2Faccept%2Finvite_123&familyInviteReturn=%2Ffamily%2Faccept%2Finvite_456#subscription", false],
+  ["/settings?planUpdate=launch_edge_monthly#subscription", true],
+  ["/settings?planUpdate=launch_monthly#subscription", true],
+  ["/settings?planUpdate=canceled#subscription", true],
+  ["/settings?planUpdate=launch_group_monthly#subscription", false],
+  ["/settings?planUpdate=edge#subscription", false],
+  ["/settings?planUpdate=launch_edge_monthly&planUpdate=canceled#subscription", false],
+] as const)("sign-in completion at %s resumes the same document: %s", async (path, resumes) => {
+  const { AuthProvider, useAuth } = await import("@/src/components/hosted-onboarding/auth-dialog-provider");
+  function SignInButton() {
     const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      {
-        type: "button",
-        onClick: openAuthDialog,
-      },
-      "Sign in",
-    );
+    return <button onClick={openAuthDialog}>Sign in</button>;
   }
 
+  const url = new URL(path, "https://join.example.test");
   const rendered = await renderClientComponent(
-    createElement(AuthProvider, {
-      authenticated: false,
-    }, createElement(OpenAuthButton)),
+    <AuthProvider authenticated={false}><SignInButton /></AuthProvider>,
+    { location: { href: url.href, origin: url.origin, pathname: url.pathname, search: url.search, hash: url.hash } },
   );
-
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: `#deviceConnectIntent=${claim}&connectSource=whoop`,
-      href: `https://join.example.test/connect#deviceConnectIntent=${claim}&connectSource=whoop`,
-      origin: "https://join.example.test",
-      pathname: "/connect",
-      reload,
-      search: "",
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  await act(async () => {
-    await mocks.authDialogProps?.onCompleted?.({
-      inviteCode: "invite-code",
-      joinUrl: "/join/invite-code",
-      stage: "active",
+  try {
+    await act(async () => {
+      rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
     });
-  });
-
-  expect(reload).toHaveBeenCalledTimes(1);
-  expect(assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider returns an authenticated member to the Connect page", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Log in or sign up",
+    const complete = Array.from(rendered.container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Complete auth",
     );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-    {
-      location: {
-        hash: "",
-        href: "https://join.example.test/connect",
-        origin: "https://join.example.test",
-        pathname: "/connect",
-        search: "",
-      },
-    },
-  );
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  await act(async () => {
-    await mocks.authDialogProps?.onCompleted?.({
-      inviteCode: "invite-code",
-      joinUrl: "/join/invite-code",
-      stage: "active",
+    if (!complete) throw new Error("Sign-in dialog did not open");
+    await act(async () => {
+      complete.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
     });
-  });
 
-  expect(rendered.reload).toHaveBeenCalledTimes(1);
-  expect(rendered.assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
+    if (resumes) {
+      expect(rendered.window.location.href).toBe(url.href);
+      expect(rendered.reload).toHaveBeenCalledOnce();
+      expect(rendered.assign).not.toHaveBeenCalled();
+    } else {
+      expect(rendered.assign).toHaveBeenCalledWith("/home");
+      expect(rendered.reload).not.toHaveBeenCalled();
+    }
+  } finally {
+    await rendered.cleanup();
+  }
 });
 
 test("AuthProvider resumes a scrubbed Clinical Records connect intent after sign-in", async () => {
@@ -412,214 +372,6 @@ test("AuthProvider resumes a scrubbed Clinical Records connect intent after sign
 
   expect(rendered.reload).toHaveBeenCalledTimes(1);
   expect(rendered.assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider does not resume Clinical Records connect without a valid staged intent", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-    {
-      location: {
-        hash: "",
-        href: "https://join.example.test/records/connect",
-        origin: "https://join.example.test",
-        pathname: "/records/connect",
-        search: "",
-      },
-    },
-  );
-  Object.defineProperty(rendered.window.history, "state", {
-    configurable: true,
-    value: null,
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  expect(completeButton).toBeTruthy();
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  expect(rendered.assign).toHaveBeenCalledWith("/home");
-  expect(rendered.reload).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider resumes the exact generic Clinical Records launcher after sign-in", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-    {
-      location: {
-        hash: "",
-        href: "https://join.example.test/records/connect?launch=clinical-records",
-        origin: "https://join.example.test",
-        pathname: "/records/connect",
-        search: "?launch=clinical-records",
-      },
-    },
-  );
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", {
-      bubbles: true,
-    }));
-  });
-  const completeButton = Array.from(
-    rendered.container.querySelectorAll("button"),
-  ).find((button) => button.textContent === "Complete auth");
-  expect(completeButton).toBeTruthy();
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", {
-      bubbles: true,
-    }));
-  });
-
-  expect(rendered.reload).toHaveBeenCalledTimes(1);
-  expect(rendered.assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider returns an unauthenticated medical-records viewer to that page", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-    {
-      location: {
-        hash: "",
-        href: "https://join.example.test/records",
-        origin: "https://join.example.test",
-        pathname: "/records",
-        search: "",
-      },
-    },
-  );
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  await act(async () => {
-    await mocks.authDialogProps?.onCompleted?.({
-      inviteCode: "invite-code",
-      joinUrl: "/join/invite-code",
-      stage: "active",
-    });
-  });
-
-  expect(rendered.reload).toHaveBeenCalledTimes(1);
-  expect(rendered.assign).not.toHaveBeenCalled();
-  await rendered.cleanup();
-});
-
-test("AuthProvider resumes a private computer handoff after sign-in completion", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      {
-        type: "button",
-        onClick: openAuthDialog,
-      },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(AuthProvider, {
-      authenticated: false,
-    }, createElement(OpenAuthButton)),
-  );
-
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: "",
-      href: "https://join.example.test/computer/handoff/handoff-token",
-      origin: "https://join.example.test",
-      pathname: "/computer/handoff/handoff-token",
-      reload,
-      search: "",
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  expect(completeButton).toBeTruthy();
-
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  expect(reload).toHaveBeenCalledTimes(1);
-  expect(assign).not.toHaveBeenCalled();
 
   await rendered.cleanup();
 });
@@ -688,441 +440,6 @@ test("AuthProvider resumes privacy-only authentication without consent or stage 
 
   expect(reload).toHaveBeenCalledTimes(1);
   expect(assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider preserves a Group payment return through sign-in", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(AuthProvider, {
-      authenticated: false,
-    }, createElement(OpenAuthButton)),
-  );
-  const search = "?startGroup=payment_method_saved";
-  const href =
-    `https://join.example.test/settings${search}#subscription`;
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: "#subscription",
-      href,
-      origin: "https://join.example.test",
-      pathname: "/settings",
-      reload,
-      search,
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  expect(rendered.window.location.href).toBe(href);
-  expect(reload).toHaveBeenCalledTimes(1);
-  expect(assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test.each([
-  {
-    hash: "#subscription",
-    label: "exact recovery handoff",
-    resumes: true,
-    search: "?usageRecovery=true",
-  },
-  {
-    hash: "#subscription",
-    label: "recovery handoff with extra state",
-    resumes: false,
-    search: "?usageRecovery=true&context=extra",
-  },
-  {
-    hash: "#subscription",
-    label: "repeated recovery handoff",
-    resumes: false,
-    search: "?usageRecovery=true&usageRecovery=true",
-  },
-  {
-    hash: "#family",
-    label: "exact Family recovery handoff",
-    resumes: true,
-    search: "?familyRecovery=true",
-  },
-  {
-    hash: "#subscription",
-    label: "Family recovery with the wrong fragment",
-    resumes: false,
-    search: "?familyRecovery=true",
-  },
-  {
-    hash: "#family",
-    label: "augmented Family recovery handoff",
-    resumes: false,
-    search: "?familyRecovery=true&context=extra",
-  },
-  {
-    hash: "#family",
-    label: "repeated Family recovery handoff",
-    resumes: false,
-    search: "?familyRecovery=true&familyRecovery=true",
-  },
-])("AuthProvider scopes the Settings recovery return: $label", async ({
-  hash,
-  resumes,
-  search,
-}) => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const href = `https://join.example.test/settings${search}${hash}`;
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-  );
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash,
-      href,
-      origin: "https://join.example.test",
-      pathname: "/settings",
-      reload,
-      search,
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  if (resumes) {
-    expect(rendered.window.location.href).toBe(href);
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(assign).not.toHaveBeenCalled();
-  } else {
-    expect(assign).toHaveBeenCalledWith("/home");
-    expect(reload).not.toHaveBeenCalled();
-  }
-
-  await rendered.cleanup();
-});
-
-test.each([
-  {
-    label: "exact Family invite",
-    resumes: true,
-    search:
-      "?familyInviteReturn=%2Ffamily%2Faccept%2Fcurrent_username_invite",
-  },
-  {
-    label: "external Family invite",
-    resumes: false,
-    search:
-      "?familyInviteReturn=https%3A%2F%2Fexample.test%2Ffamily%2Faccept%2Finvite_123",
-  },
-  {
-    label: "malformed Family invite",
-    resumes: false,
-    search: "?familyInviteReturn=%2Ffamily%2Faccept%2Finvite%20123",
-  },
-  {
-    label: "repeated Family invite",
-    resumes: false,
-    search:
-      "?familyInviteReturn=%2Ffamily%2Faccept%2Finvite_123&familyInviteReturn=%2Ffamily%2Faccept%2Finvite_456",
-  },
-])("AuthProvider scopes Family invite return resume: $label", async ({ resumes, search }) => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const href = `https://join.example.test/settings${search}#subscription`;
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-  );
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: "#subscription",
-      href,
-      origin: "https://join.example.test",
-      pathname: "/settings",
-      reload,
-      search,
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  if (resumes) {
-    expect(rendered.window.location.href).toBe(href);
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(assign).not.toHaveBeenCalled();
-  } else {
-    expect(assign).toHaveBeenCalledWith("/home");
-    expect(reload).not.toHaveBeenCalled();
-  }
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider preserves a usage-credit Checkout return through sign-in", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const search = "?usageCheckout=success&usagePurchase=hucp_abcdefghijklmnop";
-  const href = `https://join.example.test/settings${search}#subscription`;
-  const rendered = await renderClientComponent(
-    createElement(
-      AuthProvider,
-      { authenticated: false },
-      createElement(OpenAuthButton),
-    ),
-    {
-      location: {
-        hash: "#subscription",
-        href,
-        origin: "https://join.example.test",
-        pathname: "/settings",
-        search,
-      },
-    },
-  );
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  expect(rendered.window.location.href).toBe(href);
-  expect(rendered.reload).toHaveBeenCalledTimes(1);
-  expect(rendered.assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test.each([
-  {
-    label: "Edge completion",
-    resumes: true,
-    search: "?planUpdate=launch_edge_monthly",
-  },
-  {
-    label: "Pulse completion",
-    resumes: true,
-    search: "?planUpdate=launch_monthly",
-  },
-  {
-    label: "cancellation",
-    resumes: true,
-    search: "?planUpdate=canceled",
-  },
-  {
-    label: "unsupported Group target",
-    resumes: false,
-    search: "?planUpdate=launch_group_monthly",
-  },
-  {
-    label: "malformed target",
-    resumes: false,
-    search: "?planUpdate=edge",
-  },
-  {
-    label: "repeated return",
-    resumes: false,
-    search: "?planUpdate=launch_edge_monthly&planUpdate=canceled",
-  },
-])("AuthProvider scopes plan-change return resume: $label", async ({ resumes, search }) => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(AuthProvider, {
-      authenticated: false,
-    }, createElement(OpenAuthButton)),
-  );
-  const href = `https://join.example.test/settings${search}#subscription`;
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: "#subscription",
-      href,
-      origin: "https://join.example.test",
-      pathname: "/settings",
-      reload,
-      search,
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  if (resumes) {
-    expect(rendered.window.location.href).toBe(href);
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(assign).not.toHaveBeenCalled();
-  } else {
-    expect(assign).toHaveBeenCalledWith("/home");
-    expect(reload).not.toHaveBeenCalled();
-  }
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider keeps the ordinary home redirect for settings without a signed payment return", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-  const reload = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      { type: "button", onClick: openAuthDialog },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(AuthProvider, {
-      authenticated: false,
-    }, createElement(OpenAuthButton)),
-  );
-
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: "",
-      href: "https://join.example.test/settings?action=start_pulse_now",
-      origin: "https://join.example.test",
-      pathname: "/settings",
-      reload,
-      search: "?action=start_pulse_now",
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  // A partial return is not a return, so the resume branch must stay scoped.
-  expect(assign).toHaveBeenCalledWith("/home");
-  expect(reload).not.toHaveBeenCalled();
 
   await rendered.cleanup();
 });
@@ -1368,59 +685,6 @@ test("sign-in on a records link returns to the same URL with extra parameters", 
 
   expect(rendered.reload).toHaveBeenCalledTimes(1);
   expect(rendered.assign).not.toHaveBeenCalled();
-
-  await rendered.cleanup();
-});
-
-test("AuthProvider keeps the default home redirect for ordinary sign-in completion", async () => {
-  const { AuthProvider, useAuth } = await import(
-    "@/src/components/hosted-onboarding/auth-dialog-provider"
-  );
-  const assign = vi.fn();
-
-  function OpenAuthButton() {
-    const { openAuthDialog } = useAuth();
-    return createElement(
-      "button",
-      {
-        type: "button",
-        onClick: openAuthDialog,
-      },
-      "Sign in",
-    );
-  }
-
-  const rendered = await renderClientComponent(
-    createElement(AuthProvider, {
-      authenticated: false,
-    }, createElement(OpenAuthButton)),
-  );
-
-  Object.defineProperty(rendered.window, "location", {
-    configurable: true,
-    value: {
-      assign,
-      hash: "",
-      href: "https://join.example.test/compare",
-      origin: "https://join.example.test",
-      pathname: "/compare",
-      search: "",
-    },
-  });
-
-  await act(async () => {
-    rendered.button.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  const completeButton = Array.from(rendered.container.querySelectorAll("button")).find(
-    (button) => button.textContent === "Complete auth",
-  );
-
-  await act(async () => {
-    completeButton?.dispatchEvent(new rendered.window.Event("click", { bubbles: true }));
-  });
-
-  expect(assign).toHaveBeenCalledWith("/home");
 
   await rendered.cleanup();
 });

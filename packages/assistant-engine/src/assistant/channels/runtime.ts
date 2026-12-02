@@ -2094,6 +2094,7 @@ async function sendTelegramBotApiRequest(input: {
       `${input.baseUrl}/bot${input.token}/${input.operation}`,
       {
         method: 'POST',
+        redirect: 'manual',
         headers: input.payload
           ? {
               'content-type': 'application/json',

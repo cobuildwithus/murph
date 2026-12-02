@@ -1,5 +1,5 @@
 import { HostedBillingStatus, type PrismaClient } from "@prisma/client";
-import { readHostedNativeMemberAuth } from "../better-auth/native-auth";
+import { readHostedNativeMemberAuth, type HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { getPrisma } from "../prisma";
 import { assertHostedHistoricalLaunchConsentGranted } from "../legal/consent";
 import { readHostedAuthenticationCompletion } from "./authentication-completion";
@@ -9,13 +9,20 @@ import { ensureHostedStarterUsageEnrollment, retryPendingHostedStarterUsageActiv
 import { hostedOnboardingError } from "./errors";
 import { assertActiveHostedMemberAccessAllowed, readActiveHostedMemberAccess } from "./member-access";
 
-// Authentication owns signup; companion admission reuses canonical consent,
-// billing and activation without a second native identity owner.
-export async function requireHostedCompanionMemberIdFromRequest(input: {
+interface CompanionAdmissionRequest {
   prisma?: PrismaClient;
   request: Request;
   timeZone?: string | null;
-}): Promise<string> {
+}
+
+export async function requireHostedCompanionMemberIdFromRequest(input: CompanionAdmissionRequest): Promise<string> {
+  const auth = await requireHostedCompanionMemberAuthFromRequest(input);
+  return auth.member.id;
+}
+
+// Authentication owns signup; companion admission reuses canonical consent,
+// billing and activation without a second native identity owner.
+export async function requireHostedCompanionMemberAuthFromRequest(input: CompanionAdmissionRequest): Promise<HostedNativeMemberAuth> {
   const prisma = input.prisma ?? getPrisma();
   const auth = await readHostedNativeMemberAuth(input.request, prisma);
   await assertHostedHistoricalLaunchConsentGranted({ memberId: auth.member.id, prisma });
@@ -24,7 +31,7 @@ export async function requireHostedCompanionMemberIdFromRequest(input: {
   if (await readActiveHostedMemberAccess({ memberId: auth.member.id, prisma })) {
     await requireHostedCompanionActivationRuntimeWake({ memberId: auth.member.id, prisma });
     await ensureHostedMemberPhoneWelcome({ memberId: auth.member.id, prisma });
-    return auth.member.id;
+    return auth;
   }
 
   // Only untouched acquisition state may enter Starter enrollment. Lapsed and
@@ -42,7 +49,7 @@ export async function requireHostedCompanionMemberIdFromRequest(input: {
   }
 
   await assertActiveHostedMemberAccessAllowed({ memberId: auth.member.id, prisma });
-  return auth.member.id;
+  return auth;
 }
 
 async function requireHostedCompanionActivationRuntimeWake(input: {

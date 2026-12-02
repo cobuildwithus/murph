@@ -64,6 +64,7 @@ const hostedLocalRunnerProviderHost = "host.docker.internal";
 export const HOSTED_LOCAL_LINQ_API_TOKEN = "linq-local-test-token";
 export async function postHostedLocalLinqWebhook(input: {
   event: Record<string, unknown>;
+  retryRoutePreparation?: boolean;
   secret: string;
   webBaseUrl: string;
 }): Promise<Response> {
@@ -86,7 +87,7 @@ export async function postHostedLocalLinqWebhook(input: {
     request,
   );
   const response = await send();
-  if (response.status !== 503) return response;
+  if (response.status !== 503 || input.retryRoutePreparation === false) return response;
 
   const payload: unknown = await response.clone().json().catch(() => null);
   const error = typeof payload === "object" && payload !== null && "error" in payload

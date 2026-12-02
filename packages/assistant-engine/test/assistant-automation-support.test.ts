@@ -20,7 +20,6 @@ import { initializeVault } from '@murphai/core'
 import type { AssistantInputCandidate } from '../src/assistant/input-source.ts'
 import type { AssistantAutomationInputSummary } from '../src/assistant/automation/input-summary.ts'
 import {
-  assistantResultArtifactExists,
   writeAssistantChatErrorArtifacts,
 } from '../src/assistant/automation/artifacts.ts'
 import {
@@ -464,12 +463,8 @@ async function createTempVault(prefix: string) {
 }
 
 describe('assistant automation artifacts', () => {
-  it('detects result artifacts and writes non-terminal chat error diagnostics', async () => {
+  it('writes a non-terminal error for each capture in the group', async () => {
     const { vaultRoot } = await createTempVault('assistant-automation-support-')
-
-    expect(
-      await assistantResultArtifactExists(vaultRoot, 'capture-a'),
-    ).toBe(false)
 
     await writeAssistantChatErrorArtifacts({
       captureIds: ['capture-a', 'capture-b'],
@@ -483,32 +478,18 @@ describe('assistant automation artifacts', () => {
       },
       vault: vaultRoot,
     })
-    const errorPath = await resolveAssistantInboxArtifactPath(
-      vaultRoot,
-      'capture-a',
-      'chat-error.json',
-    )
-    const errorArtifact = JSON.parse(
-      await readFile(errorPath.absolutePath, 'utf8'),
-    ) as Record<string, unknown>
-
-    expect(errorArtifact).toMatchObject({
-      captureId: 'capture-a',
-      groupCaptureIds: ['capture-a', 'capture-b'],
-      kind: 'provider',
-      retryable: true,
-      schema: 'murph.assistant-chat-error.v1',
-    })
-
-    const resultPath = await resolveAssistantInboxArtifactPath(
-      vaultRoot,
-      'capture-a',
-      'result.json',
-    )
-    await writeFile(resultPath.absolutePath, JSON.stringify({ ok: true }), 'utf8')
-    expect(
-      await assistantResultArtifactExists(vaultRoot, 'capture-a'),
-    ).toBe(true)
+    for (const captureId of ['capture-a', 'capture-b']) {
+      const error = await resolveAssistantInboxArtifactPath(vaultRoot, captureId, 'chat-error.json')
+      expect(JSON.parse(await readFile(error.absolutePath, 'utf8'))).toMatchObject({
+        captureId,
+        groupCaptureIds: ['capture-a', 'capture-b'],
+        kind: 'provider',
+        retryable: true,
+        schema: 'murph.assistant-chat-error.v1',
+      })
+      const result = await resolveAssistantInboxArtifactPath(vaultRoot, captureId, 'result.json')
+      await expect(readFile(result.absolutePath)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
   })
 })
 

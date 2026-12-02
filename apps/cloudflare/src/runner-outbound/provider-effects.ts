@@ -26,7 +26,7 @@ import {
 import type {
   RunnerOutboundEnvironmentSource,
 } from "./shared.ts";
-import { normalizeCloudflareWorkerFetch } from "../worker-fetch.ts";
+import { fetchCloudflareProvider } from "../worker-fetch.ts";
 
 const PROVIDER_EFFECT_BODY_LIMIT_BYTES = 1024 * 1024;
 const TELEGRAM_FILE_DOWNLOAD_MAX_BYTES = 20 * 1024 * 1024;
@@ -135,17 +135,9 @@ function planProviderEffectExecution(
   }
 }
 
-const PROVIDER_EFFECT_BODY_KEY_LIMIT = 16;
-const PROVIDER_EFFECT_BODY_KEY_LENGTH_LIMIT = 48;
-
 function readSafeProviderEffectBodyKeys(body: Record<string, unknown>): string {
-  // Key names only — never values — so a contract mismatch is diagnosable
-  // without exposing payload contents.
-  return Object.keys(body)
-    .sort()
-    .slice(0, PROVIDER_EFFECT_BODY_KEY_LIMIT)
-    .map((key) => key.slice(0, PROVIDER_EFFECT_BODY_KEY_LENGTH_LIMIT))
-    .join(",");
+  // Preserve the client/provider field mismatch diagnostic using only known names.
+  return ["fileId", "filePath", "file_id", "file_path"].filter(key => Object.hasOwn(body, key)).join(",");
 }
 
 function emitProviderEffectRequestRejectedLog(input: {
@@ -176,7 +168,7 @@ function createProviderEffectDependencies(input: {
 }): HostedProviderEffectDependencies {
   return {
     env: asWorkerStringEnvironment(input.env) as NodeJS.ProcessEnv,
-    fetchImplementation: normalizeCloudflareWorkerFetch(),
+    fetchImplementation: fetchCloudflareProvider,
     signal: input.requestSignal,
   };
 }

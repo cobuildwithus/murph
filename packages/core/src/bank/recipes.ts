@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   extractBankEntityRegistryLinks,
   type RecipeUpsertPayload,
@@ -42,7 +43,6 @@ import type {
   DeleteRecipeResult,
   ReadRecipeInput,
   RecipeLink,
-  RecipeLinkType,
   RecipeRecord,
   RecipeStatus,
   UpsertRecipeInput,
@@ -92,83 +92,10 @@ function buildBody(record: RecipeRecord): string {
   );
 }
 
-function normalizeRecipeLinkType(value: string): RecipeLinkType | null {
-  switch (value) {
-    case "supports_goal":
-    case "addresses_condition":
-      return value;
-    default:
-      return null;
-  }
-}
+const recipeLinks = createRegistryLinks(["supports_goal", "addresses_condition"]);
 
-function compareRecipeLinks(left: RecipeLink, right: RecipeLink): number {
-  const order: Record<RecipeLinkType, number> = {
-    supports_goal: 0,
-    addresses_condition: 1,
-  };
-
-  return order[left.type] - order[right.type] || left.targetId.localeCompare(right.targetId);
-}
-
-function buildRecipeLinksFromFields(input: {
-  relatedGoalIds?: string[];
-  relatedConditionIds?: string[];
-}): RecipeLink[] {
-  return [
-    ...(input.relatedGoalIds ?? []).map((targetId) => ({
-      type: "supports_goal",
-      targetId,
-    }) satisfies RecipeLink),
-    ...(input.relatedConditionIds ?? []).map((targetId) => ({
-      type: "addresses_condition",
-      targetId,
-    }) satisfies RecipeLink),
-  ];
-}
-
-function normalizeRecipeLinks(rawLinks: readonly RecipeLink[]): RecipeLink[] {
-  const sortedLinks = [...rawLinks].sort(compareRecipeLinks);
-  const links: RecipeLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
-
-function parseRecipeLinks(attributes: FrontmatterObject): RecipeLink[] {
-  return normalizeRecipeLinks(
-    extractBankEntityRegistryLinks("recipe", attributes).flatMap((link) => {
-      const type = normalizeRecipeLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies RecipeLink] : [];
-    }),
-  );
-}
-
-function recipeRelationsFromLinks(
-  links: readonly RecipeLink[],
-): Pick<RecipeRecord, "relatedGoalIds" | "relatedConditionIds" | "links"> {
-  const relatedGoalIds = links
-    .filter((link) => link.type === "supports_goal")
-    .map((link) => link.targetId);
-  const relatedConditionIds = links
-    .filter((link) => link.type === "addresses_condition")
-    .map((link) => link.targetId);
-
-  return {
-    relatedGoalIds: relatedGoalIds.length > 0 ? relatedGoalIds : undefined,
-    relatedConditionIds: relatedConditionIds.length > 0 ? relatedConditionIds : undefined,
-    links: [...links],
-  };
+function parseRecipeLinks(attributes: FrontmatterObject) {
+  return recipeLinks.read(extractBankEntityRegistryLinks("recipe", attributes));
 }
 
 function canonicalizeRecipeRelations(input: {
@@ -176,16 +103,16 @@ function canonicalizeRecipeRelations(input: {
   relatedGoalIds?: string[];
   relatedConditionIds?: string[];
 }): Pick<RecipeRecord, "relatedGoalIds" | "relatedConditionIds" | "links"> {
-  const links = normalizeRecipeLinks(
-    input.links !== undefined
-      ? [...input.links]
-      : buildRecipeLinksFromFields({
-          relatedGoalIds: input.relatedGoalIds,
-          relatedConditionIds: input.relatedConditionIds,
-        }),
-  );
-
-  return recipeRelationsFromLinks(links);
+  const source = input.links === undefined ? [
+    ...linksFromIds("supports_goal", input.relatedGoalIds),
+    ...linksFromIds("addresses_condition", input.relatedConditionIds),
+  ] : input.links;
+  const links = recipeLinks.sortedUnique(source);
+  return {
+    relatedGoalIds: linkTargetIds(links, "supports_goal"),
+    relatedConditionIds: linkTargetIds(links, "addresses_condition"),
+    links,
+  };
 }
 
 function parseRecipeRecord(
