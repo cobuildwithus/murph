@@ -26,6 +26,17 @@ export interface QueryCanonicalEntityFilters {
   /** Select retained automatic meal photos and revisions from this closeout occurrence. */
   automaticMealPhotoCloseoutAt?: string;
   family?: string;
+  families?: readonly string[];
+  /** Also match these family names when a public kind aliases a whole family. */
+  kindAliasFamilies?: readonly string[];
+  status?: string;
+  streams?: readonly string[];
+  tags?: readonly string[];
+  experimentSlug?: string;
+  /** Select the first matches in readVault/listEntities order. */
+  canonicalOrder?: boolean;
+  /** Keep imported meal corrections eligible before their final day is known. */
+  includeDeviceMealRevisions?: boolean;
   from?: string;
   kinds?: readonly string[];
   limit?: number | null;

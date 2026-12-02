@@ -25,6 +25,7 @@ type MediaUploadInput = {
   source: { BUNDLES: R2BucketLike } & Readonly<Record<string, unknown>>;
   userId: string; attemptId: string; generation: string;
   media: { descriptor: HostedRuntimeMediaDescriptor } | { privateMediaSha256: string };
+  signal?: AbortSignal;
 };
 
 /** Wrap only the encrypted store's write seam. An empty multipart allocation
@@ -46,7 +47,7 @@ async function writeMediaObject(input: MediaUploadInput, objectKey: string, valu
   if (objectKey !== expectedKey) throw new TypeError("Runtime media upload namespace mismatch.");
   const writeId = crypto.randomUUID();
   const identity = { attemptId: input.attemptId, generation: input.generation, writeId };
-  await writeRecoverableRuntimeObject({ bucket, objectKey, value, options,
+  await writeRecoverableRuntimeObject({ bucket, objectKey, value, options, signal: input.signal,
     release: () => commandHostedRuntimeMedia({ source: input.source, userId: input.userId,
       command: { operation: "release_put", writeId, mediaId, ...(privateMedia ? { scope: "private_media" as const } : {}) } }),
     admit: async uploadId => {

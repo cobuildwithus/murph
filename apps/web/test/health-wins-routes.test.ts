@@ -157,6 +157,66 @@ it("logs only a known error class when a private dependency fails", async () => 
       expect(log).toHaveBeenCalledExactlyOnceWith("Health wins request failed.", { errorClass });
       log.mockClear();
     }
+    service.feed.mockRejectedValueOnce(new DOMException("Upstream timed out", "TimeoutError"));
+    const timedOut = await feed(request("feed"));
+    expect(timedOut.status).toBe(503);
+    expect(log).toHaveBeenCalledExactlyOnceWith("Health wins request failed.", {
+      errorClass: "DOMException",
+      errorName: "TimeoutError",
+    });
+    log.mockClear();
+
+    const abortedController = new AbortController();
+    const abortedRequest = new Request("https://www.withmurph.ai/api/game/v1/health/feed", {
+      headers: { Authorization: "Bearer synthetic-token" },
+      method: "GET",
+      signal: abortedController.signal,
+    });
+    service.feed.mockImplementationOnce(async () => {
+      abortedController.abort();
+      throw new DOMException("The operation was aborted.", "AbortError");
+    });
+    const aborted = await feed(abortedRequest);
+    expect(aborted.status).toBe(499);
+    expect(aborted.headers.get("cache-control")).toBe("private, no-store");
+    expect(log).not.toHaveBeenCalled();
+
+    class SyntheticResponseAborted extends Error {
+      override name = "ResponseAborted";
+    }
+    const responseAbortedReason = new SyntheticResponseAborted("Response aborted");
+    const responseAbortedController = new AbortController();
+    const responseAbortedRequest = new Request("https://www.withmurph.ai/api/game/v1/health/feed", {
+      headers: { Authorization: "Bearer synthetic-token" },
+      method: "GET",
+      signal: responseAbortedController.signal,
+    });
+    service.feed.mockImplementationOnce(async () => {
+      responseAbortedController.abort(responseAbortedReason);
+      responseAbortedController.signal.throwIfAborted();
+      throw new Error("unreachable");
+    });
+    const responseAborted = await feed(responseAbortedRequest);
+    expect(responseAborted.status).toBe(499);
+    expect(responseAborted.headers.get("cache-control")).toBe("private, no-store");
+    expect(log).not.toHaveBeenCalled();
+
+    const unrelatedAbortController = new AbortController();
+    const unrelatedAbortRequest = new Request("https://www.withmurph.ai/api/game/v1/health/feed", {
+      headers: { Authorization: "Bearer synthetic-token" },
+      method: "GET",
+      signal: unrelatedAbortController.signal,
+    });
+    service.feed.mockImplementationOnce(async () => {
+      unrelatedAbortController.abort(new SyntheticResponseAborted("Response aborted"));
+      throw new TypeError("Unrelated dependency failure");
+    });
+    const unrelatedFailure = await feed(unrelatedAbortRequest);
+    expect(unrelatedFailure.status).toBe(503);
+    expect(log).toHaveBeenCalledExactlyOnceWith("Health wins request failed.", {
+      errorClass: "TypeError",
+    });
+    log.mockClear();
   } finally {
     log.mockRestore();
   }

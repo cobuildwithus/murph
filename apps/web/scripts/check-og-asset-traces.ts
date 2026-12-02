@@ -50,6 +50,8 @@ const requiredOgRouteTraceMarkers = [
   "server/app/g/[token]/opengraph-image",
   "server/app/changelog/card/v1/[items]/route.js.nft.json",
   "server/app/imessage/card/v1/[payload]/route.js.nft.json",
+  "server/app/api/game/v1/health/posts/[id]/cards/[cardId]/picture/route.js.nft.json",
+  "server/app/api/game/v1/health/wins/[id]/picture/route.js.nft.json",
 ] as const;
 
 const ogImageTracePattern = /server\/app\/.*opengraph-image[^/]*\/route\.js\.nft\.json$/u;

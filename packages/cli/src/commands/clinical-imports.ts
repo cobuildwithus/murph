@@ -26,8 +26,6 @@ import {
   importDiagnosticTestRecord,
   importSocialHistoryRecord,
   importVitalsRecord,
-  inputFileOptionSchema,
-  normalizeInputFileOption,
   saveAssertionPayload,
   saveDiagnosticTestPayload,
   saveVitalsPayload,
@@ -39,10 +37,16 @@ import {
   socialHistoryImportPayloadSchema,
   vitalsImportPayloadSchema,
   vitalsSavePayloadSchema,
+} from '@murphai/vault-usecases/clinical-imports'
+import {
+  inputFileOptionSchema,
+  normalizeInputFileOption,
+} from '@murphai/vault-usecases/json-input'
+import {
   healthListResultSchema,
   healthShowResultSchema,
-  type VaultServices,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/health-cli-descriptors'
+import type { VaultServices } from '@murphai/vault-usecases'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   commonDateRangeOptionDescriptions,

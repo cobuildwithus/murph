@@ -12,7 +12,7 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   inputFileOptionSchema,
   normalizeInputFileOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/json-input'
 import { addSampleRecords } from '@murphai/vault-usecases/records'
 import {
   isoTimestampSchema,
@@ -42,7 +42,7 @@ import {
   assertOrderedDateRange,
   assertOrderedTimestampRange,
 } from './command-factory-primitives.js'
-import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 
 const sampleIdSchema = z
   .string()

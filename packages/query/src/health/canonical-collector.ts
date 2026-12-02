@@ -120,12 +120,14 @@ const REGISTRY_COLLECTORS = [
 export async function readCanonicalHealthFamilyEntities(
   vaultRoot: string,
   family: CanonicalEntityFamily,
+  signal?: AbortSignal,
 ): Promise<CanonicalEntity[]> {
   if (family === "assessment") {
     return readJsonlEntitiesStrict(
       vaultRoot,
       VAULT_LAYOUT.assessmentLedgerDirectory,
       projectAssessmentEntity,
+      { signal },
     );
   }
 
@@ -138,6 +140,7 @@ export async function readCanonicalHealthFamilyEntities(
     vaultRoot,
     collector,
     readMarkdownDocument,
+    signal,
   );
   return result.entities;
 }

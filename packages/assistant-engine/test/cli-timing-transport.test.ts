@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'vitest'
 
 import {
-  addCliPhaseSample, CLI_TIMING_MAX_REPORT_BYTES, CLI_TIMING_MAX_REPORTS, CLI_TIMING_PHASES,
+  addCliPhaseSample, CLI_TIMING_MAX_REPORT_BYTES, CLI_TIMING_MAX_REPORTS, CLI_TIMING_PRODUCER_PHASES,
   emptyCliTiming, normalizeCliTiming,
 } from '@murphai/runtime-state/cli-timing'
 import { timeCliDispatch, timeCliPhase, withCliTiming } from '@murphai/runtime-state/node/cli-timing'
@@ -174,7 +174,7 @@ test.each([
         const call = withCliTiming(() => timeCliDispatch(command, async () => {
           // Wide safe integer samples deterministically exercise the byte budget,
           // independently of machine speed (the real sender/receiver still run).
-          for (const phase of CLI_TIMING_PHASES) await timeCliPhase(phase, async () => {
+          for (const phase of CLI_TIMING_PRODUCER_PHASES) await timeCliPhase(phase, async () => {
             clock += 1_000_000_000_000n
           })
           if (failed && command === firstCommand) {
@@ -198,7 +198,7 @@ test.each([
     assert.equal(report.outOfWindowReports, 0)
     assert.equal(report.transportTruncated, false)
     assert.ok(report.commands.length > 0)
-    assert.ok(report.commands.every(command => command.phases.length === CLI_TIMING_PHASES.length))
+    assert.ok(report.commands.every(command => command.phases.length === CLI_TIMING_PRODUCER_PHASES.length))
     assert.ok(report.droppedCalls > 0)
     assert.deepEqual(report.commands.find((command) => command.command === firstCommand && command.outcome === 'error')?.failures,
       expectedFailures)

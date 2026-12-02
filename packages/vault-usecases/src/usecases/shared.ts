@@ -571,17 +571,12 @@ function normalizeGenericEntityKind(entity: QueryEntity) {
     return "blood_test"
   }
 
-  const healthDefinition = healthEntityDefinitions.find(
-    (definition) => definition.kind === entity.family,
-  )
-  const canonicalListKind =
-    healthDefinition?.listKinds?.length === 1 ? healthDefinition.listKinds[0] : null
+  return genericFamilyListKind(entity.family) ?? (entity.kind || entity.family)
+}
 
-  if (canonicalListKind) {
-    return canonicalListKind
-  }
-
-  return entity.kind || entity.family
+function genericFamilyListKind(family: string) {
+  const definition = healthEntityDefinitions.find((entry) => entry.kind === family)
+  return definition?.listKinds?.length === 1 ? definition.listKinds[0] : null
 }
 
 export function summarizeListMarkdown(
@@ -842,6 +837,19 @@ export function toGenericListItem(entity: QueryEntity) {
       relatedIds: entity.relatedIds,
     }),
   })
+}
+
+// Family names and public list aliases may match even when the stored kind differs.
+export function genericListIndexedFilters(families: readonly string[], kind?: string) {
+  if (!kind) {
+    return { families: families.filter((family) => !DEFAULT_GENERIC_LIST_EXCLUDED_FAMILIES.has(family)) }
+  }
+  const kindAliasFamilies = families.filter((family) => family === kind || genericFamilyListKind(family) === kind)
+  return {
+    families,
+    kindAliasFamilies,
+    kinds: kind === "blood_test" ? ["test", "blood_test"] : [kind],
+  }
 }
 
 export function matchesGenericKindFilter(entity: QueryEntity, kind?: string) {

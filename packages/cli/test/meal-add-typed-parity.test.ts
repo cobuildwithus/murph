@@ -7,6 +7,7 @@ import {
   initializeVault,
   removeAutomaticMealPhoto,
 } from '@murphai/core'
+import { listCanonicalEntities } from '@murphai/query'
 import { createIntegratedVaultServices } from '@murphai/vault-usecases'
 import { Cli } from 'incur'
 import { onTestFinished, test, vi } from 'vitest'
@@ -940,6 +941,7 @@ test.sequential('meal save composes fresh totals and goals for its canonical loc
     await initializeVault({ vaultRoot, timezone: 'America/Los_Angeles' })
     await addMeal({ vaultRoot, occurredAt: '2026-04-10T18:00:00Z', note: 'Earlier synthetic meal',
       nutrition: { totals: { calories: 300, proteinGrams: 10, carbsGrams: 40, fatGrams: 11, fiberGrams: 5 } } })
+    await listCanonicalEntities(vaultRoot, { family: 'event', kinds: ['meal'] })
     const result = await runInProcessJsonCli<MealAddWithTotalsResult>(createMealCli(services), [
       'meal', 'add', '--name', 'Bean bowl', '--note', 'Synthetic evening meal', '--occurred-at', '2026-04-11T02:00:00Z',
       '--nutrition-calories', '400', '--nutrition-protein-grams', '20', '--nutrition-carbs-grams', '50',

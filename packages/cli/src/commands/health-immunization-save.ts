@@ -1,4 +1,4 @@
-import { appendImmunization } from "@murphai/core";
+import type { appendImmunization } from "@murphai/core";
 import { EVENT_SOURCES } from "@murphai/contracts";
 import { withBaseOptions } from "@murphai/operator-config/command-helpers";
 import {
@@ -7,10 +7,8 @@ import {
   pathSchema,
   timeZoneSchema,
 } from "@murphai/operator-config/vault-cli-contracts";
-import {
-  normalizeRepeatableFlagOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
+import type { VaultServices } from "@murphai/vault-usecases";
 import { Cli, z } from "incur";
 
 import { createHealthEntityCrudGroup } from "./health-entity-command-registry.js";
@@ -76,6 +74,7 @@ function buildImmunizationAppendInput(input: {
 }
 
 async function saveImmunization(input: Parameters<typeof buildImmunizationAppendInput>[0]) {
+  const { appendImmunization } = await import("@murphai/core");
   const appended = await appendImmunization(buildImmunizationAppendInput(input));
   return {
     eventId: String(appended.record.id),

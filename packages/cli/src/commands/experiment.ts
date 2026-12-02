@@ -45,19 +45,18 @@ import type { VaultServices } from '@murphai/vault-usecases'
 import {
   buildExperimentAssistantSupportFromOptions,
   buildExperimentOnboardingCaptureFromOptions,
+} from '@murphai/vault-usecases/experiment-onboarding-options'
+import {
   normalizeExperimentMeasurementAnchorFlagOption,
   normalizeExperimentPlannedMeasurementFlagOption,
   normalizeRepeatableFlagOption,
   normalizeRepeatableTextFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/option-utils'
 import { commonListLimitOptionSchema } from './command-factory-primitives.js'
 import {
   experimentProgressResultSchema,
   toPublicExperimentProgress,
 } from './experiment-progress-output.js'
-import {
-  renderAndSaveExperimentProgressCard,
-} from './experiment-progress-card-image.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { publicValidationIssue } from './public-validation-issue.js'
 
@@ -1787,6 +1786,7 @@ export function registerExperimentCommands(
           options.confounder,
         ),
       })
+      const { renderAndSaveExperimentProgressCard } = await import('./experiment-progress-card-image.js')
       const media = await renderAndSaveExperimentProgressCard({
         card: result.card,
         experimentId: result.experimentId,

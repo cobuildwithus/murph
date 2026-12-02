@@ -12,7 +12,7 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   normalizeRepeatableEnumFlagOption,
   normalizeRepeatableFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/option-utils'
 import { assertOrderedDateRange } from './command-factory-primitives.js'
 
 const recordTypeValues = ALL_QUERY_ENTITY_FAMILIES
@@ -382,7 +382,26 @@ export function registerSearchCommands(cli: Cli.Cli) {
           ) ?? []
         const entryTypeSet = entryTypes.length > 0 ? new Set(entryTypes) : null
         const query = await loadQueryRuntime()
-        const vault = await query.readVault(options.vault)
+        const includeDailySampleSummaries = !entryTypeSet || entryTypeSet.has('sample_summary')
+        // Assessments have no experiment affiliation and buildTimeline includes
+        // them even when an experiment filter is supplied. Journals and
+        // assessments also store entity.kind === null and derive timeline kind
+        // in buildTimeline, so only push kinds to SQL for event-only reads.
+        const pushDownKinds = Boolean(
+          entryTypeSet && !entryTypeSet.has('journal') && !entryTypeSet.has('assessment'),
+        )
+        const vault = includeDailySampleSummaries ? await query.readVault(options.vault)
+          : query.createVaultReadModel({
+            vaultRoot: options.vault,
+            entities: await query.listCanonicalEntities(options.vault, {
+              families: entryTypes,
+              kinds: pushDownKinds ? kinds : undefined,
+              experimentSlug: entryTypeSet?.has('assessment') ? undefined : options.experiment,
+              from: options.from,
+              to: options.to,
+              limit: null,
+            }),
+          })
         const items = query.buildTimeline(vault, {
           from: options.from,
           to: options.to,
@@ -392,9 +411,7 @@ export function registerSearchCommands(cli: Cli.Cli) {
           includeJournal: entryTypeSet ? entryTypeSet.has('journal') : true,
           includeEvents: entryTypeSet ? entryTypeSet.has('event') : true,
           includeAssessments: entryTypeSet ? entryTypeSet.has('assessment') : true,
-          includeDailySampleSummaries: entryTypeSet
-            ? entryTypeSet.has('sample_summary')
-            : true,
+          includeDailySampleSummaries,
           limit: options.limit,
         })
 

@@ -41,9 +41,9 @@ import {
 import { VaultCliError } from "@murphai/operator-config/vault-cli-errors";
 import {
   loadJsonInputObject,
-  normalizeRepeatableFlagOption,
   textInputOptionSchema,
-} from "@murphai/vault-usecases";
+} from "@murphai/vault-usecases/json-input";
+import { normalizeRepeatableFlagOption } from "@murphai/vault-usecases/option-utils";
 import {
   pathSchema,
   timeZoneSchema,
@@ -53,11 +53,11 @@ import {
   reconcileAutomationSupportSeries,
   scaffoldAutomationPayload,
   upsertAutomation,
-} from "@murphai/core";
-import {
+} from "@murphai/core/automation";
+import type {
   listAutomationPage,
   showAutomation,
-} from "@murphai/query";
+} from "@murphai/query/automation";
 import { publicValidationIssue } from "./public-validation-issue.js";
 const automationSlugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const dailyLocalTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/u;
@@ -1110,10 +1110,10 @@ export function registerAutomationCommands(
   cli: Cli.Cli,
   dependencies: AutomationCommandDependencies = {},
 ) {
-  const listAutomationPageForCommand =
-    dependencies.listAutomationPage ?? listAutomationPage;
-  const showAutomationForCommand =
-    dependencies.showAutomation ?? showAutomation;
+  const listAutomationPageForCommand: typeof listAutomationPage =
+    dependencies.listAutomationPage ?? (async (...args) => (await import("@murphai/query/automation")).listAutomationPage(...args));
+  const showAutomationForCommand: typeof showAutomation =
+    dependencies.showAutomation ?? (async (...args) => (await import("@murphai/query/automation")).showAutomation(...args));
   const automation = Cli.create("automation", {
     description: "Canonical automation registry commands.",
   });

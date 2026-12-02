@@ -216,6 +216,7 @@ export {
   parseHostedRuntimeProductFeedbackRecordResponse,
   parseHostedRuntimeHealthDataAdmissionResponse,
   parseHostedRuntimeWebStatusResponse,
+  parseHostedCustomConnectionManifestEntries,
   parseHostedWorkspaceCheckpointRequest,
   parseHostedWorkspaceCheckpointResponse,
   parseHostedWorkspaceReadResponse,

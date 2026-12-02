@@ -13,7 +13,7 @@ import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import {
   inputFileOptionSchema,
   loadJsonInputObject,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/json-input'
 import { publicValidationIssue } from './public-validation-issue.js'
 
 export const knowledgeChallengeScoreCommandDescription =

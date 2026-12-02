@@ -236,6 +236,9 @@ describe("runtime ownership response", () => {
       runtimeCryptoContext: { ...runtimeCryptoContext, fetchedAt: expect.any(String) },
     });
     expect(edges.readWorkspaceStartPayload).toHaveBeenCalledTimes(1);
+    expect(edges.readWorkspaceStartPayload).toHaveBeenCalledWith(expect.objectContaining({
+      includeCustomConnections: true,
+    }));
     expect(edges.readRuntimeCryptoContext).toHaveBeenCalledTimes(1);
 
     // Optional read failure never fails a committed claim.

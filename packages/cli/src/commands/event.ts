@@ -10,11 +10,8 @@ import {
   publicEventWriteKindSchema,
   type EventSource,
 } from '@murphai/contracts'
-import {
-  appendHistoryEvent,
-  loadVault,
-  PROCEDURE_STATUSES,
-} from '@murphai/core'
+import type { appendHistoryEvent } from '@murphai/core'
+import { PROCEDURE_STATUSES } from '@murphai/core/history/types'
 import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import {
   localDateSchema,
@@ -24,11 +21,8 @@ import {
   recordShowResultSchema,
   slugSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
-import {
-  inputFileOptionSchema,
-  normalizeRepeatableFlagOption,
-  type JsonObject,
-} from '@murphai/vault-usecases'
+import { inputFileOptionSchema } from '@murphai/vault-usecases/json-input'
+import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 import {
   dedupeDeviceImportEventRecords,
   deleteEventRecord,
@@ -39,7 +33,7 @@ import {
 import {
   eventScaffoldKindSchema,
 } from '@murphai/vault-usecases/records'
-import type { VaultServices } from '@murphai/vault-usecases'
+import type { JsonObject, VaultServices } from '@murphai/vault-usecases'
 import { createLedgerEventEntityGroup } from './entity-command-groups.js'
 import {
   appendTypedSet,
@@ -390,6 +384,11 @@ function mapHistoryAddResult<TKind extends HistoryTypedEventKind>(input: {
   }
 }
 
+async function loadVaultTimeZone(vaultRoot: string) {
+  const { loadVault } = await import('@murphai/core')
+  return (await loadVault({ vaultRoot })).metadata.timezone
+}
+
 export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
   const event = createLedgerEventEntityGroup({
     commandName: 'event',
@@ -567,7 +566,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
       const planFields = buildJournalPlanPayloadFields(options)
       const title = deriveEventTitle(options.title, options.note)
       const timeZone = options.timeZone ?? (options.noteType?.startsWith('journal-') || options.timing || options.icon
-        ? (await loadVault({ vaultRoot: options.vault })).metadata.timezone
+        ? await loadVaultTimeZone(options.vault)
         : undefined)
       const payload = await buildCommonTypedEventPayload({
         kind: 'note',
@@ -868,6 +867,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventEncounterAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `Encounter: ${options.encounterType}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,
@@ -919,6 +919,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventProcedureAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `Procedure: ${options.procedure}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,
@@ -975,6 +976,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventAdverseEffectAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `${options.effect} after ${options.substance}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,
@@ -1032,6 +1034,7 @@ export function registerEventCommands(cli: Cli.Cli, services: VaultServices) {
     output: eventExposureAddResultSchema,
     async run({ options }) {
       const title = deriveEventTitle(options.title, `Exposure: ${options.substance}`)
+      const { appendHistoryEvent } = await import('@murphai/core')
       const result = await appendHistoryEvent({
         ...(await buildCommonHistoryEventInput({
           vault: options.vault,

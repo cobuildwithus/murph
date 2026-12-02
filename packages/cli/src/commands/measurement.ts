@@ -15,9 +15,11 @@ import {
 import {
   inputFileOptionSchema,
   normalizeInputFileOption,
+} from '@murphai/vault-usecases/json-input'
+import {
   normalizeRepeatableFlagOption,
   normalizeRepeatableTextFlagOption,
-} from '@murphai/vault-usecases'
+} from '@murphai/vault-usecases/option-utils'
 import {
   addMeasurementRecord,
   addMeasurementDraftRecord,

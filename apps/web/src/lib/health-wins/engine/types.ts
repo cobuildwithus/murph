@@ -5,6 +5,7 @@ import type { ActivityCharts } from "./activities";
 import type { DailyCharts } from "./daily";
 import type { DietCharts } from "./diet";
 import type { Nutrient } from "./foods";
+import type { CombineCharts } from "./combine";
 import type { GameResultCharts } from "./game-result";
 import type { LabCharts } from "./labs";
 import type { PercentileCharts } from "./percentiles";
@@ -176,7 +177,7 @@ export interface HealthWinsInput {
 }
 
 export type Filter = "Sleep" | "Fitness" | "Heart" | "Labs" | "Challenges" | "Experiments" | "Diet" | "milestones";
-type Charts = { milestone: { type: "medal"; art: string } } & DailyCharts & LabCharts & PercentileCharts & ActivityCharts & RecordedCharts & RouteCharts & DietCharts & GameResultCharts;
+type Charts = { milestone: { type: "medal"; art: string } } & DailyCharts & LabCharts & PercentileCharts & ActivityCharts & RecordedCharts & RouteCharts & DietCharts & GameResultCharts & CombineCharts;
 export type CardKind = keyof Charts;
 
 type DetectedCard = {

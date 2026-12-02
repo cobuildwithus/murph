@@ -35,6 +35,27 @@ export interface JsonlShardSource {
   sourcePath: string;
 }
 
+export interface JsonlShardFileVersion {
+  sourcePath: string;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+function sameJsonlShardFileVersion(
+  left: JsonlShardFileVersion,
+  right: JsonlShardFileVersion,
+): boolean {
+  return left.sourcePath === right.sourcePath
+    && left.dev === right.dev
+    && left.ino === right.ino
+    && left.size === right.size
+    && left.mtimeNs === right.mtimeNs
+    && left.ctimeNs === right.ctimeNs;
+}
+
 export interface JsonlShardContentReceipt {
   byteLength: number;
   sha256: string;
@@ -172,19 +193,21 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
     return sources[0] ?? null;
   }
 
-  async function readBoundedJsonlSourceBytes(
+  async function readBoundedJsonlSourceBytesWithVersion(
     vaultRoot: string,
     source: JsonlShardSource,
     signal: AbortSignal | null = null,
-  ): Promise<Buffer> {
+    skipIfUnchanged?: JsonlShardFileVersion,
+  ): Promise<{ bytes: Buffer | null; version: JsonlShardFileVersion }> {
     signal?.throwIfAborted();
     const endPath = startEventOwnerOperation("path");
     let resolved: ReturnType<typeof resolveVaultPath>;
     let maxStoredBytes: number;
+    let version: JsonlShardFileVersion;
     try {
       resolved = resolveVaultPath(vaultRoot, source.sourcePath);
       await assertPathWithinVaultOnDisk(resolved.vaultRoot, resolved.absolutePath);
-      const stats = await fs.stat(resolved.absolutePath);
+      const stats = await fs.stat(resolved.absolutePath, { bigint: true });
       if (!stats.isFile()) {
         throw new VaultError(
           `${errorPrefix}_SHARD_INVALID`,
@@ -192,14 +215,25 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
           { relativePath: source.sourcePath },
         );
       }
+      version = {
+        sourcePath: source.sourcePath,
+        dev: stats.dev,
+        ino: stats.ino,
+        size: stats.size,
+        mtimeNs: stats.mtimeNs,
+        ctimeNs: stats.ctimeNs,
+      };
+      if (skipIfUnchanged && sameJsonlShardFileVersion(version, skipIfUnchanged)) {
+        return { bytes: null, version };
+      }
       maxStoredBytes = source.kind !== "jsonl"
         ? MAX_JSONL_ARCHIVE_BYTES
         : MAX_JSONL_SHARD_BYTES;
-      if (stats.size > maxStoredBytes) {
+      if (stats.size > BigInt(maxStoredBytes)) {
         throw new VaultError(
           `${errorPrefix}_SHARD_TOO_LARGE`,
           `Ledger shard "${source.sourcePath}" exceeds its storage limit.`,
-          { byteSize: stats.size, relativePath: source.sourcePath },
+          { byteSize: Number(stats.size), relativePath: source.sourcePath },
         );
       }
     } finally { endPath(); }
@@ -220,13 +254,13 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
       }
     } finally { endRead(); }
     if (source.kind === "jsonl") {
-      return storedBytes;
+      return { bytes: storedBytes, version };
     }
     const endDecode = startEventOwnerOperation("decode");
     try {
       const bytes = decompressShard(storedBytes, source.kind, MAX_JSONL_SHARD_BYTES);
       signal?.throwIfAborted();
-      return bytes;
+      return { bytes, version };
     } catch (error) {
       throw new VaultError(
         `${errorPrefix}_ARCHIVE_INVALID`,
@@ -237,6 +271,15 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
         },
       );
     } finally { endDecode(); }
+  }
+
+  async function readBoundedJsonlSourceBytes(
+    vaultRoot: string,
+    source: JsonlShardSource,
+    signal: AbortSignal | null = null,
+  ): Promise<Buffer> {
+    const { bytes } = await readBoundedJsonlSourceBytesWithVersion(vaultRoot, source, signal);
+    return bytes!;
   }
 
   async function parseJsonlRows(
@@ -335,7 +378,8 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
   async function readTimedJsonlShardSourceBytes(input: {
     vaultRoot: string;
     relativePath: string;
-  }): Promise<{ bytes: Buffer; logicalPath: string; source: JsonlShardSource }> {
+    skipIfUnchanged?: JsonlShardFileVersion;
+  }): Promise<{ bytes: Buffer | null; logicalPath: string; source: JsonlShardSource; version: JsonlShardFileVersion }> {
     const endSource = startEventOwnerOperation("source");
     let logicalPath: string;
     let source: JsonlShardSource;
@@ -351,11 +395,13 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
       }
       source = resolvedSource;
     } finally { endSource(); }
-    return {
-      bytes: await readBoundedJsonlSourceBytes(input.vaultRoot, source),
-      logicalPath,
+    const { bytes, version } = await readBoundedJsonlSourceBytesWithVersion(
+      input.vaultRoot,
       source,
-    };
+      null,
+      input.skipIfUnchanged,
+    );
+    return { bytes, logicalPath, source, version };
   }
 
   async function readJsonlShardRows(input: {
@@ -364,7 +410,7 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
   }): Promise<Array<{ lineNumber: number; value: UnknownRecord }>> {
     const { bytes, logicalPath } = await readTimedJsonlShardSourceBytes(input);
     const endParse = startEventOwnerOperation("parse");
-    try { return await parseJsonlRows(bytes, logicalPath); }
+    try { return await parseJsonlRows(bytes!, logicalPath); }
     finally { endParse(); }
   }
 
@@ -402,10 +448,21 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
     vaultRoot: string;
     relativePath: string;
     containing?: readonly string[];
+    /** Report a definite miss with the physical file version that was probed. */
+    probe?: { values: readonly string[]; onAbsent: (version: JsonlShardFileVersion) => void };
+    /** Skip reading and decoding when the physical shard file still matches this version. */
+    skipIfUnchanged?: JsonlShardFileVersion;
   }): Promise<UnknownRecord[]> {
-    const { bytes, logicalPath, source } = await readTimedJsonlShardSourceBytes(input);
+    const { bytes, logicalPath, source, version } = await readTimedJsonlShardSourceBytes(input);
+    if (bytes === null) {
+      return [];
+    }
     const endParse = startEventOwnerOperation("parse");
     try {
+      if (input.probe) {
+        const probes = literalJsonlRowNeedles(input.probe.values, bytes);
+        if (probes && !probes.some((needle) => bytes.includes(needle))) input.probe.onAbsent(version);
+      }
       const needles = source.kind === "jsonl"
         ? null
         : literalJsonlRowNeedles(input.containing, bytes);

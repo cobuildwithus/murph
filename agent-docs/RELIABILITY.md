@@ -1703,10 +1703,10 @@ Current product admission, delivery and native runtime safety rules remain.
   a revoked fence returns the existing 401 response. Both the checked-in and
   rendered Worker configuration enable `enable_request_signal`, required by the
   [Workers cancellation contract](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-requestsignal-for-incoming-requests).
-  Recovery admission ends at the earlier of one second from route entry and the
+  Recovery admission ends at the earlier of ten seconds from route entry and the
   container's existing upload deadline, forwarded as
   `x-hosted-runtime-artifact-upload-deadline-ms`. The header only reduces the
-  local window: absent headers retain the short window for older callers,
+  local window: absent headers retain the ten-second window for older callers,
   malformed deadlines suppress recovery, and later deadlines cannot extend it.
   Admission reserves the delay plus a 100 ms margin before waiting, and checks
   the remaining margin again after waiting and after fence revalidation. Initial

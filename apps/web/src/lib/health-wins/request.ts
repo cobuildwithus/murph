@@ -1,3 +1,4 @@
+import { memberActionIdV1Schema } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 import { RequestInputError } from "@murphai/hosted-execution/request-input";
 
@@ -58,6 +59,10 @@ export function isSeeYoursPick(pick: { candidateId: string }) {
   return pick.candidateId.startsWith("mine:");
 }
 
+export function isCombinePick(pick: { candidateId: string }) {
+  return pick.candidateId.startsWith("combine:");
+}
+
 export function isPayoffPick(pick: { candidateId: string }) {
   return pick.candidateId.startsWith("game:");
 }
@@ -68,7 +73,7 @@ export function validPayoffPost(input: { cards?: readonly { candidateId: string;
 }
 
 export function hasExternalCardEdit(input: { cards?: readonly { candidateId: string }[]; removeCardIds?: readonly string[] }) {
-  const external = (pick: { candidateId: string }) => isPayoffPick(pick) || isSeeYoursPick(pick);
+  const external = (pick: { candidateId: string }) => isPayoffPick(pick) || isSeeYoursPick(pick) || isCombinePick(pick);
   return input.cards?.some(external) || input.removeCardIds?.some(candidateId => external({ candidateId }));
 }
 
@@ -78,7 +83,7 @@ export const createPostBody = z.strictObject({
   .refine(validPayoffPost)
   .refine(input => (input.cards?.filter(isSeeYoursPick).length ?? 0) <= 1)
   .refine(input => input.cards?.every(card => {
-    if (isSeeYoursPick(card)) return digest.safeParse(card.specRevision).success;
+    if (isSeeYoursPick(card) || isCombinePick(card)) return digest.safeParse(card.specRevision).success;
     if (card.candidateId.startsWith("activity:")) return input.activity !== undefined && digest.safeParse(card.specRevision).success;
     return isPayoffPick(card) || input.setRevision !== undefined;
   }) ?? true)
@@ -126,8 +131,19 @@ export function readWinsRefresh(request: Request) {
 export async function healthRowId(context: HealthIdContext) {
   return parse(uuid, (await context.params).id);
 }
+export function recordedCandidateActivityId(candidateId: string) {
+  const [prefix, id, kind, ...rest] = candidateId.split(":");
+  if (prefix !== "activity" || !kind || rest.length) return null;
+  return uuid.safeParse(id).data ?? null;
+}
+export async function combineSessionParam(context: HealthIdContext) {
+  return parse(memberActionIdV1Schema, (await context.params).id);
+}
 export async function healthCandidateId(context: HealthIdContext) {
   return parse(candidateId, (await context.params).id);
+}
+export async function healthPostCardId(context: { params: Promise<{ cardId: string }> }) {
+  return parse(candidateId, (await context.params).cardId);
 }
 export async function healthMemberId(context: HealthMemberContext) {
   return parse(memberId, (await context.params).memberId);

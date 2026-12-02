@@ -1,4 +1,9 @@
-import { emitHostedExecutionStructuredLog, hostedCustomConnectionsManifestSchema, type HostedCustomConnectionsPort } from "@murphai/hosted-execution";
+import {
+  emitHostedExecutionStructuredLog,
+  hostedCustomConnectionsManifestSchema,
+  type HostedCustomConnectionManifestEntry,
+  type HostedCustomConnectionsPort,
+} from "@murphai/hosted-execution";
 import {
   fetchHostedWebControlPlaneJson,
   HostedWebControlPlaneResponseError,
@@ -17,10 +22,14 @@ const CUSTOM_CONNECTIONS_MANIFEST_TIMEOUT_MS = 3_000;
 export function createHostedWebCustomConnectionsPort(input: {
   boundUserId: string;
   fetchImpl: typeof fetch;
+  preloadedManifest?: readonly HostedCustomConnectionManifestEntry[];
   timeoutMs: number;
   transport: HostedWebControlTransport;
 }): HostedCustomConnectionsPort {
-  let manifest: ReturnType<HostedCustomConnectionsPort["readManifest"]> | undefined;
+  let manifest: ReturnType<HostedCustomConnectionsPort["readManifest"]> | undefined =
+    input.preloadedManifest === undefined
+      ? undefined
+      : Promise.resolve([...input.preloadedManifest].sort((a, b) => a.slug.localeCompare(b.slug)));
   async function read() {
     try {
       const response = await fetchHostedWebControlPlaneJson({

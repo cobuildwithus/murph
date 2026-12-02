@@ -1,6 +1,11 @@
 import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
 import type { RuntimeProviderCaller } from "./runtime-provider-authorization.ts";
 import { createRuntimeReplicaWriteBucket } from "./runtime-replica-upload.ts";
+import {
+  CLOUDFLARE_R2_TRANSIENT_RETRY_DELAY_MS,
+  readCloudflareR2TransientServiceCode,
+  waitForCloudflareR2TransientRetryDelay,
+} from "./runtime-object-upload.ts";
 import { presignManagedSnapshot, completeManagedSnapshotForSession, ManagedSnapshotCompletionRejectedError } from "./managed-snapshot-control.ts";
 import type { ManagedSnapshotPresignDiagnostics } from "./managed-snapshot-upload.ts";
 import { commandHostedRuntimeSnapshot, recordHostedRuntimeOrphan, HostedRuntimeResourceRejectedError } from "./runtime-resource-client.ts";
@@ -588,7 +593,7 @@ async function handleRunnerMediaRequest(input: {
       });
     }
 
-    const storeInput = { ...input, descriptor, writeAuthority };
+    const storeInput = { ...input, descriptor, signal: input.request.signal, writeAuthority };
     if (input.request.method === "GET") {
       return await handleRunnerMediaGetRequest({ ...storeInput, emitCompleted });
     }
@@ -686,6 +691,7 @@ type RunnerMediaStoreInput = {
   env: RunnerOutboundEnvironmentSource;
   environment: ReturnType<typeof readHostedExecutionEnvironment>;
   descriptor: HostedRunnerMediaDescriptor;
+  signal?: AbortSignal;
   userId: string;
   writeAuthority: RunnerRuntimeWriteFenceHeaders;
 };
@@ -702,6 +708,7 @@ async function createRunnerMediaStore(input: RunnerMediaStoreInput): Promise<Run
     bucket: createRuntimeMediaWriteBucket({
       source: input.env, userId: input.userId, attemptId: input.writeAuthority.attemptId,
       generation: input.writeAuthority.generation, media: { descriptor: input.descriptor },
+      signal: input.signal,
     }),
     key: crypto.rootKey,
     keyId: crypto.rootKeyId,
@@ -876,18 +883,14 @@ async function forgetHostedMediaAsset(input: {
   } })).applied;
 }
 
-// A short request-local recovery window, not a timeout for an in-flight binding PUT.
-const RUNNER_ARTIFACT_PUT_RECOVERY_WINDOW_MS = 1_000;
-const RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS = 100;
+// A bounded request-local recovery window, not a timeout for an in-flight binding
+// PUT. Must exceed typical ~2s R2 10001/10043 internal-error failure latency so
+// the single bounded retry actually fires instead of exhausting immediately.
+const RUNNER_ARTIFACT_PUT_RECOVERY_WINDOW_MS = 10_000;
+const RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS = CLOUDFLARE_R2_TRANSIENT_RETRY_DELAY_MS;
 
 function readRunnerArtifactPutServiceCode(error: unknown): 10001 | 10043 | null {
-  // Workers R2 binding errors end with a numeric code. Do not infer retryability
-  // from arbitrary prose, HTTP status, nested causes, or generic fetch/TypeError.
-  if (!(error instanceof Error) || error.name !== "Error" || !error.message.startsWith("put: ")) {
-    return null;
-  }
-  const match = /\((10001|10043)\)$/u.exec(error.message);
-  return match ? (match[1] === "10001" ? 10001 : 10043) : null;
+  return readCloudflareR2TransientServiceCode(error, "put");
 }
 
 function readRunnerArtifactPutRetryDeadline(request: Request, startedAt: number): number {
@@ -905,18 +908,7 @@ function readRunnerArtifactPutRetryDeadline(request: Request, startedAt: number)
 }
 
 function waitForRunnerArtifactPutRetry(signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted();
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  return waitForCloudflareR2TransientRetryDelay(RUNNER_ARTIFACT_PUT_RETRY_DELAY_MS, signal);
 }
 
 async function handleRunnerArtifactRequest(input: {
@@ -3314,8 +3306,10 @@ async function handleRunnerBrowserVaultReplicaWriteRequest(input: {
     environment: input.environment,
     userId: input.userId,
   });
+  const startedAt = Date.now();
   const replicaWrites = createRuntimeReplicaWriteBucket({ source: input.env,
-    userId: input.userId, attemptId: writeAuthority.attemptId, generation: writeAuthority.generation });
+    userId: input.userId, attemptId: writeAuthority.attemptId, generation: writeAuthority.generation,
+    signal: input.request.signal });
   const replicaStore = createHostedBrowserVaultReplicaStore({
     bucket: replicaWrites.bucket,
     keysById: crypto.keysById,
@@ -3343,7 +3337,22 @@ async function handleRunnerBrowserVaultReplicaWriteRequest(input: {
     });
   } catch (error) {
     writeFailed = true;
-    if (!(error instanceof HostedRuntimeResourceRejectedError)) throw error;
+    if (!(error instanceof HostedRuntimeResourceRejectedError)) {
+      const replicaR2Code = readCloudflareR2TransientServiceCode(error);
+      emitHostedExecutionStructuredLog({
+        component: "runner", phase: "wake.running", level: "warn",
+        message: "Hosted runner browser-vault replica write failed.",
+        details: {
+          durationMs: Date.now() - startedAt,
+          errorCode: deriveHostedExecutionErrorCode(error),
+          ...(readHostedExecutionSafeErrorName(error)
+            ? { errorName: readHostedExecutionSafeErrorName(error) }
+            : {}),
+          ...(replicaR2Code === null ? {} : { replicaR2Code }),
+        },
+      });
+      throw error;
+    }
     emitHostedExecutionStructuredLog({
       component: "runner", phase: "wake.running", level: "warn",
       message: "Hosted runtime replica write rejected.",

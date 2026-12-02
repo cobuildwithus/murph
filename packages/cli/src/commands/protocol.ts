@@ -16,11 +16,13 @@ import {
 import {
   healthListResultSchema,
   healthShowResultSchema,
+} from "@murphai/vault-usecases/health-cli-descriptors";
+import {
   inputFileOptionSchema,
   loadJsonInputObject,
   normalizeInputFileOption,
-  type VaultServices,
-} from "@murphai/vault-usecases";
+} from "@murphai/vault-usecases/json-input";
+import type { VaultServices } from "@murphai/vault-usecases";
 import {
   projectRecordListResult,
   projectRecordShowResult,

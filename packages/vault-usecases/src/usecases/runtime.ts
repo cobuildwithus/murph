@@ -103,7 +103,8 @@ export async function loadImportersRuntimeModule(): Promise<ImportersFactoryRunt
 
 export async function loadCoreRuntime(): Promise<CoreRuntimeModule> {
   try {
-    return await import("@murphai/core")
+    // Like the importers loader, each call awaits the native module cache.
+    return await timeCliPhase("service-runtime-load", () => import("@murphai/core"))
   } catch (error) {
     throw createRuntimeUnavailableError("core-backed vault-cli services", error)
   }

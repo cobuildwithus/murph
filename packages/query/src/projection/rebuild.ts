@@ -1,4 +1,7 @@
-import { withCanonicalWriteLock } from "@murphai/core";
+import { statSync } from "node:fs";
+import path from "node:path";
+
+import { CANONICAL_WRITE_LOCK_DIRECTORY, normalizeVaultRoot, withCanonicalWriteLock } from "@murphai/core";
 import { startCliPhase, timeCliPhase, timeCliPhaseSync } from "@murphai/runtime-state/node/cli-timing";
 
 import { isDefaultProjectedQueryEntity, isSearchIndexedQueryEntity } from "../query-visibility.ts";
@@ -13,15 +16,18 @@ import {
 } from "../metrics/projection.ts";
 import {
   listCanonicalSourceManifest,
+  listLockedProjectionSources,
   readVaultSourceStrict,
+  type ProjectionLedgerFiles,
   type QuerySourceManifestEntry,
-  type VaultSourceSnapshot,
 } from "../vault-source.ts";
 import { collectWearableDataset } from "../wearables/candidates.ts";
 import { insertQueryEntities } from "./entity-store.ts";
 import {
   encodeSourceManifest,
-  readFreshQueryProjectionSections,
+  openCertifiedSection,
+  sectionCertificate,
+  readSectionFreshness,
 } from "./freshness.ts";
 import {
   extractMetricTargetsFromCanonicalEntities,
@@ -30,9 +36,13 @@ import {
 } from "./metric-store.ts";
 import { insertSearchDocuments } from "./search-store.ts";
 import {
+  TENTATIVE_CERTIFICATE_PREFIX,
+  certifyQueryProjectionSection,
   currentQueryProjectionLocation,
   publishQueryProjectionSection,
+  withSectionDatabase,
   writeMeta,
+  type DatabaseSync,
   type QueryProjectionLocation,
   type QueryProjectionSection,
 } from "./schema.ts";
@@ -50,81 +60,118 @@ export interface PublishQueryProjectionSectionsOptions {
   /** Republish the requested sections even when their certificates match. */
   force?: boolean;
   location?: QueryProjectionLocation;
-  readSource?: (vaultRoot: string) => Promise<VaultSourceSnapshot>;
 }
 
-/** The one owner of projection publication. Under the canonical write lock it
- * replaces the file of each requested section whose certificate is not the
- * current manifest, then runs `capture` before releasing the lock.
- *
- * Source files and their manifest must describe one committed state, so the
- * existing cross-process writer boundary is held through publication: a query
- * cannot expose a partially applied import or overwrite a newer view. A caller
- * that must read rows of exactly this generation reads them in `capture`. */
+function widestSourceSection(sections: readonly QueryProjectionSection[]): QueryProjectionSection {
+  if (sections.includes("entities")) return "entities";
+  return sections.includes("metrics") ? "metrics" : "wearables";
+}
+
+/** A publication nested inside a canonical writer can see edits that may roll
+ * back. Only a publisher that acquired a new lock generation may certify
+ * those rows for unlocked readers. */
 export async function publishQueryProjectionSections<T>(
   vaultRoot: string,
   sections: readonly QueryProjectionSection[],
-  capture: (location: QueryProjectionLocation) => T | Promise<T>,
+  capture: (location: QueryProjectionLocation, manifest: readonly QuerySourceManifestEntry[]) => T | Promise<T>,
   options: PublishQueryProjectionSectionsOptions = {},
 ): Promise<T> {
   const location = options.location ?? currentQueryProjectionLocation(vaultRoot);
-  // Do not join a pending publication: it may be waiting for our reentrant lock.
+  const lockPath = path.join(normalizeVaultRoot(vaultRoot), CANONICAL_WRITE_LOCK_DIRECTORY);
+  const priorLock = statSync(lockPath, { bigint: true, throwIfNoEntry: false });
   const endWait = startCliPhase("query-wait");
   try {
     return await withCanonicalWriteLock(vaultRoot, async () => {
       endWait();
-      const manifest = await timeCliPhase("query-manifest", () => listCanonicalSourceManifest(vaultRoot));
-      const fresh = options.force
-        ? new Set<QueryProjectionSection>()
-        : await timeCliPhase("query-status", () => readFreshQueryProjectionSections(location, manifest));
-      const stale = sections.filter((section) => !fresh.has(section));
-      if (stale.length > 0) {
+      const section = widestSourceSection(sections);
+      const sources = await timeCliPhase("query-manifest", () => listLockedProjectionSources(vaultRoot, section));
+      const { manifest } = sources;
+      // Core renames a new directory into place on every acquisition. The
+      // same directory before and after acquisition means we reentered a writer.
+      // A conservative identity collision only requires another locked validation.
+      const held = priorLock && statSync(lockPath, { bigint: true });
+      const tentative = !!held && held.dev === priorLock.dev && held.ino === priorLock.ino
+        && held.birthtimeNs === priorLock.birthtimeNs;
+      const stale = new Map<QueryProjectionSection, string>();
+      for (const name of sections) {
+        const certificate = sectionCertificate(manifest, name);
+        const state = options.force ? "stale" : timeCliPhaseSync("query-status", () =>
+          readSectionFreshness(location, name, certificate));
+        if (state === "stale") {
+          stale.set(name, (tentative ? TENTATIVE_CERTIFICATE_PREFIX : "") + certificate);
+        } else if (state === "tentative" && !tentative) {
+          timeCliPhaseSync("query-publication", () => certifyQueryProjectionSection(location, name, certificate));
+        }
+      }
+      if (stale.size > 0) {
         await timeCliPhase("query-rebuild", () => publishSections({
-          location,
-          manifest,
-          readSource: options.readSource ?? readProjectionSource,
-          sections: new Set(stale),
-          vaultRoot,
+          location, ledgerFiles: sources.ledgerFiles, sections: stale, vaultRoot,
         }));
       }
-      return await capture(location);
+      return await capture(location, manifest);
     });
   } finally {
     endWait();
   }
 }
 
-/** Capture committed wearable rows before the lock is released. Composition
- * owns only these rows, not a pending promise another lock owner could wait
- * behind. */
-export async function readFreshWearableSummaryRows(
+/** Missing/unsupported files go straight to the locked check. A warm read
+ * validates and consumes the same open generation. Capture errors propagate. */
+export async function tryReadFreshSection<T>(
+  vaultRoot: string, section: QueryProjectionSection, read: (database: DatabaseSync) => T,
+  locked = false,
+): Promise<{ value: T } | null> {
+  const location = currentQueryProjectionLocation(vaultRoot);
+  const opened = timeCliPhaseSync("query-status", () => openCertifiedSection(location, section));
+  if (!opened) return null;
+  try {
+    if (opened.certificate === null || (opened.tentative && !locked)) return null;
+    const manifest = await timeCliPhase("query-manifest", () =>
+      listCanonicalSourceManifest(vaultRoot, { section })).catch((error: unknown) => {
+      // A writer may remove a discovered file or rotate an event archive
+      // between directory listing and stat. Reobserve under the writer lock.
+      if (!locked && error instanceof Error && "code" in error
+        && (error.code === "ENOENT" || error.code === "EVENT_LEDGER_SHARD_AMBIGUOUS")) return null;
+      throw error;
+    });
+    if (!manifest || opened.certificate !== encodeSourceManifest(manifest)) return null;
+    return { value: read(opened.database) };
+  } finally {
+    opened.database.close();
+  }
+}
+
+export function readFreshQueryProjectionSection<T>(
+  vaultRoot: string, section: QueryProjectionSection, read: (database: DatabaseSync) => T,
+): Promise<T> {
+  return timeCliPhase("query-freshness", async () => {
+    const hit = await tryReadFreshSection(vaultRoot, section, read);
+    if (hit) return hit.value;
+    return publishQueryProjectionSections(vaultRoot, [section], location =>
+      withSectionDatabase(location, section, read));
+  });
+}
+
+export function readFreshWearableSummaryRows(
   vaultRoot: string,
   filters: ReadWearableSummaryRowsFilters,
 ): Promise<QueryWearableSummaryRowSet> {
-  return await timeCliPhase("query-freshness", () => publishQueryProjectionSections(
-    vaultRoot,
-    ["wearables"],
-    (location) => readWearableSummaryRows(location, filters),
-  ));
-}
-
-/** No section stores audit records, so publication never parses them. */
-function readProjectionSource(vaultRoot: string): Promise<VaultSourceSnapshot> {
-  return readVaultSourceStrict(vaultRoot, { audits: false });
+  return readFreshQueryProjectionSection(vaultRoot, "wearables", database => readWearableSummaryRows(database, filters));
 }
 
 async function publishSections(input: {
   location: QueryProjectionLocation;
-  manifest: readonly QuerySourceManifestEntry[];
-  readSource: (vaultRoot: string) => Promise<VaultSourceSnapshot>;
-  sections: ReadonlySet<QueryProjectionSection>;
+  ledgerFiles: ProjectionLedgerFiles;
+  sections: ReadonlyMap<QueryProjectionSection, string>;
   vaultRoot: string;
 }): Promise<void> {
   const { location, sections, vaultRoot } = input;
   // One strict source read serves every section, and everything is validated
   // and derived before any stored row is touched: a malformed source or a
   // failed derivation leaves the previous projection in place.
-  const snapshot = await timeCliPhase("query-source-read", () => input.readSource(vaultRoot));
+  const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceStrict(vaultRoot, {
+    audits: false, section: widestSourceSection([...sections.keys()]), ledgerFiles: input.ledgerFiles,
+  }));
   const readModel = createVaultReadModel({
     metadata: snapshot.metadata,
     vaultRoot,
@@ -169,9 +216,8 @@ async function publishSections(input: {
   // fails leaves its previous file, and any section already renamed stays valid
   // under its own certificate.
   timeCliPhaseSync("query-publication", () => {
-    const certificate = encodeSourceManifest(input.manifest);
     if (entities) {
-      publishQueryProjectionSection(location, "entities", certificate, (database) => {
+      publishQueryProjectionSection(location, "entities", sections.get("entities")!, (database) => {
         insertQueryEntities(database, entities.projected);
         insertSearchDocuments(database, entities.searchDocuments);
         writeMeta(database, "built_at", new Date().toISOString());
@@ -179,14 +225,15 @@ async function publishSections(input: {
       });
     }
     if (metrics) {
-      publishQueryProjectionSection(location, "metrics", certificate, (database) => {
+      publishQueryProjectionSection(location, "metrics", sections.get("metrics")!, (database) => {
         insertMetricPoints(database, metrics.points);
         insertMetricTargets(database, metrics.targets);
       });
     }
     if (wearableRows) {
-      publishQueryProjectionSection(location, "wearables", certificate, (database) => {
+      publishQueryProjectionSection(location, "wearables", sections.get("wearables")!, (database) => {
         insertWearableSummaryRows(database, wearableRows);
+        if (typeof snapshot.metadata?.timezone === "string") writeMeta(database, "timezone", snapshot.metadata.timezone);
       });
     }
   });

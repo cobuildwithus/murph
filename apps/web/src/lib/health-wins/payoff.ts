@@ -28,10 +28,8 @@ const offerLimit = 24;
 
 /** One snapshot of the result, current stake, matching ticket and both players' own profiles.
  * The writer checks the live post separately under the game lock to distinguish receipt replays. */
-function payoffRows(db: Db, memberId: string, gameId?: string) {
-  const where = gameId === undefined
-    ? Prisma.sql`AND NOT EXISTS (SELECT 1 FROM health_post p WHERE p.game_id = g.id AND p.deleted_at IS NULL)`
-    : Prisma.sql`AND g.id = ${gameId}`;
+function payoffRows(db: Db, memberId: string, gameId?: string, excludePosted = false) {
+  const where = gameId === undefined ? Prisma.empty : Prisma.sql`AND g.id = ${gameId}`;
   return db.$queryRaw<Row[]>`SELECT g.id AS "gameId", g.settled_at AS "settledAt", g.length_days AS "lengthDays",
       mine.day_one::text AS "startDate", g.words_owner_member_id AS "ownerId", g.terms_words_encrypted AS words, g.result,
       (terms.version->>'n')::integer AS "termsVersion", stake.entry->>'kind' AS "stakeKind",
@@ -54,6 +52,7 @@ function payoffRows(db: Db, memberId: string, gameId?: string) {
         (b.blocker_member_id = mine.member_id AND b.blocked_member_id = peer.member_id) OR
         (b.blocker_member_id = peer.member_id AND b.blocked_member_id = mine.member_id))
       ${where}
+      ${excludePosted ? Prisma.sql`AND NOT EXISTS (SELECT 1 FROM health_post p WHERE p.game_id = g.id AND p.deleted_at IS NULL)` : Prisma.empty}
     ORDER BY g.settled_at DESC, g.id DESC LIMIT ${gameId === undefined ? offerLimit : 1}`;
 }
 
@@ -99,18 +98,28 @@ async function payoffCandidates(rows: Row[], signal?: AbortSignal) {
   });
 }
 
-export async function readHealthPayoffs(auth: HostedNativeMemberAuth, signal?: AbortSignal) {
+async function readPayoffCandidates(auth: HostedNativeMemberAuth, signal?: AbortSignal, gameId?: string) {
   const memberId = auth.member.id, db = getPrisma();
-  if (!isHealthPayoffEnabled(memberId)) return { cards: [] };
+  if (!isHealthPayoffEnabled(memberId)) return [];
   await assertBrowserVaultMemberAuthority({ memberId, prisma: db });
-  const candidates = await payoffCandidates(await payoffRows(db, memberId), signal);
+  const candidates = await payoffCandidates(await payoffRows(db, memberId, gameId, true), signal);
   return db.$transaction(async tx => {
     await assertGameMemberAuthCurrentForRead(auth, tx);
     await assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
-    if (!isHealthPayoffEnabled(memberId) || !candidates.length) return { cards: [] };
-    const current = new Set((await payoffRows(tx, memberId)).map(payoffBasis));
-    return { cards: candidates.flatMap(({ candidate, row }) => current.has(payoffBasis(row)) ? [previewRecordedCandidate(candidate)] : []) };
+    if (!isHealthPayoffEnabled(memberId) || !candidates.length) return [];
+    const current = new Set((await payoffRows(tx, memberId, gameId, true)).map(payoffBasis));
+    return candidates.flatMap(({ candidate, row }) => current.has(payoffBasis(row)) ? [candidate] : []);
   });
+}
+
+export async function readHealthPayoffs(auth: HostedNativeMemberAuth, signal?: AbortSignal) {
+  return { cards: (await readPayoffCandidates(auth, signal)).map(previewRecordedCandidate) };
+}
+
+export async function readPayoffCandidateSpec(auth: HostedNativeMemberAuth, candidateId: string, signal: AbortSignal) {
+  const [candidate] = await readPayoffCandidates(auth, signal, candidateId.slice("game:".length));
+  if (!candidate || candidate.id !== candidateId) throw gameNotFound();
+  return candidate.variants[0].spec;
 }
 
 function payoffChanged() {

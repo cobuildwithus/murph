@@ -9,7 +9,7 @@ import {
   isStrictIsoDate,
   publicEventImportJsonlRowPayloadSchemasByKind,
 } from "@murphai/contracts";
-import { startCliPhase } from "@murphai/runtime-state/node/cli-timing";
+import { startCliPhase, timeCliPhase } from "@murphai/runtime-state/node/cli-timing";
 
 import { emitAuditRecord } from "../../audit.ts";
 import { VAULT_LAYOUT } from "../../constants.ts";
@@ -23,6 +23,7 @@ import {
   listEventLedgerShardPaths,
   listEventLedgerShardSources,
   readEventLedgerShardRecords,
+  type EventLedgerShardFileVersion,
   type EventLedgerShardSource,
 } from "../../event-ledger-storage.ts";
 import { resolveVaultPath } from "../../path-safety.ts";
@@ -682,7 +683,7 @@ function assertExpectedEventRevision(input: {
 export async function readEvent(input: ReadEventInput): Promise<ReadEventResult> {
   const latestMatchedEvent = requireCurrentEvent(
     input.eventId,
-    await loadEventLedgerShardsById(input.vaultRoot, input.eventId),
+    await timeCliPhase("query-source-read", () => loadEventLedgerShardsById(input.vaultRoot, input.eventId)),
   );
   return {
     eventId: latestMatchedEvent.record.id,
@@ -696,21 +697,31 @@ export async function readOwnedEvent(
 ): Promise<ReadEventResult> {
   let relativePaths: string[];
   let candidateIds: Set<string>;
+  let ruledOutVersions: Map<string, { checkedIds: number; version: EventLedgerShardFileVersion }>;
 
   const endCandidates = startCliPhase("event-owner-candidates");
   try {
-    ({ relativePaths, candidateIds } = await withEventOwnerScanTiming(input.kind, "candidates", async () => {
+    ({ relativePaths, candidateIds, ruledOutVersions } = await withEventOwnerScanTiming(input.kind, "candidates", async () => {
       let relativePaths: string[];
       const endSource = startEventOwnerOperation("source");
       try { relativePaths = await listEventLedgerShardPaths(input.vaultRoot); }
       finally { endSource(); }
       const candidateIds = new Set<string>();
       const ownerField = input.kind === "document" ? "documentId" : "mealId";
-      for (const relativePath of relativePaths) {
+      // Search newest first. Once an owner is found, the same byte scan can
+      // rule out its event IDs in older archives when the physical shard file
+      // is unchanged on the revision pass.
+      const ruledOutVersions = new Map<string, { checkedIds: number; version: EventLedgerShardFileVersion }>();
+      for (const relativePath of relativePaths.slice().reverse()) {
+        const checkedIds = candidateIds.size;
         const records = await readEventLedgerShardRecords({
           vaultRoot: input.vaultRoot,
           relativePath,
           containing: [input.ownerId],
+          probe: checkedIds > 0 && checkedIds <= 64 ? {
+            values: [...candidateIds],
+            onAbsent: (version) => ruledOutVersions.set(relativePath, { checkedIds, version }),
+          } : undefined,
         });
         const endSelect = startEventOwnerOperation("select");
         try {
@@ -733,7 +744,7 @@ export async function readOwnedEvent(
             `${input.kind} event owner "${input.ownerId}" was not found.`,
           );
         }
-        return { relativePaths, candidateIds };
+        return { relativePaths, candidateIds, ruledOutVersions };
       } finally { endSelect(); }
     }));
   } finally {
@@ -746,10 +757,14 @@ export async function readOwnedEvent(
       const matchesById = new Map<string, MatchedEventRecord[]>();
       const containing = [...candidateIds];
       for (const relativePath of relativePaths) {
+        const ruledOut = ruledOutVersions.get(relativePath);
         const records = await readEventLedgerShardRecords({
           vaultRoot: input.vaultRoot,
           relativePath,
           containing,
+          skipIfUnchanged: ruledOut && ruledOut.checkedIds === candidateIds.size
+            ? ruledOut.version
+            : undefined,
         });
         const endSelect = startEventOwnerOperation("select");
         try {
