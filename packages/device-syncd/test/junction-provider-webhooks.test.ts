@@ -780,7 +780,7 @@ test("Junction admits Google Health completion's original window while Fitbit re
   assert.equal(snapshots.length, 1);
 });
 
-test("Junction completion classification matches the pinned SDK serializer", async () => {
+test("Junction completion requires the SDK payload shape and an explicit final flag", async () => {
   const provider = createJunctionProvider(
     async (input) => {
       throw new Error(`Unexpected request: ${readUrl(input)}`);
@@ -869,8 +869,8 @@ test("Junction completion classification matches the pinned SDK serializer", asy
     assert.equal(job?.kind, "resource", testCase.label);
     assert.equal(
       "webhookDataJson" in (job?.payload ?? {}),
-      !sdkParsed.ok,
-      `${testCase.label} should match the pinned SDK completion classification`,
+      !sdkParsed.ok || data.is_final !== true,
+      `${testCase.label} should retain inline data unless the notification is final`,
     );
   }
 });

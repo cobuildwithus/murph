@@ -52,11 +52,11 @@
     "verify:coverage": "pnpm verify:prepared-runtime && pnpm verify:runtime-artifacts && pnpm test:built-runtime:coverage"
   },
   "dependencies": {
-    "@cfworker/json-schema": "^4.1.6",
-    "@elevenlabs/elevenlabs-js": "2.78.0",
-    "@junction-api/sdk": "1.2.0",
-    "@linqapp/sdk": "0.34.0",
-    "@modelcontextprotocol/server": "2.0.0-alpha.4",
+    "@cfworker/json-schema": "^4.1.7",
+    "@elevenlabs/elevenlabs-js": "2.80.0",
+    "@junction-api/sdk": "2.0.0",
+    "@linqapp/sdk": "0.80.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "@murphai/assistant-engine": "workspace:*",
     "@murphai/clinical-records": "workspace:*",
     "@murphai/contracts": "workspace:*",
@@ -76,17 +76,17 @@
     "@murphai/query": "workspace:*",
     "@murphai/runtime-state": "workspace:*",
     "@murphai/vault-usecases": "workspace:*",
-    "@scalar/openapi-types": "^0.8.0",
-    "@toon-format/toon": "^2.1.0",
+    "@scalar/openapi-types": "^0.9.10",
+    "@toon-format/toon": "^4.4.0",
     "incur": "0.5.1",
     "mpg123-decoder": "1.0.3",
-    "openai": "7.55.0",
-    "sharp": "0.35.5",
-    "tokenx": "^1.3.0",
-    "ws": "^8.22.2",
+    "openai": "7.66.0",
+    "sharp": "0.35.6",
+    "tokenx": "^2.2.2",
+    "ws": "^8.23.1",
     "yaml": "^2.9.1",
-    "zod": "^4.5.4",
-    "zxing-wasm": "3.1.6"
+    "zod": "^4.6.7",
+    "zxing-wasm": "3.1.8"
   },
   "devDependencies": {
     "typescript": "^7.0.2"

@@ -163,7 +163,7 @@ let resendStub: HostedLocalResendStub | null = null;
 let orderingScenario: HostedLocalFullStackScenario | null = null;
 let orderingLinqStub: HostedLocalLinqStub | null = null;
 
-describe.sequential("hosted local foreground reply priority e2e", () => {
+describe("hosted local foreground reply priority e2e", { concurrent: false }, () => {
   beforeAll(async () => {
     linqStub = await startHostedLocalLinqStub();
     resendStub = await startHostedLocalResendStub();
@@ -1224,7 +1224,7 @@ describe.sequential("hosted local foreground reply priority e2e", () => {
 // The idle checkpoint delay is process-wide. The scenario registry runs this
 // suite in its own Vitest process so the production-floor latency proofs above
 // remain unchanged while this race reaches a real idle snapshot deterministically.
-describe.sequential("hosted local foreground checkpoint ordering e2e", () => {
+describe("hosted local foreground checkpoint ordering e2e", { concurrent: false }, () => {
   beforeAll(async () => {
     orderingLinqStub = await startHostedLocalLinqStub({
       expectedAuthorizationToken: "linq-local-ordering-token",

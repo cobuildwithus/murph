@@ -53,7 +53,9 @@ printf '[apps/web build] Next memory policy: compiler=webpack parent_old_space_m
 # Generate route declarations before the native CLI check. This is a separate
 # contract from the source-only check; only its success earns the build flag.
 set_node_old_space "$build_worker_old_space_mb"
-node "--max-old-space-size=$parent_old_space_mb" "$next_bin" typegen
+worker_node_options="$NODE_OPTIONS"
+set_node_old_space "$parent_old_space_mb"
+node scripts/run-next-with-worker-options.mjs "$worker_node_options" "$next_bin" typegen
 
 set_node_old_space "$parent_old_space_mb"
 node "--max-old-space-size=$parent_old_space_mb" \
@@ -62,12 +64,11 @@ node "--max-old-space-size=$parent_old_space_mb" \
   --pretty false
 
 export MURPH_HOSTED_WEB_PREPARED_TYPECHECK=complete
-set_node_old_space "$build_worker_old_space_mb"
 # Workflow's Go-based esbuild services coexist with the Webpack worker. V8
 # limits do not cover them. Scope their soft target to this compilation, never
 # to the separate native TypeScript source check in the package build.
 GOMEMLIMIT="$esbuild_go_memlimit" \
-  node "--max-old-space-size=$parent_old_space_mb" "$next_bin" build --webpack
+  node scripts/run-next-with-worker-options.mjs "$worker_node_options" "$next_bin" build --webpack
 
 if [[ "$cache_reset" == 1 ]]; then
   mkdir -p "$(dirname "$build_cache_stamp")"

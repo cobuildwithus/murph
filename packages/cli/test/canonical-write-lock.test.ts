@@ -229,7 +229,7 @@ function isVaultCliErrorLike(
   );
 }
 
-test.sequential("acquireCanonicalWriteLock writes diagnostics and cleans up on release", async () => {
+test("acquireCanonicalWriteLock writes diagnostics and cleans up on release", { concurrent: false }, async () => {
   const vaultRoot = await makeVaultRoot();
 
   try {
@@ -257,7 +257,7 @@ test.sequential("acquireCanonicalWriteLock writes diagnostics and cleans up on r
   }
 });
 
-test.sequential("validateVault reports stale canonical write locks", async () => {
+test("validateVault reports stale canonical write locks", { concurrent: false }, async () => {
   const vaultRoot = await makeVaultRoot();
 
   try {
@@ -298,7 +298,7 @@ test.sequential("validateVault reports stale canonical write locks", async () =>
   }
 });
 
-test.sequential("public core mutators reject concurrent writers while another process holds the lock", async () => {
+test("public core mutators reject concurrent writers while another process holds the lock", { concurrent: false }, async () => {
   const vaultRoot = await makeVaultRoot();
 
   try {
@@ -318,7 +318,7 @@ test.sequential("public core mutators reject concurrent writers while another pr
   }
 });
 
-test.sequential("provider and event CLI usecases map renamed core error codes to CLI errors", async () => {
+test("provider and event CLI usecases map renamed core error codes to CLI errors", { concurrent: false }, async () => {
   const providerConflict = new VaultError("PROVIDER_CONFLICT", "Provider already exists.");
   const providerFrontmatter = new VaultError("PROVIDER_FRONTMATTER_INVALID", "Provider frontmatter is invalid.");
   const eventRecord = {
@@ -504,7 +504,7 @@ test.sequential("provider and event CLI usecases map renamed core error codes to
   });
 });
 
-test.sequential("editEventRecord strips stored lifecycle metadata before calling core upsert", async () => {
+test("editEventRecord strips stored lifecycle metadata before calling core upsert", { concurrent: false }, async () => {
   const capturedPayloads: Array<Record<string, unknown>> = [];
   const eventRecord = {
     entityId: "evt_01JNV422Y2M5ZBV64ZP4N1DRB1",
@@ -578,7 +578,7 @@ test.sequential("editEventRecord strips stored lifecycle metadata before calling
   assert.equal("lifecycle" in (capturedPayloads[0] ?? {}), false);
 });
 
-test.sequential("experiment and journal CLI usecases map renamed core error codes to CLI errors", async () => {
+test("experiment and journal CLI usecases map renamed core error codes to CLI errors", { concurrent: false }, async () => {
   const journalFailure = new VaultError("JOURNAL_DAY_MISSING", "Journal day is missing.");
   const timestampFailure = new VaultError("INVALID_TIMESTAMP", "Invalid timestamp.");
 

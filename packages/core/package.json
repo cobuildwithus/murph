@@ -47,6 +47,6 @@
     "@murphai/contracts": "workspace:*",
     "@murphai/health-metrics": "workspace:*",
     "@murphai/runtime-state": "workspace:*",
-    "sharp": "0.35.5"
+    "sharp": "0.35.6"
   }
 }

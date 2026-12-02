@@ -268,7 +268,7 @@ test("scheduled-log save guidance keeps branch examples shell-copyable", async (
   }
 });
 
-test.sequential("scheduled-log save maps typed fields for every flattened schedule and action variant", async () => {
+test("scheduled-log save maps typed fields for every flattened schedule and action variant", { concurrent: false }, async () => {
   const { vaultRoot, scheduledLog } = await createScheduledLogVault();
 
   const mealResult = await scheduledLog<ScheduledLogSaveResult>([

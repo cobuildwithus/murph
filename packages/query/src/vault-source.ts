@@ -500,8 +500,8 @@ function hashFileContents(
     let byteLength = 0;
     const stream = createReadStream(filePath, { signal });
 
-    stream.on("data", (chunk: Buffer) => {
-      byteLength += chunk.byteLength;
+    stream.on("data", (chunk) => {
+      byteLength += Buffer.byteLength(chunk);
       digest.update(chunk);
     });
     stream.on("error", reject);

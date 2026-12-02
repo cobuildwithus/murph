@@ -77,7 +77,7 @@ async function importAssessmentManifestFixture(vaultRoot: string, key: string) {
   }
 }
 
-test.sequential('built CLI returns bounded event import and edit fields', async () => {
+test('built CLI returns bounded event import and edit fields', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-event-recovery-'))
   const payloadPath = path.join(vaultRoot, 'event-input.json')
   const privateTitle = `private-event-title-${'x'.repeat(170)}`
@@ -155,7 +155,7 @@ test.sequential('built CLI returns bounded event import and edit fields', async 
   }
 })
 
-test.sequential('built CLI reports invalid stored events as read failures without writing', async () => {
+test('built CLI reports invalid stored events as read failures without writing', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-stored-event-recovery-'))
   const ledgerPath = path.join(vaultRoot, 'ledger', 'events', '2026', '2026-08.jsonl')
   const payloadPath = path.join(vaultRoot, 'stored-event-input.json')
@@ -262,7 +262,7 @@ test.sequential('built CLI reports invalid stored events as read failures withou
   }
 })
 
-test.sequential('built CLI rejects finite-filter typos and invalid date ranges', async () => {
+test('built CLI rejects finite-filter typos and invalid date ranges', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-filter-recovery-'))
 
   try {
@@ -299,7 +299,7 @@ test.sequential('built CLI rejects finite-filter typos and invalid date ranges',
   }
 })
 
-test.sequential('built CLI gives vault update metadata repair guidance without writing', async () => {
+test('built CLI gives vault update metadata repair guidance without writing', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-vault-update-recovery-'))
   const metadataPath = path.join(vaultRoot, 'vault.json')
   const privateMetadataValue = 'private-invalid-vault-metadata'
@@ -331,7 +331,7 @@ test.sequential('built CLI gives vault update metadata repair guidance without w
   }
 })
 
-test.sequential('built CLI maps event identity aliases to canonical id without rejected writes', async () => {
+test('built CLI maps event identity aliases to canonical id without rejected writes', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-event-id-recovery-'))
   const payloadPath = path.join(vaultRoot, 'event-input.json')
   const basePayload = {
@@ -455,7 +455,7 @@ test.sequential('built CLI maps event identity aliases to canonical id without r
   }
 })
 
-test.sequential('built CLI never exposes submitted event record keys in import or edit errors', async () => {
+test('built CLI never exposes submitted event record keys in import or edit errors', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-event-record-key-recovery-'))
   const payloadPath = path.join(vaultRoot, 'event-input.json')
   const privateConfounderKey = 'private_confounder_key_7f3a'
@@ -566,7 +566,7 @@ test.sequential('built CLI never exposes submitted event record keys in import o
   }
 })
 
-test.sequential('built CLI classifies document and intake file inputs without paths', async () => {
+test('built CLI classifies document and intake file inputs without paths', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-import-file-recovery-'))
   const missingPath = path.join(vaultRoot, 'private-missing-input.json')
   const lockedPath = path.join(vaultRoot, 'private-locked-input.json')
@@ -655,7 +655,7 @@ test.sequential('built CLI classifies document and intake file inputs without pa
   }
 })
 
-test.sequential('built CLI does not blame readable import sources for vault permission failures', async () => {
+test('built CLI does not blame readable import sources for vault permission failures', { concurrent: false }, async () => {
   const workRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-vault-permission-recovery-'))
   const vaultRoot = path.join(workRoot, 'vault')
   const vaultMetadataPath = path.join(vaultRoot, 'vault.json')
@@ -696,7 +696,7 @@ test.sequential('built CLI does not blame readable import sources for vault perm
   }
 })
 
-test.sequential('built CLI returns a private malformed-JSON error without writes', async () => {
+test('built CLI returns a private malformed-JSON error without writes', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-intake-json-recovery-'))
   const assessmentPath = path.join(vaultRoot, 'private-malformed-assessment.json')
   const malformedContents = '{"private-assessment-value":'
@@ -730,7 +730,7 @@ test.sequential('built CLI returns a private malformed-JSON error without writes
   }
 })
 
-test.sequential('built CLI returns fields for intake title and lookup failures', async () => {
+test('built CLI returns fields for intake title and lookup failures', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-intake-recovery-'))
   const privateFileName = `${'private-assessment-title-'.padEnd(180, 'x')}.json`
   const assessmentPath = path.join(vaultRoot, privateFileName)
@@ -791,7 +791,7 @@ test.sequential('built CLI returns fields for intake title and lookup failures',
   }
 })
 
-test.sequential('built CLI keeps stored assessment ledger failures terminal and private', async () => {
+test('built CLI keeps stored assessment ledger failures terminal and private', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-assessment-ledger-recovery-'))
   const ledgerPath = path.join(vaultRoot, 'ledger', 'assessments', '2026', '2026-08.jsonl')
   const requestedAssessmentId = 'private-requested-assessment-id'
@@ -862,7 +862,7 @@ test.sequential('built CLI keeps stored assessment ledger failures terminal and 
   }
 })
 
-test.sequential('built CLI keeps intake manifest stored-state failures terminal and private', async () => {
+test('built CLI keeps intake manifest stored-state failures terminal and private', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-intake-manifest-recovery-'))
   const missingAssessmentId = 'asmt_private_missing_manifest_record'
 
@@ -1027,7 +1027,7 @@ test.sequential('built CLI keeps intake manifest stored-state failures terminal 
   }
 })
 
-test.sequential('built CLI rejects invalid journal ids and streams before mutation', async () => {
+test('built CLI rejects invalid journal ids and streams before mutation', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-journal-recovery-'))
   const privateEventId = 'private-event-id'
   const privateStream = 'private-stream'
@@ -1097,7 +1097,7 @@ test.sequential('built CLI rejects invalid journal ids and streams before mutati
   }
 })
 
-test.sequential('built CLI classifies malformed manifests and export output failures', async () => {
+test('built CLI classifies malformed manifests and export output failures', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-export-recovery-'))
   const missingPackId = 'private-missing-pack-id'
   const missingManifestPackId = 'private-missing-manifest-pack-id'

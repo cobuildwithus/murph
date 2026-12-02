@@ -237,8 +237,8 @@ test('meal remove-photo schema requires one automatic-capture meal id', async ()
   assert.deepEqual(Object.keys(schema.args.properties), ['id'])
 })
 
-test.sequential(
-  'meal remove-photo completes review while preserving structured nutrition and media',
+test(
+  'meal remove-photo completes review while preserving structured nutrition and media', { concurrent: false },
   async () => {
     const { parentRoot, vaultRoot } = await createTempVaultContext(
       'murph-cli-meal-remove-photo-',
@@ -299,8 +299,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal closeout-work returns same-occurrence retries before the oldest retained photos',
+test(
+  'meal closeout-work returns same-occurrence retries before the oldest retained photos', { concurrent: false },
   async () => {
     const { parentRoot, vaultRoot } = await createTempVaultContext(
       'murph-cli-meal-closeout-work-',
@@ -381,8 +381,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal closeout-work keeps a next-local-day photo for that day closeout',
+test(
+  'meal closeout-work keeps a next-local-day photo for that day closeout', { concurrent: false },
   async () => {
     const { parentRoot, vaultRoot } = await createTempVaultContext(
       'murph-cli-meal-closeout-local-day-',
@@ -479,8 +479,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal add typed options persist the same ingredients and nutrition as JSON input',
+test(
+  'meal add typed options persist the same ingredients and nutrition as JSON input', { concurrent: false },
   async () => {
     const jsonContext = await createTempVaultContext('murph-cli-meal-json-parity-')
     const typedContext = await createTempVaultContext('murph-cli-meal-typed-parity-')
@@ -595,8 +595,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal add rejects empty JSON payloads and empty typed invocations',
+test(
+  'meal add rejects empty JSON payloads and empty typed invocations', { concurrent: false },
   async () => {
     const { parentRoot, mealCommand } = await createMealVault()
 
@@ -632,8 +632,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal import-json keeps nested corrections while sanitizing root unknown fields and writing no meal',
+test(
+  'meal import-json keeps nested corrections while sanitizing root unknown fields and writing no meal', { concurrent: false },
   async () => {
     const { parentRoot, mealCommand } = await createMealVault()
 
@@ -699,8 +699,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal import-json rejects differing media aliases before writing and accepts equal aliases',
+test(
+  'meal import-json rejects differing media aliases before writing and accepts equal aliases', { concurrent: false },
   async () => {
     const { parentRoot, mealCommand } = await createMealVault()
 
@@ -804,8 +804,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal add typed ingredients and nutrition override structured payload fields',
+test(
+  'meal add typed ingredients and nutrition override structured payload fields', { concurrent: false },
   async () => {
     const { parentRoot, mealCommand } = await createMealVault()
 
@@ -877,8 +877,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal add rejects typed nutrition provenance without a source',
+test(
+  'meal add rejects typed nutrition provenance without a source', { concurrent: false },
   async () => {
     const { parentRoot, mealCommand } = await createMealVault()
 
@@ -933,7 +933,7 @@ interface MealAddWithTotalsResult extends MealAddResult {
     | { status: 'unavailable'; localDate: string; code: string; hint: string }
 }
 
-test.sequential('meal save composes fresh totals and goals for its canonical local day', async () => {
+test('meal save composes fresh totals and goals for its canonical local day', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('meal-save-totals-')
   const services = createIntegratedVaultServices()
   const totals = vi.spyOn(services.query, 'showMealNutritionTotals')
@@ -978,7 +978,7 @@ test.sequential('meal save composes fresh totals and goals for its canonical loc
   } finally { totals.mockRestore(); await rm(parentRoot, { recursive: true, force: true }) }
 })
 
-test.sequential.each(['unavailable', 'malformed'] as const)('a %s post-save totals read preserves success and retries only the read', async (failure) => {
+test.each(['unavailable', 'malformed'] as const)('a %s post-save totals read preserves success and retries only the read', { concurrent: false }, async (failure) => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('meal-save-read-failure-')
   const services = createIntegratedVaultServices()
   const readTotals = services.query.showMealNutritionTotals.bind(services.query)
@@ -1004,7 +1004,7 @@ test.sequential.each(['unavailable', 'malformed'] as const)('a %s post-save tota
   } finally { totals.mockRestore(); await rm(parentRoot, { recursive: true, force: true }) }
 })
 
-test.sequential('accepted goals leave the totals-only card to model-authored goal statuses', async () => {
+test('accepted goals leave the totals-only card to model-authored goal statuses', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('meal-save-goal-card-')
   const services = createIntegratedVaultServices()
   const readTotals = services.query.showMealNutritionTotals.bind(services.query)
@@ -1029,7 +1029,7 @@ test.sequential('accepted goals leave the totals-only card to model-authored goa
   } finally { totals.mockRestore(); await rm(parentRoot, { recursive: true, force: true }) }
 })
 
-test.sequential('ordinary and invalid meal saves never perform an optional totals read', async () => {
+test('ordinary and invalid meal saves never perform an optional totals read', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('meal-save-read-opt-in-')
   const services = createIntegratedVaultServices()
   const totals = vi.spyOn(services.query, 'showMealNutritionTotals')
@@ -1047,7 +1047,7 @@ test.sequential('ordinary and invalid meal saves never perform an optional total
 })
 
 
-test.sequential('structured meal save retains incomplete daily coverage in its combined result', async () => {
+test('structured meal save retains incomplete daily coverage in its combined result', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('meal-import-totals-')
   try {
     await initializeVault({ vaultRoot, timezone: 'Pacific/Auckland' })
@@ -1070,7 +1070,7 @@ test.sequential('structured meal save retains incomplete daily coverage in its c
 })
 
 
-test.sequential('meal names persist separately through add import and edit without changing totals', async () => {
+test('meal names persist separately through add import and edit without changing totals', { concurrent: false }, async () => {
   const { parentRoot, mealCommand } = await createMealVault()
   const payloadPath = path.join(parentRoot, 'meal.json')
   await writeFile(payloadPath, JSON.stringify({ name: 'Lentil soup', note: 'Two cups from a cafe; estimated portion', nutrition: { totals: { calories: 620 } } }))
@@ -1090,7 +1090,7 @@ test.sequential('meal names persist separately through add import and edit witho
   }
 })
 
-test.sequential('invalid meal names return actionable validation before add import or edit writes', async () => {
+test('invalid meal names return actionable validation before add import or edit writes', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot, cli, mealCommand } = await createMealVault()
   const saved = await addMeal({ vaultRoot, name: 'Bean tacos', note: 'Two tacos', nutrition: { totals: { calories: 450 } } })
   const before = await runRawInProcessCli(cli, ['meal', 'show', saved.mealId, '--vault', vaultRoot, '--format', 'json'])
@@ -1115,7 +1115,7 @@ test.sequential('invalid meal names return actionable validation before add impo
 })
 
 
-test.sequential('meal saves require a dish name instead of displaying an ingredient-list note', async () => {
+test('meal saves require a dish name instead of displaying an ingredient-list note', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext('murph-cli-meal-name-required-')
   try {
     await initializeVault({ vaultRoot })
@@ -1127,7 +1127,7 @@ test.sequential('meal saves require a dish name instead of displaying an ingredi
   } finally { await rm(parentRoot, { recursive: true, force: true }) }
 })
 
-test.sequential('meal corrections preserve optional names and validate an explicit generic title', async () => {
+test('meal corrections preserve optional names and validate an explicit generic title', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot, mealCommand } = await createMealVault()
   const saved = await addMeal({ vaultRoot, name: 'Bean tacos', note: 'Two tacos', occurredAt: '2026-10-20T12:00:00Z', nutrition: { totals: { calories: 450 } } })
   for (const args of [['--note', 'One taco'], ['--nutrition-calories', '300'], ['--occurred-at', '2026-10-20T13:00:00Z', '--day-key-policy', 'keep']]) {

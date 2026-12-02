@@ -58,8 +58,8 @@ async function captureSingleCaptureId(input: {
   return captureId;
 }
 
-test.sequential(
-  "inbox journal and experiment-note promotions only require high-level core mutation and lock ports",
+test(
+  "inbox journal and experiment-note promotions only require high-level core mutation and lock ports", { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-inbox-high-level-ports-vault-"));
 

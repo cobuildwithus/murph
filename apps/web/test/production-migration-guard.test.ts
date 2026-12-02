@@ -159,7 +159,7 @@ describe("hosted web production migration guard", () => {
       /freeze rollbacks/u,
       /production alias/u,
     ]) {
-      const productionActionIndex = linqDeployOrder.search(productionAction);
+      const productionActionIndex: number = linqDeployOrder.search(productionAction);
       assert.ok(
         productionActionIndex > linqStopIndex,
         `the Linq stop gate must precede ${productionAction}`,
@@ -2372,7 +2372,7 @@ describe("hosted web production migration guard", () => {
     );
     assert.match(
       productionNextBuildScript,
-      /node "--max-old-space-size=\$parent_old_space_mb" "\$next_bin" build --webpack/u,
+      /node scripts\/run-next-with-worker-options\.cjs "\$worker_node_options" "\$next_bin" build --webpack/u,
     );
     assert.doesNotMatch(productionNextBuildScript, /\.next\/cache\/webpack/u);
 

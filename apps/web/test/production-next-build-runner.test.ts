@@ -68,7 +68,7 @@ printf 'NODE_OPTIONS=%s\\n' "\${NODE_OPTIONS:-}" >> "\$MURPH_FAKE_BUILD_LOG"
 printf 'GOMEMLIMIT=%s\\n' "\${GOMEMLIMIT:-}" >> "\$MURPH_FAKE_BUILD_LOG"
 printf 'TYPECHECK_GATE=%s\\n' "\${MURPH_HOSTED_WEB_PREPARED_TYPECHECK:-}" >> "\$MURPH_FAKE_BUILD_LOG"
 printf '%s\\n' "\$@" >> "\$MURPH_FAKE_BUILD_LOG"
-if [[ "\${3:-}" == "build" ]]; then
+if [[ "\${4:-}" == "build" ]]; then
   exit "\${MURPH_FAKE_BUILD_EXIT_CODE:-0}"
 fi
 exit 0
@@ -145,16 +145,18 @@ test("production Next runner owns the cache transition and fail-closed epoch", a
     await expect(readFile(cacheStamp, "utf8")).resolves.toBe(`${buildCacheEpoch}\n`);
     await expect(readFile(fixture.removeLog, "utf8")).resolves.toBe(".next/cache\n");
     await expect(readFile(fixture.buildLog, "utf8")).resolves.toBe([
-      "NODE_OPTIONS=--trace-warnings --max-old-space-size=3072",
+      "NODE_OPTIONS=--trace-warnings --max-old-space-size=1024",
       "GOMEMLIMIT=8GiB",
       "TYPECHECK_GATE=",
-      "--max-old-space-size=1024",
+      "scripts/run-next-with-worker-options.mjs",
+      "--trace-warnings --max-old-space-size=3072",
       "/fixture/next",
       "typegen",
-      "NODE_OPTIONS=--trace-warnings --max-old-space-size=3072",
+      "NODE_OPTIONS=--trace-warnings --max-old-space-size=1024",
       "GOMEMLIMIT=1GiB",
       "TYPECHECK_GATE=complete",
-      "--max-old-space-size=1024",
+      "scripts/run-next-with-worker-options.mjs",
+      "--trace-warnings --max-old-space-size=3072",
       "/fixture/next",
       "build",
       "--webpack",
@@ -231,10 +233,11 @@ test("production Next runner fails closed before compilation when the prepared t
     const result = runProductionBuild({ ...fixture, typecheckExitCode: 19 });
     expect(result.status).toBe(19);
     await expect(readFile(fixture.buildLog, "utf8")).resolves.toBe([
-      "NODE_OPTIONS=--trace-warnings --max-old-space-size=3072",
+      "NODE_OPTIONS=--trace-warnings --max-old-space-size=1024",
       "GOMEMLIMIT=8GiB",
       "TYPECHECK_GATE=",
-      "--max-old-space-size=1024",
+      "scripts/run-next-with-worker-options.mjs",
+      "--trace-warnings --max-old-space-size=3072",
       "/fixture/next",
       "typegen",
       "",
@@ -279,3 +282,35 @@ test("native route checking rejects invalid Next-generated contracts and accepts
     await fixture.cleanup();
   }
 }, 30_000);
+
+test("Next compiler forks receive their own heap limit", async () => {
+  const fixture = await createRunnerFixture();
+  try {
+    const probe = path.join(fixture.appDir, "heap-probe.cjs");
+    await writeFile(probe, `
+      const { getHeapStatistics } = require("node:v8");
+      const { execFileSync } = require("node:child_process");
+      const childLimit = execFileSync(process.execPath, [
+        ...process.execArgv, "-p", "require('node:v8').getHeapStatistics().heap_size_limit"
+      ], { encoding: "utf8" });
+      console.log(JSON.stringify([getHeapStatistics().heap_size_limit, Number(childLimit)]));
+    `);
+    const result = spawnSync(process.execPath, [
+      path.join(appRoot, "scripts", "run-next-with-worker-options.mjs"),
+      "--max-old-space-size=512", probe,
+    ], { env: { ...process.env, NODE_OPTIONS: "--max-old-space-size=128" }, encoding: "utf8" });
+    expect(result.status).toBe(0);
+    const [parentLimit, childLimit] = JSON.parse(result.stdout);
+    const expectedLimit = (oldSpaceMb: number) => Number(spawnSync(process.execPath, [
+      "-p", "require('node:v8').getHeapStatistics().heap_size_limit",
+    ], {
+      env: { ...process.env, NODE_OPTIONS: `--max-old-space-size=${oldSpaceMb}` },
+      encoding: "utf8",
+    }).stdout);
+    expect(parentLimit).toBe(expectedLimit(128));
+    expect(childLimit).toBe(expectedLimit(512));
+    expect(childLimit).toBeGreaterThan(parentLimit);
+  } finally {
+    await fixture.cleanup();
+  }
+});

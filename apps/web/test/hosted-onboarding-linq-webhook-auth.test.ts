@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 
-import { afterEach, beforeEach, describe as baseDescribe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/src/lib/hosted-onboarding/runtime", () => ({
   requireHostedOnboardingPublicBaseUrl: () => "https://join.example.test",
@@ -34,9 +34,8 @@ vi.mock("@/src/lib/hosted-onboarding/runtime", () => ({
 import { handleHostedOnboardingLinqWebhook } from "@/src/lib/hosted-onboarding/webhook-service";
 import { POST } from "../app/api/hosted-onboarding/linq/webhook/route";
 
-const describe = baseDescribe.sequential;
 
-describe("handleHostedOnboardingLinqWebhook auth", () => {
+describe("handleHostedOnboardingLinqWebhook auth", { concurrent: false }, () => {
   afterEach(() => {
     vi.useRealTimers();
   });

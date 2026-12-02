@@ -27,7 +27,7 @@
     "proof": "pnpm --dir ../.. exec tsx packages/recap-video/scripts/proof.ts"
   },
   "dependencies": {
-    "@napi-rs/canvas": "1.1.0"
+    "@napi-rs/canvas": "1.2.1"
   },
   "engines": {
     "node": ">=24.22.1"

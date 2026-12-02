@@ -2,7 +2,7 @@ import { linqRoster } from "./support/linq-roster";
 import { createServer, type Server } from "node:http";
 
 import type { Chat } from "@linqapp/sdk/resources/chats";
-import { afterEach, beforeEach, describe as baseDescribe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const DEFAULT_LINQ_API_BASE_URL = "https://linq.example.test/api/partner/v3";
 const linqRuntimeConfig = vi.hoisted(() => ({
@@ -38,9 +38,8 @@ import {
 } from "@/src/lib/hosted-onboarding/linq-client";
 
 const originalFetch = globalThis.fetch;
-const describe = baseDescribe.sequential;
 
-describe("silent group move provider operations", () => {
+describe("silent group move provider operations", { concurrent: false }, () => {
   afterEach(() => vi.unstubAllGlobals());
   it("uses the SDK add, remove and leave endpoints without a message send", async () => {
     const fetchMock = vi.fn(async () => createJsonResponse({ status: "queued" }, 200));
@@ -64,7 +63,7 @@ describe("silent group move provider operations", () => {
   });
 });
 
-describe("terminal retry provider boundary", () => {
+describe("terminal retry provider boundary", { concurrent: false }, () => {
   it("retrieves the exact message and resends the supplied body in the same chat", async () => {
     const original = { id: "retry-original", chat_id: "retry-chat", delivery_status: "failed" };
     const fetchMock = vi.fn()
@@ -218,7 +217,7 @@ async function closeTestServer(server: Server): Promise<void> {
   });
 }
 
-describe("getHostedLinqChatSummary", () => {
+describe("getHostedLinqChatSummary", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -371,7 +370,7 @@ describe("getHostedLinqChatSummary", () => {
   });
 });
 
-describe("readHostedLinqExplicitGroupDisplayName", () => {
+describe("readHostedLinqExplicitGroupDisplayName", { concurrent: false }, () => {
   const handles = [
     { handle: "+14155559876", isMe: false, status: "active" },
     { handle: "friend@example.test", isMe: false, status: "active" },
@@ -421,7 +420,7 @@ describe("readHostedLinqExplicitGroupDisplayName", () => {
   });
 });
 
-describe("getHostedLinqReactionTargetMessage", () => {
+describe("getHostedLinqReactionTargetMessage", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -552,7 +551,7 @@ describe("getHostedLinqReactionTargetMessage", () => {
   });
 });
 
-describe("createHostedLinqChat", () => {
+describe("createHostedLinqChat", { concurrent: false }, () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -852,7 +851,7 @@ describe("createHostedLinqChat", () => {
   );
 });
 
-describe("sendHostedLinqChatMessage", () => {
+describe("sendHostedLinqChatMessage", { concurrent: false }, () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -1581,7 +1580,7 @@ describe("sendHostedLinqChatMessage", () => {
   });
 });
 
-describe("sendHostedLinqReadReceipt", () => {
+describe("sendHostedLinqReadReceipt", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1617,7 +1616,7 @@ describe("sendHostedLinqReadReceipt", () => {
   });
 });
 
-describe("addHostedLinqMessageReaction", () => {
+describe("addHostedLinqMessageReaction", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1652,7 +1651,7 @@ describe("addHostedLinqMessageReaction", () => {
   });
 });
 
-describe("startHostedLinqChatTypingIndicator", () => {
+describe("startHostedLinqChatTypingIndicator", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1688,7 +1687,7 @@ describe("startHostedLinqChatTypingIndicator", () => {
   });
 });
 
-describe("shareHostedLinqContactCard", () => {
+describe("shareHostedLinqContactCard", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1727,7 +1726,7 @@ describe("shareHostedLinqContactCard", () => {
   });
 });
 
-describe("updateHostedLinqChatAvatar", () => {
+describe("updateHostedLinqChatAvatar", { concurrent: false }, () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
@@ -2018,7 +2017,7 @@ describe("updateHostedLinqChatAvatar", () => {
   });
 });
 
-describe("updateHostedLinqChatDisplayName", () => {
+describe("updateHostedLinqChatDisplayName", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);

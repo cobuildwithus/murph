@@ -209,7 +209,7 @@ test('workout format import-json schema exposes the structured template escape h
   assert.equal(schema.options.required?.includes('input') ?? false, true)
 })
 
-test.sequential('workout format save typed fields persist the same first-class document shape as JSON input', async () => {
+test('workout format save typed fields persist the same first-class document shape as JSON input', { concurrent: false }, async () => {
   const jsonContext = await createTempVaultContext('murph-workout-format-json-')
   const typedContext = await createTempVaultContext('murph-workout-format-typed-')
   cleanupPaths.push(jsonContext.parentRoot, typedContext.parentRoot)
@@ -332,7 +332,7 @@ test.sequential('workout format save typed fields persist the same first-class d
   )
 })
 
-test.sequential('workout format save rejects typed workout-format fields without a name', async () => {
+test('workout format save rejects typed workout-format fields without a name', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-workout-format-typed-missing-name-',
   )
@@ -362,7 +362,7 @@ test.sequential('workout format save rejects typed workout-format fields without
   )
 })
 
-test.sequential('workout format save rejects conflicting typed template text inputs', async () => {
+test('workout format save rejects conflicting typed template text inputs', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-workout-format-conflicting-text-',
   )
@@ -398,7 +398,7 @@ test.sequential('workout format save rejects conflicting typed template text inp
   )
 })
 
-test.sequential('workout format save supports metadata-only typed templates without text', async () => {
+test('workout format save supports metadata-only typed templates without text', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-workout-format-metadata-only-',
   )
@@ -438,7 +438,7 @@ test.sequential('workout format save supports metadata-only typed templates with
   assert.deepEqual(attributes.template, { exercises: [] })
 })
 
-test.sequential('workout format save preserves existing templates on metadata-only updates', async () => {
+test('workout format save preserves existing templates on metadata-only updates', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-workout-format-metadata-update-',
   )
@@ -500,7 +500,7 @@ test.sequential('workout format save preserves existing templates on metadata-on
   )
 })
 
-test.sequential('workout format save rejects raw input because JSON imports are explicit', async () => {
+test('workout format save rejects raw input because JSON imports are explicit', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-workout-format-input-mix-',
   )
@@ -543,7 +543,7 @@ test.sequential('workout format save rejects raw input because JSON imports are 
   }
 })
 
-test.sequential('workout format save rejects incomplete typed exercise templates before writing', async () => {
+test('workout format save rejects incomplete typed exercise templates before writing', { concurrent: false }, async () => {
   const { parentRoot, vaultRoot } = await createTempVaultContext(
     'murph-workout-format-invalid-',
   )

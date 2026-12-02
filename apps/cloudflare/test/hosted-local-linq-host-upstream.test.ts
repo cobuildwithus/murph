@@ -45,7 +45,6 @@ it("reaches the strict Linq upstream from native Workerd using generated host bi
         disableExperimentalWarning: true,
         enableContainers: false,
         forceLocal: true,
-        testMode: true,
         watch: false,
       },
     });

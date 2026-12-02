@@ -49,7 +49,7 @@ tsrs gets four checkers unless overridden, matching the former TS7 default
 instead of inheriting tsrs's larger worker count. Both compilers default to four
 builders; explicit lane overrides and shared-host budgets remain authoritative.
 
-`apps/web` still owns a local TypeScript 5 compatibility compiler for Next and
+`apps/web` still owns a local TypeScript 6 compatibility compiler for Next and
 other tools that require the legacy compiler API or peer range. The tsrs
 source check does not replace the separate generated route and page contract check.
 
@@ -63,9 +63,9 @@ The production Next runner generates route declarations, then uses the root
 `web` lane with `tsconfig.next.json` to check those actual contracts. Only after
 that succeeds does it set its private exact-value build flag and let Next skip
 the duplicate internal invocation. It clears inherited flags before checking;
-direct `next build` still uses Next's internal TypeScript 5 check. A real Next
+direct `next build` still uses Next's internal TypeScript 6 check. A real Next
 fixture proves that an invalid `generateStaticParams` export fails and a repair
-passes. Next and Workflow still retain their TypeScript 5 API dependency.
+passes. Next and Workflow still retain their JavaScript compiler API dependency.
 
 ## Shared-Host Profile
 
@@ -265,7 +265,7 @@ fastest worker count.
 
 `pnpm benchmark:compilers` runs three alternating TS7/tsrs rounds in a disposable
 installed checkout. It compares full cold/warm source checks and clean/incremental
-workspace builds, plus generated-route checks against the former TS5 CLI, with
+workspace builds, plus generated-route checks against the app-local TypeScript CLI, with
 equal explicit worker budgets for the native compilers. It prepares generated inputs
 before timing, clears only check build info before cold checks, and keeps TS7
 emission during the check comparison to isolate the source-check adoption.
