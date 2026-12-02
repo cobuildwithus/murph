@@ -160,7 +160,7 @@ export async function readCombine(request: Request, auth: HostedNativeMemberAuth
   const { replica, meals } = await checkInReplica(request, auth);
   const last = latestCheckIn(replica, "combine", toLocalDayKey(Date.now(), meals.timeZone));
   const latest = last?.response.instrument === "combine" ? await scoreSession(request, auth, replica, last.id, last.response) : undefined;
-  return { minutes: 30, tests: combineStations, ...(latest ? { latest, nextAt: latest.retestOn } : {}) };
+  return { minutes: 40, tests: combineStations, ...(latest ? { latest, nextAt: latest.retestOn } : {}) };
 }
 const sessionRequest = z.object({ id, date: z.iso.date(), tests: combineTestsSchema,
   safety: z.object({ answer: z.literal("clear") }).strict() }).strict();

@@ -38,10 +38,12 @@ describe("Combine published reference anchors", () => {
     expect(stationPercentile("side_plank_hold", 90, 60, "male")).toBeUndefined();
     expect(stationPercentile("wall_sit", 90, 60, "female")).toBeUndefined();
   });
-  it("accepts one session with every station and offers the holds only after the runner knows them", () => {
+  it("accepts one session with every station and times the holds in seconds", () => {
     const keys = Object.keys(combineStationBounds) as CombineStation[];
     expect(combineTestsSchema.safeParse(keys.map(key => ({ key, value: combineStationBounds[key][0] }))).success).toBe(true);
-    expect(combineStations.map(station => station.key)).not.toContain("plank_hold");
+    expect(combineStations.filter(station => station.unit === "s").map(station => [station.key, station.group, station.title]))
+      .toEqual(expect.arrayContaining([["plank_hold", "strength", "Plank"], ["side_plank_hold", "strength", "Side plank"],
+        ["wall_sit", "strength", "Wall sit"]]));
   });
   it("keeps unranked measurements, leaves out skipped tests and offers a six-week retest", () => {
     const preview = combineResult("session", { instrument: "combine", instrumentVersion: 1, date: "2028-02-17",
