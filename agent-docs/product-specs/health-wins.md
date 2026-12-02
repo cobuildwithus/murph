@@ -212,10 +212,12 @@ picture cards: the cover, then Strength and Movement when the session has
 tests in them. The cover draws each ranked test as a spoke of one shape under
 the overall rank. With fewer than three ranked tests it lists the tests, and
 with no overall rank it counts the tests done. Strength and Movement show up
-to four tests, best rank first. Each has its Top N chip: gold for the top 1%,
-silver for 5%, bronze for 10%, green for 25%, and plain words to 40%. A test
-below the 60th percentile, or without published norms such as pull-ups, shows
-its number without a rank.
+to four tests as tiles in the order they were taken. A test at average or
+better has a track under its number: the middle is average for the group and
+the dot is the member. The top 10% also say their rank, in gold for the top 1%,
+silver for 5% and bronze for 10%. A test below average, or without published
+norms such as pull-ups, shows its number alone, and its percentile never
+leaves the server.
 
 Ranks are the results page's own (`combineResult`). The card names the group
 as "men of similar age" or "women of similar age", never the age band, and
