@@ -7,36 +7,78 @@ from pathlib import Path
 
 
 class ReleaseImportTest(unittest.TestCase):
-    def test_invalid_release_is_rejected_before_import(self):
+    def setUp(self):
         importer = Path(__file__).with_name("reference.py")
-        module = {"__name__": "reference"}
-        exec(compile(importer.read_text(), str(importer), "exec", optimize=1), module)
+        self.module = {"__name__": "reference"}
+        exec(compile(importer.read_text(), str(importer), "exec", optimize=1), self.module)
+
+    def test_changed_list_targets_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            targets = root / "r26.2/targets.json"
+            targets.parent.mkdir(parents=True)
+            targets.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "List target fingerprint"):
+                self.module["list_targets"](root / "r26.2", {})
+
+    def test_a_matching_receipt_still_requires_the_pinned_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "qa").mkdir()
+            (root / "model").mkdir()
+            (root / "model/parameters.json").write_bytes(b"{}")
+            (root / "reference.json").write_bytes(b"[]")
+            model_hash = hashlib.sha256(b"parameters.json\0{}").hexdigest()
+            receipt = dict(version="r26.2", model_content_sha256=model_hash,
+                           reference_sha256=hashlib.sha256(b"[]").hexdigest())
+            (root / "qa/freeze.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "model fingerprint"):
+                self.module["release_cases"](root)
+            self.module["MODEL_SHA256"] = model_hash
+            with self.assertRaisesRegex(ValueError, "reference fingerprint"):
+                self.module["release_cases"](root)
+
+    def test_invalid_release_is_rejected_before_import(self):
+        module = self.module
         model_hash = hashlib.sha256(b"").hexdigest()
         module["MODEL_SHA256"] = model_hash
-        cases = [{"case": i, "history": {"age": 60}, "expected": {"version": "r25.0"}} for i in range(1218)]
+        cases = [{"case": i, "history": {"age": 60}, "expected": {"version": "r26.2"}} for i in range(2444)]
+
+        def groups(rows, move_from=None):
+            result = {"old.json": rows[:1071], "round25.json": rows[1071:1218],
+                      "round26.json": rows[1218:1316], "round261.json": rows[1316:2084],
+                      "round262.json": rows[2084:]}
+            if move_from:
+                result["old.json"].append(result[move_from].pop())
+            return result
+
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for sub in ("qa", "model", "golden"):
                 (root / sub).mkdir()
-            for rows, receipt_changes, message in (
-                (cases, {"version": "r24.0"}, "r25.0"),
-                (cases, {"model_content_sha256": "changed"}, "model fingerprint"),
-                (cases, {"reference_sha256": "changed"}, "reference fingerprint"),
-                (cases[:-1], {}, "1218"),
-                ([*cases[:-1], cases[0]], {}, "1218"),
-                (cases, {"new_reference_histories": 1}, "147"),
-                ([*cases[:-1], {**cases[-1], "history": {}}], {}, "history"),
-                ([*cases[:-1], {**cases[-1], "expected": {"version": "r24.0"}}], {}, "R25"),
+            for golden, receipt_changes, message in (
+                (groups(cases), {"version": "r26.1"}, "r26.2"),
+                (groups(cases), {"model_content_sha256": "changed"}, "model fingerprint"),
+                (groups(cases), {"reference_sha256": "changed"}, "reference fingerprint"),
+                (groups(cases[:-1]), {}, "2444"),
+                (groups([*cases[:-1], cases[0]]), {}, "2444"),
+                (groups(cases), {"new_reference_histories": 1}, "360"),
+                (groups(cases, "round25.json"), {}, "147"),
+                (groups(cases, "round26.json"), {}, "98"),
+                (groups(cases, "round261.json"), {}, "768"),
+                (groups(cases, "round262.json"), {}, "360"),
+                (groups([*cases[:-1], {**cases[-1], "history": {"checkins": []}}]), {}, "history"),
+                (groups([*cases[:-1], {**cases[-1], "expected": {"version": "r26.1"}}]), {}, "r26.2"),
             ):
                 with self.subTest(message=message):
-                    golden = {"old.json": rows[:1071], "round25.json": rows[1071:]}
                     raw = json.dumps(golden).encode()
+                    module["REFERENCE_SHA256"] = hashlib.sha256(raw).hexdigest()
                     (root / "reference.json").write_bytes(raw)
                     for name, group in golden.items():
                         (root / "golden" / name).write_text(json.dumps(group))
-                    receipt = dict(version="r25.0", model_content_sha256=model_hash,
+                    receipt = dict(version="r26.2", model_content_sha256=model_hash,
                                    reference_sha256=hashlib.sha256(raw).hexdigest(),
-                                   reference_histories=1218, new_reference_histories=147)
+                                   reference_histories=2444, new_reference_histories=360)
                     (root / "qa/freeze.json").write_text(json.dumps(receipt | receipt_changes))
                     with self.assertRaisesRegex(ValueError, message):
                         module["main"](root)

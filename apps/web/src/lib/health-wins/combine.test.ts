@@ -50,6 +50,12 @@ it("builds a cover, then Strength and Movement, naming the group without its age
   expect(movement).toMatchObject({ title: { number: "2", measure: "movement tests" }, chart: { part: "movement" } });
   expect(JSON.stringify(cover)).not.toMatch(/"part"/u);
 
+  // A rank below average stays with the member: the shared test keeps its number only.
+  const [, low] = buildCombineCards({ ...session, tests: [{ ...session.tests[1]!, percentile: 31.2, label: undefined }] }, "2031-04-12");
+  expect(low).toMatchObject({ title: { number: "1", measure: "strength test" } });
+  expect(low!.chart).toMatchObject({ tests: [{ key: "grip_strength", value: 33 }] });
+  expect(JSON.stringify(low)).not.toMatch(/percentile/u);
+
   const unranked = buildCombineCards({ ...session, rank: null, against: null,
     tests: session.tests.filter(test => test.part === "movement") }, "2031-04-12");
   expect(unranked.map(card => card.id)).toEqual([`combine:${sessionId}:shape`, `combine:${sessionId}:movement`]);

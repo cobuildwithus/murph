@@ -78,6 +78,12 @@ const sessionSchema = z.object({
     reportedAt: z.isoDateTime({offset:true}).optional(),
   }).strict().optional(),
 }).strict();
+const strengthSessionsSchema = z.array(z.object({
+  date: z.iso.date(),
+  minutes: z.number().positive().max(1440),
+  provider: z.string(),
+  id: z.string().optional(),
+}));
 const activitySessionsSchema = z.array(sessionSchema);
 const detailedWorkoutsSchema = z.array(sessionSchema.extend({ type: z.enum(DETAILED_WORKOUT_TYPES) }));
 
@@ -128,6 +134,7 @@ export function parseBrowserVaultReplica(value: unknown, label = "Browser vault 
     ...(record.sleepTimingProviders === undefined ? {} : { sleepTimingProviders: z.record(z.iso.date(), z.string().min(1)).parse(record.sleepTimingProviders) }),
     ...(record.sleepTiming === undefined ? {} : { sleepTiming: sleepTimingSchema.parse(record.sleepTiming) }),
     ...(record.detailedWorkouts === undefined ? {} : { detailedWorkouts: detailedWorkoutsSchema.parse(record.detailedWorkouts) }),
+    ...(record.strengthSessions === undefined ? {} : { strengthSessions: strengthSessionsSchema.parse(record.strengthSessions) }),
     ...(record.activitySessions === undefined ? {} : { activitySessions: activitySessionsSchema.parse(record.activitySessions) }),
     ...(record.runs === undefined ? {} : { runs: companionRunsProjectionSchema.parse(record.runs) }),
     labResultRows: readOptionalArray(record.labResultRows, `${label}.labResultRows`).map((entry, index) =>
@@ -175,6 +182,7 @@ export function parseBrowserVaultCoreShard(
     ...(record.sleepTimingProviders === undefined ? {} : { sleepTimingProviders: z.record(z.iso.date(), z.string().min(1)).parse(record.sleepTimingProviders) }),
     ...(record.sleepTiming === undefined ? {} : { sleepTiming: sleepTimingSchema.parse(record.sleepTiming) }),
     ...(record.detailedWorkouts === undefined ? {} : { detailedWorkouts: detailedWorkoutsSchema.parse(record.detailedWorkouts) }),
+    ...(record.strengthSessions === undefined ? {} : { strengthSessions: strengthSessionsSchema.parse(record.strengthSessions) }),
     ...(record.activitySessions === undefined ? {} : { activitySessions: activitySessionsSchema.parse(record.activitySessions) }),
     ...(record.runs === undefined ? {} : { runs: companionRunsProjectionSchema.parse(record.runs) }),
     policy: parsePolicy(record.policy, `${label}.policy`),

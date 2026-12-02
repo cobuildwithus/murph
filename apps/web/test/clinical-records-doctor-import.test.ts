@@ -1,5 +1,22 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { assertCmsClinicianHeaders, createCmsCsvParser, parseCmsCsv, parseCmsClinician, parseCmsAffiliation, createDoctorPortalMatcher } from "../scripts/import-cms-clinical-doctors";
+import {
+  assertCmsDownloadUrl,
+  CMS_DATASET_SPECS,
+  resolveCmsDatasetDownload,
+} from "../scripts/fetch-cms-clinical-doctors";
+import {
+  assertCmsClinicianHeaders,
+  createCmsCsvParser,
+  createDoctorPortalMatcher,
+  importCmsDoctors,
+  parseCmsAffiliation,
+  parseCmsClinician,
+  parseCmsCsv,
+  parseMinRowsArg,
+} from "../scripts/import-cms-clinical-doctors";
 import { normalizeDoctorText, parseDoctorQuery } from "../src/lib/clinical-records/doctor-query";
 import { syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
 
@@ -57,6 +74,42 @@ describe("public CMS clinician import", () => {
       "Facility Affiliations Certification Number": "000123",
     })).toThrow(/CMS Doctors/u);
     expect(() => assertCmsClinicianHeaders(parseCmsCsv(csv)[0]!)).not.toThrow();
+  });
+
+  it("validates --min-rows and enforces the minimum clinician floor on dry runs", async () => {
+    expect(parseMinRowsArg(undefined)).toBe(0);
+    expect(parseMinRowsArg("500000")).toBe(500_000);
+    expect(() => parseMinRowsArg("-1")).toThrow(/min-rows/u);
+    expect(() => parseMinRowsArg("abc")).toThrow(/min-rows/u);
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cms-doc-test-"));
+    try {
+      const file = path.join(dir, "clinicians.csv");
+      await writeFile(file, csv, "utf8");
+      const match = createDoctorPortalMatcher([syntheticEpic]);
+      const ok = await importCmsDoctors(["--clinicians", file, "--dry-run", "--min-rows", "1"], { match });
+      expect(ok).toMatchObject({ imported: 1, skipped: 0, dryRun: true, skippedUnchanged: false });
+      await expect(importCmsDoctors(["--clinicians", file, "--dry-run", "--min-rows", "5"], { match }))
+        .rejects.toThrow(/below --min-rows/u);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows only official HTTPS *.cms.gov download URLs from CMS metastore payloads", () => {
+    const spec = CMS_DATASET_SPECS[0]!;
+    expect(assertCmsDownloadUrl("https://data.cms.gov/provider-data/file.csv").hostname).toBe("data.cms.gov");
+    expect(() => assertCmsDownloadUrl("http://data.cms.gov/provider-data/file.csv")).toThrow(/Refusing/u);
+    expect(() => assertCmsDownloadUrl("https://data.cms.gov.example.test/file.csv")).toThrow(/Refusing/u);
+    expect(() => assertCmsDownloadUrl("https://user:pass@data.cms.gov/file.csv")).toThrow(/Refusing/u);
+    expect(() => assertCmsDownloadUrl("https://data.cms.gov:8443/file.csv")).toThrow(/Refusing/u);
+
+    const resolved = resolveCmsDatasetDownload(spec, {
+      modified: "2026-10-30",
+      distribution: [{ downloadURL: "https://data.cms.gov/provider-data/DAC.csv", mediaType: "text/csv" }],
+    });
+    expect(resolved).toMatchObject({ key: "clinicians", datasetId: "mj5m-pzi6", modified: "2026-10-30" });
+    expect(() => resolveCmsDatasetDownload(spec, { distribution: [] })).toThrow(/no downloadable CSV/u);
   });
 });
 

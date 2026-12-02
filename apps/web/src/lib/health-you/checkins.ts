@@ -72,7 +72,7 @@ function publishedChoice(answer: Answer, date: string, asOf: string, expiry?: st
 
 export type AcceptedAnswer = { id: string; requestedAt: string; answer: Answer };
 
-type DatedAnswer = { answer: Answer; date: string; reported: string; instant: number };
+type DatedAnswer = { id: string; answer: Answer; date: string; reported: string; instant: number };
 
 function projectAnswerHistory(answers: DatedAnswer[], asOf: string, checkins: Observation[]) {
   // A revision replaces the old answer from its reporting day onwards, including an explicit unsure.
@@ -95,6 +95,10 @@ function projectAnswerHistory(answers: DatedAnswer[], asOf: string, checkins: Ob
       reported_at: reported,
       superseded_on: until,
       answerKey: answer.key,
+      // Each quiz submission is immutable. Its server receipt instant orders same-day revisions.
+      ...(answer.key === "lifting_frequency" && {
+        id: entry.id, received_at: reported, revision: entry.instant,
+      }),
       ...(answer.key === "seriousDisease" && { answerInstant: entry.instant }),
       source: "member-assessment",
       ...modelAnswer(answer),
@@ -120,6 +124,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
       if (parsed.success) {
         if (isRecord(projected) && typeof projected.id === "string") published.set(projected.id, assessment.instant);
         answers.push({
+          id: isRecord(projected) && typeof projected.id === "string" ? projected.id : row.id,
           answer: parsed.data,
           date: value.date,
           reported: value.reported_at,
@@ -159,7 +164,7 @@ export function assessmentInputs(rows: BrowserVaultEntity[], from: string, asOf:
     if (published.has(id) || pending.has(id)) continue;
     pending.add(id);
     const date = toLocalDayKey(requestedAt, timeZone);
-    if (date <= asOf) answers.push({ answer, date, reported: date, instant: Date.parse(requestedAt) });
+    if (date <= asOf) answers.push({ id, answer, date, reported: date, instant: Date.parse(requestedAt) });
   }
   const choices = projectAnswerHistory(answers, asOf, checkins);
   return { checkins, tests, choices, hasPendingAnswers: pending.size > 0,

@@ -14,13 +14,14 @@ import * as clinicalEnrichment from "../src/hosted-runtime/clinical-enrichment.t
 import type { HostedRuntimeUsageRecordPort } from "../src/hosted-runtime/platform.ts";
 import { createCoalescingRuntimeWakeSignal } from "../src/hosted-runtime.ts";
 import { importClinicalEnrichmentSource, importClinicalStructuredSources } from "./clinical-enrichment-source.fixture.ts";
+import { enqueueHostedSystemMailboxItem } from "../src/hosted-runtime/system-mailbox.ts";
 import { readHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
 import { isHostedClinicalEnrichmentWakeItem } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
 import {
   TEST_NOW, createDeferred, createMailboxItem, createMailboxPort, createPlatform,
   createSnapshotFixtureRef, createVaultSnapshotBundle, createWorkspacePort, createWorkspaceRuntimeJobInput,
   createWorkspaceState, removeTempRoot, runHostedWorkspaceRuntimeJobInProcess,
-  withRealTimeout,
+  ensureHostedBootstrapMetadataForSystemMailboxTest, waitForFakeTimerScheduled, withRealTimeout,
 } from "./hosted-runtime-workspace-entrypoint.harness.ts";
 
 const EMPTY: ClinicalDocumentExtractionOutput = { status: "complete", records: [] };
@@ -160,6 +161,88 @@ async function runClinicalPagesInvocation(input: {
 
 const pageProgress = (events: readonly string[]) =>
   events.filter((event) => event === "snapshot" || /^page-\d+:(done|usage)$/u.test(event));
+
+test("starts independent clinical runs before checkpoint while preserving generation order", async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-queued-retrieval-"));
+  const events: string[] = [];
+  const items = [createMailboxItem()];
+  const requests = [
+    { runId: "clinical_run_a", generation: 1 },
+    { runId: "clinical_run_a", generation: 2 },
+    { runId: "clinical_run_b", generation: 1 },
+  ];
+  const started = createDeferred<void>();
+  const retrieval = createDeferred<void>();
+  const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
+  const shutdown = new AbortController();
+  let activeVaultRoot = vaultRoot;
+  let firstPass = true;
+  let job: ReturnType<typeof runHostedWorkspaceRuntimeJobInProcess> | undefined;
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    vi.setSystemTime(new Date(TEST_NOW));
+    await initializeVault({ vaultRoot, createdAt: TEST_NOW });
+    job = runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({ request: { runnerIdleTtlMs: 60_000 } }), {
+        vaultRoot, runtimeWakeSignal, shutdownSignal: shutdown.signal,
+        async importItem(item) {
+          events.push(`import:${item.item.kind}`);
+          if (item.item.kind !== "clinical-records.sync-requested") return { status: "imported" };
+          return enqueueHostedSystemMailboxItem({ item, vaultRoot: activeVaultRoot, wake: {
+            kind: item.item.kind, eventId: item.item.dedupeKey, occurredAt: TEST_NOW,
+            userId: item.item.userId, ...requests[Number(item.item.laneSeq) - 1]!,
+          } });
+        },
+        async runAssistantPhase({ restored }) {
+          activeVaultRoot = restored.vaultRoot;
+          if (firstPass) {
+            await ensureHostedBootstrapMetadataForSystemMailboxTest(activeVaultRoot);
+            firstPass = false;
+            started.resolve();
+            return { progressed: true, checkpointReason: "assistant_runtime_commit" };
+          }
+          return { progressed: false };
+        },
+        async createCheckpointSnapshot() {
+          events.push("snapshot");
+          return { snapshotRef: createSnapshotFixtureRef({ hash: "c".repeat(64), size: 512 }) };
+        },
+        platform: {
+          ...createPlatform({
+            mailboxPort: createMailboxPort({ events, items }),
+            workspacePort: createWorkspacePort({ checkpointRequests: [], events, workspace: createWorkspaceState() }),
+          }),
+          clinicalRecordsPort: {
+            async readRun({ runId, generation }) {
+              events.push(`read:${runId}:${generation}`);
+              if (runId === "clinical_run_b") retrieval.resolve();
+              return { status: "unavailable", errorCode: "authorization-required", retryable: false };
+            },
+            async fetchPage() { throw new Error("Synthetic unavailable run has no pages"); },
+            async recordOutcome() {},
+          },
+        },
+      });
+    void job.catch(() => undefined);
+    await withRealTimeout(started.promise, 5_000, () => events.join(","));
+    await waitForFakeTimerScheduled(() => events.join(","));
+    items.push(...requests.map(({ runId, generation }, index) => createMailboxItem({
+      id: `${runId}_${generation}`, kind: "clinical-records.sync-requested", lane: "system", laneSeq: String(index + 1),
+    })));
+    runtimeWakeSignal.notify();
+    await withRealTimeout(retrieval.promise, 5_000, () => events.join(","));
+    expect(events.filter((event) => event.startsWith("read:"))).toEqual(["read:clinical_run_a:1", "read:clinical_run_b:1"]);
+    expect(events).not.toContain("snapshot");
+  } finally {
+    shutdown.abort();
+    try {
+      await job;
+    } finally {
+      vi.useRealTimers();
+      await removeTempRoot(vaultRoot);
+    }
+  }
+});
 
 test("keeps a clinical provider call running across a checkpoint while durable effects drain", async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-clinical-checkpoint-"));

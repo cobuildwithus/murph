@@ -1,3 +1,4 @@
+import { barAgrees, factorList, factorScale } from "./factor-targets";
 import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
@@ -7,7 +8,8 @@ import { dailyQuestions } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
-import { MODEL_VERSION, pauseReason, score } from "./engine";
+import { MODEL_VERSION, pauseReason, score, targetHeadline, type DateReadings } from "./engine";
+import { derivedFrom } from "./engine/clinical-markers";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
 
@@ -42,6 +44,9 @@ const keys: Record<string, string> = {
   a1c: "bloodSugar",
   crp: "inflammation",
 };
+export function publicFactorKey(modelKey: string) {
+  return keys[modelKey] ?? modelKey;
+}
 const bloodKeys = new Set([
   "lpa",
   "ldl_c",
@@ -175,7 +180,7 @@ function signed(v: number) {
 }
 function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs, age: number): Omit<Factor, "featured"> {
   const marker = input.markers.find((m) => m.modelKey === k);
-  const key = keys[k] ?? k;
+  const key = publicFactorKey(k);
   const label = youLabel(k)!;
   const group = factorGroup(k);
   const { value, unit } = displayValue(k, r, input.answers?.get(k));
@@ -413,14 +418,16 @@ function supportedWeek(input: YouInputs, current: Score) {
     !ambiguousBirthYear(input.evidence.profile, input.asOf)
   );
 }
+function limitedEvidence(keys: string[], rows: Score["rows"]) {
+  return keys.length === 1 && (rows[keys[0]].quality < 1 || model.optional.includes(keys[0]));
+}
 export function withheld(input: YouInputs, at: string, current: Score | null) {
   if (ambiguousBirthYear(input.evidence.profile, at))
     return { have: 0, need: 1, text: "Add your full date of birth so Murph can check your age." };
   if (!current) return null;
   if (current.outside || current.flags.includes("chronological_age_extrapolation"))
     return { have: 0, need: 1, text: "Your estimate is outside the range Murph can show. Add one new lab report to update it." };
-  const keys = Object.keys(current.parts);
-  if (keys.length === 1 && (current.rows[keys[0]].quality < 1 || model.optional.includes(keys[0])))
+  if (limitedEvidence(Object.keys(current.parts), current.rows))
     return { have: 1, need: 2, text: "Add one more type of measurement, such as a lab result." };
   return null;
 }
@@ -454,7 +461,7 @@ function ambiguousAnswer(k: string, code: Contribution["value"]) {
  * and whether it went up or down. Nothing when the number moved under a
  * tenth, the measurement differs (unit, source, reference or series), or the earlier wording is unknown.
  */
-export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined, better: boolean | null = null): Factor["change"] {
   if (!before || now.unit !== before.unit || now.source !== before.source || now.reference !== before.reference
     || now.series !== before.series) return null;
   const was = displayValue(k, before).value;
@@ -469,36 +476,83 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
     direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
-    // Years drift with age, caps and neighbouring readings, so they can't say whether a move was healthier.
-    // Colour waits for each factor's healthy target: toward it is better.
-    better: null,
+    better,
   };
 }
 
-/** Each row's change against the weekly scores, by the model key the row came from. */
-function withChanges(factors: Factor[], current: Score, weeks: (Score | null)[]) {
-  const modelKey = new Map(Object.keys(current.rows).map((k) => [keys[k] ?? k, k]));
-  return factors.map((factor) => {
-    const k = modelKey.get(factor.key);
-    if (!k) return factor;
-    const last = Math.min(BEFORE_WEEKS, weeks.length);
-    for (let i = last; i >= BEFORE_MIN_WEEKS; i--) {
-      const past = weeks[i - 1];
-      const before = past?.rows[k];
-      if (!past || !before) continue;
-      return { ...factor, change: factorChange(k, current.rows[k], before) };
-    }
-    return factor;
-  });
+function earlierReading(k: string, weeks: (Score | null)[]) {
+  for (let i = Math.min(BEFORE_WEEKS, weeks.length); i >= BEFORE_MIN_WEEKS; i--) {
+    const row = weeks[i - 1]?.rows[k];
+    if (row) return row;
+  }
 }
 
-function viewFactors(input: YouInputs, current: Score | null) {
+function gainAtTarget(input: YouInputs, current: Score, key: string, value: Contribution["value"], kept: DateReadings) {
+  const row = current.rows[key];
+  // At the exact point, the comparison keeps the member's actual dated doses.
+  const swap = row.value === value ? undefined : { key, value, unit: row.unit };
+  const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, swap, kept);
+  if (!target || target.outside || !target.keys.length || limitedEvidence(target.keys, target.rows)) return null;
+  const tenths = Math.round(current.value * 10) - target.tenths;
+  return tenths > 0 ? tenths / 10 : null;
+}
+
+/** Closer to healthy is better. A move inside healthy is neither. */
+function movedCloser(now?: { distance: number } | null, past?: { distance: number } | null) {
+  return now && past && now.distance !== past.distance ? now.distance < past.distance : null;
+}
+
+/** A healthy edge written the way the row writes its own value. */
+function edgeLabel(k: string, row: Contribution, value: Contribution["value"]) {
+  const shown = displayValue(k, { ...row, value, quit: undefined });
+  if (shown.unit === "%") return shown.value + "%";
+  return shown.value.replace(/h 0m$/, "h");
+}
+
+/** Compare against the same model ID before any rows acquire shared public keys. */
+function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: (Score | null)[], showAge: boolean,
+  kept: DateReadings) {
+  const now = current.rows[k];
+  const scale = factorScale(k, now, current.age, current.sex, value => edgeLabel(k, now, value));
+  const saved = input.answers?.get(k);
+  const point = scale?.read(now, displayValue(k, now, saved).value);
+  const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
+    ? gainAtTarget(input, current, k, point.nearest, kept) : null;
+  // With no age to compare, the row's own years stand in.
+  const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
+  const bar = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
+  const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
+  const before = earlierReading(k, weeks);
+  if (before) {
+    const past = scale?.read(before);
+    fields.change = factorChange(k, now, before, movedCloser(point, past));
+    if (fields.change && past && fields.bar) fields.bar.from = past.at;
+  }
+  return fields;
+}
+
+function viewFactors(input: YouInputs, current: Score | null, weeks: (Score | null)[], state: YouView["state"] | "lifestyle") {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
-  const factors = Object.entries(measured)
-    .filter(([k]) => !adjustments.has(k))
+  // Every row's comparison is against the same member and date.
+  const kept: DateReadings = {};
+  const shown = Object.entries(measured).filter(([k]) => {
+    if (adjustments.has(k)) return false;
+    const floor = k === "lifting" ? habitSpec("lifting_frequency")?.ages?.[0]
+      : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
+    return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);
+  });
+  const listed = new Map(state === "lifestyle" ? [] : shown.map(([k, r]) =>
+    [k, listFields(k, input, current, r.contribution_tenths, weeks, state === "ready", kept)]));
+  // A reading's years include what its worked-out value adds, so the pair shows the larger number once.
+  for (const [k, reading] of Object.entries(derivedFrom)) {
+    const worked = listed.get(k), read = listed.get(reading);
+    if (worked?.gain != null && read?.gain != null) (worked.gain > read.gain ? read : worked).gain = null;
+  }
+  const factors = shown
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
+      ...listed.get(k),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
     }))
     .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key));
@@ -550,7 +604,7 @@ function currentLifestyle(input: YouInputs, factors: Factor[], rows: Score["rows
     ? lifestyleDetail(input, factors, rows, !!pregnancyUpdate) : null;
 }
 
-function currentHealth(input: YouInputs, previous?: Bundle) {
+function currentHealth(input: YouInputs, previous: Bundle | undefined, mode: "history" | "you" | "lifestyle") {
   // Pin an undated reported age to this refresh across every historical snapshot.
   const p = input.evidence.profile;
   if (p.age != null && !p.age_as_of)
@@ -558,10 +612,11 @@ function currentHealth(input: YouInputs, previous?: Bundle) {
   const { asOf, evidence } = input;
   const you = emptyYou({ memberId: "", firstName: "" }, asOf);
   const current = score(evidence, asOf);
-  const rows = current?.rows ?? {},
-    factors = viewFactors(input, current);
+  const rows = current?.rows ?? {};
   const pause = current ? null : pauseReason(evidence, asOf, asOf);
   Object.assign(you, headlineState(input, current, pause));
+  const pasts = mode === "history" && current && you.state === "ready" ? chartWeeks(input) : [];
+  const factors = viewFactors(input, current, pasts, mode === "lifestyle" ? mode : you.state);
   you.factors = factors;
   if (current || pause === "age")
     you.notCounted = offerings(input, rows, you.state, current?.age);
@@ -579,19 +634,17 @@ function currentHealth(input: YouInputs, previous?: Bundle) {
     const { years, answered, total, toUpdate } = lifestyle;
     you.lifestyle = { years, answered, total, toUpdate };
   }
-  return { input, current, week, views: { you, lifestyle, optionQuestions: cards.optionQuestions } };
+  return { input, current, pasts, week, views: { you, lifestyle, optionQuestions: cards.optionQuestions } };
 }
 
-export function buildCurrentViews(input: YouInputs, previous?: Bundle) {
+export function buildCurrentViews(input: YouInputs, previous?: Bundle, mode: "you" | "lifestyle" = "you") {
   // The preview scores no history, so its rows carry no earlier value.
-  return currentHealth(input, previous).views;
+  return currentHealth(input, previous, mode).views;
 }
 
 export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
-  const { input, current, week, views } = currentHealth(raw, previous);
+  const { input, current, pasts, week, views } = currentHealth(raw, previous, "history");
   const { you } = views;
-  const pasts = current && you.age ? chartWeeks(input) : [];
-  if (current) you.factors = withChanges(you.factors, current, pasts);
   const factors = you.factors;
   return {
     ...views,
@@ -656,7 +709,7 @@ function answerLabel(k: string, row: Contribution, saved?: SavedChoice) {
     return quit || value === codes.former ? "Former" : value === codes.current ? "Current" : "Never";
   }
   if (k === "disease" || k === "diabetes") return value ? "Yes" : "No";
-  const question = habitSpec(k);
+  const question = habitSpec(k === "lifting" && typeof value === "string" ? "lifting_frequency" : k);
   if (!question) return undefined;
   if (saved && !saved.expired && typeof saved.value === "string") {
     const code = lookup(question.legacy ?? {}, saved.value)
@@ -824,7 +877,7 @@ function currentWeek(input: YouInputs, current: Score | null) {
     const days = v * YEAR;
     if (Math.abs(days) < 0.05 || adjustments.has(k)) return [];
     // A weekly change can name a factor the headline snapshot no longer has, so read no row here.
-    const key = keys[k] ?? k;
+    const key = publicFactorKey(k);
     const label = k === "steps" && current.weeklyStepsWearUnknown ? "Recorded steps (wear time unknown)" : youLabel(k)!;
     return [{ key, label, icon: key, days: Math.round(days * 100) / 100 }];
   });

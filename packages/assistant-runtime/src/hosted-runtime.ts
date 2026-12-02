@@ -727,7 +727,7 @@ async function inspectHostedPreCheckpointSystemMailboxPrefetch(
   containsOnlyDeviceSyncWakes: boolean;
   containsOnlyInitialMemberActivation: boolean;
   canImportForPreCheckpointSystemWork: boolean;
-  hasAssistantRequests: boolean;
+  needsPromptCheckpoint: boolean;
   hasSystemWork: boolean;
 }> {
   const response = await prefetch.response;
@@ -795,13 +795,14 @@ async function inspectHostedPreCheckpointSystemMailboxPrefetch(
     canImportForPreCheckpointSystemWork: containsOnlyInitialMemberActivation
       || (
         // Device wakes only enqueue pending work at import. Admit them with a
-        // foreground continuation; the causal execution selector leaves device
-        // service deferred. Device-only batches still wait for checkpointing.
+        // clinical request or foreground continuation; the causal selector leaves
+        // device service deferred. Device-only batches still wait for checkpointing.
         response.items.some((item) => item.kind !== "device-sync.wake")
         && response.items.every((item) =>
           item.lane === "system"
           && (
             item.kind === "device-sync.wake"
+            || item.kind === "clinical-records.sync-requested"
             || item.kind === "runtime.pending-effects-reconcile-requested"
             || item.kind === "member.action.requested"
             || item.kind === "assistant.ask.requested"
@@ -815,8 +816,9 @@ async function inspectHostedPreCheckpointSystemMailboxPrefetch(
           )
         )
       ),
-    hasAssistantRequests: systemItems.some((item) =>
-      item.kind === "assistant.ask.requested"
+    needsPromptCheckpoint: systemItems.some((item) =>
+      item.kind === "clinical-records.sync-requested"
+      || item.kind === "assistant.ask.requested"
       || item.kind === "assistant.notification.requested"
     ),
     hasSystemWork: response.items.some((item) => item.lane === "system"),
@@ -6568,9 +6570,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             typeof inspectHostedPreCheckpointSystemMailboxPrefetch
           >> | null = null,
         ): Promise<void> => {
-          // An Ask or notification may be blocked before it reaches the decoder.
-          // Publish existing state promptly without admitting the unsafe page.
-          if (checkpointBlockedSystemWork?.hasAssistantRequests) {
+          // Publish promptly when ordered admission holds time-sensitive work behind this checkpoint.
+          if (checkpointBlockedSystemWork?.needsPromptCheckpoint) {
             setIdleCheckpointStartBy(Date.now());
           }
           await finishHostedMailboxImportPostCheckpointEffects({
@@ -7325,6 +7326,13 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           ),
         };
       };
+      const consumePendingCheckpointMailboxWake = (): HostedRuntimeWakeLatencySeed | null => {
+        const wake = consumePendingRuntimeWakeUnlessShuttingDown({
+          runtimeWakeSignal: options.runtimeWakeSignal,
+          shutdownSignal: options.shutdownSignal,
+        });
+        return wake?.internal ? null : createHostedRuntimeWakeLatencySeed(wake);
+      };
       const prepareDirtyRuntimeCheckpointAttempt = async (
         initialCheckpointWakeLatencySeed: HostedRuntimeWakeLatencySeed | null,
       ): Promise<{
@@ -7343,10 +7351,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         ) {
           return null;
         }
-        const queuedWakeLatencySeed = consumePendingHostedRuntimeWake(
-          options.runtimeWakeSignal ?? null,
-          options.shutdownSignal ?? null,
-        );
+        const queuedWakeLatencySeed = consumePendingCheckpointMailboxWake();
         if (queuedWakeLatencySeed) {
           if (await runPreCheckpointConversationWake(queuedWakeLatencySeed)) {
             return null;
@@ -7462,10 +7467,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           pendingCheckpointWakeLatencySeed ??= latencySeed;
           return null;
         }
-        const pendingWakeLatencySeed = consumePendingHostedRuntimeWake(
-          options.runtimeWakeSignal ?? null,
-          options.shutdownSignal ?? null,
-        );
+        const pendingWakeLatencySeed = consumePendingCheckpointMailboxWake();
         if (pendingWakeLatencySeed) {
           if (await runPreCheckpointConversationWake(pendingWakeLatencySeed)) {
             return null;
@@ -7607,10 +7609,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               ? "fail"
               : "done",
         });
-        const idleMaintenanceWakeLatencySeed = consumePendingHostedRuntimeWake(
-          options.runtimeWakeSignal ?? null,
-          options.shutdownSignal ?? null,
-        );
+        const idleMaintenanceWakeLatencySeed = consumePendingCheckpointMailboxWake();
         if (idleMaintenanceWakeLatencySeed) {
           if (await runPreCheckpointConversationWake(idleMaintenanceWakeLatencySeed)) {
             return null;
@@ -7693,6 +7692,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               idleCheckpointPhaseLogDetails.idleCheckpointTrigger !== "shutdown_signal"
               && !runtimeOwnerHandoffRequested,
             runtimeWakeSignal: options.runtimeWakeSignal ?? null,
+            // Quiescing workers can report local progress that this snapshot will include.
+            shouldInterrupt: (wake) => !wake.internal,
           });
         const checkpointSignal = checkpointWakeInterruption.signal ?? runtimeAbortController.signal;
         try {
@@ -9077,7 +9078,7 @@ interface HostedRuntimeCheckpointWakeInterruption {
 function createHostedRuntimeCheckpointWakeInterruption(input: {
   enabled: boolean;
   runtimeWakeSignal: RuntimeWakeSignal | null;
-  shouldInterrupt?(notification: RuntimeWakeNotification): Promise<boolean>;
+  shouldInterrupt?(notification: RuntimeWakeNotification): boolean | Promise<boolean>;
 }): HostedRuntimeCheckpointWakeInterruption {
   if (!input.enabled || !input.runtimeWakeSignal) {
     return {
@@ -9239,7 +9240,9 @@ async function waitForHostedRuntimeDirtyWindow(
     input.shutdownSignal?.addEventListener("abort", shutdown, { once: true });
     input.clinicalApplyDrained?.addEventListener("abort", clinicalApplyDrained, { once: true });
     input.runtimeWakeSignal?.wait(wakeAbortController.signal).then(
-      (notification) => settle(() => resolve({ kind: "external_wake", notification })),
+      (notification) => settle(() => resolve(notification.internal
+        ? { kind: "recheck" }
+        : { kind: "external_wake", notification })),
       (error) => {
         if (wakeAbortController.signal.aborted) {
           settle(() => resolve({ kind: "recheck" }));

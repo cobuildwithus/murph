@@ -24,13 +24,16 @@ import {
   rowDay,
   unique,
   YEAR,
+  swappedNumber,
+  type Contribution,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
   type Sex,
 } from "./model";
 
-import { releasedGroups, chooseSource, clamp, factor, onset, replay, visibleRevisions } from "./daily";
+import { releasedGroups, chooseSource, clamp, factor, onset, replay, visibleRevisions, type StreamDates } from "./daily";
 import { pressurePairs } from "./feeds";
 
 export function restrictions(p: Observation) {
@@ -274,20 +277,65 @@ function wearableFactor(key: Stream, value: number, source: string, age: number,
     legacy,
   );
 }
-export function habits(data: MemberEvidence, at: string, age: number, sex: Sex, legacy = false) {
-  const result: Rows = {};
+/** One scoring date's wearable history and the rows it replays to. */
+export interface WearReadings {
+  scope: string;
+  feeds: unknown[];
+  minutes: WearBySource;
+  streams: [Stream, StreamDates][];
+  rows: Map<string, Contribution | null>;
+}
+function wearReadings(
+  data: MemberEvidence,
+  at: string,
+  age: number,
+  sex: Sex,
+  legacy: boolean,
+  kept?: { wear?: WearReadings },
+): WearReadings {
+  const scope = JSON.stringify([at, age, sex, legacy, data.profile]);
+  const feeds = Object.values(data).filter(Array.isArray);
+  const wear = kept?.wear;
+  if (wear && wear.scope === scope && wear.feeds.length === feeds.length && wear.feeds.every((feed, i) => feed === feeds[i]))
+    return wear;
   const minutes: WearBySource = new Map();
-  for (const [key, dates] of observedStreams(data, at, legacy, minutes)) {
-    const r = replay(
-      key,
-      dates,
-      at,
-      (v, src) => wearableFactor(key, v, src, age, sex, legacy),
-      data.profile.preferred_source,
-      !legacy,
-      key === "steps" ? minutes : undefined,
-    );
-    if (r) result[key] = r;
+  const read = { scope, feeds, minutes, streams: [...observedStreams(data, at, legacy, minutes)], rows: new Map() };
+  if (kept) kept.wear = read;
+  return read;
+}
+/**
+ * A one-factor comparison changes at most one stream. With `kept`, the other streams reuse the rows this
+ * date already replayed, so the comparison does not walk the wearable history again.
+ */
+export function habits(
+  data: MemberEvidence,
+  at: string,
+  age: number,
+  sex: Sex,
+  legacy = false,
+  swap?: FactorSwap,
+  kept?: { wear?: WearReadings },
+) {
+  const result: Rows = {};
+  const read = wearReadings(data, at, age, sex, legacy, kept);
+  for (const [key, dates] of read.streams) {
+    const scored = key === "step_proxy" ? "steps" : key;
+    const compared = swap?.key === scored;
+    let r = compared ? undefined : read.rows.get(key);
+    if (r === undefined) {
+      r = replay(
+        key,
+        dates,
+        at,
+        (v, src) => wearableFactor(key, swappedNumber(swap, scored, v), src, age, sex, legacy),
+        data.profile.preferred_source,
+        !legacy,
+        key === "steps" ? read.minutes : undefined,
+      );
+      if (!compared) read.rows.set(key, r);
+    }
+    // Later steps cap and center rows in place.
+    if (r) result[key] = { ...r };
   }
   if (result.step_proxy) {
     result.steps ??= result.step_proxy;
@@ -567,14 +615,17 @@ function smokingFactor(
   at: string,
   add: AddClinical,
   result: Rows,
+  swap?: FactorSwap,
 ) {
-  const smoking = pick(
+  const observed = pick(
     ci.filter((r) => ["never", "former", "current"].includes(String(r.smoking))),
     "smoking",
   );
+  const quitToday = observed === "current" && swap?.key === "smoking" && swap.value === model.policy.protocol.smoking_codes.former;
+  const smoking = quitToday ? "former" : observed;
   add("smoking", smoking === "never" ? 0 : smoking === "former" ? 0.4 : smoking === "current" ? 1 : null);
   if (smoking === "former") {
-    const quit = confirmedQuit(ci, history, earliestBirth);
+    const quit = quitToday ? at : confirmedQuit(ci, history, earliestBirth);
     if (quit) {
       const f = catalog.smoking,
         log = logTable(f, distance(at, quit) / YEAR);
@@ -596,6 +647,7 @@ function habitualFactors(
   sex: Sex,
   add: AddClinical,
   result: Rows,
+  swap?: FactorSwap,
 ) {
   for (const k of ["fibre", "alcohol"] as const) {
     const field = k === "fibre" ? "habitual_fibre_g_day" : "alcohol_g_day";
@@ -620,7 +672,7 @@ function habitualFactors(
         last = "";
         continue;
       }
-      const rec = native(k, v, age, sex)!;
+      const rec = native(k, swappedNumber(swap, k, v), age, sex)!;
       if (!last || distance(d, last) > model.policy.protocol.check_valid_days) {
         state = rec.years;
         start = d;
@@ -668,7 +720,7 @@ function coreDisease(history: Observation[], current: Observation[]) {
   return unique(prior.map(r => r.serious_disease));
 }
 
-export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex, legacy = false) {
+export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex, legacy = false, swap?: FactorSwap) {
   const history = dated(data, "checkins", at, model.policy.protocol.checkin_days).map((r) =>
     typeof r.topic === "string" ? { ...r, [r.topic]: r.answer } : r,
   );
@@ -678,15 +730,20 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
     labs = labValues(data, at),
     limit = restrictions(data.profile);
   function add(k: string, x: unknown, q = 1) {
-    const v = number(x),
-      rec = v === null ? null : native(k, v, age, sex, q, legacy);
-    if (rec) result[k] = rec;
+    const v = number(x);
+    if (v === null) return;
+    const observed = native(k, v, age, sex, q, legacy);
+    if (!observed) return;
+    const value = k === "smoking" ? v : swappedNumber(swap, k, v);
+    const row = value === v ? observed : native(k, value, age, sex, q, legacy);
+    if (row) result[k] = row;
   }
   for (const [k, v] of Object.entries(labs)) add(k, v);
   bodyFactors(data, at, add, legacy);
   const bp = bpValue(data, at);
+  if (bp) bp.value = swappedNumber(swap, "sbp", bp.value);
   if (bp) add("sbp", legacy ? bp.legacyValue : bp.value, bp.source === "home" ? model.policy.protocol.home_quality : 1);
-  smokingFactor(ci, history, earliestPossibleBirth(data.profile, at, age), at, add, result);
+  smokingFactor(ci, history, earliestPossibleBirth(data.profile, at, age), at, add, result, swap);
   const disease = coreDisease(history, ci);
   if (typeof disease === "boolean") add("disease", Number(disease));
   for (const [k, field] of Object.entries({
@@ -714,7 +771,7 @@ export function clinical(data: MemberEvidence, at: string, age: number, sex: Sex
           field,
         ),
       );
-  habitualFactors(ci, recent, at, age, sex, add, result);
+  habitualFactors(ci, recent, at, age, sex, add, result, swap);
   if (!legacy) adjustDiastolic(result, bp, age, data);
   return { result, ci, labs };
 }

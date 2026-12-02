@@ -70,7 +70,7 @@ function reading(value: Contribution["value"], years: number, unit = "mg/dL") {
   return { value, unit, years } as Contribution;
 }
 
-it("says how a number moved since its earlier value, uncoloured until factors have targets", () => {
+it("describes numeric movement when target direction is unavailable", () => {
   expect(factorChange("ldl_c", reading(118, 0.2), reading(142, 0.4))).toEqual({ from: "142", direction: "down", better: null });
   expect(factorChange("ldl_c", reading(160, 0.6), reading(142, 0.4))).toEqual({ from: "142", direction: "up", better: null });
 });
@@ -113,7 +113,9 @@ it("compares a row with the age chart's week six months back, or its oldest week
   expect(views.you.state).toBe("ready");
   const grip = views.you.factors.find((f) => f.key === "grip")!;
   expect(grip.value).toBe("29");
-  expect(grip.change).toEqual({ from: "25", direction: "up", better: null });
+  // A stronger grip is the better side of its reference.
+  expect(grip.change).toEqual({ from: "25", direction: "up", better: true });
+  expect(grip.bar!.from).toBeLessThan(grip.bar!.you);
   // The preview scores no history, so it carries no earlier value.
   expect(buildCurrentViews({
     asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",

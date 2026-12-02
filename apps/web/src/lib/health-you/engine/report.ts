@@ -189,6 +189,7 @@ function factorTarget(k: string, r: Pick<Contribution, "value" | "target" | "tar
     });
   if (k === "lifting")
     Object.assign(r, {
+      reference: model.catalog.lifting.peer_comparison.reference,
       target: typeof r.value === "string" ? "2/week" : 2,
       target_source: "Adult guideline, strength training on two days each week",
     });

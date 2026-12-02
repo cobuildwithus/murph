@@ -110,6 +110,7 @@ describe("hosted workspace runtime entrypoint", () => {
     { name: "notification", kinds: ["assistant.notification.requested"], immediate: true, checkpointFails: false },
     { name: "notification behind maintenance", kinds: ["device-sync.wake", "assistant.notification.requested"], immediate: true, checkpointFails: false },
     { name: "notification with failed checkpoint", kinds: ["assistant.notification.requested"], immediate: true, checkpointFails: true },
+    { name: "clinical import behind a gated item", kinds: ["runtime.manual-requested", "clinical-records.sync-requested"], immediate: true, checkpointFails: false },
     { name: "maintenance only", kinds: ["device-sync.wake"], immediate: false, checkpointFails: false },
   ] as const)("releases checkpoint-gated $name without importing before durability", async ({ kinds, immediate, checkpointFails }) => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-notification-checkpoint-"));

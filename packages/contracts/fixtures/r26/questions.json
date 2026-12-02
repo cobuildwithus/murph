@@ -627,5 +627,23 @@
     "sexes": [
       "female"
     ]
+  },
+  "lifting_frequency": {
+    "question": "How often do you lift weights or do strength training?",
+    "options": {
+      "Never": "never",
+      "Less than once a month": "under monthly",
+      "1 to 3 times a month": "1–3/month",
+      "Once or twice a week": "1–2/week",
+      "3 or more times a week": "3+/week"
+    },
+    "legacy": {},
+    "attests": {},
+    "context": true,
+    "ages": [
+      20,
+      79
+    ],
+    "days": 28
   }
 }

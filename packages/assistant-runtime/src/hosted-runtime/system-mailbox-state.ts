@@ -77,6 +77,7 @@ type HostedSystemMailboxSerializationKey =
   | HostedSystemMailboxRouteAction
   | "apply-vault-share-projection"
   | `run-device-sync-wake:${string}`
+  | `run-clinical-records-sync:${string}`
   | `apply-clinical-enrichment:${string}`;
 
 export type HostedSystemMailboxRouteAction =
@@ -1823,6 +1824,10 @@ function resolveHostedSystemMailboxSerializationKey(
     && item.wake.connectionId
   ) {
     return `${item.routeAction}:${item.wake.connectionId}`;
+  }
+  if (item.routeAction === "run-clinical-records-sync" && item.wake.kind === "clinical-records.sync-requested") {
+    // Preserve generation order within a run while an independent run awaits publication.
+    return `${item.routeAction}:${item.wake.runId}`;
   }
   if (
     item.routeAction === "apply-clinical-enrichment"

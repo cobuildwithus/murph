@@ -24,3 +24,11 @@ export const DETAILED_WORKOUT_TYPES = [
 export type DetailedWorkout = Omit<ProjectedActivitySession, "type"> & {
   type: (typeof DETAILED_WORKOUT_TYPES)[number];
 };
+
+/** Dated lifting evidence from the original sessions, before wearable reconciliation. */
+export interface StrengthSession {
+  date: string;
+  minutes: number;
+  provider: string;
+  id?: string;
+}

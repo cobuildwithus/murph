@@ -1,0 +1,92 @@
+name: Clinical Doctor Directory Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Re-import all CMS clinicians even when the current CMS and portal directory snapshot matches production.
+        type: boolean
+        default: false
+      dry_run:
+        description: Download and match the full CMS snapshot without writing to production Postgres.
+        type: boolean
+        default: false
+  schedule:
+    # Weekly in the middle of the US night: Tuesdays at 08:17 UTC (3:17 AM EST / 12:17 AM PST).
+    - cron: '17 8 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clinical-doctor-directory-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync CMS doctors & clinicians directory
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version: 24.22.1
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm --dir apps/web prisma:generate
+
+      - name: Download public CMS Care Compare datasets
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cms-doctors"
+          pnpm --dir apps/web clinical-records:doctors:fetch -- --out-dir "$RUNNER_TEMP/cms-doctors" \
+            > "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
+          cat "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
+
+      - name: Import CMS clinicians into clinical_doctor_directory
+        env:
+          DATABASE_URL: ${{ inputs.dry_run && '' || secrets.HOSTED_WEB_DIRECT_DATABASE_URL }}
+          FORCE_IMPORT: ${{ inputs.force && '1' || '0' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" != "1" ] && [ -z "${DATABASE_URL}" ]; then
+            echo "::error::HOSTED_WEB_DIRECT_DATABASE_URL is required to sync clinical_doctor_directory."
+            exit 1
+          fi
+
+          args=(
+            --clinicians "$RUNNER_TEMP/cms-doctors/clinicians.csv"
+            --affiliations "$RUNNER_TEMP/cms-doctors/affiliations.csv"
+            --facilities "$RUNNER_TEMP/cms-doctors/facilities.csv"
+            --min-rows 500000
+          )
+          if [ "$DRY_RUN" = "1" ]; then
+            args+=(--dry-run)
+          elif [ "$FORCE_IMPORT" != "1" ]; then
+            args+=(--skip-if-unchanged)
+          fi
+
+          pnpm --dir apps/web clinical-records:doctors:import -- "${args[@]}" \
+            > "$RUNNER_TEMP/cms-doctors/import-summary.json"
+          cat "$RUNNER_TEMP/cms-doctors/import-summary.json"
+
+          {
+            echo "## Clinical Doctor Directory Sync"
+            echo '```json'
+            cat "$RUNNER_TEMP/cms-doctors/import-summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,4 +1,4 @@
-import { milesBetween, type DirectoryPoint, type LocationCell, type PostalCentroidLookup } from "./directory-geography";
+import { milesBetween, type DirectoryLocality, type DirectoryPoint, type LocationCell, type PostalCentroidLookup } from "./directory-geography";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import type {
   ClinicalProviderFacilityContract,
@@ -74,6 +74,8 @@ export function buildEpicProviderDirectoryEntryId(brandIdentifier: string): stri
 interface DirectorySearchInput {
   grouped?: boolean;
   includeDistance?: boolean;
+  /** Discovery is restricted to facilities in this city and state. */
+  locality?: DirectoryLocality;
   near?: LocationCell;
   // Resolves a ZIP in the query. Without it a ZIP is ordinary search text.
   postalCentroid?: PostalCentroidLookup;
@@ -121,8 +123,14 @@ export function searchSelectors(input: DirectorySearchInput) {
   const query = normalizeSearchText(zipPoint && zip ? text.replace(zip, " ") : text);
   const city = normalizeSearchText(input.city);
   const state = normalizeSearchText(input.state);
-  return { origin, city, query, state, hasText: Boolean(query || city || state) };
+  const locality = input.locality;
+  const localCity = locality?.city.normalize().toLowerCase();
+  const inLocality = locality && ((facilityCity: string | null, facilityState: string | null) =>
+    facilityState?.trim().toUpperCase() === locality.state && facilityCity?.trim().normalize().toLowerCase() === localCity);
+  return { origin, city, query, state, inLocality, hasText: Boolean(query || city || state || locality) };
 }
+
+type SearchSelectors = Pick<ReturnType<typeof searchSelectors>, "city" | "query" | "state" | "inLocality">;
 
 export function searchClinicalProviderDirectorySnapshot(
   directory: ClinicalProviderDirectory,
@@ -131,7 +139,8 @@ export function searchClinicalProviderDirectorySnapshot(
   directoryVersion: string;
   providers: ClinicalProviderSearchResult[];
 } {
-  const { city, query, state, origin, hasText } = searchSelectors(input);
+  const selectors = searchSelectors(input);
+  const { origin, hasText } = selectors;
   const sourceSystems = new Set(input.sourceSystems ?? ["epic-fhir"]);
   const entries = directory.entries.filter((entry) => sourceSystems.has(entry.sourceSystem));
   const portalSiblingsMatter = Boolean(input.grouped && input.accessRank);
@@ -139,14 +148,14 @@ export function searchClinicalProviderDirectorySnapshot(
   const results: ClinicalProviderSearchResult[] = [];
   const byBase = new Map<string, ClinicalProviderSearchResult>();
   const tieRank = input.tieRank ?? facilityCountRank;
-  for (const [score, tierEntries] of scoreTiers(entries, { city, query, state })) {
+  for (const [score, tierEntries] of scoreTiers(entries, selectors)) {
     // Distance orders brands within a relevance tier. After the results fill,
     // only a returned portal's later siblings still need it, for portal selection.
     const settled = results.length === MAX_PROVIDER_RESULTS;
     const tier = tierEntries.map(entry => {
       const needed = origin && (!hasText || score > 0)
         && (!settled || (portalSiblingsMatter && byBase.has(entry.fhirBaseUrl)));
-      const ranked = needed ? rankFacilities({ city, entry, query, state }, origin) : undefined;
+      const ranked = needed ? rankFacilities({ ...selectors, entry }, origin) : undefined;
       return { entry, ranked, miles: ranked?.[0]?.miles ?? Infinity, rank: tieRank(entry), name: entry.brandName };
     }).sort(compareNearby);
     scored.push(...tier);
@@ -155,7 +164,7 @@ export function searchClinicalProviderDirectorySnapshot(
       const { entry } = candidate;
       if (origin && !hasText && !candidate.ranked?.length) continue;
       if (input.grouped && byBase.has(entry.fhirBaseUrl)) continue;
-      const ranked = (candidate.ranked ?? rankFacilities({ city, entry, query, state }, null)).slice(0, 8);
+      const ranked = (candidate.ranked ?? rankFacilities({ ...selectors, entry }, null)).slice(0, 8);
       const result = toResult(entry, ranked, input);
       results.push(result);
       byBase.set(entry.fhirBaseUrl, result);
@@ -205,7 +214,7 @@ function readableNames(result: ClinicalProviderSearchResult): ClinicalProviderSe
 // Highest relevance first, keeping directory order within each tier.
 function scoreTiers(
   entries: readonly ClinicalProviderDirectoryEntry[],
-  selectors: { city: string; query: string; state: string },
+  selectors: SearchSelectors,
 ) {
   const tokens = selectors.query ? selectors.query.split(" ").filter(Boolean) : [];
   const matchTokens = tokens.map((token) => (token.length <= 2 ? ` ${token} ` : token));
@@ -383,12 +392,10 @@ function scoreRankedFacility(
   return score;
 }
 
-function rankFacilities(input: {
-  city: string;
-  entry: ClinicalProviderDirectoryEntry;
-  query: string;
-  state: string;
-}, origin: DirectoryPoint | null) {
+function rankFacilities(input: SearchSelectors & { entry: ClinicalProviderDirectoryEntry }, origin: DirectoryPoint | null) {
+  const { inLocality } = input;
+  if (inLocality) return input.entry.facilities.filter(site => inLocality(site.city, site.state))
+    .map(facility => ({ facility, miles: Infinity }));
   const nearbyOnly = Boolean(origin && !input.query && !input.city && !input.state);
   const matchTokens = input.query
     ? input.query.split(" ").filter(Boolean).map((token) => (token.length <= 2 ? ` ${token} ` : token))
@@ -445,14 +452,13 @@ function scoreEntryFacilities(
   return (hasFieldMatch ? 30 : 0) + (hasCombinedMatch ? 25 : 0);
 }
 
-function scoreDirectoryEntry(input: {
-  city: string;
+function scoreDirectoryEntry(input: SearchSelectors & {
   entry: ClinicalProviderDirectoryEntry;
   matchTokens: readonly string[];
   partialQueryAllowed: boolean;
-  query: string;
-  state: string;
 }): number {
+  const { inLocality } = input;
+  if (inLocality) return Number(input.entry.facilities.some(site => inLocality(site.city, site.state)));
   const prepared = prepareDirectoryEntry(input.entry);
   let score = 0;
   if (input.query && paddedContainsEveryToken(prepared.allText, input.matchTokens)) {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { fromRaw } from "./index";
+import { fromRaw, score } from "./index";
+import { adapt } from "./feeds";
 import { offset, type Observation } from "./model";
 
 const at = "2031-06-26";
@@ -21,6 +22,18 @@ const study = {
 };
 
 describe("study and questionnaire ownership", () => {
+  it("limits the racquet sport credit displaced by under-monthly lifting to the lifting credit", () => {
+    const sport = { date: at, form: "murph-habits-v1", topic: "racquet_sport", answer: "Yes" };
+    const read = (lifting: string) => score(adapt({ profile, checkins: [sport, { date: at, lifting, method_verified: true }] }), at)!;
+    const never = read("never"), monthly = read("under monthly");
+    const credit = -monthly.rows.lifting.years;
+    expect(credit).toBeGreaterThan(0);
+    expect(never.rows.racquet_sport.years).toBeLessThan(-credit);
+    expect(monthly.rows.racquet_sport.years).toBeCloseTo(never.rows.racquet_sport.years + credit, 12);
+    expect(monthly.unrounded).toBeCloseTo(never.unrounded, 12);
+    expect(monthly.value).toBe(never.value);
+  });
+
   it.each([3, 37])("gives the eligible sleep study priority at AHI %i", (value) => {
     const extensions = [{ ...study, value }];
     const withoutQuestion = fromRaw({ profile, extensions }, at);

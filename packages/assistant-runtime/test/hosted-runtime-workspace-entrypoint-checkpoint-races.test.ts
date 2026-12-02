@@ -571,6 +571,49 @@ describe("hosted workspace runtime entrypoint", () => {test("retained post-check
     }
   });
 
+  test.each([
+    { withMessage: false, expectedSnapshots: 1, cursors: ["0"] },
+    { withMessage: true, expectedSnapshots: 2, cursors: ["0", "1"] },
+  ])("worker progress interrupts a snapshot only when it coalesces with new input (message=$withMessage)", async ({ withMessage, expectedSnapshots, cursors }) => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-progress-checkpoint-"));
+    const events: string[] = [];
+    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+    const fetchRequests: HostedMailboxFetchRequest[] = [];
+    const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
+    const items = [createMailboxItem()];
+    let snapshots = 0;
+    try {
+      await initializeVault({ createdAt: TEST_NOW, vaultRoot });
+      await runHostedWorkspaceRuntimeJobInProcess(createWorkspaceRuntimeJobInput(), {
+        vaultRoot,
+        runtimeWakeSignal,
+        async importItem() { return { status: "imported" }; },
+        async createCheckpointSnapshot(_input, context) {
+          if (++snapshots === 1) {
+            runtimeWakeSignal.notify({ internal: true });
+            if (withMessage) {
+              items.push(createMailboxItem({ id: "synthetic_checkpoint_message", laneSeq: "2" }));
+              runtimeWakeSignal.notify();
+            }
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            context?.signal?.throwIfAborted();
+          }
+          return { snapshotRef: createSnapshotFixtureRef({ hash: "a".repeat(64), size: 512 }) };
+        },
+        platform: createPlatform({
+          mailboxPort: createMailboxPort({ events, fetchRequests, items }),
+          workspacePort: createWorkspacePort({ checkpointRequests, events, workspace: createWorkspaceState() }),
+        }),
+      });
+      assert.equal(snapshots, expectedSnapshots);
+      assert.equal(checkpointRequests.length, 1);
+      assert.deepEqual(readConversationImportedSeqs(fetchRequests), cursors);
+      assert.equal(checkpointRequests[0]?.redactedStatus?.hostedMailboxConversationImportedSeq, withMessage ? "2" : "1");
+    } finally {
+      await removeTempRoot(vaultRoot);
+    }
+  });
+
   test("runtime wakes that interrupt snapshot publication rerun the foreground pass before checkpointing", async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-runtime-idle-checkpoint-"));
     const events: string[] = [];

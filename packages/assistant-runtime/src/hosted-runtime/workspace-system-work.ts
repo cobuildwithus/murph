@@ -108,13 +108,6 @@ export function createHostedWorkspaceSystemWork(input: {
         : {}),
     }, !paused);
   };
-  // Clinical apply and retrieval share the clinical receipt-capacity budget, so
-  // enrichment writes cannot hold retrieval past its access token's lifetime.
-  // Every other route keeps the shared one.
-  const yieldsFor = (routeAction: HostedSystemMailboxRouteAction) =>
-    routeAction === "apply-clinical-enrichment" || routeAction === "run-clinical-records-sync"
-    ? input.runnerInput.shouldYieldClinicalApply ?? input.runnerInput.shouldYieldBackgroundMaintenance
-    : input.runnerInput.shouldYieldBackgroundMaintenance;
   const kick = (
     allowedRouteActions: readonly HostedSystemMailboxRouteAction[] =
       HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS,
@@ -124,9 +117,12 @@ export function createHostedWorkspaceSystemWork(input: {
       ? AbortSignal.any([input.preparation.signal, cancellation.signal])
       : cancellation.signal;
     for (const routeAction of HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS) {
-      const shouldYieldBackgroundMaintenance = yieldsFor(routeAction);
-      if (!allowedRouteActions.includes(routeAction) || shouldYieldBackgroundMaintenance?.()) continue;
       const isClinicalApply = routeAction === "apply-clinical-enrichment";
+      const isClinical = isClinicalApply || routeAction === "run-clinical-records-sync";
+      const shouldYieldBackgroundMaintenance = isClinical
+        ? input.runnerInput.shouldYieldClinicalApply ?? input.runnerInput.shouldYieldBackgroundMaintenance
+        : input.runnerInput.shouldYieldBackgroundMaintenance;
+      if (!allowedRouteActions.includes(routeAction) || shouldYieldBackgroundMaintenance?.()) continue;
       if (isClinicalApply) pendingClinicalApplies++;
       const completion = (async () => {
         try {
@@ -147,8 +143,8 @@ export function createHostedWorkspaceSystemWork(input: {
           });
           if (!preparation) return;
           await completed(preparation);
-          // Several jobs' cached units can be due at once; apply them back to back.
-          if (isClinicalApply) kick([routeAction]);
+          // A completed claim frees the lane for the next eligible clinical job.
+          if (isClinical) kick([routeAction]);
         } catch (error) {
           input.onFailure(error, !paused);
         } finally {

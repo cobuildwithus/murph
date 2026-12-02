@@ -10,7 +10,7 @@ type QuestionKey = keyof typeof habitQuestionsV1 | keyof typeof coreLifestyleQue
 
 const parts = [
   { key: "moving", title: "Moving", keys: [
-    "usual_pace", "cycle_commute", "cycle_participation", "racquet_sport", "swim_participation",
+    "lifting_frequency", "usual_pace", "cycle_commute", "cycle_participation", "racquet_sport", "swim_participation",
     "aerobics_participation", "home_stairs", "sitting_hours", "exercise_last_week", "tv_hours",
   ] },
   { key: "food", title: "Food and drink", keys: [
@@ -32,11 +32,13 @@ const parts = [
 
 function questionKey(factor: string) {
   // Quit date refines the smoking factor. Weekly drinks owns the habitual alcohol series.
+  if (factor === "lifts") return "lifting_frequency";
   if (factor === "alcohol") return "alcoholDrinksPerWeek";
   return lookup(model.evidence.derivations, factor)?.inputs[0] ?? factor;
 }
 
 export function isLifestyleFactor(key: string, input: YouInputs, row: Contribution) {
+  if (key === "lifting") return row.unit === model.catalog.lifting.unit && input.answers?.get("lifting_frequency")?.expired === false;
   if (key !== "alcohol" && key !== "smoking" && !Object.hasOwn(habitQuestionsV1, key)) return false;
   // Food Week can independently supply an alcohol proxy after the habitual series ages out.
   if (key === "alcohol" && !row.series) return false;

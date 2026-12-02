@@ -46,6 +46,7 @@ export interface BrowserVaultCoreShard extends Pick<
   | "sleepTimingProviders"
   | "sleepTiming"
   | "detailedWorkouts"
+  | "strengthSessions"
   | "activitySessions"
   | "runs"
   | "timelineRows"
@@ -182,6 +183,7 @@ export async function splitBrowserVaultReplica(
       ...(replica.sleepTimingProviders === undefined ? {} : { sleepTimingProviders: replica.sleepTimingProviders }),
       ...(replica.sleepTiming === undefined ? {} : { sleepTiming: replica.sleepTiming }),
       ...(replica.detailedWorkouts === undefined ? {} : { detailedWorkouts: replica.detailedWorkouts }),
+      ...(replica.strengthSessions === undefined ? {} : { strengthSessions: replica.strengthSessions }),
       ...(replica.activitySessions === undefined ? {} : { activitySessions: replica.activitySessions }),
       ...(replica.runs === undefined ? {} : { runs: replica.runs }),
       policy: replica.policy,
@@ -230,6 +232,7 @@ export function assembleBrowserVaultCoreReplica(core: BrowserVaultCoreShard): Br
     ...(core.sleepTimingProviders === undefined ? {} : { sleepTimingProviders: core.sleepTimingProviders }),
     ...(core.sleepTiming === undefined ? {} : { sleepTiming: core.sleepTiming }),
     ...(core.detailedWorkouts === undefined ? {} : { detailedWorkouts: core.detailedWorkouts }),
+    ...(core.strengthSessions === undefined ? {} : { strengthSessions: core.strengthSessions }),
     ...(core.activitySessions === undefined ? {} : { activitySessions: core.activitySessions }),
     ...(core.runs === undefined ? {} : { runs: core.runs }),
     policy: core.policy,

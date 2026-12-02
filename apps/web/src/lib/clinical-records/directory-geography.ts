@@ -1,5 +1,6 @@
 export type DirectoryPoint = readonly [latitude: number, longitude: number];
 export type LocationCell = { lat: number; lon: number };
+export type DirectoryLocality = { city: string; state: string };
 export type PostalCentroidLookup = (postalCode: string | null) => DirectoryPoint | null;
 export type DirectoryFacilityTuple = [
   name: string | null, city: string | null, state: string | null, postalCode: string | null,

@@ -1,7 +1,7 @@
 import { formatWinDate } from "./shared";
 import type { CardSpec } from "./types";
 
-/** One Combine test as shared. A label (`Top 5%`) is present from the 60th percentile up. */
+/** One Combine test as shared. A percentile only from average up, a label (`Top 5%`) from the 60th. */
 export interface CombineCardTest {
   key: string;
   title: string;
@@ -35,9 +35,10 @@ const tips = ["Which test was hardest?", "Who wants to try it?"];
 
 const plural = (n: number, word: string) => n === 1 ? word : `${word}s`;
 
-/** Only these fields leave in a shared card. */
+/** Only these fields leave in a shared card. A rank below average stays with the member. */
 function shared({ key, title, value, unit, percentile, label }: CombineShareSession["tests"][number]): CombineCardTest {
-  return { key, title, value, unit, ...(percentile === undefined ? {} : { percentile }), ...(label === undefined ? {} : { label }) };
+  const ranked = percentile !== undefined && percentile >= 50;
+  return { key, title, value, unit, ...(ranked ? { percentile } : {}), ...(ranked && label !== undefined ? { label } : {}) };
 }
 
 /** The cover, then Strength and Movement when the session has tests in them. */

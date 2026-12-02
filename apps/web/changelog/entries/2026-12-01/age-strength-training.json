@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-01",
+  "order": 300,
+  "item": {
+    "id": "age-strength-training",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Strength training counts toward Murph Age",
+    "summary": "You can now tell Murph how often you lift weights in the Moving section of your private lifestyle questions.",
+    "details": "Murph compares your answer with logged strength workouts and verified lifting days in games. It uses the highest frequency category and counts it once.",
+    "relevanceTags": ["health", "biological-age", "strength-training"],
+    "sourcePullRequests": [5522, 5523]
+  }
+}

@@ -4,6 +4,7 @@ import {
   between,
   catalog,
   contrast,
+  publishedLogEffect,
   curveAt,
   dated,
   eligible,
@@ -17,6 +18,8 @@ import {
   rowDay,
   shrink,
   refs,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -206,16 +209,17 @@ function publishedCurves(
     )
       continue;
     const weight = methodWeight(k, inputs, legacy);
-    const log = contrast(f, v);
-    if (weight == null || log === null) continue;
+    if (weight == null) continue;
+    const shrinkage = studyWeight(k, age, inputs.observed_floor, legacy);
+    const effect = publishedLogEffect(f, v, age, inputs.sex, shrinkage * weight);
+    if (effect === null) continue;
     let target: Scalar;
     if (f.curve.bounds) target = f.curve.bounds.slice().sort((a, b) => contrast(f, a)! - contrast(f, b)!)[0];
     else target = f.curve.rows!.reduce((a, b) => (a.ratio <= b.ratio ? a : b)).value;
-    const shrinkage = studyWeight(k, age, inputs.observed_floor, legacy);
     result[k] = {
       value: v,
       unit: f.unit,
-      years: shrinkage * weight * Math.max(f.log_floor ?? -Infinity, log),
+      years: effect,
       quality: shrinkage,
       percentile: null,
       target,
@@ -319,6 +323,7 @@ function pushupFactor(
   core: Rows,
   result: Rows,
   multiplier: number,
+  swap?: FactorSwap,
 ) {
   if (
     between(age, 20, 50) &&
@@ -351,18 +356,27 @@ function pushupFactor(
       )
     ) {
       const q = 0.045 * (group.some((r) => r.verified === "self") ? 0.65 : 1) * (sex === "2" ? 0.65 : 1);
+      const value = swappedNumber(swap, "pushups_max", n);
       result.pushups_max = factor(
         "pushups_max",
-        n,
+        value,
         "reps",
         null,
-        (multiplier * q * Math.log(0.04) * (clamp(n, 10, 41) - 25)) / 31,
+        (multiplier * q * Math.log(0.04) * (clamp(value, 10, 41) - 25)) / 31,
         q,
         "C, occupational cardiovascular event transfer",
         "https://pubmed.ncbi.nlm.nih.gov/30768197/",
       );
     }
   }
+}
+
+function replacePublishedInput(inputs: Record<string, unknown>, grip: ReturnType<typeof performance>, swap?: FactorSwap) {
+  if (!swap || inputs[swap.key] == null) return;
+  if (swap.key === "grip" && grip && typeof swap.value === "number") {
+    grip.grip = swap.value;
+    inputs.grip = grip.grip - grip.qs[2];
+  } else inputs[swap.key] = swap.value;
 }
 
 export function published(
@@ -374,6 +388,7 @@ export function published(
   ci: Observation[],
   labs: Record<string, number | null>,
   legacy = false,
+  swap?: FactorSwap,
 ) {
   const inputs: Record<string, unknown> = { sex: sex === "1" ? "male" : "female" };
   const proxy: Record<string, number> = {};
@@ -382,11 +397,12 @@ export function published(
   const limited = Boolean(restrictions(data.profile).restricted);
   const grip = limited ? null : performance(data, at, age, sex, inputs, proxy, legacy);
   if (limited) for (const k of caps.conditioning.factors) delete inputs[k];
-  if (core.running || core.lifting) delete inputs.lifting;
+  delete inputs.lifting; // The core has already compared sessions, verified days and reports.
   if (core.vo2) delete inputs.vo2_peak;
   if (between(labs.ldl, 0, 700)) inputs.ldl_c = labs.ldl;
   if (between(labs.lpa, 0, 700)) inputs.lpa = labs.lpa;
   if (!legacy) addStepCapacity(data, at, age, sex, inputs, core, limited);
+  replacePublishedInput(inputs, grip, swap);
   const excluded = coreExclusions(core);
   const multiplier = model.policy.years_per_published_log_unit * shrink(age) * model.strength;
   const result = publishedCurves(age, inputs, excluded, legacy);
@@ -410,7 +426,7 @@ export function published(
       percentile: percentile(grip.grip, grip.qs),
       target: grip.qs.at(-1),
     });
-  if (!legacy && !limited) pushupFactor(data, at, age, sex, core, result, multiplier);
+  if (!legacy && !limited) pushupFactor(data, at, age, sex, core, result, multiplier, swap);
   return result;
 }
 

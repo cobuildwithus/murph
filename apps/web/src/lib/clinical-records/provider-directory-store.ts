@@ -1,5 +1,5 @@
 import "server-only";
-import type { LocationCell } from "./directory-geography";
+import type { DirectoryLocality, LocationCell } from "./directory-geography";
 
 import { createHash } from "node:crypto";
 import { getPrisma } from "../prisma";
@@ -89,6 +89,7 @@ function searchTieRank(entry: ClinicalProviderDirectoryEntry) {
 export async function searchClinicalProviderDirectory(input: {
   city?: string | null;
   includeDistance?: boolean;
+  locality?: DirectoryLocality;
   near?: LocationCell;
   query?: string | null;
   state?: string | null;

@@ -1,5 +1,5 @@
 {
-  "version": "r25.0",
+  "version": "r26.2",
   "asOf": "2025-03-29",
   "state": "ready",
   "profile": {
@@ -42,8 +42,35 @@
       "target": {
         "text": "Aim for 8,000+ steps a day"
       },
+      "change": null,
       "years": -1,
       "yearsText": "−1.0",
+      "list": "needsWork",
+      "gain": 1.2,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.8333333333333334,
+            "tone": "off"
+          },
+          {
+            "to": 0.9166666666666666,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.6466666666666666,
+        "labels": [
+          {
+            "at": 0.9166666666666666,
+            "text": "11,000"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "These are recorded steps. Shorter wearing time can also explain a lower count.",
       "whatLowersIt": "Add a short walk to a part of your day when you usually sit.",
@@ -60,8 +87,16 @@
       "value": "25",
       "unit": "min of variation",
       "target": null,
+      "change": {
+        "from": "15",
+        "direction": "up",
+        "better": true
+      },
       "years": -0.5,
       "yearsText": "−0.5",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": true,
       "whatItIs": "How much your sleep start time varies across nights.",
       "whatLowersIt": "Try going to bed around the same time each night.",
@@ -80,8 +115,47 @@
       "target": {
         "text": "Aim for 7h to 9h a night"
       },
+      "change": null,
       "years": 0.2,
       "yearsText": "+0.2",
+      "list": "needsWork",
+      "gain": 0.4,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.25,
+            "tone": "off"
+          },
+          {
+            "to": 0.375,
+            "tone": "near"
+          },
+          {
+            "to": 0.625,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.75,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.3270833333333333,
+        "labels": [
+          {
+            "at": 0.375,
+            "text": "7h"
+          },
+          {
+            "at": 0.625,
+            "text": "9h"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "This is the time spent asleep.",
       "whatLowersIt": "Set aside enough time for sleep at a regular bedtime.",
@@ -98,8 +172,35 @@
       "value": "73",
       "unit": "bpm",
       "target": null,
+      "change": null,
       "years": 0.1,
       "yearsText": "+0.1",
+      "list": "needsWork",
+      "gain": 0.1,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.2727272727272727,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.32727272727272727,
+        "labels": [
+          {
+            "at": 0.2727272727272727,
+            "text": "70"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "This is the heart rate recorded while resting.",
       "rank": null,
@@ -165,7 +266,7 @@
   "lifestyle": {
     "years": 0,
     "answered": 0,
-    "total": 30,
+    "total": 35,
     "toUpdate": 0
   }
 }

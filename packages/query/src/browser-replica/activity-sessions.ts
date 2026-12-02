@@ -1,9 +1,11 @@
 import {
   DETAILED_WORKOUT_TYPES,
   type DetailedWorkout,
+  type StrengthSession,
   type ProjectedActivitySession,
 } from "./activity-session-types.ts";
 import { activityTextMatchesKind, addDaysToIsoDate, isStrictIsoDate } from "@murphai/contracts";
+import { resolveExperimentSessionStatus } from "../experiment-adherence.ts";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import type { VaultReadModel } from "../read-model.ts";
 import {
@@ -38,21 +40,39 @@ function sessionType(activity: string | null | undefined): ProjectedActivitySess
   return "other";
 }
 
+// Murph's own record of the workout decides, so a member's type correction wins.
+// The list is Murph's strength names plus the Strava and Apple names for the same thing.
+const strengthTypes = new Set([
+  "strength", "weights", "weightlifting", "weighttraining", "weight_training", "strength_training",
+  "resistance_training", "traditional_strength_training", "functional_strength_training",
+  "traditionalstrengthtraining", "functionalstrengthtraining",
+]);
+function isStrengthType(type: unknown) {
+  return typeof type === "string" && strengthTypes.has(
+    type.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^hkworkoutactivitytype_?/, ""));
+}
+
+function loggedIntervention(event: CanonicalEntity) {
+  const { sessionStatus, interventionType, sessionLocalDate, source } = event.attributes;
+  if (typeof interventionType !== "string") return null;
+  const strength = isStrengthType(interventionType);
+  // A member-logged lift with no status is completed, as the experiment reader treats it.
+  const status = strength && source === "manual" ? resolveExperimentSessionStatus(sessionStatus) : sessionStatus;
+  if (status !== "completed" || (strength && source === "derived")) return null;
+  const type = strength ? interventionType : sessionType(interventionType);
+  if (type === "other") return null; // Unclassified interventions can describe private treatment.
+  const session = buildActivitySessionCandidate(event, "manual", null);
+  return (
+    session && {
+      ...session,
+      activityType: type,
+      date: typeof sessionLocalDate === "string" ? sessionLocalDate : session.date,
+    }
+  );
+}
+
 function loggedSession(event: CanonicalEntity) {
-  if (event.kind === "intervention_session") {
-    const { sessionStatus, interventionType, sessionLocalDate } = event.attributes;
-    if (sessionStatus !== "completed" || typeof interventionType !== "string") return null;
-    const type = sessionType(interventionType);
-    if (type === "other") return null; // Unclassified interventions can describe private treatment.
-    const session = buildActivitySessionCandidate(event, "manual", null);
-    return (
-      session && {
-        ...session,
-        activityType: type,
-        date: typeof sessionLocalDate === "string" ? sessionLocalDate : session.date,
-      }
-    );
-  }
+  if (event.kind === "intervention_session") return loggedIntervention(event);
   if (event.kind !== "activity_session") return null;
   const ref = readWearableExternalRef(event.attributes.externalRef);
   if (ref?.system && ref.system.toLowerCase() !== "manual") return null;
@@ -101,36 +121,45 @@ function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["z
 /** The composer counts sessions this month. Retain enough for a delayed publication at a month boundary. */
 export function projectActivitySessions(vault: VaultReadModel, wearables: WearableDataset, today: string) {
   const from = addDaysToIsoDate(today, -62);
+  const strengthFrom = addDaysToIsoDate(today, -183);
   const candidates = [...wearables.activitySessionCandidates];
+  const loggedLifts: WearableMetricCandidate[] = []; // Strength interventions count for Age only.
   for (const event of vault.events) {
-    if (event.date && event.date < from) continue;
+    if (event.kind !== "intervention_session" && event.date && event.date < strengthFrom) continue;
     const candidate = loggedSession(event);
-    if (candidate) candidates.push(candidate);
+    if (!candidate) continue;
+    const lift = event.kind === "intervention_session" && isStrengthType(candidate.activityType);
+    (lift ? loggedLifts : candidates).push(candidate);
   }
-  const recent = candidates.filter(
-    (row) =>
-      isStrictIsoDate(row.date) &&
-      row.date >= from &&
-      row.date <= today &&
-      Number.isFinite(row.value) &&
-      row.value > 0 &&
-      row.value <= 1440,
-  );
+  const usable = (row: WearableMetricCandidate) =>
+    isStrictIsoDate(row.date) &&
+    row.date >= strengthFrom &&
+    row.date <= today &&
+    Number.isFinite(row.value) &&
+    row.value > 0 &&
+    row.value <= 1440;
+  const recent = candidates.filter(usable);
   const detailedWorkouts: DetailedWorkout[] = [];
-  const activitySessions = [...groupMetricCandidatesByDate(recent)]
+  const lifts = [...recent, ...loggedLifts.filter(usable)].filter(row => isStrengthType(row.activityType));
+  const strengthSessions: StrengthSession[] = lifts.map(row => {
+    const id = row.recordIds[0] ?? row.sessionStartAt;
+    return { date: row.date, minutes: row.value, provider: resolveActivitySessionCandidatePublicProvider(row),
+      ...(id && { id }) };
+  }).sort((a, b) => a.date.localeCompare(b.date));
+  const activitySessions = [...groupMetricCandidatesByDate(recent.filter(row => row.date >= from))]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([date, rows]) => {
       // Use the winning original session. Mirrored aggregates can combine different devices' bins.
       const originals = new Map(rows.map(row => [row.candidateId,row]));
-      return dedupeActivitySessionCandidates(rows).map((row) => {
+      return dedupeActivitySessionCandidates(rows).flatMap((row) => {
         const type = sessionType(row.activityType);
         const detail = type === "other" && detailedType(row.activityType);
         const source = originals.get(row.candidateId);
         const zones = source && sessionZones(source);
         const session = {date, minutes:row.value, ...(zones && {zones})};
         if (detail) detailedWorkouts.push({ ...session, type: detail });
-        return {date,type,minutes:row.value,...(!detail && zones && {zones})};
+        return [{date,type,minutes:row.value,...(!detail && zones && {zones})}];
       });
     });
-  return { activitySessions, detailedWorkouts };
+  return { activitySessions, detailedWorkouts, strengthSessions };
 }

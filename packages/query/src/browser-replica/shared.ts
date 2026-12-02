@@ -1,4 +1,4 @@
-import type { DetailedWorkout, ProjectedActivitySession } from "./activity-session-types.ts";
+import type { StrengthSession, DetailedWorkout, ProjectedActivitySession } from "./activity-session-types.ts";
 import type { CanonicalRecordClass } from "../canonical-entities.ts";
 import type {
   BloodTestFastingStatus,
@@ -282,6 +282,7 @@ export interface BrowserVaultReplica {
   sleepTiming?: { date: string; startAt: string; endAt: string; timeZone: string }[];
   /** Recognized types for sessions represented as other in the legacy projection. */
   detailedWorkouts?: DetailedWorkout[];
+  strengthSessions?: StrengthSession[];
   activitySessions?: ProjectedActivitySession[];
   metricGoalProgressRows: BrowserVaultMetricGoalProgressRow[];
   metricRows: BrowserVaultMetricRow[];
@@ -312,6 +313,7 @@ type BrowserVaultLegacyCompatibleCoreReplica = Pick<
   | "sleepTimingProviders"
   | "sleepTiming"
   | "detailedWorkouts"
+  | "strengthSessions"
   | "activitySessions"
   | "runs"
   | "schema"

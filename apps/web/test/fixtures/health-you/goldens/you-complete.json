@@ -1,5 +1,5 @@
 {
-  "version": "r25.0",
+  "version": "r26.2",
   "asOf": "2025-03-29",
   "state": "ready",
   "profile": {
@@ -79,8 +79,35 @@
       "value": "4.6",
       "unit": "g/dL",
       "target": null,
+      "change": null,
       "years": -1.9,
       "yearsText": "−1.9",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5,
+            "tone": "off"
+          },
+          {
+            "to": 0.7000000000000002,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.8999999999999999,
+        "labels": [
+          {
+            "at": 0.7000000000000002,
+            "text": "4.2"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "Albumin is the main protein in the liquid part of blood.",
       "rank": null,
@@ -99,8 +126,35 @@
       "target": {
         "text": "Aim for 8,000+ steps a day"
       },
+      "change": null,
       "years": -1.6,
       "yearsText": "−1.6",
+      "list": "needsWork",
+      "gain": 0.6,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.8333333333333334,
+            "tone": "off"
+          },
+          {
+            "to": 0.9166666666666666,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.7966666666666666,
+        "labels": [
+          {
+            "at": 0.9166666666666666,
+            "text": "11,000"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "These are recorded steps. Shorter wearing time can also explain a lower count.",
       "whatLowersIt": "Add a short walk to a part of your day when you usually sit.",
@@ -117,8 +171,16 @@
       "value": "25",
       "unit": "min of variation",
       "target": null,
+      "change": {
+        "from": "15",
+        "direction": "up",
+        "better": true
+      },
       "years": -0.5,
       "yearsText": "−0.5",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": true,
       "whatItIs": "How much your sleep start time varies across nights.",
       "whatLowersIt": "Try going to bed around the same time each night.",
@@ -135,8 +197,12 @@
       "value": "8",
       "unit": "µmol/L",
       "target": null,
+      "change": null,
       "years": 0.4,
       "yearsText": "+0.4",
+      "list": "needsWork",
+      "gain": 0.5,
+      "bar": null,
       "featured": true,
       "whatItIs": "This is a substance formed as the body processes an amino acid.",
       "rank": null,
@@ -153,8 +219,35 @@
       "value": "32",
       "unit": "%",
       "target": null,
+      "change": null,
       "years": -0.4,
       "yearsText": "−0.4",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5,
+            "tone": "off"
+          },
+          {
+            "to": 0.8009999312547262,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.8695652173913043,
+        "labels": [
+          {
+            "at": 0.8009999312547262,
+            "text": "30.4%"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This is the share of white blood cells called lymphocytes.",
       "rank": null,
@@ -171,8 +264,12 @@
       "value": "79",
       "unit": "mg/dL",
       "target": null,
+      "change": null,
       "years": -0.3,
       "yearsText": "−0.3",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "ApoB counts particles that carry cholesterol and can form plaque inside arteries.",
       "rank": null,
@@ -189,8 +286,12 @@
       "value": "81.5",
       "unit": "out of 100",
       "target": null,
+      "change": null,
       "years": -0.2,
       "yearsText": "−0.2",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Seven-day portions reflecting several components of diet quality.",
       "rank": null,
@@ -206,8 +307,12 @@
       "value": "13.6",
       "unit": "g per 1,000 logged calories",
       "target": null,
+      "change": null,
       "years": -0.2,
       "yearsText": "−0.2",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Fibre per thousand calories in the meals you logged.",
       "rank": null,
@@ -225,8 +330,47 @@
       "target": {
         "text": "Aim for 7h to 9h a night"
       },
+      "change": null,
       "years": 0.2,
       "yearsText": "+0.2",
+      "list": "needsWork",
+      "gain": 0.4,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.25,
+            "tone": "off"
+          },
+          {
+            "to": 0.375,
+            "tone": "near"
+          },
+          {
+            "to": 0.625,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.75,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.3270833333333333,
+        "labels": [
+          {
+            "at": 0.375,
+            "text": "7h"
+          },
+          {
+            "at": 0.625,
+            "text": "9h"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "This is the time spent asleep.",
       "whatLowersIt": "Set aside enough time for sleep at a regular bedtime.",
@@ -243,8 +387,35 @@
       "value": "15.2",
       "unit": "g/dL",
       "target": null,
+      "change": null,
       "years": -0.1,
       "yearsText": "−0.1",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5,
+            "tone": "off"
+          },
+          {
+            "to": 0.9569199367543483,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 1,
+        "labels": [
+          {
+            "at": 0.9569199367543483,
+            "text": "13.8"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This protein inside red blood cells carries oxygen.",
       "rank": null,
@@ -261,8 +432,35 @@
       "value": "12.5",
       "unit": "%",
       "target": null,
+      "change": null,
       "years": -0.1,
       "yearsText": "−0.1",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.15384615384615385,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.14615384615384605,
+        "labels": [
+          {
+            "at": 0.15384615384615385,
+            "text": "12.5%"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This measures how much red blood cells vary in size.",
       "rank": null,
@@ -279,8 +477,35 @@
       "value": "5.8",
       "unit": "thousand/µL",
       "target": null,
+      "change": null,
       "years": -0.1,
       "yearsText": "−0.1",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.28538670883043454,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.18,
+        "labels": [
+          {
+            "at": 0.28538670883043454,
+            "text": "6.9"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This counts the white blood cells that help fight infection.",
       "rank": null,
@@ -297,8 +522,39 @@
       "value": "4",
       "unit": "g a day",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.38461538461538464,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.6923076923076923,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.06153846153846154,
+        "labels": [
+          {
+            "at": 0,
+            "text": "0"
+          },
+          {
+            "at": 0.38461538461538464,
+            "text": "25"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This estimates the average alcohol in usual daily drinks.",
       "rank": null,
@@ -314,8 +570,35 @@
       "value": "66",
       "unit": "U/L",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.16694807787520166,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.15555555555555556,
+        "labels": [
+          {
+            "at": 0.16694807787520166,
+            "text": "67.5"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This enzyme comes mainly from the liver and bones.",
       "rank": null,
@@ -332,8 +615,12 @@
       "value": "480",
       "unit": "pg/mL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Vitamin B12 measured in blood.",
       "rank": null,
@@ -349,8 +636,35 @@
       "value": "5.2",
       "unit": "%",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.2833333333333334,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.4166666666666667,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.20000000000000004,
+        "labels": [
+          {
+            "at": 0.2833333333333334,
+            "text": "5.7%"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This shows the share of hemoglobin carrying sugar over recent months.",
       "rank": null,
@@ -367,8 +681,12 @@
       "value": "0.9",
       "unit": "mg/dL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Creatinine is a waste product that kidneys filter from blood.",
       "rank": null,
@@ -385,8 +703,12 @@
       "value": "110",
       "unit": "mL/min/1.73 m²",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "An estimate of how quickly the kidneys filter blood.",
       "rank": null,
@@ -405,8 +727,43 @@
       "target": {
         "text": "Aim under 100 mg/dL"
       },
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.13333333333333333,
+            "tone": "near"
+          },
+          {
+            "to": 0.3333333333333333,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5066666666666667,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.26,
+        "labels": [
+          {
+            "at": 0.13333333333333333,
+            "text": "70"
+          },
+          {
+            "at": 0.3333333333333333,
+            "text": "100"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "Blood glucose after a fast.",
       "rank": null,
@@ -422,8 +779,12 @@
       "value": "95",
       "unit": "ng/mL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This protein stores iron and can rise during illness.",
       "rank": null,
@@ -440,8 +801,12 @@
       "value": "58",
       "unit": "ms",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Overnight beat-to-beat variability on one device.",
       "rank": null,
@@ -457,8 +822,12 @@
       "value": "0.6",
       "unit": "mg/L",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This protein rises with inflammation, including during short illnesses.",
       "rank": null,
@@ -475,8 +844,12 @@
       "value": "1.1",
       "unit": "index",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Fasting insulin and glucose from the same draw estimate insulin resistance.",
       "rank": null,
@@ -492,8 +865,12 @@
       "value": "95",
       "unit": "µg/dL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Iron circulating in the blood.",
       "rank": null,
@@ -510,8 +887,12 @@
       "value": "88",
       "unit": "fL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This measures the average size of a red blood cell.",
       "rank": null,
@@ -528,8 +909,12 @@
       "value": "1",
       "unit": "standard drinks",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Most standard drinks reported in one sitting during your food week.",
       "rank": null,
@@ -545,8 +930,35 @@
       "value": "61",
       "unit": "bpm",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "needsWork",
+      "gain": 0.1,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.09090909090909091,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.10909090909090909,
+        "labels": [
+          {
+            "at": 0.09090909090909091,
+            "text": "60"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This is the heart rate recorded while resting.",
       "rank": null,
@@ -594,7 +1006,7 @@
   "lifestyle": {
     "years": 0,
     "answered": 0,
-    "total": 33,
+    "total": 38,
     "toUpdate": 0
   }
 }

@@ -21,6 +21,7 @@ import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
 import { score } from "../src/lib/health-you/engine";
 import { combineAgeEffect, type AcceptedAnswer } from "../src/lib/health-you/checkins";
+import { habitTask } from "../src/lib/health-you/game-habits";
 import { dailyQuestions } from "../src/lib/health-you/questions";
 import { youLabel } from "../src/lib/health-you/labels";
 import { model, offset, YEAR } from "../src/lib/health-you/engine/model";
@@ -89,6 +90,31 @@ function replica(): BrowserVaultReplica {
     sourceHealthRows: [],
     timelineRows: [],
     weeklySampleSummaries: [],
+  };
+}
+function rdwDraw(date: string): BrowserVaultReplica["labResultRows"][number] {
+  return {
+    rowSchema: "murph.browser-vault.lab-result-row.v1",
+    id: "prior-draw",
+    date,
+    observedAt: date + "T12:00:00Z",
+    metricKey: "red-cell-distribution-width",
+    biomarkerKey: null,
+    analyte: "RDW",
+    sourceLabel: null,
+    labName: null,
+    textValue: null,
+    comparator: null,
+    drawId: "prior",
+    fastingStatus: "unknown",
+    parentResultStatus: "unknown",
+    specimenKind: null,
+    referenceRange: null,
+    flag: "normal",
+    unit: "%",
+    value: 14,
+    normalizedValue: 14,
+    normalizedUnit: "percent",
   };
 }
 function addPulse(r: BrowserVaultReplica) {
@@ -164,7 +190,42 @@ function read(r: BrowserVaultReplica, at = clock) {
     new Date("2030-01-01T00:00:00Z"),
   );
 }
+describe("game lifting titles", () => {
+  it.each([
+    "strength training", "lift weights", "weight training", "resistance training", "lift", "weights",
+    "lifting weights", "weight lifting", "weightlifting", "resistance workout", "strength workout",
+    "  Lifting   Weights! ", "Resistance Training.",
+  ])("recognizes the whole title %s", title => {
+    expect(habitTask(title)).toEqual({ type: "strength_training" });
+  });
+
+  it.each([
+    "gym", "go to the gym", "workout", "training", "push day", "pull day", "leg day", "push day with weights",
+    "stretching", "skip weights", "gym or walk", "don't lift", "weights or cycling", "weights!!",
+  ])("leaves %s unclassified", title => expect(habitTask(title)).toBeNull());
+
+  it("keeps a push-ups game in its own category", () => expect(habitTask("push-ups")).toEqual({ type: "pushups" }));
+});
+
 describe("dated private replica projections", () => {
+  it("uses dated strength summaries for legacy replicas and the qualified list for fresh replicas", () => {
+    const r = replica();
+    const dates = Array.from({ length: 9 }, (_, i) => offset(today, -4 * i));
+    r.detailedWorkouts = dates.map(date => ({ date, minutes: 36, type: "strength_training",
+      zones: { provider: "whoop", first: 0, minutes: [36], reportedAt: clock.toISOString() } }));
+    const earlier = offset(today, -1);
+    const row = score(read(r).evidence, earlier)?.rows.lifting;
+    expect(row?.unit).toBe("days/week");
+
+    r.strengthSessions = dates.map(date => ({ date, minutes: 36, id: date, provider: "garmin" }));
+    r.strengthSessions.push({ date: dates[1], minutes: 20, id: "second-lift", provider: "manual" });
+    const input = read(r);
+    expect(input.evidence.workouts).toHaveLength(dates.length + 1);
+    expect(score(input.evidence, earlier)?.rows.lifting).toEqual(row);
+    r.strengthSessions = [];
+    expect(score(read(r).evidence, earlier)?.rows.lifting).toBeUndefined();
+  });
+
   it("uses the vault date, year precision, qualified sleep and the evidence horizon", () => {
     const input = read(addPulse(replica())),
       views = buildViews(input);
@@ -583,31 +644,7 @@ describe("dated private replica projections", () => {
       const r = replica();
       r.generatedAt = at.toISOString();
       const persistent = offset(today, -130);
-      r.labResultRows = [
-        {
-          rowSchema: "murph.browser-vault.lab-result-row.v1",
-          id: "prior-draw",
-          date: persistent,
-          observedAt: persistent + "T12:00:00Z",
-          metricKey: "red-cell-distribution-width",
-          biomarkerKey: null,
-          analyte: "RDW",
-          sourceLabel: null,
-          labName: null,
-          textValue: null,
-          comparator: null,
-          drawId: "prior",
-          fastingStatus: "unknown",
-          parentResultStatus: "unknown",
-          specimenKind: null,
-          referenceRange: null,
-          flag: "normal",
-          unit: "%",
-          value: 14,
-          normalizedValue: 14,
-          normalizedUnit: "percent",
-        },
-      ];
+      r.labResultRows = [rdwDraw(persistent)];
       r.metricRows = [];
       r.activitySessions = Array.from({ length: 63 }, (_, i) => ({
         type: "run",
@@ -663,6 +700,24 @@ describe("dated private replica projections", () => {
 });
 
 describe("canonical check-in and sleep timing projections", () => {
+  it("dates lifting answers and applies a replacement only on its receipt day", () => {
+    const r = replica();
+    const earlier = offset(today, -8);
+    putAnswer(r, "lifting_frequency", "Once or twice a week", earlier);
+    putAnswer(r, "lifting_frequency", "Never", offset(today, -2));
+    r.entities.at(-1)!.occurredAt = today + "T14:00:00Z";
+    const input = read(r);
+    expect(input.evidence.checkins).toContainEqual(expect.objectContaining({
+      topic: "lifting_frequency", date: earlier, superseded_on: today, answer: "1–2/week",
+    }));
+    expect(input.evidence.checkins).toContainEqual(expect.objectContaining({
+      topic: "lifting_frequency", date: offset(today, -2), reported_at: today, received_at: today,
+      revision: Date.parse(today + "T14:00:00Z"), answer: "never",
+    }));
+    expect(score(input.evidence, offset(today, -1))?.rows.lifting?.lifting_category).toBe("1–2/week");
+    expect(score(input.evidence, today)?.rows.lifting?.years).toBe(0);
+  });
+
   it("reads the versioned response inside a checked assessment and suppresses an answered WHOOP prompt", () => {
     const r = replica();
     r.metricRows = r.metricRows.map((row) => ({ ...row, sourceLabel: "WHOOP" }));
@@ -1453,4 +1508,61 @@ describe("private age views", () => {
     ]);
     expect(JSON.stringify(result)).not.toContain("research_risk");
   });
+});
+
+it("reconstructs lifting from the current workout type and duration on its original day", async () => {
+  const vaultRoot = await mkdtemp(join(tmpdir(), "dated-strength-"));
+  try {
+    await initializeVault({ vaultRoot, timezone: "America/New_York" });
+    const dates = Array.from({ length: 11 }, (_, i) => offset(today, -4 - 3 * i));
+    const publish = async (sport: string, minutes: number, updatedAt: string) => {
+      await importDeviceProviderSnapshot({
+        provider: "whoop", vaultRoot, snapshot: {
+          importedAt: updatedAt,
+          workouts: dates.map(date => ({ id: "dated-" + date, sport_name: sport,
+            start: date + "T14:00:00Z", end: date + `T14:${minutes}:00Z`, updated_at: updatedAt })),
+        },
+      }, { corePort });
+      return createBrowserVaultReplica({
+        ...await readBrowserVaultReplicaSource(vaultRoot), sourceBundleHash: "c".repeat(64),
+        generatedAt: clock.toISOString(), demographics: replica().demographics,
+      });
+    };
+    const earlier = offset(today, -2);
+    const first = await publish("strength", 32, today + "T09:00:00Z");
+    const lifting = score(read(first).evidence, earlier)?.rows.lifting;
+    expect(lifting?.unit).toBe("days/week");
+    const corrected = await publish("strength", 35, today + "T12:00:00Z");
+    expect(corrected.strengthSessions?.map(r => r.minutes)).toEqual(dates.map(() => 35));
+    expect(score(read(corrected).evidence, earlier)?.rows.lifting).toEqual(lifting);
+    const reclassified = await publish("running", 35, today + "T15:00:00Z");
+    expect(reclassified.strengthSessions).toEqual([]);
+    expect(score(read(reclassified).evidence, earlier)?.rows.lifting).toBeUndefined();
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+it("credits a reported lifting frequency regardless of condition titles", () => {
+  const r = replica();
+  putAnswer(r, "lifting_frequency", "Once or twice a week", offset(today, -6));
+  const answer = r.entities[0];
+  const expected = score(read(r).evidence, today)?.rows.lifting;
+  expect(expected).toBeDefined();
+  for (const title of ["Exercise restriction", "PEM"]) {
+    for (const assertedOn of [undefined, offset(today, -10)]) {
+      r.entities = [answer, { ...answer, family: "condition", kind: "condition", id: "fixture-condition",
+        status: "active", title, attributes: { assertedOn, verificationStatus: "confirmed" } }];
+      expect(score(read(r).evidence, today)?.rows.lifting).toEqual(expected);
+    }
+  }
+});
+
+it("retains lab history for a long-tenured member with one strength session 90 days back", () => {
+  const r = replica();
+  r.strengthSessions = [{ date: offset(today,-90), provider: "manual", minutes: 34 }];
+  r.labResultRows = [rdwDraw(offset(today, -175))];
+  const input = read(r);
+  expect(input.ageHistoryFrom).toBe(offset(today,-156));
+  expect(buildViews(input).age?.history.some(p => p.date < offset(today,-90))).toBe(true);
 });
