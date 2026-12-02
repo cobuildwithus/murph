@@ -4,7 +4,7 @@ import { workoutZones } from "./workout-zones";
 import { chooseLifting, liftingFactor } from "./lifting";
 import { exclusiveStudyReason, reportedLifting, studyFactors } from "./instruments";
 import { centerPanel, comparisonValue, isolatedRdw } from "./panel";
-import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure, restrictions } from "./observations";
+import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure, restrictions, type WearReadings } from "./observations";
 import { foodFactors } from "./food";
 import { capFamily, clinicalMarkers } from "./clinical-markers";
 import { workoutFactors, verifiedHabits } from "./workouts";
@@ -48,6 +48,15 @@ export function ageAt(data: MemberEvidence, date: string, anchor: string) {
   const age = n === null ? NaN : n + distance(date, day(p.age_as_of) || anchor) / YEAR;
   return { age, whole: Math.floor(age + 1e-8) };
 }
+/**
+ * What one member's scoring date reads from their history. The one-factor comparisons on that date share
+ * it, so each scores its changed factor without reading the history again. Never kept across reads.
+ */
+export interface DateReadings {
+  wear?: WearReadings;
+  disclosure?: { date: string; isolated: boolean };
+}
+
 function firstDisclosureWasIsolated(
   result: Rows,
   data: MemberEvidence,
@@ -55,13 +64,16 @@ function firstDisclosureWasIsolated(
   at: string,
   age: number,
   sex: Sex,
+  kept?: DateReadings,
 ) {
   const disclosure = result.rdw && rdwDisclosure(data, at);
-  return Boolean(
-    disclosure &&
-      disclosure >= "2015-01-01" &&
-      isolatedRdw(disclosure === at ? result : snapshot(intake, disclosure, age, sex, false, {}, true)),
-  );
+  if (!disclosure || disclosure < "2015-01-01") return false;
+  if (disclosure === at) return Boolean(isolatedRdw(result));
+  // The earlier date's own snapshot is the same for every comparison.
+  if (kept?.disclosure?.date === disclosure) return kept.disclosure.isolated;
+  const isolated = Boolean(isolatedRdw(snapshot(intake, disclosure, age, sex, false, {}, true)));
+  if (kept) kept.disclosure = { date: disclosure, isolated };
+  return isolated;
 }
 
 function centerStandaloneWaist(result: Rows, year: number, age: number, sex: Sex) {
@@ -119,13 +131,14 @@ export function snapshot(
   reasons: Record<string, string> = {},
   inventory = false,
   swap?: FactorSwap,
+  kept?: DateReadings,
 ) {
   const intake = data;
   data = withDatedConditions(intake, at);
   const { result, ci, labs } = clinical(data, at, age, sex, legacy, swap);
   if (["night", "rotating"].includes(String(pick(ci, "work_schedule"))))
     data = { ...data, profile: { ...data.profile, shift_worker: true } };
-  const wear = habits(data, at, age, sex, legacy, swap);
+  const wear = habits(data, at, age, sex, legacy, swap, kept);
   if (wear.steps || wear.hip_minutes || wear.activity) delete result.activity;
   Object.assign(result, wear);
   const mult = model.policy.years_per_published_log_unit * shrink(age) * model.strength;
@@ -191,7 +204,7 @@ export function snapshot(
     if (inventory) return result;
     Object.assign(result, tapeFactors(data, at, age, sex, result, mult, swap));
     blend(result, age, sex);
-    const solo = firstDisclosureWasIsolated(result, data, intake, at, age, sex);
+    const solo = firstDisclosureWasIsolated(result, data, intake, at, age, sex, kept);
     centerPanel(result, age, sex, year, solo);
   }
   return result;
@@ -314,14 +327,23 @@ function countedKeys(rows: Rows) {
     (rows[k].quality && (coef[k] ?? 1) && (lookup(model.clinical_fit.coefficients, k) ?? 1)));
 }
 
-/** Only the headline snapshot is needed for a one-factor comparison. */
-export function targetHeadline(data: MemberEvidence, at: string, age: number, sex: Sex, swap?: FactorSwap) {
+/** Only the headline snapshot is needed for a one-factor comparison. `kept` is one member's readings for `at`. */
+export function targetHeadline(
+  data: MemberEvidence,
+  at: string,
+  age: number,
+  sex: Sex,
+  swap?: FactorSwap,
+  kept?: DateReadings,
+) {
   const reasons: Record<string, string> = {};
-  const rows = snapshot(data, at, age, sex, false, reasons, false, swap);
+  const rows = snapshot(data, at, age, sex, false, reasons, false, swap, kept);
   // A valid target answer can hand ownership to a joint comparison.
   if (swap?.key === "smoking") {
     if (rows.smoking?.quit !== at) return null;
-  } else if (swap && rows[swap.key]?.value !== swap.value && reasons[swap.key] !== exclusiveStudyReason) return null;
+  } else if (swap && rows[swap.key]?.value !== swap.value
+    // A joint answer that loses its row was compared against a household the member does not have.
+    && (reasons[swap.key] !== exclusiveStudyReason || Object.hasOwn(model.evidence.derivations, swap.key))) return null;
   const { tenths, outside } = headline(rows, age);
   return { rows, keys: countedKeys(rows), tenths, outside };
 }

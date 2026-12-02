@@ -25,6 +25,7 @@ import {
   unique,
   YEAR,
   swappedNumber,
+  type Contribution,
   type FactorSwap,
   type MemberEvidence,
   type Observation,
@@ -32,7 +33,7 @@ import {
   type Sex,
 } from "./model";
 
-import { releasedGroups, chooseSource, clamp, factor, onset, replay, visibleRevisions } from "./daily";
+import { releasedGroups, chooseSource, clamp, factor, onset, replay, visibleRevisions, type StreamDates } from "./daily";
 import { pressurePairs } from "./feeds";
 
 export function restrictions(p: Observation) {
@@ -276,20 +277,65 @@ function wearableFactor(key: Stream, value: number, source: string, age: number,
     legacy,
   );
 }
-export function habits(data: MemberEvidence, at: string, age: number, sex: Sex, legacy = false, swap?: FactorSwap) {
-  const result: Rows = {};
+/** One scoring date's wearable history and the rows it replays to. */
+export interface WearReadings {
+  scope: string;
+  feeds: unknown[];
+  minutes: WearBySource;
+  streams: [Stream, StreamDates][];
+  rows: Map<string, Contribution | null>;
+}
+function wearReadings(
+  data: MemberEvidence,
+  at: string,
+  age: number,
+  sex: Sex,
+  legacy: boolean,
+  kept?: { wear?: WearReadings },
+): WearReadings {
+  const scope = JSON.stringify([at, age, sex, legacy, data.profile]);
+  const feeds = Object.values(data).filter(Array.isArray);
+  const wear = kept?.wear;
+  if (wear && wear.scope === scope && wear.feeds.length === feeds.length && wear.feeds.every((feed, i) => feed === feeds[i]))
+    return wear;
   const minutes: WearBySource = new Map();
-  for (const [key, dates] of observedStreams(data, at, legacy, minutes)) {
-    const r = replay(
-      key,
-      dates,
-      at,
-      (v, src) => wearableFactor(key, swappedNumber(swap, key === "step_proxy" ? "steps" : key, v), src, age, sex, legacy),
-      data.profile.preferred_source,
-      !legacy,
-      key === "steps" ? minutes : undefined,
-    );
-    if (r) result[key] = r;
+  const read = { scope, feeds, minutes, streams: [...observedStreams(data, at, legacy, minutes)], rows: new Map() };
+  if (kept) kept.wear = read;
+  return read;
+}
+/**
+ * A one-factor comparison changes at most one stream. With `kept`, the other streams reuse the rows this
+ * date already replayed, so the comparison does not walk the wearable history again.
+ */
+export function habits(
+  data: MemberEvidence,
+  at: string,
+  age: number,
+  sex: Sex,
+  legacy = false,
+  swap?: FactorSwap,
+  kept?: { wear?: WearReadings },
+) {
+  const result: Rows = {};
+  const read = wearReadings(data, at, age, sex, legacy, kept);
+  for (const [key, dates] of read.streams) {
+    const scored = key === "step_proxy" ? "steps" : key;
+    const compared = swap?.key === scored;
+    let r = compared ? undefined : read.rows.get(key);
+    if (r === undefined) {
+      r = replay(
+        key,
+        dates,
+        at,
+        (v, src) => wearableFactor(key, swappedNumber(swap, scored, v), src, age, sex, legacy),
+        data.profile.preferred_source,
+        !legacy,
+        key === "steps" ? read.minutes : undefined,
+      );
+      if (!compared) read.rows.set(key, r);
+    }
+    // Later steps cap and center rows in place.
+    if (r) result[key] = { ...r };
   }
   if (result.step_proxy) {
     result.steps ??= result.step_proxy;

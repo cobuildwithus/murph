@@ -141,11 +141,21 @@ export function day(v: unknown): string {
   // Every month contains the first 28 days. Check longer dates for rollover.
   return monthDay <= 28 || new Date(s).getUTCDate() === monthDay ? s : "";
 }
+// Scoring compares the same few hundred dates many thousands of times.
+const parsedDates = new Map<string, number>();
+function epoch(date: string) {
+  let ms = parsedDates.get(date);
+  if (ms === undefined) {
+    if (parsedDates.size >= 20_000) parsedDates.clear();
+    parsedDates.set(date, (ms = Date.parse(date)));
+  }
+  return ms;
+}
 export function distance(to: string, from: string) {
-  return (Date.parse(to) - Date.parse(from)) / 86400000;
+  return (epoch(to) - epoch(from)) / 86400000;
 }
 export function offset(date: string, days: number) {
-  return new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
+  return new Date(epoch(date) + days * 86400000).toISOString().slice(0, 10);
 }
 /** Fraction of the current birthday-to-birthday year, measured in UTC calendar days. */
 export function calendarAge(birth: string, at: string) {

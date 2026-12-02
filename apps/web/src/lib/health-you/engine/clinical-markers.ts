@@ -128,7 +128,7 @@ function latestLabValues(data: MemberEvidence, at: string) {
   }
   return { values, draws };
 }
-function bodyRatios(data: MemberEvidence, at: string) {
+function bodyRatios(data: MemberEvidence, at: string, swap?: FactorSwap) {
   const values: Record<string, number> = {};
   const body = dated(data, "body", at, 730);
   const conditions = restrictions(data.profile);
@@ -143,7 +143,7 @@ function bodyRatios(data: MemberEvidence, at: string) {
     }
     const waist = measure("waist_cm", 40, 200, 0, 180),
       height = measure("height_cm", 100, 230, 0, 730) ?? number(data.profile.height_cm);
-    if (waist && between(height, 100, 230)) values.whtr = waist / height;
+    if (waist && between(height, 100, 230)) values.whtr = swappedNumber(swap, "waist", waist) / height;
     const past = measure("weight_kg", 30, 300, 300, 420),
       now = measure("weight_kg", 30, 300, 0, 30);
     const intent = pick(
@@ -158,9 +158,19 @@ function bodyRatios(data: MemberEvidence, at: string) {
   }
   return values;
 }
-function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null) {
+/** A value Murph works out from another reading, and the row that reading has. */
+export const derivedFrom: Record<string, string> = { egfr: "creatinine", homa_ir: "fasting_glucose", whtr: "waist" };
+
+/**
+ * A comparison changes the member's own reading, so whatever is worked out from it follows. A worked-out
+ * value is compared directly only to place its own row.
+ */
+function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null, swap?: FactorSwap) {
   const { values, draws } = latestLabValues(data, at);
   if (nonHdl != null) values.non_hdl = nonHdl;
+  const key = swap?.key === "lpa_molar" ? "lpa" : swap?.key === "fasting_glucose" ? "glucose" : swap?.key;
+  const reading = swap && key && !(key in derivedFrom) && Object.hasOwn(values, key);
+  if (reading) values[key] = swappedNumber(swap, swap.key, values[key]);
   if (values.glucose !== undefined) {
     values.fasting_glucose = values.glucose;
     if (
@@ -179,7 +189,9 @@ function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl
       if (cystatin === undefined) egfrCreatinineYear = Number(draws.creatinine.date.slice(0, 4));
     }
   }
-  return { values: { ...values, ...bodyRatios(data, at) }, egfrCreatinineYear };
+  const all = { ...values, ...bodyRatios(data, at, swap) };
+  if (swap && !reading && Object.hasOwn(all, swap.key)) all[swap.key] = swappedNumber(swap, swap.key, all[swap.key]);
+  return { values: all, egfrCreatinineYear };
 }
 function leanChange(data: MemberEvidence, at: string) {
   if (restrictions(data.profile).body) return null;
@@ -223,11 +235,7 @@ export function clinicalMarkers(
   legacy = false,
   swap?: FactorSwap,
 ) {
-  const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl);
-  if (swap) {
-    const key = swap.key === "lpa_molar" ? "lpa" : swap.key;
-    if (Object.hasOwn(vals, key)) vals[key] = swappedNumber(swap, swap.key, vals[key]);
-  }
+  const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl, swap);
   const trend = leanChange(data, at);
   if (trend !== null)
     core.lean_change = factor(

@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { youViewSchema, type Factor } from "./contract";
+import { derivedFrom } from "./engine/clinical-markers";
 import { adapt } from "./engine/feeds";
 import { ageAt, snapshot, targetHeadline } from "./engine";
-import { factorList, factorScale } from "./factor-targets";
+import { barAgrees, factorList, factorScale } from "./factor-targets";
 import { youLabel } from "./labels";
 import { lookup, model, offset, sumYears, type Contribution, type MemberEvidence, type Observation } from "./engine/model";
 import { buildCurrentViews, buildViews, publicFactorKey } from "./views";
@@ -79,7 +80,7 @@ it("keeps zero bonus doses healthy, including the running target from the resear
   const scale = factorScale("running", zero, 54, "1", String)!;
   const position = scale.read(zero)!;
   expect(position.nearest).toBe(0);
-  expect(factorList(position, null, 0)).toBe("healthy");
+  expect(factorList(position, false, 0)).toBe("healthy");
   expect(scale.bar?.zones).toEqual([{ to: 1, tone: "healthy" }]);
 });
 
@@ -221,7 +222,9 @@ it("uses the same earlier reading for position and direction, including two heal
   expect(closer.change).toEqual({ from: "36", direction: "down", better: true });
   expect(closer.bar!.from).toBeCloseTo((36 - 15) / 25);
   expect(change(28, 36).change?.better).toBe(false);
-  expect(change(17, 28).change?.better).toBe(false);
+  expect(change(19, 28).change?.better).toBe(false);
+  // As far under the range as it is now over it.
+  expect(change(17, 28).change?.better).toBeNull();
   expect(change(20, 24).change?.better).toBeNull();
   const clipped = change(44, 50);
   expect(clipped.bar).toMatchObject({ from: 1, you: 1 });
@@ -262,6 +265,84 @@ it("imports a target for every public model factor", () => {
     .toEqual(["display_limit", "panel_reference"]);
 });
 
+it("leaves a joint answer unpriced when no healthy choice keeps the member's household", () => {
+  function read(answer: string) {
+    const { source, protocol, unit } = model.evidence.factors.visits_household;
+    return buildCurrentViews(input({ profile: { age: 61, sex: "male" }, checkins: [{ date, smoking: "never" }],
+      extensions: [{ key: "visits_household", value: answer, date, source, protocol, unit }] })).you;
+  }
+  const visits = (answer: string) => read(answer).factors.find(r => r.key === "visits_household")!;
+  expect(visits("monthly_alone")).toMatchObject({ list: "needsWork", gain: null });
+  const now = read("quarterly_shared"), target = read("weekly_shared");
+  expect(visits("quarterly_shared").gain).toBe(0.3);
+  expect(now.age!.value - 0.3).toBeCloseTo(target.age!.value, 10);
+  expect(visits("weekly_shared")).toMatchObject({ list: "healthy", gain: null });
+});
+
+it("prices a creatinine result with the filtration worked out from it and shows those years once", () => {
+  const read = (creatinine: number) => buildCurrentViews(input({ profile: { ...profile, age: 56 },
+    checkins: [{ date, smoking: "never" }], labs: [{ date, marker: "creatinine", value: creatinine, unit: "mg/dL" }] })).you;
+  const now = read(1.5);
+  const row = (key: string) => now.factors.find(f => f.key === key)!;
+  const result = { value: 1.5, unit: "mg/dL" } as Contribution;
+  const reference = factorScale("creatinine", result, 56, "2", String)!.read(result)!.nearest as number;
+  // The comparison matches a member whose only result is the reference value.
+  const evidence = { profile: { ...profile, age: 56 }, checkins: [{ date, smoking: "never" }],
+    labs: [{ date, marker: "creatinine", value: 1.5, unit: "mg/dL" }] };
+  const compared = targetHeadline(evidence, date, 56, "2", { key: "creatinine", value: reference, unit: "mg/dL" })!;
+  expect(compared.tenths).toBe(Math.round(read(reference).age!.value * 10));
+  expect(compared.tenths).toBeLessThan(Math.round(now.age!.value * 10) - 30);
+  // Reaching the filtration target takes more off than reaching the creatinine reference, so it carries the number.
+  expect(row("creatinine")).toMatchObject({ list: "needsWork", gain: null });
+  expect(row("egfr").list).toBe("needsWork");
+  expect(row("egfr").gain).toBeGreaterThanOrEqual((Math.round(now.age!.value * 10) - compared.tenths) / 10);
+  expect(now.factors.filter(f => f.gain !== null).map(f => f.key)).toEqual(["egfr"]);
+});
+
+it("calls a lab moving out of its healthy side worse and a move inside it neither", () => {
+  const earlier = "2031-10-13";
+  function change(before: number, now: number) {
+    return buildViews(input({ profile, joined: earlier, checkins: [{ date, smoking: "never" }],
+      labs: [{ date: earlier, marker: "albumin", value: before, unit: "g/dL" }, { date, marker: "albumin", value: now, unit: "g/dL" }],
+    })).you.factors.find(f => f.key === "albumin")!;
+  }
+  expect(change(4.9, 3.9)).toMatchObject({ list: "needsWork", change: { direction: "down", better: false } });
+  expect(change(3.9, 4.9)).toMatchObject({ list: "healthy", change: { direction: "up", better: true } });
+  expect(change(4.5, 5.5).change?.better ?? null).toBeNull();
+});
+
+it("judges photo-credited step days on the scale that scores them", () => {
+  function steps(age: number, goal: number) {
+    const habits = Array.from({ length: 28 }, (_, i) => ({ date: offset(date, -i), type: "step_goal", goal_steps: goal,
+      done: true, verified_by: "photo" }));
+    const you = buildCurrentViews(input({ profile: { ...profile, age }, checkins: [{ date, smoking: "never" }], habits })).you;
+    return { age: you.age!.value, ...you.factors.find(f => f.key === "steps")! };
+  }
+  const plateau = steps(59, 10_000), above = steps(59, 11_000);
+  expect(plateau.age).toBe(above.age);
+  expect(plateau).toMatchObject({ list: "healthy", gain: null });
+  expect(plateau.bar!.labels.map(l => l.text)).toEqual(["10,000"]);
+  expect(steps(59, 7_000)).toMatchObject({ list: "needsWork", gain: 0.3 });
+  const edge = steps(60, 8_000);
+  expect(edge).toMatchObject({ list: "healthy", gain: null });
+  expect(edge.bar!.labels.map(l => l.text)).toEqual(["8,000"]);
+});
+
+it("puts a reading on the better side of its reference in Healthy and draws a bar only when the dot agrees", () => {
+  const read = (rdw: number, state: "ready" | "building" = "ready") => buildCurrentViews(input({ profile,
+    checkins: state === "ready" ? [{ date, smoking: "never" }] : [],
+    labs: [{ date, marker: "rdw", value: rdw, unit: "%" }] })).you;
+  const low = read(11.8).factors.find(f => f.key === "rdw")!;
+  expect(low).toMatchObject({ list: "healthy", gain: null });
+  expect(barAgrees(low.bar!, low.bar!.you, "healthy")).toBe(true);
+  const high = read(15.5).factors.find(f => f.key === "rdw")!;
+  expect(high.list).toBe("needsWork");
+  expect(high.gain).toBeGreaterThan(0);
+  const zones = [{ to: 0.4, tone: "healthy" as const }, { to: 1, tone: "off" as const }];
+  expect([barAgrees({ zones }, 0.4, "healthy"), barAgrees({ zones }, 0.4, "needsWork"), barAgrees({ zones }, 0.41, "healthy")])
+    .toEqual([true, true, false]);
+});
+
 interface ReferenceHistory {
   case: string;
   member: Observation;
@@ -271,6 +352,36 @@ interface ReferenceHistory {
 }
 const histories: ReferenceHistory[] = JSON.parse(readFileSync(
   new URL("../../../test/fixtures/health-you/reference.json", import.meta.url), "utf8"));
+
+it("reads a member's device history once however many rows are compared on a date", () => {
+  const sample = histories.find(h => h.case === "watch_panel-11")!;
+  const evidence = adapt(sample.member, sample.history);
+  let reads = 0;
+  for (const name of ["daily", "sleep_sessions"] as const) {
+    evidence[name] = new Proxy(evidence[name]!, { get(rows, key, self) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(rows, key, self);
+    } });
+  }
+  const { age } = ageAt(evidence, sample.as_of, sample.as_of);
+  const sex = ["m", "male"].includes(String(evidence.profile.sex).toLowerCase()) ? "1" : "2";
+  const kept = {};
+  const current = targetHeadline(evidence, sample.as_of, age, sex, undefined, kept)!;
+  const first = reads;
+  expect(first).toBeGreaterThan(0);
+  // One blood result and two device readings, each moved to a value that scores differently.
+  const swaps = [["albumin", 3.4], ["steps", 2500], [Object.keys(current.rows).find(key => /^(rhr|pulse|resting)/.test(key))!, 88]]
+    .map(([key, value]) => ({ key: String(key), value: Number(value), unit: current.rows[key].unit }));
+  const shared = swaps.map(swap => targetHeadline(evidence, sample.as_of, age, sex, swap, kept)!);
+  expect(reads).toBe(first);
+  const alone = swaps.map(swap => targetHeadline(evidence, sample.as_of, age, sex, swap)!);
+  expect(reads).toBe(first * 4);
+  shared.forEach((target, i) => {
+    expect(target.rows[swaps[i].key].value, swaps[i].key).toBe(swaps[i].value);
+    expect(target.tenths, swaps[i].key).toBe(alone[i].tenths);
+    expect(target.tenths, swaps[i].key).not.toBe(current.tenths);
+  });
+});
 
 it.each(histories)("classifies and re-scores the rows of $case", sample => {
   const evidence = adapt(sample.member, sample.history);
@@ -289,8 +400,10 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
     const target = lookup(model.targets, key)!;
     const scale = factorScale(key, measuredRow, age, sex, String);
     const position = scale?.read(measuredRow);
-    if (position?.inRange === null) expect(row.list).toBe(row.gain === null ? "healthy" : "needsWork");
-    if (position?.distance === 0) expect(row.list).toBe("healthy");
+    if (position?.distance === 0) expect(row.list, key).toBe("healthy");
+    else if (position?.inRange === null && view.state === "ready" && !Object.entries(derivedFrom).flat().includes(key))
+      expect(row.list, key).toBe(row.gain === null ? "healthy" : "needsWork");
+    if (row.bar) expect(barAgrees(row.bar, row.bar.you, row.list!), key).toBe(true);
     if ("choices" in target && target.role !== "history") {
       expect(row.bar?.stepped, key).toBe(true);
       expect(row.bar?.zones, key).toHaveLength(target.choices.length);
@@ -302,7 +415,7 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
       const point = position!;
       const reasons: Record<string, string> = {};
       const atTarget = snapshot(evidence, sample.as_of, age, sex, false, reasons, false,
-        { key, value: point.nearest, unit: measuredRow.unit });
+        { key, value: point.nearest!, unit: measuredRow.unit });
       if (key === "smoking") expect(atTarget.smoking.quit).toBe(sample.as_of);
       else if (atTarget[key]) expect(atTarget[key].value, key).toBe(point.nearest);
       else expect(reasons[key], key).toContain("share one comparison");

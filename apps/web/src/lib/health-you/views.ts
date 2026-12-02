@@ -1,4 +1,4 @@
-import { factorList, factorScale } from "./factor-targets";
+import { barAgrees, factorList, factorScale } from "./factor-targets";
 import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
@@ -8,7 +8,8 @@ import { dailyQuestions } from "./questions";
 import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
-import { MODEL_VERSION, pauseReason, score, targetHeadline } from "./engine";
+import { MODEL_VERSION, pauseReason, score, targetHeadline, type DateReadings } from "./engine";
+import { derivedFrom } from "./engine/clinical-markers";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
 
@@ -486,18 +487,19 @@ function earlierReading(k: string, weeks: (Score | null)[]) {
   }
 }
 
-function gainAtTarget(input: YouInputs, current: Score, key: string, value: Contribution["value"]) {
+function gainAtTarget(input: YouInputs, current: Score, key: string, value: Contribution["value"], kept: DateReadings) {
   const row = current.rows[key];
   // At the exact point, the comparison keeps the member's actual dated doses.
   const swap = row.value === value ? undefined : { key, value, unit: row.unit };
-  const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, swap);
+  const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, swap, kept);
   if (!target || target.outside || !target.keys.length || limitedEvidence(target.keys, target.rows)) return null;
   const tenths = Math.round(current.value * 10) - target.tenths;
   return tenths > 0 ? tenths / 10 : null;
 }
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
-function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: (Score | null)[], showAge: boolean) {
+function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: (Score | null)[], showAge: boolean,
+  kept: DateReadings) {
   const now = current.rows[k];
   const scale = factorScale(k, now, current.age, current.sex, value => {
     const shown = displayValue(k, { ...now, value, quit: undefined });
@@ -506,14 +508,17 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   });
   const saved = input.answers?.get(k);
   const point = scale?.read(now, displayValue(k, now, saved).value);
-  const gain = showAge && point && !point.inRange ? gainAtTarget(input, current, k, point.nearest) : null;
-  const list = factorList(point, gain, tenths);
-  const bar = scale?.bar && point ? { ...scale.bar, you: point.at } : null;
+  const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
+    ? gainAtTarget(input, current, k, point.nearest, kept) : null;
+  // With no age to compare, the row's own years stand in.
+  const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
+  const bar = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   const before = earlierReading(k, weeks);
   if (before) {
     const past = scale?.read(before);
-    const better = point && past && (point.distance > 0 || past.distance > 0) ? point.distance < past.distance : null;
+    // Closer to healthy is better. A move inside healthy is neither.
+    const better = point && past && point.distance !== past.distance ? point.distance < past.distance : null;
     fields.change = factorChange(k, now, before, better);
     if (fields.change && past && fields.bar) fields.bar.from = past.at;
   }
@@ -523,16 +528,25 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
 function viewFactors(input: YouInputs, current: Score | null, weeks: (Score | null)[], state: YouView["state"] | "lifestyle") {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
-  const factors = Object.entries(measured)
-    .filter(([k]) => {
-      if (adjustments.has(k)) return false;
-      const floor = k === "lifting" ? habitSpec("lifting_frequency")?.ages?.[0]
-        : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
-      return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);
-    })
+  // Every row's comparison is against the same member and date.
+  const kept: DateReadings = {};
+  const shown = Object.entries(measured).filter(([k]) => {
+    if (adjustments.has(k)) return false;
+    const floor = k === "lifting" ? habitSpec("lifting_frequency")?.ages?.[0]
+      : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
+    return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);
+  });
+  const listed = new Map(state === "lifestyle" ? [] : shown.map(([k, r]) =>
+    [k, listFields(k, input, current, r.contribution_tenths, weeks, state === "ready", kept)]));
+  // A reading's years include what its worked-out value adds, so the pair shows the larger number once.
+  for (const [k, reading] of Object.entries(derivedFrom)) {
+    const worked = listed.get(k), read = listed.get(reading);
+    if (worked?.gain != null && read?.gain != null) (worked.gain > read.gain ? read : worked).gain = null;
+  }
+  const factors = shown
     .map(([k, r]) => ({
       ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
-      ...(state !== "lifestyle" && listFields(k, input, current, r.contribution_tenths, weeks, state === "ready")),
+      ...listed.get(k),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
     }))
     .sort((a, b) => Math.abs(b.years) - Math.abs(a.years) || a.key.localeCompare(b.key));

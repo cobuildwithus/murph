@@ -16,15 +16,27 @@ interface Target {
   choices?: Choice[];
 }
 const targets: Record<string, Target> = model.targets;
-type Position = { at: number; distance: number; nearest: Scalar; inRange: boolean | null };
+/** `distance` is to the healthy zone, for trends. `nearest` is the healthy value one change of the member's reaches. */
+type Position = { at: number; distance: number; nearest: Scalar | null; inRange: boolean | null };
 export interface FactorScale {
   bar: Geometry | null;
   read: (row: Contribution, label?: string) => Position | null;
 }
 
-export function factorList(point: Position | null | undefined, gain: number | null, tenths: number) {
-  const healthy = point ? (point.inRange ?? gain === null) : tenths <= 0;
+/**
+ * A range decides by position. A single point is healthy on its better side; past it, the member is in
+ * Needs work only when that costs them years.
+ */
+export function factorList(point: Position | null | undefined, costs: boolean, tenths: number) {
+  const healthy = point ? (point.inRange ?? (point.distance === 0 || !costs)) : tenths <= 0;
   return healthy ? "healthy" : "needsWork";
+}
+
+/** The bar is drawn only when its dot says the same thing as the row's list. */
+export function barAgrees(bar: Pick<Bar, "zones">, at: number, list: "healthy" | "needsWork") {
+  // A dot on the line between two zones belongs to both.
+  return bar.zones.some((zone, i) => at >= (bar.zones[i - 1]?.to ?? 0) - 1e-9 && at <= zone.to + 1e-9
+    && (zone.tone === "healthy") === (list === "healthy"));
 }
 
 function currentReference(key: string, row: Contribution, age: number, sex: Sex) {
@@ -49,9 +61,12 @@ function currentReference(key: string, row: Contribution, age: number, sex: Sex)
 function choiceScale(key: string, choices: Choice[], labelFor: (value: Scalar) => string): FactorScale {
   const center = (i: number) => (i + 0.5) / choices.length;
   const healthy = choices.flatMap((c, i) => c.healthy ? [i] : []);
-  function closest(i: number) {
-    return healthy.reduce((best, next) => Math.abs(i - best) <= Math.abs(i - next) ? best : next);
+  function closest(i: number, options = healthy) {
+    return options.reduce((best, next) => Math.abs(i - best) <= Math.abs(i - next) ? best : next);
   }
+  // A joint answer ("weekly visits, lives alone") moves by its first question only. The rest has its own row.
+  const codes = Object.entries(lookup(model.evidence.derivations, key)?.codes ?? {});
+  const rest = (i: number) => codes.find(([, code]) => code === choices[i].value)?.[0].split("|").slice(1).join("|");
   function index(row: Contribution, label?: string) {
     let value = row.value;
     if (key === "lifting") value = row.lifting_category ?? value;
@@ -76,7 +91,8 @@ function choiceScale(key: string, choices: Choice[], labelFor: (value: Scalar) =
       const i = index(row, label);
       if (i < 0) return null;
       const target = closest(i);
-      let nearest = choices[target].value!;
+      const reachable = healthy.filter(h => rest(h) === rest(i));
+      let nearest = reachable.length ? choices[closest(i, reachable)].value : null;
       if (key === "lifting" && typeof row.value === "number") {
         // The model categories start at zero, any activity, then its three frequency cutoffs.
         nearest = model.catalog.lifting.peer_comparison.active_thresholds[target - 2];
@@ -101,7 +117,8 @@ export function factorScale(key: string, row: Contribution, age: number, sex: Se
     shift = median;
   }
   if (spec.engine_edges) multiplier = spec.engine_edges[1] / Number(spec.edges[1]);
-  if (key === "steps" && /^\["steps","research_hip["|]/.test(row.series ?? ""))
+  // Photo-credited step goals and hip counters score on the research scale, not a wrist's.
+  if (key === "steps" && (row.reference === "verified monthly lower bound" || /^\["steps","research_hip["|]/.test(row.series ?? "")))
     multiplier = 1 / model.daily.watch_count_ratio;
   const inUnits = (v: number) => v * multiplier + shift;
   const edge = (v: Scalar | null, open: number) => {
@@ -129,7 +146,11 @@ function continuousScale(low: number, high: number, range: number[], ticks: numb
     read(r) {
       if (typeof r.value !== "number") return null;
       const nearest = clamp(r.value, low, high);
-      return { at: at(r.value), distance: Math.abs(r.value - nearest), nearest, inRange: point ? null : r.value === nearest };
+      // The healthy side of a point is the direction its research names, whether or not the bar can draw it.
+      const from = point && direction?.below !== undefined ? -Infinity : low;
+      const to = point && direction?.above !== undefined ? Infinity : high;
+      return { at: at(r.value), distance: Math.abs(r.value - clamp(r.value, from, to)), nearest,
+        inRange: point ? null : r.value === nearest };
     },
   };
 }
@@ -144,14 +165,14 @@ function pointBand(point: number, start: number, end: number, direction: Target[
   return null;
 }
 
-function barLabels(edges: number[], nearby: number[], at: (value: number) => number, labelFor: (value: Scalar) => string) {
+/** Only where healthy starts and ends: a number anywhere else on the bar means nothing to a member. */
+function barLabels(edges: number[], at: (value: number) => number, labelFor: (value: Scalar) => string) {
   const labels: Bar["labels"] = [];
-  for (const v of [...edges, ...nearby]) {
+  for (const v of edges) {
     if (!Number.isFinite(v)) continue;
     const position = at(v);
     if (labels.every(label => Math.abs(label.at - position) >= 0.12 - Number.EPSILON))
       labels.push({ at: position, text: labelFor(v) });
-    if (labels.length === 3) break;
   }
   return labels.sort((a, b) => a.at - b.at);
 }
@@ -169,6 +190,5 @@ function continuousBar([low, high]: number[], targetLow: number, targetHigh: num
     left = right;
     return { to: at(right), tone: mid >= low && mid <= high ? "healthy" : mid >= nearLow && mid <= nearHigh ? "near" : "off" };
   });
-  const nearby = [low > start ? nearLow : NaN, high < end ? nearHigh : NaN];
-  return { stepped: false, zones, labels: barLabels([targetLow, targetHigh], nearby, at, labelFor) };
+  return { stepped: false, zones, labels: barLabels([targetLow, targetHigh], at, labelFor) };
 }

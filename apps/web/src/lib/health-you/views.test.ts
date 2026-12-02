@@ -113,7 +113,8 @@ it("compares a row with the age chart's week six months back, or its oldest week
   expect(views.you.state).toBe("ready");
   const grip = views.you.factors.find((f) => f.key === "grip")!;
   expect(grip.value).toBe("29");
-  expect(grip.change).toEqual({ from: "25", direction: "up", better: false });
+  // A stronger grip is the better side of its reference.
+  expect(grip.change).toEqual({ from: "25", direction: "up", better: true });
   expect(grip.bar!.from).toBeLessThan(grip.bar!.you);
   // The preview scores no history, so it carries no earlier value.
   expect(buildCurrentViews({

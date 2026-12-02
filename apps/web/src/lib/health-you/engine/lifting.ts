@@ -31,7 +31,8 @@ export function chooseLifting(candidates: Record<string, Contribution | null | u
       bestRank = rank;
     }
   }
-  if (best && best === candidates.verified && best.confidence !== undefined && best.confidence < 1) {
+  // No source may cost credit that another source already earned.
+  if (best) {
     for (const source of rule.priority) {
       const row = candidates[source];
       if (row && row.years < best.years) best = row;
