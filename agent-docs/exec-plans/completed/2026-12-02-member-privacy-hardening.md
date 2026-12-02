@@ -15,6 +15,10 @@ The evidence came from repository source, local tests and synthetic records.
 - Limit device callback and webhook warnings to fixed classifications. Omit
   member identity from alert emails, discard body-bearing JSON parser causes
   and omit database error details from the growth dashboard failure log.
+  Worker provider-effect errors record recognized field names and the
+  closed parse-error class. Successful webhooks carry only the fields
+  admission consumes. The V1 reader accepts the former diagnostic key,
+  counts it against the original message size limit and discards it.
 - Check the initiating native session and consent again after wearable SDK
   token issuance. Serialize push address registration across accounts, and
   suppress delivery to ambiguous destinations. Game and companion registration

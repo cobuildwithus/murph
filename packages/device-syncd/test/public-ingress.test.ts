@@ -9,7 +9,7 @@ import { createJunctionDeviceSyncProvider } from "../src/providers/junction.ts";
 import { createDeviceSyncPublicIngress } from "../src/public-ingress.ts";
 import { InMemoryPublicIngressStore } from "./public-ingress-store-fixture.ts";
 import { createDeviceSyncRegistry } from "../src/registry.ts";
-import { scopeWebhookTraceId, sha256Text } from "../src/shared.ts";
+import { scopeWebhookTraceId } from "../src/shared.ts";
 
 import type {
   DeviceConnectionHandler,
@@ -3138,6 +3138,25 @@ test("public ingress admits a prepared webhook after verifier rotation without i
   assert.equal(store.lastWebhookTraceClaim?.receivedAt, receivedAt.toISOString());
 });
 
+test("public ingress enforces the V1 size and trace bounds before claiming a retained webhook", async () => {
+  const store = new InMemoryPublicIngressStore();
+  const ingress = createDeviceSyncPublicIngress({
+    publicBaseUrl: "https://sync.example.test/device-sync",
+    registry: createDeviceSyncRegistry([createFakeProvider()]),
+    store,
+  });
+  const prepared = await ingress.prepareWebhookForDurableEnqueue(
+    "demo", new Headers(), Buffer.from("{}"), new Date(),
+  );
+  const legacy = {
+    ...prepared,
+    externalAccountDiagnostic: { selectedPath: "x".repeat(64 * 1024) },
+  };
+  await assert.rejects(() => ingress.handlePreparedWebhook(legacy), /Prepared device webhook is too large/u);
+  await assert.rejects(() => ingress.handlePreparedWebhook({ ...prepared, traceId: "invalid" }), /trace id is invalid/u);
+  assert.equal(store.claimWebhookTraceCalls, 0);
+});
+
 test("public ingress revalidates current provider and connection authority for prepared webhooks", async () => {
   const store = new InMemoryPublicIngressStore();
   const ingress = createDeviceSyncPublicIngress({
@@ -3228,8 +3247,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
   const store = new InMemoryPublicIngressStore();
   const unknownWebhooks: string[] = [];
   const warnContexts: Record<string, unknown>[] = [];
-  const expectedExternalAccountHash = sha256Text("demo-late");
-  const expectedClientUserHash = sha256Text("demo-client");
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
     registry: createDeviceSyncRegistry([
@@ -3237,24 +3254,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
         async verifyAndParseWebhook() {
           return {
             externalAccountId: "demo-late",
-            externalAccountDiagnostic: {
-              selectedPath: "$.user_id",
-              selectedExternalAccountIdHash: expectedExternalAccountHash,
-              candidates: [
-                {
-                  kind: "external_account_id",
-                  path: "$.user_id",
-                  selected: true,
-                  valueHash: expectedExternalAccountHash,
-                },
-                {
-                  kind: "client_user_id",
-                  path: "$.client_user_id",
-                  selected: false,
-                  valueHash: expectedClientUserHash,
-                },
-              ],
-            },
             eventType: "demo.updated",
             traceId: "trace-late",
             jobs: [{ kind: "reconcile" }],

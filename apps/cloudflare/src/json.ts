@@ -1,6 +1,9 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { parseInput, RequestInputError, RequestBodyTooLargeError } from "@murphai/hosted-execution/request-input";
-export class InvalidJsonInputError extends RequestInputError {}
+export class InvalidJsonInputError extends RequestInputError {
+  // Preserve the parser classification without retaining body-bearing native errors.
+  override name = "SyntaxError";
+}
 
 export function parseJsonInput(value: string): unknown {
   try {

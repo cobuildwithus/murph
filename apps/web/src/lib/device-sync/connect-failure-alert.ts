@@ -128,8 +128,8 @@ export async function reportHostedDeviceConnectFailure(
   try {
     await sendHostedDeviceConnectFailureAlert(input);
   } catch {
-    console.warn("Hosted device connect failure alert email failed.",
-      deviceCallbackDiagnosticFields(input.provider, input.errorCode));
+    const diagnostic = deviceCallbackDiagnosticFields(input.provider, input.errorCode);
+    console.warn("Hosted device connect failure alert email failed.", diagnostic);
   }
 }
 

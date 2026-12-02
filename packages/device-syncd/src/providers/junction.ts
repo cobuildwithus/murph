@@ -167,7 +167,7 @@ import type {
   DeviceConnectionSourceResourceAvailabilitySummary,
   DeviceConnectionSourceStatus,
   DeviceSyncAccount,
-  DeviceSyncWebhookExternalAccountDiagnostic,
+  DeviceSyncWebhookExternalAccountCandidateDiagnostic,
   DeviceSyncBackfillDiagnosticContext,
   DeviceSyncBackfillDiagnosticResult,
   DeviceSyncJobInput,
@@ -4385,7 +4385,7 @@ export function createJunctionDeviceSyncProvider(
     });
     const eventType = requireJunctionWebhookEventType(verified.payload);
     const data = readPlainObject(verified.payload[JUNCTION_WEBHOOK_ROOT_FIELDS.data]);
-    const externalAccountSelection = requireJunctionWebhookUserIdSelection(verified.payload, data);
+    const externalAccountId = requireJunctionWebhookUserId(verified.payload, data);
     const resource = inferJunctionWebhookResource(eventType, data);
     const envelopeSourceProviderSlug = extractJunctionWebhookSourceProviderSlug(data);
     const objectId = extractJunctionWebhookObjectId(data);
@@ -4394,7 +4394,7 @@ export function createJunctionDeviceSyncProvider(
     const window = buildJunctionWebhookWindow(data, occurredAt, context.now, resource);
     const historicalPullCompleted = isJunctionHistoricalDataEvent(eventType)
       && data !== null
-      && isJunctionHistoricalPullCompletedWebhookData(data, externalAccountSelection.userId);
+      && isJunctionHistoricalPullCompletedWebhookData(data, externalAccountId);
     // A re-sent pull completion names the same declared range, so its job
     // identity comes from that range rather than from the fetch window, whose
     // end is clamped to receipt time and would start a second walk of the
@@ -4411,7 +4411,7 @@ export function createJunctionDeviceSyncProvider(
     const webhookDataJsons = buildJunctionWebhookDataJobJsons({
       data,
       eventType,
-      externalAccountId: externalAccountSelection.userId,
+      externalAccountId,
       resource,
       summaryResources,
       sourceProviderSlug: dataSourceProviderSlug,
@@ -4431,8 +4431,7 @@ export function createJunctionDeviceSyncProvider(
 
     return {
       acceptanceMode: classifyDeviceSyncWebhookAcceptanceMode(jobs),
-      externalAccountId: externalAccountSelection.userId,
-      externalAccountDiagnostic: buildJunctionWebhookExternalAccountDiagnostic(externalAccountSelection),
+      externalAccountId,
       eventType,
       traceId: verified.messageId,
       ...(eventOccurredAt ? { occurredAt: eventOccurredAt } : {}),
@@ -13419,16 +13418,10 @@ interface JunctionWebhookIdentityCandidate {
   value: string;
 }
 
-interface JunctionWebhookUserIdSelection {
-  candidates: readonly JunctionWebhookIdentityCandidate[];
-  selectedPath: string;
-  userId: string;
-}
-
-function requireJunctionWebhookUserIdSelection(
+function requireJunctionWebhookUserId(
   payload: Record<string, unknown>,
   data: Record<string, unknown> | null,
-): JunctionWebhookUserIdSelection {
+): string {
   const candidates = collectJunctionWebhookIdentityCandidates(payload, data);
   const externalAccountCandidates = candidates.filter((candidate) =>
     candidate.kind === "external_account_id"
@@ -13442,18 +13435,14 @@ function requireJunctionWebhookUserIdSelection(
       retryable: false,
       httpStatus: 400,
       details: {
-        externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates, null),
+        externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates),
       },
     });
   }
 
   const selected = externalAccountCandidates[0];
   if (selected) {
-    return {
-      candidates,
-      selectedPath: selected.path,
-      userId: selected.value,
-    };
+    return selected.value;
   }
 
   throw deviceSyncError({
@@ -13462,7 +13451,7 @@ function requireJunctionWebhookUserIdSelection(
     retryable: false,
     httpStatus: 400,
     details: {
-      externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates, null),
+      externalAccountCandidates: describeJunctionWebhookIdentityCandidateDiagnostics(candidates),
     },
   });
 }
@@ -13541,43 +13530,15 @@ function addJunctionWebhookIdentityCandidate(
   });
 }
 
-function buildJunctionWebhookExternalAccountDiagnostic(
-  selection: JunctionWebhookUserIdSelection,
-): DeviceSyncWebhookExternalAccountDiagnostic {
-  return {
-    selectedPath: selection.selectedPath,
-    selectedExternalAccountIdHash: sha256Text(selection.userId),
-    candidates: describeJunctionWebhookIdentityCandidateDiagnostics(selection.candidates, selection),
-  };
-}
-
 function describeJunctionWebhookIdentityCandidateDiagnostics(
   candidates: readonly JunctionWebhookIdentityCandidate[],
-  selection: JunctionWebhookUserIdSelection | null,
-): DeviceSyncWebhookExternalAccountDiagnostic["candidates"] {
-  const seen = new Set<string>();
-  const diagnosticCandidates: DeviceSyncWebhookExternalAccountDiagnostic["candidates"][number][] = [];
-
-  for (const candidate of candidates) {
-    const key = `${candidate.kind}:${candidate.path}:${candidate.value}`;
-    if (seen.has(key)) {
-      continue;
-    }
-
-    seen.add(key);
-    diagnosticCandidates.push({
-      kind: candidate.kind === "external_account_id" ? "external_account_id" : "client_user_id",
-      path: candidate.path,
-      selected:
-        selection !== null
-        && candidate.kind === "external_account_id"
-        && candidate.path === selection.selectedPath
-        && candidate.value === selection.userId,
-      valueHash: sha256Text(candidate.value),
-    });
-  }
-
-  return diagnosticCandidates;
+): DeviceSyncWebhookExternalAccountCandidateDiagnostic[] {
+  return candidates.map(({ kind, path, value }) => ({
+    kind,
+    path,
+    selected: false,
+    valueHash: sha256Text(value),
+  }));
 }
 
 async function projectJunctionSources(

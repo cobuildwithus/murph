@@ -135,17 +135,9 @@ function planProviderEffectExecution(
   }
 }
 
-const PROVIDER_EFFECT_BODY_KEY_LIMIT = 16;
-const PROVIDER_EFFECT_BODY_KEY_LENGTH_LIMIT = 48;
-
 function readSafeProviderEffectBodyKeys(body: Record<string, unknown>): string {
-  // Key names only — never values — so a contract mismatch is diagnosable
-  // without exposing payload contents.
-  return Object.keys(body)
-    .sort()
-    .slice(0, PROVIDER_EFFECT_BODY_KEY_LIMIT)
-    .map((key) => key.slice(0, PROVIDER_EFFECT_BODY_KEY_LENGTH_LIMIT))
-    .join(",");
+  // Preserve the client/provider field mismatch diagnostic using only known names.
+  return ["fileId", "filePath", "file_id", "file_path"].filter(key => Object.hasOwn(body, key)).join(",");
 }
 
 function emitProviderEffectRequestRejectedLog(input: {

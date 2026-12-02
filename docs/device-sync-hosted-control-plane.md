@@ -159,7 +159,10 @@ bounded raw-body size. Oversized bodies use the existing synchronous path. An
 eligible request verifies the provider signature and parses the exact body once,
 then freezes that authenticated meaning as the explicit versioned
 `murph.device-sync-prepared-webhook.v1` contract without reading Postgres. The
-raw signature headers and body are not queued. Web seals only that prepared
+V1 producer carries the resolved provider account and scoped trace. The decoder
+accepts and discards the optional identity diagnostic on older events, counting
+it toward the 64 KiB prepared-event limit. The raw signature headers and body
+are not queued. Web seals only that prepared
 event under a one-message ingress root wrapped to the existing Cloudflare
 automation P-256 recipient, then calls the OIDC-authenticated Cloudflare enqueue
 route. Provider success is returned only after `Queue.send` confirms durable
