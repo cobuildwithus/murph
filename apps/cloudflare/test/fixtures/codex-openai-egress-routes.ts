@@ -5,10 +5,10 @@
  * source review at the new commit rather than trusting one platform's binary layout.
  */
 export const PINNED_CODEX_OPENAI_EGRESS_INVENTORY = {
-  upstreamCommit: "3d86e43b075adeba2193ec5c22ac92f55afd82e6",
+  upstreamCommit: "fcff6f6317b59220fa4a928b10c8f75cc706960d",
   upstreamSourceRoot: "codex-rs",
-  upstreamTag: "rust-v0.172.0",
-  version: "0.172.0",
+  upstreamTag: "rust-v0.173.0",
+  version: "0.173.0",
   baseRelativeProviderRoutes: [
     "alpha/search",
     "guardian",
@@ -224,6 +224,90 @@ export const PINNED_CODEX_OPENAI_EGRESS_INVENTORY = {
     },
   ],
   nonProviderBinaryCandidates: [
+    {
+      candidate: "/v1/decisionstracing",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The optimized Linux build places tracing after the fixed Guardian decisions URL.",
+    },
+    {
+      candidate: "/v1/decisionstracing::span::activecalled",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The optimized Linux build places a tracing span label and called after the fixed Guardian decisions URL.",
+    },
+    {
+      candidate: "/v1/environment-configs100omit",
+      disposition: "binary_false_positive",
+      owner: "codex-cloud",
+      reason: "The environment picker uses /v1/environment-configs with limit=100 and omitDraft=true. The optimized Linux build places those query literals after the path.",
+    },
+    {
+      candidate: "/v1/decisionshttps",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The native build places the HTTPS scheme after the fixed Guardian decisions URL.",
+    },
+    {
+      candidate: "/v1/decisionstracing::span::active",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The native build places a Rust tracing span label after the fixed Guardian decisions URL.",
+    },
+    {
+      candidate: "/v1/environment-configsscopelimit100omit",
+      disposition: "binary_false_positive",
+      owner: "codex-cloud",
+      reason: "The environment picker sets /v1/environment-configs and adds scope, limit and omitDraft as query parameters.",
+    },
+    {
+      candidate: "/v1/logs_timeout",
+      disposition: "binary_false_positive",
+      owner: "codex-otel",
+      reason: "The OTLP exporter uses /v1/logs on its telemetry origin. The native build places _timeout after the path.",
+    },
+    {
+      candidate: "/v1/scryptusize",
+      disposition: "binary_false_positive",
+      owner: "dependency",
+      reason: "The age encryption format uses the label age-encryption.org/v1/scrypt. The native build places a usize overflow diagnostic after it.",
+    },
+    {
+      candidate: "/v1/v1/realtime/live/wswsshttps...call_idrealtime",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The realtime WebSocket client stores path segments, schemes and the call_id query key as adjacent literals in this build.",
+    },
+    {
+      candidate: "/v1/analytics/codex/turn-coststurn-errorusage-limitexecution-unavailableempty-responseanalytics/codex/turn-costsinvalid",
+      disposition: "binary_false_positive",
+      owner: "codex-analytics",
+      reason: "The Linux binary places outcome labels, a second turn-costs literal and invalid after the analytics path.",
+    },
+    {
+      candidate: "/v1/user-auth-credential/whoami.auth-credential",
+      disposition: "binary_false_positive",
+      owner: "codex-auth",
+      reason: "The Linux binary places .auth-credential after the fixed whoami authentication path.",
+    },
+    {
+      candidate: "/v1/decisionscalled",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "Guardian posts to the fixed /v1/decisions URL. The macOS binary places called immediately after that literal.",
+    },
+    {
+      candidate: "/v1/livedelay_ms",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The macOS binary places the delay_ms field after the Live path.",
+    },
+    {
+      candidate: "/v1/realtimewswsshttpsquicksilvercall_idrealtime",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The macOS binary places URL schemes and query labels after the realtime path.",
+    },
     {
       candidate: "/v1/environment-configs",
       disposition: "different_origin",

@@ -159,7 +159,7 @@ describe("runner base image preparation", () => {
     expect(nativeStages).toContain(" AS codex-package");
     expect(nativeStages).toContain(" AS codex-builder");
     expect(nativeStages).not.toMatch(/NODE_VERSION|NODE_IMAGE_DIGEST|npm install/u);
-    expect(nativeStages).toContain("ADD --checksum=sha256:48a5ee5dba98c7745a48b8d72af84f91880fec5856269627328fd564f60d41a7");
+    expect(nativeStages).toContain("ADD --checksum=sha256:5e39afd7defd0a5b685fa2f44768a9d6df2ea758eb5e77a28acdf8e2cc465137");
     expect(nativeStages).toContain("https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_CLI_VERSION}-linux-x64.tgz");
   });
 
