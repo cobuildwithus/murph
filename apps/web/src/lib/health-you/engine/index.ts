@@ -1,9 +1,10 @@
 import { projectionSummary, projectionWeight, blend, centerClinical } from "./projection";
 import { combineContext, tapeFactors } from "./combine";
 import { workoutZones } from "./workout-zones";
-import { studyFactors } from "./instruments";
+import { chooseLifting, liftingFactor } from "./lifting";
+import { exclusiveStudyReason, reportedLifting, studyFactors } from "./instruments";
 import { centerPanel, comparisonValue, isolatedRdw } from "./panel";
-import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure } from "./observations";
+import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure, restrictions, type WearReadings } from "./observations";
 import { foodFactors } from "./food";
 import { capFamily, clinicalMarkers } from "./clinical-markers";
 import { workoutFactors, verifiedHabits } from "./workouts";
@@ -31,6 +32,7 @@ import {
   offset,
   rowDay,
   YEAR,
+  type FactorSwap,
   type MemberEvidence,
   type Rows,
   type Sex,
@@ -46,6 +48,15 @@ export function ageAt(data: MemberEvidence, date: string, anchor: string) {
   const age = n === null ? NaN : n + distance(date, day(p.age_as_of) || anchor) / YEAR;
   return { age, whole: Math.floor(age + 1e-8) };
 }
+/**
+ * What one member's scoring date reads from their history. The one-factor comparisons on that date share
+ * it, so each scores its changed factor without reading the history again. Never kept across reads.
+ */
+export interface DateReadings {
+  wear?: WearReadings;
+  disclosure?: { date: string; isolated: boolean };
+}
+
 function firstDisclosureWasIsolated(
   result: Rows,
   data: MemberEvidence,
@@ -53,13 +64,16 @@ function firstDisclosureWasIsolated(
   at: string,
   age: number,
   sex: Sex,
+  kept?: DateReadings,
 ) {
   const disclosure = result.rdw && rdwDisclosure(data, at);
-  return Boolean(
-    disclosure &&
-      disclosure >= "2015-01-01" &&
-      isolatedRdw(disclosure === at ? result : snapshot(intake, disclosure, age, sex, false, {}, true)),
-  );
+  if (!disclosure || disclosure < "2015-01-01") return false;
+  if (disclosure === at) return Boolean(isolatedRdw(result));
+  // The earlier date's own snapshot is the same for every comparison.
+  if (kept?.disclosure?.date === disclosure) return kept.disclosure.isolated;
+  const isolated = Boolean(isolatedRdw(snapshot(intake, disclosure, age, sex, false, {}, true)));
+  if (kept) kept.disclosure = { date: disclosure, isolated };
+  return isolated;
 }
 
 function centerStandaloneWaist(result: Rows, year: number, age: number, sex: Sex) {
@@ -93,6 +107,21 @@ function withDatedConditions(data: MemberEvidence, at: string) {
   return data;
 }
 
+function selectedWorkouts(
+  data: MemberEvidence, at: string, age: number, sex: Sex, core: Rows, mult: number, ci: Observation[], swap?: FactorSwap,
+) {
+  const workouts = workoutFactors(data, at, age, sex, core, mult, swap);
+  if (restrictions(data.profile).restricted) return workouts;
+  const code = reportedLifting(data, at, age, ci);
+  const lifting = chooseLifting({
+    sessions: workouts.lifting,
+    verified: verifiedHabits(data, at, age, sex, core, mult, { strengthOnly: true, swap }).lifting,
+    reported: typeof code === "string" ? liftingFactor(code, model.catalog.lifting.unit, age, sex, mult, swap) : null,
+  });
+  if (lifting) workouts.lifting = lifting;
+  return workouts;
+}
+
 export function snapshot(
   data: MemberEvidence,
   at: string,
@@ -101,18 +130,20 @@ export function snapshot(
   legacy = false,
   reasons: Record<string, string> = {},
   inventory = false,
+  swap?: FactorSwap,
+  kept?: DateReadings,
 ) {
   const intake = data;
   data = withDatedConditions(intake, at);
-  const { result, ci, labs } = clinical(data, at, age, sex, legacy);
+  const { result, ci, labs } = clinical(data, at, age, sex, legacy, swap);
   if (["night", "rotating"].includes(String(pick(ci, "work_schedule"))))
     data = { ...data, profile: { ...data.profile, shift_worker: true } };
-  const wear = habits(data, at, age, sex, legacy);
+  const wear = habits(data, at, age, sex, legacy, swap, kept);
   if (wear.steps || wear.hip_minutes || wear.activity) delete result.activity;
   Object.assign(result, wear);
   const mult = model.policy.years_per_published_log_unit * shrink(age) * model.strength;
-  const workouts = workoutFactors(data, at, age, sex, result, mult);
-  const zones = !legacy && workoutZones(data, at, wear, mult);
+  const workouts = selectedWorkouts(data, at, age, sex, result, mult, ci, swap);
+  const zones = !legacy && workoutZones(data, at, wear, mult, swap);
   if (zones) {
     delete result.activity;
     delete workouts.aerobic;
@@ -120,7 +151,7 @@ export function snapshot(
   }
   Object.assign(result, workouts);
   if (zones) capFamily(result, ["steps", "zone_intensity"], 0.75 * mult);
-  Object.assign(result, foodFactors(data, at, age, sex, ci, result, mult));
+  Object.assign(result, foodFactors(data, at, age, sex, ci, result, mult, swap));
   const caps = model.overlap.absolute_log_caps;
   Object.assign(
     result,
@@ -133,10 +164,11 @@ export function snapshot(
       result.food_pattern ? ci.filter((r) => !("food_proxy" in r)) : ci,
       labs,
       legacy,
+      swap,
     ),
   );
   if (caps.food.factors.some((k) => k !== "fibre" && result[k])) delete result.food_pattern;
-  const streaks = verifiedHabits(data, at, age, sex, result, mult, legacy);
+  const streaks = verifiedHabits(data, at, age, sex, result, mult, { legacy, swap });
   Object.assign(result, streaks);
   if (result.sleep_regularity) delete result.onset_sd;
   capFamily(
@@ -150,6 +182,7 @@ export function snapshot(
       result,
       [
         ...caps.conditioning.factors,
+        "running",
         "pulse",
         "hip_minutes",
         "activity",
@@ -162,16 +195,16 @@ export function snapshot(
       ],
       mult * (legacy ? caps.conditioning.max_abs_log : 0.9),
     );
-  const egfrCreatinineYear = clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy);
+  const egfrCreatinineYear = clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy, swap);
   if (!legacy) {
     const year = Number(at.slice(0, 4));
     centerStandaloneWaist(result, year, age, sex);
     centerClinical(result, age, sex, mult, egfrCreatinineYear);
-    studyFactors(data, at, result, age, sex, reasons);
+    studyFactors(data, at, result, age, sex, reasons, swap);
     if (inventory) return result;
-    Object.assign(result, tapeFactors(data, at, age, sex, result, mult));
+    Object.assign(result, tapeFactors(data, at, age, sex, result, mult, swap));
     blend(result, age, sex);
-    const solo = firstDisclosureWasIsolated(result, data, intake, at, age, sex);
+    const solo = firstDisclosureWasIsolated(result, data, intake, at, age, sex, kept);
     centerPanel(result, age, sex, year, solo);
   }
   return result;
@@ -279,6 +312,42 @@ export function pauseReason(data: MemberEvidence, at: string, anchor: string) {
   if (data.joined && data.joined > at) return "beforeJoining";
   return null;
 }
+function tenth(n: number) {
+  return Math.floor(n * 10 + 0.5 + 1e-10);
+}
+
+function headline(rows: Rows, age: number) {
+  const gap = sumYears(Object.values(rows).map(row => row.years));
+  const value = age + gap;
+  return { gap, value, tenths: tenth(value), outside: value < 20 || value > 79 };
+}
+
+function countedKeys(rows: Rows) {
+  return Object.keys(rows).filter(k => rows[k].years ||
+    (rows[k].quality && (coef[k] ?? 1) && (lookup(model.clinical_fit.coefficients, k) ?? 1)));
+}
+
+/** Only the headline snapshot is needed for a one-factor comparison. `kept` is one member's readings for `at`. */
+export function targetHeadline(
+  data: MemberEvidence,
+  at: string,
+  age: number,
+  sex: Sex,
+  swap?: FactorSwap,
+  kept?: DateReadings,
+) {
+  const reasons: Record<string, string> = {};
+  const rows = snapshot(data, at, age, sex, false, reasons, false, swap, kept);
+  // A valid target answer can hand ownership to a joint comparison.
+  if (swap?.key === "smoking") {
+    if (rows.smoking?.quit !== at) return null;
+  } else if (swap && rows[swap.key]?.value !== swap.value
+    // A joint answer that loses its row was compared against a household the member does not have.
+    && (reasons[swap.key] !== exclusiveStudyReason || Object.hasOwn(model.evidence.derivations, swap.key))) return null;
+  const { tenths, outside } = headline(rows, age);
+  return { rows, keys: countedKeys(rows), tenths, outside };
+}
+
 export function score(data: MemberEvidence, at: string, period = 7) {
   if (!day(at)) throw new Error("Invalid evaluation date");
   const { age } = ageAt(data, at, at),
@@ -292,18 +361,9 @@ export function score(data: MemberEvidence, at: string, period = 7) {
   const reasons: Record<string, string> = {};
   const rows = snapshot(data, at, age, sex, false, reasons),
     factors = Object.entries(rows);
-  const gap = sumYears(factors.map(([, r]) => r.years)),
-    value = age + gap;
-  const tenth = (n: number) => Math.floor(n * 10 + 0.5 + 1e-10);
-  const parts: Record<string, number> = Object.fromEntries(
-    factors
-      .filter(
-        ([k, r]) =>
-          r.years || (r.quality && (coef[k] ?? 1) && (lookup(model.clinical_fit.coefficients, k) ?? 1)),
-      )
-      .map(([k, r]) => [k, Math.floor(r.years * 10)]),
-  );
-  const extra = tenth(value) - tenth(age) - Object.values(parts).reduce((s, n) => s + n, 0);
+  const { gap, value, tenths, outside } = headline(rows, age);
+  const parts: Record<string, number> = Object.fromEntries(countedKeys(rows).map(k => [k, Math.floor(rows[k].years * 10)]));
+  const extra = tenths - tenth(age) - Object.values(parts).reduce((s, n) => s + n, 0);
   const remainder = (k: string) => rows[k].years * 10 - parts[k];
   for (const k of Object.keys(parts)
     .sort((a, b) => remainder(b) - remainder(a) || (a < b ? -1 : 1))
@@ -357,7 +417,7 @@ export function score(data: MemberEvidence, at: string, period = 7) {
   const flags = [
     ...(rows.display_limit ? ["display_gap_limited"] : []),
     ...(p.approximate_birth_date ? ["birth_year_midpoint_assumed"] : []),
-    ...(value < 20 || value > 79 ? ["age_equivalent_outside_training_range"] : []),
+    ...(outside ? ["age_equivalent_outside_training_range"] : []),
     ...(ageAt(data, at, at).whole === 80 ? ["chronological_age_extrapolation"] : []),
     ...(factors.some(
       ([k]) =>
@@ -396,11 +456,11 @@ export function score(data: MemberEvidence, at: string, period = 7) {
     sex,
     age,
     real: tenth(age) / 10,
-    value: tenth(value) / 10,
-    gap: (tenth(value) - tenth(age)) / 10,
+    value: tenths / 10,
+    gap: (tenths - tenth(age)) / 10,
     low: Math.floor((value - half) * 10) / 10,
     high: Math.ceil((value + half) * 10) / 10,
-    outside: value < 20 || value > 79,
+    outside,
     parts,
     rows,
     days,

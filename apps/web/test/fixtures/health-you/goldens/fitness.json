@@ -17,8 +17,35 @@
       "target": {
         "text": "Aim for 8,000+ steps a day"
       },
+      "change": null,
       "years": -1.6,
       "yearsText": "−1.6",
+      "list": "needsWork",
+      "gain": 0.6,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.8333333333333334,
+            "tone": "off"
+          },
+          {
+            "to": 0.9166666666666666,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.7966666666666666,
+        "labels": [
+          {
+            "at": 0.9166666666666666,
+            "text": "11,000"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "These are recorded steps. Shorter wearing time can also explain a lower count.",
       "whatLowersIt": "Add a short walk to a part of your day when you usually sit.",

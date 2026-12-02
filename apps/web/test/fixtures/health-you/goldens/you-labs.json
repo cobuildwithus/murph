@@ -1,5 +1,5 @@
 {
-  "version": "r25.0",
+  "version": "r26.2",
   "asOf": "2025-03-29",
   "state": "ready",
   "profile": {
@@ -40,8 +40,35 @@
       "value": "4.6",
       "unit": "g/dL",
       "target": null,
+      "change": null,
       "years": -1.9,
       "yearsText": "−1.9",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5,
+            "tone": "off"
+          },
+          {
+            "to": 0.7000000000000002,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.8999999999999999,
+        "labels": [
+          {
+            "at": 0.7000000000000002,
+            "text": "4.2"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "Albumin is the main protein in the liquid part of blood.",
       "rank": null,
@@ -58,8 +85,35 @@
       "value": "32",
       "unit": "%",
       "target": null,
+      "change": null,
       "years": -0.5,
       "yearsText": "−0.5",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5,
+            "tone": "off"
+          },
+          {
+            "to": 0.8009999312547262,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.8695652173913043,
+        "labels": [
+          {
+            "at": 0.8009999312547262,
+            "text": "30.4%"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "This is the share of white blood cells called lymphocytes.",
       "rank": null,
@@ -76,8 +130,12 @@
       "value": "8",
       "unit": "µmol/L",
       "target": null,
+      "change": null,
       "years": 0.4,
       "yearsText": "+0.4",
+      "list": "needsWork",
+      "gain": 0.4,
+      "bar": null,
       "featured": true,
       "whatItIs": "This is a substance formed as the body processes an amino acid.",
       "rank": null,
@@ -94,8 +152,12 @@
       "value": "79",
       "unit": "mg/dL",
       "target": null,
+      "change": null,
       "years": -0.3,
       "yearsText": "−0.3",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": true,
       "whatItIs": "ApoB counts particles that carry cholesterol and can form plaque inside arteries.",
       "rank": null,
@@ -112,8 +174,35 @@
       "value": "15.2",
       "unit": "g/dL",
       "target": null,
+      "change": null,
       "years": -0.1,
       "yearsText": "−0.1",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5,
+            "tone": "off"
+          },
+          {
+            "to": 0.9569199367543483,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 1,
+        "labels": [
+          {
+            "at": 0.9569199367543483,
+            "text": "13.8"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This protein inside red blood cells carries oxygen.",
       "rank": null,
@@ -130,8 +219,35 @@
       "value": "12.5",
       "unit": "%",
       "target": null,
+      "change": null,
       "years": -0.1,
       "yearsText": "−0.1",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.15384615384615385,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.14615384615384605,
+        "labels": [
+          {
+            "at": 0.15384615384615385,
+            "text": "12.5%"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This measures how much red blood cells vary in size.",
       "rank": null,
@@ -148,8 +264,35 @@
       "value": "5.8",
       "unit": "thousand/µL",
       "target": null,
+      "change": null,
       "years": -0.1,
       "yearsText": "−0.1",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.28538670883043454,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.18,
+        "labels": [
+          {
+            "at": 0.28538670883043454,
+            "text": "6.9"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This counts the white blood cells that help fight infection.",
       "rank": null,
@@ -166,8 +309,35 @@
       "value": "66",
       "unit": "U/L",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.16694807787520166,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.15555555555555556,
+        "labels": [
+          {
+            "at": 0.16694807787520166,
+            "text": "67.5"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This enzyme comes mainly from the liver and bones.",
       "rank": null,
@@ -184,8 +354,12 @@
       "value": "480",
       "unit": "pg/mL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Vitamin B12 measured in blood.",
       "rank": null,
@@ -201,8 +375,35 @@
       "value": "5.2",
       "unit": "%",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.2833333333333334,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.4166666666666667,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.20000000000000004,
+        "labels": [
+          {
+            "at": 0.2833333333333334,
+            "text": "5.7%"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This shows the share of hemoglobin carrying sugar over recent months.",
       "rank": null,
@@ -219,8 +420,12 @@
       "value": "0.9",
       "unit": "mg/dL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Creatinine is a waste product that kidneys filter from blood.",
       "rank": null,
@@ -237,8 +442,12 @@
       "value": "110",
       "unit": "mL/min/1.73 m²",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "An estimate of how quickly the kidneys filter blood.",
       "rank": null,
@@ -257,8 +466,43 @@
       "target": {
         "text": "Aim under 100 mg/dL"
       },
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.13333333333333333,
+            "tone": "near"
+          },
+          {
+            "to": 0.3333333333333333,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5066666666666667,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.26,
+        "labels": [
+          {
+            "at": 0.13333333333333333,
+            "text": "70"
+          },
+          {
+            "at": 0.3333333333333333,
+            "text": "100"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "Blood glucose after a fast.",
       "rank": null,
@@ -274,8 +518,12 @@
       "value": "95",
       "unit": "ng/mL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This protein stores iron and can rise during illness.",
       "rank": null,
@@ -292,8 +540,12 @@
       "value": "0.6",
       "unit": "mg/L",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This protein rises with inflammation, including during short illnesses.",
       "rank": null,
@@ -310,8 +562,12 @@
       "value": "1.1",
       "unit": "index",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Fasting insulin and glucose from the same draw estimate insulin resistance.",
       "rank": null,
@@ -327,8 +583,12 @@
       "value": "95",
       "unit": "µg/dL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "Iron circulating in the blood.",
       "rank": null,
@@ -345,8 +605,12 @@
       "value": "88",
       "unit": "fL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This measures the average size of a red blood cell.",
       "rank": null,
@@ -409,7 +673,7 @@
   "lifestyle": {
     "years": 0,
     "answered": 0,
-    "total": 34,
+    "total": 39,
     "toUpdate": 0
   }
 }

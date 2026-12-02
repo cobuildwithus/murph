@@ -1,7 +1,7 @@
 import "server-only";
 import { settleHealthReads } from "../health-wins/input-authority";
 
-import { toLocalDayKey } from "@murphai/contracts";
+import { isStrengthSession, toLocalDayKey } from "@murphai/contracts";
 import {
   normalizeMetricValue,
   normalizeUnit,
@@ -222,14 +222,14 @@ function projectWorkouts(
 ) {
   const sessions = [
     ...("activitySessions" in replica ? (replica.activitySessions ?? []) : []),
-    ...("detailedWorkouts" in replica ? (replica.detailedWorkouts ?? []) : []),
+    ...("detailedWorkouts" in replica ? replica.detailedWorkouts ?? [] : []),
   ].flatMap((r, index) => {
     const type = workoutType(r.type);
     if (!type || r.date < offset(publication,-62) || r.date > asOf) return [];
     const z = r.zones;
     return [{date:r.date, minutes:r.minutes, type, id:String(index), ...(z && {
       provider:z.provider, zone_min: z.first === 0 || (z.provider !== "whoop" && z.first===1) ? z.minutes : undefined,
-      reported_at:z.reportedAt ? toLocalDayKey(z.reportedAt,timeZone) : undefined,
+      reported_at: type !== "strength_training" && z.reportedAt ? toLocalDayKey(z.reportedAt, timeZone) : undefined,
     })}];
   });
   const training = trainingRows.flatMap((r) => {
@@ -244,13 +244,24 @@ function projectWorkouts(
     )
       return [];
     const type = workoutType(t.activityType);
-    return type ? [{ date: r.date, type, minutes: t.durationMinutes }] : [];
+    return type ? [{
+      date: r.date, type, minutes: t.durationMinutes, id: r.id, source: r.attributes.source,
+      start: t.startedAt,
+    }] : [];
   });
-  return { sessions, training };
+  const datedStrength = "strengthSessions" in replica ? replica.strengthSessions : undefined;
+  if (datedStrength === undefined) return { sessions, training };
+  const strength = datedStrength
+    .filter(r => r.date >= offset(publication, -183) && r.date <= asOf)
+    .map(r => ({ ...r, type: "strength_training" }));
+  return {
+    sessions: sessions.filter(r => r.type !== "strength_training"),
+    training: [...training.filter(r => r.type !== "strength_training"), ...strength],
+  };
 }
 function workoutType(value: unknown) {
   if (typeof value !== "string") return null;
-  if (strengthTypes.includes(value)) return "strength_training";
+  if (isStrengthSession(value)) return "strength_training";
   const type = value === "walk" ? "walking" : value.toLowerCase().replaceAll("-", "_");
   return Object.hasOwn(model.daily.workout_proxy, type) ? type : null;
 }
@@ -633,15 +644,6 @@ function inputAvailability(evidence: MemberEvidence, asOf: string, markers: Mark
   return availability;
 }
 
-const strengthTypes = [
-  "strength",
-  "strength-training",
-  "weight-training",
-  "weightlifting",
-  "resistance-training",
-  "strength_training",
-  "weight_training",
-];
 function completedLifts(rows: BrowserVaultEntity[], asOf: string) {
   const lifts: string[] = [];
   for (const entity of rows) {
@@ -653,7 +655,7 @@ function completedLifts(rows: BrowserVaultEntity[], asOf: string) {
       distance(asOf, date) <= 183 &&
       isRecord(training) &&
       training.state === "completed" &&
-      strengthTypes.includes(String(training.activityType))
+      isStrengthSession(training.activityType)
     )
       lifts.push(date);
   }

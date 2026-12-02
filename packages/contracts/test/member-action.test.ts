@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-// Frozen copy of the research release's age/r25/model/questions.json.
-import r25Questions from "../fixtures/r25/questions.json" with { type: "json" };
+// Frozen copy of the research release's age/r26/model/questions.json.
+import r26Questions from "../fixtures/r26/questions.json" with { type: "json" };
 import {
   habitQuestionsV1,
   memberActionOutcomeV1Schema,
@@ -63,19 +63,9 @@ describe("one-off assessment answers", () => {
   const labels: Record<string, readonly string[]> = Object.fromEntries(Object.entries(habitQuestionsV1).map(
     ([key, question]) => [key, Object.keys({ ...question.options, ...("legacy" in question ? question.legacy : {}) })]));
 
-  // Accepted ahead of the scorer that reads it, so workers take the answer before Web asks.
-  const acceptedAhead = {
-    lifting_frequency: {
-      options: {
-        "Never": "never", "Less than once a month": "under monthly", "1 to 3 times a month": "1–3/month",
-        "Once or twice a week": "1–2/week", "3 or more times a week": "3+/week",
-      },
-    },
-  };
-
-  it("accepts exactly the R25 catalog's visible and legacy habit labels, plus answers accepted ahead", () => {
-    expect(Object.keys(labels).sort()).toEqual([...Object.keys(r25Questions), ...Object.keys(acceptedAhead)].sort());
-    for (const [key, question] of Object.entries({ ...r25Questions, ...acceptedAhead })) {
+  it("accepts exactly the R26 catalog's visible and legacy habit labels", () => {
+    expect(Object.keys(labels).sort()).toEqual(Object.keys(r26Questions).sort());
+    for (const [key, question] of Object.entries(r26Questions)) {
       const expected = Object.keys({ ...question.options, ...("legacy" in question ? question.legacy : {}) });
       expect([...labels[key]].sort(), key).toEqual(expected.sort());
       for (const value of expected) {

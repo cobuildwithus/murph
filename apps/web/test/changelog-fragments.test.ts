@@ -174,3 +174,9 @@ function writeEntry(
 function writeJson(filePath: string, value: unknown): void {
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
 }
+
+it("credits both strength releases and describes frequency category selection", () => {
+  const entry = JSON.parse(readFileSync(new URL("../changelog/entries/2026-12-01/age-strength-training.json", import.meta.url), "utf8"));
+  expect(entry.item.details).toContain("highest frequency category");
+  expect(entry.item.sourcePullRequests).toEqual([5522, 5523]);
+});

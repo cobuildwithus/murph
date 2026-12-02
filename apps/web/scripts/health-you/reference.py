@@ -1,18 +1,60 @@
-"""Import the frozen R25 model and its synthetic verification cases."""
+"""Import the frozen R26 model and its synthetic verification cases."""
 import hashlib
 import json
 import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "r25.0"
-MODEL_SHA256 = "a1afb205495b4225b19921e42f0ff48761c3319c4e95f2695aa2c76b8ca3f9c2"
+VERSION = "r26.2"
+MODEL_SHA256 = "cdf36e2fd007efda0fac57f67e16257530376dbdff7007e5f55955eb687be854"
+REFERENCE_SHA256 = "2a0b30eab5ba93e7f82a4bcdc76738f4820bc0ab58ea0289f8c22f38df2550f7"
+
+
+TARGETS_SHA256 = "8db80e0698be703d44666645efe62cce318730dfa9aa7cf1cf5ef220d157dd97"
+
+
+def list_targets(study, questions):
+    raw = (study / "targets.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != TARGETS_SHA256:
+        raise ValueError("List target fingerprint mismatch")
+    source = json.loads(raw)
+    targets = {}
+    for key, row in source["factors"].items():
+        record = {k: row[k] for k in ("role", "edges", "bar", "ticks", "tick_labels", "edge_rule", "engine_edges") if k in row}
+        question = "lifting_frequency" if key == "lifting" else key
+        choices = []
+        for label, tone in source["choices"].get(question, []):
+            code = questions[question]["options"][label]
+            healthy = tone == "at target" or (key != "lifting" and tone == "takes years off")
+            choices.append(dict(value=code, text=label, healthy=healthy))
+        if not choices and row["bar"] is None:
+            better = (row.get("better_region") or {}).get("options", [])
+            values = row["ticks"]
+            if key == "visits_household":
+                values = [f"{v}_{household}" for v in questions["visit_frequency"]["options"].values()
+                          for household in ("shared", "alone") if f"{v}_{household}" in values]
+            choices = [dict(value=v, healthy=v in row["edges"] or v in better) for v in values]
+        if key in ("smoking", "health"):
+            choices = [dict(value=v, text=label, healthy=v in row["edges"] or (key == "smoking" and label == "Former"))
+                       for v, label in zip(row["ticks"], row["tick_labels"])]
+        if key == "vision":
+            choices = [dict(value=v, healthy=v in row["edges"]) for v in row["ticks"]]
+        if choices:
+            record["choices"] = choices
+        elif len(row["edges"]) == 2 and row["edges"][0] == row["edges"][1] and row["role"] not in ("history", "descriptive"):
+            region = row.get("better_region") or {}
+            if set(region) in ({"above"}, {"below"}):
+                boundary = next(iter(region.values()))
+                if isinstance(boundary, (int, float)) or boundary == "current reference":
+                    record["better_region"] = region
+        targets[key] = record
+    return targets
 
 
 def release_cases(study):
     receipt = json.loads((study / "qa/freeze.json").read_bytes())
     if receipt["version"] != VERSION:
-        raise ValueError("Expected frozen release r25.0")
+        raise ValueError("Expected frozen release r26.2")
     digest = hashlib.sha256()
     for path in sorted((study / "model").iterdir()):
         if path.is_file():
@@ -20,17 +62,20 @@ def release_cases(study):
     if digest.hexdigest() != receipt["model_content_sha256"] or digest.hexdigest() != MODEL_SHA256:
         raise ValueError("Frozen model fingerprint mismatch")
     raw = (study / "reference.json").read_bytes()
-    if hashlib.sha256(raw).hexdigest() != receipt["reference_sha256"]:
+    if hashlib.sha256(raw).hexdigest() != receipt["reference_sha256"] or receipt["reference_sha256"] != REFERENCE_SHA256:
         raise ValueError("Frozen reference fingerprint mismatch")
     golden = {p.name: json.loads(p.read_bytes()) for p in sorted((study / "golden").glob("*.json"))}
     if golden != json.loads(raw):
         raise ValueError("Golden files differ from frozen reference")
     cases = [row for rows in golden.values() for row in rows]
-    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 1218
-            and len(golden["round25.json"]) == receipt["new_reference_histories"] == 147):
-        raise ValueError("Expected 1218 distinct cases, including 147 new histories")
-    if not all(r["history"] and r["expected"]["version"] == VERSION for r in cases):
-        raise ValueError("Every history must be nonempty and scored with R25")
+    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 2444
+            and len(golden.get("round25.json", [])) == 147
+            and len(golden.get("round26.json", [])) == 98
+            and len(golden.get("round261.json", [])) == 768
+            and len(golden.get("round262.json", [])) == receipt["new_reference_histories"] == 360):
+        raise ValueError("Expected 2444 distinct cases, including 147 R25, 98 R26, 768 R26.1 and 360 R26.2 histories")
+    if not all(any(r["history"].values()) and r["expected"]["version"] == VERSION for r in cases):
+        raise ValueError(f"Every history must be nonempty and scored with {VERSION}")
     return cases
 
 
@@ -41,14 +86,14 @@ def main(study):
     from hazard import BACKGROUND
 
     if age.M["version"] != VERSION:
-        raise ValueError("Expected frozen release r25.0")
+        raise ValueError("Expected frozen release r26.2")
 
     web = Path(__file__).resolve().parents[2]
     def write(path, data):
         path.write_text(json.dumps(data, allow_nan=False, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     keys = ("grade", "unit", "curve", "shrinkage", "log_floor", "minimum", "valid_range",
-            "resolution", "age_range", "requires", "method_key", "method_weights")
+            "resolution", "age_range", "requires", "method_key", "method_weights", "peer_comparison")
     catalog = {}
     for key, row in age.CAT["factors"].items():
         if row["status"] == "scorable":
@@ -73,6 +118,7 @@ def main(study):
                  landmark=age.projection.FIT, bootstrap=age.projection.BOOT, projection=age.projection.POL,
                  coverage=age.coverage_inputs.PARAMS, evidence=age.evidence_inputs.PARAMS,
                  panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
+    model["targets"] = list_targets(study, age.evidence_inputs.QUESTIONS)
     model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
     write(web / "src/lib/health-you/engine/model.json", model)
     # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
@@ -113,10 +159,31 @@ def main(study):
         legacy.append(dict(key=key, label=label, code=code, outcomes=outcomes))
     if len(legacy) != 161:
         raise ValueError("Expected 161 historical choices")
+    # R26 replays the R25 vocabulary with no lifting report, never, and weekly lifting.
+    lifting_replay = []
+    for entry in json.loads((study / "qa/legacy.json").read_bytes()):
+        key, label, code = (entry[k] for k in ("key", "label", "code"))
+        answer = dict(date=DAY, reported_at=DAY, source="member-assessment", form="murph-habits-v1",
+                      answerKey=key, topic=key, answer=label)
+        if age.evidence_inputs.choice(answer, key, label)["answer"] != code:
+            raise ValueError("R26 replay code mismatch")
+        outcomes = []
+        for sex in ("female", "male"):
+            for dose in (None, "never", "1–2/week"):
+                rows = [answer, dict(date=DAY, serious_disease=False, smoking="never")]
+                if dose:
+                    rows.append(dict(date=DAY, method_verified=True, lifting=dose))
+                result = age.from_raw(dict(age=60, sex=sex, joined=DAY, checkins=rows), DAY)
+                years = {k: v["years"] for k, v in result["factors"].items()}
+                outcomes.append([result["biological_age"], years])
+        lifting_replay.append(dict(key=key, label=label, code=code, outcomes=outcomes))
+    if not len(lifting_replay) == len({(r["key"], r["label"]) for r in lifting_replay}) == 239:
+        raise ValueError("Expected 239 distinct prior labels")
+    inherited = study / "qa/inherited"
     forms = web / "test/fixtures/health-you/forms.json"
-    write(forms, dict(date=DAY, watch=watch, legacy=legacy,
-                      derivations=json.loads((work / "derivation-checks.json").read_bytes()),
-                      question_counts=json.loads((work / "question-counts.json").read_bytes())))
+    write(forms, dict(date=DAY, watch=watch, legacy=legacy, lifting_replay=lifting_replay,
+                      derivations=json.loads((inherited / "derivation-checks.json").read_bytes()),
+                      question_counts=json.loads((inherited / "question-counts.json").read_bytes())))
 
 
 if __name__ == "__main__":

@@ -13,8 +13,16 @@ const target = z.object({
 });
 /** The row's value in Murph's weekly score six months back, or the oldest chart week at least four weeks back. */
 /** No direction for a yes or no answer: "from no". */
-/** `better`: moved toward the factor's healthy target; null until targets exist. */
+/** A change is better when it moves closer to the target. Two healthy values or an unknown target give null. */
 const factorChange = z.object({ from: s, direction: z.enum(["up", "down"]).nullable(), better: z.boolean().nullable() });
+const position = n.min(0).max(1);
+const factorBar = z.object({
+  zones: z.array(z.object({ to: position, tone: z.enum(["off", "near", "healthy"]) })),
+  you: position,
+  from: position.optional(),
+  labels: z.array(z.object({ at: position, text: s })).max(3),
+  stepped: z.boolean(),
+});
 const factor = z.object({
   key: s,
   label: s,
@@ -27,6 +35,9 @@ const factor = z.object({
   change: maybe(factorChange),
   years: n,
   yearsText: s,
+  list: z.enum(["needsWork", "healthy"]).optional(),
+  gain: n.positive().nullable().optional(),
+  bar: factorBar.nullable().optional(),
   lifestyle: z.literal(true).optional(),
   featured: z.boolean().default(false),
   whatItIs: s.optional(),

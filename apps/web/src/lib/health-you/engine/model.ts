@@ -2,6 +2,12 @@ import aggregate from "./model.json";
 
 export type Sex = "1" | "2";
 export type Scalar = number | string;
+/** One resolved measurement, expressed in the selected r26 instrument's units. */
+export interface FactorSwap { key: string; value: Scalar; unit: string }
+
+export function swappedNumber(swap: FactorSwap | undefined, key: string, value: number) {
+  return swap?.key === key && typeof swap.value === "number" ? swap.value : value;
+}
 export type Observation = Readonly<Record<string, unknown>>;
 export interface MemberEvidence {
   profile: Observation;
@@ -47,6 +53,7 @@ export interface Contribution {
   level?: number;
   confidence?: number;
   series?: string;
+  lifting_category?: string;
   session_pace?: number;
   weekly_pace?: number;
   wear_observations?: number;
@@ -105,8 +112,10 @@ export interface Published {
   requires?: Record<string, unknown>;
   method_key?: string;
   method_weights?: Record<string, number>;
+  peer_comparison?: typeof aggregate.catalog.lifting.peer_comparison;
   curve: {
     kind: string;
+    published_reference?: Scalar;
     rows?: { value: Scalar; ratio: number }[];
     reference?: Scalar;
     bounds?: number[];
@@ -132,11 +141,21 @@ export function day(v: unknown): string {
   // Every month contains the first 28 days. Check longer dates for rollover.
   return monthDay <= 28 || new Date(s).getUTCDate() === monthDay ? s : "";
 }
+// Scoring compares the same few hundred dates many thousands of times.
+const parsedDates = new Map<string, number>();
+function epoch(date: string) {
+  let ms = parsedDates.get(date);
+  if (ms === undefined) {
+    if (parsedDates.size >= 20_000) parsedDates.clear();
+    parsedDates.set(date, (ms = Date.parse(date)));
+  }
+  return ms;
+}
 export function distance(to: string, from: string) {
-  return (Date.parse(to) - Date.parse(from)) / 86400000;
+  return (epoch(to) - epoch(from)) / 86400000;
 }
 export function offset(date: string, days: number) {
-  return new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
+  return new Date(epoch(date) + days * 86400000).toISOString().slice(0, 10);
 }
 /** Fraction of the current birthday-to-birthday year, measured in UTC calendar days. */
 export function calendarAge(birth: string, at: string) {
@@ -263,6 +282,22 @@ export function contrast(f: Published, x: unknown) {
     ref = logTable(f, c.reference);
   return actual === null || ref === null ? null : actual - ref;
 }
+export function publishedLogEffect(
+  field: Published, value: Scalar, age: number, sex: unknown, weight = field.shrinkage,
+) {
+  const peers = field.peer_comparison;
+  if (peers) {
+    if (!peers.prevalence.some(band => band.sex === sex && age >= band.ages[0] && age < band.ages[1] + 1))
+      return null;
+    const log = logTable(field, value);
+    if (log === null) return null;
+    const limit = model.evidence.individual_log_cap;
+    return Math.max(-limit, Math.min(limit, field.shrinkage * log));
+  }
+  const log = contrast(field, value);
+  return log === null ? null : weight * Math.max(field.log_floor ?? -Infinity, log);
+}
+
 function transform(key: string, x: number) {
   if (key === "alcohol" || key === "fibre") {
     const f = catalog[key],

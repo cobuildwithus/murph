@@ -7,6 +7,8 @@ import {
   number,
   rowDay,
   unique,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -141,7 +143,7 @@ function holdMealComparison(samples: LoggedDensity[]) {
   });
 }
 
-function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
+function densityFactor(days: Map<string, MealDay>, at: string, mult: number, swap?: FactorSwap) {
   const cfg = config.logged_meals;
   const dates: StreamDates = new Map();
   const samples: LoggedDensity[] = [];
@@ -166,8 +168,9 @@ function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
       meals += Math.min(3, nutrients.length);
     }
   }
-  const row = replay("meal_density", dates, at, (value) =>
-    factor(
+  const row = replay("meal_density", dates, at, (v) => {
+    const value = swappedNumber(swap, "meal_density", v);
+    return factor(
       "meal_density",
       value,
       "g/1,000 logged kcal",
@@ -177,8 +180,8 @@ function densityFactor(days: Map<string, MealDay>, at: string, mult: number) {
       cfg.quality,
       "C, selective meal log",
       config.sources.meal_fibre,
-    ),
-  );
+    );
+  });
   if (!row) return null;
   const reliability = meals / (3 * recentDates);
   return {
@@ -235,26 +238,28 @@ export function mealFactors(
   ci: Observation[],
   habitualFibre: boolean,
   mult: number,
+  swap?: FactorSwap,
 ) {
   const result: Rows = {};
   if (!data.meals?.length) return result;
   const groups = releasedGroups(data.meals, at, (r) => String(r.id));
   if (!habitualFibre && ci.some((r) => r.diet_day_complete === true)) {
-    const rec = replay("meal_fibre", mealDays(groups, at, ci), at, (v) =>
-      factor(
+    const rec = replay("meal_fibre", mealDays(groups, at, ci), at, (value) => {
+      const v = swappedNumber(swap, "meal_fibre", value);
+      return factor(
         "meal_fibre",
         v,
         "g/day",
         30,
         (mult * config.meal_quality * Math.log(0.89) * (clamp(v, 10, 35) - 20)) / 10,
         config.meal_quality,
-      ),
-    );
+      );
+    });
     if (rec) result.meal_fibre = rec;
   }
   const { days, doses } = loggedMeals(groups, at);
   if (!habitualFibre && !result.meal_fibre) {
-    const density = densityFactor(days, at, mult);
+    const density = densityFactor(days, at, mult, swap);
     if (density) result.meal_density = density;
   }
   return Object.assign(result, timingFactors(data, at, doses));

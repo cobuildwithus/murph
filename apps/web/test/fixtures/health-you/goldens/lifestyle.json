@@ -1,7 +1,7 @@
 {
   "years": 0,
   "answered": 0,
-  "total": 33,
+  "total": 38,
   "toUpdate": 0,
   "parts": [
     {
@@ -11,6 +11,35 @@
       "young": null,
       "aging": null,
       "questions": [
+        {
+          "key": "lifting_frequency",
+          "text": "How often do you lift weights or do strength training?",
+          "inputKind": "options",
+          "options": [
+            {
+              "value": "Never",
+              "label": "Never"
+            },
+            {
+              "value": "Less than once a month",
+              "label": "Less than once a month"
+            },
+            {
+              "value": "1 to 3 times a month",
+              "label": "1 to 3 times a month"
+            },
+            {
+              "value": "Once or twice a week",
+              "label": "Once or twice a week"
+            },
+            {
+              "value": "3 or more times a week",
+              "label": "3 or more times a week"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
         {
           "key": "usual_pace",
           "text": "When you go for your regular walks, how fast do you usually walk?",
@@ -911,6 +940,101 @@
             {
               "value": "All over",
               "label": "All over"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        }
+      ]
+    },
+    {
+      "key": "health",
+      "title": "Health",
+      "years": 0,
+      "questions": [
+        {
+          "key": "selfRatedHealth",
+          "text": "How would you rate your overall health?",
+          "options": [
+            {
+              "value": "excellent",
+              "label": "Excellent"
+            },
+            {
+              "value": "veryGood",
+              "label": "Very good"
+            },
+            {
+              "value": "good",
+              "label": "Good"
+            },
+            {
+              "value": "fair",
+              "label": "Fair"
+            },
+            {
+              "value": "poor",
+              "label": "Poor"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "seriousDisease",
+          "text": "Has a doctor ever told you that you had heart failure, a heart attack, a stroke or cancer?",
+          "options": [
+            {
+              "value": "yes",
+              "label": "Yes"
+            },
+            {
+              "value": "no",
+              "label": "No"
+            },
+            {
+              "value": "unsure",
+              "label": "Not sure"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "diabetes",
+          "text": "Have you been diagnosed with diabetes outside of pregnancy?",
+          "options": [
+            {
+              "value": "yes",
+              "label": "Yes"
+            },
+            {
+              "value": "no",
+              "label": "No"
+            },
+            {
+              "value": "unsure",
+              "label": "Not sure"
+            }
+          ],
+          "answer": null,
+          "expired": false
+        },
+        {
+          "key": "ageEligibility",
+          "text": "Does pregnancy or recovery after childbirth apply to you now?",
+          "options": [
+            {
+              "value": "pregnant",
+              "label": "Currently pregnant"
+            },
+            {
+              "value": "postpartum",
+              "label": "Gave birth in the past 180 days"
+            },
+            {
+              "value": "neither",
+              "label": "Neither"
             }
           ],
           "answer": null,

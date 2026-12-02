@@ -52,7 +52,7 @@ const habitOrder = [
   "nut_frequency", "yogurt_frequency", "olive_oil", "table_salt", "fruit_juice", "tv_hours", "sleep_initiation",
   "early_waking", "nonrestorative_sleep", "daytime_sleepiness", "habitual_nap", "natural_teeth", "living_alone",
   "visit_frequency", "volunteer_hours", "loneliness", "other_tobacco", "passive_smoke",
-  "chewing_change", "widespread_pain", "menopause", "fried_chicken", "fried_seafood",
+  "chewing_change", "widespread_pain", "menopause", "fried_chicken", "fried_seafood", "lifting_frequency",
 ] as const satisfies readonly (keyof typeof habitQuestionsV1)[];
 
 export function eligibleHabits(input: YouInputs) {

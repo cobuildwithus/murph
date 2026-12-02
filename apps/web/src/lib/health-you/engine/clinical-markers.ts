@@ -12,6 +12,8 @@ import {
   released,
   rowDay,
   unique,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -126,7 +128,7 @@ function latestLabValues(data: MemberEvidence, at: string) {
   }
   return { values, draws };
 }
-function bodyRatios(data: MemberEvidence, at: string) {
+function bodyRatios(data: MemberEvidence, at: string, swap?: FactorSwap) {
   const values: Record<string, number> = {};
   const body = dated(data, "body", at, 730);
   const conditions = restrictions(data.profile);
@@ -141,7 +143,7 @@ function bodyRatios(data: MemberEvidence, at: string) {
     }
     const waist = measure("waist_cm", 40, 200, 0, 180),
       height = measure("height_cm", 100, 230, 0, 730) ?? number(data.profile.height_cm);
-    if (waist && between(height, 100, 230)) values.whtr = waist / height;
+    if (waist && between(height, 100, 230)) values.whtr = swappedNumber(swap, "waist", waist) / height;
     const past = measure("weight_kg", 30, 300, 300, 420),
       now = measure("weight_kg", 30, 300, 0, 30);
     const intent = pick(
@@ -156,9 +158,30 @@ function bodyRatios(data: MemberEvidence, at: string) {
   }
   return values;
 }
-function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null) {
+/** A value Murph works out from another reading, and the row that reading has. */
+export const derivedFrom: Record<string, string> = { egfr: "creatinine", homa_ir: "fasting_glucose", whtr: "waist" };
+
+/** Sets the filtration rate from a creatinine newer than any reported rate. Returns the creatinine-only year. */
+function estimateFiltration(values: Record<string, number>, draws: ReturnType<typeof latestLabValues>["draws"], age: number,
+  sex: Sex) {
+  if (!draws.creatinine || (draws.egfr && !collectedAfter(draws.creatinine, draws.egfr))) return undefined;
+  const cystatin = sameLabSample(draws.creatinine, draws.cystatin_c) ? values.cystatin_c : undefined;
+  const egfr = filtration(age, sex, values.creatinine, cystatin);
+  if (!between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) return undefined;
+  values.egfr = egfr;
+  return cystatin === undefined ? Number(draws.creatinine.date.slice(0, 4)) : undefined;
+}
+
+/**
+ * A comparison changes the member's own reading, so whatever is worked out from it follows. A worked-out
+ * value is compared directly only to place its own row.
+ */
+function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl: number | null, swap?: FactorSwap) {
   const { values, draws } = latestLabValues(data, at);
   if (nonHdl != null) values.non_hdl = nonHdl;
+  const key = swap?.key === "lpa_molar" ? "lpa" : swap?.key === "fasting_glucose" ? "glucose" : swap?.key;
+  const reading = swap && key && !(key in derivedFrom) && Object.hasOwn(values, key);
+  if (reading) values[key] = swappedNumber(swap, swap.key, values[key]);
   if (values.glucose !== undefined) {
     values.fasting_glucose = values.glucose;
     if (
@@ -168,16 +191,10 @@ function collect(data: MemberEvidence, at: string, age: number, sex: Sex, nonHdl
     )
       values.homa_ir = (values.glucose * values.insulin) / 405;
   }
-  let egfrCreatinineYear: number | undefined;
-  if (draws.creatinine && (!draws.egfr || collectedAfter(draws.creatinine, draws.egfr))) {
-    const cystatin = sameLabSample(draws.creatinine, draws.cystatin_c) ? values.cystatin_c : undefined;
-    const egfr = filtration(age, sex, values.creatinine, cystatin);
-    if (between(egfr, model.candidates.egfr.min, model.candidates.egfr.max)) {
-      values.egfr = egfr;
-      if (cystatin === undefined) egfrCreatinineYear = Number(draws.creatinine.date.slice(0, 4));
-    }
-  }
-  return { values: { ...values, ...bodyRatios(data, at) }, egfrCreatinineYear };
+  const egfrCreatinineYear = estimateFiltration(values, draws, age, sex);
+  const all = { ...values, ...bodyRatios(data, at, swap) };
+  if (swap && !reading && Object.hasOwn(all, swap.key)) all[swap.key] = swappedNumber(swap, swap.key, all[swap.key]);
+  return { values: all, egfrCreatinineYear };
 }
 function leanChange(data: MemberEvidence, at: string) {
   if (restrictions(data.profile).body) return null;
@@ -219,8 +236,9 @@ export function clinicalMarkers(
   mult: number,
   nonHdl: number | null,
   legacy = false,
+  swap?: FactorSwap,
 ) {
-  const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl);
+  const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl, swap);
   const trend = leanChange(data, at);
   if (trend !== null)
     core.lean_change = factor(

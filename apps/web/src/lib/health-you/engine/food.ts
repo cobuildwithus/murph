@@ -8,6 +8,8 @@ import {
   native,
   number,
   rowDay,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -55,6 +57,7 @@ export function foodFactors(
   ci: Observation[],
   core: Rows,
   mult: number,
+  swap?: FactorSwap,
 ) {
   const result: Rows = {};
   const weeks = dated(data, "food_weeks", at, 42)
@@ -89,21 +92,23 @@ export function foodFactors(
         "C, seven-day recall",
         "https://pubmed.ncbi.nlm.nih.gov/24621084/",
       );
-    if (!disordered)
+    if (!disordered) {
+      const value = swappedNumber(swap, "food_pattern", week.value);
       result.food_pattern = factor(
         "food_pattern",
-        week.value,
+        value,
         "partial pattern /100",
         100,
-        mult * week.quality * Math.log(config.food_hr_span) * (week.value / 100 - 0.5),
+        mult * week.quality * Math.log(config.food_hr_span) * (value / 100 - 0.5),
         week.quality,
         "C, seven-day pattern proxy",
       );
+    }
     if (week.drinks !== null && !core.alcohol) {
-      const rec = native("alcohol", week.drinks * 2, age, sex, 0.3);
+      const rec = native("alcohol", swappedNumber(swap, "alcohol", week.drinks * 2), age, sex, 0.3);
       if (rec) result.alcohol = { ...rec, reference: "reported seven-day alcohol proxy" };
     }
   }
-  if (!disordered) Object.assign(result, mealFactors(data, at, ci, Boolean(core.fibre), mult));
+  if (!disordered) Object.assign(result, mealFactors(data, at, ci, Boolean(core.fibre), mult, swap));
   return result;
 }

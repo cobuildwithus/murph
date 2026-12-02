@@ -464,8 +464,10 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ lifestyle: { answered: 1 } });
     expect(mocks.inputs).toHaveBeenCalledWith(memberId, expect.any(AbortSignal), now, now, expect.anything(),
       expect.objectContaining({ accepted: [choice] }));
+    const published = buildViews(snapshot).you;
     expect(await readPrivateYou(auth, "you", signal)).toMatchObject({
-      age: buildViews(snapshot).you.age, questions: buildViews(snapshot).you.questions,
+      age: published.age, questions: published.questions,
+      factors: published.factors.map(({ key, list, gain, bar }) => ({ key, list, gain, bar })),
     });
     expect(mocks.publish).not.toHaveBeenCalled();
     expect(mocks.save).not.toHaveBeenCalled();
@@ -484,6 +486,7 @@ describe("private view authority and dependency lifecycle", () => {
     expect(canonical.week).toBeDefined();
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({
       week: canonical.week, questions: canonical.questions, lifestyle: { answered: 1 },
+      factors: canonical.factors.map(({ key, list, gain }) => ({ key, list, gain })),
     });
     expect(mocks.publish).not.toHaveBeenCalled();
   });
@@ -619,11 +622,11 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.cache.mockResolvedValue({
       memberId,
       revision: "old",
-      dependency: dependency.replace(JSON.stringify(MODEL_VERSION), '"r23.0"'),
+      dependency: dependency.replace(JSON.stringify(MODEL_VERSION), '"r26.0"'),
       viewsEncrypted: "sealed",
     });
     const retired = buildViews(snapshot);
-    retired.you.version = "r23.0";
+    retired.you.version = "r26.0";
     mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views: retired })]);
     mocks.inputs.mockRejectedValue(new Error("Source unavailable"));
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "unavailable" });

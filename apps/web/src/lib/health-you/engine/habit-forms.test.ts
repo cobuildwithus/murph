@@ -10,6 +10,7 @@ const forms: {
   date: string;
   watch: Record<string, { checkins: Observation[] }>;
   legacy: { key: string; label: string; code: Scalar | null; outcomes: Outcome[] }[];
+  lifting_replay: { key: string; label: string; code: Scalar | null; outcomes: [number, Record<string, number>][] }[];
   derivations: [string, string, Scalar | null][];
 } = JSON.parse(readFileSync(new URL("../../../../test/fixtures/health-you/forms.json", import.meta.url), "utf8"));
 const date = forms.date;
@@ -18,6 +19,7 @@ const profile = { age: 66, sex: "female", joined: date };
 
 it("checks the complete historical vocabulary", () => {
   expect(new Set(forms.legacy.map(({ key, label }) => JSON.stringify([key, label]))).size).toBe(161);
+  expect(new Set(forms.lifting_replay.map(({ key, label }) => JSON.stringify([key, label]))).size).toBe(239);
 });
 
 it("limits the core diagnosis to 3,650 days while keeping the separate disease-free history", () => {
@@ -54,6 +56,25 @@ it.each(forms.legacy)("replays $key / $label through the action and scoring boun
       if (years === null) expect(row).toBeUndefined();
       else expect(Math.abs(row.years - years)).toBeLessThanOrEqual(1e-10);
       expect(result.value).toBe(age);
+    }
+  }
+  expect(i).toBe(outcomes.length);
+});
+
+it.each(forms.lifting_replay)("replays $key / $label across all six R26 lifting contexts", ({ key, label, code, outcomes }) => {
+  const answer = { ...form(key, label), reported_at: date, source: "member-assessment", answerKey: key };
+  expect(adapt({ checkins: [answer] }).checkins?.[0].answer).toBe(code);
+  let i = 0;
+  for (const sex of ["female", "male"]) {
+    for (const lifting of [null, "never", "1–2/week"]) {
+      const checkins = [answer, { date, serious_disease: false, smoking: "never" },
+        ...(lifting ? [{ date, method_verified: true, lifting }] : [])];
+      const result = score(adapt({ age: 60, sex, joined: date, checkins }), date)!;
+      const [age, years] = outcomes[i++];
+      expect(result.value).toBe(age);
+      expect(Object.keys(result.rows).sort()).toEqual(Object.keys(years).sort());
+      for (const [factor, expected] of Object.entries(years))
+        expect(Math.abs(result.rows[factor].years - expected), factor).toBeLessThanOrEqual(1e-10);
     }
   }
   expect(i).toBe(outcomes.length);
