@@ -1,5 +1,5 @@
-import { revokeAppleClinicalEnrollmentTx } from "../clinical-records/apple-revocation";
 import "server-only";
+import { revokeAppleClinicalEnrollmentTx } from "../clinical-records/apple-revocation";
 
 import { createHash, randomBytes } from "node:crypto";
 
