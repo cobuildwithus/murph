@@ -2372,7 +2372,7 @@ describe("hosted web production migration guard", () => {
     );
     assert.match(
       productionNextBuildScript,
-      /node scripts\/run-next-with-worker-options\.cjs "\$worker_node_options" "\$next_bin" build --webpack/u,
+      /node scripts\/run-next-with-worker-options\.mts "\$worker_node_options" "\$next_bin" build --webpack/u,
     );
     assert.doesNotMatch(productionNextBuildScript, /\.next\/cache\/webpack/u);
 

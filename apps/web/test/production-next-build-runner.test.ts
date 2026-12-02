@@ -148,14 +148,14 @@ test("production Next runner owns the cache transition and fail-closed epoch", a
       "NODE_OPTIONS=--trace-warnings --max-old-space-size=1024",
       "GOMEMLIMIT=8GiB",
       "TYPECHECK_GATE=",
-      "scripts/run-next-with-worker-options.mjs",
+      "scripts/run-next-with-worker-options.mts",
       "--trace-warnings --max-old-space-size=3072",
       "/fixture/next",
       "typegen",
       "NODE_OPTIONS=--trace-warnings --max-old-space-size=1024",
       "GOMEMLIMIT=1GiB",
       "TYPECHECK_GATE=complete",
-      "scripts/run-next-with-worker-options.mjs",
+      "scripts/run-next-with-worker-options.mts",
       "--trace-warnings --max-old-space-size=3072",
       "/fixture/next",
       "build",
@@ -236,7 +236,7 @@ test("production Next runner fails closed before compilation when the prepared t
       "NODE_OPTIONS=--trace-warnings --max-old-space-size=1024",
       "GOMEMLIMIT=8GiB",
       "TYPECHECK_GATE=",
-      "scripts/run-next-with-worker-options.mjs",
+      "scripts/run-next-with-worker-options.mts",
       "--trace-warnings --max-old-space-size=3072",
       "/fixture/next",
       "typegen",
@@ -296,7 +296,7 @@ test("Next compiler forks receive their own heap limit", async () => {
       console.log(JSON.stringify([getHeapStatistics().heap_size_limit, Number(childLimit)]));
     `);
     const result = spawnSync(process.execPath, [
-      path.join(appRoot, "scripts", "run-next-with-worker-options.mjs"),
+      path.join(appRoot, "scripts", "run-next-with-worker-options.mts"),
       "--max-old-space-size=512", probe,
     ], { env: { ...process.env, NODE_OPTIONS: "--max-old-space-size=128" }, encoding: "utf8" });
     expect(result.status).toBe(0);

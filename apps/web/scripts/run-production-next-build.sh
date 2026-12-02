@@ -55,7 +55,7 @@ printf '[apps/web build] Next memory policy: compiler=webpack parent_old_space_m
 set_node_old_space "$build_worker_old_space_mb"
 worker_node_options="$NODE_OPTIONS"
 set_node_old_space "$parent_old_space_mb"
-node scripts/run-next-with-worker-options.mjs "$worker_node_options" "$next_bin" typegen
+node scripts/run-next-with-worker-options.mts "$worker_node_options" "$next_bin" typegen
 
 set_node_old_space "$parent_old_space_mb"
 node "--max-old-space-size=$parent_old_space_mb" \
@@ -68,7 +68,7 @@ export MURPH_HOSTED_WEB_PREPARED_TYPECHECK=complete
 # limits do not cover them. Scope their soft target to this compilation, never
 # to the separate native TypeScript source check in the package build.
 GOMEMLIMIT="$esbuild_go_memlimit" \
-  node scripts/run-next-with-worker-options.mjs "$worker_node_options" "$next_bin" build --webpack
+  node scripts/run-next-with-worker-options.mts "$worker_node_options" "$next_bin" build --webpack
 
 if [[ "$cache_reset" == 1 ]]; then
   mkdir -p "$(dirname "$build_cache_stamp")"
