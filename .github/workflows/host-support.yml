@@ -172,6 +172,12 @@ jobs:
       - name: Install deps
         run: pnpm install --frozen-lockfile
 
+      # A top-level read across an import cycle throws "Cannot access 'X'
+      # before initialization" for whichever route loads the cycle from the
+      # wrong end (the 2026-12-02 outage). Static, so it needs no build.
+      - name: Guard module evaluation order
+        run: pnpm verify:module-cycles
+
       - name: Guard cyclomatic complexity regressions
         if: ${{ github.event_name == 'pull_request' }}
         env:

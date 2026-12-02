@@ -594,6 +594,7 @@ run_workspace_boundary_check() {
 
   node "scripts/verify-workspace-boundaries.mjs" || status=$?
   node "scripts/check-workspace-package-cycles.mjs" || status=$?
+  pnpm --silent exec tsx "scripts/check-module-cycles.ts" || status=$?
 
   return "$status"
 }
