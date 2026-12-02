@@ -3,7 +3,7 @@ import {
   type AthenaOrganization as Organization, type AthenaSite,
 } from "./athena-directory-snapshot";
 import { athenaPracticeId, buildAthenaProviderEntry } from "./athena-policy";
-import { milesBetween, type DirectoryPoint, type LocationCell, type PostalCentroidLookup } from "./directory-geography";
+import { milesBetween, type DirectoryLocality, type DirectoryPoint, type LocationCell, type PostalCentroidLookup } from "./directory-geography";
 import { compareNearby, searchSelectors, type NearbyRank } from "./provider-directory";
 import type { AthenaProviderDirectoryEntry } from "./provider-directory-artifact";
 import { clinicalLogoPath } from "./provider-logos";
@@ -87,6 +87,7 @@ type SearchInput = {
   city?: string | null;
   state?: string | null;
   near?: LocationCell;
+  locality?: DirectoryLocality;
   postalCentroid?: PostalCentroidLookup;
 };
 type SearchOrg = {
@@ -281,7 +282,8 @@ function bestMatchingSite(
   for (let i = 0; i < sites.length; i += 1) {
     const site = sites[i]!;
     const addressScore = absent && containsAllTokens(org.places[i]!, absent) ? 55 : 0;
-    const relevance = Math.max(nameScore, addressScore) + siteLocationScore(site, city, state);
+    const relevance = selectors.inLocality ? Number(selectors.inLocality(site[0], site[1]))
+      : Math.max(nameScore, addressScore) + siteLocationScore(site, city, state);
     if (relevance < score || (hasText && !relevance)) continue;
     const siteMiles = distanceFor(site[2]);
     if (!best || relevance > score || siteMiles < distance) best = site;

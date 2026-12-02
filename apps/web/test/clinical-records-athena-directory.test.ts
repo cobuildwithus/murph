@@ -110,4 +110,11 @@ describe("athenahealth practice directory", () => {
     const away = searchAthenaDirectoryCandidates({ near: { lat: 32, lon: -117 }, postalCentroid });
     expect(away).toEqual([]);
   });
+
+  it("restricts network discovery to practices with a site in the exact city and state", () => {
+    const search = (city: string, state: string) => searchAthenaDirectoryCandidates({ locality: { city, state } });
+    expect(search("quartz harbor", "IL").map(entry => entry.fhirBaseUrl).sort()).toEqual([base, second]);
+    expect(search("Quartz", "IL")).toEqual([]);
+    expect(search("Quartz Harbor", "IA")).toEqual([]);
+  });
 });
