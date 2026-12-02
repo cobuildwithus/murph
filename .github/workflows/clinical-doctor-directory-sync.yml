@@ -12,8 +12,8 @@ on:
         type: boolean
         default: false
   schedule:
-    # Weekly on Mondays at 10:47 UTC (90 minutes after clinical-provider-directory.yml).
-    - cron: '47 10 * * 1'
+    # Weekly in the middle of the US night: Tuesdays at 08:17 UTC (3:17 AM EST / 12:17 AM PST).
+    - cron: '17 8 * * 2'
 
 permissions:
   contents: read
