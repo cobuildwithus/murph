@@ -61,28 +61,6 @@ interface ExperimentLifecycleContext {
   yielded: boolean
 }
 
-export async function buildExperimentLifecycleSeeds(
-  input: BuildExperimentLifecycleSeedsInput,
-): Promise<MurphManagedAutomationSeed[]> {
-  return buildExperimentManagedSeeds(input)
-}
-
-async function buildExperimentManagedSeeds(
-  input: BuildExperimentLifecycleSeedsInput,
-): Promise<MurphManagedAutomationSeed[]> {
-  if (input.shouldYield?.() === true) {
-    return []
-  }
-  const context = await loadExperimentLifecycleContext(input)
-  if (context.yielded) {
-    return []
-  }
-  return buildExperimentManagedSeedsFromContext(
-    context,
-    input.shouldYield ?? null,
-  ).seeds
-}
-
 function buildExperimentManagedSeedsFromContext(
   context: ExperimentLifecycleContext,
   shouldYield: (() => boolean) | null = null,
@@ -168,18 +146,6 @@ async function resolveVaultTimeZoneOrNull(vaultRoot: string): Promise<string | n
 }
 
 /**
- * Managed-runtime aggregate kept for the existing call site.
- *
- * User-facing lifecycle support remains explicit-opt-in. Deterministic
- * outcome persistence is handled separately by `persistDueExperimentOutcomes`.
- */
-export function buildExperimentFinalResultsSeeds(
-  input: BuildExperimentLifecycleSeedsInput,
-): Promise<MurphManagedAutomationSeed[]> {
-  return buildExperimentManagedSeeds(input)
-}
-
-/**
  * One authoritative lifecycle scan for the managed installer. Outcome
  * maintenance and seed composition intentionally share this snapshot so
  * setup remains O(1) vault reads rather than reloading once per experiment.
@@ -225,23 +191,6 @@ export async function prepareExperimentLifecycleAutomations(
  * notification expiry. A linked stable outcome is complete for maintenance;
  * a missing outcome is still written even late.
  */
-export async function persistDueExperimentOutcomes(
-  input: BuildExperimentLifecycleSeedsInput,
-): Promise<{ processedCount: number; yielded?: true }> {
-  if (input.shouldYield?.() === true) {
-    return { processedCount: 0, yielded: true }
-  }
-  const context = await loadExperimentLifecycleContext(input)
-  if (context.yielded || input.shouldYield?.() === true) {
-    return { processedCount: 0, yielded: true }
-  }
-  return persistDueExperimentOutcomesFromContext(
-    input.vaultRoot,
-    context,
-    input.shouldYield ?? null,
-  )
-}
-
 async function persistDueExperimentOutcomesFromContext(
   vaultRoot: string,
   context: ExperimentLifecycleContext,

@@ -33,13 +33,8 @@ import {
 
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
-  buildCodexAppServerSteerRequest,
-  buildCodexAppServerArgs,
-  compactWarmCodexThread,
-  executeCodexAppServerTurn as executeCodexAppServerTurnUnchecked,
-  preinitializeCodexAppServer,
   readCodexAppServerTurnFailureContext,
   stopWarmCodexAppServer,
   waitForWarmCodexBackgroundWork,
@@ -47,10 +42,8 @@ import {
 import {
   attachCodexAppServerProcessExitCleanup,
   stopCodexAppServerChild,
-  withCodexRpcTimeout,
 } from '../src/assistant-codex/app-server-rpc.ts'
 import {
-  GROUP_ACCESS_FRESH_NATIVE_RESPONSE_HANDLING,
   resolveMurphDynamicTools,
 } from '../src/assistant-codex/dynamic-tools.ts'
 import type {
@@ -58,18 +51,6 @@ import type {
 } from '../src/assistant/hosted-tool-context.ts'
 import {
   CODEX_CONTEXT_COMPACTION_PROGRESS_TEXTS,
-  extractAssistantMessageFallback,
-  extractCodexErrorInfo,
-  extractCodexErrorMessage,
-  extractCodexProgressEventFromNormalized,
-  extractCodexSessionId,
-  extractCodexStatusEventFromStderrLine,
-  extractCodexTraceUpdates,
-  extractCodexTraceUpdatesFromNormalized,
-  isCodexConnectionLossText,
-  normalizeCodexEvent,
-  normalizeStatusText,
-  type CodexNormalizedEvent,
 } from '../src/assistant-codex-events.ts'
 
 describe('assistant codex runtime', () => {it('fails closed on unexpected app-server requests under approvalPolicy=never', async () => {

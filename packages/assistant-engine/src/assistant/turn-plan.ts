@@ -3,7 +3,6 @@ import {
   HOSTED_RUNTIME_PROCESS_ENV_MARKER,
   resolveAssistantCliAccessContext,
 } from '../assistant-cli-access.js'
-import { resolveAssistantOperatorAuthority } from './operator-authority.js'
 import { resolveAssistantConversationPolicy } from './conversation-policy.js'
 import {
   resolveAssistantFirstContactStateDocIds,
@@ -67,7 +66,7 @@ export async function resolveAssistantTurnSharedPlan(
     conversationPolicy,
     onboardingGuidanceOpen,
     firstContactStateDocIds,
-    operatorAuthority: resolveAssistantOperatorAuthority(input.operatorAuthority),
+    operatorAuthority: conversationPolicy.operatorAuthority,
     persistUserPromptOnFailure: input.persistUserPromptOnFailure ?? true,
     requestedWorkingDirectory,
   }

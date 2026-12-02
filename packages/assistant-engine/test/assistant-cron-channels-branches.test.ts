@@ -1,7 +1,6 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import type { InboxShowResult } from '@murphai/operator-config/inbox-cli-contracts'
 import {
   type AssistantCronSchedule,
 } from '@murphai/operator-config/assistant-cli-contracts'
@@ -1005,30 +1004,4 @@ function readJsonBody(body: string | Blob | FormData | undefined): Record<string
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
-}
-
-function createInboxCapture(
-  threadIsDirect: boolean,
-): InboxShowResult['capture'] {
-  return {
-    accountId: null,
-    actorId: null,
-    actorIsSelf: false,
-    actorName: null,
-    attachmentCount: 0,
-    attachments: [],
-    captureId: 'capture-1',
-    createdAt: '2026-04-08T00:00:00.000Z',
-    sourceDirectory: 'raw/inbox/telegram/capture-1',
-    eventId: 'event-1',
-    externalId: 'external-1',
-    occurredAt: '2026-04-08T00:00:00.000Z',
-    promotions: [],
-    receivedAt: null,
-    source: 'telegram',
-    text: null,
-    threadId: 'thread-1',
-    threadIsDirect,
-    threadTitle: null,
-  }
 }

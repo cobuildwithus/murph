@@ -11,7 +11,6 @@ import {
   type AssistantResponseMedia,
 } from '@murphai/operator-config/assistant-cli-contracts'
 
-import type { ConversationRef } from '../src/assistant/conversation-ref.ts'
 import { ASSISTANT_CHANNEL_ADAPTERS } from '../src/assistant/channels/descriptors.ts'
 import { sendLinqMessage } from '../src/assistant/channels/runtime.ts'
 import {
@@ -1734,15 +1733,6 @@ describe('channel helper seams', () => {
     })
   })
 })
-
-function createConversation(
-  input: Partial<ConversationRef>,
-): ConversationRef {
-  return {
-    directness: 'direct',
-    ...input,
-  }
-}
 
 function createTypingHandle(): AssistantChannelActivityHandle {
   return {

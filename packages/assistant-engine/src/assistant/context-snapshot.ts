@@ -1630,24 +1630,6 @@ function isSupplementRegimen(regimen: RegimenFrontmatter): boolean {
   return normalizeToken(regimen.kind) === 'supplement'
 }
 
-function firstString(
-  record: Record<string, unknown> | null,
-  keys: readonly string[],
-): string | null {
-  if (!record) {
-    return null
-  }
-
-  for (const key of keys) {
-    const value = record[key]
-    if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim()
-    }
-  }
-
-  return null
-}
-
 function normalizeToken(value: string | null | undefined): string | null {
   const normalized = normalizeNullableString(value)
   return normalized ? normalized.toLowerCase() : null

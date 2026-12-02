@@ -199,7 +199,6 @@ import {
   ASSISTANT_AUTHORED_RESPONSE_MEDIA_MAX_ITEMS,
   dedupeAssistantResponseMediaList,
   matchesExactAssistantVaultImageResponseMedia,
-  normalizeAssistantResponseMediaList,
 } from '../assistant/response-media.js'
 import {
   buildToolCallValidationFeedback,
@@ -7528,17 +7527,6 @@ function readStringField(
   return typeof value === 'string' ? { [field]: value } : {}
 }
 
-function readStringOrNullField(
-  record: Record<string, unknown>,
-  field: string,
-): Record<string, string | null> {
-  const value = record[field]
-  if (value === null) {
-    return { [field]: null }
-  }
-  return typeof value === 'string' ? { [field]: value } : {}
-}
-
 function readSanitizedComputerUrlField(
   record: Record<string, unknown>,
   field: string,
@@ -8869,10 +8857,6 @@ function buildDynamicToolValidationDigest(input: {
 
 function readZodObjectRootKeys(schema: { shape?: Record<string, unknown> }): string[] {
   return Object.keys(schema.shape ?? {})
-}
-
-function normalizeNullableStringValue(value: unknown): string | null {
-  return typeof value === 'string' ? normalizeNullableString(value) : null
 }
 
 function phoneCallStopFailureReason(state: string): ToolFailureReason {

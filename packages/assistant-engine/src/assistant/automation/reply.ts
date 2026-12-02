@@ -124,7 +124,6 @@ import {
 } from './failure-observability.js'
 import {
   ASSISTANT_AUTO_REPLY_COMPOUND_INPUT_MAX,
-  collectAssistantAutoReplyGroup,
   loadAssistantAutoReplyGroupItems,
   shouldGroupAdjacentConversationInput,
   type AssistantAutoReplyGroupItem,
@@ -3235,15 +3234,6 @@ function buildAssistantInputCandidateTranscriptText(
   return null
 }
 
-function buildAutoReplyAcceptedTurnTranscriptText(
-  inputSummaries: readonly AssistantAutoReplyGroupItem['summary'][],
-): string | null {
-  const lines = inputSummaries
-    .map(buildAutoReplyAcceptedInputSummaryTranscriptText)
-    .filter((text): text is string => text !== null)
-  return lines.length > 0 ? lines.join('\n\n') : null
-}
-
 function buildAutoReplyAcceptedInputTranscriptText(
   candidates: readonly AssistantInputCandidate[],
   fallbackInputSummaries: readonly AssistantAutoReplyGroupItem['summary'][],
@@ -3357,20 +3347,6 @@ async function mergeAssistantAutoReplyGroupContext(input: {
   const items = [...itemsByInputId.values()].sort((left, right) =>
     compareAssistantInputSummaryOrder(left.summary, right.summary),
   )
-
-  return createAssistantAutoReplyGroupContext(items)
-}
-
-async function createAssistantAutoReplyContextForInputSummaries(input: {
-  inputSummaries: readonly AssistantAutoReplyGroupItem['summary'][]
-  inputCandidatesByInputId?: ReadonlyMap<string, AssistantInputCandidate>
-  vault: string
-}): Promise<AssistantAutoReplyGroupContext | null> {
-  const items = await loadAssistantAutoReplyGroupItems({
-    inputSummaries: input.inputSummaries,
-    inputCandidatesByInputId: input.inputCandidatesByInputId,
-    vault: input.vault,
-  })
 
   return createAssistantAutoReplyGroupContext(items)
 }
