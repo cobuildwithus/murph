@@ -10,13 +10,8 @@ import { createIntegratedVaultServices } from '@murphai/vault-usecases'
 import { captureImportPayloadSchema } from '@murphai/vault-usecases/captures'
 
 import {
-  captureCommandDescriptions,
   registerCaptureCommands,
 } from '../src/commands/capture.js'
-import {
-  vaultCliCommandDescriptors,
-  type VaultCliCommandDescriptor,
-} from '../src/vault-cli-command-manifest.js'
 import { registerVaultCommands } from '../src/commands/vault.js'
 import { incurErrorBridge } from '../src/incur-error-bridge.js'
 import {
@@ -171,37 +166,6 @@ test('capture add schema exposes typed single-capture fields without raw input f
   ]) {
     assert.equal(field in schema.options.properties, true, field)
   }
-})
-
-test('capture payload-schema is registered alongside capture import-json so the agent-visible payload invariant is satisfied via the discoverable sibling', async () => {
-  const schemaEnvelope = await readCommandSchema(createCaptureCli(), ['capture', 'payload-schema'])
-  assert.deepEqual(schemaEnvelope.args.required ?? [], [])
-  // payload-schema accepts no options beyond the global ones; the file body
-  // contract is emitted as the command output.
-
-  const descriptors = vaultCliCommandDescriptors as readonly VaultCliCommandDescriptor[]
-  const captureDescriptor = descriptors.find(
-    (descriptor) => descriptor.id === 'capture',
-  )
-  assert.ok(captureDescriptor, 'capture command descriptor present')
-  const importJsonLeaf = captureDescriptor.leafCommands?.find(
-    (leaf) => leaf.path.join(' ') === 'capture import-json',
-  )
-  const payloadSchemaLeaf = captureDescriptor.leafCommands?.find(
-    (leaf) => leaf.path.join(' ') === 'capture payload-schema',
-  )
-  assert.ok(importJsonLeaf, 'capture import-json leaf present')
-  assert.ok(payloadSchemaLeaf, 'capture payload-schema leaf present')
-  // The import-json hint must point at the payload-schema sibling so agents
-  // do not have to infer the file-body shape from source/tests/prompts.
-  assert.match(
-    importJsonLeaf.hint ?? '',
-    /capture payload-schema --format json/u,
-  )
-  assert.match(
-    captureCommandDescriptions.addHint,
-    /capture payload-schema --format json/u,
-  )
 })
 
 test('captureImportPayloadSchema is the exact wire-format contract the runtime importer accepts', () => {

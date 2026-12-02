@@ -875,51 +875,13 @@ describe("runner bundle vault-cli esbuild step", () => {
     ).not.toThrow();
   });
 
-  // The parity battery compares bundled vs unbundled output, so a probe whose
-  // command was renamed away makes BOTH sides emit the same command-not-found
-  // error and the battery silently stops exercising the scoped module graph.
-  // Pin every scoped probe to a literal command path in the vault-cli command
-  // manifest so a rename fails here instead.
-  it("aims every scoped parity probe at a real vault-cli command path", async () => {
-    const bundleCliSource = await readFile(
-      new URL("../scripts/runner-bundle/bundle-cli.ts", import.meta.url),
-      "utf8",
+  it("rejects a scoped parity probe that neither binary recognizes", async () => {
+    const bundleDir = await stageFakeInstalledCli([
+      'if (process.argv.slice(2).some(arg => !arg.startsWith("-"))) console.log("is not a command for vault-cli");',
+      '',
+    ].join("\n"));
+    await expect(bundleInstalledVaultCliBinary(bundleDir)).rejects.toThrow(
+      /Unbundled vault-cli no longer recognizes parity probe/u,
     );
-    const probesSection = bundleCliSource
-      .split("VAULT_CLI_BUNDLE_PARITY_PROBES")[1]
-      ?.split("];")[0];
-    expect(probesSection).toBeDefined();
-    const parityProbes = [...(probesSection ?? "").matchAll(/\[([^\][]+)\]/g)]
-      .map((arrayMatch) => JSON.parse(`[${arrayMatch[1]}]`) as string[])
-      .filter((probe) => probe.length > 0);
-    expect(parityProbes).toContainEqual(["--help"]);
-    const scopedProbes = parityProbes.filter((probe) => !probe[0]?.startsWith("-"));
-    expect(scopedProbes.length).toBeGreaterThan(0);
-
-    const manifestSource = await readFile(
-      new URL(
-        "../../../packages/cli/src/vault-cli-command-manifest.ts",
-        import.meta.url,
-      ),
-      "utf8",
-    );
-    const manifestCommandPaths = [
-      ...manifestSource.matchAll(/path: \[([^\]]+)\]/g),
-    ].map((pathMatch) =>
-      [...pathMatch[1].matchAll(/'([^']+)'/g)].map((segment) => segment[1]),
-    );
-    expect(manifestCommandPaths.length).toBeGreaterThan(50);
-
-    for (const probe of scopedProbes) {
-      const startsWithManifestCommandPath = manifestCommandPaths.some(
-        (commandPath) =>
-          commandPath.length > 0 &&
-          commandPath.every((segment, index) => probe[index] === segment),
-      );
-      expect(
-        startsWithManifestCommandPath,
-        `parity probe \`${probe.join(" ")}\` does not start with any command path from the vault-cli command manifest`,
-      ).toBe(true);
-    }
   });
 });
