@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-02",
+  "order": 200,
+  "item": {
+    "id": "clinical-fact-note-recovery",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Clinical notes can recover on retry",
+    "summary": "Murph can now save a fact from a connected clinical record when its extracted note body contains only whitespace.",
+    "details": "Murph uses the statement already extracted from the record. A pending note can finish on its next retry without reconnecting the source.",
+    "relevanceTags": ["records", "clinical-records"],
+    "sourcePullRequests": []
+  }
+}

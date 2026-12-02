@@ -412,6 +412,10 @@ the pass finite, and the runtime enforces the raw manifest's per-page and total
 resource-count caps before import; raw FHIR is never added to a model prompt or
 runtime log.
 
+When a prepared clinical fact has a whitespace-only note body, apply uses the
+frozen fact’s statement as the body of the canonical note. This also works for
+jobs restored from a checkpoint.
+
 A clinical enrichment job waiting for extraction keeps its future retry time.
 Once that time passes, an empty cache starts a fresh one-minute wait. A ready
 result can wake its job earlier. A thrown apply error uses the ordinary mailbox
