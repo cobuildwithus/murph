@@ -1,4 +1,4 @@
-ARG HOSTED_RUNNER_BASE_IMAGE=ghcr.io/cobuildwithus/murph-cloudflare-runner-base:node24.22.1-codex0.172.0-runtime1
+ARG HOSTED_RUNNER_BASE_IMAGE=ghcr.io/cobuildwithus/murph-cloudflare-runner-base:node24.22.1-codex0.173.0-runtime1
 
 # Re-layer the exact pinned native runtime beside /app so lazy image loading
 # fetches the app-server hot set before the first provider turn.
