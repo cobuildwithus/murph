@@ -1,6 +1,6 @@
 # Doctor search: short names, full names, typos and portal matches
 
-Status: PR A (#5567) built and reviewed; PR B built (see "PR B as built").
+Status: completed
 
 ## Why
 
@@ -304,3 +304,5 @@ A live check after PR B found two gaps, fixed in PR C.
   dropped letter 24/25, swapped letters 25/25, nickname 23/25 (one none, one
   other name). In earlier runs every miss was a candidate miss: Luna picked
   the right name whenever it was offered. Slowest Luna answer 249 ms.
+Updated: 2026-12-02
+Completed: 2026-12-02
