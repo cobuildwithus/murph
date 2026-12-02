@@ -1,8 +1,4 @@
 import {
-  sanitizeHostedRuntimeErrorCode,
-  sanitizeHostedRuntimeErrorText,
-} from "@murphai/device-syncd/hosted-runtime";
-import {
   buildDeviceSyncCallbackErrorRedirectLocation,
   buildDeviceSyncCallbackReturnLocation,
 } from "@murphai/device-syncd/callback-redirect";
@@ -21,11 +17,14 @@ import {
 } from "@/src/lib/device-sync/browser-callback-proof";
 import { createHostedDeviceSyncPublicIngressService } from "@/src/lib/device-sync/public-ingress-service";
 import {
+  deviceCallbackDiagnosticFields,
   reportHostedDeviceCallbackRejection,
   reportHostedDeviceConnectFailure,
 } from "@/src/lib/device-sync/connect-failure-alert";
 import { requireActiveHostedAppSessionFromRequest } from "@/src/lib/hosted-onboarding/app-session";
 import { isHostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
+
+import { describeKnownLoggedErrorType } from "@/src/lib/http";
 
 // The provider proof cookie is one slot per provider that a newer start may
 // overwrite while an older callback response is still in flight, so no
@@ -116,10 +115,8 @@ async function handleHostedDeviceSyncCallbackError(
 ): Promise<Response> {
   if (isDeviceSyncError(error)) {
     console.warn("Hosted device-sync connection callback failed.", {
-      provider: sanitizeHostedRuntimeErrorCode(providerName),
-      errorCode: error.code,
+      ...deviceCallbackDiagnosticFields(providerName, error.code),
       httpStatus: error.httpStatus,
-      message: sanitizeHostedRuntimeErrorText(error.message),
     });
     const connectSourceId = typeof error.details?.connectSourceId === "string"
       ? error.details.connectSourceId
@@ -173,8 +170,8 @@ async function handleHostedDeviceSyncCallbackError(
   }
 
   console.error("Hosted device-sync connection callback failed unexpectedly.", {
-    errorType: describeHostedDeviceSyncCallbackErrorType(error),
-    provider: providerName,
+    errorType: describeKnownLoggedErrorType(error),
+    ...deviceCallbackDiagnosticFields(providerName, "UNEXPECTED_CALLBACK_ERROR"),
   });
   await reportHostedDeviceConnectFailure({
     errorCode: "UNEXPECTED_CALLBACK_ERROR",
@@ -197,20 +194,4 @@ function hostedDeviceSyncCallbackFailureRedirect(
     errorCode,
   });
   return redirectTo(location ?? new URL("/connect", request.url).toString());
-}
-
-function describeHostedDeviceSyncCallbackErrorType(error: unknown): string {
-  if (error instanceof Error) {
-    const constructorName = error.constructor?.name;
-
-    return typeof constructorName === "string" && constructorName.length > 0
-      ? constructorName
-      : (error.name || "Error");
-  }
-
-  if (Array.isArray(error)) {
-    return "array";
-  }
-
-  return error === null ? "null" : typeof error;
 }

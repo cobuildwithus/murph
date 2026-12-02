@@ -689,6 +689,7 @@ model CompanionPushRoute {
   updatedAt      DateTime     @map("updated_at")
   member         HostedMember @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@unique([environment, topic, token], map: "companion_push_route_address_key")
   @@map("companion_push_route")
 }
 

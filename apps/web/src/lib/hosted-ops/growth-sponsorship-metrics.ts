@@ -220,8 +220,8 @@ export async function readHostedGrowthSponsorshipMetrics(
         "usageConsumedThisMonthUsdMicros",
       ),
     };
-  } catch (error) {
-    console.error("Failed to read hosted growth sponsorship metrics.", error);
+  } catch {
+    console.error("Failed to read hosted growth sponsorship metrics.");
     return unavailableHostedGrowthSponsorshipMetrics;
   }
 }

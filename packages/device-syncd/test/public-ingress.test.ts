@@ -9,7 +9,7 @@ import { createJunctionDeviceSyncProvider } from "../src/providers/junction.ts";
 import { createDeviceSyncPublicIngress } from "../src/public-ingress.ts";
 import { InMemoryPublicIngressStore } from "./public-ingress-store-fixture.ts";
 import { createDeviceSyncRegistry } from "../src/registry.ts";
-import { scopeWebhookTraceId, sha256Text } from "../src/shared.ts";
+import { scopeWebhookTraceId } from "../src/shared.ts";
 
 import type {
   DeviceConnectionHandler,
@@ -3138,6 +3138,25 @@ test("public ingress admits a prepared webhook after verifier rotation without i
   assert.equal(store.lastWebhookTraceClaim?.receivedAt, receivedAt.toISOString());
 });
 
+test("public ingress enforces the V1 size and trace bounds before claiming a retained webhook", async () => {
+  const store = new InMemoryPublicIngressStore();
+  const ingress = createDeviceSyncPublicIngress({
+    publicBaseUrl: "https://sync.example.test/device-sync",
+    registry: createDeviceSyncRegistry([createFakeProvider()]),
+    store,
+  });
+  const prepared = await ingress.prepareWebhookForDurableEnqueue(
+    "demo", new Headers(), Buffer.from("{}"), new Date(),
+  );
+  const legacy = {
+    ...prepared,
+    externalAccountDiagnostic: { selectedPath: "x".repeat(64 * 1024) },
+  };
+  await assert.rejects(() => ingress.handlePreparedWebhook(legacy), /Prepared device webhook is too large/u);
+  await assert.rejects(() => ingress.handlePreparedWebhook({ ...prepared, traceId: "invalid" }), /trace id is invalid/u);
+  assert.equal(store.claimWebhookTraceCalls, 0);
+});
+
 test("public ingress revalidates current provider and connection authority for prepared webhooks", async () => {
   const store = new InMemoryPublicIngressStore();
   const ingress = createDeviceSyncPublicIngress({
@@ -3228,8 +3247,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
   const store = new InMemoryPublicIngressStore();
   const unknownWebhooks: string[] = [];
   const warnContexts: Record<string, unknown>[] = [];
-  const expectedExternalAccountHash = sha256Text("demo-late");
-  const expectedClientUserHash = sha256Text("demo-client");
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
     registry: createDeviceSyncRegistry([
@@ -3237,24 +3254,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
         async verifyAndParseWebhook() {
           return {
             externalAccountId: "demo-late",
-            externalAccountDiagnostic: {
-              selectedPath: "$.user_id",
-              selectedExternalAccountIdHash: expectedExternalAccountHash,
-              candidates: [
-                {
-                  kind: "external_account_id",
-                  path: "$.user_id",
-                  selected: true,
-                  valueHash: expectedExternalAccountHash,
-                },
-                {
-                  kind: "client_user_id",
-                  path: "$.client_user_id",
-                  selected: false,
-                  valueHash: expectedClientUserHash,
-                },
-              ],
-            },
             eventType: "demo.updated",
             traceId: "trace-late",
             jobs: [{ kind: "reconcile" }],
@@ -3276,7 +3275,6 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
     },
   });
 
-  const expectedScopedTraceId = scopeWebhookTraceId("demo", "demo-late", "trace-late");
   await assert.rejects(
     () => ingress.handleWebhook("demo", new Headers(), Buffer.from("{}")),
     (error: unknown) =>
@@ -3294,30 +3292,13 @@ test("public ingress leaves retryable unknown-account webhook traces retryable w
       && error.retryable === true,
   );
   assert.deepEqual(unknownWebhooks, []);
-  assert.equal(warnContexts.length, 2);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, expectedExternalAccountHash);
-  assert.equal(warnContexts[0]?.unknownAccountAction, "retry");
-  assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, true);
-  assert.deepEqual(warnContexts[0]?.externalAccountDiagnostic, {
-    selectedPath: "$.user_id",
-    selectedExternalAccountIdHash: expectedExternalAccountHash,
-    candidates: [
-      {
-        kind: "external_account_id",
-        path: "$.user_id",
-        selected: true,
-        valueHash: expectedExternalAccountHash,
-      },
-      {
-        kind: "client_user_id",
-        path: "$.client_user_id",
-        selected: false,
-        valueHash: expectedClientUserHash,
-      },
-    ],
-  });
-  assert.equal(JSON.stringify(warnContexts).includes("demo-late"), false);
-  assert.equal(JSON.stringify(warnContexts).includes("demo-client"), false);
+  const expectedWarning = {
+    acceptanceMode: "durable_webhook_work",
+    provider: "demo",
+    unknownAccountAction: "retry",
+    unknownWebhookHookConfigured: true,
+  };
+  assert.deepEqual(warnContexts, [expectedWarning, expectedWarning]);
   assert.equal(store.completedWebhookTraceCalls, 0);
   assert.equal(store.lastRecordedWebhookTrace, null);
 });
@@ -3379,7 +3360,6 @@ test("public ingress can complete verified unknown-account webhook traces withou
   assert.deepEqual(unknownCalls, [`demo:demo-race:${expectedScopedTraceId}`]);
   assert.equal(warnContexts[0]?.unknownAccountAction, "accept");
   assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, true);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, sha256Text("demo-race"));
   assert.equal(JSON.stringify(warnContexts).includes("demo-race"), false);
   assert.equal(store.completedWebhookTraceCalls, 1);
   assert.equal(store.lastRecordedWebhookTrace?.traceId, expectedScopedTraceId);
@@ -3434,7 +3414,6 @@ test("public ingress accepts provider-requested unknown-account webhooks without
   assert.equal(duplicate.duplicate, true);
   assert.equal(warnContexts[0]?.unknownAccountAction, "accept");
   assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, false);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, sha256Text("demo-race"));
   assert.equal(JSON.stringify(warnContexts).includes("demo-race"), false);
   assert.equal(store.completedWebhookTraceCalls, 1);
   assert.equal(store.lastRecordedWebhookTrace?.traceId, expectedScopedTraceId);
@@ -4109,6 +4088,7 @@ test("public ingress does not use already-satisfied coalescing for durable webho
 
 test("public ingress marks disconnected-account webhook traces processed so delayed duplicates stay suppressed", async () => {
   const store = new InMemoryPublicIngressStore();
+  const warn = vi.fn();
   const acceptedWebhooks: string[] = [];
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
@@ -4125,6 +4105,7 @@ test("public ingress marks disconnected-account webhook traces processed so dela
       }),
     ]),
     store,
+    log: { warn },
     hooks: {
       onWebhookAccepted({ account, claimToken, traceId }) {
         acceptedWebhooks.push(account.id);
@@ -4161,10 +4142,15 @@ test("public ingress marks disconnected-account webhook traces processed so dela
   assert.equal(duplicate.traceId, expectedScopedTraceId);
   assert.deepEqual(acceptedWebhooks, []);
   assert.equal(store.completedWebhookTraceCalls, 1);
+  assert.equal(warn.mock.calls.length, 1);
+  for (const [, details] of warn.mock.calls) {
+    assert.deepEqual(details, { provider: "demo", status: "disconnected" });
+  }
 });
 
 test("public ingress leaves reauthorization-required webhook traces retryable until the account is reconnected", async () => {
   const store = new InMemoryPublicIngressStore();
+  const warn = vi.fn();
   const acceptedWebhooks: string[] = [];
   const ingress = createDeviceSyncPublicIngress({
     publicBaseUrl: "https://sync.example.test/device-sync",
@@ -4181,6 +4167,7 @@ test("public ingress leaves reauthorization-required webhook traces retryable un
       }),
     ]),
     store,
+    log: { warn },
     hooks: {
       onWebhookAccepted({ account, claimToken, traceId }) {
         acceptedWebhooks.push(account.id);
@@ -4217,6 +4204,10 @@ test("public ingress leaves reauthorization-required webhook traces retryable un
   assert.deepEqual(acceptedWebhooks, []);
   assert.equal(store.completedWebhookTraceCalls, 0);
   assert.equal(store.lastRecordedWebhookTrace, null);
+  assert.equal(warn.mock.calls.length, 2);
+  for (const [, details] of warn.mock.calls) {
+    assert.deepEqual(details, { provider: "demo", status: "reauthorization_required" });
+  }
 });
 
 test("public ingress leaves the webhook trace retryable when the durable acceptance hook fails", async () => {
@@ -4361,7 +4352,10 @@ test("public ingress keeps accepted webhook traces when only receipt timestamp p
     scopeWebhookTraceId("demo", "demo-abc", "trace-mark-failure"),
   );
   assert.equal(store.completedWebhookTraceCalls, 1);
-  assert.equal(warn.mock.calls.length, 1);
+  assert.deepEqual(warn.mock.calls.map(([, details]) => details), [{
+    provider: "demo",
+    failureCode: "DEVICE_SYNC_WEBHOOK_RECEIPT_TIMESTAMP_RECORD_FAILED",
+  }]);
 });
 
 test("public ingress records source data arrival only for payloads that carried data", async () => {
@@ -4458,7 +4452,10 @@ test("public ingress keeps accepted webhooks when only source arrival persistenc
 
   assert.equal(result.accepted, true);
   assert.equal(store.completedWebhookTraceCalls, 1);
-  assert.equal(warn.mock.calls.length, 1);
+  assert.deepEqual(warn.mock.calls.map(([, details]) => details), [{
+    provider: "demo",
+    failureCode: "DEVICE_SYNC_SOURCE_DATA_ARRIVAL_RECORD_FAILED",
+  }]);
 });
 
 test("public ingress omits provider-supplied OAuth error descriptions from warning logs", async () => {
@@ -4489,11 +4486,10 @@ test("public ingress omits provider-supplied OAuth error descriptions from warni
   assert.equal(warn.mock.calls.length, 1);
   assert.deepEqual(warn.mock.calls[0]?.[1], {
     provider: "demo",
-    callbackError: "access_denied",
   });
 });
 
-test("public ingress hashes unknown external account ids before logging them", async () => {
+test("public ingress omits account and webhook identities from unknown-account warnings", async () => {
   const store = new InMemoryPublicIngressStore();
   const warn = vi.fn();
   const ingress = createDeviceSyncPublicIngress({
@@ -4525,10 +4521,6 @@ test("public ingress hashes unknown external account ids before logging them", a
   assert.equal(warn.mock.calls.length, 1);
   assert.deepEqual(warn.mock.calls[0]?.[1], {
     provider: "demo",
-    externalAccountDiagnostic: undefined,
-    externalAccountIdHash: sha256Text("demo-unknown"),
-    eventType: "demo.updated",
-    traceId: scopeWebhookTraceId("demo", "demo-unknown", "trace-unknown-account"),
     acceptanceMode: "durable_webhook_work",
     unknownAccountAction: "retry",
     unknownWebhookHookConfigured: false,
@@ -4813,19 +4805,17 @@ test("public ingress retains the claim when provider revoke and cleanup-owner pe
   assert.deepEqual(revokeCalls, []);
   assert.equal(warnEvents.length, 1);
   assert.equal(warnEvents[0]?.message, "Failed to persist provider cleanup ownership after OAuth setup failure.");
-  assert.equal(warnEvents[0]?.context?.failureCode, "DEVICE_SYNC_OAUTH_CLEANUP_OWNER_PERSIST_FAILED");
-  assert.deepEqual(warnEvents[0]?.context?.error, {
-    category: "unexpected_error",
-    message: "persist failed before connection storage",
-    name: "Error",
+  assert.deepEqual(warnEvents[0]?.context, {
+    failureCode: "DEVICE_SYNC_OAUTH_CLEANUP_OWNER_PERSIST_FAILED",
+    provider: "demo",
   });
-  assert.equal(warnEvents[0]?.context?.provider, "demo");
   assert.equal(store.hasOAuthState(begin.state), false);
   assert.equal(store.hasOAuthClaim(begin.state), true);
   assert.equal(store.getConnectionByExternalAccount("demo", "demo-abc"), null);
 });
 
 test("public ingress persists cleanup ownership when provider revoke fails after a transient write failure", async () => {
+  const warn = vi.fn();
   const persistError = new Error("transient persist failure");
   class FailFirstUpsertStore extends InMemoryPublicIngressStore {
     private shouldFail = true;
@@ -4849,6 +4839,7 @@ test("public ingress persists cleanup ownership when provider revoke fails after
       }),
     ]),
     store,
+    log: { warn },
   });
   const begin = await ingress.startConnection({
     ownerId: "member_a",
@@ -4870,6 +4861,10 @@ test("public ingress persists cleanup ownership when provider revoke fails after
     "demo-cleanup-owner",
   );
   assert.ok(cleanupOwner);
+  assert.deepEqual(warn.mock.calls.map(([, details]) => details), [{
+    provider: "demo",
+    failureCode: "DEVICE_SYNC_OAUTH_SETUP_FAILURE_REVOKE_FAILED",
+  }]);
   assert.equal(cleanupOwner.status, "reauthorization_required");
   assert.equal(cleanupOwner.setupPhase, "failed");
   assert.equal(store.getConnectionCredential(cleanupOwner.id)?.kind, "oauth_tokens");
@@ -5351,7 +5346,6 @@ test("public ingress releases unknown-account webhook traces when the unknown ho
   );
   assert.equal(warnContexts[0]?.unknownAccountAction, "accept");
   assert.equal(warnContexts[0]?.unknownWebhookHookConfigured, true);
-  assert.equal(warnContexts[0]?.externalAccountIdHash, sha256Text("demo-late"));
   assert.equal(JSON.stringify(warnContexts).includes("demo-late"), false);
   assert.equal(store.completedWebhookTraceCalls, 0);
   assert.equal(store.lastRecordedWebhookTrace, null);

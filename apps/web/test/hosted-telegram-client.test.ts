@@ -43,6 +43,7 @@ describe("hosted Telegram client", () => {
     expect(request).toMatchObject({
       headers: { "content-type": "application/json" },
       method: "POST",
+      redirect: "manual",
     });
     expect(JSON.parse(String(request.body))).toEqual({
       business_connection_id: "business_1",

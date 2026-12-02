@@ -141,9 +141,10 @@ describe("telegram provider effect contract", () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ file: telegramFile });
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
-      "https://api.telegram.org/bottelegram-token/getFile?file_id=telegram_file_123",
-    );
+    expect(fetchMock.mock.calls[0]?.[0]).toMatchObject({
+      redirect: "manual",
+      url: "https://api.telegram.org/bottelegram-token/getFile?file_id=telegram_file_123",
+    });
     expect(readProviderEffectFailureLogs()).toEqual([]);
   });
 
@@ -152,7 +153,7 @@ describe("telegram provider effect contract", () => {
       env: createProviderEffectsEnv() as never,
       pathname: "/telegram/files/get",
       request: new Request("http://results.worker/telegram/files/get", {
-        body: JSON.stringify({ file_id: "wrong-key" }),
+        body: JSON.stringify({ file_id: "wrong-key", "private-fixture-field": "private-fixture-value" }),
         headers: PROVIDER_EFFECT_HEADERS,
         method: "POST",
       }),
@@ -171,14 +172,16 @@ describe("telegram provider effect contract", () => {
         stage: "contract_parse",
       }),
     ]);
+    expect(JSON.stringify(readProviderEffectFailureLogs())).not.toContain("private-fixture");
   });
 
   it("rejects an unreadable body with 400 and body_read diagnostics", async () => {
+    const privateFixture = "private-fixture-content";
     const response = await handleRunnerProviderEffectsRequest({
       env: createProviderEffectsEnv() as never,
       pathname: "/telegram/files/get",
       request: new Request("http://results.worker/telegram/files/get", {
-        body: "not json",
+        body: privateFixture,
         headers: PROVIDER_EFFECT_HEADERS,
         method: "POST",
       }),
@@ -188,10 +191,12 @@ describe("telegram provider effect contract", () => {
     expect(response.status).toBe(400);
     expect(readProviderEffectFailureLogs()).toEqual([
       expect.objectContaining({
+        errorCode: "syntax_error",
         errorName: "SyntaxError",
         stage: "body_read",
       }),
     ]);
+    expect(JSON.stringify(readProviderEffectFailureLogs())).not.toContain(privateFixture);
   });
 
   it("maps effect execution failures to 502, not the malformed-request 400", async () => {

@@ -46,6 +46,7 @@ vi.mock("@/src/lib/browser-vault/loader", () => ({
 import { assertActiveHostedMemberAccessAllowed, readActiveHostedMemberAccessState, readHostedRuntimeAiAccessDecision } from "@/src/lib/hosted-onboarding/member-access";
 import { readHostedAiUsageGate } from "@/src/lib/hosted-execution/usage-allowance";
 import { recordCompanionHeartbeat, readRuntimeCompanionPresence } from "@/src/lib/companion/presence";
+import { requireHostedMemberAuthFromBearerToken } from "@/src/lib/hosted-onboarding/request-auth";
 import { registerCompanionPushRoute } from "@/src/lib/companion/push-route";
 import { POST as admit } from "../app/api/device-sync/companion/admission/route";
 import { GET as onboarding } from "../app/api/device-sync/companion/initial-onboarding/route";
@@ -69,11 +70,11 @@ const member = {
   companionLastContactAt: null, companionLastForegroundAt: null,
 };
 const db = {
-  $queryRaw: vi.fn(), $transaction: vi.fn(),
+  $queryRaw: vi.fn(), $executeRaw: vi.fn(), $transaction: vi.fn(),
   hostedMember: { findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
   hostedThreadContainer: { findUnique: vi.fn() },
   hostedAccountGroupMembership: { findFirst: vi.fn() },
-  companionPushRoute: { findUnique: vi.fn(), upsert: vi.fn() },
+  companionPushRoute: { deleteMany: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() },
 };
 function request(path: string, body?: unknown, method = body === undefined ? "GET" : "POST") {
   return new Request(`https://www.withmurph.ai${path}`, { method,
@@ -157,7 +158,7 @@ describe("lapsed member product access with real guards and companion services",
 
   it("runs real heartbeat and push registration behind the deeper product authority", async () => {
     await recordCompanionHeartbeat(member.id, "background");
-    await registerCompanionPushRoute(member.id, address);
+    await registerCompanionPushRoute(await requireHostedMemberAuthFromBearerToken(request("/api/companion/push-route")), address);
     expect(db.hostedMember.update).toHaveBeenCalledOnce();
     expect(db.companionPushRoute.upsert).toHaveBeenCalledOnce();
     expect(db.$queryRaw).toHaveBeenCalledTimes(4); // member and sponsorship locks per transaction
@@ -182,7 +183,7 @@ describe("lapsed member product access with real guards and companion services",
     await expect(recordCompanionHeartbeat(member.id, "foreground")).rejects.toMatchObject({ code: "HOSTED_MEMBER_SUSPENDED" });
     member.suspendedAt = null;
     edge.consent.mockRejectedValueOnce(new Error("synthetic consent denial"));
-    await expect(registerCompanionPushRoute(member.id, address)).rejects.toThrow("synthetic consent denial");
+    await expect(registerCompanionPushRoute(await requireHostedMemberAuthFromBearerToken(request("/api/companion/push-route")), address)).rejects.toThrow("synthetic consent denial");
     member.billingStatus = "active";
     db.hostedThreadContainer.findUnique.mockResolvedValue({ memberId: member.id });
     await expect(recordCompanionHeartbeat(member.id, "foreground")).rejects.toThrow("private member conversation");

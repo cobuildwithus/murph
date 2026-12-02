@@ -249,6 +249,7 @@ test('linq runtime normalizes happy-path payloads and retries retryable GET fail
 
   let probeAttempts = 0
   const fetchImplementation = vi.fn(async (url: string, init) => {
+    assert.equal(init.redirect, 'manual')
     seenRequests.push({
       body: init.body,
       headers: init.headers ?? {},

@@ -463,7 +463,7 @@ function createBoundedComposioFetch(fetchImpl: typeof fetch): typeof fetch {
   return async (request, init) => {
     const response = await fetchImpl(
       preserveRepeatedComposioListQueryParams(request),
-      init,
+      { ...init, redirect: "error" },
     );
     if (response.status === 204) {
       return response;

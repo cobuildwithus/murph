@@ -63,6 +63,7 @@ test("Junction createLinkToken accepts documented Link web URL hosts", async () 
     region: "us",
     fetchImpl: async (input, init) => {
       assert.equal(readUrl(input), "https://api.sandbox.us.junction.com/v2/link/token");
+      assert.equal(init?.redirect, "error");
       assert.equal(new Headers(init?.headers).get("x-vital-api-key"), "sk_us_test_123");
       return createJsonResponse({ link_web_url: linkWebUrl });
     },

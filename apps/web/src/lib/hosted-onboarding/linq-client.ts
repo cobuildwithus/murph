@@ -901,6 +901,7 @@ export async function sendHostedLinqAttachmentMessage(input: {
       body: new Uint8Array(input.bytes).buffer,
       headers: parseHostedLinqAttachmentUploadHeaders(created.required_headers),
       method: "PUT",
+      redirect: "error",
       signal: prepareSignal
         ? AbortSignal.any([prepareSignal, uploadTimeout])
         : uploadTimeout,

@@ -164,26 +164,7 @@ test.each(["created", "updated"])("Junction verifies Svix activity %s events and
   });
 
   assert.equal(parsed.externalAccountId, "junction-user-1");
-  assert.deepEqual(parsed.externalAccountDiagnostic, {
-    selectedPath: "$.user_id",
-    selectedExternalAccountIdHash: sha256ForTest("junction-user-1"),
-    candidates: [
-      {
-        kind: "external_account_id",
-        path: "$.user_id",
-        selected: true,
-        valueHash: sha256ForTest("junction-user-1"),
-      },
-      {
-        kind: "client_user_id",
-        path: "$.client_user_id",
-        selected: false,
-        valueHash: sha256ForTest("murph_blinded"),
-      },
-    ],
-  });
-  assert.equal(JSON.stringify(parsed.externalAccountDiagnostic).includes("junction-user-1"), false);
-  assert.equal(JSON.stringify(parsed.externalAccountDiagnostic).includes("murph_blinded"), false);
+  assert.equal("externalAccountDiagnostic" in parsed, false);
   assert.equal(parsed.eventType, eventType);
   assert.equal(parsed.acceptanceMode, "durable_webhook_work");
   assert.equal(parsed.traceId, "msg_activity_1");

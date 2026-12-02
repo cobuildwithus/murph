@@ -720,7 +720,6 @@ export interface ProviderWebhookContext {
 
 export interface ProviderWebhookResult {
   externalAccountId: string;
-  externalAccountDiagnostic?: DeviceSyncWebhookExternalAccountDiagnostic;
   acceptanceMode: DeviceSyncWebhookAcceptanceMode;
   eventType: string;
   traceId: string;
@@ -740,12 +739,6 @@ export interface ProviderWebhookResult {
   dataSourceProviderSlug?: string | null;
   jobs: DeviceSyncJobInput[];
   unknownAccountAction?: "retry" | "accept";
-}
-
-export interface DeviceSyncWebhookExternalAccountDiagnostic {
-  selectedPath: string | null;
-  selectedExternalAccountIdHash: string;
-  candidates: readonly DeviceSyncWebhookExternalAccountCandidateDiagnostic[];
 }
 
 export interface DeviceSyncWebhookExternalAccountCandidateDiagnostic {

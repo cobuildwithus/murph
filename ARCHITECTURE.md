@@ -7944,7 +7944,13 @@ to register the existing `companion_push_route` address and explicit alert
 permission. The nullable `game_session_id` binds game enrollment to the
 registering native session; registration rechecks that session under the auth
 owner lock. Revocation makes a late registration inert even if it arrives after
-installation deletion. Legacy wearable-only registrations remain unenrolled. A companion registration
+installation deletion. Both writers recheck their native session and serialize
+registration of the complete APNs address. A new account releases the previous
+owner even when it declines alerts and keeps its existing enabled phone.
+Delivery suppresses addresses with conflicting owners. After old Web writers
+drain, the contract migration clears ambiguous enrollments and enforces one
+member per environment, topic and token. Fresh registration restores delivery.
+Legacy wearable-only registrations remain unenrolled. A companion registration
 keeps game enrollment only when its installation and complete push target are
 unchanged; replacing the address clears the old session binding under the same
 member lock.

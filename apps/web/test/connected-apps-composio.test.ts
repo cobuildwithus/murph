@@ -26,6 +26,7 @@ describe("Composio connected-app client", () => {
       expect(String(url)).toBe(
         "https://backend.composio.test/api/v3.1/tool_router/session",
       );
+      expect(init?.redirect).toBe("error");
       expect(new Headers(init?.headers).get("x-api-key")).toBe("secret-test-key");
       expect(JSON.parse(String(init?.body))).toEqual({
         execute: { enable_multi_execute: false },

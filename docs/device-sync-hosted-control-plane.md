@@ -159,7 +159,10 @@ bounded raw-body size. Oversized bodies use the existing synchronous path. An
 eligible request verifies the provider signature and parses the exact body once,
 then freezes that authenticated meaning as the explicit versioned
 `murph.device-sync-prepared-webhook.v1` contract without reading Postgres. The
-raw signature headers and body are not queued. Web seals only that prepared
+V1 producer carries the resolved provider account and scoped trace. The decoder
+accepts and discards the optional identity diagnostic on older events, counting
+it toward the 64 KiB prepared-event limit. The raw signature headers and body
+are not queued. Web seals only that prepared
 event under a one-message ingress root wrapped to the existing Cloudflare
 automation P-256 recipient, then calls the OIDC-authenticated Cloudflare enqueue
 route. Provider success is returned only after `Queue.send` confirms durable
@@ -463,7 +466,9 @@ complete bounded optional-time-zone body before canonical member mutation and
 uses the canonical signup-welcome route without suppressing trial activation;
 it does not enter device sync. Sign-in honors the
 resume, omitted-intent inference, and future explicit-connect authority split
-above. The derived route accepts only the closed overnight summary contract,
+above. After Junction mints the credential, Web checks the initiating native
+session and historical launch consent again before releasing it to the phone.
+The derived route accepts only the closed overnight summary contract,
 reuses one active member-owned Junction connection, and never establishes or
 reactivates a lane from data ingress.
 

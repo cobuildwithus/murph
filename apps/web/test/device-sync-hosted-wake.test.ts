@@ -6739,11 +6739,8 @@ describe("hosted device-sync wakes", () => {
     });
 
     expect(consoleWarn).toHaveBeenCalledWith("Accepted orphan hosted device-sync webhook.", {
-      externalAccountIdHash: "a".repeat(64),
-      eventType: "daily.data.steps.updated",
+      acceptanceMode: "level_dirty_hint",
       provider: "junction",
-      resourceCategory: "timeseries",
-      traceIdPresent: true,
     });
     expect(JSON.stringify(consoleWarn.mock.calls)).not.toContain("trace_old");
     consoleWarn.mockRestore();

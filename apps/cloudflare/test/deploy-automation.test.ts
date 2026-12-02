@@ -212,11 +212,7 @@ describe("hosted deploy automation helpers", () => {
           invocation_logs: boolean;
           persist: boolean;
         };
-        traces: {
-          enabled: boolean;
-          head_sampling_rate: number;
-          persist: boolean;
-        };
+        traces: { enabled: boolean };
       };
       placement: {
         mode: string;
@@ -427,11 +423,7 @@ describe("hosted deploy automation helpers", () => {
         persist: true,
         head_sampling_rate: 1,
       },
-      traces: {
-        enabled: true,
-        persist: true,
-        head_sampling_rate: 1,
-      },
+      traces: { enabled: false },
     });
     expect(config.vars.HOSTED_EXECUTION_RUNNER_COMMIT_TIMEOUT_MS).toBe("45000");
     expect(config.vars.HOSTED_EXECUTION_RUNNER_READY_TIMEOUT_MS).toBe("65000");
@@ -672,6 +664,7 @@ describe("hosted deploy automation helpers", () => {
         new_sqlite_classes: string[];
         tag: string;
       }>;
+      observability: unknown;
       placement: {
         mode: string;
       };
@@ -720,6 +713,7 @@ describe("hosted deploy automation helpers", () => {
         new_sqlite_classes: string[];
         tag: string;
       }>;
+      observability: unknown;
       placement: {
         mode: string;
       };
@@ -781,6 +775,7 @@ describe("hosted deploy automation helpers", () => {
       generatedConfig.analytics_engine_datasets,
     );
     expect(checkedInConfig.migrations).toEqual(generatedConfig.migrations);
+    expect(checkedInConfig.observability).toEqual(generatedConfig.observability);
     expect(checkedInConfig.placement).toEqual(generatedConfig.placement);
     expect(checkedInConfig.r2_buckets).toEqual(generatedConfig.r2_buckets);
     expect(checkedInConfig.queues).toEqual(generatedConfig.queues);

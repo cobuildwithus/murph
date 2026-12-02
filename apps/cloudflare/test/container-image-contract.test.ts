@@ -32,7 +32,6 @@ function createDeployEnvironment() {
     runnerCommitTimeoutMs: "45000",
     runnerReadyTimeoutMs: "20000",
     legacyStandbyContainerMaxInstances: 0,
-    traceHeadSamplingRate: 0.1,
     webControlTimeoutMs: "30000",
     workerName: "murph-hosted",
     workerVars: {

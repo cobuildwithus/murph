@@ -2,6 +2,10 @@ Personal container dormancy and member return are owned by [Hosted Postgres runt
 
 # Murph Agent Docs Index
 
+Member data privacy boundaries cover [provider transport and diagnostics](SECURITY.md#runtime-security-posture),
+[Worker deployment](../apps/cloudflare/DEPLOY.md), [companion device authorization](../docs/device-sync-hosted-control-plane.md)
+and [push address ownership](../ARCHITECTURE.md#weekly-game-post-notifications).
+
 A directory of the durable docs. Find the row for your task and read that doc;
 `AGENTS.md` has the task router. Completed execution plans under
 `agent-docs/exec-plans/completed/` are history, not instructions.

@@ -1821,6 +1821,7 @@ describe("hostedRunnerIntercept", () => {
     expect(forwarded).toBeInstanceOf(Request);
     const forwardedRequest = forwarded as Request;
     expect(forwardedRequest.url).toBe(url);
+    expect(forwardedRequest.redirect).toBe("manual");
     expect(forwardedRequest.headers.get("xi-api-key")).toBe("elevenlabs-worker-secret");
     expect(forwardedRequest.headers.has("authorization")).toBe(false);
     expect(forwardedRequest.headers.has("cookie")).toBe(false);
@@ -2120,6 +2121,7 @@ describe("hostedRunnerIntercept", () => {
     expect(forwarded).toBeInstanceOf(Request);
     const forwardedRequest = forwarded as Request;
     expect(forwardedRequest.url).toBe(url);
+    expect(forwardedRequest.redirect).toBe("manual");
     expect(forwardedRequest.headers.get("xi-api-key")).toBe("elevenlabs-worker-secret");
     expect(await forwardedRequest.clone().json()).toEqual(body);
 
@@ -2489,13 +2491,14 @@ describe("hostedRunnerIntercept", () => {
     );
   });
 
-  it("does not follow Gemini redirects with the injected credential", async () => {
+  it("rejects Gemini redirects even while the discarded body is closing", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
     const fetchMock = vi.fn<typeof fetch>(async (target) => {
       const request = target as Request;
       expect(request.redirect).toBe("manual");
-      return new Response(null, {
+      return new Response(new ReadableStream({ cancel }), {
         headers: { location: "https://redirected.example.test/capture" },
-        status: 302,
+        status: 307,
       });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -2509,7 +2512,10 @@ describe("hostedRunnerIntercept", () => {
       { className: "RunnerContainer", containerId: RUNNER_CONTAINER_NAME },
     );
 
-    expect(response.status).toBe(302);
+    expect(response.status).toBe(502);
+    expect(response.headers.has("location")).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(await response.text()).toBe("Provider redirect refused.");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

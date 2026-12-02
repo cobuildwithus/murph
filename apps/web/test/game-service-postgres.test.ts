@@ -148,7 +148,7 @@ async function pushRoute(memberId: string, alertsAllowed = true): Promise<string
     expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000), createdAt: now, updatedAt: now,
   } });
   await getPrisma().companionPushRoute.create({ data: {
-    userId: memberId, installationId: randomUUID(), token: "ab".repeat(32),
+    userId: memberId, installationId: randomUUID(), token: randomBytes(32).toString("hex"),
     topic: "ai.withmurph.app.dev", environment: "development",
     alertsAllowed, gameSessionId: sessionId, updatedAt: now,
   } });

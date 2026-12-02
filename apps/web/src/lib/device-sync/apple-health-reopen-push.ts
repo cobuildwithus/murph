@@ -12,7 +12,7 @@ import {
   type ApplePushResult,
   type ApplePushTarget,
 } from "../apple-push/send";
-import { companionPushRouteRegistrationSchema, forgetCompanionPushRoute } from "../companion/push-route";
+import { companionPushRouteRegistrationSchema, forgetCompanionPushRoute, matchesApplePushTarget } from "../companion/push-route";
 import { readActiveHostedMemberAccess, readActiveHostedMemberAccessIds } from "../hosted-onboarding/member-access";
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
 import { HOSTED_HEALTH_DATA_CONSENT_SCOPE } from "../legal/consent";
@@ -192,9 +192,7 @@ async function deliver(prisma: PrismaClient, claim: Claim, clock: () => Date): P
     !current || !ready
     || current.episodeStartedAt.getTime() !== claim.episodeStartedAt.getTime()
     || current.step !== claim.step
-    || ready.target.token !== claim.target.token
-    || ready.target.topic !== claim.target.topic
-    || ready.target.environment !== claim.target.environment
+    || !matchesApplePushTarget(ready.target, claim.target)
   ) {
     return "superseded";
   }
@@ -208,7 +206,7 @@ async function deliver(prisma: PrismaClient, claim: Claim, clock: () => Date): P
     ...(ready.timeSensitive ? { interruptionLevel: "time-sensitive" as const } : {}),
   }, { providerToken });
   // Apple rejected this exact token. A newer registration is left untouched.
-  if (outcome === "unregistered") await forgetCompanionPushRoute(claim.memberId, claim.target.token);
+  if (outcome === "unregistered") await forgetCompanionPushRoute(claim.memberId, claim.target);
   return outcome;
 }
 
@@ -302,7 +300,12 @@ async function readDueMembers(db: ReadClient, input: {
     LEFT JOIN game_profile profile ON profile.member_id = due.member_id
     LEFT JOIN device_source_no_data_outreach_preference preference
       ON preference.user_id = due.member_id AND preference.source_provider_slug = ${SOURCE_PROVIDER_SLUG}
-    WHERE route.alerts_allowed AND route.reopen_reminders IS NOT FALSE AND route.topic = ANY(${[...APPLE_PUSH_TOPICS]}::text[])
+    WHERE NOT EXISTS (
+        SELECT 1 FROM companion_push_route other
+        WHERE (other.environment, other.topic, other.token) = (route.environment, route.topic, route.token)
+          AND other.user_id <> route.user_id
+      )
+      AND route.alerts_allowed AND route.reopen_reminders IS NOT FALSE AND route.topic = ANY(${[...APPLE_PUSH_TOPICS]}::text[])
       AND member.suspended_at IS NULL
       AND (member.companion_last_contact_at IS NULL OR member.companion_last_contact_at <= ${quietSince}::timestamp)
       AND (preference.user_id IS NULL OR preference.reminder_after_days IS NOT NULL)
