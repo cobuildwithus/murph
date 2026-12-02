@@ -8,6 +8,8 @@ A directory of the durable docs. Find the row for your task and read that doc;
 
 Health notification visibility, read marks and milestone publication are described in [Health wins](product-specs/health-wins.md#notifications-and-milestone-cards) and [Security](SECURITY.md#native-health-notifications).
 
+Clinical enrichment retry timing and failure diagnostics are documented in the [assistant runtime](../packages/assistant-runtime/README.md).
+
 ## Canonical Docs
 
 | Path | Purpose | Source of truth | Criticality | Last verified |
