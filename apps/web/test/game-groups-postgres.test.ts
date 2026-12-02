@@ -1249,7 +1249,7 @@ describe.skipIf(!enabled)("maximum-cardinality group projections", () => {
     expect(history.people[0].games[0].id).toBe(pair!.id);
     await measure("history", async () => withHistoryPhotoDeliveries(await readHistory(viewer.id, true), viewer.id));
     console.info(JSON.stringify(metrics));
-  });
+  }, 180_000); // Includes creating 182,500 entries for the maximum-size Home read.
 });
 
 

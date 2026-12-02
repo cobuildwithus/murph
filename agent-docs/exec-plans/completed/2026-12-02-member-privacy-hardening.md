@@ -9,15 +9,18 @@ The evidence came from repository source, local tests and synthetic records.
 - Restrict shared image optimization to shipped public assets. Keep the
   calendar auto-download receipt as an event digest in browser session storage.
 - Stop provider redirects on the reviewed SDK, messaging and file transports.
-  Disable automatic Worker spans that can record credentials in URLs and email
-  addresses. Keep structured application diagnostics available.
+  Send a generic failure immediately on a refused redirect while the discarded
+  response body closes. Disable automatic Worker spans that can record
+  credentials in URLs and email addresses. Keep structured application diagnostics available.
 - Limit device callback and webhook warnings to fixed classifications. Omit
   member identity from alert emails, discard body-bearing JSON parser causes
   and omit database error details from the growth dashboard failure log.
 - Check the initiating native session and consent again after wearable SDK
   token issuance. Serialize push address registration across accounts, and
-  suppress delivery to ambiguous destinations. The expand migration supports
-  the ownership lookup. After older Web writers drain, the contract migration
+  suppress delivery to ambiguous destinations. Game and companion registration
+  use one transactional writer. APNs cleanup matches the member and complete
+  address, so a delayed refusal preserves a replacement. The expand migration
+  supports the ownership lookup. After older Web writers drain, the contract migration
   clears conflicting enrollments and enforces uniqueness.
 - Update affected production dependencies under the existing supply-chain
   policy. Apply overrides only to the relevant package versions or consumers.
@@ -43,8 +46,11 @@ The incremental workspace build and affected Web, Worker and package
 typechecks passed. The broader push and game run passed 415 of 416 tests.
 The unrelated Home projection test in `game-groups-postgres.test.ts` exhausted
 its 60-second budget while inserting 182,500 game entries, including on an
-isolated retry. The projection assertions remain unverified locally. The
-focused push, migration and concurrent account-switch assertions passed.
+isolated retry. The full proof passed with a longer test budget, including its original
+cardinality, output and concurrency assertions. The capacity test now has a
+bounded 180-second budget. Focused push, migration and concurrent account-switch
+assertions passed. Chromium exercised calendar downloads, manual fallback and
+receipt migration at phone and desktop sizes.
 
 Release the Web and Worker changes through their normal deployment paths.
 A rollout changes future processing. Previously delivered messages, retained

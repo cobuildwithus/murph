@@ -231,6 +231,18 @@ describe.skipIf(!enabled)("Apple Health reopen push PostgreSQL", () => {
     expect(await rows(id)).toMatchObject([{ outcome: "unregistered" }]);
   });
 
+  it.each([{ environment: "development" }, { topic: "ai.withmurph.app.dev" }])(
+    "keeps a replacement destination when Apple rejects the previous one (%j)", async (change) => {
+      const { id, token } = await member();
+      m.send.mockImplementationOnce(async () => {
+        await db.companionPushRoute.update({ where: { userId: id }, data: change });
+        return "unregistered";
+      });
+      expect(await sweep()).toMatchObject({ claimed: 1, unregistered: 1 });
+      expect(await db.companionPushRoute.findUnique({ where: { userId: id } })).toMatchObject({ ...change, token });
+    },
+  );
+
   it("spends the step on a failed send and still sends the next one", async () => {
     const { id } = await member();
     m.send.mockResolvedValueOnce("failed");

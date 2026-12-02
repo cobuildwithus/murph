@@ -35,7 +35,7 @@ export async function deliverGamePush(notification: { memberId: string; sessionI
     });
     if (owners.length !== 1 || owners[0]?.userId !== notification.memberId || notification.request.expiresAt.getTime() <= Date.now()) return "superseded";
     const outcome = await sendApplePush(notification.request, { providerToken });
-    if (outcome === "unregistered") await forgetCompanionPushRoute(notification.memberId, notification.request.target.token);
+    if (outcome === "unregistered") await forgetCompanionPushRoute(notification.memberId, notification.request.target);
     return outcome;
   } catch { return "failed"; }
 }

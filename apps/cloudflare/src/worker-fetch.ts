@@ -18,7 +18,7 @@ export async function fetchCloudflareProvider(
   const response = await normalizeCloudflareWorkerFetch(fetchImpl)(request);
   // Returning Location would let the caller replay the member's request body.
   if (response.status >= 300 && response.status < 400 && response.status !== 304) {
-    await response.body?.cancel().catch(() => undefined);
+    void response.body?.cancel().catch(() => undefined);
     return new Response("Provider redirect refused.", { status: 502 });
   }
   return response;

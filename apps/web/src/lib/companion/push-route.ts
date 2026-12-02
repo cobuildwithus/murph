@@ -1,6 +1,6 @@
 import "server-only";
 import * as z from "@murphai/contracts/zod-runtime";
-import type { Prisma } from "@prisma/client";
+import type { CompanionPushRoute, Prisma } from "@prisma/client";
 
 import { APPLE_PUSH_TOPICS, type ApplePushTarget } from "../apple-push/send";
 import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
@@ -24,22 +24,8 @@ export const companionPushRouteDeletionSchema = z.object({ installationId: z.str
 
 const transactionOptions = { maxWait: 5_000, timeout: 5_000 };
 
-export function preservesOtherInstallationAlerts(
-  current: { installationId: string; alertsAllowed: boolean } | null,
-  registration: CompanionPushRouteRegistration,
-): boolean {
-  return Boolean(current?.alertsAllowed && current.installationId !== registration.installationId && !registration.alertsAllowed);
-}
-
-/** A push address belongs to one app installation, even when its member changes. */
-export async function releasePreviousPushAddressOwner(
-  tx: Prisma.TransactionClient,
-  memberId: string,
-  { environment, topic, token }: ApplePushTarget,
-): Promise<void> {
-  const address = JSON.stringify([environment, topic, token]);
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('companion-push-address'), hashtext(${address}))`;
-  await tx.companionPushRoute.deleteMany({ where: { environment, topic, token, userId: { not: memberId } } });
+export function matchesApplePushTarget(route: Pick<CompanionPushRoute, keyof ApplePushTarget>, target: ApplePushTarget): boolean {
+  return route.environment === target.environment && route.topic === target.topic && route.token === target.token;
 }
 
 export async function registerCompanionPushRoute(auth: HostedNativeMemberAuth, registration: CompanionPushRouteRegistration): Promise<void> {
@@ -47,22 +33,47 @@ export async function registerCompanionPushRoute(auth: HostedNativeMemberAuth, r
   await getPrisma().$transaction(async (tx) => {
     await assertHostedNativeMemberAuthCurrentTx(auth, tx);
     await requirePersonalMember(tx, memberId);
-    await releasePreviousPushAddressOwner(tx, memberId, registration);
-    const current = await tx.companionPushRoute.findUnique({ where: { userId: memberId } });
-    if (preservesOtherInstallationAlerts(current, registration)) return;
-    const sameAddress = current
-      && current.installationId === registration.installationId
-      && current.token === registration.token
-      && current.environment === registration.environment
-      && current.topic === registration.topic;
-    // A wearable-only registration cannot move another installation's game
-    // enrollment. Same-address permission refreshes keep its session binding.
-    // An unreported switch keeps what this same phone last said; a new phone starts unknown.
-    const data = { ...registration, gameSessionId: sameAddress ? current.gameSessionId : null,
-      gameReminders: sameAddress ? current.gameReminders : false,
-      reopenReminders: registration.reopenReminders ?? (sameAddress ? current.reopenReminders : null), updatedAt: new Date() };
-    await tx.companionPushRoute.upsert({ where: { userId: memberId }, create: { userId: memberId, ...data }, update: data });
+    await registerCompanionPushRouteTx(tx, memberId, registration);
   }, transactionOptions);
+}
+
+/** Called after the registering session has been verified in this transaction. */
+export async function registerCompanionPushRouteTx(
+  tx: Prisma.TransactionClient,
+  memberId: string,
+  registration: CompanionPushRouteRegistration,
+  game?: { gameSessionId: string; gameReminders: boolean },
+): Promise<void> {
+  const { environment, topic, token } = registration;
+  const address = JSON.stringify([environment, topic, token]);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('companion-push-address'), hashtext(${address}))`;
+  await tx.companionPushRoute.deleteMany({ where: { environment, topic, token, userId: { not: memberId } } });
+
+  // An enabled game registration supplies its whole enrollment. Other writes
+  // must check the existing installation before preserving or replacing it.
+  const current = game && registration.alertsAllowed
+    ? null
+    : await tx.companionPushRoute.findUnique({ where: { userId: memberId } });
+  if (!registration.alertsAllowed && current?.alertsAllowed && current.installationId !== registration.installationId) return;
+
+  // Only a wearable update for the same installation and address can inherit
+  // game enrollment or a reopen preference omitted by an older build.
+  const prior = !game && current?.installationId === registration.installationId && matchesApplePushTarget(current, registration)
+    ? current
+    : { gameSessionId: null, gameReminders: false, reopenReminders: null };
+  const { gameSessionId, gameReminders } = game ?? prior;
+  const data = {
+    ...registration,
+    gameSessionId,
+    gameReminders,
+    reopenReminders: registration.reopenReminders ?? prior.reopenReminders,
+    updatedAt: new Date(),
+  };
+  await tx.companionPushRoute.upsert({
+    where: { userId: memberId },
+    create: { userId: memberId, ...data },
+    update: data,
+  });
 }
 
 // Deletion reduces authority, so it needs only the authenticated member and
@@ -82,7 +93,7 @@ export async function readCompanionPushRoute(
   return parsed.success ? { alertsAllowed: route.alertsAllowed, target: parsed.data } : null;
 }
 
-// Apple rejected this exact token. A newer registration is left untouched.
-export async function forgetCompanionPushRoute(memberId: string, token: string): Promise<void> {
-  await getPrisma().companionPushRoute.deleteMany({ where: { token, userId: memberId } });
+// A refusal for one APNs destination does not apply to another topic or environment.
+export async function forgetCompanionPushRoute(memberId: string, { environment, topic, token }: ApplePushTarget): Promise<void> {
+  await getPrisma().companionPushRoute.deleteMany({ where: { environment, topic, token, userId: memberId } });
 }

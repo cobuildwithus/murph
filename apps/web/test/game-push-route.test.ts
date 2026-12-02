@@ -23,6 +23,7 @@ describe("game push registration", () => {
   beforeEach(() => { vi.resetAllMocks(); m.member.mockResolvedValue({ member: { id: "free-game-player" }, sessionId: "game-session" }); });
   it("binds the address to the game-authenticated member without a paid assistant requirement", async () => {
     expect((await POST(request(registration))).status).toBe(200);
+    expect(m.findUnique).not.toHaveBeenCalled();
     expect(m.upsert).toHaveBeenCalledExactlyOnceWith({
       where: { userId: "free-game-player" },
       create: { ...registration, gameReminders: false, reopenReminders: null, gameSessionId: "game-session", userId: "free-game-player", updatedAt: expect.any(Date) },

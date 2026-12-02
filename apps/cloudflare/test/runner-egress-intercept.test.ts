@@ -2491,11 +2491,12 @@ describe("hostedRunnerIntercept", () => {
     );
   });
 
-  it("rejects Gemini redirects without returning the destination or provider body", async () => {
+  it("rejects Gemini redirects even while the discarded body is closing", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
     const fetchMock = vi.fn<typeof fetch>(async (target) => {
       const request = target as Request;
       expect(request.redirect).toBe("manual");
-      return new Response("upstream redirect body", {
+      return new Response(new ReadableStream({ cancel }), {
         headers: { location: "https://redirected.example.test/capture" },
         status: 307,
       });
@@ -2513,6 +2514,7 @@ describe("hostedRunnerIntercept", () => {
 
     expect(response.status).toBe(502);
     expect(response.headers.has("location")).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
     expect(await response.text()).toBe("Provider redirect refused.");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });

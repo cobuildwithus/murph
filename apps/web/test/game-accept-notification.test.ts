@@ -130,6 +130,6 @@ describe("pair invite acceptance push", () => {
     m.after.mockImplementation(() => { throw new Error("no request context"); });
     m.send.mockResolvedValue("unregistered");
     expect(() => sendGameAcceptNotificationAfterResponse(notification)).not.toThrow();
-    await vi.waitFor(() => expect(m.forget).toHaveBeenCalledExactlyOnceWith("ava", target.token));
+    await vi.waitFor(() => expect(m.forget).toHaveBeenCalledExactlyOnceWith("ava", target));
   });
 });

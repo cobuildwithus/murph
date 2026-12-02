@@ -12,7 +12,7 @@ import {
   type ApplePushResult,
   type ApplePushTarget,
 } from "../apple-push/send";
-import { companionPushRouteRegistrationSchema, forgetCompanionPushRoute } from "../companion/push-route";
+import { companionPushRouteRegistrationSchema, forgetCompanionPushRoute, matchesApplePushTarget } from "../companion/push-route";
 import { readActiveHostedMemberAccess, readActiveHostedMemberAccessIds } from "../hosted-onboarding/member-access";
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
 import { HOSTED_HEALTH_DATA_CONSENT_SCOPE } from "../legal/consent";
@@ -192,9 +192,7 @@ async function deliver(prisma: PrismaClient, claim: Claim, clock: () => Date): P
     !current || !ready
     || current.episodeStartedAt.getTime() !== claim.episodeStartedAt.getTime()
     || current.step !== claim.step
-    || ready.target.token !== claim.target.token
-    || ready.target.topic !== claim.target.topic
-    || ready.target.environment !== claim.target.environment
+    || !matchesApplePushTarget(ready.target, claim.target)
   ) {
     return "superseded";
   }
@@ -208,7 +206,7 @@ async function deliver(prisma: PrismaClient, claim: Claim, clock: () => Date): P
     ...(ready.timeSensitive ? { interruptionLevel: "time-sensitive" as const } : {}),
   }, { providerToken });
   // Apple rejected this exact token. A newer registration is left untouched.
-  if (outcome === "unregistered") await forgetCompanionPushRoute(claim.memberId, claim.target.token);
+  if (outcome === "unregistered") await forgetCompanionPushRoute(claim.memberId, claim.target);
   return outcome;
 }
 

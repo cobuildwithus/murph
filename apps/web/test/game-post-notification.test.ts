@@ -158,7 +158,7 @@ describe("one daily game notifier", () => {
     expect(m.route.mock.calls[0][0].where).toMatchObject(target);
     expect(m.route.mock.calls[0][0].where.OR[1]).toMatchObject({ gameSessionId: "session-one", member: { authRecords: { some: { id: "session-one" } } } });
     expect(m.update.mock.calls[0][0].data.payload.outcome).toBe("failed");
-    m.send.mockResolvedValue("unregistered"); await deliverGamePostNotification(n); expect(m.forget).toHaveBeenCalledExactlyOnceWith("p1", target.token);
+    m.send.mockResolvedValue("unregistered"); await deliverGamePostNotification(n); expect(m.forget).toHaveBeenCalledExactlyOnceWith("p1", target);
   });
   it("honors the switch at claim and delivery, and refuses unenrolled routes", async () => {
     vi.stubEnv("MURPH_GAME_ENABLED", "false"); expect(await claim()).toEqual([]);
@@ -225,6 +225,6 @@ describe("one reply push per post", () => {
     expect(m.send).not.toHaveBeenCalled();
     m.route.mockResolvedValue([{ userId: "owner" }]); m.send.mockResolvedValue("unregistered");
     await deliverGameReplyNotification(notification!);
-    expect(m.forget).toHaveBeenCalledWith("owner", target.token);
+    expect(m.forget).toHaveBeenCalledWith("owner", target);
   });
 });
