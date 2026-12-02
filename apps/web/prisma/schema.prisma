@@ -279,38 +279,6 @@ model DeviceBrowserAssertionNonce {
   @@map("device_browser_assertion_nonce")
 }
 
-// Rebuildable public CMS projection, one clinician/practice/address per row.
-model ClinicalDoctorDirectory {
-  id                 String   @id
-  npi                String
-  normalizedName     String   @map("normalized_name")
-  normalizedLastName String   @map("normalized_last_name")
-  displayName        String   @map("display_name")
-  credentials        String?
-  primarySpecialty   String?  @map("primary_specialty")
-  practiceName       String?  @map("practice_name")
-  street             String[]
-  city               String?
-  normalizedCity     String   @map("normalized_city")
-  state              String?
-  postalCode         String?  @map("postal_code")
-  latitude           Float?
-  longitude          Float?
-  portalCandidates   Json     @map("portal_candidates")
-  sourceVersion      String   @map("source_version")
-  createdAt          DateTime @default(now()) @map("created_at")
-  updatedAt          DateTime @updatedAt @map("updated_at")
-
-  @@index([npi])
-  @@index([normalizedName])
-  @@index([normalizedLastName, state, normalizedCity], map: "clinical_doctor_name_state_city_idx")
-  @@index([normalizedLastName, postalCode], map: "clinical_doctor_name_zip_idx")
-  @@index([normalizedName(ops: raw("text_pattern_ops"))], map: "clinical_doctor_name_prefix_idx")
-  @@index([normalizedLastName(ops: raw("text_pattern_ops"))], map: "clinical_doctor_last_name_prefix_idx")
-  @@index([sourceVersion])
-  @@map("clinical_doctor_directory")
-}
-
 // Public discovery facts only; no member identity, query text, or location cell.
 model ClinicalDoctorLookupCache {
   queryHash String   @id @map("query_hash")

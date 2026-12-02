@@ -7,8 +7,8 @@ import { parseClinicalProviderSearchResponse } from "@/src/lib/clinical-records/
 import { searchClinicalProviderDirectory } from "@/src/lib/clinical-records/provider-directory-store";
 
 const findMany = vi.hoisted(() => vi.fn());
-vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ clinicalRecordConnection: { findMany },
-  clinicalDoctorDirectory: { findMany: async () => [] } }) }));
+vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ clinicalRecordConnection: { findMany } }) }));
+vi.mock("@/src/lib/clinical-records/doctor-directory", () => ({ readDoctorDirectory: async () => [] }));
 vi.mock("@/src/lib/hosted-onboarding/csrf", () => ({ assertHostedOnboardingMutationOrigin: vi.fn() }));
 vi.mock("@/src/lib/hosted-onboarding/app-session", () => ({
   requireActiveHostedAppSessionFromRequest: async () => ({ member: { id: "member-alder" } }),

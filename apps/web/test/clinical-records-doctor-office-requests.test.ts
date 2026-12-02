@@ -14,8 +14,9 @@ const mocks = vi.hoisted(() => ({ existing: vi.fn(), create: vi.fn(), update: vi
   connections: vi.fn(), consume: vi.fn(), send: vi.fn(), webAuth: vi.fn(), bearer: vi.fn(), csrf: vi.fn(), resolve: vi.fn() }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
   clinicalDoctorOfficeRequest: { findUnique: mocks.existing, create: mocks.create, update: mocks.update, findMany: mocks.requests },
-  clinicalDoctorDirectory: { findMany: mocks.doctors }, clinicalRecordConnection: { findMany: mocks.connections },
+  clinicalRecordConnection: { findMany: mocks.connections },
 }) }));
+vi.mock("../src/lib/clinical-records/doctor-directory", () => ({ readDoctorDirectory: mocks.doctors }));
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: mocks.consume }) }));
 vi.mock("../src/lib/hosted-onboarding/resend-plain-text-email", () => ({ sendHostedResendPlainTextEmail: mocks.send }));
 vi.mock("../src/lib/hosted-onboarding/app-session", () => ({ requireActiveHostedAppSessionFromRequest: mocks.webAuth }));

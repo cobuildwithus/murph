@@ -470,24 +470,31 @@ floor. Typing searches and logo resolution never call context.dev.
 
 ### Individual clinician lookup
 
-Web owns `ClinicalDoctorDirectory`, a rebuildable public CMS projection with one
-NPI/practice/address row, and `ClinicalDoctorLookupCache`, shared public discovery
-facts. Neither table contains member identity, patient records, location cells,
-or search history. The normal connection flow still resolves a server-owned
-directory ID and requires member confirmation and provider sign-in.
+The public CMS doctor directory (`clinical_doctor_directory`, one
+NPI/practice/address row) lives in its own Postgres database,
+`MURPH_DOCTOR_DIRECTORY_DB_URL`, so its weekly multi-million-row refresh never
+competes with the primary database for disk or WAL. Web reads it through a
+read-only role on the pooled endpoint; the importer owns the table. Web owns
+`ClinicalDoctorLookupCache`, shared public discovery facts, on the primary
+database. Neither store contains member identity, patient records, location
+cells, or search history. The normal connection flow still resolves a
+server-owned directory ID and requires member confirmation and provider sign-in.
 
-Run `pnpm --dir apps/web clinical-records:doctors:import --clinicians FILE
-[--affiliations FILE] [--facilities FILE] [--dry-run]` against a complete CMS
-Doctors and Clinicians National Downloadable File. The current CMS affiliation
-file contains certification numbers; an optional public hospital/facility CSV
-with `Facility ID`, `Facility Name`, and `State` resolves those numbers offline.
-Named affiliation exports are also accepted. Unresolved affiliations stay
-unmatched. The importer streams bounded CSV records, hashes source files,
-pre-indexes the bundled Epic/Oracle/athenahealth directories, and writes batches
-of 100 upserts in database-only transactions. Run one full snapshot import at a
-time. After a successful import, obsolete rows are deleted in batches of 500;
-an interrupted import can leave both versions until the next completed import.
-Dry runs read files and report counts without opening Postgres or making HTTP calls.
+The weekly `Clinical Doctor Directory Sync` workflow (Tuesdays 08:17 UTC, or
+manual dispatch) downloads the CMS files and runs `pnpm --dir apps/web
+clinical-records:doctors:import --clinicians FILE [--affiliations FILE]
+[--facilities FILE] [--min-rows N] [--skip-if-unchanged] [--dry-run]` with the
+importer role's URL. The current CMS affiliation file contains certification
+numbers; an optional public hospital/facility CSV with `Facility ID`, `Facility
+Name`, and `State` resolves those numbers offline. Named affiliation exports are
+also accepted. Unresolved affiliations stay unmatched. The importer streams
+bounded CSV records, hashes source files, pre-indexes the bundled
+Epic/Oracle/athenahealth directories, and inserts batches of 500 into an
+unindexed `clinical_doctor_directory_next` copy. After a complete load it builds
+the two name indexes, analyzes, and swaps the copy in within one short
+transaction, so searches always read one whole snapshot. An interrupted or
+undersized load leaves the live snapshot untouched. Dry runs read files and
+report counts without opening Postgres or making HTTP calls.
 
 Exact street plus state and ZIP or city evidence is `cms_address/high`.
 An exact organization/alias plus state and city is `cms_org_name/high`; a
@@ -496,7 +503,8 @@ state-only organization match is medium. Hospital affiliation evidence is
 portal coverage. A recognized clinician without an enabled portal is
 `unsupported_office`. Each row stores at most eight candidates.
 
-Typing searches use only the local index: up to two reads of 100 candidates,
+Typing searches use only the local index: one statement reads up to 40 exact
+name matches plus up to 100 place-scoped and 100 general name candidates,
 ranked by name, coarse place, distance and supported portal, returning at most
 20 doctors. A ZIP outranks `near` for distance; neither selector is persisted.
 Browser v1–v3 keep exactly `{ ok, directoryVersion, providers }`. Version 4 adds
@@ -506,7 +514,9 @@ includes `source: cms | web_lookup` and nullable ISO `officeRequestedAt`. Public
 lookup cache payloads include provenance but never member request state. Unsupported
 offices hydrate requested dates on every read with one member-scoped query of up
 to 20 office keys, concurrent with existing-connection hints. Portal sibling
-selection and FHIR-base hashing reuse the directory caches.
+selection and FHIR-base hashing reuse the directory caches. If the directory
+database is unset or unreachable, search returns no local doctors and portal
+search is unaffected.
 
 Only explicit POST `providers/doctor-lookup` under the browser or companion API
 can use context.dev when local search has no supported high-confidence result.

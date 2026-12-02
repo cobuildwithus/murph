@@ -1,5 +1,4 @@
 import "server-only";
-import type { ClinicalDoctorDirectory, Prisma } from "@prisma/client";
 import { getPrisma } from "../prisma";
 import type { ClinicalDoctorPortalContract, ClinicalDoctorSearchResultContract } from "./client-contracts";
 import { milesBetween, type DirectoryPoint } from "./directory-geography";
@@ -14,6 +13,7 @@ import { cleanProviderName, cleanPlaceText } from "./provider-display";
 import { postalCentroid } from "./postal-centroids";
 import { countedSourceFilter } from "./source-state";
 import { clinicalDoctorOfficeKey } from "./doctor-office-key";
+import { readDoctorDirectory, type DoctorDirectoryRow } from "./doctor-directory";
 
 export const ALL_DOCTOR_SOURCE_SYSTEMS: readonly ClinicalProviderSourceSystem[] = ["epic-fhir", "cerner-fhir", "athena-fhir"];
 export type DoctorSearchAudience = { memberId: string; sourceSystems: readonly ClinicalProviderSourceSystem[] };
@@ -75,7 +75,7 @@ async function hydrateOfficeRequests(doctors: ClinicalDoctorSearchResultContract
   for (const { doctor, key } of offices) doctor.officeRequestedAt = dates.get(key) ?? null;
 }
 
-export function doctorNameScore(row: Pick<ClinicalDoctorDirectory, "normalizedName" | "normalizedLastName">, query: DoctorQuery) {
+export function doctorNameScore(row: Pick<DoctorDirectoryRow, "normalizedName" | "normalizedLastName">, query: DoctorQuery) {
   if (row.normalizedName === query.name) return 4;
   if (row.normalizedLastName === query.name) return 3;
   const words = row.normalizedName.split(" ");
@@ -86,7 +86,7 @@ export function doctorNameScore(row: Pick<ClinicalDoctorDirectory, "normalizedNa
   return row.normalizedLastName.startsWith(query.name) ? 1 : 0;
 }
 
-function discovery(row: ClinicalDoctorDirectory): DoctorDiscovery {
+function discovery(row: DoctorDirectoryRow): DoctorDiscovery {
   return { id: row.id, source: "cms", npi: row.npi, displayName: row.displayName, credentials: row.credentials, primarySpecialty: row.primarySpecialty,
     practiceName: row.practiceName, street: row.street, city: row.city, state: row.state, postalCode: row.postalCode,
     portalCandidates: readDoctorPortalCandidates(row.portalCandidates) };
@@ -96,28 +96,10 @@ export async function searchClinicalDoctors(input: DoctorSearchInput, audience: 
   const query = parseDoctorQuery(input);
   if (query.name.length < 2) return [];
   const origin: DirectoryPoint | null = postalCentroid(query.postalCode) ?? (input.near ? [input.near.lat, input.near.lon] : null);
-  const exactWhere: Prisma.ClinicalDoctorDirectoryWhereInput = { OR: [
-    { normalizedName: query.name },
-    { normalizedLastName: query.name },
-  ] };
-  const names: Prisma.ClinicalDoctorDirectoryWhereInput = { OR: [
-    { normalizedName: { startsWith: query.name } },
-    { normalizedLastName: { startsWith: query.name } },
-    { normalizedLastName: query.lastName, AND: query.name.split(" ").map(word => ({ normalizedName: { contains: word } })) },
-  ] };
-  const nearby: Prisma.ClinicalDoctorDirectoryWhereInput | null = origin ? {
-    latitude: { gte: origin[0] - 2, lte: origin[0] + 2 }, longitude: { gte: origin[1] - 4, lte: origin[1] + 4 },
-  } : null;
-  const locality = { ...(query.state ? { state: query.state } : {}), ...(query.city ? { normalizedCity: query.city } : {}) };
-  const table = getPrisma().clinicalDoctorDirectory;
-  const read = (where: Prisma.ClinicalDoctorDirectoryWhereInput, take = 100) => table.findMany({ where, take, orderBy: [{ normalizedName: "asc" }, { id: "asc" }] });
-  // Prioritize exact name/surname matches independently of alphabetical prefix caps.
-  const [exact, preferred, general] = await Promise.all([
-    read(exactWhere, 40),
-    (nearby || query.state || query.city) ? read({ AND: [names, locality, ...(nearby ? [nearby] : [])] }) : Promise.resolve([]),
-    read(names),
-  ]);
-  const rows = [...new Map([...exact, ...preferred, ...general].map(row => [row.id, row])).values()];
+  const rows = [...new Map((await readDoctorDirectory({
+    name: query.name, lastName: query.lastName, state: query.state, city: query.city,
+    box: origin ? { minLat: origin[0] - 2, maxLat: origin[0] + 2, minLon: origin[1] - 4, maxLon: origin[1] + 4 } : null,
+  })).map(row => [row.id, row])).values()];
   const ranked = rows.map(row => {
     const point = row.latitude !== null && row.longitude !== null ? [row.latitude, row.longitude] as const : postalCentroid(row.postalCode);
     const distance = origin && point ? milesBetween(origin, point) : Infinity;

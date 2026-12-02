@@ -117,3 +117,11 @@ functions have drained, `20261126010000_prune_health_win_sets` keeps each
 member's three newest stored days, including days separated by gaps in use.
 Rolling back Web cannot restore the discarded suggestion history. Published
 posts keep their frozen cards.
+
+`20261202040000_drop_clinical_doctor_directory_after_move` drops the public CMS
+doctor directory from the primary database after the Web deployment that reads
+it from its own database (`MURPH_DOCTOR_DIRECTORY_DB_URL`) is live and drained.
+The weekly import writes only to that database, so nothing refills the primary
+copy. This Web version is the rollback floor after cleanup: older Web reads the
+dropped table during provider search, so restoring it requires re-creating the
+table first.

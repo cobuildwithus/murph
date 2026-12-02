@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { Prisma } from "@prisma/client";
+import pg from "pg";
 import { cleanPlaceText, cleanProviderName, cleanStreetLines, addressKey } from "../src/lib/clinical-records/provider-display";
 import { normalizeDoctorText } from "../src/lib/clinical-records/doctor-query";
 import { createDoctorPortalMatcher, type DoctorAffiliation, type DoctorPortalCandidate } from "../src/lib/clinical-records/doctor-matching";
@@ -11,6 +11,8 @@ import { postalCentroid } from "../src/lib/clinical-records/postal-centroids";
 import { athenaDirectoryVersion, readAthenaDirectoryEntries } from "../src/lib/clinical-records/athena-directory";
 import { parseClinicalProviderDirectory } from "../src/lib/clinical-records/provider-directory";
 import directoryArtifact from "../src/lib/clinical-records/provider-directory.v2.json";
+import { DOCTOR_DIRECTORY_DATABASE_ENV, DOCTOR_DIRECTORY_TABLE } from "../src/lib/clinical-records/doctor-directory";
+import { normalizeProductLabelsConnectionString } from "../src/lib/product-labels-connection";
 
 export { createDoctorPortalMatcher } from "../src/lib/clinical-records/doctor-matching";
 export type CmsRow = Record<string, string>;
@@ -156,11 +158,9 @@ export function assertCmsClinicianHeaders(row: CmsRow): void {
   }
 }
 
-const UPSERT_BATCH_SIZE = 500;
-const STALE_DELETE_BATCH_SIZE = 5_000;
+const INSERT_BATCH_SIZE = 500;
 const PROGRESS_LOG_INTERVAL = 100_000;
 const DB_RETRY_DELAYS_MS = [1_000, 3_000, 8_000] as const;
-const RETRYABLE_PRISMA_CODES = new Set(["P1001", "P1002", "P1008", "P1011", "P1017", "P2024", "P2037"]);
 const RETRYABLE_PG_CODES = new Set(["08000", "08001", "08003", "08006", "40001", "40P01", "57014", "57P01", "57P02", "57P03"]);
 const RETRYABLE_NET_CODES = new Set(["ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"]);
 const RETRYABLE_MESSAGE_RE = /connection terminated|socket hang up|econnreset|etimedout|timeout|closed the connection/iu;
@@ -168,23 +168,21 @@ const SAFE_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/u;
 const PROVIDER_DIRECTORY_FILE = fileURLToPath(
   new URL("../src/lib/clinical-records/provider-directory.v2.json", import.meta.url),
 );
+const LIVE_TABLE = DOCTOR_DIRECTORY_TABLE;
+const NEXT_TABLE = `${DOCTOR_DIRECTORY_TABLE}_next`;
+const INDEX_SUFFIXES = ["pkey", "name_prefix_idx", "last_name_prefix_idx"] as const;
 
-function readErrorCodes(error: unknown): { name: string; code: string | null; pgCode: string | null } {
-  if (!error || typeof error !== "object") return { name: "Error", code: null, pgCode: null };
-  const record = error as { name?: unknown; code?: unknown; meta?: { code?: unknown }; cause?: { code?: unknown } };
+function readErrorCodes(error: unknown): { name: string; code: string | null } {
+  if (!error || typeof error !== "object") return { name: "Error", code: null };
+  const record = error as { name?: unknown; code?: unknown };
   const name = typeof record.name === "string" && SAFE_CODE_RE.test(record.name) ? record.name : "Error";
   const code = typeof record.code === "string" && SAFE_CODE_RE.test(record.code) ? record.code : null;
-  const rawPgCode = record.meta?.code ?? record.cause?.code;
-  const pgCode = typeof rawPgCode === "string" && SAFE_CODE_RE.test(rawPgCode) ? rawPgCode : null;
-  return { name, code, pgCode };
+  return { name, code };
 }
 
 export function isRetryableCmsDbError(error: unknown): boolean {
-  const { code, pgCode } = readErrorCodes(error);
-  if (code && (RETRYABLE_PRISMA_CODES.has(code) || RETRYABLE_PG_CODES.has(code) || RETRYABLE_NET_CODES.has(code))) {
-    return true;
-  }
-  if (pgCode && RETRYABLE_PG_CODES.has(pgCode)) return true;
+  const { code } = readErrorCodes(error);
+  if (code && (RETRYABLE_PG_CODES.has(code) || RETRYABLE_NET_CODES.has(code))) return true;
   return error instanceof Error && RETRYABLE_MESSAGE_RE.test(error.message);
 }
 
@@ -207,7 +205,7 @@ export async function withCmsDbRetry<T>(
 export function formatCmsImportError(error: unknown, context: { stage: string; imported: number; deduped: number }): string {
   if (
     error instanceof Error
-    && /^(Expected |Invalid |CSV headers|No valid CMS|CMS clinician count|Duplicate CMS|Unclosed CMS|CMS CSV)/u.test(error.message)
+    && /^(Expected |Invalid |CSV headers|No valid CMS|CMS clinician count|Duplicate CMS|Unclosed CMS|CMS CSV|MURPH_DOCTOR_DIRECTORY_DB_URL)/u.test(error.message)
   ) {
     return error.message;
   }
@@ -215,7 +213,7 @@ export function formatCmsImportError(error: unknown, context: { stage: string; i
   return `CMS import failed (${JSON.stringify({ ...context, ...codes })}).`;
 }
 
-export interface CmsDoctorUpsertRow {
+export interface CmsDoctorRow {
   readonly id: string;
   readonly npi: string;
   readonly normalizedName: string;
@@ -235,10 +233,8 @@ export interface CmsDoctorUpsertRow {
   readonly sourceVersion: string;
 }
 
-export interface CmsDoctorSqlExecutor {
-  $executeRaw(query: Prisma.Sql): Promise<number>;
-  $queryRaw<T = unknown>(query: Prisma.Sql): Promise<T>;
-}
+/** A pg.Pool: plain queries take any connection, so a dropped connection is replaced on retry. */
+export type CmsDoctorDatabase = Pick<pg.Pool, "query" | "connect">;
 
 export function parseMinRowsArg(raw: string | undefined): number {
   if (raw === undefined) return 0;
@@ -246,103 +242,114 @@ export function parseMinRowsArg(raw: string | undefined): number {
   return Number.parseInt(raw, 10);
 }
 
-export async function upsertCmsDoctorBatch(
-  db: CmsDoctorSqlExecutor,
-  rows: readonly CmsDoctorUpsertRow[],
-): Promise<number> {
+function doctorTableSql(table: string, ifNotExists: boolean): string[] {
+  return [`
+    CREATE TABLE ${ifNotExists ? "IF NOT EXISTS " : ""}${table} (
+      id TEXT NOT NULL CONSTRAINT ${table}_pkey PRIMARY KEY,
+      npi TEXT NOT NULL,
+      normalized_name TEXT NOT NULL,
+      normalized_last_name TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      credentials TEXT,
+      primary_specialty TEXT,
+      practice_name TEXT,
+      street TEXT[] NOT NULL,
+      city TEXT,
+      normalized_city TEXT NOT NULL,
+      state TEXT,
+      postal_code TEXT,
+      latitude DOUBLE PRECISION,
+      longitude DOUBLE PRECISION,
+      portal_candidates JSONB NOT NULL,
+      source_version TEXT NOT NULL,
+      CONSTRAINT clinical_doctor_candidates_bound CHECK (
+        jsonb_typeof(portal_candidates) = 'array' AND jsonb_array_length(portal_candidates) <= 8
+        AND octet_length(portal_candidates::text) <= 8192
+      )
+    )`,
+  // Search only filters on name and surname (equality and prefix). The pattern operator
+  // class keeps both indexable under the database's en_US collation.
+  `CREATE INDEX IF NOT EXISTS ${table}_name_prefix_idx ON ${table} (normalized_name text_pattern_ops)`,
+  `CREATE INDEX IF NOT EXISTS ${table}_last_name_prefix_idx ON ${table} (normalized_last_name text_pattern_ops)`];
+}
+
+export async function ensureDoctorDirectory(db: CmsDoctorDatabase): Promise<void> {
+  for (const statement of doctorTableSql(LIVE_TABLE, true)) await withCmsDbRetry(() => db.query(statement));
+}
+
+/** Loads go into an unindexed copy; an interrupted run leaves the live snapshot untouched. */
+export async function prepareNextDoctorTable(db: CmsDoctorDatabase): Promise<void> {
+  const [table] = doctorTableSql(NEXT_TABLE, false);
+  await withCmsDbRetry(() => db.query(`DROP TABLE IF EXISTS ${NEXT_TABLE}`));
+  await withCmsDbRetry(() => db.query(table!));
+}
+
+export async function insertCmsDoctorBatch(db: CmsDoctorDatabase, rows: readonly CmsDoctorRow[]): Promise<number> {
   if (!rows.length) return 0;
-  const deduped = [...new Map(rows.map(row => [row.id, row])).values()];
-  const payload = JSON.stringify(deduped);
-  return withCmsDbRetry(() => db.$executeRaw(Prisma.sql`
-    INSERT INTO "clinical_doctor_directory" (
-      "id", "npi", "normalized_name", "normalized_last_name", "display_name",
-      "credentials", "primary_specialty", "practice_name", "street",
-      "city", "normalized_city", "state", "postal_code",
-      "latitude", "longitude", "portal_candidates", "source_version",
-      "created_at", "updated_at"
+  // DO NOTHING keeps a retried batch idempotent when its first attempt committed.
+  const result = await withCmsDbRetry(() => db.query(`
+    INSERT INTO ${NEXT_TABLE} (
+      id, npi, normalized_name, normalized_last_name, display_name, credentials, primary_specialty,
+      practice_name, street, city, normalized_city, state, postal_code, latitude, longitude,
+      portal_candidates, source_version
     )
     SELECT
-      r."id", r."npi", r."normalizedName", r."normalizedLastName", r."displayName",
-      r."credentials", r."primarySpecialty", r."practiceName",
+      r."id", r."npi", r."normalizedName", r."normalizedLastName", r."displayName", r."credentials",
+      r."primarySpecialty", r."practiceName",
       COALESCE(ARRAY(SELECT jsonb_array_elements_text(r."street")), ARRAY[]::text[]),
-      r."city", r."normalizedCity", r."state", r."postalCode",
-      r."latitude", r."longitude", COALESCE(r."portalCandidates", '[]'::jsonb), r."sourceVersion",
-      NOW(), NOW()
-    FROM jsonb_to_recordset(${payload}::jsonb) AS r(
-      "id" text,
-      "npi" text,
-      "normalizedName" text,
-      "normalizedLastName" text,
-      "displayName" text,
-      "credentials" text,
-      "primarySpecialty" text,
-      "practiceName" text,
-      "street" jsonb,
-      "city" text,
-      "normalizedCity" text,
-      "state" text,
-      "postalCode" text,
-      "latitude" double precision,
-      "longitude" double precision,
-      "portalCandidates" jsonb,
-      "sourceVersion" text
+      r."city", r."normalizedCity", r."state", r."postalCode", r."latitude", r."longitude",
+      COALESCE(r."portalCandidates", '[]'::jsonb), r."sourceVersion"
+    FROM jsonb_to_recordset($1::jsonb) AS r(
+      "id" text, "npi" text, "normalizedName" text, "normalizedLastName" text, "displayName" text,
+      "credentials" text, "primarySpecialty" text, "practiceName" text, "street" jsonb, "city" text,
+      "normalizedCity" text, "state" text, "postalCode" text, "latitude" double precision,
+      "longitude" double precision, "portalCandidates" jsonb, "sourceVersion" text
     )
-    ON CONFLICT ("id") DO UPDATE SET
-      "npi" = EXCLUDED."npi",
-      "normalized_name" = EXCLUDED."normalized_name",
-      "normalized_last_name" = EXCLUDED."normalized_last_name",
-      "display_name" = EXCLUDED."display_name",
-      "credentials" = EXCLUDED."credentials",
-      "primary_specialty" = EXCLUDED."primary_specialty",
-      "practice_name" = EXCLUDED."practice_name",
-      "street" = EXCLUDED."street",
-      "city" = EXCLUDED."city",
-      "normalized_city" = EXCLUDED."normalized_city",
-      "state" = EXCLUDED."state",
-      "postal_code" = EXCLUDED."postal_code",
-      "latitude" = EXCLUDED."latitude",
-      "longitude" = EXCLUDED."longitude",
-      "portal_candidates" = EXCLUDED."portal_candidates",
-      "source_version" = EXCLUDED."source_version",
-      "updated_at" = NOW()
-  `));
+    ON CONFLICT (id) DO NOTHING
+  `, [JSON.stringify(rows)]));
+  return result.rowCount ?? 0;
+}
+
+/** Index and analyze the loaded copy, then replace the live table in one short transaction. */
+export async function publishNextDoctorTable(db: CmsDoctorDatabase): Promise<void> {
+  for (const statement of doctorTableSql(NEXT_TABLE, false).slice(1)) await withCmsDbRetry(() => db.query(statement));
+  await withCmsDbRetry(() => db.query(`ANALYZE ${NEXT_TABLE}`));
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL lock_timeout = '10s'");
+    await client.query(`DROP TABLE IF EXISTS ${LIVE_TABLE}`);
+    await client.query(`ALTER TABLE ${NEXT_TABLE} RENAME TO ${LIVE_TABLE}`);
+    for (const suffix of INDEX_SUFFIXES) await client.query(`ALTER INDEX ${NEXT_TABLE}_${suffix} RENAME TO ${LIVE_TABLE}_${suffix}`);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function isCmsSnapshotUnchanged(
-  db: CmsDoctorSqlExecutor,
+  db: CmsDoctorDatabase,
   sourceVersion: string,
   minRows: number,
 ): Promise<{ unchanged: boolean; existingCount: number }> {
-  const rows = await withCmsDbRetry(() => db.$queryRaw<Array<{ matching: bigint | number; stale: bigint | number }>>(Prisma.sql`
+  const { rows } = await withCmsDbRetry(() => db.query<{ matching: string; stale: string }>(`
     SELECT
-      COUNT(*) FILTER (WHERE "source_version" = ${sourceVersion}) AS matching,
-      COUNT(*) FILTER (WHERE "source_version" <> ${sourceVersion}) AS stale
-    FROM "clinical_doctor_directory"
-  `));
+      COUNT(*) FILTER (WHERE source_version = $1) AS matching,
+      COUNT(*) FILTER (WHERE source_version <> $1) AS stale
+    FROM ${LIVE_TABLE}
+  `, [sourceVersion]));
   const matching = Number(rows[0]?.matching ?? 0);
   const stale = Number(rows[0]?.stale ?? 0);
   return { unchanged: stale === 0 && matching >= Math.max(1, minRows), existingCount: matching };
 }
 
-export async function deleteStaleCmsDoctors(
-  db: CmsDoctorSqlExecutor,
-  sourceVersion: string,
-): Promise<number> {
-  let deletedTotal = 0;
-  for (;;) {
-    const deleted = await withCmsDbRetry(() => db.$executeRaw(Prisma.sql`
-      DELETE FROM "clinical_doctor_directory"
-      WHERE "id" IN (
-        SELECT "id"
-        FROM "clinical_doctor_directory"
-        WHERE "source_version" <> ${sourceVersion}
-        LIMIT ${STALE_DELETE_BATCH_SIZE}
-      )
-    `));
-    deletedTotal += deleted;
-    if (deleted < STALE_DELETE_BATCH_SIZE) break;
-  }
-  return deletedTotal;
+function openDoctorDirectoryDatabase(): pg.Pool {
+  const url = process.env[DOCTOR_DIRECTORY_DATABASE_ENV]?.trim();
+  if (!url) throw new Error(`${DOCTOR_DIRECTORY_DATABASE_ENV} is required unless --dry-run is set.`);
+  return new pg.Pool({ connectionString: normalizeProductLabelsConnectionString(url), connectionTimeoutMillis: 10_000, max: 1 });
 }
 
 async function computeCmsSourceVersion(files: readonly string[]): Promise<string> {
@@ -365,7 +372,7 @@ async function streamCliniciansIntoDb({
   sourceVersion,
   affiliations,
   match,
-  prisma,
+  database,
   progress,
   startedAt,
 }: {
@@ -373,16 +380,16 @@ async function streamCliniciansIntoDb({
   sourceVersion: string;
   affiliations: ReadonlyMap<string, DoctorAffiliation[]>;
   match: ReturnType<typeof createDoctorPortalMatcher>;
-  prisma: CmsDoctorSqlExecutor | null;
+  database: CmsDoctorDatabase | null;
   progress: CmsImportProgress;
   startedAt: number;
 }): Promise<{ unsupported: number; skipped: number }> {
   let unsupported = 0, skipped = 0;
   let validatedHeaders = false;
   const seenIds = new Set<string>();
-  let batch: CmsDoctorUpsertRow[] = [];
+  let batch: CmsDoctorRow[] = [];
   const flush = async () => {
-    if (prisma && batch.length) await upsertCmsDoctorBatch(prisma, batch);
+    if (database && batch.length) await insertCmsDoctorBatch(database, batch);
     batch = [];
   };
   for await (const row of readCmsCsv(cliniciansFile)) {
@@ -398,7 +405,7 @@ async function streamCliniciansIntoDb({
     if (!portalCandidates.length) unsupported++;
     batch.push({ ...doctor, portalCandidates });
     progress.imported++;
-    if (batch.length >= UPSERT_BATCH_SIZE) await flush();
+    if (batch.length >= INSERT_BATCH_SIZE) await flush();
     if (progress.imported % PROGRESS_LOG_INTERVAL === 0) {
       console.error(JSON.stringify({
         stage: progress.stage, imported: progress.imported, deduped: progress.deduped,
@@ -430,16 +437,20 @@ export async function importCmsDoctors(
   const minRows = parseMinRowsArg(values["min-rows"]);
   const dryRun = Boolean(values["dry-run"]);
   const inputFiles = [values.clinicians, values.affiliations, values.facilities].filter((file): file is string => Boolean(file));
-  progress.stage = "digest";
-  const sourceVersion = await computeCmsSourceVersion(inputFiles);
-  const prisma = dryRun ? null : (await import("../src/lib/prisma")).getPrisma();
+  const database = dryRun ? null : openDoctorDirectoryDatabase();
   try {
-    if (prisma && values["skip-if-unchanged"]) {
+    progress.stage = "digest";
+    const sourceVersion = await computeCmsSourceVersion(inputFiles);
+    if (database) {
+      progress.stage = "schema";
+      await ensureDoctorDirectory(database);
+    }
+    if (database && values["skip-if-unchanged"]) {
       progress.stage = "unchanged_check";
-      const check = await isCmsSnapshotUnchanged(prisma, sourceVersion, minRows);
+      const check = await isCmsSnapshotUnchanged(database, sourceVersion, minRows);
       if (check.unchanged) {
         return {
-          imported: 0, deduped: 0, unsupported: 0, skipped: 0, unresolvedAffiliations: 0, deletedStale: 0,
+          imported: 0, deduped: 0, unsupported: 0, skipped: 0, unresolvedAffiliations: 0,
           existingCount: check.existingCount, skippedUnchanged: true, dryRun, sourceVersion,
         };
       }
@@ -449,22 +460,24 @@ export async function importCmsDoctors(
     progress.stage = "matcher_index";
     const match = deps?.match
       ?? createDoctorPortalMatcher([...parseClinicalProviderDirectory(directoryArtifact).entries, ...readAthenaDirectoryEntries()]);
-    progress.stage = "upsert";
+    progress.stage = "load";
+    if (database) await prepareNextDoctorTable(database);
     const { unsupported, skipped } = await streamCliniciansIntoDb({
-      cliniciansFile: values.clinicians, sourceVersion, affiliations, match, prisma, progress, startedAt,
+      cliniciansFile: values.clinicians, sourceVersion, affiliations, match, database, progress, startedAt,
     });
     if (!progress.imported) throw new Error("No valid CMS clinicians found; check CSV headers.");
     if (progress.imported < minRows) {
-      throw new Error(`CMS clinician count (${progress.imported}) is below --min-rows (${minRows}); skipping stale row cleanup.`);
+      throw new Error(`CMS clinician count (${progress.imported}) is below --min-rows (${minRows}); keeping the live snapshot.`);
     }
-    progress.stage = "stale_delete";
-    // A successful full snapshot replaces old locations; an interrupted or truncated run leaves old rows usable.
-    const deletedStale = prisma ? await deleteStaleCmsDoctors(prisma, sourceVersion) : 0;
+    if (database) {
+      progress.stage = "publish";
+      await publishNextDoctorTable(database);
+    }
     return {
       imported: progress.imported, deduped: progress.deduped, unsupported, skipped, unresolvedAffiliations,
-      deletedStale, skippedUnchanged: false, dryRun, sourceVersion,
+      skippedUnchanged: false, dryRun, sourceVersion,
     };
-  } finally { await prisma?.$disconnect(); }
+  } finally { await database?.end(); }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
