@@ -522,7 +522,7 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
       if (metric.state === "available") expect(metric.daily).toHaveLength(metric.unit === "steps" ? 89 : 90);
     }
   });
-  it("reads the pre-game baseline from a 180-day snapshot, keeps daily at 90, and serves a 90-day snapshot as today", async () => {
+  it("reads the pre-game baseline and six months of daily from a 180-day snapshot, and serves a 90-day snapshot as today", async () => {
     const f = await fixture(true);
     const dayOne = addDays(today(), -100);
     await db.gamePlayer.updateMany({ where: { gameId: f.gameId }, data: { dayOne: new Date(`${dayOne}T00:00:00Z`) } });
@@ -534,10 +534,11 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     expect(mine).toMatchObject({ comparison: { sinceFirstGame: true,
       baseline: { from: addDays(dayOne, -60), through: addDays(dayOne, -1), days: 60 } } });
     expect(theirs).toMatchObject({ comparison: { sinceFirstGame: false, baseline: { from: board?.window.from, days: 7 } } });
-    for (const number of [mine, theirs]) {
+    // Daily reaches back over whatever each share keeps: 180 days, or today's 90.
+    for (const [number, days] of [[mine, 180], [theirs, 90]] as const) {
       if (number?.state !== "available") throw new Error("Expected a number");
-      expect(number.daily).toHaveLength(90);
-      expect(number.daily[0]?.date).toBe(board?.window.from);
+      expect(number.daily).toHaveLength(days);
+      expect(number.daily[0]?.date).toBe(addDays(today(), 1 - days));
     }
   });
   it("uses the latest chat-bound pair game; an unbound newer game doesn't hide the board", async () => {
