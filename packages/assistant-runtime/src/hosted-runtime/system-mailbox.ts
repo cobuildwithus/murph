@@ -720,7 +720,7 @@ async function prepareOneSystemMailboxItem(
       });
     }
     const normalized = normalizeHostedSystemMailboxError(error);
-    await writeHostedDeviceSyncPreparationFailureLog({
+    await writeHostedBackgroundPreparationFailureLog({
       error,
       item: prepared,
       runtime: input.runtime,
@@ -2113,9 +2113,8 @@ function hostedSystemMailboxExecutionRetryDelayMs(
   item: HostedSystemMailboxPendingItem,
   startedAt: string,
 ): number {
-  // Resumable background work also counts yielded passes as attempts, so its
-  // count is not a failure streak; it keeps the one-minute retry.
-  if (isHostedResumableBackgroundSystemAction(item.routeAction)) {
+  // Clinical yields carry their own deadline. Only thrown apply errors reach this backoff.
+  if (item.routeAction === "run-device-sync-wake" || item.routeAction === "apply-member-activation") {
     return HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS;
   }
   // Both bounds must pass: preemptions also count as attempts, and a late
@@ -2209,16 +2208,16 @@ function normalizeHostedSystemMailboxError(error: unknown): {
   };
 }
 
-async function writeHostedDeviceSyncPreparationFailureLog(input: {
+async function writeHostedBackgroundPreparationFailureLog(input: {
   error: unknown;
   item: HostedSystemMailboxPendingItem;
   runtime: HostedSystemMailboxRuntime;
   runtimeLogContext?: HostedRuntimeLogContext | null;
 }): Promise<void> {
-  if (input.item.routeAction !== "run-device-sync-wake") {
+  if (input.item.routeAction !== "run-device-sync-wake" && input.item.routeAction !== "apply-clinical-enrichment") {
     return;
   }
-  const normalized = normalizeHostedSystemMailboxError(input.error);
+
   await writeHostedRuntimeLogBestEffort({
     platform: input.runtime.platform,
     entry: {
@@ -2236,8 +2235,10 @@ async function writeHostedDeviceSyncPreparationFailureLog(input: {
         routeAction: input.item.routeAction,
         status: "retryable_failed",
         wakeKind: input.item.wake.kind,
-        safeErrorMessage: sanitizeHostedExecutionStructuredLogText(normalized.message)
-          ?? "Hosted device-sync continuation preparation failed.",
+        ...(input.item.routeAction === "run-device-sync-wake" ? {
+          safeErrorMessage: sanitizeHostedExecutionStructuredLogText(normalizeHostedSystemMailboxError(input.error).message)
+            ?? "Hosted device-sync continuation preparation failed.",
+        } : {}),
       },
     },
   });
