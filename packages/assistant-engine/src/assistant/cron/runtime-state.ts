@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import * as z from '@murphai/contracts/zod-runtime'
 import type { AssistantStatePaths } from '../store/paths.js'
+import { withAssistantCronWriteLock } from './locking.js'
 import {
   ensureAssistantStateDirectory,
   isMissingFileError,
@@ -117,6 +118,32 @@ export async function writeAssistantCronCanonicalRuntimeStore(
     paths.cronAutomationStatePath,
     normalizeAssistantCronCanonicalRuntimeStore(store, policy),
   )
+}
+
+export async function clearAssistantCronCanonicalContinuityBindings(input: {
+  jobId: string
+  now?: Date
+  paths: AssistantStatePaths
+}): Promise<boolean> {
+  return await withAssistantCronWriteLock(input.paths, async () => {
+    const store = await readAssistantCronCanonicalRuntimeStore(input.paths, {
+      reclaimStaleRunningClaims: false,
+    })
+    const existing = findAssistantCronCanonicalRuntimeRecord(store, input.jobId)
+    if (!existing || (existing.alias === null && existing.sessionId === null)) {
+      return false
+    }
+    upsertAssistantCronCanonicalRuntimeRecord(store, {
+      ...existing,
+      alias: null,
+      sessionId: null,
+      updatedAt: (input.now ?? new Date()).toISOString(),
+    })
+    await writeAssistantCronCanonicalRuntimeStore(input.paths, store, {
+      reclaimStaleRunningClaims: false,
+    })
+    return true
+  })
 }
 
 export function findAssistantCronCanonicalRuntimeRecord(

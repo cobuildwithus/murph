@@ -50,6 +50,12 @@ export const CLINICAL_PROVIDER_SEARCH_HEADERS = {
   "X-Clinical-Directory-Version": "3",
   [CLINICAL_PROVIDER_SEARCH_SOURCES_HEADER]: CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS.join(","),
 } as const;
+export const CLINICAL_PROVIDER_SEARCH_V4_HEADERS = {
+  ...CLINICAL_PROVIDER_SEARCH_HEADERS,
+  "X-Clinical-Directory-Version": "4",
+} as const;
+export const CLINICAL_DOCTOR_LOOKUP_PATH = "/api/clinical-records/providers/doctor-lookup";
+export const CLINICAL_DOCTOR_OFFICE_REQUEST_PATH = "/api/clinical-records/providers/office-requests";
 
 export interface ClinicalProviderFacilityContract {
   city: string | null;
@@ -87,6 +93,116 @@ export interface ClinicalProviderSearchResponseContract {
   directoryVersion: string;
   ok: true;
   providers: readonly ClinicalProviderSearchResultContract[];
+}
+
+export const CLINICAL_DOCTOR_MATCH_BASES = ["cms_address", "cms_org_name", "cms_facility_affiliation", "web_org_name", "web_portal_host"] as const;
+export type ClinicalDoctorLookupStatus = "matched" | "unsupported_office" | "not_found";
+export interface ClinicalDoctorPortalContract {
+  id: string;
+  name: string;
+  place: string | null;
+  logoPath: string | null;
+  sourceSystem: ClinicalProviderSearchSourceSystem | "athena-fhir";
+  possiblyIncludedThrough: string | null;
+  matchBasis: typeof CLINICAL_DOCTOR_MATCH_BASES[number];
+  confidence: "high" | "medium";
+}
+export interface ClinicalDoctorSearchResultContract {
+  id: string;
+  source: "cms" | "web_lookup";
+  officeRequestedAt: string | null;
+  npi: string | null;
+  displayName: string;
+  credentials: string | null;
+  primarySpecialty: string | null;
+  practiceName: string | null;
+  street: readonly string[];
+  city: string | null;
+  state: string | null;
+  postalCode: string | null;
+  approximateDistanceMiles: number | null;
+  status: "matched" | "unsupported_office";
+  portals: readonly ClinicalDoctorPortalContract[];
+}
+export interface ClinicalDoctorLookupResponseContract {
+  ok: true;
+  status: ClinicalDoctorLookupStatus;
+  doctors: readonly ClinicalDoctorSearchResultContract[];
+  // A failed optional lookup is distinct from a completed search with no results.
+  fallback: "not_needed" | "cache" | "web" | "unavailable" | "rate_limited" | "invalid_query";
+}
+export interface ClinicalProviderSearchV4ResponseContract extends ClinicalProviderSearchResponseContract {
+  doctors: readonly ClinicalDoctorSearchResultContract[];
+}
+
+export function parseClinicalDoctorSearchResult(value: unknown): ClinicalDoctorSearchResultContract {
+  const item = requireExactRecord(value, ["id", "npi", "displayName", "credentials", "primarySpecialty", "practiceName",
+    "street", "city", "state", "postalCode", "approximateDistanceMiles", "status", "portals", "source", "officeRequestedAt"]);
+  if (!isStringMember(item.source, ["cms", "web_lookup"] as const)) throw invalidContract();
+  const portals = requireArray(item.portals, 8).map((value): ClinicalDoctorPortalContract => {
+    const portal = requireExactRecord(value, ["id", "name", "place", "logoPath", "sourceSystem", "possiblyIncludedThrough", "matchBasis", "confidence"]);
+    if (!isStringMember(portal.sourceSystem, [...CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS, "athena-fhir"] as const)
+      || !isStringMember(portal.matchBasis, CLINICAL_DOCTOR_MATCH_BASES)
+      || !isStringMember(portal.confidence, ["high", "medium"] as const)) throw invalidContract();
+    const logoPath = optionalString(portal.logoPath, 160);
+    if (logoPath && !/^\/clinical-provider-logos\/[a-f0-9]{24}\.png$/u.test(logoPath)) throw invalidContract();
+    return { id: requireIdentifier(portal.id), name: requireString(portal.name, 160), place: optionalString(portal.place, 240),
+      logoPath, sourceSystem: portal.sourceSystem, possiblyIncludedThrough: optionalString(portal.possiblyIncludedThrough, 160),
+      matchBasis: portal.matchBasis, confidence: portal.confidence };
+  });
+  const status = portals.length ? "matched" : "unsupported_office";
+  if (item.status !== status) throw invalidContract();
+  const npi = optionalString(item.npi, 10);
+  if (npi && !/^\d{10}$/u.test(npi)) throw invalidContract();
+  return { id: requireIdentifier(item.id), source: item.source,
+    officeRequestedAt: item.officeRequestedAt === null ? null : requireIsoTimestamp(item.officeRequestedAt),
+    npi, displayName: requireString(item.displayName, 160),
+    credentials: optionalString(item.credentials, 60), primarySpecialty: optionalString(item.primarySpecialty, 120),
+    practiceName: optionalString(item.practiceName, 160), street: requireArray(item.street, 4).map(line => requireString(line, 180)),
+    city: optionalString(item.city, 120), state: optionalString(item.state, 80), postalCode: optionalString(item.postalCode, 20),
+    approximateDistanceMiles: item.approximateDistanceMiles === null ? null : requireCount(item.approximateDistanceMiles),
+    status, portals };
+}
+
+export function parseClinicalDoctorLookupResponse(value: unknown): ClinicalDoctorLookupResponseContract {
+  const item = requireExactRecord(value, ["ok", "status", "doctors", "fallback"]);
+  if (item.ok !== true || !isStringMember(item.status, ["matched", "unsupported_office", "not_found"] as const)
+    || !isStringMember(item.fallback, ["not_needed", "cache", "web", "unavailable", "rate_limited", "invalid_query"] as const)) throw invalidContract();
+  const doctors = requireArray(item.doctors, 20).map(parseClinicalDoctorSearchResult);
+  const status = doctors.some(doctor => doctor.portals.length) ? "matched" : doctors.length ? "unsupported_office" : "not_found";
+  if (status !== item.status) throw invalidContract();
+  return { ok: true, status, doctors, fallback: item.fallback };
+}
+
+export function parseClinicalProviderSearchV4Response(value: unknown): ClinicalProviderSearchV4ResponseContract {
+  const item = requireExactRecord(value, ["ok", "directoryVersion", "providers", "doctors"]);
+  return { ...parseClinicalProviderSearchResponse({ ok: item.ok, directoryVersion: item.directoryVersion, providers: item.providers }),
+    doctors: requireArray(item.doctors, 20).map(parseClinicalDoctorSearchResult) };
+}
+
+export interface ClinicalDoctorOfficeRequestInputContract {
+  doctorDisplayName: string;
+  npi?: string | null;
+  practiceName?: string | null;
+  city?: string | null;
+  state?: string | null;
+  postalCode?: string | null;
+  websiteUrl?: string | null;
+  matchSource: "cms" | "web_lookup" | "manual";
+}
+
+export interface ClinicalDoctorOfficeRequestResponseContract {
+  ok: true;
+  requestId: string;
+  alreadyRequested: boolean;
+  requestedAt: string;
+}
+
+export function parseClinicalDoctorOfficeRequestResponse(value: unknown): ClinicalDoctorOfficeRequestResponseContract {
+  const item = requireExactRecord(value, ["ok", "requestId", "alreadyRequested", "requestedAt"]);
+  if (item.ok !== true || typeof item.alreadyRequested !== "boolean") throw invalidContract();
+  return { ok: true, requestId: requireIdentifier(item.requestId), alreadyRequested: item.alreadyRequested,
+    requestedAt: requireIsoTimestamp(item.requestedAt) };
 }
 
 export interface ClinicalRecordLatestRunContract {

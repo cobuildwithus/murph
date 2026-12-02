@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   AUTOMATION_DOC_TYPE,
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
   AUTOMATION_SCHEMA_VERSION,
   AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
   AUTOMATION_SUPPORT_SERIES_TAG_PREFIX,
@@ -165,8 +166,16 @@ export interface UpsertAutomationInput extends AutomationScaffoldPayload {
 }
 
 type UpsertAutomationWithLatestRegistryInput = UpsertAutomationInput & {
+  allowRouteUnavailablePauseMarker?: true;
   completedOccurrence?: true;
 };
+
+export interface PauseAutomationForUnavailableRouteInput {
+  expectedUpdatedAt: string;
+  lookup: string;
+  now?: Date;
+  vaultRoot: string;
+}
 
 export interface UpsertAutomationResult {
   auditPath: string;
@@ -736,6 +745,7 @@ function assertAutomationSupportSeriesOwnershipPreserved(input: {
 }
 
 function assertAutomationReconciledArchiveMarkerNotForged(input: {
+  allowRouteUnavailablePauseMarker?: boolean;
   existingRecord: AutomationRecord | null;
   requestedTags: readonly string[];
 }): void {
@@ -749,6 +759,19 @@ function assertAutomationReconciledArchiveMarkerNotForged(input: {
     throw new VaultError(
       "VAULT_AUTOMATION_RECONCILIATION_MARKER_RESERVED",
       "The automation reconciliation archive marker is reserved for internal reconciliation.",
+    );
+  }
+  const routePauseMarkerWasPersisted = input.existingRecord?.tags.includes(
+    AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
+  ) === true;
+  if (
+    input.allowRouteUnavailablePauseMarker !== true &&
+    !routePauseMarkerWasPersisted &&
+    input.requestedTags.includes(AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG)
+  ) {
+    throw new VaultError(
+      "VAULT_AUTOMATION_RECONCILIATION_MARKER_RESERVED",
+      "The managed route-unavailable pause marker is reserved for internal reconciliation.",
     );
   }
 }
@@ -1288,6 +1311,39 @@ export async function patchAutomation(
       allowSlugRename: input.slug !== undefined,
       scheduleNotBefore: input.scheduleNotBefore,
     }, records);
+  });
+}
+
+export async function pauseAutomationForUnavailableRoute(
+  input: PauseAutomationForUnavailableRouteInput,
+): Promise<AutomationRecord | null> {
+  return withAutomationRegistryLock(input.vaultRoot, async () => {
+    const records = await loadAutomationRecords(input.vaultRoot);
+    const existingRecord = selectAutomationRecord(records, {
+      automationId: input.lookup,
+      slug: input.lookup,
+    });
+    if (
+      !existingRecord ||
+      existingRecord.status !== "active" ||
+      existingRecord.updatedAt !== input.expectedUpdatedAt
+    ) {
+      return null;
+    }
+    const result = await upsertAutomationWithLatestRegistry({
+      ...existingRecord,
+      allowRouteUnavailablePauseMarker: true,
+      now: input.now,
+      status: "paused",
+      tags: [
+        ...new Set([
+          ...existingRecord.tags,
+          AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
+        ]),
+      ],
+      vaultRoot: input.vaultRoot,
+    }, records);
+    return result.record;
   });
 }
 
@@ -1887,15 +1943,21 @@ async function upsertAutomationWithLatestRegistry(
     ? existingRecord?.tags ?? []
     : normalizeAutomationTags(input.tags);
   assertAutomationReconciledArchiveMarkerNotForged({
+    allowRouteUnavailablePauseMarker: input.allowRouteUnavailablePauseMarker,
     existingRecord,
     requestedTags,
   });
-  // Reconciliation is the only writer allowed to grant future automatic
-  // reactivation. Any ordinary upsert or patch consumes that authority,
-  // including an explicit archive of a record that reconciliation already
-  // archived.
+  // Reconciliation and route-unavailable suspension are the only writers
+  // allowed to grant future automatic reactivation. Any ordinary upsert or
+  // patch consumes those markers, including an explicit pause or archive of a
+  // record the host already paused or archived.
   const tags = requestedTags.filter(
-    (tag) => tag !== AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
+    (tag) =>
+      tag !== AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG &&
+      (
+        input.allowRouteUnavailablePauseMarker === true ||
+        tag !== AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG
+      ),
   );
   assertAutomationSupportSeriesOwnershipPreserved({
     existingRecord,

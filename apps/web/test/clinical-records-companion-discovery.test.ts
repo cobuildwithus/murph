@@ -5,7 +5,12 @@ vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({
   requireActiveHostedMemberAuthFromBearerToken: async () => ({ member: { id: "member-discovery" } }),
 }));
 const findMany = vi.hoisted(() => vi.fn());
+const searchClinicalDoctors = vi.hoisted(() => vi.fn());
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ clinicalRecordConnection: { findMany } }) }));
+vi.mock("@/src/lib/clinical-records/doctor-search", () => ({
+  ALL_DOCTOR_SOURCE_SYSTEMS: ["epic-fhir", "cerner-fhir", "athena-fhir"],
+  searchClinicalDoctors,
+}));
 vi.mock("@/src/lib/clinical-records/provider-directory.v2.json", async () => {
   const { EPIC_ACQUISITION_POLICY, EPIC_ACQUISITION_POLICY_ID } = await import("@/src/lib/clinical-records/epic-policy");
   const site = (city: string, state: string, coordinate: [number, number] | null = null) =>
@@ -41,6 +46,7 @@ describe("companion hospital discovery", () => {
   beforeEach(() => {
     vi.stubEnv("VERCEL", "1");
     findMany.mockReset().mockResolvedValue([]);
+    searchClinicalDoctors.mockReset().mockResolvedValue([]);
   });
   afterEach(() => vi.unstubAllEnvs());
 
@@ -53,7 +59,8 @@ describe("companion hospital discovery", () => {
       { name: "Grove", place: "East Bank · 1 mi", matchedFacility: { approximateDistanceMiles: 1 } },
     ] });
     const away = await post({ query: "", near: { lat: 31, lon: -97 } }, geo("New%20York", "NY"));
-    expect(await away.json()).toEqual({ providers: [] });
+    expect(await away.json()).toEqual({ doctors: [], providers: [] });
+    expect(searchClinicalDoctors).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -76,13 +83,13 @@ describe("companion hospital discovery", () => {
   ])("returns an empty list for unavailable or unmatched network geography (%#)", async headers => {
     const response = await post({ query: "" }, headers);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ providers: [] });
+    expect(await response.json()).toEqual({ doctors: [], providers: [] });
     expect(findMany).not.toHaveBeenCalled();
   });
 
   it("ignores caller-supplied geo headers on a standalone server", async () => {
     vi.stubEnv("VERCEL", undefined);
-    expect(await (await post({ query: "" }, geo("New York", "NY"))).json()).toEqual({ providers: [] });
+    expect(await (await post({ query: "" }, geo("New York", "NY"))).json()).toEqual({ doctors: [], providers: [] });
   });
 
   it.each([undefined, { lat: 40.7, lon: -74 }])("preserves explicit searches with or without a cell (%#)", async near => {

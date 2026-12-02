@@ -4,6 +4,7 @@ import {
   clinicalProviderPlaceLabels,
   type ClinicalProviderSearchResultContract,
 } from "@/src/lib/clinical-records/client-contracts";
+import { ALL_DOCTOR_SOURCE_SYSTEMS, searchClinicalDoctors } from "@/src/lib/clinical-records/doctor-search";
 import { clinicalJsonOk, withClinicalJsonError } from "@/src/lib/clinical-records/http";
 import { searchClinicalProviderDirectory } from "@/src/lib/clinical-records/provider-directory-store";
 import { clinicalLogoPath } from "@/src/lib/clinical-records/provider-logos";
@@ -32,15 +33,21 @@ export const POST = withClinicalJsonError(async (request: Request) => {
   const near = readLocationCell(body.near);
   const discovery = !query.trim();
   const locality = discovery && !near ? readNetworkLocality(request.headers) : null;
-  if (discovery && !near && !locality) return clinicalJsonOk({ providers: [] });
+  if (discovery && !near && !locality) return clinicalJsonOk({ doctors: [], providers: [] });
 
   // The app projection carries no vendor field, so it accepts every server-enabled source.
-  const { providers } = await searchClinicalProviderDirectory(
-    locality ? { locality, includeDistance: false } : { query, near, includeDistance: true },
-    auth.member.id,
-    [...CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS, "athena-fhir"],
-  );
+  const [{ providers }, doctors] = await Promise.all([
+    searchClinicalProviderDirectory(
+      locality ? { locality, includeDistance: false } : { query, near, includeDistance: true },
+      auth.member.id,
+      [...CLINICAL_PROVIDER_SEARCH_SOURCE_SYSTEMS, "athena-fhir"],
+    ),
+    discovery
+      ? Promise.resolve([])
+      : searchClinicalDoctors({ query, near }, { memberId: auth.member.id, sourceSystems: ALL_DOCTOR_SOURCE_SYSTEMS }),
+  ]);
   return clinicalJsonOk({
+    doctors,
     providers: providers.map(provider => ({
       id: provider.id,
       name: provider.brandName,
@@ -52,3 +59,9 @@ export const POST = withClinicalJsonError(async (request: Request) => {
     })),
   });
 });
+
+export async function GET(): Promise<Response> {
+  return Response.json({ error: { code: "METHOD_NOT_ALLOWED", message: "Provider search only allows POST." } }, {
+    headers: { Allow: "POST", "Cache-Control": "no-store" }, status: 405,
+  });
+}

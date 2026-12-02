@@ -21,11 +21,13 @@ const instructions: Record<CombineStation, { steps: string; gear?: string }> = {
   step_3min: { gear: "30 cm step and metronome", steps: "Do this station first after five seated minutes. Step for three minutes at 96 beats per minute (24 cycles per minute). Sit and start a full 60-second pulse count within five seconds." },
   march_2min: { steps: "March in place for two minutes. Count right-knee lifts to halfway between your kneecap and hip." },
 };
+const strength: readonly CombineStation[] = ["grip_strength", "pullups_max", "pushups_max", "pushups_knees", "pushups_wall", "squats_max", "chair_stand_30s"];
+export function combineStationGroup(key: CombineStation) {
+  return strength.includes(key) ? "strength" as const : "movement" as const;
+}
 function station(key: CombineStation) {
   const metric = resolveMetricDefinition(key.replaceAll("_", "-"))!;
-  const group = ["grip_strength", "pullups_max", "pushups_max", "pushups_knees", "pushups_wall", "squats_max", "chair_stand_30s"].includes(key)
-    ? "strength" : "movement";
-  return { key, group, title: metric.displayName, unit: metric.canonicalUnit!, ...instructions[key] };
+  return { key, group: combineStationGroup(key), title: metric.displayName, unit: metric.canonicalUnit!, ...instructions[key] };
 }
 export const combineStations = (Object.keys(instructions) as CombineStation[])
   .filter(key => key !== "pushups_knees" && key !== "pushups_wall")

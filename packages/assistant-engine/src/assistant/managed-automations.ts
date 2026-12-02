@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
+  isVaultError,
   loadVault,
   patchAutomation,
   reconcileAutomationSupportSeriesNamespace,
@@ -11,6 +12,7 @@ import {
   isHostedRuntimeProcessEnv,
 } from '@murphai/hosted-execution/env'
 import {
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG,
   AUTOMATION_SUPPORT_SERIES_RECONCILED_ARCHIVE_TAG,
   formatTimeZoneDateTimeParts,
   MURPH_PRODUCT_ORIGIN,
@@ -38,7 +40,10 @@ import {
   computeAssistantCronNextRunAt,
 } from './cron/schedule.js'
 import { upsertAssistantCronAutomation } from './cron/authoring.js'
-import { readAssistantCronCanonicalRuntimeStore } from './cron/runtime-state.js'
+import {
+  clearAssistantCronCanonicalContinuityBindings,
+  readAssistantCronCanonicalRuntimeStore,
+} from './cron/runtime-state.js'
 import { resolveAssistantStatePaths } from './store/paths.js'
 import {
   prepareExperimentLifecycleAutomations,
@@ -305,6 +310,8 @@ const MURPH_MANAGED_AUTOMATION_BASE_TAGS = [
   'scheduled',
   'murph-managed',
 ] as const
+export const MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG =
+  AUTOMATION_MANAGED_ROUTE_UNAVAILABLE_PAUSE_TAG
 const EXPERIMENT_SUPPORT_SERIES_ID_PREFIX = 'experiment-lifecycle:'
 
 const LEGACY_ONBOARDING_FOLLOWUP_AUTOMATION_INSTRUCTIONS = [
@@ -914,7 +921,9 @@ export async function applyMurphManagedAutomations(
     existing: AutomationRecord | null,
   ): Promise<MurphManagedAutomationSeed | null> => {
     const spreadJournal = seed.automationId === MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
-    if (existing && (!spreadJournal || existing.status !== 'active')) return seed
+    if (existing && (!spreadJournal || !shouldSpreadExistingJournalAutomation(existing))) {
+      return seed
+    }
     if (!spreadJournal && !shouldSpreadMurphManagedAutomationSchedule(seed)) return seed
     if (scheduleStableKeyUnavailable) return null
     try {
@@ -1015,9 +1024,10 @@ export async function applyMurphManagedAutomations(
 
   if (input.seeds === undefined) {
     reportMurphManagedAutomationDiagnosticStage(input, { stage: 'onboarding_followup' })
-    const followup = await reconcileMurphManagedOnboardingAutomations({
+    const followup = await reconcileMurphManagedPostSeedAutomations({
       ...input,
       defaultRoute: createRoute === undefined ? input.defaultRoute : createRoute,
+      liveDefaultRoute: input.defaultRoute,
       now,
       stableKey: scheduleStableKeyUnavailable ? null : scheduleStableKey,
     })
@@ -1214,7 +1224,14 @@ async function reconcileMurphManagedAutomation({
 
   const reactivateReconciledLifecycleOneShot =
     canReactivateReconciledLifecycleOneShot({ existing, now, seed: rawSeed })
-  if (existing.status !== 'active' && !reactivateReconciledLifecycleOneShot) {
+  const recoveredRoute = resolveRecoveredRouteForRouteUnavailableManagedAutomation({
+    existing,
+    input,
+    seed: rawSeed,
+  })
+  const reactivating =
+    reactivateReconciledLifecycleOneShot || recoveredRoute !== null
+  if (existing.status !== 'active' && !reactivating) {
     return 'skipped'
   }
 
@@ -1222,17 +1239,19 @@ async function reconcileMurphManagedAutomation({
     preserveExistingSchedule &&
     existing.schedule.kind === 'at'
   ) {
-    // Device-activity matching rewrites the reusable managed record into a
-    // due one-shot with occurrence-specific prompt context. Do not reconcile
-    // the weekly seed over that queued payload before the automation lane runs.
-    return 'skipped'
+    return await reconcileQueuedOneShotManagedAutomation({
+      existing,
+      input,
+      now,
+      recoveredRoute,
+    })
   }
 
   if (!murphManagedAutomationSeedChanged(
     existing,
     seed,
     { ignoreSchedule: preserveExistingSchedule },
-  ) && !reactivateReconciledLifecycleOneShot) {
+  ) && !reactivating) {
     return 'skipped'
   }
 
@@ -1259,7 +1278,7 @@ async function reconcileMurphManagedAutomation({
   let reconciledSchedule: AutomationSchedule = preserveExistingSchedule
     ? existing.schedule
     : seed.schedule
-  let reconciledStatus: AutomationStatus = reactivateReconciledLifecycleOneShot
+  let reconciledStatus: AutomationStatus = reactivating
     ? 'active'
     : existing.status
   if (newDesiredOccurrenceStale && legacyOneShotStillFires) {
@@ -1277,14 +1296,25 @@ async function reconcileMurphManagedAutomation({
   if (input.shouldYield?.() === true) {
     return 'yielded'
   }
+  if (recoveredRoute !== null) {
+    return await persistRecoveredRouteUnavailableManagedAutomation({
+      existing,
+      journalScheduleAnchor,
+      now,
+      reconciledSchedule,
+      reconciledStatus,
+      recoveredRoute,
+      seed,
+      summary,
+      vaultRoot: input.vaultRoot,
+    })
+  }
   await upsertAutomation({
     ...buildMurphManagedAutomationSeedFields(seed, summary),
     automationId: existing.automationId,
     now,
     // Routes are user/runtime-owned: seeds never carry one, so updates
     // preserve the existing route without re-checking deliverability.
-    // Only the create path validates routes, because that is the only
-    // point where this module chooses one.
     route: existing.route,
     schedule: reconciledSchedule,
     ...journalScheduleAnchor,
@@ -2029,6 +2059,201 @@ function murphManagedAutomationValuesEqual(
   right: unknown,
 ): boolean {
   return JSON.stringify(left) === JSON.stringify(right)
+}
+
+export function isMurphManagedAutomationRouteUnavailable(
+  automation: Pick<AutomationRecord, 'status' | 'tags'>,
+): boolean {
+  return automation.status === 'paused' &&
+    automation.tags.includes(MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG)
+}
+
+function shouldSpreadExistingJournalAutomation(
+  automation: Pick<AutomationRecord, 'status' | 'tags'>,
+): boolean {
+  return automation.status === 'active' ||
+    isMurphManagedAutomationRouteUnavailable(automation)
+}
+
+async function reconcileMurphManagedPostSeedAutomations(
+  input: Parameters<typeof reconcileMurphManagedOnboardingAutomations>[0] & {
+    liveDefaultRoute?: AutomationRoute | null
+  },
+): Promise<ApplyMurphManagedAutomationsResult> {
+  const shouldYield = input.shouldYield ?? (() => false)
+  const mealCloseoutRecovery = await reconcileRouteUnavailableAutomaticMealCloseout({
+    input: {
+      ...input,
+      defaultRoute: input.liveDefaultRoute,
+    },
+    now: input.now ?? new Date(),
+    shouldYield,
+  })
+  if (mealCloseoutRecovery === 'yielded') {
+    return { created: 0, skipped: 0, updated: 0, yielded: true }
+  }
+  const onboarding = await reconcileMurphManagedOnboardingAutomations(input)
+  return {
+    ...onboarding,
+    updated: onboarding.updated + mealCloseoutRecovery,
+  }
+}
+
+async function reconcileRouteUnavailableAutomaticMealCloseout(input: {
+  input: ApplyMurphManagedAutomationsInput
+  now: Date
+  shouldYield: () => boolean
+}): Promise<number | 'yielded'> {
+  if (input.input.seeds !== undefined || input.input.defaultRoute == null) {
+    return 0
+  }
+  if (input.shouldYield()) {
+    return 'yielded'
+  }
+  const existing = await showAutomation({
+    automationId: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+    vaultRoot: input.input.vaultRoot,
+  })
+  if (input.shouldYield()) {
+    return 'yielded'
+  }
+  if (!existing || !isMurphManagedAutomationRouteUnavailable(existing)) {
+    return 0
+  }
+  const outcome = await reconcileMurphManagedAutomation({
+    existing,
+    input: input.input,
+    now: input.now,
+    rawSeed: MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION,
+  })
+  return outcome === 'yielded' ? 'yielded' : outcome === 'updated' ? 1 : 0
+}
+
+async function reconcileQueuedOneShotManagedAutomation(input: {
+  existing: AutomationRecord
+  input: ApplyMurphManagedAutomationsInput
+  now: Date
+  recoveredRoute: AutomationRoute | null
+}): Promise<'updated' | 'skipped' | 'yielded'> {
+  // Device-activity matching rewrites the reusable managed record into a
+  // due one-shot with occurrence-specific prompt context. Do not reconcile
+  // the weekly seed over that queued payload before the automation lane runs,
+  // but still rebind and reactivate a host-paused record in place.
+  if (input.recoveredRoute === null) {
+    return 'skipped'
+  }
+  if (input.input.shouldYield?.() === true) {
+    return 'yielded'
+  }
+  return await persistRecoveredRouteUnavailableManagedAutomation({
+    existing: input.existing,
+    now: input.now,
+    preserveQueuedOneShot: true,
+    recoveredRoute: input.recoveredRoute,
+    vaultRoot: input.input.vaultRoot,
+  })
+}
+
+async function persistRecoveredRouteUnavailableManagedAutomation(
+  input:
+    | {
+        existing: AutomationRecord
+        now: Date
+        preserveQueuedOneShot: true
+        recoveredRoute: AutomationRoute
+        vaultRoot: string
+      }
+    | {
+        existing: AutomationRecord
+        journalScheduleAnchor: { scheduleNotBefore?: Date }
+        now: Date
+        preserveQueuedOneShot?: false
+        reconciledSchedule: AutomationSchedule
+        reconciledStatus: AutomationStatus
+        recoveredRoute: AutomationRoute
+        seed: MurphManagedAutomationSeed
+        summary: string | null
+        vaultRoot: string
+      },
+): Promise<'updated' | 'skipped'> {
+  // Clear stale continuity bindings before reactivating the automation so a
+  // lock/write failure keeps the host-pause marker intact for the next retry.
+  await clearAssistantCronCanonicalContinuityBindings({
+    jobId: input.existing.automationId,
+    now: input.now,
+    paths: resolveAssistantStatePaths(input.vaultRoot),
+  })
+  try {
+    if (input.preserveQueuedOneShot === true) {
+      await patchAutomation({
+        expectedUpdatedAt: input.existing.updatedAt,
+        lookup: input.existing.automationId,
+        now: input.now,
+        route: input.recoveredRoute,
+        status: 'active',
+        vaultRoot: input.vaultRoot,
+      })
+    } else {
+      await patchAutomation({
+        ...buildMurphManagedAutomationSeedFields(input.seed, input.summary),
+        expectedUpdatedAt: input.existing.updatedAt,
+        lookup: input.existing.automationId,
+        now: input.now,
+        route: input.recoveredRoute,
+        schedule: input.reconciledSchedule,
+        ...input.journalScheduleAnchor,
+        status: input.reconciledStatus,
+        vaultRoot: input.vaultRoot,
+      })
+    }
+    return 'updated'
+  } catch (error) {
+    if (
+      isVaultError(error) &&
+      (error.code === 'VAULT_AUTOMATION_CONFLICT' ||
+        error.code === 'VAULT_AUTOMATION_MISSING')
+    ) {
+      return 'skipped'
+    }
+    throw error
+  }
+}
+
+function resolveRecoveredRouteForRouteUnavailableManagedAutomation(input: {
+  existing: AutomationRecord
+  input: ApplyMurphManagedAutomationsInput
+  seed: MurphManagedAutomationSeed
+}): AutomationRoute | null {
+  if (
+    !isMurphManagedAutomationRouteUnavailable(input.existing) ||
+    (input.seed.ownerScope ?? 'member') !== 'member' ||
+    input.input.defaultRoute == null
+  ) {
+    return null
+  }
+  const candidate = resolveDeliverableAutomationRoute(
+    input.input.defaultRoute,
+    input.input.routeValidationProfile ?? 'local',
+  )
+  const channel = normalizeMurphManagedAutomationText(candidate?.channel)?.toLowerCase()
+  const deliveryTarget = normalizeMurphManagedAutomationText(candidate?.deliveryTarget)
+  const threadId = normalizeMurphManagedAutomationText(candidate?.threadId)
+  const hasDirectChatThread =
+    (channel === 'linq' || channel === 'telegram') &&
+    (deliveryTarget !== null || threadId !== null)
+  const hasMealCloseoutEmailFallback =
+    input.seed.automationId === MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID &&
+    channel === 'email' &&
+    deliveryTarget !== null
+  if (
+    !candidate ||
+    !murphManagedAutomationMatchesRoute(input.seed, candidate) ||
+    candidate.threadIsDirect !== true ||
+    (!hasDirectChatThread && !hasMealCloseoutEmailFallback)
+  ) {
+    return null
+  }
+  return candidate
 }
 
 function canReactivateReconciledLifecycleOneShot(input: {

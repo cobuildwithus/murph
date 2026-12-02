@@ -1,6 +1,6 @@
 # Clinical Records Intake
 
-Last verified: 2026-11-27
+Last verified: 2026-12-01
 
 See the [hospital connector expectation matrix](../references/clinical-connector-expectations.md) for test ownership and gaps.
 
@@ -89,7 +89,9 @@ The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 | Method and path | Body | Response |
 | --- | --- | --- |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
-| POST `providers/search` | `{ query, near?: { lat, lon } }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }] }`, up to 20 |
+| POST `providers/search` | `{ query, near?: { lat, lon } }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each |
+| POST `providers/doctor-lookup` | `{ query, city?, state?, near? }` | `{ ok: true, status, doctors, fallback }` |
+| POST `providers/office-requests` | `{ doctorDisplayName, matchSource, npi?, practiceName?, city?, state?, postalCode?, websiteUrl? }` | `{ ok: true, requestId, alreadyRequested, requestedAt }` |
 | POST `start` | `{ providerId, appReturn }` | `{ authorizationUrl, completionProof }` |
 | POST `complete` | `{ query, completionProof }` | `{ outcome, sources, canAdd, messageMode? }` |
 | POST `sources/[id]/remove` | — | `{ sources, canAdd, messageMode? }` |
@@ -458,7 +460,104 @@ the tile an earlier run made from it is kept. An
 athenahealth portal publishes many practices, so its icon shows only beside
 a name that carries the brand; other practices on that portal keep initials.
 Run it with `--dry-run` first, then a `--max-credits` cap and a `--reserve`
-floor. Searches never call context.dev.
+floor. Typing searches and logo resolution never call context.dev.
+
+### Individual clinician lookup
+
+Web owns `ClinicalDoctorDirectory`, a rebuildable public CMS projection with one
+NPI/practice/address row, and `ClinicalDoctorLookupCache`, shared public discovery
+facts. Neither table contains member identity, patient records, location cells,
+or search history. The normal connection flow still resolves a server-owned
+directory ID and requires member confirmation and provider sign-in.
+
+Run `pnpm --dir apps/web clinical-records:doctors:import --clinicians FILE
+[--affiliations FILE] [--facilities FILE] [--dry-run]` against a complete CMS
+Doctors and Clinicians National Downloadable File. The current CMS affiliation
+file contains certification numbers; an optional public hospital/facility CSV
+with `Facility ID`, `Facility Name`, and `State` resolves those numbers offline.
+Named affiliation exports are also accepted. Unresolved affiliations stay
+unmatched. The importer streams bounded CSV records, hashes source files,
+pre-indexes the bundled Epic/Oracle/athenahealth directories, and writes batches
+of 100 upserts in database-only transactions. Run one full snapshot import at a
+time. After a successful import, obsolete rows are deleted in batches of 500;
+an interrupted import can leave both versions until the next completed import.
+Dry runs read files and report counts without opening Postgres or making HTTP calls.
+
+Exact street plus state and ZIP or city evidence is `cms_address/high`.
+An exact organization/alias plus state and city is `cms_org_name/high`; a
+state-only organization match is medium. Hospital affiliation evidence is
+`cms_facility_affiliation/medium`, since privileges do not prove outpatient
+portal coverage. A recognized clinician without an enabled portal is
+`unsupported_office`. Each row stores at most eight candidates.
+
+Typing searches use only the local index: up to two reads of 100 candidates,
+ranked by name, coarse place, distance and supported portal, returning at most
+20 doctors. A ZIP outranks `near` for distance; neither selector is persisted.
+Browser v1–v3 keep exactly `{ ok, directoryVersion, providers }`. Version 4 adds
+`doctors`, preserving v3 provider behavior and source negotiation. Companion
+search adds doctors while preserving every existing provider field. Each doctor
+includes `source: cms | web_lookup` and nullable ISO `officeRequestedAt`. Public
+lookup cache payloads include provenance but never member request state. Unsupported
+offices hydrate requested dates on every read with one member-scoped query of up
+to 20 office keys, concurrent with existing-connection hints. Portal sibling
+selection and FHIR-base hashing reuse the directory caches.
+
+Only explicit POST `providers/doctor-lookup` under the browser or companion API
+can use context.dev when local search has no supported high-confidence result.
+Browser lookup requires CSRF and the active app session; companion lookup uses
+the active bearer. Both reject unknown fields and GET, cap bodies at 4 KiB and
+queries at 120 characters. Lookup returns `status: matched | unsupported_office |
+not_found` plus `fallback: not_needed | cache | web | unavailable | rate_limited |
+invalid_query`. A missing API key or transient failure preserves local results.
+
+The external request contains only a conservatively parsed clinician name and
+optional city/state. The cache key hashes these normalized fields, excluding
+member identity, ZIP and coordinates. The existing encrypted atomic rate limiter
+allows at most three uncached calls per minute and ten per day per member.
+HTTP runs outside transactions, at a fixed origin with redirects disabled,
+an eight-second timeout, ten results and a 128 KiB response cap. Snippet names
+and exact, non-shared portal hostnames can suggest only current bundled IDs,
+always at medium confidence. URLs never become FHIR authority or returned links.
+Cache payloads are closed/versioned and byte-bounded; matches expire after 14
+days, misses after three. Partial responses and transient failures are not cached.
+Each successful cache write removes up to 100 expired entries.
+
+### Unsupported-office requests
+
+Explicit POST `providers/office-requests` under either browser or companion API
+persists `ClinicalDoctorOfficeRequest`, a hosted control fact linked to the member
+with cascade deletion. Browser requests require CSRF plus an active app session;
+companion requests require an active bearer. Both reject GET, unknown keys,
+invalid fields and non-public/non-HTTPS website URLs, and cap bodies at 4 KiB.
+Website URLs are informational only; they are never fetched or used as FHIR authority.
+
+The server hashes normalized practice name, city and state (doctor display name
+when practice is absent) as the office key. Unique `(memberId, officeKey)` makes
+different doctors at the same named office one request per member. Duplicate taps
+return the original ID/time with `alreadyRequested: true`, including concurrent
+unique-constraint losers, and send no email. New requests use the existing durable
+auth limiter, capped at 15 per member per day; duplicates bypass that limit.
+
+A short database write saves the request before any email. Resend then sends plain
+text outside transactions using `murph/clinical-office-request/<requestId>` as its
+idempotency key. Recipients use `HOSTED_CLINICAL_OFFICE_REQUEST_ALERT_EMAILS`,
+falling back to `HOSTED_LINQ_ALERT_EMAILS` when blank, with the existing operational
+sender and Resend configuration. The alert includes only the opaque member ID,
+public doctor/office details, match source (`cms | web_lookup | manual`), request
+ID and time. It excludes member contact information and health records. Success
+stamps `alertSentAt` in a separate write. Missing config, delivery failure or a
+stamp failure logs a generic warning and still returns the saved receipt. An
+unstamped request remains available for operational review; duplicate taps do
+not resend alerts. No office-request state is placed in the shared lookup cache.
+
+
+Doctor responses carry identity/practice/place fields, status and up to eight
+portals with `id`, `name`, `place`, `logoPath`, `sourceSystem`,
+`possiblyIncludedThrough`, `matchBasis`, and `confidence`. Every cache hit and
+local result re-resolves IDs against vendor/member flags and derives existing
+source hints for the current member. The cache never stores these hints.
+Deploy the schema expansion before enabling the new reads; population is a
+separate offline operation. An empty imported index returns an empty list.
 
 ### Weekly refresh and one-time signer grant
 

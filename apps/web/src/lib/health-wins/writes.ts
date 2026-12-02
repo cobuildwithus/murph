@@ -24,8 +24,9 @@ import { CHEER_WINDOW_MS, commentNotificationTargets, prepareHealthNotifications
 import { assertPayoffCurrentTx, preparePayoffSelection } from "./payoff";
 import { postedCardKeys } from "./posted-card-keys";
 import { prepareHealthActivity, storeRecordedActivityTx } from "./recorded-activities";
-import { hasExternalCardEdit, isPayoffPick, isSeeYoursPick, validPayoffPost } from "./request";
+import { hasExternalCardEdit, isCombinePick, isPayoffPick, isSeeYoursPick, validPayoffPost } from "./request";
 import { resolveSeeYoursSelection } from "./see-yours";
+import { resolveCombineSelections } from "./combine";
 import { assertHealthSetCurrent, resolveHealthCards } from "./wins";
 
 type Tx = Prisma.TransactionClient;
@@ -51,7 +52,9 @@ async function resolvePostCards(auth: Auth, input: Content, create?: CreateCardC
   if (!input.cards?.length) return { cards: input.cards === undefined ? undefined : [], day: undefined };
   const minePicks = input.cards.filter(isSeeYoursPick);
   if (minePicks.length > 1 || (minePicks.length && !create)) throw invalidGameRequest("Choose one See yours card when creating a post.");
-  const winSelections = input.cards.filter(pick => !pick.candidateId.startsWith("activity:") && !isSeeYoursPick(pick));
+  const combinePicks = input.cards.filter(isCombinePick);
+  if (combinePicks.length && !create) throw invalidGameRequest("Add Combine cards when creating a post.");
+  const winSelections = input.cards.filter(pick => !pick.candidateId.startsWith("activity:") && !isSeeYoursPick(pick) && !isCombinePick(pick));
   if (winSelections.length && !input.setRevision) throw invalidGameRequest("Choose cards from a current set.");
   const wins = winSelections.length && input.setRevision
     ? await resolveHealthCards(auth, input.setRevision, winSelections)
@@ -63,8 +66,10 @@ async function resolvePostCards(auth: Auth, input: Content, create?: CreateCardC
     if (bySelector.has(frozen.id)) throw invalidGameRequest("Choose each card only once.");
     bySelector.set(mine.candidateId, frozen);
   }
+  const combine = combinePicks.length ? await resolveCombineSelections(auth, combinePicks, create?.signal) : undefined;
   const cards = input.cards.map(pick => {
     if (pick.candidateId.startsWith("activity:")) return resolveRecordedSelection(create?.recorded ?? [], pick);
+    if (isCombinePick(pick)) return combine?.get(pick.candidateId) ?? null;
     const frozen = bySelector.get(pick.candidateId);
     if (!frozen) throw invalidGameRequest("Choose a card from this set.");
     return frozen;

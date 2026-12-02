@@ -79,7 +79,7 @@ export function readAthenaDirectoryEntries(): readonly AthenaProviderDirectoryEn
 }
 
 function normalize(s: string) {
-  return s.toLowerCase().replace(/[^a-z0-9]+/gu, " ").trim();
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 type SearchInput = {
@@ -90,39 +90,136 @@ type SearchInput = {
   locality?: DirectoryLocality;
   postalCentroid?: PostalCentroidLookup;
 };
-type SearchOrg = { base: string; orgs: Organization[]; index: number; org: Organization; name: string; places: string[] };
+type SearchOrg = {
+  base: string;
+  orgs: Organization[];
+  index: number;
+  org: Organization;
+  name: string;
+  places: string[];
+  allText: string;
+};
+type PortalMeta = { id: string; locations: number };
 type Portal = { id: string; names: string[]; locations: number };
-let searchIndex: SearchOrg[] | undefined;
+type SearchIndex = {
+  orgs: SearchOrg[];
+};
+let searchIndex: SearchIndex | undefined;
+let gridIndex: { lookup: PostalCentroidLookup; byCell: Map<string, number[]> } | undefined;
+const portalMetas = new Map<string, PortalMeta>();
 const portals = new Map<string, Portal>();
 
-function searchOrganizations() {
-  // Normalize each public name and address once. Keep references to the compact rows until a result needs expansion.
-  return searchIndex ??= directoryRows().flatMap(([base, orgs]) => orgs.map((org, index) => ({
-    base, orgs, index, org, name: normalize(org[0]),
-    places: org[1].map(([city, state, zip, street]) => normalize([city, state, zip, ...street].join(" "))),
-  })));
+function pushPosting(index: Map<string, number[]>, key: string, orgIndex: number) {
+  let list = index.get(key);
+  if (!list) {
+    list = [orgIndex];
+    index.set(key, list);
+  } else if (list[list.length - 1] !== orgIndex) {
+    list.push(orgIndex);
+  }
+}
+
+function portalMetaOf({ base, orgs }: Pick<SearchOrg, "base" | "orgs">): PortalMeta {
+  let meta = portalMetas.get(base);
+  if (!meta) {
+    const uniquePlaces = new Set<string>();
+    for (let o = 0; o < orgs.length; o += 1) {
+      const sites = orgs[o]![1];
+      for (let s = 0; s < sites.length; s += 1) {
+        const [city, state, zip, street] = sites[s]!;
+        uniquePlaces.add(normalize(`${city} ${state} ${zip} ${street.join(" ")}`));
+      }
+    }
+    meta = { id: athenaPracticeId(base), locations: uniquePlaces.size };
+    portalMetas.set(base, meta);
+  }
+  return meta;
+}
+
+function buildSearchIndex(): SearchIndex {
+  if (searchIndex) return searchIndex;
+  const orgs: SearchOrg[] = [];
+  for (const [base, rowOrgs] of directoryRows()) {
+    for (let index = 0; index < rowOrgs.length; index += 1) {
+      const org = rowOrgs[index]!;
+      const name = normalize(org[0]);
+      const sites = org[1];
+      const places = new Array<string>(sites.length);
+      for (let s = 0; s < sites.length; s += 1) {
+        const [city, state, zip, street] = sites[s]!;
+        places[s] = normalize(street.length ? `${city} ${state} ${zip} ${street.join(" ")}` : `${city} ${state} ${zip}`);
+      }
+      const allText = ` ${places.length ? `${name} ${places.join(" ")}` : name} `;
+      orgs.push({ base, orgs: rowOrgs, index, org, name, places: places.map((p) => ` ${p} `), allText });
+    }
+  }
+  searchIndex = { orgs };
+  return searchIndex;
+}
+
+function spatialGrid(index: SearchIndex, centroid: PostalCentroidLookup): Map<string, number[]> {
+  if (gridIndex?.lookup === centroid) return gridIndex.byCell;
+  const byCell = new Map<string, number[]>();
+  for (let orgIndex = 0; orgIndex < index.orgs.length; orgIndex += 1) {
+    const org = index.orgs[orgIndex]!;
+    for (const site of org.org[1]) {
+      const point = centroid(site[2]);
+      if (!point) continue;
+      const key = `${Math.floor(point[0])},${Math.floor(point[1])}`;
+      pushPosting(byCell, key, orgIndex);
+    }
+  }
+  gridIndex = { lookup: centroid, byCell };
+  return byCell;
+}
+
+function candidateIndices(
+  index: SearchIndex,
+  tokens: readonly string[],
+  selectors: Selectors,
+  centroid?: PostalCentroidLookup,
+): readonly number[] | null {
+  if (!tokens.length && !selectors.city && !selectors.state && selectors.origin && centroid) {
+    const byCell = spatialGrid(index, centroid);
+    const lat0 = Math.floor(selectors.origin[0]);
+    const lon0 = Math.floor(selectors.origin[1]);
+    const nearby = new Set<number>();
+    for (let dLat = -1; dLat <= 1; dLat += 1) {
+      for (let dLon = -2; dLon <= 2; dLon += 1) {
+        const bucket = byCell.get(`${lat0 + dLat},${lon0 + dLon}`);
+        if (!bucket) continue;
+        for (const orgIndex of bucket) nearby.add(orgIndex);
+      }
+    }
+    return [...nearby];
+  }
+  return null;
 }
 
 // Display names, the entry id and the location count, worked out once for a portal that matched a search.
-function portalOf({ base, orgs }: SearchOrg): Portal {
-  let portal = portals.get(base);
+function portalOf(org: SearchOrg): Portal {
+  let portal = portals.get(org.base);
   if (!portal) {
-    const places = new Set(orgs.flatMap(([, sites]) => sites.map(site => normalize(site.flat().join(" ")))));
-    portal = { id: athenaPracticeId(base), names: displayNames(orgs), locations: places.size };
-    portals.set(base, portal);
+    const meta = portalMetaOf(org);
+    portal = { id: meta.id, names: displayNames(org.orgs), locations: meta.locations };
+    portals.set(org.base, portal);
   }
   return portal;
 }
 
 /** How many distinct published locations a searched portal covers, for ordering ties. */
 export function athenaLocationCount(base: string): number {
-  return portals.get(base)?.locations ?? 0;
+  return portals.get(base)?.locations ?? portalMetas.get(base)?.locations ?? 0;
 }
 
-function hasToken(text: string, token: string) {
-  return token.length > 2 ? text.includes(token) : ` ${text} `.includes(` ${token} `);
-}
-
+type PreliminaryMatch = {
+  org: SearchOrg;
+  score: number;
+  miles: number;
+  hasLogo: number;
+  locations: number;
+  site?: AthenaSite;
+};
 type Match = { org: SearchOrg; score: number; miles: number; rank: NearbyRank; name: string; site?: AthenaSite };
 
 function matchedNameScore(name: string, query: string) {
@@ -133,43 +230,88 @@ function matchedNameScore(name: string, query: string) {
   return 55;
 }
 
+function comparePreliminaryBucket(a: PreliminaryMatch, b: PreliminaryMatch) {
+  return b.score - a.score
+    || (Math.round(a.miles) - Math.round(b.miles) || 0)
+    || b.hasLogo - a.hasLogo
+    || b.locations - a.locations;
+}
+
 function compareMatch(a: Match, b: Match) {
   return b.score - a.score || compareNearby(a, b) || a.org.org[0].localeCompare(b.org.org[0]) || a.org.base.localeCompare(b.org.base);
 }
 
 type Selectors = ReturnType<typeof searchSelectors>;
 
-function locationScore(site: AthenaSite, city: string, state: string) {
-  const cityScore = city && normalize(site[0]) === city ? 25 : 0;
-  const stateScore = state && normalize(site[1]) === state ? 15 : 0;
-  return cityScore + stateScore;
+function containsAllTokens(paddedText: string, matchTokens: readonly string[]): boolean {
+  for (let i = 0; i < matchTokens.length; i += 1) {
+    if (!paddedText.includes(matchTokens[i]!)) return false;
+  }
+  return true;
 }
 
-function matchOrganization(
-  org: SearchOrg, tokens: readonly string[], selectors: Selectors, distanceFor: (zip: string) => number,
-): Match | null {
-  const { query, city, state, hasText, origin } = selectors;
-  const absent = tokens.filter(t => !hasToken(org.name, t));
-  const nameScore = query && !absent.length ? matchedNameScore(org.name, query) : 0;
+function siteLocationScore(site: AthenaSite, city: string, state: string): number {
+  return (city && normalize(site[0]) === city ? 25 : 0) + (state && normalize(site[1]) === state ? 15 : 0);
+}
+
+function missingNameTokens(name: string, matchTokens: readonly string[]): string[] | null {
+  const paddedName = ` ${name} `;
+  let absent: string[] | null = null;
+  for (let i = 0; i < matchTokens.length; i += 1) {
+    const token = matchTokens[i]!;
+    if (!paddedName.includes(token)) {
+      absent ??= [];
+      absent.push(token);
+    }
+  }
+  return absent;
+}
+
+function bestMatchingSite(
+  org: SearchOrg,
+  absent: readonly string[] | null,
+  nameScore: number,
+  selectors: Selectors,
+  distanceFor: (zip: string) => number,
+) {
+  const { city, state, hasText } = selectors;
   let score = nameScore;
   let distance = Infinity;
   let best: AthenaSite | undefined;
-  for (const [i, site] of org.org[1].entries()) {
-    const text = org.places[i]!;
-    const addressScore = absent.length && absent.every(t => hasToken(text, t)) ? 55 : 0;
+  const sites = org.org[1];
+  for (let i = 0; i < sites.length; i += 1) {
+    const site = sites[i]!;
+    const addressScore = absent && containsAllTokens(org.places[i]!, absent) ? 55 : 0;
     const relevance = selectors.inLocality ? Number(selectors.inLocality(site[0], site[1]))
-      : Math.max(nameScore, addressScore) + locationScore(site, city, state);
+      : Math.max(nameScore, addressScore) + siteLocationScore(site, city, state);
     if (relevance < score || (hasText && !relevance)) continue;
     const siteMiles = distanceFor(site[2]);
     if (!best || relevance > score || siteMiles < distance) best = site;
     distance = relevance > score ? siteMiles : Math.min(distance, siteMiles);
     score = relevance;
   }
+  return { score, distance, best };
+}
+
+function matchOrganization(
+  org: SearchOrg, matchTokens: readonly string[], selectors: Selectors, distanceFor: (zip: string) => number,
+): PreliminaryMatch | null {
+  const { query, city, state, hasText, origin } = selectors;
+  if (matchTokens.length && !city && !state && !containsAllTokens(org.allText, matchTokens)) return null;
+  const absent = missingNameTokens(org.name, matchTokens);
+  const nameScore = query && !absent ? matchedNameScore(org.name, query) : 0;
+  const { score, distance, best } = bestMatchingSite(org, absent, nameScore, selectors, distanceFor);
   if ((hasText && !score) || (!hasText && origin && distance > 50)) return null;
-  const portal = portalOf(org);
-  const name = portal.names[org.index]!;
+  const meta = portalMetaOf(org);
+  const hasLogo = clinicalLogoPath(meta.id, org.org[0]) ? 1 : 0;
+  return { org, score, miles: distance, hasLogo, locations: meta.locations, site: best };
+}
+
+function finalizeMatch(match: PreliminaryMatch): Match {
+  const portal = portalOf(match.org);
+  const name = portal.names[match.org.index]!;
   const rank: NearbyRank = [clinicalLogoPath(portal.id, name) ? 1 : 0, portal.locations];
-  return { org, score, miles: distance, rank, name, site: best };
+  return { org: match.org, score: match.score, miles: match.miles, rank, name, site: match.site };
 }
 
 function distancesFrom(origin: DirectoryPoint | null, centroid?: PostalCentroidLookup) {
@@ -186,35 +328,57 @@ function distancesFrom(origin: DirectoryPoint | null, centroid?: PostalCentroidL
 }
 
 export function searchAthenaDirectoryCandidates(input: SearchInput): readonly AthenaProviderDirectoryEntry[] {
+  const index = buildSearchIndex();
   const selectors = searchSelectors(input);
   const tokens = selectors.query.split(" ").filter(Boolean);
+  const matchTokens = tokens.map((token) => (token.length <= 2 ? ` ${token} ` : token));
   const distanceFor = distancesFrom(selectors.origin, input.postalCentroid);
-  const winners = new Map<string, Match>();
-  for (const org of searchOrganizations()) {
-    const match = matchOrganization(org, tokens, selectors, distanceFor);
-    if (!match) continue;
+  const candidates = candidateIndices(index, tokens, selectors, input.postalCentroid);
+  const winners = new Map<string, PreliminaryMatch>();
+  const inspectOrg = (org: SearchOrg) => {
+    const match = matchOrganization(org, matchTokens, selectors, distanceFor);
+    if (!match) return;
     const previous = winners.get(org.base);
-    if (!previous || compareMatch(match, previous) < 0) winners.set(org.base, match);
+    if (!previous) {
+      winners.set(org.base, match);
+      return;
+    }
+    const bucketDiff = comparePreliminaryBucket(match, previous);
+    if (bucketDiff < 0) {
+      winners.set(org.base, match);
+    } else if (bucketDiff === 0 && compareMatch(finalizeMatch(match), finalizeMatch(previous)) < 0) {
+      winners.set(org.base, match);
+    }
+  };
+  if (candidates === null) {
+    for (const org of index.orgs) inspectOrg(org);
+  } else {
+    for (const orgIndex of candidates) inspectOrg(index.orgs[orgIndex]!);
+  }
+  const preliminary = [...winners.values()].sort(comparePreliminaryBucket);
+  // Only expand display names for the top buckets needed to fill the 40-practice window,
+  // preserving exact tie-breaking within every included bucket.
+  const kept: Match[] = [];
+  const seen = new Set<string>();
+  let cursor = 0;
+  while (cursor < preliminary.length && kept.length < 40) {
+    const head = preliminary[cursor]!;
+    let end = cursor + 1;
+    while (end < preliminary.length && comparePreliminaryBucket(head, preliminary[end]!) === 0) {
+      end += 1;
+    }
+    const bucket = preliminary.slice(cursor, end).map(finalizeMatch).sort(compareMatch);
+    for (const match of bucket) {
+      const [city, state, zip, street] = match.site ?? unlocatedSite;
+      const key = street.some(line => line.trim())
+        ? directoryDisplayKey(portalOf(match.org).names[0], match.name, addressKey(street, city, state, zip)) : null;
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      kept.push(match);
+      if (kept.length === 40) break;
+    }
+    cursor = end;
   }
   // The shared vendor ranker returns twenty portals. Pass twice that limit and only expand the winning organization per portal.
-  return distinctPractices([...winners.values()].sort(compareMatch), 40)
-    .map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
-}
-
-// Two portals under one brand can publish the same practice, and a search can match it at the same street address on
-// both: the rows would read the same. Keep the higher-ranked one and refill the window. Different brands listing one
-// place, such as a nursing home their doctors visit, stay apart, and so does a match without a street address.
-function distinctPractices(matches: readonly Match[], limit: number) {
-  const seen = new Set<string>();
-  const kept: Match[] = [];
-  for (const match of matches) {
-    const [city, state, zip, street] = match.site ?? unlocatedSite;
-    const key = street.some(line => line.trim())
-      ? directoryDisplayKey(portalOf(match.org).names[0], match.name, addressKey(street, city, state, zip)) : null;
-    if (key && seen.has(key)) continue;
-    if (key) seen.add(key);
-    kept.push(match);
-    if (kept.length === limit) break;
-  }
-  return kept;
+  return kept.map(({ org, name }) => toEntry(org.base, [org.org], [name], input.postalCentroid));
 }

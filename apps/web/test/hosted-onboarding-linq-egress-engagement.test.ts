@@ -2302,6 +2302,113 @@ describe("hosted Linq egress authority", () => {
     expect(changed.status).toBe(403); expect(prisma.hostedLinqDelivery.createMany).toHaveBeenCalledOnce();
   });
 
+  it("returns retryable 503 instead of 403 when group move route authority lookup is temporarily unavailable", async () => {
+    const lineKey = createHostedPhoneLookupKey("+15555550100")!;
+    const prisma = createPrismaStub({ threadRouteContainerMemberId: "member-1", threadRouteAccountLookupKey: lineKey, activeMemberAccess: true });
+    prisma.hostedLinqGroupLineMove.findMany.mockResolvedValue([{ id: "synthetic-move" }]);
+    prisma.hostedThreadRoute.findMany.mockResolvedValue([]);
+    vi.spyOn(await import("@/src/lib/hosted-routing/assistant-notification-destination"), "readHostedThreadContainerLinqRouteAuthorities").mockResolvedValue({
+      authorities: new Map(),
+      nonLinqContainerMemberIds: new Set(),
+      missingContainerMemberIds: new Set(),
+      unavailableContainerMemberIds: new Set(["member-1"]),
+    });
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_1",
+        target: "chat-before",
+        targetKind: "thread",
+      }),
+    }));
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_UNAVAILABLE",
+        retryable: true,
+      },
+    });
+  });
+
+  it("classifies group container route mismatches into confirmed orphan (403), proven move race (409), or unrelated stale target (403)", async () => {
+    const prisma = createPrismaStub({ activeMemberAccess: true });
+    prisma.hostedMemberRouting.findUnique.mockResolvedValue(null);
+    prisma.hostedThreadContainer.findUnique.mockResolvedValue({ memberId: "member-1" });
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    // 1. Confirmed orphaned group (no live Linq hostedThreadRoute for this container) -> 403 HOSTED_LINQ_GROUP_ROUTE_ORPHANED.
+    prisma.hostedThreadRoute.findMany.mockResolvedValue([]);
+    const orphaned = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_orphan",
+        target: "chat-left-group",
+        targetKind: "thread",
+      }),
+    }));
+    expect(orphaned.status).toBe(403);
+    await expect(orphaned.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_ORPHANED",
+        retryable: false,
+      },
+    });
+
+    // 2. Live group container + adopted line move from this target -> 409 HOSTED_LINQ_GROUP_ROUTE_CHANGED (retryable).
+    prisma.hostedThreadRoute.findMany.mockImplementation(async (args) =>
+      args.where?.containerMemberId === "member-1"
+        ? [{ channel: "linq", containerMemberId: "member-1" }]
+        : [],
+    );
+    prisma.hostedLinqGroupLineMove.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "move-adopted-mid-flight" }]);
+    const moved = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_race",
+        target: "chat-old-before-move",
+        targetKind: "thread",
+      }),
+    }));
+    expect(moved.status).toBe(409);
+    await expect(moved.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_GROUP_ROUTE_CHANGED",
+        retryable: true,
+      },
+    });
+
+    // 3. Live group container + unrelated target (no move from target) -> generic 403 mismatch (non-archiving, non-retryable).
+    prisma.hostedLinqGroupLineMove.findMany.mockResolvedValue([]);
+    const unrelated = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        authorityCheckOnly: true,
+        idempotencyKey: "assistant-cron:group-room-model-consolidation:occ_unrelated",
+        target: "chat-unrelated-room",
+        targetKind: "thread",
+      }),
+    }));
+    expect(unrelated.status).toBe(403);
+    await expect(unrelated.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH",
+        retryable: false,
+      },
+    });
+  });
+
   it.each(["exact", "extra", "missing", "blocked", "departed", "provider-stale", "outside-join", "unjoined-started", "unjoined-recap", "rotation", "added-after-prepare", "shrunk-recap", "outsider-after-shrink", "rematch-current", "rematch-two-human", "rematch-stale", "rematch-legacy"])("rechecks group game authority through real Linq egress: %s", async scenario => {
     const prisma = Object.assign(createPrismaStub({ threadRouteContainerMemberId: "member-1", activeMemberAccess: true }), {
       gameBlock: { findFirst: vi.fn().mockResolvedValue(scenario === "blocked" ? { blockerMemberId: "person-b" } : null) },
@@ -3316,6 +3423,7 @@ function createPrismaStub(input: {
       findMany: vi.fn().mockResolvedValue([]),
     },
     hostedLinqGroupLineMove: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
+    hostedThreadContainer: { findUnique: vi.fn().mockResolvedValue(null) },
     hostedThreadRoute: {
       findMany: vi.fn().mockResolvedValue(input.threadRouteContainerMemberId
         ? [buildHostedLinqRouteRow(

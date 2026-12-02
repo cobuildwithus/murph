@@ -147,7 +147,7 @@ describe("Clinical Records connect page", () => {
     expect(locate).toHaveBeenCalledOnce();
     expect(mocks.requestHostedOnboardingJson).toHaveBeenCalledExactlyOnceWith({
       method: "POST", url: "/api/clinical-records/providers/search", signal: expect.any(AbortSignal),
-      headers: { "X-Clinical-Directory-Version": "3", "X-Clinical-Directory-Sources": "epic-fhir,cerner-fhir" },
+      headers: { "X-Clinical-Directory-Version": "4", "X-Clinical-Directory-Sources": "epic-fhir,cerner-fhir" },
       payload: { query: "", near: { lat: 44.2, lon: -70.3 } },
     });
     expect(rendered.container.textContent).toContain("about 3 mi");
@@ -430,7 +430,7 @@ describe("Clinical Records connect page", () => {
     expect(rendered.replaceState).toHaveBeenCalled();
     expect(String(rendered.replaceState.mock.lastCall?.[2])).not.toContain(claim);
     await clickButton(rendered, "Accept health-data consent");
-    expect(rendered.container.textContent).toContain("Find your hospital or clinic");
+    expect(rendered.container.textContent).toContain("Find your doctor or hospital");
     expect(rendered.container.querySelector('[aria-current="step"]')).toBeNull();
     const searchInput = rendered.container.querySelector('input[name="provider-search"]');
     assert.ok(searchInput instanceof rendered.window.HTMLInputElement);
@@ -442,7 +442,7 @@ describe("Clinical Records connect page", () => {
     await vi.waitFor(() => {
       expect(mocks.requestHostedOnboardingJson).toHaveBeenNthCalledWith(1, {
         method: "POST",
-        headers: { "X-Clinical-Directory-Version": "3", "X-Clinical-Directory-Sources": "epic-fhir,cerner-fhir" },
+        headers: { "X-Clinical-Directory-Version": "4", "X-Clinical-Directory-Sources": "epic-fhir,cerner-fhir" },
         payload: { query: "Piedmont" },
         signal: expect.any(AbortSignal),
         url: "/api/clinical-records/providers/search",

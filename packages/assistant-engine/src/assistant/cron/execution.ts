@@ -3,10 +3,13 @@ import { randomUUID } from 'node:crypto'
 import {
   parseAutomationSupportSeriesTag,
   type AutomationContextReference,
+  type AutomationRoute,
 } from '@murphai/contracts'
 import {
   archiveAutomationIfActiveUntilElapsed,
   isVaultError,
+  patchAutomation,
+  pauseAutomationForUnavailableRoute,
   splitAutomationAvailabilityConflictBlock,
   stripAutomationAvailabilityConflictEvidenceForProvider,
 } from '@murphai/core'
@@ -55,6 +58,7 @@ import {
   buildMurphManagedJournalCalendarWindowInstructions,
   isRetiredMurphManagedAutomationId,
   isRecognizedMurphOnboardingFollowupAutomation,
+  MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG,
   MURPH_MONTHLY_IMPROVEMENT_COACH_AUTOMATION_ID,
   MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID,
   resolveMurphManagedAutomationOwnerScope,
@@ -181,6 +185,10 @@ const ASSISTANT_CRON_MANAGED_OWNER_SCOPE_MISMATCH_ERROR =
   'Managed automation owner no longer matches the live delivery route.'
 const HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH =
   'HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH'
+const HOSTED_LINQ_GROUP_ROUTE_ORPHANED =
+  'HOSTED_LINQ_GROUP_ROUTE_ORPHANED'
+const HOSTED_THREAD_ROUTE_EGRESS_UNAUTHORIZED =
+  'HOSTED_THREAD_ROUTE_EGRESS_UNAUTHORIZED'
 const ASSISTANT_CRON_MANAGED_AUTOMATION_RETIRED_ERROR =
   'Managed automation has been retired.'
 const ASSISTANT_CRON_FOREGROUND_YIELDED_ERROR =
@@ -566,7 +574,7 @@ export async function executeClaimedAssistantCronJob(
           },
         }),
       }
-  const managedOwnerAuthorityTarget = deviceActivityPreparedJob.job.target
+  let managedOwnerAuthorityTarget = deviceActivityPreparedJob.job.target
   // Maintenance has no audience. Neutralize only this ephemeral claim after
   // authority preparation; the canonical automation route remains unchanged.
   const preparedJob = assistantCronJobIsPreemptibleBackgroundMaintenance(
@@ -584,7 +592,10 @@ export async function executeClaimedAssistantCronJob(
     ...rawInput,
     job: preparedJob,
   }
-  const claimedJob = input.job.job
+  let claimedJob = input.job.job
+  let managedRouteArchived = false
+  let managedRouteManualOverride = false
+  let managedRouteRebound = false
   const startedAt = new Date().toISOString()
   let finishedAt = startedAt
   let sessionId: string | null = null
@@ -698,6 +709,13 @@ export async function executeClaimedAssistantCronJob(
       }
     }
 
+    const staleError = resolveStaleAssistantCronNotificationError({
+      job: input.job,
+      trigger: input.trigger,
+      nowIso: startedAt,
+      occurrenceAt,
+    })
+
     if (
       deviceActivityAuthority.error === null &&
       canonicalSourceSkipReason === null &&
@@ -705,24 +723,27 @@ export async function executeClaimedAssistantCronJob(
     ) {
       managedOwnerAuthorization =
         await resolveAssistantCronManagedOwnerAuthorization({
+          allowRouteRecovery: true,
           executionContext: input.executionContext ?? null,
           job: input.job,
+          occurrenceExpired: staleError !== null,
           signal: yieldCancellation.signal,
           target: managedOwnerAuthorityTarget,
+          vault: input.vault,
         })
-      if (managedOwnerAuthorization.kind === 'mismatch') {
-        managedOwnerSkipReason = ASSISTANT_CRON_MANAGED_OWNER_SCOPE_MISMATCH_ERROR
-      } else if (managedOwnerAuthorization.kind === 'retired') {
-        managedOwnerSkipReason = ASSISTANT_CRON_MANAGED_AUTOMATION_RETIRED_ERROR
-      }
+      const routeUpdate = resolveManagedOwnerRouteUpdate({
+        authorization: managedOwnerAuthorization,
+        job: input.job,
+        target: managedOwnerAuthorityTarget,
+      })
+      input.job = routeUpdate.job
+      claimedJob = routeUpdate.job.job
+      managedOwnerAuthorityTarget = routeUpdate.target
+      managedRouteArchived = routeUpdate.archived
+      managedRouteManualOverride = routeUpdate.manualOverride
+      managedRouteRebound = routeUpdate.rebound
+      managedOwnerSkipReason = resolveManagedOwnerSkipReason(managedOwnerAuthorization)
     }
-
-    const staleError = resolveStaleAssistantCronNotificationError({
-      job: input.job,
-      trigger: input.trigger,
-      nowIso: startedAt,
-      occurrenceAt,
-    })
 
     // Lifecycle-owned writes happen before notification expiry so a cleanup
     // failure remains retryable even when its next attempt crosses the stale
@@ -732,6 +753,7 @@ export async function executeClaimedAssistantCronJob(
       deviceActivityAuthority.error === null &&
       canonicalSourceSkipReason === null &&
       managedOwnerSkipReason === null &&
+      managedOwnerAuthorization.kind !== 'expired_refusal' &&
       pendingDeliveryIntentId === null &&
       input.job.kind === 'canonical' &&
       input.job.source.kind === 'automation'
@@ -1299,26 +1321,23 @@ export async function executeClaimedAssistantCronJob(
       pendingDeliveryIntentId,
       source: input.job.source,
     })
-    const persistedRuntimeState: AssistantCronCanonicalRuntimeRecord = {
-      ...currentRuntimeState,
-      // Aliases are explicit creation-time bindings and survive preserve runs;
-      // only the automatic session pin is gated by the conversation key.
-      alias:
-        input.job.source.kind === 'automation' &&
-        input.job.source.continuityPolicy === 'preserve'
-          ? updatedRuntimeState.alias
-          : null,
-      sessionId: usesSessionPin ? updatedRuntimeState.sessionId : null,
-      updatedAt: finishedAt,
-      state: updatedRuntimeState.state,
-    }
+    const persistedRuntimeState = buildPersistedCanonicalCronRuntimeState({
+      currentRuntimeState,
+      finishedAt,
+      managedRouteManualOverride,
+      managedRouteRebound,
+      sessionId,
+      source: input.job.source,
+      updatedRuntimeState,
+      usesSessionPin,
+    })
     const finalizedJob = projectCanonicalAssistantCronJob({
       source: input.job.source,
       runtimeState: persistedRuntimeState,
     })
     let removedAfterRun = false
 
-    if (canonicalSourceDisposition === 'inactive') {
+    if (shouldDropCanonicalCronRuntimeRecord(canonicalSourceDisposition, managedRouteArchived)) {
       removeAssistantCronCanonicalRuntimeRecord(
         runtimeStore,
         resolveCanonicalAssistantCronJobId(input.job.source),
@@ -2840,23 +2859,124 @@ type AssistantCronAuthorizedNotificationDelivery = Awaited<
 
 type AssistantCronManagedOwnerAuthorization =
   | { kind: 'unmanaged' }
-  | { kind: 'mismatch' }
+  | { kind: 'expired_refusal' }
+  | {
+      archivedSource?: boolean
+      kind: 'mismatch'
+      pausedSource?: Extract<CanonicalAssistantCronJobRecord, { kind: 'automation' }>
+    }
   | { kind: 'retired' }
   | {
       authorizedDelivery: AssistantCronAuthorizedNotificationDelivery
       channel: string | null
       automationId: string
       kind: 'authorized'
+      manualTargetOverride?: AssistantCronJob['target']
       ownerScope: 'member' | 'authenticated-group'
+      recoveredSource?: Extract<CanonicalAssistantCronJobRecord, { kind: 'automation' }>
       target: string | null
       threadIsDirect: boolean | null
     }
 
+function resolveManagedOwnerSkipReason(
+  authorization: AssistantCronManagedOwnerAuthorization,
+): string | null {
+  if (authorization.kind === 'mismatch') {
+    return ASSISTANT_CRON_MANAGED_OWNER_SCOPE_MISMATCH_ERROR
+  }
+  if (authorization.kind === 'retired') {
+    return ASSISTANT_CRON_MANAGED_AUTOMATION_RETIRED_ERROR
+  }
+  return null
+}
+
+function resolveManagedOwnerRouteUpdate(input: {
+  authorization: AssistantCronManagedOwnerAuthorization
+  job: ResolvedAssistantCronJob
+  target: AssistantCronJob['target']
+}): {
+  archived: boolean
+  job: ResolvedAssistantCronJob
+  manualOverride: boolean
+  rebound: boolean
+  target: AssistantCronJob['target']
+} {
+  if (input.job.kind !== 'canonical' || input.job.source.kind !== 'automation') {
+    return { archived: false, job: input.job, manualOverride: false, rebound: false, target: input.target }
+  }
+  if (input.authorization.kind === 'authorized' && input.authorization.recoveredSource) {
+    const reboundRuntimeState = {
+      ...input.job.runtimeState,
+      alias: null,
+      sessionId: null,
+    }
+    const nextJob: ResolvedAssistantCronJob = {
+      ...input.job,
+      job: projectCanonicalAssistantCronJob({
+        runtimeState: reboundRuntimeState,
+        source: input.authorization.recoveredSource,
+      }),
+      runtimeState: reboundRuntimeState,
+      source: input.authorization.recoveredSource,
+    }
+    return {
+      archived: false,
+      job: nextJob,
+      manualOverride: false,
+      rebound: true,
+      target: nextJob.job.target,
+    }
+  }
+  if (input.authorization.kind === 'authorized' && input.authorization.manualTargetOverride) {
+    const manualTarget = input.authorization.manualTargetOverride
+    return {
+      archived: false,
+      job: {
+        ...input.job,
+        job: {
+          ...input.job.job,
+          target: manualTarget,
+        },
+      },
+      manualOverride: true,
+      rebound: false,
+      target: manualTarget,
+    }
+  }
+  if (input.authorization.kind === 'mismatch' && input.authorization.pausedSource) {
+    const nextJob: ResolvedAssistantCronJob = {
+      ...input.job,
+      job: projectCanonicalAssistantCronJob({
+        runtimeState: input.job.runtimeState,
+        source: input.authorization.pausedSource,
+      }),
+      source: input.authorization.pausedSource,
+    }
+    return {
+      archived: false,
+      job: nextJob,
+      manualOverride: false,
+      rebound: false,
+      target: input.target,
+    }
+  }
+  return {
+    archived: input.authorization.kind === 'mismatch' && input.authorization.archivedSource === true,
+    job: input.job,
+    manualOverride: false,
+    rebound: false,
+    target: input.target,
+  }
+}
+
 async function resolveAssistantCronManagedOwnerAuthorization(input: {
+  allowRouteRecovery?: boolean
   executionContext: AssistantExecutionContext | null
   job: ResolvedAssistantCronJob
+  occurrenceExpired?: boolean
   signal: AbortSignal
   target: AssistantCronJob['target']
+  vault?: string
 }): Promise<AssistantCronManagedOwnerAuthorization> {
   if (
     input.job.kind !== 'canonical' ||
@@ -2913,14 +3033,23 @@ async function resolveAssistantCronManagedOwnerAuthorization(input: {
         })
     } catch (error) {
       // Web refuses a Linq route this runtime no longer owns (no private
-      // chat, or a group thread it left). The refusal is permanent, so skip
-      // the occurrence; retrying would pin maintenance to it forever.
-      if (
-        input.target.channel === 'linq'
-        && readAssistantCronErrorCode(error)
-          === HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH
-      ) {
-        return { kind: 'mismatch' }
+      // chat, or a group thread it left). On initial authorization, recover
+      // member jobs onto any live direct route or pause until the member
+      // returns, and archive orphaned left-group automations.
+      if (isHostedLinqRouteAuthorityMismatchError(input.target.channel, error)) {
+        return await recoverOrSuspendRefusedManagedLinqRoute({
+          allowRouteRecovery: input.allowRouteRecovery,
+          declaredRoute,
+          executionContext: input.executionContext,
+          groupRouteConfirmedOrphaned:
+            readAssistantCronErrorCode(error) === HOSTED_LINQ_GROUP_ROUTE_ORPHANED,
+          occurrenceExpired: input.occurrenceExpired === true,
+          ownerScope,
+          signal: input.signal,
+          source: input.job.source,
+          target: input.target,
+          vault: input.vault,
+        })
       }
       throw error
     }
@@ -2955,6 +3084,406 @@ async function resolveAssistantCronManagedOwnerAuthorization(input: {
     ownerScope,
     target,
     threadIsDirect: route.threadIsDirect,
+  }
+}
+
+function buildPersistedCanonicalCronRuntimeState(input: {
+  currentRuntimeState: AssistantCronCanonicalRuntimeRecord
+  finishedAt: string
+  managedRouteManualOverride: boolean
+  managedRouteRebound: boolean
+  sessionId: string | null
+  source: CanonicalAssistantCronJobRecord
+  updatedRuntimeState: AssistantCronCanonicalRuntimeRecord
+  usesSessionPin: boolean
+}): AssistantCronCanonicalRuntimeRecord {
+  // A manual-only target override must not overwrite the saved route's
+  // continuity alias or session pin with a session from another channel.
+  if (input.managedRouteManualOverride) {
+    return {
+      ...input.currentRuntimeState,
+      alias: input.currentRuntimeState.alias,
+      sessionId: input.currentRuntimeState.sessionId,
+      updatedAt: input.finishedAt,
+      state: input.updatedRuntimeState.state,
+    }
+  }
+  // Aliases are explicit creation-time bindings and survive preserve runs;
+  // only the automatic session pin is gated by the conversation key.
+  const preserveAlias =
+    !input.managedRouteRebound &&
+    input.source.kind === 'automation' &&
+    input.source.continuityPolicy === 'preserve'
+  const nextSessionId = input.usesSessionPin
+    ? (input.managedRouteRebound ? input.sessionId : input.updatedRuntimeState.sessionId)
+    : null
+  return {
+    ...input.currentRuntimeState,
+    alias: preserveAlias ? input.updatedRuntimeState.alias : null,
+    sessionId: nextSessionId,
+    updatedAt: input.finishedAt,
+    state: input.updatedRuntimeState.state,
+  }
+}
+
+function shouldDropCanonicalCronRuntimeRecord(
+  disposition: AssistantCronCanonicalSourceDisposition,
+  managedRouteArchived: boolean,
+): boolean {
+  return disposition === 'inactive' || managedRouteArchived
+}
+
+function isHostedLinqRouteAuthorityMismatchError(
+  channel: string | null | undefined,
+  error: unknown,
+): boolean {
+  const code = readAssistantCronErrorCode(error)
+  return channel === 'linq' && (
+    code === HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH
+    || code === HOSTED_LINQ_GROUP_ROUTE_ORPHANED
+  )
+}
+
+async function readMemberCandidateNotificationRoutes(
+  hosted: AssistantExecutionContext['hosted'] | undefined,
+  signal: AbortSignal,
+): Promise<readonly AutomationRoute[] | null> {
+  if (typeof hosted?.resolveMemberNotificationRoutes === 'function') {
+    return await hosted.resolveMemberNotificationRoutes({ signal })
+  }
+  if (typeof hosted?.resolveMemberNotificationRoute === 'function') {
+    const route = await hosted.resolveMemberNotificationRoute({ signal })
+    return route ? [route] : []
+  }
+  return null
+}
+
+async function recoverOrSuspendRefusedManagedLinqRoute(input: {
+  allowRouteRecovery?: boolean
+  declaredRoute: ReturnType<typeof resolveAssistantCronNotificationDeliveryRoute>
+  executionContext: AssistantExecutionContext | null
+  groupRouteConfirmedOrphaned?: boolean
+  occurrenceExpired?: boolean
+  ownerScope: 'member' | 'authenticated-group'
+  signal: AbortSignal
+  source: Extract<CanonicalAssistantCronJobRecord, { kind: 'automation' }>
+  target: AssistantCronJob['target']
+  vault?: string
+}): Promise<AssistantCronManagedOwnerAuthorization> {
+  if (input.allowRouteRecovery !== true || !input.vault) {
+    return { kind: 'mismatch' }
+  }
+  if (input.ownerScope === 'authenticated-group') {
+    // Only archive when Web explicitly confirms the group container has no live
+    // Linq route; a generic refusal (including mixed-version Web) skips safely.
+    if (input.groupRouteConfirmedOrphaned !== true || input.source.status !== 'active') {
+      return { kind: 'mismatch' }
+    }
+    const archived = await patchManagedAutomationRouteStateBestEffort({
+      expectedUpdatedAt: input.source.updatedAt,
+      lookup: input.source.automationId,
+      status: 'archived',
+      vault: input.vault,
+    })
+    return { archivedSource: archived !== null, kind: 'mismatch' }
+  }
+
+  let liveRoutes: readonly AutomationRoute[] | null
+  let recovered: AssistantCronManagedOwnerAuthorization | 'pause'
+  try {
+    liveRoutes = await readMemberCandidateNotificationRoutes(
+      input.executionContext?.hosted,
+      input.signal,
+    )
+    if (liveRoutes === null) {
+      return { kind: 'mismatch' }
+    }
+    recovered = await tryRecoverRefusedMemberManagedLinqRoute({
+      declaredRoute: input.declaredRoute,
+      executionContext: input.executionContext,
+      liveRoutes,
+      signal: input.signal,
+      source: input.source,
+      target: input.target,
+      vault: input.vault,
+    })
+  } catch (error) {
+    // Once the occurrence's delivery window has already expired, do not pin
+    // the schedule indefinitely behind a transient route lookup error; skip
+    // managed preconditions and let the stale-occurrence expiry path finalize.
+    if (input.occurrenceExpired === true) {
+      return { kind: 'expired_refusal' }
+    }
+    throw error
+  }
+  if (recovered !== 'pause') {
+    return recovered
+  }
+
+  // Only transition active records into a host route-unavailable pause; a
+  // manual run of a user-paused automation must leave that user pause intact.
+  if (input.source.status !== 'active') {
+    return { kind: 'mismatch' }
+  }
+  const paused = await pauseAutomationForUnavailableRoute({
+    expectedUpdatedAt: input.source.updatedAt,
+    lookup: input.source.automationId,
+    vaultRoot: input.vault,
+  })
+  return {
+    kind: 'mismatch',
+    ...(paused
+      ? {
+          pausedSource: {
+            ...input.source,
+            status: 'paused' as const,
+            tags: [...paused.tags],
+            updatedAt: paused.updatedAt,
+          },
+        }
+      : {}),
+  }
+}
+
+function resolveRecoveredMemberCandidateTarget(input: {
+  declaredRoute: ReturnType<typeof resolveAssistantCronNotificationDeliveryRoute>
+  liveRoute: AutomationRoute | null
+  target: AssistantCronJob['target']
+}): {
+  candidateChannel: 'linq' | 'telegram'
+  candidateTarget: AssistantCronJob['target']
+  liveRoute: AutomationRoute
+} | null {
+  const candidateChannel =
+    normalizeNullableString(input.liveRoute?.channel)?.toLowerCase() ?? null
+  const candidateDeliveryTarget = normalizeNullableString(
+    input.liveRoute?.deliveryTarget,
+  )
+  const rejectedTarget = normalizeNullableString(
+    input.declaredRoute.bindingDelivery?.target
+      ?? input.declaredRoute.deliveryTarget,
+  )
+  if (
+    !input.liveRoute
+    || input.liveRoute.threadIsDirect === false
+    || candidateDeliveryTarget === null
+    || (candidateChannel !== 'telegram' && candidateChannel !== 'linq')
+    || (candidateChannel === 'linq' && candidateDeliveryTarget === rejectedTarget)
+  ) {
+    return null
+  }
+  const candidateTarget = assistantCronJobSchema.shape.target.parse({
+    ...input.target,
+    alias: null,
+    channel: candidateChannel,
+    deliverySource: input.liveRoute.deliverySource,
+    deliveryTarget: candidateDeliveryTarget,
+    identityId: input.liveRoute.identityId,
+    participantId: input.liveRoute.participantId,
+    sessionId: null,
+    threadId: input.liveRoute.threadId,
+    threadIsDirect: true,
+  })
+  return {
+    candidateChannel,
+    candidateTarget,
+    liveRoute: input.liveRoute,
+  }
+}
+
+function isPermanentHostedRouteRefusal(error: unknown): boolean {
+  const code = readAssistantCronErrorCode(error)
+  return code === HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH
+    || code === HOSTED_THREAD_ROUTE_EGRESS_UNAUTHORIZED
+}
+
+async function tryRecoverRefusedMemberManagedLinqRoute(input: {
+  declaredRoute: ReturnType<typeof resolveAssistantCronNotificationDeliveryRoute>
+  executionContext: AssistantExecutionContext | null
+  liveRoutes: readonly AutomationRoute[]
+  signal: AbortSignal
+  source: Extract<CanonicalAssistantCronJobRecord, { kind: 'automation' }>
+  target: AssistantCronJob['target']
+  vault: string
+}): Promise<AssistantCronManagedOwnerAuthorization | 'pause'> {
+  const verified = await verifyFirstRecoveredMemberCandidateTarget(input)
+  if (!verified) {
+    return 'pause'
+  }
+  const { authorizedDelivery, candidate, resolvedTarget, verifiedRoute, verifiedTarget } = verified
+
+  // Manual runs of paused automations must not strip host-pause ownership or
+  // mutate a member-paused definition; use the replacement target for this run.
+  if (input.source.status !== 'active') {
+    return {
+      authorizedDelivery,
+      automationId: input.source.automationId,
+      channel: candidate.candidateChannel,
+      kind: 'authorized',
+      manualTargetOverride: verifiedTarget,
+      ownerScope: 'member',
+      target: resolvedTarget,
+      threadIsDirect: authorizedDelivery.route.threadIsDirect,
+    }
+  }
+
+  const cleanedTags = input.source.tags.filter(
+    (tag) => tag !== MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG,
+  )
+  const patched = await patchManagedAutomationRouteStateBestEffort({
+    expectedUpdatedAt: input.source.updatedAt,
+    lookup: input.source.automationId,
+    route: verifiedRoute,
+    ...(cleanedTags.length !== input.source.tags.length
+      ? { tags: cleanedTags }
+      : {}),
+    vault: input.vault,
+  })
+  if (!patched) {
+    return { kind: 'mismatch' }
+  }
+
+  return {
+    authorizedDelivery,
+    automationId: input.source.automationId,
+    channel: candidate.candidateChannel,
+    kind: 'authorized',
+    ownerScope: 'member',
+    recoveredSource: {
+      ...input.source,
+      route: patched.route,
+      tags: [...patched.tags],
+      updatedAt: patched.updatedAt,
+    },
+    target: resolvedTarget,
+    threadIsDirect: authorizedDelivery.route.threadIsDirect,
+  }
+}
+
+function buildVerifiedRecoveredMemberRoute(input: {
+  authorizedDelivery: AssistantCronAuthorizedNotificationDelivery
+  candidate: NonNullable<ReturnType<typeof resolveRecoveredMemberCandidateTarget>>
+  resolvedTarget: string
+}): {
+  verifiedRoute: AutomationRoute
+  verifiedTarget: AssistantCronJob['target']
+} {
+  if (
+    input.candidate.candidateChannel !== 'linq'
+    || input.resolvedTarget === input.candidate.liveRoute.deliveryTarget
+  ) {
+    return {
+      verifiedRoute: input.candidate.liveRoute,
+      verifiedTarget: input.candidate.candidateTarget,
+    }
+  }
+  const verifiedThreadId = input.authorizedDelivery.conversationThreadId ?? null
+  return {
+    verifiedRoute: {
+      ...input.candidate.liveRoute,
+      deliveryTarget: input.resolvedTarget,
+      threadId: verifiedThreadId,
+      threadIsDirect: true,
+    },
+    verifiedTarget: assistantCronJobSchema.shape.target.parse({
+      ...input.candidate.candidateTarget,
+      deliveryTarget: input.resolvedTarget,
+      threadId: verifiedThreadId,
+      threadIsDirect: true,
+    }),
+  }
+}
+
+async function verifyFirstRecoveredMemberCandidateTarget(input: {
+  declaredRoute: ReturnType<typeof resolveAssistantCronNotificationDeliveryRoute>
+  executionContext: AssistantExecutionContext | null
+  liveRoutes: readonly AutomationRoute[]
+  signal: AbortSignal
+  target: AssistantCronJob['target']
+}): Promise<{
+  authorizedDelivery: AssistantCronAuthorizedNotificationDelivery
+  candidate: NonNullable<ReturnType<typeof resolveRecoveredMemberCandidateTarget>>
+  resolvedTarget: string
+  verifiedRoute: AutomationRoute
+  verifiedTarget: AssistantCronJob['target']
+} | null> {
+  const rejectedTarget = normalizeNullableString(
+    input.declaredRoute.bindingDelivery?.target
+      ?? input.declaredRoute.deliveryTarget,
+  )
+  for (const liveRoute of input.liveRoutes) {
+    const candidate = resolveRecoveredMemberCandidateTarget({
+      declaredRoute: input.declaredRoute,
+      liveRoute,
+      target: input.target,
+    })
+    if (!candidate) {
+      continue
+    }
+    let authorizedDelivery: AssistantCronAuthorizedNotificationDelivery
+    try {
+      authorizedDelivery =
+        await resolveAssistantCronAuthorizedNotificationDeliveryRoute({
+          executionContext: input.executionContext,
+          signal: input.signal,
+          target: candidate.candidateTarget,
+        })
+    } catch (error) {
+      if (isPermanentHostedRouteRefusal(error)) {
+        continue
+      }
+      // Propagate transient authorization errors so retryable occurrences are
+      // not consumed as terminal skips while their delivery window is open.
+      throw error
+    }
+    const resolvedTarget = normalizeNullableString(
+      authorizedDelivery.route.bindingDelivery?.target
+        ?? authorizedDelivery.route.deliveryTarget,
+    )
+    if (
+      authorizedDelivery.route.threadIsDirect === false
+      || resolvedTarget === null
+      || (candidate.candidateChannel === 'linq' && resolvedTarget === rejectedTarget)
+    ) {
+      continue
+    }
+    const { verifiedRoute, verifiedTarget } = buildVerifiedRecoveredMemberRoute({
+      authorizedDelivery,
+      candidate,
+      resolvedTarget,
+    })
+    return { authorizedDelivery, candidate, resolvedTarget, verifiedRoute, verifiedTarget }
+  }
+  return null
+}
+
+async function patchManagedAutomationRouteStateBestEffort(input: {
+  expectedUpdatedAt: string
+  lookup: string
+  route?: AutomationRoute
+  status?: 'archived' | 'paused'
+  tags?: string[]
+  vault: string
+}) {
+  try {
+    const result = await patchAutomation({
+      expectedUpdatedAt: input.expectedUpdatedAt,
+      lookup: input.lookup,
+      ...(input.route !== undefined ? { route: input.route } : {}),
+      ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.tags !== undefined ? { tags: input.tags } : {}),
+      vaultRoot: input.vault,
+    })
+    return result.record
+  } catch (error) {
+    if (
+      isVaultError(error)
+      && (error.code === 'VAULT_AUTOMATION_CONFLICT'
+        || error.code === 'VAULT_AUTOMATION_MISSING')
+    ) {
+      return null
+    }
+    throw error
   }
 }
 

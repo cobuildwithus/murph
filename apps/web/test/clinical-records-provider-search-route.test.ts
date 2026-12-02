@@ -10,7 +10,11 @@ const mocks = vi.hoisted(() => ({
   assertHostedOnboardingMutationOrigin: vi.fn(),
   requireActiveHostedAppSessionFromRequest: vi.fn(),
   searchClinicalProviderDirectory: vi.fn(),
+  searchClinicalDoctors: vi.fn(),
 }));
+
+vi.mock("@/src/lib/clinical-records/doctor-search", () => ({ searchClinicalDoctors: mocks.searchClinicalDoctors,
+  ALL_DOCTOR_SOURCE_SYSTEMS: ["epic-fhir", "cerner-fhir", "athena-fhir"] }));
 
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: mocks.bearer }));
 vi.mock("@/src/lib/clinical-records/provider-directory-store", () => ({
@@ -36,6 +40,7 @@ describe("Clinical Records provider search route", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.searchClinicalDoctors.mockResolvedValue([]);
     mocks.bearer.mockResolvedValue({ member: { id: "member_clinical_1" } });
     mocks.requireActiveHostedAppSessionFromRequest.mockResolvedValue({
       member: { id: "member_clinical_1" },
@@ -57,7 +62,7 @@ describe("Clinical Records provider search route", () => {
     mocks.searchClinicalProviderDirectory.mockReturnValue({ providers: [{
       id: "epic-example", brandName: "Synthetic Ridge", facilities: [{ city: "Sample City", state: "ZZ" }],
     }] });
-    expect(await (await POST(request)).json()).toEqual({ providers: [{ id: "epic-example", name: query, place: "Sample City, ZZ" }] });
+    expect(await (await POST(request)).json()).toEqual({ doctors: [], providers: [{ id: "epic-example", name: query, place: "Sample City, ZZ" }] });
     expect(mocks.bearer).toHaveBeenCalledWith(request);
     expect(mocks.assertHostedOnboardingMutationOrigin).not.toHaveBeenCalled();
     expect(mocks.searchClinicalProviderDirectory).toHaveBeenCalledExactlyOnceWith({ query, includeDistance: true }, "member_clinical_1",
