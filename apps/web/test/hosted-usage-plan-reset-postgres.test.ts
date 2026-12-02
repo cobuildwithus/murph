@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   accountHostedAiUsageForAllowanceTx,
-  reconcileHostedAiUsageAllowancePeriodForMemberTx,
+  reconcileHostedAiUsageGateForBillingModeChangeTx,
   resolveHostedAiUsageGate,
 } from "@/src/lib/hosted-execution/usage-allowance";
 import {
@@ -278,7 +278,7 @@ describe.skipIf(!runPostgresProof)(
         }, transactionOptions);
 
         await fixture.observer.$transaction(async (tx) => {
-          await reconcileHostedAiUsageAllowancePeriodForMemberTx({
+          await reconcileHostedAiUsageGateForBillingModeChangeTx({
             memberId: fixture.memberId,
             now: new Date("2026-07-12T15:05:00.000Z"),
             tx,
@@ -768,7 +768,7 @@ async function applyEdgePlanReset(input: {
     member,
     tx: input.tx,
   });
-  await reconcileHostedAiUsageAllowancePeriodForMemberTx({
+  await reconcileHostedAiUsageGateForBillingModeChangeTx({
     memberId: input.memberId,
     now: input.resetAt,
     tx: input.tx,

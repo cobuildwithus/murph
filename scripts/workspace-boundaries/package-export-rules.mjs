@@ -6,6 +6,73 @@ import { findFiles, pathExists, repoRoot } from "./scanner.mjs";
 const ALLOWED_ASSISTANT_ENGINE_IMPLEMENTATION_SHAPED_EXPORTS = new Set([
 ]);
 
+const RESTRICTED_PACKAGE_EXPORTS = [
+  {
+    packageName: "@murphai/operator-config",
+    exportKey: "./assistant/openai-compatible-provider-presets",
+    reason: "OpenAI-compatible provider presets are legacy setup internals and must not leak through the operator-config package surface.",
+  },
+  {
+    packageName: "@murphai/operator-config",
+    exportKey: "./runtime-errors",
+    reason: "runtime-unavailable helpers belong with @murphai/vault-usecases/runtime instead of the operator-config contract surface.",
+  },
+  {
+    packageName: "@murphai/operator-config",
+    exportKey: "./knowledge-contracts",
+    reason: "knowledge result contracts are owned by @murphai/query and must not leak back through the operator-config boundary.",
+  },
+  {
+    packageName: "@murphai/messaging-ingress",
+    exportKey: ".",
+    reason: "messaging-ingress should expose provider-specific seams only instead of a root convenience barrel.",
+  },
+  {
+    packageName: "@murphai/cloudflare-hosted-control",
+    exportKey: ".",
+    reason: "cloudflare-hosted-control should expose only its dedicated client/contracts/parsers/routes seams instead of a root umbrella barrel.",
+  },
+  {
+    packageName: "@murphai/murph",
+    exportKey: "./knowledge-cli-contracts",
+    reason: "shared knowledge result contracts belong on @murphai/query, so the published CLI package must not grow a second public knowledge-contract surface.",
+  },
+  {
+    packageName: "@murphai/importers",
+    exportKey: "./device-providers",
+    reason: "cross-package wearable metadata must stay on @murphai/importers/device-providers/provider-descriptors instead of leaking the full device-provider implementation barrel.",
+  },
+  {
+    packageName: "@murphai/query",
+    exportKey: "./knowledge-contracts",
+    reason: "derived-knowledge result contracts already live on the @murphai/query root surface and should not leak as a duplicate subpath boundary.",
+  },
+  {
+    packageName: "@murphai/query",
+    exportKey: "./knowledge-search",
+    reason: "derived-knowledge search helpers already live on the @murphai/query root surface and should not leak as a duplicate subpath boundary.",
+  },
+  {
+    packageName: "@murphai/query",
+    exportKey: "./search",
+    reason: "lexical vault search already lives on the @murphai/query root surface, so the internal search module should not leak as a second boundary.",
+  },
+];
+
+const ASSISTANT_ENGINE_INTERNAL_HELPER_EXPORTS = new Set([
+  "./assistant-cli-access",
+  "./assistant-cli-tools",
+  "./process-kill",
+  "./health-registry-command-metadata",
+  "./inbox-app/types",
+  "./inbox-services/connectors",
+  "./inbox-services/daemon",
+  "./inbox-services/promotions",
+  "./usecases/experiment-journal-vault",
+  "./usecases/explicit-health-family-services",
+  "./usecases/record-mutations",
+]);
+
 export async function verifyWorkspacePackageExports(failures) {
   const packageJsonPaths = await findFiles(["packages", "apps"], (filePath) =>
     path.basename(filePath) === "package.json",
@@ -63,79 +130,16 @@ export function getWorkspacePackageExportFailure({
 
   if (
     packageJson.name === "@murphai/assistant-engine"
-    && isAssistantEngineInternalHelperExport(exportKey)
+    && ASSISTANT_ENGINE_INTERNAL_HELPER_EXPORTS.has(exportKey)
   ) {
     return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; assistant-engine must keep CLI/inbox/usecase helper modules behind its canonical owner surfaces instead of exporting the internal helper directly.`;
   }
 
-  if (
-    packageJson.name === "@murphai/operator-config"
-    && exportKey === "./assistant/openai-compatible-provider-presets"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; OpenAI-compatible provider presets are legacy setup internals and must not leak through the operator-config package surface.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/operator-config"
-    && exportKey === "./runtime-errors"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; runtime-unavailable helpers belong with @murphai/vault-usecases/runtime instead of the operator-config contract surface.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/operator-config"
-    && exportKey === "./knowledge-contracts"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; knowledge result contracts are owned by @murphai/query and must not leak back through the operator-config boundary.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/messaging-ingress"
-    && exportKey === "."
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; messaging-ingress should expose provider-specific seams only instead of a root convenience barrel.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/cloudflare-hosted-control"
-    && exportKey === "."
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; cloudflare-hosted-control should expose only its dedicated client/contracts/parsers/routes seams instead of a root umbrella barrel.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/murph"
-    && exportKey === "./knowledge-cli-contracts"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; shared knowledge result contracts belong on @murphai/query, so the published CLI package must not grow a second public knowledge-contract surface.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/importers"
-    && exportKey === "./device-providers"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; cross-package wearable metadata must stay on @murphai/importers/device-providers/provider-descriptors instead of leaking the full device-provider implementation barrel.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/query"
-    && exportKey === "./knowledge-contracts"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; derived-knowledge result contracts already live on the @murphai/query root surface and should not leak as a duplicate subpath boundary.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/query"
-    && exportKey === "./knowledge-search"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; derived-knowledge search helpers already live on the @murphai/query root surface and should not leak as a duplicate subpath boundary.`;
-  }
-
-  if (
-    packageJson.name === "@murphai/query"
-    && exportKey === "./search"
-  ) {
-    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; lexical vault search already lives on the @murphai/query root surface, so the internal search module should not leak as a second boundary.`;
+  const restriction = RESTRICTED_PACKAGE_EXPORTS.find(
+    (rule) => rule.packageName === packageJson.name && rule.exportKey === exportKey,
+  );
+  if (restriction) {
+    return `${path.relative(repoRoot, packageJsonPath)} declares ${JSON.stringify(exportKey)} as a public entrypoint; ${restriction.reason}`;
   }
 
   if (exportKey === "./testing") {
@@ -215,22 +219,6 @@ function isAssistantEngineWildcardHelperNamespace(exportKey) {
 
 function isAssistantEngineImplementationShapedExport(exportKey) {
   return /^\.\/assistant\//u.test(exportKey);
-}
-
-function isAssistantEngineInternalHelperExport(exportKey) {
-  return (
-    exportKey === "./assistant-cli-access"
-    || exportKey === "./assistant-cli-tools"
-    || exportKey === "./process-kill"
-    || exportKey === "./health-registry-command-metadata"
-    || exportKey === "./inbox-app/types"
-    || exportKey === "./inbox-services/connectors"
-    || exportKey === "./inbox-services/daemon"
-    || exportKey === "./inbox-services/promotions"
-    || exportKey === "./usecases/experiment-journal-vault"
-    || exportKey === "./usecases/explicit-health-family-services"
-    || exportKey === "./usecases/record-mutations"
-  );
 }
 
 function collectWorkspaceExportTargets(exportValue) {

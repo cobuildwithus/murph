@@ -3,6 +3,7 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { interactionMemberId, recordRuntimeMemberInteraction } from "../hosted-execution/runtime-dormancy";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   HOSTED_MAILBOX_ITEM_PAYLOAD_SCHEMA,
@@ -10,7 +11,6 @@ import {
   HOSTED_MAILBOX_LANES,
   HOSTED_MAILBOX_PAYLOAD_SCHEMA,
   isHostedRetiredMailboxKind,
-  type HostedMailboxFetchCursorMode,
   type HostedMailboxItem,
   type HostedMailboxKind,
   type HostedMailboxLane,
@@ -80,11 +80,9 @@ import {
 } from "./encryption";
 import { hashHostedMailboxStoredPayload } from "./fingerprint";
 import {
-  type HostedMailboxRuntimeFetchLaneCursor,
   type HostedMailboxStoreClient,
   type HostedMailboxItemRecord,
   requireNonEmptyString,
-  normalizeHostedMailboxFetchLimit,
   normalizeHostedMailboxDate,
   HOSTED_MAILBOX_RETENTION_MS,
   requireHostedMailboxLane,
@@ -199,15 +197,6 @@ export function isHostedMailboxSourceConversationPreparationMismatchError(
   error: unknown,
 ): error is HostedMailboxSourceConversationPreparationMismatchError {
   return error instanceof HostedMailboxSourceConversationPreparationMismatchError;
-}
-
-export interface HostedMailboxLaneCursor {
-  lane: HostedMailboxLane | string;
-  afterSeq: bigint | number | string;
-}
-
-export interface FetchHostedMailboxItemsResult {
-  items: HostedMailboxItemRecord[];
 }
 
 export type HostedMailboxProducerEnvelope = HostedExecutionWake;
@@ -1123,15 +1112,10 @@ async function assertHostedMailboxEnvelopeWorkspaceTargetTx(input: {
   const message = input.envelope.message;
   if (message.channel === "linq") {
     const authority = message.routeAuthority;
-    if (
-      message.linqMessage.threadIsDirect === false
-      && (
-        !authority
-        || authority.channel !== "linq"
-        || authority.containerMemberId !== input.envelope.userId
-        || authority.threadId !== message.linqMessage.chatId
-      )
-    ) {
+    const ownsMessageTarget = authority?.channel === "linq"
+      && authority.containerMemberId === input.envelope.userId
+      && authority.threadId === message.linqMessage.chatId;
+    if (message.linqMessage.threadIsDirect === false && !ownsMessageTarget) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
 
@@ -1155,16 +1139,7 @@ async function assertHostedMailboxEnvelopeWorkspaceTargetTx(input: {
         },
       },
     });
-    if (
-      route
-      && (
-        !authority
-        || authority.channel !== "linq"
-        || authority.containerMemberId !== route.containerMemberId
-        || authority.containerMemberId !== input.envelope.userId
-        || authority.threadId !== message.linqMessage.chatId
-      )
-    ) {
+    if (route && (!ownsMessageTarget || route.containerMemberId !== input.envelope.userId)) {
       throwHostedMailboxGroupWorkspaceTargetMismatch();
     }
     if (!route && (message.linqMessage.threadIsDirect === false || authority)) {
@@ -1217,114 +1192,10 @@ function throwHostedMailboxGroupWorkspaceTargetMismatch(): never {
   });
 }
 
-export async function fetchHostedMailboxItemsAfterLaneCursors(input: {
-  lanes: readonly HostedMailboxLaneCursor[];
-  limitPerLane: number;
-  now?: Date | string;
-  prisma?: HostedMailboxStoreClient;
-  userId: string;
-}): Promise<FetchHostedMailboxItemsResult> {
-  const prisma = input.prisma ?? getPrisma();
-  const userId = requireNonEmptyString(input.userId, "Hosted mailbox userId");
-  const limitPerLane = normalizeHostedMailboxFetchLimit(input.limitPerLane);
-  const payloadAvailabilityAt = normalizeHostedMailboxDate(
-    input.now ?? new Date(),
-    "Hosted mailbox fetch date",
-  );
-  const seenLanes = new Set<HostedMailboxLane>();
-  const items: HostedMailboxItemRecord[] = [];
-
-  for (const cursor of input.lanes) {
-    const lane = requireHostedMailboxLane(cursor.lane);
-
-    if (seenLanes.has(lane)) {
-      throw new ContractValidationError(`Hosted mailbox lane ${JSON.stringify(lane)} was requested more than once.`);
-    }
-
-    seenLanes.add(lane);
-    const afterSeq = normalizeHostedMailboxSeq(cursor.afterSeq, "Hosted mailbox cursor afterSeq");
-    const records = await fetchHostedMailboxItemRowsAfterSeq({
-      afterSeq,
-      at: payloadAvailabilityAt,
-      lane,
-      prisma,
-      take: limitPerLane,
-      userId,
-    });
-
-    items.push(...records.map((record) =>
-        projectHostedMailboxItem(record, {
-          payloadAvailabilityAt,
-        })
-      ));
-  }
-
-  return { items };
-}
-
 function isHostedMailboxRootClient(
   client: HostedMailboxStoreClient,
 ): client is PrismaClient {
   return "$transaction" in client;
-}
-
-export function resolveHostedMailboxRuntimeFetchLaneCursors(input: {
-  consumedSeqByLane?: readonly HostedMailboxLaneConsumed[];
-  cursorMode?: HostedMailboxFetchCursorMode | null;
-  lanes: readonly HostedMailboxRuntimeFetchLaneCursor[];
-}): HostedMailboxLaneCursor[] {
-  const consumedSeqByLane = new Map<HostedMailboxLane, bigint>();
-
-  for (const entry of input.consumedSeqByLane ?? []) {
-    const lane = requireHostedMailboxLane(entry.lane);
-    const consumedSeq = normalizeHostedMailboxSeq(
-      entry.consumedSeq,
-      "Hosted mailbox consumedSeq",
-    );
-    const current = consumedSeqByLane.get(lane);
-
-    if (current === undefined || consumedSeq > current) {
-      consumedSeqByLane.set(lane, consumedSeq);
-    }
-  }
-
-  return input.lanes.map((cursor) => {
-    const lane = requireHostedMailboxLane(cursor.lane);
-    const importedSeq = normalizeHostedMailboxSeq(
-      cursor.importedSeq,
-      "Hosted mailbox importedSeq",
-    );
-    const consumedSeq = consumedSeqByLane.get(lane) ?? null;
-
-    return {
-      afterSeq: resolveHostedMailboxRuntimeFetchAfterSeq({
-        consumedSeq,
-        cursorMode: input.cursorMode ?? null,
-        importedSeq,
-        lane,
-      }).toString(),
-      lane,
-    };
-  });
-}
-
-function resolveHostedMailboxRuntimeFetchAfterSeq(input: {
-  consumedSeq: bigint | null;
-  cursorMode: HostedMailboxFetchCursorMode | null;
-  importedSeq: bigint;
-  lane: HostedMailboxLane;
-}): bigint {
-  if (
-    input.cursorMode === "imported_seq"
-    || input.lane !== "conversation"
-    || input.consumedSeq === null
-  ) {
-    return input.importedSeq;
-  }
-
-  return input.consumedSeq < input.importedSeq
-    ? input.consumedSeq
-    : input.importedSeq;
 }
 
 export async function readHostedMailboxMaxSeqByLane(input: {
@@ -1617,30 +1488,7 @@ export async function readHostedMailboxWakeByDedupeKey(input: {
     prisma,
     userId: input.userId,
   });
-  if (!item) {
-    return null;
-  }
-  const payload = item.payloadRef
-    ? await readHostedMailboxPayload({
-        item,
-        payloadRef: item.payloadRef,
-        prisma,
-      })
-    : null;
-  const decoded = await decodeHostedMailboxStoredPayload({
-    dedupeKey: item.dedupeKey,
-    kind: item.kind,
-    lane: item.lane,
-    laneSeq: item.laneSeq,
-    mailboxItemId: item.id,
-    occurredAt: item.occurredAt,
-    payloadCiphertext: payload?.payloadCiphertext ?? null,
-    payloadInlineCiphertext: item.payloadInlineCiphertext,
-    payloadSchema: item.payloadSchema,
-    prisma,
-    userId: item.userId,
-  });
-  return decoded ? parseHostedExecutionWake(decoded) : null;
+  return readHostedMailboxItemWake(prisma, item);
 }
 
 export async function readHostedMailboxSourceConversationPreparation(input: {
@@ -1720,7 +1568,7 @@ export async function readHostedMailboxSourceConversationEntriesTx(input: {
     input.sourceMessageLookupKeys,
   );
   if (
-    !areHostedMailboxSourceMessageLookupKeysEqual(
+    !isDeepStrictEqual(
       sourceMessageLookupKeys,
       input.preparation.sourceMessageLookupKeys,
     )
@@ -1743,7 +1591,7 @@ export async function readHostedMailboxSourceConversationEntriesTx(input: {
     prisma: input.tx,
     sourceMessageLookupKeys,
   });
-  if (!areHostedMailboxSourceConversationRowsEqual(rows, input.preparation.rows)) {
+  if (!isDeepStrictEqual(rows, input.preparation.rows)) {
     throw new HostedMailboxSourceConversationPreparationMismatchError();
   }
 
@@ -1883,52 +1731,6 @@ function buildHostedMailboxSourceConversationPayloadEntry(input: {
   };
 }
 
-function areHostedMailboxSourceConversationRowsEqual(
-  current: readonly HostedMailboxSourceConversationPreparationRow[],
-  prepared: readonly HostedMailboxSourceConversationPreparationRow[],
-): boolean {
-  return current.length === prepared.length
-    && current.every((row, index) => {
-      const candidate = prepared[index];
-      return candidate !== undefined
-        && row.itemId === candidate.itemId
-        && row.userId === candidate.userId
-        && row.sourceMessageLookupKey === candidate.sourceMessageLookupKey
-        && row.causalSeq === candidate.causalSeq
-        && row.lane === candidate.lane
-        && row.laneSeq === candidate.laneSeq
-        && row.dedupeKey === candidate.dedupeKey
-        && row.kind === candidate.kind
-        && row.occurredAt.getTime() === candidate.occurredAt.getTime()
-        && row.payloadSchema === candidate.payloadSchema
-        && row.payloadInlineCiphertext === candidate.payloadInlineCiphertext
-        && row.payloadRef === candidate.payloadRef
-        && row.createdAt.getTime() === candidate.createdAt.getTime()
-        && nullableHostedMailboxDateEquals(row.expiresAt, candidate.expiresAt)
-        && row.sidecarMailboxItemId === candidate.sidecarMailboxItemId
-        && row.sidecarUserId === candidate.sidecarUserId
-        && row.sidecarPayloadCiphertext === candidate.sidecarPayloadCiphertext
-        && row.sidecarPayloadSchema === candidate.sidecarPayloadSchema;
-    });
-}
-
-function nullableHostedMailboxDateEquals(
-  left: Date | null,
-  right: Date | null,
-): boolean {
-  return left === null
-    ? right === null
-    : right !== null && left.getTime() === right.getTime();
-}
-
-function areHostedMailboxSourceMessageLookupKeysEqual(
-  left: readonly string[],
-  right: readonly string[],
-): boolean {
-  return left.length === right.length
-    && left.every((value, index) => value === right[index]);
-}
-
 export async function readHostedMailboxWakeByItemId(input: {
   availableAt?: Date;
   mailboxItemId: string;
@@ -1940,6 +1742,13 @@ export async function readHostedMailboxWakeByItemId(input: {
     mailboxItemId: input.mailboxItemId,
     prisma,
   });
+  return readHostedMailboxItemWake(prisma, item);
+}
+
+async function readHostedMailboxItemWake(
+  prisma: HostedMailboxStoreClient,
+  item: HostedMailboxItemRecord | null,
+): Promise<HostedExecutionWake | null> {
   if (!item) {
     return null;
   }
@@ -2010,48 +1819,6 @@ export async function readHostedMailboxUserIdsByKind(input: {
   });
 
   return new Set(records.map((record) => record.userId));
-}
-
-export async function hasHostedMailboxItemByKind(input: {
-  kind: HostedMailboxKind | string;
-  prisma?: HostedMailboxStoreClient;
-  userId: string;
-}): Promise<boolean> {
-  const prisma = input.prisma ?? getPrisma();
-  const userId = requireNonEmptyString(input.userId, "Hosted mailbox userId");
-  const kind = requireHostedMailboxKind(input.kind);
-  const record = await prisma.hostedMailboxItem.findFirst({
-    select: {
-      id: true,
-    },
-    where: {
-      kind,
-      userId,
-    },
-  });
-
-  return Boolean(record);
-}
-
-export async function readHostedMailboxItemOwnerById(input: {
-  mailboxItemId: string;
-  prisma?: HostedMailboxStoreClient;
-}): Promise<{ id: string; userId: string } | null> {
-  const prisma = input.prisma ?? getPrisma();
-  const mailboxItemId = requireNonEmptyString(
-    input.mailboxItemId,
-    "Hosted mailbox item id",
-  );
-
-  return await prisma.hostedMailboxItem.findUnique({
-    select: {
-      id: true,
-      userId: true,
-    },
-    where: {
-      id: mailboxItemId,
-    },
-  });
 }
 
 export async function readHostedMailboxItemCheckpointById(input: {
@@ -3092,30 +2859,6 @@ export function resolveHostedMailboxPayloadRef(payloadRef: string): string {
   return payloadRef.startsWith(HOSTED_MAILBOX_PAYLOAD_REF_PREFIX)
     ? payloadRef.slice(HOSTED_MAILBOX_PAYLOAD_REF_PREFIX.length)
     : payloadRef;
-}
-
-async function fetchHostedMailboxItemRowsAfterSeq(input: {
-  afterSeq: bigint;
-  at: Date;
-  lane: HostedMailboxLane;
-  prisma: HostedMailboxStoreClient;
-  take: number;
-  userId: string;
-}): Promise<HostedMailboxItemRow[]> {
-  return input.prisma.hostedMailboxItem.findMany({
-    where: {
-      lane: input.lane,
-      laneSeq: {
-        gt: input.afterSeq,
-      },
-      ...buildHostedMailboxLiveItemWhere(input.at),
-      userId: input.userId,
-    },
-    orderBy: {
-      laneSeq: "asc",
-    },
-    take: input.take,
-  });
 }
 
 async function resolveHostedMailboxEffectiveConsumedSeq(input: {

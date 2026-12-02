@@ -1,8 +1,3 @@
-import type {
-  AssistantSessionBinding,
-  AssistantModelTarget,
-} from "@murphai/operator-config/assistant-cli-contracts";
-
 import type { HostedExecutionBundleRef } from "@murphai/runtime-state/node";
 import type {
   HostedRuntimeLogRequest,
@@ -1438,69 +1433,6 @@ describe("hosted workspace restore Codex continuity", () => {
   });
 
 });
-
-function flattenLogEntries(
-  requests: readonly HostedRuntimeLogRequest[],
-): HostedRuntimeLogRequest["entries"] {
-  return requests.flatMap((request) => request.entries);
-}
-
-function createCodexSessionRecord(input: {
-  alias?: string | null;
-  resumeState?: unknown;
-  sessionId: string;
-}): {
-  alias: string | null;
-  binding: AssistantSessionBinding;
-  createdAt: string;
-  lastTurnAt: string | null;
-  resumeState: unknown;
-  schema: "murph.assistant-session.v1";
-  sessionId: string;
-  target: AssistantModelTarget;
-  turnCount: number;
-  updatedAt: string;
-} {
-  return {
-    alias: input.alias ?? null,
-    binding: createEmptyAssistantSessionBinding(),
-    createdAt: "2026-05-05T00:00:00.000Z",
-    lastTurnAt: null,
-    resumeState: input.resumeState ?? null,
-    schema: "murph.assistant-session.v1",
-    sessionId: input.sessionId,
-    target: createHostedCodexSessionTarget(),
-    turnCount: 0,
-    updatedAt: "2026-05-05T00:00:00.000Z",
-  };
-}
-
-function createHostedCodexSessionTarget(): AssistantModelTarget {
-  return {
-    adapter: "codex-cli",
-    approvalPolicy: "never",
-    codexCommand: null,
-    codexHome: null,
-    model: "gpt-6.2-sol",
-    modelProvider: "openai",
-    oss: false,
-    profile: null,
-    reasoningEffort: "medium",
-    sandbox: "danger-full-access",
-  };
-}
-
-function createEmptyAssistantSessionBinding(): AssistantSessionBinding {
-  return {
-    actorId: null,
-    channel: null,
-    conversationKey: null,
-    delivery: null,
-    identityId: null,
-    threadId: null,
-    threadIsDirect: null,
-  };
-}
 
 function makeIntegrationIngestRecord(input: {
   eventId: string;

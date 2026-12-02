@@ -32,9 +32,6 @@ const serviceMocks = vi.hoisted(() => ({
   decryptHostedWebNullableStringsOriginal: null as
     | HostedWebEncryptionModule["decryptHostedWebNullableStrings"]
     | null,
-  enqueueHostedMemberChannelsUpdatedForActiveMemberTx: vi.fn(),
-  prepareHostedMemberChannelsUpdatedForSnapshot: vi.fn(),
-  resolveHostedMemberEmailLinked: vi.fn(),
   getHostedOnboardingStripe: vi.fn(),
   pendingHostedAccountDeletionCleanupResult: vi.fn(),
   persistHostedAccountDeletionCleanupTx: vi.fn(),
@@ -134,14 +131,6 @@ vi.mock("@/src/lib/device-sync/providers", () => ({
 
 }));
 
-
-vi.mock("@/src/lib/hosted-onboarding/member-channel-sync", () => ({
-  commitPreparedHostedMemberChannelsUpdatedTx:
-    serviceMocks.enqueueHostedMemberChannelsUpdatedForActiveMemberTx,
-  prepareHostedMemberChannelsUpdatedForSnapshot:
-    serviceMocks.prepareHostedMemberChannelsUpdatedForSnapshot,
-  resolveHostedMemberEmailLinked: serviceMocks.resolveHostedMemberEmailLinked,
-}));
 
 vi.mock("@/src/lib/hosted-onboarding/hosted-member-identity-store", () => ({
   prepareHostedMemberIdentityWrite: serviceMocks.prepareHostedMemberIdentityWrite,
@@ -467,24 +456,6 @@ beforeEach(() => {
   serviceMocks.decryptHostedWebNullableStrings.mockImplementation(
     serviceMocks.decryptHostedWebNullableStringsOriginal!,
   );
-  serviceMocks.enqueueHostedMemberChannelsUpdatedForActiveMemberTx.mockReset();
-  serviceMocks.enqueueHostedMemberChannelsUpdatedForActiveMemberTx.mockResolvedValue({
-    mailboxItemId: "mailbox_target",
-  });
-  serviceMocks.prepareHostedMemberChannelsUpdatedForSnapshot.mockReset();
-  serviceMocks.prepareHostedMemberChannelsUpdatedForSnapshot.mockResolvedValue({
-    dedupeKey: "member.channels.updated:test",
-    existingItemId: "mailbox_target",
-    itemKind: "member.channels.updated",
-    lane: "control",
-    mode: "existing",
-    payloadBytes: 64,
-    payloadHash: "payload-hash",
-    payloadSchema: "hosted-mailbox-item-payload-v1",
-    userId: "member_target",
-  });
-  serviceMocks.resolveHostedMemberEmailLinked.mockReset();
-  serviceMocks.resolveHostedMemberEmailLinked.mockResolvedValue(false);
   serviceMocks.prepareHostedMemberIdentityWrite.mockReset();
   serviceMocks.prepareHostedMemberIdentityWrite.mockResolvedValue({
     create: { memberId: "member_target" },

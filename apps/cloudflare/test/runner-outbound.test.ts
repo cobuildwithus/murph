@@ -170,7 +170,7 @@ import {
 import {
   HOSTED_EXECUTION_DEVICE_SYNC_NO_DATA_OUTREACH_PATH,
   HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_SNAPSHOT_PATH,
-  isAllowedHostedRunnerWebControlRequest,
+  readHostedRunnerWebControlPolicy,
   readHostedRunnerWebControlRoute,
 } from "../src/runner-outbound/shared-web-control-policy.ts";
 import {
@@ -727,10 +727,6 @@ describe("handleRunnerOutboundRequest", () => {
       path: HOSTED_RUNTIME_CRYPTO_ROOT_PATH,
     },
   ])("rejects unavailable web-control proxy path: $name", async ({ body, path }) => {
-    expect(isAllowedHostedRunnerWebControlRequest({
-      method: "POST",
-      path,
-    })).toBe(false);
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -782,18 +778,18 @@ describe("handleRunnerOutboundRequest", () => {
   });
 
   it("allowlists hosted action approval request, read, and consume routes", () => {
-    expect(isAllowedHostedRunnerWebControlRequest({
+    expect(readHostedRunnerWebControlPolicy({
       method: "POST",
       path: HOSTED_RUNTIME_ACTION_APPROVAL_REQUEST_PATH,
-    })).toBe(true);
-    expect(isAllowedHostedRunnerWebControlRequest({
+    }).allowed).toBe(true);
+    expect(readHostedRunnerWebControlPolicy({
       method: "POST",
       path: HOSTED_RUNTIME_ACTION_APPROVAL_READ_PATH,
-    })).toBe(true);
-    expect(isAllowedHostedRunnerWebControlRequest({
+    }).allowed).toBe(true);
+    expect(readHostedRunnerWebControlPolicy({
       method: "POST",
       path: HOSTED_RUNTIME_ACTION_APPROVAL_CONSUME_PATH,
-    })).toBe(true);
+    }).allowed).toBe(true);
   });
 
   it.each(ALLOWLISTED_WEB_CONTROL_CASES)(
@@ -857,10 +853,6 @@ describe("handleRunnerOutboundRequest", () => {
   ])(
     "proxies allowlisted hosted web-control path: $name (lifetime hint $lifetimeHint)",
     async ({ body, path, lifetimeHint }) => {
-      expect(isAllowedHostedRunnerWebControlRequest({
-        method: "POST",
-        path,
-      })).toBe(true);
 
       const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
       const responseBody = path === "/api/internal/hosted-workspace/checkpoint"

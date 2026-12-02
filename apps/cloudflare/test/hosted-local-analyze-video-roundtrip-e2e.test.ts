@@ -1,4 +1,3 @@
-import { createHmac } from "node:crypto";
 
 import { listHostedAiUsageForTest } from "#hosted-web-testing";
 import { buildHostedExecutionMemberActivatedWake } from "@murphai/hosted-execution";
@@ -21,6 +20,7 @@ import {
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
 import {
+  postHostedLocalLinqWebhook,
   buildHostedLinqInboundEvent,
   buildLinqHomePhoneNumber,
   buildLinqRecipientPhoneNumber,
@@ -347,25 +347,13 @@ function buildActivationWake() {
   });
 }
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const rawBody = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = createHmac("sha256", linqWebhookSecret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  return await fetch(
-    `${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`,
-    {
-      body: rawBody,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "x-webhook-signature": `sha256=${signature}`,
-        "x-webhook-timestamp": timestamp,
-      },
-      method: "POST",
-    },
-  );
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
+  });
 }
 
 function requireLinqStub(): HostedLocalLinqStub {

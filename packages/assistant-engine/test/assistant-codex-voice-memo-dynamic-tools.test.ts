@@ -7,7 +7,6 @@ import {
   executeMurphDynamicToolRequest,
 } from '../src/assistant-codex/dynamic-tools.ts'
 import {
-  MURPH_GENERATE_VOICE_MEMO_TOOL,
   parseGenerateVoiceMemoArguments,
 } from '../src/assistant-codex/dynamic-tools/generate-voice-memo.ts'
 import { resolveMurphDynamicTools } from '../src/assistant-codex/dynamic-tool-catalog.ts'
@@ -44,8 +43,10 @@ describe('murph.generate_voice_memo dynamic tool execution', () => {
       const schema = JSON.stringify(tool.inputSchema)
       expect(schema.includes('[yawning]')).toBe(modelId === 'eleven_v4')
       expect(tool.inputSchema).toMatchObject({
-        properties: { text: { maxLength: ELEVENLABS_TTS_MAX_TEXT_LENGTH } },
+        properties: { text: { maxLength: 1_000 }, userRequestedVoice: expect.any(Object) },
       })
+      expect(tool.inputSchema.properties).not.toHaveProperty('voice')
+      expect(tool.inputSchema.properties).not.toHaveProperty('voiceId')
     }
     expect(resolveMurphDynamicTools({ voiceMemoModelId: 'eleven_v4' })
       .some((tool) => tool.name === 'generate_voice_memo')).toBe(false)
@@ -55,11 +56,58 @@ describe('murph.generate_voice_memo dynamic tool execution', () => {
     })
   })
 
-  it('keeps accompanying text optional and non-duplicative in the model-visible contract', () => {
-    expect(ELEVENLABS_TTS_MAX_TEXT_LENGTH).toBe(1_000)
-    expect(MURPH_GENERATE_VOICE_MEMO_TOOL.inputSchema.properties.text.maxLength).toBe(
-      ELEVENLABS_TTS_MAX_TEXT_LENGTH,
-    )
+  it.each([
+    { selection: {}, expectedVoice: 'turn_voice' },
+    { selection: { userRequestedVoice: 'country' }, expectedVoice: 'Bj9UqZbhQsanLzgalpEG' },
+    { selection: { userRequestedVoice: 'upbeat' }, expectedVoice: 'tnSpp4vdxKPjI9w0GnoV' },
+    { selection: { userRequestedVoice: 'classic' }, expectedVoice: 'configured_voice' },
+    { selection: { voice: 'country' }, expectedVoice: null },
+    { selection: { voiceId: 'country' }, expectedVoice: null },
+  ])('resolves voice selection $selection through the tool dispatcher', async ({ selection, expectedVoice }) => {
+    const request = readTestMurphDynamicToolRequest({
+      method: 'item/tool/call',
+      params: {
+        namespace: 'murph',
+        tool: 'generate_voice_memo',
+        arguments: { text: 'Practice starts at noon.', ...selection },
+      },
+    })
+    if (!request) throw new Error('Expected the voice memo tool to accept the RPC method.')
+    const fetchImpl = vi.fn<typeof fetch>()
+    const result = await executeMurphDynamicToolRequest({
+      env: {},
+      fetchImpl,
+      nextUsageOrdinal: () => 0,
+      progressDelivery: null,
+      request,
+      voiceMemoRuntime: {
+        kind: 'telegram',
+        elevenLabs: {
+          apiKeyAvailable: true,
+          defaultVoiceId: 'configured_voice',
+          modelId: 'eleven_multilingual_v2',
+          voiceId: 'turn_voice',
+        },
+      },
+    })
+
+    expect(fetchImpl).not.toHaveBeenCalled()
+    if (expectedVoice === null) {
+      expect(result.rpcResult.success).toBe(false)
+      expect(JSON.parse(result.rpcResult.contentItems[0]?.text ?? '')).toMatchObject({
+        error: 'invalid_generate_voice_memo_arguments',
+      })
+      expect(result.responseMediaPatch).toBeUndefined()
+    } else {
+      expect(result.rpcResult.success).toBe(true)
+      expect(result.responseMediaPatch).toMatchObject({
+        op: 'append',
+        media: [{
+          transcript: 'Practice starts at noon.',
+          transport: { kind: 'telegram_generation', generation: { voiceId: expectedVoice } },
+        }],
+      })
+    }
   })
 
   it('returns allowed item kinds without executing unsupported media', async () => {

@@ -468,39 +468,6 @@ export function createHostedRunnerDeviceSyncConnectLinkRoute(
   });
 }
 
-export function isAllowedHostedRunnerWebControlPath(path: string): boolean {
-  return isAllowedHostedRunnerWebControlRequest({
-    method: "GET",
-    path,
-  }) || isAllowedHostedRunnerWebControlRequest({
-    method: "POST",
-    path,
-  });
-}
-
-export function isAllowedHostedRunnerWebControlRequest(input: {
-  method: string;
-  path: string;
-}): boolean {
-  return readHostedRunnerWebControlPolicy(input).allowed;
-}
-
-export function assertAllowedHostedRunnerWebControlRequest(input: {
-  method: string;
-  path: string;
-}): void {
-  const policy = readHostedRunnerWebControlPolicy(input);
-  if (policy.allowed) {
-    return;
-  }
-
-  throw new HostedWebControlRouteNotAllowlistedError({
-    method: input.method,
-    operation: policy.operation,
-    path: input.path,
-  });
-}
-
 export function assertAllowedHostedRunnerWebControlRoute(
   route: HostedRunnerWebControlRoute,
 ): void {

@@ -13729,13 +13729,14 @@ function readJunctionSourceLifecycleEpoch(source: { lifecycleEpoch?: number }): 
 function captureJunctionSourceLifecycleFence(
   sources: readonly JunctionImportAdmissionSource[],
 ): JunctionSourceLifecycleFence {
-  return new Map(
-    [...buildJunctionCurrentLifecycleSourceMap(sources)]
-      .map(([sourceProviderSlug, sources]) => [
-        sourceProviderSlug,
-        readJunctionSourceLifecycleEpoch(sources[0]!),
-      ] as const),
-  );
+  const epochs = new Map<string, number>();
+  for (const source of sources) {
+    const slug = canonicalizeJunctionProviderSlug(source.sourceProviderSlug);
+    if (slug) {
+      epochs.set(slug, Math.max(epochs.get(slug) ?? 0, readJunctionSourceLifecycleEpoch(source)));
+    }
+  }
+  return epochs;
 }
 
 function isJunctionSourceLifecycleFenceCurrent(
@@ -13758,54 +13759,6 @@ function junctionTimeseriesSourceLifecycleSuperseded(): DeviceSyncError {
   });
 }
 
-function buildJunctionCurrentLifecycleSourceMap<TSource extends JunctionImportAdmissionSource>(
-  sources: readonly TSource[],
-): Map<string, TSource[]> {
-  const currentByProviderSlug = new Map<string, TSource[]>();
-  for (const source of sources) {
-    const sourceProviderSlug = canonicalizeJunctionProviderSlug(source.sourceProviderSlug);
-    if (!sourceProviderSlug) {
-      continue;
-    }
-    const lifecycleEpoch = readJunctionSourceLifecycleEpoch(source);
-    const current = currentByProviderSlug.get(sourceProviderSlug);
-    const currentLifecycleEpoch = current?.[0]
-      ? readJunctionSourceLifecycleEpoch(current[0])
-      : 0;
-    if (!current || lifecycleEpoch > currentLifecycleEpoch) {
-      currentByProviderSlug.set(sourceProviderSlug, [source]);
-    } else if (lifecycleEpoch === currentLifecycleEpoch) {
-      current.push(source);
-    }
-  }
-  return currentByProviderSlug;
-}
-
-function selectCurrentJunctionLifecycleSources(
-  sources: readonly JunctionImportAdmissionSource[],
-  sourceProviderSlug: string,
-): JunctionImportAdmissionSource[] {
-  const canonicalSourceProviderSlug = canonicalizeJunctionProviderSlug(sourceProviderSlug);
-  if (!canonicalSourceProviderSlug) {
-    return [];
-  }
-  return buildJunctionCurrentLifecycleSourceMap(sources).get(canonicalSourceProviderSlug) ?? [];
-}
-
-function isJunctionLifecycleSourceGroupAdmitted(
-  sources: readonly JunctionImportAdmissionSource[],
-  sourceStatusRequirement: JunctionImportSourceStatusRequirement,
-): boolean {
-  if (sources.length === 0 || sources.some(isDeviceSyncSourceDisconnectFenced)) {
-    return false;
-  }
-  const status = sources
-    .map((source) => source.status)
-    .reduce(mergeJunctionSourceStatus);
-  return sourceStatusRequirement === "connected"
-    ? status === "connected"
-      : status !== "disconnected";
-}
 function isJunctionSourceAdmittedForImport(
   sources: readonly JunctionImportAdmissionSource[],
   sourceProviderSlug: string | null | undefined,

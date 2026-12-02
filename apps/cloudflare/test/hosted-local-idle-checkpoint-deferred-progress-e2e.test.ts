@@ -820,19 +820,6 @@ function hasCommittedIdleCheckpointProgressEvidence(
     && compareMailboxSeq(workspaceImportedSeq, input.expectedConversationSeqEnd) >= 0;
 }
 
-function findDeferredMailboxImportLog(
-  logs: readonly HostedRuntimeLogEntry[],
-  input: {
-    expectedConversationSeqEnd: string;
-    expectedConversationSeqStart?: string;
-    expectedWorkspaceVersion?: string;
-  },
-): HostedRuntimeLogEntry | null {
-  return [...logs].reverse().find((entry) =>
-    isDeferredMailboxImportLog(entry, input)
-  ) ?? null;
-}
-
 function findForegroundMailboxProgressLog(
   logs: readonly HostedRuntimeLogEntry[],
   input: {

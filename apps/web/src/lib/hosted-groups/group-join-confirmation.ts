@@ -22,7 +22,6 @@ import { resolveHostedPublicBaseUrl } from "../hosted-web/public-url";
 import { getPrisma } from "../prisma";
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
 import {
-  HOSTED_POST_COMMIT_TIMEOUT_MS,
   createHostedPostCommitDeadline,
   readHostedPostCommitRemainingMs,
   waitForHostedPostCommitOperation,
@@ -69,8 +68,6 @@ export interface HostedGroupJoinConfirmationDrainResult {
 
 export const HOSTED_GROUP_JOIN_CONFIRMATION_DRAIN_DEFAULT_LIMIT = 10;
 export const HOSTED_GROUP_JOIN_CONFIRMATION_DRAIN_MAX_LIMIT = 25;
-export const HOSTED_GROUP_JOIN_CONFIRMATION_HANDOFF_TIMEOUT_MS =
-  HOSTED_POST_COMMIT_TIMEOUT_MS;
 
 export async function appendHostedGroupJoinConfirmationTx(input: {
   groupDisplayName: string | null;

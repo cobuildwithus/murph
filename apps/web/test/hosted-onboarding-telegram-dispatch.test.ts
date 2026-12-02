@@ -160,12 +160,6 @@ const mocks = vi.hoisted(() => {
       owner: { id: string };
     } | null> => null),
     readHostedMailboxItemByDedupeKey: vi.fn(async () => null),
-    readHostedMailboxItemOwnerById: vi.fn(async (input: {
-      mailboxItemId: string;
-    }) => ({
-      id: input.mailboxItemId,
-      userId: "member_telegram_123",
-    })),
     runtimeEnv: {
       contactPrivacyKeyring: {
         currentVersion: "v1",
@@ -263,7 +257,6 @@ vi.mock("@/src/lib/hosted-mailbox/store", async () => {
     appendHostedMailboxEnvelopeWithPreparedCryptoTx:
       mocks.appendHostedMailboxEnvelopeTx,
     readHostedMailboxItemByDedupeKey: mocks.readHostedMailboxItemByDedupeKey,
-    readHostedMailboxItemOwnerById: mocks.readHostedMailboxItemOwnerById,
   };
 });
 
@@ -542,12 +535,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
     mocks.readHostedThreadRouteByThreadIdentity.mockResolvedValue(null);
     mocks.drainHostedExecutionOutboxBestEffort.mockResolvedValue(undefined);
     mocks.enqueueHostedExecutionOutbox.mockResolvedValue(undefined);
-    mocks.readHostedMailboxItemOwnerById.mockImplementation(async (input: {
-      mailboxItemId: string;
-    }) => ({
-      id: input.mailboxItemId,
-      userId: "member_telegram_123",
-    }));
     mocks.runtimeEnv.telegramWebhookSecret = null;
   });
 
@@ -2886,12 +2873,6 @@ describe("handleHostedOnboardingTelegramWebhook", () => {
       targetTelegramUsernameLookupKey: createHostedTelegramUsernameLookupKey("@alice_user"),
       updatedAt: new Date("2026-06-18T12:00:00.000Z"),
     };
-    mocks.readHostedMailboxItemOwnerById.mockImplementation(async (input: {
-      mailboxItemId: string;
-    }) => ({
-      id: input.mailboxItemId,
-      userId: acceptedMemberId,
-    }));
     const hostedAccountGroupInviteFindUnique = vi.fn(async () => invite);
     const hostedAccountGroupMembershipFindFirst = vi.fn().mockResolvedValue(null);
     const prisma = withPrismaTransaction({

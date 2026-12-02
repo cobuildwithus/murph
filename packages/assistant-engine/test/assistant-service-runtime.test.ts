@@ -30,34 +30,14 @@ import { createTempVaultContext } from "./test-helpers.ts";
 
 const seamMocks = vi.hoisted(() => ({
   buildAssistantCliGuidanceText: vi.fn(),
-  buildResolveAssistantSessionInput: vi.fn(),
   createAssistantRuntimeStateService: vi.fn(),
   createAssistantUsageId: vi.fn(),
-  isAssistantSessionNotFoundError: vi.fn(),
   markAssistantFirstContactSeen: vi.fn(),
   normalizeAssistantDeliveryError: vi.fn(),
   resolveAssistantExecutionPlan: vi.fn(),
-  resolveAssistantSession: vi.fn(),
   resolveAssistantUsageCredentialSource: vi.fn(),
   sendAssistantOutboxDispatchMessage: vi.fn(),
 }));
-
-vi.mock("../src/assistant/store.js", () => ({
-  isAssistantSessionNotFoundError: seamMocks.isAssistantSessionNotFoundError,
-  resolveAssistantSession: seamMocks.resolveAssistantSession,
-}));
-
-vi.mock("../src/assistant/session-resolution.js", async () => {
-  const actual = await vi.importActual<
-    typeof import("../src/assistant/session-resolution.ts")
-  >("../src/assistant/session-resolution.ts");
-
-  return {
-    ...actual,
-    buildResolveAssistantSessionInput:
-      seamMocks.buildResolveAssistantSessionInput,
-  };
-});
 
 vi.mock("../src/assistant/execution-plan.js", () => ({
   resolveAssistantExecutionPlan: seamMocks.resolveAssistantExecutionPlan,
@@ -129,7 +109,6 @@ import {
 } from "../src/assistant/hosted-tool-context.ts";
 import {
   resolveAssistantTurnRoute,
-  resolveAssistantTurnRouteForMessage,
 } from "../src/assistant/service-turn-routes.ts";
 import {
   recordAdditionalAssistantUsageEvents,
@@ -158,11 +137,7 @@ beforeEach(() => {
   seamMocks.buildAssistantCliGuidanceText
     .mockReset()
     .mockReturnValue("CLI guidance block.");
-  seamMocks.buildResolveAssistantSessionInput.mockReset().mockReturnValue({
-    createIfMissing: true,
-    sessionId: "session-from-builder",
-    vault: "/vault",
-  });
+
   seamMocks.createAssistantUsageId
     .mockReset()
     .mockImplementation(
@@ -176,17 +151,6 @@ beforeEach(() => {
         turnId: string;
       }) => `${turnId}:${providerRequestOrdinal ?? 0}:${attemptCount}`
     );
-  seamMocks.isAssistantSessionNotFoundError
-    .mockReset()
-    .mockImplementation((error: unknown) =>
-      Boolean(
-        error &&
-          typeof error === "object" &&
-          "code" in error &&
-          error.code === "ASSISTANT_SESSION_NOT_FOUND"
-      )
-    );
-
   seamMocks.markAssistantFirstContactSeen
     .mockReset()
     .mockResolvedValue(undefined);
@@ -199,7 +163,6 @@ beforeEach(() => {
   seamMocks.resolveAssistantExecutionPlan.mockReset().mockReturnValue({
     codexRoute: createRoute(),
   });
-  seamMocks.resolveAssistantSession.mockReset();
   seamMocks.resolveAssistantUsageCredentialSource
     .mockReset()
     .mockReturnValue("member");
@@ -282,77 +245,6 @@ describe("assistant service turn route", () => {
       }),
       sessionTarget: resolved.session.target,
     });
-  });
-
-  it("resolves the message route from an existing session when present", async () => {
-    const builtInput = {
-      createIfMissing: true,
-      sessionId: "session-1",
-      vault: "/vault",
-    };
-    const resolved = {
-      session: createAssistantSession(),
-    };
-    seamMocks.buildResolveAssistantSessionInput.mockReturnValue(builtInput);
-    seamMocks.resolveAssistantSession.mockResolvedValue(resolved);
-    seamMocks.resolveAssistantExecutionPlan.mockReturnValue({
-      codexRoute: createRoute({ routeId: "route-session" }),
-    });
-
-    const result = await resolveAssistantTurnRouteForMessage(
-      {
-        prompt: "hello",
-        vault: "/vault",
-      },
-      null,
-      null
-    );
-
-    expect(result).toEqual(createRoute({ routeId: "route-session" }));
-    expect(seamMocks.resolveAssistantSession).toHaveBeenCalledWith({
-      ...builtInput,
-      createIfMissing: false,
-    });
-    expect(seamMocks.resolveAssistantExecutionPlan).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionTarget: resolved.session.target,
-      })
-    );
-  });
-
-  it("falls back to boundary defaults when the session is missing and rethrows other errors", async () => {
-    seamMocks.resolveAssistantSession.mockRejectedValueOnce({
-      code: "ASSISTANT_SESSION_NOT_FOUND",
-    });
-    seamMocks.resolveAssistantExecutionPlan.mockReturnValueOnce({
-      codexRoute: createRoute({ routeId: "route-fallback" }),
-    });
-
-    await expect(
-      resolveAssistantTurnRouteForMessage(
-        {
-          prompt: "hello",
-          vault: "/vault",
-        },
-        null,
-        createAssistantSession().target
-      )
-    ).resolves.toEqual(createRoute({ routeId: "route-fallback" }));
-
-    seamMocks.resolveAssistantSession.mockRejectedValueOnce(
-      new Error("session store exploded")
-    );
-
-    await expect(
-      resolveAssistantTurnRouteForMessage(
-        {
-          prompt: "hello",
-          vault: "/vault",
-        },
-        null,
-        null
-      )
-    ).rejects.toThrow("session store exploded");
   });
 
 });

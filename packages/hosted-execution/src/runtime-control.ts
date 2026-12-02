@@ -2406,51 +2406,11 @@ export type HostedRuntimeMailboxToAssistantTimingSubdivisionInspection =
 export function inspectHostedRuntimeMailboxToAssistantTimingSubdivision(
   preProvider: NonNullable<HostedRuntimeLatencyPhaseBreakdown["preProvider"]>,
 ): HostedRuntimeMailboxToAssistantTimingSubdivisionInspection {
-  const {
-    assistantPhaseCallbackToAssistantPhaseMs,
-    foregroundPassToWorkspaceForegroundPassMs,
-    mailboxImportDoneToForegroundPassMs,
-    workspaceForegroundPassToAssistantPhaseCallbackMs,
-  } = preProvider;
-  if (
-    assistantPhaseCallbackToAssistantPhaseMs === undefined
-    && foregroundPassToWorkspaceForegroundPassMs === undefined
-    && mailboxImportDoneToForegroundPassMs === undefined
-    && workspaceForegroundPassToAssistantPhaseCallbackMs === undefined
-  ) {
-    return { kind: "absent" };
-  }
-  if (
-    assistantPhaseCallbackToAssistantPhaseMs === undefined
-    || foregroundPassToWorkspaceForegroundPassMs === undefined
-    || mailboxImportDoneToForegroundPassMs === undefined
-    || workspaceForegroundPassToAssistantPhaseCallbackMs === undefined
-  ) {
-    return { kind: "invalid" };
-  }
-
-  const subdivision = {
-    mailboxImportDoneToForegroundPassMs,
-    foregroundPassToWorkspaceForegroundPassMs,
-    workspaceForegroundPassToAssistantPhaseCallbackMs,
-    assistantPhaseCallbackToAssistantPhaseMs,
-  };
-  const values = Object.values(subdivision);
-  if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) {
-    return { kind: "invalid" };
-  }
-  const sum = values.reduce<number>((total, value) => total + value, 0);
-  if (
-    !Number.isSafeInteger(sum)
-    || !Number.isSafeInteger(preProvider.mailboxImportDoneToAssistantPhaseMs)
-    || preProvider.mailboxImportDoneToAssistantPhaseMs !== sum
-  ) {
-    return { kind: "invalid" };
-  }
-  return {
-    kind: "complete",
-    subdivision,
-  };
+  return inspectTimingSubdivision(
+    preProvider,
+    HOSTED_RUNTIME_MAILBOX_TO_ASSISTANT_TIMING_SUBDIVISION_KEYS,
+    preProvider.mailboxImportDoneToAssistantPhaseMs,
+  );
 }
 
 export const HOSTED_RUNTIME_AUTOMATION_LANE_TIMING_SUBDIVISION_KEYS = [
@@ -2482,75 +2442,33 @@ export type HostedRuntimeAutomationLaneTimingSubdivisionInspection =
 export function inspectHostedRuntimeAutomationLaneTimingSubdivision(
   preProvider: NonNullable<HostedRuntimeLatencyPhaseBreakdown["preProvider"]>,
 ): HostedRuntimeAutomationLaneTimingSubdivisionInspection {
-  const {
-    automationCandidateScanMs,
-    automationCrossSessionContextMs,
-    automationGroupAndOperationScopeMs,
-    automationInputSelectionMs,
-    automationPassSetupMs,
-    automationPromptPreparationMs,
-    automationReadinessMs,
-    automationServiceHandoffMs,
-    automationSessionPreflightMs,
-    automationTerminalEvidenceMs,
-  } = preProvider;
-  if (
-    automationCandidateScanMs === undefined
-    && automationCrossSessionContextMs === undefined
-    && automationGroupAndOperationScopeMs === undefined
-    && automationInputSelectionMs === undefined
-    && automationPassSetupMs === undefined
-    && automationPromptPreparationMs === undefined
-    && automationReadinessMs === undefined
-    && automationServiceHandoffMs === undefined
-    && automationSessionPreflightMs === undefined
-    && automationTerminalEvidenceMs === undefined
-  ) {
-    return { kind: "absent" };
-  }
-  if (
-    automationCandidateScanMs === undefined
-    || automationCrossSessionContextMs === undefined
-    || automationGroupAndOperationScopeMs === undefined
-    || automationInputSelectionMs === undefined
-    || automationPassSetupMs === undefined
-    || automationPromptPreparationMs === undefined
-    || automationReadinessMs === undefined
-    || automationServiceHandoffMs === undefined
-    || automationSessionPreflightMs === undefined
-    || automationTerminalEvidenceMs === undefined
-  ) {
-    return { kind: "invalid" };
-  }
+  return inspectTimingSubdivision(
+    preProvider,
+    HOSTED_RUNTIME_AUTOMATION_LANE_TIMING_SUBDIVISION_KEYS,
+    preProvider.automationLaneToAssistantServiceMs,
+  );
+}
 
-  const subdivision = {
-    automationReadinessMs,
-    automationInputSelectionMs,
-    automationPassSetupMs,
-    automationCandidateScanMs,
-    automationGroupAndOperationScopeMs,
-    automationTerminalEvidenceMs,
-    automationSessionPreflightMs,
-    automationCrossSessionContextMs,
-    automationPromptPreparationMs,
-    automationServiceHandoffMs,
-  };
-  const values = Object.values(subdivision);
-  if (values.some((value) => !Number.isSafeInteger(value) || value < 0)) {
+function inspectTimingSubdivision<Key extends string>(
+  source: Partial<Record<NoInfer<Key>, number>>,
+  keys: readonly Key[],
+  expectedTotal: number | undefined,
+): { kind: "absent" } | { kind: "invalid" } | { kind: "complete"; subdivision: Record<Key, number> } {
+  const entries: [Key, number][] = [];
+  let sum = 0;
+  for (const key of keys) {
+    const duration = source[key];
+    if (duration === undefined) continue;
+    if (!Number.isSafeInteger(duration) || duration < 0) return { kind: "invalid" };
+    entries.push([key, duration]);
+    sum += duration;
+  }
+  if (entries.length === 0) return { kind: "absent" };
+  if (entries.length !== keys.length || !Number.isSafeInteger(sum) || sum !== expectedTotal) {
     return { kind: "invalid" };
   }
-  const sum = values.reduce<number>((total, value) => total + value, 0);
-  if (
-    !Number.isSafeInteger(sum)
-    || !Number.isSafeInteger(preProvider.automationLaneToAssistantServiceMs)
-    || preProvider.automationLaneToAssistantServiceMs !== sum
-  ) {
-    return { kind: "invalid" };
-  }
-  return {
-    kind: "complete",
-    subdivision,
-  };
+  // Every declared key has one checked value.
+  return { kind: "complete", subdivision: Object.fromEntries(entries) as Record<Key, number> };
 }
 
 export const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEYS = [
@@ -2880,6 +2798,48 @@ const HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS: Record<
   assistant: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.assistant),
   provider: new Set(HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS.provider),
 };
+
+/** Admit the complete diagnostic breakdown only when every phase and leaf is valid. */
+export function readHostedRuntimeLatencyPhaseBreakdown(value: unknown): HostedRuntimeLatencyPhaseBreakdown | null {
+  if (!isHostedRuntimeLatencyPhaseBreakdownRecord(value)
+    || !isSafeHostedRuntimeLatencyPhaseBreakdownNumber(value.schemaVersion)
+    || Object.keys(value).some((key) => key !== "schemaVersion" && !HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEY_SET.has(key))) {
+    return null;
+  }
+
+  const breakdown: HostedRuntimeLatencyPhaseBreakdown = { schemaVersion: value.schemaVersion };
+  for (const phase of HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_PHASE_KEYS) {
+    const fields = value[phase];
+    if (fields === undefined) continue;
+    if (!isHostedRuntimeLatencyPhaseBreakdownRecord(fields)
+      || Object.keys(fields).some((key) => !HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEY_SETS[phase].has(key))) {
+      return null;
+    }
+
+    const parsed: Record<string, HostedRuntimeLatencyPhaseBreakdownJsonLeaf> = {};
+    for (const key of HOSTED_RUNTIME_LATENCY_PHASE_BREAKDOWN_LEAF_KEYS[phase]) {
+      // Runner progress arrives through the separate progress trace writer.
+      // The latency event reader has always tolerated and omitted this leaf.
+      if (phase === "assistant" && key === "progressUpdateAcceptedAtEpochMs") continue;
+      const leaf = fields[key];
+      if (leaf === undefined) continue;
+      if (!isHostedRuntimeLatencyPhaseBreakdownLeafSafe(phase, key, leaf)) return null;
+      parsed[key] = leaf;
+    }
+    breakdown[phase] = parsed;
+  }
+
+  if (breakdown.orchestration && !isHostedRuntimeDirectEnsureOutcomeConsistent(breakdown.orchestration)) {
+    return null;
+  }
+  if (breakdown.preProvider && (
+    inspectHostedRuntimeMailboxToAssistantTimingSubdivision(breakdown.preProvider).kind === "invalid"
+    || inspectHostedRuntimeAutomationLaneTimingSubdivision(breakdown.preProvider).kind === "invalid"
+  )) {
+    return null;
+  }
+  return breakdown;
+}
 
 export function sanitizeHostedRuntimeOrchestrationLatencyDiagnostics(
   value: unknown,

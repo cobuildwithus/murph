@@ -490,13 +490,7 @@ export function resolveConnectSourceConnectionStates(
   });
 }
 
-// A disconnected connection can still carry the persisted unfinished-reset warning.
-// Map it to the visible connect sources it covered so the connect page can keep
-// showing the manual provider-removal guidance next to the ordinary Connect action.
-export function resolveHistoricalResetIncompleteConnectSourceIds(
-  sources: readonly Pick<ConnectSource, "id">[],
-  settingsSources: readonly ConnectSettingsSourceMatch[],
-): Set<string> {
+function indexVisibleConnectSources(sources: readonly Pick<ConnectSource, "id">[]) {
   const visibleSourceIds = new Set(sources.map((source) => source.id));
   const sourceIdByDirectProvider = new Map<string, string>();
   for (const source of sources) {
@@ -505,6 +499,21 @@ export function resolveHistoricalResetIncompleteConnectSourceIds(
       sourceIdByDirectProvider.set(directProvider, source.id);
     }
   }
+  return { sourceIdByDirectProvider, visibleSourceIds };
+}
+
+function nonBlankConnectionValue(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+// A disconnected connection can still carry the persisted unfinished-reset warning.
+// Map it to the visible connect sources it covered so the connect page can keep
+// showing the manual provider-removal guidance next to the ordinary Connect action.
+export function resolveHistoricalResetIncompleteConnectSourceIds(
+  sources: readonly Pick<ConnectSource, "id">[],
+  settingsSources: readonly ConnectSettingsSourceMatch[],
+): Set<string> {
+  const { sourceIdByDirectProvider, visibleSourceIds } = indexVisibleConnectSources(sources);
   const resetIncompleteSourceIds = new Set<string>();
 
   for (const source of settingsSources) {
@@ -568,81 +577,42 @@ function resolveConnectSourceConnectionMatches(
   options: { includeReauthorizationRequired?: boolean } = {},
 ): ConnectSourceConnectionState[] {
   const connectedConnections = new Map<string, ConnectSourceConnectionState>();
-  const visibleSourceIds = new Set(sources.map((source) => source.id));
-  const sourceIdByDirectProvider = new Map<string, string>();
-
-  for (const source of sources) {
-    const directProvider = normalizeDeviceSyncConnectTargetKey(source.id);
-    if (directProvider) {
-      sourceIdByDirectProvider.set(directProvider, source.id);
-    }
-  }
+  const { sourceIdByDirectProvider, visibleSourceIds } = indexVisibleConnectSources(sources);
 
   for (const source of settingsSources) {
-    const provider = normalizeDeviceSyncConnectTargetKey(source.provider);
-    const sourceState =
-      source.state === "active" ||
-      (options.includeReauthorizationRequired === true &&
-        isReauthorizationRequiredConnectSourceState(source.state))
-        ? source.state
-        : null;
-    const parentRequiresReconnect = isReauthorizationRequiredConnectSourceState(
-      source.state,
-    );
-    const sourceRequiresReconnect = source.primaryAction?.kind === "reconnect";
-    const requiresReconnect =
-      sourceRequiresReconnect || parentRequiresReconnect;
-    const connectionId =
-      typeof source.connectionId === "string" && source.connectionId.trim()
-        ? source.connectionId
-        : null;
-    const connectTarget =
-      typeof source.connectTarget === "string" && source.connectTarget.trim()
-        ? source.connectTarget
-        : null;
-    const hasJunctionUpstreamSources =
-      provider === "junction" && source.upstreamSources.length > 0;
-    const unambiguousJunctionReconnectUpstreamCount =
-      hasJunctionUpstreamSources && sourceRequiresReconnect
-        ? countLiveJunctionUpstreamSources(source.upstreamSources)
-        : 0;
-
-    const configuredSourceId = normalizeDeviceConnectSourceId(
-      source.connectSourceId ?? null,
-    );
-    if (
-      sourceState &&
-      configuredSourceId &&
-      visibleSourceIds.has(configuredSourceId) &&
-      !hasJunctionUpstreamSources
-    ) {
-      upsertConnectSourceConnection(connectedConnections, {
-        connectionId,
-        connectProvider: provider,
-        connectTarget,
-        requiresReconnect,
-        sourceId: configuredSourceId,
-        state: sourceState,
-      });
+    const sourceState = source.state;
+    const parentRequiresReconnect = sourceState === "reauthorization_required";
+    if (sourceState !== "active" && !(options.includeReauthorizationRequired === true && parentRequiresReconnect)) {
+      continue;
     }
 
-    if (sourceState && provider) {
-      const sourceId = sourceIdByDirectProvider.get(provider);
-      if (sourceId) {
+    const provider = normalizeDeviceSyncConnectTargetKey(source.provider);
+    const sourceRequiresReconnect = source.primaryAction?.kind === "reconnect";
+    const connectionId = nonBlankConnectionValue(source.connectionId);
+    const connectTarget = nonBlankConnectionValue(source.connectTarget);
+    const hasJunctionUpstreamSources = provider === "junction" && source.upstreamSources.length > 0;
+    const configuredSourceId = hasJunctionUpstreamSources
+      ? null
+      : normalizeDeviceConnectSourceId(source.connectSourceId ?? null);
+    const directSourceId = provider ? sourceIdByDirectProvider.get(provider) : null;
+    for (const sourceId of [configuredSourceId, directSourceId]) {
+      if (sourceId && visibleSourceIds.has(sourceId)) {
         upsertConnectSourceConnection(connectedConnections, {
           connectionId,
           connectProvider: provider,
           connectTarget,
-          requiresReconnect,
+          requiresReconnect: sourceRequiresReconnect || parentRequiresReconnect,
           sourceId,
           state: sourceState,
         });
       }
     }
 
-    if (provider !== "junction" || !sourceState) {
+    if (!hasJunctionUpstreamSources) {
       continue;
     }
+    const inheritsSingleSourceReconnect = sourceRequiresReconnect
+      && source.upstreamSources.filter(isLiveJunctionUpstreamSource).length === 1;
 
     const fitbitMigration = resolveFitbitMigrationConnectionState({
       connectionId,
@@ -664,8 +634,7 @@ function resolveConnectSourceConnectionMatches(
       const upstreamOwnRequiresReconnect =
         upstreamSource.requiresReconnect === true;
       const upstreamInheritsSourceReconnect =
-        sourceRequiresReconnect &&
-        unambiguousJunctionReconnectUpstreamCount === 1 &&
+        inheritsSingleSourceReconnect &&
         isLiveJunctionUpstreamSource(upstreamSource);
       // A connection reset never offers reconnect: the existing connection has to be
       // disconnected before a fresh connect can restart the historical export.
@@ -677,11 +646,7 @@ function resolveConnectSourceConnectionMatches(
       const upstreamConnectProvider = upstreamSource.connectProvider
         ? normalizeDeviceSyncConnectTargetKey(upstreamSource.connectProvider)
         : provider;
-      const upstreamConnectTarget =
-        typeof upstreamSource.connectTarget === "string" &&
-        upstreamSource.connectTarget.trim()
-          ? upstreamSource.connectTarget
-          : null;
+      const upstreamConnectTarget = nonBlankConnectionValue(upstreamSource.connectTarget);
 
       if (
         sourceState === "active" &&
@@ -702,37 +667,34 @@ function resolveConnectSourceConnectionMatches(
       ) {
         continue;
       }
-      const sourceId = sourceProviderSlug
-        ? resolveDeviceConnectSourceIdForJunctionProviderSlug(
-            sourceProviderSlug,
-          )
-        : null;
-      if (sourceId && visibleSourceIds.has(sourceId)) {
-        upsertConnectSourceConnection(connectedConnections, {
-          connectionId,
-          connectProvider: upstreamRequiresReconnect
-            ? upstreamConnectProvider
-            : provider,
-          connectTarget: upstreamRequiresReconnect
-            ? upstreamConnectTarget
-            : null,
-          // Resetting always disconnects the whole shared Junction connection, so keep
-          // the disconnect account-scoped even when this is its only source.
-          ...(upstreamNeedsConnectionReset && connectionId
-            ? { disconnectScope: "junction_account" as const }
-            : {}),
-          ...(!upstreamNeedsConnectionReset && sourceProviderSlug
-            ? { disconnectSourceProviderSlug: sourceProviderSlug }
-            : {}),
-          ...(upstreamNeedsConnectionReset
-            ? { recoveryKind: "connection_reset" as const }
-            : {}),
-          requiresReconnect: upstreamRequiresReconnect,
-          ...lastDataAtField(upstreamSource),
-          sourceId,
-          state: sourceState,
-        });
+      if (!sourceProviderSlug) {
+        continue;
       }
+      const sourceId = resolveDeviceConnectSourceIdForJunctionProviderSlug(sourceProviderSlug);
+      if (!sourceId || !visibleSourceIds.has(sourceId)) {
+        continue;
+      }
+      upsertConnectSourceConnection(connectedConnections, {
+        connectionId,
+        connectProvider: upstreamRequiresReconnect
+          ? upstreamConnectProvider
+          : provider,
+        connectTarget: upstreamRequiresReconnect
+          ? upstreamConnectTarget
+          : null,
+        // Resetting always disconnects the whole shared Junction connection, so keep
+        // the disconnect account-scoped even when this is its only source.
+        ...(upstreamNeedsConnectionReset
+          ? {
+              ...(connectionId ? { disconnectScope: "junction_account" as const } : {}),
+              recoveryKind: "connection_reset" as const,
+            }
+          : { disconnectSourceProviderSlug: sourceProviderSlug }),
+        requiresReconnect: upstreamRequiresReconnect,
+        ...lastDataAtField(upstreamSource),
+        sourceId,
+        state: sourceState,
+      });
     }
   }
 
@@ -795,12 +757,6 @@ function resolveFitbitMigrationConnectionState(input: {
   };
 }
 
-function countLiveJunctionUpstreamSources(
-  upstreamSources: ConnectSettingsSourceMatch["upstreamSources"],
-): number {
-  return upstreamSources.filter(isLiveJunctionUpstreamSource).length;
-}
-
 function isLiveJunctionUpstreamSource(
   source: ConnectSettingsSourceMatch["upstreamSources"][number],
 ): boolean {
@@ -834,41 +790,17 @@ function upsertConnectSourceConnection(
   next: ConnectSourceConnectionState,
 ): void {
   const existing = connections.get(next.sourceId);
-  if (!existing || compareConnectSourceStatePriority(next, existing) > 0) {
+  if (!existing || connectSourceStatePriority(next) > connectSourceStatePriority(existing)) {
     connections.set(next.sourceId, next);
   }
-}
-
-function compareConnectSourceStatePriority(
-  left: ConnectSourceConnectionState,
-  right: ConnectSourceConnectionState,
-): number {
-  return connectSourceStatePriority(left) - connectSourceStatePriority(right);
 }
 
 function connectSourceStatePriority(
   connection: ConnectSourceConnectionState,
 ): number {
-  if (
-    connection.state === "active" &&
-    (connection.migrationState || connection.requiresReconnect || connection.recoveryKind)
-  ) {
-    return connection.migrationState ? 6 : 5;
-  }
-
-  if (connection.state === "active") {
-    return 4;
-  }
-
-  return 2;
-}
-
-function isReauthorizationRequiredConnectSourceState(
-  state:
-    | HostedDeviceSyncSettingsSource["state"]
-    | ConnectSourceConnectionState["state"],
-): state is "reauthorization_required" {
-  return state === "reauthorization_required";
+  if (connection.state !== "active") return 2;
+  if (connection.migrationState) return 6;
+  return connection.requiresReconnect || connection.recoveryKind ? 5 : 4;
 }
 
 function logoAsset(

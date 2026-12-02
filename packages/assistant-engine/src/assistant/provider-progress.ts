@@ -52,16 +52,6 @@ export function createAssistantProviderToolProgressEvent(input: {
   }
 }
 
-export function summarizeAssistantProviderActivityLabels(
-  input: readonly AssistantProviderProgressEvent[],
-  maxLabels = 8,
-): string[] {
-  return mergeAssistantProviderActivityLabels({
-    events: input,
-    maxLabels,
-  })
-}
-
 export function mergeAssistantProviderActivityLabels(input: {
   events?: readonly AssistantProviderProgressEvent[] | null
   labels?: readonly string[] | null

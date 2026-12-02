@@ -1,5 +1,3 @@
-import { buildHostedExecutionRuntimeTimerWake } from "@murphai/hosted-execution";
-
 import type { R2BucketLike } from "../../src/bundle-store.js";
 
 type StoredRunnerInvocationState = {
@@ -99,22 +97,8 @@ export async function consumeInvalidRunnerOutputBundleFault(input: {
   return true;
 }
 
-export async function persistRunnerRuntimeTimerWake(input: {
-  bucket: R2BucketLike;
-  wake: ReturnType<typeof buildHostedExecutionRuntimeTimerWake>;
-}): Promise<void> {
-  await input.bucket.put(
-    runnerRuntimeTimerWakeObjectKey(input.wake.userId),
-    JSON.stringify(input.wake),
-  );
-}
-
 function runnerInvocationStateObjectKey(userId: string): string {
   return `test/runner-invocations/${encodeURIComponent(userId)}.json`;
-}
-
-function runnerRuntimeTimerWakeObjectKey(userId: string): string {
-  return `test/runtime-timer-wakes/${encodeURIComponent(userId)}.json`;
 }
 
 function runnerOutputBundleFaultObjectKey(userId: string): string {

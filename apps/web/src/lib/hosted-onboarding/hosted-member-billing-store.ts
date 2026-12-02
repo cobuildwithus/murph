@@ -142,11 +142,6 @@ export interface PreparedHostedMemberStripeCheckoutCompletion {
   stripeSubscriptionLookupKey: string;
 }
 
-export interface HostedMemberStripeBillingLookupState {
-  stripeCustomerLookupKey: string | null;
-  stripeSubscriptionLookupKey: string | null;
-}
-
 export type HostedMemberStripeCheckoutAcceptance =
   | {
       kind: "accepted" | "already_accepted" | "historically_accepted";
@@ -171,13 +166,6 @@ const HOSTED_MEMBER_STRIPE_MUTATION_TRANSACTION_OPTIONS = {
   ...HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
   timeout: HOSTED_MEMBER_STRIPE_MUTATION_TRANSACTION_TIMEOUT_MS,
 } as const;
-
-export class HostedMemberStripeMutationLockBusyError extends Error {
-  constructor() {
-    super("Hosted member Stripe mutation lock is busy.");
-    this.name = "HostedMemberStripeMutationLockBusyError";
-  }
-}
 
 export function assertHostedStripeEffectClaimAbsent(
   claimId: string | null | undefined,
@@ -290,54 +278,6 @@ export async function withHostedMemberStripeMutationLock<TResult>(input: {
   }, HOSTED_MEMBER_STRIPE_MUTATION_TRANSACTION_OPTIONS);
 }
 
-export async function withHostedMemberStripeMutationLockForOps<TResult>(input: {
-  acquisitionTimeoutMs: number;
-  memberId: string;
-  prisma: PrismaClient;
-  run: (tx: Prisma.TransactionClient) => Promise<TResult>;
-  transactionTimeoutMs: number;
-}): Promise<TResult> {
-  return input.prisma.$transaction(async (tx) => {
-    try {
-      await lockHostedMemberRow(tx, input.memberId, {
-        timeoutMs: input.acquisitionTimeoutMs,
-      });
-    } catch (error) {
-      if (isHostedMemberStripeMutationLockTimeout(error)) {
-        throw new HostedMemberStripeMutationLockBusyError();
-      }
-      throw error;
-    }
-
-    await tx.$queryRaw`select set_config('lock_timeout', '0', true)`;
-    return input.run(tx);
-  }, {
-    ...HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
-    timeout: input.transactionTimeoutMs,
-  });
-}
-
-function isHostedMemberStripeMutationLockTimeout(error: unknown): boolean {
-  if (
-    !(error instanceof Prisma.PrismaClientKnownRequestError) ||
-    error.code !== "P2010"
-  ) {
-    return false;
-  }
-
-  const driverAdapterError = error.meta?.driverAdapterError;
-  if (!isUnknownRecord(driverAdapterError)) {
-    return false;
-  }
-  const cause = driverAdapterError.cause;
-  return isUnknownRecord(cause) &&
-    (cause.originalCode === "55P03" || cause.code === "55P03");
-}
-
-function isUnknownRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 export async function lookupHostedMemberStripeBillingRefByStripeCustomerId(input: {
   prisma: HostedOnboardingReadClient;
   stripeCustomerId: string;
@@ -440,19 +380,6 @@ export async function readHostedMemberStripeBillingRef(input: {
   });
 
   return billingRef ? await projectHostedMemberStripeBillingRefSnapshot(billingRef, input.prisma) : null;
-}
-
-export async function readHostedMemberStripeBillingLookupState(input: {
-  memberId: string;
-  prisma: HostedOnboardingReadClient;
-}): Promise<HostedMemberStripeBillingLookupState | null> {
-  return input.prisma.hostedMemberBillingRef.findUnique({
-    select: {
-      stripeCustomerLookupKey: true,
-      stripeSubscriptionLookupKey: true,
-    },
-    where: { memberId: input.memberId },
-  });
 }
 
 export async function listHostedMemberStripeBillingLookupMemberIds(input: {
@@ -1199,14 +1126,6 @@ export async function readHostedMemberBillingEligibilityState(input: {
   };
 }
 
-export async function readHostedMemberStripeCustomerId(input: {
-  memberId: string;
-  prisma: HostedOnboardingReadClient;
-}): Promise<string | null> {
-  const billingRef = await readHostedMemberStripeBillingRef(input);
-  return billingRef?.stripeCustomerId ?? null;
-}
-
 export async function writeHostedMemberStripeBillingRefTx(
   input: HostedMemberStripeBillingRefWriteInput,
 ): Promise<HostedMemberStripeBillingRefSnapshot> {
@@ -1317,20 +1236,6 @@ export async function bindHostedMemberStripeCustomerIdIfMissingTx(input: {
   }
 
   return projectHostedMemberStripeBillingRefSnapshot(billingRef, input.tx);
-}
-
-export async function bindHostedMemberStripeCustomerIdIfMissing(input: {
-  memberId: string;
-  prisma?: PrismaClient;
-  stripeCustomerId: string;
-}): Promise<HostedMemberStripeBillingRefSnapshot | null> {
-  const prisma = input.prisma ?? getPrisma();
-
-  return prisma.$transaction((tx) => bindHostedMemberStripeCustomerIdIfMissingTx({
-    memberId: input.memberId,
-    stripeCustomerId: input.stripeCustomerId,
-    tx,
-  }), HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
 }
 
 export async function projectHostedMemberStripeBillingRefSnapshot(

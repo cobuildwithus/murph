@@ -1787,7 +1787,10 @@ describe("hosted runtime control contracts", () => {
       event: {
         assistantInputIds: ["input_1"],
         at: "2026-04-26T00:00:01.000Z",
-        phaseBreakdown: providerBreakdown,
+        phaseBreakdown: {
+          ...providerBreakdown,
+          assistant: { ...providerBreakdown.assistant, progressUpdateAcceptedAtEpochMs: 42 },
+        },
         providerRequestOrdinal: 0,
         source: "linq",
         type: "provider_started",

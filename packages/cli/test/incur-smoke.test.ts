@@ -10,15 +10,7 @@ import { Validator, type Schema } from '@cfworker/json-schema'
 import { initializeVault } from '@murphai/core'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import { localParallelCliTest as test } from './local-parallel-test.js'
-import {
-  captureCommandDescriptions,
-} from '../src/commands/capture.ts'
-import {
-  collectVaultCliDescriptorRootCommandNames,
-  collectVaultCliDirectServiceBindings,
-  vaultCliCommandDescriptors,
-} from '../src/vault-cli-command-manifest.js'
-import { createUnwiredCliVaultServices } from '../src/device-services.js'
+import { collectVaultCliDescriptorRootCommandNames } from '../src/vault-cli-command-manifest.js'
 import { incurErrorBridge } from '../src/incur-error-bridge.js'
 import { createIntegratedInboxServices } from '@murphai/inbox-services'
 import { createUnwiredVaultServices } from '@murphai/vault-usecases'
@@ -2114,85 +2106,6 @@ test('descriptor manifest stays aligned with the live root command topology', as
   assert.deepEqual(actualRootCommands, collectVaultCliDescriptorRootCommandNames())
 })
 
-test('generic health descriptor manifest uses import-json for hard-cut registry imports', () => {
-  for (const commandName of ['goal', 'condition', 'allergy', 'family', 'genetics'] as const) {
-    const descriptor = vaultCliCommandDescriptors.find(
-      (candidate) => candidate.id === `health:${commandName}`,
-    )
-
-    if (!descriptor || !('leafCommands' in descriptor) || !descriptor.leafCommands) {
-      throw new Error(`The ${commandName} health descriptor is missing leaf commands.`)
-    }
-
-    const leafPaths = descriptor.leafCommands.map((leafCommand) => leafCommand.path.join(' '))
-    assert.equal(leafPaths.includes(`${commandName} import-json`), true)
-    assert.equal(leafPaths.includes(`${commandName} upsert`), false)
-  }
-})
-
-test('clinical import descriptors expose scaffolds and payload schemas', () => {
-  const expectedLeafPaths = new Map([
-    ['assertion', ['assertion scaffold', 'assertion save', 'assertion import-json', 'assertion payload-schema']],
-    ['vitals', ['vitals scaffold', 'vitals save', 'vitals import-json', 'vitals payload-schema']],
-    [
-      'diagnostic-test',
-      [
-        'diagnostic-test scaffold',
-        'diagnostic-test save',
-        'diagnostic-test import-json',
-        'diagnostic-test payload-schema',
-        'diagnostic-test show',
-        'diagnostic-test list',
-      ],
-    ],
-    [
-      'clinical-note',
-      ['clinical-note scaffold', 'clinical-note import-json', 'clinical-note payload-schema'],
-    ],
-    [
-      'social-history',
-      ['social-history scaffold', 'social-history import-json', 'social-history payload-schema'],
-    ],
-  ] as const)
-
-  for (const [descriptorId, expectedPaths] of expectedLeafPaths) {
-    const descriptor = vaultCliCommandDescriptors.find(
-      (candidate) => candidate.id === descriptorId,
-    )
-
-    if (!descriptor || !('leafCommands' in descriptor) || !descriptor.leafCommands) {
-      throw new Error(`The ${descriptorId} descriptor is missing leaf commands.`)
-    }
-
-    const leafPaths = descriptor.leafCommands.map((leafCommand) => leafCommand.path.join(' '))
-    for (const expectedPath of expectedPaths) {
-      assert.equal(
-        leafPaths.includes(expectedPath),
-        true,
-        `expected ${descriptorId} manifest to include ${expectedPath}`,
-      )
-    }
-  }
-})
-
-test('experiment descriptor describes a private start without a public catalog', () => {
-  const descriptor = vaultCliCommandDescriptors.find(
-    (candidate) => candidate.id === 'experiment',
-  )
-
-  if (!descriptor || !('leafCommands' in descriptor) || !descriptor.leafCommands) {
-    throw new Error('The experiment descriptor is missing leaf commands.')
-  }
-
-  const startCommand = descriptor.leafCommands.find(
-    (leafCommand) => leafCommand.path.join(' ') === 'experiment start',
-  )
-
-  assert.notEqual(startCommand, undefined, 'expected experiment start descriptor')
-  assert.match(startCommand?.description ?? '', /private typed experiment run/u)
-  assert.doesNotMatch(startCommand?.description ?? '', /Health Commons|protocol/u)
-})
-
 test('retired age commands follow the existing unsupported-command behavior', async () => {
   const cli = createVaultCli()
   for (const leaf of [
@@ -2214,114 +2127,6 @@ test('retired age commands follow the existing unsupported-command behavior', as
     assert.equal(result.envelope.ok, false, args.join(' '))
     assert.match(result.envelope.error?.code ?? '', /^COMMAND_NOT_FOUND$/iu, args.join(' '))
   }
-})
-
-test('workout descriptor does not expose the removed workout measurement alias', () => {
-  const workoutDescriptor = vaultCliCommandDescriptors.find(
-    (descriptor) => descriptor.id === 'workout',
-  )
-
-  if (
-    !workoutDescriptor
-    || !('leafCommands' in workoutDescriptor)
-    || !workoutDescriptor.leafCommands
-  ) {
-    throw new Error('The workout command descriptor is missing its leaf commands.')
-  }
-
-  assert.equal(
-    workoutDescriptor.leafCommands.some(
-      (leafCommand) => leafCommand.path.join(' ').startsWith('workout measurement '),
-    ),
-    false,
-  )
-})
-
-test('capture descriptor exposes the add, show, list, and manifest leaves', () => {
-  const captureDescriptor = vaultCliCommandDescriptors.find(
-    (descriptor) => descriptor.id === 'capture',
-  )
-
-  if (
-    !captureDescriptor
-    || !('leafCommands' in captureDescriptor)
-    || !captureDescriptor.leafCommands
-  ) {
-    throw new Error('The capture command descriptor is missing its leaf commands.')
-  }
-
-  const descriptionsByPath = new Map(
-    captureDescriptor.leafCommands.map((leafCommand) => [
-      leafCommand.path.join(' '),
-      {
-        description: leafCommand.description,
-        hint: 'hint' in leafCommand ? leafCommand.hint : undefined,
-      },
-    ]),
-  )
-
-  assert.deepEqual([...descriptionsByPath.keys()], [
-    'capture add',
-    'capture import-json',
-    'capture payload-schema',
-    'capture show',
-    'capture list',
-    'capture manifest',
-  ])
-  assert.equal(descriptionsByPath.get('capture add')?.description, captureCommandDescriptions.add)
-  assert.equal(descriptionsByPath.get('capture add')?.hint, captureCommandDescriptions.addHint)
-  assert.equal(
-    descriptionsByPath.get('capture import-json')?.description,
-    captureCommandDescriptions.importJson,
-  )
-  assert.equal(
-    descriptionsByPath.get('capture payload-schema')?.description,
-    captureCommandDescriptions.payloadSchema,
-  )
-  assert.equal(descriptionsByPath.get('capture show')?.description, captureCommandDescriptions.show)
-  assert.equal(descriptionsByPath.get('capture list')?.description, captureCommandDescriptions.list)
-  assert.equal(
-    descriptionsByPath.get('capture manifest')?.description,
-    captureCommandDescriptions.manifest,
-  )
-})
-
-test('descriptor direct service bindings resolve against the declared service surfaces', () => {
-  const descriptorBindings = collectVaultCliDirectServiceBindings()
-  const vaultServices = createUnwiredCliVaultServices(createUnwiredVaultServices())
-
-  for (const descriptor of vaultCliCommandDescriptors) {
-    if (descriptor.bindingMode !== 'direct') {
-      continue
-    }
-
-    const directVaultServiceBindings =
-      'directVaultServiceBindings' in descriptor
-        ? descriptor.directVaultServiceBindings
-        : undefined
-    const hasVaultBindings = Object.keys(directVaultServiceBindings ?? {}).length > 0
-
-    assert.equal(
-      hasVaultBindings,
-      true,
-      `expected direct descriptor ${descriptor.id} to declare at least one service binding`,
-    )
-  }
-
-  for (const [groupName, methodNames] of Object.entries(descriptorBindings.vault) as Array<
-    [keyof typeof descriptorBindings.vault, readonly string[]]
-  >) {
-    const serviceGroup = vaultServices[groupName]
-
-    for (const methodName of methodNames) {
-      assert.equal(
-        typeof serviceGroup[methodName as keyof typeof serviceGroup],
-        'function',
-        `expected vault service binding ${String(groupName)}.${methodName} to exist`,
-      )
-    }
-  }
-
 })
 
 test('root and group schema json requests return command indexes', async () => {
@@ -3721,9 +3526,39 @@ test('compact llms json manifest remains available', async () => {
     await runSourceCliRaw(['--llms', '--format', 'json']),
   ) as {
     version: string
-    commands: Array<{ hint?: string; name: string }>
+    commands: Array<{ description?: string; hint?: string; name: string }>
   }
 
+  const byName = new Map(manifest.commands.map((command) => [command.name, command]))
+  for (const root of ['goal', 'condition', 'allergy', 'family', 'genetics']) {
+    assert.ok(byName.has(`${root} import-json`))
+    assert.equal(byName.has(`${root} upsert`), false)
+  }
+  for (const root of ['assertion', 'vitals', 'diagnostic-test', 'clinical-note', 'social-history']) {
+    for (const leaf of ['scaffold', 'import-json', 'payload-schema']) {
+      assert.ok(byName.has(`${root} ${leaf}`))
+    }
+  }
+  for (const root of ['assertion', 'vitals', 'diagnostic-test']) {
+    assert.ok(byName.has(`${root} save`))
+  }
+  assert.ok(byName.has('diagnostic-test show'))
+  assert.ok(byName.has('diagnostic-test list'))
+  for (const path of [
+    'encounter scaffold', 'encounter import-json', 'measurement import-json',
+    'scheduled-log import-json', 'workout import-json', 'workout payload-schema',
+    'workout format import-json',
+  ]) {
+    assert.ok(byName.has(path), path)
+  }
+  assert.equal(manifest.commands.some(({ name }) => name.startsWith('workout measurement ')), false)
+  for (const leaf of ['add', 'import-json', 'payload-schema', 'list', 'show', 'manifest']) {
+    assert.ok(byName.has(`capture ${leaf}`))
+  }
+  assert.match(byName.get('experiment start')?.description ?? '', /private typed experiment run/u)
+  assert.match(byName.get('capture import-json')?.hint ?? '', /capture payload-schema --format json/u)
+  assert.match(byName.get('condition import-json')?.hint ?? '', /condition payload-schema --format json/u)
+  assert.doesNotMatch(byName.get('goal import-json')?.hint ?? '', /payload-schema/u)
   assert.equal(manifest.version, 'incur.v1')
   assert.equal(manifest.commands.some((command) => /^age(?: |$)/u.test(command.name)), false)
   assert.equal(manifest.commands.some((command) => command.name === 'init'), true)

@@ -2853,14 +2853,6 @@ function createProviderUpstreamUrl(sourceUrl: URL, match: ProviderPathMatch): UR
   return upstreamUrl;
 }
 
-function createProviderCanonicalUpstreamUrl(match: ProviderPathMatch): URL {
-  const upstreamUrl = new URL(match.upstreamBaseUrl.toString());
-  upstreamUrl.pathname = `${normalizedProviderBasePath(match.upstreamBaseUrl)}${match.pathnameSuffix}`;
-  upstreamUrl.search = "";
-  upstreamUrl.hash = "";
-  return upstreamUrl;
-}
-
 function normalizedProviderBasePath(base: URL): string {
   return base.pathname.replace(/\/+$/u, "");
 }

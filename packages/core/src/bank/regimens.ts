@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   extractHealthEntityRegistryLinks,
   SUPPLEMENT_INGREDIENTS_MAX_ITEMS,
@@ -201,102 +202,7 @@ function buildBody(record: RegimenEntity): string {
   );
 }
 
-function normalizeRegimenLinkType(value: string): RegimenLinkType | null {
-  switch (value) {
-    case "supports_goal":
-    case "addresses_condition":
-    case "related_regimen":
-      return value;
-    default:
-      return null;
-  }
-}
-
-function compareRegimenLinks(left: RegimenLink, right: RegimenLink): number {
-  const order: Record<RegimenLinkType, number> = {
-    supports_goal: 0,
-    addresses_condition: 1,
-    related_regimen: 2,
-  };
-
-  return order[left.type] - order[right.type] || left.targetId.localeCompare(right.targetId);
-}
-
-function buildRegimenLinksFromFields(input: {
-  relatedGoalIds?: string[];
-  relatedConditionIds?: string[];
-  relatedRegimenIds?: string[];
-}): RegimenLink[] {
-  return [
-    ...(input.relatedGoalIds ?? []).map((targetId) => ({
-      type: "supports_goal",
-      targetId,
-    }) satisfies RegimenLink),
-    ...(input.relatedConditionIds ?? []).map((targetId) => ({
-      type: "addresses_condition",
-      targetId,
-    }) satisfies RegimenLink),
-    ...(input.relatedRegimenIds ?? []).map((targetId) => ({
-      type: "related_regimen",
-      targetId,
-    }) satisfies RegimenLink),
-  ];
-}
-
-function normalizeRegimenLink(link: RegimenLink): RegimenLink {
-  switch (link.type) {
-    case "supports_goal": {
-      const targetId = normalizeRecordIdList([link.targetId], "links.targetId", "goal")?.[0];
-      if (!targetId) {
-        throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
-      }
-      return {
-        type: link.type,
-        targetId,
-      };
-    }
-    case "addresses_condition": {
-      const targetId = normalizeRecordIdList([link.targetId], "links.targetId", "cond")?.[0];
-      if (!targetId) {
-        throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
-      }
-      return {
-        type: link.type,
-        targetId,
-      };
-    }
-    case "related_regimen": {
-      const targetId = normalizeRecordIdList([link.targetId], "links.targetId", "reg")?.[0];
-      if (!targetId) {
-        throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
-      }
-      return {
-        type: link.type,
-        targetId,
-      };
-    }
-    default:
-      throw new VaultError("VAULT_INVALID_INPUT", "links.type is invalid.");
-  }
-}
-
-function normalizeRegimenLinks(rawLinks: readonly RegimenLink[]): RegimenLink[] {
-  const sortedLinks = rawLinks.map(normalizeRegimenLink).sort(compareRegimenLinks);
-  const links: RegimenLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
+const regimenLinks = createRegistryLinks(["supports_goal", "addresses_condition", "related_regimen"]);
 
 function parseRegimenLinks(attributes: FrontmatterObject): RegimenLink[] {
   const regimenSelfId =
@@ -304,7 +210,7 @@ function parseRegimenLinks(attributes: FrontmatterObject): RegimenLink[] {
       ? attributes.regimenId.trim()
       : null;
 
-  return normalizeRegimenLinks(
+  return regimenLinks.read(
     extractHealthEntityRegistryLinks("regimen", attributes)
       .filter((link) =>
         !(
@@ -314,33 +220,26 @@ function parseRegimenLinks(attributes: FrontmatterObject): RegimenLink[] {
           link.sourceKeys.length === 1 &&
           link.sourceKeys[0] === "regimenId"
         )
-      )
-      .flatMap((link) => {
-      const type = normalizeRegimenLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies RegimenLink] : [];
-      }),
+      ),
   );
 }
 
-function regimenRelationsFromLinks(
-  links: readonly RegimenLink[],
-): Pick<RegimenEntity, "relatedGoalIds" | "relatedConditionIds" | "relatedRegimenIds" | "links"> {
-  const relatedGoalIds = links
-    .filter((link) => link.type === "supports_goal")
-    .map((link) => link.targetId);
-  const relatedConditionIds = links
-    .filter((link) => link.type === "addresses_condition")
-    .map((link) => link.targetId);
-  const relatedRegimenIds = links
-    .filter((link) => link.type === "related_regimen")
-    .map((link) => link.targetId);
+const regimenTargetPrefixes: Record<RegimenLinkType, string> = {
+  supports_goal: "goal",
+  addresses_condition: "cond",
+  related_regimen: "reg",
+};
 
-  return {
-    relatedGoalIds: relatedGoalIds.length > 0 ? relatedGoalIds : undefined,
-    relatedConditionIds: relatedConditionIds.length > 0 ? relatedConditionIds : undefined,
-    relatedRegimenIds: relatedRegimenIds.length > 0 ? relatedRegimenIds : undefined,
-    links: [...links],
-  };
+function normalizeRegimenLink(link: RegimenLink): RegimenLink {
+  if (!Object.hasOwn(regimenTargetPrefixes, link.type)) {
+    throw new VaultError("VAULT_INVALID_INPUT", "links.type is invalid.");
+  }
+  const prefix = regimenTargetPrefixes[link.type];
+  const targetId = normalizeRecordIdList([link.targetId], "links.targetId", prefix)?.[0];
+  if (!targetId) {
+    throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
+  }
+  return { type: link.type, targetId };
 }
 
 function canonicalizeRegimenRelations(input: {
@@ -349,17 +248,18 @@ function canonicalizeRegimenRelations(input: {
   relatedConditionIds?: string[];
   relatedRegimenIds?: string[];
 }): Pick<RegimenEntity, "relatedGoalIds" | "relatedConditionIds" | "relatedRegimenIds" | "links"> {
-  const links = normalizeRegimenLinks(
-    input.links !== undefined
-      ? [...input.links]
-      : buildRegimenLinksFromFields({
-          relatedGoalIds: input.relatedGoalIds,
-          relatedConditionIds: input.relatedConditionIds,
-          relatedRegimenIds: input.relatedRegimenIds,
-        }),
-  );
-
-  return regimenRelationsFromLinks(links);
+  const source = input.links === undefined ? [
+    ...linksFromIds("supports_goal", input.relatedGoalIds),
+    ...linksFromIds("addresses_condition", input.relatedConditionIds),
+    ...linksFromIds("related_regimen", input.relatedRegimenIds),
+  ] : input.links;
+  const links = regimenLinks.sortedUnique(source.map(normalizeRegimenLink));
+  return {
+    relatedGoalIds: linkTargetIds(links, "supports_goal"),
+    relatedConditionIds: linkTargetIds(links, "addresses_condition"),
+    relatedRegimenIds: linkTargetIds(links, "related_regimen"),
+    links,
+  };
 }
 
 function requireRegimenGroupFromRelativePath(relativePath: string): string {

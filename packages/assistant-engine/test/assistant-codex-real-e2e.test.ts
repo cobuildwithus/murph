@@ -143,10 +143,8 @@ import {
 import {
   buildJournalView,
   getQueryProjectionStatus,
-  knowledgeAbsentPageResultSchema,
   readCurrentBloodType,
   readVaultRawTolerant,
-  type CanonicalEntity,
 } from '@murphai/query'
 import { importDeviceProviderSnapshot } from '@murphai/importers'
 import { showAssistantPersonality } from '@murphai/vault-usecases/preferences'
@@ -211,13 +209,11 @@ import {
   MURPH_COMPUTER_OS_CONTROL_TOOL,
   MURPH_COMPUTER_PAUSE_FOR_USER_TOOL,
   MURPH_DEVICE_TOOL,
-  MURPH_FAMILY_PLAN_TOOL,
   MURPH_FINISH_WITHOUT_REPLY_TOOL,
   MURPH_GENERATE_IMAGE_TOOL,
   MURPH_REACT_TO_MESSAGE_TOOL,
   MURPH_GROUP_CHAT_TOOL,
   MURPH_GROUP_DATA_TOOL,
-  MURPH_GROUP_EMAIL_TOOL,
   MURPH_GROUP_MEMBERSHIP_TOOL,
   MURPH_GROUP_SHARED_READ_TOOL,
   MURPH_GROUP_USAGE_TOOL,
@@ -305,7 +301,6 @@ import type {
   AssistantUsageRecorder,
 } from '../src/assistant/execution-context.ts'
 import {
-  buildMurphManagedJournalCalendarWindowInstructions,
   resolveMurphManagedAutomationSeed,
   MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION,
   MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
@@ -41435,18 +41430,6 @@ async function materializeNutritionCardVaultCli(input: {
 
 // Fake CLIs mirror the shipped contract: only `--if-exists` turns a missing page
 // into a successful absent result; a strict read still fails.
-function fakeMissingKnowledgePageShow(slug: string): string[] {
-  const absent = knowledgeAbsentPageResultSchema.parse({
-    degradation: null, page: null, slug, vault: 'synthetic-vault',
-  })
-  return [
-    '    case "$*" in',
-    `      *"--if-exists"*) printf '%s\\n' ${quoteNutritionShellLiteral(JSON.stringify(absent))} ;;`,
-    "      *) printf '%s\\n' 'knowledge page not found' >&2; exit 1 ;;",
-    '    esac',
-  ]
-}
-
 function quoteNutritionShellLiteral(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`
 }
@@ -42460,18 +42443,6 @@ function createRealCodexFeedbackRecorder(): AssistantTurnProductFeedbackRecorder
   return {
     async recordProductFeedback() {
       return { recorded: true }
-    },
-    discardProductFeedback() {},
-    readProductFeedback() {
-      return null
-    },
-  }
-}
-
-function createFailingRealCodexFeedbackRecorder(): AssistantTurnProductFeedbackRecorder {
-  return {
-    async recordProductFeedback() {
-      throw new Error('support callback timed out')
     },
     discardProductFeedback() {},
     readProductFeedback() {

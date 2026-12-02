@@ -20,7 +20,6 @@ const mocks = vi.hoisted(() => ({
   readHostedMemberBillingSnapshot: vi.fn(),
   readHostedMemberCoreState: vi.fn(),
   readHostedMemberFamilyBillingClaim: vi.fn(),
-  readHostedMemberStripeBillingLookupState: vi.fn(),
   reconcileHostedAiUsageGateForBillingModeChangeTx: vi.fn(),
   requireHostedStripeApi: vi.fn(),
   stripeRefundsList: vi.fn(),
@@ -30,7 +29,6 @@ const mocks = vi.hoisted(() => ({
   lockHostedMemberRow: vi.fn(),
   upsertPreparedHostedMemberStripeCheckoutEmailIfFreshUnderLockTx: vi.fn(),
   upsertHostedMemberStripeCheckoutEmailIfFreshTx: vi.fn(),
-  writeHostedMemberStripeBillingRefIfFreshTx: vi.fn(),
   writeHostedMemberStripeBillingTx: vi.fn(),
 }));
 
@@ -86,8 +84,6 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-billing-store", async () => {
       mocks.acceptHostedMemberStripeCheckoutCompletionTx,
     clearHostedMemberStripeCheckoutAttemptForSessionTx:
       mocks.clearHostedMemberStripeCheckoutAttemptForSessionTx,
-    readHostedMemberStripeBillingLookupState:
-      mocks.readHostedMemberStripeBillingLookupState,
   };
 });
 
@@ -114,8 +110,6 @@ vi.mock("@/src/lib/hosted-onboarding/stripe-billing-policy", async () => {
     ...actual,
     prepareHostedMemberStripeBillingWrite: mocks.prepareHostedMemberStripeBillingWrite,
     suspendHostedMemberForBillingReversalTx: mocks.suspendHostedMemberForBillingReversalTx,
-    writeHostedMemberStripeBillingRefIfFreshTx:
-      mocks.writeHostedMemberStripeBillingRefIfFreshTx,
     writeHostedMemberStripeBillingTx: mocks.writeHostedMemberStripeBillingTx,
   };
 });
@@ -181,10 +175,6 @@ import {
   applyStripeSubscriptionUpdated,
   prepareHostedStripeReversalProviderState,
 } from "@/src/lib/hosted-onboarding/stripe-billing-events";
-import {
-  createHostedStripeCustomerLookupKey,
-  createHostedStripeSubscriptionLookupKey,
-} from "@/src/lib/hosted-onboarding/contact-privacy";
 
 describe("hosted onboarding stripe billing events", () => {
   beforeEach(() => {
@@ -202,7 +192,7 @@ describe("hosted onboarding stripe billing events", () => {
     mocks.readHostedMemberBillingSnapshot.mockResolvedValue(member);
     mocks.readHostedMemberCoreState.mockResolvedValue(member.core);
     mocks.readHostedMemberFamilyBillingClaim.mockResolvedValue(null);
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValue(null);
+
     mocks.ensureHostedStarterUsageGrantTx.mockResolvedValue({
       balanceUsdMicros: 4_500_000n,
       effectiveAt: new Date("2026-04-12T00:00:00.000Z"),
@@ -242,7 +232,6 @@ describe("hosted onboarding stripe billing events", () => {
       },
       verifiedEmail: null,
     });
-    mocks.writeHostedMemberStripeBillingRefIfFreshTx.mockResolvedValue(member);
     mocks.activateHostedMemberForPositiveSourceTx.mockResolvedValue({
       activated: true,
       hostedExecutionEventId: "wake_123",
@@ -525,12 +514,7 @@ describe("hosted onboarding stripe billing events", () => {
   });
 
   it("preserves an accepted direct Checkout owner across a later Family claim", async () => {
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValueOnce({
-      stripeCustomerLookupKey:
-        createHostedStripeCustomerLookupKey("cus_123"),
-      stripeSubscriptionLookupKey:
-        createHostedStripeSubscriptionLookupKey("sub_123"),
-    });
+
     await expect(
       applyStripeCheckoutCompleted({
         created: 1_714_700_800,
@@ -584,7 +568,7 @@ describe("hosted onboarding stripe billing events", () => {
     });
 
     expect(mocks.findMemberForStripeCheckoutSession).not.toHaveBeenCalled();
-    expect(mocks.writeHostedMemberStripeBillingRefIfFreshTx).not.toHaveBeenCalled();
+    expect(mocks.acceptHostedMemberStripeCheckoutCompletionTx).not.toHaveBeenCalled();
     expect(mocks.activateHostedMemberForPositiveSourceTx).not.toHaveBeenCalled();
   });
 
@@ -822,12 +806,7 @@ describe("hosted onboarding stripe billing events", () => {
   });
 
   it("preserves current direct invoice authority across a later Family claim", async () => {
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValueOnce({
-      stripeCustomerLookupKey:
-        createHostedStripeCustomerLookupKey("cus_123"),
-      stripeSubscriptionLookupKey:
-        createHostedStripeSubscriptionLookupKey("sub_123"),
-    });
+
     await expect(applyStripeInvoicePaid(
       makeStripeInvoice({
         id: "in_current_123",

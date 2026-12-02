@@ -400,6 +400,7 @@ export async function inspectHostedStripeBillingRepository(
   const [
     workflow,
     registry,
+    billingConfig,
     matrix,
     browserDriver,
     sandbox,
@@ -409,6 +410,7 @@ export async function inspectHostedStripeBillingRepository(
   ] = await Promise.all([
     read(".github/workflows/hosted-stripe-billing.yml"),
     read("packages/hosted-local-harness/src/e2e.ts"),
+    read("packages/hosted-local-harness/src/stripe-billing-live-config.ts"),
     read("apps/cloudflare/test/hosted-local-stripe-billing-browser-e2e.test.ts"),
     read("apps/web/test/support/hosted-billing-browser-driver.ts"),
     read("apps/web/test/support/hosted-stripe-billing-live.ts"),
@@ -423,7 +425,10 @@ export async function inspectHostedStripeBillingRepository(
     matrix,
     sandbox,
   }));
-  if (!registry.includes('"stripe-billing-browser-matrix"')) {
+  if (
+    !/\bname:\s*HOSTED_STRIPE_BILLING_LIVE_SCENARIO\b/u.test(registry)
+    || !/\bHOSTED_STRIPE_BILLING_LIVE_SCENARIO\s*=\s*"stripe-billing-browser-matrix"/u.test(billingConfig)
+  ) {
     issues.push({
       code: "scenario-not-registered",
       message: "Hosted-local scenario registry does not include the live billing matrix.",

@@ -355,16 +355,6 @@ export async function consumeHostedLinqThreadRoutePendingContextTx(input: {
     : emptyHostedLinqThreadRoutePendingContext();
 }
 
-export async function appendHostedLinqThreadRouteReactionContextTx(input: {
-  accountLookupKey: string;
-  containerMemberId: string;
-  prisma: Prisma.TransactionClient;
-  text: string;
-  threadId: string;
-}): Promise<"appended" | "route_unavailable"> {
-  return appendHostedLinqThreadRouteGroupEventContextTx(input);
-}
-
 export async function appendHostedLinqThreadRouteParticipantContextTx(input: {
   containerMemberId: string;
   excludedAccountLookupKeys: readonly string[];
@@ -372,35 +362,16 @@ export async function appendHostedLinqThreadRouteParticipantContextTx(input: {
   text: string;
   threadId: string;
 }): Promise<"appended" | "route_unavailable"> {
-  return appendHostedLinqThreadRouteGroupEventContextTx(input);
-}
-
-async function appendHostedLinqThreadRouteGroupEventContextTx(input: {
-  accountLookupKey?: string;
-  containerMemberId: string;
-  excludedAccountLookupKeys?: readonly string[];
-  prisma: Prisma.TransactionClient;
-  text: string;
-  threadId: string;
-}): Promise<"appended" | "route_unavailable"> {
   const route = await lockAndReadHostedLinqThreadRoutePendingContextRowTx(input);
   if (
     !route
-    || (
-      input.accountLookupKey !== undefined
-      && !doesHostedLinqRouteMatchAccount({
-        accountLookupKey: input.accountLookupKey,
-        route,
-        threadId: input.threadId,
-      })
-    )
-    || input.excludedAccountLookupKeys?.some((accountLookupKey) =>
+    || input.excludedAccountLookupKeys.some((accountLookupKey) =>
       doesHostedLinqRouteMatchAccount({
         accountLookupKey,
         route,
         threadId: input.threadId,
       })
-    ) === true
+    )
     || !(await readActiveHostedMemberAccess({
       memberId: route.containerMemberId,
       prisma: input.prisma,
@@ -604,23 +575,6 @@ function parseHostedLinqGroupReactionContextItems(value: unknown): string[] {
   }
   return parsed.map((item: unknown) =>
     requireHostedLinqGroupReactionContextText(item));
-}
-
-export async function hasHostedMemberEstablishedLinqThreadRoute(input: {
-  memberId: string;
-  prisma: HostedOnboardingReadClient;
-}): Promise<boolean> {
-  const route = await input.prisma.hostedThreadRoute.findFirst({
-    select: {
-      containerMemberId: true,
-    },
-    where: {
-      channel: "linq",
-      containerMemberId: input.memberId,
-    },
-  });
-
-  return Boolean(route);
 }
 
 export async function assertHostedThreadRouteEgressAuthority(input: {

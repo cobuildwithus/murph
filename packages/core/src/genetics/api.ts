@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   CONTRACT_SCHEMA_VERSION,
   FRONTMATTER_DOC_TYPES,
@@ -28,7 +29,6 @@ import type { FrontmatterObject } from "../types.ts";
 import type {
   GeneticVariantEntity,
   GeneticVariantLink,
-  GeneticVariantLinkType,
   GeneticVariantStoredDocument,
   ReadGeneticVariantInput,
   UpsertGeneticVariantInput,
@@ -94,74 +94,22 @@ function buildBody(record: {
   ].join("\n");
 }
 
-function normalizeGeneticLinkType(value: string): GeneticVariantLinkType | null {
-  return value === "source_family_member" ? value : null;
-}
+const geneticLinks = createRegistryLinks(["source_family_member"]);
 
-function compareGeneticLinks(left: GeneticVariantLink, right: GeneticVariantLink): number {
-  return left.targetId.localeCompare(right.targetId);
-}
-
-function buildGeneticLinksFromFields(input: {
-  sourceFamilyMemberIds?: string[];
-}): GeneticVariantLink[] {
-  return (input.sourceFamilyMemberIds ?? []).map((targetId) => ({
-    type: "source_family_member",
-    targetId,
-  }) satisfies GeneticVariantLink);
-}
-
-function normalizeGeneticLinks(rawLinks: readonly GeneticVariantLink[]): GeneticVariantLink[] {
-  const sortedLinks = [...rawLinks].sort(compareGeneticLinks);
-  const links: GeneticVariantLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
-
-function parseGeneticLinks(attributes: FrontmatterObject): GeneticVariantLink[] {
-  return normalizeGeneticLinks(
-    extractHealthEntityRegistryLinks("genetics", attributes).flatMap((link) => {
-      const type = normalizeGeneticLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies GeneticVariantLink] : [];
-    }),
-  );
-}
-
-function geneticRelationsFromLinks(
-  links: readonly GeneticVariantLink[],
-): Pick<GeneticVariantEntity, "sourceFamilyMemberIds" | "links"> {
-  const sourceFamilyMemberIds = links.map((link) => link.targetId);
-
-  return {
-    sourceFamilyMemberIds: sourceFamilyMemberIds.length > 0 ? sourceFamilyMemberIds : undefined,
-    links: [...links],
-  };
+function parseGeneticLinks(attributes: FrontmatterObject) {
+  return geneticLinks.read(extractHealthEntityRegistryLinks("genetics", attributes));
 }
 
 function canonicalizeGeneticRelations(input: {
   links?: readonly GeneticVariantLink[];
   sourceFamilyMemberIds?: string[];
 }): Pick<GeneticVariantEntity, "sourceFamilyMemberIds" | "links"> {
-  const links = normalizeGeneticLinks(
-    input.links !== undefined
-      ? [...input.links]
-      : buildGeneticLinksFromFields({
-          sourceFamilyMemberIds: input.sourceFamilyMemberIds,
-        }),
-  );
-
-  return geneticRelationsFromLinks(links);
+  const source = input.links === undefined ? linksFromIds("source_family_member", input.sourceFamilyMemberIds) : input.links;
+  const links = geneticLinks.sortedUnique(source);
+  return {
+    sourceFamilyMemberIds: linkTargetIds(links),
+    links,
+  };
 }
 
 function recordFromParts(

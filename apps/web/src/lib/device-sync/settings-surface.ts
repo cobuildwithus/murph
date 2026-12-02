@@ -143,27 +143,20 @@ export function buildHostedDeviceSyncSettingsSources(input: {
     bucket.sort((left, right) => compareDescendingIsoTimestamps(left.updatedAt, right.updatedAt));
   }
 
-  const configuredProviders = new Map(
-    input.providers.map((provider) => [provider.provider.trim().toLowerCase(), provider] as const),
-  );
+  const configuredKeys = input.providers.map((provider) => provider.provider.trim().toLowerCase());
+  const configuredProviders = new Set(configuredKeys);
+  const otherKeys = [...connectionsByProvider.keys()].filter((key) => !configuredProviders.has(key));
   const sources: HostedDeviceSyncSettingsSource[] = [];
 
-  for (const provider of input.providers) {
-    const key = provider.provider.trim().toLowerCase();
+  for (const key of [...configuredKeys, ...otherKeys]) {
     const connections = connectionsByProvider.get(key) ?? [];
-
-    if (connections.length === 0) {
-      continue;
-    }
-
     for (const [connectionIndex, connection] of connections.entries()) {
       const upstreamSources = withUpstreamSourceConnectTargets({
         connection,
         targets: connectTargets,
         upstreamSources: upstreamSourcesByConnectionId.get(connection.id) ?? [],
       });
-
-      sources.push(buildConnectedSource({
+      sources.push(buildConnectionSettingsSource({
         connection,
         connectionIndex,
         connectTarget: resolveHostedDeviceSyncConnectTargetForConnection({
@@ -173,32 +166,7 @@ export function buildHostedDeviceSyncSettingsSources(input: {
         }),
         duplicateCount: connections.length,
         now,
-        provider,
-        upstreamSources,
-      }));
-    }
-  }
-
-  for (const [providerKey, connections] of connectionsByProvider.entries()) {
-    if (configuredProviders.has(providerKey)) {
-      continue;
-    }
-
-    for (const [connectionIndex, connection] of connections.entries()) {
-      const upstreamSources = withUpstreamSourceConnectTargets({
-        connection,
-        targets: connectTargets,
-        upstreamSources: upstreamSourcesByConnectionId.get(connection.id) ?? [],
-      });
-
-      sources.push(buildUnavailableSource(connection, {
-        connectionIndex,
-        connectTarget: resolveHostedDeviceSyncConnectTargetForConnection({
-          connection,
-          targets: connectTargets,
-          upstreamSources,
-        }),
-        duplicateCount: connections.length,
+        providerConfigured: configuredProviders.has(key),
         upstreamSources,
       }));
     }
@@ -207,13 +175,13 @@ export function buildHostedDeviceSyncSettingsSources(input: {
   return sources;
 }
 
-function buildConnectedSource(input: {
+function buildConnectionSettingsSource(input: {
   connection: HostedBrowserDeviceSyncConnection;
   connectionIndex: number;
   connectTarget: HostedDeviceSyncSettingsConnectTarget | null;
   duplicateCount: number;
   now: Date;
-  provider: PublicProviderDescriptor;
+  providerConfigured: boolean;
   upstreamSources: HostedDeviceSyncSettingsUpstreamSource[];
 }): HostedDeviceSyncSettingsSource {
   const { connection, now } = input;
@@ -239,22 +207,6 @@ function buildConnectedSource(input: {
     connection.updatedAt,
     connection.connectedAt,
   );
-  const lastSuccessfulSyncAgeMs = ageInMilliseconds(lastSuccessfulSyncAt, now);
-  const hasRecentError = isIsoTimestampNewer(connection.lastSyncErrorAt, connection.lastSyncCompletedAt);
-  const recentErrorReconnectAction = hasRecentError
-    ? buildReconnectAction(input.connectTarget)
-    : null;
-  const connectedAgeMs = ageInMilliseconds(connection.connectedAt, now);
-  const setupPhase = connection.setupPhase ?? null;
-  const reconnectSource = findRecoveryRequiredUpstreamSource(input.upstreamSources);
-  const needsConnectionReset = reconnectSource?.recoveryKind === "connection_reset";
-  const sourceReconnectTarget = reconnectSource
-    ? resolveUpstreamSourceReconnectTarget(reconnectSource)
-    : null;
-  const sourceReconnectAction = reconnectSource && !needsConnectionReset
-    ? buildReconnectAction(sourceReconnectTarget)
-    : null;
-
   const commonSource = {
     connectionId: connection.id,
     connectedAt: connection.connectedAt,
@@ -266,7 +218,7 @@ function buildConnectedSource(input: {
     lastWebhookAt: connection.lastWebhookAt,
     nextReconcileAt: connection.nextReconcileAt,
     provider: connection.provider,
-    providerConfigured: true,
+    providerConfigured: input.providerConfigured,
     providerLabel,
     secondaryAction: {
       kind: "disconnect",
@@ -277,48 +229,74 @@ function buildConnectedSource(input: {
     upstreamSources: input.upstreamSources,
   } satisfies Partial<HostedDeviceSyncSettingsSource>;
 
-  if (connection.status === "disconnected") {
-    const resetIncomplete = isHistoricalResetIncompleteDeviceSyncAccount(connection);
-
+  if (!input.providerConfigured) {
     return {
       ...commonSource,
-      detail: resetIncomplete
-        ? "This source is disconnected, but the last reset did not finish in your wearable provider account."
-        : lastSuccessfulSyncAt
-          ? "This source is disconnected. Your past history stays in place."
-          : "This source is disconnected.",
-      guidance: resetIncomplete
-        ? "Remove the old connection in your wearable provider account, then connect it again here."
-        : "Past history stays in place.",
+      detail: "This source exists on your account, but it is not enabled in this environment right now.",
+      guidance: "If you still need it, this provider has to be enabled in the active environment first.",
+      headline: "Unavailable here",
+      primaryAction: null,
+      state: "unavailable",
+      statusLabel: "Unavailable",
+      tone: "muted",
+      secondaryAction: connection.status === "disconnected" ? null : commonSource.secondaryAction,
+    };
+  }
+
+  if (connection.status === "disconnected") {
+    const disconnected = {
+      ...commonSource,
       headline: "Disconnected",
-      ...(resetIncomplete ? { historicalResetIncomplete: true } : {}),
       nextReconcileAt: null,
       primaryAction: null,
       secondaryAction: null,
-      statusLabel: resetIncomplete ? "Needs attention" : "Disconnected",
-      tone: resetIncomplete ? "attention" : "muted",
-    } satisfies HostedDeviceSyncSettingsSource;
+    };
+    if (isHistoricalResetIncompleteDeviceSyncAccount(connection)) {
+      return {
+        ...disconnected,
+        detail: "This source is disconnected, but the last reset did not finish in your wearable provider account.",
+        guidance: "Remove the old connection in your wearable provider account, then connect it again here.",
+        historicalResetIncomplete: true,
+        statusLabel: "Needs attention",
+        tone: "attention",
+      };
+    }
+    return {
+      ...disconnected,
+      detail: lastSuccessfulSyncAt
+        ? "This source is disconnected. Your past history stays in place."
+        : "This source is disconnected.",
+      guidance: "Past history stays in place.",
+      statusLabel: "Disconnected",
+      tone: "muted",
+    };
   }
 
+  const setupPhase = connection.setupPhase;
   if (setupPhase === "pending_link" || setupPhase === "link_returned" || setupPhase === "failed") {
-    const setupExpired =
-      setupPhase !== "failed" && !isFutureIsoTimestamp(connection.setupExpiresAt, now);
-    const setupNeedsAttention = setupPhase === "failed" || setupExpired;
+    if (setupPhase === "failed" || !isFutureIsoTimestamp(connection.setupExpiresAt, now)) {
+      return {
+        ...commonSource,
+        detail: "The provider connection setup did not finish cleanly.",
+        guidance: "Disconnect this source if you no longer need it.",
+        headline: "Setup needs attention",
+        primaryAction: null,
+        setupIncomplete: true,
+        statusLabel: "Setup incomplete",
+        tone: "attention",
+      };
+    }
 
     return {
       ...commonSource,
-      detail: setupNeedsAttention
-        ? "The provider connection setup did not finish cleanly."
-        : "Waiting for the provider to confirm the source.",
-      guidance: setupNeedsAttention
-        ? "Disconnect this source if you no longer need it."
-        : "Murph can keep listening for provider confirmation in the background.",
-      headline: setupNeedsAttention ? "Setup needs attention" : "Finishing setup",
+      detail: "Waiting for the provider to confirm the source.",
+      guidance: "Murph can keep listening for provider confirmation in the background.",
+      headline: "Finishing setup",
       primaryAction: null,
-      setupIncomplete: setupNeedsAttention,
-      statusLabel: setupNeedsAttention ? "Setup incomplete" : "Setting up",
-      tone: setupNeedsAttention ? "attention" : "muted",
-    } satisfies HostedDeviceSyncSettingsSource;
+      setupIncomplete: false,
+      statusLabel: "Setting up",
+      tone: "muted",
+    };
   }
 
   if (connection.status === "reauthorization_required") {
@@ -352,7 +330,11 @@ function buildConnectedSource(input: {
     } satisfies HostedDeviceSyncSettingsSource;
   }
 
+  const reconnectSource = findRecoveryRequiredUpstreamSource(input.upstreamSources);
   if (reconnectSource) {
+    const needsConnectionReset = reconnectSource.recoveryKind === "connection_reset";
+    const sourceReconnectTarget = resolveUpstreamSourceReconnectTarget(reconnectSource);
+    const sourceReconnectAction = needsConnectionReset ? null : buildReconnectAction(sourceReconnectTarget);
     return {
       ...commonSource,
       connectSourceId: sourceReconnectTarget?.connectSourceId ?? null,
@@ -373,15 +355,19 @@ function buildConnectedSource(input: {
     } satisfies HostedDeviceSyncSettingsSource;
   }
 
+  const hasRecentError = isIsoTimestampNewer(connection.lastSyncErrorAt, connection.lastSyncCompletedAt);
+  const recentErrorReconnectAction = hasRecentError ? buildReconnectAction(input.connectTarget) : null;
+  const recentErrorGuidance = recentErrorReconnectAction
+    ? "Reconnect this source to refresh access, or disconnect it if you no longer need it."
+    : "Disconnect this source if you no longer need it.";
   if (!lastSuccessfulSyncAt) {
+    const connectedAgeMs = ageInMilliseconds(connection.connectedAt, now);
     const stillWithinFirstSyncWindow = connectedAgeMs !== null && connectedAgeMs <= FIRST_SYNC_GRACE_MS;
     const detail = stillWithinFirstSyncWindow
       ? "Waiting for the first full sync."
       : "Murph has not seen a successful sync from this source yet.";
     const guidance = hasRecentError
-      ? recentErrorReconnectAction
-        ? "Reconnect this source to refresh access, or disconnect it if you no longer need it."
-        : "Disconnect this source if you no longer need it."
+      ? recentErrorGuidance
       : stillWithinFirstSyncWindow
         ? "This usually settles on its own after the initial connection."
         : "Give it a little time unless you expect data here already.";
@@ -398,7 +384,8 @@ function buildConnectedSource(input: {
     } satisfies HostedDeviceSyncSettingsSource;
   }
 
-  if (lastSuccessfulSyncAgeMs !== null && lastSuccessfulSyncAgeMs <= RECENT_SYNC_WINDOW_MS) {
+  const lastSuccessfulSyncAgeMs = ageInMilliseconds(lastSuccessfulSyncAt, now) ?? Infinity;
+  if (lastSuccessfulSyncAgeMs <= RECENT_SYNC_WINDOW_MS) {
     return {
       ...commonSource,
       detail: "Murph has a fresh sync from this source.",
@@ -410,7 +397,7 @@ function buildConnectedSource(input: {
     } satisfies HostedDeviceSyncSettingsSource;
   }
 
-  if (lastSuccessfulSyncAgeMs !== null && lastSuccessfulSyncAgeMs <= STALE_SYNC_WINDOW_MS && !hasRecentError) {
+  if (lastSuccessfulSyncAgeMs <= STALE_SYNC_WINDOW_MS && !hasRecentError) {
     return {
       ...commonSource,
       detail: "Murph has a recent sync from this source.",
@@ -426,9 +413,7 @@ function buildConnectedSource(input: {
     ...commonSource,
     detail: "Murph has not seen a fresh sync from this source recently.",
     guidance: hasRecentError
-      ? recentErrorReconnectAction
-        ? "Reconnect this source to refresh access, or disconnect it if you no longer need it."
-        : "Disconnect this source if you no longer need it."
+      ? recentErrorGuidance
       : "This may resolve on its own if the provider sends new data.",
     headline: "Connected, but updates have been quiet lately",
     primaryAction: recentErrorReconnectAction,
@@ -474,68 +459,6 @@ function resolveUpstreamSourceReconnectTarget(
     provider,
     sourceProviderSlug: source.sourceProviderSlug,
   };
-}
-
-function buildUnavailableSource(
-  connection: HostedBrowserDeviceSyncConnection,
-  input: {
-    connectionIndex: number;
-    connectTarget: HostedDeviceSyncSettingsConnectTarget | null;
-    duplicateCount: number;
-    upstreamSources: HostedDeviceSyncSettingsUpstreamSource[];
-  },
-): HostedDeviceSyncSettingsSource {
-  const backendProviderLabel = formatDeviceSyncProviderLabel(connection.provider);
-  const providerLabel = resolveHostedDeviceSyncBrowserProviderLabel({
-    metadata: connection.metadata,
-    provider: connection.provider,
-    upstreamSources: input.upstreamSources,
-  });
-  const displayName = resolveDisplayName({
-    backendProviderLabel,
-    connection,
-    connectionIndex: input.connectionIndex,
-    duplicateCount: input.duplicateCount,
-    providerLabel,
-  });
-  const lastActivityAt = latestIsoTimestamp(
-    connection.lastSyncCompletedAt,
-    connection.lastSyncStartedAt,
-    connection.lastSyncErrorAt,
-    connection.lastWebhookAt,
-    connection.updatedAt,
-    connection.connectedAt,
-  );
-
-  return {
-    connectionId: connection.id,
-    connectedAt: connection.connectedAt,
-    connectSourceId: input.connectTarget?.connectSourceId ?? null,
-    connectTarget: input.connectTarget?.connectTarget ?? null,
-    detail: "This source exists on your account, but it is not enabled in this environment right now.",
-    displayName,
-    guidance: "If you still need it, this provider has to be enabled in the active environment first.",
-    headline: "Unavailable here",
-    lastActivityAt,
-    lastSuccessfulSyncAt: connection.lastSyncCompletedAt,
-    lastWebhookAt: connection.lastWebhookAt,
-    nextReconcileAt: connection.nextReconcileAt,
-    primaryAction: null,
-    provider: connection.provider,
-    providerConfigured: false,
-    providerLabel,
-    secondaryAction: connection.status !== "disconnected"
-      ? {
-          kind: "disconnect",
-          label: "Disconnect",
-        }
-      : null,
-    state: "unavailable",
-    statusLabel: "Unavailable",
-    tone: "muted",
-    updatedAt: connection.updatedAt,
-    upstreamSources: input.upstreamSources,
-  } satisfies HostedDeviceSyncSettingsSource;
 }
 
 function normalizeDisplayName(
@@ -634,17 +557,11 @@ export function resolveHostedDeviceSyncConnectTargetForConnection(input: {
     return reconnectTarget;
   }
 
-  const upstreamTarget = findHostedDeviceSyncConnectTargetForUpstreamSources({
+  return findHostedDeviceSyncConnectTargetForUpstreamSources({
     provider,
     targets: input.targets,
     upstreamSources: input.upstreamSources,
   });
-
-  if (upstreamTarget) {
-    return upstreamTarget;
-  }
-
-  return null;
 }
 
 function findHostedDeviceSyncConnectTargetForUpstreamSources(input: {

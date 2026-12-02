@@ -1055,16 +1055,6 @@ function findAssistantCodexCompletionEvent(
   return null
 }
 
-function readAssistantProviderRecord(
-  value: unknown,
-): Record<string, unknown> | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return null
-  }
-
-  return value as Record<string, unknown>
-}
-
 function readAssistantProviderString(
   ...values: unknown[]
 ): string | null {

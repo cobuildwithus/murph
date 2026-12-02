@@ -1004,35 +1004,6 @@ function toRegistryDocReadEntity(
   };
 }
 
-function toRegistryDocListEntity(
-  config: Pick<RegistryDocFamilyConfig<string>, "kind" | "readEntityIdKeys">,
-  record: object,
-) {
-  const data = toRegistryDocEntityData(record)
-  const entity = readRegistryRecordEntity(record)
-  const document = readRegistryRecordDocument(record)
-
-  if (config.kind === "regimen") {
-    const protocolKind = firstNonEmptyString(entity, ["kind"])
-    if (protocolKind) {
-      data.kind = protocolKind
-    }
-  }
-
-  return toListEntity({
-    id: firstNonEmptyString(entity, config.readEntityIdKeys) ?? "",
-    kind: config.kind,
-    title: firstNonEmptyString(entity, ["title", "summary", "name", "label"]),
-    occurredAt: null,
-    path: firstNonEmptyString(document, ["relativePath", "path"]),
-    markdown: firstRawString(document, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-    }),
-  })
-}
-
 function toAssessmentReadEntity(record: object) {
   const data = toRegistryDocEntityData(record);
 
@@ -1049,24 +1020,6 @@ function toAssessmentReadEntity(record: object) {
       relatedIds: stringArray(Reflect.get(record, "relatedIds")),
     }),
   };
-}
-
-function toAssessmentListEntity(record: object) {
-  const data = toRegistryDocEntityData(record)
-
-  return toListEntity({
-    id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind: "assessment" as const,
-    title: firstNonEmptyString(record, ["title", "summary", "name", "label"]),
-    occurredAt: firstNonEmptyString(record, ["recordedAt", "occurredAt", "importedAt"]),
-    path: firstNonEmptyString(record, ["relativePath", "path"]),
-    markdown: firstRawString(record, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-      relatedIds: stringArray(Reflect.get(record, "relatedIds")),
-    }),
-  })
 }
 
 function toNestedHealthEntityData(record: object) {
@@ -1219,31 +1172,10 @@ function boundedMatchedResultString(
 }
 
 function toTestListEntity(record: object, kind: "blood_test" | "test", text?: string) {
-  const data = toNestedHealthEntityData(record)
-  const matchedResult = toTestMatchedResult(data, text)
-  if (matchedResult) {
-    data.matchedResult = matchedResult
-  }
-
-  return toListEntity({
-    id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind,
-    title: firstNonEmptyString(record, ["title", "summary", "name", "label"]),
-    occurredAt: firstNonEmptyString(record, [
-      "occurredAt",
-      "recordedAt",
-      "capturedAt",
-      "updatedAt",
-      "importedAt",
-    ]),
-    path: firstNonEmptyString(record, ["relativePath", "path"]),
-    markdown: firstRawString(record, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-      relatedIds: stringArray(Reflect.get(record, "relatedIds")),
-    }),
-  })
+  const entity = toTestReadEntity(record, kind);
+  const matchedResult = toTestMatchedResult(entity.data, text);
+  if (matchedResult) entity.data.matchedResult = matchedResult;
+  return toListEntity(entity);
 }
 
 function toImmunizationReadEntity(record: object) {
@@ -1268,30 +1200,6 @@ function toImmunizationReadEntity(record: object) {
       relatedIds: stringArray(Reflect.get(record, "relatedIds")),
     }),
   };
-}
-
-function toImmunizationListEntity(record: object) {
-  const data = toNestedHealthEntityData(record)
-
-  return toListEntity({
-    id: firstNonEmptyString(record, ["id"]) ?? "",
-    kind: "immunization" as const,
-    title: firstNonEmptyString(record, ["title", "vaccineName", "name", "label"]),
-    occurredAt: firstNonEmptyString(record, [
-      "occurredAt",
-      "recordedAt",
-      "capturedAt",
-      "updatedAt",
-      "importedAt",
-    ]),
-    path: firstNonEmptyString(record, ["relativePath", "path"]),
-    markdown: firstRawString(record, ["markdown", "body"]),
-    data,
-    links: buildEntityLinks({
-      data,
-      relatedIds: stringArray(Reflect.get(record, "relatedIds")),
-    }),
-  })
 }
 
 function toPrivateProtocolSummary(
@@ -1419,7 +1327,7 @@ function createRegistryDocQueryServices(
           limit: input.limit ?? 10,
           status: input.status,
         },
-        records.map((record) => toRegistryDocListEntity(config, record)),
+        records.map((record) => toListEntity(toRegistryDocReadEntity(config, record))),
       );
     };
   }
@@ -1632,7 +1540,7 @@ export function createExplicitHealthQueryServices(
           to: input.to,
           limit: input.limit ?? 10,
         },
-        records.map((record) => toAssessmentListEntity(record)),
+        records.map((record) => toListEntity(toAssessmentReadEntity(record))),
       );
     },
     ...createRegistryDocQueryServices(loadRuntime),
@@ -1808,7 +1716,7 @@ export function createExplicitHealthQueryServices(
           to: input.to,
           limit: input.limit ?? 10,
         },
-        records.map((record) => toImmunizationListEntity(record)),
+        records.map((record) => toListEntity(toImmunizationReadEntity(record))),
       );
     },
     async showSupplement(input: CommandContext & { id: string }) {

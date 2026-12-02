@@ -1,10 +1,10 @@
 import { buildHostedExecutionMemberActivatedWake } from "@murphai/hosted-execution";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createHmac } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readPostgresRuntimeIdentityForTest } from "#hosted-web-testing";
 import { startHostedLocalFullStackScenario, type HostedLocalFullStackScenario } from "./helpers/hosted-local-full-stack-scenario.js";
-import { buildHostedLinqInboundEvent, buildLinqHomePhoneNumber, buildLinqRecipientPhoneNumber,
+import {
+  postHostedLocalLinqWebhook, buildHostedLinqInboundEvent, buildLinqHomePhoneNumber, buildLinqRecipientPhoneNumber,
   startHostedLocalLinqStub, type HostedLocalLinqStub } from "./helpers/hosted-local-linq-support.js";
 
 const runId = Date.now();
@@ -155,27 +155,13 @@ describe("Postgres runtime: cold reply and warm typing", () => {
 
 });
 
-async function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
-  const body = JSON.stringify(event);
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = signLinqWebhook(linqWebhookSecret, body, timestamp);
-  return await fetch(`${requireScenario().harness.webBaseUrl}/api/hosted-onboarding/linq/webhook`, {
-    body,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "x-webhook-signature": signature,
-      "x-webhook-timestamp": timestamp,
-    },
-    method: "POST",
+function postSignedLinqWebhook(event: Record<string, unknown>): Promise<Response> {
+  return postHostedLocalLinqWebhook({
+    event,
+    secret: linqWebhookSecret,
+    webBaseUrl: requireScenario().harness.webBaseUrl,
+    retryRoutePreparation: false,
   });
-}
-
-function signLinqWebhook(secret: string, payload: string, timestamp: string): string {
-  const signature = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
-    .digest("hex");
-
-  return `sha256=${signature}`;
 }
 
 function requireScenario(): HostedLocalFullStackScenario {
