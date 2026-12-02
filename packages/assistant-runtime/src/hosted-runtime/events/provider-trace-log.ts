@@ -217,6 +217,7 @@ const HOSTED_ASSISTANT_CODEX_ACTION_DIAGNOSTIC_NUMBER_KEYS = [
 ] as const;
 const HOSTED_ASSISTANT_CODEX_ACTION_DIAGNOSTIC_NUMBER_ARRAY_KEYS = [
   "codexActionSlowDurationMs",
+  "codexActionSlowOutputBytes",
 ] as const;
 const HOSTED_ASSISTANT_PROVIDER_PROMPT_SIZE_BOOLEAN_KEYS = [
   "conversationContextPresent",
@@ -745,6 +746,15 @@ function readHostedAssistantCodexActionDiagnosticTrace(
   }
   maybeSetHostedAssistantProviderDiagnosticDetail(
     details,
+    "codexActionSlowTools",
+    readHostedAssistantProviderDiagnosticToolIdentifierArray(
+      record,
+      "codexActionSlowTools",
+    ),
+  );
+  alignCodexSlowActionParallelArrays(details);
+  maybeSetHostedAssistantProviderDiagnosticDetail(
+    details,
     "codexActionToolSummaries",
     readHostedAssistantProviderDiagnosticToolSummaryArray(
       record,
@@ -752,6 +762,34 @@ function readHostedAssistantCodexActionDiagnosticTrace(
     ),
   );
   return details;
+}
+
+function alignCodexSlowActionParallelArrays(
+  details: Record<string, unknown>,
+): void {
+  const durations = Array.isArray(details.codexActionSlowDurationMs)
+    ? details.codexActionSlowDurationMs
+    : null;
+  const kinds = Array.isArray(details.codexActionSlowKinds)
+    ? details.codexActionSlowKinds
+    : null;
+  if (durations && kinds && durations.length !== kinds.length) {
+    delete details.codexActionSlowDurationMs;
+    delete details.codexActionSlowKinds;
+    delete details.codexActionSlowOutputBytes;
+    delete details.codexActionSlowTools;
+    return;
+  }
+  const expectedLength = durations?.length ?? kinds?.length ?? null;
+  if (expectedLength === null) {
+    return;
+  }
+  for (const key of ["codexActionSlowOutputBytes", "codexActionSlowTools"] as const) {
+    const candidate = details[key];
+    if (Array.isArray(candidate) && candidate.length !== expectedLength) {
+      delete details[key];
+    }
+  }
 }
 
 function readHostedAssistantCodexGeneratedAudioPhaseTimingTrace(
@@ -1087,6 +1125,16 @@ function readHostedAssistantProviderDiagnosticToolSummaryArray(
     };
     maybeSetHostedAssistantProviderDiagnosticDetail(
       summary,
+      "durationMsMax",
+      readHostedAssistantProviderDiagnosticNonnegativeNumber(entryRecord, "durationMsMax"),
+    );
+    maybeSetHostedAssistantProviderDiagnosticDetail(
+      summary,
+      "durationMsTotal",
+      readHostedAssistantProviderDiagnosticNonnegativeNumber(entryRecord, "durationMsTotal"),
+    );
+    maybeSetHostedAssistantProviderDiagnosticDetail(
+      summary,
       "namespacePresent",
       readHostedAssistantProviderDiagnosticBoolean(entryRecord, "namespacePresent"),
     );
@@ -1102,6 +1150,36 @@ function readHostedAssistantProviderDiagnosticToolSummaryArray(
     );
     return [summary];
   });
+  return output.length > 0 ? output : undefined;
+}
+
+function readHostedAssistantProviderDiagnosticToolIdentifierArray(
+  record: Record<string, unknown>,
+  key: string,
+): string[] | null | undefined {
+  if (!(key in record)) {
+    return undefined;
+  }
+
+  const value = record[key];
+  if (value === null) {
+    return null;
+  }
+  if (!Array.isArray(value) || value.length > 16) {
+    return undefined;
+  }
+
+  const output: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      return undefined;
+    }
+    const normalized = entry.trim();
+    if (!HOSTED_ASSISTANT_CODEX_ACTION_TOOL_IDENTIFIER_PART_PATTERN.test(normalized)) {
+      return undefined;
+    }
+    output.push(normalized);
+  }
   return output.length > 0 ? output : undefined;
 }
 

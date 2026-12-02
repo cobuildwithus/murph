@@ -889,6 +889,11 @@ describe("executeHostedMailboxEvent", () => {
           codexActionReasoningOutputUnitMax: 300,
           codexActionSlowDurationMs: [123, 60],
           codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+          codexActionSlowOutputBytes: [64, 32],
+          codexActionSlowTools: [
+            "readSummary",
+            "vault-cli.wearables.day",
+          ],
           codexActionSlowLabels: [
             "dynamic.tool.call",
             "dynamic.vault.readSummary",
@@ -904,6 +909,8 @@ describe("executeHostedMailboxEvent", () => {
           codexActionToolSummaries: [
             {
               callCount: 1,
+              durationMsMax: 123,
+              durationMsTotal: 123,
               kind: "dynamic.tool.call",
               namespace: "raw-namespace-should-drop",
               namespacePresent: true,
@@ -913,9 +920,12 @@ describe("executeHostedMailboxEvent", () => {
             },
             {
               callCount: 1,
+              durationMsMax: 60,
+              durationMsTotal: 60,
               kind: "command.execution",
               outputBytesMax: 32,
               outputBytesTotal: 32,
+              tool: "vault-cli.wearables.day",
             },
             {
               callCount: 1,
@@ -961,9 +971,13 @@ describe("executeHostedMailboxEvent", () => {
         codexActionProviderActionCount: 2,
         codexActionSlowDurationMs: [123, 60],
         codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+        codexActionSlowOutputBytes: [64, 32],
+        codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
         codexActionToolSummaries: [
           {
             callCount: 1,
+            durationMsMax: 123,
+            durationMsTotal: 123,
             kind: "dynamic.tool.call",
             namespacePresent: true,
             outputBytesMax: 64,
@@ -972,9 +986,12 @@ describe("executeHostedMailboxEvent", () => {
           },
           {
             callCount: 1,
+            durationMsMax: 60,
+            durationMsTotal: 60,
             kind: "command.execution",
             outputBytesMax: 32,
             outputBytesTotal: 32,
+            tool: "vault-cli.wearables.day",
           },
           {
             callCount: 1,
@@ -1008,12 +1025,16 @@ describe("executeHostedMailboxEvent", () => {
       codexActionProgressUpdateCallCount: 1,
       codexActionProgressUpdateFirstCallElapsedMs: 2_400,
       codexActionProgressUpdateSentCount: 1,
+      codexActionSlowOutputBytes: [64, 32],
+      codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
       codexActionTurnCorrelation: 281_474_976_710_655,
     }));
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw-provider-session-id");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw-namespace-should-drop");
     expect(JSON.stringify(entry?.redacted)).not.toContain("/tmp/raw-path");
     expect(JSON.stringify(entry?.redacted)).not.toContain("/tmp/raw-slow-path");
+    expect(JSON.stringify(entry?.redacted)).not.toContain("/tmp/raw-slow-tool");
+    expect(JSON.stringify(entry?.redacted)).not.toContain("unsafe tool with spaces");
     expect(entry?.redacted).not.toHaveProperty("codexActionLabels");
     expect(entry?.redacted).not.toHaveProperty("codexActionSlowLabels");
     expect(entry?.redacted).not.toHaveProperty("codexActionToolCallCounts");
@@ -1022,6 +1043,28 @@ describe("executeHostedMailboxEvent", () => {
     expect(entry?.redacted).not.toHaveProperty("codexActionToolOutputBytesTotal");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw prompt");
     expect(JSON.stringify(entry?.redacted)).not.toContain("raw tool output");
+
+    const misaligned = emitHostedAssistantProviderTraceLog({
+      details: { requestId: "req-codex-action-diag-misaligned" },
+      event: {
+        rawEvent: {
+          schema: "murph.assistant-codex-action-diagnostics.v1",
+          type: "assistant.codex.action_diagnostics",
+          codexActionSlowDurationMs: [1200, 60],
+          codexActionSlowKinds: ["mcp.tool.call", "command.execution"],
+          codexActionSlowOutputBytes: [5000, 32],
+          codexActionSlowTools: ["/tmp/raw-slow-tool", "vault-cli.wearables.day"],
+        },
+      },
+      wake,
+    });
+    expect(misaligned?.redacted).toEqual(expect.objectContaining({
+      codexActionSlowDurationMs: [1200, 60],
+      codexActionSlowKinds: ["mcp.tool.call", "command.execution"],
+      codexActionSlowOutputBytes: [5000, 32],
+    }));
+    expect(misaligned?.redacted).not.toHaveProperty("codexActionSlowTools");
+    expect(JSON.stringify(misaligned?.redacted)).not.toContain("/tmp/raw-slow-tool");
   });
 
   it("captures generated-audio phase timing without content or identifiers", () => {

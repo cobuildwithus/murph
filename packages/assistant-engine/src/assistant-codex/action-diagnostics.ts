@@ -75,6 +75,8 @@ type TokenUsageSample = {
 type TrackedAction = {
   durationMs: number
   kind: CodexActionKind
+  outputBytes: number
+  tool: string
 }
 
 type ActionOutputMetrics = {
@@ -93,11 +95,15 @@ type ToolDiagnosticMetrics = {
   bytesMax: number
   bytesTotal: number
   callCount: number
+  durationMsMax: number
+  durationMsTotal: number
   identity: ToolDiagnosticIdentity
 }
 
 type ToolDiagnosticSummary = {
   callCount: number
+  durationMsMax: number
+  durationMsTotal: number
   kind: CodexActionKind
   namespacePresent?: boolean
   outputBytesMax: number
@@ -278,6 +284,7 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
   const actionKinds: string[] = []
   const countedActionKeys = new Set<string>()
   const completedActionKeys = new Set<string>()
+  const itemCommandTools = new Map<string, string>()
   const itemStarts = new Map<string, number>()
   const startedActionKeys = new Set<string>()
   const trackedActions: TrackedAction[] = []
@@ -314,22 +321,27 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
     output: ActionOutputMetrics
     toolIdentity: ToolDiagnosticIdentity
   }) => {
+    const clampedDurationMs =
+      input.durationMs !== null ? Math.max(0, input.durationMs) : 0
     if (input.durationMs !== null) {
-      durationMsTotal += input.durationMs
-      durationMsMax = Math.max(durationMsMax, input.durationMs)
+      durationMsTotal += clampedDurationMs
+      durationMsMax = Math.max(durationMsMax, clampedDurationMs)
     }
     outputBytesTotal += input.output.bytesTotal
     outputBytesMax = Math.max(outputBytesMax, input.output.bytesTotal)
     outputItemCount += input.output.itemCount
     recordToolMetrics(toolMetrics, {
+      durationMs: clampedDurationMs,
       identity: input.toolIdentity,
       outputBytes: input.output.bytesTotal,
     })
 
     if (trackedActions.length < TRACKED_ACTION_LIMIT) {
       trackedActions.push({
-        durationMs: input.durationMs ?? 0,
+        durationMs: clampedDurationMs,
         kind: input.kind,
+        outputBytes: input.output.bytesTotal,
+        tool: input.toolIdentity.tool ?? input.kind,
       })
     }
   }
@@ -365,6 +377,23 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
     }
   }
 
+  const recordProgressUpdateCompletion = (input: {
+    durationMs: number | null
+    observedAtMs: number
+    structurallyFailed: boolean
+  }) => {
+    progressUpdateCallCount += 1
+    if (!input.structurallyFailed) {
+      progressUpdateSentCount += 1
+    }
+    if (progressUpdateFirstCallObservedAtMs === null) {
+      progressUpdateFirstCallObservedAtMs = Math.max(
+        0,
+        input.observedAtMs - (input.durationMs ?? 0),
+      )
+    }
+  }
+
   return {
     buildTraceEvent(input) {
       if (
@@ -376,28 +405,10 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
       }
 
       const slowActions = [...trackedActions]
-        .sort((left, right) => {
-          const durationDelta = right.durationMs - left.durationMs
-          return durationDelta
-        })
+        .sort((left, right) => right.durationMs - left.durationMs)
         .slice(0, SLOW_ACTION_SAMPLE_LIMIT)
       const topTools = [...toolMetrics.values()]
-        .sort((left, right) => {
-          const bytesDelta = right.bytesTotal - left.bytesTotal
-          if (bytesDelta !== 0) {
-            return bytesDelta
-          }
-          const maxDelta = right.bytesMax - left.bytesMax
-          if (maxDelta !== 0) {
-            return maxDelta
-          }
-          const countDelta = right.callCount - left.callCount
-          return countDelta !== 0
-            ? countDelta
-            : toolDiagnosticKey(left.identity).localeCompare(
-              toolDiagnosticKey(right.identity),
-            )
-        })
+        .sort(compareToolDiagnosticMetrics)
         .slice(0, TOOL_DIAGNOSTIC_LIMIT)
 
       return pruneNullishRecord({
@@ -438,6 +449,8 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
         codexActionReasoningOutputUnitMax: reasoningOutputTokensMax,
         codexActionSlowDurationMs: slowActions.map((action) => action.durationMs),
         codexActionSlowKinds: slowActions.map((action) => action.kind),
+        codexActionSlowOutputBytes: slowActions.map((action) => action.outputBytes),
+        codexActionSlowTools: slowActions.map((action) => action.tool),
         codexActionStartedCount: startedCount,
         codexActionThreadIdPresent: input.codexThreadId !== null,
         codexActionToolSummaries: topTools.map(toolDiagnosticSummary),
@@ -469,10 +482,6 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
           ? `${kind}:${itemId}`
           : fallbackActionKeyFromNormalized(input.normalizedEvent, kind)
       const item = readEventItem(input.rawEvent)
-      const toolIdentity = resolveToolDiagnosticIdentity(kind, item)
-      const isProgressUpdate =
-        kind === 'dynamic.tool.call'
-        && toolIdentity.tool === 'send_progress_update'
       const counted = registerAction({
         actionKey,
         kind,
@@ -487,19 +496,17 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
         }
         startedCount += 1
         if (
-          isProgressUpdate
+          isProgressUpdateTool(kind, resolveToolDiagnosticIdentity(kind, item))
           && progressUpdateFirstCallObservedAtMs === null
         ) {
           progressUpdateFirstCallObservedAtMs = input.observedAtMs
         }
-        const startedAtMs = readTimestampMs(input.rawEvent, 'startedAtMs', 'started_at_ms')
-        if (
-          actionKey !== null &&
-          startedAtMs !== null &&
-          itemStarts.size < ACTION_DEDUPE_LIMIT
-        ) {
-          itemStarts.set(actionKey, startedAtMs)
-        }
+        rememberItemStart(itemStarts, actionKey, input.rawEvent)
+        rememberStartedCommandTool(itemCommandTools, {
+          actionKey,
+          kind,
+          normalizedEvent: input.normalizedEvent,
+        })
         return
       }
 
@@ -507,6 +514,13 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
         return
       }
       completedCount += 1
+      const commandTool = consumeCompletedCommandTool(itemCommandTools, {
+        actionKey,
+        kind,
+        normalizedEvent: input.normalizedEvent,
+      })
+      const toolIdentity = resolveToolDiagnosticIdentity(kind, item, commandTool)
+      const isProgressUpdate = isProgressUpdateTool(kind, toolIdentity)
       const structurallyFailed = isCodexActionStructurallyFailed({
         item,
         normalizedExitCode: readNormalizedExitCode(input.normalizedEvent),
@@ -526,16 +540,11 @@ export function createCodexActionDiagnosticsReducer(): CodexActionDiagnosticsRed
         itemStarts.delete(actionKey)
       }
       if (isProgressUpdate) {
-        progressUpdateCallCount += 1
-        if (!structurallyFailed) {
-          progressUpdateSentCount += 1
-        }
-        if (progressUpdateFirstCallObservedAtMs === null) {
-          progressUpdateFirstCallObservedAtMs = Math.max(
-            0,
-            input.observedAtMs - (durationMs ?? 0),
-          )
-        }
+        recordProgressUpdateCompletion({
+          durationMs,
+          observedAtMs: input.observedAtMs,
+          structurallyFailed,
+        })
       }
       recordCompletionMetrics({
         durationMs,
@@ -747,6 +756,115 @@ function resolveDiagnosticCommand(event: CodexNormalizedEvent) {
   }) }
 }
 
+function resolveCommandToolLabel(
+  normalizedEvent: CodexNormalizedEvent,
+): string {
+  const commandLabel =
+    normalizedEvent.kind === 'status_item' ? normalizedEvent.commandLabel : null
+  const attribution = resolveCodexCommandAttribution({ commandLabel })
+  if (attribution.vaultCli) {
+    return attribution.vaultCliCommand
+      ? `vault-cli.${attribution.vaultCliCommand.replaceAll(' ', '.')}`
+      : 'vault-cli.other'
+  }
+  const commandFamily = resolveCodexCommandFamily({
+    allowKnownShellWrapper: true,
+    commandLabel,
+    source: 'display',
+  })
+  if (commandFamily !== 'command') {
+    return `cmd.${commandFamily}`
+  }
+  return `cmd.${attribution.commandAttribution}`
+}
+
+function rememberItemStart(
+  itemStarts: Map<string, number>,
+  actionKey: string | null,
+  rawEvent: unknown,
+): void {
+  const startedAtMs = readTimestampMs(rawEvent, 'startedAtMs', 'started_at_ms')
+  if (
+    actionKey !== null
+    && startedAtMs !== null
+    && itemStarts.size < ACTION_DEDUPE_LIMIT
+  ) {
+    itemStarts.set(actionKey, startedAtMs)
+  }
+}
+
+function rememberStartedCommandTool(
+  itemCommandTools: Map<string, string>,
+  input: {
+    actionKey: string | null
+    kind: CodexActionKind
+    normalizedEvent: CodexNormalizedEvent
+  },
+): void {
+  if (
+    input.kind === 'command.execution'
+    && input.actionKey !== null
+    && input.normalizedEvent.kind === 'status_item'
+    && input.normalizedEvent.commandLabel !== null
+    && itemCommandTools.size < ACTION_DEDUPE_LIMIT
+  ) {
+    itemCommandTools.set(
+      input.actionKey,
+      resolveCommandToolLabel(input.normalizedEvent),
+    )
+  }
+}
+
+function consumeCompletedCommandTool(
+  itemCommandTools: Map<string, string>,
+  input: {
+    actionKey: string | null
+    kind: CodexActionKind
+    normalizedEvent: CodexNormalizedEvent
+  },
+): string | null {
+  if (input.kind !== 'command.execution') {
+    return null
+  }
+  const startedTool =
+    input.actionKey !== null ? itemCommandTools.get(input.actionKey) : undefined
+  if (input.actionKey !== null) {
+    itemCommandTools.delete(input.actionKey)
+  }
+  if (
+    input.normalizedEvent.kind === 'status_item'
+    && input.normalizedEvent.commandLabel !== null
+  ) {
+    return resolveCommandToolLabel(input.normalizedEvent)
+  }
+  return startedTool ?? resolveCommandToolLabel(input.normalizedEvent)
+}
+
+function isProgressUpdateTool(
+  kind: CodexActionKind,
+  toolIdentity: ToolDiagnosticIdentity,
+): boolean {
+  return (
+    kind === 'dynamic.tool.call'
+    && toolIdentity.tool === 'send_progress_update'
+  )
+}
+
+function compareToolDiagnosticMetrics(
+  left: ToolDiagnosticMetrics,
+  right: ToolDiagnosticMetrics,
+): number {
+  return (
+    right.bytesTotal - left.bytesTotal
+    || right.bytesMax - left.bytesMax
+    || right.durationMsTotal - left.durationMsTotal
+    || right.callCount - left.callCount
+    || toolDiagnosticKey(left.identity).localeCompare(
+      toolDiagnosticKey(right.identity),
+    )
+  )
+}
+
 function resolveDiagnosticCommandFamily(
   normalizedEvent: CodexNormalizedEvent,
 ): CodexCommandFamily {
@@ -830,16 +948,20 @@ function bytesBucket(value: number | null): BytesBucket {
 function recordToolMetrics(
   metrics: Map<string, ToolDiagnosticMetrics>,
   input: {
+    durationMs: number
     identity: ToolDiagnosticIdentity
     outputBytes: number
   },
 ): void {
+  const clampedDurationMs = Math.max(0, input.durationMs)
   const key = toolDiagnosticKey(input.identity)
   const existing = metrics.get(key)
   if (existing) {
     existing.bytesMax = Math.max(existing.bytesMax, input.outputBytes)
     existing.bytesTotal += input.outputBytes
     existing.callCount += 1
+    existing.durationMsMax = Math.max(existing.durationMsMax, clampedDurationMs)
+    existing.durationMsTotal += clampedDurationMs
     return
   }
 
@@ -847,6 +969,8 @@ function recordToolMetrics(
     bytesMax: input.outputBytes,
     bytesTotal: input.outputBytes,
     callCount: 1,
+    durationMsMax: clampedDurationMs,
+    durationMsTotal: clampedDurationMs,
     identity: input.identity,
   })
 }
@@ -854,7 +978,17 @@ function recordToolMetrics(
 function resolveToolDiagnosticIdentity(
   kind: CodexActionKind,
   item: Record<string, unknown> | null,
+  commandTool: string | null = null,
 ): ToolDiagnosticIdentity {
+  if (kind === 'command.execution') {
+    return {
+      kind,
+      namespacePresent: false,
+      serverPresent: false,
+      tool: commandTool,
+    }
+  }
+
   if (kind === 'dynamic.tool.call') {
     const namespace = readToolIdentifierPart(item?.namespace)
     const tool = readToolIdentifierPart(
@@ -913,6 +1047,8 @@ function toolDiagnosticSummary(
 ): ToolDiagnosticSummary {
   return pruneNullishRecord({
     callCount: metrics.callCount,
+    durationMsMax: metrics.durationMsMax,
+    durationMsTotal: metrics.durationMsTotal,
     kind: metrics.identity.kind,
     namespacePresent: metrics.identity.namespacePresent ? true : null,
     outputBytesMax: metrics.bytesMax,

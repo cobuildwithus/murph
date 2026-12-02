@@ -284,7 +284,7 @@ const HOSTED_RUNTIME_ALLOWED_LOG_KEY_NAMES = new Set([
   "automationPromptPreparationMs",
   "localPathPreview",
 ]);
-const HOSTED_ASSISTANT_AUTOMATION_DETAIL_MAX_KEYS = 40;
+const HOSTED_ASSISTANT_AUTOMATION_DETAIL_MAX_KEYS = 64;
 const HOSTED_ASSISTANT_CRON_STATUS_RETRY_DELAY_MS = 30_000;
 const HOSTED_ASSISTANT_CRON_STATUS_YIELD_POLL_MS = 100;
 const ASSISTANT_AUTOMATION_DELIVERY_AUTHORITY_STALE =
@@ -8286,7 +8286,7 @@ function normalizeHostedRuntimeRedactedLogObject(
   }
 
   const entries = Object.entries(value);
-  if (entries.length > 8) {
+  if (entries.length > 16) {
     return null;
   }
 

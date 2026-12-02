@@ -1805,9 +1805,17 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
         'mcp.tool.call',
         'command.execution',
       ],
+      codexActionSlowOutputBytes: [59, 56, 34],
+      codexActionSlowTools: [
+        'send_progress_update',
+        'search_query',
+        'cmd.cat',
+      ],
       codexActionToolSummaries: [
         {
           callCount: 1,
+          durationMsMax: 123,
+          durationMsTotal: 123,
           kind: 'dynamic.tool.call',
           namespacePresent: true,
           outputBytesMax: 59,
@@ -1816,6 +1824,8 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
         },
         {
           callCount: 1,
+          durationMsMax: 80,
+          durationMsTotal: 80,
           kind: 'mcp.tool.call',
           outputBytesMax: 56,
           outputBytesTotal: 56,
@@ -1824,9 +1834,12 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
         },
         {
           callCount: 1,
+          durationMsMax: 60,
+          durationMsTotal: 60,
           kind: 'command.execution',
           outputBytesMax: 34,
           outputBytesTotal: 34,
+          tool: 'cmd.cat',
         },
       ],
       codexActionUsageSampleCount: 1,
@@ -2441,13 +2454,20 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
       codexActionOutputUnitMax: 45,
       codexActionProgressUpdateCallCount: 0,
       codexActionProgressUpdateSentCount: 0,
+      codexActionSlowDurationMs: [60],
+      codexActionSlowKinds: ['command.execution'],
+      codexActionSlowOutputBytes: [26],
+      codexActionSlowTools: ['cmd.missing_command'],
       codexActionStartedCount: 1,
       codexActionToolSummaries: [
         {
           callCount: 1,
+          durationMsMax: 60,
+          durationMsTotal: 60,
           kind: 'command.execution',
           outputBytesMax: 26,
           outputBytesTotal: 26,
+          tool: 'cmd.missing_command',
         },
       ],
       codexActionTotalUnitMax: 168,
@@ -2457,6 +2477,281 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
     expect(JSON.stringify(trace)).not.toContain('999999')
     expect(JSON.stringify(trace)).not.toContain('raw-action-id')
     expect(JSON.stringify(trace)).not.toContain('raw output')
+  })
+
+  it('splits per-command latency and output bytes across vault-cli and shell commands without leaking raw args', () => {
+    const reducer = createCodexActionDiagnosticsReducer()
+    const activeTurnId = 'turn-per-command-telemetry'
+    const recordRaw = (rawEvent: Record<string, unknown>, observedAtMs: number) => {
+      reducer.recordEvent({
+        activeTurnId,
+        normalizedEvent: normalizeCodexEvent(rawEvent),
+        observedAtMs,
+        rawEvent,
+      })
+    }
+
+    // 1a & 1b: bash -lc wrapped vault-cli wearables day (2 calls, aggregated)
+    recordRaw({
+      method: 'item/started',
+      params: {
+        startedAtMs: 1_000,
+        item: {
+          id: 'cmd-wearables-1',
+          type: 'commandExecution',
+          command: "bash -lc 'vault-cli wearables day --date 2026-04-01 --vault /tmp/private-vault'",
+          status: 'running',
+        },
+        turnId: activeTurnId,
+      },
+    }, 1_000)
+    recordRaw({
+      method: 'item/completed',
+      params: {
+        completedAtMs: 1_420,
+        item: {
+          id: 'cmd-wearables-1',
+          type: 'commandExecution',
+          command: "bash -lc 'vault-cli wearables day --date 2026-04-01 --vault /tmp/private-vault'",
+          status: 'completed',
+          exitCode: 0,
+          aggregatedOutput: 'w'.repeat(500),
+        },
+        turnId: activeTurnId,
+      },
+    }, 1_420)
+    recordRaw({
+      method: 'item/completed',
+      params: {
+        item: {
+          id: 'cmd-wearables-2',
+          type: 'commandExecution',
+          command: "bash -lc 'vault-cli wearables day --date 2026-04-02 --vault /tmp/private-vault'",
+          status: 'completed',
+          exitCode: 0,
+          durationMs: 180,
+          aggregatedOutput: 'w'.repeat(300),
+        },
+        turnId: activeTurnId,
+      },
+    }, 1_700)
+
+    // 2: vault-cli meal show with command only on item.started (carry-over to item.completed)
+    recordRaw({
+      method: 'item/started',
+      params: {
+        startedAtMs: 2_000,
+        item: {
+          id: 'cmd-meal-show',
+          type: 'commandExecution',
+          command: 'vault-cli meal show --id SECRET_MEAL_ID_999',
+          status: 'running',
+        },
+        turnId: activeTurnId,
+      },
+    }, 2_000)
+    recordRaw({
+      method: 'item/completed',
+      params: {
+        completedAtMs: 2_250,
+        item: {
+          id: 'cmd-meal-show',
+          type: 'commandExecution',
+          status: 'completed',
+          exitCode: 0,
+          aggregatedOutput: 'm'.repeat(900),
+        },
+        turnId: activeTurnId,
+      },
+    }, 2_250)
+
+    // 3: vault-cli batch --stdin (slowest command)
+    recordRaw({
+      method: 'item/completed',
+      params: {
+        item: {
+          id: 'cmd-batch',
+          type: 'commandExecution',
+          command: 'vault-cli batch --stdin',
+          status: 'completed',
+          exitCode: 0,
+          durationMs: 900,
+          aggregatedOutput: 'b'.repeat(400),
+        },
+        turnId: activeTurnId,
+      },
+    }, 3_200)
+
+    // 4: shell pipeline -> cmd.shell_syntax
+    recordRaw({
+      method: 'item/completed',
+      params: {
+        item: {
+          id: 'cmd-pipe',
+          type: 'commandExecution',
+          command: 'vault-cli meal list --vault /tmp/private-vault | jq .secretField',
+          status: 'completed',
+          exitCode: 0,
+          durationMs: 110,
+          aggregatedOutput: 'p'.repeat(50),
+        },
+        turnId: activeTurnId,
+      },
+    }, 3_400)
+
+    // 5: unrecognized vault-cli subcommand -> vault-cli.other (same bytes as pipe, shorter duration -> tie-breaks after pipe)
+    recordRaw({
+      method: 'item/completed',
+      params: {
+        item: {
+          id: 'cmd-other',
+          type: 'commandExecution',
+          command: 'vault-cli unknown-future-subcmd --flag SECRET_ARG',
+          status: 'completed',
+          exitCode: 0,
+          durationMs: 90,
+          aggregatedOutput: 'o'.repeat(50),
+        },
+        turnId: activeTurnId,
+      },
+    }, 3_500)
+
+    const trace = reducer.buildTraceEvent({
+      codexThreadId: 'thread-per-command',
+      providerActionCount: 6,
+      providerStartedAtMs: 0,
+      turnCorrelation: 5678,
+      turnId: activeTurnId,
+    })
+
+    expect(trace).toMatchObject({
+      codexActionCommandCount: 6,
+      codexActionCompletedCount: 6,
+      codexActionDurationMsMax: 900,
+      codexActionDurationMsTotal: 1_950,
+      codexActionOutputBytesMax: 900,
+      codexActionOutputBytesTotal: 2_200,
+      codexActionSlowDurationMs: [900, 420, 250, 180, 110, 90],
+      codexActionSlowKinds: [
+        'command.execution',
+        'command.execution',
+        'command.execution',
+        'command.execution',
+        'command.execution',
+        'command.execution',
+      ],
+      codexActionSlowOutputBytes: [400, 500, 900, 300, 50, 50],
+      codexActionSlowTools: [
+        'vault-cli.batch',
+        'vault-cli.wearables.day',
+        'vault-cli.meal.show',
+        'vault-cli.wearables.day',
+        'cmd.shell_syntax',
+        'vault-cli.other',
+      ],
+      codexActionToolSummaries: [
+        {
+          callCount: 1,
+          durationMsMax: 250,
+          durationMsTotal: 250,
+          kind: 'command.execution',
+          outputBytesMax: 900,
+          outputBytesTotal: 900,
+          tool: 'vault-cli.meal.show',
+        },
+        {
+          callCount: 2,
+          durationMsMax: 420,
+          durationMsTotal: 600,
+          kind: 'command.execution',
+          outputBytesMax: 500,
+          outputBytesTotal: 800,
+          tool: 'vault-cli.wearables.day',
+        },
+        {
+          callCount: 1,
+          durationMsMax: 900,
+          durationMsTotal: 900,
+          kind: 'command.execution',
+          outputBytesMax: 400,
+          outputBytesTotal: 400,
+          tool: 'vault-cli.batch',
+        },
+        {
+          callCount: 1,
+          durationMsMax: 110,
+          durationMsTotal: 110,
+          kind: 'command.execution',
+          outputBytesMax: 50,
+          outputBytesTotal: 50,
+          tool: 'cmd.shell_syntax',
+        },
+        {
+          callCount: 1,
+          durationMsMax: 90,
+          durationMsTotal: 90,
+          kind: 'command.execution',
+          outputBytesMax: 50,
+          outputBytesTotal: 50,
+          tool: 'vault-cli.other',
+        },
+      ],
+    })
+    const serialized = JSON.stringify(trace)
+    expect(serialized).not.toContain('SECRET_MEAL_ID_999')
+    expect(serialized).not.toContain('SECRET_ARG')
+    expect(serialized).not.toContain('/tmp/private-vault')
+    expect(serialized).not.toContain('2026-04-01')
+    expect(serialized).not.toContain('secretField')
+    expect(serialized).not.toContain('unknown-future-subcmd')
+    expect(serialized).not.toContain('wwwwww')
+    expect(serialized).not.toContain('mmmmmm')
+
+    // Shell-wrapped search command (bash -lc 'rg ...') attributes to cmd.search, not cmd.recognized.
+    const searchReducer = createCodexActionDiagnosticsReducer()
+    const searchRaw = {
+      method: 'item/completed',
+      params: {
+        item: {
+          id: 'cmd-wrapped-rg',
+          type: 'commandExecution',
+          command: "bash -lc 'rg sleep /tmp/private-vault'",
+          status: 'completed',
+          exitCode: 0,
+          durationMs: 42,
+          aggregatedOutput: 'match',
+        },
+        turnId: activeTurnId,
+      },
+    }
+    searchReducer.recordEvent({
+      activeTurnId,
+      normalizedEvent: normalizeCodexEvent(searchRaw)!,
+      observedAtMs: 5_000,
+      rawEvent: searchRaw,
+    })
+    const searchTrace = searchReducer.buildTraceEvent({
+      codexThreadId: 'thread-per-cmd',
+      providerActionCount: 1,
+      providerStartedAtMs: 4_000,
+      turnCorrelation: 1,
+      turnId: activeTurnId,
+    })
+    expect(searchTrace).toMatchObject({
+      codexActionSlowTools: ['cmd.search'],
+      codexActionToolSummaries: [
+        {
+          callCount: 1,
+          durationMsMax: 42,
+          durationMsTotal: 42,
+          kind: 'command.execution',
+          outputBytesMax: 5,
+          outputBytesTotal: 5,
+          tool: 'cmd.search',
+        },
+      ],
+    })
+    expect(JSON.stringify(searchTrace)).not.toContain('/tmp/private-vault')
   })
 
   it('records progress call timing and delivery outcomes without progress text', () => {
@@ -3254,6 +3549,8 @@ describe('assistant codex runtime', () => {it('rejects alternate current-turn id
       codexActionDurationMsMax: 42,
       codexActionFailedCount: 1,
       codexActionSlowKinds: ['command.execution'],
+      codexActionSlowOutputBytes: [33],
+      codexActionSlowTools: ['cmd.missing_command'],
     })
     expect(JSON.stringify(diagnosticEvents[0]?.rawEvent)).not.toContain('failed raw output')
     expect(JSON.stringify(diagnosticEvents[0]?.rawEvent)).not.toContain('thread-failed-diagnostics')

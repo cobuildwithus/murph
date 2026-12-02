@@ -777,9 +777,15 @@ describe("hosted runtime log contracts", () => {
     expect(parseHostedRuntimeLogEntry({
       ...entry,
       redactedJson: {
+        codexActionSlowDurationMs: [123, 60],
+        codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+        codexActionSlowOutputBytes: [64, 32],
+        codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
         codexActionToolSummaries: [
           {
             callCount: 1,
+            durationMsMax: 123,
+            durationMsTotal: 123,
             kind: "dynamic.tool.call",
             namespacePresent: true,
             outputBytesMax: 64,
@@ -788,16 +794,25 @@ describe("hosted runtime log contracts", () => {
           },
           {
             callCount: 1,
+            durationMsMax: 60,
+            durationMsTotal: 60,
             kind: "command.execution",
             outputBytesMax: 32,
             outputBytesTotal: 32,
+            tool: "vault-cli.wearables.day",
           },
         ],
       },
     }).redactedJson).toEqual({
+      codexActionSlowDurationMs: [123, 60],
+      codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+      codexActionSlowOutputBytes: [64, 32],
+      codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
       codexActionToolSummaries: [
         {
           callCount: 1,
+          durationMsMax: 123,
+          durationMsTotal: 123,
           kind: "dynamic.tool.call",
           namespacePresent: true,
           outputBytesMax: 64,
@@ -806,9 +821,12 @@ describe("hosted runtime log contracts", () => {
         },
         {
           callCount: 1,
+          durationMsMax: 60,
+          durationMsTotal: 60,
           kind: "command.execution",
           outputBytesMax: 32,
           outputBytesTotal: 32,
+          tool: "vault-cli.wearables.day",
         },
       ],
     });
