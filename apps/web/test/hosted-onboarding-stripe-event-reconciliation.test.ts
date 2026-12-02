@@ -48,12 +48,11 @@ const mocks = vi.hoisted(() => ({
   readHostedMemberBillingSnapshot: vi.fn(),
   readHostedMemberPulseTrialBillingDecisionSnapshot: vi.fn(),
   reconcileHostedUsageCreditStripeEvent: vi.fn(),
-  readHostedMemberStripeBillingLookupState: vi.fn(),
   reconcileHostedAiUsageGateForBillingModeChangeTx: vi.fn(),
   refreshHostedBillingPlanSwitchToPulsePendingFieldsFromScheduleTx: vi.fn(),
   resolveStripeCustomerContext: vi.fn(),
   scheduleHostedSignupNotificationEmails: vi.fn(),
-  sendHostedSignupWelcomeEmailForMember: vi.fn(),
+  sendHostedSignupWelcomeEmailForMemberBestEffort: vi.fn(),
   sendHostedStripePaymentNotificationEmail: vi.fn(),
   sendHostedSubscriptionCancellationEmailForMember: vi.fn(),
   signalHostedMemberActivationRuntimeWakeBestEffortResult: vi.fn(),
@@ -135,8 +134,6 @@ vi.mock("@/src/lib/hosted-onboarding/hosted-member-billing-store", async () => {
     ...actual,
     clearHostedMemberStripeCheckoutAttemptForSessionTx:
       mocks.clearHostedMemberStripeCheckoutAttemptForSessionTx,
-    readHostedMemberStripeBillingLookupState:
-      mocks.readHostedMemberStripeBillingLookupState,
   };
 });
 
@@ -260,9 +257,8 @@ vi.mock("@/src/lib/hosted-onboarding/signup-welcome-email", async () => {
 
   return {
     ...actual,
-    sendHostedSignupWelcomeEmailForMember: mocks.sendHostedSignupWelcomeEmailForMember,
     sendHostedSignupWelcomeEmailForMemberBestEffort:
-      mocks.sendHostedSignupWelcomeEmailForMember,
+      mocks.sendHostedSignupWelcomeEmailForMemberBestEffort,
   };
 });
 
@@ -672,17 +668,14 @@ describe("hosted Stripe event reconciliation", () => {
     mocks.readHostedMemberPulseTrialBillingDecisionSnapshot.mockResolvedValue(
       null,
     );
-    mocks.readHostedMemberStripeBillingLookupState.mockResolvedValue(null);
+
     mocks.reconcileHostedUsageCreditStripeEvent.mockResolvedValue({ handled: false });
     mocks.reconcileHostedAiUsageGateForBillingModeChangeTx.mockResolvedValue(undefined);
     mocks.refreshHostedBillingPlanSwitchToPulsePendingFieldsFromScheduleTx.mockResolvedValue(undefined);
     mocks.resolveStripeCustomerContext.mockResolvedValue({
       customerId: null,
     });
-    mocks.sendHostedSignupWelcomeEmailForMember.mockResolvedValue({
-      providerMessageId: "resend_email_123",
-      status: "sent",
-    });
+    mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mockResolvedValue(undefined);
     mocks.scheduleHostedSignupNotificationEmails.mockReturnValue(undefined);
     mocks.sendHostedStripePaymentNotificationEmail.mockResolvedValue(
       "sent",
@@ -826,7 +819,7 @@ describe("hosted Stripe event reconciliation", () => {
       processedAt: expect.any(Date),
       status: HostedStripeEventStatus.completed,
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).toHaveBeenCalledWith({
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
       prisma: prisma.client,
     });
@@ -837,7 +830,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(
       mocks.scheduleHostedSignupNotificationEmails.mock.invocationCallOrder[0],
     ).toBeLessThan(
-      mocks.sendHostedSignupWelcomeEmailForMember.mock.invocationCallOrder[0],
+      mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mock.invocationCallOrder[0],
     );
     expect(
       mocks.scheduleHostedSignupNotificationEmails.mock.invocationCallOrder[0],
@@ -978,7 +971,7 @@ describe("hosted Stripe event reconciliation", () => {
       }),
       undefined,
     );
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
     expect(mocks.sendHostedSubscriptionCancellationEmailForMember).not.toHaveBeenCalled();
   });
@@ -2710,7 +2703,7 @@ describe("hosted Stripe event reconciliation", () => {
     });
 
     expect(mocks.applyStripeInvoicePaid).toHaveBeenCalledOnce();
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
     expect(mocks.sendHostedStripePaymentNotificationEmail).not.toHaveBeenCalled();
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
@@ -2745,7 +2738,7 @@ describe("hosted Stripe event reconciliation", () => {
       status: "completed",
     });
 
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).toHaveBeenCalledWith({
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
       prisma: prisma.client,
     });
@@ -2946,7 +2939,7 @@ describe("hosted Stripe event reconciliation", () => {
     const prisma = createStripeEventPrismaHarness();
     const event = makeInvoicePaidEvent();
     mocks.stripe.events.retrieve.mockResolvedValue(event);
-    mocks.sendHostedSignupWelcomeEmailForMember.mockResolvedValueOnce(undefined);
+    mocks.sendHostedSignupWelcomeEmailForMemberBestEffort.mockResolvedValueOnce(undefined);
 
     await recordHostedStripeEvent({
       event,
@@ -2966,7 +2959,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       status: HostedStripeEventStatus.completed,
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).toHaveBeenCalledWith({
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).toHaveBeenCalledWith({
       memberId: "member_123",
       prisma: prisma.client,
     });
@@ -3067,7 +3060,7 @@ describe("hosted Stripe event reconciliation", () => {
       },
       status: HostedStripeEventStatus.completed,
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).toHaveBeenCalledOnce();
     expect(mocks.scheduleHostedSignupNotificationEmails).toHaveBeenCalledWith({
       memberIds: [
@@ -3884,7 +3877,7 @@ describe("hosted Stripe event reconciliation", () => {
     expect(prisma.rows[0]).toEqual(expect.objectContaining({
       subscriptionCancellationEmailSentAt: expect.any(Date),
     }));
-    expect(mocks.sendHostedSignupWelcomeEmailForMember).not.toHaveBeenCalled();
+    expect(mocks.sendHostedSignupWelcomeEmailForMemberBestEffort).not.toHaveBeenCalled();
     expect(mocks.scheduleHostedSignupNotificationEmails).not.toHaveBeenCalled();
   });
 

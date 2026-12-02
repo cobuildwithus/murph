@@ -27,45 +27,22 @@ const HOSTED_SIGNUP_WELCOME_EMAIL_SUBJECT = "Welcome to Murph";
 
 type HostedSignupWelcomeEmailEnv = Readonly<Record<string, string | undefined>>;
 
-export type HostedSignupWelcomeEmailResult =
-  | {
-      reason:
-        | "already_attempted"
-        | "member_not_active"
-        | "member_not_found"
-        | "no_welcome_email_recipient"
-        | "not_configured";
-      status: "skipped";
-    }
-  | {
-      providerMessageId: string | null;
-      status: "sent";
-    };
-
-export async function sendHostedSignupWelcomeEmailForMember(input: {
+type WelcomeEmailInput = {
   env?: HostedSignupWelcomeEmailEnv;
   fetchImpl?: typeof fetch;
   memberId: string;
   prisma?: Parameters<typeof readHostedMemberEmailAuthorization>[0]["prisma"];
-}): Promise<HostedSignupWelcomeEmailResult> {
+};
+
+async function sendHostedSignupWelcomeEmailForMember(input: WelcomeEmailInput): Promise<void> {
   const prisma = input.prisma ?? getPrisma();
   const member = await readHostedMemberCoreState({
     memberId: input.memberId,
     prisma,
   });
 
-  if (!member) {
-    return {
-      reason: "member_not_found",
-      status: "skipped",
-    };
-  }
-
-  if (member.billingStatus !== HostedBillingStatus.active || member.suspendedAt) {
-    return {
-      reason: "member_not_active",
-      status: "skipped",
-    };
+  if (!member || member.billingStatus !== HostedBillingStatus.active || member.suspendedAt) {
+    return;
   }
 
   const emailAuthorization = await readHostedMemberEmailAuthorization({
@@ -75,19 +52,13 @@ export async function sendHostedSignupWelcomeEmailForMember(input: {
   const recipient = readHostedSignupWelcomeEmailRecipient(emailAuthorization);
 
   if (!recipient) {
-    return {
-      reason: "no_welcome_email_recipient",
-      status: "skipped",
-    };
+    return;
   }
 
   const config = readHostedSignupWelcomeEmailConfig(input.env ?? process.env);
 
   if (!config) {
-    return {
-      reason: "not_configured",
-      status: "skipped",
-    };
+    return;
   }
 
   const routing = await readHostedMemberRoutingState({
@@ -107,13 +78,10 @@ export async function sendHostedSignupWelcomeEmailForMember(input: {
   });
 
   if (!claimed) {
-    return {
-      reason: "already_attempted",
-      status: "skipped",
-    };
+    return;
   }
 
-  const result = await sendHostedResendPlainTextEmail({
+  await sendHostedResendPlainTextEmail({
     config: config.resend,
     fetchImpl: input.fetchImpl,
     idempotencyKey: buildHostedSignupWelcomeEmailIdempotencyKey(input.memberId),
@@ -124,19 +92,9 @@ export async function sendHostedSignupWelcomeEmailForMember(input: {
     }),
     to: [recipient.address],
   });
-
-  return {
-    providerMessageId: result.providerMessageId,
-    status: "sent",
-  };
 }
 
-export async function sendHostedSignupWelcomeEmailForMemberBestEffort(input: {
-  env?: HostedSignupWelcomeEmailEnv;
-  fetchImpl?: typeof fetch;
-  memberId: string;
-  prisma?: Parameters<typeof readHostedMemberEmailAuthorization>[0]["prisma"];
-}): Promise<void> {
+export async function sendHostedSignupWelcomeEmailForMemberBestEffort(input: WelcomeEmailInput): Promise<void> {
   try {
     await sendHostedSignupWelcomeEmailForMember(input);
   } catch (error) {
