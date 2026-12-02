@@ -1,9 +1,12 @@
+import { findEventsByExternalRefs } from "./domains/events/ledger.ts";
+import { eventSpineRevision } from "./history/event-spine.ts";
+import { clinicalFrozenPresentation, clinicalRetrievalBinding, clinicalWitness, clinicalMatchKey, clinicalLineageKey, type ClinicalProofLocator, type ClinicalWitness } from "./clinical-proof-types.ts";
 import { createHash } from "node:crypto";
-import { open } from "node:fs/promises";
+import { lstat, open, readdir } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 
-import { externalRefSchema } from "@murphai/contracts";
+import { VAULT_LAYOUT, externalRefSchema } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
 
 import { VaultError } from "./errors.ts";
@@ -23,6 +26,8 @@ function receiptSchemas(object: typeof z.object | typeof z.strictObject) {
   const identity = object({ connectionId: sourceId, runId: sourceId, unit, inputDigest: digest });
   const receipt = object({
     schema: z.literal(schemaV1), identity,
+    binding: clinicalRetrievalBinding.optional(), witnesses: z.array(clinicalWitness).optional(),
+    presentation: clinicalFrozenPresentation.optional(),
     invalidatedFacets: z.array(object({ eventId: z.string().min(1), revision: z.number().int().positive() })).optional(),
     changes: z.array(object({
       action: z.enum(["created", "superseded", "retracted"]),
@@ -46,7 +51,7 @@ export function clinicalChangeRunRef(runId: string): string {
 }
 
 function shardPath(runRef: string) {
-  return `ledger/clinical-change-receipts/${digest.parse(runRef)}.jsonl`;
+  return `${VAULT_LAYOUT.clinicalChangeReceiptDirectory}/${digest.parse(runRef)}.jsonl`;
 }
 
 async function* readRun(vaultRoot: string, runRef: string, offset = 0) {
@@ -91,7 +96,7 @@ async function* readRun(vaultRoot: string, runRef: string, offset = 0) {
 export function hasClinicalRunChanges(vaultRoot: string, runId: string): Promise<boolean> {
   return withCanonicalWriteLock(vaultRoot, async () => {
     for await (const { receipt } of readRun(vaultRoot, clinicalChangeRunRef(runId))) {
-      if (receipt.changes.length > 0) return true;
+      if ((receipt.presentation?.visibleChanges ?? receipt.changes).length > 0) return true;
     }
     return false;
   });
@@ -152,10 +157,139 @@ function receiptConflict() {
 }
 
 export async function stageClinicalChangeReceipt(batch: WriteBatch, identity: ClinicalChangeReceiptIdentity,
-  changes: ClinicalRecordChange[], invalidatedFacets: NonNullable<StoredReceipt["invalidatedFacets"]> = []) {
-  const stored = receiptSchema.parse({ schema: schemaV1, identity, changes,
+  changes: ClinicalRecordChange[], invalidatedFacets: NonNullable<StoredReceipt["invalidatedFacets"]> = [],
+  publication?: Pick<ClinicalChangeReceipt, "binding" | "witnesses" | "presentation">) {
+  const stored = receiptSchema.parse({ schema: schemaV1, identity, changes, ...publication,
     ...(invalidatedFacets.length ? { invalidatedFacets } : {}) });
   await batch.stageJsonlAppend(shardPath(clinicalChangeRunRef(identity.runId)), JSON.stringify(stored) + "\n");
   const { invalidatedFacets: _privateBookkeeping, ...receipt } = stored;
   return receipt;
+}
+
+
+// Only private receipt metadata is cached. Raw FHIR pages never enter this cache.
+// Key by physical file identity so restore, append and replacement all invalidate it.
+interface ProofIndex {
+  parents: Map<string, ClinicalProofLocator[]>;
+  appleBases: Map<string, Set<string>>;
+  witnesses: ClinicalWitness[];
+  byLineage: Map<string, ClinicalWitness[]>;
+}
+
+function addToIndex<T>(index: Map<string, T[]>, key: string, value: T) {
+  const bucket = index.get(key);
+  if (bucket) bucket.push(value);
+  else index.set(key, [value]);
+}
+
+const receiptIndexes = new Map<string, { stamp: string; index: ProofIndex; bytes: number }>();
+let retainedBytes = 0;
+const MAX_RECEIPT_INDEX_BYTES = 16 * 1024 * 1024;
+
+async function* clinicalProofIndexes(vaultRoot: string) {
+  const directory = await resolveVaultPathOnDisk(vaultRoot, VAULT_LAYOUT.clinicalChangeReceiptDirectory);
+  let names: string[];
+  try { names = await readdir(directory.absolutePath); }
+  catch (error) { if (isErrnoException(error) && error.code === "ENOENT") return; throw error; }
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}\.jsonl$/u.test(name)) continue;
+    const ref = name.slice(0, -6);
+    const file = await resolveVaultPathOnDisk(vaultRoot, shardPath(ref));
+    const stat = await lstat(file.absolutePath, { bigint: true });
+    const stamp = [stat.dev, stat.ino, stat.ctimeNs, stat.size].join("/");
+    const cached = receiptIndexes.get(file.absolutePath);
+    if (cached?.stamp === stamp) { yield cached.index; continue; }
+    const index: ProofIndex = { parents: new Map(), appleBases: new Map(), witnesses: [], byLineage: new Map() };
+    for await (const { receipt } of readRun(vaultRoot, ref)) {
+      if (receipt.binding) {
+        const { parents, ...location } = receipt.binding;
+        for (const parent of parents) {
+          const locator = { ...location, ...parent };
+          addToIndex(index.parents, clinicalMatchKey(locator), locator);
+          if (location.sourceSystem === "apple-health-fhir") {
+            const lineage = clinicalLineageKey(locator);
+            const bases = index.appleBases.get(lineage) ?? new Set();
+            bases.add(location.fhirBaseUrlHash);
+            index.appleBases.set(lineage, bases);
+          }
+        }
+      }
+      for (const witness of receipt.witnesses ?? []) {
+        index.witnesses.push(witness);
+        addToIndex(index.byLineage, clinicalLineageKey(witness.apple), witness);
+        addToIndex(index.byLineage, clinicalLineageKey(witness.direct), witness);
+      }
+    }
+    const bytes = Number(stat.size);
+    const previous = receiptIndexes.get(file.absolutePath);
+    if (previous) { retainedBytes -= previous.bytes; receiptIndexes.delete(file.absolutePath); }
+    if (bytes <= MAX_RECEIPT_INDEX_BYTES) {
+      if (retainedBytes + bytes > MAX_RECEIPT_INDEX_BYTES) { receiptIndexes.clear(); retainedBytes = 0; }
+      receiptIndexes.set(file.absolutePath, { stamp, bytes, index });
+      retainedBytes += bytes;
+    }
+    yield index;
+  }
+}
+
+/** Probe only the affected identity/revision buckets in each stamped receipt shard. */
+export async function lookupClinicalProof(vaultRoot: string, keys: ReadonlySet<string>, affected: ReadonlySet<string>, apple: boolean) {
+  const matches = new Map<string, Map<string, ClinicalProofLocator>>();
+  const paired = new Map<string, ClinicalWitness>();
+  const appleBases = new Map<string, Set<string>>();
+  const lineages = new Set(affected);
+  for await (const index of clinicalProofIndexes(vaultRoot)) {
+    for (const key of keys) {
+      for (const other of index.parents.get(key) ?? []) {
+        if ((other.sourceSystem === "apple-health-fhir") === apple) continue;
+        const bucket = matches.get(key) ?? new Map<string, ClinicalProofLocator>();
+        const lineage = clinicalLineageKey(other);
+        lineages.add(lineage);
+        bucket.set(lineage, other);
+        matches.set(key, bucket);
+      }
+    }
+  }
+  for await (const index of clinicalProofIndexes(vaultRoot)) {
+    for (const key of lineages) {
+      for (const witness of index.byLineage.get(key) ?? []) paired.set(clinicalLineageKey(witness.apple), witness);
+      for (const base of index.appleBases.get(key) ?? []) {
+        const bases = appleBases.get(key) ?? new Set();
+        bases.add(base);
+        appleBases.set(key, bases);
+      }
+    }
+  }
+  return { matches, paired, appleBases };
+}
+
+export async function* clinicalWitnesses(vaultRoot: string) {
+  for await (const index of clinicalProofIndexes(vaultRoot)) yield* index.witnesses;
+}
+
+/** Private input for a daily review. The provider receives only current event ids and actions. */
+export async function readClinicalReviewChanges(vaultRoot: string, runRef: string, limit = 32) {
+  const bound = z.number().int().min(1).max(64).parse(limit);
+  return withCanonicalWriteLock(vaultRoot, async () => {
+    const items: Pick<ClinicalRecordChange, "action" | "eventId">[] = [];
+    const seen = new Set<string>();
+    for await (const { receipt } of readRun(vaultRoot, runRef)) {
+      const visible = receipt.presentation?.visibleChanges ?? receipt.changes;
+      for (let start = 0; start < visible.length; start += bound) {
+        const chunk = visible.slice(start, start + bound);
+        const current = await findEventsByExternalRefs({ vaultRoot, refs: chunk.map(c => ({
+          ...c.externalRef, version: undefined, facet: c.externalRef.facet ?? null, includeDeleted: true,
+        })) });
+        for (const [index, change] of chunk.entries()) {
+          const head = current[index];
+          if (!head || head.id !== change.eventId || eventSpineRevision(head) !== change.revision
+            || (change.action === "retracted") !== (head.lifecycle?.state === "deleted") || seen.has(head.id)) continue;
+          if (items.length === bound) return { items, more: true };
+          seen.add(head.id);
+          items.push({ eventId: head.id, action: change.action });
+        }
+      }
+    }
+    return { items, more: false };
+  });
 }

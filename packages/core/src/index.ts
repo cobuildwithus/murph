@@ -1,4 +1,7 @@
-export { hasClinicalRunChanges, clinicalChangeRunRef, listClinicalChangeReceipts, readClinicalChangeReceipt,
+export { heldAppleClinicalParents, readClinicalPresentationAliases } from "./clinical-presentation.ts";
+export type { ClinicalRetrievalBinding } from "./clinical-proof-types.ts";
+export { readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "./clinical-evidence.ts";
+export { readClinicalReviewChanges, hasClinicalRunChanges, clinicalChangeRunRef, listClinicalChangeReceipts, readClinicalChangeReceipt,
   type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity } from "./clinical-change-receipts.ts";
 export {
   BASELINE_EVENT_KINDS,
