@@ -1,7 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
-  type EventSource,
-  type ExternalRef,
   type MealNutrition,
   mealNutritionSchema,
 } from "@murphai/contracts";
@@ -18,19 +16,6 @@ import {
   parseInputObject,
   stripUndefined,
 } from "./shared.ts";
-
-export interface MealImportInput {
-  name?: string;
-  photoPath?: string;
-  audioPath?: string;
-  vaultRoot?: string;
-  occurredAt?: string | number | Date;
-  note?: string;
-  source?: EventSource;
-  ingredients?: string[];
-  nutrition?: MealNutrition;
-  externalRef?: ExternalRef;
-}
 
 export interface ImporterExecutionOptions {
   corePort?: unknown;

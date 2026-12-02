@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
@@ -12,112 +12,62 @@ import {
   importDocument,
   parseDelimitedRows,
   prepareCsvSampleImport,
-  prepareMealImport,
   profileCsvSampleFile,
 } from "../src/index.ts";
 import type { DocumentImportPayload, SampleImportPayload } from "../src/index.ts";
 import { createCorePortSpy, createTempFile } from "./test-helpers.ts";
 
-test("importDocument delegates a core-shaped document payload", async () => {
-  const filePath = await createTempFile("labs.pdf", "pdf-placeholder");
-  const { calls, corePort } = createCorePortSpy();
-
-  const result = await importDocument<{ ok: boolean; kind: string }>(
-    {
-      filePath,
-      note: "  annual lab packet  ",
-      occurredAt: "2026-03-11T14:00:00-05:00",
-    },
-    { corePort },
-  );
-
-  const [documentPayload] = calls.documents;
-
-  assert.ok(documentPayload);
-  assert.deepEqual(result, { ok: true, kind: "document" });
-  assert.equal(calls.documents.length, 1);
-  assert.equal(documentPayload.sourcePath, filePath);
-  assert.equal(documentPayload.title, "labs.pdf");
-  assert.equal(documentPayload.note, "annual lab packet");
-});
-
-test("addMeal validates attachments and maps to addMeal-compatible input", async () => {
-  const photoPath = await createTempFile("dinner.jpg", "image-placeholder");
-  const audioPath = await createTempFile("dinner-note.m4a", "audio-placeholder");
-  const { calls, corePort } = createCorePortSpy();
-
-  await addMeal(
-    {
-      photoPath,
-      audioPath,
-      note: "  salmon and rice  ",
-      occurredAt: new Date("2026-03-11T18:30:00Z"),
-    },
-    { corePort },
-  );
-
-  const [mealPayload] = calls.meals;
-
-  assert.ok(mealPayload);
-  assert.equal(calls.meals.length, 1);
-  assert.equal(mealPayload.photoPath, photoPath);
-  assert.equal(mealPayload.audioPath, audioPath);
-  assert.equal(mealPayload.note, "salmon and rice");
-});
-
-test("addMeal accepts structured-only meal input with ingredients and nutrition", async () => {
-  const { calls, corePort } = createCorePortSpy();
-
-  await addMeal(
-    {
+test.for([
+  { label: "note", input: { note: "  citrus salad  " }, expected: { note: "citrus salad" } },
+  { label: "ingredients", input: { ingredients: ["  fennel  "] }, expected: { ingredients: ["fennel"] } },
+  { label: "micronutrients", input: { nutrition: { micros: { ironMg: 3 } } }, expected: { nutrition: { micros: { ironMg: 3 } } } },
+  {
+    label: "ingredients and nutrition",
+    input: {
       source: "derived",
-      ingredients: [" salmon  ", "rice"],
-      nutrition: {
-        totals: {
-          calories: 690,
-          proteinGrams: 42,
-        },
-        provenance: {
-          source: "estimated",
-        },
-      },
+      ingredients: [" lentils ", "mint"],
+      nutrition: { totals: { calories: 320, proteinGrams: 18 }, provenance: { source: "estimated" } },
     },
-    { corePort },
+    expected: {
+      source: "derived",
+      ingredients: ["lentils", "mint"],
+      nutrition: { totals: { calories: 320, proteinGrams: 18 }, provenance: { source: "estimated" } },
+    },
+  },
+])("addMeal persists $label without creating media attachments", async ({ input, expected }, { onTestFinished }) => {
+  const vaultRoot = await mkdtemp(join(tmpdir(), "murph-meal-import-"));
+  onTestFinished(() => rm(vaultRoot, { recursive: true, force: true }));
+  await coreRuntime.initializeVault({ vaultRoot });
+
+  const meal = await addMeal<Awaited<ReturnType<typeof coreRuntime.addMeal>>>(
+    { vaultRoot, ...input }, { corePort: coreRuntime },
   );
-
-  const [mealPayload] = calls.meals;
-
-  assert.ok(mealPayload);
-  assert.equal(mealPayload.photoPath, undefined);
-  assert.equal(mealPayload.audioPath, undefined);
-  assert.equal(mealPayload.source, "derived");
-  assert.deepEqual(mealPayload.ingredients, ["salmon", "rice"]);
-  assert.deepEqual(mealPayload.nutrition, {
-    totals: {
-      calories: 690,
-      proteinGrams: 42,
-    },
-    provenance: {
-      source: "estimated",
-    },
-  });
+  const [record] = await coreRuntime.readJsonlRecords({ vaultRoot, relativePath: meal.eventPath });
+  assert.partialDeepStrictEqual(record, { kind: "meal", mealId: meal.mealId, ...expected });
+  assert.deepEqual(record?.attachments ?? [], []);
+  assert.equal(meal.photo, null);
+  assert.equal(meal.audio, null);
 });
 
-test("addMeal accepts text-only meal notes without requiring a photo", async () => {
-  const { calls, corePort } = createCorePortSpy();
+test("addMeal imports both media files and preserves their contents", async ({ onTestFinished }) => {
+  const root = await mkdtemp(join(tmpdir(), "murph-media-import-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const vaultRoot = join(root, "vault");
+  const photoPath = join(root, "snack.jpg");
+  const audioPath = join(root, "snack.m4a");
+  await writeFile(photoPath, "image fixture");
+  await writeFile(audioPath, "audio fixture");
+  await coreRuntime.initializeVault({ vaultRoot });
 
-  await addMeal(
-    {
-      note: "soup",
-    },
-    { corePort },
+  const meal = await addMeal<Awaited<ReturnType<typeof coreRuntime.addMeal>>>(
+    { vaultRoot, photoPath, audioPath, note: "  pear  " }, { corePort: coreRuntime },
   );
-
-  const [mealPayload] = calls.meals;
-  assert.ok(mealPayload);
-  assert.equal(mealPayload.photoPath, undefined);
-  assert.equal(mealPayload.audioPath, undefined);
-  assert.equal(mealPayload.note, "soup");
+  const [record] = await coreRuntime.readJsonlRecords({ vaultRoot, relativePath: meal.eventPath });
+  assert.equal(record?.note, "pear");
+  assert.ok(meal.photo);
+  assert.ok(meal.audio);
+  assert.equal(await readFile(join(vaultRoot, meal.photo.relativePath), "utf8"), "image fixture");
+  assert.equal(await readFile(join(vaultRoot, meal.audio.relativePath), "utf8"), "audio fixture");
 });
 
 test("addMeal rejects requests without any supported meal content", async () => {
@@ -132,39 +82,6 @@ test("addMeal rejects requests without any supported meal content", async () => 
       ),
     /photoPath, audioPath, note, ingredients, or nutrition/,
   );
-});
-
-test("importCsvSamples parses rows and emits recordedAt values for core", async () => {
-  const filePath = await createTempFile(
-    "heart-rate.csv",
-    [
-      "timestamp,bpm,device,context",
-      "2026-03-11T08:00:00Z,72,watch,resting",
-      "2026-03-11T08:05:00Z,75,watch,\"post, walk\"",
-    ].join("\n"),
-  );
-  const { calls, corePort } = createCorePortSpy();
-  await importCsvSamples({
-    filePath,
-    stream: "heart_rate", tsColumn: "timestamp", valueColumn: "bpm", unit: "bpm",
-    metadataColumns: ["device", "context"], source: "device",
-  }, { corePort });
-
-  const [samplePayload] = calls.samples;
-
-  assert.ok(samplePayload);
-  assert.equal(calls.samples.length, 1);
-  assert.equal(samplePayload.stream, "heart_rate");
-  assert.equal(samplePayload.unit, "bpm");
-  assert.equal(samplePayload.source, "device");
-  assert.equal(samplePayload.sourcePath, filePath);
-  assert.equal(samplePayload.samples.length, 2);
-  assert.equal(samplePayload.samples[1]?.recordedAt, "2026-03-11T08:05:00.000Z");
-  assert.equal(samplePayload.batchProvenance?.sourceFileName, "heart-rate.csv");
-  assert.equal(samplePayload.batchProvenance?.importConfig?.metadataColumns?.length, 2);
-  assert.equal(samplePayload.batchProvenance?.rowCount, 2);
-  assert.equal(samplePayload.batchProvenance?.skippedCount, 0);
-  assert.deepEqual(samplePayload.batchProvenance?.skipReasons, []);
 });
 
 test("importCsvSamples auto-imports multiple recognizable sample columns and normalizes suffixed values", async () => {
@@ -266,15 +183,12 @@ test("profileCsvSampleFile exposes a non-mutating CSV plan with source hints and
       "   ,   ,   ,   ",
     ].join("\n"),
   );
-  const { calls } = createCorePortSpy();
-
   const profile = await profileCsvSampleFile({
     filePath,
     includeSummary: true,
     summaryProfile: "oxygen-night",
   });
 
-  assert.equal(calls.samples.length, 0);
   assert.equal(profile.file.kind, "csv");
   assert.equal(profile.file.fileName, "O2Ring-export.csv");
   assert.equal(profile.file.blankRowCount, 1);
@@ -292,14 +206,6 @@ test("profileCsvSampleFile exposes a non-mutating CSV plan with source hints and
   assert.equal(profile.series.find((entry) => entry.stream === "spo2")?.importableCount, 3);
   assert.equal(profile.summaries?.find((entry) => entry.stream === "spo2")?.thresholds[1]?.below, 90);
   assert.deepEqual(profile.summaries?.find((entry) => entry.stream === "spo2")?.thresholds.map((entry) => entry.below), [92, 90, 88]);
-});
-
-test("parseDelimitedRows handles quoted commas", () => {
-  const rows = parseDelimitedRows('a,b\n1,"two,three"\n', ",");
-  assert.deepEqual(rows, [
-    ["a", "b"],
-    ["1", "two,three"],
-  ]);
 });
 
 test("addMeal keeps canonical vaultRoot and ignores the removed vault alias", async () => {
@@ -576,93 +482,6 @@ test("importDocument accepts a narrow core port with only the called export", as
   assert.equal(result, "visit-note.txt");
 });
 
-test("prepareMealImport requires canonical vaultRoot and omits missing audio", async () => {
-  const photoPath = await createTempFile("breakfast.jpg", "image-placeholder");
-
-  const payload = await prepareMealImport({
-    photoPath,
-    vaultRoot: "/tmp/example-vault",
-    note: "  eggs and fruit  ",
-  });
-
-  assert.equal(payload.photoPath, photoPath);
-  assert.equal(payload.audioPath, undefined);
-  assert.equal(payload.vaultRoot, "/tmp/example-vault");
-  assert.equal(payload.note, "eggs and fruit");
-});
-
-test("prepareMealImport accepts note-only meal input", async () => {
-  const payload = await prepareMealImport({
-    vaultRoot: "/tmp/example-vault",
-    note: "  eggs and fruit  ",
-  });
-
-  assert.equal(payload.photoPath, undefined);
-  assert.equal(payload.audioPath, undefined);
-  assert.equal(payload.vaultRoot, "/tmp/example-vault");
-  assert.equal(payload.note, "eggs and fruit");
-});
-
-test("prepareMealImport preserves structured-only meal data", async () => {
-  const payload = await prepareMealImport({
-    vaultRoot: "/tmp/example-vault",
-    source: "derived",
-    ingredients: [" salmon  ", "rice"],
-    nutrition: {
-      totals: {
-        calories: 690,
-      },
-      provenance: {
-        source: "estimated",
-      },
-    },
-  });
-
-  assert.equal(payload.photoPath, undefined);
-  assert.equal(payload.audioPath, undefined);
-  assert.equal(payload.vaultRoot, "/tmp/example-vault");
-  assert.equal(payload.source, "derived");
-  assert.deepEqual(payload.ingredients, ["salmon", "rice"]);
-  assert.deepEqual(payload.nutrition, {
-    totals: {
-      calories: 690,
-    },
-    provenance: {
-      source: "estimated",
-    },
-  });
-});
-
-test("prepareMealImport accepts ingredients-only structured meals", async () => {
-  const payload = await prepareMealImport({
-    vaultRoot: "/tmp/example-vault",
-    ingredients: [" salmon  ", "rice"],
-  });
-
-  assert.equal(payload.photoPath, undefined);
-  assert.equal(payload.audioPath, undefined);
-  assert.equal(payload.note, undefined);
-  assert.deepEqual(payload.ingredients, ["salmon", "rice"]);
-  assert.equal(payload.nutrition, undefined);
-});
-
-test("prepareMealImport accepts micronutrient-only structured meals", async () => {
-  const payload = await prepareMealImport({
-    vaultRoot: "/tmp/example-vault",
-    nutrition: {
-      micros: {
-        vitaminB12Mcg: 2.4,
-      },
-    },
-  });
-
-  assert.deepEqual(payload.nutrition, {
-    micros: {
-      vitaminB12Mcg: 2.4,
-    },
-  });
-});
-
 test("prepareCsvSampleImport skips blank rows and omits empty metadata columns", async () => {
   const vaultRoot = await mkdtemp(join(tmpdir(), "murph-vault-"));
   await coreRuntime.initializeVault({ vaultRoot });
@@ -842,21 +661,17 @@ test("importDocument with the real core runtime writes an immutable raw manifest
 
   await coreRuntime.initializeVault({ vaultRoot });
 
-  const result = await importDocument<{
-    documentId: string;
-    raw: {
-      relativePath: string;
-    };
-    manifestPath: string;
-  }>(
+  const result = await importDocument<Awaited<ReturnType<typeof coreRuntime.importDocument>>>(
     {
       filePath,
       vaultRoot,
-      note: "baseline import",
+      note: "  baseline import  ",
     },
     { corePort: coreRuntime },
   );
 
+  const [record] = await coreRuntime.readJsonlRecords({ vaultRoot, relativePath: result.eventPath });
+  assert.partialDeepStrictEqual(record, { documentId: result.documentId, title: "labs.pdf", note: "baseline import" });
   assert.match(
     result.manifestPath,
     new RegExp(String.raw`^raw/documents/.+/manifest\.${result.documentId}\.[^/]+\.json$`, "u"),
@@ -886,7 +701,7 @@ test("importCsvSamples with the real core runtime writes a batch manifest with r
     [
       "timestamp,bpm,device,context",
       "2026-03-11T08:00:00Z,72,watch,resting",
-      "2026-03-11T08:05:00Z,75,watch,walk",
+      "2026-03-11T09:05:00+01:00,75,watch,\"hill, trail\"",
     ].join("\n"),
   );
 
@@ -897,6 +712,7 @@ test("importCsvSamples with the real core runtime writes a batch manifest with r
       filePath,
       vaultRoot,
       stream: "heart_rate",
+      source: "device",
       tsColumn: "timestamp",
       valueColumn: "bpm",
       unit: "bpm",
@@ -918,11 +734,19 @@ test("importCsvSamples with the real core runtime writes a batch manifest with r
     ),
   );
 
+  const ledgerFile = result.imports[0]?.ledgerFiles[0];
+  assert.ok(ledgerFile);
+  const records = await coreRuntime.readJsonlRecords({ vaultRoot, relativePath: ledgerFile });
+  assert.equal(records.length, 2);
+  assert.partialDeepStrictEqual(records[1], {
+    recordedAt: "2026-03-11T08:05:00.000Z", stream: "heart_rate", value: 75, unit: "bpm", source: "device",
+  });
   const manifest = JSON.parse(
     await readFile(join(vaultRoot, result.imports[0]?.manifestPath ?? ""), "utf8"),
   ) as {
     importKind: string;
     provenance: {
+      sourceFileName: string;
       importedCount: number;
       rowCount: number;
       skippedCount: number;
@@ -934,6 +758,7 @@ test("importCsvSamples with the real core runtime writes a batch manifest with r
   };
 
   assert.equal(manifest.importKind, "sample_batch");
+  assert.equal(manifest.provenance.sourceFileName, "heart-rate.csv");
   assert.equal(manifest.provenance.importedCount, 2);
   assert.equal(manifest.provenance.rowCount, 2);
   assert.equal(manifest.provenance.skippedCount, 0);

@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type {
-  DocumentImportPayload,
   MealImportPayload,
   SampleImportPayload,
 } from "../src/core-port.ts";
@@ -20,7 +19,6 @@ export async function createTempFile(
 }
 
 export interface CorePortSpyCalls {
-  documents: DocumentImportPayload[];
   meals: MealImportPayload[];
   sampleValidations: SampleImportPayload[];
   samples: SampleImportPayload[];
@@ -28,7 +26,6 @@ export interface CorePortSpyCalls {
 
 export function createCorePortSpy() {
   const calls: CorePortSpyCalls = {
-    documents: [],
     meals: [],
     sampleValidations: [],
     samples: [],
@@ -37,10 +34,6 @@ export function createCorePortSpy() {
   return {
     calls,
     corePort: {
-      async importDocument(payload: DocumentImportPayload) {
-        calls.documents.push(payload);
-        return { ok: true, kind: "document" as const };
-      },
       async addMeal(payload: MealImportPayload) {
         calls.meals.push(payload);
         return { ok: true, kind: "meal" as const };
