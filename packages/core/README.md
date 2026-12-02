@@ -11,6 +11,10 @@ without splitting the ledger or introducing another reader. See
 [the assembled CLI experiment](bench/README.md#cold-cli-event-read-import-experiment)
 for the measured-work acceptance boundary.
 
+`@murphai/core/clinical-event-read` exposes the receipt-backed alias reader
+used by exact display lookups. Physical event reads and mutations use the
+canonical event-read entry directly.
+
 Reads by exact event id, and by meal or document owner id, parse a closed-month
 archive only where a row's text holds the id. Archives are parsed in full before
 they are written, so rows that cannot match are skipped unparsed. The plain

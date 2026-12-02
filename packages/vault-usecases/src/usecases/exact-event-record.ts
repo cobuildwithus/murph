@@ -7,26 +7,7 @@ import type { QueryCanonicalEntity } from '../query-runtime.js'
 import { loadRuntimeModule } from '../runtime-import.js'
 import { toVaultCliError } from './vault-usecase-helpers.js'
 
-interface ExactEventCoreRuntime {
-  readClinicalPresentationAliases(vaultRoot: string): Promise<Map<string, string | null>>
-  readEvent(input: {
-    vaultRoot: string
-    eventId: string
-  }): Promise<{
-    eventId: string
-    ledgerFile: string
-    event: EventRecord
-  }>
-  readOwnedEvent(input: {
-    vaultRoot: string
-    kind: 'document' | 'meal'
-    ownerId: string
-  }): Promise<{
-    eventId: string
-    ledgerFile: string
-    event: EventRecord
-  }>
-}
+type ExactEventCoreRuntime = typeof import('@murphai/core/event-read')
 
 const storedEventReadErrorMappings = {
   EVENT_CONTRACT_INVALID: {
@@ -63,8 +44,8 @@ export function isExactEventLookup(lookup: string): boolean {
 
 /** Normal display may resolve the old Apple id. Core mutation readers always use the requested id. */
 export async function readExactEventRecord(input: Parameters<typeof readPhysicalEventRecord>[0]): Promise<ExactEventRecord> {
-  const core = await loadRuntimeModule<ExactEventCoreRuntime>('@murphai/core/event-read')
-  const aliases = await core.readClinicalPresentationAliases(input.vault)
+  const { readClinicalPresentationAliases } = await import('@murphai/core/clinical-event-read')
+  const aliases = await readClinicalPresentationAliases(input.vault)
   const id = input.lookup.trim()
   const target = aliases.has(id) ? aliases.get(id) : id
   if (!target) throw notFound(input.entityLabel, id)

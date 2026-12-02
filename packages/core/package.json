@@ -19,6 +19,10 @@
       "types": "./dist/event-read.d.ts",
       "default": "./dist/event-read.js"
     },
+    "./clinical-event-read": {
+      "types": "./dist/clinical-event-read.d.ts",
+      "default": "./dist/clinical-event-read.js"
+    },
     "./memory": {
       "types": "./dist/memory.d.ts",
       "default": "./dist/memory.js"

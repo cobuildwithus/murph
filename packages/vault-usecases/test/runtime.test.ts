@@ -88,6 +88,7 @@ function createQueryRuntimeStub() {
 
 afterEach(() => {
   vi.doUnmock("@murphai/core");
+  vi.doUnmock("@murphai/core/clinical-event-read");
   vi.doUnmock("../src/runtime-import.ts");
   vi.doUnmock("../src/usecases/runtime.js");
   vi.restoreAllMocks();
@@ -474,7 +475,7 @@ test("importers-runtime-load times each importer import call and preserves its v
   assert.equal(await runtimeModule.loadImportersRuntimeModule(), importersModule);
 });
 
-for (const lookupKind of ["exact", "owner"] as const) {
+for (const lookupKind of ["exact", "physical", "owner"] as const) {
   test(`event-core-load times ${lookupKind} imports without timing reads or changing results/errors`, async () => {
     const originalClock = process.hrtime.bigint;
     let clock = 0n;
@@ -489,6 +490,7 @@ for (const lookupKind of ["exact", "owner"] as const) {
     };
     const ledgerFile = "ledger/events/2026/2026-01.jsonl";
     const read = vi.fn(async () => { advance(7); return { eventId: event.id, ledgerFile, event }; });
+    const aliases = vi.fn(async () => { advance(13); return new Map<string, string | null>(); });
     const importFailure = Object.assign(new Error("PRIVATE_SENTINEL"), { details: { payload: "PRIVATE_SENTINEL" } });
     let rejectImport = false;
     const load = vi.fn(async (specifier: string) => {
@@ -499,12 +501,18 @@ for (const lookupKind of ["exact", "owner"] as const) {
     });
     const module = await importWithMocks<typeof import("../src/usecases/exact-event-record.ts")>(
       "../src/usecases/exact-event-record.ts",
-      { "../src/runtime-import.ts": () => ({ loadRuntimeModule: load }) },
+      {
+        "../src/runtime-import.ts": () => ({ loadRuntimeModule: load }),
+        "@murphai/core/clinical-event-read": () => ({ readClinicalPresentationAliases: aliases }),
+      },
     );
     const { timeCliDispatch, withCliTiming } = await import("@murphai/runtime-state/node/cli-timing");
-    const run = () => lookupKind === "exact"
-      ? module.readExactEventRecord({ vault: "./PRIVATE_SENTINEL", lookup: ` ${event.id} `, entityLabel: "meal" })
-      : module.readOwnedEventRecord({ vault: "./PRIVATE_SENTINEL", lookup: ` ${event.mealId} `, kind: "meal" });
+    const run = () => {
+      const vault = "./PRIVATE_SENTINEL";
+      if (lookupKind === "owner") return module.readOwnedEventRecord({ vault, lookup: ` ${event.mealId} `, kind: "meal" });
+      const input = { vault, lookup: ` ${event.id} `, entityLabel: "meal" };
+      return lookupKind === "exact" ? module.readExactEventRecord(input) : module.readPhysicalEventRecord(input);
+    };
     const reports: CliTiming[] = [];
     const timed = async (action: () => Promise<void>) =>
       withCliTiming(() => timeCliDispatch("meal show", action), (report) => { reports.push(report); });
@@ -520,6 +528,7 @@ for (const lookupKind of ["exact", "owner"] as const) {
       }
       assert.equal(read.mock.calls.length, 3);
       assert.equal(load.mock.calls.length, 3);
+      assert.equal(aliases.mock.calls.length, lookupKind === "exact" ? 3 : 0);
       rejectImport = true;
       await assert.rejects(timed(async () => { await run(); }), (error: unknown) => error === importFailure);
       // Disabled instrumentation preserves the identical loader rejection too.
