@@ -14,7 +14,7 @@ import {
   CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest, hasClinicalDocumentContentDigest,
 } from "./clinical-document-content.ts";
 
-type SourceBinding = Pick<ClinicalRawManifest, "sourceSystem" | "fhirBaseUrlHash" | "patientIdHash">;
+type SourceBinding = Pick<ClinicalRawManifest, "connectionId" | "sourceSystem" | "fhirBaseUrlHash" | "patientIdHash">;
 type Evidence = NonNullable<EventRecord["evidence"]>[number];
 type DownloadedAttachment = Extract<ClinicalDocumentAttachment, { status: "downloaded" }>;
 type AttestedManifest = { manifest: ClinicalRawManifest; manifestPath: string };
@@ -46,6 +46,7 @@ async function readAttestedClinicalManifest(vaultRoot: string, rawRef: string, b
   const manifest = clinicalRawManifestSchema.parse(JSON.parse((await readBounded(vaultRoot, manifestPath, 4 * 1024 * 1024, label)).toString("utf8")));
   if (parts[3] !== manifest.connectionId || parts[4] !== manifest.retrievalJobId
     || manifest.sourceSystem !== binding.sourceSystem || manifest.fhirBaseUrlHash !== binding.fhirBaseUrlHash
+    || (manifest.sourceSystem === "apple-health-fhir" && manifest.connectionId !== binding.connectionId)
     || manifest.patientIdHash !== binding.patientIdHash) throw new Error(`Clinical ${label} source binding is invalid.`);
   return { manifest, manifestPath };
 }

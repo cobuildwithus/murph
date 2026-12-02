@@ -1,3 +1,4 @@
+import { revokeAppleClinicalEnrollmentTx } from "../clinical-records/apple-revocation";
 import "server-only";
 
 import { createHash, randomBytes } from "node:crypto";
@@ -448,6 +449,7 @@ export async function revokeHostedConsentScope(input: {
     // must observe the committed revocation before it can persist new work.
     await lockHostedMemberRow(tx, input.memberId);
     if (input.scope === HOSTED_HEALTH_DATA_CONSENT_SCOPE) {
+      await revokeAppleClinicalEnrollmentTx(tx, input.memberId, now);
       await tx.hostedMember.updateMany({
         where: { id: input.memberId, clinicalRecordMessageMode: { not: "off" } },
         data: { clinicalRecordMessageMode: "off", clinicalRecordMessageRevision: { increment: 1 } },

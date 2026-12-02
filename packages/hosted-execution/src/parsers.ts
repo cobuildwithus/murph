@@ -243,6 +243,81 @@ export {
   parseHostedRuntimeSignal,
 } from "./parsers/orchestration-control.ts";
 
+function appleClinicalUuid(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value)) {
+    throw new ContractValidationError("Invalid Apple Health clinical pointer.");
+  }
+  return value;
+}
+
+function parseClinicalPointerWake(input: {
+  eventId: string;
+  kind: string;
+  occurredAt: string;
+  record: Record<string, unknown>;
+  wireUserId: string;
+}): HostedExecutionWake | null {
+  if (input.kind === "clinical-records.apple-batch") {
+    assertExactHostedClinicalRecordsKeys(input.record, ["kind", "eventId", "userId", "occurredAt", "enrollmentId", "batchId"], "Clinical batch wake");
+    return {
+      kind: input.kind,
+      eventId: appleClinicalUuid(input.eventId),
+      occurredAt: input.occurredAt,
+      userId: input.wireUserId,
+      enrollmentId: appleClinicalUuid(input.record.enrollmentId),
+      batchId: appleClinicalUuid(input.record.batchId),
+    };
+  }
+  if (!isClinicalRunPointerKind(input.kind)) return null;
+  assertExactHostedClinicalRecordsKeys(
+    input.record,
+    ["eventId", "generation", "kind", "occurredAt", "runId", "userId"],
+    "Hosted execution wake clinical-records.sync-requested",
+  );
+  return {
+    eventId: input.eventId,
+    generation: parseHostedExecutionPositiveGeneration(
+      input.record.generation,
+      "Hosted execution wake clinical-records.sync-requested generation",
+    ),
+    occurredAt: input.occurredAt,
+    kind: input.kind,
+    runId: parseHostedClinicalRecordsIdentifier(input.record.runId),
+    userId: input.wireUserId,
+  };
+}
+
+function parseClinicalPointerEvent(input: {
+  kind: string;
+  record: Record<string, unknown>;
+  userId: string;
+}): HostedExecutionEvent | null {
+  if (input.kind === "clinical-records.apple-batch") {
+    assertExactHostedClinicalRecordsKeys(input.record, ["kind", "userId", "enrollmentId", "batchId"], "Clinical batch event");
+    return {
+      kind: input.kind,
+      userId: input.userId,
+      enrollmentId: appleClinicalUuid(input.record.enrollmentId),
+      batchId: appleClinicalUuid(input.record.batchId),
+    };
+  }
+  if (!isClinicalRunPointerKind(input.kind)) return null;
+  assertExactHostedClinicalRecordsKeys(
+    input.record,
+    ["generation", "kind", "runId", "userId"],
+    "Hosted execution clinical-records.sync-requested",
+  );
+  return {
+    generation: parseHostedExecutionPositiveGeneration(
+      input.record.generation,
+      "Hosted execution clinical-records.sync-requested generation",
+    ),
+    kind: input.kind,
+    runId: parseHostedClinicalRecordsIdentifier(input.record.runId),
+    userId: input.userId,
+  };
+}
+
 function isClinicalRunPointerKind(kind: string): kind is "clinical-records.sync-requested" | "clinical-records.change-recorded" {
   return kind === "clinical-records.sync-requested" || kind === "clinical-records.change-recorded";
 }
@@ -331,25 +406,8 @@ export function parseHostedExecutionWake(value: unknown): HostedExecutionWake {
     wireUserId,
   });
   if (vaultDataWake) return vaultDataWake;
-
-  if (isClinicalRunPointerKind(kind)) {
-    assertExactHostedClinicalRecordsKeys(
-      record,
-      ["eventId", "generation", "kind", "occurredAt", "runId", "userId"],
-      "Hosted execution wake clinical-records.sync-requested",
-    );
-    return {
-      eventId,
-      generation: parseHostedExecutionPositiveGeneration(
-        record.generation,
-        "Hosted execution wake clinical-records.sync-requested generation",
-      ),
-      occurredAt,
-      kind,
-      runId: parseHostedClinicalRecordsIdentifier(record.runId),
-      userId: wireUserId,
-    };
-  }
+  const clinicalWake = parseClinicalPointerWake({ eventId, kind, occurredAt, record, wireUserId });
+  if (clinicalWake) return clinicalWake;
 
   switch (kind) {
     case "conversation.message":
@@ -1294,23 +1352,8 @@ export function parseHostedExecutionEvent(value: unknown): HostedExecutionEvent 
   const record = requireObject(value, "Hosted execution event");
   const kind = requireString(record.kind, "Hosted execution event kind");
   const userId = requireString(record.userId, "Hosted execution event userId");
-
-  if (isClinicalRunPointerKind(kind)) {
-    assertExactHostedClinicalRecordsKeys(
-      record,
-      ["generation", "kind", "runId", "userId"],
-      "Hosted execution clinical-records.sync-requested",
-    );
-    return {
-      generation: parseHostedExecutionPositiveGeneration(
-        record.generation,
-        "Hosted execution clinical-records.sync-requested generation",
-      ),
-      kind,
-      runId: parseHostedClinicalRecordsIdentifier(record.runId),
-      userId,
-    };
-  }
+  const clinicalEvent = parseClinicalPointerEvent({ kind, record, userId });
+  if (clinicalEvent) return clinicalEvent;
 
   switch (kind) {
     case "member.activated": {

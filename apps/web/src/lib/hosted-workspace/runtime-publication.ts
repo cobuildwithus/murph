@@ -1,3 +1,4 @@
+import { assertAppleClinicalPublicationTx } from "../clinical-records/apple-authority";
 import { isDeepStrictEqual } from "node:util";
 import type { HostedExecutionRuntimeAuthority } from "@murphai/hosted-execution/auth";
 import { parseHostedExecutionSnapshotRef, parseHostedBrowserVaultReplicaRef, isHostedWorkspaceSnapshotV2Ref } from "@murphai/hosted-execution/parsers";
@@ -38,6 +39,7 @@ export async function checkpointHostedRuntimeWorkspace(
           const owner = await requireHostedRuntimeCallbackTx(tx, input.userId, input.runtimeAuthority
             ? { ...input.runtimeAuthority, userId: input.userId }
             : null);
+          if (owner?.appleClinicalEnrollmentId) await assertAppleClinicalPublicationTx(tx, input.userId, owner.appleClinicalEnrollmentId);
           const snapshot = parseHostedExecutionSnapshotRef(input.snapshotRef);
           if (owner) await requireRuntimeResourcesPublishableTx(tx, input.userId, snapshotOrphanCandidates(snapshot));
           const result = await checkpointHostedWorkspaceTx({ ...input, tx });
@@ -110,6 +112,7 @@ export async function publishHostedRuntimeBrowserVaultReplica(
     const owner = await requireHostedRuntimeCallbackTx(tx, input.userId, input.runtimeAuthority
       ? { ...input.runtimeAuthority, userId: input.userId }
       : null);
+    if (owner?.appleClinicalEnrollmentId) await assertAppleClinicalPublicationTx(tx, input.userId, owner.appleClinicalEnrollmentId);
     const replica = parseHostedBrowserVaultReplicaRef(input.replicaRef);
     if (owner && replica) await requireRuntimeResourcesPublishableTx(tx, input.userId, [replicaOrphanCandidate(replica)]);
     const result = await publishLatestBrowserVaultReplicaRefTx({ ...input, tx });

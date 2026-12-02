@@ -179,6 +179,8 @@ export const HOSTED_RUNNER_WEB_CONTROL_ROUTES = {
     "clinical_records_fetch_page",
     HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
   ),
+  appleClinicalRead: defineHostedRunnerWebControlPostRoute("apple_clinical_read", "/api/internal/clinical-records/runtime/apple-batches/read"),
+  appleClinicalAck: defineHostedRunnerWebControlPostRoute("apple_clinical_ack", "/api/internal/clinical-records/runtime/apple-batches/ack"),
   clinicalRecordsReadRun: defineHostedRunnerWebControlPostRoute(
     "clinical_records_read_run",
     HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH,

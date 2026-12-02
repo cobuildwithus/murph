@@ -754,6 +754,7 @@ describe("hosted execution coverage gaps", () => {
       "assistant.notification.requested",
       "assistant.ask.requested",
       "assistant.ask.completed",
+      "clinical-records.apple-batch",
       "clinical-records.sync-requested",
       "clinical-records.change-recorded",
       "device-sync.wake",

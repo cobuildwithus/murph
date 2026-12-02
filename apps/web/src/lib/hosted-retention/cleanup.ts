@@ -67,6 +67,7 @@ export interface HostedControlPlaneRetentionCleanupResult {
   expiredLinqGroupRisk: { handles: number; sightings: number };
   expiredAssistantRuntimeIssuesDeleted: number;
   expiredAuthRecordsDeleted: number;
+  expiredAppleClinicalBatches: number;
   expiredClinicalRecordConnectIntentsDeleted: number;
   expiredClinicalRecordOauthSessionsDeleted: number;
   expiredConnectedAppConnectIntentsDeleted: number;
@@ -155,7 +156,9 @@ export async function runHostedControlPlaneRetentionCleanup(input: {
 
   const expiredCustomConnectionAuthorizationsDeleted = await deleteExpiredCustomConnectionAuthorizations({ now, prisma });
   const expiredCustomConnectionActionRequestsDeleted = await deleteExpiredCustomConnectionActionRequests({ now, prisma });
+  const expiredAppleClinicalBatches = await expireAppleClinicalBatches({ now, prisma });
   return {
+    expiredAppleClinicalBatches,
     expiredLinqGroupRisk,
     compactedLinqProviderEventDiagnostics,
     expiredAssistantRuntimeIssuesDeleted,
@@ -821,6 +824,28 @@ export async function deleteExpiredDeviceOauthSessions(input: {
   `);
 }
 
+export async function expireAppleClinicalBatches({ now, prisma }: { now: Date; prisma: PrismaClient }) {
+  const count = await runControlArtifactRetentionBatches(() => prisma.$executeRaw`
+    WITH due AS MATERIALIZED (
+      SELECT member_id, batch_id, status FROM apple_clinical_batch WHERE expires_at <= ${now}
+      ORDER BY expires_at, member_id, batch_id LIMIT ${HOSTED_CONTROL_ARTIFACT_RETENTION_BATCH_SIZE}
+      FOR UPDATE SKIP LOCKED
+    ), expired AS (
+      UPDATE apple_clinical_batch b SET status = 'expired', expires_at = ${new Date(now.getTime() + 30 * DAY_MS)}
+      FROM due WHERE (b.member_id, b.batch_id) = (due.member_id, due.batch_id) AND due.status = 'queued'
+    )
+    DELETE FROM apple_clinical_batch b USING due
+    WHERE (b.member_id, b.batch_id) = (due.member_id, due.batch_id) AND due.status <> 'queued'
+  `);
+  const cleanup = await prisma.appleClinicalBatch.findMany({ where: { status: { not: "queued" }, stageId: { not: null } },
+    select: { memberId: true, batchId: true, stageId: true }, orderBy: { expiresAt: "asc" }, take: 16 });
+  if (cleanup.length) {
+    const { clearOwnedAppleStage } = await import("../clinical-records/apple-batches");
+    for (const row of cleanup) await clearOwnedAppleStage(row, prisma);
+  }
+  return count;
+}
+
 async function deleteExpiredClinicalRecordConnectIntents(input: {
   now: Date;
   prisma: Pick<PrismaClient, "$executeRaw">;
@@ -1002,7 +1027,7 @@ export async function deleteExpiredRuntimePutDrains(input: {
       SELECT drain."user_id", drain."write_id"
       FROM "hosted_runtime_put_drain" AS drain
       WHERE drain."completed_at" < ${cutoff}
-        AND drain."kind" IN ('replica', 'snapshot')
+        AND drain."kind" IN ('replica', 'snapshot', 'apple_clinical')
         AND NOT EXISTS (
           SELECT 1
           FROM "hosted_runtime_owner" AS owner

@@ -192,6 +192,7 @@ export const HOSTED_MAILBOX_KINDS = [
   "assistant.notification.requested",
   "assistant.ask.requested",
   "assistant.ask.completed",
+  "clinical-records.apple-batch",
   "clinical-records.sync-requested",
   "clinical-records.change-recorded",
   "clinical-records.enrichment-requested",

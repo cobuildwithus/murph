@@ -122,6 +122,20 @@ export function createHostedWebClinicalRecordsPort(input: {
       });
       return clinicalNotificationDecisionSchema.parse(payload);
     },
+    async readAppleBatch(request, options) {
+      const { appleClinicalReadSchema, appleClinicalReadResponseSchema } = await import("@murphai/hosted-execution/clinical-records");
+      const result = await fetchHostedWebControlPlaneJson({ ...input, body: appleClinicalReadSchema.parse(request),
+        description: "Clinical batch read", route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.appleClinicalRead,
+        sensitiveResponseBody: { maxBytes: 1_400_000 }, signal: options?.signal ?? null });
+      return appleClinicalReadResponseSchema.parse(result);
+    },
+    async ackAppleBatch(request, options) {
+      const { appleClinicalAckSchema, parseHostedClinicalRecordsRecordOutcomeResponse } = await import("@murphai/hosted-execution/clinical-records");
+      const result = await fetchHostedWebControlPlaneJson({ ...input, body: appleClinicalAckSchema.parse(request),
+        description: "Clinical batch acknowledgement", route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.appleClinicalAck,
+        sensitiveResponseBody: { maxBytes: 4096 }, signal: options?.signal ?? null });
+      parseHostedClinicalRecordsRecordOutcomeResponse(result);
+    },
     async readRun(request, options) {
       const {
         parseHostedClinicalRecordsReadRunRequest,

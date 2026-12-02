@@ -146,7 +146,7 @@ export async function handleRunnerWebControlRequest(input: {
       input.request.headers.get(HOSTED_VAULT_SHARE_EFFECT_DEADLINE_HEADER),
     )
     : null;
-  const isClinicalRecordsRequest = ["clinical_records_connect_link", "clinical_records_fetch_page",
+  const isClinicalRecordsRequest = ["apple_clinical_read", "apple_clinical_ack", "clinical_records_connect_link", "clinical_records_fetch_page",
     "clinical_records_read_run", "clinical_records_record_outcome"].includes(policy.operation)
     && input.request.method === "POST";
   let writeAuthority: RunnerRuntimeWriteFenceHeaders;

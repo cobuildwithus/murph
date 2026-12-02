@@ -30,6 +30,7 @@ function finishesWithItsApply(item: HostedSystemMailboxPendingItem): boolean {
 
 export const HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS = [
   "run-device-sync-wake",
+  "import-apple-clinical-batch",
   "run-clinical-records-sync",
   "apply-clinical-enrichment",
 ] as const satisfies readonly HostedSystemMailboxRouteAction[];

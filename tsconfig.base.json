@@ -51,6 +51,9 @@
       "@murphai/clinical-records/retrieval-limits": [
         "./packages/clinical-records/src/retrieval-limits.ts"
       ],
+      "@murphai/clinical-records/apple-health": [
+        "./packages/clinical-records/src/apple-health.ts"
+      ],
       "@murphai/health-commons": [
         "./packages/health-commons/src/index.ts"
       ],

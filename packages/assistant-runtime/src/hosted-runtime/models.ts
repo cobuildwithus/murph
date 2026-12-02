@@ -160,6 +160,7 @@ export interface HostedDeviceSyncDirtyProcessedPostCheckpointRecord {
 }
 
 export type HostedSystemMailboxPostCheckpointRecord =
+  | { kind: "clinical-records.apple-ack"; request: import("@murphai/hosted-execution/clinical-records").AppleClinicalAck; nextWakeAt?: null }
   | { kind: "game.recap-lore-checkpointed"; gameId: string; eventId: string; generationIds: string[]; resume: boolean; nextWakeAt?: null }
   | {
       kind: "clinical-records.outcome-recorded";

@@ -26,6 +26,7 @@ vi.mock("@/src/lib/prisma", () => ({
   getPrisma: () => {
     const tx = {
       $queryRaw: mocks.lockMember,
+      appleClinicalBatch: { findMany: vi.fn().mockResolvedValue([]) },
       clinicalRecordConnection: { updateMany: mocks.connections },
       clinicalRecordRetrievalRun: { updateMany: mocks.runs },
       clinicalRecordOauthSession: { deleteMany: mocks.sessions },

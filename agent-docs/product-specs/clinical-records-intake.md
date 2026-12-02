@@ -1,6 +1,6 @@
 # Clinical Records Intake
 
-Last verified: 2026-11-27
+Last verified: 2026-12-01
 
 See the [hospital connector expectation matrix](../references/clinical-connector-expectations.md) for test ownership and gaps.
 
@@ -83,6 +83,12 @@ complete chart coverage. Existing imports are not silently rewritten: new
 retrieval batches admit their eligible records through the ordinary import path.
 
 ## Companion API
+
+The Apple Health importer foundation accepts patient-bound R4 evidence already
+read by HealthKit. It retains original resources with Apple provenance, counts
+legacy releases and uses FHIR dates and revisions. The public upload and native
+app are pending. Their contract and release gates are in the
+[Apple Health clinical records plan](../exec-plans/active/2026-12-01-apple-health-clinical-records.md).
 
 The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 

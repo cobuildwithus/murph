@@ -200,8 +200,10 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     expect(Object.keys(client).sort()).toEqual([
+      "beginClinicalBatch",
       "createBrowserVaultExportSession",
       "createBrowserVaultSession",
+      "deleteClinicalBatch",
       "deleteGameMedia",
       "deleteMealPhoto",
       "deleteUserData",
@@ -215,12 +217,14 @@ describe("createCloudflareHostedControlClient", () => {
       "putGameMedia",
       "putProgressPic",
       "putRecapMedia",
+      "readClinicalBatch",
       "readClinicalNoticeReaders",
       "readGameMedia",
       "readProgressPic",
       "readRecapMedia",
       "reconcileRuntimeHealthDataConsent",
       "sendTelegramUsageLimitNotice",
+      "stageClinicalBatch",
       "stageMealPhoto",
       "statGameImage",
       "statGameMedia",
