@@ -201,16 +201,6 @@ interface StructuredCapturePayload extends CaptureEntryInput {
   captures?: CaptureEntryInput[]
 }
 
-function asJsonObject(value: unknown): JsonObject | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as JsonObject)
-    : null
-}
-
-function valueAsString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined
-}
-
 function optionalStringArray(value: unknown, fieldName: string): string[] | undefined {
   if (value === undefined || value === null) {
     return undefined
@@ -238,22 +228,6 @@ function optionalStringArray(value: unknown, fieldName: string): string[] | unde
   ]
 
   return entries.length > 0 ? entries : undefined
-}
-
-function normalizeSource(value: unknown, fieldName: string): EventSource | undefined {
-  if (value === undefined || value === null) {
-    return undefined
-  }
-
-  const parsed = eventSourceSchema.safeParse(value)
-  if (!parsed.success) {
-    throw new VaultCliError(
-      'invalid_payload',
-      `${fieldName} must be one of manual, import, device, or derived.`,
-    )
-  }
-
-  return parsed.data
 }
 
 function toCaptureSlugCandidate(value: string): string {

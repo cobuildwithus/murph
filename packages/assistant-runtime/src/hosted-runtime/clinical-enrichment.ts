@@ -137,7 +137,8 @@ export function createHostedClinicalEnrichmentRunner(
   });
   const redeliver = async () => {
     for (const jobId of [...undelivered]) {
-      if (await input.onWorkUpdated?.(jobId, null) !== false) undelivered.delete(jobId);
+      undelivered.delete(jobId);
+      if (await input.onWorkUpdated?.(jobId, null) === false) undelivered.add(jobId);
     }
   };
   return {

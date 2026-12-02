@@ -84,23 +84,22 @@
     "build:test-runtime:prepared": "node scripts/build-test-runtime-prepared.mjs"
   },
   "devDependencies": {
-    "@babel/parser": "^7.29.3",
-    "@babel/traverse": "^7.29.0",
-    "@babel/types": "^7.29.0",
+    "@babel/parser": "^8.1.3",
+    "@babel/traverse": "^8.1.4",
+    "@babel/types": "^8.1.3",
     "@cobuild/repo-tools": "^0.1.18",
     "@cobuild/review-gpt": "0.5.158",
-    "@elevenlabs/elevenlabs-js": "2.78.0",
+    "@elevenlabs/elevenlabs-js": "2.80.0",
     "@murphai/health-metrics": "workspace:*",
     "@murphai/hosted-local-harness": "workspace:*",
-    "@types/babel__traverse": "^7.28.0",
-    "@types/node": "^25.6.2",
-    "@vitest/coverage-v8": "^4.1.12",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
     "frog": "1.1.0",
     "pg": "8.23.1",
     "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "vitest": "^4.1.12"
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   }
 }

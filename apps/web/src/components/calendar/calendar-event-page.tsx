@@ -12,6 +12,7 @@ import {
   linkPageHeadline,
 } from "@/src/components/link-page/link-page-shell";
 import {
+  calendarEventUid,
   presentCalendarEvent,
   type CalendarEventPresentation,
 } from "@/src/lib/calendar-event";
@@ -40,6 +41,7 @@ export function CalendarEventPage({
           <CalendarHandoff
             autoOpen={autoOpen}
             downloadHref={downloadHref}
+            eventUid={calendarEventUid(event)}
             payload={payload}
           />
         }

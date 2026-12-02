@@ -1162,11 +1162,17 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
     const authorization = await f.authorize(change);
     const response = await verifyCredentialCode(f.request("/api/settings/login-methods/otp/verify", { change, code, authorization }));
     expect(await response.json()).toEqual({ ok: true });
-    const rows = await f.prisma.hostedMailboxItem.findMany({ where: { userId: f.memberId }, select: { id: true, kind: true }, take: 2 });
+    const rows = await f.prisma.hostedMailboxItem.findMany({ where: { userId: f.memberId }, select: { id: true, occurredAt: true }, take: 2 });
     expect(rows).toHaveLength(1);
-    expect(rows[0].kind).toBe("member.channels.updated");
+    const occurredAt = rows[0].occurredAt.toISOString();
     const wake = await readHostedMailboxWakeByItemId({ prisma: f.prisma, mailboxItemId: rows[0].id });
-    expect(wake).toMatchObject({ kind: "member.channels.updated", userId: f.memberId, memberChannels: { email: true, telegram: false } });
+    expect(wake).toMatchObject({
+      kind: "member.channels.updated",
+      eventId: `member.channels.updated:settings.credential.change:${f.memberId}:${occurredAt}`,
+      occurredAt,
+      userId: f.memberId,
+      memberChannels: { email: true, linq: true, telegram: false },
+    });
     expect(provider.signal).toHaveBeenCalledWith({ expectedUserId: f.memberId, mailboxItemId: rows[0].id });
   }));
 

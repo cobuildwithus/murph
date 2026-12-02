@@ -2994,26 +2994,6 @@ function hostedWorkspaceSnapshotV2RefsMatch(
     && left.encryption.aad.objectKey === right.encryption.aad.objectKey;
 }
 
-async function deleteWorkspaceSnapshotObjectBestEffort(input: {
-  bucket: WorkspaceSnapshotR2BucketLike | null;
-  env: RunnerOutboundEnvironmentSource;
-  objectKey: string;
-}): Promise<boolean> {
-  const snapshotObjectStore = createWorkspaceSnapshotObjectStore({
-    bucket: input.bucket,
-    env: input.env,
-  });
-  if (!snapshotObjectStore.delete) {
-    return false;
-  }
-  try {
-    await snapshotObjectStore.delete(input.objectKey);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function createWorkspaceSnapshotObjectStore(input: {
   bucket: WorkspaceSnapshotR2BucketLike | null;
   env: RunnerOutboundEnvironmentSource;

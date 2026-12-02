@@ -2,7 +2,7 @@ import { linqRoster } from "./support/linq-roster";
 import { createServer, type Server } from "node:http";
 
 import type { Chat } from "@linqapp/sdk/resources/chats";
-import { afterEach, beforeEach, describe as baseDescribe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const DEFAULT_LINQ_API_BASE_URL = "https://linq.example.test/api/partner/v3";
 const linqRuntimeConfig = vi.hoisted(() => ({
@@ -26,7 +26,6 @@ import {
   leaveHostedLinqChat,
   createHostedLinqChat,
   getHostedLinqChatSummary,
-  getHostedLinqReactionTargetMessage,
   isHostedLinqIdempotencyKeyReuseFailure,
   readHostedLinqExplicitGroupDisplayName,
   readHostedLinqFailedMessage,
@@ -38,9 +37,8 @@ import {
 } from "@/src/lib/hosted-onboarding/linq-client";
 
 const originalFetch = globalThis.fetch;
-const describe = baseDescribe.sequential;
 
-describe("silent group move provider operations", () => {
+describe("silent group move provider operations", { concurrent: false }, () => {
   afterEach(() => vi.unstubAllGlobals());
   it("uses the SDK add, remove and leave endpoints without a message send", async () => {
     const fetchMock = vi.fn(async () => createJsonResponse({ status: "queued" }, 200));
@@ -64,7 +62,7 @@ describe("silent group move provider operations", () => {
   });
 });
 
-describe("terminal retry provider boundary", () => {
+describe("terminal retry provider boundary", { concurrent: false }, () => {
   it("retrieves the exact message and resends the supplied body in the same chat", async () => {
     const original = { id: "retry-original", chat_id: "retry-chat", delivery_status: "failed" };
     const fetchMock = vi.fn()
@@ -218,7 +216,7 @@ async function closeTestServer(server: Server): Promise<void> {
   });
 }
 
-describe("getHostedLinqChatSummary", () => {
+describe("getHostedLinqChatSummary", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -371,7 +369,7 @@ describe("getHostedLinqChatSummary", () => {
   });
 });
 
-describe("readHostedLinqExplicitGroupDisplayName", () => {
+describe("readHostedLinqExplicitGroupDisplayName", { concurrent: false }, () => {
   const handles = [
     { handle: "+14155559876", isMe: false, status: "active" },
     { handle: "friend@example.test", isMe: false, status: "active" },
@@ -421,138 +419,7 @@ describe("readHostedLinqExplicitGroupDisplayName", () => {
   });
 });
 
-describe("getHostedLinqReactionTargetMessage", () => {
-  afterEach(() => {
-    if (originalFetch) {
-      vi.stubGlobal("fetch", originalFetch);
-      return;
-    }
-
-    Reflect.deleteProperty(globalThis, "fetch");
-  });
-
-  it("reads the exact canonical message and keeps only bounded reaction context", async () => {
-    const privateUrl = "https://media.example.test/private-attachment";
-    const privateTextUrl = "https://example.test/private-token";
-    const otherUrlForms = [
-      "cid:private-content@example.test",
-      "magnet:?xt=urn:btih:private-token",
-      "mailto:person@example.test?body=secret",
-      "data:text/plain,private",
-      "custom+app://private/path",
-      "www.example.test/private-token",
-      "example.test/private-token",
-      "192.0.2.1/private-token",
-      "xmpp:person@example.test?message",
-    ];
-    const fetchMock = vi.fn(async () => createJsonResponse({
-      chat_id: "chat_123",
-      id: "msg_123",
-      parts: [
-        {
-          type: "text",
-          value: `HRV:42 Dose:5mg Status:better See ${privateTextUrl} ${otherUrlForms.join(" ")} ${"x".repeat(600)}`,
-        },
-        {
-          file_name: "private-name.pdf",
-          mime_type: "application/pdf",
-          type: "media",
-          url: privateUrl,
-        },
-        {
-          type: "link",
-          url: "https://example.test/private-path",
-        },
-        {
-          app_name: "Private app",
-          type: "imessage_app",
-        },
-        ...Array.from({ length: 36 }, (_, index) => ({
-          type: "text",
-          value: `part-${index}`,
-        })),
-      ],
-    }, 200));
-    vi.stubGlobal("fetch", fetchMock);
-
-    const message = await getHostedLinqReactionTargetMessage({
-      messageId: "msg_123",
-    });
-
-    expect(message).toMatchObject({
-      chatId: "chat_123",
-      id: "msg_123",
-    });
-    expect(message.parts).toHaveLength(32);
-    expect(message.parts[0]).toMatch(
-      /^HRV:42 Dose:5mg Status:better See \[link\] /u,
-    );
-    expect(message.parts[0]?.length).toBeLessThanOrEqual(512);
-    expect(message.parts.slice(1, 4)).toEqual([
-      "[attachment]",
-      "[link]",
-      "[iMessage app]",
-    ]);
-    expect(JSON.stringify(message)).not.toContain(privateUrl);
-    expect(JSON.stringify(message)).not.toContain(privateTextUrl);
-    for (const url of otherUrlForms) {
-      expect(JSON.stringify(message)).not.toContain(url);
-    }
-    expect(JSON.stringify(message)).not.toContain("private-name.pdf");
-    expect(JSON.stringify(message)).not.toContain("application/pdf");
-    expect(fetchMock).toHaveBeenCalledWith(
-      new URL("messages/msg_123", "https://linq.example.test/api/partner/v3/"),
-      expect.objectContaining({
-        method: "GET",
-        signal: expect.any(AbortSignal),
-      }),
-    );
-  });
-
-  it("rejects malformed canonical message responses", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => createJsonResponse({
-      chat_id: "chat_123",
-      id: "msg_123",
-      parts: { type: "text", value: "not an array" },
-    }, 200)));
-
-    await expect(getHostedLinqReactionTargetMessage({
-      messageId: "msg_123",
-    })).rejects.toMatchObject({
-      code: "LINQ_MESSAGE_READ_INVALID",
-      httpStatus: 502,
-      retryable: false,
-    });
-  });
-
-  it("bounds URL scrubbing work before scanning adversarial dotted text", async () => {
-    const longDottedText = `${"a.".repeat(50_000)}1`;
-    const shortDottedText = `${"a.".repeat(1_024)}1`;
-    vi.stubGlobal("fetch", vi.fn(async () => createJsonResponse({
-      chat_id: "chat_123",
-      id: "msg_123",
-      parts: [
-        { type: "text", value: longDottedText },
-        ...Array.from({ length: 31 }, () => ({
-          type: "text",
-          value: shortDottedText,
-        })),
-      ],
-    }, 200)));
-
-    const startedAt = performance.now();
-    const message = await getHostedLinqReactionTargetMessage({
-      messageId: "msg_123",
-    });
-    const elapsedMs = performance.now() - startedAt;
-
-    expect(message.parts).toHaveLength(32);
-    expect(message.parts.every((part) => part.length <= 512)).toBe(true);
-    expect(elapsedMs).toBeLessThan(1_000);
-  });
-});
-
-describe("createHostedLinqChat", () => {
+describe("createHostedLinqChat", { concurrent: false }, () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -852,7 +719,7 @@ describe("createHostedLinqChat", () => {
   );
 });
 
-describe("sendHostedLinqChatMessage", () => {
+describe("sendHostedLinqChatMessage", { concurrent: false }, () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -1581,7 +1448,7 @@ describe("sendHostedLinqChatMessage", () => {
   });
 });
 
-describe("sendHostedLinqReadReceipt", () => {
+describe("sendHostedLinqReadReceipt", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1617,7 +1484,7 @@ describe("sendHostedLinqReadReceipt", () => {
   });
 });
 
-describe("addHostedLinqMessageReaction", () => {
+describe("addHostedLinqMessageReaction", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1652,7 +1519,7 @@ describe("addHostedLinqMessageReaction", () => {
   });
 });
 
-describe("startHostedLinqChatTypingIndicator", () => {
+describe("startHostedLinqChatTypingIndicator", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1688,7 +1555,7 @@ describe("startHostedLinqChatTypingIndicator", () => {
   });
 });
 
-describe("shareHostedLinqContactCard", () => {
+describe("shareHostedLinqContactCard", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);
@@ -1727,7 +1594,7 @@ describe("shareHostedLinqContactCard", () => {
   });
 });
 
-describe("updateHostedLinqChatAvatar", () => {
+describe("updateHostedLinqChatAvatar", { concurrent: false }, () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
@@ -2018,7 +1885,7 @@ describe("updateHostedLinqChatAvatar", () => {
   });
 });
 
-describe("updateHostedLinqChatDisplayName", () => {
+describe("updateHostedLinqChatDisplayName", { concurrent: false }, () => {
   afterEach(() => {
     if (originalFetch) {
       vi.stubGlobal("fetch", originalFetch);

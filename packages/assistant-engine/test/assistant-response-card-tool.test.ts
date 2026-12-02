@@ -964,6 +964,52 @@ describe('murph.attach_response_card', () => {
     })
   })
 
+  it('enforces tracking and delivery rules on compact tables through the card tool', async () => {
+    const tracking = REALISTIC_LATE_WORKOUT_CARD.tracking
+    const card = {
+      kind: 'compact_table',
+      version: 1,
+      title: 'Circuit summary',
+      subtitle: null,
+      footer: null,
+      rowHeader: 'Station',
+      columns: ['Rounds', 'Time'],
+      rows: [{ label: 'Balance', values: ['3', '12 min'] }],
+      tracking,
+    } satisfies AssistantResponseCard
+    const request = readCardToolRequest({ card })
+    expect(request).toEqual({ kind: 'attach-response-card', card })
+    if (!request) throw new Error('Expected a tracked table request.')
+
+    const group = await executeCardTool({ request, privateDirectResponseCardAllowed: false })
+    const withImage = await executeCardTool({ request, currentResponseMedia: [IMAGE] })
+    expect(group.rpcResult).toEqual({
+      success: false,
+      contentItems: [{ type: 'inputText', text: 'response cards require a private direct conversation' }],
+    })
+    expect(withImage.rpcResult).toEqual({
+      success: false,
+      contentItems: [{ type: 'inputText', text: 'response cards cannot be combined with response media' }],
+    })
+    expect(group.responseCardPatch).toBeUndefined()
+    expect(withImage.responseCardPatch).toBeUndefined()
+
+    for (const invalid of [
+      { ...card, tracking: { ...tracking, entityId: 'invalid-event' } },
+      { ...card, tracking: { kind: tracking.kind, entityId: tracking.entityId } },
+      { ...card, rows: [{ label: 'Balance', values: ['3'] }] },
+    ]) {
+      const rejected = readCardToolRequest({ card: invalid })
+      if (!rejected) throw new Error('Expected a tool request for the invalid table.')
+      const result = await executeCardTool({ request: rejected })
+      expect(result.rpcResult.success).toBe(false)
+      expect(JSON.parse(result.rpcResult.contentItems[0]?.text ?? '')).toMatchObject({
+        error: 'invalid_response_card_arguments',
+      })
+      expect(result.responseCardPatch).toBeUndefined()
+    }
+  })
+
   it('adds runtime-owned tracking time before attaching a workout card', async () => {
     const fixture = await createLiveWorkoutCardVault()
     const authoringInput = buildWorkoutCardAuthoringInput(fixture.card)

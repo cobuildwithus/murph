@@ -296,42 +296,6 @@ function hasCoreObservationMetric(events: readonly CoreDeviceImportEvent[], metr
   return events.some((event) => event.kind === "observation" && event.metric === metric);
 }
 
-test("makeNormalizedDeviceBatch preserves the canonical device payload shape and hardcodes device source", () => {
-  const options: NormalizedDeviceBatchOptions = {
-    provider: "polar",
-    accountId: "polar-user-1",
-    importedAt: "2026-03-16T12:00:00.000Z",
-    events: [
-      {
-        kind: "observation",
-        occurredAt: "2026-03-16T12:00:00.000Z",
-        title: "Polar daily steps",
-        fields: {
-          metric: "daily-steps",
-          value: 12345,
-          unit: "count",
-        },
-      },
-    ],
-    provenance: {
-      importedSections: {
-        dailySummaries: 1,
-      },
-    },
-  };
-
-  const payload: DeviceBatchImportPayload = {
-    vaultRoot: "fixture-vault",
-    ...makeNormalizedDeviceBatch(options),
-  };
-
-  assert.deepEqual(payload, {
-    vaultRoot: "fixture-vault",
-    ...options,
-    source: "device",
-  });
-});
-
 test("default provider contract fixtures round-trip canonical records through real core", async () => {
   const fixtures: readonly DeviceProviderCoreContractFixture[] = [
     {
@@ -465,6 +429,16 @@ test("default provider contract fixtures round-trip canonical records through re
           corePort: coreRuntime,
         },
       );
+
+      assert.ok(result.ingestId);
+      const ingest = await readRequiredIntegrationIngest(vaultRoot, result.ingestId);
+      assert.equal(ingest.provider, fixture.provider);
+      assert.equal(ingest.source, "device");
+      assert.equal(ingest.accountId, fixture.snapshot.accountId);
+      if (fixture.provider === "whoop") {
+        assert.equal(ingest.importedAt, "2026-04-22T08:00:00.000Z");
+        assert.partialDeepStrictEqual(ingest.provenance, { importedSections: { recoveries: 1 } });
+      }
 
       assert.ok(result.events.length > 0, `${fixture.label} should write at least one canonical event`);
       assert.equal(result.samples.length, 0, `${fixture.label} should not write generic sample telemetry`);

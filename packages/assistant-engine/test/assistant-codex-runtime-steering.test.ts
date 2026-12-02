@@ -3,11 +3,9 @@ import {
   mockCodexProcess,
   initializeWarmTurn,
   DAILY_NUTRITION_RESPONSE_CARD,
-  MockChildProcess,
   OVERSIZED_TRACKED_WORKOUT_RESPONSE_CARD,
   TRACKED_COMPACT_TABLE_RESPONSE_CARD,
   asRecord,
-  codexMocks,
   createDeferred,
   createHostedToolContext,
   createProgressDeliveryMock,
@@ -26,12 +24,10 @@ import {
   renderAssistantResponseCardText,
   renderAssistantWorkoutResponseCardText,
   type AssistantResponseCard,
-  type CompactTableWorkoutResponseCardV1,
 } from '@murphai/operator-config/assistant-response-cards'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type {
-  CodexAppServerLiveTurn,
   CodexAppServerTurnInput,
 } from '../src/assistant-codex.ts'
 import {

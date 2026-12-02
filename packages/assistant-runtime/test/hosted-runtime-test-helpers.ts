@@ -81,15 +81,6 @@ export async function createHostedRuntimeWorkspace(prefix: string) {
   };
 }
 
-export function createHostedRuntimeLauncherDirectories(root: string) {
-  return {
-    cacheRoot: path.join(root, "cache"),
-    homeRoot: path.join(root, "home"),
-    huggingFaceRoot: path.join(root, "hf-home"),
-    tempRoot: path.join(root, "tmp"),
-  };
-}
-
 export function createHostedRuntimeArtifactStoreStub(initialEntries?: Record<string, Uint8Array>): {
   artifactStore: HostedRuntimeArtifactStore;
   getCalls: string[];

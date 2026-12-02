@@ -76,7 +76,7 @@ const supportsLoopbackListen = (() => {
   return probe.status === 0
 })()
 
-const deviceControlPlaneTest = supportsLoopbackListen ? test.sequential : test.skip
+const deviceControlPlaneTest = test.runIf(supportsLoopbackListen)
 
 async function runSourceDeviceCliRaw(args: string[]): Promise<string> {
   const cli = createVaultCli()
@@ -426,7 +426,7 @@ function respondJson(
   response.end(body)
 }
 
-test.sequential('hosted device connect retains its generated return target option schema', async () => {
+test('hosted device connect retains its generated return target option schema', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-device-cli-'))
 
   try {

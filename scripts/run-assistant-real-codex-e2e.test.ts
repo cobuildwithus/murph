@@ -177,6 +177,7 @@ describe('assistant real Codex local runner', () => {
       'exec',
       'vitest',
       'list',
+      '--no-static-parse',
       '--config',
       'vitest.config.ts',
       'test/assistant-codex-real-e2e.test.ts',

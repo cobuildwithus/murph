@@ -319,7 +319,25 @@ export function buildHostedWebNextConfig(
     allowedDevOrigins: ["local.withmurph.ai"],
     distDir: resolveHostedWebDistDir(phase, environment),
     env: buildHostedWebClientEnv(environment),
+    images: {
+      // Optimized images enter a shared cache. Only shipped public assets belong here.
+      localPatterns: [
+        "/brand-logos/connect/*",
+        "/brand-logos/murph-logo-avatar-light.png",
+        "/compare/logos/*",
+        "/design-assets/*",
+        "/personas/*",
+        "/doorstep-delivery.jpg",
+        "/meal-snap-2.jpg",
+        "/icons/murph-mark.svg",
+        "/logo-dark.svg",
+        "/logo-mark.svg",
+        "/logo.svg",
+      ].map((pathname) => ({ pathname, search: "" })),
+    },
     experimental: {
+      // Next 16.5 manages upgrade reminders independently of agentRules.
+      agentUpgrade: false,
       cpus: HOSTED_WEB_PRODUCTION_BUILD_CPUS,
       // Next otherwise renders up to eight static pages in each of two export
       // workers. Cap each worker at two pages, for four composed renders.

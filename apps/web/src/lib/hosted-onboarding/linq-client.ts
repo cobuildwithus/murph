@@ -714,17 +714,6 @@ function isActiveHostedLinqChatHandle(
   return status === null || status === "active";
 }
 
-export type HostedLinqReactionTargetMessage = {
-  chatId: string;
-  id: string;
-  parts: string[];
-};
-
-const HOSTED_LINQ_REACTION_TARGET_MAX_PARTS = 32;
-const HOSTED_LINQ_REACTION_TARGET_TEXT_MAX_CHARS = 512;
-const HOSTED_LINQ_REACTION_TARGET_URL_PATTERN =
-  /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s)"'<>]+|\b(?:blob|cid|data|geo|javascript|magnet|mailto|sms|tel|urn|xmpp):[^\s)"'<>]+|\bwww\.[^\s)"'<>]+|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?(?:[/?#][^\s)"'<>]*)?|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:[/?#][^\s)"'<>]*)?)/giu;
-
 export async function getHostedLinqChatSummary(input: {
   chatId: string;
   signal?: AbortSignal;
@@ -811,82 +800,6 @@ export async function removeHostedLinqChatParticipant(input: { chatId: string; h
 }
 export async function leaveHostedLinqChat(input: { chatId: string }): Promise<void> {
   await requestHostedLinqGroupMutation({ operation: "LEAVE", request: client => client.chats.leaveChat(input.chatId) });
-}
-
-export async function getHostedLinqReactionTargetMessage(input: {
-  messageId: string;
-  signal?: AbortSignal;
-}): Promise<HostedLinqReactionTargetMessage> {
-  const payload = await requestHostedLinqSdkOrThrow({
-    operation: "message read",
-    request: (client) => client.messages.retrieve(
-      normalizeRequiredString(input.messageId, "message id"),
-      { signal: input.signal },
-    ),
-    signal: input.signal,
-    timeoutMessage: "Linq message read timed out.",
-  });
-
-  const message = parseHostedLinqReactionTargetMessage(payload);
-  if (!message) {
-    throw hostedOnboardingError({
-      code: "LINQ_MESSAGE_READ_INVALID",
-      httpStatus: 502,
-      message: "Linq message read returned an invalid canonical response.",
-      retryable: false,
-    });
-  }
-  return message;
-}
-
-function parseHostedLinqReactionTargetMessage(
-  value: unknown,
-): HostedLinqReactionTargetMessage | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  const record = value as Record<string, unknown>;
-  const id = normalizeNullableString(record.id);
-  const chatId = normalizeNullableString(record.chat_id);
-  if (
-    !id
-    || !chatId
-    || !(record.parts === null || record.parts === undefined || Array.isArray(record.parts))
-  ) {
-    return null;
-  }
-  const parts = Array.isArray(record.parts) ? record.parts : [];
-  return {
-    chatId,
-    id,
-    parts: parts
-      .slice(0, HOSTED_LINQ_REACTION_TARGET_MAX_PARTS)
-      .map(parseHostedLinqReactionTargetPart),
-  };
-}
-
-function parseHostedLinqReactionTargetPart(value: unknown): string {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return "[unsupported content]";
-  }
-  const record = value as Record<string, unknown>;
-  if (record.type === "text" && typeof record.value === "string") {
-    const text = normalizeNullableString(record.value)
-      ?.slice(0, HOSTED_LINQ_REACTION_TARGET_TEXT_MAX_CHARS)
-      .replace(HOSTED_LINQ_REACTION_TARGET_URL_PATTERN, "[link]")
-      .slice(0, HOSTED_LINQ_REACTION_TARGET_TEXT_MAX_CHARS);
-    return text || "[unsupported content]";
-  }
-  if (record.type === "link") {
-    return "[link]";
-  }
-  if (record.type === "media") {
-    return "[attachment]";
-  }
-  if (record.type === "imessage_app") {
-    return "[iMessage app]";
-  }
-  return "[unsupported content]";
 }
 
 function readHostedLinqCanonicalChat(
@@ -988,6 +901,7 @@ export async function sendHostedLinqAttachmentMessage(input: {
       body: new Uint8Array(input.bytes).buffer,
       headers: parseHostedLinqAttachmentUploadHeaders(created.required_headers),
       method: "PUT",
+      redirect: "error",
       signal: prepareSignal
         ? AbortSignal.any([prepareSignal, uploadTimeout])
         : uploadTimeout,

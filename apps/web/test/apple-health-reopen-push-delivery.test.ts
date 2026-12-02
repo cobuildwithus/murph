@@ -7,7 +7,10 @@ vi.mock("@/src/lib/hosted-crypto/env", () => ({ getHostedWebCryptoConfig: () => 
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({
   $queryRaw: m.query, $transaction: m.transaction, appleHealthReopenPush: { updateMany: m.update },
 }) }));
-vi.mock("@/src/lib/hosted-onboarding/shared", () => ({ lockHostedMemberRow: async () => {} }));
+vi.mock(import("@/src/lib/hosted-onboarding/shared"), async original => ({
+  ...await original(),
+  lockHostedMemberRow: async () => {},
+}));
 vi.mock("@/src/lib/hosted-onboarding/member-access", () => ({
   readActiveHostedMemberAccess: async () => true,
   readActiveHostedMemberAccessIds: async () => new Set(["member"]),

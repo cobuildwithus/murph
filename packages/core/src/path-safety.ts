@@ -286,13 +286,6 @@ export async function resolveVaultPathOnDisk(
   return resolved;
 }
 
-export function formatVaultRelativePath(vaultRoot: unknown, absolutePath: unknown): string {
-  const absoluteRoot = normalizeVaultRoot(vaultRoot);
-  const candidate = path.resolve(String(absolutePath ?? ""));
-  assertPathWithinVault(absoluteRoot, candidate);
-  return path.relative(absoluteRoot, candidate).split(path.sep).join("/");
-}
-
 export function isRawRelativePath(
   relativePath: unknown,
   options: VaultPathComparisonOptions = {},

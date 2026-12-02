@@ -67,7 +67,7 @@ interface TypeScriptApi {
 
 /**
  * Resolution follows each file's own tsconfig (paths, moduleResolution,
- * conditions) with the TypeScript 5 API that apps/web installs; the root
+ * conditions) with the TypeScript compiler API that apps/web installs; the root
  * TypeScript 7 package has no JavaScript API.
  */
 export class WorkspaceResolver {

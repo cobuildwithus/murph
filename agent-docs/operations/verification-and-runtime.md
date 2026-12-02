@@ -727,7 +727,7 @@ fix or report. Record verification evidence with the normal command forms.
   an unsupported host, and a missing tsrs binary on a supported host fails
   rather than falling back. `MURPH_TYPECHECK_WORKSPACE_CONCURRENCY` defaults
   to `min(logical CPUs, 8)` locally and `2` on CI or a shared host. Web keeps
-  a local TypeScript 5 only for Next, Workflow, and Solana tooling.
+  a local TypeScript 6 only for Next, Workflow, and Solana tooling.
 - Package boundaries: typecheck, including the one inside `test:diff`, resolves
   sibling workspace source and reports `package-boundary=unchecked`. When a
   change adds or changes a sibling public-entrypoint import, workspace

@@ -16,6 +16,10 @@ export interface CalendarEventPresentation {
   weekday: string;
 }
 
+export function calendarEventUid(event: CalendarEventV1): string {
+  return createHash("sha256").update(JSON.stringify(event)).digest("hex");
+}
+
 export function buildICalendar(
   event: CalendarEventV1,
   createdAt = new Date(),
@@ -26,9 +30,6 @@ export function buildICalendar(
     throw new ContractValidationError("Expected a valid calendar event interval.");
   }
 
-  const uid = createHash("sha256")
-    .update(JSON.stringify(event))
-    .digest("hex");
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
@@ -36,7 +37,7 @@ export function buildICalendar(
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",
-    `UID:${uid}@withmurph.ai`,
+    `UID:${calendarEventUid(event)}@withmurph.ai`,
     `DTSTAMP:${formatUtc(createdAt.getTime())}`,
     `DTSTART:${formatUtc(startsAt.instant)}`,
     `DTEND:${formatUtc(endsAt.instant)}`,

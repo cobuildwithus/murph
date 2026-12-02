@@ -16,7 +16,6 @@ const mocks = vi.hoisted(() => ({
   getPrisma: vi.fn(),
   hasHostedMailboxAutomationEngagementSince: vi.fn(),
   hasHostedLinqInboundWithinDays: vi.fn(),
-  hasHostedMemberEstablishedLinqThreadRoute: vi.fn(),
   hasHostedMemberEstablishedLinqHomeRoute: vi.fn(),
   hostedThreadContainerParticipantFindFirst: vi.fn(),
   hostedConsentGrantFindUnique: vi.fn(),
@@ -118,17 +117,6 @@ vi.mock("@/src/lib/hosted-onboarding/linq-daily-state", async (importOriginal) =
   };
 });
 
-vi.mock("@/src/lib/hosted-routing/thread-route-store", async (importOriginal) => {
-  const original = await importOriginal<
-    typeof import("@/src/lib/hosted-routing/thread-route-store")
-  >();
-
-  return {
-    ...original,
-    hasHostedMemberEstablishedLinqThreadRoute:
-      mocks.hasHostedMemberEstablishedLinqThreadRoute,
-  };
-});
 
 vi.mock("@/src/lib/hosted-workspace/store", () => ({
   readHostedWorkspace: mocks.readHostedWorkspace,
@@ -169,7 +157,6 @@ describe("hosted orchestration reconciliation facts", () => {
     mocks.hostedMemberFindUnique.mockResolvedValue(buildMemberAccessRecord());
     mocks.hostedConsentGrantFindUnique.mockResolvedValue(null);
     mocks.hasHostedMemberEstablishedLinqHomeRoute.mockResolvedValue(false);
-    mocks.hasHostedMemberEstablishedLinqThreadRoute.mockResolvedValue(false);
     mocks.hasHostedMailboxAutomationEngagementSince.mockResolvedValue(false);
     mocks.hasHostedLinqInboundWithinDays.mockImplementation(async () => {
       throw new Error("Configure Linq inbound evidence explicitly for engagement tests.");
@@ -1589,7 +1576,6 @@ describe("hosted orchestration reconciliation facts", () => {
         usageStatus === "allowed" ? null : "ai_usage_denied",
       );
       expect(mocks.hasHostedMemberEstablishedLinqHomeRoute).not.toHaveBeenCalled();
-      expect(mocks.hasHostedMemberEstablishedLinqThreadRoute).not.toHaveBeenCalled();
       expect(mocks.hasHostedLinqInboundWithinDays).not.toHaveBeenCalled();
       expect(mocks.hasHostedMailboxAutomationEngagementSince).not.toHaveBeenCalled();
       expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
@@ -1669,7 +1655,6 @@ describe("hosted orchestration reconciliation facts", () => {
 
     expect(facts.blocked).toBeNull();
     expect(mocks.hasHostedMemberEstablishedLinqHomeRoute).not.toHaveBeenCalled();
-    expect(mocks.hasHostedMemberEstablishedLinqThreadRoute).not.toHaveBeenCalled();
     expect(mocks.hasHostedLinqInboundWithinDays).not.toHaveBeenCalled();
     expect(mocks.resolveHostedRuntimeAiUsageGate).toHaveBeenCalledWith({
       mode: "read_first",

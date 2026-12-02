@@ -9,6 +9,9 @@ import {
   type HostedSystemMailboxRuntime,
 } from "../src/hosted-runtime/system-mailbox.ts";
 import {
+  drainHostedRuntimeLogWritesBestEffort,
+} from "../src/hosted-runtime/runtime-logs.ts";
+import {
   createHostedRuntimeResolvedConfig,
   createHostedRuntimeWorkspace,
 } from "./hosted-runtime-test-helpers.ts";
@@ -119,5 +122,122 @@ describe("clinical records retrieval yield", () => {
     const [retained] = (await readHostedSystemMailboxState(vaultRoot)).pending;
     expect(retained).toMatchObject({ status: "pending", lastErrorCode: expect.any(String) });
     expect(Date.parse(retained!.nextAttemptAt ?? "") - Date.parse(now)).toBe(15 * 60_000);
+  });
+
+  it("backs off repeated apply-clinical-enrichment failures, logs them, and resets streak on yield", async () => {
+    const workspace = await createHostedRuntimeWorkspace("clinical-enrichment-backoff-");
+    cleanup.push(workspace.cleanup);
+    const enrichItem: HostedSystemMailboxPendingItem = {
+      attemptCount: 25,
+      consecutiveFailureCount: 9,
+      itemId: "mailbox_item_clinical_enrich_backoff",
+      lastAttemptAt: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      mailboxDedupeKey: "clinical-enrich-backoff",
+      mailboxLaneSeq: "2",
+      nextAttemptAt: null,
+      occurredAt: "2026-09-11T11:40:00.000Z",
+      postCheckpointRecord: null,
+      requestId: "clinical_enrich_backoff",
+      routeAction: "apply-clinical-enrichment",
+      status: "pending",
+      wake: {
+        eventId: "clinical-records.enrichment-requested:backoff",
+        jobId: "a".repeat(64),
+        kind: "clinical-records.enrichment-requested",
+        occurredAt: "2026-09-11T11:40:00.000Z",
+        userId: "member_synthetic",
+      },
+    };
+    await updateHostedSystemMailboxState(workspace.vaultRoot, () => ({ pending: [enrichItem] }));
+    const logged: Array<{ eventCode: string; level: string; errorCode?: string | null; redactedJson?: Record<string, unknown> | null }> = [];
+    const runtimeWithLogs: HostedSystemMailboxRuntime = {
+      ...runtime(),
+      platform: {
+        ...runtime().platform,
+        logPort: {
+          async write(request) {
+            logged.push(...request.entries);
+            return { loggedCount: request.entries.length };
+          },
+        },
+      },
+    };
+    mocks.execute.mockRejectedValueOnce(Object.assign(
+      new Error("Synthetic clinical apply validation failed."),
+      { code: "EVENT_BATCH_INVALID" },
+    ));
+    expect(await prepareHostedSystemMailboxItemForCheckpoint({
+      allowedRouteActions: ["apply-clinical-enrichment"],
+      now: () => now,
+      runtime: runtimeWithLogs,
+      runtimeEnv: {},
+      runtimeLogContext: { attemptId: "synthetic_attempt", leaseGeneration: "1", workspaceVersion: "1" },
+      retainProcessedItemUntilRecorded: false,
+      vaultRoot: workspace.vaultRoot,
+    })).toMatchObject({ status: "retryable_failed", errorCode: "EVENT_BATCH_INVALID" });
+    await drainHostedRuntimeLogWritesBestEffort();
+
+    const [backedOff] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+    expect(backedOff).toMatchObject({
+      consecutiveFailureCount: 10,
+      lastErrorCode: "EVENT_BATCH_INVALID",
+      status: "pending",
+    });
+    expect(Date.parse(backedOff!.nextAttemptAt ?? "") - Date.parse(now)).toBe(15 * 60_000);
+    expect(logged).toContainEqual(expect.objectContaining({
+      eventCode: "mailbox.system_processed",
+      level: "warn",
+      errorCode: "runtime_error",
+      redactedJson: expect.objectContaining({
+        consecutiveFailureCount: 10,
+        nextAttemptAt: backedOff!.nextAttemptAt,
+        routeAction: "apply-clinical-enrichment",
+        status: "retryable_failed",
+      }),
+    }));
+    expect(JSON.stringify(logged)).not.toContain("Synthetic clinical apply validation failed.");
+
+    // A yielded pass clears the consecutive failure streak so a later error starts at 60s.
+    const later = "2026-09-11T12:20:00.000Z";
+    const yieldedWake = "2026-09-11T12:21:00.000Z";
+    mocks.execute.mockResolvedValueOnce({
+      backgroundMaintenanceYielded: true,
+      bootstrapResult: null,
+      conversationMetrics: null,
+      deliveryIntentIds: [],
+      mailboxLane: "clinical-records",
+      nextWakeAt: yieldedWake,
+      postCheckpointRecord: null,
+      redactedLogEntries: [],
+    });
+    expect(await prepareHostedSystemMailboxItemForCheckpoint({
+      allowedRouteActions: ["apply-clinical-enrichment"],
+      now: () => later,
+      runtime: runtimeWithLogs,
+      runtimeEnv: {},
+      retainProcessedItemUntilRecorded: false,
+      vaultRoot: workspace.vaultRoot,
+    })).toMatchObject({ status: "preempted", item: { nextAttemptAt: yieldedWake } });
+    const [afterYield] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+    expect(afterYield?.consecutiveFailureCount).toBeUndefined();
+
+    const nextTick = "2026-09-11T12:22:00.000Z";
+    mocks.execute.mockRejectedValueOnce(Object.assign(
+      new Error("Synthetic transient clinical failure."),
+      { code: "EVENT_BATCH_INVALID" },
+    ));
+    expect(await prepareHostedSystemMailboxItemForCheckpoint({
+      allowedRouteActions: ["apply-clinical-enrichment"],
+      now: () => nextTick,
+      runtime: runtimeWithLogs,
+      runtimeEnv: {},
+      retainProcessedItemUntilRecorded: false,
+      vaultRoot: workspace.vaultRoot,
+    })).toMatchObject({ status: "retryable_failed" });
+    const [afterFirstFreshFailure] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
+    expect(afterFirstFreshFailure?.consecutiveFailureCount).toBe(1);
+    expect(Date.parse(afterFirstFreshFailure!.nextAttemptAt ?? "") - Date.parse(nextTick)).toBe(60_000);
   });
 });

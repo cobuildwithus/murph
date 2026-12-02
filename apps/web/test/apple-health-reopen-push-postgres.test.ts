@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const m = vi.hoisted(() => ({ send: vi.fn(), credentials: vi.fn(), beforeClaim: vi.fn() }));
@@ -58,14 +58,15 @@ async function member(fixture: Fixture = {}) {
     status: fixture.connectionStatus ?? "active", connectedAt: at(-90),
   } });
   await source(connectionId, fixture.lastDataAt === undefined ? new Date(now.getTime() - 25 * HOUR) : fixture.lastDataAt, fixture.sourceStatus);
+  const token = randomBytes(32).toString("hex");
   await db.companionPushRoute.create({ data: {
-    userId: id, installationId: randomUUID(), token: "ab".repeat(32), topic: "ai.withmurph.app", environment: "production",
+    userId: id, installationId: randomUUID(), token, topic: "ai.withmurph.app", environment: "production",
     alertsAllowed: fixture.alertsAllowed ?? true, reopenReminders: fixture.reopenReminders ?? null, updatedAt: at(-2),
   } });
   if (fixture.timeZone !== null) {
     await db.gameProfile.create({ data: { memberId: id, firstNameEncrypted: "unused", timeZone: fixture.timeZone ?? "UTC" } });
   }
-  return { id, connectionId };
+  return { id, connectionId, token };
 }
 function source(connectionId: string, lastDataAt: Date | null, status = "connected") {
   return db.deviceConnectionSource.create({ data: {
@@ -93,13 +94,13 @@ describe.skipIf(!enabled)("Apple Health reopen push PostgreSQL", () => {
   });
 
   it("sends the app's own notice once after a day of silence and records the send", async () => {
-    const { id } = await member();
+    const { id, token } = await member();
     expect(await sweep()).toMatchObject({ configured: true, claimed: 1, sent: 1 });
     expect(sent()).toEqual([{
       collapseId: "murph.sync-interruption-reminder", threadId: "murph.sync-interruption-reminder",
       data: { notification: "reopen_reminder" },
       message: { kind: "alert", title: "Open Murph", body: "Reopen Murph so your data can stay up to date." },
-      target: { environment: "production", token: "ab".repeat(32), topic: "ai.withmurph.app" },
+      target: { environment: "production", token, topic: "ai.withmurph.app" },
       // The window closes at 9pm in the member's zone, and the push dies with it.
       expiresAt: new Date("2026-11-10T21:00:00.000Z"),
     }]);
@@ -229,6 +230,18 @@ describe.skipIf(!enabled)("Apple Health reopen push PostgreSQL", () => {
     expect(await db.companionPushRoute.findUnique({ where: { userId: id } })).toBeNull();
     expect(await rows(id)).toMatchObject([{ outcome: "unregistered" }]);
   });
+
+  it.each([{ environment: "development" }, { topic: "ai.withmurph.app.dev" }])(
+    "keeps a replacement destination when Apple rejects the previous one (%j)", async (change) => {
+      const { id, token } = await member();
+      m.send.mockImplementationOnce(async () => {
+        await db.companionPushRoute.update({ where: { userId: id }, data: change });
+        return "unregistered";
+      });
+      expect(await sweep()).toMatchObject({ claimed: 1, unregistered: 1 });
+      expect(await db.companionPushRoute.findUnique({ where: { userId: id } })).toMatchObject({ ...change, token });
+    },
+  );
 
   it("spends the step on a failed send and still sends the next one", async () => {
     const { id } = await member();

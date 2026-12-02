@@ -101,7 +101,7 @@ for (const surface of ["check", "routes", "build"]) {
     summary.push(`| ${surface} | ${state} | ${baseline.toFixed(3)}s | ${candidate.toFixed(3)}s | ${(100 * (1 - candidate / baseline)).toFixed(1)}% |`);
   }
 }
-const report = `${summary.join("\n")}\n\nThree alternating paired rounds on one runner and source revision. Baseline is TS7 for source checks/builds and app-local TS5 for Next-generated routes. Cold checks clear only their check build info; warm checks retain it. Cold builds clean outputs; warm builds use the normal incremental entrypoint. Source-check samples retain TS7 emission. All JavaScript and source maps match in every round. Timings exclude installation and are not total pipeline or billing savings.\n`;
+const report = `${summary.join("\n")}\n\nThree alternating paired rounds on one runner and source revision. Baseline is TS7 for source checks/builds and the app-local TypeScript CLI for Next-generated routes. Cold checks clear only their check build info; warm checks retain it. Cold builds clean outputs; warm builds use the normal incremental entrypoint. Source-check samples retain TS7 emission. All JavaScript and source maps match in every round. Timings exclude installation and are not total pipeline or billing savings.\n`;
 writeFileSync(path.join(output, "results.json"), JSON.stringify({
   sha: process.env.GITHUB_SHA ?? null, platform: process.platform, arch: process.arch,
   node: process.version, budgets: {

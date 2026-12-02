@@ -141,7 +141,8 @@ export function parseRequestJson(text: string): unknown {
     return JSON.parse(text);
   } catch (error) {
     if (error instanceof SyntaxError) {
-      throw new InvalidJsonBodyError("Request body is not valid JSON.", { cause: error });
+      // Native parse errors can quote the request body in their message.
+      throw new InvalidJsonBodyError("Request body is not valid JSON.");
     }
     throw error;
   }

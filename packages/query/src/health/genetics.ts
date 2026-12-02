@@ -1,16 +1,7 @@
-import {
-  geneticsRecordFromEntity,
-  geneticsRegistryDefinition,
-  createProjectedRegistryQueries,
-} from "./registries.ts";
+import { createRegistryQueries, geneticsRegistryDefinition } from "./registries.ts";
 
-const geneticsQueries = createProjectedRegistryQueries(
-  geneticsRegistryDefinition,
-  "genetics",
-  geneticsRecordFromEntity,
-);
 export const {
   list: listGeneticVariants,
   read: readGeneticVariant,
   show: showGeneticVariant,
-} = geneticsQueries;
+} = createRegistryQueries(geneticsRegistryDefinition);

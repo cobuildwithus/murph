@@ -72,7 +72,7 @@ test('samples add schema exposes typed source and batch provenance options', asy
   assert.equal('batchMetadataColumns' in schema.options.properties, true)
 })
 
-test.sequential('samples add stores typed source and batch provenance in the sample batch manifest', async () => {
+test('samples add stores typed source and batch provenance in the sample batch manifest', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-provenance-'))
   const sourceRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-source-'))
   const sourcePath = path.join(sourceRoot, 'manual-export.csv')
@@ -244,7 +244,7 @@ test.sequential('samples add stores typed source and batch provenance in the sam
   }
 })
 
-test.sequential('samples add rejects batch provenance that cannot be persisted or normalized', async () => {
+test('samples add rejects batch provenance that cannot be persisted or normalized', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-provenance-invalid-'))
   const sourceRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-samples-source-invalid-'))
   const sourcePath = path.join(sourceRoot, 'manual-export.csv')

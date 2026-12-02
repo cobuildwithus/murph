@@ -4,7 +4,6 @@ import {
   loadMarkdownDocuments,
   resolveSlugMarkdownDocumentTarget,
   writeCanonicalFrontmatterDocument,
-  writeCanonicalMarkdownDocument,
   type CanonicalMarkdownDocumentAuditInput,
   type SlugMarkdownDocumentTarget,
 } from "../markdown-documents.ts";
@@ -35,17 +34,6 @@ interface ExistingRegistrySelectionOptions<TRecord>
   extends Omit<RegistrySelectionOptions<TRecord>, "readMissingCode" | "readMissingMessage"> {
   conflictCode: string;
   conflictMessage: string;
-}
-
-interface UpsertMarkdownRegistryDocumentInput {
-  vaultRoot: string;
-  operationType: string;
-  summary: string;
-  relativePath: string;
-  previousRelativePath?: string;
-  markdown: string;
-  created: boolean;
-  audit: CanonicalMarkdownDocumentAuditInput;
 }
 
 interface DeleteMarkdownRegistryDocumentInput {
@@ -179,32 +167,6 @@ export function resolveMarkdownRegistryUpsertTarget<TRecord>({
     getRecordRelativePath,
     createRecordId,
   });
-}
-
-export async function upsertMarkdownRegistryDocument({
-  vaultRoot,
-  operationType,
-  summary,
-  relativePath,
-  previousRelativePath,
-  markdown,
-  created,
-  audit,
-}: UpsertMarkdownRegistryDocumentInput): Promise<string> {
-  const result = await writeCanonicalMarkdownDocument({
-    vaultRoot,
-    operationType,
-    summary,
-    target: {
-      relativePath,
-      previousRelativePath,
-      created,
-    },
-    markdown,
-    audit,
-  });
-
-  return result.auditPath;
 }
 
 export async function deleteMarkdownRegistryDocument({

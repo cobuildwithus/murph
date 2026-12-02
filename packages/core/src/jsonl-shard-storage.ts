@@ -1,6 +1,6 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { type Stats, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -847,8 +847,8 @@ export function createJsonlShardStorage(relativeDirectory: string, errorPrefix: 
   }
 
   function assertJsonlArchiveSourceUnchanged(
-    before: Awaited<ReturnType<typeof fs.stat>>,
-    after: Awaited<ReturnType<typeof fs.stat>>,
+    before: Stats,
+    after: Stats,
     relativePath: string,
   ): void {
     if (

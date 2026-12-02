@@ -1057,7 +1057,6 @@ Hosted onboarding extras:
 - `HOSTED_DEVICE_ROUTING_INDEX_KEY`
 - `HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION`
 - `HOSTED_MAILBOX_FINGERPRINT_KEY`
-- `HOSTED_ONBOARDING_SIGNUP_PHONE_NUMBER`
 - `RESEND_API_KEY`, `HOSTED_SIGNUP_WELCOME_EMAIL_FROM`, and `HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME` enable the plain-text post-activation signup welcome email to the member's verified email address, or to the Stripe checkout email when no verified email is linked yet. Leave any of them unset to disable the send path.
 - `HOSTED_SIGNUP_NOTIFICATION_EMAILS` optionally enables a plain-text internal notification to comma-separated recipients after hosted onboarding commits a member activation. Starter enrollment, the Checkout success return, Stripe reconciliation, and Family invite acceptance from the browser, Linq, or Telegram register one post-response task at their first post-commit boundary and share the same canonical-access, durable per-member notification gate. The fixed identity configured by `HOSTED_ONBOARDING_LINQ_PRODUCTION_CANARY_PHONE_NUMBER` is skipped before that gate and is also omitted from operator Growth member reporting and reply-latency email alerts; the protected postdeploy canary workflow remains the owner of its latency SLO. When available, the email uses temporary encrypted context to add approximate network city/region/country, local time, and the exact signup surface. A context-free direct path can label its exact activation surface; batch activation omits source when per-member provenance is unavailable. The email never includes the member ID, request IP, coordinates, or provider event identifiers. Leave the variable unset to disable the internal notification path.
 - `HOSTED_SIGNUP_WELCOME_EMAIL_TIMEOUT_MS` optionally bounds the Resend request timeout; the default is 10 seconds.
@@ -2570,7 +2569,10 @@ the root native compiler and runs outside V8.
 The production runner first performs route type generation and an explicit
 native generated-contract TypeScript check through the root `web` lane. It marks
 only that prepared check complete before starting Webpack. The Next CLI parent
-uses a 1 GiB old-space limit and the isolated Webpack worker uses 3 GiB. The
+uses a 1 GiB old-space limit and the isolated Webpack worker uses 3 GiB. The runner sets the
+parent limit at Node startup and supplies the worker limit through `NODE_OPTIONS`
+before loading the Next CLI. Next 16.5 propagates command-line flags
+to its workers, where they take precedence over environment options. The
 worker exits and releases compiler memory before static-generation workers
 start. The runner preserves unrelated inherited Node options while replacing
 inherited old-space flags. TypeScript, Webpack compilation, and static

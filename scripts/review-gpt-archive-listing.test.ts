@@ -48,7 +48,7 @@ async function prepareReview(archive: string, repomix: "xml" | "none") {
   return JSON.parse(line.slice("RESULT:".length)) as { ok: boolean; dryRun?: boolean; error?: string };
 }
 
-describe.sequential("installed ReviewGPT archive listings", () => {
+describe("installed ReviewGPT archive listings", { concurrent: false }, () => {
   beforeAll(async () => {
     const tempRoot = process.env.MURPH_VITEST_TEMP_ROOT;
     if (!tempRoot) throw new Error("MURPH_VITEST_TEMP_ROOT is required.");

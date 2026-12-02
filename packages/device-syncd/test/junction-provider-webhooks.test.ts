@@ -164,26 +164,7 @@ test.each(["created", "updated"])("Junction verifies Svix activity %s events and
   });
 
   assert.equal(parsed.externalAccountId, "junction-user-1");
-  assert.deepEqual(parsed.externalAccountDiagnostic, {
-    selectedPath: "$.user_id",
-    selectedExternalAccountIdHash: sha256ForTest("junction-user-1"),
-    candidates: [
-      {
-        kind: "external_account_id",
-        path: "$.user_id",
-        selected: true,
-        valueHash: sha256ForTest("junction-user-1"),
-      },
-      {
-        kind: "client_user_id",
-        path: "$.client_user_id",
-        selected: false,
-        valueHash: sha256ForTest("murph_blinded"),
-      },
-    ],
-  });
-  assert.equal(JSON.stringify(parsed.externalAccountDiagnostic).includes("junction-user-1"), false);
-  assert.equal(JSON.stringify(parsed.externalAccountDiagnostic).includes("murph_blinded"), false);
+  assert.equal("externalAccountDiagnostic" in parsed, false);
   assert.equal(parsed.eventType, eventType);
   assert.equal(parsed.acceptanceMode, "durable_webhook_work");
   assert.equal(parsed.traceId, "msg_activity_1");
@@ -780,7 +761,7 @@ test("Junction admits Google Health completion's original window while Fitbit re
   assert.equal(snapshots.length, 1);
 });
 
-test("Junction completion classification matches the pinned SDK serializer", async () => {
+test("Junction completion requires the SDK payload shape and an explicit final flag", async () => {
   const provider = createJunctionProvider(
     async (input) => {
       throw new Error(`Unexpected request: ${readUrl(input)}`);
@@ -869,8 +850,8 @@ test("Junction completion classification matches the pinned SDK serializer", asy
     assert.equal(job?.kind, "resource", testCase.label);
     assert.equal(
       "webhookDataJson" in (job?.payload ?? {}),
-      !sdkParsed.ok,
-      `${testCase.label} should match the pinned SDK completion classification`,
+      !sdkParsed.ok || data.is_final !== true,
+      `${testCase.label} should retain inline data unless the notification is final`,
     );
   }
 });

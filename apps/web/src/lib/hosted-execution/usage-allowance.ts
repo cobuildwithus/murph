@@ -2039,68 +2039,6 @@ function buildHostedAiUsageGateDecision(input: {
   };
 }
 
-export async function reconcileHostedAiUsageAllowancePeriodForMemberTx(input: {
-  memberId: string;
-  now: Date;
-  tx: Prisma.TransactionClient;
-}): Promise<void> {
-  await lockHostedAiUsageAllowanceBeneficiaryTx({
-    memberId: input.memberId,
-    tx: input.tx,
-  });
-  const memberState = await input.tx.hostedMember.findUnique({
-    where: {
-      id: input.memberId,
-    },
-    select: {
-      billingRef: {
-        select: {
-          currentBillingPhase: true,
-          currentBillingPlanCode: true,
-          currentCheckoutOffer: true,
-          currentPeriodEnd: true,
-          currentPeriodStart: true,
-          stripeSubscriptionLookupKey: true,
-          usagePlanTransitionAt: true,
-          usagePlanTransitionFromCode: true,
-          usagePlanTransitionKind: true,
-          usagePlanTransitionToCode: true,
-        },
-      },
-      billingStatus: true,
-      suspendedAt: true,
-      usageCreditBalanceUsdMicros: true,
-      usageCreditLedgerVersion: true,
-    },
-  });
-  if (!memberState || memberState.suspendedAt !== null) {
-    throw new Error("Hosted AI usage allowance member is not active.");
-  }
-  const usageCreditProjection = normalizeHostedAiUsageCreditProjection(memberState);
-  const allowanceAccess = await resolveHostedAiUsageAllowanceBillingRefForMember({
-    billingRef: memberState.billingRef,
-    billingStatus: memberState.billingStatus,
-    memberId: input.memberId,
-    suspendedAt: memberState.suspendedAt,
-    usageCreditBalanceUsdMicros: usageCreditProjection.usageCreditBalanceUsdMicros,
-    tx: input.tx,
-  });
-  if (!allowanceAccess.personalAccessActive && !allowanceAccess.creditOnly) {
-    throw new Error("Hosted AI usage allowance member is not active.");
-  }
-  const period = await ensureHostedAiUsageAllowancePeriodTx({
-    at: input.now,
-    billingRef: allowanceAccess.billingRef,
-    memberId: input.memberId,
-    now: input.now,
-    tx: input.tx,
-    ...usageCreditProjection,
-  });
-  if (period.kind === "denied") {
-    throw new Error("Hosted AI usage allowance period could not be reconciled.");
-  }
-}
-
 async function ensureHostedAiUsageAllowancePeriodTx(input: {
   at: Date;
   billingRef: HostedAiUsageAllowanceBillingRef | null;

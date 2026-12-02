@@ -107,15 +107,6 @@ export function readCodexRpcSuccessResponse(
     : null
 }
 
-export function readCodexRpcErrorResponse(
-  value: unknown,
-): CodexRpcErrorResponse | null {
-  const message = parseCodexAppServerMessage(value)
-  return message && Object.hasOwn(message, 'error')
-    ? message as CodexRpcErrorResponse
-    : null
-}
-
 export function isCodexRpcId(value: unknown): value is CodexRpcId {
   return (
     typeof value === 'string' ||

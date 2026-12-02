@@ -43,9 +43,7 @@ export const BROWSER_VAULT_REPLICA_POLICY_ID = "health-vault-browser";
 
 export const BODY_PREVIEW_CHARS = 280;
 export const METRIC_LOOKBACK_DAYS = 365;
-export const RECENT_JOURNAL_LIMIT = 4;
 export const TIMELINE_LIMIT = 240;
-export const SIGNAL_LIMIT = 30;
 export const SOURCE_HEALTH_LIMIT = 24;
 export const WEEKLY_SAMPLE_LOOKBACK_DAYS = 365;
 

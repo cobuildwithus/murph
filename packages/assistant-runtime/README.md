@@ -412,6 +412,18 @@ the pass finite, and the runtime enforces the raw manifest's per-page and total
 resource-count caps before import; raw FHIR is never added to a model prompt or
 runtime log.
 
+When a prepared clinical fact has a whitespace-only note body, apply uses the
+frozen fact’s statement as the body of the canonical note. This also works for
+jobs restored from a checkpoint.
+
+A clinical enrichment job waiting for extraction keeps its future retry time.
+Once that time passes, an empty cache starts a fresh one-minute wait. A ready
+result can wake its job earlier. A thrown apply error uses the ordinary mailbox
+backoff, which reaches fifteen minutes once the job is at least ten minutes old
+and has had at least ten attempts. The runner records the failure classification
+and attempt count so an operator can distinguish repeated failures from work
+yielding to a checkpoint.
+
 The current implementation imports its local-only assistant runtime plus the canonical vault/inbox app surfaces directly from `@murphai/assistant-engine`, and explicit operator/setup owner subpaths such as `@murphai/operator-config/operator-config`, `@murphai/operator-config/hosted-assistant-config`, and `@murphai/operator-config/text/shared`. Shared hosted execution contracts remain owned by `@murphai/hosted-execution`; this package should not re-export that surface.
 
 Hosted runtime env/config helpers that Cloudflare needs at the app boundary export from

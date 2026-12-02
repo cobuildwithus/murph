@@ -58,9 +58,6 @@ const RUNNER_SECRET_PROCESS_ENV_OVERRIDE_KEYS = [
   "TMPDIR",
 ] as const;
 
-const RUNNER_SECRET_PROCESS_CONTROL_KEY_SET = new Set<string>(
-  RUNNER_SECRET_PROCESS_CONTROL_KEYS,
-);
 const HOSTED_RUNNER_OPENAI_ASSISTANT_PROVIDER = "openai";
 const HOSTED_RUNNER_OPENAI_API_KEY_ENV = "OPENAI_API_KEY";
 const HOSTED_RUNNER_MURPH_DATA_API_KEY_ENV = "MURPH_DATA_API_KEY";
@@ -188,10 +185,6 @@ export function readHostedRunnerAllowedSecretKeys(
       .filter((key) => !DISALLOWED_RUNNER_SECRET_KEYS.has(key)
         && !DISALLOWED_RUNNER_SECRET_PREFIXES.some((prefix) => key.startsWith(prefix))),
   );
-}
-
-export function isHostedRunnerProcessControlEnvKey(key: string): boolean {
-  return RUNNER_SECRET_PROCESS_CONTROL_KEY_SET.has(key);
 }
 
 export function buildHostedRunnerContainerEnv(

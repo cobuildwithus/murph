@@ -119,7 +119,7 @@ for (const scenario of [
     clearedFields: ['summary', 'ingredients'],
   },
 ]) {
-  test.sequential(`${scenario.noun} import/edit/clear/delete preserves canonical identity and persisted fields`, async () => {
+  test(`${scenario.noun} import/edit/clear/delete preserves canonical identity and persisted fields`, { concurrent: false }, async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-bank-lifecycle-'))
     const payloadPath = path.join(vaultRoot, 'payload.json')
     const originalPath = `bank/${scenario.noun}s/${scenario.slug}.md`
@@ -279,7 +279,7 @@ async function snapshotVaultFiles(vaultRoot: string): Promise<Map<string, Buffer
   return snapshot
 }
 
-test.sequential('samples import-json returns indexed repair fields without partial writes or value echo', async () => {
+test('samples import-json returns indexed repair fields without partial writes or value echo', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-sample-repair-'))
   const samplesPayloadPath = path.join(vaultRoot, 'samples-repair.json')
   const countAuditRecords = async () => {
@@ -626,8 +626,8 @@ test('workout format save rejects structured payloads that omit canonical templa
   }
 })
 
-test.sequential(
-  'food schedule creates a remembered food plus a daily auto-log job',
+test(
+  'food schedule creates a remembered food plus a daily auto-log job', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-food-daily-'))
 
@@ -706,8 +706,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'food schedule validates its derived job before writes and preserves canonical cron loading',
+test(
+  'food schedule validates its derived job before writes and preserves canonical cron loading', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-food-daily-boundary-'))
 
@@ -901,8 +901,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'food unschedule clears a remembered food daily auto-log job',
+test(
+  'food unschedule clears a remembered food daily auto-log job', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-food-unschedule-'))
 
@@ -969,8 +969,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'food rename moves the record to the new slug while preserving the id and prior title alias',
+test(
+  'food rename moves the record to the new slug while preserving the id and prior title alias', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-food-rename-'))
     const foodPayloadPath = path.join(vaultRoot, 'food.json')
@@ -1040,8 +1040,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'provider import-json/show/list, event import-json/show/list, and samples add work through the slice commands',
+test(
+  'provider import-json/show/list, event import-json/show/list, and samples add work through the slice commands', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-provider-'))
     const providerPayloadPath = path.join(vaultRoot, 'provider.json')
@@ -1414,8 +1414,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'provider import-json rejects slug collisions against another provider id',
+test(
+  'provider import-json rejects slug collisions against another provider id', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-provider-collision-'))
     const alphaPayloadPath = path.join(vaultRoot, 'provider-alpha.json')
@@ -1513,8 +1513,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'provider import-json renames the provider document when the same provider id moves to a new slug',
+test(
+  'provider import-json renames the provider document when the same provider id moves to a new slug', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-provider-rename-'))
     const initialPayloadPath = path.join(vaultRoot, 'provider-initial.json')
@@ -1585,8 +1585,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'provider edit keeps templated markdown body aligned with note updates and body resets',
+test(
+  'provider edit keeps templated markdown body aligned with note updates and body resets', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-provider-body-sync-'))
     const providerPayloadPath = path.join(vaultRoot, 'provider.json')
@@ -1697,8 +1697,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'provider and event edit/delete mutate existing records and remove them cleanly',
+test(
+  'provider and event edit/delete mutate existing records and remove them cleanly', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-record-mutations-'))
     const providerPayloadPath = path.join(vaultRoot, 'provider.json')
@@ -1845,8 +1845,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'event edit requires an explicit dayKey policy for temporal edits and keeps fallback timezones out of legacy records',
+test(
+  'event edit requires an explicit dayKey policy for temporal edits and keeps fallback timezones out of legacy records', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-event-timezone-edit-'))
     const eventPayloadPath = path.join(vaultRoot, 'event.json')

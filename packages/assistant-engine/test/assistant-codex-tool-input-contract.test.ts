@@ -325,7 +325,7 @@ describe('Codex canonical tool input contract upgrade guard', () => {
         else expect(result.threadId).toBe(threadId)
       }
       threadId = result.threadId
-      const captured = stub.requestSummariesSinceBaseline()[0]?.completeProviderInput
+      const captured: ScriptedProviderRequestSummary['completeProviderInput'] = stub.requestSummariesSinceBaseline()[0]?.completeProviderInput
       assert.ok(captured)
       expect(captured.json.includes(`Current synthetic release instruction: ${instructionPhase}.`), phase).toBe(true)
       expect(captured.json.includes(JSON.stringify(instructions).slice(1, -1)), 'complete production contract').toBe(true)

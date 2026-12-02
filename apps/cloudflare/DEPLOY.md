@@ -2126,7 +2126,10 @@ limits do not prove live account headroom.
 Observability:
 
 - `CF_LOG_HEAD_SAMPLING_RATE` defaults to `1`
-- `CF_TRACE_HEAD_SAMPLING_RATE` defaults to `1`
+- Keep automatic Worker traces disabled. Cloudflare records full fetch URLs and
+  email envelope addresses in automatic spans. This Worker handles provider
+  credentials and private media capabilities in URLs. Use its redacted
+  application logs for diagnostics. [Cloudflare span attributes](https://developers.cloudflare.com/workers/observability/traces/spans-and-attributes/)
 
 Signed hosted-web callback metadata:
 

@@ -15,10 +15,10 @@ import type { HostedRuntimeUsageRecordPort } from "../src/hosted-runtime/platfor
 import { createCoalescingRuntimeWakeSignal } from "../src/hosted-runtime.ts";
 import { importClinicalEnrichmentSource, importClinicalStructuredSources } from "./clinical-enrichment-source.fixture.ts";
 import { enqueueHostedSystemMailboxItem } from "../src/hosted-runtime/system-mailbox.ts";
-import { readHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
-import { isHostedClinicalEnrichmentWakeItem } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
+import { readHostedSystemMailboxState, updateHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
+import { admitHostedClinicalEnrichmentWake, isHostedClinicalEnrichmentWakeItem } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
 import {
-  TEST_NOW, createDeferred, createMailboxItem, createMailboxPort, createPlatform,
+  TEST_NOW, TEST_USER_ID, createDeferred, createMailboxItem, createMailboxPort, createPlatform,
   createSnapshotFixtureRef, createVaultSnapshotBundle, createWorkspacePort, createWorkspaceRuntimeJobInput,
   createWorkspaceState, removeTempRoot, runHostedWorkspaceRuntimeJobInProcess,
   ensureHostedBootstrapMetadataForSystemMailboxTest, waitForFakeTimerScheduled, withRealTimeout,
@@ -588,6 +588,7 @@ async function createDurableRuntimeState(vaultRoot: string): Promise<DurableRunt
 async function runDurableClinicalInvocation(input: {
   attemptId: string;
   events: string[];
+  useRuntimeAssistantPhase?: boolean;
   vaultRoot: string;
   state: DurableRuntimeState;
   shutdownSignal?: AbortSignal;
@@ -613,7 +614,9 @@ async function runDurableClinicalInvocation(input: {
         return { snapshotRef: bundle.snapshotRef };
       },
       async importItem() { return { status: "imported" }; },
-      async runAssistantPhase() { return { progressed: false, nextWakeAt: null, nextWakeReason: null }; },
+      ...(input.useRuntimeAssistantPhase ? {} : {
+        async runAssistantPhase() { return { progressed: false, nextWakeAt: null, nextWakeReason: null }; },
+      }),
       platform: {
         ...createPlatform({
           artifactBytesByHash: input.state.artifacts,
@@ -638,6 +641,46 @@ async function runDurableClinicalInvocation(input: {
     },
   ), 60_000, () => input.events.join(","));
 }
+
+test("a restored failing enrichment job settles on its retry after a foreground recheck", async () => {
+  const source = await mkdtemp(path.join(tmpdir(), "clinical-retry-source-"));
+  const restored = await mkdtemp(path.join(tmpdir(), "clinical-retry-restored-"));
+  try {
+    await initializeVault({ vaultRoot: source, createdAt: OCCURRED_AT });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(source);
+    await admitHostedClinicalEnrichmentWake({
+      vaultRoot: source, jobId: "e".repeat(64), userId: TEST_USER_ID, occurredAt: OCCURRED_AT,
+    });
+    await updateHostedSystemMailboxState(source, state => ({
+      pending: state.pending.map(item => ({ ...item, attemptCount: 17, lastErrorCode: "HOSTED_SYSTEM_MAILBOX_AMBIGUOUS" })),
+    }));
+    const state = await createDurableRuntimeState(source);
+    state.workspace.nextWakeAt = new Date(Date.now() - 1_000).toISOString();
+    state.workspace.nextWakeReason = "assistant";
+    const events: string[] = [];
+    await runDurableClinicalInvocation({
+      attemptId: "synthetic_retry", vaultRoot: restored, state, events,
+      useRuntimeAssistantPhase: true, usageRecordPort: recordingUsage(events, []),
+    });
+    const [item] = (await readHostedSystemMailboxState(restored)).pending;
+    expect(item?.lastErrorCode).toBeTruthy();
+    if (!item?.lastAttemptAt || !item.nextAttemptAt) throw new Error("Expected a durable retry.");
+    expect(Date.parse(item.nextAttemptAt) - Date.parse(item.lastAttemptAt)).toBe(15 * 60_000);
+    const recheckRoot = await mkdtemp(path.join(tmpdir(), "clinical-retry-recheck-"));
+    try {
+      const result = await runDurableClinicalInvocation({
+        attemptId: "synthetic_retry_recheck", vaultRoot: recheckRoot, state, events,
+        useRuntimeAssistantPhase: true, usageRecordPort: recordingUsage(events, []),
+      });
+      expect((await readHostedSystemMailboxState(recheckRoot)).pending[0]?.attemptCount).toBe(item.attemptCount);
+      expect(result.nextWakeAt).toBe(item.nextAttemptAt);
+      expect(state.workspace.nextWakeAt).toBe(item.nextAttemptAt);
+    } finally { await removeTempRoot(recheckRoot); }
+  } finally {
+    await removeTempRoot(source);
+    await removeTempRoot(restored);
+  }
+});
 
 const recordingUsage = (events: string[], usageIds: string[]): HostedRuntimeUsageRecordPort => ({ async recordUsage(record) {
   usageIds.push(record.usageId);
@@ -700,6 +743,7 @@ test("completes a multi-job import of pages and resources in one invocation", as
         expect(status, JSON.stringify(statuses)).toMatchObject({ status: "complete", counts: { held: 0 } });
       }
       expect((await readHostedSystemMailboxState(containerRoot)).pending.filter(isHostedClinicalEnrichmentWakeItem)).toEqual([]);
+      expect(state.workspace.nextWakeAt).toBeNull();
       expect(executeExtraction).toHaveBeenCalledTimes(7);
       expect(maxExtracting).toBeGreaterThan(1);
       expect(new Set(usageIds).size).toBe(7);
@@ -846,6 +890,56 @@ test("recovers an import after a hard kill from the last snapshot plus the recei
     expect(new Set(usageIds).size).toBe(usageIds.length);
     expect(usageIds).toHaveLength(extractedPages.length);
   } finally {
+    runner.mockRestore();
+    for (const root of roots) await removeTempRoot(root);
+  }
+});
+
+test("does not latch a stale due wake when sibling clinical applies fail and defer", async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-clinical-stale-wake-"));
+  const events: string[] = [];
+  const usageIds: string[] = [];
+  const applied = vi.spyOn(clinicalState, "applyClinicalEnrichmentProposals")
+    .mockRejectedValue(Object.assign(new Error("Synthetic clinical apply validation failure."), { code: "EVENT_BATCH_INVALID" }));
+  let extractionOrdinal = 0;
+  const executeExtraction = vi.fn<NonNullable<clinicalEnrichment.HostedClinicalEnrichmentInput["executeExtraction"]>>(async (request) => {
+    await request.beforeProviderEntry?.();
+    await setImmediate();
+    const ordinal = ++extractionOrdinal;
+    request.onProviderUsage?.(syntheticUsage(ordinal));
+    return glucoseResult(1, 100 + ordinal, `2026-06-0${ordinal}T12:00:00.000Z`);
+  });
+  const actualRunner = clinicalEnrichment.createHostedClinicalEnrichmentRunner;
+  const runner = vi.spyOn(clinicalEnrichment, "createHostedClinicalEnrichmentRunner")
+    .mockImplementation((input) => actualRunner({ ...input, executeExtraction }));
+  const roots = [vaultRoot];
+  try {
+    await initializeVault({ vaultRoot, timezone: "UTC", createdAt: TEST_NOW });
+    await importClinicalEnrichmentSource(vaultRoot, { resourceType: "DocumentReference", status: "current", resourceId: "synthetic-fail-1", revision: "2026-06-10T13:00:00.000Z" },
+      { bytes: Buffer.from("Synthetic report one. Collected 2026-06-01T12:00:00.000Z. Serum glucose 101 mg/dL."), mediaType: "text/plain" });
+    await importClinicalEnrichmentSource(vaultRoot, { resourceType: "DocumentReference", status: "current", resourceId: "synthetic-fail-2", revision: "2026-06-11T13:00:00.000Z" },
+      { bytes: Buffer.from("Synthetic report two. Collected 2026-06-02T12:00:00.000Z. Serum glucose 102 mg/dL."), mediaType: "text/plain" });
+    const state = await createDurableRuntimeState(vaultRoot);
+    const containerRoot = await mkdtemp(path.join(tmpdir(), "murph-clinical-stale-wake-container-"));
+    roots.push(containerRoot);
+    const startedMs = Date.now();
+    await runDurableClinicalInvocation({
+      attemptId: "attempt_synthetic_clinical_stale_wake", events, vaultRoot: containerRoot,
+      state, usageRecordPort: recordingUsage(events, usageIds),
+    });
+    expect(applied.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const pending = (await readHostedSystemMailboxState(containerRoot)).pending.filter(isHostedClinicalEnrichmentWakeItem);
+    expect(pending).toHaveLength(2);
+    for (const item of pending) {
+      expect(item.consecutiveFailureCount).toBeGreaterThanOrEqual(1);
+      expect(Date.parse(item.nextAttemptAt ?? "")).toBeGreaterThanOrEqual(startedMs + 55_000);
+    }
+    // The idle checkpoint must publish the deferred retry wake (~+60s), never
+    // a stale due timestamp captured while the second sibling was still pending.
+    expect(state.workspace.nextWakeAt).not.toBeNull();
+    expect(Date.parse(state.workspace.nextWakeAt!)).toBeGreaterThanOrEqual(startedMs + 55_000);
+  } finally {
+    applied.mockRestore();
     runner.mockRestore();
     for (const root of roots) await removeTempRoot(root);
   }

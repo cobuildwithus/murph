@@ -4,10 +4,7 @@ import type {
 } from '@murphai/operator-config/assistant-cli-contracts'
 import type { AssistantMessageInput } from './service-contracts.js'
 import { threadIsDirectFromConversationDirectness } from './conversation-ref.js'
-import {
-  resolveAssistantOperatorAuthority,
-  type AssistantOperatorAuthority,
-} from './operator-authority.js'
+import type { AssistantOperatorAuthority } from './operator-authority.js'
 import { normalizeNullableString } from './shared.js'
 
 export type AssistantConversationDeliveryPolicy =
@@ -75,13 +72,9 @@ export function resolveAssistantConversationPolicy(input: {
     message: input.message,
     session: input.session,
   })
-  const operatorAuthority = resolveAssistantOperatorAuthority(
-    input.message.operatorAuthority,
-  )
-
   return {
     audience,
-    operatorAuthority,
+    operatorAuthority: 'direct-operator',
   }
 }
 

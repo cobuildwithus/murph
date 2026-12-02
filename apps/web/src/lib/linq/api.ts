@@ -218,6 +218,7 @@ function createBoundedLinqApiFetch(
     const target = mapLinqSdkRequestUrl(input, apiRoot);
     const response = await fetchImplementation.call(undefined, target, {
       ...init,
+      redirect: "manual",
       headers: normalizeLinqSdkRequestHeaders(init?.headers),
     });
     try {

@@ -43,9 +43,6 @@ import {
 } from '@murphai/operator-config/vault-cli-contracts'
 
 import {
-  assistantModelTargetToProviderConfigInput,
-} from '@murphai/operator-config/assistant-backend'
-import {
   createAssistantBinding,
   getAssistantBindingContextLines,
 } from '../src/assistant/bindings.ts'
@@ -65,7 +62,6 @@ import {
 import {
   executeCodexAssistantTurnAttempt as executeCodexAssistantTurnAttemptUnchecked,
   executeCodexAssistantTurnAttemptFromInput,
-  prepareHostedCodexAssistantProcess,
 } from '../src/assistant/codex-runtime.ts'
 import {
   resolveMurphDynamicTools,
@@ -248,31 +244,6 @@ function readProviderTraceRawEvent(
   }
 
   return event.rawEvent as Record<string, unknown>
-}
-
-function findProviderTraceRawEvent(
-  events: readonly AssistantProviderTraceEvent[],
-  providerTraceKind: string,
-): Record<string, unknown> {
-  const rawEvents = events
-    .map((event) => readProviderTraceRawEvent(event))
-    .filter((event) => event.providerTraceKind === providerTraceKind)
-  if (rawEvents.length !== 1) {
-    throw new Error(
-      `expected exactly one provider trace kind ${providerTraceKind}, got ${rawEvents.length}`,
-    )
-  }
-
-  return rawEvents[0]!
-}
-
-function findProviderTraceRawEvents(
-  events: readonly AssistantProviderTraceEvent[],
-  providerTraceKind: string,
-): Record<string, unknown>[] {
-  return events
-    .map((event) => readProviderTraceRawEvent(event))
-    .filter((event) => event.providerTraceKind === providerTraceKind)
 }
 
 function findProviderPromptSizeTraceRawEvent(

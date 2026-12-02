@@ -1031,6 +1031,7 @@ export class JunctionClient {
         observation.stage = "awaiting_headers";
         const response = await this.fetchImpl(rewrittenRequest.input, {
           ...rewrittenRequest.init,
+          redirect: "error",
           signal: requestAbort.signal,
         });
         observation.headersReceived = true;

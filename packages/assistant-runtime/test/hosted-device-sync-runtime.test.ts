@@ -17343,7 +17343,7 @@ describe("hosted device-sync runtime", () => {
       assert.equal(stressRequestCount, 0);
       // Reach the ordinary stress resource through the queued day cursors.
       for (let step = 0; step < 10; step += 1) {
-        const queued = readJobsForAccount(service, localAccountId).find((job) =>
+        const queued: (typeof scheduledJobs)[number] | undefined = readJobsForAccount(service, localAccountId).find((job) =>
           job.kind === "reconcile" && job.status === "queued"
         );
         assert.ok(queued);

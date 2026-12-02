@@ -1,6 +1,7 @@
 import { withRetryableServerFailures } from "../../hosted-onboarding/errors";
 import type { GameView } from "../contract";
-import { jsonOk, readJsonObject } from "../../hosted-onboarding/http";
+import { resolveDecodedRouteParam } from "../../http";
+import { jsonOk, readJsonObject, withJsonError } from "../../hosted-onboarding/http";
 import { runGameCommand } from "../service";
 import { assertGameMemberAuthCurrentTx, requireCurrentTermsFor, requireGameMemberAuth } from "./auth";
 import { gameCommandError } from "./errors";
@@ -49,4 +50,16 @@ export async function respondToGameCommand(
   } finally {
     timing.log({ type, ok });
   }
+}
+
+/** A command whose target is named by one decoded URL segment. */
+export function gameCommandRoute<Key extends string>(
+  key: Key,
+  command: (value: string, body: Record<string, unknown>) => Record<string, unknown>,
+  options?: { body: boolean },
+) {
+  return withJsonError(async (request: Request, context: { params: Promise<Record<Key, string>> }) => {
+    const value = await resolveDecodedRouteParam(context.params, key);
+    return respondToGameCommand(request, body => command(value, body), options);
+  });
 }

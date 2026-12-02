@@ -248,7 +248,7 @@ async function createVault(): Promise<string> {
   return vaultRoot
 }
 
-test.sequential('document import preserves the exact current inbox attachment through the registered command', async () => {
+test('document import preserves the exact current inbox attachment through the registered command', { concurrent: false }, async () => {
   const workspaceRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-inbox-document-'))
   const vaultName = 'member-vault'
   const vaultRoot = path.join(workspaceRoot, vaultName)
@@ -641,8 +641,8 @@ test('meal import-json help documents the structured payload path and override r
   assert.match(help, /sourceDetail/u)
 })
 
-test.sequential(
-  'document import/show/list/manifest use stable document ids for canonical reads',
+test(
+  'document import/show/list/manifest use stable document ids for canonical reads', { concurrent: false },
   async () => {
     const vaultRoot = await createVault()
 
@@ -814,8 +814,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'document and meal edit/delete reuse the saved records while preserving immutable artifacts',
+test(
+  'document and meal edit/delete reuse the saved records while preserving immutable artifacts', { concurrent: false },
   async () => {
     const vaultRoot = await createVault()
 
@@ -1037,8 +1037,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'meal add/show/list/manifest use stable meal ids for canonical reads',
+test(
+  'meal add/show/list/manifest use stable meal ids for canonical reads', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
 
@@ -1177,11 +1177,10 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
-test.sequential(
-  'meal import-json accepts structured payloads with ingredients and nutrition only',
+test(
+  'meal import-json accepts structured payloads with ingredients and nutrition only', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
     const payloadPath = path.join(vaultRoot, 'meal-structured.json')
@@ -1389,11 +1388,10 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
-test.sequential(
-  'meal import-json lets explicit flags override structured payload fields',
+test(
+  'meal import-json lets explicit flags override structured payload fields', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
 
@@ -1499,11 +1497,10 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
-test.sequential(
-  'meal import-json rejects an empty structured payload',
+test(
+  'meal import-json rejects an empty structured payload', { concurrent: false, timeout: 60_000 },
   async () => {
     const vaultRoot = await createVault()
     const payloadPath = path.join(vaultRoot, 'meal-empty.json')
@@ -1531,7 +1528,6 @@ test.sequential(
       await rm(vaultRoot, { recursive: true, force: true })
     }
   },
-  60_000,
 )
 
 

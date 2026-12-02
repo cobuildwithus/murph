@@ -121,7 +121,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { force: true, recursive: true })));
 });
 
-describe.sequential("hosted delivery settlement", () => {
+describe("hosted delivery settlement", { concurrent: false }, () => {
   describe.each(["explicit", "thread"] as const)("email %s recipient", (targetKind) => {
     it.each(["connection", "500", "timeout", "port-liveness", "liveness"] as const)("parks an unproved %s outcome", async (failure) => {
       const f = await fixture("email", { targetKind });

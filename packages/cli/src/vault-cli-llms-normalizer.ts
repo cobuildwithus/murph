@@ -210,7 +210,8 @@ async function normalizeLlmsJsonManifestOutput(output: string): Promise<string> 
     return output
   }
 
-  const hintsByCommandName = await collectVaultCliDescriptorHintsByCommandName()
+  const { collectVaultCliDescriptorHintsByCommandName } = await import('./vault-cli-command-manifest.js')
+  const hintsByCommandName = collectVaultCliDescriptorHintsByCommandName()
   let changed = false
   const commands = parsed.commands.map((command) => {
     if (!isRecord(command) || typeof command.name !== 'string') {
@@ -246,36 +247,6 @@ async function normalizeLlmsJsonManifestOutput(output: string): Promise<string> 
     null,
     2,
   )}\n`
-}
-
-async function collectVaultCliDescriptorHintsByCommandName(): Promise<
-  Map<string, string>
-> {
-  // Lazy import: the command manifest transitively loads every command
-  // module, which is far too heavy for the per-invocation hot path. Only
-  // `--llms` manifest normalization needs the descriptor hints.
-  const { vaultCliCommandDescriptors } = await import(
-    './vault-cli-command-manifest.js'
-  )
-  const hintsByCommandName = new Map<string, string>()
-
-  for (const descriptor of vaultCliCommandDescriptors) {
-    const leafCommands =
-      'leafCommands' in descriptor ? descriptor.leafCommands : undefined
-    for (const leafCommand of leafCommands ?? []) {
-      const hint =
-        'hint' in leafCommand && typeof leafCommand.hint === 'string'
-          ? leafCommand.hint.trim()
-          : undefined
-      if (hint === undefined || hint.length === 0) {
-        continue
-      }
-
-      hintsByCommandName.set(leafCommand.path.join(' '), hint)
-    }
-  }
-
-  return hintsByCommandName
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

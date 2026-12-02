@@ -75,7 +75,7 @@ const prefix = "Timed out waiting for local billing projection: projection proof
 const billingAbsent = "status=not_started, plan=absent, phase=absent, customerPresent=false, subscriptionPresent=false, offer=absent, periodStartPresent=false, periodEndPresent=false, trialStartPresent=false, trialEndPresent=false, trialRedeemedPresent=false, scheduledPlan=absent, scheduledEffectivePresent=false, schedulePresent=false";
 const familyAbsent = "status=absent, plan=absent, phase=absent, customerPresent=false, subscriptionPresent=false, groupPresent=false, ownerPresent=false, billingActive=inactive, memberPlan=absent, memberRole=absent, memberStatus=absent, memberCount=0, seatsPresent=false, activeSeats=absent, billedSeats=absent";
 
-describe.sequential("hosted projection waiter diagnostics", () => {
+describe("hosted projection waiter diagnostics", { concurrent: false }, () => {
   beforeEach(() => {
     vi.resetAllMocks();
     data.now = 0;

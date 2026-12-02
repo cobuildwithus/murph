@@ -1,29 +1,37 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { initializeVault, readIntegrationIngestEntries } from "@murphai/core";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { ZodError } from "@murphai/contracts/zod-runtime";
 import { describe, expect, it } from "vitest";
 
 import {
+  createImporters,
   OURA_DEVICE_PROVIDER_DESCRIPTOR,
   WHOOP_DEVICE_PROVIDER_DESCRIPTOR,
   prepareDeviceProviderSnapshotImport,
 } from "@murphai/importers";
 
 describe("prepareDeviceProviderSnapshotImport", () => {
-  it("accepts snapshots when optional ingest metadata fields are omitted", async () => {
-    await expect(
-      prepareDeviceProviderSnapshotImport({
-        provider: "whoop",
-        snapshot: {
-          accountId: "whoop-user",
-          importedAt: "2026-04-08T00:00:00.000Z",
-          recoveries: [],
-          sleeps: [],
-          workouts: [],
-        },
-      }),
-    ).resolves.toMatchObject({
-      provider: "whoop",
-      accountId: "whoop-user",
+  it.for([
+    { provider: "whoop", accountId: 421, sleeps: [], workouts: [], recoveries: [] },
+    { provider: "oura", accountId: "sensor-fixture", workouts: [] },
+  ])("the default importer records an empty $provider snapshot without optional ingest metadata", async (fixture, { onTestFinished }) => {
+    const vaultRoot = await mkdtemp(join(tmpdir(), "murph-device-import-"));
+    onTestFinished(() => rm(vaultRoot, { recursive: true, force: true }));
+    await initializeVault({ vaultRoot });
+
+    const { provider, ...snapshot } = fixture;
+    await createImporters().importDeviceProviderSnapshot({
+      provider,
+      vaultRoot,
+      snapshot: { ...snapshot, importedAt: "2025-11-02T11:00:00Z" },
+    });
+    const entries = await readIntegrationIngestEntries(vaultRoot);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.record).toMatchObject({
+      provider, accountId: String(snapshot.accountId), source: "device", counts: { eventCount: 0, sampleCount: 0 },
     });
   });
 
@@ -105,38 +113,6 @@ describe("prepareDeviceProviderSnapshotImport", () => {
         },
       }),
     ).rejects.toBeInstanceOf(ZodError);
-  });
-
-  it("still accepts valid array-based snapshots after enabling schema parsing", async () => {
-    await expect(
-      prepareDeviceProviderSnapshotImport({
-        provider: "oura",
-        snapshot: {
-          accountId: "oura-user",
-          importedAt: "2026-04-08T00:00:00.000Z",
-          workouts: [],
-        },
-      }),
-    ).resolves.toMatchObject({
-      provider: "oura",
-      accountId: "oura-user",
-    });
-  });
-
-  it("still accepts valid WHOOP snapshots with numeric account ids", async () => {
-    await expect(
-      prepareDeviceProviderSnapshotImport({
-        provider: "whoop",
-        snapshot: {
-          accountId: 101,
-          importedAt: "2026-04-08T00:00:00.000Z",
-          sleeps: [],
-        },
-      }),
-    ).resolves.toMatchObject({
-      provider: "whoop",
-      accountId: "101",
-    });
   });
 
   it("marks Oura and WHOOP snapshot parsers as schema-validated", () => {

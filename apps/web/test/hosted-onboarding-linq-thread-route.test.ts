@@ -30,7 +30,6 @@ import {
 } from "../src/lib/hosted-routing/thread-delivery-route";
 import {
   appendHostedLinqThreadRouteParticipantContextTx,
-  appendHostedLinqThreadRouteReactionContextTx,
   consumeHostedLinqThreadRoutePendingContextTx,
   markHostedLinqThreadRouteParticipantAdditionPendingTx,
   readHostedThreadRouteByThreadIdentity,
@@ -1877,11 +1876,10 @@ async function appendRoutedReactionContext(
   prisma: ReturnType<typeof createPrisma>,
   text: string,
 ): Promise<void> {
-  const accountLookupKey = requireTestPhoneLookupKey("+15550000000");
   await expect(
     prisma.$transaction((transaction) =>
-      appendHostedLinqThreadRouteReactionContextTx({
-        accountLookupKey,
+      appendHostedLinqThreadRouteParticipantContextTx({
+        excludedAccountLookupKeys: [],
         containerMemberId: "member_thread_container_123",
         prisma: transaction as never,
         text,
@@ -3981,31 +3979,15 @@ describe("Linq explicit external-thread routing", () => {
     expect(prisma.readPendingGroupReactionContextEncrypted()).toBeNull();
   });
 
-  it("rechecks account and active access before appending reaction context", async () => {
-    const wrongAccountPrisma = createPrisma({
-      routeContainerMemberId: "member_thread_container_123",
-    });
-    await expect(
-      wrongAccountPrisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15559999999"),
-          containerMemberId: "member_thread_container_123",
-          prisma: transaction as never,
-          text: "A participant liked: group message",
-          threadId: "chat_group_123",
-        }),
-      ),
-    ).resolves.toBe("route_unavailable");
-    expect(wrongAccountPrisma.readPendingGroupReactionContextEncrypted()).toBeNull();
-
+  it("rechecks active access before appending participant context", async () => {
     const inactivePrisma = createPrisma({
       routeContainerActive: false,
       routeContainerMemberId: "member_thread_container_123",
     });
     await expect(
       inactivePrisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "A participant liked: group message",
@@ -4026,8 +4008,8 @@ describe("Linq explicit external-thread routing", () => {
     expect(encryptedAtLimit).not.toBeNull();
     await expect(
       prisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "x".repeat(513),
@@ -4050,8 +4032,8 @@ describe("Linq explicit external-thread routing", () => {
 
     await expect(
       prisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "A participant liked: group message",
@@ -4074,8 +4056,8 @@ describe("Linq explicit external-thread routing", () => {
 
     await expect(
       prisma.$transaction((transaction) =>
-        appendHostedLinqThreadRouteReactionContextTx({
-          accountLookupKey: requireTestPhoneLookupKey("+15550000000"),
+        appendHostedLinqThreadRouteParticipantContextTx({
+          excludedAccountLookupKeys: [],
           containerMemberId: "member_thread_container_123",
           prisma: transaction as never,
           text: "A participant liked: group message",

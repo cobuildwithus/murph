@@ -157,14 +157,6 @@ export function firstStringArray(
   return [];
 }
 
-export function normalizeStringList(value: unknown): string[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  return trimmedStringListSchema.parse(value);
-}
-
 export function compareNullableStrings(
   left: string | null | undefined,
   right: string | null | undefined,
@@ -258,8 +250,4 @@ export function matchesLookup(
 
 export function pathSlug(relativePath: string): string {
   return path.posix.basename(relativePath, path.posix.extname(relativePath));
-}
-
-export function maybeString(value: unknown): string | null {
-  return parseNullable(trimmedNonEmptyStringSchema, value);
 }

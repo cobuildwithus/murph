@@ -2,7 +2,6 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   HostedBillingStatus,
   Prisma,
-  type PrismaClient,
 } from "@prisma/client";
 import { HOSTED_ASSISTANT_GPT_6_LUNA_MODEL } from "@murphai/hosted-execution/assistant-model";
 import { readHostedLinqProductionCanaryPhoneNumber } from "./linq-production-canary";
@@ -12,7 +11,6 @@ import {
   hostedPhoneLookupKeyMatchesValue,
 } from "./contact-privacy";
 import { assertHostedMemberNotSuspended } from "./entitlement";
-import { getPrisma } from "../prisma";
 import {
   HostedDomainRootPreparationMismatchError,
   type PreparedHostedDomainRootForWeb,
@@ -21,7 +19,6 @@ import {
   hostedOnboardingError,
 } from "./errors";
 import {
-  HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
   generateHostedMemberId,
 
   normalizePhoneNumber,
@@ -58,20 +55,6 @@ import {
 
   type HostedLinqParticipantContact,
 } from "./linq-participant-contact";
-
-export async function ensureHostedMemberForPhone(input: {
-  phoneNumber: string;
-  prisma?: PrismaClient;
-  phoneNumberVerifiedAt?: Date | null;
-}): Promise<HostedMemberCoreState> {
-  const prisma = input.prisma ?? getPrisma();
-
-  return prisma.$transaction((tx) => ensureHostedMemberForPhoneTx({
-    phoneNumber: input.phoneNumber,
-    phoneNumberVerifiedAt: input.phoneNumberVerifiedAt,
-    prisma: tx,
-  }), HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
-}
 
 export async function ensureHostedMemberForPhoneTx(input: {
   phoneNumber: string;

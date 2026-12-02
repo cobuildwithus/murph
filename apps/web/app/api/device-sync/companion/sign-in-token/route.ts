@@ -1,3 +1,4 @@
+import { assertHostedNativeMemberAuthCurrentForRead } from "@/src/lib/better-auth/native-auth";
 import {
   COMPANION_DEVICE_SYNC_PROVIDER,
   validateCompanionSignInRequestBody,
@@ -6,9 +7,10 @@ import { createHostedDeviceSyncPublicIngressService } from "@/src/lib/device-syn
 import { jsonOk, withJsonError } from "@/src/lib/device-sync/settings-http";
 import { readOptionalJsonObject } from "@/src/lib/http";
 import {
-  requireHostedCompanionMemberIdFromRequest,
+  requireHostedCompanionMemberAuthFromRequest,
 } from "@/src/lib/hosted-onboarding/companion-member-access";
 import { resolveHostedSignupTimeZone } from "@/src/lib/hosted-onboarding/time-zone-hint";
+import { assertHostedHistoricalLaunchConsentGranted } from "@/src/lib/legal/consent";
 import { getPrisma } from "@/src/lib/prisma";
 
 // Companion sign-in token exchange accepts explicitly classified native bearer
@@ -30,19 +32,22 @@ export const POST = withJsonError(async (request: Request) => {
   });
 
   const prisma = getPrisma();
-  const memberId = await requireHostedCompanionMemberIdFromRequest({
+  const auth = await requireHostedCompanionMemberAuthFromRequest({
     prisma,
     request,
     ...(timeZone ? { timeZone } : {}),
   });
   const publicIngress = createHostedDeviceSyncPublicIngressService(request);
   const session = await publicIngress.createSdkSignInSession(
-    memberId,
+    auth.member.id,
     COMPANION_DEVICE_SYNC_PROVIDER,
     signIn.connectionIntent,
     signIn.sourceProviderSlug,
   );
 
+  // Logout or consent withdrawal may have completed during the provider round trip.
+  await assertHostedHistoricalLaunchConsentGranted({ memberId: auth.member.id, prisma });
+  await assertHostedNativeMemberAuthCurrentForRead(auth, prisma);
   return jsonOk({
     signInToken: session.signInToken,
     environment: session.environment,

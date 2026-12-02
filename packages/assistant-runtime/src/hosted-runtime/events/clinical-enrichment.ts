@@ -36,22 +36,25 @@ export async function executeHostedClinicalEnrichmentWake(input: {
       break;
     }
   }
-  const retryAt = new Date(Date.now() + (waiting ? 60_000 : 0)).toISOString();
   const status = await readClinicalEnrichmentStatus(job);
+  const now = Date.now();
+  const retryAt = status.nextAttemptAt && Date.parse(status.nextAttemptAt) > now
+    ? status.nextAttemptAt
+    : new Date(now + (waiting ? 60_000 : 0)).toISOString();
   const pending = status.status === "pending" || status.status === "prepared";
   const changeRun = input.wake.changeRun;
   // The canonical shard survives a crash after apply and before checkpoint publication.
   const proved = changeRun && await hasClinicalRunChanges(input.vaultRoot, changeRun.runId);
   return createNoopMailboxEffect({
     ...(proved ? { postCheckpointRecord: { kind: "clinical-records.outcome-recorded",
-      ...(pending ? { resumeEnrichmentAt: status.nextAttemptAt ?? retryAt } : {}),
+      ...(pending ? { resumeEnrichmentAt: retryAt } : {}),
       request: { kind: "change-receipt", ...changeRun } } } : {}),
     conversationMetrics: null,
     mailboxLane: "clinical-records",
     ...(applied ? { systemProgressed: true as const } : {}),
     ...(pending ? {
       backgroundMaintenanceYielded: true as const,
-      nextWakeAt: status.nextAttemptAt ?? retryAt,
+      nextWakeAt: retryAt,
     } : {}),
   });
 }

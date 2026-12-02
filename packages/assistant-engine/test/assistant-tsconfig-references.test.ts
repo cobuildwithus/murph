@@ -88,9 +88,7 @@ function collectWorkspaceImportsFromSourceFile(filePath: string, sourceText: str
         recordSpecifier(argument.value)
       }
     } else if (isTSImportType(node)) {
-      if (isStringLiteral(node.argument)) {
-        recordSpecifier(node.argument.value)
-      }
+      recordSpecifier(node.source.value)
     }
   })
 

@@ -446,7 +446,7 @@ function shouldSkipDirectory(name: string): boolean {
 }
 
 function parserPlugins(relativePath: string): ParserPlugin[] {
-  const plugins: ParserPlugin[] = [["decorators", { decoratorsBeforeExport: true }]];
+  const plugins: ParserPlugin[] = ["decorators"];
   if (/\.[cm]?tsx?$/u.test(relativePath)) {
     plugins.push("typescript");
   }

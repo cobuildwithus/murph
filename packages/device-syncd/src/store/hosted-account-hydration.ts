@@ -368,46 +368,6 @@ function resolveHydratedHostedAccountCredential(input: {
   return buildCredentialColumnsFromExisting(input.existing);
 }
 
-export function resolveHydratedHostedAccountTokens(input: {
-  existing: StoredDeviceSyncAccount | null;
-  inputTokens: HostedAccountHydrationInput["tokens"];
-  shouldClearTokens: boolean;
-}): {
-  accessTokenEncrypted: string | null;
-  refreshTokenEncrypted: string | null;
-  accessTokenExpiresAt: string | null;
-} {
-  if (input.inputTokens) {
-    return {
-      accessTokenEncrypted: input.inputTokens.accessTokenEncrypted,
-      refreshTokenEncrypted: input.inputTokens.refreshTokenEncrypted ?? null,
-      accessTokenExpiresAt: input.inputTokens.accessTokenExpiresAt ?? null,
-    };
-  }
-
-  if (input.shouldClearTokens) {
-    return {
-      accessTokenEncrypted: null,
-      refreshTokenEncrypted: null,
-      accessTokenExpiresAt: null,
-    };
-  }
-
-  if (input.existing?.credential.kind !== "oauth_tokens") {
-    return {
-      accessTokenEncrypted: null,
-      refreshTokenEncrypted: null,
-      accessTokenExpiresAt: null,
-    };
-  }
-
-  return {
-    accessTokenEncrypted: input.existing.credential.accessTokenEncrypted,
-    refreshTokenEncrypted: input.existing.credential.refreshTokenEncrypted,
-    accessTokenExpiresAt: input.existing.credential.accessTokenExpiresAt,
-  };
-}
-
 export type HostedHydratedTokenPayloadAction = "apply_bundle" | "clear" | "keep";
 
 export function resolveHostedAccountHydrationPlan(input: {

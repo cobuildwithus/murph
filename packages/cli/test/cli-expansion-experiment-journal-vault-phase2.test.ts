@@ -184,7 +184,7 @@ test('protocol import-json discovery surfaces both accepted JSON payload shapes'
   assert.match(llms, /nested frontmatter plus a Markdown body/u)
 })
 
-test.sequential('experiment start creates a private plan by default and rejects removed catalog flags', async () => {
+test('experiment start creates a private plan by default and rejects removed catalog flags', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-start-source-'))
 
   try {
@@ -248,7 +248,7 @@ test.sequential('experiment start creates a private plan by default and rejects 
   }
 })
 
-test.sequential('experiment start explains the required primary outcome before writing', async () => {
+test('experiment start explains the required primary outcome before writing', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-start-metric-'))
 
   try {
@@ -284,7 +284,7 @@ test.sequential('experiment start explains the required primary outcome before w
   }
 })
 
-test.sequential('experiment start preserves option-error precedence and bounded factual fields', async () => {
+test('experiment start preserves option-error precedence and bounded factual fields', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-option-repair-'))
   const services = createIntegratedVaultServices()
   const startSpy = vi.spyOn(services.core, 'startExperiment')
@@ -365,7 +365,7 @@ test.sequential('experiment start preserves option-error precedence and bounded 
   }
 })
 
-test.sequential('experiment start maps canonical plan conflicts without echoing plan data', async () => {
+test('experiment start maps canonical plan conflicts without echoing plan data', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-conflict-repair-'))
   const slug = 'private-conflict-slug'
   const changedTitle = 'Private changed plan title'
@@ -418,7 +418,7 @@ test.sequential('experiment start maps canonical plan conflicts without echoing 
   }
 })
 
-test.sequential('custom experiment start persists one first-class primary outcome', async () => {
+test('custom experiment start persists one first-class primary outcome', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-primary-outcome-'))
 
   try {
@@ -475,7 +475,7 @@ test.sequential('custom experiment start persists one first-class primary outcom
   }
 })
 
-test.sequential('experiment start rejects competing primary outcome sources', async () => {
+test('experiment start rejects competing primary outcome sources', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-outcome-conflict-'))
 
   try {
@@ -506,7 +506,7 @@ test.sequential('experiment start rejects competing primary outcome sources', as
   }
 })
 
-test.sequential('active structured reviews require bounded before-and-after evidence', async () => {
+test('active structured reviews require bounded before-and-after evidence', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-structured-review-'))
 
   try {
@@ -563,7 +563,7 @@ test.sequential('active structured reviews require bounded before-and-after evid
   }
 })
 
-test.sequential('custom session outcomes require their declared capture field', async () => {
+test('custom session outcomes require their declared capture field', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-session-outcome-'))
 
   try {
@@ -626,7 +626,7 @@ test.sequential('custom session outcomes require their declared capture field', 
   }
 })
 
-test.sequential('derived outcomes require an existing deterministic metric source', async () => {
+test('derived outcomes require an existing deterministic metric source', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-derived-outcome-'))
 
   try {
@@ -730,7 +730,7 @@ test.sequential('derived outcomes require an existing deterministic metric sourc
   }
 })
 
-test.sequential('protocol import-json writes a reviewed private protocol payload', async () => {
+test('protocol import-json writes a reviewed private protocol payload', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-private-protocol-import-json-'))
   const payloadPath = path.join(vaultRoot, 'protocol.json')
   const pageRevisionId = `sha256:${'c'.repeat(64)}`
@@ -864,8 +864,8 @@ test.sequential('protocol import-json writes a reviewed private protocol payload
   }
 })
 
-test.sequential(
-  'experiment edit maps public run options into canonical frontmatter',
+test(
+  'experiment edit maps public run options into canonical frontmatter', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-onboarding-'))
 
@@ -1328,7 +1328,7 @@ test.sequential(
   },
 )
 
-test.sequential('experiment start writes an explicit private plan and supports dry-run', async () => {
+test('experiment start writes an explicit private plan and supports dry-run', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-start-typed-'))
 
   try {
@@ -1502,7 +1502,7 @@ test.sequential('experiment start writes an explicit private plan and supports d
   }
 })
 
-test.sequential('experiment start composes explicit analysis options without conflating direction defaults', async () => {
+test('experiment start composes explicit analysis options without conflating direction defaults', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-composition-'))
 
   try {
@@ -1603,7 +1603,7 @@ test.sequential('experiment start composes explicit analysis options without con
   }
 })
 
-test.sequential('experiment prose flags accept commas inside prose values', async () => {
+test('experiment prose flags accept commas inside prose values', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-stop-condition-'))
 
   try {
@@ -1709,8 +1709,8 @@ test.sequential('experiment prose flags accept commas inside prose values', asyn
   }
 })
 
-test.sequential(
-  'experiment session/context log can write typed event records without JSON payloads',
+test(
+  'experiment session/context log can write typed event records without JSON payloads', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-context-'))
 
@@ -1987,7 +1987,7 @@ test.sequential(
   },
 )
 
-test.sequential('experiment edit preserves canonical write order and failure cutoffs', async () => {
+test('experiment edit preserves canonical write order and failure cutoffs', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-edit-order-'))
   const services = createIntegratedVaultServices()
   const run = (args: string[]) => runSliceCli(args, { services })
@@ -2067,8 +2067,8 @@ test.sequential('experiment edit preserves canonical write order and failure cut
   }
 })
 
-test.sequential(
-  'experiment edit, checkpoint, and stop mutate the experiment page and append lifecycle events',
+test(
+  'experiment edit, checkpoint, and stop mutate the experiment page and append lifecycle events', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-phase2-'))
 
@@ -2245,8 +2245,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'experiment session/context logging feeds deterministic progress and outcome analysis for the same run',
+test(
+  'experiment session/context logging feeds deterministic progress and outcome analysis for the same run', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-analysis-'))
 
@@ -2895,8 +2895,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'journal append plus typed link and unlink flags mutate body and frontmatter collections',
+test(
+  'journal append plus typed link and unlink flags mutate body and frontmatter collections', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-journal-phase2-'))
     const firstEventId = 'evt_01JNV422Y2M5ZBV64ZP4N1DRB1'
@@ -3136,8 +3136,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault update mutates vault.json and CORE.md title and timezone fields',
+test(
+  'vault update mutates vault.json and CORE.md title and timezone fields', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-vault-phase2-'))
 
@@ -3203,8 +3203,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair restores missing scaffold directories without mutating canonical metadata',
+test(
+  'vault repair restores missing scaffold directories without mutating canonical metadata', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-vault-repair-'))
 
@@ -3263,8 +3263,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-integration-ingests finalizes empty legacy vaults and no-ops current vaults',
+test(
+  'vault repair-integration-ingests finalizes empty legacy vaults and no-ops current vaults', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-integration-ingest-repair-'))
 
@@ -3353,8 +3353,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-experiment-media is dry-run first and requires explicit apply',
+test(
+  'vault repair-experiment-media is dry-run first and requires explicit apply', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-media-repair-'))
 
@@ -3417,8 +3417,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault compact-inbox-parser-attempts is bounded and requires explicit apply',
+test(
+  'vault compact-inbox-parser-attempts is bounded and requires explicit apply', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-parser-attempt-compaction-'))
 
@@ -3481,8 +3481,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-wearable-storage exposes dry-run and explicit dense raw apply controls',
+test(
+  'vault repair-wearable-storage exposes dry-run and explicit dense raw apply controls', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-wearable-storage-repair-'))
 
@@ -3557,8 +3557,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-junction-hr-zones exposes dry-run and explicit apply controls',
+test(
+  'vault repair-junction-hr-zones exposes dry-run and explicit apply controls', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-junction-hr-zone-repair-'))
 
@@ -3624,8 +3624,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-junction-hr-zones applies legacy Junction workout zone candidates',
+test(
+  'vault repair-junction-hr-zones applies legacy Junction workout zone candidates', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-junction-hr-zone-repair-candidate-'))
 
@@ -3740,8 +3740,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-wearable-storage reports sample shards without selected hasMore work',
+test(
+  'vault repair-wearable-storage reports sample shards without selected hasMore work', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-wearable-storage-repair-samples-'))
     const shardPath = path.join(vaultRoot, 'ledger/samples/heart_rate/2026/2026-05.jsonl')
@@ -3772,8 +3772,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-junction-hr-zones rejects apply loaded only from config',
+test(
+  'vault repair-junction-hr-zones rejects apply loaded only from config', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-junction-hr-zone-repair-config-'))
     const configPath = path.join(vaultRoot, 'config.json')
@@ -3818,8 +3818,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-experiment-media rejects apply loaded only from config',
+test(
+  'vault repair-experiment-media rejects apply loaded only from config', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-experiment-media-repair-config-'))
     const configPath = path.join(vaultRoot, 'config.json')
@@ -3864,8 +3864,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-integration-ingests rejects apply loaded only from config',
+test(
+  'vault repair-integration-ingests rejects apply loaded only from config', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-integration-ingest-repair-config-'))
     const configPath = path.join(vaultRoot, 'config.json')
@@ -3910,8 +3910,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-wearable-storage rejects recent dense raw flag without dense raw pruning',
+test(
+  'vault repair-wearable-storage rejects recent dense raw flag without dense raw pruning', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-wearable-storage-repair-recent-'))
 
@@ -3936,8 +3936,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-wearable-storage rejects destructive options loaded only from config',
+test(
+  'vault repair-wearable-storage rejects destructive options loaded only from config', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-wearable-storage-repair-config-'))
     const configPath = path.join(vaultRoot, 'config.json')
@@ -3984,8 +3984,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'vault repair-wearable-storage rejects each destructive option loaded only from config',
+test(
+  'vault repair-wearable-storage rejects each destructive option loaded only from config', { concurrent: false },
   async () => {
     const cases = [
       { option: 'apply', expectedFlag: '--apply' },
@@ -4038,8 +4038,8 @@ test.sequential(
   },
 )
 
-test.sequential(
-  'journal unlink returns a stable not_found error when the journal day does not exist',
+test(
+  'journal unlink returns a stable not_found error when the journal day does not exist', { concurrent: false },
   async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-cli-journal-missing-'))
 

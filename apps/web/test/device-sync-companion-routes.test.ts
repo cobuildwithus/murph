@@ -1,4 +1,5 @@
 import * as requestParsers from "@murphai/contracts";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +14,8 @@ import { createBearerRequest, createJsonPostRequest } from "./route-test-helpers
 
 vi.mock("server-only", () => ({}));
 
-const NATIVE_TOKEN = `murph_auth_v1.${"a".repeat(32)}`;
+const SESSION_TOKEN = "a".repeat(32);
+const NATIVE_TOKEN = `murph_auth_v1.${SESSION_TOKEN}`;
 const SIGN_IN_TOKEN = "junction-sdk-sign-in-token-do-not-log";
 const HRV_ROUTE_NOW = "2026-07-10T13:46:00.000Z";
 
@@ -55,7 +57,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/src/lib/better-auth/config", () => ({
   requireHostedBetterAuthConfig: () => ({ baseURL: "https://app.example.test", secret: "synthetic-session-secret" }),
 }));
-vi.mock("@/src/lib/better-auth/session", () => ({
+vi.mock("@/src/lib/better-auth/session", async (original) => ({
+  ...await original<typeof import("@/src/lib/better-auth/session")>(),
   readHostedAuthSession: mocks.readHostedAuthSession,
 }));
 
@@ -106,8 +109,14 @@ const ACTIVE_MEMBER = {
 };
 
 function mockVerifiedHostedSession(): void {
+  const sessionRow = { id: "synthetic-session", memberId: ACTIVE_MEMBER.id, model: "session" };
+  mocks.prismaClient.hostedAuthRecord.findUnique.mockResolvedValue(sessionRow);
   mocks.readHostedAuthSession.mockResolvedValue({ session: {
-    member: ACTIVE_MEMBER, sessionId: "synthetic-session", proof: {},
+    member: ACTIVE_MEMBER, sessionId: sessionRow.id, proof: {
+      row: sessionRow,
+      expiresAt: new Date(Date.now() + 60_000),
+      credentialDigest: createHash("sha256").update(SESSION_TOKEN).digest(),
+    },
   } });
   mocks.prismaClient.hostedMember.findUnique.mockResolvedValue({
     accountGroupMemberships: [],
@@ -815,6 +824,34 @@ describe("device sync companion routes", () => {
         prisma: mocks.prismaClient,
       });
       expect(mocks.createSdkSignInSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("withholds the minted token when logout removes the admitted session during the provider request", async () => {
+      mockVerifiedHostedSession();
+      mocks.createSdkSignInSession.mockImplementationOnce(async () => {
+        mocks.prismaClient.hostedAuthRecord.findUnique.mockResolvedValue(null);
+        return { environment: "sandbox", signInToken: SIGN_IN_TOKEN };
+      });
+
+      const response = await signInTokenRoute.POST(signInTokenRequest({}));
+      expect(response.status).toBe(401);
+      const body = await response.json();
+      expect(body).toMatchObject({ error: { code: "AUTH_REQUIRED" } });
+      expect(JSON.stringify(body)).not.toContain(SIGN_IN_TOKEN);
+    });
+
+    it("withholds the minted token when launch consent ends during the provider request", async () => {
+      mockVerifiedHostedSession();
+      mocks.createSdkSignInSession.mockImplementationOnce(async () => {
+        rejectHistoricalLaunchConsent();
+        return { environment: "sandbox", signInToken: SIGN_IN_TOKEN };
+      });
+
+      const response = await signInTokenRoute.POST(signInTokenRequest({}));
+      expect(response.status).toBe(403);
+      const body = await response.json();
+      expect(body).toMatchObject({ error: { code: "HOSTED_CONSENT_REQUIRED" } });
+      expect(JSON.stringify(body)).not.toContain(SIGN_IN_TOKEN);
     });
 
     it("returns a retryable error before Junction when a pending activation wake is rejected", async () => {

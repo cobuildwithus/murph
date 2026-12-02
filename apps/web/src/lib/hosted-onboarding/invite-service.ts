@@ -520,11 +520,3 @@ async function findHostedInviteByCode(
     },
   });
 }
-
-function hostedInviteIdentityMissingError(): Error {
-  return hostedOnboardingError({
-    code: "HOSTED_MEMBER_IDENTITY_MISSING",
-    message: "Hosted invite identity state is missing.",
-    httpStatus: 500,
-  });
-}

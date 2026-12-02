@@ -1,7 +1,7 @@
 import { cleanupGameFixtures } from "./support/game-fixture-cleanup";
 import { linqRoster } from "./support/linq-roster";
 import { reviewGameReport } from "@/src/lib/game/report-review";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPrisma } from "@/src/lib/prisma";
 import { upsertHostedMemberEmailAuthorization } from "@/src/lib/hosted-onboarding/hosted-member-store";
@@ -1083,7 +1083,7 @@ describe.skipIf(!enabled)("group daily claim concurrency", () => {
     const [a, b, c] = await Promise.all([person(), person(), person()]);
     const game = await create(a, [b, c]); await ok(b.id, join(game.token)); await ok(c.id, join(game.token));
     for (const person of [a, b, c]) await db.companionPushRoute.create({ data: {
-      userId: person.id, installationId: randomUUID(), token: "ab".repeat(32), topic: "ai.withmurph.app.dev",
+      userId: person.id, installationId: randomUUID(), token: randomBytes(32).toString("hex"), topic: "ai.withmurph.app.dev",
       environment: "development", alertsAllowed: true, gameSessionId: randomUUID(), updatedAt: createdAt,
     } });
     const post = (): GameCommand => ({ type: "post", gameId: game.id, entryId: randomUUID(), kind: "words", mediaKeys: [], text: "Done" });
@@ -1249,7 +1249,7 @@ describe.skipIf(!enabled)("maximum-cardinality group projections", () => {
     expect(history.people[0].games[0].id).toBe(pair!.id);
     await measure("history", async () => withHistoryPhotoDeliveries(await readHistory(viewer.id, true), viewer.id));
     console.info(JSON.stringify(metrics));
-  });
+  }, 180_000); // Includes creating 182,500 entries for the maximum-size Home read.
 });
 
 

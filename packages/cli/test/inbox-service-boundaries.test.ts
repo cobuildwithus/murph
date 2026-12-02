@@ -12,7 +12,7 @@ import {
 } from '@murphai/runtime-state/node'
 import { test } from 'vitest'
 
-test.sequential('readPromotionsByCapture groups promotion entries by capture id', async () => {
+test('readPromotionsByCapture groups promotion entries by capture id', { concurrent: false }, async () => {
   const vaultRoot = await mkdtemp(path.join(tmpdir(), 'murph-inbox-promo-'))
 
   try {

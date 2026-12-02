@@ -841,11 +841,6 @@ function trimStringList(value: unknown): string[] | undefined {
   return entries.length > 0 ? entries : undefined;
 }
 
-function uniqueTrimmedStringList(value: unknown): string[] | undefined {
-  const entries = trimStringList(value);
-  return entries ? [...new Set(entries)] : undefined;
-}
-
 const NUMERIC_UNIT_ALIASES = {
   glucose: {
     "mg/dl": "mg_dL",

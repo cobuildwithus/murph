@@ -83,7 +83,7 @@ export function unwrapExpression(node: t.Node): t.Node {
 }
 
 function parserPlugins(file: string): ParserPlugin[] {
-  const plugins: ParserPlugin[] = ["decorators-legacy", "importAttributes", "explicitResourceManagement"];
+  const plugins: ParserPlugin[] = ["decorators-legacy"];
   if (/\.[mc]?tsx?$/u.test(file)) plugins.push(["typescript", {}]);
   if (/\.(?:tsx|jsx|[mc]?js)$/u.test(file)) plugins.push("jsx");
   return plugins;
@@ -165,7 +165,7 @@ function reexportOf(specifier: t.ExportNamedDeclaration["specifiers"][number]): 
   if (specifier.type === "ExportDefaultSpecifier") return [{ exported: specifier.exported.name, imported: "default" }];
   if (specifier.type === "ExportNamespaceSpecifier") return [{ exported: nameOf(specifier.exported), imported: "*" }];
   if (specifier.exportKind === "type") return [];
-  return [{ exported: nameOf(specifier.exported), imported: specifier.local.name }];
+  return [{ exported: nameOf(specifier.exported), imported: nameOf(specifier.local) }];
 }
 
 function recordExportNamed(statement: t.ExportNamedDeclaration, facts: ModuleFacts) {
@@ -184,7 +184,7 @@ function recordExportNamed(statement: t.ExportNamedDeclaration, facts: ModuleFac
   }
   for (const specifier of statement.specifiers) {
     if (specifier.type !== "ExportSpecifier" || specifier.exportKind === "type") continue;
-    facts.exports.set(nameOf(specifier.exported), { kind: "unknown", local: specifier.local.name });
+    facts.exports.set(nameOf(specifier.exported), { kind: "unknown", local: nameOf(specifier.local) });
   }
 }
 
@@ -290,7 +290,7 @@ const SYNC_CALLBACK_METHODS = new Set([
 /** TypeScript nodes that carry runtime code; every other TS* node is erased. */
 const RUNTIME_TS_TYPES = new Set([
   "TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "TSInstantiationExpression",
-  "TSEnumDeclaration", "TSEnumMember", "TSModuleDeclaration", "TSModuleBlock", "TSExportAssignment", "TSParameterProperty",
+  "TSEnumDeclaration", "TSEnumBody", "TSEnumMember", "TSModuleDeclaration", "TSModuleBlock", "TSExportAssignment", "TSParameterProperty",
 ]);
 const SKIP_KEYS = new Set([
   "type", "loc", "start", "end", "extra", "leadingComments", "trailingComments", "innerComments", "range",
@@ -306,6 +306,12 @@ const visitClassNode: Handler = (walker, node, via, eager) => walker.visitClassN
 const visitNothing: Handler = () => undefined;
 
 const HANDLERS: Partial<Record<string, Handler>> = {
+  ImportExpression: (walker, node, via, eager) => {
+    if (node.type !== "ImportExpression") return;
+    walker.recordLazyImport(node, node.source, "dynamic");
+    walker.visit(node.source, via, eager);
+    walker.visit(node.options, via, eager);
+  },
   CallExpression: visitCall,
   OptionalCallExpression: visitCall,
   NewExpression: visitCall,
@@ -501,13 +507,8 @@ class EagerWalker {
   }
 
   visitCall(node: t.CallExpression | t.NewExpression, via: string[], eager: boolean) {
-    if (node.callee.type === "Import") {
-      this.recordLazyImport(node, "dynamic");
-      for (const argument of node.arguments) this.visit(argument, via, eager);
-      return;
-    }
     if (node.callee.type === "Identifier" && node.callee.name === "require" && node.arguments[0]?.type === "StringLiteral") {
-      this.recordLazyImport(node, eager ? "require" : "dynamic");
+      this.recordLazyImport(node, node.arguments[0], eager ? "require" : "dynamic");
       return;
     }
     if (!eager) {
@@ -519,8 +520,7 @@ class EagerWalker {
     this.visitArguments(node, callee, via);
   }
 
-  private recordLazyImport(node: t.CallExpression | t.NewExpression, kind: EdgeKind) {
-    const source = node.arguments[0];
+  recordLazyImport(node: t.Node, source: t.Node, kind: EdgeKind) {
     if (source?.type !== "StringLiteral") return;
     this.lazyImports.push({ specifier: source.value, kind, line: lineOf(node), bindings: [], reexports: [] });
   }

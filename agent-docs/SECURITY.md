@@ -360,6 +360,17 @@ Existing product admission, delivery and runtime safety rules still apply.
 
 ## Runtime Security Posture
 
+- Credentialed provider requests and uploads of private member data use the
+  destination authorized for that request. The hosted Worker refuses provider
+  redirects before returning a response to the runner. The Worker disables
+  automatic traces because platform spans can capture URL credentials and
+  email addresses before application redaction.
+- Web image optimization accepts shipped public assets only. Private preview
+  routes retain control of their authorization, expiry and cache headers.
+- Device callback warnings and operator alerts use known provider, source
+  and failure classifications. Alerts deduplicate on an opaque digest.
+  Malformed JSON bodies and database error details stay out of those diagnostics.
+
 - Browser live voice is retired: Web and Worker call admission and native media
   attachment are removed. Public Live creation and attachment are denied by the
   OpenAI egress policy. Historical voice data remains private under its existing

@@ -1260,11 +1260,7 @@ export function buildWranglerLocalDevConfig(
         persist: true,
         head_sampling_rate: 1,
       },
-      traces: {
-        enabled: true,
-        persist: true,
-        head_sampling_rate: 1,
-      },
+      traces: { enabled: false },
     },
     secrets: {
       required: requiredSecrets,

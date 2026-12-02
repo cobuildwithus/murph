@@ -216,7 +216,7 @@
     "node": ">=24.22.1"
   },
   "dependencies": {
-    "@junction-api/sdk": "1.2.0",
+    "@junction-api/sdk": "2.0.0",
     "@murphai/clinical-records": "workspace:*",
     "@murphai/contracts": "workspace:*",
     "@murphai/core": "workspace:*",
@@ -225,7 +225,7 @@
     "@murphai/health-metrics": "workspace:*",
     "@murphai/importers": "workspace:*",
     "@murphai/runtime-state": "workspace:*",
-    "sharp": "0.35.5",
-    "zod": "^4.5.4"
+    "sharp": "0.35.6",
+    "zod": "^4.6.7"
   }
 }

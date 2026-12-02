@@ -99,7 +99,7 @@ import {
   HOSTED_RUNTIME_CRYPTO_ROOT_PATH,
 } from "@murphai/hosted-execution/routes";
 
-import { afterEach, beforeEach, describe as baseDescribe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures";
 import {
@@ -108,7 +108,6 @@ import {
 } from "./hosted-runtime-crypto-fixtures";
 import { asWorkerStringEnvironment } from "../src/worker-contracts.ts";
 
-const describe = baseDescribe.sequential;
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(TEST_DIR, "..");
 
@@ -216,7 +215,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe("cloudflare worker routes", () => {
+describe("cloudflare worker routes", { concurrent: false }, () => {
   it("keeps inbox email parsing isolated to the hosted email ingress module", async () => {
     const [workerHttpRouteSource, hostedEmailIngressSource] = await Promise.all([
       readWorkerHttpRouteSource(),
@@ -2979,7 +2978,7 @@ describe("cloudflare worker routes", () => {
     expect(parseTestPositiveIntegerValue("45000 ")).toBe("invalid");
   });
 
-  describe("hosted runtime control", () => {
+  describe("hosted runtime control", { concurrent: false }, () => {
     beforeEach(() => installOidcJwksFetch());
     it("rejects voice reservations from signed runtime callbacks before admission", async () => {
       const env = createWorkerEnv(createUserRunnerStub());
@@ -4808,7 +4807,7 @@ function createSmokeHarness(bank: "primary" | "next", failure?: "prepare" | "ret
     ensureReadyStandby, claimReadyStandby, prepareStandbySlot, retireStandbySlot, unexpected, smokeHealth };
 }
 
-describe("deployment standby serving proof", () => {
+describe("deployment standby serving proof", { concurrent: false }, () => {
   it("refuses promotion when matching image fingerprints report an older clinical reader", async () => {
     const h = createSmokeHarness("primary");
     const env = { ...h.context.env, HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({

@@ -2,11 +2,17 @@ Personal container dormancy and member return are owned by [Hosted Postgres runt
 
 # Murph Agent Docs Index
 
+Member data privacy boundaries cover [provider transport and diagnostics](SECURITY.md#runtime-security-posture),
+[Worker deployment](../apps/cloudflare/DEPLOY.md), [companion device authorization](../docs/device-sync-hosted-control-plane.md)
+and [push address ownership](../ARCHITECTURE.md#weekly-game-post-notifications).
+
 A directory of the durable docs. Find the row for your task and read that doc;
 `AGENTS.md` has the task router. Completed execution plans under
 `agent-docs/exec-plans/completed/` are history, not instructions.
 
 Health notification visibility, read marks and milestone publication are described in [Health wins](product-specs/health-wins.md#notifications-and-milestone-cards) and [Security](SECURITY.md#native-health-notifications).
+
+Clinical enrichment retry timing and failure diagnostics are documented in the [assistant runtime](../packages/assistant-runtime/README.md).
 
 ## Canonical Docs
 
@@ -64,7 +70,7 @@ Health notification visibility, read marks and milestone publication are describ
 | `agent-docs/product-specs/physical-notes.md` | Hosted physical-note product spec. | Hosted physical-note product spec | High | 2026-08-21 |
 | `agent-docs/product-specs/health-wins.md` | Private age estimates, daily check-in questions, Combine previews, profile covers, versioned pins, consent-scoped progress and mutual streaks, diet wins, payoff eligibility and game-scoped posts, timed and GPS route recording, custom activity names and classification, wire contracts, shared area paintings and claim limits, run map and splits cards, allowlists (member IDs or `*`), See yours previews and publication, win text eligibility and link references, suggestion availability after posting, refresh limits, partner feed, cheer consent, comment visibility, hidden people and consent withdrawal. | Private check-ins and Health wins product spec Includes round seven private age evidence, wearable gaps and lab corrections. | High | 2026-11-28 |
 | `agent-docs/product-specs/ios-game.md` | iOS game group Prove it and pre-join Talk contracts, a missed day counted as a post in the player's own words, day corrections for 7 days after a pair game ends, off-day refusal and optional member-addressed recap superlatives JSON, validation and legacy fallback. | iOS game API contract | High | 2026-11-14 |
-| `agent-docs/product-specs/weekly-game.md` | Weekly game product spec: lifetime pair records, Not for me profile lists, visible player/history fields, private activity tool and typed-word filtering; group invitation recovery, pair and group habit games, 24-hour own-message chat authority, Linq reaction agreement including opening-message attestation, combined asks, invites, posting and unlocking, day close, stakes, settlement and the 7-day correction window, recap, typed-word ideas, self area-code hints, held-ticket message addresses and the server contract the app renders. | Weekly game product spec | High | 2026-11-20 |
+| `agent-docs/product-specs/weekly-game.md` | Weekly game product spec: lifetime pair records, Not for me profile lists, visible player/history fields, private activity tool and typed-word filtering; group invitation recovery, pair and group habit games, 24-hour own-message chat authority, Linq reaction agreement including opening-message attestation, combined asks, invites, posting and unlocking, post alerts and scheduled reminder eligibility, day close, stakes, settlement and the 7-day correction window, recap, typed-word ideas, self area-code hints, held-ticket message addresses and the server contract the app renders. | Weekly game product spec | High | 2026-12-02 |
 | `agent-docs/product-specs/hosted-support-escalation.md` | Hosted support product spec. | Hosted support product spec | High | 2026-08-05 |
 | `agent-docs/product-specs/hosted-family-plan.md` | Hosted billing/product spec. | Hosted billing/product spec | High | 2026-08-10 |
 | `agent-docs/product-specs/health-commons.md` | Health Commons behavior. | Health Commons behavior | High | 2026-10-19 |
@@ -135,7 +141,7 @@ Health notification visibility, read marks and milestone publication are describ
 | `agent-docs/operations/native-android-hosted-e2e.md` | Native Android verification operations. | Native Android verification operations | High | 2026-09-01 |
 | `agent-docs/operations/verification-and-runtime.md` | Which checks to run for a change, where they run, the PR and direct-push paths, and what each verification command means. | Verification policy | High | 2026-11-27 |
 | `agent-docs/operations/database-transaction-starvation-audit.md` | Database critical-section reliability. | Database critical-section reliability | High | 2026-08-09 |
-| `agent-docs/operations/typescript-verification-performance.md` | tsrs check/build routing, declaration consumer proof, TypeScript fallback, host compatibility, worker budgets, incremental CI caches, watch and paired compiler benchmarks. | Verification performance policy | Medium | 2026-10-20 |
+| `agent-docs/operations/typescript-verification-performance.md` | tsrs check/build routing, declaration consumer proof, the hosted web TypeScript 6 compiler, TypeScript fallback, host compatibility, worker budgets, incremental CI caches, watch and paired compiler benchmarks. | Verification performance policy | Medium | 2026-10-20 |
 | `agent-docs/operations/completion-workflow.md` | How a task finishes: evidence, candidate review, PR description, changelog decision, final ReviewGPT eligibility and handoff. | Completion workflow | High | 2026-11-14 |
 | `agent-docs/operations/imessage-deliverability.md` | Phone-number messaging policy, iMessage-only inactivity and canonical requested-Ask exemptions, direct duplicate handoff identity and private daily hospital reviews. | Phone-number messaging policy | High | 2026-11-26 |
 | `agent-docs/operations/local-storage-lifecycle.md` | Local rebuildable-storage lifecycle, guarded retirement, and dependency hook setup. | Local rebuildable-storage lifecycle | High | 2026-09-11 |

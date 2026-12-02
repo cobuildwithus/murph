@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   CONTRACT_SCHEMA_VERSION,
   FRONTMATTER_DOC_TYPES,
@@ -30,7 +31,6 @@ import type { FrontmatterObject } from "../types.ts";
 import type {
   FamilyMemberEntity,
   FamilyMemberLink,
-  FamilyMemberLinkType,
   FamilyMemberStoredDocument,
   ReadFamilyMemberInput,
   UpsertFamilyMemberInput,
@@ -112,74 +112,22 @@ function buildBody(record: {
   ].join("\n");
 }
 
-function normalizeFamilyLinkType(value: string): FamilyMemberLinkType | null {
-  return value === "related_variant" ? value : null;
-}
+const familyLinks = createRegistryLinks(["related_variant"]);
 
-function compareFamilyLinks(left: FamilyMemberLink, right: FamilyMemberLink): number {
-  return left.targetId.localeCompare(right.targetId);
-}
-
-function buildFamilyLinksFromFields(input: {
-  relatedVariantIds?: string[];
-}): FamilyMemberLink[] {
-  return (input.relatedVariantIds ?? []).map((targetId) => ({
-    type: "related_variant",
-    targetId,
-  }) satisfies FamilyMemberLink);
-}
-
-function normalizeFamilyLinks(rawLinks: readonly FamilyMemberLink[]): FamilyMemberLink[] {
-  const sortedLinks = [...rawLinks].sort(compareFamilyLinks);
-  const links: FamilyMemberLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
-
-function parseFamilyLinks(attributes: FrontmatterObject): FamilyMemberLink[] {
-  return normalizeFamilyLinks(
-    extractHealthEntityRegistryLinks("family", attributes).flatMap((link) => {
-      const type = normalizeFamilyLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies FamilyMemberLink] : [];
-    }),
-  );
-}
-
-function familyRelationsFromLinks(
-  links: readonly FamilyMemberLink[],
-): Pick<FamilyMemberEntity, "relatedVariantIds" | "links"> {
-  const relatedVariantIds = links.map((link) => link.targetId);
-
-  return {
-    relatedVariantIds: relatedVariantIds.length > 0 ? relatedVariantIds : undefined,
-    links: [...links],
-  };
+function parseFamilyLinks(attributes: FrontmatterObject) {
+  return familyLinks.read(extractHealthEntityRegistryLinks("family", attributes));
 }
 
 function canonicalizeFamilyRelations(input: {
   links?: readonly FamilyMemberLink[];
   relatedVariantIds?: string[];
 }): Pick<FamilyMemberEntity, "relatedVariantIds" | "links"> {
-  const links = normalizeFamilyLinks(
-    input.links !== undefined
-      ? [...input.links]
-      : buildFamilyLinksFromFields({
-          relatedVariantIds: input.relatedVariantIds,
-        }),
-  );
-
-  return familyRelationsFromLinks(links);
+  const source = input.links === undefined ? linksFromIds("related_variant", input.relatedVariantIds) : input.links;
+  const links = familyLinks.sortedUnique(source);
+  return {
+    relatedVariantIds: linkTargetIds(links),
+    links,
+  };
 }
 
 function recordFromParts(

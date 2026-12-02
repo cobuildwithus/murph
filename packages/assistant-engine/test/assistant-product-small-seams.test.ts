@@ -1,9 +1,7 @@
-import { mkdtemp, mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import type {
-  AssistantDeliveryError,
   AssistantProviderSessionOptions,
   AssistantSession,
 } from '@murphai/operator-config/assistant-cli-contracts'
@@ -30,12 +28,6 @@ import {
   markAssistantFirstContactSeen,
   resolveAssistantFirstContactStateDocIds,
 } from '../src/assistant/first-contact.ts'
-import {
-  ASSISTANT_OPERATOR_AUTHORITY_VALUES,
-  isAssistantOperatorAuthority,
-  resolveAssistantOperatorAuthority,
-  resolveTrustedLocalAssistantOperatorAuthority,
-} from '../src/assistant/operator-authority.ts'
 import {
   buildFailedAssistantPromptAttemptText,
   extractAssistantAutoReplyFailedPromptText,
@@ -603,23 +595,6 @@ describe('assistant product small seams', () => {
         vault: vaultRoot,
       }),
     ).toBe(false)
-  })
-
-  it('normalizes assistant operator authority values', () => {
-    expect(ASSISTANT_OPERATOR_AUTHORITY_VALUES).toEqual([
-      'direct-operator',
-    ])
-    expect(isAssistantOperatorAuthority('direct-operator')).toBe(true)
-    expect(isAssistantOperatorAuthority('user')).toBe(false)
-    expect(resolveAssistantOperatorAuthority('not-valid')).toBe(
-      'direct-operator',
-    )
-    expect(resolveAssistantOperatorAuthority(undefined)).toBe(
-      'direct-operator',
-    )
-    expect(resolveTrustedLocalAssistantOperatorAuthority('not-valid')).toBe(
-      'direct-operator',
-    )
   })
 
   it('extracts failed auto-reply prompts and persists deduplicated failure entries', async () => {
@@ -1812,15 +1787,5 @@ function createAssistantSession(input?: {
     target,
     turnCount: input?.turnCount ?? 0,
     updatedAt: '2026-04-08T00:00:00.000Z',
-  }
-}
-
-function createDeliveryError(
-  overrides: Partial<AssistantDeliveryError> = {},
-): AssistantDeliveryError {
-  return {
-    code: 'ASSISTANT_DELIVERY_FAILED',
-    message: 'delivery failed',
-    ...overrides,
   }
 }

@@ -1,5 +1,4 @@
 import type { Cli } from 'incur'
-import { estimateTokenCount, sliceByTokens } from 'tokenx'
 
 type CliServeOptions = Parameters<Cli.Cli['serve']>[1]
 
@@ -75,7 +74,7 @@ export function installVaultCliSchemaIndex(cli: Cli.Cli): void {
 
     writeStdout(
       options,
-      renderSchemaIndex(buildSchemaIndex(commandPath, manifest), tokenControls),
+      await renderSchemaIndex(buildSchemaIndex(commandPath, manifest), tokenControls),
     )
   }
 }
@@ -241,21 +240,21 @@ function projectSchemaIndexCommands(
   return projected
 }
 
-function renderSchemaIndex(
+async function renderSchemaIndex(
   index: SchemaIndex,
   tokenControls: SchemaIndexTokenControls,
-): string {
+): Promise<string> {
   const formatted = JSON.stringify(index, null, 2)
-
-  if (tokenControls.count) {
-    return `${estimateTokenCount(formatted)}\n`
-  }
-
-  if (tokenControls.limit === undefined && tokenControls.offset === undefined) {
+  if (!tokenControls.count && tokenControls.limit === undefined && tokenControls.offset === undefined) {
     return `${formatted}\n`
   }
 
+  const { estimateTokenCount, sliceByTokens } = await import('tokenx')
   const total = estimateTokenCount(formatted)
+  if (tokenControls.count) {
+    return `${total}\n`
+  }
+
   const offset = tokenControls.offset ?? 0
   const end =
     tokenControls.limit === undefined ? total : offset + tokenControls.limit

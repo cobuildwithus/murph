@@ -33,10 +33,8 @@ import {
 import {
   acceptHostedMemberStripeCheckoutCompletionTx,
   assertNoHostedDirectSubscriptionStripeEffectTx,
-  HostedMemberStripeMutationLockBusyError,
   prepareHostedMemberStripeCheckoutSession,
   prepareHostedMemberStripeCheckoutCompletion,
-  withHostedMemberStripeMutationLockForOps,
 } from "@/src/lib/hosted-onboarding/hosted-member-billing-store";
 import { ensureHostedMemberStripeCustomer } from "@/src/lib/hosted-onboarding/hosted-member-stripe-customer";
 import { lockHostedMemberRow } from "@/src/lib/hosted-onboarding/shared";
@@ -387,88 +385,6 @@ function pauseAfterNextInteractiveTransaction(input: {
 describe.skipIf(!runPostgresConcurrencyProof)(
   "hosted member Stripe mutation lock PostgreSQL concurrency",
   () => {
-    it("fails a same-member contender within the acquisition budget and allows a later retry", async () => {
-      const owner = createPrismaClient({ databaseUrl, poolMax: 1 });
-      const contender = createPrismaClient({ databaseUrl, poolMax: 1 });
-      const memberId = `hbm_lock_${randomUUID()}`;
-      const ownerAcquired = createDeferred();
-      const releaseOwner = createDeferred();
-      let contenderRunCount = 0;
-
-      await owner.hostedMember.create({
-        data: {
-          id: memberId,
-        },
-      });
-
-      const ownerTransaction = withHostedMemberStripeMutationLockForOps({
-        acquisitionTimeoutMs: memberLockAcquisitionTimeoutMs,
-        memberId,
-        prisma: owner,
-        run: async () => {
-          ownerAcquired.resolve();
-          await releaseOwner.promise;
-          return "owner";
-        },
-        transactionTimeoutMs,
-      });
-
-      try {
-        await expect(
-          Promise.race([
-            ownerAcquired.promise,
-            ownerTransaction.then(() => {
-              throw new Error(
-                "The owner transaction completed before holding the member row.",
-              );
-            }),
-          ]),
-        ).resolves.toBeUndefined();
-
-        const startedAt = Date.now();
-        await expect(
-          withHostedMemberStripeMutationLockForOps({
-            acquisitionTimeoutMs: memberLockAcquisitionTimeoutMs,
-            memberId,
-            prisma: contender,
-            run: async () => {
-              contenderRunCount += 1;
-              return "contender";
-            },
-            transactionTimeoutMs,
-          }),
-        ).rejects.toBeInstanceOf(HostedMemberStripeMutationLockBusyError);
-        expect(Date.now() - startedAt).toBeLessThan(5_000);
-        expect(contenderRunCount).toBe(0);
-
-        releaseOwner.resolve();
-        await expect(ownerTransaction).resolves.toBe("owner");
-
-        await expect(
-          withHostedMemberStripeMutationLockForOps({
-            acquisitionTimeoutMs: memberLockAcquisitionTimeoutMs,
-            memberId,
-            prisma: contender,
-            run: async () => {
-              contenderRunCount += 1;
-              return "contender";
-            },
-            transactionTimeoutMs,
-          }),
-        ).resolves.toBe("contender");
-        expect(contenderRunCount).toBe(1);
-      } finally {
-        releaseOwner.resolve();
-        await Promise.allSettled([ownerTransaction]);
-        await owner.hostedMember.deleteMany({
-          where: {
-            id: memberId,
-          },
-        });
-        await disconnectClients([owner, contender]);
-      }
-    });
-
     it("lets account deletion reconcile an abandoned Customer claim before cleanup", async () => {
       const deletion = createPrismaClient({ databaseUrl, poolMax: 1 });
       const observer = createPrismaClient({ databaseUrl, poolMax: 1 });

@@ -17,7 +17,7 @@ export async function assertHostedLocalVitestSelection(input: {
   const collect = async (pattern?: string): Promise<Set<string>> => {
     await runForegroundCommand({
       command: "pnpm",
-      args: ["exec", "vitest", "list", "--config", input.config, ...input.files,
+      args: ["exec", "vitest", "list", "--no-static-parse", "--config", input.config, ...input.files,
         ...(pattern === undefined ? [] : ["--testNamePattern", pattern]), "--json", output],
       cwd: input.cwd,
       env: input.env,

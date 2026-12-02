@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   commonsGoalRefSchema,
   extractHealthEntityRegistryLinks,
@@ -114,82 +115,50 @@ function parseGoalFrontmatter(attributes: FrontmatterObject): GoalFrontmatter {
   return result.data as GoalFrontmatter;
 }
 
-function normalizeGoalLinkType(value: string): GoalLinkType | null {
-  switch (value) {
-    case "parent_goal":
-    case "related_goal":
-    case "related_experiment":
-      return value;
-    default:
-      return null;
+const goalLinks = createRegistryLinks(["parent_goal", "related_goal", "related_experiment"]);
+
+function parseGoalLinks(attributes: FrontmatterObject) {
+  return goalLinks.read(extractHealthEntityRegistryLinks("goal", attributes));
+}
+
+const goalTargetPrefixes: Record<GoalLinkType, string> = {
+  parent_goal: "goal",
+  related_goal: "goal",
+  related_experiment: "exp",
+};
+
+function normalizeGoalLink(link: GoalLink): GoalLink {
+  if (!Object.hasOwn(goalTargetPrefixes, link.type)) {
+    throw new VaultError("VAULT_INVALID_INPUT", "links.type is invalid.");
   }
+  const prefix = goalTargetPrefixes[link.type];
+  const targetId = normalizeRecordIdList([link.targetId], "links.targetId", prefix)?.[0];
+  if (!targetId) {
+    throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
+  }
+  return { type: link.type, targetId };
 }
 
-function compareGoalLinks(left: GoalLink, right: GoalLink): number {
-  const order: Record<GoalLinkType, number> = {
-    parent_goal: 0,
-    related_goal: 1,
-    related_experiment: 2,
-  };
-
-  return order[left.type] - order[right.type] || left.targetId.localeCompare(right.targetId);
-}
-
-function buildGoalLinksFromFields(input: {
+function canonicalizeGoalRelations(input: {
+  goalId: string;
+  links?: readonly GoalLink[] | null;
   parentGoalId?: string | null;
   relatedGoalIds?: string[];
   relatedExperimentIds?: string[];
-}): GoalLink[] {
-  return [
-    ...(input.parentGoalId ? [{ type: "parent_goal", targetId: input.parentGoalId } satisfies GoalLink] : []),
-    ...(input.relatedGoalIds ?? []).map((targetId) => ({ type: "related_goal", targetId }) satisfies GoalLink),
-    ...(input.relatedExperimentIds ?? []).map((targetId) => ({
-      type: "related_experiment",
-      targetId,
-    }) satisfies GoalLink),
-  ];
-}
-
-function normalizeGoalLink(link: GoalLink): GoalLink {
-  switch (link.type) {
-    case "parent_goal":
-    case "related_goal": {
-      const targetId = normalizeRecordIdList([link.targetId], "links.targetId", "goal")?.[0];
-      if (!targetId) {
-        throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
-      }
-      return {
-        type: link.type,
-        targetId,
-      };
-    }
-    case "related_experiment": {
-      const targetId = normalizeRecordIdList([link.targetId], "links.targetId", "exp")?.[0];
-      if (!targetId) {
-        throw new VaultError("VAULT_INVALID_INPUT", "links.targetId is invalid.");
-      }
-      return {
-        type: link.type,
-        targetId,
-      };
-    }
-    default:
-      throw new VaultError("VAULT_INVALID_INPUT", "links.type is invalid.");
-  }
-}
-
-function normalizeGoalLinks(rawLinks: readonly GoalLink[], goalId: string): GoalLink[] {
-  const sortedLinks = rawLinks.map(normalizeGoalLink).sort(compareGoalLinks);
-  const links: GoalLink[] = [];
-  let parentGoalId: string | null = null;
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    if (link.type === "parent_goal" && link.targetId === goalId) {
+}): Pick<GoalEntity, "parentGoalId" | "relatedGoalIds" | "relatedExperimentIds" | "links"> {
+  const source = input.links === undefined ? [
+    ...(input.parentGoalId ? linksFromIds("parent_goal", [input.parentGoalId]) : []),
+    ...linksFromIds("related_goal", input.relatedGoalIds),
+    ...linksFromIds("related_experiment", input.relatedExperimentIds),
+  ] : input.links ?? [];
+  const links = goalLinks.sortedUnique(source.map(normalizeGoalLink));
+  let parentGoalId: string | null | undefined = input.parentGoalId === null ? null : undefined;
+  for (const link of links) {
+    if (link.type === "parent_goal" && link.targetId === input.goalId) {
       throw new VaultError("VAULT_INVALID_INPUT", "parentGoalId may not equal goalId.");
     }
 
-    if (link.type === "related_goal" && link.targetId === goalId) {
+    if (link.type === "related_goal" && link.targetId === input.goalId) {
       throw new VaultError("VAULT_INVALID_INPUT", "relatedGoalIds may not include goalId.");
     }
 
@@ -200,73 +169,13 @@ function normalizeGoalLinks(rawLinks: readonly GoalLink[], goalId: string): Goal
 
       parentGoalId = link.targetId;
     }
-
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
   }
-
-  return links;
-}
-
-function parseGoalLinks(attributes: FrontmatterObject, goalId: string): GoalLink[] {
-  const rawLinks = extractHealthEntityRegistryLinks("goal", attributes)
-    .flatMap((link) => {
-      const type = normalizeGoalLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies GoalLink] : [];
-    });
-
-  return normalizeGoalLinks(rawLinks, goalId);
-}
-
-function goalRelationsFromLinks(
-  links: readonly GoalLink[],
-  options: { parentGoalFallback?: string | null } = {},
-): Pick<GoalEntity, "parentGoalId" | "relatedGoalIds" | "relatedExperimentIds" | "links"> {
-  const parentGoalId =
-    links.find((link) => link.type === "parent_goal")?.targetId ?? options.parentGoalFallback;
-  const relatedGoalIds = links
-    .filter((link) => link.type === "related_goal")
-    .map((link) => link.targetId);
-  const relatedExperimentIds = links
-    .filter((link) => link.type === "related_experiment")
-    .map((link) => link.targetId);
-
   return {
     parentGoalId,
-    relatedGoalIds: relatedGoalIds.length > 0 ? relatedGoalIds : undefined,
-    relatedExperimentIds: relatedExperimentIds.length > 0 ? relatedExperimentIds : undefined,
-    links: [...links],
+    relatedGoalIds: linkTargetIds(links, "related_goal"),
+    relatedExperimentIds: linkTargetIds(links, "related_experiment"),
+    links,
   };
-}
-
-function canonicalizeGoalRelations(input: {
-  goalId: string;
-  links?: readonly GoalLink[] | null;
-  parentGoalId?: string | null;
-  relatedGoalIds?: string[];
-  relatedExperimentIds?: string[];
-}): Pick<GoalEntity, "parentGoalId" | "relatedGoalIds" | "relatedExperimentIds" | "links"> {
-  const links = normalizeGoalLinks(
-    input.links === null
-      ? []
-      : input.links !== undefined
-      ? [...input.links]
-      : buildGoalLinksFromFields({
-          parentGoalId: input.parentGoalId,
-          relatedGoalIds: input.relatedGoalIds,
-          relatedExperimentIds: input.relatedExperimentIds,
-        }),
-    input.goalId,
-  );
-
-  return goalRelationsFromLinks(links, {
-    parentGoalFallback: input.parentGoalId === null ? null : undefined,
-  });
 }
 
 function buildBody(record: GoalEntity): string {
@@ -315,7 +224,7 @@ function parseGoalStoredDocument(
       "Goal registry document has an unexpected shape.",
     );
   }
-  const links = parseGoalLinks(attributes, parsed.goalId);
+  const links = parseGoalLinks(attributes);
   const relations = canonicalizeGoalRelations({
     goalId: parsed.goalId,
     links,
