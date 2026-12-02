@@ -311,7 +311,11 @@ export async function ensureDoctorDirectory(db: CmsDoctorDatabase): Promise<void
   // Trigram similarity finds the surname someone meant when they misspell it. It lives in public and
   // every use names that schema, so it works whatever the session's search_path is.
   await withCmsDbRetry(() => db.query("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"));
-  for (const statement of doctorTableSql(LIVE_TABLE, true)) await withCmsDbRetry(() => db.query(statement));
+  // Only the empty table: the search indexes are built on each loaded copy at publish. Creating
+  // them here would fail on a live table published before a column they include existed, since
+  // CREATE INDEX IF NOT EXISTS checks its columns before the name.
+  const [table] = doctorTableSql(LIVE_TABLE, true);
+  await withCmsDbRetry(() => db.query(table!));
 }
 
 /** One row per surname in the loaded copy: about 340k rows and 35 MB, built in seconds. */

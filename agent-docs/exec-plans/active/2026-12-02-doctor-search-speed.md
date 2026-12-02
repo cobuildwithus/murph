@@ -42,19 +42,40 @@ needs the row's portal candidates.
   `normalized_last_name`, and both add `portal_systems` beside state, city and
   coordinates. The current query ignores both; a forced sync builds them.
 
-**Step 2 (after the sync).** Search reads in two statements inside one
-read-only transaction. First the name windows return only index columns
-(index-only scans). Then it ranks them in JS: name score and place exactly,
-distance exactly where there are coordinates and at 0 where there are none (1.7%
-of rows), and portal support as "a system the member has enabled", which is a
-superset of support. Only the best 40 rows by that key are read in full, and
-the exact ranking picks 20 from them. A row outside the 40 could only belong in
-the top 20 if more than 20 rows ahead of it were overestimated (no coordinates,
-or a portal entry that no longer resolves) and tied with it on everything
-before; that is rare and only changes order among equals.
+**Step 2 (after the sync).** Search reads the name windows' index columns
+first (index-only scans), then reads full rows in batches, best estimate first,
+until the result is exact. Each estimate is an upper bound on a row's true rank:
+name score and place are exact, a row without coordinates counts as at the
+origin (the real ranking falls back to its ZIP centroid), and a portal in a
+system the member has enabled counts as supported (the mask is a superset: every
+candidate's system is in it, and an entry removed since the import only adds
+bits). After each batch the read rows are ranked exactly; once the 20th of them
+ranks ahead of the best estimate still unread, no unread row can enter the top
+20, so the answer equals ranking every row. One batch is usually enough, so a
+search reads about 30 rows instead of up to 600.
 
 ## Not doing
 
 - A bigger database: 2 GB would still not hold the 3.5 GB table and indexes.
 - Ranking in SQL: it would duplicate the name scoring.
 - Clustering the table by surname: it helps only the surname-ordered windows.
+
+## ReviewGPT outcome (PR #5570, round 1: findings)
+
+- **Accepted, fixed in step 1:** `ensureDoctorDirectory` ran the index
+  statements against the live table, and `CREATE INDEX IF NOT EXISTS` checks
+  its columns before its name, so the first sync after this change would have
+  failed with an undefined `portal_systems` (reproduced locally). It now
+  creates only the extension and the empty table; publish builds the indexes
+  on each loaded copy, as before. A Postgres test starts from the old table
+  and indexes and refreshes through publish.
+- **Accepted, step 2 redesigned:** a fixed 40-row read was not exact. One
+  removed portal can inflate many rows' estimates at once, so a supported
+  doctor could drop out. Step 2 now reads in batches until the top 20 are
+  proven (above), which is exact under the same bounds.
+- **Considered, not taken:** carrying portal candidate ids and ZIP in the
+  indexes to rank exactly in one pass. On 3.6M rows that adds about 90 bytes
+  an entry to each index (roughly +650 MB on a 1 GB RAM database), slowing
+  every walk; the batched proof gets exactness without it.
+- **Accepted as designed:** the one-letter surname cut loses "john a smith"
+  for "john s" until the next letter is typed.

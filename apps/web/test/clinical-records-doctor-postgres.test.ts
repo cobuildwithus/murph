@@ -191,6 +191,32 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
       await db.end();
     }
   });
+  it("refreshes a directory published before the ranking columns existed", async () => {
+    const schemaName = `doctor_upgrade_${randomUUID().replaceAll("-", "")}`;
+    const db = new pg.Pool({ connectionString: databaseUrl, max: 1, options: `-c search_path=${schemaName}` });
+    await db.query(`CREATE SCHEMA ${schemaName}`);
+    try {
+      // The live table as an earlier importer left it: no portal_systems, narrower indexes.
+      await db.query(`CREATE TABLE clinical_doctor_directory (id TEXT PRIMARY KEY, normalized_name TEXT NOT NULL,
+        normalized_last_name TEXT NOT NULL, state TEXT, normalized_city TEXT NOT NULL, latitude DOUBLE PRECISION, longitude DOUBLE PRECISION)`);
+      await db.query(`CREATE INDEX clinical_doctor_directory_name_prefix_idx ON clinical_doctor_directory (normalized_name text_pattern_ops, id)
+        INCLUDE (state, normalized_city, latitude, longitude)`);
+      await db.query("INSERT INTO clinical_doctor_directory VALUES ('cms-old', 'marin vale', 'vale', 'MA', 'sampleton', 42.36, -71.06)");
+      await ensureDoctorDirectory(db);
+      await prepareNextDoctorTable(db);
+      expect(await insertCmsDoctorBatch(db, [doctor("cms-marlow", "jonathan q marlow", "marlow", "v2")])).toBe(1);
+      // The old snapshot serves until the new one is published.
+      expect((await db.query("SELECT id FROM clinical_doctor_directory")).rows).toEqual([{ id: "cms-old" }]);
+      await publishNextDoctorTable(db);
+      expect((await db.query("SELECT id, portal_systems FROM clinical_doctor_directory")).rows).toEqual([{ id: "cms-marlow", portal_systems: 1 }]);
+      const definition = await db.query<{ def: string }>("SELECT pg_get_indexdef('clinical_doctor_directory_name_prefix_idx'::regclass) AS def");
+      expect(definition.rows[0]!.def).toContain("INCLUDE (normalized_last_name, state, normalized_city, latitude, longitude, portal_systems)");
+    } finally {
+      await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
+      await db.end();
+    }
+  });
+
   it("publishes through the real entry point and discards a failed load instead of keeping a second copy", async () => {
     const schemaName = `doctor_import_${randomUUID().replaceAll("-", "")}`;
     const scoped = new URL(databaseUrl);
