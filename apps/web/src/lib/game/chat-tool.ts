@@ -19,7 +19,7 @@ import { requireHostedRuntimeActiveAccessForUpdateTx } from "../hosted-mailbox/r
 import { resolveHostedGroupMessageSenderMemberId } from "../hosted-groups/group-message-sender";
 import { lockHostedThreadRouteByThreadIdentityTx, assertHostedThreadRouteEgressAuthority } from "../hosted-routing/thread-route-store";
 import { getPrisma } from "../prisma";
-import { readGameChatState, readGameChatProfiles, readGameRecapMaterial, runGameCommand, runGameChatUpdate, acceptGameRecap } from "./service";
+import { readGameChatStateProjection, readGameChatProfiles, readGameRecapMaterial, runGameCommand, runGameChatUpdate, acceptGameRecap } from "./service";
 import { isGameRecapGenerationRetired } from "./recap-witness";
 import { acceptedGameRecapMessage, gameRecapMessage } from "./recap-message";
 import { gameRecapToolResult, validateGameRecap, withValidGameSuperlatives, type GameRecapChatMessage } from "./recap";
@@ -123,15 +123,19 @@ function supportsGameChatRoster(input: Input, players: readonly string[]): boole
 async function gameChatToolResponse(input: Input, playerMemberIds: readonly string[], actor: string,
   dayOutcome: Extract<Awaited<ReturnType<typeof runGameCommand>>, { ok: true }>["dayOutcome"],
   photoResult: Awaited<ReturnType<typeof handleGameChatPhoto>> | null): Promise<HostedGameToolResponse> {
-  const state = await readGameToolState(input, input.audience?.memberIds ?? playerMemberIds, actor);
-  const lore = input.request.action === "read_game" ? await readGameToolLore(state, input.audience) : {};
+  const { state, gameLoreRows } = await readGameToolState(input, input.audience?.memberIds ?? playerMemberIds, actor);
+  const lore = input.request.action === "read_game" ? await readGameToolLore(state, input.audience, gameLoreRows) : {};
   return { action: input.request.action, result: { status: "ok", state, ...lore, ...(dayOutcome ? { dayOutcome } : {}), ...(photoResult?.photoOutcome ? { photoOutcome: photoResult.photoOutcome } : {}) } };
 }
 
 /** Resolve only authorized returned games, including non-live games; never expose audience keys. */
-async function readGameToolLore(state: HostedGameChatState, audience?: GameChatAudience): Promise<{ loreGuidance?: string; loreFingerprint?: string }> {
+async function readGameToolLore(
+  state: HostedGameChatState,
+  audience?: GameChatAudience,
+  preloadedRows?: readonly { id: string; maxPlayers: number; audienceKey: string | null }[],
+): Promise<{ loreGuidance?: string; loreFingerprint?: string }> {
   if (!state.games.some(game => game.status === "live")) return {};
-  const rows = await getPrisma().game.findMany({ where: { id: { in: state.games.map(game => game.id) } },
+  const rows = preloadedRows ?? await getPrisma().game.findMany({ where: { id: { in: state.games.map(game => game.id) } },
     select: { id: true, maxPlayers: true, audienceKey: true }, take: state.games.length });
   const keys = state.games.map(game => {
     const row = rows.find(row => row.id === game.id);
@@ -151,12 +155,19 @@ function sameRoomIdentities(left: readonly string[], right: readonly string[]): 
 
 /** Preserve the unmarked response shape for older strict runtime readers. */
 async function readGameToolState(input: Input, playerMemberIds: readonly string[], actor?: string) {
-  const state = await readGameChatState(input.memberId, playerMemberIds, actor, input.multiplayer === true, ...(input.audience ? [input.audience] : []));
+  const includePlayers = input.request.action === "read_game" && Boolean(input.request.includePlayers);
+  const { state, profiles, gameLoreRows } = await readGameChatStateProjection(
+    input.memberId, playerMemberIds, actor, input.multiplayer === true, input.audience, includePlayers,
+  );
   const visiblePlayers = input.multiplayer && state.games.length > 0
     ? [...new Set(state.games.flatMap(game => game.players.map(player => player.memberId)))] : playerMemberIds;
-  return hostedGameChatStateSchema.parse({ ...state,
-    ...(input.request.action === "read_game" && input.request.includePlayers && visiblePlayers.length ? { players: (await readGameChatProfiles(visiblePlayers)).map(player => ({ ...player, isSender: player.memberId === actor })) } : {}),
-  });
+  const players = includePlayers && visiblePlayers.length
+    ? (profiles ?? await readGameChatProfiles(visiblePlayers)).map(player => ({ ...player, isSender: player.memberId === actor }))
+    : undefined;
+  return {
+    state: hostedGameChatStateSchema.parse({ ...state, ...(players ? { players } : {}) }),
+    gameLoreRows,
+  };
 }
 
 /** Recap and scheduled origins never resolve a player actor. */
@@ -179,8 +190,8 @@ async function handleScheduledGameRead(input: Input): Promise<HostedGameToolResp
   }
   catch { return { action: "read_game", result: { status: "unavailable", error: "Use the game’s exact group chat with Murph, or start in the app." } }; }
   if (players.length === 0 || !input.multiplayer && players.length !== 2) return { action: "read_game", result: { status: "unavailable", error: "game_player_unavailable" } };
-  const state = await readGameToolState(input, players);
-  const lore = await readGameToolLore(state, input.audience);
+  const { state, gameLoreRows } = await readGameToolState(input, players);
+  const lore = await readGameToolLore(state, input.audience, gameLoreRows);
   return { action: "read_game", result: { status: "ok", state, ...lore } };
 }
 

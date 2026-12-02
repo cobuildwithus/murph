@@ -1297,7 +1297,7 @@ describe('assistant codex runtime', () => {it('fails closed on unexpected app-se
           success: true,
           contentItems: [{
             type: 'inputText',
-            text: '{"accounts":[],"action":"list_accounts","provider":null,"sourceProvider":null}',
+            text: '{"accounts":[]}',
           }],
         },
       })

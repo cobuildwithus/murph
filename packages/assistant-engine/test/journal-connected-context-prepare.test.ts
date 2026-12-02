@@ -640,6 +640,162 @@ describe('prepared Journal acquisition', () => {
     expect(rows.filter(row => row.kind === 'mail')).toHaveLength(25)
     expect(rows[0].coverage).toContainEqual(expect.objectContaining({ provider: 'googlecalendar', coverage: 'partial', reason: 'digest_cap' }))
   })
+
+  it('compacts exact Gmail reads by dropping MIME trees/metadata, preferring text/plain, and collapsing tracking URLs', async () => {
+    const trackingUrl = `https://click.airline.example/track?token=${'a'.repeat(180)}&sig=xyz`
+    const shortUrl = 'https://airline.example/checkin'
+    const plainBody = `Flight AA123 confirmed for Nov 18.\nCheck in: ${shortUrl}\nManage booking: ${trackingUrl}`
+    const htmlBody = `<!doctype html><html><head><style>.x{color:red}</style></head><body><p>HTML body</p><a href="${trackingUrl}">Click</a></body></html>`
+    const rawGmail = {
+      id: 'mail-1',
+      messageId: 'mail-1',
+      threadId: 'thread-1',
+      subject: 'Your flight confirmation',
+      sender: 'Airline <confirm@airline.example>',
+      to: 'member@example.test',
+      messageTimestamp: '2026-11-14T07:00:00Z',
+      snippet: `Flight AA123 confirmed ${trackingUrl}`,
+      messageText: htmlBody,
+      labelIds: ['INBOX', 'CATEGORY_UPDATES'],
+      attachmentList: [{ filename: 'ticket.pdf', attachmentId: 'att-1' }],
+      preview: { body: htmlBody, subject: 'Your flight confirmation' },
+      payload: {
+        mimeType: 'multipart/alternative',
+        headers: Array.from({ length: 40 }, (_, i) => ({ name: `X-Header-${i}`, value: 'v'.repeat(120) })),
+        parts: [
+          { mimeType: 'text/plain', body: { data: Buffer.from(plainBody).toString('base64url') } },
+          { mimeType: 'text/html', body: { data: Buffer.from(htmlBody).toString('base64url') } },
+        ],
+      },
+    }
+    const prepared = await prepare(async request => {
+      if (request.operation === 'manage') return defaultRead(request)
+      if (request.operation !== 'read') throw new Error('Forbidden lane')
+      if (request.input.toolSlug === 'GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID') return envelope(rawGmail)
+      return envelope({ messages: [mail('mail-1')] })
+    })
+    const verified = await prepared.readSource('gmail:gmail-account:mail:mail-1')
+    expect(verified).toEqual({
+      status: 'verified',
+      readAt: now.toISOString(),
+      item: {
+        id: 'mail-1',
+        messageId: 'mail-1',
+        threadId: 'thread-1',
+        subject: 'Your flight confirmation',
+        sender: 'Airline <confirm@airline.example>',
+        to: 'member@example.test',
+        messageTimestamp: '2026-11-14T07:00:00Z',
+        snippet: 'Flight AA123 confirmed [link]',
+        messageText: `Flight AA123 confirmed for Nov 18.\nCheck in: ${shortUrl}\nManage booking: [link]`,
+      },
+    })
+    const serialized = JSON.stringify(verified)
+    expect(serialized).not.toMatch(/payload|labelIds|attachmentList|preview|X-Header-|<style/u)
+    expect(Buffer.byteLength(serialized)).toBeLessThan(Buffer.byteLength(JSON.stringify(rawGmail)) / 5)
+  })
+
+  it('strips HTML and CSS from HTML-only Outlook/Gmail exact reads and preserves readable text', async () => {
+    const trackingUrl = `https://links.hotel.example/r/${'z'.repeat(150)}`
+    const prepared = await prepare(async request => {
+      if (request.operation === 'manage') return { result: { accounts: [account('outlook')], toolkits: [] } }
+      if (request.operation !== 'read') throw new Error('Forbidden lane')
+      if (request.input.toolSlug === 'OUTLOOK_LIST_CALENDARS') return envelope({ value: [] })
+      if (request.input.toolSlug === 'OUTLOOK_GET_MESSAGE') {
+        return envelope({
+          id: 'mail-html',
+          subject: 'Hotel booking',
+          from: { emailAddress: { name: 'Grand Hotel', address: 'stay@hotel.example' } },
+          receivedDateTime: '2026-11-14T07:00:00Z',
+          bodyPreview: 'Booking confirmed',
+          body: {
+            contentType: 'html',
+            content: `<html><head><style>body{font-family:sans-serif}</style></head><body><!-- tracking --><div>Check-in: Nov 18 &amp; Nov 19</div><p>Link: ${trackingUrl}</p><p>Help: https://hotel.example/help</p></body></html>`,
+          },
+        })
+      }
+      return envelope({ value: [{ hitsContainers: [{ hits: [{ hitId: 'mail-html', resource: { subject: 'Hotel booking', receivedDateTime: '2026-11-14T07:00:00Z' } }], moreResultsAvailable: false }] }] })
+    })
+    const verified = await prepared.readSource('outlook:outlook-account:mail:mail-html')
+    expect(verified).toEqual({
+      status: 'verified',
+      readAt: now.toISOString(),
+      item: {
+        id: 'mail-html',
+        subject: 'Hotel booking',
+        from: 'Grand Hotel <stay@hotel.example>',
+        receivedAt: '2026-11-14T07:00:00Z',
+        snippet: 'Booking confirmed',
+        messageText: 'Check-in: Nov 18 & Nov 19\nLink: [link]\nHelp: https://hotel.example/help',
+      },
+    })
+  })
+
+  it('handles Web-compacted decoded payload parts, duplicate-body sentinels, angle-bracket emails, and nested head/style HTML', async () => {
+    const cases: { id: string; raw: Record<string, unknown>; expectedMessageText: string }[] = [
+      {
+        id: 'mail-decoded-part',
+        raw: {
+          id: 'mail-decoded-part',
+          messageId: 'mail-decoded-part',
+          subject: 'Web compacted plain part',
+          messageText: '<html><body><p>HTML fallback</p></body></html>',
+          payload: {
+            mimeType: 'multipart/alternative',
+            parts: [{ mimeType: 'text/plain', body: { data: 'Flight UA42 departs 09:15 — Gate B12' } }],
+          },
+        },
+        expectedMessageText: 'Flight UA42 departs 09:15 — Gate B12',
+      },
+      {
+        id: 'mail-duplicate-sentinel',
+        raw: {
+          id: 'mail-duplicate-sentinel',
+          messageId: 'mail-duplicate-sentinel',
+          subject: 'Web omitted duplicate body',
+          messageText: '<html><head><style>body{}</style><title>Hidden</title></head><body><p>Visible</p></body></html>',
+          payload: {
+            mimeType: 'multipart/alternative',
+            parts: [{ mimeType: 'text/plain', body: { data: '[omitted: same text as messageText]' } }],
+          },
+        },
+        expectedMessageText: 'Visible',
+      },
+      {
+        id: 'mail-angle-emails',
+        raw: {
+          id: 'mail-angle-emails',
+          messageId: 'mail-angle-emails',
+          subject: 'Plain text with email addresses',
+          messageText: 'Forwarded from <a@example.com> and <p@hotel.com>: train leaves at 8am.',
+        },
+        expectedMessageText: 'Forwarded from <a@example.com> and <p@hotel.com>: train leaves at 8am.',
+      },
+      {
+        id: 'mail-head-style-title',
+        raw: {
+          id: 'mail-head-style-title',
+          messageId: 'mail-head-style-title',
+          subject: 'Nested head style title',
+          messageText: '<head><style>body{}</style><title>Hidden</title></head><body>Visible</body>',
+        },
+        expectedMessageText: 'Visible',
+      },
+    ]
+    const byId = new Map(cases.map(entry => [entry.id, entry.raw]))
+    const prepared = await prepare(async request => {
+      if (request.operation === 'manage') return defaultRead(request)
+      if (request.operation !== 'read') throw new Error('Forbidden lane')
+      if (request.input.toolSlug === 'GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID') return envelope(byId.get(String(request.input.arguments.message_id)))
+      return envelope({ messages: cases.map(entry => mail(entry.id)) })
+    })
+    for (const entry of cases) {
+      expect(await prepared.readSource(`gmail:gmail-account:mail:${entry.id}`)).toMatchObject({
+        status: 'verified',
+        item: { messageText: entry.expectedMessageText },
+      })
+    }
+  })
 })
 
 describe('bounded provider adapters', () => {
@@ -760,6 +916,25 @@ describe('bounded provider adapters', () => {
     expect(result).toMatchObject({ coverage: 'partial', items: [{ id: 'mail-1' }] })
     expect(result.failures).toHaveLength(1)
   })
+  it('bounds concurrent mail query fetches to 4 while preserving deterministic result order', async () => {
+    let inFlight = 0
+    let maxInFlight = 0
+    const queries = journalMailWindows(now, true).flatMap(window => buildJournalMailQueries('gmail', window.start, window.end))
+    const read = vi.fn(async (request: HostedConnectedAppsRequest) => {
+      if (request.operation !== 'read') throw new Error('Forbidden lane')
+      const ordinal = queries.indexOf(String(request.input.arguments.query))
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise(resolve => setTimeout(resolve, (queries.length - ordinal) * 2))
+      inFlight -= 1
+      return envelope({ messages: [{ id: `batch-${ordinal}`, subject: 'Booking', receivedDateTime: new Date(now.getTime() - ordinal * 1000).toISOString() }] })
+    })
+    const result = await readJournalMail({ read, provider: 'gmail', account: 'account', now, firstPass: true })
+    expect(maxInFlight).toBeGreaterThan(1)
+    expect(maxInFlight).toBeLessThanOrEqual(4)
+    expect(result.items.map(item => item.id)).toEqual(queries.map((_, index) => `batch-${index}`))
+  })
+
   it.each(['offset', 'token'] as const)('uses Outlook %s continuation and the immutable hitId', async mode => {
     const read = vi.fn(async (request: HostedConnectedAppsRequest) => {
       if (request.operation !== 'read') throw new Error('Forbidden lane')
@@ -772,11 +947,20 @@ describe('bounded provider adapters', () => {
     const batchCount = buildJournalMailQueries('outlook', now, now).length
     expect(read).toHaveBeenCalledTimes(2 * batchCount)
     expect(result.items.map(i => i.id)).toEqual(Array.from({ length: 2 * batchCount }, (_, i) => `hit-${i + 1}`))
-    expect(read.mock.calls[1]?.[0]).toMatchObject({ input: { arguments: mode === 'token' ? { page_token: 'opaque' } : { from_index: 25 } } })
-    if (mode === 'token') expect(read.mock.calls[1]?.[0].input).not.toHaveProperty('arguments.from_index')
-    for (let batch = 0; batch < batchCount; batch++) {
-      expect(read.mock.calls[batch * 2]?.[0]).toMatchObject({ input: { arguments: { from_index: 0 } } })
-      expect(read.mock.calls[batch * 2 + 1]?.[0]).toMatchObject({ input: { arguments: mode === 'token' ? { page_token: 'opaque' } : { from_index: 25 } } })
+    const callsByQuery = new Map<string, HostedConnectedAppsRequest[]>()
+    for (const [call] of read.mock.calls) {
+      if (call.operation !== 'read') continue
+      const key = String(call.input.arguments.query)
+      const group = callsByQuery.get(key) ?? []
+      group.push(call)
+      callsByQuery.set(key, group)
+    }
+    expect(callsByQuery.size).toBe(batchCount)
+    for (const calls of callsByQuery.values()) {
+      expect(calls).toHaveLength(2)
+      expect(calls[0]).toMatchObject({ input: { arguments: { from_index: 0 } } })
+      expect(calls[1]).toMatchObject({ input: { arguments: mode === 'token' ? { page_token: 'opaque' } : { from_index: 25 } } })
+      if (mode === 'token') expect(calls[1]?.input).not.toHaveProperty('arguments.from_index')
     }
   })
   it('only exposes the narrow source tool when prepared', () => {

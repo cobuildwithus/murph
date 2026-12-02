@@ -1,5 +1,5 @@
 import * as z from '@murphai/contracts/zod-runtime'
-import { connectedReadData, ConnectedReadFailure, normalizeConnectedReadItems, parseConnectedRead, readRecord, type ConnectedRead } from './connected-calendar-read.js'
+import { connectedReadData, ConnectedReadFailure, mapWithConcurrency, normalizeConnectedReadItems, parseConnectedRead, readRecord, type ConnectedRead } from './connected-calendar-read.js'
 
 // Full text is restricted to confirmation phrases; general plan nouns belong
 // only in the subject tier. This also catches forwarded and body-only evidence.
@@ -138,38 +138,56 @@ export function normalizeJournalMail(raw: unknown, provider: 'gmail' | 'outlook'
 
 }
 
+const MAIL_QUERY_CONCURRENCY = 4
+
 export async function readJournalMail(input: { read: ConnectedRead; account: string; provider: 'gmail' | 'outlook'; now: Date; firstPass: boolean }) {
+  const queries = journalMailWindows(input.now, input.firstPass).flatMap(window =>
+    buildJournalMailQueries(input.provider, window.start, window.end))
+  const batchResults = await mapWithConcurrency(queries, MAIL_QUERY_CONCURRENCY, query => readJournalMailQuery(input, query))
   const items: ReturnType<typeof normalizeJournalMail>[] = []
   let partial = false
   let pagesRead = 0
   const failures: unknown[] = []
-  for (const window of journalMailWindows(input.now, input.firstPass)) {
-    for (const query of buildJournalMailQueries(input.provider, window.start, window.end)) {
-      let next: string | null = null
-      try {
-        for (let page = 0; page < 2; page++) {
-          const result = parseJournalMailPage(await input.read({ operation: 'read', input: { account: input.account,
-            toolSlug: input.provider === 'gmail' ? 'GMAIL_FETCH_EMAILS' : 'OUTLOOK_SEARCH_MESSAGES',
-            arguments: input.provider === 'gmail'
-              ? { query, max_results: 25, include_payload: false, verbose: false, ...(next ? { page_token: next } : {}) }
-              : { query, size: 25, enable_top_results: false, ...(next ? { page_token: next } : { from_index: page * 25 }) },
-          } }), input.provider)
-          const normalized = normalizeConnectedReadItems(result.items.slice(0, 25), item => normalizeJournalMail(item, input.provider))
-          pagesRead++
-          items.push(...normalized.items)
-          failures.push(...result.failures, ...normalized.failures)
-          if (result.failures.length || normalized.failures.length) partial = true
-          if (result.items.length > 25 || (page === 1 && result.more)) partial = true
-          if (!result.more) break
-          next = result.next
-        }
-      } catch (error) { failures.push(error); partial = true }
-    }
+  for (const batch of batchResults) {
+    items.push(...batch.items)
+    failures.push(...batch.failures)
+    pagesRead += batch.pagesRead
+    partial ||= batch.partial
   }
   if (pagesRead === 0 && failures.length) throw failures[0]
   const unique = [...new Map(items.map(item => [item.id, item])).values()]
   unique.sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || a.id.localeCompare(b.id))
   return { items: unique, failures, coverage: partial ? 'partial' as const : 'complete' as const }
+}
+
+async function readJournalMailQuery(
+  input: { read: ConnectedRead; account: string; provider: 'gmail' | 'outlook' },
+  query: string,
+) {
+  const items: ReturnType<typeof normalizeJournalMail>[] = []
+  const failures: unknown[] = []
+  let partial = false
+  let pagesRead = 0
+  let next: string | null = null
+  try {
+    for (let page = 0; page < 2; page++) {
+      const result = parseJournalMailPage(await input.read({ operation: 'read', input: { account: input.account,
+        toolSlug: input.provider === 'gmail' ? 'GMAIL_FETCH_EMAILS' : 'OUTLOOK_SEARCH_MESSAGES',
+        arguments: input.provider === 'gmail'
+          ? { query, max_results: 25, include_payload: false, verbose: false, ...(next ? { page_token: next } : {}) }
+          : { query, size: 25, enable_top_results: false, ...(next ? { page_token: next } : { from_index: page * 25 }) },
+      } }), input.provider)
+      const normalized = normalizeConnectedReadItems(result.items.slice(0, 25), item => normalizeJournalMail(item, input.provider))
+      pagesRead++
+      items.push(...normalized.items)
+      failures.push(...result.failures, ...normalized.failures)
+      if (result.failures.length || normalized.failures.length) partial = true
+      if (result.items.length > 25 || (page === 1 && result.more)) partial = true
+      if (!result.more) break
+      next = result.next
+    }
+  } catch (error) { failures.push(error); partial = true }
+  return { items, failures, partial, pagesRead }
 }
 
 function mailReceivedAt(received: unknown): string {

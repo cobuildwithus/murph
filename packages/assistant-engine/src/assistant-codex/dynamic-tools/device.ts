@@ -479,9 +479,9 @@ function serializeDeviceToolResponse(
     ? {
         accounts: response.accounts.map((account) => ({
           accountId: account.accountId,
-          displayName: account.displayName,
-          lastErrorCode: account.lastErrorCode,
-          lastSyncCompletedAt: account.lastSyncCompletedAt,
+          ...(account.displayName != null ? { displayName: account.displayName } : {}),
+          ...(account.lastErrorCode != null ? { lastErrorCode: account.lastErrorCode } : {}),
+          ...(account.lastSyncCompletedAt != null ? { lastSyncCompletedAt: account.lastSyncCompletedAt } : {}),
           provider: account.provider,
           status: account.status,
           ...(account.sources?.length ? {
@@ -493,9 +493,8 @@ function serializeDeviceToolResponse(
             })),
           } : {}),
         })),
-        action: response.action,
-        provider: response.provider,
-        sourceProvider: response.sourceProvider,
+        ...(response.provider != null ? { provider: response.provider } : {}),
+        ...(response.sourceProvider != null ? { sourceProvider: response.sourceProvider } : {}),
       }
     : response.action === 'connect'
       ? {

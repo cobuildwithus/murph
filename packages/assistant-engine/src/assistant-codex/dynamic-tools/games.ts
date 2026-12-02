@@ -76,17 +76,25 @@ export const MURPH_GAME_LORE_TOOL = {
 
 /** How to read the returned state. Every successful read carries it, including a scheduled one. */
 export const GAME_READ_FACTS_GUIDANCE = `Reading this result: a game day ends at 3 AM the next morning in each player's own timeZone, and dayOne is that player's first day. An open day with no post yet is not a miss: the player has until 3 AM. With an any-N-days schedule the target is a total for the whole game, so no single day is owed. Answer questions about progress from progress and result as returned, and do not guess why someone did not post. ${GAME_PRIZE_WORDS} A both_get stake is a prize both players get if both do every scheduled day. After such a game the result lists it once each way: say they both earned it, never that one owes the other. If either missed a day it lapsed; leave it out.`
-/** How to act on a player's message and how to start a game. Every read for a player carries it. */
+/** How to act on a player's message: every ordinary read carries this core block. */
+export const GAME_SHARED_TURN_GUIDANCE = "Every game turn: use a player's own message in this chat from the last 24 hours when it clearly asks for or agrees to exactly this action, and pass its messageRef. The speaker below means that message's sender. Use the memberIds and names returned here. Another player's account of what someone said, a poll vote, or being in the chat never counts as their yes. If a player already asked for a change and another player later proposes that same change, the first player's earlier message is their yes: approve with its ref, even though it came before the ask. Say that a game was created, changed, counted or ended only when a tool result shows it; a successful call does not prove that a message was delivered. Each update_game and game_photo result ends with what to say next. When a call is refused, explain the rule and the next step once, and do not repeat the refused call or read again. Call a requested change an ask. Keep internal IDs, private contact labels, captions, photos and the tasks of people who have not joined out of the chat. Do not ask one player to push another, shame a missing post, or joke about bodies or weight."
+/** Added only when an open game has a waiting ask or invitation a reaction can approve. */
+export const GAME_REACTIONS_GUIDANCE = "Reactions: a like or heart from the player being asked, on Murph's message asking them to agree to the waiting ask or a game invitation they can accept, is their yes. Call update_game approve with gameId and the reaction's own messageRef and pendingChange.id as proposalId for a waiting ask; for an invitation use expectedTermsVersion instead. The asker's own reaction, anyone else's, a reaction on any other message, and a negative or question reaction are not a yes. Follow the result's reply guidance in a few words."
+/** Added when the room has at least one game (open, or finished for Play again edits). */
+export const GAME_MULTI_CHANGE_GUIDANCE = "Several changes: put every field requested in one message into one propose for a pair game or one edit_terms for a group game. When the asker adds to their own waiting ask, cancel it, then make one new ask combining its earlier changes with the new ones, and say it replaces the earlier ask. The new words win if they change the same field. If a combined edit is refused, nothing changed: explain the named rule and propose only the requested parts that can still change."
+/** Added whenever another game can still be started in this chat (up to 10 open games). */
+export const GAME_START_GUIDANCE = 'Starting a game: start one only when the referenced message asks for it; talk of maybe playing sometime is not a request. In a chat of two players it is a pair game, played for one prize for the winner or one dare for the loser. In a larger chat it is a group game, with one task for each person you address and one prize for the winner. A game needs those tasks and that prize or dare, and nothing else has to be asked. Unless they say otherwise it runs 7 days, every day, with any kind of check-in, and starts when the others agree. If a task or the prize or dare is missing, ask for just that, and say it will otherwise run 7 days, every day. A length outside 3 to 365 days, or a picked start that is not between tomorrow and 60 days out, cannot be saved: say the limit and ask again without calling update_game. If a game already exists here and the request could be either a new game or a change to that one, ask which, once. If the same game is already waiting for a yes, say so and do not create it again. Otherwise call update_game create once with the complete terms; creating is the creator\'s yes and nobody else\'s. Write each task as a short command without the player\'s name, starting with the plain verb: "Jo runs a mile" becomes "Run a mile". Write the prize or dare the same way, without names or the words winner and loser: "winner picks dinner" becomes the prize "Pick dinner", and "loser buys the coffee" becomes the dare "Buy the coffee".'
+/** Full shared setup ruleset (composed from the state-gated sections above). */
 export const GAME_SHARED_SETUP_GUIDANCE = [
-  "Every game turn: use a player's own message in this chat from the last 24 hours when it clearly asks for or agrees to exactly this action, and pass its messageRef. The speaker below means that message's sender. Use the memberIds and names returned here. Another player's account of what someone said, a poll vote, or being in the chat never counts as their yes. If a player already asked for a change and another player later proposes that same change, the first player's earlier message is their yes: approve with its ref, even though it came before the ask. Say that a game was created, changed, counted or ended only when a tool result shows it; a successful call does not prove that a message was delivered. Each update_game and game_photo result ends with what to say next. When a call is refused, explain the rule and the next step once, and do not repeat the refused call or read again. Call a requested change an ask. Keep internal IDs, private contact labels, captions, photos and the tasks of people who have not joined out of the chat. Do not ask one player to push another, shame a missing post, or joke about bodies or weight.",
-  "Reactions: a like or heart from the player being asked, on Murph's message asking them to agree to the waiting ask or a game invitation they can accept, is their yes. Call update_game approve with gameId and the reaction's own messageRef and pendingChange.id as proposalId for a waiting ask; for an invitation use expectedTermsVersion instead. The asker's own reaction, anyone else's, a reaction on any other message, and a negative or question reaction are not a yes. Follow the result's reply guidance in a few words.",
-  "Several changes: put every field requested in one message into one propose for a pair game or one edit_terms for a group game. When the asker adds to their own waiting ask, cancel it, then make one new ask combining its earlier changes with the new ones, and say it replaces the earlier ask. The new words win if they change the same field. If a combined edit is refused, nothing changed: explain the named rule and propose only the requested parts that can still change.",
-  'Starting a game: start one only when the referenced message asks for it; talk of maybe playing sometime is not a request. In a chat of two players it is a pair game, played for one prize for the winner or one dare for the loser. In a larger chat it is a group game, with one task for each person you address and one prize for the winner. A game needs those tasks and that prize or dare, and nothing else has to be asked. Unless they say otherwise it runs 7 days, every day, with any kind of check-in, and starts when the others agree. If a task or the prize or dare is missing, ask for just that, and say it will otherwise run 7 days, every day. A length outside 3 to 365 days, or a picked start that is not between tomorrow and 60 days out, cannot be saved: say the limit and ask again without calling update_game. If a game already exists here and the request could be either a new game or a change to that one, ask which, once. If the same game is already waiting for a yes, say so and do not create it again. Otherwise call update_game create once with the complete terms; creating is the creator\'s yes and nobody else\'s. Write each task as a short command without the player\'s name, starting with the plain verb: "Jo runs a mile" becomes "Run a mile". Write the prize or dare the same way, without names or the words winner and loser: "winner picks dinner" becomes the prize "Pick dinner", and "loser buys the coffee" becomes the dare "Buy the coffee".',
+  GAME_SHARED_TURN_GUIDANCE,
+  GAME_REACTIONS_GUIDANCE,
+  GAME_MULTI_CHANGE_GUIDANCE,
+  GAME_START_GUIDANCE,
 ].join('\n')
 /** Carried unless every open game is already live. */
 export const GAME_SHARED_CHOICE_POLL_GUIDANCE = "Polls: when the players ask for a vote, or are split between concrete options for something they share (a shared task, the prize or dare, the length, the start or the schedule), create one murph.poll with 2 to 4 options, keeping their labels word for word, and do not repeat the options in your reply. Later, read the poll's results before you propose terms from the winner; if it is tied, say so and ask them to choose. Run one poll at a time. Do not poll one person's own task or a yes-or-no question."
 /** What a read for a player carries when the room has no game. */
-export const GAME_SETUP_CHAT_GUIDANCE = [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE, GAME_SHARED_CHOICE_POLL_GUIDANCE].join('\n')
+export const GAME_SETUP_CHAT_GUIDANCE = [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_TURN_GUIDANCE, GAME_START_GUIDANCE, GAME_SHARED_CHOICE_POLL_GUIDANCE].join('\n')
 /** Added when the room has a finished game. */
 export const GAME_PLAY_AGAIN_GUIDANCE = "Playing again: pass the finished game's id as previousGameId. For a pair game, pass the terms they want. For a group game the create copies the last game's final rules and ignores any other terms you pass, so if the starter wants changes, create once and then call edit_terms while nobody else has joined."
 /** Added while a pair game is waiting for its first yes. */
@@ -112,7 +120,7 @@ export const GAME_DAY_CORRECTION_GUIDANCE = "Correcting a day: when a player say
 /** Added while a game is waiting or live. */
 export const GAME_REMINDER_GUIDANCE = "Reminders: when a player asks for a reminder for their own game, call update_game set_reminder with minutes after midnight in their local time. It is never a new room automation, and an older scheduled room reminder is left to finish on its own. Leave on out for a change of time; pass on together with gameId only when they ask to switch one game's reminders on or off. Ask which task only when several games could fit. A reminder belongs to the player who asked: never set another player's reminder from someone else's words or a group vote. The time is for this chat's game only, and the reminder comes just to them. Separately, this chat gets Murph's evening check-in on game days for anyone who hasn't posted, unless the players live hours apart."
 /** What a read carries when the room's only games are group games that people are still joining. */
-export const GAME_GROUP_CHAT_GUIDANCE = [GAME_SETUP_CHAT_GUIDANCE, GAME_GROUP_JOIN_GUIDANCE, GAME_GROUP_MODE_GUIDANCE, GAME_REMINDER_GUIDANCE].join('\n')
+export const GAME_GROUP_CHAT_GUIDANCE = [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE, GAME_SHARED_CHOICE_POLL_GUIDANCE, GAME_GROUP_JOIN_GUIDANCE, GAME_GROUP_MODE_GUIDANCE, GAME_REMINDER_GUIDANCE].join('\n')
 /** With several games in one room, a move acts on the one game it can mean, or asks once. */
 export const GAME_SELECTION_GUIDANCE = "Several games are open in this chat, and each update_game or game_photo call acts on exactly one gameId. First work out which games the message can apply to. For marking a day not done: games where the speaker has a post on that date. For counting a day as done: games where that date does not show as posted (a missed day and a day marked not done both show as unposted). For a change: games it would actually change. For a yes or no: the asks waiting on the speaker. For a photo nobody asked you to save: the speaker's games whose task it shows. For a photo they ask you to save: the game they name, or the photo offer waiting on them. Then choose among those only from the speaker's own words: task words in this message or the one they just sent, or their answer to your question. Do not choose by which game came up last, a recent notice, another player's messages, or the newest or first game. If exactly one game fits, act on it. If several fit, make no update_game or game_photo call and ask one short question that names only those games by their tasks, such as \"Which game, steps or plank?\", then act on the answer. The photo rules still decide whether a photo gets any reply or save. Talk about progress one named task at a time. Lore is shared by everyone who plays in this chat."
 /** Stands in for rule blocks an earlier read_game already returned in this provider turn. */
@@ -417,7 +425,11 @@ function gameResultForModel(response: GameToolResponse, request: OrdinaryGameReq
   if (!result.state) return { ...response, result }
   const actedOn = request.action === 'read_game' ? null : request.action === 'game_photo' ? request.photo.gameId : request.update.gameId
   // set_reminder may name no game, in which case every game it can apply to stays.
-  const state = actedOn === null ? { ...result.state, games: result.state.games.map(game => gameForModel(game, true)) }
+  const compactPlayers = result.state.players?.map(({ firstName, timeZone, ...player }) => ({
+    ...player, ...(firstName !== null ? { firstName } : {}), ...(timeZone !== null ? { timeZone } : {}),
+  }))
+  const state = actedOn === null
+    ? { ...result.state, ...(compactPlayers ? { players: compactPlayers } : {}), games: result.state.games.map(game => gameForModel(game, true)) }
     : { games: result.state.games.filter(game => actedOn === undefined || game.id === actedOn).map(game => gameForModel(game, false)) }
   return { ...response, result: { ...result, state } }
 }
@@ -425,22 +437,41 @@ function gameResultForModel(response: GameToolResponse, request: OrdinaryGameReq
 /**
  * Stake keys are app bookkeeping. A finished game has no asks or controls left to act on, and
  * it keeps its days only while the app still sends them: that is how long they can be corrected.
+ * Null fields are omitted to keep tool results compact for the model.
  */
 function gameForModel(game: ChatGame, withDays: boolean) {
   const terms = { ...game.terms, stakes: game.terms.stakes.map(({ key: _key, ...stake }) => stake) }
+  const players = game.players.map(({ dayOne, ...player }) => ({ ...player, ...(dayOne !== null ? { dayOne } : {}) }))
+  const { progress, startsOn, result, changeControls, pendingChange, ...base } = game
+  const common = { ...base, terms, players, ...(startsOn !== null ? { startsOn } : {}), ...(result != null ? { result } : {}) }
   if (!OPEN_GAME_STATUSES.includes(game.status)) {
-    const { progress, changeControls: _changeControls, pendingChange: _pendingChange, ...finished } = game
-    return { ...finished, terms, ...(withDays && isCorrectableFinishedGame(game) && progress ? { progress: progressForModel(progress) } : {}) }
+    return { ...common, ...(withDays && isCorrectableFinishedGame(game) && progress ? { progress: progressForModel(progress) } : {}) }
   }
-  const { progress, ...open } = game
-  return { ...open, terms, ...(withDays && progress ? { progress: progressForModel(progress) } : {}) }
+  const compactChange = pendingChange ? compactPendingChange(pendingChange) : undefined
+  const { editableFromDay, ...controls } = changeControls
+  return {
+    ...common,
+    ...(compactChange ? { pendingChange: compactChange } : {}),
+    changeControls: { ...controls, ...(editableFromDay !== null ? { editableFromDay } : {}) },
+    ...(withDays && progress ? { progress: progressForModel(progress) } : {}),
+  }
+}
+
+function compactPendingChange(pendingChange: NonNullable<ChatGame['pendingChange']>) {
+  const { startsOn, ...rest } = pendingChange
+  return { ...rest, ...(startsOn !== null ? { startsOn } : {}) }
 }
 
 /** Each player's started days as date to status. Days ahead are known from the terms. */
 function progressForModel(progress: NonNullable<ChatGame['progress']>) {
-  return { players: progress.players.map(({ days, ...player }) => ({ ...player, days: Object.fromEntries(days
-    .filter(day => day.status !== 'upcoming' && day.dayIndex <= (player.currentDayIndex ?? Infinity))
-    .map(day => [day.date, day.status])) })) }
+  return { players: progress.players.map(({ days, currentDayIndex, currentEntryId, ...player }) => ({
+    ...player,
+    ...(currentDayIndex !== null ? { currentDayIndex } : {}),
+    ...(currentEntryId !== null ? { currentEntryId } : {}),
+    days: Object.fromEntries(days
+      .filter(day => day.status !== 'upcoming' && day.dayIndex <= (currentDayIndex ?? Infinity))
+      .map(day => [day.date, day.status])),
+  })) }
 }
 
 /**
@@ -471,7 +502,7 @@ function unsentGameRules(rules: readonly string[], turnState: GameRulesTurnState
   return unsent.length < rules.length ? [GAME_RULES_REPEAT_POINTER, ...unsent] : unsent
 }
 
-type GameRuleFacts = { status: string; maxPlayers?: number | null; pendingInviteeCount?: number | null; progress?: unknown }
+type GameRuleFacts = { status: string; maxPlayers?: number | null; pendingInviteeCount?: number | null; pendingChange?: unknown; progress?: unknown }
 
 /** A finished pair game whose days the app still sends: its players can still correct their own days. */
 function isCorrectableFinishedGame(game: GameRuleFacts): boolean {
@@ -483,7 +514,13 @@ function gameReadGuidance(games: readonly GameRuleFacts[], open: readonly GameRu
   const pair = open.filter(game => game.maxPlayers !== 10)
   const group = open.filter(game => game.maxPlayers === 10)
   const live = open.some(game => game.status === 'live')
-  return [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE,
+  const hasWaitingApproval = open.some(game => game.pendingChange != null || game.status === 'invited' || game.status === 'negotiating' || (game.pendingInviteeCount ?? 0) > 0)
+  return [
+    GAME_READ_FACTS_GUIDANCE,
+    GAME_SHARED_TURN_GUIDANCE,
+    ...(hasWaitingApproval ? [GAME_REACTIONS_GUIDANCE] : []),
+    ...(games.length ? [GAME_MULTI_CHANGE_GUIDANCE] : []),
+    ...(open.length < 10 ? [GAME_START_GUIDANCE] : []),
     ...(!open.length || open.some(game => game.status !== 'live') ? [GAME_SHARED_CHOICE_POLL_GUIDANCE] : []),
     ...(games.some(game => game.status === 'settled' || game.status === 'void') ? [GAME_PLAY_AGAIN_GUIDANCE] : []),
     ...(pair.some(game => game.status !== 'live') ? [GAME_PAIR_AGREE_GUIDANCE] : []),
@@ -491,7 +528,8 @@ function gameReadGuidance(games: readonly GameRuleFacts[], open: readonly GameRu
     ...(group.some(game => game.status === 'invited' || (game.pendingInviteeCount ?? 0) > 0) ? [GAME_GROUP_JOIN_GUIDANCE] : []),
     ...(group.length ? [GAME_GROUP_MODE_GUIDANCE] : []),
     ...(live || games.some(isCorrectableFinishedGame) ? [GAME_DAY_CORRECTION_GUIDANCE] : []),
-    ...(open.length ? [GAME_REMINDER_GUIDANCE] : [])]
+    ...(open.length ? [GAME_REMINDER_GUIDANCE] : []),
+  ]
 }
 
 /** What to say after a successful update, worked out from the operation and the state it returned. */

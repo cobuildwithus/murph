@@ -85,9 +85,11 @@ describe('hosted device dynamic tool recovery', () => {
       .toBe('invalid-device-arguments')
   })
 
-  it('exposes only source delivery facts and omits empty source values', async () => {
+  it('exposes only source delivery facts and omits empty/null account and filter values while preserving non-null ones', async () => {
     const account = { accountId: 'synthetic-account', displayName: null,
       lastErrorCode: null, lastSyncCompletedAt: null, provider: 'junction', status: 'active' as const }
+    const populated = { accountId: 'synthetic-account-2', displayName: 'Oura Ring',
+      lastErrorCode: 'REAUTH_REQUIRED', lastSyncCompletedAt: '2030-01-08T10:00:00.000Z', provider: 'oura', status: 'reauthorization_required' as const }
     const result = await executeDeviceDynamicTool({
       deviceTool: { request: async () => ({ action: 'list_accounts', provider: null, sourceProvider: null,
         accounts: [account, { ...account, sources: [] }, { ...account, sources: [{
@@ -96,18 +98,24 @@ describe('hosted device dynamic tool recovery', () => {
         }, {
           sourceProvider: 'fitbit', status: 'connected',
           firstSeenAt: '2030-01-01T00:00:00.000Z', lastDataAt: '2030-01-02T00:00:00.000Z',
-        }] }],
+        }] }, populated],
       }) },
       request: { kind: 'device', request: { action: 'list_accounts' } },
     })
     expect(result.rpcResult.success).toBe(true)
     const payload = JSON.parse(result.rpcResult.contentItems[0]!.text!)
-    expect(payload.accounts).toEqual([account, account, { ...account, sources: [{
+    const compactAccount = { accountId: 'synthetic-account', provider: 'junction', status: 'active' }
+    expect(payload).toEqual({ accounts: [compactAccount, compactAccount, { ...compactAccount, sources: [{
       sourceProvider: 'google_health', status: 'connected', firstSeenAt: '2030-01-08T12:00:00.000Z',
     }, {
       sourceProvider: 'fitbit', status: 'connected', firstSeenAt: '2030-01-01T00:00:00.000Z',
       lastDataAt: '2030-01-02T00:00:00.000Z',
-    }] }])
+    }] }, populated] })
+    const filtered = await executeDeviceDynamicTool({
+      deviceTool: { request: async () => ({ action: 'list_accounts', provider: 'junction', sourceProvider: 'fitbit', accounts: [] }) },
+      request: { kind: 'device', request: { action: 'list_accounts', provider: 'junction', sourceProvider: 'fitbit' } },
+    })
+    expect(JSON.parse(filtered.rpcResult.contentItems[0]!.text!)).toEqual({ accounts: [], provider: 'junction', sourceProvider: 'fitbit' })
     expect(MURPH_DEVICE_TOOL.description).toContain('Pass a sourceProvider from list_accounts')
     expect(MURPH_DEVICE_TOOL.description).not.toContain('garmin, apple_health_kit, or whoop_v2')
     expect(MURPH_DEVICE_TOOL.description).toContain('history may still be importing')

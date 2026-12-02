@@ -133,6 +133,44 @@ describe('recap workspace material', () => {
     expect(large.bytes).toBe(small.bytes)
     expect(large.bytes).toBeLessThan(10_000 * 4) // Codex's limit: 10,000 tokens at four bytes each.
   })
+  it('fetches recap references with bounded concurrency (<=4) while preserving input order', async () => {
+    const vault = await mkdtemp(path.join(os.tmpdir(), 'recap-concurrency-')); roots.push(vault)
+    const references = Array.from({ length: 7 }, (_, i) => ({ id: String(i + 1).repeat(64), kind: 'entry' as const, memberId: 'player-a', entryId: `entry-${i}` }))
+    const bytes = await sharp({ create: { width: 2, height: 3, channels: 3, background: 'green' } }).jpeg().toBuffer()
+    const hash = createHash('sha256').update(bytes).digest('hex')
+    let inFlight = 0
+    let maxInFlight = 0
+    const exported = await materializeRecapWorkspace({
+      vault, eventId: 'game-recap:game_synthetic', gameId: 'game_synthetic', sessionId,
+      material: { ...material, references }, lore: '',
+      tool: {
+        async request(request) {
+          if (request.action !== 'read_game') throw new Error('Unexpected tool request')
+          if (request.recapRead?.kind === 'transcript') {
+            return { action: 'read_game', result: { status: 'ok', recapGame: {
+              messages: [], next: null, through: '0', since: startedAt, until: settledAt, retainedSince: startedAt, incomplete: false,
+            } } }
+          }
+          if (request.recapRead?.kind !== 'reference') throw new Error('Unexpected tool request')
+          const id = request.recapRead.id
+          const index = references.findIndex(r => r.id === id)
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await new Promise(resolve => setTimeout(resolve, (references.length - index) * 4))
+          inFlight -= 1
+          return { action: 'read_game', result: { status: 'ok', recapGame: {
+            id, bytes: bytes.toString('base64'), byteLength: bytes.length, mediaType: 'image/jpeg', width: 2, height: 3, hash,
+          } } }
+        },
+      },
+    })
+    expect(maxInFlight).toBeGreaterThan(1)
+    expect(maxInFlight).toBeLessThanOrEqual(4)
+    const manifest = z.object({ files: z.object({ game: z.string() }) }).parse(exported.manifest)
+    const game = z.object({ references: z.array(z.object({ id: z.string(), path: z.string() })) })
+      .parse(JSON.parse(await readFile(path.join(vault, manifest.files.game), 'utf8')))
+    expect(game.references.map(r => r.id)).toEqual(references.map(r => r.id))
+  })
   it('reports unavailable reply history and cannot import another session', async () => {
     const vault = await mkdtemp(path.join(os.tmpdir(), 'recap-replies-')); roots.push(vault)
     expect(await readCommittedRecapReplies(vault, sessionId, startedAt, settledAt)).toEqual({ messages: [], incomplete: true })

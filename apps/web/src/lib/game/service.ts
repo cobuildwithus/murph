@@ -134,7 +134,7 @@ import { acceptanceStartDate, addDays, daysBetween, gameLocalDate, morningAfter 
 import { projectChatTaskSeats, agreedDayOne, gameChangeCancellationNeedsNotice, decideApprovedGameChange, pendingGameChangeView, decideGameChange, gameChangeControls, gameChangeMajority, normalizeGroupGameChange, gameChangeRefusal, isGameChangeExpired, isGameChangeOutdated, isSameGameChange, parsePendingGameChange, type StoredGamePendingChange } from "./changes";
 import { prepareGameChangeWords, readPendingGameChanges, type PreparedGameChangeWords } from "./change-words";
 import { deliverGameChangeProposal } from "./chat-delivery";
-import { canReadGameChatProjection, gameChatContextCurrent, prepareGameChat, readGameChatAudience, readGameChatAuthority, type GameChatAudience, hasGameChatBlock, gameChatNames, gamePairWhere, gameChatPlayerIds, readGameChatCandidateIds, sameGamePlayers } from "./chat-membership";
+import { canReadGameChatProjection, createGameChatAudienceCheckCache, gameChatContextCurrent, hasCachedGameChatBlock, prepareGameChat, readGameChatAudience, readGameChatAuthority, type GameChatAudience, hasGameChatBlock, gameChatNames, gamePairWhere, gameChatPlayerIds, readGameChatCandidateIds, sameGamePlayers } from "./chat-membership";
 import { reserveGameChatLifecycleTx, reserveGameChatProposalTx, reserveGameChallengeTx, skipGameChatLifecycleTx } from "./chat-lifecycle-receipt";
 import { reserveGameMissedDayTx } from "./chat-lifecycle-receipt";
 import { gameMissedCheckInRuns, morningAfterLastDay, isMissedCheckInDueNow, visitGameMissedCheckInPages } from "./missed-check-in";
@@ -2822,71 +2822,213 @@ export async function readGameNoticeRoom(gameId: string, playerMemberIds: readon
   };
 }
 
+export interface GameChatStateProjection {
+  state: GameChatState;
+  profiles?: Array<{ memberId: string; firstName: string | null; timeZone: string | null }>;
+  gameLoreRows: Array<{ id: string; maxPlayers: number; audienceKey: string | null }>;
+}
+
 /** Shared-chat projection intentionally never calls the viewer-private app view. */
 export async function readGameChatState(containerMemberId: string, playerMemberIds: readonly string[], actorMemberId?: string, multiplayer = true, prepared?: GameChatAudience): Promise<GameChatState> {
-  if ((!multiplayer || !containerMemberId) && !sameGamePlayers(playerMemberIds, playerMemberIds)) return { games: [] };
+  return (await readGameChatStateProjection(containerMemberId, playerMemberIds, actorMemberId, multiplayer, prepared, false)).state;
+}
+
+/** Shared-chat projection plus preloaded profiles and lore metadata so chat-tool avoids repeat DB/KMS work. */
+export async function readGameChatStateProjection(
+  containerMemberId: string,
+  playerMemberIds: readonly string[],
+  actorMemberId?: string,
+  multiplayer = true,
+  prepared?: GameChatAudience,
+  includeRoomProfiles = false,
+): Promise<GameChatStateProjection> {
+  if ((!multiplayer || !containerMemberId) && !sameGamePlayers(playerMemberIds, playerMemberIds)) {
+    return { state: { games: [] }, gameLoreRows: [] };
+  }
   const prisma = getPrisma();
+  const audienceCheckCache = createGameChatAudienceCheckCache();
   // A block ends the pair's game chat: Murph has no game to talk about there.
-  if (await hasGameChatBlock(prisma, playerMemberIds)) return { games: [] };
+  if (await hasCachedGameChatBlock(prisma, playerMemberIds, audienceCheckCache)) {
+    return {
+      state: { games: [] },
+      ...(includeRoomProfiles && playerMemberIds.length ? { profiles: await readGameChatProfiles(playerMemberIds) } : {}),
+      gameLoreRows: [],
+    };
+  }
+  const { rows, loadedById, clock } = await loadReadableGameChatRows(prisma, containerMemberId, playerMemberIds, actorMemberId, multiplayer, prepared, audienceCheckCache);
+  const resources = await loadGameChatProjectionResources({ prisma, rows, playerMemberIds, actorMemberId, multiplayer, includeRoomProfiles });
+  const state: GameChatState = {
+    ...gameChatPhotoCheckIn(resources.actorProfile, containerMemberId, clock),
+    games: rows.map((row, index) => buildGameChatProjectionRow({ row, state: loadedById.get(row.id)!.state, wordsText: resources.plain[index] ?? "",
+      nameProfiles: resources.nameProfiles, names: resources.names, pendingView: resources.pendingViews.get(row.id) ?? null,
+      tickets: resources.tickets, clock, actorMemberId })),
+  };
+  return {
+    state,
+    ...(resources.resolvedProfiles ? { profiles: resources.resolvedProfiles } : {}),
+    gameLoreRows: rows.map(row => ({ id: row.id, maxPlayers: row.maxPlayers, audienceKey: row.audienceKey })),
+  };
+}
+
+async function loadReadableGameChatRows(
+  prisma: ReturnType<typeof getPrisma>,
+  containerMemberId: string,
+  playerMemberIds: readonly string[],
+  actorMemberId: string | undefined,
+  multiplayer: boolean,
+  prepared: GameChatAudience | undefined,
+  audienceCheckCache: ReturnType<typeof createGameChatAudienceCheckCache>,
+) {
   const candidateIds = await readGameChatCandidateIds(playerMemberIds, multiplayer, containerMemberId);
-  const candidates = await prisma.game.findMany({ where: { id: { in: candidateIds } },
-    orderBy: { createdAt: "desc" }, include: { invitees: true, players: true } });
+  const candidates = candidateIds.length > 0
+    ? await prisma.game.findMany({ where: { id: { in: candidateIds } }, orderBy: { createdAt: "desc" }, include: { invitees: true, players: true } })
+    : [];
+  const candidateById = new Map(candidates.map(row => [row.id, row]));
   const audience = prepared ?? (candidates.some(row => row.maxPlayers === 10) ? await readGameChatAudience(containerMemberId) : undefined);
-  const context = { chatContainerMemberId: containerMemberId, chatPlayerMemberIds: playerMemberIds, chatAudience: audience };
+  const context = { chatContainerMemberId: containerMemberId, chatPlayerMemberIds: playerMemberIds, chatAudience: audience, audienceCheckCache };
   const allowed = await Promise.all(candidates.map(async row => isGameEnabled() && await canReadGameChatProjection(row, context) ? row.id : null));
   const current = await loadCurrent(allowed.filter((id): id is string => id !== null), true, actorMemberId, actorMemberId ? containerMemberId : undefined);
-  const loadedById = new Map(current.games.map((game) => [game.row.id, game]));
-  const rows = [];
-  for (const { row } of current.games) if (isGameEnabled() && await canReadGameChatProjection(row, context)) rows.push(row);
-  const profiles = await prisma.gameProfile.findMany({ where: { memberId: { in: [...new Set(rows.flatMap(row => row.maxPlayers === 10 ? row.players.filter(player => !player.leftAt).filter(hasGameIdentity).map(player => player.memberId) : gameChatPlayerIds(row)))] } },
-    select: { memberId: true, firstNameEncrypted: true } });
-  const plain = await openGameTexts([
-    ...rows.map((row) => ({ ...gameTarget(row, "terms_words"), value: row.termsWordsEncrypted })),
-    ...profiles.map((profile) => ({ field: "first_name", table: "game_profile" as const, rowId: profile.memberId, memberId: profile.memberId, value: profile.firstNameEncrypted })),
+  const rows = await filterReadableGameChatRows(current.games, current.mutated, candidateById, context);
+  return { rows, loadedById: new Map(current.games.map(game => [game.row.id, game])), clock: current.clock };
+}
+
+async function loadGameChatProjectionResources(input: {
+  prisma: ReturnType<typeof getPrisma>;
+  rows: readonly GameRow[];
+  playerMemberIds: readonly string[];
+  actorMemberId?: string;
+  multiplayer: boolean;
+  includeRoomProfiles: boolean;
+}) {
+  const { prisma, rows, playerMemberIds, actorMemberId, multiplayer, includeRoomProfiles } = input;
+  const rowPlayerIds = [...new Set(rows.flatMap(row => row.maxPlayers === 10 ? row.players.filter(player => !player.leftAt).filter(hasGameIdentity).map(player => player.memberId) : gameChatPlayerIds(row)))];
+  const visiblePlayers = includeRoomProfiles
+    ? (multiplayer && rows.length > 0 ? [...new Set(rows.flatMap(row => row.players.filter(player => row.maxPlayers !== 10 || !player.leftAt).filter(hasGameIdentity).map(player => player.memberId)))] : [...playerMemberIds])
+    : [];
+  const nameMemberIds = [...new Set([...rowPlayerIds, ...visiblePlayers])];
+  const queryMemberIds = [...new Set([...nameMemberIds, ...(actorMemberId ? [actorMemberId] : [])])];
+  const settledIds = rows.filter(row => row.status === "settled").map(row => row.id);
+  const [profileRows, pendingViews, tickets] = await Promise.all([
+    queryMemberIds.length > 0
+      ? prisma.gameProfile.findMany({ where: { memberId: { in: queryMemberIds } },
+        select: { memberId: true, firstNameEncrypted: true, timeZone: true, chatPhotoIntroducedAt: true, chatPhotoOffer: true } })
+      : [],
+    rows.length > 0 ? readPendingChangeViews(rows) : new Map(),
+    settledIds.length > 0 ? prisma.gameTicket.findMany({ where: { gameId: { in: settledIds } }, take: CHAT_TICKET_LIMIT + 1, orderBy: { id: "asc" } }) : [],
   ]);
-  const nameProfiles = profiles.map((profile, index) => ({ memberId: profile.memberId, firstName: plain[rows.length + index] ?? "" }));
-  const names = gameChatNames(nameProfiles);
-  const [pendingViews, tickets, actorProfile] = await Promise.all([
-    readPendingChangeViews(rows),
-    prisma.gameTicket.findMany({ where: { gameId: { in: rows.filter((row) => row.status === "settled").map((row) => row.id) } }, take: CHAT_TICKET_LIMIT + 1, orderBy: { id: "asc" } }),
-    actorMemberId ? prisma.gameProfile.findUnique({ where: { memberId: actorMemberId }, select: { chatPhotoIntroducedAt: true, chatPhotoOffer: true } }) : null,
-  ]);
-  const clock = current.clock;
   if (tickets.length > CHAT_TICKET_LIMIT) throw new Error("Game ticket projection exceeds its rule bound.");
-  return { ...gameChatPhotoCheckIn(actorProfile, containerMemberId, clock), games: rows.map((row, index) => {
-    const state = loadedById.get(row.id)!.state;
-    const players = row.players.filter(player => row.maxPlayers !== 10 || !player.leftAt).filter(hasGameIdentity);
-    const gameNames = row.maxPlayers === 10 ? gameChatNames(nameProfiles.filter(profile => players.some(player => player.memberId === profile.memberId))) : names;
-    const words = parseTermWords(plain[index] ?? "");
-    const result = row.result === null ? null : parseStoredResult(row.result);
-    const ticketGroups = new Map<string, { owedByMemberId: string; owedToMemberId: string; owedBySeats?: number[]; owedToSeats?: number[]; what: string; status: "open" | "redeemed"; count: number }>();
-    for (const ticket of tickets.filter((ticket) => ticket.gameId === row.id)) {
-      const view = ticketView(toTicketRow(ticket, row.players), words, "");
-      const key = JSON.stringify([view.owedByMemberId, view.owedToMemberId, view.what, view.status]);
-      const existing = ticketGroups.get(key);
-      if (existing) existing.count += 1;
-      else ticketGroups.set(key, { ...(row.maxPlayers === 10 ? { owedBySeats: ticket.owedBySeats, owedToSeats: ticket.owedToSeats } : {}), owedByMemberId: view.owedByMemberId, owedToMemberId: view.owedToMemberId, what: view.what, status: view.status, count: 1 });
-    }
-    const pendingChange = pendingGameChangeView(state, pendingViews.get(row.id) ?? null, gameNow(clock, row));
-    const { checkInKind, ...terms } = termsView(state, words, row.maxPlayers === 10);
-    // Chat exposes unjoined invitees only as a count, never their task overrides.
-    if (row.maxPlayers === 10) terms.tasks = terms.tasks.filter(task => row.players.some(player => player.seat === task.seat && !player.leftAt));
-    return projectChatTaskSeats({ ...(row.maxPlayers === 10 ? { maxPlayers: 10 as const, pendingInviteeCount: row.invitees.filter(invitee => !row.players.some(player => player.seat === invitee.seat)).length } : {}), id: row.id, status: state.game.status, terms: { ...terms, ...(checkInKind === "any" ? {} : { checkInKind }) },
-      // A finished game carries its days only while its players can still correct them, as they stood when it ended.
-      ...(row.status !== "settled" ? { progress: gameChatProgress(state, gameNow(clock, row)) }
-        : result && isSettledGameCorrectable(state, clock) && storedResultStands(state, result)
-          ? { progress: gameChatProgress(state, gameNow(clock, row), settledGameEnd(state, clock, gameNow(clock, row))) } : {}),
-      result: result ? { scores: result.scores.flatMap(score => {
-        if (row.maxPlayers !== 10 || players.some(player => player.memberId === score.memberId)) return [score];
-        return score.memberId === "" && score.eligible !== false ? [{ ...score, memberId: `departed-seat-${score.seat}` }] : [];
-      }), tickets: [...ticketGroups.values()] } : null,
-      startsOn: gameDayOne(calendarPlayers(state)) ?? fromDbDate(row.startsOn), lengthDays: row.lengthDays,
-      players: players.map((player) => ({ memberId: player.memberId, seat: player.seat, firstName: gameNames.get(player.memberId) ?? "", dayOne: fromDbDate(player.dayOne), timeZone: player.timeZone })),
-      pendingChange, changeControls: row.maxPlayers === 10 && row.status === "invited"
-        ? { canStartNow: false, canEdit: actorMemberId === row.createdBy && areGroupTermsOpen(state, gameNow(clock, row)), canEditSchedule: false, canEditStartDate: false, editableFromDay: null }
-        : gameChangeControls(state, gameNow(clock, row), pendingChange, actorMemberId),
-    });
-  }) };
+  const nameMemberIdSet = new Set(nameMemberIds);
+  const nameProfileRows = profileRows.filter(profile => nameMemberIdSet.has(profile.memberId));
+  const sealInputs = [
+    ...rows.map(row => ({ ...gameTarget(row, "terms_words"), value: row.termsWordsEncrypted })),
+    ...nameProfileRows.map(profile => ({ field: "first_name", table: "game_profile" as const, rowId: profile.memberId, memberId: profile.memberId, value: profile.firstNameEncrypted })),
+  ];
+  const plain = sealInputs.length > 0 ? await openGameTexts(sealInputs) : [];
+  const decryptedByMemberId = new Map(nameProfileRows.map((profile, index) => [
+    profile.memberId,
+    { firstName: plain[rows.length + index] ?? null, timeZone: profile.timeZone ?? null },
+  ]));
+  const nameProfiles = nameProfileRows.map((profile, index) => ({ memberId: profile.memberId, firstName: plain[rows.length + index] ?? "" }));
+  return {
+    plain,
+    nameProfiles,
+    names: gameChatNames(nameProfiles.filter(profile => rowPlayerIds.includes(profile.memberId))),
+    pendingViews,
+    tickets,
+    actorProfile: actorMemberId ? profileRows.find(profile => profile.memberId === actorMemberId) ?? null : null,
+    resolvedProfiles: includeRoomProfiles ? buildResolvedChatProfiles(visiblePlayers, decryptedByMemberId) : undefined,
+  };
+}
+
+type ReadableGameChatRow = Pick<GameRow, "id" | "status" | "maxPlayers" | "chatContainerMemberId" | "audienceKey" | "createdBy" | "previousGameId"> & {
+  players: readonly { memberId: string | null; seat: number; leftAt: Date | null }[];
+  invitees: readonly { memberId: string | null }[];
+};
+
+export async function filterReadableGameChatRows<Row extends ReadableGameChatRow>(
+  loadedGames: readonly { row: Row }[],
+  mutated: boolean,
+  candidateById: ReadonlyMap<string, Row>,
+  context: Parameters<typeof canReadGameChatProjection>[1],
+): Promise<Row[]> {
+  if (!isGameEnabled()) return [];
+  if (!mutated && loadedGames.every(({ row }) => gameProjectionAuthUnchanged(candidateById.get(row.id), row))) {
+    return loadedGames.map(({ row }) => row);
+  }
+  const recheckContext = { ...context, audienceCheckCache: createGameChatAudienceCheckCache() };
+  const rows: Row[] = [];
+  for (const { row } of loadedGames) if (isGameEnabled() && await canReadGameChatProjection(row, recheckContext)) rows.push(row);
+  return rows;
+}
+
+function gameProjectionAuthUnchanged(before: ReadableGameChatRow | undefined, after: ReadableGameChatRow): boolean {
+  if (!before) return false;
+  if (before.status !== after.status || before.maxPlayers !== after.maxPlayers
+    || before.chatContainerMemberId !== after.chatContainerMemberId || before.audienceKey !== after.audienceKey
+    || before.createdBy !== after.createdBy || before.previousGameId !== after.previousGameId) return false;
+  const playerKey = (row: ReadableGameChatRow) => row.players.map(p => `${p.seat}:${p.memberId ?? ""}:${p.leftAt ? 1 : 0}`).sort().join("\0");
+  const inviteeKey = (row: ReadableGameChatRow) => row.invitees.map(i => i.memberId ?? "").sort().join("\0");
+  return playerKey(before) === playerKey(after) && inviteeKey(before) === inviteeKey(after);
+}
+
+function buildResolvedChatProfiles(
+  memberIds: readonly string[],
+  decryptedByMemberId: ReadonlyMap<string, { firstName: string | null; timeZone: string | null }>,
+): Array<{ memberId: string; firstName: string | null; timeZone: string | null }> {
+  const present = memberIds.flatMap(memberId => {
+    const profile = decryptedByMemberId.get(memberId);
+    return profile ? [{ memberId, firstName: profile.firstName }] : [];
+  });
+  const labels = gameChatNames(present);
+  return memberIds.map(memberId => {
+    const profile = decryptedByMemberId.get(memberId);
+    return { memberId, firstName: profile?.firstName ? labels.get(memberId) ?? null : null, timeZone: profile?.timeZone ?? null };
+  });
+}
+
+function buildGameChatProjectionRow(input: {
+  row: GameRow;
+  state: RuleState;
+  wordsText: string;
+  nameProfiles: readonly { memberId: string; firstName: string }[];
+  names: ReadonlyMap<string, string>;
+  pendingView: Awaited<ReturnType<typeof readPendingChangeViews>> extends Map<string, infer V> ? V | null : never;
+  tickets: readonly GameTicket[];
+  clock: Date;
+  actorMemberId?: string;
+}) {
+  const { row, state, wordsText, nameProfiles, names, pendingView, tickets, clock, actorMemberId } = input;
+  const players = row.players.filter(player => row.maxPlayers !== 10 || !player.leftAt).filter(hasGameIdentity);
+  const gameNames = row.maxPlayers === 10 ? gameChatNames(nameProfiles.filter(profile => players.some(player => player.memberId === profile.memberId))) : names;
+  const words = parseTermWords(wordsText);
+  const result = row.result === null ? null : parseStoredResult(row.result);
+  const ticketGroups = new Map<string, { owedByMemberId: string; owedToMemberId: string; owedBySeats?: number[]; owedToSeats?: number[]; what: string; status: "open" | "redeemed"; count: number }>();
+  for (const ticket of tickets.filter((ticket) => ticket.gameId === row.id)) {
+    const view = ticketView(toTicketRow(ticket, row.players), words, "");
+    const key = JSON.stringify([view.owedByMemberId, view.owedToMemberId, view.what, view.status]);
+    const existing = ticketGroups.get(key);
+    if (existing) existing.count += 1;
+    else ticketGroups.set(key, { ...(row.maxPlayers === 10 ? { owedBySeats: ticket.owedBySeats, owedToSeats: ticket.owedToSeats } : {}), owedByMemberId: view.owedByMemberId, owedToMemberId: view.owedToMemberId, what: view.what, status: view.status, count: 1 });
+  }
+  const pendingChange = pendingGameChangeView(state, pendingView, gameNow(clock, row));
+  const { checkInKind, ...terms } = termsView(state, words, row.maxPlayers === 10);
+  // Chat exposes unjoined invitees only as a count, never their task overrides.
+  if (row.maxPlayers === 10) terms.tasks = terms.tasks.filter(task => row.players.some(player => player.seat === task.seat && !player.leftAt));
+  return projectChatTaskSeats({ ...(row.maxPlayers === 10 ? { maxPlayers: 10 as const, pendingInviteeCount: row.invitees.filter(invitee => !row.players.some(player => player.seat === invitee.seat)).length } : {}), id: row.id, status: state.game.status, terms: { ...terms, ...(checkInKind === "any" ? {} : { checkInKind }) },
+    // A finished game carries its days only while its players can still correct them, as they stood when it ended.
+    ...(row.status !== "settled" ? { progress: gameChatProgress(state, gameNow(clock, row)) }
+      : result && isSettledGameCorrectable(state, clock) && storedResultStands(state, result)
+        ? { progress: gameChatProgress(state, gameNow(clock, row), settledGameEnd(state, clock, gameNow(clock, row))) } : {}),
+    result: result ? { scores: result.scores.flatMap(score => {
+      if (row.maxPlayers !== 10 || players.some(player => player.memberId === score.memberId)) return [score];
+      return score.memberId === "" && score.eligible !== false ? [{ ...score, memberId: `departed-seat-${score.seat}` }] : [];
+    }), tickets: [...ticketGroups.values()] } : null,
+    startsOn: gameDayOne(calendarPlayers(state)) ?? fromDbDate(row.startsOn), lengthDays: row.lengthDays,
+    players: players.map((player) => ({ memberId: player.memberId, seat: player.seat, firstName: gameNames.get(player.memberId) ?? "", dayOne: fromDbDate(player.dayOne), timeZone: player.timeZone })),
+    pendingChange, changeControls: row.maxPlayers === 10 && row.status === "invited"
+      ? { canStartNow: false, canEdit: actorMemberId === row.createdBy && areGroupTermsOpen(state, gameNow(clock, row)), canEditSchedule: false, canEditStartDate: false, editableFromDay: null }
+      : gameChangeControls(state, gameNow(clock, row), pendingChange, actorMemberId),
+  });
 }
 
 function gameChatPhotoCheckIn(profile: Pick<GameProfile, "chatPhotoIntroducedAt" | "chatPhotoOffer"> | null, containerMemberId: string, clock: Date) {
@@ -3377,7 +3519,7 @@ function toDbDate(date: string): Date {
  * Foreground reads settle due games. Background projections only expire changes,
  * leaving overnight settlement to the morning sweep.
  */
-async function loadCurrent(gameIds: readonly string[], multiplayer = true, actor?: string, answeredRoom?: string): Promise<{ games: LoadedGame[]; clock: Date }> {
+async function loadCurrent(gameIds: readonly string[], multiplayer = true, actor?: string, answeredRoom?: string): Promise<{ games: LoadedGame[]; clock: Date; mutated: boolean }> {
   const prisma = getPrisma();
   const [loaded, clock] = await Promise.all([loadGames(prisma, gameIds, multiplayer), databaseNow(prisma)]);
   const due = actor ? loaded.filter((game) => isGameDue(game.state, gameNow(clock, game.row))) : [];
@@ -3385,7 +3527,7 @@ async function loadCurrent(gameIds: readonly string[], multiplayer = true, actor
     const pending = parsePendingGameChange(game.row.pendingChange);
     return pending && isGameChangeExpired(game.state, pending, gameNow(clock, game.row));
   });
-  if (due.length === 0 && expired.length === 0) return { clock, games: loaded };
+  if (due.length === 0 && expired.length === 0) return { clock, games: loaded, mutated: false };
   for (const game of expired) await runLocked(game.row.id, { actor: SYSTEM_ACTOR }, async ({ tx, loaded: current, now, clock }) => {
     const pending = parsePendingGameChange(current.row.pendingChange);
     if (!pending) return [];
@@ -3404,7 +3546,7 @@ async function loadCurrent(gameIds: readonly string[], multiplayer = true, actor
     return [{ commandKey: `game-change-resolved:${game.row.id}:${pending.id}`, type: "change_expired", payload: { proposalId: pending.id, reason } }];
   });
   for (const game of due) await settleGame(game.row.id);
-  return { clock, games: await loadGames(prisma, gameIds, multiplayer) };
+  return { clock, games: await loadGames(prisma, gameIds, multiplayer), mutated: true };
 }
 
 export async function readGame(gameId: string, memberId: string, multiplayer = false): Promise<GameView | null> {
