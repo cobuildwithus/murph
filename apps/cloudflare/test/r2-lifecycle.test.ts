@@ -68,7 +68,8 @@ describe("R2 transient lifecycle rules", () => {
       ]),
     );
 
-    expect(config.rules).toHaveLength(4);
+    expect(config.rules).toHaveLength(5);
+    expect(maxAgeByPrefix.get("hosted-clinical/batches/")).toBe(8 * 86400);
     expect(maxAgeByPrefix.get("hosted-email/messages/")).toBe(86_400);
     expect(maxAgeByPrefix.get("hosted-private-media/images/")).toBe(86_400);
     expect(maxAgeByPrefix.get("hosted-environment-voice/audio/")).toBe(86_400);

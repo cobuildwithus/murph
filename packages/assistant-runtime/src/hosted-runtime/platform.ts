@@ -621,6 +621,10 @@ export interface HostedRuntimeDeviceSyncPort {
 }
 
 export interface HostedRuntimeClinicalRecordsPort {
+  readAppleBatch?(request: import("@murphai/hosted-execution/clinical-records").AppleClinicalRead,
+    options?: { signal?: AbortSignal | null }): Promise<import("@murphai/hosted-execution/clinical-records").AppleClinicalReadResponse>;
+  ackAppleBatch?(request: import("@murphai/hosted-execution/clinical-records").AppleClinicalAck,
+    options?: { signal?: AbortSignal | null }): Promise<void>;
   readNotification?(request: HostedClinicalRecordsReadRunRequest & { savedReplyResult?: { turnId: string; status: "missing" | "drained" } }, options?: { signal?: AbortSignal | null }): Promise<ClinicalNotificationDecision>;
   createConnectLink?(
     options?: HostedClinicalRecordsConnectLinkRequest & {

@@ -8,7 +8,7 @@ The package boundary is intentionally small:
 
 - source-system and FHIR resource constants
 - clinical raw FHIR retrieval manifest and bounded attachment-batch contracts
-- deterministic FHIR external-reference helpers namespaced by FHIR base and patient hashes
+- deterministic FHIR external references scoped to a SMART endpoint or a HealthKit source bundle and patient
 - clinical `upsert | retract | review` import-plan decision contracts
 - bounded document-extraction proposal schemas for labs, measurements and history
 
@@ -84,6 +84,15 @@ These notes preserve source statements and do not establish clinical diagnoses.
 
 ## Raw retrieval contract
 
+`@murphai/clinical-records/apple-health` decodes bounded companion v1 batches.
+Each R4 sample carries its original UTF-8 JSON. DSTU2 and unknown releases
+carry only a typed marker. A HealthKit anchor has no whole-chart completion
+semantics. The vault importer groups R4 evidence by family and uses the source
+bundle hash in the Apple connection ID to deduplicate across deliveries with
+or without a FHIR source URL. Only a comparable FHIR `meta.lastUpdated` can
+order Apple revisions. Other R4 revisions remain raw evidence. Direct SMART
+and Apple provenance have independent write authority.
+
 Retrieval producers must use `hashClinicalFhirBaseUrl` and
 `hashClinicalFhirPatientId` for the manifest namespace and
 `hashClinicalFhirPageUrl` for captured pagination URLs. Relative patient
@@ -136,7 +145,7 @@ may exceed the base 64-character id length. Every decision carries its raw
 evidence, while retrieval metadata stays on the plan. A comparable
 `meta.lastUpdated` is the exact resource-local `externalRef.version`.
 `meta.lastUpdated` is optional in FHIR R4 and some servers omit it on every
-resource; when it is absent, the batch manifest `fetchedAt` is the revision, so
+resource. For a direct SMART retrieval, the batch manifest `fetchedAt` then supplies the revision, so
 a later retrieval supersedes an earlier one, the same retrieval replays
 idempotently, and an earlier retrieval replayed later stays stale. The
 aggregate allergy identity always uses manifest `fetchedAt`. The same rule

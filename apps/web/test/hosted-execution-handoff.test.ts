@@ -467,6 +467,10 @@ describe("deleteHostedRunnerUserDataBestEffort", () => {
       userId: "user-123",
     });
     vi.mocked(readHostedExecutionControlClientIfConfigured).mockReturnValue({
+    beginClinicalBatch: vi.fn(),
+    stageClinicalBatch: vi.fn(),
+    readClinicalBatch: vi.fn(),
+    deleteClinicalBatch: vi.fn(),
     readClinicalNoticeReaders: vi.fn(),
     createBrowserVaultExportSession: vi.fn(),
       putRecapMedia: vi.fn(),
@@ -514,6 +518,10 @@ describe("deleteHostedRunnerUserDataBestEffort", () => {
 
   it("keeps a legacy Worker response pending without deleteAll completion evidence", async () => {
     vi.mocked(readHostedExecutionControlClientIfConfigured).mockReturnValue({
+      beginClinicalBatch: vi.fn(),
+      stageClinicalBatch: vi.fn(),
+      readClinicalBatch: vi.fn(),
+      deleteClinicalBatch: vi.fn(),
       readClinicalNoticeReaders: vi.fn(),
       createBrowserVaultExportSession: vi.fn(),
       putRecapMedia: vi.fn(),
@@ -573,6 +581,10 @@ describe("deleteHostedRunnerUserDataBestEffort", () => {
         { name: errorName },
       ));
       vi.mocked(readHostedExecutionControlClientIfConfigured).mockReturnValue({
+        beginClinicalBatch: vi.fn(),
+        stageClinicalBatch: vi.fn(),
+        readClinicalBatch: vi.fn(),
+        deleteClinicalBatch: vi.fn(),
         readClinicalNoticeReaders: vi.fn(),
         createBrowserVaultExportSession: vi.fn(),
       putRecapMedia: vi.fn(),

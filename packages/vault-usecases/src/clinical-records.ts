@@ -1,4 +1,5 @@
 import { CLINICAL_RECEIPT_PROTOCOL, clinicalRetrievalProtocols, type ClinicalRetrievalProtocol } from "@murphai/clinical-records/retrieval-limits";
+import { parseAppleHealthClinicalBatch } from "@murphai/clinical-records/apple-health";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rm } from "node:fs/promises";
@@ -109,7 +110,7 @@ export interface ClinicalFhirPendingDocument {
   errorCode?: string;
 }
 
-export interface ClinicalFhirSnapshotImportInput {
+interface ClinicalSnapshotInput {
   generation?: number;
   batch?: {
     runId: string; index: number;
@@ -137,10 +138,15 @@ export interface ClinicalFhirSnapshotImportInput {
   requestedScopes: string[];
   retrievalJobId: string;
   retrievalProtocol: ClinicalRetrievalProtocol;
-  retrievalSlices: ClinicalFhirRetrievalSlice[];
+  retrievalSlices: Extract<ClinicalRawManifest, { schemaVersion: "murph.clinical-raw-manifest.v3" }>["retrievalSlices"];
   signal?: AbortSignal | null;
-  sourceSystem: ClinicalSourceSystem;
+  sourceSystem: ClinicalRawManifest["sourceSystem"];
   vaultRoot: string;
+}
+
+export interface ClinicalFhirSnapshotImportInput extends ClinicalSnapshotInput {
+  sourceSystem: ClinicalSourceSystem;
+  retrievalSlices: ClinicalFhirRetrievalSlice[];
 }
 
 export interface ClinicalFhirRetrievalCheckpointIdentity {
@@ -462,8 +468,58 @@ export async function clearClinicalFhirRetrievalCheckpoint(input: {
   await rm(resolveClinicalFhirRetrievalCheckpointPath(input), { force: true });
 }
 
-export async function importClinicalFhirSnapshot(
-  input: ClinicalFhirSnapshotImportInput,
+/** Consume one encrypted staging item under the caller's member write fence. */
+export async function importAppleHealthClinicalBatch(input: {
+  body: Uint8Array;
+  expectedBatchId?: string;
+  /** Frozen by the server on first durable admission. */
+  acceptedAt: string;
+  /** Compare the staged member and this enrollment with current hosted authority. */
+  assertCurrent: (enrollmentId: string) => Promise<void>;
+  vaultRoot: string;
+  signal?: AbortSignal;
+}) {
+  input.signal?.throwIfAborted();
+  const { batchId, chart, clinicalType, enrollmentId, resources, skipped } = parseAppleHealthClinicalBatch(input.body);
+  if (input.expectedBatchId !== undefined && batchId !== input.expectedBatchId) throw new Error("Clinical batch identity mismatch.");
+  const assertCurrent = () => input.assertCurrent(enrollmentId);
+  await assertCurrent();
+  if (!chart || !resources.length) return { r4: 0, skipped, snapshot: null };
+
+  const byFamily = new Map<typeof resources[number]["resourceType"], string[]>();
+  for (const { resourceType, content } of resources) {
+    const family = byFamily.get(resourceType) ?? [];
+    family.push(content);
+    byFamily.set(resourceType, family);
+  }
+  const retrievalSlices = Array.from(byFamily.keys(), (resourceType) => ({
+    queryScopeId: clinicalType,
+    sliceId: resourceType,
+    resourceType,
+    coverage: "healthkit-anchor" as const,
+    queryFingerprint: createHash("sha256").update(JSON.stringify([clinicalType, resourceType])).digest("hex"),
+  }));
+  const snapshot = await importClinicalSnapshot({
+    vaultRoot: input.vaultRoot, assertCurrent, signal: input.signal,
+    connectionId: `apple-health-${chart.sourceBundleHash}`,
+    retrievalJobId: batchId, fetchedAt: input.acceptedAt, sourceSystem: "apple-health-fhir",
+    fhirBaseUrlHash: chart.fhirBaseUrlHash, patientIdHash: chart.patientIdHash,
+    requestedScopes: [], grantedScopes: [], completedRetrievalSlices: [], retrievalSlices,
+    retrievalProtocol: CLINICAL_RECEIPT_PROTOCOL,
+    pages: Array.from(byFamily, ([resourceType, entries]) => ({
+      queryScopeId: clinicalType, sliceId: resourceType, resourceType,
+      content: `[${entries.join(",")}]`,
+    })),
+  });
+  return { r4: resources.length, skipped, snapshot };
+}
+
+export function importClinicalFhirSnapshot(input: ClinicalFhirSnapshotImportInput): Promise<ClinicalFhirSnapshotImportResult> {
+  return importClinicalSnapshot(input);
+}
+
+async function importClinicalSnapshot(
+  input: ClinicalSnapshotInput,
 ): Promise<ClinicalFhirSnapshotImportResult> {
   await yieldClinicalFhirImportControl(input.signal ?? null);
   let prepared: ReturnType<typeof prepareClinicalFhirSnapshot>;
@@ -599,7 +655,7 @@ export async function importClinicalFhirSnapshot(
   };
 }
 
-async function replayClinicalSnapshot(input: ClinicalFhirSnapshotImportInput, decisions: EventImportDecision[], receipt: ClinicalChangeReceipt) {
+async function replayClinicalSnapshot(input: ClinicalSnapshotInput, decisions: EventImportDecision[], receipt: ClinicalChangeReceipt) {
   // Legacy counts include the saved child facets covered by a parent withdrawal.
   // Ask Core to expand those withdrawals without republishing the completed import.
   const withdrawals = decisions.filter((decision) => decision.action === "retract" && decision.retractFacetPrefixes);
@@ -708,7 +764,7 @@ async function yieldClinicalFhirImportControl(signal: AbortSignal | null): Promi
   signal.throwIfAborted();
 }
 
-function prepareClinicalFhirSnapshot(input: ClinicalFhirSnapshotImportInput): {
+function prepareClinicalFhirSnapshot(input: ClinicalSnapshotInput): {
   manifest: ClinicalRawManifest;
   manifestPath: string;
   pages: Array<ClinicalFhirSnapshotPage & {
@@ -803,7 +859,7 @@ function prepareClinicalFhirSnapshot(input: ClinicalFhirSnapshotImportInput): {
 }
 
 async function prepareClinicalDocumentRawContents(
-  input: ClinicalFhirSnapshotImportInput,
+  input: ClinicalSnapshotInput,
   manifestPath: string,
 ) {
   const files = new Map((input.attachments ?? []).map((attachment) => [attachment.relativePath, attachment]));
@@ -832,7 +888,7 @@ async function prepareClinicalDocumentRawContents(
   return [...prepared.values()];
 }
 
-async function readPreviousClinicalBatch(input: ClinicalFhirSnapshotImportInput) {
+async function readPreviousClinicalBatch(input: ClinicalSnapshotInput) {
   if (!input.batch?.previous) return undefined;
   const previous = input.batch.previous;
   const expectedPath = `raw/clinical/fhir/${input.connectionId}/${input.batch.runId}-batch-${input.batch.index - 1}/manifest.json`;
@@ -848,7 +904,7 @@ async function readPreviousClinicalBatch(input: ClinicalFhirSnapshotImportInput)
   return { manifestPath: previous.manifestPath, manifestContent, page: { relativePath, content } };
 }
 
-async function prepareClinicalDocumentExtraction(input: ClinicalFhirSnapshotImportInput): Promise<ClinicalFhirSnapshotAttachment[]> {
+async function prepareClinicalDocumentExtraction(input: ClinicalSnapshotInput): Promise<ClinicalFhirSnapshotAttachment[]> {
   const files: ClinicalFhirSnapshotAttachment[] = [];
   for (const attachment of input.attachments ?? []) {
     input.signal?.throwIfAborted();

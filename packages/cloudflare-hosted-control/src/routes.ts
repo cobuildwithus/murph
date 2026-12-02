@@ -40,6 +40,10 @@ export const CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS = {
     suffix: "game-media/stat",
   },
   mealThumbnailDelivery: { method: "POST", suffix: "meal-photos/thumbnails" },
+  clinicalBatchBegin: { method: "POST", suffix: "clinical-batches/begin" },
+  clinicalBatchStage: { method: "POST", suffix: "clinical-batches/stage" },
+  clinicalBatchRead: { method: "GET", suffix: "clinical-batches/read" },
+  clinicalBatchDelete: { method: "DELETE", suffix: "clinical-batches/delete" },
   mealPhotoStage: {
     method: "POST",
     suffix: "meal-photos/stage",
@@ -110,6 +114,12 @@ export function buildCloudflareHostedControlUserDataDeletionPath(userId: string)
 
 export function buildCloudflareHostedControlBrowserVaultSessionPath(userId: string): string {
   return buildCloudflareHostedControlUserRoutePath("browserVaultSession", userId);
+}
+
+export function buildCloudflareClinicalBatchPath(
+  operation: "clinicalBatchBegin" | "clinicalBatchStage" | "clinicalBatchRead" | "clinicalBatchDelete", userId: string,
+): string {
+  return buildCloudflareHostedControlUserRoutePath(operation, userId);
 }
 
 export function buildCloudflareHostedControlMealPhotoStagePath(userId: string): string {

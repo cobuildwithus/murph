@@ -1831,6 +1831,7 @@ function readHostedSystemMailboxRouteAction(
     || item.route.action === "dispatch-assistant-notification"
     || item.route.action === "run-assistant-ask"
     || item.route.action === "continue-assistant-ask"
+    || item.route.action === "import-apple-clinical-batch"
     || item.route.action === "run-clinical-records-sync"
     || item.route.action === "consume-clinical-change"
     || item.route.action === "apply-clinical-enrichment"
@@ -1909,6 +1910,52 @@ async function recordClinicalCheckpoint(
   }
 }
 
+async function recordClinicalOrAppleCheckpoint(
+  record: Extract<HostedSystemMailboxPostCheckpointRecord, { kind: "clinical-records.apple-ack" | "clinical-records.outcome-recorded" }>,
+  runtime: HostedSystemMailboxRuntime,
+  signal?: AbortSignal | null,
+): Promise<HostedSystemMailboxPostCheckpointRecordResult> {
+  if (record.kind === "clinical-records.outcome-recorded") {
+    return recordClinicalCheckpoint(record, runtime, signal);
+  }
+  const port = runtime.platform.clinicalRecordsPort;
+  if (!port?.ackAppleBatch) throw new Error("Clinical batch acknowledgement unavailable.");
+  await port.ackAppleBatch(record.request, { signal });
+  return { recorded: 1, newerRevisionPending: false, nextWakeAt: null, stillDirty: false };
+}
+
+function recordVaultShareProjectionCheckpoint(input: {
+  vaultRoot: string | null;
+  vaultShareProjectionResult?: HostedVaultShareProjectionOfferResult;
+}): HostedSystemMailboxPostCheckpointRecordResult {
+  if (!input.vaultRoot) {
+    throw new Error("Hosted vault-share projection checkpoint requires a vault root.");
+  }
+  const result = input.vaultShareProjectionResult;
+  if (!result) {
+    throw new Error("Hosted vault-share projection checkpoint requires an owned projection result.");
+  }
+  if (result.outcome === "deferred") {
+    throw Object.assign(new Error("Hosted vault-share projection checkpoint has deferred approved work."), {
+      code: HOSTED_VAULT_SHARE_PROJECTION_DEFERRED_ERROR_CODE,
+    });
+  }
+  if (result.outcome === "continued") {
+    throw Object.assign(new Error("Hosted vault-share projection checkpoint has more bounded work."), {
+      code: HOSTED_VAULT_SHARE_PROJECTION_CONTINUE_ERROR_CODE,
+    });
+  }
+  if (result.outcome === "error" || result.outcome === "no-port" || result.outcome === "preempted") {
+    throw new Error("Hosted vault-share projection checkpoint did not complete.");
+  }
+  return {
+    newerRevisionPending: false,
+    nextWakeAt: null,
+    recorded: result.outcome === "delivered" ? 1 : 0,
+    stillDirty: false,
+  };
+}
+
 async function recordHostedSystemMailboxPostCheckpointRecordLegacy(input: {
   operatorHomeRoot: string | null;
   record: Exclude<HostedSystemMailboxPostCheckpointRecord, { kind: "game.recap-lore-checkpointed" }>;
@@ -1918,50 +1965,11 @@ async function recordHostedSystemMailboxPostCheckpointRecordLegacy(input: {
   vaultRoot: string | null;
 }): Promise<HostedSystemMailboxPostCheckpointRecordResult> {
   switch (input.record.kind) {
-    case "vault-share.projection": {
-      if (!input.vaultRoot) {
-        throw new Error(
-          "Hosted vault-share projection checkpoint requires a vault root.",
-        );
-      }
-      const result = input.vaultShareProjectionResult;
-      if (!result) {
-        throw new Error(
-          "Hosted vault-share projection checkpoint requires an owned projection result.",
-        );
-      }
-      if (result.outcome === "deferred") {
-        throw Object.assign(new Error(
-          "Hosted vault-share projection checkpoint has deferred approved work.",
-        ), {
-          code: HOSTED_VAULT_SHARE_PROJECTION_DEFERRED_ERROR_CODE,
-        });
-      }
-      if (result.outcome === "continued") {
-        throw Object.assign(new Error(
-          "Hosted vault-share projection checkpoint has more bounded work.",
-        ), {
-          code: HOSTED_VAULT_SHARE_PROJECTION_CONTINUE_ERROR_CODE,
-        });
-      }
-      if (
-        result.outcome === "error"
-        || result.outcome === "no-port"
-        || result.outcome === "preempted"
-      ) {
-        throw new Error(
-          "Hosted vault-share projection checkpoint did not complete.",
-        );
-      }
-      return {
-        newerRevisionPending: false,
-        nextWakeAt: null,
-        recorded: result.outcome === "delivered" ? 1 : 0,
-        stillDirty: false,
-      };
-    }
+    case "vault-share.projection":
+      return recordVaultShareProjectionCheckpoint(input);
+    case "clinical-records.apple-ack":
     case "clinical-records.outcome-recorded":
-      return recordClinicalCheckpoint(input.record, input.runtime, input.signal);
+      return recordClinicalOrAppleCheckpoint(input.record, input.runtime, input.signal);
     case "member-action.outcome-recorded": {
       const port = input.runtime.platform.mailboxPort;
       if (!port?.recordMemberActionOutcome) {

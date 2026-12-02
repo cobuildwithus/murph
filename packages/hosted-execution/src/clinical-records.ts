@@ -1,4 +1,5 @@
 import { CLINICAL_RECEIPT_PROTOCOL, clinicalRetrievalProtocols } from "@murphai/clinical-records/retrieval-limits";
+export * from "./apple-clinical.ts";
 export { clinicalRecordRecipients } from "./clinical-record-recipients.ts";
 import {
   CLINICAL_FHIR_RESOURCE_TYPES,

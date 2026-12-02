@@ -16,6 +16,11 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./apple-health": {
+      "types": "./dist/apple-health.d.ts",
+      "import": "./dist/apple-health.js",
+      "default": "./dist/apple-health.js"
+    },
     "./retrieval-limits": {
       "types": "./dist/retrieval-limits.d.ts",
       "import": "./dist/retrieval-limits.js",

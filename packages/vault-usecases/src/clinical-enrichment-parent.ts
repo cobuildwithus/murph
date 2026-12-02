@@ -48,9 +48,10 @@ export async function readClinicalEnrichmentParentEligibility(input: {
   // Same revision rule as the importer: an absent `meta.lastUpdated` binds the
   // parent to the retrieval batch, so derived facets match the imported parent.
   const revision = resolveClinicalFhirSourceRevision({
+    sourceSystem: manifest.sourceSystem,
     lastUpdated: isRecord(parent.meta) ? parent.meta.lastUpdated : undefined, fetchedAt: manifest.fetchedAt });
   if (revision === undefined) throw invalidParent();
-  const parentExternalRef = externalRefForFhir({ fhirBaseUrlHash: manifest.fhirBaseUrlHash,
+  const parentExternalRef = externalRefForFhir({ connectionId: manifest.connectionId, fhirBaseUrlHash: manifest.fhirBaseUrlHash,
     patientIdHash: manifest.patientIdHash, sourceSystem: manifest.sourceSystem,
     resourceType: attachment.resourceType, resourceId: attachment.resourceId, version: revision });
   const eligibility = clinicalDocumentParentEligibility({ resourceType: attachment.resourceType,

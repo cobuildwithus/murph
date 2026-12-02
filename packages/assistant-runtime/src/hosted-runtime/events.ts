@@ -228,6 +228,30 @@ async function handleHostedMailboxEvent(input: {
   });
 }
 
+async function executeHostedClinicalWake(input: {
+  runtime: Pick<NormalizedHostedAssistantRuntimeConfig, "platform">;
+  shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  signal: AbortSignal | null;
+  vaultRoot: string;
+  wake: Extract<HostedExecutionSystemWake, { kind: "clinical-records.apple-batch" | "clinical-records.sync-requested" }>;
+}): Promise<HostedMailboxOutcome> {
+  if (input.wake.kind === "clinical-records.apple-batch") {
+    const { importAppleClinicalWake } = await import("./events/apple-clinical.ts");
+    return importAppleClinicalWake(input.wake, input.runtime.platform.clinicalRecordsPort, input.vaultRoot, input.signal);
+  }
+  const { runHostedClinicalRecordsSyncWakeLane } = await loadHostedClinicalRecordsMaintenanceModule();
+  const clinicalRecordsMetrics = await runHostedClinicalRecordsSyncWakeLane({
+    clinicalRecordsPort: input.runtime.platform.clinicalRecordsPort ?? null,
+    ...(input.shouldYieldBackgroundMaintenance
+      ? { shouldYieldClinicalRecords: input.shouldYieldBackgroundMaintenance }
+      : {}),
+    signal: input.signal,
+    vaultRoot: input.vaultRoot,
+    wake: input.wake,
+  });
+  return createHostedClinicalRecordsSyncEffect(clinicalRecordsMetrics);
+}
+
 async function executeHostedSystemWake(input: {
   wake: Exclude<HostedExecutionSystemWake, { kind: "clinical-records.enrichment-requested" | "clinical-records.change-recorded" }>;
   executionContext: AssistantExecutionContext;
@@ -333,21 +357,9 @@ async function executeHostedSystemWake(input: {
         vaultRoot: input.vaultRoot,
       });
     }
-    case "clinical-records.sync-requested": {
-      const {
-        runHostedClinicalRecordsSyncWakeLane,
-      } = await loadHostedClinicalRecordsMaintenanceModule();
-      const clinicalRecordsMetrics = await runHostedClinicalRecordsSyncWakeLane({
-        clinicalRecordsPort: input.runtime.platform.clinicalRecordsPort ?? null,
-        ...(input.shouldYieldBackgroundMaintenance
-          ? { shouldYieldClinicalRecords: input.shouldYieldBackgroundMaintenance }
-          : {}),
-        signal: input.signal,
-        vaultRoot: input.vaultRoot,
-        wake: input.wake,
-      });
-      return createHostedClinicalRecordsSyncEffect(clinicalRecordsMetrics);
-    }
+    case "clinical-records.apple-batch":
+    case "clinical-records.sync-requested":
+      return executeHostedClinicalWake({ ...input, wake: input.wake });
     case "device-sync.wake":
       const shouldStopDeviceWork = () => input.signal?.aborted === true
         || input.shouldYieldBackgroundMaintenance?.() === true;

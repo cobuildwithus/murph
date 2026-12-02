@@ -163,6 +163,10 @@ export async function cleanupWithdrawnHostedHealthDataConsent(input: {
       await tx.clinicalRecordConnectIntent.deleteMany({ where: { memberId: input.memberId } });
     });
   });
+  await runWithdrawalCleanup("Apple Health clinical staging", async () => {
+    const { purgeRevokedAppleStages } = await import("../clinical-records/apple-batches");
+    await purgeRevokedAppleStages(input.memberId, input.prisma);
+  });
   await runWithdrawalCleanup("device connections", async () => {
     await disconnectAllHostedDeviceSyncConnectionsForUser({
       request: input.request,

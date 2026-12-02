@@ -9643,6 +9643,29 @@ function createAbortGuardedDeviceSyncPort(
   };
 }
 
+function createAbortGuardedClinicalRecordsPort(
+  platform: HostedRuntimePlatform,
+  guard: <T>(operation: () => Promise<T>) => Promise<T>,
+): NonNullable<HostedRuntimePlatform["clinicalRecordsPort"]> {
+  const port = platform.clinicalRecordsPort!;
+  return {
+    ...(port.readAppleBatch
+      ? { readAppleBatch: (request, options) => guard(() => port.readAppleBatch!(request, options)) }
+      : {}),
+    ...(port.ackAppleBatch
+      ? { ackAppleBatch: (request, options) => guard(() => port.ackAppleBatch!(request, options)) }
+      : {}),
+    readNotification: createAbortGuardedClinicalNotificationReader(platform, guard),
+    ...(port.createConnectLink
+      ? { createConnectLink: (options) => guard(() => port.createConnectLink!(options)) }
+      : {}),
+    fetchDocument: createAbortGuardedClinicalDocumentFetcher(platform, guard),
+    fetchPage: (fetchInput, options) => guard(() => port.fetchPage(fetchInput, options)),
+    readRun: (readInput, options) => guard(() => port.readRun(readInput, options)),
+    recordOutcome: (outcomeInput, options) => guard(() => port.recordOutcome(outcomeInput, options)),
+  };
+}
+
 function createAbortGuardedHostedRuntimePlatform(
   platform: HostedRuntimePlatform,
   assertLive: () => void,
@@ -9684,22 +9707,7 @@ function createAbortGuardedHostedRuntimePlatform(
     } : {}),
     ...(platform.clinicalRecordsPort
       ? {
-          clinicalRecordsPort: {
-            readNotification: createAbortGuardedClinicalNotificationReader(platform, guard),
-            ...(platform.clinicalRecordsPort.createConnectLink
-              ? {
-                  createConnectLink: (options) =>
-                    guard(() => platform.clinicalRecordsPort!.createConnectLink!(options)),
-                }
-              : {}),
-            fetchDocument: createAbortGuardedClinicalDocumentFetcher(platform, guard),
-            fetchPage: (fetchInput, options) =>
-              guard(() => platform.clinicalRecordsPort!.fetchPage(fetchInput, options)),
-            readRun: (readInput, options) =>
-              guard(() => platform.clinicalRecordsPort!.readRun(readInput, options)),
-            recordOutcome: (outcomeInput, options) =>
-              guard(() => platform.clinicalRecordsPort!.recordOutcome(outcomeInput, options)),
-          },
+          clinicalRecordsPort: createAbortGuardedClinicalRecordsPort(platform, guard),
         }
       : {}),
     effectsPort: {

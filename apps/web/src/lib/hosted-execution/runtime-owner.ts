@@ -32,7 +32,7 @@ const OWNER_TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 5_000 };
 const COLD_RETIREMENT = { phase: "retiring", completedAt: null, platformAiUsageAllowed: false } as const;
 const WARM_RETIREMENT = { phase: "retiring", completedAt: { not: null } } as const;
 const IDLE_OWNER = {
-  phase: "idle", attemptId: null, processingMode: null, workspaceVersion: null,
+  phase: "idle", appleClinicalEnrollmentId: null, attemptId: null, processingMode: null, workspaceVersion: null,
   providerEgressTokenHash: null, platformAiUsageAllowed: false,
 } as const;
 const IDLE_OWNER_WITHOUT_ASSIGNMENT = { ...IDLE_OWNER, allocationId: null, runnerContainerName: null } as const;
@@ -84,6 +84,7 @@ export async function claimHostedRuntime(input: {
       attemptId,
       phase: "starting",
       processingMode: input.processingMode,
+      appleClinicalEnrollmentId: null,
       allocationId: existing?.runnerContainerName
         ? existing.allocationId
         : `standby-claim-${randomUUID()}`,
@@ -404,6 +405,7 @@ async function readRuntimeAdmissionTx(
 const runtimeOwnerColumns = Prisma.sql`
   owner.user_id AS "userId", owner.generation, owner.attempt_id AS "attemptId", owner.phase,
   owner.processing_mode AS "processingMode", owner.allocation_id AS "allocationId",
+  owner.apple_clinical_enrollment_id AS "appleClinicalEnrollmentId",
   owner.runner_container_name AS "runnerContainerName", owner.workspace_version AS "workspaceVersion",
   owner.provider_egress_token_hash AS "providerEgressTokenHash",
   owner.platform_ai_usage_allowed AS "platformAiUsageAllowed", owner.started_at AS "startedAt",

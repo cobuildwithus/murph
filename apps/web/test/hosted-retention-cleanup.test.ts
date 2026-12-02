@@ -60,6 +60,7 @@ function createRetentionPrisma(input?: {
   return {
     $executeRaw: input?.executeRaw ?? vi.fn().mockResolvedValue(0),
     $queryRaw: input?.queryRaw ?? vi.fn().mockResolvedValue([]),
+    appleClinicalBatch: { findMany: vi.fn().mockResolvedValue([]) },
     hostedComputerRun: {
       findMany: vi.fn().mockResolvedValue([]),
     },
@@ -141,6 +142,7 @@ describe("hosted retention cleanup", () => {
       expiredLinqGroupRisk: { handles: 0, sightings: 0 },
       expiredAssistantRuntimeIssuesDeleted: 2,
       expiredAuthRecordsDeleted: 2,
+      expiredAppleClinicalBatches: 0,
       expiredClinicalRecordConnectIntentsDeleted: 5,
       expiredClinicalRecordOauthSessionsDeleted: 6,
       expiredConnectedAppConnectIntentsDeleted: 1,
@@ -225,7 +227,7 @@ describe("hosted retention cleanup", () => {
     ]);
 
     // One statement per category: every short batch stops that category's loop.
-    expect(executeRaw).toHaveBeenCalledTimes(22);
+    expect(executeRaw).toHaveBeenCalledTimes(23);
     expect(findRetentionCall(executeRaw, 'DELETE FROM "hosted_runtime_put_drain"').slice(1))
       .toEqual([new Date(now.getTime() - HOSTED_RUNTIME_LEDGER_RETENTION_MS), HOSTED_RETENTION_BATCH_SIZE]);
     expect(executeRaw.mock.calls.some(call => sqlOf(call).includes('DELETE FROM "hosted_runtime_orphan"'))).toBe(false);

@@ -202,6 +202,7 @@ function createHostedPreferenceHandoffCandidateStore(
       const recoverableSystemItem = Prisma.sql`
         (
           "item"."kind" IN (
+            'clinical-records.apple-batch',
             'clinical-records.change-recorded',
             'member.preferences.updated',
             'member.action.requested',

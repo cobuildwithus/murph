@@ -58,6 +58,8 @@ function describeHostedStorageEnvelopeLabel(scope: HostedStorageScope): string {
       return "Hosted bundle envelope";
     case "email-raw":
       return "Hosted email raw message envelope";
+    case "apple-health-clinical":
+      return "Hosted Apple Health clinical envelope";
     case "meal-photo":
       return "Hosted meal photo envelope";
     case "media":

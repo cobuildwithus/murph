@@ -136,6 +136,15 @@ export async function hostedEmailRawMessageUserPrefix(input: {
   return `hosted-email/messages/${resolveHostedStorageNamespaceId(input)}/`;
 }
 
+export function hostedAppleClinicalUserPrefix(input: { userId: string; storageNamespaceId?: string | null }): string {
+  return `hosted-clinical/batches/${resolveHostedStorageNamespaceId(input)}/`;
+}
+
+export function hostedAppleClinicalObjectKey(userId: string, stageId: string): string {
+  if (!/^[a-f0-9]{32}$/u.test(stageId)) throw new ContractValidationError("Invalid clinical staging key.");
+  return `${hostedAppleClinicalUserPrefix({ userId })}${stageId}.enc`;
+}
+
 export async function hostedMealPhotoObjectKey(input: {
   mealPhotoKey: string;
   storageNamespaceId?: string | null;

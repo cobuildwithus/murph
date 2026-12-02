@@ -512,6 +512,8 @@ const HOSTED_RUNTIME_INTERNAL_OPERATION_DESCRIPTIONS: Record<string, string> = {
   browser_vault_replica_write: "Hosted browser-vault replica write",
   clinical_records_connect_link: "Hosted clinical records connect link",
   clinical_records_fetch_page: "Hosted clinical records fetch page",
+  apple_clinical_read: "Clinical batch read",
+  apple_clinical_ack: "Clinical batch acknowledgement",
   clinical_records_read_run: "Hosted clinical records read run",
   clinical_records_record_outcome: "Hosted clinical records record outcome",
   device_sync_connect_link: "Hosted device-sync connect link",

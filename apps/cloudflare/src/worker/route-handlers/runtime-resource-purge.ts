@@ -1,3 +1,4 @@
+import { hostedAppleClinicalUserPrefix } from "@murphai/hosted-execution/storage-paths";
 import { readOptionalJsonInput } from "../route-utils/json-body.ts";
 import { parseInput, RequestInputError } from "@murphai/hosted-execution/request-input";
 import { workspaceSnapshotBucket } from "../../workspace-snapshot-local-s3.ts";
@@ -49,6 +50,13 @@ export async function purgeHostedRuntimeResource(input: {
     return;
   }
   if (resource.kind === "multipart") {
+    const clinicalPrefix = hostedAppleClinicalUserPrefix({ userId: input.userId });
+    if (resource.objectKey.startsWith(clinicalPrefix) && /^[a-f0-9]{32}\.enc$/u.test(resource.objectKey.slice(clinicalPrefix.length))) {
+      const staging = input.source.BUNDLES;
+      if (!staging.resumeMultipartUpload) throw new Error("Clinical upload recovery unavailable.");
+      await abortRuntimeMultipartUpload(staging.resumeMultipartUpload(resource.objectKey, resource.uploadId));
+      return;
+    }
     if (!bucket.resumeMultipartUpload) throw new Error("Runtime multipart recovery is unavailable.");
     const prefixes = await Promise.all([hostedMediaUserPrefix({ userId: input.userId }), hostedPrivateMediaUserPrefix({ userId: input.userId }), hostedBrowserVaultReplicaUserPrefix({ userId: input.userId }), hostedWorkspaceSnapshotUserPrefix({ userId: input.userId })]);
     if (!prefixes.some(prefix => resource.objectKey.startsWith(prefix) && !resource.objectKey.slice(prefix.length).includes("/"))) throw new RequestInputError("Multipart upload is outside the member namespace.");

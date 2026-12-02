@@ -72,9 +72,9 @@ export async function readClinicalStructuredSourceFile(input: {
   }) : null;
   if (!patient || hashClinicalFhirPatientId(patient) !== input.manifest.patientIdHash) throw new Error("Clinical structured patient binding mismatch.");
   const lastUpdated = object(resource.meta) ? resource.meta.lastUpdated : undefined;
-  const revision = resolveClinicalFhirSourceRevision({ lastUpdated, fetchedAt: input.manifest.fetchedAt });
+  const revision = resolveClinicalFhirSourceRevision({ lastUpdated, fetchedAt: input.manifest.fetchedAt, sourceSystem: input.manifest.sourceSystem });
   if (!revision) throw new Error("Clinical structured revision is unavailable.");
-  const ref = externalRefForFhir({ sourceSystem: input.manifest.sourceSystem,
+  const ref = externalRefForFhir({ connectionId: input.manifest.connectionId, sourceSystem: input.manifest.sourceSystem,
     fhirBaseUrlHash: input.manifest.fhirBaseUrlHash, patientIdHash: input.manifest.patientIdHash,
     resourceType: source.resourceType, resourceId: source.resourceId, version: revision });
   return { source, resource, ref, revision, retrievalDated: classifyClinicalFhirSourceRevision(lastUpdated).source === "batch",

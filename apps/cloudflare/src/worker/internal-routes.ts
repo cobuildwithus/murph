@@ -19,6 +19,7 @@ import { gameImageRoutes } from "./route-handlers/game-images.ts";
 import { gameMediaRoutes } from "./route-handlers/game-media.ts";
 import { recapMediaRoutes } from "./route-handlers/recap-media.ts";
 import { mealThumbnailRoutes } from "./route-handlers/meal-thumbnail.ts";
+import { clinicalBatchRoutes } from "./route-handlers/clinical-batch.ts";
 import { mealPhotoRoutes } from "./route-handlers/meal-photo-stage.ts";
 import {
   deviceWebhookEnqueueRoutes,
@@ -31,6 +32,7 @@ export const workerInternalRoutes = [
   ...userDataDeleteRoutes,
   ...runtimeResourcePurgeRoutes,
   ...telegramUsageLimitNoticeRoutes,
+  ...clinicalBatchRoutes,
   ...mealPhotoRoutes,
   ...mealThumbnailRoutes,
   ...gameMediaRoutes,

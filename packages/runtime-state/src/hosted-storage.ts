@@ -13,6 +13,7 @@ export type HostedStorageScope =
   | "browser-vault-replica"
   | "bundle"
   | "email-raw"
+  | "apple-health-clinical"
   | "meal-photo"
   | "media"
   | "private-media"
@@ -294,6 +295,7 @@ const HOSTED_STORAGE_SCOPES = new Set<HostedStorageScope>([
   "browser-vault-replica",
   "bundle",
   "email-raw",
+  "apple-health-clinical",
   "meal-photo",
   "media",
   "private-media",

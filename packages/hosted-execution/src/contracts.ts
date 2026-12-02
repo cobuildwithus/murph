@@ -77,6 +77,7 @@ export const HOSTED_EXECUTION_EVENT_KINDS = [
   "assistant.notification.requested",
   "assistant.ask.requested",
   "assistant.ask.completed",
+  "clinical-records.apple-batch",
   "clinical-records.sync-requested",
   "clinical-records.change-recorded",
   "device-sync.wake",
@@ -101,6 +102,7 @@ export const HOSTED_EXECUTION_WAKE_KINDS = [
   "assistant.notification.requested",
   "assistant.ask.requested",
   "assistant.ask.completed",
+  "clinical-records.apple-batch",
   "clinical-records.sync-requested",
   "clinical-records.change-recorded",
   "clinical-records.enrichment-requested",
@@ -597,6 +599,12 @@ export interface HostedExecutionDeviceSyncWakeEvent extends HostedExecutionBaseE
     | "reconcile_due";
 }
 
+export interface HostedExecutionAppleClinicalEvent extends HostedExecutionBaseEvent {
+  kind: "clinical-records.apple-batch";
+  batchId: string;
+  enrollmentId: string;
+}
+
 export interface HostedExecutionClinicalRecordsSyncRequestedEvent
   extends HostedExecutionBaseEvent {
   generation: number;
@@ -659,6 +667,7 @@ export type HostedExecutionEvent =
   | HostedExecutionAssistantAskRequestedEvent
   | HostedExecutionAssistantAskCompletedEvent
   | HostedExecutionClinicalRecordsChangeRecordedEvent
+  | HostedExecutionAppleClinicalEvent
   | HostedExecutionClinicalRecordsSyncRequestedEvent
   | HostedExecutionDeviceSyncWakeEvent
   | HostedExecutionMemberActionRequestedEvent
@@ -918,6 +927,12 @@ export interface HostedExecutionDeviceSyncWake extends HostedExecutionBaseWake {
   reason: HostedExecutionDeviceSyncWakeEvent["reason"];
 }
 
+export interface HostedExecutionAppleClinicalWake extends HostedExecutionBaseWake {
+  kind: "clinical-records.apple-batch";
+  batchId: string;
+  enrollmentId: string;
+}
+
 export interface HostedExecutionClinicalRecordsSyncRequestedWake
   extends HostedExecutionBaseWake {
   generation: number;
@@ -1037,6 +1052,7 @@ export type HostedExecutionWake =
   | HostedExecutionAssistantAskRequestedWake
   | HostedExecutionAssistantAskCompletedWake
   | HostedExecutionClinicalRecordsChangeRecordedWake
+  | HostedExecutionAppleClinicalWake
   | HostedExecutionClinicalRecordsSyncRequestedWake
   | HostedExecutionClinicalEnrichmentRequestedWake
   | HostedExecutionDeviceSyncWake

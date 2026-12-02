@@ -9,6 +9,8 @@ import { clinicalLogoPath } from "./provider-logos";
 export async function readCompanionSources(auth: HostedNativeMemberAuth) {
   // Removal stamps disconnectedAt. NULLS FIRST keeps all counted rows ahead of history.
   const prisma = getPrisma();
+  const apple = await prisma.appleClinicalEnrollment.findUnique({ where: { memberId: auth.member.id },
+    include: { _count: { select: { charts: true } } } });
   const rows = await prisma.clinicalRecordConnection.findMany({
     where: { memberId: auth.member.id },
     orderBy: [{ disconnectedAt: { sort: "desc", nulls: "first" } }, { updatedAt: "desc" }, { id: "asc" }],
@@ -25,7 +27,7 @@ export async function readCompanionSources(auth: HostedNativeMemberAuth) {
     && (row.refreshTokenEncrypted || row.retrievalRuns.some(run => !run.completedAt)
       || row.lastErrorCode === "processor-admission-blocked")
   ).map(row => row.id));
-  const missingApprovals = approvalDependentSources.size > 0 && !await hasClinicalProcessorApprovals(auth.member.id, prisma);
+  const missingApprovals = (apple !== null || approvalDependentSources.size > 0) && !await hasClinicalProcessorApprovals(auth.member.id, prisma);
   const sources = rows.map(row => {
     const run = row.retrievalRuns[0];
     const { unknownStatus, ...projection } = classifyClinicalSource(row.status, run, row.lastErrorCode, canAdd);
@@ -40,10 +42,22 @@ export async function readCompanionSources(auth: HostedNativeMemberAuth) {
       updates: row.status !== "disconnected" && row.refreshTokenEncrypted ? "daily" as const : "one_time" as const,
     };
   });
-  if (!sources.some(source => source.updates === "daily")) return { sources, canAdd };
+  const appleSources = apple ? [{
+    id: apple.enrollmentId, providerId: "apple-health", name: "Apple Health", kind: "apple_health",
+    chartCount: apple._count.charts, subtitle: `${apple._count.charts} ${apple._count.charts === 1 ? "chart" : "charts"}`,
+    state: await prisma.appleClinicalBatch.findFirst({ where: { memberId: auth.member.id, status: "queued",
+      enrollmentId: apple.enrollmentId, expiresAt: { gt: new Date() } }, select: { batchId: true } }) ? "getting_records" : apple.lastState,
+    reason: missingApprovals ? "processor_approval_required" : null,
+    lastImport: apple.lastAddedCount === null ? null : { addedCount: apple.lastAddedCount, labResultCount: null },
+    actions: [], logoPath: null, connectedAt: apple.connectedAt.toISOString(),
+    lastCheckedAt: apple.lastCheckedAt?.toISOString() ?? null, lastActivityAt: apple.lastActivityAt?.toISOString() ?? null,
+    updates: "one_time",
+  }] : [];
+  const allSources = [...sources, ...appleSources];
+  if (!sources.some(source => source.updates === "daily")) return { sources: allSources, canAdd };
   const member = await prisma.hostedMember.findUniqueOrThrow({
     where: { id: auth.member.id },
     select: { clinicalRecordMessageMode: true },
   });
-  return { sources, canAdd, messageMode: member.clinicalRecordMessageMode };
+  return { sources: allSources, canAdd, messageMode: member.clinicalRecordMessageMode };
 }

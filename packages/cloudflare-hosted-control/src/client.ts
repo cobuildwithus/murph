@@ -57,6 +57,7 @@ import {
   CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_SHA256_HEADER,
   buildCloudflareHostedControlBrowserVaultSessionPath,
   buildCloudflareHostedControlGameMediaPath,
+  buildCloudflareClinicalBatchPath,
   buildCloudflareHostedControlMealPhotoDeletePath,
   buildCloudflareHostedControlMealPhotoStagePath,
   buildCloudflareHostedControlMealThumbnailDeliveryPath,
@@ -249,6 +250,10 @@ export interface CloudflareHostedControlClient {
     userId: string,
     options?: { signal?: AbortSignal },
   ): Promise<CloudflareHostedControlUserDataDeletionResult>;
+  beginClinicalBatch(userId: string, stageId: string): Promise<string>;
+  stageClinicalBatch(userId: string, stageId: string, uploadId: string, bytes: Uint8Array): Promise<void>;
+  readClinicalBatch(userId: string, stageId: string): Promise<string | null>;
+  deleteClinicalBatch(userId: string, stageId: string): Promise<void>;
   deleteMealPhoto(input: {
     mealPhotoKey: string;
     userId: string;
@@ -570,6 +575,49 @@ export function createCloudflareHostedControlClient(
         },
         signal: requestOptions?.signal,
         timeoutMs: options.timeoutMs,
+      });
+    },
+    async beginClinicalBatch(userId, stageId) {
+      return requestHostedExecutionAuthorizedJson({
+        baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader, timeoutMs: options.timeoutMs,
+        label: "clinical batch preparation", path: buildCloudflareClinicalBatchPath("clinicalBatchBegin", userId),
+        request: { method: "POST", headers: { "x-murph-clinical-stage": stageId } },
+        parse: value => requireString(requireRecord(value, "Clinical stage").uploadId, "Clinical upload"),
+      });
+    },
+    async stageClinicalBatch(userId, stageId, uploadId, bytes) {
+      await requestHostedExecutionAuthorizedJson({
+        baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader, timeoutMs: options.timeoutMs,
+        label: "clinical batch staging", path: buildCloudflareClinicalBatchPath("clinicalBatchStage", userId),
+        request: { method: "POST", body: copyBytesToArrayBuffer(bytes), headers: { "content-type": "application/octet-stream",
+          "x-murph-clinical-stage": stageId, "x-murph-clinical-upload": uploadId } },
+        parse(value) {
+          const { stageId: storedId } = requireRecord(value, "Clinical batch stage");
+          if (storedId !== stageId) throw new ContractValidationError("Invalid clinical stage.");
+          return stageId;
+        },
+      });
+    },
+    async readClinicalBatch(userId, stageId) {
+      return nullWhenNotFound(requestHostedExecutionAuthorizedJson({
+        baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader, timeoutMs: options.timeoutMs,
+        label: "clinical batch read", path: buildCloudflareClinicalBatchPath("clinicalBatchRead", userId),
+        request: { method: "GET", headers: { "x-murph-clinical-stage": stageId } },
+        parse(value) {
+          const body = requireRecord(value, "Clinical batch read").body;
+          if (typeof body !== "string" || body.length > 1_398_104) throw new ContractValidationError("Invalid clinical stage.");
+          return body;
+        },
+      }));
+    },
+    async deleteClinicalBatch(userId, stageId) {
+      await requestHostedExecutionAuthorizedJson({
+        baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader, timeoutMs: options.timeoutMs,
+        label: "clinical batch deletion", path: buildCloudflareClinicalBatchPath("clinicalBatchDelete", userId),
+        request: { method: "DELETE", headers: { "x-murph-clinical-stage": stageId } },
+        parse(value) {
+          if (requireRecord(value, "Clinical batch deletion").deleted !== true) throw new ContractValidationError("Clinical stage deletion failed.");
+        },
       });
     },
     async deleteMealPhoto(input) {

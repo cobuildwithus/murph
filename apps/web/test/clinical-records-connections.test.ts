@@ -31,6 +31,7 @@ vi.mock("@/src/lib/prisma", () => ({
       updateMany: mocks.connectionUpdateMany,
     };
     return {
+      appleClinicalEnrollment: { findUnique: vi.fn().mockResolvedValue(null) },
       clinicalRecordConnection,
       hostedMember: { findUniqueOrThrow: vi.fn().mockResolvedValue({ clinicalRecordMessageMode: "detail" }) },
       $transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback({

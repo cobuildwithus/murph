@@ -633,6 +633,24 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "Deletes short-lived connected-app connection claims and account ids after provider revocation has been attempted.",
   },
   {
+    slug: "prisma.apple_clinical_chart",
+    label: "Apple Health chart count",
+    deletion: "live-delete",
+    note: "Deletes the keyed chart identities used to count connected charts.",
+  },
+  {
+    slug: "prisma.apple_clinical_batch",
+    label: "Apple Health clinical batch receipts",
+    deletion: "live-delete",
+    note: "Deletes upload reservations and receipts. Encrypted staging objects are erased with the member storage prefix.",
+  },
+  {
+    slug: "prisma.apple_clinical_enrollment",
+    label: "Apple Health clinical enrollment",
+    deletion: "live-delete",
+    note: "Deletes the active clinical enrollment and Medical records list activity.",
+  },
+  {
     slug: "prisma.clinical_record_connect_intent",
     label: "Clinical Records connection intents",
     deletion: "live-delete",
@@ -2817,6 +2835,12 @@ async function deleteHostedAccountPrismaRows(input: {
              )
           RETURNING 1
         ),
+        deleted_apple_clinical_chart AS (
+          DELETE FROM apple_clinical_chart WHERE enrollment_id IN (SELECT enrollment_id FROM apple_clinical_enrollment WHERE member_id IN (SELECT id FROM target_members)) RETURNING 1
+        ),
+        deleted_apple_clinical_batch AS (
+          DELETE FROM apple_clinical_batch WHERE member_id IN (SELECT id FROM target_members) RETURNING 1
+        ),
         deleted_clinical_retrieval_requests AS (
           DELETE FROM clinical_record_retrieval_request AS request
           WHERE request.member_id IN (SELECT id FROM target_members)
@@ -2899,6 +2923,8 @@ async function deleteHostedAccountPrismaRows(input: {
             AS "prisma.hosted_group_current_sender_clarification",
           (SELECT count(*) FROM deleted_thread_routes)
             AS "prisma.hosted_thread_route",
+          (SELECT count(*) FROM deleted_apple_clinical_chart) AS "prisma.apple_clinical_chart",
+          (SELECT count(*) FROM deleted_apple_clinical_batch) AS "prisma.apple_clinical_batch",
           (SELECT count(*) FROM deleted_clinical_retrieval_requests)
             AS "prisma.clinical_record_retrieval_request",
           (SELECT count(*) FROM deleted_device_webhook_traces)
@@ -3261,6 +3287,9 @@ async function deleteHostedAccountPrismaRows(input: {
           WHERE intent.member_id IN (SELECT id FROM target_members)
           RETURNING 1
         ),
+        deleted_apple_clinical_enrollment AS (
+          DELETE FROM apple_clinical_enrollment WHERE member_id IN (SELECT id FROM target_members) RETURNING 1
+        ),
         deleted_clinical_connections AS (
           DELETE FROM clinical_record_connection AS connection
           WHERE connection.member_id IN (SELECT id FROM target_members)
@@ -3357,6 +3386,7 @@ async function deleteHostedAccountPrismaRows(input: {
             AS "prisma.clinical_record_oauth_session",
           (SELECT count(*) FROM deleted_clinical_connect_intents)
             AS "prisma.clinical_record_connect_intent",
+          (SELECT count(*) FROM deleted_apple_clinical_enrollment) AS "prisma.apple_clinical_enrollment",
           (SELECT count(*) FROM deleted_clinical_connections)
             AS "prisma.clinical_record_connection",
           (SELECT count(*) FROM deleted_device_connect_intents)

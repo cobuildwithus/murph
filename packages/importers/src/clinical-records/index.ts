@@ -418,6 +418,7 @@ function buildAllergySnapshotDecision(input: {
   );
   const evidence = allergySnapshotEvidence(input);
   const externalRef = externalRefForFhir({
+    connectionId: input.manifest.connectionId,
     fhirBaseUrlHash: input.manifest.fhirBaseUrlHash,
     patientIdHash: input.manifest.patientIdHash,
     sourceSystem: input.manifest.sourceSystem,
@@ -1476,6 +1477,7 @@ function externalRefForResource(
     throw new Error("Clinical FHIR source revision is missing after admission.");
   }
   return externalRefForFhir({
+    connectionId: context.manifest.connectionId,
     fhirBaseUrlHash: context.manifest.fhirBaseUrlHash,
     patientIdHash: context.manifest.patientIdHash,
     sourceSystem: context.manifest.sourceSystem,
@@ -1985,6 +1987,7 @@ function classifyResourceRevision(resource: Resource): ClinicalFhirSourceRevisio
 // attestation must bind derived document facets to the same revision.
 function readResourceRevision(context: FhirResourceContext): string | undefined {
   return resolveClinicalFhirSourceRevision({
+    sourceSystem: context.manifest.sourceSystem,
     lastUpdated: context.resource.meta?.lastUpdated,
     fetchedAt: context.manifest.fetchedAt,
   });

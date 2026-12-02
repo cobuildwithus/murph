@@ -20,7 +20,7 @@ describe("hosted mailbox routing", () => {
   test("preserves default system routes and expands only for blocked assistant execution", () => {
     const defaultRoutes = [
       "apply-member-channels-update", "apply-runtime-control-request", "consume-clinical-change", "dispatch-assistant-notification",
-      "import-group-journal-fact", "import-reported-daily-metric", "run-device-sync-wake",
+      "import-apple-clinical-batch", "import-group-journal-fact", "import-reported-daily-metric", "run-device-sync-wake",
     ];
     assert.deepEqual(getHostedSystemMailboxModelFreeRouteActions().sort(), defaultRoutes);
     assert.deepEqual(getHostedSystemMailboxModelFreeRouteActions(false).sort(), defaultRoutes);

@@ -386,6 +386,52 @@ model ClinicalRecordOauthSession {
   @@map("clinical_record_oauth_session")
 }
 
+model AppleClinicalEnrollment {
+  memberId       String   @id @map("member_id")
+  enrollmentId   String   @unique @map("enrollment_id") @db.Uuid
+  digestKeyId    String   @map("digest_key_id")
+  connectedAt    DateTime @default(now()) @map("connected_at")
+  lastCheckedAt  DateTime? @map("last_checked_at")
+  lastActivityAt DateTime? @map("last_activity_at")
+  lastState      String   @default("ready") @map("last_state")
+  lastAddedCount Int?     @map("last_added_count")
+  member         HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  charts         AppleClinicalChart[]
+
+  @@map("apple_clinical_enrollment")
+}
+
+model AppleClinicalChart {
+  enrollmentId String @map("enrollment_id") @db.Uuid
+  chartKey     String @map("chart_key")
+  enrollment   AppleClinicalEnrollment @relation(fields: [enrollmentId], references: [enrollmentId], onDelete: Cascade)
+
+  @@id([enrollmentId, chartKey])
+  @@map("apple_clinical_chart")
+}
+
+model AppleClinicalBatch {
+  memberId      String    @map("member_id")
+  batchId       String    @map("batch_id") @db.Uuid
+  enrollmentId  String    @map("enrollment_id") @db.Uuid
+  digest        String
+  byteLength    Int       @map("byte_length")
+  chartKey      String?   @map("chart_key")
+  stageId       String?   @map("stage_id")
+  mailboxItemId String    @map("mailbox_item_id")
+  readWorkspaceVersion BigInt? @map("read_workspace_version")
+  acceptedAt    DateTime  @map("accepted_at")
+  expiresAt     DateTime  @map("expires_at")
+  status        String    @default("queued")
+  outcome       Json?
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, batchId])
+  @@index([memberId, status])
+  @@index([expiresAt])
+  @@map("apple_clinical_batch")
+}
+
 model ClinicalRecordConnection {
   id                       String                           @id
   memberId                 String                           @map("member_id")
@@ -695,6 +741,8 @@ model AppleHealthReopenPush {
 }
 
 model HostedMember {
+  appleClinicalEnrollment AppleClinicalEnrollment?
+  appleClinicalBatches AppleClinicalBatch[]
   runtimeLastInteractionAt       DateTime?                       @map("runtime_last_interaction_at")
   runtimeDormantAt               DateTime?                       @map("runtime_dormant_at")
   clinicalRecordMessageMode      ClinicalRecordMessageMode       @default(detail) @map("clinical_record_message_mode")
@@ -1451,6 +1499,7 @@ model HostedUserCryptoAudit {
 /// Runtime authority and exact cleanup target survive canonical member deletion.
 /// No expiry grants replacement authority; retirement requires adapter proof.
 model HostedRuntimeOwner {
+  appleClinicalEnrollmentId String? @map("apple_clinical_enrollment_id") @db.Uuid
   // Sticky until trusted recap finalization or invocation turnover; no game FK.
   userId                    String   @id @map("user_id")
   generation                BigInt   @default(0)

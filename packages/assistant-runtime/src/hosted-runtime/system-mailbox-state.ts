@@ -1,3 +1,4 @@
+import { appleClinicalAckSchema } from "@murphai/hosted-execution/clinical-records";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { parseGameRecapEventId } from "@murphai/hosted-execution/runtime-control";
 import { createHash } from "node:crypto";
@@ -88,6 +89,7 @@ export type HostedSystemMailboxRouteAction =
   | "dispatch-assistant-notification"
   | "run-assistant-ask"
   | "continue-assistant-ask"
+  | "import-apple-clinical-batch"
   | "run-clinical-records-sync"
   | "consume-clinical-change"
   | "apply-clinical-enrichment"
@@ -1481,6 +1483,7 @@ function parseHostedSystemMailboxRouteAction(value: unknown): HostedSystemMailbo
     || value === "dispatch-assistant-notification"
     || value === "run-assistant-ask"
     || value === "continue-assistant-ask"
+    || value === "import-apple-clinical-batch"
     || value === "run-clinical-records-sync"
     || value === "consume-clinical-change"
     || value === "apply-clinical-enrichment"
@@ -1556,6 +1559,9 @@ function parseHostedSystemMailboxRecordRequestLegacy(
     return { kind: "vault-share.projection" };
   }
 
+  if (record.kind === "clinical-records.apple-ack") {
+    return { kind: record.kind, request: appleClinicalAckSchema.parse(record.request) };
+  }
   if (record.kind === "clinical-records.outcome-recorded") {
     return parseClinicalCheckpointRecord(record);
   }

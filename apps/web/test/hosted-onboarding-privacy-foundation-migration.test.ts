@@ -71,6 +71,8 @@ const HOSTED_MEMBER_SCHEMA_GUARD = {
     "customConnections HostedMcpConnection[]",
     // Requests Murph makes through them live in their own encrypted, cascade-deleted table too.
     "customConnectionActions HostedMcpActionRequest[]",
+    "appleClinicalBatches AppleClinicalBatch[]",
+    "appleClinicalEnrollment AppleClinicalEnrollment?",
     "appleHealthReopenPushes AppleHealthReopenPush[]",
     "id String @id",
     'assistantModelPreference String? @map("assistant_model_preference")',
