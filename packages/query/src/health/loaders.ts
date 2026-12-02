@@ -164,6 +164,51 @@ function parseJsonlRecordOutcomes(
   return records;
 }
 
+export const DEFAULT_FILE_READ_CONCURRENCY = 16;
+
+export async function mapWithConcurrency<TItem, TResult>(
+  items: readonly TItem[],
+  concurrency: number,
+  worker: (item: TItem, index: number) => Promise<TResult>,
+  signal?: AbortSignal,
+): Promise<TResult[]> {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const normalizedConcurrency = Number.isFinite(concurrency) ? Math.floor(concurrency) : 1;
+  const limit = Math.max(1, Math.min(normalizedConcurrency, items.length));
+  const settled = new Array<PromiseSettledResult<TResult>>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        signal?.throwIfAborted();
+        const value = await worker(items[index]!, index);
+        settled[index] = { status: "fulfilled", value };
+      } catch (reason) {
+        settled[index] = { status: "rejected", reason };
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  signal?.throwIfAborted();
+
+  const results = new Array<TResult>(items.length);
+  for (let index = 0; index < settled.length; index += 1) {
+    const entry = settled[index]!;
+    if (entry.status === "rejected") {
+      throw entry.reason;
+    }
+    results[index] = entry.value;
+  }
+  return results;
+}
+
 export async function walkRelativeFiles(
   vaultRoot: string,
   relativeRoot: string,
@@ -196,8 +241,8 @@ export async function walkRelativeFiles(
 
     files.push(...matchingFiles);
 
-    for (const childDirectory of childDirectories) {
-      await walk(childDirectory);
+    if (childDirectories.length > 0) {
+      await Promise.all(childDirectories.map((childDirectory) => walk(childDirectory)));
     }
   }
 

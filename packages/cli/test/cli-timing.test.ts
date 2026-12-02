@@ -129,7 +129,7 @@ test('entry lazily loads one shared timing owner before real middleware and tear
   vi.doMock('../src/vault-cli-command-routing.js', () => ({
     registerScopedVaultCliCommand: async ({ cli, root }: { cli: Cli.Cli; root: string }) => {
       clock += 300_000_000n
-      cli.command(Cli.create(root).command('list', { run: async () => {
+      cli.command(Cli.create(root).command('status', { run: async () => {
         clock += 2_000_000_000n
         return { value: 'unchanged PRIVATE_SENTINEL' }
       } }))
@@ -141,7 +141,7 @@ test('entry lazily loads one shared timing owner before real middleware and tear
   const { runMurphCliEntrypoint } = await import('../src/cli-entry.ts')
   assert.equal(timingLoads, 0, 'Importing entry helpers must not evaluate the timing wire/catalog.')
   const { result, timing } = await collect(() => invoke(
-    ['goal', 'list', '--vault', '/tmp/PRIVATE_SENTINEL', '--format', 'json'], false, runMurphCliEntrypoint))
+    ['assistant', 'status', '--vault', '/tmp/PRIVATE_SENTINEL', '--format', 'json'], false, runMurphCliEntrypoint))
   assert.equal(result.thrown, null)
   assert.match(result.stdout, /unchanged PRIVATE_SENTINEL/u)
   const phases = Object.fromEntries(timing.commands[0]!.phases.map((p) => [p.phase, p.sumUs]))

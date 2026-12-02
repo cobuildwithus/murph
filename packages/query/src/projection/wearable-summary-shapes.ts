@@ -44,18 +44,46 @@ function encode(value: JsonValue, registerShape: (keys: string[]) => number): Js
   return [0, registerShape(keys), ...keys.map((key) => encode(value[key]!, registerShape))];
 }
 
+export function decodeWearableSummaryValue(
+  json: string,
+  shapes: ReadonlyMap<number, string[]>,
+): JsonValue {
+  return decode(JSON.parse(json) as JsonValue, shapes);
+}
+
 export function decodeWearableSummaryJson(json: string, shapes: ReadonlyMap<number, string[]>): string {
-  return JSON.stringify(decode(JSON.parse(json) as JsonValue, shapes));
+  return JSON.stringify(decodeWearableSummaryValue(json, shapes));
 }
 
 function decode(value: JsonValue, shapes: ReadonlyMap<number, string[]>): JsonValue {
   if (value === null || typeof value !== "object") return value;
   if (!Array.isArray(value)) throw invalidEncoding();
-  if (value[0] === 1) return value.slice(1).map((item) => decode(item, shapes));
+  if (value[0] === 1) {
+    const items = new Array<JsonValue>(value.length - 1);
+    for (let index = 1; index < value.length; index += 1) {
+      items[index - 1] = decode(value[index]!, shapes);
+    }
+    return items;
+  }
   const keys = value[0] === 0 && typeof value[1] === "number" ? shapes.get(value[1]) : undefined;
   if (!keys || value.length !== keys.length + 2) throw invalidEncoding();
-  // Own data properties preserve keys such as __proto__ without invoking setters.
-  return Object.fromEntries(keys.map((key, index) => [key, decode(value[index + 2]!, shapes)]));
+  const decoded: Record<string, JsonValue> = {};
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    const entry = decode(value[index + 2]!, shapes);
+    // Own data properties preserve keys such as __proto__ without invoking setters.
+    if (key === "__proto__") {
+      Object.defineProperty(decoded, key, {
+        configurable: true,
+        enumerable: true,
+        value: entry,
+        writable: true,
+      });
+    } else {
+      decoded[key] = entry;
+    }
+  }
+  return decoded;
 }
 
 function invalidEncoding(): Error {

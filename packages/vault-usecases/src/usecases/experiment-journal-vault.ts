@@ -16,6 +16,7 @@ import {
   experimentOnboardingCaptureSchema,
   experimentRunPlanSchema,
   experimentRunScheduleIntentSchema,
+  extractIsoDatePrefix,
   jsonObjectSchema,
   protocolFrontmatterSchema,
   protocolRefSchema,
@@ -2381,13 +2382,19 @@ export async function listJournalRecords(input: {
   limit: number
 }) {
   const query = await loadExperimentJournalVaultQueryRuntime()
-  const readModel = await readExperimentJournalVault(input.vault)
-  const items = query
-    .listEntities(readModel, {
-      families: ['journal'],
-      from: input.from,
-      to: input.to,
+  let entities: QueryCanonicalEntity[]
+  try {
+    entities = await query.listCanonicalEntities(input.vault, {
+      family: 'journal',
+      from: input.from ? (extractIsoDatePrefix(input.from) ?? input.from) : undefined,
+      to: input.to ? (extractIsoDatePrefix(input.to) ?? input.to) : undefined,
+      canonicalOrder: true,
+      limit: input.limit,
     })
+  } catch (error) {
+    throw toVaultMetadataCliError(error)
+  }
+  const items = entities
     .slice(0, input.limit)
     .map(toListItem)
 

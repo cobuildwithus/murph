@@ -13,6 +13,8 @@ import {
   type EntityCollection,
 } from "./entity-slices.ts";
 import {
+  DEFAULT_FILE_READ_CONCURRENCY,
+  mapWithConcurrency,
   readMarkdownDocument,
   readMarkdownDocumentOutcome,
   walkRelativeFiles,
@@ -169,24 +171,29 @@ export async function collectCanonicalEntities(
     projectAssessmentEntity,
     { signal },
   ] as const;
-  let { entities, failures }: EntityCollection = mode === "strict"
-    ? { entities: await readJsonlEntitiesStrict(...assessmentArgs), failures: [] }
-    : await readJsonlEntitiesTolerant(...assessmentArgs);
-  signal?.throwIfAborted();
   const readDocument = mode === "strict" ? readMarkdownDocument : readMarkdownDocumentOutcome;
-
-  for (const collector of REGISTRY_COLLECTORS) {
-    signal?.throwIfAborted();
-    const result = await readRegistryEntitiesAsync(
-      vaultRoot,
-      collector,
-      readDocument,
-      signal,
-    );
-    entities = entities.concat(result.entities);
-    failures = failures.concat(result.failures);
-  }
+  const settledCollections = await Promise.allSettled([
+    mode === "strict"
+      ? readJsonlEntitiesStrict(...assessmentArgs).then((entities): EntityCollection => ({
+          entities,
+          failures: [],
+        }))
+      : readJsonlEntitiesTolerant(...assessmentArgs),
+    ...REGISTRY_COLLECTORS.map((collector) =>
+      readRegistryEntitiesAsync(vaultRoot, collector, readDocument, signal, 8),
+    ),
+  ]);
   signal?.throwIfAborted();
+
+  const entities: CanonicalEntity[] = [];
+  const failures: ParseFailure[] = [];
+  for (const settled of settledCollections) {
+    if (settled.status === "rejected") {
+      throw settled.reason;
+    }
+    entities.push(...settled.value.entities);
+    failures.push(...settled.value.failures);
+  }
 
   return {
     entities: entities.sort(compareCanonicalEntities),
@@ -225,6 +232,7 @@ async function readRegistryEntitiesAsync(
   config: RegistryCollectorConfig,
   readDocument: AsyncRegistryDocumentReader,
   signal?: AbortSignal,
+  concurrency = DEFAULT_FILE_READ_CONCURRENCY,
 ): Promise<EntityCollection> {
   const relativePaths = await walkRelativeFiles(
     vaultRoot,
@@ -232,14 +240,17 @@ async function readRegistryEntitiesAsync(
     ".md",
     { signal },
   );
+  const outcomes = await mapWithConcurrency(
+    relativePaths,
+    concurrency,
+    async (relativePath) =>
+      normalizeRegistryDocumentRead(await readDocument(vaultRoot, relativePath, { signal })),
+    signal,
+  );
   const entities: CanonicalEntity[] = [];
   const failures: ParseFailure[] = [];
 
-  for (const relativePath of relativePaths) {
-    signal?.throwIfAborted();
-    const outcome = normalizeRegistryDocumentRead(
-      await readDocument(vaultRoot, relativePath, { signal }),
-    );
+  for (const outcome of outcomes) {
     if (!outcome.ok) {
       failures.push(outcome);
       continue;
