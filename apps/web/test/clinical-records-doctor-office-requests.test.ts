@@ -16,7 +16,8 @@ vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
   clinicalDoctorOfficeRequest: { findUnique: mocks.existing, create: mocks.create, update: mocks.update, findMany: mocks.requests },
   clinicalRecordConnection: { findMany: mocks.connections },
 }) }));
-vi.mock("../src/lib/clinical-records/doctor-directory", () => ({ readDoctorDirectory: mocks.doctors }));
+vi.mock("../src/lib/clinical-records/doctor-directory", () => ({ readDoctorDirectory: async (filter: unknown, choose: never) =>
+  (await import("./clinical-doctor-fixtures")).chooseDirectoryRows(await mocks.doctors(filter, choose), choose) }));
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: mocks.consume }) }));
 vi.mock("../src/lib/hosted-onboarding/resend-plain-text-email", () => ({ sendHostedResendPlainTextEmail: mocks.send }));
 vi.mock("../src/lib/hosted-onboarding/app-session", () => ({ requireActiveHostedAppSessionFromRequest: mocks.webAuth }));

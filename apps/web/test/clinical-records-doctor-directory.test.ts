@@ -47,7 +47,7 @@ describe("doctor directory store", () => {
   it("returns no doctors without a configured database", async () => {
     vi.stubEnv("MURPH_DOCTOR_DIRECTORY_DB_URL", "");
     const { readDoctorDirectory } = await import("../src/lib/clinical-records/doctor-directory");
-    expect(await readDoctorDirectory(filter)).toEqual([]);
+    expect(await readDoctorDirectory(filter, async (_ranks, read) => read(["cms-synthetic"]))).toEqual([]);
     expect(pg.options).toHaveLength(0);
   });
 
@@ -57,18 +57,29 @@ describe("doctor directory store", () => {
     pg.query.mockResolvedValueOnce({ rows: [] })
       .mockRejectedValueOnce(Object.assign(new Error("canceling statement postgresql://synthetic:pw@directory.example.test"), { code: "57014" }));
     const { readDoctorDirectory } = await import("../src/lib/clinical-records/doctor-directory");
-    expect(await readDoctorDirectory(filter)).toEqual([]);
+    expect(await readDoctorDirectory(filter, async (_ranks, read) => read(["cms-synthetic"]))).toEqual([]);
     expect(pg.options[0]).toMatchObject({ connectionString: "postgresql://synthetic:pw@directory.example.test:6432/doctors", max: 3 });
     expect(warn).toHaveBeenCalledExactlyOnceWith("Doctor directory read failed.", { errorName: "Error", code: "57014" });
     expect(JSON.stringify(warn.mock.calls)).not.toContain("pw@");
     // A failed read discards its connection so an aborted transaction never returns to the pool.
     expect(pg.release).toHaveBeenCalledExactlyOnceWith(true);
 
-    pg.query.mockReset().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: [{ id: "cms-synthetic" }] }).mockResolvedValueOnce({ rows: [] });
-    expect(await readDoctorDirectory(filter)).toEqual([{ id: "cms-synthetic" }]);
-    expect(pg.query.mock.calls.map(([text]) => String(text).split(" ")[0])).toEqual(["BEGIN", "SELECT", "COMMIT"]);
+    // Index columns first, then only the rows the picker keeps, in one read-only transaction.
+    const ranks = [{ id: "cms-synthetic", portalSystems: 1 }, { id: "cms-other", portalSystems: 0 }];
+    pg.query.mockReset().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: ranks })
+      .mockResolvedValueOnce({ rows: [{ id: "cms-synthetic", displayName: "Dr. Marin Vale" }] }).mockResolvedValueOnce({ rows: [] });
+    const choose = vi.fn(async (_ranks: unknown[], read: (ids: string[]) => Promise<unknown[]>) => read(["cms-synthetic"]));
+    expect(await readDoctorDirectory(filter, choose)).toEqual([{ id: "cms-synthetic", displayName: "Dr. Marin Vale" }]);
+    expect(choose.mock.calls[0]![0]).toEqual(ranks);
+    expect(pg.query.mock.calls.map(([text]) => String(text).trimStart().split(" ")[0])).toEqual(["BEGIN", "(SELECT", "SELECT", "COMMIT"]);
+    expect(pg.query.mock.calls[2]![1]).toEqual([["cms-synthetic"]]);
     expect(pg.query.mock.calls[0]![0]).toContain("SET LOCAL statement_timeout = '4s'");
     expect(pg.release).toHaveBeenLastCalledWith();
     expect(pg.options).toHaveLength(1);
+
+    // Nothing kept: no row reads.
+    pg.query.mockReset().mockResolvedValueOnce({ rows: [] }).mockResolvedValueOnce({ rows: ranks }).mockResolvedValueOnce({ rows: [] });
+    expect(await readDoctorDirectory(filter, async (_ranks, read) => read([]))).toEqual([]);
+    expect(pg.query.mock.calls.map(([text]) => String(text).trimStart().split(" ")[0])).toEqual(["BEGIN", "(SELECT", "COMMIT"]);
   });
 });
