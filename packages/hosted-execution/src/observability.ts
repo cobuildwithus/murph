@@ -611,66 +611,26 @@ export function extractHostedAssistantNotificationRedactedDetails(
     details.assistantNotificationValidationFailureReason = validationFailureReason;
   }
 
-  for (const key of HOSTED_ASSISTANT_NOTIFICATION_STRING_DETAIL_KEYS) {
-    const value = mergedDetails?.[key];
-    if (typeof value === "string" || value === null) {
-      details[key] = value;
+  function copyDetails(keys: readonly string[], type: "string" | "boolean" | "number", aliases?: Readonly<Record<string, string>>) {
+    for (const key of keys) {
+      const value = mergedDetails?.[key];
+      if (value !== undefined && (value === null || typeof value === type)) {
+        details[aliases?.[key] ?? key] = value;
+      }
     }
   }
 
-  for (const key of HOSTED_ASSISTANT_NOTIFICATION_BOOLEAN_DETAIL_KEYS) {
-    const value = mergedDetails?.[key];
-    if (typeof value === "boolean" || value === null) {
-      details[key] = value;
-    }
-  }
-
-  for (const key of HOSTED_ASSISTANT_PROVIDER_STRING_DETAIL_KEYS) {
-    const value = mergedDetails?.[key];
-    if (typeof value === "string" || value === null) {
-      details[key] = value;
-    }
-  }
-
-  for (const key of HOSTED_ASSISTANT_PROVIDER_BOOLEAN_DETAIL_KEYS) {
-    const value = mergedDetails?.[key];
-    if (typeof value === "boolean" || value === null) {
-      details[key] = value;
-    }
-  }
-
-  for (const key of HOSTED_ASSISTANT_PROVIDER_NUMBER_DETAIL_KEYS) {
-    const value = mergedDetails?.[key];
-    if (typeof value === "number" || value === null) {
-      details[key] = value;
-    }
-  }
-
-  for (const [sourceKey, targetKey] of Object.entries(
-    HOSTED_ASSISTANT_NOTIFICATION_CODEX_STRING_DETAIL_KEYS,
-  )) {
-    const value = mergedDetails?.[sourceKey];
-    if (typeof value === "string" || value === null) {
-      details[targetKey] = value;
-    }
-  }
-
-  for (const [sourceKey, targetKey] of Object.entries(
-    HOSTED_ASSISTANT_NOTIFICATION_CODEX_BOOLEAN_DETAIL_KEYS,
-  )) {
-    const value = mergedDetails?.[sourceKey];
-    if (typeof value === "boolean" || value === null) {
-      details[targetKey] = value;
-    }
-  }
-
-  for (const [sourceKey, targetKey] of Object.entries(
-    HOSTED_ASSISTANT_NOTIFICATION_CODEX_NUMBER_DETAIL_KEYS,
-  )) {
-    const value = mergedDetails?.[sourceKey];
-    if (typeof value === "number" || value === null) {
-      details[targetKey] = value;
-    }
+  copyDetails(HOSTED_ASSISTANT_NOTIFICATION_STRING_DETAIL_KEYS, "string");
+  copyDetails(HOSTED_ASSISTANT_NOTIFICATION_BOOLEAN_DETAIL_KEYS, "boolean");
+  copyDetails(HOSTED_ASSISTANT_PROVIDER_STRING_DETAIL_KEYS, "string");
+  copyDetails(HOSTED_ASSISTANT_PROVIDER_BOOLEAN_DETAIL_KEYS, "boolean");
+  copyDetails(HOSTED_ASSISTANT_PROVIDER_NUMBER_DETAIL_KEYS, "number");
+  for (const [type, aliases] of [
+    ["string", HOSTED_ASSISTANT_NOTIFICATION_CODEX_STRING_DETAIL_KEYS],
+    ["boolean", HOSTED_ASSISTANT_NOTIFICATION_CODEX_BOOLEAN_DETAIL_KEYS],
+    ["number", HOSTED_ASSISTANT_NOTIFICATION_CODEX_NUMBER_DETAIL_KEYS],
+  ] as const) {
+    copyDetails(Object.keys(aliases), type, aliases);
   }
 
   const assistantNotificationProviderSessionIdPresent =
