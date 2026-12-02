@@ -11,11 +11,14 @@ import {
   assertCmsClinicianHeaders,
   createCmsCsvParser,
   createDoctorPortalMatcher,
+  formatCmsImportError,
   importCmsDoctors,
+  isRetryableCmsDbError,
   parseCmsAffiliation,
   parseCmsClinician,
   parseCmsCsv,
   parseMinRowsArg,
+  withCmsDbRetry,
 } from "../scripts/import-cms-clinical-doctors";
 import { normalizeDoctorText, parseDoctorQuery } from "../src/lib/clinical-records/doctor-query";
 import { syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
@@ -110,6 +113,42 @@ describe("public CMS clinician import", () => {
     });
     expect(resolved).toMatchObject({ key: "clinicians", datasetId: "mj5m-pzi6", modified: "2026-10-30" });
     expect(() => resolveCmsDatasetDownload(spec, { distribution: [] })).toThrow(/no downloadable CSV/u);
+  });
+
+  it("strips NUL bytes, deduplicates repeated enrollment rows, retries transient DB errors, and redacts raw errors", async () => {
+    const nulRow = parseCmsClinician({ ...parseCmsCsv(csv)[0]!, "Facility Name": "COPPER\u0000 BIRCH HEALTH" }, "test");
+    expect(nulRow?.practiceName).toBe("Copper Birch Health");
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cms-doc-dedupe-"));
+    try {
+      const file = path.join(dir, "clinicians.csv");
+      await writeFile(file, `${csv}0000000001,MARIN,VALE,MD,INTERNAL MEDICINE,"COPPER BIRCH HEALTH",47 CEDAR ROAD,,SAMPLETON,MA,021080001\r\n`, "utf8");
+      const summary = await importCmsDoctors(["--clinicians", file, "--dry-run"], { match: createDoctorPortalMatcher([syntheticEpic]) });
+      expect(summary).toMatchObject({ imported: 1, deduped: 1, skipped: 0 });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    let attempts = 0;
+    const recovered = await withCmsDbRetry(async () => {
+      attempts++;
+      if (attempts < 3) throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "P1017" });
+      return "ok";
+    }, [1, 1, 1]);
+    expect(recovered).toBe("ok");
+    expect(attempts).toBe(3);
+
+    expect(isRetryableCmsDbError(Object.assign(new Error("constraint"), { code: "P2010", meta: { code: "23514" } }))).toBe(false);
+    expect(isRetryableCmsDbError(Object.assign(new Error("raw"), { code: "P2010", meta: { code: "57014" } }))).toBe(true);
+
+    const formatted = formatCmsImportError(
+      Object.assign(new Error("postgres://secret:pass@host/db failed"), { name: "PrismaClientKnownRequestError", code: "P2010", meta: { code: "57014" } }),
+      { stage: "upsert", imported: 250_000, deduped: 120_000 },
+    );
+    expect(formatted).not.toContain("secret");
+    expect(formatted).toContain('"stage":"upsert"');
+    expect(formatted).toContain('"code":"P2010"');
+    expect(formatted).toContain('"pgCode":"57014"');
   });
 });
 
