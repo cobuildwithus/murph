@@ -1020,14 +1020,18 @@ app. Only a current game push registration with `gameReminders: true`
 can receive reminders; older game registrations clear that capability, while
 same-address wearable refreshes preserve it.
 
-The minute sweep makes at most one best-effort attempt per member and local
-calendar date, within 30 minutes of the profile's reminder time. Game eligibility
-uses each seat's frozen zone: live, remaining, scheduled, admitted, no post or
-excuse, with an attempt left. Count games remind only when outstanding credit
+The minute sweep makes at most one best-effort push attempt per member, local
+calendar date and reminder time, within 30 minutes of that time. A game uses
+its seat's reminder time when set and otherwise follows the profile. Eligibility
+uses the seat's frozen zone and requires a live, remaining, scheduled, admitted
+day with no post or excuse and an attempt left. Count games remind only when outstanding credit
 is positive and remaining opportunities are no greater than that shortfall,
 unless that player's `reminder_every_day` choice asks for every open evening.
 An earlier miss does not stop reminders; an incomplete artifact earns no credit
-but still suppresses a reminder for its own day.
+but still suppresses a reminder for its own day. A post alert already underway
+or sent to this player also covers that game for their current game day. A
+known failed or skipped post alert leaves the game eligible. Other due games
+can still appear in the same scheduled reminder.
 
 After claiming a member-wide `reminder_notification` event, a fresh projection
 supplies only the member's open games and current own task words, including
