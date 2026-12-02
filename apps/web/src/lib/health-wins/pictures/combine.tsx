@@ -30,49 +30,56 @@ function numberText(value: number) {
   return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/u, "");
 }
 
-/** The app's Top N chip: gold for the top 1%, silver 5%, bronze 10%, green 25%, plain words to 40%. */
-function tier(percentile: number | undefined) {
-  if (percentile === undefined || percentile < 60) return null;
-  if (percentile >= 99) return { ground: "linear-gradient(135deg, #EBD18B 0%, #D9B969 55%, #C59D4E 100%)", ink: "#3A2E12" };
-  if (percentile >= 95) return { ground: "linear-gradient(135deg, #F4F2EE 0%, #BDB8AE 100%)", ink: "#2E2C28" };
-  if (percentile >= 90) return { ground: "linear-gradient(135deg, #EDCDAE 0%, #B98257 100%)", ink: "#3A2E12" };
-  if (percentile >= 75) return { ground: "linear-gradient(135deg, #CFDCB4 0%, #93AB6E 100%)", ink: ink };
-  return { ground: null, ink: "#FFFFFF99" };
-}
-
-function Pill({ test }: { test: CombineCardTest }) {
-  const look = tier(test.percentile);
-  if (!look || !test.label) return null;
-  return (
-    <div style={{
-      display: "flex", fontFamily: sans, fontSize: px(13), fontWeight: 600, lineHeight: 1, color: look.ink,
-      padding: look.ground ? `${px(5)}px ${px(10)}px` : `${px(5)}px 0`, borderRadius: px(12),
-      ...(look.ground ? { backgroundImage: look.ground } : {}),
-    }}>{test.label}</div>
-  );
+/** A standout test's rank and dot: gold for the top 1%, silver 5%, bronze 10%. Below that, no words. */
+function metal(percentile: number | undefined) {
+  if (percentile === undefined || percentile < 90) return null;
+  if (percentile >= 99) return { text: "#E8CF8E", dot: "linear-gradient(135deg, #EBD18B 0%, #D9B969 55%, #C59D4E 100%)" };
+  if (percentile >= 95) return { text: "#DAD6CE", dot: "linear-gradient(135deg, #F4F2EE 0%, #BDB8AE 100%)" };
+  return { text: "#DDAA80", dot: "linear-gradient(135deg, #EDCDAE 0%, #B98257 100%)" };
 }
 
 function Wordmark({ color }: { color: string }) {
   return <div style={{ display: "flex", fontFamily: serif, fontSize: px(22), fontWeight: 600, letterSpacing: px(-0.4), color }}>murph</div>;
 }
 
-/** Strength or Movement: up to four tests as tiles, best ranked first, each with its Top N chip. */
 type Picture = { element: ReactElement; width: number; height: number };
 type Chart<T extends CombineCharts["combine"]["type"]> = Extract<CombineCharts["combine"], { type: T }>;
 
+/** The test's place in its group: the middle is average, the dot is the member. Shared ranks start at average. */
+function Track({ percentile, ground, dot }: { percentile: number; ground: string; dot: string }) {
+  const width = px(139);
+  const size = px(14);
+  return (
+    <div style={{ display: "flex", position: "relative", width, height: size }}>
+      <div style={{ position: "absolute", left: 0, top: px(4), width, height: px(6), borderRadius: px(3), backgroundColor: "#FFFFFF1A" }} />
+      <div style={{ position: "absolute", left: width / 2, top: px(4), width: width / 2, height: px(6), borderRadius: px(3), backgroundColor: "#FFFFFF2E" }} />
+      <div style={{
+        position: "absolute", left: (Math.min(100, percentile) / 100) * (width - size), top: 0, width: size, height: size,
+        borderRadius: size, border: `${px(2.5)}px solid ${ground}`, backgroundImage: dot,
+      }} />
+    </div>
+  );
+}
+
+/**
+ * Strength or Movement: up to four tests as tiles in the order they were taken, each with its number and,
+ * when it ranks at average or better, a track with the member's dot. The top 10% say their rank.
+ */
 export function combineTestsPicture(chart: Chart<"combine_tests">): Picture {
-  const shown = [...chart.tests]
-    .sort((a, b) => (b.percentile ?? -1) - (a.percentile ?? -1))
-    .slice(0, 4);
+  const shown = chart.tests.slice(0, 4);
   const more = chart.tests.length - shown.length;
   const rows = [shown.slice(0, 2), shown.slice(2, 4)].filter(row => row.length);
-  const tileHeight = rows.length === 1 ? 200 : 124;
-  const foot = [chart.against ? `Ranked against ${chart.against}` : null, more > 0 ? `${more} more ${more === 1 ? "test" : "tests"}` : null]
-    .filter(Boolean).join(" · ");
+  const ground = chart.part === "strength" ? "#232924" : olive;
+  const plain = chart.part === "strength" ? "linear-gradient(#C9D3AE, #C9D3AE)" : `linear-gradient(${cream}, ${cream})`;
+  const tracked = shown.some(test => test.percentile !== undefined);
+  const foot = [
+    tracked && chart.against ? `Middle of each line is average for ${chart.against}` : "Murph Combine",
+    more > 0 ? `${more} more ${more === 1 ? "test" : "tests"}` : null,
+  ].filter(Boolean).join(" · ");
   const element = (
     <div style={{
       width: SIDE, height: SIDE, display: "flex", flexDirection: "column", justifyContent: "space-between",
-      padding: `${px(22)}px ${px(24)}px`, backgroundColor: chart.part === "strength" ? "#232924" : olive,
+      padding: `${px(22)}px ${px(24)}px`, backgroundColor: ground,
     }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <div style={{ display: "flex", fontFamily: serif, fontSize: px(30), fontWeight: 600, letterSpacing: px(-0.6), color: cream }}>
@@ -83,29 +90,38 @@ export function combineTestsPicture(chart: Chart<"combine_tests">): Picture {
       <div style={{ display: "flex", flexDirection: "column", gap: px(12) }}>
         {rows.map((row, index) => (
           <div key={index} style={{ display: "flex", gap: px(12) }}>
-            {row.map(test => (
-              <div key={test.key} style={{
-                flex: 1, height: px(tileHeight), display: "flex", flexDirection: "column", justifyContent: "space-between",
-                padding: `${px(12)}px ${px(12)}px ${px(14)}px ${px(16)}px`, borderRadius: px(20), backgroundColor: "#FFFFFF12",
-              }}>
-                <div style={{ display: "flex", justifyContent: "flex-end", height: px(24), alignItems: "center" }}>
-                  <Pill test={test} />
-                </div>
-                <div style={{ display: "flex", flexDirection: "column" }}>
-                  <div style={{ display: "flex", alignItems: "baseline", gap: px(4) }}>
-                    <div style={{ display: "flex", fontFamily: serif, fontSize: px(50), fontWeight: 600, letterSpacing: px(-1.5), lineHeight: 1, color: cream }}>
-                      {numberText(test.value)}
-                    </div>
-                    <div style={{ display: "flex", fontFamily: sans, fontSize: px(14), fontWeight: 600, color: "#FFFFFFB3" }}>
-                      {unitWord(test.unit)}
-                    </div>
+            {row.map(test => {
+              const look = metal(test.percentile);
+              return (
+                <div key={test.key} style={{
+                  flex: 1, height: px(132), display: "flex", flexDirection: "column", justifyContent: "space-between",
+                  padding: `${px(14)}px ${px(16)}px ${px(16)}px`, borderRadius: px(20), backgroundColor: "#FFFFFF12",
+                }}>
+                  <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", height: px(20) }}>
+                    {look && test.label ? (
+                      <div style={{ display: "flex", fontFamily: sans, fontSize: px(13), fontWeight: 600, color: look.text }}>{test.label}</div>
+                    ) : null}
                   </div>
-                  <div style={{ display: "flex", marginTop: px(4), fontFamily: sans, fontSize: px(15), fontWeight: 600, color: cream }}>
-                    {shortName(test)}
+                  <div style={{ display: "flex", flexDirection: "column", gap: px(10) }}>
+                    <div style={{ display: "flex", flexDirection: "column" }}>
+                      <div style={{ display: "flex", alignItems: "baseline", gap: px(4) }}>
+                        <div style={{ display: "flex", fontFamily: serif, fontSize: px(44), fontWeight: 600, letterSpacing: px(-1.3), lineHeight: 1, color: cream }}>
+                          {numberText(test.value)}
+                        </div>
+                        <div style={{ display: "flex", fontFamily: sans, fontSize: px(14), fontWeight: 600, color: "#FFFFFFB3" }}>
+                          {unitWord(test.unit)}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", marginTop: px(2), fontFamily: sans, fontSize: px(15), fontWeight: 600, color: cream }}>
+                        {shortName(test)}
+                      </div>
+                    </div>
+                    {test.percentile === undefined ? <div style={{ display: "flex", height: px(14) }} />
+                      : <Track percentile={test.percentile} ground={ground} dot={look?.dot ?? plain} />}
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             {row.length === 1 ? <div style={{ display: "flex", flex: 1 }} /> : null}
           </div>
         ))}
@@ -125,10 +141,10 @@ function at(center: { x: number; y: number }, radius: number, index: number, cou
 /** Up to four tests as lines, for a cover with too few ranks to draw a shape. */
 function TestLines({ tests }: { tests: readonly CombineCardTest[] }) {
   return (
-    <div style={{ position: "absolute", left: px(32), right: px(32), top: px(84), display: "flex", flexDirection: "column", gap: px(14) }}>
+    <div style={{ position: "absolute", left: px(32), right: px(32), top: px(64), display: "flex", flexDirection: "column", gap: px(10) }}>
       {tests.slice(0, 4).map(test => (
         <div key={test.key} style={{ display: "flex", alignItems: "baseline", gap: px(8) }}>
-          <div style={{ display: "flex", fontFamily: serif, fontSize: px(40), fontWeight: 600, letterSpacing: px(-1.2), lineHeight: 1, color: ink }}>
+          <div style={{ display: "flex", fontFamily: serif, fontSize: px(34), fontWeight: 600, letterSpacing: px(-1), lineHeight: 1, color: ink }}>
             {numberText(test.value)}
           </div>
           <div style={{ display: "flex", fontFamily: sans, fontSize: px(15), fontWeight: 600, color: "#6B6F66" }}>
@@ -142,8 +158,9 @@ function TestLines({ tests }: { tests: readonly CombineCardTest[] }) {
 
 /**
  * The cover: the ranked tests as one shape (each spoke a test, the rim the top of its group) and the overall
- * rank under it. Fewer than three ranked tests list the tests instead. No overall rank (below Top 40%, or no
- * sex on file) says how many tests were done.
+ * rank under it. Shared ranks start at average, so the shape never shrinks below its middle ring. Fewer than
+ * three ranked tests list the tests instead. No overall rank (below Top 40%, or no sex on file) says how many
+ * tests were done.
  */
 export function combineShapePicture(chart: Chart<"combine_shape">): Picture {
   const ranked = chart.tests.flatMap(test => test.percentile === undefined ? [] : [{ ...test, percentile: test.percentile }]);
