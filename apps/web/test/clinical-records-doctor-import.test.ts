@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assertCmsDownloadUrl,
   CMS_DATASET_SPECS,
@@ -132,23 +132,27 @@ describe("public CMS clinician import", () => {
     let attempts = 0;
     const recovered = await withCmsDbRetry(async () => {
       attempts++;
-      if (attempts < 3) throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "P1017" });
+      if (attempts < 3) throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
       return "ok";
     }, [1, 1, 1]);
     expect(recovered).toBe("ok");
     expect(attempts).toBe(3);
 
-    expect(isRetryableCmsDbError(Object.assign(new Error("constraint"), { code: "P2010", meta: { code: "23514" } }))).toBe(false);
-    expect(isRetryableCmsDbError(Object.assign(new Error("raw"), { code: "P2010", meta: { code: "57014" } }))).toBe(true);
+    expect(isRetryableCmsDbError(Object.assign(new Error("constraint"), { code: "23514" }))).toBe(false);
+    expect(isRetryableCmsDbError(Object.assign(new Error("raw"), { code: "57014" }))).toBe(true);
+    expect(isRetryableCmsDbError(Object.assign(new Error("raw"), { code: "ECONNRESET" }))).toBe(true);
 
     const formatted = formatCmsImportError(
-      Object.assign(new Error("postgres://secret:pass@host/db failed"), { name: "PrismaClientKnownRequestError", code: "P2010", meta: { code: "57014" } }),
-      { stage: "upsert", imported: 250_000, deduped: 120_000 },
+      Object.assign(new Error("postgres://secret:pass@host/db failed"), { name: "DatabaseError", code: "57014" }),
+      { stage: "load", imported: 250_000, deduped: 120_000 },
     );
     expect(formatted).not.toContain("secret");
-    expect(formatted).toContain('"stage":"upsert"');
-    expect(formatted).toContain('"code":"P2010"');
-    expect(formatted).toContain('"pgCode":"57014"');
+    expect(formatted).toContain('"stage":"load"');
+    expect(formatted).toContain('"code":"57014"');
+
+    vi.stubEnv("MURPH_DOCTOR_DIRECTORY_DB_URL", "");
+    await expect(importCmsDoctors(["--clinicians", "unused.csv"])).rejects.toThrow(/MURPH_DOCTOR_DIRECTORY_DB_URL is required/u);
+    vi.unstubAllEnvs();
   });
 });
 

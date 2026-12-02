@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Re-import all CMS clinicians even when the current CMS and portal directory snapshot matches production.
+        description: Re-import all CMS clinicians even when the current CMS and portal directory snapshot matches the doctor directory database.
         type: boolean
         default: false
       dry_run:
-        description: Download and match the full CMS snapshot without writing to production Postgres.
+        description: Download and match the full CMS snapshot without writing to the doctor directory database.
         type: boolean
         default: false
   schedule:
@@ -44,9 +44,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Generate Prisma client
-        run: pnpm --dir apps/web prisma:generate
-
       - name: Download public CMS Care Compare datasets
         run: |
           set -euo pipefail
@@ -56,16 +53,17 @@ jobs:
             > "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
           cat "$RUNNER_TEMP/cms-doctors/fetch-summary.json"
 
-      - name: Import CMS clinicians into clinical_doctor_directory
+      # The directory has its own database; this job never touches the primary database.
+      - name: Import CMS clinicians into the doctor directory database
         env:
-          DATABASE_URL: ${{ inputs.dry_run && '' || secrets.HOSTED_WEB_DIRECT_DATABASE_URL }}
+          MURPH_DOCTOR_DIRECTORY_DB_URL: ${{ !inputs.dry_run && secrets.MURPH_DOCTOR_DIRECTORY_WRITE_DB_URL || '' }}
           FORCE_IMPORT: ${{ inputs.force && '1' || '0' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
         run: |
           set -euo pipefail
 
-          if [ "$DRY_RUN" != "1" ] && [ -z "${DATABASE_URL}" ]; then
-            echo "::error::HOSTED_WEB_DIRECT_DATABASE_URL is required to sync clinical_doctor_directory."
+          if [ "$DRY_RUN" != "1" ] && [ -z "${MURPH_DOCTOR_DIRECTORY_DB_URL}" ]; then
+            echo "::error::MURPH_DOCTOR_DIRECTORY_WRITE_DB_URL is required to sync the doctor directory."
             exit 1
           fi
 

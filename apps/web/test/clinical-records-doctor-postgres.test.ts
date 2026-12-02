@@ -1,14 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import pg from "pg";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  deleteStaleCmsDoctors,
+  createDoctorPortalMatcher,
+  ensureDoctorDirectory,
+  importCmsDoctors,
+  insertCmsDoctorBatch,
   isCmsSnapshotUnchanged,
-  upsertCmsDoctorBatch,
-  type CmsDoctorSqlExecutor,
+  prepareNextDoctorTable,
+  publishNextDoctorTable,
+  type CmsDoctorRow,
 } from "../scripts/import-cms-clinical-doctors";
+import { doctorDirectoryQuery, type DoctorDirectoryRow } from "../src/lib/clinical-records/doctor-directory";
+import { syntheticEpic } from "./clinical-doctor-fixtures";
 
 const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
@@ -22,8 +30,19 @@ if (enabled) {
   }
 }
 
-describe.skipIf(!enabled)("clinical doctor directory and office request migration (PostgreSQL)", () => {
-  it("applies migration cleanly, enforces bounds/uniqueness/cascade, and serves prefix queries", async () => {
+function doctor(id: string, name: string, lastName: string, sourceVersion: string, overrides: Partial<CmsDoctorRow> = {}): CmsDoctorRow {
+  return {
+    id, npi: "1000000010", normalizedName: name, normalizedLastName: lastName, displayName: `Dr. ${name}`,
+    credentials: "MD", primarySpecialty: "Family Medicine", practiceName: "Cedar Birch Care",
+    street: ['100 Main St, Ste "A"', "Floor 2"], city: "Sampleton", normalizedCity: "sampleton", state: "MA",
+    postalCode: "02108", latitude: 42.36, longitude: -71.06,
+    portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
+    sourceVersion, ...overrides,
+  };
+}
+
+describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
+  it("keeps office requests and the lookup cache on the primary and drops the moved directory after drain", async () => {
     const client = new pg.Client({ connectionString: databaseUrl });
     const schema = `"clinical_doctor_${randomUUID()}"`;
     await client.connect();
@@ -36,135 +55,128 @@ describe.skipIf(!enabled)("clinical doctor directory and office request migratio
         "../prisma/migrations/20261201120000_clinical_doctor_directory/migration.sql", import.meta.url,
       ), "utf8"));
 
-      // Insert a valid doctor row and verify prefix search works
-      await client.query(`
-        INSERT INTO clinical_doctor_directory (
-          id, npi, normalized_name, normalized_last_name, display_name, credentials,
-          primary_specialty, practice_name, street, city, normalized_city, state,
-          postal_code, latitude, longitude, portal_candidates, source_version, updated_at
-        ) VALUES (
-          'cms-1000000001-0', '1000000001', 'marin vale', 'vale', 'Dr. Marin Vale', 'MD',
-          'Internal Medicine', 'Harborview Care', ARRAY['100 Beacon St'], 'Sampleton', 'sampleton', 'MA',
-          '02108', 42.36, -71.06,
-          '[{"providerDirectoryEntryId":"epic-sample","matchBasis":"cms_address","confidence":"high"}]'::jsonb,
-          'cms-2026-12', NOW()
-        );
-      `);
-      const prefixHits = await client.query(`
-        SELECT id FROM clinical_doctor_directory WHERE normalized_name LIKE 'marin%'
-      `);
-      expect(prefixHits.rows).toEqual([{ id: "cms-1000000001-0" }]);
-
-      // Enforce portal_candidates array bound (max 8)
-      const nineCandidates = JSON.stringify(Array.from({ length: 9 }, (_, i) => ({
-        providerDirectoryEntryId: `epic-${i}`, matchBasis: "cms_org_name", confidence: "medium",
-      })));
-      await expect(client.query(`
-        INSERT INTO clinical_doctor_directory (
-          id, npi, normalized_name, normalized_last_name, display_name, street,
-          normalized_city, portal_candidates, source_version, updated_at
-        ) VALUES ('bad', '1000000002', 'a b', 'b', 'A B', ARRAY[]::text[], '', $1::jsonb, 'v1', NOW())
-      `, [nineCandidates])).rejects.toThrow(/clinical_doctor_candidates_bound/u);
-
-      // Enforce lookup cache status enum
       await expect(client.query(`
         INSERT INTO clinical_doctor_lookup_cache (query_hash, status, result, expires_at, updated_at)
         VALUES ('h1', 'invalid_status', '{}'::jsonb, NOW() + INTERVAL '1 day', NOW())
       `)).rejects.toThrow(/status/u);
 
-      // Enforce unique (member_id, office_key) and ON DELETE CASCADE on hosted_member
-      await client.query(`
-        INSERT INTO clinical_doctor_office_request (
-          id, member_id, office_key, doctor_display_name, practice_name, match_source
-        ) VALUES ('cor_1', 'mem_a', 'key_1', 'Dr. Marin Vale', 'Cedar Creek', 'cms');
-      `);
-      await expect(client.query(`
-        INSERT INTO clinical_doctor_office_request (
-          id, member_id, office_key, doctor_display_name, practice_name, match_source
-        ) VALUES ('cor_2', 'mem_a', 'key_1', 'Dr. Marin Vale', 'Cedar Creek', 'cms');
-      `)).rejects.toThrow(/unique|duplicate/iu);
-
-      // Another member can request the same office
-      await client.query(`
-        INSERT INTO clinical_doctor_office_request (
-          id, member_id, office_key, doctor_display_name, practice_name, match_source
-        ) VALUES ('cor_3', 'mem_b', 'key_1', 'Dr. Marin Vale', 'Cedar Creek', 'cms');
-      `);
-
-      // Deleting mem_a cascades only mem_a's office request
+      const officeRequest = (id: string, member: string) => client.query(`
+        INSERT INTO clinical_doctor_office_request (id, member_id, office_key, doctor_display_name, practice_name, match_source)
+        VALUES ($1, $2, 'key_1', 'Dr. Marin Vale', 'Cedar Creek', 'cms')
+      `, [id, member]);
+      await officeRequest("cor_1", "mem_a");
+      await expect(officeRequest("cor_2", "mem_a")).rejects.toThrow(/unique|duplicate/iu);
+      await officeRequest("cor_3", "mem_b");
       await client.query(`DELETE FROM hosted_member WHERE id = 'mem_a'`);
-      const remaining = await client.query(`SELECT id, member_id FROM clinical_doctor_office_request`);
-      expect(remaining.rows).toEqual([{ id: "cor_3", member_id: "mem_b" }]);
+      expect((await client.query(`SELECT id, member_id FROM clinical_doctor_office_request`)).rows)
+        .toEqual([{ id: "cor_3", member_id: "mem_b" }]);
 
-      // Exercise bulk jsonb_to_recordset upsert, unchanged check, and stale cleanup
-      const executor: CmsDoctorSqlExecutor = {
-        async $executeRaw(query) {
-          const result = await client.query(query.text, [...query.values]);
-          return result.rowCount ?? 0;
-        },
-        async $queryRaw<T>(query: { text: string; values: readonly unknown[] }) {
-          const result = await client.query(query.text, [...query.values]);
-          return result.rows as T;
-        },
-      };
-
-      const v2 = "cms-v2-test";
-      await upsertCmsDoctorBatch(executor, [
-        {
-          id: "cms-bulk-1", npi: "1000000010", normalizedName: "elara ma", normalizedLastName: "ma",
-          displayName: "Dr. Elara Ma, MD", credentials: "MD", primarySpecialty: "Family Medicine",
-          practiceName: "Cedar Birch Care", street: ['100 Main St, Ste "A"', "Floor 2"],
-          city: "Sampleton", normalizedCity: "sampleton", state: "MA", postalCode: "02108",
-          latitude: 42.36, longitude: -71.06,
-          portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
-          sourceVersion: v2,
-        },
-        {
-          id: "cms-bulk-1", npi: "1000000010", normalizedName: "elara ma", normalizedLastName: "ma",
-          displayName: "Dr. Elara Ma, MD", credentials: "MD", primarySpecialty: "Internal Medicine",
-          practiceName: "Cedar Birch Care", street: ['100 Main St, Ste "A"', "Floor 2"],
-          city: "Sampleton", normalizedCity: "sampleton", state: "MA", postalCode: "02108",
-          latitude: 42.36, longitude: -71.06,
-          portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
-          sourceVersion: v2,
-        },
-        {
-          id: "cms-bulk-2", npi: "1000000011", normalizedName: "rowan cole", normalizedLastName: "cole",
-          displayName: "Dr. Rowan Cole, DO", credentials: "DO", primarySpecialty: null,
-          practiceName: null, street: [], city: null, normalizedCity: "", state: "TX", postalCode: null,
-          latitude: null, longitude: null, portalCandidates: [], sourceVersion: v2,
-        },
-      ]);
-
-      // Old v1 row still exists -> snapshot is not yet unchanged
-      expect(await isCmsSnapshotUnchanged(executor, v2, 2)).toEqual({ unchanged: false, existingCount: 2 });
-
-      // Deleting stale rows removes cms-1000000001-0 ('cms-2026-12') while keeping v2 rows
-      expect(await deleteStaleCmsDoctors(executor, v2)).toBe(1);
-      expect(await isCmsSnapshotUnchanged(executor, v2, 2)).toEqual({ unchanged: true, existingCount: 2 });
-      expect(await isCmsSnapshotUnchanged(executor, v2, 3)).toEqual({ unchanged: false, existingCount: 2 });
-
-      const bulkRows = await client.query(`
-        SELECT id, primary_specialty, street, portal_candidates
-        FROM clinical_doctor_directory ORDER BY id
+      const contract = await readFile(new URL(
+        "../prisma/contract-migrations/20261202040000_drop_clinical_doctor_directory_after_move/migration.sql", import.meta.url,
+      ), "utf8");
+      await client.query(contract);
+      await client.query(contract);
+      const tables = await client.query<{ name: string | null }>(`
+        SELECT to_regclass('clinical_doctor_directory')::text AS name
+        UNION ALL SELECT to_regclass('clinical_doctor_office_request')::text
+        UNION ALL SELECT to_regclass('clinical_doctor_lookup_cache')::text
       `);
-      expect(bulkRows.rows).toEqual([
-        {
-          id: "cms-bulk-1",
-          primary_specialty: "Internal Medicine",
-          street: ['100 Main St, Ste "A"', "Floor 2"],
-          portal_candidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
-        },
-        {
-          id: "cms-bulk-2",
-          primary_specialty: null,
-          street: [],
-          portal_candidates: [],
-        },
-      ]);
+      expect(tables.rows.map(row => row.name)).toEqual([null, "clinical_doctor_office_request", "clinical_doctor_lookup_cache"]);
     } finally {
       await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
       await client.end();
+    }
+  });
+
+  it("swaps whole snapshots in, keeps retries idempotent, and serves exact names past a full prefix window", async () => {
+    const schemaName = `doctor_directory_${randomUUID().replaceAll("-", "")}`;
+    const db = new pg.Pool({ connectionString: databaseUrl, max: 1, options: `-c search_path=${schemaName}` });
+    await db.query(`CREATE SCHEMA ${schemaName}`);
+    try {
+      await ensureDoctorDirectory(db);
+      await ensureDoctorDirectory(db);
+      expect(await isCmsSnapshotUnchanged(db, "v1", 1)).toEqual({ unchanged: false, existingCount: 0 });
+
+      await prepareNextDoctorTable(db);
+      const brians = Array.from({ length: 120 }, (_, i) => doctor(`cms-brian-${String(i).padStart(3, "0")}`, "brian vale", "vale", "v1"));
+      expect(await insertCmsDoctorBatch(db, brians)).toBe(120);
+      const ian = doctor("cms-ian", "ian vale", "vale", "v1", { primarySpecialty: "Internal Medicine" });
+      // A retried batch whose first attempt committed, and a repeated id, insert nothing new.
+      expect(await insertCmsDoctorBatch(db, [ian, { ...ian, primarySpecialty: "Cardiology" }])).toBe(1);
+      expect(await insertCmsDoctorBatch(db, [ian])).toBe(0);
+      const tooMany = Array.from({ length: 9 }, (_, i) => ({ providerDirectoryEntryId: `epic-${i}`, matchBasis: "cms_org_name", confidence: "medium" }));
+      await expect(insertCmsDoctorBatch(db, [doctor("cms-bad", "a b", "b", "v1", { portalCandidates: tooMany as CmsDoctorRow["portalCandidates"] })]))
+        .rejects.toThrow(/clinical_doctor_candidates_bound/u);
+      // Nothing is live until the snapshot is published.
+      expect(await isCmsSnapshotUnchanged(db, "v1", 1)).toEqual({ unchanged: false, existingCount: 0 });
+      await publishNextDoctorTable(db);
+      expect(await isCmsSnapshotUnchanged(db, "v1", 121)).toEqual({ unchanged: true, existingCount: 121 });
+      expect(await isCmsSnapshotUnchanged(db, "v1", 122)).toEqual({ unchanged: false, existingCount: 121 });
+
+      const search = async (filter: Parameters<typeof doctorDirectoryQuery>[0]) => {
+        const { text, values } = doctorDirectoryQuery(filter);
+        return (await db.query<DoctorDirectoryRow>(text, values)).rows;
+      };
+      const ianRows = await search({ name: "ian vale", lastName: "vale", state: "", city: "", box: null });
+      expect(ianRows[0]).toEqual({
+        id: "cms-ian", npi: "1000000010", normalizedName: "ian vale", normalizedLastName: "vale", displayName: "Dr. ian vale",
+        credentials: "MD", primarySpecialty: "Internal Medicine", practiceName: "Cedar Birch Care",
+        street: ['100 Main St, Ste "A"', "Floor 2"], city: "Sampleton", normalizedCity: "sampleton", state: "MA", postalCode: "02108",
+        latitude: 42.36, longitude: -71.06,
+        portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
+      });
+      // The general window is capped at 100 rows and sorts every "brian vale" first.
+      expect(ianRows.filter(row => row.id === "cms-ian")).toHaveLength(1);
+      expect(ianRows).toHaveLength(1 + 100);
+      expect(await search({ name: "vale", lastName: "vale", state: "TX", city: "", box: null }))
+        .toHaveLength(40 + 0 + 100);
+
+      // The next snapshot replaces the old one whole, under the same index names.
+      await prepareNextDoctorTable(db);
+      await insertCmsDoctorBatch(db, [doctor("cms-cruz", "elena de la cruz", "de la cruz", "v2")]);
+      await publishNextDoctorTable(db);
+      expect(await isCmsSnapshotUnchanged(db, "v2", 1)).toEqual({ unchanged: true, existingCount: 1 });
+      expect((await search({ name: "de la cruz", lastName: "cruz", state: "", city: "", box: null })).map(row => row.id)).toContain("cms-cruz");
+      const objects = await db.query<{ relname: string }>(`
+        SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 ORDER BY c.relname
+      `, [schemaName]);
+      expect(objects.rows.map(row => row.relname)).toEqual([
+        "clinical_doctor_directory", "clinical_doctor_directory_last_name_prefix_idx",
+        "clinical_doctor_directory_name_prefix_idx", "clinical_doctor_directory_pkey",
+      ]);
+    } finally {
+      await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
+      await db.end();
+    }
+  });
+  it("publishes through the real entry point and discards a failed load instead of keeping a second copy", async () => {
+    const schemaName = `doctor_import_${randomUUID().replaceAll("-", "")}`;
+    const scoped = new URL(databaseUrl);
+    scoped.searchParams.set("options", `-c search_path=${schemaName}`);
+    const db = new pg.Pool({ connectionString: scoped.toString(), max: 1 });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cms-doc-pg-"));
+    await db.query(`CREATE SCHEMA ${schemaName}`);
+    vi.stubEnv("MURPH_DOCTOR_DIRECTORY_DB_URL", scoped.toString());
+    try {
+      const file = path.join(dir, "clinicians.csv");
+      await writeFile(file, "NPI,Provider First Name,Provider Last Name,Cred,Pri_spec,Facility Name,adr_ln_1,City/Town,State,ZIP Code\n"
+        + "0000000001,MARIN,VALE,MD,INTERNAL MEDICINE,COPPER BIRCH HEALTH,47 CEDAR ROAD,SAMPLETON,MA,02108\n", "utf8");
+      const match = createDoctorPortalMatcher([syntheticEpic]);
+      expect(await importCmsDoctors(["--clinicians", file, "--min-rows", "1"], { match })).toMatchObject({ imported: 1, skippedUnchanged: false });
+      expect(await importCmsDoctors(["--clinicians", file, "--min-rows", "1", "--skip-if-unchanged"], { match }))
+        .toMatchObject({ skippedUnchanged: true, existingCount: 1 });
+      await expect(importCmsDoctors(["--clinicians", file, "--min-rows", "2"], { match })).rejects.toThrow(/keeping the live snapshot/u);
+      const tables = await db.query<{ live: string | null; next: string | null; rows: string }>(`
+        SELECT to_regclass('clinical_doctor_directory')::text AS live, to_regclass('clinical_doctor_directory_next')::text AS next,
+          (SELECT count(*) FROM clinical_doctor_directory)::text AS rows
+      `);
+      expect(tables.rows[0]).toEqual({ live: "clinical_doctor_directory", next: null, rows: "1" });
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+      await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
+      await db.end();
     }
   });
 });
