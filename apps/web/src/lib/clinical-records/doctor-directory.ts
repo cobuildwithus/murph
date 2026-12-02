@@ -71,21 +71,28 @@ export function doctorDirectoryQuery(filter: DoctorDirectoryFilter): { text: str
   return { text: parts.join("\nUNION ALL\n"), values };
 }
 
+const STATEMENT_TIMEOUT = "4s";
 let pool: PgPool | null = null;
 
 function doctorDirectoryPool(): PgPool | null {
   if (pool) return pool;
   const url = process.env[DOCTOR_DIRECTORY_DATABASE_ENV]?.trim();
   if (!url) return null;
+  // Same shape as the primary database pool (prisma.ts): the URL is PlanetScale's pooled
+  // PgBouncer endpoint (transaction mode), so every function instance shares a few server
+  // connections; each instance keeps a small pool attached to Vercel, and a short idle
+  // window stops idle connections from holding the invocation open.
   pool = new pg.Pool({
     connectionString: normalizeProductLabelsConnectionString(url),
-    connectionTimeoutMillis: 3_000,
-    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
+    idleTimeoutMillis: 5_000,
     max: 3,
-    // PlanetScale's pooled endpoint rejects statement_timeout as a startup parameter.
+    // Transport guard only; the server-side bound is SET LOCAL in each read.
     query_timeout: 5_000,
   });
   pool.on("error", () => console.warn("Doctor directory database idle connection error."));
+  // A checked-out client's error rejects its query; without a listener it would crash the function.
+  pool.on("connect", client => client.on("error", () => undefined));
   attachDatabasePool(pool);
   return pool;
 }
@@ -95,9 +102,18 @@ export async function readDoctorDirectory(filter: DoctorDirectoryFilter): Promis
   const database = doctorDirectoryPool();
   if (!database) return [];
   const { text, values } = doctorDirectoryQuery(filter);
+  let client: pg.PoolClient | null = null;
   try {
-    return (await database.query<DoctorDirectoryRow>(text, values)).rows;
+    client = await database.connect();
+    // PlanetScale's pooled endpoint rejects statement_timeout as a startup parameter, and a
+    // client-side timeout leaves the backend running; bound the read on the server instead.
+    await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
+    const { rows } = await client.query<DoctorDirectoryRow>(text, values);
+    await client.query("COMMIT");
+    client.release();
+    return rows;
   } catch (error) {
+    client?.release(true);
     const code = (error as { code?: unknown } | null)?.code;
     console.warn("Doctor directory read failed.", {
       errorName: error instanceof Error ? error.name : typeof error,

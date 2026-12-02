@@ -161,7 +161,7 @@ export function assertCmsClinicianHeaders(row: CmsRow): void {
 const INSERT_BATCH_SIZE = 500;
 const PROGRESS_LOG_INTERVAL = 100_000;
 const DB_RETRY_DELAYS_MS = [1_000, 3_000, 8_000] as const;
-const RETRYABLE_PG_CODES = new Set(["08000", "08001", "08003", "08006", "40001", "40P01", "57014", "57P01", "57P02", "57P03"]);
+const RETRYABLE_PG_CODES = new Set(["08000", "08001", "08003", "08006", "40001", "40P01", "55P03", "57014", "57P01", "57P02", "57P03"]);
 const RETRYABLE_NET_CODES = new Set(["ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"]);
 const RETRYABLE_MESSAGE_RE = /connection terminated|socket hang up|econnreset|etimedout|timeout|closed the connection/iu;
 const SAFE_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/u;
@@ -314,20 +314,28 @@ export async function insertCmsDoctorBatch(db: CmsDoctorDatabase, rows: readonly
 export async function publishNextDoctorTable(db: CmsDoctorDatabase): Promise<void> {
   for (const statement of doctorTableSql(NEXT_TABLE, false).slice(1)) await withCmsDbRetry(() => db.query(statement));
   await withCmsDbRetry(() => db.query(`ANALYZE ${NEXT_TABLE}`));
-  const client = await db.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query("SET LOCAL lock_timeout = '10s'");
-    await client.query(`DROP TABLE IF EXISTS ${LIVE_TABLE}`);
-    await client.query(`ALTER TABLE ${NEXT_TABLE} RENAME TO ${LIVE_TABLE}`);
-    for (const suffix of INDEX_SUFFIXES) await client.query(`ALTER INDEX ${NEXT_TABLE}_${suffix} RENAME TO ${LIVE_TABLE}_${suffix}`);
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
-  }
+  // Searches queue behind the DROP's lock, so wait briefly and retry rather than stall them.
+  await withCmsDbRetry(async () => {
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL lock_timeout = '2s'");
+      await client.query(`DROP TABLE IF EXISTS ${LIVE_TABLE}`);
+      await client.query(`ALTER TABLE ${NEXT_TABLE} RENAME TO ${LIVE_TABLE}`);
+      for (const suffix of INDEX_SUFFIXES) await client.query(`ALTER INDEX ${NEXT_TABLE}_${suffix} RENAME TO ${LIVE_TABLE}_${suffix}`);
+      await client.query("COMMIT");
+      client.release();
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      client.release(true);
+      throw error;
+    }
+  });
+}
+
+/** A failed load must not hold a second full copy on disk until next week's run. */
+export async function discardNextDoctorTable(db: CmsDoctorDatabase): Promise<void> {
+  await db.query(`DROP TABLE IF EXISTS ${NEXT_TABLE}`).catch(() => undefined);
 }
 
 export async function isCmsSnapshotUnchanged(
@@ -349,7 +357,11 @@ export async function isCmsSnapshotUnchanged(
 function openDoctorDirectoryDatabase(): pg.Pool {
   const url = process.env[DOCTOR_DIRECTORY_DATABASE_ENV]?.trim();
   if (!url) throw new Error(`${DOCTOR_DIRECTORY_DATABASE_ENV} is required unless --dry-run is set.`);
-  return new pg.Pool({ connectionString: normalizeProductLabelsConnectionString(url), connectionTimeoutMillis: 10_000, max: 1 });
+  const pool = new pg.Pool({ connectionString: normalizeProductLabelsConnectionString(url), connectionTimeoutMillis: 10_000, max: 1 });
+  // A dropped idle or checked-out connection surfaces through the failing query, not as a crash.
+  pool.on("error", () => undefined);
+  pool.on("connect", client => client.on("error", () => undefined));
+  return pool;
 }
 
 async function computeCmsSourceVersion(files: readonly string[]): Promise<string> {
@@ -477,6 +489,9 @@ export async function importCmsDoctors(
       imported: progress.imported, deduped: progress.deduped, unsupported, skipped, unresolvedAffiliations,
       skippedUnchanged: false, dryRun, sourceVersion,
     };
+  } catch (error) {
+    if (database) await discardNextDoctorTable(database);
+    throw error;
   } finally { await database?.end(); }
 }
 

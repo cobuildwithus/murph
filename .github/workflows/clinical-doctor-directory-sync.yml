@@ -56,7 +56,7 @@ jobs:
       # The directory has its own database; this job never touches the primary database.
       - name: Import CMS clinicians into the doctor directory database
         env:
-          MURPH_DOCTOR_DIRECTORY_DB_URL: ${{ inputs.dry_run && '' || secrets.MURPH_DOCTOR_DIRECTORY_WRITE_DB_URL }}
+          MURPH_DOCTOR_DIRECTORY_DB_URL: ${{ !inputs.dry_run && secrets.MURPH_DOCTOR_DIRECTORY_WRITE_DB_URL || '' }}
           FORCE_IMPORT: ${{ inputs.force && '1' || '0' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
         run: |

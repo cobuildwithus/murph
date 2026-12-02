@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import pg from "pg";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  createDoctorPortalMatcher,
   ensureDoctorDirectory,
+  importCmsDoctors,
   insertCmsDoctorBatch,
   isCmsSnapshotUnchanged,
   prepareNextDoctorTable,
@@ -12,6 +16,7 @@ import {
   type CmsDoctorRow,
 } from "../scripts/import-cms-clinical-doctors";
 import { doctorDirectoryQuery, type DoctorDirectoryRow } from "../src/lib/clinical-records/doctor-directory";
+import { syntheticEpic } from "./clinical-doctor-fixtures";
 
 const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
@@ -141,6 +146,35 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
         "clinical_doctor_directory_name_prefix_idx", "clinical_doctor_directory_pkey",
       ]);
     } finally {
+      await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
+      await db.end();
+    }
+  });
+  it("publishes through the real entry point and discards a failed load instead of keeping a second copy", async () => {
+    const schemaName = `doctor_import_${randomUUID().replaceAll("-", "")}`;
+    const scoped = new URL(databaseUrl);
+    scoped.searchParams.set("options", `-c search_path=${schemaName}`);
+    const db = new pg.Pool({ connectionString: scoped.toString(), max: 1 });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cms-doc-pg-"));
+    await db.query(`CREATE SCHEMA ${schemaName}`);
+    vi.stubEnv("MURPH_DOCTOR_DIRECTORY_DB_URL", scoped.toString());
+    try {
+      const file = path.join(dir, "clinicians.csv");
+      await writeFile(file, "NPI,Provider First Name,Provider Last Name,Cred,Pri_spec,Facility Name,adr_ln_1,City/Town,State,ZIP Code\n"
+        + "0000000001,MARIN,VALE,MD,INTERNAL MEDICINE,COPPER BIRCH HEALTH,47 CEDAR ROAD,SAMPLETON,MA,02108\n", "utf8");
+      const match = createDoctorPortalMatcher([syntheticEpic]);
+      expect(await importCmsDoctors(["--clinicians", file, "--min-rows", "1"], { match })).toMatchObject({ imported: 1, skippedUnchanged: false });
+      expect(await importCmsDoctors(["--clinicians", file, "--min-rows", "1", "--skip-if-unchanged"], { match }))
+        .toMatchObject({ skippedUnchanged: true, existingCount: 1 });
+      await expect(importCmsDoctors(["--clinicians", file, "--min-rows", "2"], { match })).rejects.toThrow(/keeping the live snapshot/u);
+      const tables = await db.query<{ live: string | null; next: string | null; rows: string }>(`
+        SELECT to_regclass('clinical_doctor_directory')::text AS live, to_regclass('clinical_doctor_directory_next')::text AS next,
+          (SELECT count(*) FROM clinical_doctor_directory)::text AS rows
+      `);
+      expect(tables.rows[0]).toEqual({ live: "clinical_doctor_directory", next: null, rows: "1" });
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
       await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
       await db.end();
     }
