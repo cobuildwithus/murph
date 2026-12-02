@@ -24,7 +24,8 @@ describe("doctor directory store", () => {
     const windows = (text: string) => text.match(/ORDER BY [^)]+ LIMIT 100\)/gu)?.length;
     const plain = doctorDirectoryQuery(filter);
     expect(windows(plain.text)).toBe(3);
-    expect(plain.values).toEqual(["marin vale%", "vale", ["%marin%", "%vale%"]]);
+    // The first-and-last form takes a surname prefix, so a surname still being typed works.
+    expect(plain.values).toEqual(["marin vale%", "vale%", ["%marin%", "%vale%"]]);
 
     // One word: the first-and-last form is already inside the last-name prefix.
     const single = doctorDirectoryQuery({ ...filter, name: "vale" });
