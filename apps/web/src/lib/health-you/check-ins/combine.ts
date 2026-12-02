@@ -33,10 +33,8 @@ function station(key: CombineStation) {
   const metric = resolveMetricDefinition(key.replaceAll("_", "-"))!;
   return { key, group: combineStationGroup(key), title: metric.displayName, unit: metric.canonicalUnit!, ...instructions[key] };
 }
-/** Holds the hosted runner can't parse before its next deploy, so new sessions don't offer them yet. */
-const awaitingRunner: readonly CombineStation[] = ["plank_hold", "side_plank_hold", "wall_sit"];
 export const combineStations = (Object.keys(instructions) as CombineStation[])
-  .filter(key => key !== "pushups_knees" && key !== "pushups_wall" && !awaitingRunner.includes(key))
+  .filter(key => key !== "pushups_knees" && key !== "pushups_wall")
   .map(key => key === "pushups_max" ? { ...station(key), title: "Push-ups",
     variants: ["toes", "knees", "wall"].map(key => ({ key, label: key[0]!.toUpperCase() + key.slice(1) })) } : station(key));
 
