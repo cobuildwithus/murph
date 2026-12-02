@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createHostedLinqChatLookupKey } from "@/src/lib/hosted-onboarding/contact-privacy";
 import {
@@ -256,16 +256,19 @@ describe.skipIf(!runPostgresProof)("hosted Linq ack-reaction burst state (Postgr
 
   it("serializes a claim with a progress dispatch fence held under the chat lock", async () => {
     const chat = `ack-proof-${randomUUID()}`;
-    let releaseFence!: () => void;
-    const fenceHeld = new Promise<void>((resolve) => { releaseFence = resolve; });
     let lockTaken!: () => void;
-    const lockAcquired = new Promise<void>((resolve) => { lockTaken = resolve; });
+    let fenceFailed!: (error: unknown) => void;
+    const lockAcquired = new Promise<void>((resolve, reject) => {
+      lockTaken = resolve;
+      fenceFailed = reject;
+    });
 
-    // Progress for the message at 40s enters provider dispatch first.
+    // Progress for the message at 40s enters provider dispatch first. The
+    // delivery is written before the claim starts, and the fence commits as
+    // soon as Postgres shows the claim queued behind its lock, so the claim's
+    // 300ms lock_timeout covers only that COMMIT rather than a fixed sleep.
     const fence = prisma.$transaction(async (tx) => {
       await acquireHostedLinqChatOwnershipLockTx({ chatId: chat, tx });
-      lockTaken();
-      await fenceHeld;
       await tx.hostedLinqDelivery.create({
         data: {
           attemptedAt: at(41),
@@ -274,13 +277,19 @@ describe.skipIf(!runPostgresProof)("hosted Linq ack-reaction burst state (Postgr
           source: "ack_reaction_proof",
         },
       });
+      lockTaken();
+      await vi.waitFor(async () => {
+        const [row] = await tx.$queryRaw<{ waiting: boolean }[]>`
+          SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS waiting`;
+        expect(row?.waiting).toBe(true);
+      }, { interval: 5, timeout: 2_000 });
     }, { timeout: 5_000 });
+    void fence.catch(fenceFailed);
     await lockAcquired;
     const claim = claimHostedLinqAckReaction({ ...ack(), linqChatId: chat, messageReceivedAt: at(40), now: clock(42), prisma });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    releaseFence();
-    await fence;
-    expect(await claim).toBeNull();
+    const [, claimed] = await Promise.all([fence, claim]);
+    expect(claimed).toBeNull();
   });
 
   it("confirms and releases only the exact reservation", async () => {
