@@ -203,18 +203,24 @@ it("clears a failed record's retry state when attestation holds it and continues
 });
 
 
-it.each([null, "2020-03-12T12:00:00.000Z"])("persists structured source answers with clinicalDate %s and replays without duplication", async (clinicalDate) => {
+it.each([
+  { clinicalDate: null, note: "Activity reported in the source.", useStatement: false },
+  { clinicalDate: "2020-03-12T12:00:00.000Z", note: " \t ", useStatement: true },
+])("persists structured source answers with clinicalDate $clinicalDate and replays without duplication", async ({ clinicalDate, note, useStatement }) => {
   const answer = "Occasional outdoor exercise";
   const f = await fixture([{ ...source(), effectiveDateTime: clinicalDate ?? undefined, valueString: answer }]);
   const clinicalFact = { category: "social-history" as const, label: "Exercise context", subject: "member" as const,
     clinicalDate, statement: answer, value: answer, status: "final" };
   f.executeExtraction.mockResolvedValue({ status: "complete", records: [{
     dateBasis: clinicalDate ? "document" : "unknown", ...(clinicalDate ? { dateEvidence: clinicalDate } : {}), excerpt: answer,
-    payload: { kind: "note", title: "Source answer", occurredAt: "1999-01-01", note: answer, clinicalFact },
+    payload: { kind: "note", title: "Source answer", occurredAt: "1999-01-01", note, clinicalFact },
   }] });
   await runCursorClinicalEnrichment(f.runtime);
   const statePath = path.join(f.vaultRoot, ".runtime/operations/clinical-records/enrichment", `${f.jobId}.json`);
   const frozen = await readFile(statePath, "utf8");
+  expect(JSON.parse(frozen)).toMatchObject({
+    status: "prepared", prepared: { outputs: { history: { records: [{ payload: { note } }] } } },
+  });
   const applied = await applyClinicalEnrichmentProposals(f);
   expect(applied).toMatchObject({ counts: { created: 1, held: 0 }, readback: { verifiedCount: 1 } });
   await writeFile(statePath, frozen);
@@ -223,6 +229,7 @@ it.each([null, "2020-03-12T12:00:00.000Z"])("persists structured source answers 
     .filter((row) => row.attributes.clinicalFact);
   expect(facts).toHaveLength(1);
   expect(facts[0]!.attributes.clinicalFact).toEqual(clinicalFact);
+  expect(facts[0]!.attributes.note).toBe(useStatement ? answer : note);
   expect(facts[0]!.occurredAt).toBe(clinicalDate ?? f.input.fetchedAt);
   expect(facts[0]!.attributes.noteType).toBe("clinical_fact");
   expect(facts[0]!.attributes.tags).toContain("clinical-fact-social-history");

@@ -765,7 +765,7 @@ function findExtractedRecord(rows: CanonicalEntity[], externalRef: ExternalRef) 
   });
 }
 
-function clinicalProposalDate(
+function clinicalProposalPayload(
   record: ClinicalDocumentExtractionOutput["records"][number],
   parent: { clinicalOccurredAt?: string; parentRevision: string },
   timeZone: string,
@@ -773,7 +773,12 @@ function clinicalProposalDate(
   const payload = record.payload;
   if (!clinicalExtractionDateIsSupported(record, parent.clinicalOccurredAt, timeZone)) return null;
   if (payload.kind === "note" && payload.clinicalFact) {
-    return { ...payload, noteType: "clinical_fact", occurredAt: payload.clinicalFact.clinicalDate ?? parent.clinicalOccurredAt ?? parent.parentRevision };
+    return {
+      ...payload,
+      note: payload.note.trim() || payload.clinicalFact.statement,
+      noteType: "clinical_fact",
+      occurredAt: payload.clinicalFact.clinicalDate ?? parent.clinicalOccurredAt ?? parent.parentRevision,
+    };
   }
   if (record.dateBasis === "document") return payload;
   if (record.dateBasis === "source") {
@@ -904,7 +909,7 @@ async function planClinicalEnrichmentPage(
         hold(evidenceHold); continue;
       }
       const proposed = record.payload;
-      const payload = clinicalProposalDate(record, parent, metadata.timezone);
+      const payload = clinicalProposalPayload(record, parent, metadata.timezone);
       if (!payload) { hold("Clinical fact has no supported event date."); continue; }
       const labHold = clinicalEnrichmentLabHoldReason(payload);
       if (labHold) { hold(labHold); continue; }
