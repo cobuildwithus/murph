@@ -552,12 +552,12 @@ test('batch compact mode retains requested child failure envelopes', async () =>
   assert.equal(command?.error?.retryable, false)
   assert.equal(command?.error?.stage, 'validation')
   assert.equal(command?.error?.fieldErrors?.[0]?.path, 'kind')
-  assert.ok((command?.stdout.length ?? 0) > 0)
+  assert.ok((command?.stdout?.length ?? 0) > 0)
   assert.equal(
     command?.outputBytes,
     Buffer.byteLength(command?.stdout ?? '', 'utf8'),
   )
-  assert.equal(command?.outputChars, command?.stdout.length)
+  assert.equal(command?.outputChars, command?.stdout?.length)
 
   const childEnvelope = JSON.parse(command?.stdout ?? '') as {
     error?: {

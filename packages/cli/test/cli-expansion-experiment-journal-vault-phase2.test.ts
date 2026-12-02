@@ -943,6 +943,7 @@ test.sequential(
       ])
       const shownAfterInvalidMixedEdit = await runSliceCli<{
         entity: {
+          title?: string | null
           data: Record<string, unknown>
         }
       }>([
@@ -1427,6 +1428,7 @@ test.sequential('experiment start writes an explicit private plan and supports d
     ])
     const shown = await runSliceCli<{
       entity: {
+        title?: string | null
         data: Record<string, unknown>
       }
     }>([
