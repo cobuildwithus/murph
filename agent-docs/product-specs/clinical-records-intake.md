@@ -545,19 +545,30 @@ supported high-confidence result.
 
 Name repair runs first, when no doctor matched the typed name as typed (no
 whole-word match) and the name is externally safe, with two or more words and a
-surname of 3+ letters. The directory offers up to 12 names: the 5 surnames
-most like the typed surname by trigram similarity (at least 0.35), then the
-names under them most like the whole typed name, scoped to a typed state. Each
+surname of 3+ letters. The directory offers up to 12 names. It takes the 20
+surnames with the most doctors among those one edit from the typed surname (a
+letter dropped, added or changed, or two neighbours swapped, looked up by exact
+key), plus the 5 most like it by trigram similarity (at least 0.35), which
+catches bigger misspellings; trigrams alone miss most swapped letters in short
+surnames. Then it offers the names under those surnames most like the whole
+typed name, scoped to a typed state. Each
 name carries one office's specialty and city. One OpenAI Decisions `choice`
 on `gpt-6-luna` picks which name was meant, or none unless the typed name is a
 misspelling, nickname or short form of it. Only the typed name and those public
-directory facts are sent. A pick needs probability 0.6, the call has a 4 s
-timeout, and each member has 30 calls a day. Any failure is a miss. A completed
-answer (a pick or none) is cached for 14 days in the lookup cache, keyed by the
-prompt version, typed name and candidates; a cached pick is used only while it
-is still a candidate. A picked name is searched locally first, and its rows lead
-the list. When it has no supported high-confidence portal, context.dev searches
-the picked name instead of the typed one. Member state (requested offices,
+directory facts are sent. The answer corrects the typed name's spelling rather
+than choosing one person: each typed given name becomes the picked doctor's
+given name it spells (exactly, as a start, or within one or two edits), else the
+one in its place (a nickname), and the typed surname becomes the directory
+surname. "jonathon marlw" read against "jonathan q marlow" becomes "jonathan
+marlow", which finds every Jonathan Marlow. Doctors that yield the same
+correction pool their probability, which must reach 0.6; a correction that
+changes nothing is none. The call has a 4 s timeout, and each member has 30
+calls a day. Any failure is a miss. A completed answer (a correction or none) is
+cached for 14 days in the lookup cache, keyed by the prompt version, typed name
+and candidates; a cached correction is used only while a current candidate still
+yields it. The corrected name is searched locally first, and its rows lead the
+list. When it has no supported high-confidence portal, context.dev searches the
+corrected name instead of the typed one. Member state (requested offices,
 existing connections) is read once, for the final list.
 Browser lookup requires CSRF and the active app session; companion lookup uses
 the active bearer. Both reject unknown fields and GET, cap bodies at 4 KiB and

@@ -148,17 +148,17 @@ describe("on-demand context.dev doctor lookup", () => {
   });
   it("searches the name Luna picked first, and skips the web when that finds the portal", async () => {
     mocks.rank.mockResolvedValueOnce([ranked("cms-other", 1)]).mockResolvedValueOnce([ranked("cms-vale", 4, [{ confidence: "high" }])]);
-    mocks.fix.mockResolvedValue("marin juniper vale");
+    mocks.fix.mockResolvedValue({ name: "marin de la vale", lastName: "de la vale" });
     const response = await lookupClinicalDoctor(input, audience);
     expect(mocks.fix).toHaveBeenCalledExactlyOnceWith(parsed, "synthetic-member");
-    expect(mocks.rank.mock.calls[1]![0]).toEqual({ ...parsed, name: "marin juniper vale", lastName: "vale" });
+    expect(mocks.rank.mock.calls[1]![0]).toEqual({ ...parsed, name: "marin de la vale", lastName: "de la vale" });
     expect(response).toMatchObject({ status: "matched", fallback: "not_needed" });
     expect(response.doctors.map(doctor => doctor.id)).toEqual(["cms-vale", "cms-other"]);
     expect(mocks.hydrate).toHaveBeenCalledOnce(); expect(mocks.fetch).not.toHaveBeenCalled();
   });
   it("searches the web for the picked name when the directory has no portal for it", async () => {
     mocks.rank.mockResolvedValueOnce([]).mockResolvedValueOnce([ranked("cms-vale", 4), ranked("cms-dup", 3)]);
-    mocks.fix.mockResolvedValue("marin juniper vale");
+    mocks.fix.mockResolvedValue({ name: "marin juniper vale", lastName: "vale" });
     mocks.fetch.mockResolvedValue(Response.json({ results: [{ ...results.results[0]!, title: "Marin Juniper Vale, MD | Copper Birch Health",
       description: "Dr. Marin Juniper Vale at Copper Birch Health in Sampleton MA." }] }));
     const response = await lookupClinicalDoctor(input, audience);

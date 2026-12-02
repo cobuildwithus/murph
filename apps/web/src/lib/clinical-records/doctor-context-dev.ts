@@ -179,7 +179,7 @@ export async function lookupClinicalDoctor(input: DoctorSearchInput, audience: D
     let searched = query;
     const fixed = local.some(item => item.score >= 3) ? null : await fixDoctorName(query, audience.memberId);
     if (fixed) {
-      searched = { ...query, name: fixed, lastName: fixed.split(" ").at(-1)! };
+      searched = { ...query, ...fixed };
       local = [...await rankClinicalDoctors(searched, input.near, audience), ...local];
     }
     if (!settled(local)) {

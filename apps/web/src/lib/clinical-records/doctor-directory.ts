@@ -117,31 +117,59 @@ export async function readDoctorDirectory(filter: DoctorDirectoryFilter): Promis
 
 export type DoctorNameCandidate = {
   normalizedName: string;
+  normalizedLastName: string;
   displayName: string;
   primarySpecialty: string | null;
   city: string | null;
   state: string | null;
 };
-/** Closest surnames kept, and names offered, for one typed name. */
+/**
+ * Surnames kept from each search, and names offered, for one typed name. A one-edit surname can
+ * have dozens of neighbours, so that search keeps more: measured on live typos, 20 reached the
+ * right name 98-100% of the time against 84-97% for 5, at the same speed.
+ */
 const NAME_FIX_SURNAMES = 5;
+const NAME_FIX_NEAR_SURNAMES = 20;
 export const NAME_FIX_CANDIDATES = 12;
 const SURNAME_SIMILARITY = 0.35;
+const LETTERS = "abcdefghijklmnopqrstuvwxyz";
+
+/** Every spelling one edit from a word: a letter dropped, added or changed, or two neighbours swapped. */
+export function oneEditSpellings(word: string): string[] {
+  const spellings = new Set<string>();
+  for (let i = 0; i <= word.length; i++) {
+    const head = word.slice(0, i), tail = word.slice(i);
+    if (tail) spellings.add(head + tail.slice(1));
+    if (tail.length > 1) spellings.add(head + tail[1] + tail[0] + tail.slice(2));
+    for (const letter of LETTERS) {
+      spellings.add(head + letter + tail);
+      if (tail) spellings.add(head + letter + tail.slice(1));
+    }
+  }
+  return [...spellings].filter(spelling => spelling !== word);
+}
 
 /**
- * Directory names close to a typed name that matched nothing: the surnames most like the typed
- * surname (trigram index, exact first), then the names under them most like the whole typed name.
+ * Directory names close to a typed name that matched nothing: the surnames one edit from the typed
+ * surname (exact keys, most doctors first) and the surnames most like it (trigram index, which
+ * misses swapped letters in short words), then the names under them most like the whole typed name.
  * Each name comes with one office's specialty and place, so a picker can tell them apart.
  * pg_trgm lives in public (the importer installs it there), so its uses name that schema.
  */
 export function doctorNameCandidatesQuery(input: { name: string; lastName: string; state: string }): { text: string; values: unknown[] } {
-  const values: unknown[] = [input.lastName, input.name];
+  const values: unknown[] = [input.lastName, input.name, oneEditSpellings(input.lastName)];
   const state = input.state ? ` AND state = $${values.push(input.state)}` : "";
   return { text: `
     WITH surnames AS (
-      SELECT last_name FROM ${DOCTOR_LAST_NAME_TABLE}
+      (SELECT last_name FROM ${DOCTOR_LAST_NAME_TABLE}
+      WHERE last_name = ANY ($3::text[])
+      ORDER BY doctors DESC, last_name
+      LIMIT ${NAME_FIX_NEAR_SURNAMES})
+      UNION
+      (SELECT last_name FROM ${DOCTOR_LAST_NAME_TABLE}
       WHERE last_name OPERATOR(public.%) $1 AND public.similarity(last_name, $1) >= ${SURNAME_SIMILARITY}
       ORDER BY public.similarity(last_name, $1) DESC, doctors DESC, last_name
-      LIMIT ${NAME_FIX_SURNAMES}
+      LIMIT ${NAME_FIX_SURNAMES})
     ), names AS (
       SELECT normalized_name, min(id) AS id FROM ${DOCTOR_DIRECTORY_TABLE}
       WHERE normalized_last_name IN (SELECT last_name FROM surnames)${state}
@@ -149,7 +177,7 @@ export function doctorNameCandidatesQuery(input: { name: string; lastName: strin
       ORDER BY public.similarity(normalized_name, $2) DESC, normalized_name
       LIMIT ${NAME_FIX_CANDIDATES}
     )
-    SELECT d.normalized_name AS "normalizedName", d.display_name AS "displayName",
+    SELECT d.normalized_name AS "normalizedName", d.normalized_last_name AS "normalizedLastName", d.display_name AS "displayName",
       d.primary_specialty AS "primarySpecialty", d.city, d.state
     FROM names JOIN ${DOCTOR_DIRECTORY_TABLE} d ON d.id = names.id
     ORDER BY public.similarity(d.normalized_name, $2) DESC, d.normalized_name`, values };

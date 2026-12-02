@@ -1,6 +1,6 @@
 # Doctor search: short names, full names, typos and portal matches
 
-Status: PR A (#5567) built and reviewed; PR B built (see "PR B as built").
+Status: completed
 
 ## Why
 
@@ -277,3 +277,32 @@ on the real directory database.
 - Lookup: `rankClinicalDoctors` returns local rows without member state;
   `hydrateRankedDoctors` reads member state once for the final list. The
   correction runs only when no local row scored 3+ (a whole-word match).
+
+## PR C as built
+
+A live check after PR B found two gaps, fixed in PR C.
+
+- A pick was one doctor's full directory name, so a misspelled first and last
+  name searched for that one person instead of everyone with the name. The
+  answer now corrects the typed name's spelling against the picked doctor:
+  each typed given name becomes the given name it spells (exact, a start, or
+  one or two edits, never a bare initial), else the one in its place (a
+  nickname), and the surname becomes the directory surname, returned whole so
+  several-word surnames search as one. Doctors that give the same correction
+  pool their probability against the 0.6 bar. A correction equal to the typed
+  name is none. The prompt version is `doctor-name-v2`, so v1 picks in the
+  cache are not reused.
+- Trigrams miss swapped letters in short surnames: on 80 sampled surnames only
+  23 swaps reached similarity 0.35, against 80 of 80 dropped letters. The
+  candidate query also looks up every one-edit spelling of the typed surname by
+  exact key on the surname table's primary key (about 400 keys for a long
+  surname) and keeps the 20 with the most doctors. A surname can have dozens
+  of one-edit neighbours; on 120 sampled surnames the right name was reachable
+  for 84-97% of typo kinds with 5 kept and 98-100% with 20, at the same speed
+  (31 ms average, 64 ms worst).
+- End to end with Luna on 25 sampled doctors per kind, one per surname:
+  dropped letter 24/25, swapped letters 25/25, nickname 23/25 (one none, one
+  other name). In earlier runs every miss was a candidate miss: Luna picked
+  the right name whenever it was offered. Slowest Luna answer 249 ms.
+Updated: 2026-12-02
+Completed: 2026-12-02
