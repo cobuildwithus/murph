@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-01",
+  "order": 200,
+  "item": {
+    "id": "queued-health-record-imports",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Health record imports can start sooner",
+    "summary": "Murph can pick up another health record import while it is still processing earlier records.",
+    "details": "New messages still take priority.",
+    "relevanceTags": ["health-records"],
+    "sourcePullRequests": [5544]
+  }
+}
