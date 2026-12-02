@@ -191,7 +191,7 @@ describe('common dynamic-tool failure boundary', () => {
       hostedToolContext: hostedTools({ deviceTool: { request } }),
     }))
     expect(result).toEqual({ rpcResult: { success: true, contentItems: [{ type: 'inputText',
-      text: JSON.stringify({ accounts: [], action: 'list_accounts', provider: null, sourceProvider: null }) }] } })
+      text: JSON.stringify({ accounts: [] }) }] } })
     expect(request).toHaveBeenCalledExactlyOnceWith({ action: 'list_accounts' }, { signal: null })
   })
 

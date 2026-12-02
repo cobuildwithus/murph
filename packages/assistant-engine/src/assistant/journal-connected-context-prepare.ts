@@ -3,7 +3,7 @@ import * as z from '@murphai/contracts/zod-runtime'
 import { findEventsByExternalRefs } from '@murphai/core'
 import { serializeHostedConnectedAppsResult, type HostedConnectedAppsRequest } from '@murphai/hosted-execution/connected-apps'
 import {
-  connectedReadData, ConnectedReadFailure, createConnectedReadBudget, listConnectedCalendars,
+  connectedReadData, ConnectedReadFailure, createConnectedReadBudget, listConnectedCalendars, mapWithConcurrency,
   normalizeConnectedCalendarEvent, normalizeConnectedReadItems, parseConnectedRead, readConnectedCalendarWindow, readRecord,
   type CalendarProvider, type ConnectedCalendar, type Coverage,
 } from './connected-calendar-read.js'
@@ -222,7 +222,7 @@ function createJournalSourceReader(input: PreparationInput, locators: Map<string
         if ((record.id ?? record.messageId) !== source.id) throw new ConnectedReadFailure('shape_mismatch', ['id'])
         const item = source.calendar
           ? exactCalendarItem(record, source.provider as CalendarProvider, source.calendar)
-          : data
+          : exactMailItem(record)
         if (!item || !serializeHostedConnectedAppsResult(item)) return { status: 'unverified' }
         return { status: 'verified', readAt: input.now.toISOString(), item }
       } finally { read.close() }
@@ -235,6 +235,146 @@ function exactCalendarItem(record: Record<string, unknown>, provider: CalendarPr
   if (!item) return null
   const description = record.description ?? readRecord(record.body)?.content ?? record.bodyPreview
   return { ...item, ...(typeof description === 'string' && { description }) }
+}
+
+const LONG_TRACKING_URL_MIN_LENGTH = 120
+const DUPLICATE_BODY_SENTINEL = '[omitted: same text as messageText]'
+const BASE64_BODY_PATTERN = /^[A-Za-z0-9+/_-]+={0,2}$/u
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/u
+const HTML_TAG_HINT = /<(?:!doctype\s|html(?:\s|>)|head(?:\s|>)|body(?:\s|>)|style(?:\s|>)|div(?:\s|>)|table(?:\s|>)|tr(?:\s|>)|td(?:\s|>)|p(?:\s|>)|br(?:\s|\/?>)|span(?:\s|>)|a\s)/iu
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&', apos: "'", gt: '>', lt: '<', nbsp: ' ', quot: '"',
+}
+
+function exactMailItem(record: Record<string, unknown>) {
+  const sender = mailAddressValue(record.sender)
+  const from = mailAddressValue(record.from)
+  const to = mailAddressValue(record.to)
+  const receivedAt = nonEmptyString(record.receivedAt) ?? nonEmptyString(record.receivedDateTime)
+  const rawSnippet = nonEmptyString(record.snippet) ?? nonEmptyString(record.bodyPreview)
+  const snippet = rawSnippet ? compactMailUrls(rawSnippet) : undefined
+  const messageText = extractMailMessageText(record)
+  return {
+    ...(nonEmptyString(record.id) ? { id: record.id as string } : {}),
+    ...(nonEmptyString(record.messageId) ? { messageId: record.messageId as string } : {}),
+    ...(nonEmptyString(record.threadId) ? { threadId: record.threadId as string } : {}),
+    ...(typeof record.subject === 'string' ? { subject: record.subject } : {}),
+    ...(sender ? { sender } : {}),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+    ...(receivedAt ? { receivedAt } : {}),
+    ...(nonEmptyString(record.messageTimestamp) ? { messageTimestamp: record.messageTimestamp as string } : {}),
+    ...(snippet ? { snippet } : {}),
+    ...(messageText ? { messageText } : {}),
+  }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function singleMailAddress(value: unknown): string | undefined {
+  const direct = nonEmptyString(value)?.trim()
+  if (direct) return direct
+  const record = readRecord(value)
+  const email = readRecord(record?.emailAddress) ?? record
+  const address = nonEmptyString(email?.address)?.trim()
+  const name = nonEmptyString(email?.name)?.trim()
+  if (name && address && name.toLowerCase() !== address.toLowerCase()) return `${name} <${address}>`
+  return address ?? name
+}
+
+function mailAddressValue(value: unknown): string | undefined {
+  if (!Array.isArray(value)) return singleMailAddress(value)
+  const formatted = value.map(singleMailAddress).filter((entry): entry is string => Boolean(entry))
+  return formatted.length ? formatted.join(', ') : undefined
+}
+
+function extractMailMessageText(record: Record<string, unknown>): string | undefined {
+  const rawMessageText = nonEmptyString(record.messageText)
+  if (rawMessageText && !HTML_TAG_HINT.test(rawMessageText)) return compactMailUrls(rawMessageText)
+  const plainMime = extractMimePayloadText(record.payload, 'text/plain', 0)
+  if (plainMime) return normalizeMailBody(plainMime, false)
+  const bodyText = extractMailBodyField(record.body)
+  if (bodyText) return bodyText
+  if (rawMessageText) return normalizeMailBody(rawMessageText, true)
+  const htmlMime = extractMimePayloadText(record.payload, 'text/html', 0)
+  if (htmlMime) return normalizeMailBody(htmlMime, true)
+  const previewBody = nonEmptyString(readRecord(record.preview)?.body)
+  return previewBody ? normalizeMailBody(previewBody, false) : undefined
+}
+
+function extractMailBodyField(body: unknown): string | undefined {
+  if (typeof body === 'string') return normalizeMailBody(body, false)
+  const record = readRecord(body)
+  const content = nonEmptyString(record?.content)
+  if (!content) return undefined
+  return normalizeMailBody(content, String(record?.contentType ?? '').toLowerCase() === 'html')
+}
+
+function extractMimePayloadText(node: unknown, targetMimeType: string, depth: number): string | null {
+  if (depth > 10) return null
+  const record = readRecord(node)
+  if (!record) return null
+  const mimeType = typeof record.mimeType === 'string' ? record.mimeType.toLowerCase().split(';', 1)[0]!.trim() : ''
+  if (mimeType === targetMimeType) {
+    const data = nonEmptyString(readRecord(record.body)?.data)
+    if (data) return decodeMimePartData(data)
+  }
+  if (!Array.isArray(record.parts)) return null
+  for (const part of record.parts) {
+    const matched = extractMimePayloadText(part, targetMimeType, depth + 1)
+    if (matched) return matched
+  }
+  return null
+}
+
+function decodeMimePartData(data: string): string | null {
+  if (data === DUPLICATE_BODY_SENTINEL) return null
+  if (BASE64_BODY_PATTERN.test(data) && data.length % 4 !== 1) {
+    try {
+      const bytes = Buffer.from(data.replaceAll('-', '+').replaceAll('_', '/'), 'base64')
+      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      if (!CONTROL_CHARACTER_PATTERN.test(decoded)) return decoded.trim() ? decoded : null
+    } catch {
+      // Not valid UTF-8 base64; fall through and treat as already-decoded text.
+    }
+  }
+  return data.trim() ? data : null
+}
+
+function normalizeMailBody(text: string, forceHtml: boolean): string | undefined {
+  const cleaned = compactMailUrls(forceHtml || HTML_TAG_HINT.test(text) ? stripMailHtml(text) : text)
+  return cleaned.trim() ? cleaned : undefined
+}
+
+function stripMailHtml(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<!--[\s\S]*?-->/gu, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, '\n')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, '\n')
+      .replace(/<head\b[^>]*>[\s\S]*?<\/head>/giu, '\n')
+      .replace(/<\/?(?:p|div|br|tr|li|h[1-6]|table|hr|section|article|header|footer)\b[^>]*>/giu, '\n')
+      .replace(/<[^>]+>/gu, ' '),
+  )
+    .split(/\r?\n/u)
+    .map(line => line.replace(/[ \t]+/gu, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/giu, (match, hex?: string, dec?: string, named?: string) => {
+    if (named) return HTML_NAMED_ENTITIES[named.toLowerCase()] ?? match
+    const codePoint = hex ? Number.parseInt(hex, 16) : Number.parseInt(dec ?? '', 10)
+    return Number.isInteger(codePoint) && codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match
+  })
+}
+
+function compactMailUrls(text: string): string {
+  return text.replace(/https?:\/\/[^\s<>)"'\]]+/gu, url => url.length >= LONG_TRACKING_URL_MIN_LENGTH ? '[link]' : url)
 }
 
 function combineReadSignals(preparation?: AbortSignal | null, turn?: AbortSignal | null) {
@@ -268,6 +408,8 @@ function fitDigestCandidates(candidates: Candidate[], coverage: AccountCoverage[
   return [...groups.calendar, ...groups.mail].map(item => item.line)
 }
 
+const CALENDAR_WINDOW_CONCURRENCY = 4
+
 async function prepareAccount(context: AccountReadContext, account: { id: string; toolkit: string }): Promise<{ coverage: AccountCoverage; canActivate: boolean }> {
   const { input, policy, budget, candidates, locators, calendars } = context
   const row: AccountCoverage = { accountId: account.id, provider: account.toolkit, coverage: 'complete', readAt: null }
@@ -292,55 +434,83 @@ async function prepareAccount(context: AccountReadContext, account: { id: string
     row.reason = report(error, stage)
     row.coverage = succeeded ? 'partial' : 'failed'
   }
-  async function prepareCalendars(provider: CalendarProvider) {
+  async function fetchCalendars(provider: CalendarProvider) {
     try {
       const prefix = `${account.id}:`
       const listedCalendars = await listConnectedCalendars({ read: budget.request, account: account.id, provider,
         excludedCalendarIds: policy.optOuts.calendars.filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length)) })
-      if (listedCalendars.coverage === 'partial') partial('calendar_list')
-      row.readAt = input.now.toISOString()
-      for (const error of listedCalendars.failures) row.reason = report(error, 'calendar_list')
-      for (const calendar of listedCalendars.calendars) {
-        calendars.set(JSON.stringify([provider, account.id, calendar.id]), { provider, account: account.id, calendar, id: '' })
+      const start = input.now.toISOString()
+      const end = new Date(input.now.getTime() + 14 * 86_400_000).toISOString()
+      const windows = await mapWithConcurrency(listedCalendars.calendars, CALENDAR_WINDOW_CONCURRENCY, async calendar => {
         try {
-          const result = await readConnectedCalendarWindow({ read: budget.request, provider, account: account.id, calendarId: calendar.id,
-            start: input.now.toISOString(), end: new Date(input.now.getTime() + 14 * 86_400_000).toISOString() })
-          const normalized = normalizeConnectedReadItems(result.items, item => normalizeConnectedCalendarEvent(item, provider, calendar))
-          for (const item of normalized.items) {
-            const locator: Locator = { provider, account: account.id, calendar, id: item.id }
-            const sourceId = journalSourceId(locator)
-            if (sourceId.length > 500) { partial('calendar_events'); continue }
-            locators.set(sourceId, locator)
-            candidates.push({ ...item, kind: 'calendar', accountId: account.id, calendarId: calendar.id, sourceId })
-          }
-          for (const error of [...result.failures, ...normalized.failures]) row.reason = report(error, 'calendar_events')
-          succeeded = true
-          row.readAt = input.now.toISOString()
-          if (result.coverage === 'partial' || row.reason) partial('calendar_events')
-        } catch (error) { fail(error, 'calendar_events') }
-      }
-    } catch (error) { fail(error, 'calendar_list') }
+          return { ok: true as const, calendar, result: await readConnectedCalendarWindow({ read: budget.request, provider, account: account.id, calendarId: calendar.id, start, end }) }
+        } catch (error) {
+          return { ok: false as const, calendar, error }
+        }
+      })
+      return { ok: true as const, provider, listedCalendars, windows }
+    } catch (error) {
+      return { ok: false as const, error }
+    }
   }
-  async function prepareMail(provider: 'gmail' | 'outlook') {
+  function applyCalendars(outcome: Awaited<ReturnType<typeof fetchCalendars>>) {
+    if (!outcome.ok) { fail(outcome.error, 'calendar_list'); return }
+    const { provider, listedCalendars, windows } = outcome
+    if (listedCalendars.coverage === 'partial') partial('calendar_list')
+    row.readAt = input.now.toISOString()
+    for (const error of listedCalendars.failures) row.reason = report(error, 'calendar_list')
+    for (const entry of windows) {
+      const { calendar } = entry
+      calendars.set(JSON.stringify([provider, account.id, calendar.id]), { provider, account: account.id, calendar, id: '' })
+      if (!entry.ok) { fail(entry.error, 'calendar_events'); continue }
+      const { result } = entry
+      const normalized = normalizeConnectedReadItems(result.items, item => normalizeConnectedCalendarEvent(item, provider, calendar))
+      for (const item of normalized.items) {
+        const locator: Locator = { provider, account: account.id, calendar, id: item.id }
+        const sourceId = journalSourceId(locator)
+        if (sourceId.length > 500) { partial('calendar_events'); continue }
+        locators.set(sourceId, locator)
+        candidates.push({ ...item, kind: 'calendar', accountId: account.id, calendarId: calendar.id, sourceId })
+      }
+      for (const error of [...result.failures, ...normalized.failures]) row.reason = report(error, 'calendar_events')
+      succeeded = true
+      row.readAt = input.now.toISOString()
+      if (result.coverage === 'partial' || row.reason) partial('calendar_events')
+    }
+  }
+  async function fetchMail(provider: 'gmail' | 'outlook') {
     try {
       const result = await readJournalMail({ read: budget.request, provider, account: account.id, now: input.now,
         firstPass: !policy.activeAccounts.some(a => a.id === account.id && a.provider === provider) })
-      mailSucceeded = true
-      for (const item of result.items) {
-        const locator: Locator = { provider, account: account.id, id: item.id }
-        const sourceId = journalSourceId(locator)
-        if (sourceId.length > 500) { partial('mail'); continue }
-        locators.set(sourceId, locator)
-        candidates.push({ ...item, kind: 'mail', accountId: account.id, sourceId })
-      }
-      for (const error of result.failures) row.reason = report(error, 'mail')
-      succeeded = true
-      row.readAt = input.now.toISOString()
-      if (result.coverage === 'partial' || row.coverage === 'failed') partial('mail')
-    } catch (error) { fail(error, 'mail') }
+      return { ok: true as const, provider, result }
+    } catch (error) {
+      return { ok: false as const, error }
+    }
   }
-  if (account.toolkit === 'googlecalendar' || account.toolkit === 'outlook') await prepareCalendars(account.toolkit)
-  if (account.toolkit === 'gmail' || account.toolkit === 'outlook') await prepareMail(account.toolkit)
+  function applyMail(outcome: Awaited<ReturnType<typeof fetchMail>>) {
+    if (!outcome.ok) { fail(outcome.error, 'mail'); return }
+    const { provider, result } = outcome
+    mailSucceeded = true
+    for (const item of result.items) {
+      const locator: Locator = { provider, account: account.id, id: item.id }
+      const sourceId = journalSourceId(locator)
+      if (sourceId.length > 500) { partial('mail'); continue }
+      locators.set(sourceId, locator)
+      candidates.push({ ...item, kind: 'mail', accountId: account.id, sourceId })
+    }
+    for (const error of result.failures) row.reason = report(error, 'mail')
+    succeeded = true
+    row.readAt = input.now.toISOString()
+    if (result.coverage === 'partial' || row.coverage === 'failed') partial('mail')
+  }
+  const hasCalendars = account.toolkit === 'googlecalendar' || account.toolkit === 'outlook'
+  const hasMail = account.toolkit === 'gmail' || account.toolkit === 'outlook'
+  const [calendarOutcome, mailOutcome] = await Promise.all([
+    hasCalendars ? fetchCalendars(account.toolkit as CalendarProvider) : Promise.resolve(null),
+    hasMail ? fetchMail(account.toolkit as 'gmail' | 'outlook') : Promise.resolve(null),
+  ])
+  if (calendarOutcome) applyCalendars(calendarOutcome)
+  if (mailOutcome) applyMail(mailOutcome)
   for (const [stage, keys] of shapeKeys) context.report(new ConnectedReadFailure('shape_mismatch', [...keys].sort()), site(stage))
   if (capStage && !row.reason) row.reason = report(new ConnectedReadFailure('coverage_cap'), capStage)
   // Outlook calendar success must not consume a failed first mail backfill.

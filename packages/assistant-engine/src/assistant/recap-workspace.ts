@@ -1,4 +1,5 @@
 import { RECAP_SHOW_CRAFT } from '@murphai/hosted-execution/runtime-control'
+import { mapWithConcurrency } from './connected-calendar-read.js'
 import { recapDirectory } from './recap-files.js'
 import { resolveRuntimePaths } from '@murphai/runtime-state/node'
 import { createHash } from 'node:crypto'
@@ -61,13 +62,18 @@ export async function materializeRecapWorkspace(input: {
     })
     return `${relativeRoot}/${file}`
   }
-  const references: (RecapMaterial['references'][number] & { path?: string })[] = []
-  for (const reference of material.references) {
-    try {
-      const { bytes } = await fetchRecapReference({ ...input, material, id: reference.id })
-      references.push({ ...reference, path: await write(`refs/${reference.id}.jpg`, bytes) })
-    } catch { references.push(reference) /* An unavailable photo must not prevent the recap. */ }
-  }
+  const references: (RecapMaterial['references'][number] & { path?: string })[] = await mapWithConcurrency(
+    material.references,
+    4,
+    async (reference) => {
+      try {
+        const { bytes } = await fetchRecapReference({ ...input, material, id: reference.id })
+        return { ...reference, path: await write(`refs/${reference.id}.jpg`, bytes) }
+      } catch {
+        return reference /* An unavailable photo must not prevent the recap. */
+      }
+    },
+  )
   const manifest = { directory: relativeRoot, instructions: RECAP_SHOW_CRAFT, files: {
     game: await write('game.json', JSON.stringify({ ...material, game: modelVisibleGame(material.game), references }, null, 1)),
     chat: await write('chat.jsonl', chat.map(message => `${JSON.stringify(message)}\n`).join('')),

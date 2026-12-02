@@ -216,7 +216,7 @@ describe('device failure evidence at the actual dispatch and issue boundary', ()
     const request = vi.fn<AssistantHostedDeviceTool['request']>().mockResolvedValue(response)
     expect(await dispatch(dispatchInput({ action: 'list_accounts' }, { request }))).toEqual({
       rpcResult: { success: true, contentItems: [{ type: 'inputText',
-        text: '{"accounts":[],"action":"list_accounts","provider":null,"sourceProvider":null}' }] },
+        text: '{"accounts":[]}' }] },
     })
     expect(request).toHaveBeenCalledExactlyOnceWith({ action: 'list_accounts' }, { signal: null })
   })

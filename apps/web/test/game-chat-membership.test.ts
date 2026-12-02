@@ -13,7 +13,7 @@ vi.mock("../src/lib/hosted-routing/assistant-notification-destination", () => ({
 vi.mock("../src/lib/hosted-onboarding/linq-client", () => ({ getHostedLinqChatSummary: m.chat }));
 vi.mock("../src/lib/hosted-onboarding/linq-line-store", () => ({ readHostedLinqIncomingLineState: async () => ({ kind: "assignable" }) }));
 
-import { GameChatAudienceError, exactChat, addressedGameRematchWhere, gamePairWhere, readGameChatAudience, readGameChatAuthority, gameChatContextCurrent, readGameChatCandidateIds, requireExactGameChat } from "../src/lib/game/chat-membership";
+import { GameChatAudienceError, canReadGameChatProjection, createGameChatAudienceCheckCache, exactChat, addressedGameRematchWhere, gamePairWhere, readGameChatAudience, readGameChatAuthority, gameChatContextCurrent, readGameChatCandidateIds, requireExactGameChat } from "../src/lib/game/chat-membership";
 
 const players = ["player-a", "player-b"];
 const phones = ["+15555550101", "+15555550102"];
@@ -202,5 +202,24 @@ describe("current game room authority through the provider reader", () => {
     }
     m.resolve.mockResolvedValue(new Map([["player-0@example.test", "player-0"], ["player-1@example.test", "player-0"]]));
     await expect(readGameChatAudience("room")).rejects.toThrow("identity is ambiguous");
+  });
+  it("memoizes repeated checkGameChatAudience DB reads within a single per-request cache and isolates separate requests", async () => {
+    const gameA = { ...room(3, 0, true), id: "game-a" };
+    const gameB = { ...gameA, id: "game-b" };
+    const gameC = { ...gameA, id: "game-c" };
+    const audience = await readGameChatAudience("room");
+    const cache = createGameChatAudienceCheckCache();
+    const context = { chatContainerMemberId: "room", chatAudience: audience, audienceCheckCache: cache };
+    const allowed = await Promise.all([gameA, gameB, gameC].map(game => canReadGameChatProjection(game, context)));
+    expect(allowed).toEqual([true, true, true]);
+    expect(m.currentRoute).toHaveBeenCalledTimes(1);
+    expect(m.block).toHaveBeenCalledTimes(1);
+    expect(m.restriction).toHaveBeenCalledTimes(1);
+    // A separate request with a fresh cache re-queries DB and observes newly added blocks.
+    m.block.mockResolvedValueOnce({ blockerMemberId: "player-0" });
+    const nextContext = { chatContainerMemberId: "room", chatAudience: audience, audienceCheckCache: createGameChatAudienceCheckCache() };
+    expect(await canReadGameChatProjection(gameA, nextContext)).toBe(false);
+    expect(m.currentRoute).toHaveBeenCalledTimes(2);
+    expect(m.block).toHaveBeenCalledTimes(2);
   });
 });

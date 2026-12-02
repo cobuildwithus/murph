@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const m = vi.hoisted(() => ({ audience: vi.fn(), groupAuthority: vi.fn(), exact: vi.fn(), runtime: vi.fn(), access: vi.fn(), wake: vi.fn(), route: vi.fn(), sender: vi.fn(), game: vi.fn(), loreRows: vi.fn(), run: vi.fn(), read: vi.fn(), profiles: vi.fn(), players: vi.fn(), photo: vi.fn(), recapMaterial: vi.fn(), acceptedVideo: { value: null as null | { generationId: string; hash: string; byteLength: number } }, sealRecap: vi.fn(), mailbox: vi.fn(), decodeMailbox: vi.fn(), participant: vi.fn() }));
-vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ hostedLinqDelivery: { findFirst: async () => null }, game: { findFirst: m.game, findMany: m.loreRows }, $transaction: (fn: (tx: object) => unknown) => fn({ game: { findFirst: m.game } }), hostedMailboxItem: { findMany: m.mailbox } }) }));
+const m = vi.hoisted(() => ({ audience: vi.fn(), groupAuthority: vi.fn(), exact: vi.fn(), runtime: vi.fn(), access: vi.fn(), wake: vi.fn(), route: vi.fn(), currentRoute: vi.fn(), block: vi.fn(), restriction: vi.fn(), sender: vi.fn(), game: vi.fn(), loreRows: vi.fn(), run: vi.fn(), read: vi.fn(), projection: vi.fn(), profiles: vi.fn(), players: vi.fn(), photo: vi.fn(), recapMaterial: vi.fn(), acceptedVideo: { value: null as null | { generationId: string; hash: string; byteLength: number } }, sealRecap: vi.fn(), mailbox: vi.fn(), decodeMailbox: vi.fn(), participant: vi.fn() }));
+vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ hostedLinqDelivery: { findFirst: async () => null }, game: { findFirst: m.game, findMany: m.loreRows }, gameBlock: { findFirst: m.block }, hostedMember: { findFirst: m.restriction }, $transaction: (fn: (tx: object) => unknown) => fn({ game: { findFirst: m.game } }), hostedMailboxItem: { findMany: m.mailbox } }) }));
 vi.mock("../src/lib/hosted-execution/runtime-owner", () => ({ requireHostedRuntimeCallbackTx: m.runtime }));
 vi.mock("../src/lib/hosted-mailbox/runtime-access", () => ({ requireHostedRuntimeActiveAccessForUpdateTx: m.access }));
 vi.mock("../src/lib/hosted-mailbox/store", () => ({
@@ -9,7 +9,7 @@ vi.mock("../src/lib/hosted-mailbox/store", () => ({
   readHostedMailboxConversationWakeByAssistantInputId: m.wake,
 }));
 vi.mock("../src/lib/hosted-groups/group-message-sender", () => ({ resolveHostedGroupMessageSenderMemberId: m.sender }));
-vi.mock("../src/lib/hosted-routing/thread-route-store", () => ({ lockHostedThreadRouteByThreadIdentityTx: vi.fn(), assertHostedThreadRouteEgressAuthority: m.route }));
+vi.mock("../src/lib/hosted-routing/thread-route-store", () => ({ lockHostedThreadRouteByThreadIdentityTx: vi.fn(), assertHostedThreadRouteEgressAuthority: m.route, readHostedThreadRouteByThreadIdentity: m.currentRoute }));
 vi.mock("../src/lib/game/chat-membership", async (importOriginal) => ({
   ...await importOriginal<object>(), requireExactGameChat: m.exact, readGameChatPlayerIds: m.players,
   readGameChatAudience: m.audience, readGameChatAuthority: m.groupAuthority, readGroupGameNoticeAuthority: m.groupAuthority,
@@ -20,6 +20,25 @@ vi.mock("../src/lib/game/service", () => ({
   runGameCommand: m.run,
   runGameChatUpdate: m.run,
   readGameChatState: m.read,
+  readGameChatStateProjection: async (
+    containerMemberId: string,
+    playerMemberIds: readonly string[],
+    actorMemberId?: string,
+    multiplayer = true,
+    prepared?: unknown,
+    includeRoomProfiles = false,
+  ) => {
+    const preloaded = await m.projection(containerMemberId, playerMemberIds, actorMemberId, multiplayer, prepared, includeRoomProfiles);
+    if (preloaded) return preloaded;
+    const state = await m.read(
+      containerMemberId,
+      playerMemberIds,
+      actorMemberId,
+      multiplayer,
+      ...(prepared !== undefined ? [prepared] : []),
+    );
+    return { state, gameLoreRows: undefined };
+  },
   readGameChatProfiles: m.profiles,
   // The stored story stays the mock's value; the video Web accepted rides beside it.
   acceptGameRecap: async (...input: unknown[]) => {
@@ -371,6 +390,84 @@ describe("game chat tool authority", () => {
     m.loreRows.mockClear();
     expect((await handleGameChatTool(request)).result).not.toHaveProperty("loreFingerprint");
     expect(m.loreRows).not.toHaveBeenCalled();
+  });
+  it("reuses preloaded profiles and lore rows from readGameChatStateProjection without duplicate DB/KMS calls", async () => {
+    const audienceKey = "synthetic-preloaded-audience";
+    const audience = { memberIds: [actor, "other_synthetic"], threadId: "chat_synthetic", contacts: [{ kind: "email", value: "a@example.test" }, { kind: "email", value: "b@example.test" }], keys: { current: audienceKey, candidates: [audienceKey] } };
+    m.audience.mockResolvedValue(audience);
+    const game = { id: "game_preloaded", maxPlayers: 10 as const, status: "live" as const, startsOn: null, lengthDays: 7,
+      terms: { n: 1, fromDay: 0, tasks: [], schedule: { count: 3 }, stakes: [] },
+      players: audience.memberIds.map((memberId, seat) => ({ memberId, seat, firstName: seat ? "Sam" : "Ava", timeZone: "UTC", dayOne: "2030-04-01" })), pendingChange: null,
+      changeControls: { canStartNow: false, canEdit: false, canEditSchedule: false, canEditStartDate: false, editableFromDay: null } };
+    const preloadedProfiles = [
+      { memberId: actor, firstName: "Ava", timeZone: "America/New_York" },
+      { memberId: "other_synthetic", firstName: "Sam", timeZone: "America/Chicago" },
+    ];
+    m.projection.mockResolvedValueOnce({
+      state: { games: [game] },
+      profiles: preloadedProfiles,
+      gameLoreRows: [{ id: game.id, maxPlayers: 10, audienceKey }],
+    });
+    const result = await handleGameChatTool({ ...read, multiplayer: true, request: { ...read.request, includePlayers: true } });
+    expect(result.result).toMatchObject({
+      status: "ok",
+      loreGuidance: expect.stringContaining("murph.game_lore"),
+      loreFingerprint: gameGroupLoreFingerprint(audienceKey),
+      state: {
+        games: [game],
+        players: [
+          { memberId: actor, firstName: "Ava", timeZone: "America/New_York", isSender: true },
+          { memberId: "other_synthetic", firstName: "Sam", timeZone: "America/Chicago", isSender: false },
+        ],
+      },
+    });
+    expect(m.projection).toHaveBeenCalledExactlyOnceWith(group, audience.memberIds, actor, true, audience, true);
+    expect(m.profiles).not.toHaveBeenCalled();
+    expect(m.loreRows).not.toHaveBeenCalled();
+  });
+  it("re-queries authorization with a fresh cache when post-mutation revalidation runs", async () => {
+    const { canReadGameChatProjection, createGameChatAudienceCheckCache } = await vi.importActual<typeof import("../src/lib/game/chat-membership")>("../src/lib/game/chat-membership");
+    const { filterReadableGameChatRows } = await vi.importActual<typeof import("../src/lib/game/service")>("../src/lib/game/service");
+    m.currentRoute.mockResolvedValue({ containerMemberId: group });
+    m.block.mockResolvedValue(null);
+    m.restriction.mockResolvedValue(null);
+    const audience = {
+      memberIds: [actor, "other_synthetic"],
+      contacts: [],
+      resolvedContacts: [],
+      keys: { current: "audience-key", candidates: ["audience-key"] },
+      threadId: "chat_synthetic",
+    };
+    const row = {
+      id: "game_recheck",
+      status: "live",
+      maxPlayers: 10,
+      chatContainerMemberId: group,
+      audienceKey: "audience-key",
+      createdBy: actor,
+      previousGameId: null,
+      players: [
+        { memberId: actor, seat: 0, leftAt: null },
+        { memberId: "other_synthetic", seat: 1, leftAt: null },
+      ],
+      invitees: [],
+    };
+    const preMutationCache = createGameChatAudienceCheckCache();
+    const context = { chatContainerMemberId: group, chatPlayerMemberIds: audience.memberIds, chatAudience: audience, audienceCheckCache: preMutationCache };
+    expect(await canReadGameChatProjection(row, context)).toBe(true);
+    expect(m.block).toHaveBeenCalledTimes(1);
+
+    // Simulate a newly added block after the initial read.
+    m.block.mockResolvedValue({ blockerMemberId: actor });
+    const loaded = [{ row }];
+    const candidateById = new Map([[row.id, row]]);
+    // Unmutated with unchanged auth fields skips the redundant second pass.
+    expect(await filterReadableGameChatRows(loaded, false, candidateById, context)).toEqual([row]);
+    expect(m.block).toHaveBeenCalledTimes(1);
+    // Mutated pass creates a fresh cache instead of serving the stale pre-mutation promise.
+    expect(await filterReadableGameChatRows(loaded, true, candidateById, context)).toEqual([]);
+    expect(m.block).toHaveBeenCalledTimes(2);
+    expect(m.currentRoute).toHaveBeenCalledTimes(2);
   });
   it.each(["", ":synthetic_request"])("validates, saves and replays a recap without scoreLine", async (suffix) => {
     const recap = {

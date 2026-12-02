@@ -5,7 +5,7 @@ import { normalizeAssistantExecutionContext } from '../src/assistant/execution-c
 import { describe, expect, it, vi } from 'vitest'
 import { readTestMurphDynamicToolRequest } from './support/codex-app-server.ts'
 import { executeMurphDynamicToolRequest, resolveMurphDynamicTools } from '../src/assistant-codex/dynamic-tools.js'
-import { describeMyGameReminders, MURPH_MY_GAME_REMINDERS_TOOL, GAME_GROUP_CHAT_GUIDANCE, GAME_SETUP_CHAT_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE, GAME_SHARED_CHOICE_POLL_GUIDANCE, GAME_PAIR_CHAT_GUIDANCE, GAME_GROUP_MODE_GUIDANCE, GAME_REMINDER_GUIDANCE, GAME_READ_FACTS_GUIDANCE, GAME_PLAY_AGAIN_GUIDANCE, GAME_PAIR_AGREE_GUIDANCE, GAME_GROUP_JOIN_GUIDANCE, GAME_DAY_CORRECTION_GUIDANCE, GAME_UPDATE_RESULT_GUIDANCE, GAME_DAY_OUTCOME_GUIDANCE, GAME_RESULT_CORRECTED_GUIDANCE, GAME_REMINDER_OUTCOME_GUIDANCE, GAME_PHOTO_OUTCOME_GUIDANCE, GAME_REFUSAL_GUIDANCE, MURPH_READ_GAME_TOOL, MURPH_READ_GAME_RECAP_TOOL, MURPH_UPDATE_GAME_TOOL, MURPH_GAME_PHOTO_TOOL, MURPH_WRITE_RECAP_TOOL, MURPH_GAME_LORE_TOOL, GAME_SELECTION_GUIDANCE, GAME_RULES_REPEAT_POINTER } from '../src/assistant-codex/dynamic-tools/games.js'
+import { describeMyGameReminders, MURPH_MY_GAME_REMINDERS_TOOL, GAME_GROUP_CHAT_GUIDANCE, GAME_SETUP_CHAT_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE, GAME_SHARED_TURN_GUIDANCE, GAME_REACTIONS_GUIDANCE, GAME_MULTI_CHANGE_GUIDANCE, GAME_START_GUIDANCE, GAME_SHARED_CHOICE_POLL_GUIDANCE, GAME_PAIR_CHAT_GUIDANCE, GAME_GROUP_MODE_GUIDANCE, GAME_REMINDER_GUIDANCE, GAME_READ_FACTS_GUIDANCE, GAME_PLAY_AGAIN_GUIDANCE, GAME_PAIR_AGREE_GUIDANCE, GAME_GROUP_JOIN_GUIDANCE, GAME_DAY_CORRECTION_GUIDANCE, GAME_UPDATE_RESULT_GUIDANCE, GAME_DAY_OUTCOME_GUIDANCE, GAME_RESULT_CORRECTED_GUIDANCE, GAME_REMINDER_OUTCOME_GUIDANCE, GAME_PHOTO_OUTCOME_GUIDANCE, GAME_REFUSAL_GUIDANCE, MURPH_READ_GAME_TOOL, MURPH_READ_GAME_RECAP_TOOL, MURPH_UPDATE_GAME_TOOL, MURPH_GAME_PHOTO_TOOL, MURPH_WRITE_RECAP_TOOL, MURPH_GAME_LORE_TOOL, GAME_SELECTION_GUIDANCE, GAME_RULES_REPEAT_POINTER } from '../src/assistant-codex/dynamic-tools/games.js'
 import { resolveAssistantGameHostDynamicTools } from '../src/assistant/codex-turn/planning.js'
 import { MURPH_FINISH_WITHOUT_REPLY_TOOL } from '../src/assistant-codex/dynamic-tool-catalog.js'
 import { createAssistantHostedToolContext, type AssistantHostedToolContext } from '../src/assistant/hosted-tool-context.js'
@@ -152,25 +152,28 @@ describe('game dynamic tools', () => {
   })
 
   it.each([
-    { label: 'no game', games: [], carries: ['poll'] },
-    { label: 'finished pair game', games: [{ status: 'settled', terms: { stakes: [{ kind: 'both_get', item: 'Dinner out together' }] } }], carries: ['poll', 'again'] },
+    { label: 'no game', games: [], carries: ['start', 'poll'] },
+    { label: 'finished pair game', games: [{ status: 'settled', terms: { stakes: [{ kind: 'both_get', item: 'Dinner out together' }] } }], carries: ['multiChange', 'start', 'poll', 'again'] },
     // The app sends a finished pair game's days only while its players can still correct them.
-    { label: 'finished pair game that still lists its days', games: [{ status: 'settled', progress: chatProgress(null, ['posted', 'missed', 'posted']) }], carries: ['poll', 'again', 'day'] },
-    { label: 'finished group game that lists days', games: [{ status: 'settled', maxPlayers: 10, progress: chatProgress(null, ['posted', 'missed', 'posted']) }], carries: ['poll', 'again'] },
-    { label: 'waiting pair game', games: [{ status: 'negotiating' }], carries: ['poll', 'pairAgree', 'pair', 'reminder'] },
-    { label: 'live pair game', games: [{ status: 'live' }], carries: ['pair', 'day', 'reminder'] },
-    { label: 'invited group game', games: [{ status: 'invited', maxPlayers: 10 }], carries: ['poll', 'groupJoin', 'group', 'reminder'] },
-    { label: 'live group game people can still join', games: [{ status: 'live', maxPlayers: 10, pendingInviteeCount: 2 }], carries: ['groupJoin', 'group', 'day', 'reminder'] },
-    { label: 'live group game with everyone in', games: [{ status: 'live', maxPlayers: 10, pendingInviteeCount: 0 }], carries: ['group', 'day', 'reminder'] },
-    { label: 'live pair and invited group', games: [{ status: 'live' }, { status: 'invited', maxPlayers: 10 }], carries: ['poll', 'pair', 'groupJoin', 'group', 'day', 'reminder'] },
-    { label: 'settled both-win pair beside a live group', games: [{ status: 'settled', terms: { stakes: [{ kind: 'both_get', item: 'Dinner out together' }] } }, { status: 'live', maxPlayers: 10 }], carries: ['again', 'group', 'day', 'reminder'] },
-    { label: 'live pair and settled group', games: [{ status: 'live' }, { status: 'settled', maxPlayers: 10 }], carries: ['again', 'pair', 'day', 'reminder'] },
+    { label: 'finished pair game that still lists its days', games: [{ status: 'settled', progress: chatProgress(null, ['posted', 'missed', 'posted']) }], carries: ['multiChange', 'start', 'poll', 'again', 'day'] },
+    { label: 'finished group game that lists days', games: [{ status: 'settled', maxPlayers: 10, progress: chatProgress(null, ['posted', 'missed', 'posted']) }], carries: ['multiChange', 'start', 'poll', 'again'] },
+    { label: 'waiting pair game', games: [{ status: 'negotiating' }], carries: ['reactions', 'multiChange', 'start', 'poll', 'pairAgree', 'pair', 'reminder'] },
+    { label: 'live pair game', games: [{ status: 'live' }], carries: ['multiChange', 'start', 'pair', 'day', 'reminder'] },
+    { label: 'ten live pair games at room cap', games: Array.from({ length: 10 }, (_, i) => ({ id: `game_cap_${i}`, status: 'live' })), carries: ['multiChange', 'pair', 'day', 'reminder'] },
+    { label: 'live pair game with waiting ask', games: [{ status: 'live', pendingChange: { id: 'proposal_synthetic', proposedByMemberId: 'player_maya', expectedTermsVersion: 1, change: { kind: 'edit', lengthDays: 10 }, effectiveFromDay: 2, deliveryStatus: 'sent', startsOn: null } }], carries: ['reactions', 'multiChange', 'start', 'pair', 'day', 'reminder'] },
+    { label: 'invited group game', games: [{ status: 'invited', maxPlayers: 10 }], carries: ['reactions', 'multiChange', 'start', 'poll', 'groupJoin', 'group', 'reminder'] },
+    { label: 'live group game people can still join', games: [{ status: 'live', maxPlayers: 10, pendingInviteeCount: 2 }], carries: ['reactions', 'multiChange', 'start', 'groupJoin', 'group', 'day', 'reminder'] },
+    { label: 'live group game with everyone in', games: [{ status: 'live', maxPlayers: 10, pendingInviteeCount: 0 }], carries: ['multiChange', 'start', 'group', 'day', 'reminder'] },
+    { label: 'live pair and invited group', games: [{ status: 'live' }, { status: 'invited', maxPlayers: 10 }], carries: ['reactions', 'multiChange', 'start', 'poll', 'pair', 'groupJoin', 'group', 'day', 'reminder'] },
+    { label: 'settled both-win pair beside a live group', games: [{ status: 'settled', terms: { stakes: [{ kind: 'both_get', item: 'Dinner out together' }] } }, { status: 'live', maxPlayers: 10 }], carries: ['multiChange', 'start', 'again', 'group', 'day', 'reminder'] },
+    { label: 'live pair and settled group', games: [{ status: 'live' }, { status: 'settled', maxPlayers: 10 }], carries: ['multiChange', 'start', 'again', 'pair', 'day', 'reminder'] },
   ])('carries each rule block once, and only for what the room holds: $label', async ({ games, carries }) => {
     const requestPort = vi.fn().mockResolvedValue({ action: 'read_game', result: { status: 'ok', state: { games: games.map(game => chatGame(game)) } } })
     const result = await executeMurphDynamicToolRequest({ request: parse('read_game', {})!, hostedToolContext: { ...context(), groupTool: { request: requestPort } }, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     const text = result.rpcResult.contentItems[0]?.text ?? ''
-    for (const guidance of [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE]) expect(text.split(guidance)).toHaveLength(2)
-    const blocks = { poll: GAME_SHARED_CHOICE_POLL_GUIDANCE, again: GAME_PLAY_AGAIN_GUIDANCE, pairAgree: GAME_PAIR_AGREE_GUIDANCE, pair: GAME_PAIR_CHAT_GUIDANCE,
+    for (const guidance of [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_TURN_GUIDANCE]) expect(text.split(guidance)).toHaveLength(2)
+    const blocks = { reactions: GAME_REACTIONS_GUIDANCE, multiChange: GAME_MULTI_CHANGE_GUIDANCE, start: GAME_START_GUIDANCE,
+      poll: GAME_SHARED_CHOICE_POLL_GUIDANCE, again: GAME_PLAY_AGAIN_GUIDANCE, pairAgree: GAME_PAIR_AGREE_GUIDANCE, pair: GAME_PAIR_CHAT_GUIDANCE,
       groupJoin: GAME_GROUP_JOIN_GUIDANCE, group: GAME_GROUP_MODE_GUIDANCE, day: GAME_DAY_CORRECTION_GUIDANCE, reminder: GAME_REMINDER_GUIDANCE }
     for (const [name, guidance] of Object.entries(blocks)) expect(text.split(guidance), name).toHaveLength(carries.includes(name) ? 2 : 1)
   })
@@ -265,8 +268,13 @@ describe('game dynamic tools', () => {
     const result = await read()
     expect(result.rpcResult.success).toBe(true)
     expect(requestPort).toHaveBeenCalledExactlyOnceWith({ action: 'read_game', origin: scheduledOrigin, includePlayers: true })
-    expect(result.rpcResult.contentItems[0]?.text).toBe(JSON.stringify(response) + '\n' + GAME_READ_FACTS_GUIDANCE)
-    expect((await read()).rpcResult.contentItems[0]?.text).toBe(JSON.stringify(response) + '\n' + GAME_RULES_REPEAT_POINTER)
+    const compactGame = (id: string) => {
+      const { pendingChange: _pending, ...compact } = chatGame({ id })
+      return compact
+    }
+    const compactResponse = { action: 'read_game' as const, result: { status: 'ok' as const, state: { games: [compactGame('game_synthetic_0'), compactGame('game_synthetic_1')] } } }
+    expect(splitResult(result.rpcResult.contentItems[0]?.text)).toEqual({ shown: compactResponse, guidance: GAME_READ_FACTS_GUIDANCE })
+    expect(splitResult((await read()).rpcResult.contentItems[0]?.text)).toEqual({ shown: compactResponse, guidance: GAME_RULES_REPEAT_POINTER })
     requestPort.mockClear()
     expect((await execute(approval, ctx)).rpcResult.success).toBe(false)
     const photo = await executeMurphDynamicToolRequest({ request: parse('game_photo', { messageRef: inputId, operation: 'save', gameId: 'game_synthetic' })!, hostedToolContext: ctx, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
@@ -368,8 +376,8 @@ describe('game dynamic tools', () => {
     const request = parse('read_game', {})!
     const result = await executeMurphDynamicToolRequest({ request, hostedToolContext: { ...context(), groupTool: { request: async () => response } }, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     const text = result.rpcResult.contentItems[0]?.text
-    expect(text).toContain(GAME_SHARED_SETUP_GUIDANCE)
-    if (!guided) expect(splitResult(text).guidance).toBe([GAME_READ_FACTS_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE, ...(statuses.some(status => status === 'settled') ? [GAME_PLAY_AGAIN_GUIDANCE] : []), GAME_PAIR_CHAT_GUIDANCE, GAME_DAY_CORRECTION_GUIDANCE, GAME_REMINDER_GUIDANCE].join('\n'))
+    expect(text).toContain(GAME_SHARED_TURN_GUIDANCE)
+    if (!guided) expect(splitResult(text).guidance).toBe([GAME_READ_FACTS_GUIDANCE, GAME_SHARED_TURN_GUIDANCE, GAME_MULTI_CHANGE_GUIDANCE, GAME_START_GUIDANCE, ...(statuses.some(status => status === 'settled') ? [GAME_PLAY_AGAIN_GUIDANCE] : []), GAME_PAIR_CHAT_GUIDANCE, GAME_DAY_CORRECTION_GUIDANCE, GAME_REMINDER_GUIDANCE].join('\n'))
     else {
       expect(text).toContain(GAME_SELECTION_GUIDANCE)
       expect(text).toContain('game_synthetic_0')
@@ -409,14 +417,16 @@ describe('game dynamic tools', () => {
     const text = output.rpcResult.contentItems[0]?.text
     expect(text).not.toMatch(/lore|checkedAt|stake_live|stake_done|"key"|upcoming|dayIndex/u)
     const days = { '2030-03-04': 'posted', '2030-03-05': 'missed', '2030-03-06': 'due' }
+    const { startsOn: _pendingStartsOn, ...compactPending } = pendingChange
     expect(splitResult(text).shown).toEqual({ action: 'read_game', result: { status: 'ok', state: { players, photoCheckIn, games: [
-      { ...live, terms: { ...live.terms, stakes: [{ kind: 'prize', item: 'Pick dinner' }] }, progress: { players: ['player_maya', 'player_sam'].map(memberId => ({ memberId, score: 1, target: 7, currentDayIndex: 2, currentEntryId: null, attemptsRemaining: 2, days })) } },
+      { ...live, pendingChange: compactPending, terms: { ...live.terms, stakes: [{ kind: 'prize', item: 'Pick dinner' }] }, progress: { players: ['player_maya', 'player_sam'].map(memberId => ({ memberId, score: 1, target: 7, currentDayIndex: 2, attemptsRemaining: 2, days })) } },
       // Still correctable: every day of the finished game, so a player's "count Tuesday" has a date and a game to land on.
-      { ...settled, terms: { ...settled.terms, stakes: [{ kind: 'dare', item: 'Sing' }] }, progress: { players: ['player_maya', 'player_sam'].map(memberId => ({ memberId, score: 1, target: 7, currentDayIndex: null, currentEntryId: null, attemptsRemaining: 0,
+      { ...settled, terms: { ...settled.terms, stakes: [{ kind: 'dare', item: 'Sing' }] }, progress: { players: ['player_maya', 'player_sam'].map(memberId => ({ memberId, score: 1, target: 7, attemptsRemaining: 0,
         days: { '2030-03-04': 'posted', '2030-03-05': 'missed', '2030-03-06': 'posted' } })) } },
       { ...settled, id: 'game_final', terms: { ...settled.terms, stakes: [{ kind: 'dare', item: 'Sing' }] } },
       { ...settled, id: 'game_group_done', maxPlayers: 10, terms: { ...settled.terms, stakes: [{ kind: 'dare', item: 'Sing' }] } },
     ] } } })
+    expect(text).not.toContain('null')
     expect(splitResult(text).guidance.split(GAME_DAY_CORRECTION_GUIDANCE)).toHaveLength(2)
     expect(GAME_DAY_CORRECTION_GUIDANCE).toContain('a finished one that still lists its days')
     expect(GAME_DAY_CORRECTION_GUIDANCE).toContain('for 7 days after it ends')
@@ -433,22 +443,25 @@ describe('game dynamic tools', () => {
       { args: { ...approval, gameId: 'game_group', proposalId: 'proposal_group' }, result: { status: 'ok', state }, says: GAME_UPDATE_RESULT_GUIDANCE.counted },
       { args: { operation: 'mark_complete', gameId: 'game_group', date: '2030-03-05' }, result: { status: 'ok', state, dayOutcome: { date: '2030-03-05', status: 'credited' } }, says: GAME_DAY_OUTCOME_GUIDANCE.credited },
     ]
+    const { startsOn: _groupPendingStartsOn, ...compactGroupPending } = pendingChange
+    const compactGroup = { ...group, pendingChange: compactGroupPending }
+    const { pendingChange: _otherPending, ...compactOther } = games[0]!
     for (const { args, result, says } of writes) {
       const response = hostedGameToolResponseSchema.parse({ action: 'update_game', result })
       const output = await execute({ messageRef: inputId, ...args }, { ...context(), groupTool: { request: async () => response } })
       const { shown, guidance } = splitResult(output.rpcResult.contentItems[0]?.text)
-      expect(shown).toEqual({ action: 'update_game', result: { ...result, state: { games: [group] } } })
+      expect(shown).toEqual({ action: 'update_game', result: { ...result, state: { games: [compactGroup] } } })
       expect(guidance).toBe(says)
     }
     const reminder = hostedGameToolResponseSchema.parse({ action: 'update_game', result: { status: 'ok', state, reaches: 'push' } })
     const reminded = await execute({ messageRef: inputId, operation: 'set_reminder', on: true }, { ...context(), groupTool: { request: async () => reminder } })
     expect(splitResult(reminded.rpcResult.contentItems[0]?.text)).toEqual({
-      shown: { action: 'update_game', result: { status: 'ok', state: { games: [games[0], group] }, reaches: 'push' } },
+      shown: { action: 'update_game', result: { status: 'ok', state: { games: [compactOther, compactGroup] }, reaches: 'push' } },
       guidance: GAME_REMINDER_OUTCOME_GUIDANCE.push,
     })
     const photo = hostedGameToolResponseSchema.parse({ action: 'game_photo', result: { status: 'ok', state, photoOutcome: 'saved' } })
     const saved = await executeMurphDynamicToolRequest({ request: parse('game_photo', { messageRef: inputId, operation: 'save', gameId: 'game_group' })!, hostedToolContext: { ...context(), groupTool: { request: async () => photo } }, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
-    expect(splitResult(saved.rpcResult.contentItems[0]?.text)).toEqual({ shown: { action: 'game_photo', result: { status: 'ok', state: { games: [group] }, photoOutcome: 'saved' } }, guidance: GAME_PHOTO_OUTCOME_GUIDANCE.saved })
+    expect(splitResult(saved.rpcResult.contentItems[0]?.text)).toEqual({ shown: { action: 'game_photo', result: { status: 'ok', state: { games: [compactGroup] }, photoOutcome: 'saved' } }, guidance: GAME_PHOTO_OUTCOME_GUIDANCE.saved })
   })
   it('returns each rule block once per provider turn and points back to it on a later read', async () => {
     const live = { action: 'read_game', result: { status: 'ok', state: { games: [chatGame()] } } }
@@ -456,7 +469,7 @@ describe('game dynamic tools', () => {
     const requestPort = vi.fn().mockResolvedValue(live)
     const read = async (turn: ReturnType<typeof sharedReadTurn>) => splitResult((await executeMurphDynamicToolRequest({ request: parse('read_game', {})!, hostedToolContext: { ...context(), groupTool: { request: requestPort } },
       groupSharedReadTurnState: turn, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })).rpcResult.contentItems[0]?.text)
-    const rules = [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_SETUP_GUIDANCE, GAME_PAIR_CHAT_GUIDANCE, GAME_DAY_CORRECTION_GUIDANCE, GAME_REMINDER_GUIDANCE].join('\n')
+    const rules = [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_TURN_GUIDANCE, GAME_MULTI_CHANGE_GUIDANCE, GAME_START_GUIDANCE, GAME_PAIR_CHAT_GUIDANCE, GAME_DAY_CORRECTION_GUIDANCE, GAME_REMINDER_GUIDANCE].join('\n')
     const turn = sharedReadTurn()
     expect((await read(turn)).guidance).toBe(rules)
     const again = await read(turn)
@@ -465,6 +478,9 @@ describe('game dynamic tools', () => {
     // A finished game adds only the rule that was not returned yet.
     requestPort.mockResolvedValueOnce(withFinished)
     expect((await read(turn)).guidance).toBe([GAME_RULES_REPEAT_POINTER, GAME_PLAY_AGAIN_GUIDANCE].join('\n'))
+    // A newly waiting change adds only the reactions rule without repeating earlier blocks.
+    requestPort.mockResolvedValueOnce({ action: 'read_game', result: { status: 'ok', state: { games: [chatGame({ pendingChange: { id: 'proposal_new', proposedByMemberId: 'player_maya', expectedTermsVersion: 1, change: { kind: 'call_off' }, effectiveFromDay: 1, deliveryStatus: 'sent', startsOn: null } })] } } })
+    expect((await read(turn)).guidance).toBe([GAME_RULES_REPEAT_POINTER, GAME_REACTIONS_GUIDANCE].join('\n'))
     // A write in the same turn carries only what to say about it, never the rules or the pointer.
     const write = await executeMurphDynamicToolRequest({ request: parse('update_game', approval)!, hostedToolContext: context(), groupSharedReadTurnState: turn, env: {}, fetchImpl: fetch, nextUsageOrdinal: () => 0, progressDelivery: null })
     expect(splitResult(write.rpcResult.contentItems[0]?.text).guidance).toBe(GAME_UPDATE_RESULT_GUIDANCE.ended)

@@ -207,11 +207,14 @@ export async function exactChat(containerMemberId: string, phones: readonly stri
   const prisma = getPrisma();
   const routes = await readHostedThreadContainerLinqRouteAuthorities({ containerMemberIds: [containerMemberId], prisma });
   const route = routes.authorities.get(containerMemberId);
-  if (!route) return null;
-  const observed = await getHostedLinqChatSummary({ chatId: route.threadId, timeoutMs: 3_000 });
-  if (route.channel !== "linq") return null;
-  const phonesForMove = await readHostedLinqGroupMoveServicePhones({ containerMemberId, threadId: route.threadId, prisma });
-  const chat = normalizeGameChatMoveAudience(observed, phonesForMove, route.accountLookupKey ?? "");
+  if (!route || route.channel !== "linq") return null;
+  const [observedResult, phonesForMoveResult] = await Promise.allSettled([
+    getHostedLinqChatSummary({ chatId: route.threadId, timeoutMs: 3_000 }),
+    readHostedLinqGroupMoveServicePhones({ containerMemberId, threadId: route.threadId, prisma }),
+  ]);
+  if (observedResult.status === "rejected") throw observedResult.reason;
+  if (phonesForMoveResult.status === "rejected") throw phonesForMoveResult.reason;
+  const chat = normalizeGameChatMoveAudience(observedResult.value, phonesForMoveResult.value, route.accountLookupKey ?? "");
   if (!isExactGameChat(chat, phones)) return null;
   const self = chat.handles.find((handle) => handle.isMe && (handle.status === null || handle.status.toLowerCase() === "active"));
   const line = await readHostedLinqIncomingLineState({ phoneNumberLookupKeys: createHostedPhoneLookupKeyReadCandidates(self?.handle), prisma });
@@ -291,25 +294,21 @@ export async function readGameChatAudience(containerMemberId: string) {
   return { ...await readGameChatHandleAudience(route.threadId, containerMemberId, route.channel === "linq" ? route.accountLookupKey ?? undefined : undefined), route };
 }
 
+function unwrapSettled<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
+
 async function readGameChatHandleAudience(threadId: string, containerMemberId?: string, accountLookupKey?: string) {
   const prisma = getPrisma();
-  const observed = await getHostedLinqChatSummary({ chatId: threadId, timeoutMs: 3_000 });
-  const phonesForMove = containerMemberId && accountLookupKey
-    ? await readHostedLinqGroupMoveServicePhones({ containerMemberId, threadId, prisma }) : [];
-  const chat = normalizeGameChatMoveAudience(observed, phonesForMove, accountLookupKey ?? "");
-  const active = chat.handles.filter(handle => handle.status === null || handle.status.toLowerCase() === "active");
-  const handles = active.filter(handle => !handle.isMe).map(handle => handle.handle);
-  // An unreadable payload proves nothing about the room; only a readable mismatch is a room fact.
-  if (chat.handlesComplete !== true) throw new Error("The game's chat participants have changed.");
-  const normalized = handles.map(normalizeChatHandle);
-  if (chat.isGroup !== true || active.filter(handle => handle.isMe).length !== 1
-    || normalized.some(handle => handle === null) || new Set(normalized).size !== normalized.length) throw new GameChatAudienceError("participants_changed", "The game's chat participants have changed.");
-  const line = await readHostedLinqIncomingLineState({ phoneNumberLookupKeys: createHostedPhoneLookupKeyReadCandidates(active.find(handle => handle.isMe)?.handle), prisma });
-  if (line.kind !== "assignable" && line.kind !== "at_risk") throw new GameChatAudienceError("line_unavailable", "Game chat sending line is unavailable.");
+  const [observedResult, phonesForMoveResult] = await Promise.allSettled([
+    getHostedLinqChatSummary({ chatId: threadId, timeoutMs: 3_000 }),
+    containerMemberId && accountLookupKey ? readHostedLinqGroupMoveServicePhones({ containerMemberId, threadId, prisma }) : Promise.resolve([]),
+  ]);
+  const chat = normalizeGameChatMoveAudience(unwrapSettled(observedResult), unwrapSettled(phonesForMoveResult), accountLookupKey ?? "");
+  const { active, handles } = parseValidatedGameChatHandles(chat);
   const contacts = handles.map(value => createHostedLinqParticipantContact({ kind: value.includes("@") ? "email" : "phone", value })!);
-  const resolved = await lookupHostedGroupParticipantMemberIdsByHandles({ handles: contacts.map(contact => contact.value), prisma });
-  const phoneKeys = contacts.filter(contact => contact.kind === "phone").flatMap(createHostedLinqParticipantContactLookupKeyReadCandidates);
-  const verified = phoneKeys.length ? await prisma.hostedMemberIdentity.findMany({ where: { phoneLookupKey: { in: phoneKeys }, phoneNumberVerifiedAt: { not: null } }, select: { memberId: true, phoneLookupKey: true } }) : [];
+  const { resolved, verified } = await readGameChatAudienceEvidence(active, contacts, prisma);
   const resolvedContacts = contacts.map(contact => {
     const memberId = resolved.get(contact.value) ?? null;
     const verifiedMemberId = contact.kind === "phone" && !verified.some(identity => identity.memberId === memberId && createHostedLinqParticipantContactLookupKeyReadCandidates(contact).includes(identity.phoneLookupKey ?? "")) ? null : memberId;
@@ -324,7 +323,97 @@ async function readGameChatHandleAudience(threadId: string, containerMemberId?: 
   return { memberIds, contacts, resolvedContacts, keys, threadId };
 }
 
+function parseValidatedGameChatHandles(chat: HostedLinqChatSummary) {
+  const active = chat.handles.filter(handle => handle.status === null || handle.status.toLowerCase() === "active");
+  const handles = active.filter(handle => !handle.isMe).map(handle => handle.handle);
+  // An unreadable payload proves nothing about the room; only a readable mismatch is a room fact.
+  if (chat.handlesComplete !== true) throw new Error("The game's chat participants have changed.");
+  const normalized = handles.map(normalizeChatHandle);
+  if (chat.isGroup !== true || active.filter(handle => handle.isMe).length !== 1
+    || normalized.some(handle => handle === null) || new Set(normalized).size !== normalized.length) {
+    throw new GameChatAudienceError("participants_changed", "The game's chat participants have changed.");
+  }
+  return { active, handles };
+}
+
+async function readGameChatAudienceEvidence(
+  active: HostedLinqChatSummary["handles"],
+  contacts: readonly NonNullable<ReturnType<typeof createHostedLinqParticipantContact>>[],
+  prisma: ReturnType<typeof getPrisma>,
+) {
+  const phoneKeys = contacts.filter(contact => contact.kind === "phone").flatMap(createHostedLinqParticipantContactLookupKeyReadCandidates);
+  const [lineResult, resolvedResult, verifiedResult] = await Promise.allSettled([
+    readHostedLinqIncomingLineState({ phoneNumberLookupKeys: createHostedPhoneLookupKeyReadCandidates(active.find(handle => handle.isMe)?.handle), prisma }),
+    lookupHostedGroupParticipantMemberIdsByHandles({ handles: contacts.map(contact => contact.value), prisma }),
+    phoneKeys.length ? prisma.hostedMemberIdentity.findMany({ where: { phoneLookupKey: { in: phoneKeys }, phoneNumberVerifiedAt: { not: null } }, select: { memberId: true, phoneLookupKey: true } }) : Promise.resolve([]),
+  ]);
+  const line = unwrapSettled(lineResult);
+  if (line.kind !== "assignable" && line.kind !== "at_risk") throw new GameChatAudienceError("line_unavailable", "Game chat sending line is unavailable.");
+  return { resolved: unwrapSettled(resolvedResult), verified: unwrapSettled(verifiedResult) };
+}
+
 export type GameChatAudience = Awaited<ReturnType<typeof readGameChatHandleAudience>>;
+/** Strictly per-request memoization for repeated audience checks within one read_game projection. */
+export interface GameChatAudienceCheckCache {
+  routeContainerByThreadId: Map<string, Promise<string | null>>;
+  blockByMembersKey: Map<string, Promise<boolean>>;
+  restrictionByMembersKey: Map<string, Promise<boolean>>;
+}
+
+export function createGameChatAudienceCheckCache(): GameChatAudienceCheckCache {
+  return {
+    routeContainerByThreadId: new Map(),
+    blockByMembersKey: new Map(),
+    restrictionByMembersKey: new Map(),
+  };
+}
+
+function membersCacheKey(players: readonly string[]): string {
+  return [...new Set(players)].sort().join("\0");
+}
+
+function readCachedRouteContainer(
+  threadId: string,
+  prisma: Prisma.TransactionClient,
+  cache?: GameChatAudienceCheckCache,
+): Promise<string | null> {
+  const load = () => readHostedThreadRouteByThreadIdentity({ channel: "linq", threadId, prisma }).then(route => route?.containerMemberId ?? null);
+  if (!cache) return load();
+  const existing = cache.routeContainerByThreadId.get(threadId);
+  if (existing) return existing;
+  const pending = load();
+  cache.routeContainerByThreadId.set(threadId, pending);
+  return pending;
+}
+
+export function hasCachedGameChatBlock(
+  prisma: Pick<Prisma.TransactionClient, "gameBlock">,
+  players: readonly string[],
+  cache?: GameChatAudienceCheckCache,
+): Promise<boolean> {
+  if (!cache) return hasGameChatBlock(prisma, players);
+  const key = membersCacheKey(players);
+  const existing = cache.blockByMembersKey.get(key);
+  if (existing) return existing;
+  const pending = hasGameChatBlock(prisma, players);
+  cache.blockByMembersKey.set(key, pending);
+  return pending;
+}
+
+function hasCachedGameChatMemberRestriction(
+  prisma: Pick<Prisma.TransactionClient, "hostedMember">,
+  players: readonly string[],
+  cache?: GameChatAudienceCheckCache,
+): Promise<boolean> {
+  if (!cache) return hasGameChatMemberRestriction(prisma, players);
+  const key = membersCacheKey(players);
+  const existing = cache.restrictionByMembersKey.get(key);
+  if (existing) return existing;
+  const pending = hasGameChatMemberRestriction(prisma, players);
+  cache.restrictionByMembersKey.set(key, pending);
+  return pending;
+}
+
 type GameRoomGame = Parameters<typeof gameChatPlayerIds>[0] & {
   maxPlayers: number; audienceKey: string | null; chatContainerMemberId: string | null;
 };
@@ -333,7 +422,7 @@ type GameRoomGame = Parameters<typeof gameChatPlayerIds>[0] & {
  * Prepare provider evidence outside transactions; revalidate under locks using database reads.
  */
 export async function readGameChatAuthority(game: GameRoomGame, containerMemberId: string,
-  prepared?: GameChatAudience, prisma: Prisma.TransactionClient = getPrisma(), waitOnBlock = false): Promise<GameChatAudience | null> {
+  prepared?: GameChatAudience, prisma: Prisma.TransactionClient = getPrisma(), waitOnBlock = false, cache?: GameChatAudienceCheckCache): Promise<GameChatAudience | null> {
   const audience = prepared ?? await readGameChatAudience(containerMemberId);
   const players = game.maxPlayers === 2 ? gameChatPlayerIds(game) : game.players.filter(player => !player.leftAt).map(player => player.memberId);
   if (game.maxPlayers === 2 && (players.length !== 2 || !sameGamePlayers(players, players))) return null;
@@ -341,20 +430,27 @@ export async function readGameChatAuthority(game: GameRoomGame, containerMemberI
     if (game.maxPlayers === 10 ? game.chatContainerMemberId || !game.audienceKey || !audience.keys.candidates.includes(game.audienceKey)
       : audience.contacts.length !== 2 || !sameGamePlayers(players, audience.memberIds)) return null;
   }
-  return checkGameChatAudience(game, containerMemberId, audience, players, prisma, waitOnBlock);
+  return checkGameChatAudience(game, containerMemberId, audience, players, prisma, waitOnBlock, cache);
 }
 
 async function checkGameChatAudience(game: GameRoomGame, containerMemberId: string, audience: GameChatAudience,
-  players: readonly (string | null)[], prisma: Prisma.TransactionClient, waitOnBlock: boolean): Promise<GameChatAudience | null> {
-  const route = await readHostedThreadRouteByThreadIdentity({ channel: "linq", threadId: audience.threadId, prisma });
-  if (route?.containerMemberId !== containerMemberId) return null;
+  players: readonly (string | null)[], prisma: Prisma.TransactionClient, waitOnBlock: boolean, cache?: GameChatAudienceCheckCache): Promise<GameChatAudience | null> {
   if (players.some(memberId => !memberId || !audience.memberIds.includes(memberId))) return null;
   const restricted = [...new Set([...audience.memberIds, ...game.players.flatMap(player => player.memberId ? [player.memberId] : [])])];
-  if (await hasGameChatBlock(prisma, restricted)) {
+  const [routeResult, blockedResult, restrictedResult] = await Promise.allSettled([
+    readCachedRouteContainer(audience.threadId, prisma, cache),
+    hasCachedGameChatBlock(prisma, restricted, cache),
+    hasCachedGameChatMemberRestriction(prisma, restricted, cache),
+  ]);
+  if (routeResult.status === "rejected") throw routeResult.reason;
+  if (routeResult.value !== containerMemberId) return null;
+  if (blockedResult.status === "rejected") throw blockedResult.reason;
+  if (blockedResult.value) {
     if (waitOnBlock) throw new GameChatAudienceError("blocked", "Game chat is blocked.");
     return null;
   }
-  return await hasGameChatMemberRestriction(prisma, restricted) ? null : audience;
+  if (restrictedResult.status === "rejected") throw restrictedResult.reason;
+  return restrictedResult.value ? null : audience;
 }
 
 /** Accepted notices treat null as stale. A block can lift, so throw to keep the receipt and retry. */
@@ -501,13 +597,13 @@ export async function canReadGameChatProjection(row: GameRoomGame & { id: string
   if (audience.contacts.length !== remaining.length || !sameGamePlayers(remaining, audience.memberIds)) return false;
   const prisma = getPrisma();
   const shared = await prisma.gameEvent.findFirst({ where: { gameId: row.id, ...lostSharedRoomEvent }, select: { id: true } });
-  return Boolean(shared && await checkGameChatAudience(row, context.chatContainerMemberId, audience, remaining, prisma, false));
+  return Boolean(shared && await checkGameChatAudience(row, context.chatContainerMemberId, audience, remaining, prisma, false, context.audienceCheckCache));
 }
 
 export async function gameChatContextCurrent(row: GameRoomGame,
-  input: { chatContainerMemberId?: string; chatPlayerMemberIds?: readonly string[]; chatAudience?: GameChatAudience }, tx: Prisma.TransactionClient = getPrisma()): Promise<boolean> {
+  input: { chatContainerMemberId?: string; chatPlayerMemberIds?: readonly string[]; chatAudience?: GameChatAudience; audienceCheckCache?: GameChatAudienceCheckCache }, tx: Prisma.TransactionClient = getPrisma()): Promise<boolean> {
   if (input.chatAudience) return Boolean(input.chatContainerMemberId
     && (row.maxPlayers !== 10 || row.chatContainerMemberId === input.chatContainerMemberId)
-    && await readGameChatAuthority(row, input.chatContainerMemberId, input.chatAudience, tx));
+    && await readGameChatAuthority(row, input.chatContainerMemberId, input.chatAudience, tx, false, input.audienceCheckCache));
   return row.maxPlayers === 2 && sameGamePlayers(gameChatPlayerIds(row), input.chatPlayerMemberIds ?? []);
 }
