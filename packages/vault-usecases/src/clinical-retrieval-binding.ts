@@ -1,29 +1,30 @@
+import { appleHealthChartFallbackBaseHash } from "@murphai/clinical-records/apple-health";
 import { createHash } from "node:crypto";
 import {
-  classifyClinicalFhirSourceRevision, fhirResourceTypeToSlug, hashClinicalFhirBaseUrl,
-  indexOriginalClinicalResources, type ClinicalImportPlan, type ClinicalRawManifest,
+  classifyClinicalFhirSourceRevision, fhirResourceTypeToSlug,
+  indexOriginalClinicalResources, type ClinicalRawManifest,
 } from "@murphai/clinical-records";
-import type { ClinicalRetrievalBinding } from "@murphai/core";
+import { heldAppleClinicalParents, type ClinicalRetrievalBinding } from "@murphai/core";
+import type { EventImportDecision } from "@murphai/contracts";
 
-export function bindClinicalRetrieval(
+function bindClinicalRetrieval(
   manifest: ClinicalRawManifest, manifestPath: string, manifestSha256: string,
-  pages: readonly { rawPath: string; relativePath: string; content: string }[], plan: ClinicalImportPlan,
+  pages: readonly { rawPath: string; relativePath: string; content: string }[], decisions: EventImportDecision[],
 ): ClinicalRetrievalBinding {
   const binding: ClinicalRetrievalBinding = {
     representation: "original-json-v1", sourceSystem: manifest.sourceSystem, connectionId: manifest.connectionId,
     fhirBaseUrlHash: manifest.fhirBaseUrlHash, patientIdHash: manifest.patientIdHash,
     manifestPath, manifestSha256, parents: [],
   };
-  if (manifest.sourceSystem === "apple-health-fhir" && manifest.fhirBaseUrlHash ===
-    hashClinicalFhirBaseUrl("https://healthkit.invalid/source/" + manifest.connectionId.slice("apple-health-".length))) return binding;
   const byPath = new Map(pages.map(page => [page.rawPath, page]));
   const indexed = new Map<string, ReturnType<typeof indexOriginalClinicalResources>>();
-  for (const decision of plan.decisions) {
+  for (const decision of decisions) {
     if (decision.action !== "upsert") continue;
     const { externalRef: ref, evidence } = decision.payload;
+    if (!ref || ref.facet || evidence?.length !== 1) continue;
     const item = evidence[0];
     const page = item?.rawRef && byPath.get(item.rawRef);
-    if (!page || evidence.length !== 1) continue;
+    if (!page) continue;
     const file = manifest.resourceFiles.find(file => file.relativePath === page.relativePath);
     if (!file || fhirResourceTypeToSlug(file.resourceType) !== ref.resourceType || item?.sourceLabel !== file.resourceType + "/" + ref.resourceId) continue;
     let index = indexed.get(page.rawPath);
@@ -38,4 +39,36 @@ export function bindClinicalRetrieval(
     });
   }
   return binding;
+}
+
+function usesFallbackIssuer(manifest: ClinicalRawManifest): boolean {
+  return manifest.sourceSystem === "apple-health-fhir" && manifest.fhirBaseUrlHash ===
+    appleHealthChartFallbackBaseHash(manifest.connectionId.slice("apple-health-".length));
+}
+
+export async function prepareClinicalPublication(input: {
+  vaultRoot: string;
+  generation?: number; batch?: { runId: string }; assertCurrent?: () => Promise<void>;
+  evidenceRepresentation?: "original-json-v1";
+}, prepared: { manifest: ClinicalRawManifest; manifestPath: string; pages: Parameters<typeof bindClinicalRetrieval>[3] },
+  manifestSha256: string, decisions: EventImportDecision[], reviewDecisionCount: number) {
+  const apple = prepared.manifest.sourceSystem === "apple-health-fhir";
+  if (!input.evidenceRepresentation || (!apple && !(input.generation && input.batch && input.assertCurrent))) {
+    return { decisions, clinicalEvidence: undefined };
+  }
+  const binding = bindClinicalRetrieval(prepared.manifest, prepared.manifestPath, manifestSha256, prepared.pages, decisions);
+  const fallbackIssuer = usesFallbackIssuer(prepared.manifest);
+  const refs = decisions.map(d => d.action === "upsert" ? d.payload.externalRef! : d.externalRef);
+  const held = apple ? await heldAppleClinicalParents(input.vaultRoot, binding, refs, fallbackIssuer) : [];
+  const admitted = decisions.filter((_, i) => !held[i]);
+  // Each retrieval has one source system and patient, and a single decision per resource.
+  const heldIds = new Set(refs.flatMap((ref, i) => held[i] ? [ref.resourceType + "/" + ref.resourceId] : []));
+  // A base-less repeat can agree with a frozen witness but can never establish one.
+  binding.parents = fallbackIssuer ? [] : binding.parents.filter(p => !heldIds.has(fhirResourceTypeToSlug(p.type) + "/" + p.id));
+  const labRefs = admitted.flatMap(d => d.action === "upsert" && d.payload.kind === "test" && d.payload.testCategory === "laboratory"
+    ? [d.payload.externalRef!] : []);
+  return { decisions: admitted, clinicalEvidence: {
+    binding, reviewDecisionCount: reviewDecisionCount + decisions.length - admitted.length,
+    labResultCount: labRefs.length, labRefs,
+  } };
 }

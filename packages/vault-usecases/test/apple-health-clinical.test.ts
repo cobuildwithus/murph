@@ -5,7 +5,7 @@ import path from "node:path";
 import {
   clinicalRawManifestSchema, hashClinicalFhirBaseUrl, hashClinicalFhirPatientId, isCompleteWholeFamilyClinicalFhirRetrieval,
 } from "@murphai/clinical-records";
-import { importEventBatch, clinicalChangeRunRef, findEventByExternalRef, initializeVault, readCanonicalEventAvailabilityInterruptible, readClinicalPresentationAliases, readClinicalReviewChanges } from "@murphai/core";
+import { archiveClosedEventLedgerShards, importEventBatch, clinicalChangeRunRef, findEventByExternalRef, initializeVault, readCanonicalEventAvailabilityInterruptible, readClinicalPresentationAliases, readClinicalReviewChanges } from "@murphai/core";
 import { importAppleHealthClinicalBatch, importClinicalFhirSnapshot } from "@murphai/vault-usecases/clinical-records";
 import { buildJournalView, readMeasurementEntrySource, listCanonicalEntities, listCanonicalEventEntities, listMetricPoints, readVaultRawTolerant, readVaultTolerant, searchVaultRuntime } from "@murphai/query";
 import { createBrowserVaultReplica, readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
@@ -225,9 +225,21 @@ describe("verified cross-source clinical presentation", () => {
     expect((await readClinicalPresentationAliases(vaultRoot)).get(a) === (await event("epic-fhir"))?.id).toBe(true);
   });
 
-  it("discovers a historical direct revision after withdrawal and fails closed on a corrupt named page after restore", async () => {
+  it("presents the correction when a prior direct revision is first corroborated by a late Apple batch", async () => {
+    await direct([resource]);
+    const updated = await direct([correction]);
+    expect(updated.canonical.supersededCount).toBe(1);
+    const late = (await upload(body([r4(resource)]))).snapshot!;
+    expect(late.receipt.witnesses?.length).toBe(1);
+    expect(late.canonical.createdCount).toBe(0);
+    const points = (await listMetricPoints(vaultRoot)).filter(p => p.metricKey === "body-height");
+    expect(points.map(p => p.value)).toEqual([168]);
+  });
+
+  it("discovers a historical direct revision in the archive after withdrawal and fails closed on a corrupt named page after restore", async () => {
     await direct([resource]);
     await direct([withdrawal]);
+    await archiveClosedEventLedgerShards({ vaultRoot, now: new Date("2031-08-01T00:00:00Z") });
     const late = (await upload(body([r4(resource)]))).snapshot!;
     const a = (await event())!.id;
     expect(late.canonical.createdCount).toBe(0);
@@ -270,6 +282,9 @@ describe("verified cross-source clinical presentation", () => {
     if (!directFirst) await direct([resource]);
     expect((await listCanonicalEntities(vaultRoot, { families: ["event"] })).length).toBe(1);
     expect((await readClinicalPresentationAliases(vaultRoot)).size).toBe(1);
+    missing.batchId = randomUUID();
+    const repeat = (await upload(Buffer.from(JSON.stringify(missing)))).snapshot!;
+    expect([repeat.canonical.createdCount, repeat.reviewDecisionCount, repeat.receipt.binding?.parents.length]).toEqual([0, 0, 0]);
   });
 
   it("keeps distinct id, patient, and unverified conflicting content independently visible", async () => {
@@ -286,10 +301,12 @@ describe("verified cross-source clinical presentation", () => {
     const a = (await event())!.id;
     const d = await event("epic-fhir");
     const input = { vault: vaultRoot, entityLabel: "measurement", lookup: a };
-    await editEventRecord({ ...input, set: ["note=Member detail"], clear: ["externalRef"], expectedRevision: 1 });
-    expect((await readPhysicalEventRecord(input)).event.note === "Member detail").toBe(true);
+    await editEventRecord({ ...input, set: ["note=Member detail", "measurements.0.value=172"], clear: ["externalRef"], expectedRevision: 1 });
+    const physical = (await readPhysicalEventRecord(input)).event;
+    expect(physical.kind === "measurement" && physical.measurements[0]?.value === 172 && physical.note === "Member detail").toBe(true);
     const detail = await showEventRecord(vaultRoot, a);
-    expect(detail.sourceContext?.entity.data.note === "Member detail").toBe(true);
+    const context = detail.sourceContext?.entity.data;
+    expect(context && "note" in context && context.note === "Member detail").toBe(true);
     expect((await readExactEventRecord(input)).event.id === d?.id).toBe(true);
     await expect(deleteEventRecord({ ...input, expectedRevision: 1 })).rejects.toMatchObject({ code: "conflict" });
     await deleteEventRecord({ ...input, expectedRevision: 2 });

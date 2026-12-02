@@ -36,7 +36,7 @@ export interface ClinicalUnitEvidence {
 }
 
 /** Already paired Apple changes without matching direct evidence stay in their immutable raw retrieval. */
-export async function heldAppleClinicalParents(vaultRoot: string, binding: ClinicalRetrievalBinding, refs: Ref[]) {
+export async function heldAppleClinicalParents(vaultRoot: string, binding: ClinicalRetrievalBinding, refs: Ref[], fallbackIssuer: boolean) {
   const { parents, ...location } = binding;
   const incoming = parents.map(parent => ({ ...location, ...parent }));
   const { paired, matches } = await lookupClinicalProof(vaultRoot, new Set(incoming.map(counterpart)), new Set(refs.map(key)), true);
@@ -44,7 +44,9 @@ export async function heldAppleClinicalParents(vaultRoot: string, binding: Clini
   for (const parent of incoming) {
     const lineage = sourceKey(parent);
     const witness = paired.get(lineage);
-    if (witness && matches.get(counterpart(parent))?.has(sourceKey(witness.direct))) held.delete(lineage);
+    if (!witness) continue;
+    const repeatsWitness = fallbackIssuer && parent.version === witness.apple.version && parent.contentSha256 === witness.apple.contentSha256;
+    if (repeatsWitness || matches.get(counterpart(parent))?.has(sourceKey(witness.direct))) held.delete(lineage);
   }
   return refs.map(ref => held.has(key(ref)));
 }
@@ -98,11 +100,13 @@ export async function clinicalUnitPublication(vaultRoot: string, unit: ClinicalU
     presentation.supersededCount = changes.filter(c => c.action === "superseded").length;
   }
   const suppressed = new Set(apple ? paired.keys() : []);
+  const suppressedLabs = new Set(suppressed);
   if (!apple && witnesses.length) {
     const previous = await findEventsByExternalRefs({ vaultRoot, refs: witnesses.map(w => ({ ...ref(w.apple), facet: null })) });
     witnesses.forEach((w, i) => {
       const live = previous[i];
       if (live && !(live.kind === "note" && live.noteType === "clinical-document-receipt")) suppressed.add(sourceKey(w.direct));
+      if (live?.kind === "test" && live.testCategory === "laboratory") suppressedLabs.add(sourceKey(w.direct));
     });
   }
   presentation.visibleChanges = changes.filter(change => {
@@ -111,7 +115,7 @@ export async function clinicalUnitPublication(vaultRoot: string, unit: ClinicalU
     presentation[field] = Math.max(0, presentation[field] - 1);
     return false;
   });
-  presentation.labResultCount = Math.max(0, unit.labResultCount - unit.labRefs.filter(r => suppressed.has(key(r))).length);
+  presentation.labResultCount = Math.max(0, unit.labResultCount - unit.labRefs.filter(r => suppressedLabs.has(key(r))).length);
 
   const incomingSet = new Set(incoming);
   return { binding: { ...binding, parents: parents.filter((_, i) => incomingSet.has(supplied[i]!)) }, ...(witnesses.length ? { witnesses } : {}), presentation };

@@ -8438,11 +8438,13 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
     );
   }
   const receiptIdentity = usesDecisions ? input.receiptIdentity : undefined;
+  let clinicalEvidence: ClinicalUnitEvidence | undefined;
   let invalidated: ReadonlyMap<string, number> | undefined;
   if (usesDecisions && receiptIdentity) {
     const history = await inspectClinicalChangeReceipt(vaultRoot, receiptIdentity);
     const completed = await replayOrCompleteEmptyClinicalImport(input, receiptIdentity, history.receipt);
     invalidated = history.invalidated;
+    clinicalEvidence = input.clinicalEvidence;
     if (completed) return completed;
   }
   const normalizedRows = usesDecisions
@@ -8569,7 +8571,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
     sourceCompletionTargetId = sourceState.completionTargetId;
   }
 
-  return publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, clinicalEvidence: usesDecisions ? input.clinicalEvidence : undefined, invalidated, sourceCompletionTargetId, apply });
+  return publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, clinicalEvidence, invalidated, sourceCompletionTargetId, apply });
 }
 
 async function replayOrCompleteEmptyClinicalImport(input: ImportEventDecisionBatchInput, identity: ClinicalChangeReceiptIdentity, saved: ClinicalChangeReceipt | null) {

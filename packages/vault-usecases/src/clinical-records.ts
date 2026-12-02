@@ -1,5 +1,4 @@
-import { heldAppleClinicalParents } from "@murphai/core";
-import { bindClinicalRetrieval } from "./clinical-retrieval-binding.ts";
+import { prepareClinicalPublication } from "./clinical-retrieval-binding.ts";
 import { CLINICAL_RECEIPT_PROTOCOL, clinicalRetrievalProtocols, type ClinicalRetrievalProtocol } from "@murphai/clinical-records/retrieval-limits";
 import { parseAppleHealthClinicalBatch } from "@murphai/clinical-records/apple-health";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
@@ -30,7 +29,6 @@ import {
   type ClinicalFhirRetrievalSlice,
   type ClinicalFhirRetrievalSliceRef,
   type ClinicalImportPlan,
-  fhirResourceTypeToSlug,
   type ClinicalRawManifest,
   type ClinicalSourceSystem,
 } from "@murphai/clinical-records";
@@ -607,19 +605,9 @@ async function importClinicalSnapshot(
   await input.assertCurrent?.();
   input.signal?.throwIfAborted();
   const manifestSha256 = createHash("sha256").update(`${JSON.stringify(prepared.manifest, null, 2)}\n`).digest("hex");
-  // File digests and the predecessor are already bound by the immutable manifest.
-  const suppliedText = (input.attachments ?? []).flatMap((file) => file.extractedText === undefined
-    ? [] : [[file.relativePath, file.extractedText] as const]).sort(([left], [right]) => left.localeCompare(right));
-  const identity: ClinicalChangeReceiptIdentity = {
-    connectionId: input.connectionId,
-    runId: input.batch?.runId ?? input.retrievalJobId,
-    unit: { kind: "retrieval", batch: input.batch?.index ?? 0, ...(input.generation === undefined ? {} : { generation: input.generation }) },
-    inputDigest: createHash("sha256").update(JSON.stringify([manifestSha256, suppliedText])).digest("hex"),
-  };
+  const identity = clinicalSnapshotIdentity(input, manifestSha256);
   const labs = plan.decisions.flatMap(decision => decision.action === "upsert" && decision.payload.kind === "test"
     && decision.payload.testCategory === "laboratory" ? [decision.payload.externalRef] : []);
-  const trustedRepresentation = input.sourceSystem === "apple-health-fhir" || (input.generation && input.batch && input.assertCurrent);
-  const binding = trustedRepresentation && input.evidenceRepresentation && bindClinicalRetrieval(prepared.manifest, prepared.manifestPath, manifestSha256, prepared.pages, plan);
   let retainedLabCount = 0;
   let kept: ClinicalKeptSource[] = [];
   const canonical = await withCanonicalWriteLock(input.vaultRoot, async () => {
@@ -635,19 +623,10 @@ async function importClinicalSnapshot(
         kept = await keptClinicalSourcesOnReplay({ vaultRoot: input.vaultRoot, decisions: retained.decisions, manifest: prepared.manifest, receipt: saved });
         return replayClinicalSnapshot(input, retained.decisions, saved);
       }
-      const held = binding && input.sourceSystem === "apple-health-fhir" ? await heldAppleClinicalParents(input.vaultRoot, binding,
-        retained.decisions.map(d => d.action === "upsert" ? d.payload.externalRef! : d.externalRef)) : [];
-      const admitted = retained.decisions.filter((_, i) => !held[i]);
-      reviewDecisionCount += retained.decisions.length - admitted.length;
-      const confirmed = await confirmUnchangedClinicalSources({ vaultRoot: input.vaultRoot, decisions: admitted, manifest: prepared.manifest });
-      const admittedLabs = admitted.flatMap(d => d.action === "upsert" && d.payload.kind === "test" && d.payload.testCategory === "laboratory"
-        ? [d.payload.externalRef!] : []);
-      const admittedRefs = new Set(admitted.flatMap(d => d.action === "upsert" && d.payload.externalRef
-        ? [JSON.stringify([d.payload.externalRef.system, d.payload.externalRef.resourceType, d.payload.externalRef.resourceId, d.payload.externalRef.version])] : []));
-      const eligibleBinding = binding && { ...binding, parents: binding.parents.filter(p =>
-        admittedRefs.has(JSON.stringify([p.system, fhirResourceTypeToSlug(p.type), p.id, p.version]))) };
+      const publication = await prepareClinicalPublication(input, prepared, manifestSha256, retained.decisions, reviewDecisionCount);
+      const confirmed = await confirmUnchangedClinicalSources({ vaultRoot: input.vaultRoot, decisions: publication.decisions, manifest: prepared.manifest });
       const result = await importEventBatch({ apply: true, receiptIdentity: identity, decisions: confirmed.decisions,
-        ...(eligibleBinding && { clinicalEvidence: { binding: eligibleBinding, reviewDecisionCount, labResultCount: admittedLabs.length, labRefs: admittedLabs } }),
+        clinicalEvidence: publication.clinicalEvidence,
         signal: input.signal, vaultRoot: input.vaultRoot });
       kept = keptClinicalSources(confirmed.kept, result);
       return { ...result, skippedExistingCount: result.skippedExistingCount + confirmed.unchangedCount };
@@ -656,24 +635,37 @@ async function importClinicalSnapshot(
     }
   });
 
+  const counts = canonical.receipt.presentation ?? { ...canonical, reviewDecisionCount, labResultCount: labs.length - retainedLabCount };
   return {
     receipt: canonical.receipt,
     canonical: {
       applied: canonical.applied,
-      createdCount: canonical.receipt.presentation?.createdCount ?? canonical.createdCount,
-      retractedCount: canonical.receipt.presentation?.retractedCount ?? canonical.retractedCount,
+      createdCount: counts.createdCount,
+      retractedCount: counts.retractedCount,
       skippedExistingCount: canonical.skippedExistingCount,
-      supersededCount: canonical.receipt.presentation?.supersededCount ?? canonical.supersededCount,
+      supersededCount: counts.supersededCount,
     },
     structuredEnrichmentSources: clinicalStructuredSources(plan, new Map(prepared.pages.map((page) => [page.rawPath, page.content]))),
     keptDocumentAttachments: kept.flatMap((source) => source.attachments),
     executableDecisionCount: executableDecisions.length,
-    labResultCount: canonical.receipt.presentation?.labResultCount ?? (labs.length - retainedLabCount),
+    labResultCount: counts.labResultCount,
     incompleteRevisionCount: plan.decisions.filter((decision) => decision.action === "review" && decision.disposition === "incomplete").length,
     manifestPath: prepared.manifestPath,
     manifestSha256,
     rawFileCount,
-    reviewDecisionCount: canonical.receipt.presentation?.reviewDecisionCount ?? reviewDecisionCount,
+    reviewDecisionCount: counts.reviewDecisionCount,
+  };
+}
+
+function clinicalSnapshotIdentity(input: ClinicalSnapshotInput, manifestSha256: string): ClinicalChangeReceiptIdentity {
+  // File digests and the predecessor are already bound by the immutable manifest.
+  const suppliedText = (input.attachments ?? []).flatMap((file) => file.extractedText === undefined
+    ? [] : [[file.relativePath, file.extractedText] as const]).sort(([left], [right]) => left.localeCompare(right));
+  return {
+    connectionId: input.connectionId,
+    runId: input.batch?.runId ?? input.retrievalJobId,
+    unit: { kind: "retrieval", batch: input.batch?.index ?? 0, ...(input.generation === undefined ? {} : { generation: input.generation }) },
+    inputDigest: createHash("sha256").update(JSON.stringify([manifestSha256, suppliedText])).digest("hex"),
   };
 }
 

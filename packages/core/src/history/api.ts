@@ -1407,7 +1407,6 @@ export async function readCanonicalEventAvailabilityInterruptible(
   let latestBodyMeasurementDayKey: string | null = null;
   let latestBodyMeasurementOccurredAt: string | null = null;
   let latestOtherTestOccurredAt: string | null = null;
-  if (!shouldContinue()) return interruptedCanonicalEventAvailability();
   const aliases = await readClinicalPresentationAliases(input.vaultRoot);
   if (!shouldContinue()) return interruptedCanonicalEventAvailability();
   for (const candidate of latestByEventId.values()) {
