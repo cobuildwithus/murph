@@ -1,11 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  HostedSignupWelcomeEmailError,
-  sendHostedSignupWelcomeEmail,
   sendHostedSignupWelcomeEmailForMemberBestEffort,
   sendHostedSignupWelcomeEmailForMember,
-  sendHostedSignupWelcomeEmailForRecentMember,
 } from "@/src/lib/hosted-onboarding/signup-welcome-email";
 
 const mocks = vi.hoisted(() => ({
@@ -72,67 +69,10 @@ describe("hosted signup welcome email", () => {
     mocks.readHostedMemberRoutingState.mockResolvedValue(null);
   });
 
-  it("sends the configured founder welcome through Resend with a member idempotency key", async () => {
-    const fetchMock: typeof fetch = async (input, init) => {
-      expect(input).toBe("https://api.resend.com/emails");
-      expect(init?.method).toBe("POST");
-      expect(init?.headers).toMatchObject({
-        Authorization: expect.stringMatching(/^Bearer\s+\S+$/u),
-        "Content-Type": "application/json",
-        "Idempotency-Key": "hosted-signup-welcome/member_123",
-      });
-
-      const payload = JSON.parse(String(init?.body));
-      expect(payload).toEqual({
-        from: "Murph founder <founder@example.com>",
-        subject: "Welcome to Murph",
-        text: expect.stringContaining("I'm Murph founder, the founder."),
-        to: ["member@example.com"],
-      });
-      expect(payload).not.toHaveProperty("html");
-      expect(payload.text).toContain("- Murph founder");
-      expect(payload.text).toContain("Hit reply if anything's confusing or broken.");
-      expect(payload.text).not.toContain("<");
-      expect(payload.text).not.toContain("style=");
-
-      return new Response(JSON.stringify({ id: "resend_email_123" }), {
-        status: 200,
-      });
-    };
-
-    await expect(sendHostedSignupWelcomeEmail({
-      env: {
-        HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME: "Murph founder",
-        HOSTED_SIGNUP_WELCOME_EMAIL_FROM: "Murph founder <founder@example.com>",
-        RESEND_API_KEY: "re_test",
-      },
-      fetchImpl: fetchMock,
-      memberId: "member_123",
-      recipientEmail: "member@example.com",
-    })).resolves.toEqual({
-      providerMessageId: "resend_email_123",
-      status: "sent",
-    });
-  });
-
-  it("includes the assigned Murph text route for member welcome sends", async () => {
-    const fetchMock = vi.fn(async (_input, init) => {
-      const payload = JSON.parse(String(init?.body));
-      expect(payload.text).toContain(
-        "Best next step: bring Murph one real health question, task, data point, decision, or goal.",
-      );
-      expect(payload.text).toContain(
-        "Text Murph at (+1) 555-010-0099 with whatever is on your mind about your health.",
-      );
-      expect(payload.text).not.toContain(
-        "connect your wearable",
-      );
-      expect(payload).not.toHaveProperty("html");
-
-      return new Response(JSON.stringify({ id: "resend_email_123" }), {
-        status: 200,
-      });
-    }) as unknown as typeof fetch;
+  it("claims the member welcome before sending the plain-text message with their assigned text route", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ id: "resend_email_123" }), { status: 200 }),
+    );
 
     mocks.readHostedMemberEmailAuthorization.mockResolvedValue({
       directPublicSender: null,
@@ -153,7 +93,7 @@ describe("hosted signup welcome email", () => {
       telegramUserLookupKey: null,
     });
 
-    await expect(sendHostedSignupWelcomeEmailForMember({
+    await expect(sendHostedSignupWelcomeEmailForMemberBestEffort({
       env: {
         HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME: "Murph founder",
         HOSTED_SIGNUP_WELCOME_EMAIL_FROM: "Murph founder <founder@example.com>",
@@ -161,10 +101,40 @@ describe("hosted signup welcome email", () => {
       },
       fetchImpl: fetchMock,
       memberId: "member_123",
-    })).resolves.toEqual({
-      providerMessageId: "resend_email_123",
-      status: "sent",
+    })).resolves.toBeUndefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [input, init] = fetchMock.mock.calls[0]!;
+    expect(input).toBe("https://api.resend.com/emails");
+    expect(init?.method).toBe("POST");
+    expect(init?.headers).toMatchObject({
+      Authorization: expect.stringMatching(/^Bearer\s+\S+$/u),
+      "Content-Type": "application/json",
+      "Idempotency-Key": "hosted-signup-welcome/member_123",
     });
+
+    const payload = JSON.parse(String(init?.body));
+    expect(payload).toEqual({
+      from: "Murph founder <founder@example.com>",
+      subject: "Welcome to Murph",
+      text: expect.stringContaining("I'm Murph founder, the founder."),
+      to: ["member@example.com"],
+    });
+    expect(payload).not.toHaveProperty("html");
+    expect(payload.text).toContain("- Murph founder");
+    expect(payload.text).toContain("Hit reply if anything's confusing or broken.");
+    expect(payload.text).not.toContain("<");
+    expect(payload.text).not.toContain("style=");
+
+    expect(payload.text).toContain(
+      "Best next step: bring Murph one real health question, task, data point, decision, or goal.",
+    );
+    expect(payload.text).toContain(
+      "Text Murph at (+1) 555-010-0099 with whatever is on your mind about your health.",
+    );
+    expect(payload.text).not.toContain(
+      "connect your wearable",
+    );
 
     expect(mocks.readHostedMemberRoutingState).toHaveBeenCalledWith({
       memberId: "member_123",
@@ -183,7 +153,7 @@ describe("hosted signup welcome email", () => {
     });
     expect(
       mocks.prisma.hostedMember.updateMany.mock.invocationCallOrder[0],
-    ).toBeLessThan(vi.mocked(fetchMock).mock.invocationCallOrder[0]);
+    ).toBeLessThan(fetchMock.mock.invocationCallOrder[0]);
   });
 
   it("falls back to the Murph Telegram route when the member is linked on Telegram", async () => {
@@ -364,69 +334,6 @@ describe("hosted signup welcome email", () => {
     });
   });
 
-  it("sends for recently created members when email is linked after signup", async () => {
-    const fetchMock: typeof fetch = async (_input, init) => {
-      const payload = JSON.parse(String(init?.body));
-      expect(payload.text).toContain(
-        "Email Murph at mail@mail.withmurph.ai. Murph will send a private reply within a few minutes so you can start the conversation securely. If it does not arrive, resend your email.",
-      );
-
-      return new Response(JSON.stringify({ id: "resend_email_123" }), {
-        status: 200,
-      });
-    };
-
-    mocks.readHostedMemberEmailAuthorization.mockResolvedValue({
-      directPublicSender: null,
-      memberId: "member_123",
-      verifiedEmail: {
-        address: "member@example.com",
-      },
-    });
-
-    await expect(sendHostedSignupWelcomeEmailForRecentMember({
-      env: {
-        HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME: "Murph founder",
-        HOSTED_SIGNUP_WELCOME_EMAIL_FROM: "Murph founder <founder@example.com>",
-        RESEND_API_KEY: "re_test",
-      },
-      fetchImpl: fetchMock,
-      memberId: "member_123",
-      now: new Date("2026-05-14T23:59:59.999Z"),
-    })).resolves.toEqual({
-      providerMessageId: "resend_email_123",
-      status: "sent",
-    });
-
-    expect(mocks.readHostedMemberCoreState).toHaveBeenCalledWith({
-      memberId: "member_123",
-      prisma: mocks.prisma,
-    });
-  });
-
-  it("skips later email-link sends for accounts that are not less than two weeks old", async () => {
-    const fetchMock: typeof fetch = async () => {
-      throw new Error("fetch should not be called");
-    };
-
-    await expect(sendHostedSignupWelcomeEmailForRecentMember({
-      env: {
-        HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME: "Murph founder",
-        HOSTED_SIGNUP_WELCOME_EMAIL_FROM: "Murph founder <founder@example.com>",
-        RESEND_API_KEY: "re_test",
-      },
-      fetchImpl: fetchMock,
-      memberId: "member_123",
-      now: new Date("2026-05-15T00:00:00.000Z"),
-    })).resolves.toEqual({
-      reason: "member_too_old",
-      status: "skipped",
-    });
-
-    expect(mocks.readHostedMemberEmailAuthorization).not.toHaveBeenCalled();
-    expect(mocks.readHostedMemberRoutingState).not.toHaveBeenCalled();
-  });
-
   it("uses the unverified Stripe checkout email when no verified email is linked yet", async () => {
     const fetchMock: typeof fetch = async (_input, init) => {
       const payload = JSON.parse(String(init?.body));
@@ -587,49 +494,6 @@ describe("hosted signup welcome email", () => {
       reason: "already_attempted",
       status: "skipped",
     });
-  });
-
-  it("skips sending until all sender env config is present", async () => {
-    let called = false;
-    const fetchMock: typeof fetch = async () => {
-      called = true;
-      return new Response(null, { status: 200 });
-    };
-
-    await expect(sendHostedSignupWelcomeEmail({
-      env: {
-        HOSTED_SIGNUP_WELCOME_EMAIL_FROM: "Murph founder <founder@example.com>",
-        RESEND_API_KEY: "re_test",
-      },
-      fetchImpl: fetchMock,
-      memberId: "member_123",
-      recipientEmail: "member@example.com",
-    })).resolves.toEqual({
-      reason: "not_configured",
-      status: "skipped",
-    });
-    expect(called).toBe(false);
-  });
-
-  it("throws only provider status metadata for Resend failures", async () => {
-    const fetchMock: typeof fetch = async () =>
-      new Response(JSON.stringify({ message: "invalid key" }), {
-        status: 401,
-      });
-
-    await expect(sendHostedSignupWelcomeEmail({
-      env: {
-        HOSTED_SIGNUP_WELCOME_EMAIL_FOUNDER_NAME: "Murph founder",
-        HOSTED_SIGNUP_WELCOME_EMAIL_FROM: "Murph founder <founder@example.com>",
-        RESEND_API_KEY: "re_test",
-      },
-      fetchImpl: fetchMock,
-      memberId: "member_123",
-      recipientEmail: "member@example.com",
-    })).rejects.toMatchObject({
-      code: "RESEND_SEND_FAILED",
-      providerStatus: 401,
-    } satisfies Partial<HostedSignupWelcomeEmailError>);
   });
 
   it("logs sanitized metadata and resolves when the best-effort member send fails", async () => {

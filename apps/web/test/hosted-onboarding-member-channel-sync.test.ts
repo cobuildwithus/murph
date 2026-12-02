@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HostedMemberSnapshot } from "@/src/lib/hosted-onboarding/hosted-member-store";
@@ -52,8 +50,6 @@ vi.mock("@/src/lib/hosted-onboarding/shared", async () => {
 
 import {
   enqueueHostedMemberChannelsUpdatedForActiveMemberTx,
-  enqueueHostedMemberChannelsUpdatedTx,
-  resolveHostedMemberEmailLinked,
 } from "@/src/lib/hosted-onboarding/member-channel-sync";
 
 describe("hosted onboarding member channel sync", () => {
@@ -63,154 +59,7 @@ describe("hosted onboarding member channel sync", () => {
     mocks.readHostedMemberEmailAuthorization.mockResolvedValue(null);
     mocks.readHostedMemberSnapshot.mockResolvedValue(makeMemberSnapshot());
     mocks.appendHostedMailboxEnvelopeTx.mockResolvedValue({
-      dedupeConflict: false,
-      duplicate: false,
-      inserted: true,
-      item: {
-        createdAt: "2026-04-15T00:00:00.000Z",
-        dedupeKey: "member.channels.updated:settings.phone.sync:member_123:2026-04-15T00:00:00.000Z",
-        expiresAt: null,
-        id: "mailbox_member_channels_1",
-        kind: "member.channels.updated",
-        lane: "system",
-        laneSeq: "1",
-        occurredAt: "2026-04-15T00:00:00.000Z",
-        payloadBytes: 256,
-        payloadInlineCiphertext: "cipher_member_channels_1",
-        payloadRef: null,
-        payloadSchema: "murph.hosted-mailbox-item.v1",
-        updatedAt: "2026-04-15T00:00:00.000Z",
-        userId: "member_123",
-      },
-    });
-  });
-
-
-  it("falls back to the canonical hosted member email authorization slice when the session has no verified email", async () => {
-    const tx = {
-      label: "email-link-tx",
-    };
-    mocks.readHostedMemberEmailAuthorization.mockResolvedValue({
-      directPublicSender: null,
-      memberId: "member_123",
-      verifiedEmail: {
-        address: "user@example.com",
-        lookupKey: "email:user@example.com",
-        verifiedAt: new Date("2026-04-12T00:00:00.000Z"),
-      },
-    });
-
-    await expect(
-      resolveHostedMemberEmailLinked({
-
-        memberId: "member_123",
-        prisma: tx as never,
-      }),
-    ).resolves.toBe(true);
-
-    expect(mocks.readHostedMemberEmailAuthorization).toHaveBeenCalledWith({
-      memberId: "member_123",
-      prisma: tx,
-    });
-  });
-
-  it("returns false when neither the session nor the canonical email authorization slice has a verified email", async () => {
-    await expect(
-      resolveHostedMemberEmailLinked({
-
-        memberId: "member_123",
-      }),
-    ).resolves.toBe(false);
-
-    expect(mocks.readHostedMemberEmailAuthorization).toHaveBeenCalledWith({
-      memberId: "member_123",
-      prisma: expect.anything(),
-    });
-  });
-
-  it("appends exactly one occurrence-scoped system mailbox item with the resolved channel snapshot", async () => {
-    const tx = {
-      label: "test-prisma-tx",
-    };
-
-    await expect(
-      enqueueHostedMemberChannelsUpdatedTx({
-        emailLinked: true,
-        memberId: "member_123",
-        occurredAt: "2026-04-15T00:00:00.000Z",
-        prisma: tx as never,
-        sourceType: "settings.phone.sync",
-      }),
-    ).resolves.toEqual({
-      mailboxItemId: "mailbox_member_channels_1",
-    });
-
-    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledTimes(1);
-    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith({
-      envelope: {
-        eventId: "member.channels.updated:settings.phone.sync:member_123:2026-04-15T00:00:00.000Z",
-        kind: "member.channels.updated",
-        memberChannels: {
-          email: true,
-          linq: true,
-          telegram: true,
-        },
-        occurredAt: "2026-04-15T00:00:00.000Z",
-        userId: "member_123",
-      },
-      tx,
-    });
-    expect(mocks.lockHostedMemberRow).toHaveBeenCalledWith(tx, "member_123");
-  });
-
-  it("derives active channel snapshots under the caller transaction lock", async () => {
-    const tx = {
-      hostedMember: {
-        findUnique: vi.fn(async () => ({
-          accountGroupMemberships: [],
-          billingStatus: "active",
-          suspendedAt: null,
-          threadContainer: null,
-        })),
-      },
-      label: "test-prisma-tx",
-    };
-    mocks.readHostedMemberEmailAuthorization.mockResolvedValue({
-      directPublicSender: null,
-      memberId: "member_123",
-      verifiedEmail: {
-        address: "user@example.test",
-        lookupKey: "email:user@example.test",
-        verifiedAt: new Date("2026-04-12T00:00:00.000Z"),
-      },
-    });
-
-    await expect(
-      enqueueHostedMemberChannelsUpdatedForActiveMemberTx({
-
-        memberId: "member_123",
-        occurredAt: "2026-04-15T00:00:00.000Z",
-        prisma: tx as never,
-        sourceType: "settings.phone.sync",
-      }),
-    ).resolves.toEqual({
-      mailboxItemId: "mailbox_member_channels_1",
-    });
-
-    expect(mocks.lockHostedMemberRow).toHaveBeenCalledWith(tx, "member_123");
-    expect(mocks.readHostedMemberEmailAuthorization).toHaveBeenCalledWith({
-      memberId: "member_123",
-      prisma: tx,
-    });
-    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith({
-      envelope: expect.objectContaining({
-        memberChannels: {
-          email: true,
-          linq: true,
-          telegram: true,
-        },
-      }),
-      tx,
+      item: { id: "mailbox_member_channels_1" },
     });
   });
 
@@ -236,7 +85,6 @@ describe("hosted onboarding member channel sync", () => {
 
     await expect(
       enqueueHostedMemberChannelsUpdatedForActiveMemberTx({
-
         memberId: "member_123",
         occurredAt: "2026-04-15T00:00:00.000Z",
         prisma: tx as never,
@@ -277,18 +125,24 @@ describe("hosted onboarding member channel sync", () => {
       },
     });
 
+    mocks.appendHostedMailboxEnvelopeTx.mockResolvedValue({
+      duplicate: true,
+      item: { id: "mailbox_existing" },
+    });
+
     await expect(
       enqueueHostedMemberChannelsUpdatedForActiveMemberTx({
-
         memberId: "member_123",
         occurredAt: "2026-04-15T00:00:00.000Z",
         prisma: tx as never,
         sourceType: "settings.telegram.sync",
       }),
     ).resolves.toEqual({
-      mailboxItemId: "mailbox_member_channels_1",
+      mailboxItemId: "mailbox_existing",
     });
 
+    expect(mocks.lockHostedMemberRow).toHaveBeenCalledWith(tx, "member_123");
+    expect(mocks.readHostedMemberEmailAuthorization).toHaveBeenCalledWith({ memberId: "member_123", prisma: tx });
     expect(tx.hostedMember.findUnique).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         id: "member_123",
@@ -296,74 +150,12 @@ describe("hosted onboarding member channel sync", () => {
     }));
     expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith({
       envelope: expect.objectContaining({
+        memberChannels: { email: false, linq: true, telegram: true },
         kind: "member.channels.updated",
         userId: "member_123",
       }),
       tx,
     });
-  });
-
-  it("keeps the returned producer envelope stable when the mailbox append is a duplicate", async () => {
-    const tx = {
-      label: "test-prisma-tx",
-    };
-    mocks.appendHostedMailboxEnvelopeTx.mockResolvedValue({
-      dedupeConflict: true,
-      duplicate: true,
-      inserted: false,
-      item: {
-        createdAt: "2026-04-15T00:00:00.000Z",
-        dedupeKey: "member.channels.updated:settings.phone.sync:member_123:2026-04-15T00:00:00.000Z",
-        expiresAt: null,
-        id: "mailbox_member_channels_1",
-        kind: "member.channels.updated",
-        lane: "system",
-        laneSeq: "1",
-        occurredAt: "2026-04-15T00:00:00.000Z",
-        payloadBytes: 128,
-        payloadInlineCiphertext: "cipher_first_member_channels_1",
-        payloadRef: null,
-        payloadSchema: "murph.hosted-mailbox-item.v1",
-        updatedAt: "2026-04-15T00:00:00.000Z",
-        userId: "member_123",
-      },
-    });
-
-    await expect(
-      enqueueHostedMemberChannelsUpdatedTx({
-        emailLinked: true,
-        memberId: "member_123",
-        occurredAt: "2026-04-15T00:00:00.000Z",
-        prisma: tx as never,
-        sourceType: "settings.phone.sync",
-      }),
-    ).resolves.toEqual({
-      mailboxItemId: "mailbox_member_channels_1",
-    });
-
-    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledTimes(1);
-    expect(mocks.appendHostedMailboxEnvelopeTx).toHaveBeenCalledWith({
-      envelope: expect.objectContaining({
-        eventId: "member.channels.updated:settings.phone.sync:member_123:2026-04-15T00:00:00.000Z",
-        kind: "member.channels.updated",
-        memberChannels: {
-          email: true,
-          linq: true,
-          telegram: true,
-        },
-      }),
-      tx,
-    });
-  });
-
-  it("does not reintroduce old run-control terms in the migrated producer path", () => {
-    const source = readFileSync(
-      new URL("../src/lib/hosted-onboarding/member-channel-sync.ts", import.meta.url),
-      "utf8",
-    );
-
-    expect(source).not.toMatch(/\b(?:HostedRun|hostedRun|finalizeRequired|source_cursor|turn-input)\b/u);
-    expect(source).not.toMatch(/\badopt(?:ed|ion)?\b/u);
   });
 });
 

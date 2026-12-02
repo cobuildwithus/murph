@@ -340,68 +340,6 @@ function resolveHostedUsagePlanTransitionWrite(input: {
   };
 }
 
-export async function writeHostedMemberStripeBillingRefIfFreshTx(input: {
-  currentBillingPhase?: string | null;
-  currentBillingPlanCode?: string | null;
-  currentCheckoutOffer?: string | null;
-  currentPeriodEnd?: Date | null;
-  currentPeriodStart?: Date | null;
-  currentTrialEndsAt?: Date | null;
-  currentTrialStartedAt?: Date | null;
-  dispatchContext: Pick<HostedStripeDispatchContext, "eventCreatedAt" | "sourceEventId">;
-  memberId: string;
-  pulseTrialPolicyVersion?: string | null;
-  pulseTrialRedeemedAt?: Date | null;
-  stripeCustomerId?: string | null;
-  stripeSubscriptionId?: string | null;
-  tx: Prisma.TransactionClient;
-}): Promise<HostedMemberBillingSnapshot | null> {
-  await lockHostedMemberRow(input.tx, input.memberId);
-  const currentMember = await readHostedMemberBillingSnapshot({
-    memberId: input.memberId,
-    prisma: input.tx,
-  });
-
-  if (!currentMember) {
-    return null;
-  }
-
-  if (isHostedStripeBillingWriteStale(currentMember.billingRef, input.dispatchContext)) {
-    return null;
-  }
-
-  const usagePlanTransition = resolveHostedUsagePlanTransitionWrite({
-    billingRef: currentMember.billingRef,
-    currentBillingPhase: input.currentBillingPhase,
-    currentBillingPlanCode: input.currentBillingPlanCode,
-    currentCheckoutOffer: input.currentCheckoutOffer,
-    eventCreatedAt: input.dispatchContext.eventCreatedAt,
-  });
-
-  await writeHostedMemberStripeBillingRefTx({
-    memberId: input.memberId,
-    currentBillingPhase: input.currentBillingPhase,
-    currentBillingPlanCode: input.currentBillingPlanCode,
-    currentCheckoutOffer: input.currentCheckoutOffer,
-    currentPeriodEnd: input.currentPeriodEnd,
-    currentPeriodStart: input.currentPeriodStart,
-    currentTrialEndsAt: input.currentTrialEndsAt,
-    currentTrialStartedAt: input.currentTrialStartedAt,
-    pulseTrialPolicyVersion: input.pulseTrialPolicyVersion,
-    pulseTrialRedeemedAt: input.pulseTrialRedeemedAt,
-    stripeEventCreatedAt: input.dispatchContext.eventCreatedAt,
-    stripeCustomerId: input.stripeCustomerId,
-    stripeSubscriptionId: input.stripeSubscriptionId,
-    tx: input.tx,
-    ...(usagePlanTransition ?? {}),
-  });
-
-  return readHostedMemberBillingSnapshot({
-    memberId: input.memberId,
-    prisma: input.tx,
-  });
-}
-
 export async function suspendHostedMemberForBillingReversalTx(input: {
   canonicalBillingStatus: HostedBillingStatus | null;
   dispatchContext: Pick<HostedStripeDispatchContext, "eventCreatedAt" | "sourceEventId" | "sourceType">;
@@ -495,7 +433,7 @@ function isHostedStripeBillingOwnedSuspension(
 
 function isHostedStripeBillingWriteStale(
   billingRef: HostedMemberStripeBillingRefSnapshot | null,
-  dispatchContext: Pick<HostedStripeDispatchContext, "eventCreatedAt" | "sourceEventId">,
+  dispatchContext: Pick<HostedStripeDispatchContext, "eventCreatedAt">,
 ): boolean {
   const lastStripeEventCreatedAt = billingRef?.lastStripeEventCreatedAt ?? null;
 
@@ -503,15 +441,8 @@ function isHostedStripeBillingWriteStale(
     return false;
   }
 
-  const nextStripeEventCreatedAtMs = dispatchContext.eventCreatedAt.getTime();
-  const lastStripeEventCreatedAtMs = lastStripeEventCreatedAt.getTime();
-
   // Stripe's event ids are not monotonic, so same-second writes remain eligible.
-  if (nextStripeEventCreatedAtMs === lastStripeEventCreatedAtMs) {
-    return false;
-  }
-
-  return nextStripeEventCreatedAtMs < lastStripeEventCreatedAtMs;
+  return dispatchContext.eventCreatedAt.getTime() < lastStripeEventCreatedAt.getTime();
 }
 
 function shouldAllowStalePositiveInvoiceBillingWrite(input: {

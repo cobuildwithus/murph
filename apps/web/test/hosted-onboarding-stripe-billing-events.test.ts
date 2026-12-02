@@ -30,7 +30,6 @@ const mocks = vi.hoisted(() => ({
   lockHostedMemberRow: vi.fn(),
   upsertPreparedHostedMemberStripeCheckoutEmailIfFreshUnderLockTx: vi.fn(),
   upsertHostedMemberStripeCheckoutEmailIfFreshTx: vi.fn(),
-  writeHostedMemberStripeBillingRefIfFreshTx: vi.fn(),
   writeHostedMemberStripeBillingTx: vi.fn(),
 }));
 
@@ -114,8 +113,6 @@ vi.mock("@/src/lib/hosted-onboarding/stripe-billing-policy", async () => {
     ...actual,
     prepareHostedMemberStripeBillingWrite: mocks.prepareHostedMemberStripeBillingWrite,
     suspendHostedMemberForBillingReversalTx: mocks.suspendHostedMemberForBillingReversalTx,
-    writeHostedMemberStripeBillingRefIfFreshTx:
-      mocks.writeHostedMemberStripeBillingRefIfFreshTx,
     writeHostedMemberStripeBillingTx: mocks.writeHostedMemberStripeBillingTx,
   };
 });
@@ -242,7 +239,6 @@ describe("hosted onboarding stripe billing events", () => {
       },
       verifiedEmail: null,
     });
-    mocks.writeHostedMemberStripeBillingRefIfFreshTx.mockResolvedValue(member);
     mocks.activateHostedMemberForPositiveSourceTx.mockResolvedValue({
       activated: true,
       hostedExecutionEventId: "wake_123",
@@ -584,7 +580,7 @@ describe("hosted onboarding stripe billing events", () => {
     });
 
     expect(mocks.findMemberForStripeCheckoutSession).not.toHaveBeenCalled();
-    expect(mocks.writeHostedMemberStripeBillingRefIfFreshTx).not.toHaveBeenCalled();
+    expect(mocks.acceptHostedMemberStripeCheckoutCompletionTx).not.toHaveBeenCalled();
     expect(mocks.activateHostedMemberForPositiveSourceTx).not.toHaveBeenCalled();
   });
 
