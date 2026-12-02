@@ -1877,6 +1877,7 @@ function createHarness(
         callOrder.push(`transaction:${call}:end`);
       }
     }),
+    appleClinicalEnrollment: { findUnique: vi.fn().mockResolvedValue(null) },
     hostedConsentGrant: tx.hostedConsentGrant,
     clinicalRecordConnectIntent: tx.clinicalRecordConnectIntent,
     clinicalRecordConnection: tx.clinicalRecordConnection,

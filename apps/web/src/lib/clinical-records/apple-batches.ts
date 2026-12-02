@@ -135,7 +135,7 @@ export async function admitAppleClinicalBatch(auth: HostedNativeMemberAuth, byte
   const lockedEnrollment = async (tx: Prisma.TransactionClient) => {
     await lockAppleClinicalNativeAuthority(tx, auth);
     const current = await tx.appleClinicalEnrollment.findUnique({ where: { memberId } });
-    if (current?.enrollmentId !== enrollmentId) throw staleAppleEnrollment();
+    if (!current || current.enrollmentId !== enrollmentId) throw staleAppleEnrollment();
     return current;
   };
   const enrollment = await prisma.$transaction(lockedEnrollment);
