@@ -360,7 +360,15 @@ interface CmsImportProgress {
   deduped: number;
 }
 
-async function streamCliniciansIntoDb(input: {
+async function streamCliniciansIntoDb({
+  cliniciansFile,
+  sourceVersion,
+  affiliations,
+  match,
+  prisma,
+  progress,
+  startedAt,
+}: {
   cliniciansFile: string;
   sourceVersion: string;
   affiliations: ReadonlyMap<string, DoctorAffiliation[]>;
@@ -374,27 +382,27 @@ async function streamCliniciansIntoDb(input: {
   const seenIds = new Set<string>();
   let batch: CmsDoctorUpsertRow[] = [];
   const flush = async () => {
-    if (input.prisma && batch.length) await upsertCmsDoctorBatch(input.prisma, batch);
+    if (prisma && batch.length) await upsertCmsDoctorBatch(prisma, batch);
     batch = [];
   };
-  for await (const row of readCmsCsv(input.cliniciansFile)) {
+  for await (const row of readCmsCsv(cliniciansFile)) {
     if (!validatedHeaders) {
       assertCmsClinicianHeaders(row);
       validatedHeaders = true;
     }
-    const doctor = parseCmsClinician(row, input.sourceVersion);
+    const doctor = parseCmsClinician(row, sourceVersion);
     if (!doctor) { skipped++; continue; }
-    if (seenIds.has(doctor.id)) { input.progress.deduped++; continue; }
+    if (seenIds.has(doctor.id)) { progress.deduped++; continue; }
     seenIds.add(doctor.id);
-    const portalCandidates = input.match(doctor, input.affiliations.get(doctor.npi));
+    const portalCandidates = match(doctor, affiliations.get(doctor.npi));
     if (!portalCandidates.length) unsupported++;
     batch.push({ ...doctor, portalCandidates });
-    input.progress.imported++;
+    progress.imported++;
     if (batch.length >= UPSERT_BATCH_SIZE) await flush();
-    if (input.progress.imported % PROGRESS_LOG_INTERVAL === 0) {
+    if (progress.imported % PROGRESS_LOG_INTERVAL === 0) {
       console.error(JSON.stringify({
-        stage: input.progress.stage, imported: input.progress.imported, deduped: input.progress.deduped,
-        elapsedSec: Math.round((Date.now() - input.startedAt) / 1000),
+        stage: progress.stage, imported: progress.imported, deduped: progress.deduped,
+        elapsedSec: Math.round((Date.now() - startedAt) / 1000),
       }));
     }
   }
