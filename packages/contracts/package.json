@@ -38,6 +38,11 @@
       "import": "./dist/journal-presentation.js",
       "default": "./dist/journal-presentation.js"
     },
+    "./supplement-label": {
+      "types": "./dist/supplement-label.d.ts",
+      "import": "./dist/supplement-label.js",
+      "default": "./dist/supplement-label.js"
+    },
     "./browser-vault": {
       "types": "./dist/browser-vault.d.ts",
       "import": "./dist/browser-vault.js",

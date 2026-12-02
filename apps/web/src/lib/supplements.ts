@@ -18,12 +18,7 @@ export type {
 } from "./product-labels";
 export { createProductLabelsQueries } from "./product-labels";
 export {
-  projectCompactSupplementLabel,
   toCompactSupplementSearchItem,
-  type CompactSupplementContaminantSummary,
-  type CompactSupplementIngredient,
-  type CompactSupplementLabel,
-  type CompactSupplementNutritionRow,
   type CompactSupplementSearchItem,
 } from "./supplement-label-projection";
 

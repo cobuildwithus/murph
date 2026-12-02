@@ -42,6 +42,7 @@ describe("workspace source resolution", () => {
     { packageName: "contracts", entry: "recap-show.ts", specifier: "@murphai/contracts/recap-show", symbol: "gameRecapDraftSchema" },
     { packageName: "contracts", entry: "recap-material.ts", specifier: "@murphai/contracts/recap-material", symbol: "recapMaterialSchema" },
     { packageName: "contracts", entry: "recap-validation.ts", specifier: "@murphai/contracts/recap-validation", symbol: "withValidGameSuperlatives" },
+    { packageName: "contracts", entry: "supplement-label.ts", specifier: "@murphai/contracts/supplement-label", symbol: "projectCompactSupplementLabel" },
     { packageName: "contracts", entry: "zod-runtime.ts", specifier: "@murphai/contracts/zod-runtime", symbol: "object" },
     { packageName: "contracts", entry: "validation-error.ts", specifier: "@murphai/contracts/validation-error", symbol: "ContractValidationError" },
     { packageName: "contracts", entry: "elevenlabs-music.ts", specifier: "@murphai/contracts/elevenlabs-music", symbol: "elevenLabsMusicModelIds" },
