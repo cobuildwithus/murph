@@ -134,17 +134,6 @@ export async function lookupHostedGroupParticipantMemberIdsByHandles(input: {
   return memberIdsByHandle;
 }
 
-export async function lookupHostedGroupParticipantMemberIdByHandle(input: {
-  handle: string;
-  prisma: HostedOnboardingReadClient;
-}): Promise<string | null> {
-  const memberIdsByHandle = await lookupHostedGroupParticipantMemberIdsByHandles({
-    handles: [input.handle],
-    prisma: input.prisma,
-  });
-  return memberIdsByHandle.get(input.handle) ?? null;
-}
-
 export async function lookupHostedGroupParticipantMemberByHandle(input: {
   handle: string;
   prisma: HostedOnboardingReadClient;

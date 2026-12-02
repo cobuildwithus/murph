@@ -322,15 +322,6 @@ export function includeLegacyHostedGroupSleepProjectionScopes(
   }));
 }
 
-export function includeSourceAwareHostedGroupSleepProjectionScopes(
-  projectionScopes: readonly HostedVaultShareProjectionScope[],
-): HostedVaultShareProjectionScope[] {
-  return normalizeHostedVaultShareProjectionScopes(projectionScopes.flatMap((scope) => {
-    const sourceAwareScope = sourceAwareHostedGroupSleepProjectionScope(scope);
-    return sourceAwareScope ? [scope, sourceAwareScope] : [scope];
-  }));
-}
-
 export function mergeHostedGroupJoinPolicy(input: {
   existing: unknown;
   offerGeneration?: string | null;

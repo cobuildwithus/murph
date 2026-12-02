@@ -12,7 +12,7 @@ import { recapResourceId, registerRecapAssetsTx } from './recap-retirement';
 import type { readGameRecapMaterial } from './service';
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { inspectGeneratedMp3Audio, inspectMp3Frames } from "@murphai/operator-config/generated-audio";
@@ -80,20 +80,6 @@ export async function readRecapGenerationObject(input: { generationId: string; o
   if (storageKey !== recapMediaStorageKey(input.generationId, hash, mediaType)) return null;
   const stored = await readRecapMedia({ storageKey, ownerMemberId: input.ownerMemberId });
   return stored && stored.hash === hash ? stored.bytes : null;
-}
-
-/** The hosted sweeper uses the same permanent tombstone through its purge route. */
-export async function retireRecapMedia(input: Identity): Promise<void> {
-  const control = hostedControl();
-  if (control) {
-    await control.purgeRuntimeResource({ userId: input.ownerMemberId, resource: { kind: "game_recap", objectKey: hostedRecapMediaObjectKey({ userId: input.ownerMemberId, mediaId: input.storageKey }) } });
-    return;
-  }
-  const file = localFile(input);
-  await mkdir(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  await writeFile(temporary, JSON.stringify({ retired: true }), { flag: "wx" });
-  await rename(temporary, file);
 }
 
 export async function inspectRecapMedia(bytes: Uint8Array, storageKey: string, durationMs?: number, score: ScoreMetadata = {}): Promise<RecapMediaMetadata> {

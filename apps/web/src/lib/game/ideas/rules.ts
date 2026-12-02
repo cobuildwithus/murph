@@ -38,7 +38,6 @@ export const stakeQuestion = (kind: "prize" | "dare", text: string) =>
   kind === 'dare'
     ? `Would "${text}" be a good thing for the loser to have to do? Good means people really do it, the loser feels it, and it fits the rules above.`
     : `Would "${text}", paid for or done by the loser, be a good prize for the winner? Good means the winner would really want it and it fits the rules above.`;
-export const DARE_INPUT = 'Two people made a week-long bet in a health challenge app. The loser has to do a dare.';
 export const dareQuestion = (text: string) =>
   `Is "${text}" something the loser does themselves, like a hard workout, giving something up, friendly embarrassment or doing some good, rather than a favor or service for the winner such as cooking, cleaning, buying, driving or doing chores for them?`;
 
