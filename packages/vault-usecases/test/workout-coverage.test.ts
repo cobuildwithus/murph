@@ -44,8 +44,6 @@ import {
   buildWorkoutTemplateFromSummary,
   buildWorkoutTitle,
   deriveDurationMinutesFromTimestamps,
-  summarizeWorkoutSessionExercises,
-  summarizeWorkoutTemplateExercises,
 } from "../src/usecases/workout-model.ts";
 import {
   workoutImportManifestResultSchema,
@@ -175,7 +173,7 @@ describe("text-duration", () => {
 });
 
 describe("workout-model", () => {
-  test("derives durations, titles, and summaries from workout sessions and templates", () => {
+  test("derives durations and titles and expands workout summaries and templates", () => {
     assert.equal(deriveDurationMinutesFromTimestamps(undefined, undefined), null);
     assert.equal(
       deriveDurationMinutesFromTimestamps("2026-04-08T10:00:00.000Z", "2026-04-08T10:00:30.000Z"),
@@ -326,52 +324,6 @@ describe("workout-model", () => {
     assert.equal(sessionFromTemplate.exercises[1]?.note, "Heavy");
     assert.equal(sessionFromTemplate.exercises[1]?.sets[0]?.weight, 100);
     assert.equal(sessionFromTemplate.exercises[1]?.sets[0]?.weightUnit, "lb");
-
-    const sessionSummary = summarizeWorkoutSessionExercises(createWorkoutSession());
-    assert.deepEqual(sessionSummary, [
-      {
-        exercise: "Squat",
-        setCount: 2,
-        repsPerSet: 5,
-        load: 100,
-        loadUnit: "lb",
-        loadDescription: "Main work",
-      },
-      {
-        exercise: "Push Up",
-        setCount: 2,
-        repsPerSet: 12,
-      },
-    ]);
-    assert.equal(summarizeWorkoutSessionExercises(undefined), undefined);
-    assert.equal(summarizeWorkoutSessionExercises({
-      exercises: [
-        {
-          name: "Warmup",
-          order: 1,
-          mode: "bodyweight",
-          sets: [{ order: 1, reps: 0 }],
-        },
-      ],
-    } as WorkoutSession), undefined);
-
-    const templateSummary = summarizeWorkoutTemplateExercises(template);
-    assert.deepEqual(templateSummary, [
-      {
-        exercise: "Push Up",
-        setCount: 1,
-        repsPerSet: 12,
-      },
-      {
-        exercise: "Squat",
-        setCount: 2,
-        repsPerSet: 5,
-        load: 100,
-        loadUnit: "lb",
-        loadDescription: "Heavy",
-      },
-    ]);
-    assert.equal(summarizeWorkoutTemplateExercises(undefined), undefined);
   });
 });
 

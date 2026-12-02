@@ -41,10 +41,6 @@ export function toDateOnly(value: DateInput | undefined, fieldName = "date"): st
   return toIsoTimestamp(value, fieldName).slice(0, 10);
 }
 
-export function toMonthShard(value: DateInput | undefined, fieldName = "date"): string {
-  return toIsoTimestamp(value, fieldName).slice(0, 7);
-}
-
 export function normalizeTimeZone(
   value: string | null | undefined,
   fieldName = "timeZone",

@@ -29,7 +29,6 @@ import {
   assertPathWithinVault,
   assertPathWithinVaultOnDisk,
   basenameFromFilePath,
-  formatVaultRelativePath,
   isAppendOnlyRelativePath,
   isJsonlRelativePath,
   isRawRelativePath,
@@ -47,7 +46,6 @@ import { isProtectedCanonicalPath } from "../src/operations/write-batch.ts";
 import * as markdownDocuments from "../src/markdown-documents.ts";
 import { createMarkdownRegistryApi } from "../src/registry/api.ts";
 import {
-  upsertMarkdownRegistryDocument,
   writeMarkdownRegistryRecord,
 } from "../src/registry/markdown.ts";
 import { WriteBatch } from "../src/operations/write-batch.ts";
@@ -60,7 +58,6 @@ import {
   toDateOnly,
   toIsoTimestamp,
   toLocalDayKey,
-  toMonthShard,
 } from "../src/time.ts";
 
 const tempRoots: string[] = [];
@@ -93,7 +90,6 @@ test("path helpers normalize, format, and classify vault paths", async () => {
     relativePath: "bank/goals/sleep.md",
     absolutePath: path.join(path.resolve(vaultRoot), "bank/goals/sleep.md"),
   });
-  assert.equal(formatVaultRelativePath(vaultRoot, path.join(vaultRoot, "bank/goals/sleep.md")), "bank/goals/sleep.md");
   assert.equal(isRawRelativePath("raw/documents/file.pdf"), true);
   assert.equal(isRawRelativePath("bank/goals/sleep.md"), false);
   assert.equal(isAppendOnlyRelativePath("audit/2026/2026-04.jsonl"), true);
@@ -200,7 +196,6 @@ test("time helpers normalize dates and time zones and surface invalid input clea
   assert.equal(toDateOnly(reference), "2026-04-08");
   assert.equal(toDateOnly("2026-04-08T10:15:30.000Z"), "2026-04-08");
   assert.equal(toDateOnly("2026-04-08"), "2026-04-08");
-  assert.equal(toMonthShard(reference), "2026-04");
   assert.equal(normalizeTimeZone(null), undefined);
   assert.equal(normalizeTimeZone(undefined), undefined);
   assert.equal(normalizeTimeZone("Australia/Sydney"), "Australia/Sydney");
@@ -254,7 +249,6 @@ test("path helpers reject additional malformed inputs and preserve sanitized fal
   assert.equal(sanitizePathSegment("!!!", "fallback"), "fallback");
   assert.equal(sanitizeFileName("!!!.TXT", "artifact"), "artifact.txt");
   assert.equal(basenameFromFilePath("folder\\subdir\\report.PDF"), "report.PDF");
-  assert.equal(formatVaultRelativePath(vaultRoot, path.join(vaultRoot, "nested", "note.md")), "nested/note.md");
 });
 
 test("history helpers normalize optional values and ordering helpers", () => {
@@ -624,21 +618,6 @@ test("markdown registry wrappers cover the remaining branch seams", async () => 
   await fs.mkdir(path.join(vaultRoot, "library/records"), {
     recursive: true,
   });
-
-  const upsertAuditPath = await upsertMarkdownRegistryDocument({
-    vaultRoot,
-    operationType: "mock_registry_write",
-    summary: "Write markdown registry document",
-    relativePath: "library/records/omega.md",
-    markdown: "# Omega\n",
-    created: true,
-    audit: {
-      action: "vault_init",
-      commandName: "core.mockRegistryWrite",
-      summary: "Created mock registry document.",
-    },
-  });
-  await assert.doesNotReject(() => fs.access(path.join(vaultRoot, upsertAuditPath)));
 
   const writtenRecord = await writeMarkdownRegistryRecord({
     vaultRoot,

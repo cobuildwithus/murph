@@ -9,14 +9,6 @@ import { activityStrengthExerciseSchema } from '@murphai/contracts'
 
 const MAX_STRENGTH_EXERCISES = 60
 
-interface StrengthExerciseSummary {
-  setCount: number
-  repsPerSet: number
-  load?: number
-  loadUnit?: 'lb' | 'kg'
-  loadDescription?: string
-}
-
 function hasStrengthExerciseLoad(
   exercise: ActivityStrengthExercise,
 ): exercise is ActivityStrengthExercise & { load: number; loadUnit: 'lb' | 'kg' } {
@@ -45,66 +37,6 @@ function formatActivityLabel(activityType: string): string {
     .filter((token) => token.length > 0)
     .map((token) => token[0]?.toUpperCase() + token.slice(1))
     .join(' ')
-}
-
-function summarizeWorkoutSet(
-  sets: readonly WorkoutSet[],
-): StrengthExerciseSummary | null {
-  const repValues = sets
-    .map((set) => set.reps)
-    .filter((value): value is number => typeof value === 'number' && value > 0)
-
-  if (repValues.length === 0) {
-    return null
-  }
-
-  const loadSet = sets.find(
-    (set) => typeof set.weight === 'number' && typeof set.weightUnit === 'string',
-  )
-
-  if (loadSet && typeof loadSet.weight === 'number' && loadSet.weightUnit) {
-    return {
-      setCount: sets.length,
-      repsPerSet: repValues[0] ?? 0,
-      load: loadSet.weight,
-      loadUnit: loadSet.weightUnit,
-    }
-  }
-
-  return {
-    setCount: sets.length,
-    repsPerSet: repValues[0] ?? 0,
-  }
-}
-
-function summarizeTemplateSet(
-  sets: readonly WorkoutTemplateSet[],
-): StrengthExerciseSummary | null {
-  const repValues = sets
-    .map((set) => set.targetReps)
-    .filter((value): value is number => typeof value === 'number' && value > 0)
-
-  if (repValues.length === 0) {
-    return null
-  }
-
-  const loadSet = sets.find(
-    (set) => typeof set.targetWeight === 'number' && typeof set.targetWeightUnit === 'string',
-  )
-
-  if (loadSet && typeof loadSet.targetWeight === 'number' && loadSet.targetWeightUnit) {
-    return {
-      setCount: sets.length,
-      repsPerSet: repValues[0] ?? 0,
-      load: loadSet.targetWeight,
-      loadUnit: loadSet.targetWeightUnit,
-    }
-  }
-
-  return {
-    setCount: sets.length,
-    repsPerSet: repValues[0] ?? 0,
-  }
 }
 
 function modeFromStrengthExercise(
@@ -229,68 +161,6 @@ export function buildWorkoutTemplateFromSummary(input: {
       plannedSets: buildWorkoutTemplateSetFromStrengthExercise(exercise),
     })),
   }
-}
-
-export function summarizeWorkoutSessionExercises(
-  workout: WorkoutSession | undefined,
-): ActivityStrengthExercise[] | undefined {
-  if (!workout) {
-    return undefined
-  }
-
-  const summary = workout.exercises
-    .slice()
-    .sort((left, right) => left.order - right.order)
-    .flatMap((exercise) => {
-      const setSummary = summarizeWorkoutSet(
-        exercise.sets.slice().sort((left, right) => left.order - right.order),
-      )
-
-      if (!setSummary) {
-        return []
-      }
-
-      return [{
-        exercise: exercise.name,
-        ...setSummary,
-        ...(setSummary.load !== undefined && exercise.note
-          ? { loadDescription: exercise.note }
-          : {}),
-      } satisfies ActivityStrengthExercise]
-    })
-
-  return summary.length > 0 ? summary : undefined
-}
-
-export function summarizeWorkoutTemplateExercises(
-  template: WorkoutTemplate | undefined,
-): ActivityStrengthExercise[] | undefined {
-  if (!template) {
-    return undefined
-  }
-
-  const summary = template.exercises
-    .slice()
-    .sort((left, right) => left.order - right.order)
-    .flatMap((exercise) => {
-      const setSummary = summarizeTemplateSet(
-        exercise.plannedSets.slice().sort((left, right) => left.order - right.order),
-      )
-
-      if (!setSummary) {
-        return []
-      }
-
-      return [{
-        exercise: exercise.name,
-        ...setSummary,
-        ...(setSummary.load !== undefined && exercise.note
-          ? { loadDescription: exercise.note }
-          : {}),
-      } satisfies ActivityStrengthExercise]
-    })
-
-  return summary.length > 0 ? summary : undefined
 }
 
 export function buildWorkoutSessionFromTemplate(

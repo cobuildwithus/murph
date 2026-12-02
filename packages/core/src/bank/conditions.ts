@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   conditionRegistryEntityDefinition,
   extractHealthEntityRegistryLinks,
@@ -41,7 +42,6 @@ import type { FrontmatterObject } from "../types.ts";
 import type {
   ConditionEntity,
   ConditionLink,
-  ConditionLinkType,
   ConditionStoredDocument,
   ReadConditionInput,
   UpsertConditionInput,
@@ -87,80 +87,10 @@ function parseConditionFrontmatter(
   return result.data as ConditionFrontmatter;
 }
 
-function normalizeConditionLinkType(value: string): ConditionLinkType | null {
-  switch (value) {
-    case "related_goal":
-    case "related_regimen":
-      return value;
-    default:
-      return null;
-  }
-}
+const conditionLinks = createRegistryLinks(["related_goal", "related_regimen"]);
 
-function compareConditionLinks(left: ConditionLink, right: ConditionLink): number {
-  const order: Record<ConditionLinkType, number> = {
-    related_goal: 0,
-    related_regimen: 1,
-  };
-
-  return order[left.type] - order[right.type] || left.targetId.localeCompare(right.targetId);
-}
-
-function buildConditionLinksFromFields(input: {
-  relatedGoalIds?: string[];
-  relatedRegimenIds?: string[];
-}): ConditionLink[] {
-  return [
-    ...(input.relatedGoalIds ?? []).map((targetId) => ({ type: "related_goal", targetId }) satisfies ConditionLink),
-    ...(input.relatedRegimenIds ?? []).map((targetId) => ({
-      type: "related_regimen",
-      targetId,
-    }) satisfies ConditionLink),
-  ];
-}
-
-function normalizeConditionLinks(rawLinks: readonly ConditionLink[]): ConditionLink[] {
-  const sortedLinks = [...rawLinks].sort(compareConditionLinks);
-  const links: ConditionLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
-
-function parseConditionLinks(attributes: FrontmatterObject): ConditionLink[] {
-  return normalizeConditionLinks(
-    extractHealthEntityRegistryLinks("condition", attributes).flatMap((link) => {
-      const type = normalizeConditionLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies ConditionLink] : [];
-    }),
-  );
-}
-
-function conditionRelationsFromLinks(
-  links: readonly ConditionLink[],
-): Pick<ConditionEntity, "relatedGoalIds" | "relatedRegimenIds" | "links"> {
-  const relatedGoalIds = links
-    .filter((link) => link.type === "related_goal")
-    .map((link) => link.targetId);
-  const relatedRegimenIds = links
-    .filter((link) => link.type === "related_regimen")
-    .map((link) => link.targetId);
-
-  return {
-    relatedGoalIds: relatedGoalIds.length > 0 ? relatedGoalIds : undefined,
-    relatedRegimenIds: relatedRegimenIds.length > 0 ? relatedRegimenIds : undefined,
-    links: [...links],
-  };
+function parseConditionLinks(attributes: FrontmatterObject) {
+  return conditionLinks.read(extractHealthEntityRegistryLinks("condition", attributes));
 }
 
 function canonicalizeConditionRelations(input: {
@@ -168,18 +98,16 @@ function canonicalizeConditionRelations(input: {
   relatedGoalIds?: string[];
   relatedRegimenIds?: string[];
 }): Pick<ConditionEntity, "relatedGoalIds" | "relatedRegimenIds" | "links"> {
-  const links = normalizeConditionLinks(
-    input.links === null
-      ? []
-      : input.links !== undefined
-      ? [...input.links]
-      : buildConditionLinksFromFields({
-          relatedGoalIds: input.relatedGoalIds,
-          relatedRegimenIds: input.relatedRegimenIds,
-        }),
-  );
-
-  return conditionRelationsFromLinks(links);
+  const source = input.links === undefined ? [
+    ...linksFromIds("related_goal", input.relatedGoalIds),
+    ...linksFromIds("related_regimen", input.relatedRegimenIds),
+  ] : input.links ?? [];
+  const links = conditionLinks.sortedUnique(source);
+  return {
+    relatedGoalIds: linkTargetIds(links, "related_goal"),
+    relatedRegimenIds: linkTargetIds(links, "related_regimen"),
+    links,
+  };
 }
 
 function parseConditionRecord(

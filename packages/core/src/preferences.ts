@@ -364,6 +364,37 @@ export async function readPreferencesDocument(
   };
 }
 
+async function writeUpdatedPreferences(input: {
+  vaultRoot: string;
+  exists: boolean;
+  document: PreferencesDocument;
+  commandName: string;
+  label: string;
+}): Promise<void> {
+  await commitAuditedCanonicalWrite({
+    vaultRoot: input.vaultRoot,
+    operationType: "preferences_update",
+    summary: `Update canonical ${input.label} preferences`,
+    occurredAt: input.document.updatedAt,
+    audit: {
+      action: "preferences_update",
+      commandName: input.commandName,
+      summary: `Updated canonical ${input.label} preferences.`,
+    },
+    mutate: async ({ batch }) => {
+      await batch.stageTextWrite(
+        preferencesDocumentRelativePath,
+        `${JSON.stringify(input.document, null, 2)}\n`,
+        { overwrite: true },
+      );
+      return {
+        result: null,
+        changes: [{ path: preferencesDocumentRelativePath, op: input.exists ? "update" : "create" }],
+      };
+    },
+  });
+}
+
 export async function updateWorkoutCapturePreferences(input: {
   vaultRoot: string;
   preferences: WorkoutCapturePreferencesUpdate;
@@ -424,41 +455,16 @@ export async function updateWorkoutCapturePreferences(input: {
       };
     }
 
-    const validatedDocument = buildPreferencesDocument({
-      ...(current.assistant ? { assistant: current.assistant } : {}),
-      updatedAt: input.updatedAt ?? new Date().toISOString(),
-      workoutCapturePreferences: nextPreferences,
-      workoutUnitPreferences: current.workoutUnitPreferences,
-      wearablePreferences: current.wearablePreferences,
-    });
-
-    await commitAuditedCanonicalWrite({
+    await writeUpdatedPreferences({
       vaultRoot: input.vaultRoot,
-      operationType: "preferences_update",
-      summary: "Update canonical workout capture preferences",
-      occurredAt: validatedDocument.updatedAt,
-      audit: {
-        action: "preferences_update",
-        commandName: "core.updateWorkoutCapturePreferences",
-        summary: "Updated canonical workout capture preferences.",
-      },
-      mutate: async ({ batch }) => {
-        await batch.stageTextWrite(
-          preferencesDocumentRelativePath,
-          `${JSON.stringify(validatedDocument, null, 2)}\n`,
-          { overwrite: true },
-        );
-
-        return {
-          result: null,
-          changes: [
-            {
-              path: preferencesDocumentRelativePath,
-              op: current.exists ? "update" : "create",
-            },
-          ],
-        };
-      },
+      exists: current.exists,
+      document: buildPreferencesDocument({
+        ...current,
+        updatedAt: input.updatedAt ?? new Date().toISOString(),
+        workoutCapturePreferences: nextPreferences,
+      }),
+      commandName: "core.updateWorkoutCapturePreferences",
+      label: "workout capture",
     });
 
     return {
@@ -492,41 +498,16 @@ export async function updateWorkoutUnitPreferences(input: {
       };
     }
 
-    const validatedDocument = buildPreferencesDocument({
-      ...(current.assistant ? { assistant: current.assistant } : {}),
-      updatedAt: input.updatedAt ?? new Date().toISOString(),
-      workoutCapturePreferences: current.workoutCapturePreferences,
-      workoutUnitPreferences: nextPreferences,
-      wearablePreferences: current.wearablePreferences,
-    });
-
-    await commitAuditedCanonicalWrite({
+    await writeUpdatedPreferences({
       vaultRoot: input.vaultRoot,
-      operationType: "preferences_update",
-      summary: "Update canonical workout unit preferences",
-      occurredAt: validatedDocument.updatedAt,
-      audit: {
-        action: "preferences_update",
-        commandName: "core.updateWorkoutUnitPreferences",
-        summary: "Updated canonical workout unit preferences.",
-      },
-      mutate: async ({ batch }) => {
-        await batch.stageTextWrite(
-          preferencesDocumentRelativePath,
-          `${JSON.stringify(validatedDocument, null, 2)}\n`,
-          { overwrite: true },
-        );
-
-        return {
-          result: null,
-          changes: [
-            {
-              path: preferencesDocumentRelativePath,
-              op: current.exists ? "update" : "create",
-            },
-          ],
-        };
-      },
+      exists: current.exists,
+      document: buildPreferencesDocument({
+        ...current,
+        updatedAt: input.updatedAt ?? new Date().toISOString(),
+        workoutUnitPreferences: nextPreferences,
+      }),
+      commandName: "core.updateWorkoutUnitPreferences",
+      label: "workout unit",
     });
 
     return {
@@ -559,41 +540,16 @@ export async function updateWearablePreferences(input: {
       };
     }
 
-    const validatedDocument = buildPreferencesDocument({
-      ...(current.assistant ? { assistant: current.assistant } : {}),
-      updatedAt: input.updatedAt ?? new Date().toISOString(),
-      workoutCapturePreferences: current.workoutCapturePreferences,
-      workoutUnitPreferences: current.workoutUnitPreferences,
-      wearablePreferences: nextPreferences,
-    });
-
-    await commitAuditedCanonicalWrite({
+    await writeUpdatedPreferences({
       vaultRoot: input.vaultRoot,
-      operationType: "preferences_update",
-      summary: "Update canonical wearable preferences",
-      occurredAt: validatedDocument.updatedAt,
-      audit: {
-        action: "preferences_update",
-        commandName: "core.updateWearablePreferences",
-        summary: "Updated canonical wearable preferences.",
-      },
-      mutate: async ({ batch }) => {
-        await batch.stageTextWrite(
-          preferencesDocumentRelativePath,
-          `${JSON.stringify(validatedDocument, null, 2)}\n`,
-          { overwrite: true },
-        );
-
-        return {
-          result: null,
-          changes: [
-            {
-              path: preferencesDocumentRelativePath,
-              op: current.exists ? "update" : "create",
-            },
-          ],
-        };
-      },
+      exists: current.exists,
+      document: buildPreferencesDocument({
+        ...current,
+        updatedAt: input.updatedAt ?? new Date().toISOString(),
+        wearablePreferences: nextPreferences,
+      }),
+      commandName: "core.updateWearablePreferences",
+      label: "wearable",
     });
 
     return {

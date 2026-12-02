@@ -1,3 +1,4 @@
+import { createRegistryLinks, linksFromIds, linkTargetIds } from "../registry/links.ts";
 import {
   allergyRegistryEntityDefinition,
   extractHealthEntityRegistryLinks,
@@ -39,7 +40,6 @@ import type { FrontmatterObject } from "../types.ts";
 import type {
   AllergyEntity,
   AllergyLink,
-  AllergyLinkType,
   AllergyStoredDocument,
   ReadAllergyInput,
   UpsertAllergyInput,
@@ -83,74 +83,22 @@ function parseAllergyFrontmatter(
   return result.data as AllergyFrontmatter;
 }
 
-function normalizeAllergyLinkType(value: string): AllergyLinkType | null {
-  return value === "related_condition" ? value : null;
-}
+const allergyLinks = createRegistryLinks(["related_condition"]);
 
-function compareAllergyLinks(left: AllergyLink, right: AllergyLink): number {
-  return left.targetId.localeCompare(right.targetId);
-}
-
-function buildAllergyLinksFromFields(input: {
-  relatedConditionIds?: string[];
-}): AllergyLink[] {
-  return (input.relatedConditionIds ?? []).map((targetId) => ({
-    type: "related_condition",
-    targetId,
-  }) satisfies AllergyLink);
-}
-
-function normalizeAllergyLinks(rawLinks: readonly AllergyLink[]): AllergyLink[] {
-  const sortedLinks = [...rawLinks].sort(compareAllergyLinks);
-  const links: AllergyLink[] = [];
-  const seen = new Set<string>();
-
-  for (const link of sortedLinks) {
-    const dedupeKey = `${link.type}:${link.targetId}`;
-    if (seen.has(dedupeKey)) {
-      continue;
-    }
-
-    seen.add(dedupeKey);
-    links.push(link);
-  }
-
-  return links;
-}
-
-function parseAllergyLinks(attributes: FrontmatterObject): AllergyLink[] {
-  return normalizeAllergyLinks(
-    extractHealthEntityRegistryLinks("allergy", attributes).flatMap((link) => {
-      const type = normalizeAllergyLinkType(link.type);
-      return type ? [{ type, targetId: link.targetId } satisfies AllergyLink] : [];
-    }),
-  );
-}
-
-function allergyRelationsFromLinks(
-  links: readonly AllergyLink[],
-): Pick<AllergyEntity, "relatedConditionIds" | "links"> {
-  const relatedConditionIds = links.map((link) => link.targetId);
-
-  return {
-    relatedConditionIds: relatedConditionIds.length > 0 ? relatedConditionIds : undefined,
-    links: [...links],
-  };
+function parseAllergyLinks(attributes: FrontmatterObject) {
+  return allergyLinks.read(extractHealthEntityRegistryLinks("allergy", attributes));
 }
 
 function canonicalizeAllergyRelations(input: {
   links?: readonly AllergyLink[];
   relatedConditionIds?: string[];
 }): Pick<AllergyEntity, "relatedConditionIds" | "links"> {
-  const links = normalizeAllergyLinks(
-    input.links !== undefined
-      ? [...input.links]
-      : buildAllergyLinksFromFields({
-          relatedConditionIds: input.relatedConditionIds,
-        }),
-  );
-
-  return allergyRelationsFromLinks(links);
+  const source = input.links === undefined ? linksFromIds("related_condition", input.relatedConditionIds) : input.links;
+  const links = allergyLinks.sortedUnique(source);
+  return {
+    relatedConditionIds: linkTargetIds(links),
+    links,
+  };
 }
 
 function parseAllergyRecord(

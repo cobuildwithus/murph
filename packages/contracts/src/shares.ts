@@ -37,7 +37,7 @@ import {
   recipeRelationLinkSchema,
   regimenRelationLinkSchema,
 } from "./relation-links.ts";
-import { isStrictIsoDate } from "./time.ts";
+import { boundedString, integerSchema, isoDateString, numberSchema, uniqueArray } from "./schema-primitives.ts";
 
 function withContractMetadata<TSchema extends z.ZodTypeAny>(
   schema: TSchema,
@@ -48,10 +48,6 @@ function withContractMetadata<TSchema extends z.ZodTypeAny>(
     $id: id,
     title,
   }) as TSchema;
-}
-
-function boundedString(minLength: number, maxLength: number): z.ZodString {
-  return z.string().min(minLength).max(maxLength);
 }
 
 function patternedString(pattern: string, minLength?: number, maxLength?: number): z.ZodString {
@@ -66,79 +62,6 @@ function patternedString(pattern: string, minLength?: number, maxLength?: number
   }
 
   return schema.regex(new RegExp(pattern, "u"));
-}
-
-function isoDateString(): z.ZodType<string> {
-  return z
-    .string()
-    .meta({ format: "date" })
-    .refine((value) => isStrictIsoDate(value), "Invalid ISO date string.");
-}
-
-function integerSchema(minimum?: number, maximum?: number): z.ZodType<number> {
-  let schema = z.number();
-
-  if (minimum !== undefined) {
-    schema = schema.min(minimum);
-  }
-
-  if (maximum !== undefined) {
-    schema = schema.max(maximum);
-  }
-
-  return schema
-    .meta({ type: "integer" })
-    .refine((value) => Number.isInteger(value), "Expected an integer.");
-}
-
-function numberSchema(minimum?: number, maximum?: number): z.ZodNumber {
-  let schema = z.number();
-
-  if (minimum !== undefined) {
-    schema = schema.min(minimum);
-  }
-
-  if (maximum !== undefined) {
-    schema = schema.max(maximum);
-  }
-
-  return schema;
-}
-
-function uniqueArray<TSchema extends z.ZodTypeAny>(
-  itemSchema: TSchema,
-  options: {
-    minItems?: number;
-    maxItems?: number;
-    uniqueItems?: boolean;
-  } = {},
-): z.ZodType<z.output<TSchema>[]> {
-  let schema = z.array(itemSchema);
-
-  if (options.minItems !== undefined) {
-    schema = schema.min(options.minItems);
-  }
-
-  if (options.maxItems !== undefined) {
-    schema = schema.max(options.maxItems);
-  }
-
-  if (options.uniqueItems) {
-    schema = schema
-      .meta({ uniqueItems: true })
-      .superRefine((values, context) => {
-        const serialized = values.map((value) => JSON.stringify(value));
-
-        if (new Set(serialized).size !== serialized.length) {
-          context.addIssue({
-            code: z.ZodIssueCode.custom,
-            message: "Expected unique array items.",
-          });
-        }
-      });
-  }
-
-  return schema;
 }
 
 const SLUG_PATTERN = "^[a-z0-9]+(?:-[a-z0-9]+)*$";
