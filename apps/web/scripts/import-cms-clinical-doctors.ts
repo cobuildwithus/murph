@@ -242,6 +242,8 @@ export function parseMinRowsArg(raw: string | undefined): number {
   return Number.parseInt(raw, 10);
 }
 
+const SEARCH_PLACE_COLUMNS = "state, normalized_city, latitude, longitude";
+
 function doctorTableSql(table: string, ifNotExists: boolean): string[] {
   return [`
     CREATE TABLE ${ifNotExists ? "IF NOT EXISTS " : ""}${table} (
@@ -269,8 +271,13 @@ function doctorTableSql(table: string, ifNotExists: boolean): string[] {
     )`,
   // Search only filters on name and surname (equality and prefix). The pattern operator
   // class keeps both indexable under the database's en_US collation.
-  `CREATE INDEX IF NOT EXISTS ${table}_name_prefix_idx ON ${table} (normalized_name text_pattern_ops)`,
-  `CREATE INDEX IF NOT EXISTS ${table}_last_name_prefix_idx ON ${table} (normalized_last_name text_pattern_ops)`];
+  // Search walks these in key order and stops at its LIMIT; the place columns ride along so
+  // filtering never touches the 2+ GB heap (see doctorDirectoryQuery). The table is read-only
+  // once published, so pages are packed full.
+  `CREATE INDEX IF NOT EXISTS ${table}_name_prefix_idx ON ${table} (normalized_name text_pattern_ops, id)
+    INCLUDE (${SEARCH_PLACE_COLUMNS}) WITH (fillfactor = 100)`,
+  `CREATE INDEX IF NOT EXISTS ${table}_last_name_prefix_idx ON ${table} (normalized_last_name text_pattern_ops, normalized_name text_pattern_ops, id)
+    INCLUDE (${SEARCH_PLACE_COLUMNS}) WITH (fillfactor = 100)`];
 }
 
 export async function ensureDoctorDirectory(db: CmsDoctorDatabase): Promise<void> {
@@ -312,8 +319,9 @@ export async function insertCmsDoctorBatch(db: CmsDoctorDatabase, rows: readonly
 
 /** Index and analyze the loaded copy, then replace the live table in one short transaction. */
 export async function publishNextDoctorTable(db: CmsDoctorDatabase): Promise<void> {
+  // VACUUM sets the visibility map, which lets search answer from the indexes alone.
+  await withCmsDbRetry(() => db.query(`VACUUM (ANALYZE) ${NEXT_TABLE}`));
   for (const statement of doctorTableSql(NEXT_TABLE, false).slice(1)) await withCmsDbRetry(() => db.query(statement));
-  await withCmsDbRetry(() => db.query(`ANALYZE ${NEXT_TABLE}`));
   // Searches queue behind the DROP's lock, so wait briefly and retry rather than stall them.
   await withCmsDbRetry(async () => {
     const client = await db.connect();

@@ -118,18 +118,31 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
         return (await db.query<DoctorDirectoryRow>(text, values)).rows;
       };
       const ianRows = await search({ name: "ian vale", lastName: "vale", state: "", city: "", box: null });
-      expect(ianRows[0]).toEqual({
+      expect(ianRows.find(row => row.id === "cms-ian")).toEqual({
         id: "cms-ian", npi: "1000000010", normalizedName: "ian vale", normalizedLastName: "vale", displayName: "Dr. ian vale",
         credentials: "MD", primarySpecialty: "Internal Medicine", practiceName: "Cedar Birch Care",
         street: ['100 Main St, Ste "A"', "Floor 2"], city: "Sampleton", normalizedCity: "sampleton", state: "MA", postalCode: "02108",
         latitude: 42.36, longitude: -71.06,
         portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
       });
-      // The general window is capped at 100 rows and sorts every "brian vale" first.
+      // The first-and-last window is capped at 100 and sorts every "brian vale" first; the
+      // full-name prefix window still brings the exact name, and each row comes back once.
       expect(ianRows.filter(row => row.id === "cms-ian")).toHaveLength(1);
       expect(ianRows).toHaveLength(1 + 100);
-      expect(await search({ name: "vale", lastName: "vale", state: "TX", city: "", box: null }))
-        .toHaveLength(40 + 0 + 100);
+      expect(await search({ name: "vale", lastName: "vale", state: "TX", city: "", box: null })).toHaveLength(100);
+
+      // Every window is an index-only walk in index order: no sort, and no heap read before the final 100-row fetch.
+      const planner = await db.connect();
+      try {
+        await planner.query("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off");
+        const { text, values } = doctorDirectoryQuery({ name: "ian vale", lastName: "vale", state: "MA", city: "sampleton",
+          box: { minLat: 40, maxLat: 44, minLon: -75, maxLon: -67 } });
+        const plan = (await planner.query<{ "QUERY PLAN": string }>(`EXPLAIN (COSTS OFF) ${text}`, values)).rows.map(row => row["QUERY PLAN"]).join("\n");
+        expect(plan.match(/Index Only Scan using clinical_doctor_directory_(?:last_)?name_prefix_idx/gu)).toHaveLength(6);
+        expect(plan).not.toMatch(/Sort/u);
+      } finally {
+        planner.release(true);
+      }
 
       // The next snapshot replaces the old one whole, under the same index names.
       await prepareNextDoctorTable(db);
