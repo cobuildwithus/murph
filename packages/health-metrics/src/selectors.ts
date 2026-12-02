@@ -225,7 +225,7 @@ function selectDailyAggregatePoint(
   }
 
   const availablePointCount = policy.statistic === "count" ? candidates.length : values.length;
-  if (minimumPoints > 0 && availablePointCount < minimumPoints) {
+  if (availablePointCount < minimumPoints) {
     return {
       point: null,
       status: "insufficient_data",
@@ -247,19 +247,13 @@ function selectDailyAggregatePoint(
   const recordIds = uniqueStrings(candidates.flatMap(metricPointRecordIds));
   const unit = policy.statistic === "count"
     ? "count"
-    : definition.canonicalUnit !== null
-      ? definition.canonicalUnit
-      : latest.canonicalUnit ?? latest.unit ?? definition.displayUnit;
-  const aggregateIsCanonical = policy.statistic === "count"
-    || definition.canonicalUnit !== null
-    || latest.canonicalUnit !== null
-    || !definition.canonicalUnit;
+    : definition.canonicalUnit ?? latest.canonicalUnit ?? latest.unit ?? definition.displayUnit;
 
   return {
     point: {
       biomarkerKey: latest.biomarkerKey ?? definition.biomarkerKey,
-      canonicalUnit: aggregateIsCanonical ? unit : null,
-      canonicalValue: aggregateIsCanonical ? value : null,
+      canonicalUnit: unit,
+      canonicalValue: value,
       comparator: null,
       confidence: lowestMetricConfidence(candidates.map((point) => point.confidence)),
       context: {
@@ -309,9 +303,7 @@ export function selectAuthoritativeMetricPoint(
   options: { preferFasting?: boolean } = {},
 ): MetricPoint | null {
   const precedenceCandidates = selectHighestPrecedenceCandidates(points, options);
-  return retainGreatestCausalSequence(precedenceCandidates).sort((left, right) =>
-    compareMetricPointsForSelection(left, right, options)
-  ).at(0) ?? null;
+  return retainGreatestCausalSequence(precedenceCandidates).sort(compareTiedMetricPoints).at(0) ?? null;
 }
 
 function selectHighestPrecedenceCandidates(
@@ -359,21 +351,7 @@ function retainGreatestCausalSequence(points: readonly MetricPoint[]): MetricPoi
   });
 }
 
-function compareMetricPointsForSelection(
-  left: MetricPoint,
-  right: MetricPoint,
-  options: { preferFasting?: boolean } = {},
-): number {
-  if (options.preferFasting) {
-    const fastingDelta = fastingRank(right) - fastingRank(left);
-    if (fastingDelta !== 0) return fastingDelta;
-  }
-
-  if (left.effectiveDate !== right.effectiveDate) return right.effectiveDate.localeCompare(left.effectiveDate);
-
-  const priorityDelta = metricSourcePriority(left.source.kind) - metricSourcePriority(right.source.kind);
-  if (priorityDelta !== 0) return priorityDelta;
-
+function compareTiedMetricPoints(left: MetricPoint, right: MetricPoint): number {
   if (left.observedAt !== right.observedAt) return right.observedAt.localeCompare(left.observedAt);
   if (left.recordedAt !== right.recordedAt) {
     if (left.recordedAt === null) return 1;
@@ -413,10 +391,8 @@ function qualifiersMatch(point: MetricPoint, required: Record<string, string | n
   return Object.entries(required).every(([key, value]) => qualifiers[key] === value);
 }
 
-function aggregateMetricValues(values: readonly number[], statistic: DailyAggregateSelectionPolicy["statistic"]): number {
+function aggregateMetricValues(values: readonly number[], statistic: Exclude<DailyAggregateSelectionPolicy["statistic"], "count">): number {
   switch (statistic) {
-    case "count":
-      return values.length;
     case "max":
       return Math.max(...values);
     case "mean":
