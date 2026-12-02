@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { CombineStation } from "@murphai/contracts";
-import { combineResult, stationPercentile } from "./combine";
+import { combineStationBounds, combineTestsSchema, type CombineStation } from "@murphai/contracts";
+import { combineResult, combineStations, stationPercentile } from "./combine";
 import { combineAgeEffect } from "../checkins";
 import type { YouInputs } from "../evidence";
 import { foodWeekQuestions } from "./food-week";
@@ -11,8 +11,37 @@ describe("Combine published reference anchors", () => {
     ["pushups_knees", 10, 45, "female", 35], ["chair_stand_30s", 17, 48, "female", 50],
     ["chair_stand_30s", 16, 81, "male", 50], ["march_2min", 75, 83, "female", 50],
     ["step_3min", 102, 23, "male", 50], ["broad_jump", 164.3, 19, "female", 50],
+    ["pullups_max", 7, 19, "male", 50], ["pullups_max", 13, 24, "male", 90], ["pullups_max", 4, 21, "female", 95],
+    ["plank_hold", 110, 20, "male", 50], ["plank_hold", 108, 41, "female", 80],
+    ["side_plank_hold", 96.5, 22, "male", 50], ["wall_sit", 93.6, 25, "male", 50], ["wall_sit", 64.8, 55, "female", 50],
   ])("matches %s at the reference value", (key, value, age, sex, expected) => {
     expect(stationPercentile(key, value, age, sex)).toBeCloseTo(expected, 3);
+  });
+  it("ranks pull-ups to the top 1% and lowers the bar with age", () => {
+    expect(stationPercentile("pullups_max", 19, 24, "male")).toBe(99);
+    expect(stationPercentile("pullups_max", 1, 30, "female")).toBeGreaterThan(85);
+    expect(stationPercentile("pullups_max", 0, 30, "female")).toBe(0);
+    for (const sex of ["male", "female"] as const) {
+      for (let age = 18; age <= 69; age++) {
+        const ranks = Array.from({ length: 31 }, (_, reps) => stationPercentile("pullups_max", reps, age, sex)!);
+        expect(ranks.every((rank, i) => i === 0 || rank >= ranks[i - 1]!)).toBe(true);
+        expect(ranks.at(-1)).toBe(99);
+      }
+    }
+    expect(stationPercentile("pullups_max", 9, 45, "male")!).toBeGreaterThan(stationPercentile("pullups_max", 9, 25, "male")!);
+    expect(stationPercentile("side_plank_hold", 60, 55, "female")!).toBeGreaterThan(stationPercentile("side_plank_hold", 60, 25, "female")!);
+    expect(stationPercentile("wall_sit", 120, 50, "male")!).toBeGreaterThan(stationPercentile("wall_sit", 120, 30, "male")!);
+  });
+  it("leaves holds and pull-ups unranked past their studied ages", () => {
+    expect(stationPercentile("pullups_max", 5, 70, "male")).toBeUndefined();
+    expect(stationPercentile("plank_hold", 90, 60, "female")).toBeUndefined();
+    expect(stationPercentile("side_plank_hold", 90, 60, "male")).toBeUndefined();
+    expect(stationPercentile("wall_sit", 90, 60, "female")).toBeUndefined();
+  });
+  it("accepts one session with every station and offers the holds only after the runner knows them", () => {
+    const keys = Object.keys(combineStationBounds) as CombineStation[];
+    expect(combineTestsSchema.safeParse(keys.map(key => ({ key, value: combineStationBounds[key][0] }))).success).toBe(true);
+    expect(combineStations.map(station => station.key)).not.toContain("plank_hold");
   });
   it("keeps unranked measurements, leaves out skipped tests and offers a six-week retest", () => {
     const preview = combineResult("session", { instrument: "combine", instrumentVersion: 1, date: "2028-02-17",
@@ -44,7 +73,7 @@ describe("Combine published reference anchors", () => {
         { date, marker: "albumin", unit: "g/dL", value: 4.3 }, { date, marker: "rdw", unit: "%", value: 13.2 },
       ] } };
     const session = { instrument: "combine", instrumentVersion: 1, date,
-      tests: [{ key: "pullups_max", value: 3 }, { key: "seated_reach", value: 12 },
+      tests: [{ key: "squats_max", value: 20 }, { key: "seated_reach", value: 12 },
         { key: "march_2min", value: 90 }] } satisfies Parameters<typeof combineResult>[1];
     const effect = (s: Parameters<typeof combineResult>[1]) => combineAgeEffect(input, "result", s);
     const unranked = combineResult("result", session, demographics, effect);

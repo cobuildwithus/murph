@@ -16,12 +16,16 @@ const instructions: Record<CombineStation, { steps: string; gear?: string }> = {
   pushups_knees: { steps: "From your knees, count continuous push-ups." },
   pushups_wall: { steps: "Place your hands on a stable wall and count continuous wall push-ups." },
   pullups_max: { gear: "Pull-up bar", steps: "From a straight-arm hang, bring your chin above the bar without swinging. Count each repetition." },
+  plank_hold: { steps: "On your forearms and toes with elbows under your shoulders, hold your body in one straight line. Time it until your hips sag or lift." },
+  side_plank_hold: { steps: "On one elbow under your shoulder with your feet stacked, lift your hips into a straight line. Time each side and enter the shorter hold." },
   chair_stand_30s: { gear: "Stable chair, 43–46 cm high", steps: "Cross your arms and count full stands from the chair in 30 seconds." },
   squats_max: { steps: "Count continuous bodyweight squats to thigh level using the same depth each time." },
+  wall_sit: { steps: "With your back flat on a wall, slide down until your hips and knees are at right angles and your knees are over your ankles. Keep your hands off your legs and time the hold." },
   step_3min: { gear: "30 cm step and metronome", steps: "Do this station first after five seated minutes. Step for three minutes at 96 beats per minute (24 cycles per minute). Sit and start a full 60-second pulse count within five seconds." },
   march_2min: { steps: "March in place for two minutes. Count right-knee lifts to halfway between your kneecap and hip." },
 };
-const strength: readonly CombineStation[] = ["grip_strength", "pullups_max", "pushups_max", "pushups_knees", "pushups_wall", "squats_max", "chair_stand_30s"];
+const strength: readonly CombineStation[] = ["grip_strength", "pullups_max", "pushups_max", "pushups_knees", "pushups_wall",
+  "plank_hold", "side_plank_hold", "squats_max", "wall_sit", "chair_stand_30s"];
 export function combineStationGroup(key: CombineStation) {
   return strength.includes(key) ? "strength" as const : "movement" as const;
 }
@@ -29,8 +33,10 @@ function station(key: CombineStation) {
   const metric = resolveMetricDefinition(key.replaceAll("_", "-"))!;
   return { key, group: combineStationGroup(key), title: metric.displayName, unit: metric.canonicalUnit!, ...instructions[key] };
 }
+/** Holds the hosted runner can't parse before its next deploy, so new sessions don't offer them yet. */
+const awaitingRunner: readonly CombineStation[] = ["plank_hold", "side_plank_hold", "wall_sit"];
 export const combineStations = (Object.keys(instructions) as CombineStation[])
-  .filter(key => key !== "pushups_knees" && key !== "pushups_wall")
+  .filter(key => key !== "pushups_knees" && key !== "pushups_wall" && !awaitingRunner.includes(key))
   .map(key => key === "pushups_max" ? { ...station(key), title: "Push-ups",
     variants: ["toes", "knees", "wall"].map(key => ({ key, label: key[0]!.toUpperCase() + key.slice(1) })) } : station(key));
 
@@ -43,10 +49,66 @@ function linear(x: number, xs: number[], ys: number[]) {
 }
 const ranks = [10, 25, 50, 75, 90];
 const band = (age: number, starts: number[]) => starts.filter(start => start <= age).length;
+const [z90, z95, z99] = [1.2815516, 1.6448536, 2.3263479];
+/** The standard normal CDF as a percentile, absolute error below 8e-8. */
+function normal(z: number) {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const tail = Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI) * t
+    * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+  return 100 * (z < 0 ? tail : 1 - tail);
+}
+/** Where an age sits from the 20–29 group (0, at 25 and younger) to the 50–59 group (1, at 55 and older). */
+const midlife = (age: number) => Math.min(1, Math.max(0, (age - 25) / 30));
+
+type Norm = (value: number, age: number, sex: Sex) => number | undefined;
+/** Pull-ups and timed holds. */
+const bodyweight: Partial<Record<CombineStation, Norm>> = {
+  pullups_max: (value, age, sex) => {
+    if (age > 69) return undefined;
+    // Strict reps at Norwegian conscript selection, ages 17–21, as [percentile, reps]. The top 1% and
+    // a woman's first rep follow the normal tail through the published 90th and 95th percentiles.
+    const published = tables.PULL[sex] as [number, number][];
+    const [[, p90], [, p95]] = published.slice(-2) as [[number, number], [number, number]];
+    const slope = (p95 - p90) / (z95 - z90);
+    const knots: [number, number][] = [[0, 0], ...(sex === "female" ? [[normal(z90 + (1 - p90) / slope), 1] as [number, number]] : []),
+      ...published, [99, p95 + (z99 - z95) * slope]];
+    // Each percentile shrinks with age as the same percentile of push-ups does from the 20s.
+    const push = tables.PUSH[sex], decade = Math.max(0, Math.floor(age / 10) - 2);
+    const reps = knots.map(([rank, count]) => {
+      const i = Math.min(18, Math.round(rank / 5) - 1);
+      return rank ? count * push[decade]![i]! / push[0]![i]! : 0;
+    });
+    return linear(value, reps, knots.map(([rank]) => rank));
+  },
+  plank_hold: (value, age, sex) => {
+    if (age > 59) return undefined;
+    // College students, 10th to 90th percentile, with the normal tail beyond. Firefighters held the
+    // plank as long in their 50s as in their 20s (doi:10.3233/OER-2010-0181), so one table serves to 59.
+    const row = tables.PLANK[sex], sd = (row[8]! - row[4]!) / z90;
+    return linear(value, [0, ...row, row[4]! + z95 * sd, row[4]! + z99 * sd], [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 99]);
+  },
+  side_plank_hold: (value, age, sex) => {
+    if (age > 59) return undefined;
+    // A full side plank in students aged 17–25 (right and left averaged), shortened with age as the
+    // French side bridge was from 20–29 to 50–59.
+    const [[rightMean, rightSd], [leftMean, leftSd]] = tables.SIDE[sex];
+    const [[right25, left25], [right55, left55]] = tables.SIDE_AGE[sex];
+    const scale = 1 + midlife(age) * ((right55! + left55!) / (right25! + left25!) - 1);
+    return normal((value / scale - (rightMean! + leftMean!) / 2) / ((rightSd! + leftSd!) / 2));
+  },
+  wall_sit: (value, age, sex) => {
+    if (age > 59) return undefined;
+    // The Killy wall sit, 50 per sex at 20–29 and at 50–59, mean and SD between them by age.
+    const [[mean25, sd25], [mean55, sd55]] = tables.WALL[sex], t = midlife(age);
+    return normal((value - (mean25! + t * (mean55! - mean25!))) / (sd25! + t * (sd55! - sd25!)));
+  },
+};
 
 // combine-3.2. Tables are published cohort aggregates. Grip: doi:10.1371/journal.pone.0113637.
 // Push/step: NCJ 155768. Chair: Rev Med Chile 153, Table 2 and BMC Geriatr 24:833.
 // March: Senior Fitness Test. Jump: Korea Sport Indicators 2021, table 2-3-3(2).
+// Pull: doi:10.1007/s00421-021-04784-4, Online Resource 6. Plank: doi:10.2478/hukin-2014-0011, Table 2.
+// Side plank: doi:10.3233/OER-2010-0181, Table 3. Side plank age and wall sit: doi:10.1186/s40798-021-00338-2, Tables 6–7.
 export function stationPercentile(key: CombineStation, value: number, age: number, sex: Sex) {
   if (age < 18 || age > 90) return undefined;
   switch (key) {
@@ -84,14 +146,9 @@ export function stationPercentile(key: CombineStation, value: number, age: numbe
     case "broad_jump": {
       if (age < 19 || age > 64) return undefined;
       const [mean, sd] = tables.JUMP[sex][Math.max(0, Math.floor(age / 5) - 4)]!;
-      const z = (value - mean!) / sd!;
-      // Standard normal CDF approximation, absolute error below 8e-8.
-      const t = 1 / (1 + 0.2316419 * Math.abs(z));
-      const tail = Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI) * t
-        * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-      return 100 * (z < 0 ? tail : 1 - tail);
+      return normal((value - mean!) / sd!);
     }
-    default: return undefined; // Self-reported task benchmarks have no population percentile.
+    default: return bodyweight[key]?.(value, age, sex); // Self-reported task benchmarks have no population percentile.
   }
 }
 

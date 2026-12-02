@@ -7,6 +7,7 @@ const combineStations = [
   ["sppb-balance", "Standing balance score", "points", 0], ["sitting-rising", "Sitting-rising score", "points", 1],
   ["pushups-max", "Toe push-ups", "reps", 0], ["pushups-knees", "Knee push-ups", "reps", 0],
   ["pushups-wall", "Wall push-ups", "reps", 0], ["pullups-max", "Pull-ups", "reps", 0],
+  ["plank-hold", "Plank", "s", 0], ["side-plank-hold", "Side plank", "s", 0], ["wall-sit", "Wall sit", "s", 0],
   ["chair-stand-30s", "30-second chair stands", "reps", 0], ["squats-max", "Bodyweight squats", "reps", 0],
   ["step-3min", "Three-minute step test recovery pulse", "bpm", 0],
   ["march-2min", "Two-minute march", "steps", 0], ["seated-reach", "Seated reach", "cm", 1],

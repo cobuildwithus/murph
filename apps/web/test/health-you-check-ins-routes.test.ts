@@ -103,7 +103,7 @@ describe("private check-in routes", () => {
     expect(mocks.load).not.toHaveBeenCalled();
   });
   it("previews the submitted session and reads the same result after publication", async () => {
-    const date = "2023-09-19", tests = [{ key: "grip_strength", value: 55 }, { key: "pullups_max", value: 4 }];
+    const date = "2023-09-19", tests = [{ key: "grip_strength", value: 55 }, { key: "pullups_max", value: 12 }];
     const res = await session(req({ id, date, tests, safety: { answer: "clear" } }));
     expect(res.status).toBe(200);
     const { saveState, countsBy, ...preview } = await res.json();
