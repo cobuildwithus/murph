@@ -77,7 +77,7 @@ test('list commands still run after cursor removal', async () => {
     const readList = await runSourceCli<{
       count: number
       filters: Record<string, unknown>
-      nextCursor: string | null
+      nextCursor?: string | null
     }>([
       'list',
       '--limit',
@@ -89,12 +89,12 @@ test('list commands still run after cursor removal', async () => {
     assert.equal(readList.meta?.command, 'list')
     assert.equal(requireData(readList).count, 0)
     assert.equal('cursor' in requireData(readList).filters, false)
-    assert.equal(requireData(readList).nextCursor, null)
+    assert.equal(requireData(readList).nextCursor, undefined)
 
     const intakeList = await runSourceCli<{
       count: number
       filters: Record<string, unknown>
-      nextCursor: string | null
+      nextCursor?: string | null
     }>([
       'intake',
       'list',
@@ -107,7 +107,7 @@ test('list commands still run after cursor removal', async () => {
     assert.equal(intakeList.meta?.command, 'intake list')
     assert.equal(requireData(intakeList).count, 0)
     assert.equal('cursor' in requireData(intakeList).filters, false)
-    assert.equal(requireData(intakeList).nextCursor, null)
+    assert.equal(requireData(intakeList).nextCursor, undefined)
 
     const goalList = await runSourceCli<{
       count: number
@@ -260,7 +260,7 @@ test('goal list keeps status-only filters canonical', async () => {
     const result = await runSourceCli<{
       count: number
       filters: Record<string, unknown>
-      nextCursor: string | null
+      nextCursor?: string | null
       items: Array<{
         id: string
         kind: string
@@ -285,7 +285,7 @@ test('goal list keeps status-only filters canonical', async () => {
     assert.equal('to' in requireData(result).filters, false)
     assert.equal('kind' in requireData(result).filters, false)
     assert.equal(requireData(result).count, requireData(result).items.length)
-    assert.equal(requireData(result).nextCursor, null)
+    assert.equal(requireData(result).nextCursor, undefined)
     assert.deepEqual(
       requireData(result).items.map((item) => item.id),
       [activeGoalId],

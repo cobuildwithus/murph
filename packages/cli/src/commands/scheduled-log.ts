@@ -92,9 +92,15 @@ export const scheduledLogListResultSchema = z.object({
   items: z.array(scheduledLogListItemSchema),
 });
 
+export const scheduledLogShowRecordSchema = scheduledLogRecordSchema
+  .extend({
+    markdown: z.string().min(1).optional(),
+  })
+  .strict();
+
 export const scheduledLogShowResultSchema = z.object({
   vault: pathSchema,
-  scheduledLog: scheduledLogRecordSchema.nullable(),
+  scheduledLog: scheduledLogShowRecordSchema.nullable(),
 });
 
 export const scheduledLogWriteResultSchema = z.object({
@@ -1553,16 +1559,29 @@ export function registerScheduledLogCommands(cli: Cli.Cli) {
     args: z.object({
       lookup: z.string().min(1).describe("Scheduled log id or slug to show."),
     }),
-    description: "Show one scheduled log by id or slug.",
-    options: withBaseOptions(),
+    description: "Show one scheduled log by id or slug. Use --raw to also include the exact stored Markdown.",
+    options: withBaseOptions({
+      raw: z
+        .boolean()
+        .optional()
+        .describe("Also include the exact stored Markdown, including YAML frontmatter, in scheduledLog.markdown."),
+    }),
     output: scheduledLogShowResultSchema,
     async run(context) {
       const { showScheduledLog } = await import("@murphai/query/scheduled-logs");
+      const record = await runScheduledLogOperation(() =>
+        showScheduledLog(context.options.vault, context.args.lookup)
+      );
+      if (record === null || context.options.raw === true) {
+        return {
+          vault: context.options.vault,
+          scheduledLog: record,
+        };
+      }
+      const { markdown: _markdown, ...projected } = record;
       return {
         vault: context.options.vault,
-        scheduledLog: await runScheduledLogOperation(() =>
-          showScheduledLog(context.options.vault, context.args.lookup)
-        ),
+        scheduledLog: projected,
       };
     },
   });

@@ -541,7 +541,13 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
   )
 
   const cli = createVaultCli()
-  const listed = await runInProcessJsonCli<KnowledgeListResult>(cli, [
+  const listed = await runInProcessJsonCli<{
+    degradation?: KnowledgeListResult['degradation']
+    pageType?: string
+    pages: Array<Record<string, unknown>>
+    totalCount: number
+    truncated?: true
+  }>(cli, [
     'knowledge',
     'list',
     '--vault',
@@ -553,10 +559,12 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
   ])
   assert.equal(listed.exitCode, null)
   assert.equal(listed.envelope.ok, true)
-  assert.equal(listed.envelope.data.pageCount, 2)
-  assert.equal(listed.envelope.data.returnedCount, 2)
+  assert.equal(listed.envelope.data.pages.length, 2)
   assert.equal(listed.envelope.data.totalCount, 3)
   assert.equal(listed.envelope.data.truncated, true)
+  assert.equal('pageCount' in listed.envelope.data, false)
+  assert.equal('returnedCount' in listed.envelope.data, false)
+  assert.equal('pagePath' in (listed.envelope.data.pages[0] ?? {}), false)
   assert.deepEqual(listed.envelope.data.degradation, {
     issueCodes: ['parse_frontmatter'],
     issueCount: 12,
@@ -571,7 +579,13 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
     false,
   )
 
-  const searched = await runInProcessJsonCli<KnowledgeSearchResult>(cli, [
+  const searched = await runInProcessJsonCli<{
+    degradation?: KnowledgeSearchResult['degradation']
+    hits: Array<Record<string, unknown>>
+    query: string
+    total: number
+    truncated?: true
+  }>(cli, [
     'knowledge',
     'search',
     'recovery evidence',
@@ -583,8 +597,12 @@ test('knowledge reads expose bounded degradation and a typed invalid-target reco
   assert.equal(searched.exitCode, null)
   assert.equal(searched.envelope.ok, true)
   assert.equal(searched.envelope.data.total, 3)
-  assert.equal(searched.envelope.data.returnedCount, 1)
+  assert.equal(searched.envelope.data.hits.length, 1)
   assert.equal(searched.envelope.data.truncated, true)
+  assert.equal('format' in searched.envelope.data, false)
+  assert.equal('returnedCount' in searched.envelope.data, false)
+  assert.equal('score' in (searched.envelope.data.hits[0] ?? {}), false)
+  assert.equal('pagePath' in (searched.envelope.data.hits[0] ?? {}), false)
   assert.deepEqual(
     searched.envelope.data.degradation,
     listed.envelope.data.degradation,

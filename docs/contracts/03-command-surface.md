@@ -40,14 +40,14 @@ vault-cli knowledge show <slug> --vault <path> [--if-exists] [--request-id <id>]
 vault-cli knowledge lint --vault <path> [--request-id <id>]
 vault-cli knowledge log tail --vault <path> [--limit <n>] [--request-id <id>]
 vault-cli knowledge index rebuild --vault <path> [--request-id <id>]
-vault-cli memory show [memoryId] --vault <path> [--compact] [--record-only]
+vault-cli memory show [memoryId] --vault <path> [--compact] [--record-only] [--full]
 vault-cli memory set-name <displayName> --vault <path> [--full]
 vault-cli memory upsert <text> --vault <path> [--full] --section <section>
 vault-cli memory update <memoryId> <text> --vault <path> [--full] [--section <section>]
 vault-cli memory forget <memoryId> --vault <path> [--full]
 vault-cli automation scaffold --vault <path>
 vault-cli automation save <title> --vault <path> --instructions <text> --schedule-kind <kind> [--channel <channel>] [...]
-vault-cli automation show <lookup> --vault <path>
+vault-cli automation show <lookup> --vault <path> [--raw]
 vault-cli automation list --vault <path> [--status <status> ...] [--text <query>] [--limit <n>] [--include-instructions] [--cursor <automation-id>]
 vault-cli automation import-json --vault <path> --input @payload.json|-
 vault-cli device provider list --vault <path> [--baseUrl <url>]
@@ -445,8 +445,8 @@ For plain `--format json`, successful commands write the command payload directl
 Field rules:
 
 - Success output is the command-specific payload described below, with no extra wrapper fields.
-- Vault-scoped payloads never echo the caller's vault root or an internal `ledgerFile` path, omit a null `manifestFile` and a top-level `path` that repeats `entity.path`, and echo only the `filters` that were set or resolved, such as `limit`. The assistant re-reads every byte of a tool result on later model calls.
-- Memory writes (`memory upsert|update|forget|set-name`) return the outcome plus the affected record's `id`, `section`, and `text`; `--full` adds the whole memory document and the record's storage metadata. `--compact` is still accepted and changes nothing.
+- Vault-scoped payloads never echo the caller's vault root or an internal `ledgerFile` path, omit a null `manifestFile`, a null `nextCursor`, a top-level `path` that repeats `entity.path`, and redundant `data.dayKey` / `data.recordedAt` fields that duplicate `occurredAt`, and echo only the `filters` that were set or resolved, such as `limit`. The assistant re-reads every byte of a tool result on later model calls.
+- Memory reads (`memory show`) omit raw `document.markdown`, `sourcePath`, and `sourceLine` by default (`--full` includes them). Memory writes (`memory upsert|update|forget|set-name`) return the outcome plus the affected record's `id`, `section`, and `text`; `--full` adds the whole memory document and the record's storage metadata. `--compact` is still accepted and changes nothing.
 - With `--full-output --format json`, the same payload appears under `data` in incur's success envelope.
 - Exit code `0` indicates success.
 - The payload examples below are representative rather than exhaustive. Newer noun and mutation commands follow the same direct-payload rule and are covered by the runtime schemas in `packages/cli/src/**/*.ts`.
@@ -844,7 +844,6 @@ The `plan.operations` values are internal core plan operation names, not public 
     "occurredAt": "2026-03-12T12:15:00-05:00",
     "data": {
       "id": "evt_123",
-      "dayKey": "2026-03-12",
       "timeZone": "America/New_York",
       "source": "manual",
       "note": "Rice, salmon, and greens",
@@ -877,14 +876,12 @@ The `plan.operations` values are internal core plan operation names, not public 
       "occurredAt": "2026-03-12T12:15:00-05:00",
       "data": {
         "id": "evt_123",
-        "dayKey": "2026-03-12",
         "source": "manual",
         "note": "Rice, salmon, and greens"
       }
     }
   ],
-  "count": 1,
-  "nextCursor": null
+  "count": 1
 }
 ```
 

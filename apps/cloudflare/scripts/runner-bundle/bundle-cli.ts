@@ -8,7 +8,6 @@ import { isDeepStrictEqual } from "node:util";
 import { build, type Metafile, type Plugin } from "esbuild";
 import {
   memoryDocumentSnapshotSchema,
-  type MemoryDocumentSnapshot,
 } from "@murphai/contracts";
 import {
   MURPH_HEALTH_COMMONS_PACKAGE_ROOT_ENV,
@@ -600,6 +599,24 @@ function throwVaultCliParityMismatch(input: {
   );
 }
 
+const vaultCliMemoryShowRecordSchema =
+  memoryDocumentSnapshotSchema.shape.records.element.extend({
+    sourceLine:
+      memoryDocumentSnapshotSchema.shape.records.element.shape.sourceLine.optional(),
+    sourcePath:
+      memoryDocumentSnapshotSchema.shape.records.element.shape.sourcePath.optional(),
+  });
+
+const vaultCliMemoryShowDocumentSchema = memoryDocumentSnapshotSchema.extend({
+  markdown: memoryDocumentSnapshotSchema.shape.markdown.optional(),
+  sourcePath: memoryDocumentSnapshotSchema.shape.sourcePath.optional(),
+  records: vaultCliMemoryShowRecordSchema.array(),
+});
+
+type VaultCliMemoryShowDocument = ReturnType<
+  typeof vaultCliMemoryShowDocumentSchema.parse
+>;
+
 function assertVaultCliMemoryShowResult(input: {
   expectedExists: boolean;
   expectedRecords: "empty" | "populated";
@@ -618,7 +635,7 @@ function assertVaultCliMemoryShowResult(input: {
   }
   const root = parsed as Record<string, unknown>;
   const documentValue = root.document;
-  const documentRead = memoryDocumentSnapshotSchema.safeParse(documentValue);
+  const documentRead = vaultCliMemoryShowDocumentSchema.safeParse(documentValue);
   if (!documentRead.success) {
     throwVaultCliMemoryShowFailure(input.label, input.result);
   }
@@ -679,7 +696,9 @@ function normalizeVaultCliMissingMemoryResult(
     document: {
       ...input.document,
       frontmatter,
-      markdown: input.document.markdown.replaceAll(readTime, "<read-time>"),
+      ...(input.document.markdown !== undefined
+        ? { markdown: input.document.markdown.replaceAll(readTime, "<read-time>") }
+        : {}),
     },
     memory: null,
   };
@@ -715,7 +734,7 @@ interface VaultCliParityResult {
 }
 
 interface VaultCliMemoryShowResult {
-  document: MemoryDocumentSnapshot;
+  document: VaultCliMemoryShowDocument;
   memory: null;
 }
 

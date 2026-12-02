@@ -144,6 +144,10 @@ function restatesEntity(entity: SourceRecordEntity, key: string, value: unknown)
     case 'title':
     case 'occurredAt':
       return value === entity[key]
+    case 'dayKey':
+      return entity.occurredAt !== null && value === entity.occurredAt.slice(0, 10)
+    case 'recordedAt':
+      return entity.occurredAt !== null && value === entity.occurredAt
     case 'eventIds': {
       const ownIds = readOwnIds(entity)
       return Array.isArray(value) && value.every((id) => ownIds.has(String(id)))
@@ -175,7 +179,9 @@ function withOwnLinks<TEntity extends RecordReadEntity | RecordListEntity>(
   entity: SourceRecordEntity,
 ): TEntity {
   const ownIds = readOwnIds(entity)
-  const links = entity.links.filter((link) => !ownIds.has(link.id))
+  const links = entity.links
+    .filter((link) => !ownIds.has(link.id))
+    .map((link) => (link.queryable ? { id: link.id, kind: link.kind } : { ...link }))
   return links.length > 0 ? { ...projected, links } : projected
 }
 

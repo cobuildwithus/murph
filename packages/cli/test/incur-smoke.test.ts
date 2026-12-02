@@ -2830,7 +2830,7 @@ test('supplement search-labels schema exposes hosted label lookup inputs', async
   )
   assert.match(
     String(schema.options.properties.limit?.description ?? ''),
-    /Maximum label matches to return\. Defaults to 5/u,
+    /Maximum label matches to return\. Defaults to 2/u,
   )
   assert.equal("generic" in schema.options.properties, false)
 })
@@ -2864,7 +2864,7 @@ test('supplement search-labels-batch schema exposes hosted batch lookup inputs',
   )
   assert.match(
     String(schema.options.properties.limit?.description ?? ''),
-    /Maximum label matches to return per query\. Defaults to 5/u,
+    /Maximum label matches to return per query\. Defaults to 1/u,
   )
 })
 
@@ -3099,7 +3099,7 @@ for (const kind of ['provider', 'food', 'recipe'] as const) {
       assert.equal('lookupId' in record, false)
       return id
     }
-    type ShownRecord = { entity: { id: string; path: string; data: { title: string } } }
+    type ShownRecord = { entity: { id: string; path: string; title: string } }
     try {
       requireData(await runFreshCli(['init', '--vault', vaultRoot]))
       const created = requireData(await runFreshCli<SavedRecord>([
@@ -3112,7 +3112,7 @@ for (const kind of ['provider', 'food', 'recipe'] as const) {
         kind, 'show', createdId, '--vault', vaultRoot,
       ]))
       assert.equal(shown.entity.id, createdId)
-      assert.equal(shown.entity.data.title, 'Synthetic initial record')
+      assert.equal(shown.entity.title, 'Synthetic initial record')
 
       const updated = requireData(await runFreshCli<SavedRecord>([
         ...(kind === 'food'
@@ -3131,7 +3131,7 @@ for (const kind of ['provider', 'food', 'recipe'] as const) {
         kind, 'show', createdId, '--vault', vaultRoot,
       ]))
       assert.equal(reopened.entity.path, updated.path)
-      assert.equal(reopened.entity.data.title, 'Synthetic updated record')
+      assert.equal(reopened.entity.title, 'Synthetic updated record')
       const listed = requireData(await runFreshCli<{ items: Array<{ id: string }> }>([
         kind, 'list', '--vault', vaultRoot,
       ]))

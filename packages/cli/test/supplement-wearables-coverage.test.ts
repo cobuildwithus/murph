@@ -356,7 +356,7 @@ test('supplement search-labels calls the hosted data API with the hosted provide
     assert.equal(requireData(result.envelope).source, 'murph-data-api')
     assert.equal(requireData(result.envelope).items[0]?.id, '82118')
     const requestUrl = new URL(String(fetchMock.mock.calls[0]?.[0]))
-    assert.equal(requestUrl.href, 'http://murph-data-api.worker/api/supplements?q=creatine&limit=1')
+    assert.equal(requestUrl.href, 'http://murph-data-api.worker/api/supplements?q=creatine&limit=1&compact=true')
     const init = fetchMock.mock.calls[0]?.[1]
     assert.equal(
       init?.headers instanceof Headers
@@ -433,6 +433,7 @@ test('supplement search-labels-batch calls the hosted data API with the hosted p
       queries: ['creatine', 'magnesium'],
       limit: 1,
       includeOffMarket: false,
+      compact: true,
     })
     assert.equal(
       init?.headers instanceof Headers

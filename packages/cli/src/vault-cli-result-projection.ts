@@ -33,6 +33,9 @@ function projectVaultCliResult(value: unknown): unknown {
   if (result.manifestFile === null) {
     delete result.manifestFile
   }
+  if (result.nextCursor === null) {
+    delete result.nextCursor
+  }
   if (typeof result.lookupId === 'string' && repeatsAnotherId(result, result.lookupId)) {
     delete result.lookupId
   }
@@ -83,7 +86,7 @@ function projectObjectSchema(schema: z.ZodObject): z.ZodObject {
       omitted[key] = true
     }
   }
-  const relaxedKeys = ['lookupId', 'manifestFile', ...('entity' in shape ? ['path'] : [])]
+  const relaxedKeys = ['lookupId', 'manifestFile', 'nextCursor', ...('entity' in shape ? ['path'] : [])]
   const relaxed: Record<string, z.ZodType> = Object.fromEntries(
     relaxedKeys.filter((key) => key in shape).map((key) => [key, shape[key].optional()]),
   )

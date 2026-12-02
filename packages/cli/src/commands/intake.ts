@@ -4,10 +4,10 @@ import { requestIdFromOptions, withBaseOptions } from '@murphai/operator-config/
 import {
   occurredAtOptionSchema,
   isoTimestampSchema,
-  listResultSchema,
   localDateSchema,
   pathSchema,
-  showResultSchema,
+  recordListResultSchema,
+  recordShowResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import type { VaultServices } from '@murphai/vault-usecases'
 import { toAssessmentImportVaultCliError } from '@murphai/vault-usecases/helpers'
@@ -15,6 +15,10 @@ import { loadImportersRuntimeModule } from '@murphai/vault-usecases/runtime'
 import { showAssessmentManifest } from './export-intake-read-helpers.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { assertOrderedDateRange } from './command-factory-primitives.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const payloadSchema = z.record(z.string(), z.unknown())
 const intakeSourceSchema = z.enum(['import', 'manual', 'derived'])
@@ -126,13 +130,13 @@ export function registerIntakeCommands(cli: Cli.Cli, services: VaultServices) {
           .describe('Assessment response id to show.'),
       }),
       options: withBaseOptions(),
-      output: showResultSchema,
+      output: recordShowResultSchema,
       async run({ args, options }) {
-        return services.query.show({
+        return projectRecordShowResult(await services.query.show({
           id: args.id,
           vault: options.vault,
           requestId: requestIdFromOptions(options),
-        })
+        }))
       },
     },
   )
@@ -147,17 +151,17 @@ export function registerIntakeCommands(cli: Cli.Cli, services: VaultServices) {
         to: localDateSchema.optional(),
         limit: z.number().int().positive().max(200).default(10),
       }),
-      output: listResultSchema,
+      output: recordListResultSchema,
       async run({ options }) {
         assertOrderedDateRange(options.from, options.to)
-        return services.query.list({
+        return projectRecordListResult(await services.query.list({
           kind: 'assessment',
           from: options.from,
           to: options.to,
           limit: options.limit,
           vault: options.vault,
           requestId: requestIdFromOptions(options),
-        })
+        }))
       },
     },
   )

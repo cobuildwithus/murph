@@ -16,11 +16,11 @@ import {
 import { addSampleRecords } from '@murphai/vault-usecases/records'
 import {
   isoTimestampSchema,
-  listItemSchema,
   localDateSchema,
   pathSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
   samplesCsvProfileResultSchema,
-  showResultSchema,
   samplesImportCsvResultSchema,
   samplesSummarizeResultSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
@@ -42,6 +42,10 @@ import {
   assertOrderedDateRange,
   assertOrderedTimestampRange,
 } from './command-factory-primitives.js'
+import {
+  projectRecordListEntity,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 import { normalizeRepeatableFlagOption } from '@murphai/vault-usecases/option-utils'
 
 const sampleIdSchema = z
@@ -121,7 +125,7 @@ function buildCsvImportOptions(options: {
   }
 }
 
-const sampleListItemSchema = listItemSchema.extend({
+const sampleListItemSchema = recordListEntitySchema.extend({
   quality: z.string().min(1).nullable(),
   stream: z.string().min(1).nullable(),
 })
@@ -892,12 +896,12 @@ export function registerSamplesCommands(
       id: sampleIdSchema.describe('Sample id such as smp_<ULID>.'),
     }),
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return {
+      return projectRecordShowResult({
         vault: options.vault,
         entity: await showSampleWithArtifacts(options.vault, args.id),
-      }
+      })
     },
   })
 
@@ -931,7 +935,11 @@ export function registerSamplesCommands(
           quality: options.quality ?? null,
           limit: options.limit,
         },
-        items,
+        items: items.map((item) => ({
+          ...projectRecordListEntity(item),
+          quality: item.quality,
+          stream: item.stream,
+        })),
         count: items.length,
         nextCursor: null,
       }

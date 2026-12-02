@@ -404,7 +404,7 @@ test.sequential('experiment start maps canonical plan conflicts without echoing 
     }
 
     const shown = requireData(await runSliceCli<{
-      entity: { data: { title?: string } }
+      entity: { title?: string; data: { title?: string } }
     }>([
       'experiment',
       'show',
@@ -412,7 +412,7 @@ test.sequential('experiment start maps canonical plan conflicts without echoing 
       '--vault',
       vaultRoot,
     ]))
-    assert.equal(shown.entity.data.title, 'Original plan title')
+    assert.equal(shown.entity.title, 'Original plan title')
   } finally {
     await rm(vaultRoot, { recursive: true, force: true })
   }
@@ -1090,7 +1090,7 @@ test.sequential(
       assert.match(invalidMixedEdit.error.message ?? '', /--schedule-kind is required/u)
       assert.equal(shownAfterInvalidMixedEdit.ok, true)
       assert.equal(
-        requireData(shownAfterInvalidMixedEdit).entity.data.title,
+        requireData(shownAfterInvalidMixedEdit).entity.title,
         'Sauna Daily',
       )
       assert.equal(conflictingBaselineWindow.ok, false)
@@ -1451,7 +1451,7 @@ test.sequential('experiment start writes an explicit private plan and supports d
     assert.equal(requireData(started).experiment?.updated, true)
 
     const experimentData = requireData(shown).entity.data
-    assert.equal(experimentData.title, 'Sauna Two Week')
+    assert.equal(requireData(shown).entity.title, 'Sauna Two Week')
     assert.equal(experimentData.commonsProtocolRef, undefined)
     assert.equal(experimentData.effectiveProtocolSnapshot, undefined)
     const runPlan = requireRecord(experimentData.runPlan, 'runPlan')
@@ -1595,7 +1595,7 @@ test.sequential('experiment start composes explicit analysis options without con
     assert.equal(outcomeAnalysis.desiredDirection, 'stabilize')
     assert.equal('expectedDirections' in outcomeAnalysis, false)
     assert.equal('onboarding' in outcomeData, false)
-    assert.deepEqual(outcomeData.assistantSupport, {})
+    assert.equal('assistantSupport' in outcomeData, false)
   } finally {
     await rm(vaultRoot, { recursive: true, force: true })
   }

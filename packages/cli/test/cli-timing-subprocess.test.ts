@@ -209,7 +209,7 @@ for (const sample of cases) test(`real subprocess: ${sample.name}`, async () => 
       assert.equal(output.schema.type, 'object')
     } else if (sample.command === 'automation list') {
       assert.deepEqual(output, { filters: { limit: 1 },
-        count: 0, totalCount: 0, nextCursor: null, items: [] })
+        count: 0, totalCount: 0, items: [] })
     } else if (sample.requests) {
       assert.deepEqual(output, { source: 'murph-data-api', query: 'synthetic oats', limit: 1,
         includeOffMarket: false, items: [syntheticOats] })

@@ -1799,7 +1799,7 @@ test("blood-test list echoes shared filters and generic list kind routing", asyn
     const nounList = await runCli<{
       count: number;
       filters: Record<string, unknown>;
-      nextCursor: string | null;
+      nextCursor?: string | null;
       items: Array<{
         id: string;
         kind: string;
@@ -1879,7 +1879,7 @@ test("blood-test list echoes shared filters and generic list kind routing", asyn
     assert.equal("kind" in requireData(nounList).filters, false);
     assert.equal(requireData(nounList).filters.limit, 5);
     assert.equal(requireData(nounList).count, 1);
-    assert.equal(requireData(nounList).nextCursor, null);
+    assert.equal(requireData(nounList).nextCursor, undefined);
     assert.equal(requireData(nounList).items[0]?.kind, "blood_test");
     assert.equal(requireData(nounList).items[0]?.data.resultStatus, "mixed");
     assert.equal(requireData(nounList).items[0]?.data.labName, "Function Health");
@@ -1953,7 +1953,7 @@ test("goal list and show preserve canonical links and strip reserved fields", as
 
     const goalList = await runCli<{
       count: number;
-      nextCursor: string | null;
+      nextCursor?: string | null;
       items: Array<{
         kind: string;
         title: string | null;
@@ -1985,7 +1985,7 @@ test("goal list and show preserve canonical links and strip reserved fields", as
 
     assert.equal(goalList.ok, true);
     assert.equal(requireData(goalList).count, 1);
-    assert.equal(requireData(goalList).nextCursor, null);
+    assert.equal(requireData(goalList).nextCursor, undefined);
     assert.equal(requireData(goalList).items[0]?.kind, "goal");
     assert.equal(requireData(goalList).items[0]?.title, "Recover better");
     assert.equal(requireData(goalList).items[0]?.path, undefined);

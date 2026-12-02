@@ -204,11 +204,11 @@ export function registerSupplementCommands(
         },
         description: 'Search supplement labels by product or ingredient text.',
         options: {
-          limit: 5,
+          limit: 2,
         },
       },
     ],
-    hint: 'Hosted assistant runtime authorizes this lookup through the Worker data API intercept.',
+    hint: 'Hosted assistant runtime authorizes this lookup through the Worker data API intercept. Defaults to 2 compact label matches; pass --full-label when an omitted claim, disclaimer, or full contaminant observation is needed.',
     options: z.object({
       limit: z
         .number()
@@ -216,7 +216,11 @@ export function registerSupplementCommands(
         .positive()
         .max(MAX_HOSTED_DATA_API_LABEL_LIMIT)
         .optional()
-        .describe('Maximum label matches to return. Defaults to 5.'),
+        .describe('Maximum label matches to return. Defaults to 2.'),
+      fullLabel: z
+        .boolean()
+        .optional()
+        .describe('Return the complete source label and raw contaminant observations instead of the compact projection.'),
       includeOffMarket: z
         .boolean()
         .optional()
@@ -225,6 +229,7 @@ export function registerSupplementCommands(
     output: supplementLabelSearchResultSchema,
     async run(context) {
       return await searchSupplementLabels({
+        fullLabel: context.options.fullLabel,
         includeOffMarket: context.options.includeOffMarket,
         limit: context.options.limit,
         q: context.args.query,
@@ -242,11 +247,11 @@ export function registerSupplementCommands(
           query: [
             "'creatine' --query 'magnesium glycinate' --query 'blueprint bryan johnson'",
           ],
-          limit: 5,
+          limit: 1,
         },
       },
     ],
-    hint: 'Repeat --query for each supplement. Hosted assistant runtime authorizes this lookup through the Worker data API intercept.',
+    hint: 'Repeat --query for each supplement. Hosted assistant runtime authorizes this lookup through the Worker data API intercept. Defaults to 1 compact label match per query; pass --full-label for raw source labels.',
     options: z.object({
       query: z
         .array(z.string().min(1).max(MAX_HOSTED_DATA_API_LABEL_BATCH_QUERY_LENGTH))
@@ -259,7 +264,11 @@ export function registerSupplementCommands(
         .positive()
         .max(MAX_HOSTED_DATA_API_LABEL_LIMIT)
         .optional()
-        .describe('Maximum label matches to return per query. Defaults to 5.'),
+        .describe('Maximum label matches to return per query. Defaults to 1.'),
+      fullLabel: z
+        .boolean()
+        .optional()
+        .describe('Return complete source labels and raw contaminant observations instead of compact projections.'),
       includeOffMarket: z
         .boolean()
         .optional()
@@ -268,6 +277,7 @@ export function registerSupplementCommands(
     output: supplementLabelBatchSearchResultSchema,
     async run(context) {
       return await searchSupplementLabelsBatch({
+        fullLabel: context.options.fullLabel,
         includeOffMarket: context.options.includeOffMarket,
         limit: context.options.limit,
         queries: context.options.query,

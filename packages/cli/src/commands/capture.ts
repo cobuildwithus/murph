@@ -3,10 +3,10 @@ import { eventSourceSchema } from '@murphai/contracts'
 import { withBaseOptions } from '@murphai/operator-config/command-helpers'
 import {
   captureAddResultSchema,
-  listResultSchema,
   occurredAtOptionSchema,
   pathSchema,
-  showResultSchema,
+  recordListResultSchema,
+  recordShowResultSchema,
   timeZoneSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
 import {
@@ -32,6 +32,10 @@ import {
 } from './command-factory-primitives.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { registerPayloadSchemaCommand } from './payload-schema-command.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 export const captureCommandDescriptions = {
   root: 'Dated media-capture commands for photos, videos, and other lightweight evidence with simple tags and context.',
@@ -233,9 +237,9 @@ export function registerCaptureCommands(
       id: captureLookupSchema,
     }),
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return showCaptureRecord(options.vault, args.id)
+      return projectRecordShowResult(await showCaptureRecord(options.vault, args.id))
     },
   })
 
@@ -278,7 +282,7 @@ export function registerCaptureCommands(
           .optional()
           .describe('Optional collection filter.'),
       },
-      output: listResultSchema,
+      output: recordListResultSchema,
       buildInput(input, options) {
         return {
           ...input,
@@ -296,8 +300,8 @@ export function registerCaptureCommands(
             : undefined,
         }
       },
-      run(input) {
-        return listCaptureRecords({
+      async run(input) {
+        return projectRecordListResult(await listCaptureRecords({
           vault: input.vault,
           from: input.from,
           to: input.to,
@@ -306,7 +310,7 @@ export function registerCaptureCommands(
           collection: input.collection,
           tags: normalizeRepeatableFlagOption(input.tag, 'tag'),
           limit: input.limit,
-        })
+        }))
       },
     }),
   )

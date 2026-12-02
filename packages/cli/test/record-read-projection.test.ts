@@ -58,7 +58,6 @@ test('a show keeps each fact once, its revision, and provenance a skill matches 
     data: {
       id: 'evt_01',
       recordedAt: '2026-04-08T12:05:00.000Z',
-      dayKey: '2026-04-08',
       timeZone: 'America/New_York',
       source: 'manual',
       note: 'Rice and beans',
@@ -67,6 +66,20 @@ test('a show keeps each fact once, its revision, and provenance a skill matches 
       externalRef: { system: 'capture', resourceType: 'photo', resourceId: 'cap-1' },
     },
   })
+
+  // Keeps dayKey when timezone shifts it away from occurredAt UTC date, and drops recordedAt when equal to occurredAt.
+  const shifted = projectRecordReadEntity(ledgerEntity({
+    data: {
+      id: 'evt_01',
+      occurredAt: '2026-04-08T02:00:00.000Z',
+      recordedAt: '2026-04-08T02:00:00.000Z',
+      dayKey: '2026-04-07',
+      note: 'Late dinner',
+    },
+    occurredAt: '2026-04-08T02:00:00.000Z',
+  }), { path: false })
+  assert.equal(shifted.data.dayKey, '2026-04-07')
+  assert.equal(shifted.data.recordedAt, undefined)
 })
 
 test('a list item also drops raw refs and the time zone', () => {
@@ -106,7 +119,10 @@ test('generated registry bodies go; written bodies, own files, and other links s
     path: 'bank/goals/sleep-more.md',
     markdown: '# Sleep more\n\n- Status: active',
     data: { goalId: 'goal_01', title: 'Sleep more', status: 'active', windowTargetAt: null, relatedGoalIds: [] },
-    links: [{ id: 'goal_02', kind: 'goal', queryable: true }],
+    links: [
+      { id: 'goal_02', kind: 'goal', queryable: true },
+      { id: 'ext_01', kind: 'external', queryable: false },
+    ],
   }, { path: true })
   assert.deepEqual(goal, {
     id: 'goal_01',
@@ -114,7 +130,10 @@ test('generated registry bodies go; written bodies, own files, and other links s
     title: 'Sleep more',
     path: 'bank/goals/sleep-more.md',
     data: { status: 'active' },
-    links: [{ id: 'goal_02', kind: 'goal', queryable: true }],
+    links: [
+      { id: 'goal_02', kind: 'goal' },
+      { id: 'ext_01', kind: 'external', queryable: false },
+    ],
   })
 
   const journal = {
@@ -153,7 +172,7 @@ test('record reads stay compact and their revision still drives edits and delete
     assert.equal(shown.entity.data.schemaVersion, undefined)
     assert.equal(shown.entity.data.id, undefined)
     assert.equal(shown.entity.data.note, 'Headache after a late shift.')
-    assert.equal(shown.entity.data.dayKey, '2026-04-08')
+    assert.equal(shown.entity.data.dayKey, undefined)
 
     const edited = await run<{ entity: Record<string, any> }>([
       'event', 'edit', note.eventId, '--note', 'Headache after a 12h shift.',

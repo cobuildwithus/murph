@@ -26941,10 +26941,25 @@ describeRealCodex('real Codex public goal setup e2e', () => {
         }
         const freshTerminalSupportInventory = [
           ...freshSupportInventoryActions,
-        ].reverse().find((action) =>
-          action.kind === 'command'
-          && /"nextCursor"\s*:\s*null/u.test(action.output)
-        )
+        ].reverse().find((action) => {
+          if (action.kind !== 'command') {
+            return false
+          }
+          try {
+            const parsed = JSON.parse(action.output) as {
+              items?: unknown
+              nextCursor?: unknown
+            }
+            return (
+              parsed !== null
+              && typeof parsed === 'object'
+              && Array.isArray(parsed.items)
+              && parsed.nextCursor == null
+            )
+          } catch {
+            return false
+          }
+        })
         if (freshTerminalSupportInventory?.kind !== 'command') {
           throw new Error(
             'Expected fresh-session support inventory through its terminal page.',
@@ -45975,7 +45990,7 @@ function readBatchCapabilityRoutingActions(input: {
     eventIndex: input.eventIndex,
     kind: 'command' as const,
     ok: command.ok,
-    output: command.stdout !== ''
+    output: typeof command.stdout === 'string' && command.stdout !== ''
       ? command.stdout
       : command.data !== undefined
         ? JSON.stringify(command.data)

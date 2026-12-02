@@ -25,8 +25,8 @@ declare module 'incur' {
       'automation save': { args: { title: string }; options: { requestId?: string; id?: string; activeUntil?: string | string; clearActiveUntil?: boolean; slug?: string; status?: "active" | "paused" | "archived"; summary?: string; tag?: string[]; tags?: string[]; supportSeriesId?: string; supportKind?: "reminder" | "check_in" | "review" | "weekly_digest"; plannedOccurrenceOffsetMs?: number; contextReference?: string[]; continuityPolicy?: "fresh" | "preserve"; triggerKind?: "at" | "every" | "cron" | "dailyLocal" | "deviceActivity"; triggerAt?: string; triggerEveryMs?: number; triggerCron?: string; triggerLocalTime?: string; triggerTimeZone?: string; deviceSource?: "whoop" | "whoop_v2" | "garmin" | "oura" | "fitbit"; activityKind?: string; scheduleKind?: "at" | "every" | "cron" | "dailyLocal"; scheduleAt?: string; scheduleEveryMs?: number; scheduleCron?: string; scheduleLocalTime?: string; scheduleTimeZone?: string; channel?: string; deliveryTarget?: string; identityId?: string; participantId?: string; threadId?: string; assistantTargetOverrideModel?: string; assistantTargetOverrideModelProvider?: string; assistantTargetOverrideReasoningEffort?: "low" | "medium" | "high" | "xhigh"; instructions: string } }
       'automation scaffold': { args: {}; options: { requestId?: string } }
       'automation set-status': { args: { lookup: string }; options: { requestId?: string; status: "active" | "paused" | "archived" } }
-      'automation show': { args: { lookup: string }; options: { requestId?: string } }
-      'batch': { args: {}; options: { requestId?: string; command: string[]; compact: boolean; stopOnError: boolean } }
+      'automation show': { args: { lookup: string }; options: { requestId?: string; raw?: boolean } }
+      'batch': { args: {}; options: { requestId?: string; command: string[]; compact: boolean; includeStdout: boolean; stopOnError: boolean } }
       'blood-test import-json': { args: {}; options: { requestId?: string; input: string } }
       'blood-test list': { args: {}; options: { requestId?: string; status?: string; from?: string; to?: string; text?: string; limit: number } }
       'blood-test payload-schema': { args: {}; options: {} }
@@ -184,7 +184,7 @@ declare module 'incur' {
       'meal import-json': { args: {}; options: { requestId?: string; input: string; name?: string; withDailyTotals?: boolean; photo?: string; audio?: string; note?: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; ingredient?: string[]; nutritionCalories?: number; nutritionProteinGrams?: number; nutritionCarbsGrams?: number; nutritionFatGrams?: number; nutritionFiberGrams?: number; nutritionSource?: "user" | "label" | "database" | "inherited" | "estimated"; nutritionConfidence?: "low" | "medium" | "high"; nutritionSourceDetail?: string } }
       'meal list': { args: {}; options: { requestId?: string; from?: string; to?: string; limit: number } }
       'meal manifest': { args: { id: string }; options: { requestId?: string } }
-      'meal nutrients': { args: {}; options: { requestId?: string; from?: string; to?: string } }
+      'meal nutrients': { args: {}; options: { requestId?: string; from?: string; to?: string; includeEmpty: boolean } }
       'meal remove-photo': { args: { id: string }; options: { requestId?: string } }
       'meal show': { args: { id: string }; options: { requestId?: string } }
       'meal totals': { args: {}; options: { requestId?: string; resolveGoals?: boolean; from?: string; to?: string } }
@@ -198,7 +198,7 @@ declare module 'incur' {
       'memory forget': { args: { memoryId: string }; options: { compact?: boolean; full?: boolean } }
       'memory set-demographics': { args: {}; options: { compact?: boolean; birthYear?: number; age?: number; asOf?: string; biologicalSex?: "female" | "male"; clearBirth?: boolean; clearSex?: boolean } }
       'memory set-name': { args: { displayName: string }; options: { compact?: boolean; full?: boolean } }
-      'memory show': { args: { memoryId?: string }; options: { recordOnly?: boolean; compact?: boolean } }
+      'memory show': { args: { memoryId?: string }; options: { recordOnly?: boolean; compact?: boolean; full?: boolean } }
       'memory update': { args: { memoryId: string; text: string }; options: { compact?: boolean; full?: boolean; section?: "Identity" | "Preferences" | "Instructions" | "Context" } }
       'memory upsert': { args: { text: string }; options: { compact?: boolean; full?: boolean; section: "Identity" | "Preferences" | "Instructions" | "Context" } }
       'profile set': { args: {}; options: { requestId?: string; bloodType: string; occurredAt?: string | string | string; source?: "manual" | "import" | "device" | "derived"; note?: string; rawRef?: string[] } }
@@ -248,7 +248,7 @@ declare module 'incur' {
       'scheduled-log resume': { args: { lookup: string }; options: { requestId?: string } }
       'scheduled-log save': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; status?: "active" | "paused" | "archived"; scheduleKind: "at" | "every" | "cron" | "dailyLocal"; scheduleAt?: string; scheduleEveryMs?: number; scheduleCron?: string; scheduleLocalTime?: string; actionKind: "meal.add" | "activity_session.add" | "intervention_session.add" | "measurement.add"; actionTitle?: string; actionNote?: string; actionTag?: string[]; foodId?: string; ingredient?: string[]; nutritionCalories?: number; nutritionProteinGrams?: number; nutritionCarbsGrams?: number; nutritionFatGrams?: number; nutritionFiberGrams?: number; nutritionSource?: "user" | "label" | "database" | "inherited" | "estimated"; nutritionConfidence?: "low" | "medium" | "high"; nutritionSourceDetail?: string; activityType?: string; interventionType?: string; durationMinutes?: number; distanceKm?: number; protocolId?: string; workoutSourceApp?: string; workoutSourceWorkoutId?: string; workoutStartedAt?: string | string; workoutEndedAt?: string | string; workoutRoutineId?: string; workoutRoutineName?: string; workoutSessionNote?: string; workoutMedia?: string[]; workoutExercise?: string[]; workoutSet?: string[]; measurementMetric?: string[]; measurementValue?: number[]; measurementUnit?: string[]; measurementQualifier?: string[]; measurementNote?: string[]; summary?: string; tag?: string[]; body?: string } }
       'scheduled-log scaffold': { args: {}; options: { requestId?: string } }
-      'scheduled-log show': { args: { lookup: string }; options: { requestId?: string } }
+      'scheduled-log show': { args: { lookup: string }; options: { requestId?: string; raw?: boolean } }
       'search query': { args: { query?: string }; options: { requestId?: string; text?: string; recordType?: string[]; kind?: string[]; stream?: string[]; experiment?: string; from?: string; to?: string; tag?: string[]; limit: number } }
       'show': { args: { id: string }; options: { requestId?: string } }
       'social-history import-json': { args: {}; options: { requestId?: string; input: string } }
@@ -258,8 +258,8 @@ declare module 'incur' {
       'supplement compound show': { args: { compound: string }; options: { requestId?: string; status?: "active" | "paused" | "completed" | "stopped" } }
       'supplement list': { args: {}; options: { requestId?: string; limit: number; status?: "active" | "paused" | "completed" | "stopped"; includeDetails: boolean } }
       'supplement save': { args: { title: string }; options: { requestId?: string; id?: string; slug?: string; status?: "active" | "paused" | "completed" | "stopped"; startedOn?: string; stoppedOn?: string; schedule?: string; group?: string; substance?: string; dose?: number; doseUnit?: string; brand?: string; manufacturer?: string; servingSize?: string; ingredient?: string[]; relatedGoalId?: string[]; relatedConditionId?: string[]; relatedRegimenId?: string[] } }
-      'supplement search-labels': { args: { query: string }; options: { limit?: number; includeOffMarket?: boolean } }
-      'supplement search-labels-batch': { args: {}; options: { query: string[]; limit?: number; includeOffMarket?: boolean } }
+      'supplement search-labels': { args: { query: string }; options: { limit?: number; fullLabel?: boolean; includeOffMarket?: boolean } }
+      'supplement search-labels-batch': { args: {}; options: { query: string[]; limit?: number; fullLabel?: boolean; includeOffMarket?: boolean } }
       'supplement show': { args: { id: string }; options: { requestId?: string } }
       'supplement stop': { args: { id: string }; options: { requestId?: string; stoppedOn?: string } }
       'timeline': { args: {}; options: { requestId?: string; from?: string; to?: string; experiment?: string; kind?: string[]; stream?: string[]; entryType?: string[]; limit: number } }

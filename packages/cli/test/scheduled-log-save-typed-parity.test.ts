@@ -932,6 +932,18 @@ test("scheduled-log save validates the canonical slug boundary before any regist
   assert.equal(shown.exitCode, null);
   assert.equal(shown.envelope.ok, true);
   assert.equal(requireData(shown.envelope).scheduledLog.slug, titleAtSlugLimit);
+  assert.equal("markdown" in requireData(shown.envelope).scheduledLog, false);
+
+  const shownRaw = await scheduledLog<ScheduledLogShowResult & {
+    scheduledLog: { markdown?: string };
+  }>([
+    "show",
+    savedData.lookupId,
+    "--raw",
+  ]);
+  assert.equal(shownRaw.exitCode, null);
+  assert.equal(shownRaw.envelope.ok, true);
+  assert.equal(typeof requireData(shownRaw.envelope).scheduledLog.markdown, "string");
 
   const beforeRejectedSave = await snapshotVaultFiles(vaultRoot);
   assert.equal(

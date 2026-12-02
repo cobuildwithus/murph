@@ -201,9 +201,15 @@ export const automationListResultSchema = z.union([
   automationFullListResultSchema,
 ]);
 
+export const automationShowRecordSchema = automationRecordSchema
+  .extend({
+    markdown: z.string().min(1).optional(),
+  })
+  .strict();
+
 export const automationShowResultSchema = z.object({
   vault: pathSchema,
-  automation: automationRecordSchema.nullable(),
+  automation: automationShowRecordSchema.nullable(),
 });
 
 export const automationSaveResultSchema = z.object({
@@ -1356,13 +1362,26 @@ export function registerAutomationCommands(
     args: z.object({
       lookup: z.string().min(1).describe("Automation id or slug to show."),
     }),
-    description: "Show one automation record by id or slug.",
-    options: withBaseOptions(),
+    description: "Show one automation record by id or slug. Use --raw to also include the exact stored Markdown.",
+    options: withBaseOptions({
+      raw: z
+        .boolean()
+        .optional()
+        .describe("Also include the exact stored Markdown, including YAML frontmatter, in automation.markdown."),
+    }),
     output: automationShowResultSchema,
     async run(context) {
+      const record = await showAutomationForCommand(context.options.vault, context.args.lookup);
+      if (record === null || context.options.raw === true) {
+        return {
+          vault: context.options.vault,
+          automation: record,
+        };
+      }
+      const { markdown: _markdown, ...projected } = record;
       return {
         vault: context.options.vault,
-        automation: await showAutomationForCommand(context.options.vault, context.args.lookup),
+        automation: projected,
       };
     },
   });

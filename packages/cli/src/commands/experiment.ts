@@ -35,9 +35,10 @@ import { assistantOutboxIntentIdSchema } from '@murphai/operator-config/assistan
 import {
   experimentCreateResultSchema,
   isoTimestampSchema,
-  listEntitySchema,
   localDateSchema,
   pathSchema,
+  recordListEntitySchema,
+  recordShowResultSchema,
   showResultSchema,
   slugSchema,
 } from '@murphai/operator-config/vault-cli-contracts'
@@ -59,6 +60,10 @@ import {
 } from './experiment-progress-output.js'
 import { normalizeOccurredAtOption } from './occurred-at-option.js'
 import { publicValidationIssue } from './public-validation-issue.js'
+import {
+  projectRecordListResult,
+  projectRecordShowResult,
+} from './record-read-projection.js'
 
 const experimentStatusSchema = z.enum(EXPERIMENT_STATUSES)
 const eventSourceOptionSchema = z.enum(EVENT_SOURCES)
@@ -947,7 +952,7 @@ const experimentListResultSchema = z.object({
     status: experimentStatusSchema.nullable(),
     limit: z.number().int().positive().max(200),
   }),
-  items: z.array(listEntitySchema),
+  items: z.array(recordListEntitySchema),
   count: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
 })
@@ -1358,13 +1363,13 @@ export function registerExperimentCommands(
     description: 'Show one experiment by canonical id or slug.',
     args: experimentLookupArgSchema,
     options: withBaseOptions(),
-    output: showResultSchema,
+    output: recordShowResultSchema,
     async run({ args, options }) {
-      return services.query.showExperiment({
+      return projectRecordShowResult(await services.query.showExperiment({
         lookup: args.id,
         vault: options.vault,
         requestId: requestIdFromOptions(options),
-      })
+      }))
     },
   })
 
@@ -1377,12 +1382,12 @@ export function registerExperimentCommands(
     }),
     output: experimentListResultSchema,
     async run({ options }) {
-      return services.query.listExperiments({
+      return projectRecordListResult(await services.query.listExperiments({
         vault: options.vault,
         requestId: requestIdFromOptions(options),
         status: options.status,
         limit: options.limit,
-      })
+      }))
     },
   })
 

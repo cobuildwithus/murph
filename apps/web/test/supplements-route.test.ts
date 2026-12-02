@@ -6,11 +6,15 @@ const mocks = vi.hoisted(() => ({
   searchSupplements: vi.fn(),
 }));
 
-vi.mock("@/src/lib/supplements", () => ({
-  getSupplementById: mocks.getSupplementById,
-  getSupplementByUpc: mocks.getSupplementByUpc,
-  searchSupplements: mocks.searchSupplements,
-}));
+vi.mock("@/src/lib/supplements", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/src/lib/supplements")>();
+  return {
+    ...actual,
+    getSupplementById: mocks.getSupplementById,
+    getSupplementByUpc: mocks.getSupplementByUpc,
+    searchSupplements: mocks.searchSupplements,
+  };
+});
 
 type SupplementsRouteModule = typeof import("../app/api/supplements/route");
 
@@ -608,6 +612,152 @@ describe("supplements API route", () => {
       operation: "batch_search",
       queryCount: 1,
       uniqueQueryCount: 1,
+    });
+  });
+
+  it("projects compact supplement labels and contaminant summaries when compact=true", async () => {
+    mocks.searchSupplements.mockResolvedValue([
+      {
+        id: "dsld:82118",
+        dataOrigin: "dsld",
+        dataOriginId: "82118",
+        name: "Magnesium Glycinate",
+        brand: "Example Labs",
+        upc: "123456789012",
+        offMarket: false,
+        label: {
+          servingSizes: [{ minQuantity: 2, maxQuantity: 2, unit: "Capsules" }],
+          servingsPerContainer: "60",
+          ingredientRows: [
+            {
+              name: "Magnesium",
+              quantity: [{ quantity: 200, unit: "mg", dailyValueTargetGroup: [{ percent: 48 }] }],
+              forms: [{ name: "Magnesium Bisglycinate" }],
+              order: 1,
+            },
+          ],
+          otheringredients: {
+            ingredients: [{ name: "Hypromellose" }, { name: "Rice Flour" }],
+          },
+          statements: [
+            { type: "FDA Disclaimer", notes: "These statements have not been evaluated by the FDA." },
+            { type: "Marketing Claim", notes: "Supports deep relaxation and recovery!" },
+          ],
+          contacts: [
+            { text: "Distributed by Example Labs, 123 Main St, Austin TX 78701" },
+          ],
+        },
+        contaminants: {
+          status: "known_product_tests",
+          murphConcernLevel: "low",
+          alertCount: 0,
+          alerts: [],
+          observationCount: 1,
+          observations: [
+            {
+              contaminantKey: "lead",
+              contaminantName: "Lead",
+              result: {
+                operator: "lt",
+                value: 0.05,
+                unit: "mcg",
+                basis: "per_serving",
+                detectionLimit: { value: 0.01, unit: "mcg" },
+              },
+              normalizedResult: { value: 0.05, unit: "mcg", basis: "per_serving" },
+              source: {
+                key: "lab-report-1",
+                name: "ConsumerLab",
+                url: "https://example.org/report",
+                reportTitle: "Full Report",
+                reportDate: "2026-01-15",
+              },
+              testedProduct: {
+                name: "Magnesium Glycinate",
+                brand: "Example Labs",
+                upc: "123456789012",
+                sourceProductId: "82118",
+                matchMethod: "exact_upc",
+              },
+              sample: {
+                evidenceType: "laboratory_measurement",
+                samplingContext: "retail",
+                sourceSampleId: "s-1",
+                lotCode: "LOT123",
+                bestBy: "2028-01",
+                packageSize: "120 caps",
+                collectedOn: "2026-01-01",
+                testedOn: "2026-01-10",
+                labName: "Eurofins",
+                testMethod: "ICP-MS",
+              },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const response = await supplementsRoute.GET(
+      new Request("https://web.example.test/api/supplements?q=magnesium&limit=2&compact=true", {
+        headers: {
+          authorization: "Bearer test-data-api-key",
+        },
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toEqual({
+      items: [
+        {
+          id: "dsld:82118",
+          dataOrigin: "dsld",
+          dataOriginId: "82118",
+          name: "Magnesium Glycinate",
+          brand: "Example Labs",
+          upc: "123456789012",
+          offMarket: false,
+          label: {
+            servingSize: "2 Capsules",
+            servingsPerContainer: "60",
+            activeIngredients: [
+              {
+                name: "Magnesium",
+                amount: 200,
+                unit: "mg",
+                form: "Magnesium Bisglycinate",
+              },
+            ],
+            otherIngredients: "Hypromellose, Rice Flour",
+          },
+          contaminantSummary: {
+            status: "known_product_tests",
+            murphConcernLevel: "low",
+            alertCount: 0,
+            alertsTruncated: false,
+            alerts: [],
+            observationCount: 1,
+            observationsTruncated: false,
+            observations: [
+              {
+                contaminantKey: "lead",
+                contaminantName: "Lead",
+                result: {
+                  operator: "lt",
+                  value: 0.05,
+                  upperValue: null,
+                  unit: "mcg",
+                  basis: "per_serving",
+                },
+                source: {
+                  name: "ConsumerLab",
+                  reportDate: "2026-01-15",
+                },
+              },
+            ],
+          },
+        },
+      ],
     });
   });
 });

@@ -42,7 +42,7 @@ them all:
 vault-cli automation list --support-series-id habit:<regimen-id> --compact --limit 200
 ```
 
-Follow each `nextCursor` with `--cursor` until it is null. If you cannot get the
+Follow each `nextCursor` with `--cursor` until omitted. If you cannot get the
 full list, change nothing. Then patch the reminders that already match, save
 only the missing ones, and `reconcile` the series to exactly the ids that
 should remain. For a plan with no reminders, reconcile to an empty list (not

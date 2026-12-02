@@ -612,7 +612,7 @@ function readAssistantTurnProfileBatchToolAggregates(
 
   const aggregates: AssistantTurnProfileToolAggregate[] = []
   for (const command of commands) {
-    const { argv, durationMs, ok, outputBytes, stdout } = command
+    const { argv, durationMs, ok, outputBytes, stdout = '' } = command
     // The v1 batch envelope counts UTF-16 code units, not bytes. Validate it
     // only as part of the envelope; byte metrics come from source-owned bytes.
     if (

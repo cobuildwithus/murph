@@ -64,7 +64,10 @@ test("commons knowledge search keeps a locator and a non-topic entity while drop
       kind: "safety",
       strength: "high",
       text: "A safety claim owned by the resolved topic.",
-      sources: [source({ url: "https://example.org/safety" })],
+      sources: [
+        source({ pmid: "12345", url: "https://example.org/article" }),
+        source({ url: "https://example.org/safety" }),
+      ],
     },
     topic: { key: "biomarker:synthetic", title: "Synthetic Topic" },
   });
@@ -75,30 +78,20 @@ test("commons knowledge search keeps a locator and a non-topic entity while drop
 
   assert.deepEqual(requireData(result.envelope), {
     topic: { key: "biomarker:synthetic", title: "Synthetic Topic" },
-    candidates: [],
     items: [
       {
         kind: "claim",
         text: "A claim owned by the resolved topic.",
-        caveat: null,
         strength: "moderate",
-        sources: [
-          { title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://example.org/article" },
-          { title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://pubmed.ncbi.nlm.nih.gov/67890/" },
-          { title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://doi.org/10.1000/synthetic" },
-          { title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: null },
-        ],
+        sourceIds: [1, 2, 3],
       },
       {
         kind: "source_finding",
         text: "A finding owned by another topic member.",
         caveat: "Member entity caveat.",
-        strength: null,
         entityKey: "biomarker:synthetic-member",
         entityTitle: "Synthetic Member",
-        sources: [
-          { title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://example.org/member" },
-        ],
+        sourceIds: [4],
       },
     ],
     safety: {
@@ -106,9 +99,14 @@ test("commons knowledge search keeps a locator and a non-topic entity while drop
       text: "A safety claim owned by the resolved topic.",
       caveat: "Safety caveat.",
       strength: "high",
-      sources: [
-        { title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://example.org/safety" },
-      ],
+      sourceIds: [1, 5],
     },
+    sources: [
+      { id: 1, title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://example.org/article" },
+      { id: 2, title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://pubmed.ncbi.nlm.nih.gov/67890/" },
+      { id: 3, title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://doi.org/10.1000/synthetic" },
+      { id: 4, title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://example.org/member" },
+      { id: 5, title: "Synthetic source", year: 2024, designKind: "randomized_controlled_trial", url: "https://example.org/safety" },
+    ],
   });
 });
