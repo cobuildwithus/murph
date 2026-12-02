@@ -522,13 +522,14 @@ export const combineStationBounds = {
   grip_strength: [0, 150], broad_jump: [1, 400], single_leg_10s: [0, 10],
   tandem_10s: [0, 10], sppb_balance: [0, 4], sitting_rising: [0, 10],
   pushups_max: [0, 200], pushups_knees: [0, 200], pushups_wall: [0, 200],
-  pullups_max: [0, 100], chair_stand_30s: [0, 60], squats_max: [0, 250],
+  pullups_max: [0, 100], plank_hold: [0, 600], side_plank_hold: [0, 600], wall_sit: [0, 600],
+  chair_stand_30s: [0, 60], squats_max: [0, 250],
   step_3min: [35, 220], march_2min: [0, 260], seated_reach: [0, 100],
 } as const;
 export type CombineStation = keyof typeof combineStationBounds;
 const stationKey = z.custom<CombineStation>(value => typeof value === "string" && Object.hasOwn(combineStationBounds, value));
 const integerStations = new Set<CombineStation>(["pushups_max", "pushups_knees", "pushups_wall", "pullups_max",
-  "chair_stand_30s", "squats_max", "step_3min", "march_2min", "sppb_balance"]);
+  "plank_hold", "side_plank_hold", "wall_sit", "chair_stand_30s", "squats_max", "step_3min", "march_2min", "sppb_balance"]);
 export const combineStationSchema = z.object({
   key: stationKey, value: z.number().finite().optional(), skipped: z.boolean().optional(),
   variant: z.enum(["toes", "knees", "wall"]).optional(),
@@ -545,7 +546,7 @@ export function combineProtocolKey(row: z.infer<typeof combineStationSchema>): C
   if (row.variant === "wall") return "pushups_wall";
   return row.key;
 }
-export const combineTestsSchema = z.array(combineStationSchema).min(1).max(15)
+export const combineTestsSchema = z.array(combineStationSchema).min(1).max(Object.keys(combineStationBounds).length)
   .refine(rows => rows.some(row => !row.skipped && row.value !== undefined), "Record at least one station.")
   .refine(rows => new Set(rows.map(combineProtocolKey)).size === rows.length, "Duplicate station.");
 
