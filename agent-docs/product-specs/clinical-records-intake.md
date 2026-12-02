@@ -89,7 +89,7 @@ The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 | Method and path | Body | Response |
 | --- | --- | --- |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
-| POST `providers/search` | `{ query }` | `{ providers: [{ id, name, place, logoPath? }] }`, up to 20 |
+| POST `providers/search` | `{ query, near?: { lat, lon } }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }] }`, up to 20 |
 | POST `start` | `{ providerId, appReturn }` | `{ authorizationUrl, completionProof }` |
 | POST `complete` | `{ query, completionProof }` | `{ outcome, sources, canAdd, messageMode? }` |
 | POST `sources/[id]/remove` | — | `{ sources, canAdd, messageMode? }` |
@@ -362,11 +362,19 @@ remain available to text searches. Only a search loads the lookup, so routes
 that resolve one entry never parse it.
 
 Both search POST bodies accept `query` and optional `near: { lat, lon }`.
-An explicit location tap rounds one fix on the device to a 0.1-degree cell
+The device rounds one location fix to a 0.1-degree cell
 (about 11 km north/south, narrower east/west). Web rejects extra cell fields,
 finer precision and coordinates outside the supported US envelope. The input
 exists only for the request. URLs, logs, analytics, storage, the clinical
 runtime and the vault receive neither the ZIP selector nor the cell.
+
+For companion discovery, an empty query with a cell shows the nearest facilities
+as “Cambridge · 1 mi” or “Cambridge · less than 1 mi”. With an empty query and
+no cell, the route reads Vercel's US city and region headers for this request.
+It returns only facilities in that exact city and state, with a label such as
+“Boston, MA” and no distance. Missing, invalid, non-US or unmatched hints
+return `{ providers: [] }` so the app can open text search. A typed query
+always takes precedence over network geography.
 
 A five-digit ZIP takes precedence over a cell when it is the whole query or
 either end of an otherwise word-only query. A street-type word after the
@@ -378,7 +386,7 @@ great-circle distance breaks ties. Distances are computed only for relevance
 tiers that reach the results and for a returned portal's siblings. Facility
 filtering precedes portal grouping and result limits. The companion and
 browsers negotiating `X-Clinical-Directory-Version: 3` receive optional whole-mile
-`matchedFacility.approximateDistanceMiles`. Clients display “about 3 mi”, or
+`matchedFacility.approximateDistanceMiles`. Browser results display “about 3 mi”, or
 “less than 1 mi” for zero.
 Version 2 keeps its grouped place fields and the unversioned route keeps
 its four-field facilities. Each Web deployment bundles its directory and reader.
