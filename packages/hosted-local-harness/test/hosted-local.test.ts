@@ -68,174 +68,17 @@ describe("hosted-local harness", () => {
     expect(bespokeLocalE2eScripts).toEqual([]);
   });
 
-  test("resolves scenario aliases through one registry", () => {
-    expect(resolveHostedLocalE2eScenarios("checkpoint-baseline")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-runtime-checkpoint-baseline-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("cold-start-benchmark")[0]).toEqual({
-      file: "apps/cloudflare/test/hosted-local-cold-start-benchmark-e2e.test.ts",
-      manualOnly: true,
-      name: "cold-start-benchmark",
-      testControls: true,
-    });
-    expect(resolveHostedLocalE2eScenarios("telegram")[0]?.name).toBe(
-      "telegram-first-contact",
-    );
-    expect(resolveHostedLocalE2eScenarios("telegram-scheduled-reminder")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-telegram-scheduled-reminder-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("linq-delivery")[0]?.name).toBe(
-      "linq-first-contact",
-    );
-    expect(resolveHostedLocalE2eScenarios("linq-same-wake-batching")[0]).toEqual({
-      file: "apps/cloudflare/test/hosted-local-linq-same-wake-batching-e2e.test.ts",
-      name: "linq-same-wake-batching",
-    });
-    expect(resolveHostedLocalE2eScenarios("linq-group-route-drift")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-linq-group-route-drift-e2e.test.ts",
-    );
-    expect(
-      resolveHostedLocalE2eScenarios("linq-group-ios-app-download")[0],
-    ).toEqual({
-      file:
-        "apps/cloudflare/test/hosted-local-linq-group-ios-app-download-e2e.test.ts",
-      manualOnly: true,
-      name: "linq-group-ios-app-download",
-    });
-    expect(resolveHostedLocalE2eScenarios("personalized-next-trials")[0]).toEqual({
-      dedicatedVitestProcess: true,
-      file: "apps/cloudflare/test/hosted-local-personalized-next-trials-e2e.test.ts",
-      manualOnly: true,
-      name: "personalized-next-trials",
-      testControls: true,
-    });
-    expect(
-      resolveHostedLocalE2eScenarios("linq-home-line-reroute-retry")[0]?.file,
-    ).toBe(
-      "apps/cloudflare/test/hosted-local-linq-home-line-reroute-retry-e2e.test.ts",
-    );
-    expect(
-      resolveHostedLocalE2eScenarios("family-sponsored-group-roundtrip")[0]?.file,
-    ).toBe(
-      "apps/cloudflare/test/hosted-local-family-sponsored-group-roundtrip-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("group-email-newsletter")[0]).toEqual({
-      dedicatedVitestProcess: true,
-      file: "apps/cloudflare/test/hosted-local-group-email-newsletter-e2e.test.ts",
-      name: "group-email-newsletter",
-    });
-    expect(
-      resolveHostedLocalE2eScenarios("group-sleep-source-sharing")[0]?.file,
-    ).toBe(
-      "apps/cloudflare/test/hosted-local-group-sleep-source-sharing-e2e.test.ts",
-    );
-    expect(
-      resolveHostedLocalE2eScenarios("linq-unknown-first-contact-fallback")[0]?.file,
-    ).toBe(
-      "apps/cloudflare/test/hosted-local-linq-unknown-first-contact-fallback-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("temporal-orchestration")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-temporal-orchestration-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("timezone-injection")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-timezone-injection-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("snapshot-publication-fallback")[0]).toEqual({
-      file: "apps/cloudflare/test/hosted-local-snapshot-publication-fallback-e2e.test.ts",
-      name: "snapshot-publication-fallback",
-      testControls: true,
-    });
-    expect(resolveHostedLocalE2eScenarios("foreground-reply-priority")[0]).toEqual({
-      dedicatedVitestProcess: true,
-      file: "apps/cloudflare/test/hosted-local-foreground-reply-priority-e2e.test.ts",
-      name: "foreground-reply-priority",
-      testControls: true,
-      vitestProcessTestNamePatterns: [
-        "^hosted local foreground reply priority e2e",
-        "^hosted local foreground checkpoint ordering e2e",
-      ],
-    });
-    expect(resolveHostedLocalE2eScenarios("hosted-web-browser-smoke")[0]).toEqual({
-      dedicatedVitestProcess: true,
-      file: "apps/cloudflare/test/hosted-local-web-browser-smoke-e2e.test.ts",
-      manualOnly: true,
-      name: "hosted-web-browser-smoke",
-    });
-    for (const [name, file] of [
-      ["canonical-receipt-lost-ack-recovery", "hosted-local-canonical-receipt-lost-ack-recovery"],
-      ["computer-handoff-linq-roundtrip", "hosted-local-computer-handoff-linq-roundtrip"],
-      ["retell-call-result-roundtrip", "hosted-local-retell-call-result-roundtrip"],
-      ["retryable-outbox-foreground-restart", "hosted-local-retryable-outbox-foreground-restart"],
-      ["shutdown-checkpoint-conversation-ahead", "hosted-local-shutdown-checkpoint-conversation-ahead"],
-      ["usage-limit-ambiguous-send", "hosted-local-usage-limit-ambiguous-send"],
-      ["vault-file-approval-resume", "hosted-local-vault-file-approval-resume"],
-    ] as const) {
-      expect(resolveHostedLocalE2eScenarios(name)[0]?.file).toBe(
-        `apps/cloudflare/test/${file}-e2e.test.ts`,
-      );
-    }
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "temporal-orchestration",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "timezone-injection",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name))
-      .not.toContain("cold-start-benchmark");
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name))
-      .not.toContain("hosted-web-browser-smoke");
-    expect(resolveHostedLocalE2eScenarios([
-      "linq-delivery",
-      "temporal-orchestration",
-    ]).map((scenario) => scenario.name)).toEqual([
-      "linq-first-contact",
-      "temporal-orchestration",
-    ]);
+  test("resolves aliases, rejects duplicate selections and locates every scenario file", () => {
+    expect(resolveHostedLocalE2eScenarios(["linq-delivery", "telegram"]).map(({ name }) => name))
+      .toEqual(["linq-first-contact", "telegram-first-contact"]);
     expect(() => resolveHostedLocalE2eScenarios(["linq-delivery", "linq-first-contact"]))
       .toThrow("Duplicate hosted-local E2E scenario selection");
     expect(() => resolveHostedLocalE2eScenarios(["all", "telegram"]))
       .toThrow("cannot be combined");
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "linq-group-route-drift",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name))
-      .not.toContain("linq-group-ios-app-download");
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name))
-      .not.toContain("personalized-next-trials");
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "linq-home-line-reroute-retry",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "family-sponsored-group-roundtrip",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "linq-unknown-first-contact-fallback",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-      "snapshot-publication-fallback",
-    );
-    for (const name of [
-      "analyze-video-roundtrip",
-      "canonical-receipt-lost-ack-recovery",
-      "computer-handoff-linq-roundtrip",
-      "retell-call-result-roundtrip",
-      "retryable-outbox-foreground-restart",
-      "shutdown-checkpoint-conversation-ahead",
-      "usage-limit-ambiguous-send",
-      "vault-file-approval-resume",
-    ] as const) {
-      expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).toContain(
-        name,
-      );
+    for (const scenario of listHostedLocalE2eScenarios()) {
+      expect(resolveHostedLocalE2eScenarios(scenario.name)).toEqual([scenario]);
+      expect(existsSync(path.join(repoRoot, scenario.file)), scenario.file).toBe(true);
     }
-  });
-
-  test("keeps registered hosted-local E2E scenario files present", () => {
-    const missingScenarios = listHostedLocalE2eScenarios()
-      .filter((scenario) => !existsSync(path.join(repoRoot, scenario.file)))
-      .map((scenario) => `${scenario.name}: ${scenario.file}`);
-
-    expect(missingScenarios).toEqual([]);
   });
 
   test("keeps promoted hosted E2E scenarios on their required registry boundaries", () => {
@@ -288,75 +131,35 @@ describe("hosted-local harness", () => {
     });
   });
 
-  test("keeps diagnostic hosted-local E2E scenarios opt-in", () => {
-    expect(resolveHostedLocalE2eScenarios("linq-first-turn-held")[0]).toEqual({
-      file: "apps/cloudflare/test/hosted-local-linq-first-turn-held-e2e.test.ts",
-      manualOnly: true,
-      name: "linq-first-turn-held",
-    });
-    expect(resolveHostedLocalE2eScenarios("active-turn-latency")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-active-turn-latency-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("codex-gateway-prefix")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-codex-gateway-prefix-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("codex-long-thread")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-codex-long-thread-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("codex-container-continuity")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-codex-container-continuity-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("device-sync-wake")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-device-sync-wake-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("device-sync-junction-wearable-direct-resource-replay")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-device-sync-junction-wearable-direct-resource-replay-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("stuck-invocation-recovery")[0]?.file).toBe(
-      "apps/cloudflare/test/hosted-local-stuck-invocation-recovery-e2e.test.ts",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
+  test("lists diagnostic scenarios but leaves them out of the default suite", () => {
+    const selected = new Set(resolveHostedLocalE2eScenarios("all").map(({ name }) => name));
+    const excluded = listHostedLocalE2eScenarios().filter(({ name }) => !selected.has(name));
+    expect(excluded.map(({ name }) => name)).toEqual([
+      "recap-show-files",
+      "hot-admission-latency",
       "active-turn-latency",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
-      "codex-gateway-prefix",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
-      "codex-long-thread",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
+      "cold-start-benchmark",
+      "container-continuity",
       "codex-container-continuity",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
-      "device-sync-wake",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
-      "device-sync-junction-wearable-direct-resource-replay",
-    );
-    expect(resolveHostedLocalE2eScenarios("all").map((scenario) => scenario.name)).not.toContain(
-      "stuck-invocation-recovery",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
-      "active-turn-latency",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
       "codex-gateway-prefix",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
       "codex-long-thread",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
-      "codex-container-continuity",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
+      "hosted-web-browser-smoke",
       "device-sync-wake",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
       "device-sync-junction-wearable-direct-resource-replay",
-    );
-    expect(listHostedLocalE2eScenarios().map((scenario) => scenario.name)).toContain(
+      "junction-wearable-fixture",
+      "imessage-member-action-timestamp",
+      "linq-group-ios-app-download",
+      "linq-lost-active-operation",
+      "personalized-next-trials",
+      "linq-reminder-device-sync-non-starvation",
+      "linq-first-turn-held",
+      "postgres-runtime-warm-reuse",
+      "runner-warm-reuse",
+      "snapshot-stress",
+      "stripe-billing-browser-matrix",
       "stuck-invocation-recovery",
-    );
+      "vault-persistence",
+    ]);
   });
 
   test("applies deterministic stub defaults without overwriting callers", () => {
