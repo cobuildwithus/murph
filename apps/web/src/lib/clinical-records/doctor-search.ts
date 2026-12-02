@@ -21,6 +21,8 @@ export type DoctorDiscovery = Omit<ClinicalDoctorSearchResultContract, "portals"
   portalCandidates: DoctorPortalCandidate[];
 };
 
+export type RankedDoctor = { discovery: DoctorDiscovery; distance: number | null; score: number };
+
 function enabledEntry(candidate: DoctorPortalCandidate, audience: DoctorSearchAudience) {
   const entry = resolveClinicalProviderDirectoryEntry(candidate.providerDirectoryEntryId, audience.memberId);
   if (!entry || !audience.sourceSystems.includes(entry.sourceSystem)
@@ -90,6 +92,12 @@ export function doctorNameScore(row: Pick<DoctorDirectoryRow, "normalizedName" |
   return row.normalizedLastName.startsWith(query.name) ? 1 : 0;
 }
 
+/** The best portal this member can use for a discovery, before any member state is read. */
+export function supportedPortalConfidence(doctor: Pick<DoctorDiscovery, "portalCandidates">, audience: DoctorSearchAudience): "high" | "medium" | null {
+  const usable = doctor.portalCandidates.filter(candidate => enabledEntry(candidate, audience));
+  return usable.some(candidate => candidate.confidence === "high") ? "high" : usable.length ? "medium" : null;
+}
+
 function discovery(row: DoctorDirectoryRow): DoctorDiscovery {
   return { id: row.id, source: "cms", npi: row.npi, displayName: row.displayName, credentials: row.credentials, primarySpecialty: row.primarySpecialty,
     practiceName: row.practiceName, street: row.street, city: row.city, state: row.state, postalCode: row.postalCode,
@@ -97,9 +105,19 @@ function discovery(row: DoctorDirectoryRow): DoctorDiscovery {
 }
 
 export async function searchClinicalDoctors(input: DoctorSearchInput, audience: DoctorSearchAudience): Promise<ClinicalDoctorSearchResultContract[]> {
-  const query = parseDoctorQuery(input);
+  return hydrateRankedDoctors(await rankClinicalDoctors(parseDoctorQuery(input), input.near, audience), audience);
+}
+
+/** Member state (requested offices, existing connections) is read once, for the final list. */
+export async function hydrateRankedDoctors(ranked: readonly Pick<RankedDoctor, "discovery" | "distance">[], audience: DoctorSearchAudience): Promise<ClinicalDoctorSearchResultContract[]> {
+  const resolved = await resolveDoctorDiscoveries(ranked.map(item => item.discovery), audience);
+  return resolved.map((doctor, index) => ({ ...doctor, approximateDistanceMiles: ranked[index]!.distance }));
+}
+
+/** Up to 20 local doctors for a parsed query, best first, without member state. */
+export async function rankClinicalDoctors(query: DoctorQuery, near: DoctorSearchInput["near"], audience: DoctorSearchAudience): Promise<RankedDoctor[]> {
   if (query.name.length < 2) return [];
-  const origin: DirectoryPoint | null = postalCentroid(query.postalCode) ?? (input.near ? [input.near.lat, input.near.lon] : null);
+  const origin: DirectoryPoint | null = postalCentroid(query.postalCode) ?? (near ? [near.lat, near.lon] : null);
   const rows = [...new Map((await readDoctorDirectory({
     name: query.name, lastName: query.lastName, state: query.state, city: query.city,
     box: origin ? { minLat: origin[0] - 2, maxLat: origin[0] + 2, minLon: origin[1] - 4, maxLon: origin[1] + 4 } : null,
@@ -112,6 +130,6 @@ export async function searchClinicalDoctors(input: DoctorSearchInput, audience: 
     return { row, distance, supported, placeScore, score: doctorNameScore(row, query) };
   }).filter(item => item.score > 0).sort((a, b) => b.score - a.score || b.placeScore - a.placeScore || (a.distance - b.distance || 0)
     || Number(b.supported) - Number(a.supported) || a.row.id.localeCompare(b.row.id)).slice(0, 20);
-  const resolved = await resolveDoctorDiscoveries(ranked.map(item => discovery(item.row)), audience);
-  return resolved.map((doctor, index) => ({ ...doctor, approximateDistanceMiles: Number.isFinite(ranked[index]!.distance) ? Math.round(ranked[index]!.distance) : null }));
+  return ranked.map(item => ({ discovery: discovery(item.row), score: item.score,
+    distance: Number.isFinite(item.distance) ? Math.round(item.distance) : null }));
 }

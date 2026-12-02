@@ -14,7 +14,7 @@ import { postalCentroid } from "../src/lib/clinical-records/postal-centroids";
 import { athenaDirectoryVersion, readAthenaDirectoryEntries } from "../src/lib/clinical-records/athena-directory";
 import { parseClinicalProviderDirectory } from "../src/lib/clinical-records/provider-directory";
 import directoryArtifact from "../src/lib/clinical-records/provider-directory.v2.json";
-import { DOCTOR_DIRECTORY_DATABASE_ENV, DOCTOR_DIRECTORY_TABLE } from "../src/lib/clinical-records/doctor-directory";
+import { DOCTOR_DIRECTORY_DATABASE_ENV, DOCTOR_DIRECTORY_TABLE, DOCTOR_LAST_NAME_TABLE } from "../src/lib/clinical-records/doctor-directory";
 import { normalizeProductLabelsConnectionString } from "../src/lib/product-labels-connection";
 
 export { createDoctorPortalMatcher } from "../src/lib/clinical-records/doctor-matching";
@@ -192,6 +192,8 @@ const PROVIDER_DIRECTORY_FILE = fileURLToPath(
 const LIVE_TABLE = DOCTOR_DIRECTORY_TABLE;
 const NEXT_TABLE = `${DOCTOR_DIRECTORY_TABLE}_next`;
 const INDEX_SUFFIXES = ["pkey", "name_prefix_idx", "last_name_prefix_idx"] as const;
+const NEXT_LAST_NAME_TABLE = `${DOCTOR_LAST_NAME_TABLE}_next`;
+const LAST_NAME_INDEX_SUFFIXES = ["pkey", "trgm_idx"] as const;
 
 function readErrorCodes(error: unknown): { name: string; code: string | null } {
   if (!error || typeof error !== "object") return { name: "Error", code: null };
@@ -302,7 +304,22 @@ function doctorTableSql(table: string, ifNotExists: boolean): string[] {
 }
 
 export async function ensureDoctorDirectory(db: CmsDoctorDatabase): Promise<void> {
+  // Trigram similarity finds the surname someone meant when they misspell it. It lives in public and
+  // every use names that schema, so it works whatever the session's search_path is.
+  await withCmsDbRetry(() => db.query("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"));
   for (const statement of doctorTableSql(LIVE_TABLE, true)) await withCmsDbRetry(() => db.query(statement));
+}
+
+/** One row per surname in the loaded copy: about 340k rows and 35 MB, built in seconds. */
+function lastNameTableSql(): string[] {
+  return [
+    `DROP TABLE IF EXISTS ${NEXT_LAST_NAME_TABLE}`,
+    `CREATE TABLE ${NEXT_LAST_NAME_TABLE} AS
+      SELECT normalized_last_name AS last_name, count(*)::int AS doctors FROM ${NEXT_TABLE} GROUP BY normalized_last_name`,
+    `ALTER TABLE ${NEXT_LAST_NAME_TABLE} ADD CONSTRAINT ${NEXT_LAST_NAME_TABLE}_pkey PRIMARY KEY (last_name)`,
+    `CREATE INDEX ${NEXT_LAST_NAME_TABLE}_trgm_idx ON ${NEXT_LAST_NAME_TABLE} USING gin (last_name public.gin_trgm_ops)`,
+    `ANALYZE ${NEXT_LAST_NAME_TABLE}`,
+  ];
 }
 
 /** Loads go into an unindexed copy; an interrupted run leaves the live snapshot untouched. */
@@ -343,7 +360,9 @@ export async function publishNextDoctorTable(db: CmsDoctorDatabase): Promise<voi
   // VACUUM sets the visibility map, which lets search answer from the indexes alone.
   await withCmsDbRetry(() => db.query(`VACUUM (ANALYZE) ${NEXT_TABLE}`));
   for (const statement of doctorTableSql(NEXT_TABLE, false).slice(1)) await withCmsDbRetry(() => db.query(statement));
+  for (const statement of lastNameTableSql()) await withCmsDbRetry(() => db.query(statement));
   // Searches queue behind the DROP's lock, so wait briefly and retry rather than stall them.
+  // Both tables swap together, so surnames always describe the directory being searched.
   await withCmsDbRetry(async () => {
     const client = await db.connect();
     try {
@@ -352,6 +371,11 @@ export async function publishNextDoctorTable(db: CmsDoctorDatabase): Promise<voi
       await client.query(`DROP TABLE IF EXISTS ${LIVE_TABLE}`);
       await client.query(`ALTER TABLE ${NEXT_TABLE} RENAME TO ${LIVE_TABLE}`);
       for (const suffix of INDEX_SUFFIXES) await client.query(`ALTER INDEX ${NEXT_TABLE}_${suffix} RENAME TO ${LIVE_TABLE}_${suffix}`);
+      await client.query(`DROP TABLE IF EXISTS ${DOCTOR_LAST_NAME_TABLE}`);
+      await client.query(`ALTER TABLE ${NEXT_LAST_NAME_TABLE} RENAME TO ${DOCTOR_LAST_NAME_TABLE}`);
+      for (const suffix of LAST_NAME_INDEX_SUFFIXES) {
+        await client.query(`ALTER INDEX ${NEXT_LAST_NAME_TABLE}_${suffix} RENAME TO ${DOCTOR_LAST_NAME_TABLE}_${suffix}`);
+      }
       await client.query("COMMIT");
       client.release();
     } catch (error) {
@@ -364,7 +388,7 @@ export async function publishNextDoctorTable(db: CmsDoctorDatabase): Promise<voi
 
 /** A failed load must not hold a second full copy on disk until next week's run. */
 export async function discardNextDoctorTable(db: CmsDoctorDatabase): Promise<void> {
-  await db.query(`DROP TABLE IF EXISTS ${NEXT_TABLE}`).catch(() => undefined);
+  await db.query(`DROP TABLE IF EXISTS ${NEXT_TABLE}, ${NEXT_LAST_NAME_TABLE}`).catch(() => undefined);
 }
 
 export async function isCmsSnapshotUnchanged(
