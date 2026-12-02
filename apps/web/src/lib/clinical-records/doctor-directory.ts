@@ -34,6 +34,12 @@ export type DoctorDirectoryRow = {
   portalCandidates: unknown;
 };
 
+/** What ranking reads, all carried by the two search indexes, so it costs no row reads. */
+export type DoctorRankRow = Pick<DoctorDirectoryRow, "id" | "normalizedName" | "normalizedLastName" | "normalizedCity" | "state" | "latitude" | "longitude"> & {
+  /** DOCTOR_PORTAL_SYSTEM_BITS of the systems the doctor's portal candidates use. */
+  portalSystems: number;
+};
+
 /** All text is `normalizeDoctorText` output ([a-z0-9 ]), so it cannot carry LIKE wildcards. */
 export type DoctorDirectoryFilter = {
   name: string;
@@ -47,13 +53,16 @@ const COLUMNS = `id, npi, normalized_name AS "normalizedName", normalized_last_n
   display_name AS "displayName", credentials, primary_specialty AS "primarySpecialty", practice_name AS "practiceName",
   street, city, normalized_city AS "normalizedCity", state, postal_code AS "postalCode", latitude, longitude,
   portal_candidates AS "portalCandidates"`;
+const RANK_COLUMNS = `id, normalized_name AS "normalizedName", normalized_last_name AS "normalizedLastName",
+  normalized_city AS "normalizedCity", state, latitude, longitude, portal_systems AS "portalSystems"`;
 const LIMIT = 100;
 
 /**
  * Each name form walks a name index in key order and stops at its LIMIT, filtering place on
  * columns the index carries, so a two-letter prefix matching 90k doctors reads about 100 index
  * entries instead of fetching and sorting every match from disk. Exact names need no part of
- * their own: the ordered prefix walk reaches them first. Rows are fetched once, by id, at the end.
+ * their own: the ordered prefix walk reaches them first. Every column returned is in the index,
+ * so the walks read no rows; the caller ranks these and reads only the rows it keeps.
  */
 export function doctorDirectoryQuery(filter: DoctorDirectoryFilter): { text: string; values: unknown[] } {
   const values: unknown[] = [`${filter.name}%`];
@@ -82,8 +91,13 @@ export function doctorDirectoryQuery(filter: DoctorDirectoryFilter): { text: str
   // Nearby matches get their own window so a common name still surfaces doctors in the searched place.
   const scopes = place.length ? ["", ` AND ${place.join(" AND ")}`] : [""];
   const parts = scopes.flatMap(scope => forms.map(form =>
-    `(SELECT id FROM ${DOCTOR_DIRECTORY_TABLE} WHERE ${form.where}${scope} ORDER BY ${form.order} LIMIT ${LIMIT})`));
-  return { text: `SELECT ${COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE id IN (\n${parts.join("\nUNION ALL\n")}\n)`, values };
+    `(SELECT ${RANK_COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE ${form.where}${scope} ORDER BY ${form.order} LIMIT ${LIMIT})`));
+  return { text: parts.join("\nUNION ALL\n"), values };
+}
+
+/** The full rows for the doctors a search keeps: one primary-key read each. */
+export function doctorRowsQuery(ids: readonly string[]): { text: string; values: unknown[] } {
+  return { text: `SELECT ${COLUMNS} FROM ${DOCTOR_DIRECTORY_TABLE} WHERE id = ANY ($1::text[])`, values: [ids] };
 }
 
 const STATEMENT_TIMEOUT = "4s";
@@ -112,9 +126,19 @@ function doctorDirectoryPool(): PgPool | null {
   return pool;
 }
 
-/** Doctor rows are additive to portal search: an unset or unreachable directory yields no doctors, not a failed search. */
-export async function readDoctorDirectory(filter: DoctorDirectoryFilter): Promise<DoctorDirectoryRow[]> {
-  return readDirectory<DoctorDirectoryRow>(doctorDirectoryQuery(filter));
+/** Full rows for some of a search's ids, read in the same snapshot as its index columns. */
+export type DoctorRowReader = (ids: readonly string[]) => Promise<DoctorDirectoryRow[]>;
+
+/**
+ * The name windows' index columns go to `choose`, which reads full rows only for the ids it needs:
+ * the heap does not fit in memory, and each cold row costs most of a millisecond. All reads share
+ * one snapshot. Doctor rows are additive to portal search: an unset or unreachable directory
+ * yields no doctors, not a failed search.
+ */
+export async function readDoctorDirectory<Result>(filter: DoctorDirectoryFilter,
+  choose: (ranks: DoctorRankRow[], readRows: DoctorRowReader) => Promise<Result[]>): Promise<Result[]> {
+  return readDirectory(async query => choose(await query<DoctorRankRow>(doctorDirectoryQuery(filter)),
+    async ids => ids.length ? query<DoctorDirectoryRow>(doctorRowsQuery(ids)) : []));
 }
 
 export type DoctorNameCandidate = {
@@ -187,10 +211,12 @@ export function doctorNameCandidatesQuery(input: { name: string; lastName: strin
 
 /** Before the first snapshot with the surname table, or with the directory down, there are no candidates. */
 export async function readDoctorNameCandidates(input: { name: string; lastName: string; state: string }): Promise<DoctorNameCandidate[]> {
-  return readDirectory<DoctorNameCandidate>(doctorNameCandidatesQuery(input));
+  return readDirectory(query => query<DoctorNameCandidate>(doctorNameCandidatesQuery(input)));
 }
 
-async function readDirectory<Row extends pg.QueryResultRow>({ text, values }: { text: string; values: unknown[] }): Promise<Row[]> {
+type DirectoryQuery = <Row extends pg.QueryResultRow>(statement: { text: string; values: unknown[] }) => Promise<Row[]>;
+
+async function readDirectory<Row>(read: (query: DirectoryQuery) => Promise<Row[]>): Promise<Row[]> {
   const database = doctorDirectoryPool();
   if (!database) return [];
   let client: pg.PoolClient | null = null;
@@ -199,7 +225,8 @@ async function readDirectory<Row extends pg.QueryResultRow>({ text, values }: { 
     // PlanetScale's pooled endpoint rejects statement_timeout as a startup parameter, and a
     // client-side timeout leaves the backend running; bound the read on the server instead.
     await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
-    const { rows } = await client.query<Row>(text, values);
+    const connected = client;
+    const rows = await read(async statement => (await connected.query(statement.text, statement.values)).rows);
     await client.query("COMMIT");
     client.release();
     return rows;

@@ -3,7 +3,7 @@ import { getPrisma } from "../prisma";
 import type { ClinicalDoctorPortalContract, ClinicalDoctorSearchResultContract } from "./client-contracts";
 import { milesBetween, type DirectoryPoint } from "./directory-geography";
 import { parseDoctorQuery, normalizeDoctorText, type DoctorSearchInput, type DoctorQuery } from "./doctor-query";
-import { readDoctorPortalCandidates, type DoctorPortalCandidate } from "./doctor-matching";
+import { DOCTOR_PORTAL_SYSTEM_BITS, readDoctorPortalCandidates, type DoctorPortalCandidate } from "./doctor-matching";
 import { resolveClinicalProviderDirectoryEntry, resolvePreferredEpicSibling, hashClinicalFhirBaseUrl } from "./provider-directory-store";
 import type { ClinicalProviderDirectoryEntry, ClinicalProviderSourceSystem } from "./provider-directory-artifact";
 import { athenaStartsEnabled } from "./athena-integration";
@@ -13,7 +13,7 @@ import { cleanProviderName, cleanPlaceText } from "./provider-display";
 import { postalCentroid } from "./postal-centroids";
 import { countedSourceFilter } from "./source-state";
 import { clinicalDoctorOfficeKey } from "./doctor-office-key";
-import { readDoctorDirectory, type DoctorDirectoryRow } from "./doctor-directory";
+import { readDoctorDirectory, type DoctorDirectoryRow, type DoctorRankRow, type DoctorRowReader } from "./doctor-directory";
 
 export const ALL_DOCTOR_SOURCE_SYSTEMS: readonly ClinicalProviderSourceSystem[] = ["epic-fhir", "cerner-fhir", "athena-fhir"];
 export type DoctorSearchAudience = { memberId: string; sourceSystems: readonly ClinicalProviderSourceSystem[] };
@@ -114,22 +114,68 @@ export async function hydrateRankedDoctors(ranked: readonly Pick<RankedDoctor, "
   return resolved.map((doctor, index) => ({ ...doctor, approximateDistanceMiles: ranked[index]!.distance }));
 }
 
+const SHOWN = 20;
+/** Full rows read first: the 20 shown, with room for estimates that flattered. Later batches double. */
+const FIRST_READ = 30;
+
+type Rankable<Row extends { id: string } = { id: string }> = { row: Row; score: number; placeScore: number; distance: number; supported: boolean };
+const byRank = (a: Rankable, b: Rankable) => b.score - a.score || b.placeScore - a.placeScore || (a.distance - b.distance || 0)
+  || Number(b.supported) - Number(a.supported) || a.row.id.localeCompare(b.row.id);
+
+/** The portal systems this member can connect through, as DOCTOR_PORTAL_SYSTEM_BITS; enabledEntry decides per portal. */
+function enabledPortalSystems(audience: DoctorSearchAudience): number {
+  return audience.sourceSystems.reduce((bits, system) => system === "athena-fhir" && !athenaStartsEnabled(audience.memberId)
+    || system === "cerner-fhir" && !oracleSearchEnabled() ? bits : bits | DOCTOR_PORTAL_SYSTEM_BITS[system], 0);
+}
+
+/**
+ * Each candidate's best possible rank, from index columns alone. Name and place are exact. A row
+ * without coordinates counts as at the origin (its ZIP may put it there), and a portal in a system
+ * the member has enabled as supported (every candidate's system is in the mask), so an estimate
+ * never ranks a row below where it truly belongs.
+ */
+function estimateRanks(rows: readonly DoctorRankRow[], query: DoctorQuery, origin: DirectoryPoint | null, audience: DoctorSearchAudience) {
+  const systems = enabledPortalSystems(audience);
+  return [...new Map(rows.map(row => [row.id, row])).values()].map(row => ({
+    row, score: doctorNameScore(row, query), placeScore: placeScore(row, query), supported: (row.portalSystems & systems) !== 0,
+    distance: !origin ? Infinity : row.latitude !== null && row.longitude !== null ? milesBetween(origin, [row.latitude, row.longitude]) : 0,
+  })).filter(item => item.score > 0).sort(byRank);
+}
+
+function exactRank(row: DoctorDirectoryRow, query: DoctorQuery, origin: DirectoryPoint | null, audience: DoctorSearchAudience): Rankable<DoctorDirectoryRow> {
+  const point = row.latitude !== null && row.longitude !== null ? [row.latitude, row.longitude] as const : postalCentroid(row.postalCode);
+  return { row, distance: origin && point ? milesBetween(origin, point) : Infinity, placeScore: placeScore(row, query), score: doctorNameScore(row, query),
+    supported: readDoctorPortalCandidates(row.portalCandidates).some(candidate => enabledEntry(candidate, audience)) };
+}
+
+/**
+ * The 20 best rows, exactly as if every candidate were read: read the best estimates first, and
+ * stop once the 20th row read ranks ahead of the best estimate still unread, since no unread row
+ * can rank above its estimate. Usually one read of 30 rows instead of up to 600.
+ */
+async function readBest(estimates: readonly Rankable[], readRows: DoctorRowReader, rank: (row: DoctorDirectoryRow) => Rankable<DoctorDirectoryRow>) {
+  const exact: Rankable<DoctorDirectoryRow>[] = [];
+  for (let start = 0, size = FIRST_READ; start < estimates.length; start += size, size *= 2) {
+    exact.push(...(await readRows(estimates.slice(start, start + size).map(item => item.row.id))).map(rank).filter(item => item.score > 0));
+    exact.sort(byRank);
+    const unread = estimates[start + size];
+    if (!unread || exact.length >= SHOWN && byRank(exact[SHOWN - 1]!, unread) < 0) break;
+  }
+  return exact.slice(0, SHOWN);
+}
+
+function placeScore(row: Pick<DoctorDirectoryRow, "state" | "normalizedCity">, query: DoctorQuery) {
+  return Number(Boolean(query.state) && row.state === query.state) + Number(Boolean(query.city) && row.normalizedCity === query.city);
+}
+
 /** Up to 20 local doctors for a parsed query, best first, without member state. */
 export async function rankClinicalDoctors(query: DoctorQuery, near: DoctorSearchInput["near"], audience: DoctorSearchAudience): Promise<RankedDoctor[]> {
   if (query.name.length < 2) return [];
   const origin: DirectoryPoint | null = postalCentroid(query.postalCode) ?? (near ? [near.lat, near.lon] : null);
-  const rows = [...new Map((await readDoctorDirectory({
+  const ranked = await readDoctorDirectory({
     name: query.name, lastName: query.lastName, state: query.state, city: query.city,
     box: origin ? { minLat: origin[0] - 2, maxLat: origin[0] + 2, minLon: origin[1] - 4, maxLon: origin[1] + 4 } : null,
-  })).map(row => [row.id, row])).values()];
-  const ranked = rows.map(row => {
-    const point = row.latitude !== null && row.longitude !== null ? [row.latitude, row.longitude] as const : postalCentroid(row.postalCode);
-    const distance = origin && point ? milesBetween(origin, point) : Infinity;
-    const supported = readDoctorPortalCandidates(row.portalCandidates).some(candidate => enabledEntry(candidate, audience));
-    const placeScore = Number(Boolean(query.state) && row.state === query.state) + Number(Boolean(query.city) && row.normalizedCity === query.city);
-    return { row, distance, supported, placeScore, score: doctorNameScore(row, query) };
-  }).filter(item => item.score > 0).sort((a, b) => b.score - a.score || b.placeScore - a.placeScore || (a.distance - b.distance || 0)
-    || Number(b.supported) - Number(a.supported) || a.row.id.localeCompare(b.row.id)).slice(0, 20);
+  }, (ranks, readRows) => readBest(estimateRanks(ranks, query, origin, audience), readRows, row => exactRank(row, query, origin, audience)));
   return ranked.map(item => ({ discovery: discovery(item.row), score: item.score,
     distance: Number.isFinite(item.distance) ? Math.round(item.distance) : null }));
 }

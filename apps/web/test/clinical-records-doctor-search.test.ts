@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { syntheticDoctor, syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
+import { directoryRanks, directoryReader, syntheticDoctor, syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
+import type { DoctorRankRow, DoctorRowReader } from "../src/lib/clinical-records/doctor-directory";
 import type { ClinicalProviderDirectoryEntry } from "../src/lib/clinical-records/provider-directory-artifact";
 import { searchClinicalDoctors, resolveDoctorDiscoveries, doctorNameScore, ALL_DOCTOR_SOURCE_SYSTEMS } from "../src/lib/clinical-records/doctor-search";
 import { parseDoctorQuery } from "../src/lib/clinical-records/doctor-query";
 
 const mocks = vi.hoisted(() => ({ requests: vi.fn(), sibling: vi.fn(), hash: vi.fn(), directory: vi.fn(), connections: vi.fn(), athena: vi.fn(), oracle: vi.fn(), resolve: vi.fn() }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ clinicalDoctorOfficeRequest: { findMany: mocks.requests }, clinicalRecordConnection: { findMany: mocks.connections } }) }));
-vi.mock("../src/lib/clinical-records/doctor-directory", () => ({ readDoctorDirectory: mocks.directory }));
+// The mock gives the rows the directory holds; the stand-in hands their index columns to the chooser.
+vi.mock("../src/lib/clinical-records/doctor-directory", () => ({ readDoctorDirectory: async (filter: unknown, choose: never) =>
+  (await import("./clinical-doctor-fixtures")).chooseDirectoryRows(await mocks.directory(filter, choose), choose) }));
 vi.mock("../src/lib/clinical-records/provider-directory-store", () => ({ resolveClinicalProviderDirectoryEntry: mocks.resolve, resolvePreferredEpicSibling: mocks.sibling, hashClinicalFhirBaseUrl: mocks.hash }));
 vi.mock("../src/lib/clinical-records/athena-integration", () => ({ athenaStartsEnabled: mocks.athena }));
 vi.mock("../src/lib/clinical-records/oracle-integration", () => ({ oracleSearchEnabled: mocks.oracle }));
@@ -40,11 +43,48 @@ describe("doctor name scoring", () => {
 describe("bounded local doctor search", () => {
   it("accepts an unpopulated table and skips non-name/short input", async () => {
     expect(await searchClinicalDoctors({ query: "Marin Vale" }, audience)).toEqual([]);
-    expect(mocks.directory).toHaveBeenCalledExactlyOnceWith({ name: "marin vale", lastName: "vale", state: "", city: "", box: null });
+    expect(mocks.directory).toHaveBeenCalledExactlyOnceWith({ name: "marin vale", lastName: "vale", state: "", city: "", box: null }, expect.any(Function));
     mocks.directory.mockClear();
     expect(await searchClinicalDoctors({ query: "" }, audience)).toEqual([]);
     expect(mocks.directory).not.toHaveBeenCalled();
   });
+  type Choose = (ranks: DoctorRankRow[], readRows: DoctorRowReader) => Promise<{ row: { id: string } }[]>;
+  const chooser = () => mocks.directory.mock.calls.at(-1)![1] as Choose;
+
+  it("reads 30 full rows for 60 equal names, ranked from index columns, and still puts supported portals first", async () => {
+    const unsupported = Array.from({ length: 60 }, (_, i) => syntheticDoctor({ id: `cms-${String(i).padStart(2, "0")}`, portalCandidates: [] }));
+    const athena = syntheticDoctor({ id: "cms-y-athena", portalCandidates: [{ providerDirectoryEntryId: syntheticAthena.id, matchBasis: "cms_address", confidence: "high" }] });
+    const rows = [...unsupported, athena, syntheticDoctor({ id: "cms-z-epic" })];
+    mocks.directory.mockResolvedValue(rows);
+    const doctors = await searchClinicalDoctors({ query: "Marin Vale" }, audience);
+    expect(doctors.map(doctor => doctor.id).slice(0, 3)).toEqual(["cms-y-athena", "cms-z-epic", "cms-00"]);
+    expect(doctors).toHaveLength(20);
+    const read = vi.fn(directoryReader(rows));
+    await chooser()(directoryRanks(rows), read);
+    expect(read).toHaveBeenCalledOnce();
+    expect(read.mock.calls[0]![0]).toHaveLength(30);
+    expect(read.mock.calls[0]![0].slice(0, 2)).toEqual(["cms-y-athena", "cms-z-epic"]);
+
+    // A portal in a system this member cannot use is no reason to read that row first.
+    mocks.athena.mockReturnValue(false);
+    expect((await searchClinicalDoctors({ query: "Marin Vale" }, audience)).map(doctor => doctor.id).slice(0, 2)).toEqual(["cms-z-epic", "cms-00"]);
+  });
+
+  it("keeps reading until the top 20 are proven when estimates flatter many rows", async () => {
+    // 30 rows whose index says Epic but whose portal no longer resolves, sorted ahead of 20 truly supported rows.
+    const stale = Array.from({ length: 30 }, (_, i) => syntheticDoctor({ id: `cms-${String(i).padStart(2, "0")}`,
+      portalCandidates: [{ providerDirectoryEntryId: "epic-removed", matchBasis: "cms_address", confidence: "high" }] }));
+    const supported = Array.from({ length: 20 }, (_, i) => syntheticDoctor({ id: `cms-s${String(i).padStart(2, "0")}` }));
+    const rows = [...stale, ...supported];
+    mocks.directory.mockResolvedValue(rows);
+    await searchClinicalDoctors({ query: "Marin Vale" }, audience);
+    const ranks = directoryRanks(rows).map(rank => ({ ...rank, portalSystems: 1 }));
+    const read = vi.fn(directoryReader(rows));
+    const best = await chooser()(ranks, read);
+    expect(best.map(item => item.row.id)).toEqual(supported.map(row => row.id));
+    expect(read.mock.calls.map(([ids]) => ids.length)).toEqual([30, 20]);
+  });
+
   it("ranks exact names before prefixes, then nearby offices, and keeps unsupported offices", async () => {
     mocks.directory.mockResolvedValue([
       syntheticDoctor({ id: "far", latitude: 45, longitude: -123 }),

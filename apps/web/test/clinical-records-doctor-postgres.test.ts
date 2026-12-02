@@ -15,7 +15,7 @@ import {
   publishNextDoctorTable,
   type CmsDoctorRow,
 } from "../scripts/import-cms-clinical-doctors";
-import { doctorDirectoryQuery, doctorNameCandidatesQuery, type DoctorDirectoryRow, type DoctorNameCandidate } from "../src/lib/clinical-records/doctor-directory";
+import { doctorDirectoryQuery, doctorNameCandidatesQuery, doctorRowsQuery, type DoctorDirectoryRow, type DoctorNameCandidate } from "../src/lib/clinical-records/doctor-directory";
 import { syntheticEpic } from "./clinical-doctor-fixtures";
 
 const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
@@ -113,9 +113,12 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
       expect(await isCmsSnapshotUnchanged(db, "v1", 121)).toEqual({ unchanged: true, existingCount: 121 });
       expect(await isCmsSnapshotUnchanged(db, "v1", 122)).toEqual({ unchanged: false, existingCount: 121 });
 
+      // Both reads: the windows' index columns, then every row they found.
       const search = async (filter: Parameters<typeof doctorDirectoryQuery>[0]) => {
         const { text, values } = doctorDirectoryQuery(filter);
-        return (await db.query<DoctorDirectoryRow>(text, values)).rows;
+        const ids = [...new Set((await db.query<{ id: string }>(text, values)).rows.map(row => row.id))];
+        const rows = doctorRowsQuery(ids);
+        return (await db.query<DoctorDirectoryRow>(rows.text, rows.values)).rows;
       };
       const ianRows = await search({ name: "ian vale", lastName: "vale", state: "", city: "", box: null });
       expect(ianRows.find(row => row.id === "cms-ian")).toEqual({
