@@ -601,6 +601,7 @@ async function prepareOneSystemMailboxItem(
 
       const nextItem: HostedSystemMailboxPendingItem = {
         ...collapsed.selected,
+        ...resolveHostedSystemMailboxClaimConsecutiveFailureCount(collapsed.selected),
         attemptCount: collapsed.selected.attemptCount + 1,
         lastAttemptAt: startedAt,
         lastErrorCode: null,
@@ -676,14 +677,14 @@ async function prepareOneSystemMailboxItem(
     ) {
       return await retainHostedSystemMailboxPreparedItemAfterForegroundPreemption({
         nextAttemptAt: metrics.nextWakeAt,
-        prepared,
+        prepared: withoutConsecutiveFailureCount(prepared),
         vaultRoot: input.vaultRoot,
       });
     }
     const postCheckpointRecord = metrics.postCheckpointRecord ?? null;
     if (postCheckpointRecord || input.retainProcessedItemUntilRecorded === true) {
       const processedItem: HostedSystemMailboxPendingItem = {
-        ...prepared,
+        ...withoutConsecutiveFailureCount(prepared),
         postCheckpointRecord,
         status: "recording",
       };
@@ -704,7 +705,7 @@ async function prepareOneSystemMailboxItem(
       });
     }
     return {
-      item: prepared,
+      item: withoutConsecutiveFailureCount(prepared),
       itemId: prepared.itemId,
       metrics,
       status: "processed",
@@ -720,12 +721,6 @@ async function prepareOneSystemMailboxItem(
       });
     }
     const normalized = normalizeHostedSystemMailboxError(error);
-    await writeHostedBackgroundPreparationFailureLog({
-      error,
-      item: prepared,
-      runtime: input.runtime,
-      runtimeLogContext: input.runtimeLogContext,
-    });
     if (
       shouldStopHostedGroupContextHandoffRetry({
         error,
@@ -743,15 +738,21 @@ async function prepareOneSystemMailboxItem(
         status: "processed",
       };
     }
-    const nextWakeAt = hostedSystemMailboxExecutionRetryAt(prepared, startedAt, error);
+    const failedItem = buildHostedSystemMailboxRetryableFailureItem({
+      error,
+      normalized,
+      prepared,
+      startedAt,
+    });
+    const nextWakeAt = failedItem.nextAttemptAt!;
+    await writeHostedBackgroundPreparationFailureLog({
+      error,
+      item: failedItem,
+      runtime: input.runtime,
+      runtimeLogContext: input.runtimeLogContext,
+    });
     await updateHostedSystemMailboxPendingItem({
-      item: {
-        ...prepared,
-        lastErrorCode: normalized.code,
-        lastErrorMessage: normalized.message,
-        nextAttemptAt: nextWakeAt,
-        status: "pending",
-      },
+      item: failedItem,
       vaultRoot: input.vaultRoot,
     });
     const legacyUsageReferralAuthorityClassification =
@@ -2109,17 +2110,69 @@ function hostedSystemMailboxExecutionRetryAt(item: HostedSystemMailboxPendingIte
   return recapCapacityRetryAt ?? new Date(Date.parse(startedAt) + hostedSystemMailboxExecutionRetryDelayMs(item, startedAt)).toISOString();
 }
 
+function resolveHostedSystemMailboxClaimConsecutiveFailureCount(
+  item: HostedSystemMailboxPendingItem,
+): Pick<HostedSystemMailboxPendingItem, "consecutiveFailureCount"> {
+  if (item.consecutiveFailureCount !== undefined) {
+    return { consecutiveFailureCount: item.consecutiveFailureCount };
+  }
+  if (
+    item.lastErrorCode !== null
+    && item.attemptCount > 0
+    && isHostedResumableBackgroundSystemAction(item.routeAction)
+  ) {
+    return { consecutiveFailureCount: item.attemptCount };
+  }
+  return {};
+}
+
+function buildHostedSystemMailboxRetryableFailureItem(input: {
+  error: unknown;
+  normalized: { code: string; message: string };
+  prepared: HostedSystemMailboxPendingItem;
+  startedAt: string;
+}): HostedSystemMailboxPendingItem {
+  const consecutiveFailureCount = isHostedResumableBackgroundSystemAction(input.prepared.routeAction)
+    ? (input.prepared.consecutiveFailureCount ?? 0) + 1
+    : undefined;
+  const failedItem: HostedSystemMailboxPendingItem = {
+    ...input.prepared,
+    ...(consecutiveFailureCount !== undefined ? { consecutiveFailureCount } : {}),
+    lastErrorCode: input.normalized.code,
+    lastErrorMessage: input.normalized.message,
+    status: "pending",
+  };
+  return {
+    ...failedItem,
+    nextAttemptAt: hostedSystemMailboxExecutionRetryAt(failedItem, input.startedAt, input.error),
+  };
+}
+
+function withoutConsecutiveFailureCount(
+  item: HostedSystemMailboxPendingItem,
+): HostedSystemMailboxPendingItem {
+  if (item.consecutiveFailureCount === undefined) {
+    return item;
+  }
+  const { consecutiveFailureCount: _cleared, ...rest } = item;
+  return rest;
+}
+
 function hostedSystemMailboxExecutionRetryDelayMs(
   item: HostedSystemMailboxPendingItem,
   startedAt: string,
 ): number {
-  // Clinical yields carry their own deadline. Only thrown apply errors reach this backoff.
-  if (item.routeAction === "run-device-sync-wake" || item.routeAction === "apply-member-activation") {
-    return HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS;
+  const ageMs = Date.parse(startedAt) - Date.parse(item.occurredAt);
+  // Resumable background work also counts yielded passes as attempts, so only
+  // consecutive thrown execution failures escalate to slow retry.
+  if (isHostedResumableBackgroundSystemAction(item.routeAction)) {
+    return (item.consecutiveFailureCount ?? 0) >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_ATTEMPTS
+      && ageMs >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_WINDOW_MS
+      ? HOSTED_SYSTEM_MAILBOX_EXECUTION_SLOW_RETRY_DELAY_MS
+      : HOSTED_SYSTEM_MAILBOX_RETRY_DELAY_MS;
   }
   // Both bounds must pass: preemptions also count as attempts, and a late
   // import can be old before its first failure. An unreadable age stays fast.
-  const ageMs = Date.parse(startedAt) - Date.parse(item.occurredAt);
   return item.attemptCount >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_ATTEMPTS
     && ageMs >= HOSTED_SYSTEM_MAILBOX_EXECUTION_FAST_RETRY_WINDOW_MS
     ? HOSTED_SYSTEM_MAILBOX_EXECUTION_SLOW_RETRY_DELAY_MS
@@ -2232,6 +2285,10 @@ async function writeHostedBackgroundPreparationFailureLog(input: {
       mailboxSeqEnd: input.item.mailboxLaneSeq,
       redactedJson: {
         attemptCount: input.item.attemptCount,
+        ...(input.item.consecutiveFailureCount !== undefined
+          ? { consecutiveFailureCount: input.item.consecutiveFailureCount }
+          : {}),
+        ...(input.item.nextAttemptAt ? { nextAttemptAt: input.item.nextAttemptAt } : {}),
         routeAction: input.item.routeAction,
         status: "retryable_failed",
         wakeKind: input.item.wake.kind,

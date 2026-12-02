@@ -100,6 +100,7 @@ export type HostedSystemMailboxRouteAction =
 
 export interface HostedSystemMailboxPendingItem {
   attemptCount: number;
+  consecutiveFailureCount?: number;
   deviceSyncContinuationOwner?: true;
   itemId: string;
   lastAttemptAt: string | null;
@@ -1408,6 +1409,19 @@ function parseHostedSystemMailboxStateValue(value: unknown): HostedSystemMailbox
   };
 }
 
+function readOptionalConsecutiveFailureCountField(
+  value: unknown,
+): Pick<HostedSystemMailboxPendingItem, "consecutiveFailureCount"> {
+  return value === undefined
+    ? {}
+    : {
+        consecutiveFailureCount: readNonNegativeInteger(
+          value,
+          "hosted system mailbox consecutiveFailureCount",
+        ),
+      };
+}
+
 function parseHostedSystemMailboxPendingItem(value: unknown): HostedSystemMailboxPendingItem {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new ContractValidationError("hosted system mailbox pending item must be an object.");
@@ -1432,6 +1446,7 @@ function parseHostedSystemMailboxPendingItem(value: unknown): HostedSystemMailbo
       record.attemptCount ?? 0,
       "hosted system mailbox attemptCount",
     ),
+    ...readOptionalConsecutiveFailureCountField(record.consecutiveFailureCount),
     lastAttemptAt: record.lastAttemptAt === null || record.lastAttemptAt === undefined
       ? null
       : readRequiredString(record.lastAttemptAt, "hosted system mailbox lastAttemptAt"),
