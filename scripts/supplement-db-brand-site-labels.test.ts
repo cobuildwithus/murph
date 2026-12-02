@@ -2482,22 +2482,10 @@ describe("supplement brand-site repair preview", () => {
     ];
 
     for (const testCase of cases) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${testCase.id}`,
-        dataOriginId: `example-brand:${testCase.id}`,
-        dataOriginUrl: `https://example.test/products/${testCase.id}`,
-        name: testCase.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: testCase.id,
-          ingredientRows: testCase.rows.map((row) => ({ ...row, source: "factsText_table" })),
-          servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
-          factsText: `Supplement Facts Serving Size 1 capsule ${testCase.rows[0]?.name} ${testCase.rows[0]?.amount} ${testCase.rows[0]?.unit}`,
-        },
+      const preview = repairExample(testCase.id, testCase.name, {
+        ingredientRows: testCase.rows.map((row) => ({ ...row, source: "factsText_table" })),
+        servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
+        factsText: `Supplement Facts Serving Size 1 capsule ${testCase.rows[0]?.name} ${testCase.rows[0]?.amount} ${testCase.rows[0]?.unit}`,
       });
 
       assert.ok(preview.parserBlockers.includes("likely_missing_product_active"), testCase.id);
@@ -2723,22 +2711,10 @@ describe("supplement brand-site repair preview", () => {
       { id: "iron-potassium-merge", name: "Example Trace Minerals", ingredient: "Iron (from CMC) Potassium (from CMC)", amount: "0.25", unit: "mg", factsText: "" },
       { id: "pantothenic-calcium-merge", name: "Example Pantothenic Acid", ingredient: "Pantothenic Acid (from Calcium d-Pantothenate) Calcium (from Calcium d-Pantothenate)", amount: "500", unit: "mg", factsText: "" },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit }],
-          servingSizes: [{ text: "1 scoop", source: "official_facts_table" }],
-          factsText: "factsText" in row ? row.factsText : `Supplement Facts Serving Size 1 scoop ${row.ingredient} ${row.amount} ${row.unit}`,
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit }],
+        servingSizes: [{ text: "1 scoop", source: "official_facts_table" }],
+        factsText: "factsText" in row ? row.factsText : `Supplement Facts Serving Size 1 scoop ${row.ingredient} ${row.amount} ${row.unit}`,
       });
 
       assert.ok(preview.parserBlockers.length > 0, row.id);
@@ -2851,22 +2827,10 @@ describe("supplement brand-site repair preview", () => {
       { id: "zero-active", name: "Example Fiber Blend", ingredient: "Proprietary Prebiotic Fiber Blend", amount: "0", unit: "g" },
       { id: "amino-serving-amount", name: "Example Amino Profile", ingredient: "Isoleucine", amount: "22", unit: "g" },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit }],
-          servingSizes: [{ text: "1 scoop", source: "official_facts_table" }],
-          factsText: `Supplement Facts Serving Size 1 scoop ${row.ingredient} ${row.amount} ${row.unit}`,
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit }],
+        servingSizes: [{ text: "1 scoop", source: "official_facts_table" }],
+        factsText: `Supplement Facts Serving Size 1 scoop ${row.ingredient} ${row.amount} ${row.unit}`,
       });
 
       assert.ok(preview.parserBlockers.includes("implausible_parsed_ingredient_amount"), row.id);
@@ -2995,22 +2959,10 @@ describe("supplement brand-site repair preview", () => {
       { id: "ground-coffee", name: "The High Achiever Ground Coffee", ingredient: "Vitamin B12", amount: "24", unit: "mcg" },
       { id: "matcha-latte", name: "Matcha Latte - 11.1oz", ingredient: "Calcium", amount: "130", unit: "mg" },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit, source: "factsText_table" }],
-          servingSizes: [{ text: "1 serving", source: "official_facts_table" }],
-          factsText: `Nutrition Facts Serving Size 1 serving ${row.ingredient} ${row.amount} ${row.unit}`,
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit, source: "factsText_table" }],
+        servingSizes: [{ text: "1 serving", source: "official_facts_table" }],
+        factsText: `Nutrition Facts Serving Size 1 serving ${row.ingredient} ${row.amount} ${row.unit}`,
       });
 
       assert.ok(preview.parserBlockers.includes("likely_food_or_non_supplement"), row.id);
@@ -3498,22 +3450,10 @@ describe("supplement brand-site repair preview", () => {
       { id: "hydration-creatine", name: "Example Hydration + Creatine", ingredient: "Electrolyte Blend" },
       { id: "reacta-c-elderberry", name: "Example Reacta-C & Elderberry", ingredient: "Calcium Ascorbate" },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: [{ name: row.ingredient, amount: "10", unit: "mg" }],
-          servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
-          factsText: `Supplement Facts Serving Size 1 capsule ${row.ingredient} 10 mg`,
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: [{ name: row.ingredient, amount: "10", unit: "mg" }],
+        servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
+        factsText: `Supplement Facts Serving Size 1 capsule ${row.ingredient} 10 mg`,
       });
 
       assert.ok(preview.parserBlockers.includes("likely_missing_product_active"), row.id);
@@ -3529,22 +3469,10 @@ describe("supplement brand-site repair preview", () => {
       { id: "ashwagandha", name: "Ashwagandha", ingredient: "Withania somnifera (ashwaganda) extract" },
       { id: "cranberry", name: "Cranberry Extract", ingredient: "Vaccinium macrocarpon extract" },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: [{ name: row.ingredient, amount: "10", unit: "mg" }],
-          servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
-          factsText: `Supplement Facts Serving Size 1 capsule ${row.ingredient} 10 mg`,
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: [{ name: row.ingredient, amount: "10", unit: "mg" }],
+        servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
+        factsText: `Supplement Facts Serving Size 1 capsule ${row.ingredient} 10 mg`,
       });
 
       assert.equal(preview.parserBlockers.includes("likely_missing_product_active"), false, row.id);
@@ -3746,21 +3674,9 @@ describe("supplement brand-site repair preview", () => {
       { id: "chunky-flavour", name: "Chunky Flavour - Fudge Brownie", ingredient: "Erythritol", amount: "2", unit: "g", serving: "3 g" },
       { id: "energy-gel", name: "Energy Gel - Caffeinated - Caramel Coffee", ingredient: "Maltodextrin", amount: "23.40", unit: "g", serving: "1 sachet (39 g)" },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit }],
-          servingSizes: [{ text: row.serving, source: "official_nutrition_table" }],
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: [{ name: row.ingredient, amount: row.amount, unit: row.unit }],
+        servingSizes: [{ text: row.serving, source: "official_nutrition_table" }],
       });
 
       assert.equal(preview.parserStatus, "structured_ready", row.id);
@@ -4507,21 +4423,9 @@ describe("supplement brand-site repair preview", () => {
       ["cimicifuga", "Supplement Facts Ingredientes: Por 1 comprimido: 20 mg de extracto seco de Cimicifuga racemosa"],
       ["aloe-vera", "Nutrition Facts 6 cucharadas aportan 59,82 ml de jugo de aloe vera"],
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${id}`,
-        dataOriginId: `example-brand:${id}`,
-        dataOriginUrl: `https://example.test/products/${id}`,
-        name: "Example Botanical",
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: id,
-          servingSizes: [{ text: "1 comprimido", source: "official_facts_table" }],
-          factsText,
-        },
+      const preview = repairExample(id, "Example Botanical", {
+        servingSizes: [{ text: "1 comprimido", source: "official_facts_table" }],
+        factsText,
       });
 
       assert.equal(preview.automatedBackfillReady, false, id);
@@ -4631,22 +4535,10 @@ describe("supplement brand-site repair preview", () => {
         factsText: "Supplement Facts Serving Size 2 Vegan Capsules Biotin 1000 mcg Chromium 800 mcg Ceylon Cinnamon Extract 250 mg (Cinnamomum verum) (bark)",
       },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: row.ingredientRows,
-          servingSizes: [{ text: "1 tablet", source: "official_facts_table" }],
-          factsText: row.factsText,
-        },
+      const preview = repairExample(row.id, row.name, {
+        ingredientRows: row.ingredientRows,
+        servingSizes: [{ text: "1 tablet", source: "official_facts_table" }],
+        factsText: row.factsText,
       });
 
       assert.equal(preview.automatedBackfillReady, false, row.id);
@@ -4755,22 +4647,10 @@ describe("supplement brand-site repair preview", () => {
         factsText: "Supplement Facts Serving Size 6 Capsules Baciulls coagulans (2 Billion CFU) 14mg",
       },
     ]) {
-      const preview = repairPreviewForRow({
-        id: `example-brand:${row.id}`,
-        dataOriginId: `example-brand:${row.id}`,
-        dataOriginUrl: `https://example.test/products/${row.id}`,
-        name: "Example OCR Label",
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId: row.id,
-          ingredientRows: row.ingredientRows,
-          servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
-          factsText: row.factsText,
-        },
+      const preview = repairExample(row.id, "Example OCR Label", {
+        ingredientRows: row.ingredientRows,
+        servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
+        factsText: row.factsText,
       });
 
       assert.equal(preview.automatedBackfillReady, false, row.id);
@@ -4882,22 +4762,10 @@ describe("repair preview ordered active evidence", () => {
       // Keep the origin ID neutral: it also participates in active-name matching.
       const sourceId = `active-check-${index}`;
       const ingredientRows = row.ingredients.map((name) => ({ name, amount: "10", unit: row.unit ?? "mg" }));
-      const preview = repairPreviewForRow({
-        id: `example-brand:${sourceId}`,
-        dataOriginId: `example-brand:${sourceId}`,
-        dataOriginUrl: `https://example.test/products/${sourceId}`,
-        name: row.name,
-        brand: "Example Brand",
-        upc: null,
-        offMarket: false,
-        searchText: "",
-        label: {
-          source: "example-brand",
-          sourceId,
-          ingredientRows,
-          servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
-          factsText: `Supplement Facts Serving Size 1 capsule ${ingredientRows.map((ingredient) => `${ingredient.name} ${ingredient.amount} ${ingredient.unit}`).join(" ")}`,
-        },
+      const preview = repairExample(sourceId, row.name, {
+        ingredientRows,
+        servingSizes: [{ text: "1 capsule", source: "official_facts_table" }],
+        factsText: `Supplement Facts Serving Size 1 capsule ${ingredientRows.map((ingredient) => `${ingredient.name} ${ingredient.amount} ${ingredient.unit}`).join(" ")}`,
       });
       assert.equal(preview.parserStatus, "structured_ready");
       assert.equal(preview.parserBlockers.includes("likely_missing_product_active"), row.missing);
