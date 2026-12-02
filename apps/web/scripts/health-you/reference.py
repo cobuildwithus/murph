@@ -5,16 +5,16 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "r26.1"
-MODEL_SHA256 = "9bc76a88884f7a7b8710bad1080cc5365ebd10d2fd82c105400e77c1d46e1961"
-REFERENCE_SHA256 = "08c7742715c06796543ffb3166c1d65467c482d24e79480a5f2fb93261d7bf81"
+VERSION = "r26.2"
+MODEL_SHA256 = "cdf36e2fd007efda0fac57f67e16257530376dbdff7007e5f55955eb687be854"
+REFERENCE_SHA256 = "2a0b30eab5ba93e7f82a4bcdc76738f4820bc0ab58ea0289f8c22f38df2550f7"
 
 
 TARGETS_SHA256 = "8db80e0698be703d44666645efe62cce318730dfa9aa7cf1cf5ef220d157dd97"
 
 
 def list_targets(study, questions):
-    raw = (study.parent / "work-r27/candidate/model/targets.json").read_bytes()
+    raw = (study / "targets.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != TARGETS_SHA256:
         raise ValueError("List target fingerprint mismatch")
     source = json.loads(raw)
@@ -54,7 +54,7 @@ def list_targets(study, questions):
 def release_cases(study):
     receipt = json.loads((study / "qa/freeze.json").read_bytes())
     if receipt["version"] != VERSION:
-        raise ValueError("Expected frozen release r26.1")
+        raise ValueError("Expected frozen release r26.2")
     digest = hashlib.sha256()
     for path in sorted((study / "model").iterdir()):
         if path.is_file():
@@ -68,11 +68,12 @@ def release_cases(study):
     if golden != json.loads(raw):
         raise ValueError("Golden files differ from frozen reference")
     cases = [row for rows in golden.values() for row in rows]
-    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 2084
+    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 2444
             and len(golden.get("round25.json", [])) == 147
             and len(golden.get("round26.json", [])) == 98
-            and len(golden.get("round261.json", [])) == receipt["new_reference_histories"] == 768):
-        raise ValueError("Expected 2084 distinct cases, including 147 R25, 98 R26 and 768 R26.1 histories")
+            and len(golden.get("round261.json", [])) == 768
+            and len(golden.get("round262.json", [])) == receipt["new_reference_histories"] == 360):
+        raise ValueError("Expected 2444 distinct cases, including 147 R25, 98 R26, 768 R26.1 and 360 R26.2 histories")
     if not all(any(r["history"].values()) and r["expected"]["version"] == VERSION for r in cases):
         raise ValueError(f"Every history must be nonempty and scored with {VERSION}")
     return cases
@@ -85,7 +86,7 @@ def main(study):
     from hazard import BACKGROUND
 
     if age.M["version"] != VERSION:
-        raise ValueError("Expected frozen release r26.1")
+        raise ValueError("Expected frozen release r26.2")
 
     web = Path(__file__).resolve().parents[2]
     def write(path, data):

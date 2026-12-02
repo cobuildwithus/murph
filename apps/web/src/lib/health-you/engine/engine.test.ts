@@ -60,7 +60,7 @@ describe("research scorer parity", () => {
     expect(read([corrected, former, quit])).toEqual(read([former, quit]));
   });
 
-  it("contains the entire synthetic release", () => expect(new Set(cases.map((r) => r.case)).size).toBe(2084));
+  it("contains the entire synthetic release", () => expect(new Set(cases.map((r) => r.case)).size).toBe(2444));
   for (const row of cases)
     it(row.case, () => {
       compare(fromRaw(row.member, row.as_of, row.history), row.expected, row.case);
