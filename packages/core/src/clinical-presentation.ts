@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { resolveVaultPathOnDisk } from "./path-safety.ts";
 import { createHash } from "node:crypto";
-import { externalRefForFhir, indexOriginalClinicalResources } from "@murphai/clinical-records";
+import { classifyClinicalFhirSourceRevision, externalRefForFhir, indexOriginalClinicalResources } from "@murphai/clinical-records";
 import type { EventRecord } from "@murphai/contracts";
 import { clinicalWitnesses, lookupClinicalProof, type ClinicalRecordChange } from "./clinical-change-receipts.ts";
 import { readAttestedClinicalPage } from "./clinical-evidence.ts";
@@ -12,8 +12,12 @@ type Ref = Pick<NonNullable<EventRecord["externalRef"]>, "system" | "resourceTyp
 function attestedResources(vaultRoot: string) {
   const pages = new Map<string, ReturnType<typeof readPage>>();
   async function readPage(p: ClinicalProofLocator) {
-    const bytes = await readAttestedClinicalPage(vaultRoot, p.rawRef, p, p.type, "overlap", p);
-    return indexOriginalClinicalResources(bytes.toString("utf8"));
+    try {
+      const bytes = await readAttestedClinicalPage(vaultRoot, p.rawRef, p, p.type, "overlap", p);
+      return indexOriginalClinicalResources(bytes.toString("utf8"));
+    } catch {
+      throw new Error("Clinical match evidence could not be verified.");
+    }
   }
   return async (p: ClinicalProofLocator) => {
     const id = JSON.stringify([p.rawRef, p.manifestSha256, p.pageSha256, p.system]);
@@ -24,7 +28,9 @@ function attestedResources(vaultRoot: string) {
       pages.set(id, read);
     }
     const content = (await read).get(p.type + "/" + p.id);
-    return content && createHash("sha256").update(content).digest("hex") === p.contentSha256 ? content : null;
+    if (!content || createHash("sha256").update(content).digest("hex") !== p.contentSha256) return null;
+    const revision = classifyClinicalFhirSourceRevision(JSON.parse(content).meta?.lastUpdated);
+    return revision.source === "resource" && revision.version === p.version ? content : null;
   };
 }
 
@@ -123,24 +129,37 @@ export async function clinicalUnitPublication(vaultRoot: string, unit: ClinicalU
 
 // Cache successful attestation only, scoped to the physical files that supplied it.
 // A restore or an in-place modification changes the stamp. No resource text survives a read.
-const verifiedWitnesses = new Map<string, string>();
-async function verifyNamedWitness(vaultRoot: string, witness: ClinicalWitness, verify: ReturnType<typeof attestedResources>) {
+const verifiedVaults = new Map<string, Set<string>>();
+
+function namedFileStamps(vaultRoot: string) {
+  const files = new Map<string, Promise<string>>();
+  async function stamp(relativePath: string) {
+    const location = await resolveVaultPathOnDisk(vaultRoot, relativePath);
+    const info = await stat(location.absolutePath, { bigint: true });
+    return [info.dev, info.ino, info.ctimeNs, info.size].join("/");
+  }
+  return (relativePath: string) => {
+    const existing = files.get(relativePath);
+    if (existing) return existing;
+    const pending = stamp(relativePath);
+    files.set(relativePath, pending);
+    return pending;
+  };
+}
+
+async function verifyNamedWitness(witness: ClinicalWitness, verify: ReturnType<typeof attestedResources>,
+  stamp: ReturnType<typeof namedFileStamps>, previous: ReadonlySet<string> | undefined, certified: Set<string>) {
   const parts = [witness.apple, witness.direct];
   if (witness.apple.sourceSystem !== "apple-health-fhir" || witness.direct.sourceSystem === "apple-health-fhir"
     || counterpart(witness.apple) !== counterpart(witness.direct)
     || parts.some(p => externalRefForFhir({ ...p, resourceType: p.type, resourceId: p.id }).system !== p.system)) return false;
-  const stamps = await Promise.all(parts.flatMap(p => [p.manifestPath, p.rawRef]).map(async relativePath => {
-    const location = await resolveVaultPathOnDisk(vaultRoot, relativePath);
-    const info = await stat(location.absolutePath, { bigint: true });
-    return [info.dev, info.ino, info.ctimeNs, info.size].join("/");
-  }));
-  const identity = JSON.stringify([vaultRoot, witness]);
-  const stamp = stamps.join(":");
-  if (verifiedWitnesses.get(identity) === stamp) return true;
-  const apple = await verify(witness.apple);
-  if (!apple || apple !== await verify(witness.direct)) return false;
-  if (verifiedWitnesses.size >= 2048) verifiedWitnesses.clear();
-  verifiedWitnesses.set(identity, stamp);
+  const stamps = await Promise.all(parts.flatMap(p => [p.manifestPath, p.rawRef]).map(stamp));
+  const certificate = createHash("sha256").update(JSON.stringify([witness, stamps])).digest("base64");
+  if (!previous?.has(certificate)) {
+    const apple = await verify(witness.apple);
+    if (!apple || apple !== await verify(witness.direct)) return false;
+  }
+  certified.add(certificate);
   return true;
 }
 
@@ -156,11 +175,14 @@ export async function readClinicalPresentationAliases(vaultRoot: string, signal?
   const appleIds = await historicalClinicalParentIds(vaultRoot, pairs.map(w => ref(w.apple)));
   const heads = await findEventsByExternalRefs({ vaultRoot, refs: pairs.map(w => ({ ...ref(w.direct), facet: null })) });
   const verify = attestedResources(vaultRoot);
+  const stamp = namedFileStamps(vaultRoot);
+  const previous = verifiedVaults.get(vaultRoot);
+  const certified = new Set<string>();
   for (const [index, witness] of pairs.entries()) {
     signal?.throwIfAborted();
     let target = null;
     try {
-      if (await verifyNamedWitness(vaultRoot, witness, verify)) target = heads[index]?.id ?? null;
+      if (await verifyNamedWitness(witness, verify, stamp, previous, certified)) target = heads[index]?.id ?? null;
     } catch {
       // Preserve suppression if an immutable proof file is missing on restore.
     }
@@ -168,5 +190,9 @@ export async function readClinicalPresentationAliases(vaultRoot: string, signal?
       aliases.set(id, aliases.has(id) && aliases.get(id) !== target ? null : target);
     }
   }
+  // Retain a complete pass for each resident vault, replacing stale certificates on every read.
+  verifiedVaults.delete(vaultRoot);
+  if (verifiedVaults.size >= 4) verifiedVaults.delete(verifiedVaults.keys().next().value!);
+  verifiedVaults.set(vaultRoot, certified);
   return aliases;
 }

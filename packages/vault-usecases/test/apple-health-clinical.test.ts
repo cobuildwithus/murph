@@ -163,9 +163,10 @@ describe("Apple Health through the clinical vault importer", () => {
 const slice = { coverage: "whole-family" as const, queryFingerprint: "c".repeat(64), resourceType: "Observation" as const,
   queryScopeId: "vitals", sliceId: "whole" };
 
-function direct(values: unknown[], runId = randomUUID(), patientIdHash = chart.patientIdHash) {
+function direct(values: unknown[], runId = randomUUID(), patientIdHash = chart.patientIdHash, original = true) {
   return importClinicalFhirSnapshot({ vaultRoot, connectionId: "synthetic-direct", retrievalJobId: runId + "-batch-0",
-    batch: { runId, index: 0 }, generation: 1, assertCurrent: async () => {}, evidenceRepresentation: "original-json-v1",
+    batch: { runId, index: 0 }, generation: 1, assertCurrent: async () => {},
+    ...(original && { evidenceRepresentation: "original-json-v1" as const }),
     fetchedAt: acceptedAt, fhirBaseUrlHash: chart.fhirBaseUrlHash, patientIdHash, sourceSystem: "epic-fhir",
     retrievalProtocol: "query-slices-v2", requestedScopes: [], grantedScopes: [],
     retrievalSlices: [slice], completedRetrievalSlices: [], pages: [{ ...slice,
@@ -380,6 +381,34 @@ describe("verified cross-source clinical presentation", () => {
     expect(apple.receipt.witnesses).toBeUndefined();
     expect((await readVaultTolerant(vaultRoot)).events.length).toBe(2);
   });
+
+  it("requires a fresh original-token SMART retrieval to corroborate a historical direct event", async () => {
+    const legacy = await direct([resource], randomUUID(), chart.patientIdHash, false);
+    expect(legacy.receipt.binding).toBeUndefined();
+    const apple = (await upload(body([r4(resource)]))).snapshot!;
+    expect(apple.receipt.witnesses).toBeUndefined();
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(2);
+    const fresh = await direct([resource]);
+    expect(fresh.canonical.createdCount).toBe(0);
+    expect(fresh.receipt.witnesses?.length).toBe(1);
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(1);
+  });
+
+  it.each([["precision", 2, 0], ["duplicate-key", 2, 0], ["modifier", 1, 1]] as const)(
+    "keeps original %s differences out of proof and preserves the parser's disposition", async (difference, eventCount, reviewCount) => {
+      await direct([resource]);
+      const text = JSON.stringify(resource);
+      const variants = {
+        precision: text.replace('"value":161', '"value":161.0000000000000000001'),
+        "duplicate-key": text.replace('"status":"final"', '"statu\\u0073":"final","status":"final"'),
+        modifier: JSON.stringify({ ...resource, modifierExtension: [{ url: "urn:synthetic:adjusted", valueBoolean: true }] }),
+      };
+      const result = (await upload(body([{ release: "R4", resourceJson: variants[difference] }]))).snapshot!;
+      expect(result.receipt.witnesses).toBeUndefined();
+      expect(result.reviewDecisionCount).toBe(reviewCount);
+      expect((await readVaultTolerant(vaultRoot)).events.length).toBe(eventCount);
+    },
+  );
 
   it("requires an unambiguous issuer for an Apple lineage", async () => {
     await upload(body([r4(resource)]));
