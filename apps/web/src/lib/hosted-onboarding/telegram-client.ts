@@ -59,6 +59,7 @@ export async function callHostedTelegramApi(input: {
         body: JSON.stringify(input.body),
         headers: { "content-type": "application/json" },
         method: "POST",
+        redirect: "manual",
         signal: controller.signal,
       });
     } catch {

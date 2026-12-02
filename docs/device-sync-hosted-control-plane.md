@@ -463,7 +463,9 @@ complete bounded optional-time-zone body before canonical member mutation and
 uses the canonical signup-welcome route without suppressing trial activation;
 it does not enter device sync. Sign-in honors the
 resume, omitted-intent inference, and future explicit-connect authority split
-above. The derived route accepts only the closed overnight summary contract,
+above. After Junction mints the credential, Web checks the initiating native
+session and historical launch consent again before releasing it to the phone.
+The derived route accepts only the closed overnight summary contract,
 reuses one active member-owned Junction connection, and never establishes or
 reactivates a lane from data ingress.
 

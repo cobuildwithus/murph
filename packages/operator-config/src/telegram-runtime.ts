@@ -31,6 +31,7 @@ export type TelegramFetchImplementation = (
     body?: string | Blob | FormData
     headers?: Record<string, string>
     method: string
+    redirect?: RequestRedirect
     signal?: AbortSignal
   },
 ) => Promise<TelegramFetchResponse>
@@ -635,6 +636,7 @@ async function sendTelegramBotApiRequest(input: {
       `${input.baseUrl}/bot${input.token}/${input.operation}`,
       {
         method: input.method,
+        redirect: 'manual',
         headers: {
           'content-type': 'application/json',
         },

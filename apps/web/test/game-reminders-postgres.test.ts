@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApplePushRequest } from "@/src/lib/apple-push/send";
 
@@ -45,7 +45,7 @@ async function member(zone = "UTC", capable = true, sweepAt = now) {
   const sessionId = id;
   await db.hostedAuthRecord.create({ data: { id: sessionId, model: "session", memberId: id, payloadEncrypted: "unused",
     expiresAt: new Date("2027-01-01T00:00:00Z"), createdAt: now, updatedAt: now } });
-  await db.companionPushRoute.create({ data: { userId: id, installationId: randomUUID(), token: "ab".repeat(32),
+  await db.companionPushRoute.create({ data: { userId: id, installationId: randomUUID(), token: randomBytes(32).toString("hex"),
     topic: "ai.withmurph.app.dev", environment: "development", alertsAllowed: true, gameSessionId: sessionId, gameReminders: capable, updatedAt: now } });
   return id;
 }

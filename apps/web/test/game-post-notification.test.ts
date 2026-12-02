@@ -6,7 +6,7 @@ const m = vi.hoisted(() => ({ replyAccess: vi.fn(), routes: vi.fn(), route: vi.f
   profiles: vi.fn(), labels: vi.fn(), open: vi.fn() }));
 vi.mock("@/src/lib/apple-push/send", async original => ({ ...await original<typeof import("@/src/lib/apple-push/send")>(), prepareApplePushProviderToken: async () => ({ issuedAt: Date.now(), value: "test-provider-token" }), sendApplePush: m.send }));
 vi.mock("@/src/lib/companion/push-route", async original => ({ ...await original<typeof import("@/src/lib/companion/push-route")>(), forgetCompanionPushRoute: m.forget }));
-vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ companionPushRoute: { findFirst: m.route }, gameEvent: { updateMany: m.update }, game: { findUnique: m.game }, gameBlock: { findMany: m.blocks }, gameReport: { findFirst: m.report },
+vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ companionPushRoute: { findMany: m.route }, gameEvent: { updateMany: m.update }, game: { findUnique: m.game }, gameBlock: { findMany: m.blocks }, gameReport: { findFirst: m.report },
   gameProfile: { findMany: m.profiles }, gameContactLabel: { findMany: m.labels } }) }));
 vi.mock("@/src/lib/game/crypto", async original => ({ ...await original<typeof import("@/src/lib/game/crypto")>(), openGameTexts: m.open }));
 vi.mock("@/src/lib/game/service", () => ({ canReadGameReply: m.replyAccess }));
@@ -46,7 +46,8 @@ describe("one daily game notifier", () => {
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
     m.previous.mockResolvedValue([]); m.blocks.mockResolvedValue([]); m.report.mockResolvedValue(null);
     m.claims.mockImplementation(async ({ data }) => ({ count: data.length }));
-    m.route.mockResolvedValue({ userId: "p1" }); m.send.mockResolvedValue("sent"); m.update.mockResolvedValue({ count: 1 });
+    m.route.mockImplementation(async ({ where }) => [{ userId: where.OR[1].userId }]);
+    m.send.mockResolvedValue("sent"); m.update.mockResolvedValue({ count: 1 });
     namesReadable();
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
@@ -144,7 +145,7 @@ describe("one daily game notifier", () => {
     if (reason === "blocked") m.blocks.mockResolvedValue([{ blockerMemberId: "p1", blockedMemberId: "p2" }]);
     if (reason === "reported") m.report.mockResolvedValue({ id: "report" });
     if (reason === "void") s.game.status = "void";
-    if (reason === "route") m.route.mockResolvedValue(null);
+    if (reason === "route") m.route.mockResolvedValue([]);
     if (reason === "expired") vi.setSystemTime(n.request.expiresAt);
     if (reason === "milestone") s.entries.push(post("p1"));
     m.game.mockResolvedValue(stored(s)); await deliverGamePostNotification(n);
@@ -154,7 +155,8 @@ describe("one daily game notifier", () => {
   });
   it("revalidates session and exact token, preserves uncertain claims, and forgets only rejected tokens", async () => {
     const [n] = await claim(); m.send.mockRejectedValueOnce(new Error("uncertain")); await deliverGamePostNotification(n);
-    expect(m.route.mock.calls[0][0].where).toMatchObject({ gameSessionId: "session-one", ...target, member: { authRecords: { some: { id: "session-one" } } } });
+    expect(m.route.mock.calls[0][0].where).toMatchObject(target);
+    expect(m.route.mock.calls[0][0].where.OR[1]).toMatchObject({ gameSessionId: "session-one", member: { authRecords: { some: { id: "session-one" } } } });
     expect(m.update.mock.calls[0][0].data.payload.outcome).toBe("failed");
     m.send.mockResolvedValue("unregistered"); await deliverGamePostNotification(n); expect(m.forget).toHaveBeenCalledExactlyOnceWith("p1", target.token);
   });
@@ -177,7 +179,7 @@ describe("one reply push per post", () => {
     vi.resetAllMocks(); vi.useFakeTimers(); vi.setSystemTime(clock);
     m.claims.mockResolvedValue({ count: 1 });
     m.routes.mockResolvedValue([{ userId: "owner", ...target, gameSessionId: "reply-session" }]);
-    m.route.mockResolvedValue({ userId: "owner" }); m.replyAccess.mockResolvedValue(true); m.send.mockResolvedValue("sent");
+    m.route.mockResolvedValue([{ userId: "owner" }]); m.replyAccess.mockResolvedValue(true); m.send.mockResolvedValue("sent");
     namesReadable();
   });
   afterEach(() => vi.useRealTimers());
@@ -195,7 +197,7 @@ describe("one reply push per post", () => {
     expect(m.claims.mock.calls[0][0].data[0]).toEqual({ gameId: "game-reply", actor: "system", type: "reply_notification",
       commandKey: "game-reply-push:post-reply", payload: { entryId: "post-reply" } });
     expect(m.replyAccess).toHaveBeenCalledWith(input.gameId, input.replyId, input.memberId);
-    expect(m.route.mock.calls[0][0].where).toMatchObject({ gameSessionId: "reply-session", alertsAllowed: true, member: { suspendedAt: null } });
+    expect(m.route.mock.calls[0][0].where.OR[1]).toMatchObject({ gameSessionId: "reply-session", alertsAllowed: true, member: { suspendedAt: null } });
   });
   it("never releases the post claim after delete, missing enrollment or uncertain failure", async () => {
     m.routes.mockResolvedValue([]);
@@ -219,9 +221,9 @@ describe("one reply push per post", () => {
   });
   it("suppresses revoked sessions and cleans up unregistered tokens", async () => {
     const notification = await claimGameReplyNotification(tx, input);
-    m.route.mockResolvedValue(null); await deliverGameReplyNotification(notification!);
+    m.route.mockResolvedValue([]); await deliverGameReplyNotification(notification!);
     expect(m.send).not.toHaveBeenCalled();
-    m.route.mockResolvedValue({ userId: "owner" }); m.send.mockResolvedValue("unregistered");
+    m.route.mockResolvedValue([{ userId: "owner" }]); m.send.mockResolvedValue("unregistered");
     await deliverGameReplyNotification(notification!);
     expect(m.forget).toHaveBeenCalledWith("owner", target.token);
   });

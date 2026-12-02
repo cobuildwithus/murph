@@ -253,11 +253,7 @@ export function buildHostedWranglerDeployConfig(
         persist: true,
         head_sampling_rate: environment.logHeadSamplingRate,
       },
-      traces: {
-        enabled: true,
-        persist: true,
-        head_sampling_rate: environment.traceHeadSamplingRate,
-      },
+      traces: { enabled: false },
     },
     secrets: {
       required: [...HOSTED_WORKER_REQUIRED_SECRET_NAMES],

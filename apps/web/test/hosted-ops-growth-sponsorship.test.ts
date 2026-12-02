@@ -1,4 +1,3 @@
-import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -85,10 +84,7 @@ describe("hosted ops growth sponsorship metrics", () => {
         $queryRaw: vi.fn().mockRejectedValue(error),
       } as HostedGrowthSponsorshipQueryClient,
     )).resolves.toEqual({ available: false });
-    expect(errorSpy).toHaveBeenCalledWith(
-      "Failed to read hosted growth sponsorship metrics.",
-      error,
-    );
+    expect(errorSpy.mock.calls).toEqual([["Failed to read hosted growth sponsorship metrics."]]);
 
     errorSpy.mockRestore();
   });
@@ -114,15 +110,7 @@ describe("hosted ops growth sponsorship metrics", () => {
         }]),
       } as HostedGrowthSponsorshipQueryClient,
     )).resolves.toEqual({ available: false });
-    expect(errorSpy).toHaveBeenCalledWith(
-      "Failed to read hosted growth sponsorship metrics.",
-      expect.any(ContractValidationError),
-    );
-    const loggedError = errorSpy.mock.calls[0]?.[1];
-    expect(loggedError).toBeInstanceOf(ContractValidationError);
-    expect((loggedError as Error).message).toContain(
-      "activeMonthlyCapUsdCents",
-    );
+    expect(errorSpy.mock.calls).toEqual([["Failed to read hosted growth sponsorship metrics."]]);
 
     errorSpy.mockRestore();
   });

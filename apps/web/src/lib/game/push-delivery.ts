@@ -20,13 +20,20 @@ export async function deliverGamePush(notification: { memberId: string; sessionI
     if (!providerToken) return "failed";
     if (notification.request.expiresAt.getTime() <= Date.now() || !await stillValid()) return "superseded";
     // Last, so a route replaced or signed out during the content recheck gets nothing.
-    const current = await getPrisma().companionPushRoute.findFirst({
-      where: { userId: notification.memberId, ...notification.request.target, alertsAllowed: true, gameSessionId: notification.sessionId,
-        ...(notification.requireGameReminders ? { gameReminders: true } : {}),
-        member: { suspendedAt: null, authRecords: { some: { model: "session", id: notification.sessionId, expiresAt: { gt: new Date() } } } } },
+    const owners = await getPrisma().companionPushRoute.findMany({
+      where: {
+        ...notification.request.target,
+        OR: [
+          { userId: { not: notification.memberId } },
+          { userId: notification.memberId, alertsAllowed: true, gameSessionId: notification.sessionId,
+            ...(notification.requireGameReminders ? { gameReminders: true } : {}),
+            member: { suspendedAt: null, authRecords: { some: { model: "session", id: notification.sessionId, expiresAt: { gt: new Date() } } } } },
+        ],
+      },
+      take: 2,
       select: { userId: true },
     });
-    if (!current || notification.request.expiresAt.getTime() <= Date.now()) return "superseded";
+    if (owners.length !== 1 || owners[0]?.userId !== notification.memberId || notification.request.expiresAt.getTime() <= Date.now()) return "superseded";
     const outcome = await sendApplePush(notification.request, { providerToken });
     if (outcome === "unregistered") await forgetCompanionPushRoute(notification.memberId, notification.request.target.token);
     return outcome;

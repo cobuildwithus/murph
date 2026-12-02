@@ -22,8 +22,11 @@ describe("public route errors", () => {
   });
 
   it("preserves Invalid JSON only when the reader rejects JSON bytes", () => {
-    expect(() => parseJsonInput("{")).toThrow(RequestInputError);
-    try { parseJsonInput("{"); } catch (error) {
+    const invalidBody = "synthetic private content";
+    expect(() => parseJsonInput(invalidBody)).toThrow(RequestInputError);
+    try { parseJsonInput(invalidBody); } catch (error) {
+      expect(error).toMatchObject({ message: "Request body is not valid JSON." });
+      expect(error).not.toHaveProperty("cause");
       expect(classifyPublicRouteError(error)).toEqual({ error: "Invalid JSON.", status: 400 });
     }
   });

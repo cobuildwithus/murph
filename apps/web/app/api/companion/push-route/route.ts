@@ -13,7 +13,7 @@ export const POST = withJsonError(async (request: Request) => {
   const body = await readRawBodyBuffer(request, { limitBytes: 1_024 });
   const parsed = companionPushRouteRegistrationSchema.safeParse(parseRequestJson(body.toString("utf8")));
   if (!parsed.success) throw new RequestInputError("Invalid companion push route.");
-  await registerCompanionPushRoute(auth.member.id, parsed.data);
+  await registerCompanionPushRoute(auth, parsed.data);
   return jsonOk({ registered: true });
 });
 

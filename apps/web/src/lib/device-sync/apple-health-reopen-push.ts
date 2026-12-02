@@ -302,7 +302,12 @@ async function readDueMembers(db: ReadClient, input: {
     LEFT JOIN game_profile profile ON profile.member_id = due.member_id
     LEFT JOIN device_source_no_data_outreach_preference preference
       ON preference.user_id = due.member_id AND preference.source_provider_slug = ${SOURCE_PROVIDER_SLUG}
-    WHERE route.alerts_allowed AND route.reopen_reminders IS NOT FALSE AND route.topic = ANY(${[...APPLE_PUSH_TOPICS]}::text[])
+    WHERE NOT EXISTS (
+        SELECT 1 FROM companion_push_route other
+        WHERE (other.environment, other.topic, other.token) = (route.environment, route.topic, route.token)
+          AND other.user_id <> route.user_id
+      )
+      AND route.alerts_allowed AND route.reopen_reminders IS NOT FALSE AND route.topic = ANY(${[...APPLE_PUSH_TOPICS]}::text[])
       AND member.suspended_at IS NULL
       AND (member.companion_last_contact_at IS NULL OR member.companion_last_contact_at <= ${quietSince}::timestamp)
       AND (preference.user_id IS NULL OR preference.reminder_after_days IS NOT NULL)

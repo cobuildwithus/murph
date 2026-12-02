@@ -75,6 +75,7 @@ import {
 import {
   readHostedProviderCredentialDiagnosticKind,
 } from "./hosted-provider-credential-diagnostics.ts";
+import { fetchCloudflareProvider } from "./worker-fetch.ts";
 import { readHostedOpenAiImageRequest } from "./runner-egress-openai-image-request.ts";
 import {
   DEFAULT_ELEVENLABS_API_BASE_URL,
@@ -637,10 +638,7 @@ async function maybeHandleHostedDataApiRequest(input: {
       input.request,
       createHostedDataApiUpstreamUrl(input.url, upstreamBaseUrl),
       headers,
-      {
-        body: upstreamBody,
-        redirect: "manual",
-      },
+      { body: upstreamBody },
     ),
     url: input.url,
   });
@@ -1550,7 +1548,7 @@ async function maybeHandleGeminiRequest(input: {
     input.request,
     input.url,
     headers,
-    { body: JSON.stringify(parsedBody), redirect: "manual" },
+    { body: JSON.stringify(parsedBody) },
   );
   const providerRequestStartedAt = Date.now();
   const response = await fetchAuthorizedProviderUpstream({
@@ -2409,7 +2407,11 @@ async function fetchAuthorizedProviderUpstream(input: {
   }
   const upstreamStartedAt = Date.now();
   try {
-    const response = await (input.upstreamFetchImpl ?? fetch)(input.upstreamRequest);
+    const response = await fetchCloudflareProvider(
+      input.upstreamRequest,
+      undefined,
+      input.upstreamFetchImpl,
+    );
     emitHostedProviderEgressDiagnostic({
       authorization: input.authorization,
       providerKind: input.providerKind,
@@ -2625,7 +2627,6 @@ async function createHostedRunnerUpstreamRequest(
   headers: Headers,
   options: {
     body?: BodyInit | null;
-    redirect?: RequestRedirect;
   } = {},
 ): Promise<Request> {
   return new Request(url, {
@@ -2634,7 +2635,6 @@ async function createHostedRunnerUpstreamRequest(
       : options.body ?? await source.arrayBuffer(),
     headers,
     method: source.method,
-    redirect: options.redirect ?? source.redirect,
     signal: source.signal,
   });
 }

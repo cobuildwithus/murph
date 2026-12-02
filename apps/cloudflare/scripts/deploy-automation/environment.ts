@@ -19,7 +19,6 @@ import {
   requireConfiguredString,
 } from "./shared.ts";
 const DEFAULT_LOG_HEAD_SAMPLING_RATE = 1;
-const DEFAULT_TRACE_HEAD_SAMPLING_RATE = 1;
 const NAMED_CONTAINER_INSTANCE_TYPES = [
   "basic",
   "dev",
@@ -74,7 +73,6 @@ export interface HostedDeployAutomationEnvironment {
   retryDelayMs: string;
   runnerCommitTimeoutMs: string;
   runnerReadyTimeoutMs: string;
-  traceHeadSamplingRate: number;
   webControlTimeoutMs: string;
   workerName: string;
   workerVars: Record<string, string>;
@@ -168,11 +166,6 @@ export function readHostedDeployAutomationEnvironment(
       source.CF_RUNNER_READY_TIMEOUT_MS,
       "20000",
       "CF_RUNNER_READY_TIMEOUT_MS",
-    ),
-    traceHeadSamplingRate: normalizeSamplingRate(
-      source.CF_TRACE_HEAD_SAMPLING_RATE,
-      DEFAULT_TRACE_HEAD_SAMPLING_RATE,
-      "CF_TRACE_HEAD_SAMPLING_RATE",
     ),
     webControlTimeoutMs: timeouts.webControlTimeoutMs,
     workerName,

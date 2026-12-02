@@ -1,7 +1,9 @@
 import "server-only";
 import * as z from "@murphai/contracts/zod-runtime";
+import type { Prisma } from "@prisma/client";
 
 import { APPLE_PUSH_TOPICS, type ApplePushTarget } from "../apple-push/send";
+import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { getPrisma } from "../prisma";
 import { requirePersonalMember } from "./member-access";
 
@@ -29,9 +31,23 @@ export function preservesOtherInstallationAlerts(
   return Boolean(current?.alertsAllowed && current.installationId !== registration.installationId && !registration.alertsAllowed);
 }
 
-export async function registerCompanionPushRoute(memberId: string, registration: CompanionPushRouteRegistration): Promise<void> {
+/** A push address belongs to one app installation, even when its member changes. */
+export async function releasePreviousPushAddressOwner(
+  tx: Prisma.TransactionClient,
+  memberId: string,
+  { environment, topic, token }: ApplePushTarget,
+): Promise<void> {
+  const address = JSON.stringify([environment, topic, token]);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('companion-push-address'), hashtext(${address}))`;
+  await tx.companionPushRoute.deleteMany({ where: { environment, topic, token, userId: { not: memberId } } });
+}
+
+export async function registerCompanionPushRoute(auth: HostedNativeMemberAuth, registration: CompanionPushRouteRegistration): Promise<void> {
+  const memberId = auth.member.id;
   await getPrisma().$transaction(async (tx) => {
+    await assertHostedNativeMemberAuthCurrentTx(auth, tx);
     await requirePersonalMember(tx, memberId);
+    await releasePreviousPushAddressOwner(tx, memberId, registration);
     const current = await tx.companionPushRoute.findUnique({ where: { userId: memberId } });
     if (preservesOtherInstallationAlerts(current, registration)) return;
     const sameAddress = current

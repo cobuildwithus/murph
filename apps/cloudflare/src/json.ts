@@ -6,7 +6,10 @@ export function parseJsonInput(value: string): unknown {
   try {
     return JSON.parse(value);
   } catch (error) {
-    if (error instanceof SyntaxError) throw new InvalidJsonInputError(error.message, { cause: error });
+    if (error instanceof SyntaxError) {
+      // Parser messages can quote the submitted body. Worker errors enter structured logs.
+      throw new InvalidJsonInputError("Request body is not valid JSON.");
+    }
     throw error;
   }
 }

@@ -3319,9 +3319,10 @@ describe("handleRunnerOutboundRequest", () => {
     });
     expect(fetchMock).toHaveBeenCalledOnce();
     const telegramRequest = fetchMock.mock.calls[0]?.[0];
-    expect(String(telegramRequest)).toBe(
-      "https://api.telegram.org/bottelegram-token/getFile?file_id=telegram_file_123",
-    );
+    expect(telegramRequest).toMatchObject({
+      redirect: "manual",
+      url: "https://api.telegram.org/bottelegram-token/getFile?file_id=telegram_file_123",
+    });
   });
 
   it("downloads Telegram files as bounded normalized file responses", async () => {

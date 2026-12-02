@@ -22,7 +22,7 @@ import {
   asWorkerStringEnvironment,
 } from "../../worker-contracts.ts";
 import {
-  normalizeCloudflareWorkerFetch,
+  fetchCloudflareProvider,
 } from "../../worker-fetch.ts";
 import {
   readCachedRequestText,
@@ -100,7 +100,7 @@ async function handleTelegramUsageLimitNoticeRoute(
   try {
     await sendHostedProviderTelegramMessage(providerRequest, {
       env: workerEnv as NodeJS.ProcessEnv,
-      fetchImplementation: normalizeCloudflareWorkerFetch(),
+      fetchImplementation: fetchCloudflareProvider,
       signal: context.request.signal,
       telegramMaxDeliveryAttempts: 1,
     });

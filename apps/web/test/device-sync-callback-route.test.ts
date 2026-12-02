@@ -273,7 +273,7 @@ describe("hosted device-sync callback boundary", () => {
   });
 
   it("preserves source intent on provider callback error redirects", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.handleConnectionCallback.mockRejectedValueOnce(deviceSyncError({
       code: "OAUTH_CALLBACK_REJECTED",
       details: {
@@ -283,7 +283,7 @@ describe("hosted device-sync callback boundary", () => {
         returnTo: "https://control.example.test/connect",
       },
       httpStatus: 400,
-      message: "OAuth authorization was denied or canceled.",
+      message: "synthetic private provider detail",
       retryable: false,
     }));
 
@@ -298,6 +298,11 @@ describe("hosted device-sync callback boundary", () => {
     expect(location).toContain("deviceSyncError=OAUTH_CALLBACK_REJECTED");
     expect(location).toContain("connectSource=garmin");
     expect(location).toContain("connectTarget=garmin");
+    expect(warn).toHaveBeenCalledWith("Hosted device-sync connection callback failed.", {
+      errorCode: "OAUTH_CALLBACK_REJECTED",
+      httpStatus: 400,
+      provider: "junction",
+    });
     expect(response.headers.get("set-cookie")).toBeNull();
   });
 

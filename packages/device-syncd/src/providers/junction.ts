@@ -10259,8 +10259,17 @@ function buildJunctionRedirectUrl(callbackUrl: string, state: string): string {
 }
 
 function validateJunctionLinkOutcome(query: URLSearchParams): void {
-  if (normalizeString(query.get("error")) ?? normalizeString(query.get("error_description"))) {
-    throw junctionLinkFailedError("Junction Link callback reported a failed link outcome.", query);
+  const error = normalizeString(query.get("error"));
+  if (error ?? normalizeString(query.get("error_description"))) {
+    // These errors can be stored with the connection. Retain only known
+    // outcomes and keep provider prose and callback state request-local.
+    if (error === "access_denied") {
+      throw junctionLinkFailedError("Junction Link authorization was denied.");
+    }
+    if (query.get("error_type") === "provider_credential_error") {
+      throw junctionLinkFailedError("Junction Link reported a provider credential failure.");
+    }
+    throw junctionLinkFailedError("Junction Link callback reported a failed link outcome.");
   }
 
   const status = normalizeString(query.get("status"))?.toLowerCase();
@@ -10269,32 +10278,19 @@ function validateJunctionLinkOutcome(query: URLSearchParams): void {
     (status && ["cancelled", "canceled", "error", "failed"].includes(status))
     || (linkState && ["cancelled", "canceled", "error", "failed"].includes(linkState))
   ) {
-    throw junctionLinkFailedError("Junction Link callback reported a failed link state.", query);
+    throw junctionLinkFailedError("Junction Link callback reported a failed link state.");
   }
 
   const success = normalizeString(query.get("success"))?.toLowerCase();
   if (success && !["1", "true", "yes"].includes(success)) {
-    throw junctionLinkFailedError("Junction Link callback did not report a successful link outcome.", query);
+    throw junctionLinkFailedError("Junction Link callback did not report a successful link outcome.");
   }
 }
 
-// Junction reports why a hosted Link attempt failed only through these
-// callback query params. Fold them into one sanitized reason inside the error
-// message so the persisted `last_error_message` and hosted logs carry the
-// cause. The diagnostic helper fails closed: it redacts secrets, identifiers,
-// and URLs, and drops a value entirely when it still looks unsafe.
-function junctionLinkFailedError(message: string, query: URLSearchParams): DeviceSyncError {
-  const reason = ["error", "error_type", "error_description", "status", "state", "success"]
-    .map((name) => {
-      const value = sanitizeHostedRuntimeDiagnosticText(normalizeString(query.get(name)) ?? null);
-      return value ? `${name}=${value}` : null;
-    })
-    .filter((part) => part !== null)
-    .join(", ");
-
+function junctionLinkFailedError(message: string): DeviceSyncError {
   return deviceSyncError({
     code: "JUNCTION_LINK_FAILED",
-    message: reason ? `${message} (${reason})` : message,
+    message,
     retryable: false,
     httpStatus: 400,
   });
