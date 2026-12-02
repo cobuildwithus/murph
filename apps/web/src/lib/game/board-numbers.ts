@@ -60,7 +60,9 @@ function rawBoardNumber(metric: BoardMetric, projection: HostedGroupBoardProject
   const freshThrough = addDays(window.through, -(metric === "vo2Max"
     ? resolveMetricDefinition(policy.key)!.selectionPolicy.staleAfterDays!
     : 7));
-  // Only the baseline reads past `window`; `daily` and `latest` never do.
+  // A number needs a reading inside `window` to show at all. `daily` reaches
+  // back over everything the share keeps (six months), for the charts; the
+  // baseline reads that far too.
   const retained = { ...window, from: addDays(window.from, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS - HOSTED_VAULT_SHARE_BOARD_HISTORY_DAYS) };
   const preGame = { from: laterDate(addDays(firstGameOn, -PRE_GAME_BASELINE_DAYS), retained.from), through: addDays(firstGameOn, -1) };
   const sources = new Map<string, Map<string, MetricSeriesPoint>>();
@@ -107,8 +109,7 @@ function rawBoardNumber(metric: BoardMetric, projection: HostedGroupBoardProject
   const selected = candidates[0];
   if (!selected) return { state: "pending", reason: "no_readings" };
   const { result } = selected;
-  const daily = selected.points.filter(point => point.date >= window.from)
-    .map(point => ({ date: point.date, value: point.value! }));
+  const daily = selected.points.map(point => ({ date: point.date, value: point.value! }));
   const delta = result.delta;
   return { state: "available", unit: policy.unit, ...sourceField(selected.source), daily, latest: daily.at(-1)!,
     stale: !selected.fresh,

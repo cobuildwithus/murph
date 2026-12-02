@@ -166,15 +166,17 @@ describe("pair board baseline", () => {
   const preGameFrom = addDays(first, -60);
   const preGame = (value = 70) => rows("restingHeartRate", "oura", preGameFrom, 60, value);
   const readings = (from: string, count: number, value = 60) => rows("restingHeartRate", "oura", from, count, value);
-  it("compares with the mean of the full 60 days before Day 1 and keeps daily inside the window", () => {
-    const number = available([...rows("restingHeartRate", "oura", "2029-11-01", 3, 200), ...preGame(), ...readings(first, 60)], "restingHeartRate", first);
+  it("compares with the mean of the full 60 days before Day 1 and keeps the share's six months of daily", () => {
+    const number = available([...rows("restingHeartRate", "oura", "2029-09-01", 3, 200), ...rows("restingHeartRate", "oura", "2029-11-01", 3, 200),
+      ...preGame(), ...readings(first, 60)], "restingHeartRate", first);
     expect(number).toMatchObject({ state: "available", latest: { date: "2030-03-21", value: 60 }, comparison: {
       baseline: { from: preGameFrom, through: addDays(first, -1), value: 70, days: 60 },
       current: { from: "2030-03-15", through: "2030-03-21", value: 60, days: 7 },
       delta: -10, improvement: 10, sinceFirstGame: true } });
     if (number.state !== "available") throw new Error("Expected a number");
-    expect(number.daily).toHaveLength(80);
-    expect(number.daily[0]?.date).toBe(window.from);
+    // Past the retained 180 days (from 2029-10-03) nothing comes; inside them, every day does.
+    expect(number.daily).toHaveLength(123);
+    expect(number.daily[0]?.date).toBe("2029-11-01");
   });
   it("keeps the current week on or after Day 1, so the chip can appear on the fourth reading", () => {
     expect(available([...preGame(), ...readings(first, 3)], "restingHeartRate", first)).toMatchObject({ comparison: null });
