@@ -8,7 +8,9 @@ import { searchAthenaDirectoryCandidates } from "./athena-directory";
 import type { ClinicalProviderDirectoryEntry } from "./provider-directory-artifact";
 import { normalizeDoctorText, parseDoctorQuery, type DoctorQuery, type DoctorSearchInput } from "./doctor-query";
 import { DOCTOR_MATCH_BASES, type DoctorPortalCandidate } from "./doctor-matching";
-import { resolveDoctorDiscoveries, searchClinicalDoctors, type DoctorDiscovery, type DoctorSearchAudience } from "./doctor-search";
+import { hydrateRankedDoctors, rankClinicalDoctors, supportedPortalConfidence, type DoctorDiscovery, type DoctorSearchAudience,
+  type RankedDoctor } from "./doctor-search";
+import { fixDoctorName } from "./doctor-name-fix";
 import type { ClinicalDoctorLookupResponseContract } from "./client-contracts";
 import { cleanProviderName, cleanPlaceText } from "./provider-display";
 import { decodeClinicalResponseUtf8, readClinicalResponseBytes } from "./response-bytes";
@@ -123,8 +125,8 @@ function webDirectoryCandidates(value: unknown, query: DoctorQuery): ClinicalPro
 }
 
 type ContextResult = { doctors: DoctorDiscovery[]; fallback: ClinicalDoctorLookupResponseContract["fallback"] };
-export async function lookupDoctorWithContext(input: DoctorSearchInput, memberId: string): Promise<ContextResult> {
-  const query = parseDoctorQuery(input), sanitized = doctorContextQuery(query);
+export async function lookupDoctorWithContext(query: DoctorQuery, memberId: string): Promise<ContextResult> {
+  const sanitized = doctorContextQuery(query);
   if (!sanitized) return { doctors: [], fallback: "invalid_query" };
   const prisma = getPrisma(), queryHash = doctorContextQueryHash(query), now = new Date();
   // Cache errors fail closed before spending; they do not turn into uncapped provider calls.
@@ -167,15 +169,30 @@ export async function lookupDoctorWithContext(input: DoctorSearchInput, memberId
 }
 
 export async function lookupClinicalDoctor(input: DoctorSearchInput, audience: DoctorSearchAudience): Promise<ClinicalDoctorLookupResponseContract> {
-  const local = await searchClinicalDoctors(input, audience);
+  const query = parseDoctorQuery(input);
+  const settled = (ranked: readonly RankedDoctor[]) => ranked.some(item => supportedPortalConfidence(item.discovery, audience) === "high");
+  let local = await rankClinicalDoctors(query, input.near, audience);
   let fallback: ClinicalDoctorLookupResponseContract["fallback"] = "not_needed";
-  let doctors = local;
-  if (!local.some(doctor => doctor.portals.some(portal => portal.confidence === "high"))) {
-    const external = await lookupDoctorWithContext(input, audience.memberId);
-    fallback = external.fallback;
-    const resolved = await resolveDoctorDiscoveries(external.doctors, audience);
-    // A full local window of unsupported offices must not hide the fallback's supported portal.
-    doctors = [...resolved.filter(doctor => doctor.portals.length), ...local, ...resolved.filter(doctor => !doctor.portals.length)].slice(0, 20);
+  let web: DoctorDiscovery[] = [];
+  if (!settled(local)) {
+    // No name matched as typed: ask which directory name was meant, and search that one first.
+    let searched = query;
+    const fixed = local.some(item => item.score >= 3) ? null : await fixDoctorName(query, audience.memberId);
+    if (fixed) {
+      searched = { ...query, name: fixed, lastName: fixed.split(" ").at(-1)! };
+      local = [...await rankClinicalDoctors(searched, input.near, audience), ...local];
+    }
+    if (!settled(local)) {
+      const external = await lookupDoctorWithContext(searched, audience.memberId);
+      fallback = external.fallback;
+      web = external.doctors;
+    }
   }
+  // A full local window of unsupported offices must not hide the fallback's supported portal.
+  const supported = (doctor: DoctorDiscovery) => supportedPortalConfidence(doctor, audience) !== null;
+  const ordered = [...web.filter(supported).map(discovery => ({ discovery, distance: null })), ...local,
+    ...web.filter(doctor => !supported(doctor)).map(discovery => ({ discovery, distance: null }))];
+  const unique = [...new Map(ordered.map(item => [item.discovery.id, item])).values()].slice(0, 20);
+  const doctors = await hydrateRankedDoctors(unique, audience);
   return { ok: true, status: doctors.some(doctor => doctor.portals.length) ? "matched" : doctors.length ? "unsupported_office" : "not_found", doctors, fallback };
 }

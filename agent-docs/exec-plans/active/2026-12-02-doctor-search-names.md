@@ -1,6 +1,6 @@
 # Doctor search: short names, full names, typos and portal matches
 
-Status: PR A built (see "PR A as built"); PR B next.
+Status: PR A (#5567) built and reviewed; PR B built (see "PR B as built").
 
 ## Why
 
@@ -256,3 +256,24 @@ on the real directory database.
   Marlow, MD", and the health system's Epic portal is its top candidate at
   high confidence. Two other tenants of the building follow as medium.
 - Prod office-request rows: 0 again on 12-02 before the PR.
+
+## PR B as built
+
+- Surname table: `clinical_doctor_last_name (last_name primary key, doctors)`
+  with a GIN `gin_trgm_ops` index, built from the loaded copy at publish and
+  swapped in the same transaction as the directory. A failed load drops both
+  copies. `pg_trgm` is installed `WITH SCHEMA public` by the importer (its role
+  may create it; checked in a rolled-back transaction on 12-02), and every use
+  is schema-qualified, so per-test `search_path` schemas work too.
+- Candidates: one statement, trigram `%` on the surname table (bitmap scan on
+  the GIN index), then an index-only walk of the chosen surnames on the
+  last-name index. On the live directory with a temporary surname table: the
+  table builds in 6 s at 34 MB; queries take 40-95 ms ("jonh smith", "bill
+  smith" in GA, "maria gonzales").
+- Cache: the lookup cache's `status` is constrained to matched /
+  unsupported_office / not_found, so a pick stores as `matched` and none as
+  `not_found`. No migration. The hash input differs from web lookups
+  (`doctor-name-v1` plus candidates), so the two never collide.
+- Lookup: `rankClinicalDoctors` returns local rows without member state;
+  `hydrateRankedDoctors` reads member state once for the final list. The
+  correction runs only when no local row scored 3+ (a whole-word match).

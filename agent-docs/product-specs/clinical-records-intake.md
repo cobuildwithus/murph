@@ -499,9 +499,11 @@ also accepted. Unresolved affiliations stay unmatched. The importer streams
 bounded CSV records, hashes source files, pre-indexes the bundled
 Epic/Oracle/athenahealth directories, and inserts batches of 500 into an
 unindexed `clinical_doctor_directory_next` copy. After a complete load it
-vacuums and analyzes the copy, builds the two covering name indexes, and swaps
-the copy in within one short transaction, so searches always read one whole
-snapshot. An interrupted or
+vacuums and analyzes the copy, builds the two covering name indexes, builds
+`clinical_doctor_last_name` (one row per surname with a `pg_trgm` index,
+340k rows, 35 MB), and swaps both in within one short transaction, so searches
+always read one whole snapshot. `pg_trgm` lives in `public`, and every use
+names that schema. An interrupted or
 undersized load leaves the live snapshot untouched. Dry runs read files and
 report counts without opening Postgres or making HTTP calls.
 
@@ -538,7 +540,25 @@ database is unset or unreachable, search returns no local doctors and portal
 search is unaffected.
 
 Only explicit POST `providers/doctor-lookup` under the browser or companion API
-can use context.dev when local search has no supported high-confidence result.
+can repair a name or use context.dev, and only when local search has no
+supported high-confidence result.
+
+Name repair runs first, when no doctor matched the typed name as typed (no
+whole-word match) and the name is externally safe, with two or more words and a
+surname of 3+ letters. The directory offers up to 12 names: the 5 surnames
+most like the typed surname by trigram similarity (at least 0.35), then the
+names under them most like the whole typed name, scoped to a typed state. Each
+name carries one office's specialty and city. One OpenAI Decisions `choice`
+on `gpt-6-luna` picks which name was meant, or none unless the typed name is a
+misspelling, nickname or short form of it. Only the typed name and those public
+directory facts are sent. A pick needs probability 0.6, the call has a 4 s
+timeout, and each member has 30 calls a day. Any failure is a miss. A completed
+answer (a pick or none) is cached for 14 days in the lookup cache, keyed by the
+prompt version, typed name and candidates; a cached pick is used only while it
+is still a candidate. A picked name is searched locally first, and its rows lead
+the list. When it has no supported high-confidence portal, context.dev searches
+the picked name instead of the typed one. Member state (requested offices,
+existing connections) is read once, for the final list.
 Browser lookup requires CSRF and the active app session; companion lookup uses
 the active bearer. Both reject unknown fields and GET, cap bodies at 4 KiB and
 queries at 120 characters. Lookup returns `status: matched | unsupported_office |

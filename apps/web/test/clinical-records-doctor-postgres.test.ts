@@ -15,7 +15,7 @@ import {
   publishNextDoctorTable,
   type CmsDoctorRow,
 } from "../scripts/import-cms-clinical-doctors";
-import { doctorDirectoryQuery, type DoctorDirectoryRow } from "../src/lib/clinical-records/doctor-directory";
+import { doctorDirectoryQuery, doctorNameCandidatesQuery, type DoctorDirectoryRow, type DoctorNameCandidate } from "../src/lib/clinical-records/doctor-directory";
 import { syntheticEpic } from "./clinical-doctor-fixtures";
 
 const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
@@ -153,6 +153,17 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
       expect((await search({ name: "de la cruz", lastName: "cruz", state: "", city: "", box: null })).map(row => row.id)).toContain("cms-cruz");
       // A short first name with a surname still being typed.
       expect((await search({ name: "jon marl", lastName: "marl", state: "", city: "", box: null })).map(row => row.id)).toEqual(["cms-marlow"]);
+      // The surname table swapped in with the directory: a misspelled surname finds the names a picker can choose from.
+      const candidates = async (name: string, state = "") => {
+        const { text, values } = doctorNameCandidatesQuery({ name, lastName: name.split(" ").at(-1)!, state });
+        return (await db.query<DoctorNameCandidate>(text, values)).rows;
+      };
+      expect(await candidates("jonathan marlwo")).toEqual([{ normalizedName: "jonathan q marlow", displayName: "Dr. jonathan q marlow",
+        primarySpecialty: "Family Medicine", city: "Sampleton", state: "MA" }]);
+      expect(await candidates("jonathan marlwo", "OR")).toEqual([]);
+      expect(await candidates("elena zzyzx")).toEqual([]);
+      expect((await db.query<{ last_name: string; doctors: number }>("SELECT last_name, doctors FROM clinical_doctor_last_name ORDER BY 1")).rows)
+        .toEqual([{ last_name: "de la cruz", doctors: 1 }, { last_name: "marlow", doctors: 1 }]);
       const objects = await db.query<{ relname: string }>(`
         SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 ORDER BY c.relname
@@ -160,6 +171,7 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
       expect(objects.rows.map(row => row.relname)).toEqual([
         "clinical_doctor_directory", "clinical_doctor_directory_last_name_prefix_idx",
         "clinical_doctor_directory_name_prefix_idx", "clinical_doctor_directory_pkey",
+        "clinical_doctor_last_name", "clinical_doctor_last_name_pkey", "clinical_doctor_last_name_trgm_idx",
       ]);
     } finally {
       await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
@@ -183,11 +195,12 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
       expect(await importCmsDoctors(["--clinicians", file, "--min-rows", "1", "--skip-if-unchanged"], { match }))
         .toMatchObject({ skippedUnchanged: true, existingCount: 1 });
       await expect(importCmsDoctors(["--clinicians", file, "--min-rows", "2"], { match })).rejects.toThrow(/keeping the live snapshot/u);
-      const tables = await db.query<{ live: string | null; next: string | null; rows: string }>(`
+      const tables = await db.query<{ live: string | null; next: string | null; rows: string; surnames: string | null; nextSurnames: string | null }>(`
         SELECT to_regclass('clinical_doctor_directory')::text AS live, to_regclass('clinical_doctor_directory_next')::text AS next,
-          (SELECT count(*) FROM clinical_doctor_directory)::text AS rows
+          (SELECT count(*) FROM clinical_doctor_directory)::text AS rows,
+          to_regclass('clinical_doctor_last_name')::text AS surnames, to_regclass('clinical_doctor_last_name_next')::text AS "nextSurnames"
       `);
-      expect(tables.rows[0]).toEqual({ live: "clinical_doctor_directory", next: null, rows: "1" });
+      expect(tables.rows[0]).toEqual({ live: "clinical_doctor_directory", next: null, rows: "1", surnames: "clinical_doctor_last_name", nextSurnames: null });
     } finally {
       vi.unstubAllEnvs();
       await rm(dir, { recursive: true, force: true });

@@ -12,6 +12,8 @@ import { normalizeProductLabelsConnectionString } from "../product-labels-connec
  */
 export const DOCTOR_DIRECTORY_DATABASE_ENV = "MURPH_DOCTOR_DIRECTORY_DB_URL";
 export const DOCTOR_DIRECTORY_TABLE = "clinical_doctor_directory";
+/** One row per distinct surname, with a trigram index; published with the directory. */
+export const DOCTOR_LAST_NAME_TABLE = "clinical_doctor_last_name";
 
 export type DoctorDirectoryRow = {
   id: string;
@@ -110,16 +112,64 @@ function doctorDirectoryPool(): PgPool | null {
 
 /** Doctor rows are additive to portal search: an unset or unreachable directory yields no doctors, not a failed search. */
 export async function readDoctorDirectory(filter: DoctorDirectoryFilter): Promise<DoctorDirectoryRow[]> {
+  return readDirectory<DoctorDirectoryRow>(doctorDirectoryQuery(filter));
+}
+
+export type DoctorNameCandidate = {
+  normalizedName: string;
+  displayName: string;
+  primarySpecialty: string | null;
+  city: string | null;
+  state: string | null;
+};
+/** Closest surnames kept, and names offered, for one typed name. */
+const NAME_FIX_SURNAMES = 5;
+export const NAME_FIX_CANDIDATES = 12;
+const SURNAME_SIMILARITY = 0.35;
+
+/**
+ * Directory names close to a typed name that matched nothing: the surnames most like the typed
+ * surname (trigram index, exact first), then the names under them most like the whole typed name.
+ * Each name comes with one office's specialty and place, so a picker can tell them apart.
+ * pg_trgm lives in public (the importer installs it there), so its uses name that schema.
+ */
+export function doctorNameCandidatesQuery(input: { name: string; lastName: string; state: string }): { text: string; values: unknown[] } {
+  const values: unknown[] = [input.lastName, input.name];
+  const state = input.state ? ` AND state = $${values.push(input.state)}` : "";
+  return { text: `
+    WITH surnames AS (
+      SELECT last_name FROM ${DOCTOR_LAST_NAME_TABLE}
+      WHERE last_name OPERATOR(public.%) $1 AND public.similarity(last_name, $1) >= ${SURNAME_SIMILARITY}
+      ORDER BY public.similarity(last_name, $1) DESC, doctors DESC, last_name
+      LIMIT ${NAME_FIX_SURNAMES}
+    ), names AS (
+      SELECT normalized_name, min(id) AS id FROM ${DOCTOR_DIRECTORY_TABLE}
+      WHERE normalized_last_name IN (SELECT last_name FROM surnames)${state}
+      GROUP BY normalized_name
+      ORDER BY public.similarity(normalized_name, $2) DESC, normalized_name
+      LIMIT ${NAME_FIX_CANDIDATES}
+    )
+    SELECT d.normalized_name AS "normalizedName", d.display_name AS "displayName",
+      d.primary_specialty AS "primarySpecialty", d.city, d.state
+    FROM names JOIN ${DOCTOR_DIRECTORY_TABLE} d ON d.id = names.id
+    ORDER BY public.similarity(d.normalized_name, $2) DESC, d.normalized_name`, values };
+}
+
+/** Before the first snapshot with the surname table, or with the directory down, there are no candidates. */
+export async function readDoctorNameCandidates(input: { name: string; lastName: string; state: string }): Promise<DoctorNameCandidate[]> {
+  return readDirectory<DoctorNameCandidate>(doctorNameCandidatesQuery(input));
+}
+
+async function readDirectory<Row extends pg.QueryResultRow>({ text, values }: { text: string; values: unknown[] }): Promise<Row[]> {
   const database = doctorDirectoryPool();
   if (!database) return [];
-  const { text, values } = doctorDirectoryQuery(filter);
   let client: pg.PoolClient | null = null;
   try {
     client = await database.connect();
     // PlanetScale's pooled endpoint rejects statement_timeout as a startup parameter, and a
     // client-side timeout leaves the backend running; bound the read on the server instead.
     await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
-    const { rows } = await client.query<DoctorDirectoryRow>(text, values);
+    const { rows } = await client.query<Row>(text, values);
     await client.query("COMMIT");
     client.release();
     return rows;
