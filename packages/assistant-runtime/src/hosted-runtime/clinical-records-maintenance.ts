@@ -166,7 +166,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     assertRunMatchesWake(run, input.wake);
     throwIfPreempted(input);
     checkpointIdentity = {
-      ...(run.evidenceRepresentation && { evidenceRepresentation: run.evidenceRepresentation }),
+      evidenceRepresentation: run.evidenceRepresentation,
       connectionId: run.connectionId,
       fetchedAt: run.fetchedAt,
       fhirBaseUrlHash: run.fhirBaseUrlHash,
