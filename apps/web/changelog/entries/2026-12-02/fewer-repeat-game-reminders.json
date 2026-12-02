@@ -9,6 +9,6 @@
     "summary": "Once Murph sends you a post alert, it skips that game in your scheduled reminder for the same game day.",
     "details": "If another game is still due at that time, your reminder can still include it.",
     "relevanceTags": ["games", "reminders"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5578]
   }
 }
