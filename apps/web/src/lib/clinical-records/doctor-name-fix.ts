@@ -14,7 +14,8 @@ export const DOCTOR_NAME_FIX_BAR = 0.6;
 /** Fixes one member can ask for in a day: only an explicit lookup that found no name asks. */
 const FIXES_A_DAY = 30;
 const CACHE_DAYS = 14;
-const PROMPT_VERSION = "doctor-name-v1";
+// v2: the answer is a corrected name to search, not one doctor's full name.
+const PROMPT_VERSION = "doctor-name-v2";
 
 const answers = z.object({ answers: z.array(z.object({ type: z.literal("choice"), name: z.literal("doctor"),
   probabilities: z.array(z.object({ value: z.string(), probability: z.number().min(0).max(1) })) })).length(1) });
@@ -44,13 +45,48 @@ export function doctorNameFixQuestion(typed: string, candidates: readonly Doctor
   };
 }
 
-/** The picked name, clear of the bar; null for none or an unsure answer; undefined when the answer is malformed. */
-export function pickedDoctorName(payload: unknown, candidates: readonly DoctorNameCandidate[]): string | null | undefined {
+/** Edits between two words, a swap of neighbours counting as one: "marlw" to "marlow" is 1, "vael" to "vale" is 1. */
+function editDistance(a: string, b: string): number {
+  const rows = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => i || j));
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+    rows[i]![j] = Math.min(rows[i - 1]![j]! + 1, rows[i]![j - 1]! + 1, rows[i - 1]![j - 1]! + Number(a[i - 1] !== b[j - 1]));
+    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) rows[i]![j] = Math.min(rows[i]![j]!, rows[i - 2]![j - 2]! + 1);
+  }
+  return rows[a.length]![b.length]!;
+}
+
+/**
+ * The typed name with its spelling fixed from one directory name: each typed given name becomes the
+ * directory's given name it spells (exactly, as a start, or within an edit or two), else the one in
+ * its place (a nickname), and the typed surname becomes the directory surname. "jonathon marlw" read
+ * against "jonathan q marlow" is "jonathan marlow", which finds every Jonathan Marlow, not one of them.
+ */
+export function correctedDoctorName(typed: string, candidate: Pick<DoctorNameCandidate, "normalizedName" | "normalizedLastName">): string {
+  const surname = candidate.normalizedLastName;
+  const given = candidate.normalizedName.split(" ").slice(0, -surname.split(" ").length);
+  const words = typed.split(" ").slice(0, -1).map((word, index) => given.find(name => name === word)
+    ?? given.find(name => name.startsWith(word) || name.length > 1 && editDistance(word, name) <= (Math.max(word.length, name.length) >= 6 ? 2 : 1))
+    ?? given[index] ?? word);
+  return [...words, surname].join(" ");
+}
+
+/**
+ * The corrected name the answer points to, clear of the bar; null for none or an unsure answer;
+ * undefined when the answer is malformed. Doctors who yield the same correction pool their
+ * probability, so several Jonathan Marlows together can carry "jonathan marlow".
+ */
+export function pickedDoctorName(payload: unknown, candidates: readonly DoctorNameCandidate[], typed: string): string | null | undefined {
   const parsed = answers.safeParse(payload);
   if (!parsed.success) return undefined;
-  const best = parsed.data.answers[0]!.probabilities.reduce((top, item) => item.probability > top.probability ? item : top, { value: "none", probability: 0 });
-  const index = /^d(\d{1,2})$/u.exec(best.value)?.[1];
-  return index !== undefined && best.probability >= DOCTOR_NAME_FIX_BAR ? candidates[Number(index)]?.normalizedName ?? null : null;
+  const weights = new Map<string, number>();
+  for (const item of parsed.data.answers[0]!.probabilities) {
+    const candidate = candidates[Number(/^d(\d{1,2})$/u.exec(item.value)?.[1] ?? Number.NaN)];
+    if (!candidate) continue;
+    const name = correctedDoctorName(typed, candidate);
+    weights.set(name, (weights.get(name) ?? 0) + item.probability);
+  }
+  const [name, weight] = [...weights].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0] ?? [null, 0];
+  return name && weight >= DOCTOR_NAME_FIX_BAR ? name : null;
 }
 
 /** Keyed by everything the answer depends on, so a changed directory or prompt asks again. */
@@ -59,14 +95,22 @@ export function doctorNameFixHash(typed: string, candidates: readonly DoctorName
 }
 
 /**
- * The directory name a typed name meant, for an explicit lookup that found nothing by that name.
- * Completed answers (a pick or none) are shared for two weeks; any failure is a miss and is not kept.
+ * The name a typed name meant, spelled as the directory spells it, for an explicit lookup that found
+ * nothing by that name. Completed answers (a pick or none) are shared for two weeks; any failure is
+ * a miss and is not kept.
  */
-export async function fixDoctorName(query: DoctorQuery, memberId: string, options: { client?: OpenAI } = {}): Promise<string | null> {
+/** A corrected name to search, with the directory's surname (which may be several words). */
+export type DoctorNameFix = Pick<DoctorQuery, "name" | "lastName">;
+
+export async function fixDoctorName(query: DoctorQuery, memberId: string, options: { client?: OpenAI } = {}): Promise<DoctorNameFix | null> {
   if (!doctorNameFixApplies(query)) return null;
   const candidates = await readDoctorNameCandidates({ name: query.name, lastName: query.lastName, state: query.state });
   if (!candidates.length) return null;
-  const known = (name: string | null) => name && candidates.some(candidate => candidate.normalizedName === name) ? name : null;
+  // A correction must still come from a current candidate, and must change what is searched.
+  const known = (name: string | null): DoctorNameFix | null => {
+    const source = name && name !== query.name ? candidates.find(candidate => correctedDoctorName(query.name, candidate) === name) : undefined;
+    return source ? { name: name!, lastName: source.normalizedLastName } : null;
+  };
   const prisma = getPrisma(), queryHash = doctorNameFixHash(query.name, candidates), now = new Date();
   let picked: string | null | undefined;
   try {
@@ -80,12 +124,14 @@ export async function fixDoctorName(query: DoctorQuery, memberId: string, option
     const budget = await hostedAuthRateLimitStorage(prisma).consume(`clinical-doctor-name:day:${memberId}`, { max: FIXES_A_DAY, window: 86_400 });
     if (!budget.allowed) return null;
     const client = options.client ?? new OpenAI({ apiKey, maxRetries: 0, timeout: FIX_MS });
-    picked = pickedDoctorName(await client.post<unknown>("/decisions", { body: doctorNameFixQuestion(query.name, candidates), timeout: FIX_MS, maxRetries: 0 }), candidates);
+    picked = pickedDoctorName(await client.post<unknown>("/decisions", { body: doctorNameFixQuestion(query.name, candidates), timeout: FIX_MS, maxRetries: 0 }), candidates, query.name);
   } catch {
     // Provider errors may echo the typed name; do not log them or keep a transient miss.
     return null;
   }
   if (picked === undefined) return null;
+  // Spelled as typed already: nothing to correct.
+  if (picked === query.name) picked = null;
   try {
     // The lookup cache's statuses: a pick is a match, none is not found.
     const status = picked ? "matched" : "not_found";

@@ -158,8 +158,10 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
         const { text, values } = doctorNameCandidatesQuery({ name, lastName: name.split(" ").at(-1)!, state });
         return (await db.query<DoctorNameCandidate>(text, values)).rows;
       };
-      expect(await candidates("jonathan marlwo")).toEqual([{ normalizedName: "jonathan q marlow", displayName: "Dr. jonathan q marlow",
+      expect(await candidates("jonathan marlwo")).toEqual([{ normalizedName: "jonathan q marlow", normalizedLastName: "marlow", displayName: "Dr. jonathan q marlow",
         primarySpecialty: "Family Medicine", city: "Sampleton", state: "MA" }]);
+      // Swapped letters that trigrams rank too far off are one edit away.
+      expect((await candidates("jonathan mralow")).map(row => row.normalizedName)).toEqual(["jonathan q marlow"]);
       expect(await candidates("jonathan marlwo", "OR")).toEqual([]);
       expect(await candidates("elena zzyzx")).toEqual([]);
       expect((await db.query<{ last_name: string; doctors: number }>("SELECT last_name, doctors FROM clinical_doctor_last_name ORDER BY 1")).rows)
