@@ -630,11 +630,15 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
           codexActionReasoningOutputUnitMax: 300,
           codexActionSlowDurationMs: [123, 60],
           codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+          codexActionSlowOutputBytes: [64, 32],
+          codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
           codexActionStartedCount: 2,
           codexActionThreadIdPresent: true,
           codexActionToolSummaries: [
             {
               callCount: 1,
+              durationMsMax: 123,
+              durationMsTotal: 123,
               kind: "dynamic.tool.call",
               namespacePresent: true,
               outputBytesMax: 64,
@@ -643,9 +647,12 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
             },
             {
               callCount: 1,
+              durationMsMax: 60,
+              durationMsTotal: 60,
               kind: "command.execution",
               outputBytesMax: 32,
               outputBytesTotal: 32,
+              tool: "vault-cli.wearables.day",
             },
           ],
           codexActionTotalUnitMax: 82500,
@@ -660,7 +667,7 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
     if (!providerEntry?.redacted) {
       throw new Error("Expected a synthetic Codex action diagnostics entry.");
     }
-    expect(Object.keys(providerEntry.redacted)).toHaveLength(40);
+    expect(Object.keys(providerEntry.redacted)).toHaveLength(42);
     mocks.runHostedAssistantAutomationLane.mockResolvedValueOnce({
       deviceSyncProcessed: 0,
       deviceSyncSkipped: true,
@@ -686,9 +693,13 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
         codexActionProgressUpdateFirstCallElapsedMs: 2_400,
         codexActionProgressUpdateSentCount: 1,
         codexActionSlowKinds: ["dynamic.tool.call", "command.execution"],
+        codexActionSlowOutputBytes: [64, 32],
+        codexActionSlowTools: ["readSummary", "vault-cli.wearables.day"],
         codexActionToolSummaries: [
           {
             callCount: 1,
+            durationMsMax: 123,
+            durationMsTotal: 123,
             kind: "dynamic.tool.call",
             namespacePresent: true,
             outputBytesMax: 64,
@@ -697,9 +708,12 @@ describe("hosted workspace assistant diagnostics detail logs", () => {
           },
           {
             callCount: 1,
+            durationMsMax: 60,
+            durationMsTotal: 60,
             kind: "command.execution",
             outputBytesMax: 32,
             outputBytesTotal: 32,
+            tool: "vault-cli.wearables.day",
           },
         ],
         codexActionTurnCorrelation: 281_474_976_710_655,
