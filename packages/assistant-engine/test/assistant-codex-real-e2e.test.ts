@@ -35,7 +35,8 @@ import { clinicalFhirResourceText, clinicalFhirResourceExtractionText } from '@m
 import { executeClinicalDocumentExtraction } from '../src/clinical-document-extraction.ts'
 import * as clinicalExtractionCodex from '../src/assistant-codex.ts'
 import { canSkipManagedAutomaticMealCloseout } from '../src/assistant/automatic-meal-closeout-eligibility.js'
-import { queueClinicalChange } from '../src/assistant/cron/clinical-change.ts'
+import { importClinicalReviewFixture } from './support/clinical-review-fixture.js'
+import { clinicalReviewInstructions, queueClinicalChange } from '../src/assistant/cron/clinical-change.ts'
 import { readAssistantCronStore } from '../src/assistant/cron/store.ts'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.js'
 import {
@@ -19387,6 +19388,35 @@ describeRealCodex('real Codex weekly digest natural recognition e2e', () => {
 })
 
 describeRealCodex('daily clinical notification modes', () => {
+  it('reports only the newly visible result of a mixed hospital review', async () => {
+    const config = await resolveRealCodexE2eConfig()
+    const vault = await mkdtemp(path.join(tmpdir(), 'clinical-filtered-review-'))
+    try {
+      await initializeVault({ vaultRoot: vault, timezone: 'UTC' })
+      const { runRef, snapshot } = await importClinicalReviewFixture(vault, true)
+      const instructions = await clinicalReviewInstructions(vault, runRef)
+      if (!instructions) throw new Error('Expected one reviewable fact')
+      const visible = snapshot.receipt.presentation?.visibleChanges
+      expect(visible?.length).toBe(1)
+      const binDirectory = path.join(vault, 'bin')
+      const commandLogPath = path.join(vault, 'commands.log')
+      await materializeRealWorkoutVaultCli({ binDirectory, commandLogPath, vaultRoot: vault })
+      const response = await executeRealCodexAppServerTurn({
+        approvalPolicy: 'never', baseInstructions: MURPH_CODEX_BASE_INSTRUCTIONS,
+        codexCommand: normalizeEnvString(process.env.MURPH_REAL_CODEX_COMMAND) ?? undefined,
+        codexHome: config.codexHome, developerInstructions: buildScheduledAutomationDeveloperInstructions('direct', 'none'),
+        dynamicTools: [], env: { ...config.env, PATH: binDirectory + ':' + (config.env.PATH ?? '') },
+        model: config.model, modelProvider: config.modelProvider, prompt: instructions,
+        reasoningEffort: 'low', sandbox: 'workspace-write', workingDirectory: vault,
+      })
+      const commands = (await readFile(commandLogPath, 'utf8')).trim().split('\n')
+      expect(commands.filter(command => command.includes('event show ' + visible![0]!.eventId)).length).toBe(1)
+      const reply = parseAssistantNotificationDecision(response.finalMessage)
+      expect(reply.kind === 'send_message' && /zinc/i.test(reply.text) && /pending|await|not.*(ready|available)/i.test(reply.text)).toBe(true)
+      expect(reply.kind === 'send_message' && /copper|evt_|receipt/i.test(reply.text)).toBe(false)
+    } finally { await removeRealCodexTemporaryPaths([vault, ...config.temporaryPaths]) }
+  }, 360_000)
+
   it('leaves off silent and explains a new synthetic hospital record', async () => {
     const config = await resolveRealCodexE2eConfig()
     const vault = await mkdtemp(path.join(tmpdir(), 'clinical-mode-journey-'))

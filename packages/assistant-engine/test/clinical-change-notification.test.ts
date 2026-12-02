@@ -1,11 +1,13 @@
-import { initializeVault } from '@murphai/core'
+import { hasClinicalRunChanges, initializeVault } from '@murphai/core'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { sendAssistantNotificationLocal } from '../src/assistant-service.js'
 import { runAssistantCronJobNow } from '../src/assistant/cron.ts'
-import { queueClinicalChange } from '../src/assistant/cron/clinical-change.ts'
+import { importClinicalReviewFixture } from "./support/clinical-review-fixture.ts"
+import { markAssistantContextSnapshotDirty, listAssistantContextSnapshotDirtyDomainsForPath, readAssistantContextSnapshotPrompt, refreshAssistantContextSnapshot } from "../src/assistant/context-snapshot.ts"
+import { clinicalReviewInstructions, queueClinicalChange } from '../src/assistant/cron/clinical-change.ts'
 import { readAssistantCronStore } from '../src/assistant/cron/store.ts'
 import { createAssistantOutboxIntent, listAssistantOutboxIntents, sendAssistantOutboxDispatchMessage } from '../src/assistant/outbox.ts'
 import { pruneAssistantGeneratedDeliveryResidue } from '../src/assistant/runtime-residue.ts'
@@ -14,6 +16,49 @@ import { resolveAssistantStatePaths } from '../src/assistant/store/paths.ts'
 vi.mock('../src/assistant-service.js', () => ({ sendAssistantNotificationLocal: vi.fn() }))
 
 describe('daily hospital notification integration', () => {
+  it.each([false, true])('filters the scheduled reviewer input and assistant availability for a mixed run %s', async mixed => {
+    const vault = await mkdtemp(path.join(tmpdir(), 'clinical-review-proof-'))
+    try {
+      await initializeVault({ vaultRoot: vault, timezone: 'UTC' })
+      const { runRef, runId, snapshot, withdraw } = await importClinicalReviewFixture(vault, mixed)
+      expect(await hasClinicalRunChanges(vault, runId)).toBe(mixed)
+      const instructions = await clinicalReviewInstructions(vault, runRef)
+      expect(instructions === null).toBe(!mixed)
+      expect(snapshot.receipt.changes.length).toBe(mixed ? 2 : 1)
+      for (const change of snapshot.receipt.changes) {
+        const included = snapshot.receipt.presentation?.visibleChanges.some(visible => visible.eventId === change.eventId)
+        expect(Boolean(instructions?.includes(change.eventId))).toBe(included)
+      }
+      const threadId = 'synthetic-review-thread'
+      await queueClinicalChange({ vault, runId, occurredAt: new Date().toISOString(), decision: { mode: 'detail', threadId } })
+      const [job] = (await readAssistantCronStore(resolveAssistantStatePaths(vault))).jobs
+      const provider = vi.mocked(sendAssistantNotificationLocal)
+      provider.mockClear()
+      if (mixed) provider.mockRejectedValueOnce(new Error('Synthetic provider boundary'))
+      try {
+        await runAssistantCronJobNow({ vault, job: job!.jobId, trigger: 'scheduled', executionContext: {
+          hosted: { memberId: 'synthetic-review-member', userEnvKeys: [], resolveScheduledLinqRoute:
+            async () => ({ target: threadId, threadIsDirect: true, clinicalReplyAuthorized: true }) },
+        } })
+        expect(provider.mock.calls.length).toBe(mixed ? 1 : 0)
+        if (mixed) expect(provider.mock.calls[0]![0].instructions?.includes(instructions!)).toBe(true)
+      } finally { provider.mockClear() }
+      const refresh = async () => {
+        const domains = listAssistantContextSnapshotDirtyDomainsForPath("ledger/clinical-change-receipts/synthetic.jsonl")
+        await markAssistantContextSnapshotDirty({ vaultRoot: vault, domains })
+        await refreshAssistantContextSnapshot({ vaultRoot: vault })
+      }
+      await refresh()
+      const prompt = await readAssistantContextSnapshotPrompt({ vaultRoot: vault })
+      const present = /test records outside the blood-test panels are present|blood test records are present/i
+      expect(present.test(prompt ?? '')).toBe(true)
+      await withdraw()
+      await refresh()
+      expect(present.test(await readAssistantContextSnapshotPrompt({ vaultRoot: vault }) ?? '')).toBe(false)
+      expect(await clinicalReviewInstructions(vault, runRef)).toBeNull()
+    } finally { await rm(vault, { recursive: true, force: true }) }
+  })
+
   it('selects the checkpointed reply on restore and discards a longer second generation', async () => {
     const vault = await mkdtemp(path.join(tmpdir(), 'clinical-saved-'))
     try {

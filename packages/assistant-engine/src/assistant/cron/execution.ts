@@ -1,3 +1,4 @@
+import { prepareClinicalReview } from './clinical-change.js'
 import { clinicalChangeDeliveryKey, CLINICAL_TEXT_TRANSPORT_BLOCK } from '@murphai/hosted-execution/clinical-records-boundary'
 import { randomUUID } from 'node:crypto'
 import {
@@ -899,6 +900,8 @@ export async function executeClaimedAssistantCronJob(
           turnEnvironment: input.turnEnvironment ?? null,
           turnTrigger: 'automation-cron',
         })
+        const review = await prepareClinicalReview(input.vault, claimedJob, lifecycleSkipReason)
+        lifecycleSkipReason = review.skipReason
         if (lifecycleSkipReason !== null) {
           outcome = 'skipped_gate'
           reason = 'lifecycle_precondition'
@@ -1071,6 +1074,7 @@ export async function executeClaimedAssistantCronJob(
               deviceActivityAuthority,
               occurrenceAt,
               preparedJournal,
+              review.prompt,
             ),
             scheduledAutomationScheduleKind:
               input.job.kind === 'canonical'
@@ -1931,6 +1935,7 @@ export function buildAssistantCronExecutionInstructions(
   },
   occurrenceAt: string | null = null,
   preparedJournal: PreparedJournalContext | null = null,
+  prompt = job.job.prompt,
 ): string {
   const lastFailedAt = job.job.state.lastFailedAt
   const retryEvidence =
@@ -1959,12 +1964,12 @@ export function buildAssistantCronExecutionInstructions(
   ]
     .filter((section): section is string => section !== null)
   const providerSafeBase =
-    stripAutomationAvailabilityConflictEvidenceForProvider(job.job.prompt)
+    stripAutomationAvailabilityConflictEvidenceForProvider(prompt)
   let availabilityBlock: string | null = null
 
   try {
     availabilityBlock = splitAutomationAvailabilityConflictBlock(
-      job.job.prompt,
+      prompt,
     ).block
   } catch {
     // Malformed evidence remains fail-open for delivery and provider-private.
