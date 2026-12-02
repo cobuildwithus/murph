@@ -737,16 +737,6 @@ export function upsertConnectionSource(
   });
 }
 
-export function upsertConnectionSourceInTransaction(
-  database: DatabaseSync,
-  input: UpsertDeviceConnectionSourceInput,
-): StoredDeviceConnectionSource {
-  return upsertPreparedConnectionSourceInTransaction(
-    database,
-    prepareConnectionSourceWriteInTransaction(database, input),
-  );
-}
-
 export function upsertPreparedConnectionSourceInTransaction(
   database: DatabaseSync,
   prepared: ReturnType<typeof prepareConnectionSourceWriteInTransaction>,
