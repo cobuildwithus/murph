@@ -7,6 +7,7 @@ import { test } from "vitest";
 import * as coreRuntime from "@murphai/core";
 import {
   addMeal,
+  createImporters,
   CsvSampleImportError,
   importCsvSamples,
   importDocument,
@@ -653,6 +654,22 @@ test("parseDelimitedRows rejects malformed delimiters and unterminated quoted fi
     () => parseDelimitedRows('a,b\n1,"two\n', ","),
     /unterminated quoted field/,
   );
+});
+
+test("the default assessment importer persists the source filename and normalized metadata", async ({ onTestFinished }) => {
+  const root = await mkdtemp(join(tmpdir(), "murph-assessment-import-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const vaultRoot = join(root, "vault");
+  const filePath = join(root, "mobility.json");
+  await coreRuntime.initializeVault({ vaultRoot });
+  await writeFile(filePath, JSON.stringify({ flexibility: 4 }));
+
+  await createImporters().importAssessmentResponse({
+    filePath: `  ${filePath}  `, vaultRoot: `  ${vaultRoot}  `, source: "  manual  ", extra: "ignored",
+  });
+  const responses = await coreRuntime.listAssessmentResponses({ vaultRoot });
+  assert.equal(responses.length, 1);
+  assert.partialDeepStrictEqual(responses[0], { title: "mobility.json", source: "manual", responses: { flexibility: 4 } });
 });
 
 test("importDocument with the real core runtime writes an immutable raw manifest sidecar", async () => {

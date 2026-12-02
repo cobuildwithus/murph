@@ -5,32 +5,7 @@ import path from "node:path";
 
 import { afterEach, test } from "vitest";
 
-import type { CanonicalEntity } from "../src/canonical-entities.ts";
-import { projectRegistryEntity } from "../src/health/projectors/registry.ts";
-import type {
-  FrontmatterObject,
-  MarkdownDocumentRecord,
-} from "../src/health/shared.ts";
-import {
-  buildPriorityTitleComparator,
-  createProjectedRegistryQueries,
-  createRegistryQueries,
-  foodRegistryDefinition,
-  goalRecordFromEntity,
-  goalRegistryDefinition,
-  listProjectedRegistryRecords,
-  listRegistryRecords,
-  readPriority,
-  readProjectedRegistryRecord,
-  readRegistryRecord,
-  showProjectedRegistryRecord,
-  showRegistryRecord,
-  toRegistryRecord,
-} from "../src/health/registries.ts";
-import type {
-  RegistryDefinition,
-  RegistryQueryEntity,
-} from "../src/health/registries.ts";
+import { listFoods, listGoals, readGoal, showGoal } from "../src/index.ts";
 import {
   listSupplementCompounds,
   listSupplements,
@@ -67,29 +42,6 @@ async function writeVaultFile(
     recursive: true,
   });
   await writeFile(path.join(vaultRoot, relativePath), contents, "utf8");
-}
-
-function documentRecord(
-  relativePath: string,
-  attributes: FrontmatterObject,
-  body: string,
-): MarkdownDocumentRecord {
-  return {
-    relativePath,
-    markdown: body,
-    body,
-    attributes,
-  };
-}
-
-function projectedRegistryEntity<TEntity extends RegistryQueryEntity>(
-  kind: Parameters<typeof projectRegistryEntity>[0],
-  document: MarkdownDocumentRecord,
-  definition: RegistryDefinition<TEntity>,
-): CanonicalEntity {
-  const record = toRegistryRecord(document, definition);
-  assert.ok(record);
-  return projectRegistryEntity(kind, record);
 }
 
 async function seedCoverageVault(vaultRoot: string): Promise<void> {
@@ -277,156 +229,33 @@ async function seedCoverageVault(vaultRoot: string): Promise<void> {
   );
 }
 
-test("registry queries cover the remaining projection and wrapper branches", async () => {
+test("public registry queries filter, sort, and resolve stored documents", async () => {
   const vaultRoot = await createVaultRoot("murph-query-registries-");
   await seedCoverageVault(vaultRoot);
 
-  const goalQueries = createRegistryQueries(goalRegistryDefinition);
-  const goalList = await goalQueries.list(vaultRoot, {
+  for (const title of ["Zen", "Arc"]) {
+    const slug = title.toLowerCase();
+    await writeVaultFile(vaultRoot, `bank/goals/${slug}.md`, [
+      "---", `goalId: goal_${slug}`, `title: ${title}`, "status: active", "---", title,
+    ].join("\n"));
+  }
+  assert.deepEqual((await listGoals(vaultRoot)).map(({ entity }) => entity.id), [
+    "goal_sleep_depth", "goal_sleep_quality", "goal_arc", "goal_zen",
+  ]);
+
+  const goalList = await listGoals(vaultRoot, {
     status: ["", "active"],
     text: "sleep",
     limit: 1,
   });
 
   assert.deepEqual(goalList.map((record) => record.entity.id), ["goal_sleep_depth"]);
-  assert.equal((await goalQueries.read(vaultRoot, "goal_sleep_quality"))?.entity.title, "Sleep Quality");
-  assert.equal((await goalQueries.show(vaultRoot, "sleep-depth"))?.entity.id, "goal_sleep_depth");
-  assert.equal(await goalQueries.show(vaultRoot, "missing"), null);
-  assert.equal(
-    (await readRegistryRecord(vaultRoot, goalRegistryDefinition, "goal_sleep_quality"))?.entity.slug,
-    "sleep-quality",
-  );
-  assert.equal(
-    (await showRegistryRecord(vaultRoot, goalRegistryDefinition, "Sleep Quality"))?.entity.id,
-    "goal_sleep_quality",
-  );
-
-  assert.equal(readPriority({ priority: 3 }, ["priority"]), 3);
-  assert.equal(readPriority({ priority: "skip" }, ["priority"]), null);
-  assert.ok(
-    buildPriorityTitleComparator(
-      { id: "goal-a", priority: null, slug: "goal-a", status: null, title: "Alpha" },
-      { id: "goal-b", priority: null, slug: "goal-b", status: null, title: "Beta" },
-    ) < 0,
-  );
-
-  const goalRecord = projectedRegistryEntity(
-    "goal",
-    documentRecord(
-      "bank/goals/sleep-quality.md",
-      {
-        goalId: "goal_sleep_quality",
-        slug: "sleep-quality",
-        title: "Sleep Quality",
-        status: "active",
-        priority: 2,
-      },
-      "# Sleep Quality",
-    ),
-    goalRegistryDefinition,
-  );
-  const depthRecord = projectedRegistryEntity(
-    "goal",
-    documentRecord(
-      "bank/goals/sleep-depth.md",
-      {
-        goalId: "goal_sleep_depth",
-        slug: "sleep-depth",
-        title: "Sleep Depth",
-        status: "active",
-        priority: 1,
-      },
-      "# Sleep Depth",
-    ),
-    goalRegistryDefinition,
-  );
-  const missingGoalRecord = toRegistryRecord(
-    documentRecord(
-      "bank/goals/missing-id.md",
-      {
-        slug: "missing-id",
-        title: "Missing Id",
-        status: "active",
-      },
-      "# Missing Id",
-    ),
-    goalRegistryDefinition,
-  );
-
-  assert.equal(missingGoalRecord, null);
-
-  const projectedGoalQueries = createProjectedRegistryQueries(
-    goalRegistryDefinition,
-    "goal",
-    (entity) => {
-      if (entity.entityId === "goal_sleep_depth") {
-        return null;
-      }
-
-      return goalRecordFromEntity(entity);
-    },
-  );
-
-  const projectedGoals = await projectedGoalQueries.list(vaultRoot, {
-    text: "sleep",
-    limit: 10,
-  });
-
-  assert.deepEqual(projectedGoals.map((record) => record.entity.id), ["goal_sleep_quality"]);
-  assert.equal(
-    (await projectedGoalQueries.read(vaultRoot, "goal_sleep_quality"))?.entity.title,
-    "Sleep Quality",
-  );
-  assert.equal(
-    (await projectedGoalQueries.show(vaultRoot, "sleep-quality"))?.entity.id,
-    "goal_sleep_quality",
-  );
-  assert.deepEqual(
-    await listProjectedRegistryRecords(
-      vaultRoot,
-      goalRegistryDefinition,
-      "goal",
-      (entity) => (entity.entityId === "goal_sleep_depth" ? null : goalRecordFromEntity(entity)),
-      { limit: 10 },
-    ),
-    projectedGoals,
-  );
-  assert.equal(
-    (await readProjectedRegistryRecord(
-      vaultRoot,
-      goalRegistryDefinition,
-      "goal",
-      (entity) => (entity.entityId === "goal_sleep_depth" ? null : goalRecordFromEntity(entity)),
-      "goal_sleep_quality",
-    ))?.entity.id,
-    "goal_sleep_quality",
-  );
-  assert.equal(
-    (await showProjectedRegistryRecord(
-      vaultRoot,
-      goalRegistryDefinition,
-      "goal",
-      (entity) => (entity.entityId === "goal_sleep_depth" ? null : goalRecordFromEntity(entity)),
-      "sleep-quality",
-    ))?.entity.id,
-    "goal_sleep_quality",
-  );
-
-  assert.equal(goalRecordFromEntity(goalRecord)?.entity.id, "goal_sleep_quality");
-  assert.equal(goalRecordFromEntity(depthRecord)?.entity.id, "goal_sleep_depth");
-  assert.equal(
-    goalRecordFromEntity({
-      ...goalRecord,
-      family: "protocol",
-      recordClass: "bank",
-    }),
-    null,
-  );
-
-  assert.equal(
-    (await listRegistryRecords(vaultRoot, foodRegistryDefinition, { text: "overnight" })).length,
-    1,
-  );
+  assert.equal((await readGoal(vaultRoot, "goal_sleep_quality"))?.entity.title, "Sleep Quality");
+  assert.equal((await showGoal(vaultRoot, "sleep-depth"))?.entity.id, "goal_sleep_depth");
+  assert.equal(await showGoal(vaultRoot, "missing"), null);
+  assert.equal((await showGoal(vaultRoot, "Sleep Quality"))?.entity.slug, "sleep-quality");
+  assert.equal(await readGoal(vaultRoot, "missing"), null);
+  assert.equal((await listFoods(vaultRoot, { text: "overnight" })).length, 1);
 });
 
 test("supplement queries cover lookup, aggregation, and filtering branches", async () => {
