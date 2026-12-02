@@ -53,11 +53,10 @@ export function openSqliteRuntimeDatabase(
   });
 
   try {
-    if (options.foreignKeys ?? true) {
-      database.exec("PRAGMA foreign_keys = ON;");
-    }
-
     if (!readOnly) {
+      if (options.foreignKeys ?? true) {
+        database.exec("PRAGMA foreign_keys = ON;");
+      }
       if (options.pageSize !== undefined) {
         database.exec(`PRAGMA page_size = ${options.pageSize};`);
       }

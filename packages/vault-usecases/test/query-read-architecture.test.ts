@@ -9,7 +9,6 @@ const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 const allowedFullVaultReaders = new Map<string, number>([
   ["packages/cli/src/commands/export-intake-read-helpers.ts", 1],
-  ["packages/cli/src/commands/search.ts", 1],
   ["packages/vault-usecases/src/usecases/experiment-journal-vault.ts", 1],
 ]);
 

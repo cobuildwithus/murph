@@ -125,6 +125,67 @@ function hasOtherIds(ids: readonly string[], ownId: string): boolean {
   return ids.some((id) => id !== ownId)
 }
 
+async function loadTimelineVaultReadModel(input: {
+  vault: string
+  from?: string
+  to?: string
+  experiment?: string
+  kinds: readonly string[]
+  streams: readonly string[]
+  includeJournal: boolean
+  includeEvents: boolean
+  includeAssessments: boolean
+  includeDailySampleSummaries: boolean
+}) {
+  const query = await loadQueryRuntime()
+  const includeSampleEntities =
+    input.includeDailySampleSummaries &&
+    (input.kinds.length === 0 || input.kinds.includes('sample_summary'))
+  const families = [
+    ...(input.includeJournal ? (['journal'] as const) : []),
+    ...(input.includeEvents ? (['event'] as const) : []),
+    ...(input.includeAssessments ? (['assessment'] as const) : []),
+    ...(includeSampleEntities ? (['sample'] as const) : []),
+  ]
+  if (families.length === 0) {
+    // Still validate through the projection without loading unrelated families.
+    await query.listCanonicalEntities(input.vault, {
+      families: ['sample'],
+      kinds: ['sample_summary'],
+      limit: 1,
+    })
+    return {
+      query,
+      vault: query.createVaultReadModel({ vaultRoot: input.vault, entities: [] }),
+    }
+  }
+  // Assessments have no experiment affiliation and buildTimeline includes
+  // them even when an experiment filter is supplied. Journals, assessments,
+  // and sample summaries also derive timeline kind in buildTimeline, so only
+  // push kinds to SQL for event-only reads.
+  const pushDownKinds =
+    input.includeEvents &&
+    !input.includeJournal &&
+    !input.includeAssessments &&
+    !includeSampleEntities &&
+    input.kinds.length > 0
+  const pushDownStreams =
+    !input.includeJournal && !input.includeAssessments && input.streams.length > 0
+  const entities = await query.listCanonicalEntities(input.vault, {
+    families,
+    kinds: pushDownKinds ? [...input.kinds] : undefined,
+    streams: pushDownStreams ? [...input.streams] : undefined,
+    experimentSlug: input.includeAssessments ? undefined : input.experiment,
+    from: input.from,
+    to: input.to,
+    limit: null,
+  })
+  return {
+    query,
+    vault: query.createVaultReadModel({ vaultRoot: input.vault, entities }),
+  }
+}
+
 export function registerSearchCommands(cli: Cli.Cli) {
   const search = Cli.create('search', {
     description:
@@ -381,36 +442,31 @@ export function registerSearchCommands(cli: Cli.Cli) {
             timelineEntryTypeValues,
           ) ?? []
         const entryTypeSet = entryTypes.length > 0 ? new Set(entryTypes) : null
-        const query = await loadQueryRuntime()
+        const includeJournal = entryTypeSet ? entryTypeSet.has('journal') : true
+        const includeEvents = entryTypeSet ? entryTypeSet.has('event') : true
+        const includeAssessments = entryTypeSet ? entryTypeSet.has('assessment') : true
         const includeDailySampleSummaries = !entryTypeSet || entryTypeSet.has('sample_summary')
-        // Assessments have no experiment affiliation and buildTimeline includes
-        // them even when an experiment filter is supplied. Journals and
-        // assessments also store entity.kind === null and derive timeline kind
-        // in buildTimeline, so only push kinds to SQL for event-only reads.
-        const pushDownKinds = Boolean(
-          entryTypeSet && !entryTypeSet.has('journal') && !entryTypeSet.has('assessment'),
-        )
-        const vault = includeDailySampleSummaries ? await query.readVault(options.vault)
-          : query.createVaultReadModel({
-            vaultRoot: options.vault,
-            entities: await query.listCanonicalEntities(options.vault, {
-              families: entryTypes,
-              kinds: pushDownKinds ? kinds : undefined,
-              experimentSlug: entryTypeSet?.has('assessment') ? undefined : options.experiment,
-              from: options.from,
-              to: options.to,
-              limit: null,
-            }),
-          })
+        const { query, vault } = await loadTimelineVaultReadModel({
+          vault: options.vault,
+          from: options.from,
+          to: options.to,
+          experiment: options.experiment,
+          kinds,
+          streams,
+          includeJournal,
+          includeEvents,
+          includeAssessments,
+          includeDailySampleSummaries,
+        })
         const items = query.buildTimeline(vault, {
           from: options.from,
           to: options.to,
           experimentSlug: options.experiment,
           kinds: kinds.length > 0 ? kinds : undefined,
           streams: streams.length > 0 ? streams : undefined,
-          includeJournal: entryTypeSet ? entryTypeSet.has('journal') : true,
-          includeEvents: entryTypeSet ? entryTypeSet.has('event') : true,
-          includeAssessments: entryTypeSet ? entryTypeSet.has('assessment') : true,
+          includeJournal,
+          includeEvents,
+          includeAssessments,
           includeDailySampleSummaries,
           limit: options.limit,
         })

@@ -107,11 +107,21 @@ export type {
   QueryMetricTargetRow,
 } from "./query-projection-types.ts";
 
+function normalizeWearableReadDate(value: string | undefined): string | undefined {
+  return value ? extractIsoDatePrefix(value) ?? value : undefined;
+}
+
 async function readFreshPublicWearableSummaryBundle(
   vaultRoot: string,
   filters: WearableSummaryFilters | WearableMetricSummaryFilters,
 ) {
-  const rows = await readFreshWearableSummaryRows(vaultRoot, { providers: filters.providers });
+  // Prune only rows composition would discard by date; keep every summary kind,
+  // because multi-provider composition reads shared recovery/activity/sleep keys.
+  const rows = await readFreshWearableSummaryRows(vaultRoot, {
+    from: normalizeWearableReadDate(filters.date || filters.from),
+    providers: filters.providers,
+    to: normalizeWearableReadDate(filters.date || filters.to),
+  });
   return composePublicWearableSummaryBundleFromStoredRows(rows, filters);
 }
 
@@ -253,8 +263,10 @@ export async function listMetricPointsByPublicSourceRuntime(
   // These points are derived from the stored wearable rows, not from the
   // metric tables, so this reader needs the wearables section.
   const metricKeys = new Set(input.metricKeys);
+  const from = normalizeWearableReadDate(input.from);
+  const to = normalizeWearableReadDate(input.to);
   const rowSets = await readFreshQueryProjectionSection(vaultRoot, "wearables", database =>
-    input.providers.map(provider => readWearableSummaryRows(database, { providers: [provider] })));
+    input.providers.map(provider => readWearableSummaryRows(database, { from, providers: [provider], to })));
   return input.providers.map((provider, index) => {
     const bundle = composePublicWearableSummaryBundleFromStoredRows(rowSets[index]!, {
       ...(input.from ? { from: input.from } : {}),
@@ -322,15 +334,7 @@ export async function summarizeWearableSleepRuntime(
   vaultRoot: string,
   filters: WearableSummaryFilters = {},
 ): Promise<ProjectedWearableSleepSummary[]> {
-  // Prune only rows composition would discard by date; keep every summary kind,
-  // because multi-provider sleep composition reads shared recovery/activity keys.
-  const day = (value: string | undefined) => value ? extractIsoDatePrefix(value) ?? value : undefined;
-  const rows = await readFreshWearableSummaryRows(vaultRoot, {
-    from: day(filters.date || filters.from),
-    providers: filters.providers,
-    to: day(filters.date || filters.to),
-  });
-  const bundle = composePublicWearableSummaryBundleFromStoredRows(rows, filters);
+  const bundle = await readFreshPublicWearableSummaryBundle(vaultRoot, filters);
   return summarizeWearableSleepFromBundle(bundle, filters);
 }
 
@@ -390,7 +394,11 @@ export async function summarizeWearableSourceHealthRuntime(
   vaultRoot: string,
   filters: WearableSummaryFilters = {},
 ): Promise<ProjectedWearableSourceHealthSummary[]> {
-  const rows = await readFreshWearableSummaryRows(vaultRoot, { providers: filters.providers });
+  const rows = await readFreshWearableSummaryRows(vaultRoot, {
+    from: normalizeWearableReadDate(filters.date || filters.from),
+    providers: filters.providers,
+    to: normalizeWearableReadDate(filters.date || filters.to),
+  });
   const bundle = composePublicWearableSummaryBundleFromStoredRows(rows, filters, {
     sourceHealthOnly: true,
   });

@@ -38,7 +38,11 @@ import {
   collectCanonicalEntities,
   readCanonicalHealthFamilyEntities,
 } from "./health/canonical-collector.ts";
-import { walkRelativeFiles } from "./health/loaders.ts";
+import {
+  DEFAULT_FILE_READ_CONCURRENCY,
+  mapWithConcurrency,
+  walkRelativeFiles,
+} from "./health/loaders.ts";
 import {
   collapseEventLedgerEntities,
   eventLedgerRevisionFields,
@@ -148,12 +152,27 @@ export async function readVaultSourceStrict(
   );
   options.signal?.throwIfAborted();
   if (options.section === "wearables" || options.section === "metrics") {
-    const events = await readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.eventLedgerDirectory, "event", options.signal, options.ledgerFiles);
-    const samples = await readMetricSampleEntities(vaultRoot, options.signal, options.ledgerFiles);
-    const goals = options.section === "metrics"
-      ? await readCanonicalHealthFamilyEntities(vaultRoot, "goal", options.signal)
-      : [];
-    return { metadata, entities: [...events, ...samples, ...goals].sort(compareCanonicalEntities) };
+    const [eventsResult, samplesResult, goalsResult] = await Promise.allSettled([
+      readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.eventLedgerDirectory, "event", options.signal, options.ledgerFiles),
+      readMetricSampleEntities(vaultRoot, options.signal, options.ledgerFiles),
+      options.section === "metrics"
+        ? readCanonicalHealthFamilyEntities(vaultRoot, "goal", options.signal)
+        : Promise.resolve([]),
+    ]);
+    if (eventsResult.status === "rejected") {
+      throw eventsResult.reason;
+    }
+    if (samplesResult.status === "rejected") {
+      throw samplesResult.reason;
+    }
+    if (goalsResult.status === "rejected") {
+      throw goalsResult.reason;
+    }
+    options.signal?.throwIfAborted();
+    return {
+      metadata,
+      entities: [...eventsResult.value, ...samplesResult.value, ...goalsResult.value].sort(compareCanonicalEntities),
+    };
   }
   const [baseEntitiesResult, healthEntitiesResult] = await Promise.allSettled([
     readBaseEntities(vaultRoot, metadata, "strict", options),
@@ -302,8 +321,10 @@ export interface ProjectionLedgerFiles {
 /** The lock owner reuses exactly these discoveries for its strict source read,
  * including archive logical paths and the sample reader's traversal order. */
 export async function listLockedProjectionSources(vaultRoot: string, section: QueryProjectionSection) {
-  const events = await listEventLedgerShardSources(vaultRoot);
-  const samples = await listFilesByExtension(path.join(vaultRoot, VAULT_LAYOUT.metricSampleLedgerDirectory), ".jsonl");
+  const [events, samples] = await Promise.all([
+    listEventLedgerShardSources(vaultRoot),
+    listFilesByExtension(path.join(vaultRoot, VAULT_LAYOUT.metricSampleLedgerDirectory), ".jsonl"),
+  ]);
   const ledgerFiles = { events, samples };
   const manifest = await listSourceManifest(vaultRoot, section, {}, ledgerFiles);
   return { ledgerFiles, manifest };
@@ -328,30 +349,28 @@ async function listSourceManifest(
   const { optionalFiles, markdownRoots, jsonlRoots } = projectionSources[section];
   for (const relativePath of optionalFiles) relativePaths.add(relativePath);
 
-  for (const root of markdownRoots) {
-    const paths = root === VAULT_LAYOUT.experimentsDirectory
-      ? await listCanonicalExperimentMarkdownPaths(vaultRoot, options.signal)
-      : await walkRelativeFiles(vaultRoot, root, ".md", options);
-    options.signal?.throwIfAborted();
-    for (const relativePath of paths) {
+  const [markdownGroups, jsonlGroups] = await Promise.all([
+    Promise.all(
+      markdownRoots.map((root) =>
+        root === VAULT_LAYOUT.experimentsDirectory
+          ? listCanonicalExperimentMarkdownPaths(vaultRoot, options.signal)
+          : walkRelativeFiles(vaultRoot, root, ".md", options),
+      ),
+    ),
+    Promise.all(
+      jsonlRoots.map((root) => listManifestJsonlRootPaths(vaultRoot, root, options, ledgerFiles)),
+    ),
+  ]);
+  options.signal?.throwIfAborted();
+  for (const group of markdownGroups) {
+    for (const relativePath of group) {
       relativePaths.add(relativePath);
     }
   }
-
-  for (const root of jsonlRoots) {
-    let sourcePaths: string[];
-    if (root === VAULT_LAYOUT.eventLedgerDirectory) {
-      const events = ledgerFiles?.events ?? await listEventLedgerShardSources(vaultRoot);
-      sourcePaths = events.map(source => source.sourcePath);
-    } else if (root === VAULT_LAYOUT.metricSampleLedgerDirectory && ledgerFiles) {
-      sourcePaths = ledgerFiles.samples.map(file => toPosixRelative(vaultRoot, file));
-    } else {
-      sourcePaths = await walkRelativeFiles(vaultRoot, root, ".jsonl", options);
-    }
-    for (const relativePath of sourcePaths) {
+  for (const group of jsonlGroups) {
+    for (const relativePath of group) {
       relativePaths.add(relativePath);
     }
-    options.signal?.throwIfAborted();
   }
 
   const manifestResults = await Promise.allSettled(
@@ -383,6 +402,22 @@ async function listSourceManifest(
     }
     return result.value ?? [];
   });
+}
+
+async function listManifestJsonlRootPaths(
+  vaultRoot: string,
+  root: string,
+  options: { signal?: AbortSignal },
+  ledgerFiles?: ProjectionLedgerFiles,
+): Promise<string[]> {
+  if (root === VAULT_LAYOUT.eventLedgerDirectory) {
+    const events = ledgerFiles?.events ?? await listEventLedgerShardSources(vaultRoot);
+    return events.map(source => source.sourcePath);
+  }
+  if (root === VAULT_LAYOUT.metricSampleLedgerDirectory && ledgerFiles) {
+    return ledgerFiles.samples.map(file => toPosixRelative(vaultRoot, file));
+  }
+  return walkRelativeFiles(vaultRoot, root, ".jsonl", options);
 }
 
 export function isCanonicalQuerySourcePath(relativePath: string): boolean {
@@ -567,42 +602,49 @@ async function readBaseEntities(
   { audits: includeAudits = true, signal, ledgerFiles }: { audits?: boolean; signal?: AbortSignal; ledgerFiles?: ProjectionLedgerFiles },
 ): Promise<CanonicalEntity[]> {
   signal?.throwIfAborted();
-  const coreDocument = await readOptionalCoreEntity(
-    vaultRoot,
-    metadata,
-    markdownMode,
-    signal,
-  );
-  signal?.throwIfAborted();
-  const experiments = await readExperimentEntities(vaultRoot, markdownMode, signal);
-  signal?.throwIfAborted();
-  const protocols = await readProtocolEntities(vaultRoot, markdownMode, signal);
-  signal?.throwIfAborted();
-  const journalEntries = await readJournalEntities(vaultRoot, markdownMode, signal);
-  signal?.throwIfAborted();
-  const events = await readJsonlRecordFamily(
-    vaultRoot,
-    VAULT_LAYOUT.eventLedgerDirectory,
-    "event",
-    signal,
-    ledgerFiles,
-  );
-  signal?.throwIfAborted();
-  const metricSamples = await readMetricSampleEntities(vaultRoot, signal, ledgerFiles);
-  signal?.throwIfAborted();
-  const audits = includeAudits
-    ? await readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.auditDirectory, "audit", signal)
-    : [];
+  const [
+    coreResult,
+    experimentsResult,
+    protocolsResult,
+    journalResult,
+    eventsResult,
+    samplesResult,
+    auditsResult,
+  ] = await Promise.allSettled([
+    readOptionalCoreEntity(vaultRoot, metadata, markdownMode, signal),
+    readExperimentEntities(vaultRoot, markdownMode, signal),
+    readProtocolEntities(vaultRoot, markdownMode, signal),
+    readJournalEntities(vaultRoot, markdownMode, signal),
+    readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.eventLedgerDirectory, "event", signal, ledgerFiles),
+    readMetricSampleEntities(vaultRoot, signal, ledgerFiles),
+    includeAudits
+      ? readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.auditDirectory, "audit", signal)
+      : Promise.resolve([]),
+  ]);
+  const results = [
+    coreResult,
+    experimentsResult,
+    protocolsResult,
+    journalResult,
+    eventsResult,
+    samplesResult,
+    auditsResult,
+  ];
+  for (const result of results) {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  }
   signal?.throwIfAborted();
 
   return [
-    ...(coreDocument ? [coreDocument] : []),
-    ...experiments,
-    ...protocols,
-    ...journalEntries,
-    ...events,
-    ...metricSamples,
-    ...audits,
+    ...(coreResult.status === "fulfilled" && coreResult.value ? [coreResult.value] : []),
+    ...(experimentsResult.status === "fulfilled" ? experimentsResult.value : []),
+    ...(protocolsResult.status === "fulfilled" ? protocolsResult.value : []),
+    ...(journalResult.status === "fulfilled" ? journalResult.value : []),
+    ...(eventsResult.status === "fulfilled" ? eventsResult.value : []),
+    ...(samplesResult.status === "fulfilled" ? samplesResult.value : []),
+    ...(auditsResult.status === "fulfilled" ? auditsResult.value : []),
   ];
 }
 
@@ -671,8 +713,10 @@ async function readExperimentEntities(
   signal?: AbortSignal,
 ): Promise<CanonicalEntity[]> {
   const relativePaths = await listCanonicalExperimentMarkdownPaths(vaultRoot, signal);
-  const pageResults = await Promise.allSettled(
-    relativePaths.map(async (relativePath) => {
+  const pages = await mapWithConcurrency(
+    relativePaths,
+    DEFAULT_FILE_READ_CONCURRENCY,
+    async (relativePath) => {
       signal?.throwIfAborted();
       const filePath = path.join(vaultRoot, relativePath);
       const source = await readFile(filePath, { encoding: "utf8", signal });
@@ -743,21 +787,11 @@ async function readExperimentEntities(
         experimentSlug: slug,
         tags: normalizeTags(attributes.tags),
       } satisfies CanonicalEntity;
-    }),
+    },
+    signal,
   );
-  const failedPage = pageResults.find((result) => result.status === "rejected");
-  if (failedPage) {
-    throw failedPage.reason;
-  }
 
-  return pageResults
-    .map((result) => {
-      if (result.status === "rejected") {
-        throw result.reason;
-      }
-      return result.value;
-    })
-    .sort(compareCanonicalEntities);
+  return pages.sort(compareCanonicalEntities);
 }
 
 async function listCanonicalExperimentMarkdownPaths(
@@ -795,8 +829,10 @@ async function readProtocolEntities(
     ".md",
     { signal },
   );
-  const pageResults = await Promise.allSettled(
-    relativePaths.map(async (relativePath) => {
+  const pages = await mapWithConcurrency(
+    relativePaths,
+    DEFAULT_FILE_READ_CONCURRENCY,
+    async (relativePath) => {
       signal?.throwIfAborted();
       const filePath = path.join(vaultRoot, relativePath);
       const source = await readFile(filePath, { encoding: "utf8", signal });
@@ -842,21 +878,11 @@ async function readProtocolEntities(
         experimentSlug: null,
         tags: [],
       } satisfies CanonicalEntity;
-    }),
+    },
+    signal,
   );
-  const failedPage = pageResults.find((result) => result.status === "rejected");
-  if (failedPage) {
-    throw failedPage.reason;
-  }
 
-  return pageResults
-    .map((result) => {
-      if (result.status === "rejected") {
-        throw result.reason;
-      }
-      return result.value;
-    })
-    .sort(compareCanonicalEntities);
+  return pages.sort(compareCanonicalEntities);
 }
 
 async function readJournalEntities(
@@ -870,50 +896,53 @@ async function readJournalEntities(
     ".md",
     { signal },
   );
-  const pages: CanonicalEntity[] = [];
+  const pages = await mapWithConcurrency(
+    relativePaths,
+    DEFAULT_FILE_READ_CONCURRENCY,
+    async (relativePath) => {
+      signal?.throwIfAborted();
+      const filePath = path.join(vaultRoot, relativePath);
+      const source = await readFile(filePath, { encoding: "utf8", signal });
+      signal?.throwIfAborted();
+      const document = parseMarkdownDocument(
+        source,
+        markdownParseOptions(markdownMode, relativePath),
+      );
+      const attributes = normalizeFrontmatterAttributes("journal", document.attributes);
+      const date = pickString(attributes, ["dayKey"]) ?? path.basename(relativePath, ".md");
+      const title =
+        pickString(attributes, ["title"]) ??
+        extractMarkdownHeading(document.body) ??
+        date;
+      const id = `journal:${date}`;
+      const links = relatedToLinks(normalizeUniqueStringArray(attributes.eventIds));
 
-  for (const relativePath of relativePaths) {
-    signal?.throwIfAborted();
-    const filePath = path.join(vaultRoot, relativePath);
-    const source = await readFile(filePath, { encoding: "utf8", signal });
-    signal?.throwIfAborted();
-    const document = parseMarkdownDocument(
-      source,
-      markdownParseOptions(markdownMode, relativePath),
-    );
-    const attributes = normalizeFrontmatterAttributes("journal", document.attributes);
-    const date = pickString(attributes, ["dayKey"]) ?? path.basename(relativePath, ".md");
-    const title =
-      pickString(attributes, ["title"]) ??
-      extractMarkdownHeading(document.body) ??
-      date;
-    const id = `journal:${date}`;
-    const links = relatedToLinks(normalizeUniqueStringArray(attributes.eventIds));
-
-    pages.push({
-      entityId: id,
-      primaryLookupId: id,
-      lookupIds: uniqueStrings([id, date]),
-      family: "journal",
-      recordClass: resolveCanonicalRecordClass("journal"),
-      kind: "journal_day",
-      status: pickString(attributes, ["status"]),
-      occurredAt: pickString(attributes, ["updatedAt"]),
-      date,
-      path: relativePath,
-      title,
-      body: document.body,
-      attributes: {
-        ...attributes,
-      },
-      frontmatter: attributes,
-      links,
-      relatedIds: linkTargetIds(links),
-      stream: null,
-      experimentSlug: pickString(attributes, ["experimentSlug"]),
-      tags: normalizeTags(attributes.tags),
-    });
-  }
+      return {
+        entityId: id,
+        primaryLookupId: id,
+        lookupIds: uniqueStrings([id, date]),
+        family: "journal",
+        recordClass: resolveCanonicalRecordClass("journal"),
+        kind: "journal_day",
+        status: pickString(attributes, ["status"]),
+        occurredAt: pickString(attributes, ["updatedAt"]),
+        date,
+        path: relativePath,
+        title,
+        body: document.body,
+        attributes: {
+          ...attributes,
+        },
+        frontmatter: attributes,
+        links,
+        relatedIds: linkTargetIds(links),
+        stream: null,
+        experimentSlug: pickString(attributes, ["experimentSlug"]),
+        tags: normalizeTags(attributes.tags),
+      } satisfies CanonicalEntity;
+    },
+    signal,
+  );
 
   return pages.sort(compareCanonicalEntities);
 }
@@ -1236,6 +1265,36 @@ async function forEachJsonlPayload(
   }
 }
 
+const FAST_JSONL_READ_MAX_BYTES = 16 * 1024 * 1024;
+
+function visitJsonlLine(
+  rawLine: string,
+  sourcePath: string,
+  lineNumber: number,
+  visit: (
+    sourcePath: string,
+    lineNumber: number,
+    payload: QueryRecordData,
+  ) => void,
+): void {
+  const line = rawLine.trim();
+  if (!line) {
+    return;
+  }
+
+  let payload: QueryRecordData;
+  try {
+    payload = JSON.parse(line) as QueryRecordData;
+  } catch {
+    throw new QueryVaultSourceError({
+      issue: "malformed_json",
+      relativePath: sourcePath,
+      lineNumber,
+    });
+  }
+  visit(sourcePath, lineNumber, payload);
+}
+
 async function readJsonlFile(
   filePath: string,
   sourcePath: string,
@@ -1246,6 +1305,38 @@ async function readJsonlFile(
   ) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
+  const fileStat = await stat(filePath);
+  signal?.throwIfAborted();
+
+  if (fileStat.size <= FAST_JSONL_READ_MAX_BYTES) {
+    const content = await readFile(filePath, { encoding: "utf8", signal });
+    signal?.throwIfAborted();
+    let start = 0;
+    let lineNumber = 0;
+
+    while (start < content.length) {
+      signal?.throwIfAborted();
+      let end = start;
+      while (end < content.length) {
+        const code = content.charCodeAt(end);
+        if (code === 10 || code === 13) {
+          break;
+        }
+        end += 1;
+      }
+      lineNumber += 1;
+      visitJsonlLine(content.slice(start, end), sourcePath, lineNumber, visit);
+      if (end >= content.length) {
+        break;
+      }
+      start = content.charCodeAt(end) === 13 && content.charCodeAt(end + 1) === 10
+        ? end + 2
+        : end + 1;
+    }
+    return;
+  }
+
   const lines = createInterface({
     crlfDelay: Infinity,
     input: createReadStream(filePath, { encoding: "utf8", signal }),
@@ -1255,22 +1346,7 @@ async function readJsonlFile(
   for await (const rawLine of lines) {
     signal?.throwIfAborted();
     lineNumber += 1;
-    const line = rawLine.trim();
-    if (!line) {
-      continue;
-    }
-
-    let payload: QueryRecordData;
-    try {
-      payload = JSON.parse(line) as QueryRecordData;
-    } catch {
-      throw new QueryVaultSourceError({
-        issue: "malformed_json",
-        relativePath: sourcePath,
-        lineNumber,
-      });
-    }
-    visit(sourcePath, lineNumber, payload);
+    visitJsonlLine(rawLine, sourcePath, lineNumber, visit);
   }
 }
 
@@ -1292,22 +1368,17 @@ async function walkFiles(
   try {
     const entries = await readdir(directoryPath, { withFileTypes: true });
     signal?.throwIfAborted();
-    const files: string[] = [];
-
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-      const entryPath = path.join(directoryPath, entry.name);
-
-      if (entry.isDirectory()) {
-        files.push(...(await walkFiles(entryPath, signal)));
-        continue;
-      }
-
-      if (entry.isFile()) {
-        files.push(entryPath);
-      }
-    }
-
-    return files;
+    const sorted = entries.sort((left, right) => left.name.localeCompare(right.name));
+    const nested = await Promise.all(
+      sorted.map((entry) => {
+        const entryPath = path.join(directoryPath, entry.name);
+        if (entry.isDirectory()) {
+          return walkFiles(entryPath, signal);
+        }
+        return entry.isFile() ? [entryPath] : [];
+      }),
+    );
+    return nested.flat();
   } catch (error) {
     if (isMissingFileError(error)) {
       return [];

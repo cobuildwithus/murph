@@ -1,5 +1,7 @@
 import path from 'node:path'
 import {
+  DEFAULT_FILE_READ_CONCURRENCY,
+  mapWithConcurrency,
   readMarkdownDocumentOutcome,
   walkRelativeFiles,
   type ParseFailure,
@@ -105,11 +107,15 @@ export async function readDerivedKnowledgeGraphWithIssues(
   vaultRoot: string,
 ): Promise<DerivedKnowledgeGraphReadResult> {
   const relativePaths = await walkRelativeFiles(vaultRoot, DERIVED_KNOWLEDGE_PAGES_ROOT, '.md')
+  const outcomes = await mapWithConcurrency(
+    relativePaths,
+    DEFAULT_FILE_READ_CONCURRENCY,
+    (relativePath) => readMarkdownDocumentOutcome(vaultRoot, relativePath),
+  )
   const nodes: DerivedKnowledgeNode[] = []
   const issues: DerivedKnowledgeGraphIssue[] = []
 
-  for (const relativePath of relativePaths) {
-    const outcome = await readMarkdownDocumentOutcome(vaultRoot, relativePath)
+  for (const outcome of outcomes) {
     if (!outcome.ok) {
       issues.push(parseFailureToIssue(outcome))
       continue

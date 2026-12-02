@@ -803,3 +803,25 @@ test("runMurphCliEntrypoint surfaces warm Codex shutdown failure after success",
     (error) => error === cleanupError,
   );
 });
+
+test("runMurphCliEntrypoint skips codex-lifecycle teardown on non-assistant scoped routes", async () => {
+  const serve = vi.fn(async () => undefined);
+  const loadEnvFile = vi.spyOn(process, "loadEnvFile").mockImplementation(() => {});
+
+  mockCliActionModules({
+    cli: { serve },
+    operatorConfigModule: {
+      expandConfiguredVaultPath: vi.fn(),
+      resolveDefaultVault: vi.fn(async () => "/vaults/default"),
+      resolveOperatorHomeDirectory: vi.fn(() => "/operator-home"),
+    },
+  });
+  vi.doMock("@murphai/assistant-engine/codex-lifecycle", () => {
+    throw new Error("codex-lifecycle should not be imported for non-assistant scoped routes");
+  });
+
+  await runMurphCliEntrypoint(["goal", "list"]);
+
+  assert.equal(loadEnvFile.mock.calls.length, 2);
+  assert.equal(serve.mock.calls.length, 1);
+});

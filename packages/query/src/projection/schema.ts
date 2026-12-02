@@ -172,6 +172,7 @@ export function publishQueryProjectionSection(
   // stays in memory and no sidecar file is written.
   const database = openSqliteRuntimeDatabase(buildPath, { journalMode: "MEMORY", pageSize: 8192 });
   try {
+    database.exec("PRAGMA temp_store = MEMORY;");
     withImmediateTransaction(database, () => {
       database.exec(`
         CREATE TABLE query_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -179,6 +180,7 @@ export function publishQueryProjectionSection(
         PRAGMA user_version = ${QUERY_PROJECTION_SQLITE_VERSION};
       `);
       insertRows(database);
+      database.exec(QUERY_PROJECTION_SECTION_INDEX_SQL[section]);
       writeMeta(database, QUERY_PROJECTION_CERTIFICATE_KEY, certificate);
       writeMeta(database, "schema_version", QUERY_PROJECTION_SCHEMA_ID);
     });
@@ -247,9 +249,6 @@ const QUERY_PROJECTION_SECTION_SCHEMA_SQL: Record<QueryProjectionSection, string
       entity_json TEXT NOT NULL
     );
 
-    CREATE INDEX query_entities_family_idx ON query_entities(family);
-    CREATE INDEX query_entities_kind_idx ON query_entities(kind);
-
     CREATE TABLE query_search_document (
       rowid INTEGER PRIMARY KEY,
       record_id TEXT NOT NULL UNIQUE,
@@ -268,11 +267,6 @@ const QUERY_PROJECTION_SECTION_SCHEMA_SQL: Record<QueryProjectionSection, string
       tags_text TEXT NOT NULL,
       structured_text TEXT NOT NULL
     );
-
-    CREATE INDEX query_search_document_record_type_idx ON query_search_document(record_type);
-    CREATE INDEX query_search_document_kind_idx ON query_search_document(kind);
-    CREATE INDEX query_search_document_stream_idx ON query_search_document(stream);
-    CREATE INDEX query_search_document_experiment_idx ON query_search_document(experiment_slug);
 
     CREATE VIRTUAL TABLE query_search_fts USING fts5(
       title_text,
@@ -316,10 +310,6 @@ const QUERY_PROJECTION_SECTION_SCHEMA_SQL: Record<QueryProjectionSection, string
       PRIMARY KEY (metric_key, effective_date DESC, observed_at DESC, id)
     ) WITHOUT ROWID;
 
-    CREATE INDEX query_metric_points_biomarker_latest_idx
-      ON query_metric_points(biomarker_key, effective_date DESC, observed_at DESC)
-      WHERE biomarker_key IS NOT NULL;
-
     CREATE TABLE query_metric_targets (
       id TEXT PRIMARY KEY,
       goal_id TEXT NOT NULL,
@@ -330,10 +320,6 @@ const QUERY_PROJECTION_SECTION_SCHEMA_SQL: Record<QueryProjectionSection, string
       target_unit TEXT NOT NULL,
       target_json TEXT NOT NULL
     );
-
-    CREATE INDEX query_metric_targets_goal_idx ON query_metric_targets(goal_id);
-    CREATE INDEX query_metric_targets_metric_idx ON query_metric_targets(metric_key);
-    CREATE INDEX query_metric_targets_biomarker_idx ON query_metric_targets(biomarker_key);
   `,
   wearables: `
     CREATE TABLE query_wearable_summary_shapes (
@@ -350,7 +336,27 @@ const QUERY_PROJECTION_SECTION_SCHEMA_SQL: Record<QueryProjectionSection, string
       sort_rank INTEGER NOT NULL,
       summary_json TEXT NOT NULL
     );
+  `,
+};
 
+const QUERY_PROJECTION_SECTION_INDEX_SQL: Record<QueryProjectionSection, string> = {
+  entities: `
+    CREATE INDEX query_entities_family_idx ON query_entities(family);
+    CREATE INDEX query_entities_kind_idx ON query_entities(kind);
+    CREATE INDEX query_search_document_record_type_idx ON query_search_document(record_type);
+    CREATE INDEX query_search_document_kind_idx ON query_search_document(kind);
+    CREATE INDEX query_search_document_stream_idx ON query_search_document(stream);
+    CREATE INDEX query_search_document_experiment_idx ON query_search_document(experiment_slug);
+  `,
+  metrics: `
+    CREATE INDEX query_metric_points_biomarker_latest_idx
+      ON query_metric_points(biomarker_key, effective_date DESC, observed_at DESC)
+      WHERE biomarker_key IS NOT NULL;
+    CREATE INDEX query_metric_targets_goal_idx ON query_metric_targets(goal_id);
+    CREATE INDEX query_metric_targets_metric_idx ON query_metric_targets(metric_key);
+    CREATE INDEX query_metric_targets_biomarker_idx ON query_metric_targets(biomarker_key);
+  `,
+  wearables: `
     CREATE INDEX query_wearable_summaries_scope_kind_date_idx
       ON query_wearable_summaries(provider_scope_key, summary_kind, summary_date DESC);
     CREATE INDEX query_wearable_summaries_kind_date_idx

@@ -10,7 +10,22 @@ import {
   hasEffectiveMcpFlag,
   planVaultCliInvocation,
   type CliInvocationPlan,
+  type KnownLazyRootCommand,
+  type PlannedVaultCliInvocation,
 } from './vault-cli-routing.js'
+
+const WARM_CODEX_SCOPED_ROOTS = new Set<KnownLazyRootCommand>([
+  'assistant',
+  'automation',
+  'batch',
+])
+
+function invocationMayStartWarmCodexAppServer(plan: CliInvocationPlan): boolean {
+  return (
+    plan.kind === 'full' ||
+    (plan.kind === 'scoped' && WARM_CODEX_SCOPED_ROOTS.has(plan.root))
+  )
+}
 
 export interface MurphCliRunOptions {
   exit?: ((code?: number) => void) | undefined
@@ -37,20 +52,27 @@ export async function runMurphCliEntrypoint(
   )
   return withCliTiming(async () => {
     let actionCompleted = false
+    let mayStopWarmCodex = false
     try {
-      await runMurphCliActionInternal(argv, options)
+      const plannedInvocation = planVaultCliInvocation(argv, {
+        env: process.env,
+      })
+      mayStopWarmCodex = invocationMayStartWarmCodexAppServer(plannedInvocation.plan)
+      await runMurphCliActionInternal(argv, options, plannedInvocation)
       actionCompleted = true
     } finally {
       finishCliTimingAction()
-      const endTeardown = startCliPhase('teardown')
-      try {
-        await stopWarmCodexAppServerForCliExit()
-      } catch (error) {
-        if (actionCompleted) {
-          throw error
+      if (mayStopWarmCodex) {
+        const endTeardown = startCliPhase('teardown')
+        try {
+          await stopWarmCodexAppServerForCliExit()
+        } catch (error) {
+          if (actionCompleted) {
+            throw error
+          }
+        } finally {
+          endTeardown()
         }
-      } finally {
-        endTeardown()
       }
     }
   })
@@ -120,10 +142,10 @@ export async function runMurphCliAction(
 async function runMurphCliActionInternal(
   argv: string[],
   options: MurphCliRunOptions,
-): Promise<void> {
-  const plannedInvocation = planVaultCliInvocation(argv, {
+  plannedInvocation: PlannedVaultCliInvocation = planVaultCliInvocation(argv, {
     env: process.env,
-  })
+  }),
+): Promise<void> {
   const serveOptions = await createCliServeOptions(options.exit, options.stdout)
 
   if (plannedInvocation.plan.kind === 'version') {

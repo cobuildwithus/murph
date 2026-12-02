@@ -41,18 +41,23 @@ test("sparse biomarker index preserves filtered and unfiltered metric reads", as
     points.push(metricPoint(1000, "biomarker:apob"));
     publishQueryProjectionSection(location, "metrics", "[]", database => {
       insertMetricPoints(database, points);
-      const indexed = database.prepare(`
+    });
+    const published = openQueryProjectionSection(location, "metrics");
+    try {
+      const indexed = published.prepare(`
         SELECT count(*) AS count FROM query_metric_points
         INDEXED BY query_metric_points_biomarker_latest_idx
         WHERE biomarker_key IS NOT NULL
       `).get();
       assert.equal(indexed?.count, 1);
-      const plan = database.prepare(`
+      const plan = published.prepare(`
         EXPLAIN QUERY PLAN SELECT id FROM query_metric_points
         WHERE biomarker_key = ? ORDER BY effective_date DESC, observed_at DESC, id ASC LIMIT 10
       `).all("biomarker:apob");
       assert.ok(plan.some(row => String(row.detail).includes("query_metric_points_biomarker_latest_idx")));
-    });
+    } finally {
+      published.close();
+    }
     assert.deepEqual(listStoredMetricPoints(location, { biomarkerKey: "biomarker:apob" }), [points[1000]]);
     assert.equal(listStoredMetricPoints(location, { metricKey: "steps", limit: null }).length, 1000);
     assert.equal(listStoredMetricPoints(location, { limit: null }).length, 1001);
@@ -180,14 +185,19 @@ test("shared metric payloads preserve full results, filters and restored SQLite 
       assert.equal(database.prepare("SELECT count(*) AS count FROM query_metric_points").get()?.count, 1200);
       assert.equal(database.prepare("SELECT count(*) AS count FROM query_metric_payloads").get()?.count, 3);
       assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
-      const plan = database.prepare(`
+    });
+    const published = openQueryProjectionSection(location, "metrics");
+    try {
+      const plan = published.prepare(`
         EXPLAIN QUERY PLAN SELECT id, metric_point_json FROM query_metric_points
         JOIN query_metric_payloads USING (payload_id)
         WHERE biomarker_key = ? ORDER BY effective_date DESC, observed_at DESC, id ASC LIMIT 10
       `).all("biomarker:apob");
       assert.ok(plan.some(row => String(row.detail).includes("query_metric_points_biomarker_latest_idx")));
       assert.ok(plan.some(row => String(row.detail).includes("INTEGER PRIMARY KEY")));
-    });
+    } finally {
+      published.close();
+    }
     assert.deepEqual(listStoredMetricPoints(location, { limit: null }), points);
     assert.deepEqual(listStoredMetricPoints(location, {
       biomarkerKey: "biomarker:apob", from: "2026-09-01", to: "2026-09-01", limit: 7,
