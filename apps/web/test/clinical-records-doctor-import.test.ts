@@ -1,11 +1,13 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { crc32 } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import {
   assertCmsDownloadUrl,
   CMS_DATASET_SPECS,
   resolveCmsDatasetDownload,
+  resolveNppesMonthlyUrl,
 } from "../scripts/fetch-cms-clinical-doctors";
 import {
   assertCmsClinicianHeaders,
@@ -14,17 +16,54 @@ import {
   formatCmsImportError,
   importCmsDoctors,
   isRetryableCmsDbError,
+  nppesCredential,
   parseCmsAffiliation,
   parseCmsClinician,
   parseCmsCsv,
   parseMinRowsArg,
+  readNppesNames,
   withCmsDbRetry,
 } from "../scripts/import-cms-clinical-doctors";
+import { buildingKey, withoutEntitySuffix } from "../src/lib/clinical-records/provider-display";
 import { normalizeDoctorText, parseDoctorQuery } from "../src/lib/clinical-records/doctor-query";
 import { syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
 
 const csv = '\uFEFFNPI,Provider First Name,Provider Last Name,Cred,Pri_spec,Facility Name,adr_ln_1,adr_ln_2,City/Town,State,ZIP Code\r\n'
   + '0000000001,MARIN,VALE,MD,INTERNAL MEDICINE,"COPPER BIRCH HEALTH",47 CEDAR ROAD,,SAMPLETON,MA,021080001\r\n';
+
+const NPPES_COLUMNS = ["NPI", "Entity Type Code", "Replacement NPI", "Employer Identification Number (EIN)",
+  "Provider Organization Name (Legal Business Name)", "Provider Last Name (Legal Name)", "Provider First Name",
+  "Provider Middle Name", "Provider Name Prefix Text", "Provider Name Suffix Text", "Provider Credential Text",
+  "Provider Other Organization Name"];
+const nppesLine = (cells: string[]) => cells.map(value => `"${value.replaceAll('"', '""')}"`).join(",");
+const nppesCsv = [
+  nppesLine(NPPES_COLUMNS),
+  nppesLine(["0000000001", "1", "", "", "", "VALE", "MARIN", "JUNIPER", "DR.", "", "M. D.", ""]),
+  nppesLine(["0000000002", "2", "", "", "COPPER BIRCH HEALTH", "", "", "", "", "", "", ""]),
+  nppesLine(["0000000003", "1", "", "", "", "WREN", "ELLIS", "", "", "", "DO", ""]),
+].join("\r\n") + "\r\n";
+
+/** A stored (uncompressed) zip, which the system unzip reads like the NPPES archive. */
+function storedZip(files: Record<string, string>, options: { badCrc?: boolean } = {}): Buffer {
+  const parts: Buffer[] = [], central: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text), fileName = Buffer.from(name), crc = (crc32(data) ^ (options.badCrc ? 1 : 0)) >>> 0;
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(33, 12);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(fileName.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6); entry.writeUInt16LE(33, 14);
+    entry.writeUInt32LE(crc, 16); entry.writeUInt32LE(data.length, 20); entry.writeUInt32LE(data.length, 24);
+    entry.writeUInt16LE(fileName.length, 28); entry.writeUInt32LE(offset, 42);
+    parts.push(local, fileName, data); central.push(entry, fileName);
+    offset += local.length + fileName.length + data.length;
+  }
+  const directory = Buffer.concat(central), end = Buffer.alloc(22), count = Object.keys(files).length;
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, directory, end]);
+}
 
 describe("public CMS clinician import", () => {
   it("parses current CMS headers, leading zero ZIPs, and stable office identities", () => {
@@ -61,6 +100,36 @@ describe("public CMS clinician import", () => {
     expect(match({ ...doctor, street: [], state: "OR" })).toEqual([]);
   });
 
+  it("matches a building with the suite left out as medium, and practice names without legal suffixes", () => {
+    expect(buildingKey(["3200 Example Rd NW", "Suite 150"], null, "GA", "30301")).toBe(buildingKey(["3200 Example Road NW"], null, "GA", "30301-4111"));
+    expect(buildingKey(["10 Main St Unit B"], null, "MA", "02108")).toBe(buildingKey(["Ste 200", "10 Main Street, #4"], null, "MA", "02108"));
+    expect(buildingKey(["10 Main St"], null, "MA", "02108")).not.toBe(buildingKey(["12 Main St"], null, "MA", "02108"));
+    expect(buildingKey(["Suite 150"], null, "MA", "02108")).toBe("");
+    for (const name of ["Lark Family Care, P.C.", "Lark Family Care PLLC", "Lark Family Care, Inc.", "Lark Family Care, S.C."]) {
+      expect(withoutEntitySuffix(name)).toBe("Lark Family Care");
+    }
+
+    const match = createDoctorPortalMatcher([syntheticEpic, syntheticAthena]);
+    const doctor = parseCmsClinician(parseCmsCsv(csv)[0]!, "test")!;
+    const suite = { ...doctor, street: ["47 Cedar Rd", "Suite 150"], practiceName: null };
+    // Another tenant of the same building is only a guess.
+    expect(match(suite)).toEqual([{ providerDirectoryEntryId: syntheticEpic.id, matchBasis: "cms_address", confidence: "medium" }]);
+    // The practice's own name, legal suffix and all, in the same city makes it certain.
+    expect(match({ ...suite, practiceName: "Copper Birch Physicians, P.C." })[0])
+      .toMatchObject({ providerDirectoryEntryId: syntheticEpic.id, confidence: "high" });
+    expect(match({ ...doctor, street: [], practiceName: "Silver Meadow Medicine, PLLC" })[0])
+      .toMatchObject({ providerDirectoryEntryId: syntheticAthena.id, matchBasis: "cms_org_name", confidence: "high" });
+    expect(match({ ...suite, street: ["47 Cedar Rd", "Suite 150"], postalCode: "02109", city: "Hillstead" })).toEqual([]);
+  });
+
+  it("puts direct medium evidence ahead of hospital-affiliation guesses", () => {
+    const match = createDoctorPortalMatcher([syntheticEpic, syntheticAthena]);
+    const doctor = { ...parseCmsClinician(parseCmsCsv(csv)[0]!, "test")!, street: ["47 Cedar Rd", "Ste 9"], practiceName: null };
+    const affiliation = parseCmsAffiliation({ NPI: doctor.npi, "Facility Affiliations Certification Number": "000123" },
+      new Map([["000123", { name: syntheticAthena.brandName, state: "MA" }]]))!;
+    expect(match(doctor, [affiliation]).map(candidate => candidate.matchBasis)).toEqual(["cms_address", "cms_facility_affiliation"]);
+  });
+
   it("resolves CMS CCNs offline and retains unsupported offices with medium-only hospital evidence", () => {
     const match = createDoctorPortalMatcher([syntheticEpic]);
     const doctor = { ...parseCmsClinician(parseCmsCsv(csv)[0]!, "test")!, practiceName: "Independent Quartz Practice", street: ["99 Pebble Lane"] };
@@ -77,6 +146,64 @@ describe("public CMS clinician import", () => {
       "Facility Affiliations Certification Number": "000123",
     })).toThrow(/CMS Doctors/u);
     expect(() => assertCmsClinicianHeaders(parseCmsCsv(csv)[0]!)).not.toThrow();
+  });
+
+  it("fills an initial or blank middle name and a blank credential from NPPES, never a different person", () => {
+    const row = { ...parseCmsCsv(csv)[0]!, Cred: "", "Provider Middle Name": "J" };
+    const names = new Map([["0000000001", { first: "MARIN", middle: "JUNIPER", last: "VALE", credential: nppesCredential("M. D.") }]]);
+    const plain = parseCmsClinician(row, "test")!;
+    const full = parseCmsClinician(row, "test", names)!;
+    expect(plain).toMatchObject({ normalizedName: "marin j vale", displayName: "Marin J Vale", credentials: null });
+    expect(full).toMatchObject({ normalizedName: "marin juniper vale", displayName: "Dr. Marin Juniper Vale, MD", credentials: "MD" });
+    expect(full.id).toBe(plain.id);
+    expect(parseCmsClinician({ ...row, "Provider Middle Name": "" }, "test", names)?.normalizedName).toBe("marin juniper vale");
+    // CMS keeps a credential it has, and a middle name or initial that NPPES does not agree with.
+    expect(parseCmsClinician({ ...row, Cred: "DO", "Provider Middle Name": "K" }, "test", names))
+      .toMatchObject({ normalizedName: "marin k vale", credentials: "DO" });
+    expect(parseCmsClinician(row, "test", new Map([["0000000001", { ...names.get("0000000001")!, first: "ELLIS" }]]))?.normalizedName)
+      .toBe("marin j vale");
+    expect(["M.D., Ph.D.", " m.d ", "D. O."].map(nppesCredential)).toEqual(["MD, PHD", "MD", "DO"]);
+  });
+
+  it("reads NPPES names for the requested NPIs only and fails closed on a bad archive", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "nppes-test-"));
+    const zip = async (name: string, files: Record<string, string>, options?: { badCrc?: boolean }) => {
+      const file = path.join(dir, name);
+      await writeFile(file, storedZip(files, options));
+      return file;
+    };
+    const member = "npidata_pfile_20050523-20261109.csv";
+    try {
+      const good = await zip("good.zip", { [member]: nppesCsv, "npidata_pfile_20050523-20261109_fileheader.csv": nppesLine(NPPES_COLUMNS) });
+      expect(await readNppesNames(good, new Set(["0000000001", "0000000002", "0000000003"]))).toEqual({
+        names: new Map([
+          ["0000000001", { first: "MARIN", middle: "JUNIPER", last: "VALE", credential: "M. D." }],
+          ["0000000003", { first: "ELLIS", middle: "", last: "WREN", credential: "DO" }],
+        ]),
+        found: 2,
+      });
+      // A listed clinician with neither a middle name nor a credential adds nothing, but still counts as listed.
+      const bare = await zip("bare.zip", { [member]: [nppesLine(NPPES_COLUMNS), nppesLine(["0000000001", "1", "", "", "", "VALE", "MARIN", "", "", "", "", ""])].join("\n") });
+      expect(await readNppesNames(bare, new Set(["0000000001"]))).toEqual({ names: new Map(), found: 1 });
+      await expect(readNppesNames(await zip("header.zip", { [member]: nppesCsv.replace('"NPI"', '"ID"') }), new Set()))
+        .rejects.toThrow(/header/u);
+      await expect(readNppesNames(await zip("two.zip", { [member]: nppesCsv, "npidata_pfile_20261123-20261129.csv": nppesCsv }), new Set()))
+        .rejects.toThrow(/exactly one/u);
+      await expect(readNppesNames(await zip("crc.zip", { [member]: nppesCsv }, { badCrc: true }), new Set(["0000000001"])))
+        .rejects.toThrow(/unzip cleanly/u);
+
+      const clinicians = path.join(dir, "clinicians.csv");
+      await writeFile(clinicians, csv, "utf8");
+      const match = createDoctorPortalMatcher([syntheticEpic]);
+      const run = (archive: string) => importCmsDoctors(["--clinicians", clinicians, "--nppes", archive, "--dry-run", "--min-rows", "1"], { match });
+      expect(await run(good)).toMatchObject({ imported: 1, nppesFound: 1, nppesNames: 1 });
+      expect(await run(bare)).toMatchObject({ imported: 1, nppesFound: 1, nppesNames: 0 });
+      // An archive that names too few CMS clinicians is the wrong file, not a snapshot to publish.
+      const other = await zip("other.zip", { [member]: [nppesLine(NPPES_COLUMNS), nppesLine(["0000000003", "1", "", "", "", "WREN", "ELLIS", "", "", "", "DO", ""])].join("\n") });
+      await expect(run(other)).rejects.toThrow(/NPPES listed 0 of 1/u);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("validates --min-rows and enforces the minimum clinician floor on dry runs", async () => {
@@ -97,6 +224,17 @@ describe("public CMS clinician import", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("finds the one monthly NPPES archive on the files page", () => {
+    const page = (links: string[]) => links.map(link => `<a href='${link}'>file</a>`).join("\n");
+    const monthly = "./NPPES_Data_Dissemination_November_2026_V2.zip";
+    const others = ["./NPPES_Deactivated_NPI_Report_110926_V2.zip", "./NPPES_Data_Dissemination_112326_112926_Weekly_V2.zip"];
+    expect(resolveNppesMonthlyUrl(page([monthly, ...others]))).toBe("https://download.cms.gov/nppes/NPPES_Data_Dissemination_November_2026_V2.zip");
+    expect(resolveNppesMonthlyUrl(`<a href="${monthly}">a</a><a href="${monthly}">b</a>`)).toMatch(/November_2026_V2\.zip$/u);
+    expect(() => resolveNppesMonthlyUrl(page(others))).toThrow(/found 0/u);
+    expect(() => resolveNppesMonthlyUrl(page([monthly, "./NPPES_Data_Dissemination_December_2026_V2.zip"]))).toThrow(/found 2/u);
+    expect(() => resolveNppesMonthlyUrl(page(["https://example.test/NPPES_Data_Dissemination_November_2026_V2.zip"]))).toThrow(/non-CMS/u);
   });
 
   it("allows only official HTTPS *.cms.gov download URLs from CMS metastore payloads", () => {

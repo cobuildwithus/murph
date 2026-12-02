@@ -78,12 +78,18 @@ describe("durable office requests", () => {
     expect(mocks.existing).toHaveBeenCalledWith({ where: { memberId_officeKey: { memberId, officeKey: saved.officeKey } } });
     expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.consume).not.toHaveBeenCalled(); expect(mocks.send).not.toHaveBeenCalled();
   });
-  it("uses the doctor when practice is absent and separates cities, states and member lookups", async () => {
+  it("uses the doctor's NPI, else their name, when practice is absent and separates cities, states and member lookups", async () => {
     const noPractice = { ...input, practiceName: null };
-    expect(clinicalDoctorOfficeKey(noPractice)).toBe(clinicalDoctorOfficeKey({ ...noPractice, doctorDisplayName: " dr. marin vale, md " }));
-    for (const change of [{ doctorDisplayName: "Dr. Ellis Wren" }, { city: "Hillstead" }, { state: "OR" }]) {
+    // A fuller name from a later directory snapshot keeps the same request.
+    expect(clinicalDoctorOfficeKey(noPractice)).toBe(clinicalDoctorOfficeKey({ ...noPractice, doctorDisplayName: "Dr. Marin Juniper Vale, MD" }));
+    for (const change of [{ npi: "0000000002" }, { city: "Hillstead" }, { state: "OR" }]) {
       expect(clinicalDoctorOfficeKey({ ...noPractice, ...change })).not.toBe(clinicalDoctorOfficeKey(noPractice));
     }
+    const noNpi = { ...noPractice, npi: null };
+    expect(clinicalDoctorOfficeKey(noNpi)).toBe(clinicalDoctorOfficeKey({ ...noNpi, doctorDisplayName: " dr. marin vale, md " }));
+    expect(clinicalDoctorOfficeKey({ ...noNpi, doctorDisplayName: "Dr. Ellis Wren" })).not.toBe(clinicalDoctorOfficeKey(noNpi));
+    // A practice name still keys the office, whoever the doctor is.
+    expect(clinicalDoctorOfficeKey(input)).toBe(clinicalDoctorOfficeKey({ ...input, npi: "0000000002", doctorDisplayName: "Dr. Ellis Wren" }));
     await requestClinicalDoctorOffice(input, "other-synthetic-member");
     expect(mocks.existing.mock.calls[0]![0].where.memberId_officeKey.memberId).toBe("other-synthetic-member");
   });

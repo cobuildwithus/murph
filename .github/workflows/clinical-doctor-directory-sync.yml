@@ -44,7 +44,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download public CMS Care Compare datasets
+      - name: Download public CMS Care Compare datasets and the NPPES monthly archive
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cms-doctors"
@@ -71,6 +71,7 @@ jobs:
             --clinicians "$RUNNER_TEMP/cms-doctors/clinicians.csv"
             --affiliations "$RUNNER_TEMP/cms-doctors/affiliations.csv"
             --facilities "$RUNNER_TEMP/cms-doctors/facilities.csv"
+            --nppes "$RUNNER_TEMP/cms-doctors/nppes.zip"
             --min-rows 500000
           )
           if [ "$DRY_RUN" = "1" ]; then

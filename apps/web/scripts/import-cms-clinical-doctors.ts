@@ -1,8 +1,11 @@
-// Offline public-data import. No downloads or external calls; dry runs never open Postgres.
+// Offline public-data import. No downloads or external calls (the NPPES archive is read with the
+// local unzip); dry runs never open Postgres.
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import pg from "pg";
 import { cleanPlaceText, cleanProviderName, cleanStreetLines, addressKey } from "../src/lib/clinical-records/provider-display";
 import { normalizeDoctorText } from "../src/lib/clinical-records/doctor-query";
@@ -79,13 +82,31 @@ function cell(row: CmsRow, ...keys: string[]): string {
 }
 const optional = (text: string, max: number) => text.trim().slice(0, max) || null;
 
-export function parseCmsClinician(row: CmsRow, sourceVersion: string) {
+export type NppesName = { first: string; middle: string; last: string; credential: string };
+
+/**
+ * CMS often keeps only a middle initial ("Quinn A Marlow"); NPPES has the full middle name, which
+ * is what people who go by it type. Taken only when NPPES names the same first and last name.
+ */
+function fullerMiddleName(cms: string, first: string, last: string, nppes: NppesName | undefined): string {
+  if (!nppes?.middle || normalizeDoctorText(nppes.first) !== normalizeDoctorText(first)
+    || normalizeDoctorText(nppes.last) !== normalizeDoctorText(last)) return cms;
+  const initial = normalizeDoctorText(cms);
+  return !initial || (initial.length === 1 && normalizeDoctorText(nppes.middle).startsWith(initial)) ? nppes.middle : cms;
+}
+/** "M.D., Ph.D." and "M. D." read as CMS writes credentials: "MD, PHD" and "MD". */
+export const nppesCredential = (text: string) => text.replace(/\./gu, "").replace(/\b([A-Za-z])\s+(?=[A-Za-z]\b)/gu, "$1")
+  .replace(/\s*,\s*/gu, ", ").replace(/\s+/gu, " ").replace(/^[,\s]+|[,\s]+$/gu, "").toUpperCase();
+
+export function parseCmsClinician(row: CmsRow, sourceVersion: string, names?: ReadonlyMap<string, NppesName>) {
   const npi = cell(row, "NPI");
   const first = cell(row, "Provider First Name", "frst_nm");
   const last = cell(row, "Provider Last Name", "lst_nm");
   if (!/^\d{10}$/u.test(npi) || !first || !last) return null;
-  const name = cleanProviderName([first, cell(row, "Provider Middle Name", "mid_nm"), last, cell(row, "suff")].filter(Boolean).join(" "));
-  const credentials = optional(cell(row, "Cred", "cred"), 60);
+  const nppes = names?.get(npi);
+  const middle = fullerMiddleName(cell(row, "Provider Middle Name", "mid_nm"), first, last, nppes);
+  const name = cleanProviderName([first, middle, last, cell(row, "suff")].filter(Boolean).join(" "));
+  const credentials = optional(cell(row, "Cred", "cred") || nppesCredential(nppes?.credential ?? ""), 60);
   const practiceName = optional(cleanProviderName(cell(row, "Facility Name", "org_nm")), 160);
   const street = cleanStreetLines([cell(row, "adr_ln_1"), cell(row, "adr_ln_2")]).slice(0, 4).map(line => line.slice(0, 180));
   const city = cleanPlaceText(cell(row, "City/Town", "City", "cty"));
@@ -94,10 +115,10 @@ export function parseCmsClinician(row: CmsRow, sourceVersion: string) {
   const point = postalCentroid(postalCode);
   // Keep offices apart; duplicate enrollment rows for the same practice collapse deterministically.
   const key = [npi, normalizeDoctorText(practiceName), addressKey(street, city, state, postalCode)].join("|");
-  const doctor = /^(MD|DO|DPM|DDS|DMD)$/iu.test(credentials ?? "");
+  const doctor = /^(MD|DO|DPM|DDS|DMD)\b/iu.test(credentials ?? "");
   return {
     id: `cms-${createHash("sha256").update(key).digest("hex").slice(0, 32)}`, npi,
-    normalizedName: normalizeDoctorText([first, cell(row, "Provider Middle Name", "mid_nm"), last].filter(Boolean).join(" ")),
+    normalizedName: normalizeDoctorText([first, middle, last].filter(Boolean).join(" ")),
     normalizedLastName: normalizeDoctorText(last), displayName: `${doctor ? "Dr. " : ""}${name}${credentials ? `, ${credentials}` : ""}`.slice(0, 160),
     credentials, primarySpecialty: optional(cleanProviderName(cell(row, "Pri_spec", "pri_spec")), 120),
     practiceName, street, city, normalizedCity: normalizeDoctorText(city), state, postalCode,
@@ -387,9 +408,78 @@ interface CmsImportProgress {
   deduped: number;
 }
 
+const NPPES_HEADER = ["NPI", "Entity Type Code", "Replacement NPI", "Employer Identification Number (EIN)",
+  "Provider Organization Name (Legal Business Name)", "Provider Last Name (Legal Name)", "Provider First Name",
+  "Provider Middle Name", "Provider Name Prefix Text", "Provider Name Suffix Text", "Provider Credential Text",
+].map(column => `"${column}"`).join(",");
+const NPPES_FIELD = String.raw`"((?:[^"]|"")*)"`;
+/** The leading columns of one individual's record. Every NPPES field is quoted, so the other 319 are never parsed. */
+const NPPES_PREFIX = new RegExp(`^"(\\d{10})","1",${Array.from({ length: 9 }, () => NPPES_FIELD).join(",")}`, "u");
+/** NPPES lists nearly every CMS clinician; far fewer means a wrong or broken archive, not a snapshot to publish. */
+const NPPES_MIN_COVERAGE = 0.9;
+/**
+ * One field as its own string. V8 keeps a long regex capture as a slice of the whole decoded
+ * chunk, so 1.6M kept names would otherwise pin gigabytes of NPPES text.
+ */
+const field = (text: string | undefined, max: number) => {
+  const value = (text ?? "").replaceAll('""', '"').trim().slice(0, max);
+  return value && Buffer.from(value, "utf8").toString("utf8");
+};
+
+export async function readCmsNpis(cliniciansFile: string): Promise<Set<string>> {
+  const npis = new Set<string>();
+  for await (const row of readCmsCsv(cliniciansFile)) {
+    const npi = cell(row, "NPI");
+    if (/^\d{10}$/u.test(npi)) npis.add(npi);
+  }
+  return npis;
+}
+
+/**
+ * Full names and credentials from the NPPES monthly archive, for the given NPIs only. The archive
+ * itself is the input (hashed into the source version); unzip must exit cleanly and the header
+ * must be NPPES's before any name is used.
+ */
+export async function readNppesNames(archive: string, npis: ReadonlySet<string>): Promise<{ names: Map<string, NppesName>; found: number }> {
+  const listing = (await promisify(execFile)("unzip", ["-Z1", archive], { maxBuffer: 1024 * 1024 })).stdout;
+  const members = listing.split("\n").map(line => line.trim()).filter(name => /^npidata_pfile_[^/]*\.csv$/u.test(name) && !/fileheader/iu.test(name));
+  if (members.length !== 1) throw new Error("NPPES archive must hold exactly one npidata_pfile CSV.");
+  const child = spawn("unzip", ["-p", archive, members[0]!], { stdio: ["ignore", "pipe", "ignore"] });
+  const exited = new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+  exited.catch(() => undefined); // awaited below; a read error thrown first must not leave it unhandled
+  const names = new Map<string, NppesName>();
+  let header = false, found = 0, finished = false;
+  try {
+    for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+      if (!header) {
+        if (!line.replace(/^\uFEFF/u, "").startsWith(NPPES_HEADER)) throw new Error("NPPES CSV header is not the expected layout.");
+        header = true;
+        continue;
+      }
+      const match = NPPES_PREFIX.exec(line);
+      if (!match || !npis.has(match[1]!)) continue;
+      found++;
+      // Only a middle name or a credential can add anything to the CMS row.
+      if (!match[7] && !match[10]) continue;
+      names.set(field(match[1], 10), {
+        last: field(match[5], 80), first: field(match[6], 80), middle: field(match[7], 80), credential: field(match[10], 60),
+      });
+    }
+    finished = true;
+  } finally {
+    // Stop unzip only when reading stopped early; at the end of its output it exits on its own.
+    if (!finished) child.kill();
+  }
+  const code = await exited;
+  if (code !== 0) throw new Error(`NPPES archive did not unzip cleanly (exit ${String(code)}).`);
+  if (!header) throw new Error("NPPES CSV is empty.");
+  return { names, found };
+}
+
 async function streamCliniciansIntoDb({
   cliniciansFile,
   sourceVersion,
+  names,
   affiliations,
   match,
   database,
@@ -398,6 +488,7 @@ async function streamCliniciansIntoDb({
 }: {
   cliniciansFile: string;
   sourceVersion: string;
+  names: ReadonlyMap<string, NppesName> | undefined;
   affiliations: ReadonlyMap<string, DoctorAffiliation[]>;
   match: ReturnType<typeof createDoctorPortalMatcher>;
   database: CmsDoctorDatabase | null;
@@ -417,7 +508,7 @@ async function streamCliniciansIntoDb({
       assertCmsClinicianHeaders(row);
       validatedHeaders = true;
     }
-    const doctor = parseCmsClinician(row, sourceVersion);
+    const doctor = parseCmsClinician(row, sourceVersion, names);
     if (!doctor) { skipped++; continue; }
     if (seenIds.has(doctor.id)) { progress.deduped++; continue; }
     seenIds.add(doctor.id);
@@ -447,16 +538,17 @@ export async function importCmsDoctors(
     clinicians: { type: "string" },
     affiliations: { type: "string" },
     facilities: { type: "string" },
+    nppes: { type: "string" },
     "min-rows": { type: "string" },
     "skip-if-unchanged": { type: "boolean" },
     "dry-run": { type: "boolean" },
   }, strict: true });
   if (!values.clinicians) {
-    throw new Error("Expected --clinicians CSV [--affiliations CSV] [--facilities CSV] [--min-rows N] [--skip-if-unchanged] [--dry-run].");
+    throw new Error("Expected --clinicians CSV [--affiliations CSV] [--facilities CSV] [--nppes ZIP] [--min-rows N] [--skip-if-unchanged] [--dry-run].");
   }
   const minRows = parseMinRowsArg(values["min-rows"]);
   const dryRun = Boolean(values["dry-run"]);
-  const inputFiles = [values.clinicians, values.affiliations, values.facilities].filter((file): file is string => Boolean(file));
+  const inputFiles = [values.clinicians, values.affiliations, values.facilities, values.nppes].filter((file): file is string => Boolean(file));
   const database = dryRun ? null : openDoctorDirectoryDatabase();
   try {
     progress.stage = "digest";
@@ -477,13 +569,25 @@ export async function importCmsDoctors(
     }
     progress.stage = "affiliations";
     const { affiliations, unresolvedAffiliations } = await readAffiliations(values.affiliations, values.facilities);
+    // The sync always passes NPPES; without it (local runs) names stay exactly as CMS gives them.
+    let names: Map<string, NppesName> | undefined, nppesFound: number | null = null;
+    if (values.nppes) {
+      progress.stage = "nppes";
+      const npis = await readCmsNpis(values.clinicians);
+      const nppes = await readNppesNames(values.nppes, npis);
+      if (nppes.found < npis.size * NPPES_MIN_COVERAGE) {
+        throw new Error(`NPPES listed ${nppes.found} of ${npis.size} CMS clinicians; keeping the live snapshot.`);
+      }
+      names = nppes.names;
+      nppesFound = nppes.found;
+    }
     progress.stage = "matcher_index";
     const match = deps?.match
       ?? createDoctorPortalMatcher([...parseClinicalProviderDirectory(directoryArtifact).entries, ...readAthenaDirectoryEntries()]);
     progress.stage = "load";
     if (database) await prepareNextDoctorTable(database);
     const { unsupported, skipped } = await streamCliniciansIntoDb({
-      cliniciansFile: values.clinicians, sourceVersion, affiliations, match, database, progress, startedAt,
+      cliniciansFile: values.clinicians, sourceVersion, names, affiliations, match, database, progress, startedAt,
     });
     if (!progress.imported) throw new Error("No valid CMS clinicians found; check CSV headers.");
     if (progress.imported < minRows) {
@@ -495,7 +599,7 @@ export async function importCmsDoctors(
     }
     return {
       imported: progress.imported, deduped: progress.deduped, unsupported, skipped, unresolvedAffiliations,
-      skippedUnchanged: false, dryRun, sourceVersion,
+      nppesFound, nppesNames: names?.size ?? null, skippedUnchanged: false, dryRun, sourceVersion,
     };
   } catch (error) {
     if (database) await discardNextDoctorTable(database);

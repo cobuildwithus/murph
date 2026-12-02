@@ -60,11 +60,12 @@ export function doctorDirectoryQuery(filter: DoctorDirectoryFilter): { text: str
     { where: "normalized_name LIKE $1", order: "normalized_name USING ~<~, id" },
     { where: "normalized_last_name LIKE $1", order: "normalized_last_name USING ~<~, normalized_name USING ~<~, id" },
   ];
-  // "john smith" also finds "john a smith"; for one word this is already inside the last-name prefix.
+  // "john smith" also finds "john a smith" and "jonathan smith", and "jon smi" works while the
+  // surname is still being typed; for one word this is already inside the last-name prefix.
   if (filter.lastName && filter.lastName !== filter.name) {
     forms.push({
-      where: `normalized_last_name = ${bind(filter.lastName)} AND normalized_name LIKE ALL (${bind(filter.name.split(" ").map(word => `%${word}%`))}::text[])`,
-      order: "normalized_name USING ~<~, id",
+      where: `normalized_last_name LIKE ${bind(`${filter.lastName}%`)} AND normalized_name LIKE ALL (${bind(filter.name.split(" ").map(word => `%${word}%`))}::text[])`,
+      order: "normalized_last_name USING ~<~, normalized_name USING ~<~, id",
     });
   }
   const place: string[] = [];

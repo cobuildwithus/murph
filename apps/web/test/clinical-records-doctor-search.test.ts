@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { syntheticDoctor, syntheticEpic, syntheticAthena } from "./clinical-doctor-fixtures";
 import type { ClinicalProviderDirectoryEntry } from "../src/lib/clinical-records/provider-directory-artifact";
-import { searchClinicalDoctors, resolveDoctorDiscoveries, ALL_DOCTOR_SOURCE_SYSTEMS } from "../src/lib/clinical-records/doctor-search";
+import { searchClinicalDoctors, resolveDoctorDiscoveries, doctorNameScore, ALL_DOCTOR_SOURCE_SYSTEMS } from "../src/lib/clinical-records/doctor-search";
+import { parseDoctorQuery } from "../src/lib/clinical-records/doctor-query";
 
 const mocks = vi.hoisted(() => ({ requests: vi.fn(), sibling: vi.fn(), hash: vi.fn(), directory: vi.fn(), connections: vi.fn(), athena: vi.fn(), oracle: vi.fn(), resolve: vi.fn() }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ clinicalDoctorOfficeRequest: { findMany: mocks.requests }, clinicalRecordConnection: { findMany: mocks.connections } }) }));
@@ -17,6 +18,23 @@ beforeEach(() => {
   mocks.directory.mockResolvedValue([]); mocks.connections.mockResolvedValue([]);
   mocks.resolve.mockImplementation(id => [syntheticEpic, syntheticAthena].find(entry => entry.id === id) ?? null);
   mocks.athena.mockReturnValue(true); mocks.oracle.mockReturnValue(true);
+});
+
+describe("doctor name scoring", () => {
+  const row = { normalizedName: "quinn avery marlow", normalizedLastName: "marlow" };
+  const score = (query: string, target: typeof row = row) => doctorNameScore(target, parseDoctorQuery({ query }));
+  it("ranks whole words above short forms, initials and a surname still being typed", () => {
+    expect(score("quinn avery marlow")).toBe(4);
+    expect(score("avery marlow")).toBe(3);
+    expect(score("marlow")).toBe(3);
+    for (const query of ["quin marlow", "q a marlow", "avery marl", "q marlow", "quinn"]) expect(score(query)).toBe(2);
+    expect(score("jon marlow")).toBe(0);
+    expect(score("avery marlowe")).toBe(0);
+    expect(score("marl")).toBe(1);
+    // A short surname counts only when it starts the doctor's surname.
+    expect(score("quinn ma")).toBe(2);
+    expect(score("quinn lo")).toBe(0);
+  });
 });
 
 describe("bounded local doctor search", () => {

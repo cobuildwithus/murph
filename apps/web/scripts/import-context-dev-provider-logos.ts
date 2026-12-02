@@ -16,7 +16,7 @@ import sharp from "sharp";
 
 import { decodeAthenaDirectoryArtifact, type AthenaDirectoryRow } from "../src/lib/clinical-records/athena-directory-snapshot";
 import { athenaPracticeId } from "../src/lib/clinical-records/athena-policy";
-import { cleanProviderName, directoryDisplayKey, isBarePlaceName, isCodeLikeName, practiceDisplayNames } from "../src/lib/clinical-records/provider-display";
+import { cleanProviderName, directoryDisplayKey, isBarePlaceName, isCodeLikeName, practiceDisplayNames, withoutEntitySuffix } from "../src/lib/clinical-records/provider-display";
 
 const API = "https://api.context.dev/v1";
 const MYCHART = "https://www.mychart.org/cached-api/help/organizations/?locale=en-us&includeOrganizations=1";
@@ -281,13 +281,9 @@ async function publishTile(url: string, output: string, earlier?: string): Promi
 }
 
 type SearchHit = { domain?: string; name?: string; country?: string };
-const ENTITY_SUFFIX = /[,\s]+(?:inc|llc|pllc|pc|pa|ltd|llp|lp|p\.l\.l\.c|p\.c|p\.a)\.?$/iu;
-
 /** The name without a legal suffix or a parenthetical, for a lookup limited to 30 characters. */
 export function lookupName(name: string): string {
-  let text = name.replace(/\s*\([^)]*\)\s*/gu, " ").trim();
-  while (ENTITY_SUFFIX.test(text)) text = text.replace(ENTITY_SUFFIX, "").trim();
-  return text;
+  return withoutEntitySuffix(name.replace(/\s*\([^)]*\)\s*/gu, " "));
 }
 
 /**

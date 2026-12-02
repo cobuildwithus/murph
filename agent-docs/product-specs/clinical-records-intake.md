@@ -481,10 +481,18 @@ cells, or search history. The normal connection flow still resolves a
 server-owned directory ID and requires member confirmation and provider sign-in.
 
 The weekly `Clinical Doctor Directory Sync` workflow (Tuesdays 08:17 UTC, or
-manual dispatch) downloads the CMS files and runs `pnpm --dir apps/web
-clinical-records:doctors:import --clinicians FILE [--affiliations FILE]
-[--facilities FILE] [--min-rows N] [--skip-if-unchanged] [--dry-run]` with the
-importer role's URL. The current CMS affiliation file contains certification
+manual dispatch) downloads the CMS files and the monthly NPPES (NPI registry)
+archive, then runs `pnpm --dir apps/web clinical-records:doctors:import
+--clinicians FILE [--affiliations FILE] [--facilities FILE] [--nppes ZIP]
+[--min-rows N] [--skip-if-unchanged] [--dry-run]` with the importer role's URL.
+CMS often keeps only a middle initial and sometimes no credential. NPPES fills
+in a middle name when the CMS middle name is blank or is its initial, and a
+credential when CMS has none, but only for the same NPI with the same first and
+last name. CMS stays the source for practice, address and specialty. The
+archive is hashed into the source version and read with the system `unzip`. It
+must hold exactly one `npidata_pfile` CSV with the NPPES header, unzip must exit
+cleanly, and it must list at least 90% of the CMS clinicians. Otherwise the
+import fails and the live snapshot stays. The current CMS affiliation file contains certification
 numbers; an optional public hospital/facility CSV with `Facility ID`, `Facility
 Name`, and `State` resolves those numbers offline. Named affiliation exports are
 also accepted. Unresolved affiliations stay unmatched. The importer streams
@@ -497,17 +505,24 @@ snapshot. An interrupted or
 undersized load leaves the live snapshot untouched. Dry runs read files and
 report counts without opening Postgres or making HTTP calls.
 
-Exact street plus state and ZIP or city evidence is `cms_address/high`.
+Exact street plus state and ZIP or city evidence is `cms_address/high`. The
+same building with the suite, floor or unit left out on either side is
+`cms_address/medium`, because a medical office building has many tenants.
 An exact organization/alias plus state and city is `cms_org_name/high`; a
-state-only organization match is medium. Hospital affiliation evidence is
+state-only organization match is medium. Organization names compare without
+legal-entity suffixes such as P.C., PLLC or Inc. Hospital affiliation evidence is
 `cms_facility_affiliation/medium`, since privileges do not prove outpatient
 portal coverage. A recognized clinician without an enabled portal is
-`unsupported_office`. Each row stores at most eight candidates.
+`unsupported_office`. Each row stores at most eight candidates: high first,
+then direct address or name evidence before affiliation guesses.
 
 Typing searches use only the local index. One statement walks each name form
-(full-name prefix, last-name prefix, and first-plus-last for two or more words)
-in index order, up to 100 candidates each, plus the same windows scoped to the
-searched place. The indexes carry state, city and coordinates, so a common
+(full-name prefix, last-name prefix, and, for two or more words, a last-name
+prefix holding every typed word) in index order, up to 100 candidates each,
+plus the same windows scoped to the searched place. Whole words rank above
+short forms, initials and a surname still being typed ("jon marl" finds
+Jonathan Marlow), and those count only when the typed surname starts the
+doctor's surname. The indexes carry state, city and coordinates, so a common
 two-letter prefix reads index entries only and fetches just the chosen rows;
 exact names come first in each walk. Candidates are ranked by name, coarse
 place, distance and supported portal, returning at most 20 doctors. A ZIP outranks `near` for distance; neither selector is persisted.
@@ -551,8 +566,9 @@ companion requests require an active bearer. Both reject GET, unknown keys,
 invalid fields and non-public/non-HTTPS website URLs, and cap bodies at 4 KiB.
 Website URLs are informational only; they are never fetched or used as FHIR authority.
 
-The server hashes normalized practice name, city and state (doctor display name
-when practice is absent) as the office key. Unique `(memberId, officeKey)` makes
+The server hashes normalized practice name, city and state as the office key.
+When practice is absent it uses the doctor's NPI instead, or the display name
+when there is no NPI, so a fuller name from a later snapshot keeps the request. Unique `(memberId, officeKey)` makes
 different doctors at the same named office one request per member. Duplicate taps
 return the original ID/time with `alreadyRequested: true`, including concurrent
 unique-constraint losers, and send no email. New requests use the existing durable
