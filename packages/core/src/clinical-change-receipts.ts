@@ -2,7 +2,7 @@ import { findEventsByExternalRefs } from "./domains/events/ledger.ts";
 import { eventSpineRevision } from "./history/event-spine.ts";
 import { clinicalFrozenPresentation, clinicalRetrievalBinding, clinicalWitness, clinicalMatchKey, clinicalLineageKey, type ClinicalProofLocator, type ClinicalWitness } from "./clinical-proof-types.ts";
 import { createHash } from "node:crypto";
-import { lstat, open, readdir } from "node:fs/promises";
+import { lstat, open, opendir } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 
@@ -182,16 +182,38 @@ function addToIndex<T>(index: Map<string, T[]>, key: string, value: T) {
   else index.set(key, [value]);
 }
 
+function indexCompletedReceipt(index: ProofIndex, receipt: ClinicalChangeReceipt) {
+  if (receipt.binding) {
+    const { parents, ...location } = receipt.binding;
+    for (const parent of parents) {
+      const locator = { ...location, ...parent };
+      addToIndex(index.parents, clinicalMatchKey(locator), locator);
+      if (location.sourceSystem === "apple-health-fhir") {
+        const lineage = clinicalLineageKey(locator);
+        const bases = index.appleBases.get(lineage) ?? new Set();
+        bases.add(location.fhirBaseUrlHash);
+        index.appleBases.set(lineage, bases);
+      }
+    }
+  }
+  for (const witness of receipt.witnesses ?? []) {
+    index.witnesses.push(witness);
+    addToIndex(index.byLineage, clinicalLineageKey(witness.apple), witness);
+    addToIndex(index.byLineage, clinicalLineageKey(witness.direct), witness);
+  }
+}
+
 const receiptIndexes = new Map<string, { stamp: string; index: ProofIndex; bytes: number }>();
 let retainedBytes = 0;
 const MAX_RECEIPT_INDEX_BYTES = 16 * 1024 * 1024;
 
-async function* clinicalProofIndexes(vaultRoot: string) {
+async function* clinicalProofIndexes(vaultRoot: string, shouldContinue?: () => boolean) {
   const directory = await resolveVaultPathOnDisk(vaultRoot, VAULT_LAYOUT.clinicalChangeReceiptDirectory);
-  let names: string[];
-  try { names = await readdir(directory.absolutePath); }
+  let entries;
+  try { entries = await opendir(directory.absolutePath); }
   catch (error) { if (isErrnoException(error) && error.code === "ENOENT") return; throw error; }
-  for (const name of names) {
+  for await (const { name } of entries) {
+    if (shouldContinue?.() === false) return;
     if (!/^[a-f0-9]{64}\.jsonl$/u.test(name)) continue;
     const ref = name.slice(0, -6);
     const file = await resolveVaultPathOnDisk(vaultRoot, shardPath(ref));
@@ -201,24 +223,8 @@ async function* clinicalProofIndexes(vaultRoot: string) {
     if (cached?.stamp === stamp) { yield cached.index; continue; }
     const index: ProofIndex = { parents: new Map(), appleBases: new Map(), witnesses: [], byLineage: new Map() };
     for await (const { receipt } of readRun(vaultRoot, ref)) {
-      if (receipt.binding) {
-        const { parents, ...location } = receipt.binding;
-        for (const parent of parents) {
-          const locator = { ...location, ...parent };
-          addToIndex(index.parents, clinicalMatchKey(locator), locator);
-          if (location.sourceSystem === "apple-health-fhir") {
-            const lineage = clinicalLineageKey(locator);
-            const bases = index.appleBases.get(lineage) ?? new Set();
-            bases.add(location.fhirBaseUrlHash);
-            index.appleBases.set(lineage, bases);
-          }
-        }
-      }
-      for (const witness of receipt.witnesses ?? []) {
-        index.witnesses.push(witness);
-        addToIndex(index.byLineage, clinicalLineageKey(witness.apple), witness);
-        addToIndex(index.byLineage, clinicalLineageKey(witness.direct), witness);
-      }
+      if (shouldContinue?.() === false) return;
+      indexCompletedReceipt(index, receipt);
     }
     const bytes = Number(stat.size);
     const previous = receiptIndexes.get(file.absolutePath);
@@ -265,6 +271,28 @@ export async function lookupClinicalProof(vaultRoot: string, keys: ReadonlySet<s
 
 export async function* clinicalWitnesses(vaultRoot: string) {
   for await (const index of clinicalProofIndexes(vaultRoot)) yield* index.witnesses;
+}
+
+/** Availability needs only the suppression half of a witness. A missing page or direct head also suppresses Apple. */
+export async function readClinicalAvailabilitySuppression(vaultRoot: string, appleIds: ReadonlyMap<string, Set<string>>, shouldContinue: () => boolean) {
+  const suppressed = new Set<string>();
+  if (!appleIds.size) return suppressed;
+  const unresolved = new Set(appleIds.keys());
+  if (!shouldContinue()) return null;
+  let complete = true;
+  const proceed = () => {
+    complete = shouldContinue();
+    return complete;
+  };
+  for await (const index of clinicalProofIndexes(vaultRoot, proceed)) {
+    for (const lineage of unresolved) {
+      if (!index.byLineage.has(lineage)) continue;
+      for (const id of appleIds.get(lineage)!) suppressed.add(id);
+      unresolved.delete(lineage);
+    }
+    if (!unresolved.size) break;
+  }
+  return complete ? suppressed : null;
 }
 
 /** Private input for a daily review. The provider receives only current event ids and actions. */

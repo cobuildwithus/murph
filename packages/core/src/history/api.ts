@@ -1,4 +1,6 @@
 import { readClinicalPresentationAliases } from "../clinical-presentation.ts";
+import { readClinicalAvailabilitySuppression } from "../clinical-change-receipts.ts";
+import { clinicalRefKey } from "../clinical-proof-types.ts";
 import {
   BLOOD_TEST_CATEGORY,
   BLOOD_TEST_FASTING_STATUSES,
@@ -1364,6 +1366,7 @@ export async function readCanonicalEventAvailabilityInterruptible(
   }
 
   const latestByEventId = new Map<string, StoredAvailabilityEventEntry>();
+  const appleIds = new Map<string, Set<string>>();
   for (const relativePath of walked.relativePaths) {
     const read = await visitEventLedgerShardRecordsInterruptible({
       relativePath,
@@ -1389,6 +1392,7 @@ export async function readCanonicalEventAvailabilityInterruptible(
           }
           return;
         }
+        trackAppleAvailabilityParent(appleIds, shardRecord.externalRef, candidate.record.id);
 
         const current = latestByEventId.get(candidate.record.id);
         if (!current || compareEventSpineEntries(current, candidate) < 0) {
@@ -1407,13 +1411,13 @@ export async function readCanonicalEventAvailabilityInterruptible(
   let latestBodyMeasurementDayKey: string | null = null;
   let latestBodyMeasurementOccurredAt: string | null = null;
   let latestOtherTestOccurredAt: string | null = null;
-  const aliases = await readClinicalPresentationAliases(input.vaultRoot);
-  if (!shouldContinue()) return interruptedCanonicalEventAvailability();
+  const suppressed = await readClinicalAvailabilitySuppression(input.vaultRoot, appleIds, shouldContinue);
+  if (!suppressed) return interruptedCanonicalEventAvailability();
   for (const candidate of latestByEventId.values()) {
     if (!shouldContinue()) {
       return interruptedCanonicalEventAvailability();
     }
-    if (aliases.has(candidate.record.id) || candidate.value === null || isDeletedEventSpineRecord(candidate.record)) {
+    if (suppressed.has(candidate.record.id) || candidate.value === null || isDeletedEventSpineRecord(candidate.record)) {
       continue;
     }
 
@@ -1555,6 +1559,15 @@ function isLaterCanonicalAvailabilityEvent(
       occurredAt === latestOccurredAt
       && (latestDayKey === null || dayKey > latestDayKey)
     );
+}
+
+function trackAppleAvailabilityParent(ids: Map<string, Set<string>>, ref: unknown, eventId: string) {
+  if (!isPlainRecord(ref) || typeof ref.system !== "string" || !ref.system.startsWith("apple-health-fhir-")
+    || ref.facet != null || typeof ref.resourceType !== "string" || typeof ref.resourceId !== "string") return;
+  const lineage = clinicalRefKey({ system: ref.system, resourceType: ref.resourceType, resourceId: ref.resourceId });
+  const events = ids.get(lineage) ?? new Set<string>();
+  events.add(eventId);
+  ids.set(lineage, events);
 }
 
 function parseStoredAvailabilityEventEntry(

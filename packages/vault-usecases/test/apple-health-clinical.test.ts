@@ -334,6 +334,32 @@ describe("verified cross-source clinical presentation", () => {
     } finally { io.counting = false; }
   });
 
+  it("yields an incomplete availability refresh during a cold receipt scan and never opens proof pages before a reply", async () => {
+    await upload(body([r4(resource)]));
+    const runId = "synthetic-no-change-history";
+    const receipts = Array.from({ length: 96 }, (_, batch) => JSON.stringify({
+      schema: "murph.clinical-change-receipt.v1", changes: [], identity: {
+        connectionId: "synthetic-direct", runId, unit: { kind: "retrieval", batch }, inputDigest: "0".repeat(64),
+      },
+    }));
+    await writeFile(path.join(vaultRoot, "ledger/clinical-change-receipts", clinicalChangeRunRef(runId) + ".jsonl"), receipts.join("\n") + "\n");
+    let steps = 0;
+    const limited = await readCanonicalEventAvailabilityInterruptible({ vaultRoot, shouldContinue: () => ++steps <= 32 });
+    expect(limited.interrupted).toBe(true);
+    expect(steps).toBe(33);
+    expect((await readCanonicalEventAvailabilityInterruptible({ vaultRoot })).latestBodyMeasurementOccurredAt).toBeTruthy();
+    await direct([resource]);
+    await direct([withdrawal]);
+    io.pages = 0;
+    io.counting = true;
+    try {
+      const result = await readCanonicalEventAvailabilityInterruptible({ vaultRoot });
+      expect(result.interrupted).toBe(false);
+      expect(result.latestBodyMeasurementOccurredAt).toBeNull();
+      expect(io.pages).toBe(0);
+    } finally { io.counting = false; }
+  });
+
   it("finishes raw-only staging exactly once and preserves the original receipt on redelivery", async () => {
     await direct([resource]);
     const bytes = body([r4(resource)]);

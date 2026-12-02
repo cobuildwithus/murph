@@ -1,6 +1,6 @@
 # Present shared SMART and Apple Health records once
 
-Status: active
+Status: completed
 Created: 2026-12-02
 Updated: 2026-12-02
 
@@ -68,7 +68,7 @@ An Apple resource from the same Epic R4 deployment will match if the **whole** b
 
 ## Deploy order
 
-Keep the unshipped iOS client held. Deploy the compatible Cloudflare runner/container and worker first. Verify both serving revisions, then deploy Vercel Web. Web pins original-token evidence for newly created SMART runs at that deployment. Runs admitted earlier finish with their old bytes. An old SMART page can be corroborated only after a new eligible retrieval supplies original evidence. Rehearse two-source import through checkpoint and Web in a synthetic environment. Before releasing iOS, confirm the serving versions and run the read-only aggregate `SELECT count(*) FROM apple_clinical_enrollment`, expecting zero. Keep `MURPH_APPLE_CLINICAL_UPLOAD_ENABLED=1`.
+Keep the unshipped iOS client held. Deploy the compatible Cloudflare runner/container and worker first. Verify both serving revisions, then deploy Vercel Web. The old runner at `39ca394fca` and the old worker port both parse the run descriptor with a strict schema. A probe of that revision rejected the new field and accepted the old shape. The new reader accepted both shapes. Web pins original-token evidence for newly created SMART runs at its deployment. Confirm old warm containers have drained before enabling that writer. Runs admitted earlier finish with their old bytes. An old SMART page can be corroborated only after a new eligible retrieval supplies original evidence. Rehearse two-source import through checkpoint and Web in a synthetic environment. Before releasing iOS, confirm the serving versions and run the read-only aggregate `SELECT count(*) FROM apple_clinical_enrollment`, expecting zero. Keep `MURPH_APPLE_CLINICAL_UPLOAD_ENABLED=1`.
 
 An upload processed by an old runner can record two physical additions, surface the duplicate and send an unfiltered direct review. A new runner with old Web can preserve Apple evidence, but earlier SMART runs still lack original-token proof. Either early admission invalidates the zero-Apple launch premise. Hold the release and assess affected work before proceeding. After first admission, retain compatible readers for admitted work. Production release and the iOS merge belong to their respective owners.
 
@@ -78,6 +78,9 @@ Core extends the existing per-shard event identity index and caches receipt meta
 
 The owning changes are in Clinical Records' original-token comparator, Web's stored plan and page transport, Vault Use Cases' clinical importer and exact readers, Core's ledger, receipt and history readers, Query's vault source and Browser replica, Assistant Runtime's checkpoint and silent ack, and Assistant Engine's snapshot and daily reviewer. Executable release cases live in `apple-health-clinical.test.ts`, `hosted-runtime-clinical-records.test.ts`, the Web intake/retrieval tests, `clinical-change-notification.test.ts`, and the focused mixed-review Codex journey. Tests use synthetic charts and count physical, displayed and published effects independently.
 
-The local gate exercised both arrival orders through the real import adapters, checkpoint fence, Web batch receipt and companion Sources. Discovery read two candidate pages with eight unrelated retrievals present. Warm queries read zero raw pages, including a certification test with 2,049 resource pairs. All 978 focused Vitest cases and all nine owner typechecks passed. The separate live Codex mixed-review journey read only the newly visible synthetic result. Scenario integrity, focused Web lint, documentation drift and the complexity check passed.
+The local gate exercised both arrival orders through the real import adapters, checkpoint fence, Web batch receipt and companion Sources. Discovery read two candidate pages with eight unrelated retrievals present. Warm queries read zero raw pages, including a certification test with 2,049 resource pairs. All 981 focused Vitest cases and all nine owner typechecks passed. The separate live Codex mixed-review journey read only the newly visible synthetic result. Scenario integrity, focused Web lint, documentation drift and the complexity check passed.
+
+Candidate review found that the private availability refresh could perform a full witness and raw-page scan between foreground budget checks. It now collects physical Apple parent IDs during the existing event-ledger walk and checks the receipt index under that same budget. A cold 96-unit synthetic history yields at the configured cutoff. Availability opens zero raw pages, including after withdrawal. The existing background refresh completes deferred work.
 
 Production deployment, the zero-enrollment check and release of the native client remain with the release owner.
+Completed: 2026-12-02
