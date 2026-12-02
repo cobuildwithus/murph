@@ -3,6 +3,12 @@ import { readFile } from "node:fs/promises";
 
 import pg from "pg";
 import { describe, expect, it } from "vitest";
+import {
+  deleteStaleCmsDoctors,
+  isCmsSnapshotUnchanged,
+  upsertCmsDoctorBatch,
+  type CmsDoctorSqlExecutor,
+} from "../scripts/import-cms-clinical-doctors";
 
 const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
@@ -89,6 +95,73 @@ describe.skipIf(!enabled)("clinical doctor directory and office request migratio
       await client.query(`DELETE FROM hosted_member WHERE id = 'mem_a'`);
       const remaining = await client.query(`SELECT id, member_id FROM clinical_doctor_office_request`);
       expect(remaining.rows).toEqual([{ id: "cor_3", member_id: "mem_b" }]);
+
+      // Exercise bulk jsonb_to_recordset upsert, unchanged check, and stale cleanup
+      const executor: CmsDoctorSqlExecutor = {
+        async $executeRaw(query) {
+          const result = await client.query(query.text, [...query.values]);
+          return result.rowCount ?? 0;
+        },
+        async $queryRaw<T>(query: { text: string; values: readonly unknown[] }) {
+          const result = await client.query(query.text, [...query.values]);
+          return result.rows as T;
+        },
+      };
+
+      const v2 = "cms-v2-test";
+      await upsertCmsDoctorBatch(executor, [
+        {
+          id: "cms-bulk-1", npi: "1000000010", normalizedName: "elara ma", normalizedLastName: "ma",
+          displayName: "Dr. Elara Ma, MD", credentials: "MD", primarySpecialty: "Family Medicine",
+          practiceName: "Cedar Birch Care", street: ['100 Main St, Ste "A"', "Floor 2"],
+          city: "Sampleton", normalizedCity: "sampleton", state: "MA", postalCode: "02108",
+          latitude: 42.36, longitude: -71.06,
+          portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
+          sourceVersion: v2,
+        },
+        {
+          id: "cms-bulk-1", npi: "1000000010", normalizedName: "elara ma", normalizedLastName: "ma",
+          displayName: "Dr. Elara Ma, MD", credentials: "MD", primarySpecialty: "Internal Medicine",
+          practiceName: "Cedar Birch Care", street: ['100 Main St, Ste "A"', "Floor 2"],
+          city: "Sampleton", normalizedCity: "sampleton", state: "MA", postalCode: "02108",
+          latitude: 42.36, longitude: -71.06,
+          portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
+          sourceVersion: v2,
+        },
+        {
+          id: "cms-bulk-2", npi: "1000000011", normalizedName: "rowan cole", normalizedLastName: "cole",
+          displayName: "Dr. Rowan Cole, DO", credentials: "DO", primarySpecialty: null,
+          practiceName: null, street: [], city: null, normalizedCity: "", state: "TX", postalCode: null,
+          latitude: null, longitude: null, portalCandidates: [], sourceVersion: v2,
+        },
+      ]);
+
+      // Old v1 row still exists -> snapshot is not yet unchanged
+      expect(await isCmsSnapshotUnchanged(executor, v2, 2)).toEqual({ unchanged: false, existingCount: 2 });
+
+      // Deleting stale rows removes cms-1000000001-0 ('cms-2026-12') while keeping v2 rows
+      expect(await deleteStaleCmsDoctors(executor, v2)).toBe(1);
+      expect(await isCmsSnapshotUnchanged(executor, v2, 2)).toEqual({ unchanged: true, existingCount: 2 });
+      expect(await isCmsSnapshotUnchanged(executor, v2, 3)).toEqual({ unchanged: false, existingCount: 2 });
+
+      const bulkRows = await client.query(`
+        SELECT id, primary_specialty, street, portal_candidates
+        FROM clinical_doctor_directory ORDER BY id
+      `);
+      expect(bulkRows.rows).toEqual([
+        {
+          id: "cms-bulk-1",
+          primary_specialty: "Internal Medicine",
+          street: ['100 Main St, Ste "A"', "Floor 2"],
+          portal_candidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
+        },
+        {
+          id: "cms-bulk-2",
+          primary_specialty: null,
+          street: [],
+          portal_candidates: [],
+        },
+      ]);
     } finally {
       await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`).catch(() => {});
       await client.end();

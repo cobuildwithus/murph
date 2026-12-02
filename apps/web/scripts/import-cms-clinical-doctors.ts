@@ -1,14 +1,14 @@
 // Offline public-data import. No downloads or external calls; dry runs never open Postgres.
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { cleanPlaceText, cleanProviderName, cleanStreetLines, addressKey } from "../src/lib/clinical-records/provider-display";
 import { normalizeDoctorText } from "../src/lib/clinical-records/doctor-query";
-import { createDoctorPortalMatcher, type DoctorAffiliation } from "../src/lib/clinical-records/doctor-matching";
+import { createDoctorPortalMatcher, type DoctorAffiliation, type DoctorPortalCandidate } from "../src/lib/clinical-records/doctor-matching";
 import { postalCentroid } from "../src/lib/clinical-records/postal-centroids";
-import { readAthenaDirectoryEntries } from "../src/lib/clinical-records/athena-directory";
+import { athenaDirectoryVersion, readAthenaDirectoryEntries } from "../src/lib/clinical-records/athena-directory";
 import { parseClinicalProviderDirectory } from "../src/lib/clinical-records/provider-directory";
 import directoryArtifact from "../src/lib/clinical-records/provider-directory.v2.json";
 
@@ -153,30 +153,191 @@ export function assertCmsClinicianHeaders(row: CmsRow): void {
   }
 }
 
-export async function importCmsDoctors(args: string[]) {
+const UPSERT_BATCH_SIZE = 1_000;
+const STALE_DELETE_BATCH_SIZE = 5_000;
+const PROVIDER_DIRECTORY_FILE = fileURLToPath(
+  new URL("../src/lib/clinical-records/provider-directory.v2.json", import.meta.url),
+);
+
+export interface CmsDoctorUpsertRow {
+  readonly id: string;
+  readonly npi: string;
+  readonly normalizedName: string;
+  readonly normalizedLastName: string;
+  readonly displayName: string;
+  readonly credentials: string | null;
+  readonly primarySpecialty: string | null;
+  readonly practiceName: string | null;
+  readonly street: readonly string[];
+  readonly city: string | null;
+  readonly normalizedCity: string;
+  readonly state: string | null;
+  readonly postalCode: string | null;
+  readonly latitude: number | null;
+  readonly longitude: number | null;
+  readonly portalCandidates: readonly DoctorPortalCandidate[];
+  readonly sourceVersion: string;
+}
+
+export interface CmsDoctorSqlExecutor {
+  $executeRaw(query: Prisma.Sql): Promise<number>;
+  $queryRaw<T = unknown>(query: Prisma.Sql): Promise<T>;
+}
+
+export function parseMinRowsArg(raw: string | undefined): number {
+  if (raw === undefined) return 0;
+  if (!/^\d+$/u.test(raw)) throw new Error("Invalid --min-rows value; expected a non-negative integer.");
+  return Number.parseInt(raw, 10);
+}
+
+export async function upsertCmsDoctorBatch(
+  db: CmsDoctorSqlExecutor,
+  rows: readonly CmsDoctorUpsertRow[],
+): Promise<number> {
+  if (!rows.length) return 0;
+  const deduped = [...new Map(rows.map(row => [row.id, row])).values()];
+  const payload = JSON.stringify(deduped);
+  return db.$executeRaw(Prisma.sql`
+    INSERT INTO "clinical_doctor_directory" (
+      "id", "npi", "normalized_name", "normalized_last_name", "display_name",
+      "credentials", "primary_specialty", "practice_name", "street",
+      "city", "normalized_city", "state", "postal_code",
+      "latitude", "longitude", "portal_candidates", "source_version",
+      "created_at", "updated_at"
+    )
+    SELECT
+      r."id", r."npi", r."normalizedName", r."normalizedLastName", r."displayName",
+      r."credentials", r."primarySpecialty", r."practiceName",
+      COALESCE(ARRAY(SELECT jsonb_array_elements_text(r."street")), ARRAY[]::text[]),
+      r."city", r."normalizedCity", r."state", r."postalCode",
+      r."latitude", r."longitude", COALESCE(r."portalCandidates", '[]'::jsonb), r."sourceVersion",
+      NOW(), NOW()
+    FROM jsonb_to_recordset(${payload}::jsonb) AS r(
+      "id" text,
+      "npi" text,
+      "normalizedName" text,
+      "normalizedLastName" text,
+      "displayName" text,
+      "credentials" text,
+      "primarySpecialty" text,
+      "practiceName" text,
+      "street" jsonb,
+      "city" text,
+      "normalizedCity" text,
+      "state" text,
+      "postalCode" text,
+      "latitude" double precision,
+      "longitude" double precision,
+      "portalCandidates" jsonb,
+      "sourceVersion" text
+    )
+    ON CONFLICT ("id") DO UPDATE SET
+      "npi" = EXCLUDED."npi",
+      "normalized_name" = EXCLUDED."normalized_name",
+      "normalized_last_name" = EXCLUDED."normalized_last_name",
+      "display_name" = EXCLUDED."display_name",
+      "credentials" = EXCLUDED."credentials",
+      "primary_specialty" = EXCLUDED."primary_specialty",
+      "practice_name" = EXCLUDED."practice_name",
+      "street" = EXCLUDED."street",
+      "city" = EXCLUDED."city",
+      "normalized_city" = EXCLUDED."normalized_city",
+      "state" = EXCLUDED."state",
+      "postal_code" = EXCLUDED."postal_code",
+      "latitude" = EXCLUDED."latitude",
+      "longitude" = EXCLUDED."longitude",
+      "portal_candidates" = EXCLUDED."portal_candidates",
+      "source_version" = EXCLUDED."source_version",
+      "updated_at" = NOW()
+  `);
+}
+
+export async function isCmsSnapshotUnchanged(
+  db: CmsDoctorSqlExecutor,
+  sourceVersion: string,
+  minRows: number,
+): Promise<{ unchanged: boolean; existingCount: number }> {
+  const rows = await db.$queryRaw<Array<{ matching: bigint | number; stale: bigint | number }>>(Prisma.sql`
+    SELECT
+      COUNT(*) FILTER (WHERE "source_version" = ${sourceVersion}) AS matching,
+      COUNT(*) FILTER (WHERE "source_version" <> ${sourceVersion}) AS stale
+    FROM "clinical_doctor_directory"
+  `);
+  const matching = Number(rows[0]?.matching ?? 0);
+  const stale = Number(rows[0]?.stale ?? 0);
+  return { unchanged: stale === 0 && matching >= Math.max(1, minRows), existingCount: matching };
+}
+
+export async function deleteStaleCmsDoctors(
+  db: CmsDoctorSqlExecutor,
+  sourceVersion: string,
+): Promise<number> {
+  let deletedTotal = 0;
+  for (;;) {
+    const deleted = await db.$executeRaw(Prisma.sql`
+      DELETE FROM "clinical_doctor_directory"
+      WHERE "id" IN (
+        SELECT "id"
+        FROM "clinical_doctor_directory"
+        WHERE "source_version" <> ${sourceVersion}
+        LIMIT ${STALE_DELETE_BATCH_SIZE}
+      )
+    `);
+    deletedTotal += deleted;
+    if (deleted < STALE_DELETE_BATCH_SIZE) break;
+  }
+  return deletedTotal;
+}
+
+async function computeCmsSourceVersion(files: readonly string[]): Promise<string> {
+  const [fileHashes, providerDirHash] = await Promise.all([
+    Promise.all(files.map(fileDigest)),
+    fileDigest(PROVIDER_DIRECTORY_FILE),
+  ]);
+  const parts = [...fileHashes, providerDirHash, athenaDirectoryVersion()];
+  return `cms-${createHash("sha256").update(parts.join(":")).digest("hex")}`;
+}
+
+export async function importCmsDoctors(
+  args: string[],
+  deps?: { match?: ReturnType<typeof createDoctorPortalMatcher> },
+) {
   const { values } = parseArgs({ args, options: {
-    clinicians: { type: "string" }, affiliations: { type: "string" }, facilities: { type: "string" }, "dry-run": { type: "boolean" },
+    clinicians: { type: "string" },
+    affiliations: { type: "string" },
+    facilities: { type: "string" },
+    "min-rows": { type: "string" },
+    "skip-if-unchanged": { type: "boolean" },
+    "dry-run": { type: "boolean" },
   }, strict: true });
-  if (!values.clinicians) throw new Error("Expected --clinicians CSV [--affiliations CSV] [--facilities CSV] [--dry-run].");
-  const { affiliations, unresolvedAffiliations } = await readAffiliations(values.affiliations, values.facilities);
-  const sourceParts = await Promise.all([values.clinicians, values.affiliations, values.facilities].filter((file): file is string => Boolean(file)).map(fileDigest));
-  const sourceVersion = `cms-${createHash("sha256").update(sourceParts.join(":" )).digest("hex")}`;
-  const match = createDoctorPortalMatcher([...parseClinicalProviderDirectory(directoryArtifact).entries, ...readAthenaDirectoryEntries()]);
-  const prisma = values["dry-run"] ? null : (await import("../src/lib/prisma")).getPrisma();
-  let imported = 0, unsupported = 0, skipped = 0;
-  let validatedHeaders = false;
-  let batch: Prisma.ClinicalDoctorDirectoryCreateManyInput[] = [];
-  const flush = async () => {
-    if (prisma && batch.length) {
-      const data = [...new Map(batch.map(row => [row.id, row])).values()];
-      // Preparation and all file IO precede this short, database-only transaction.
-      await prisma.$transaction(data.map(row => prisma.clinicalDoctorDirectory.upsert({
-        where: { id: row.id }, create: row, update: row,
-      })), { timeout: 10_000 });
-    }
-    batch = [];
-  };
+  if (!values.clinicians) {
+    throw new Error("Expected --clinicians CSV [--affiliations CSV] [--facilities CSV] [--min-rows N] [--skip-if-unchanged] [--dry-run].");
+  }
+  const minRows = parseMinRowsArg(values["min-rows"]);
+  const dryRun = Boolean(values["dry-run"]);
+  const inputFiles = [values.clinicians, values.affiliations, values.facilities].filter((file): file is string => Boolean(file));
+  const sourceVersion = await computeCmsSourceVersion(inputFiles);
+  const prisma = dryRun ? null : (await import("../src/lib/prisma")).getPrisma();
   try {
+    if (prisma && values["skip-if-unchanged"]) {
+      const check = await isCmsSnapshotUnchanged(prisma, sourceVersion, minRows);
+      if (check.unchanged) {
+        return {
+          imported: 0, unsupported: 0, skipped: 0, unresolvedAffiliations: 0, deletedStale: 0,
+          existingCount: check.existingCount, skippedUnchanged: true, dryRun, sourceVersion,
+        };
+      }
+    }
+    const { affiliations, unresolvedAffiliations } = await readAffiliations(values.affiliations, values.facilities);
+    const match = deps?.match
+      ?? createDoctorPortalMatcher([...parseClinicalProviderDirectory(directoryArtifact).entries, ...readAthenaDirectoryEntries()]);
+    let imported = 0, unsupported = 0, skipped = 0;
+    let validatedHeaders = false;
+    let batch: CmsDoctorUpsertRow[] = [];
+    const flush = async () => {
+      if (prisma && batch.length) await upsertCmsDoctorBatch(prisma, batch);
+      batch = [];
+    };
     for await (const row of readCmsCsv(values.clinicians)) {
       if (!validatedHeaders) {
         assertCmsClinicianHeaders(row);
@@ -186,23 +347,30 @@ export async function importCmsDoctors(args: string[]) {
       if (!doctor) { skipped++; continue; }
       const portalCandidates = match(doctor, affiliations.get(doctor.npi));
       if (!portalCandidates.length) unsupported++;
-      batch.push({ ...doctor, portalCandidates }); imported++;
-      if (batch.length >= 100) await flush();
+      batch.push({ ...doctor, portalCandidates });
+      imported++;
+      if (batch.length >= UPSERT_BATCH_SIZE) await flush();
     }
     await flush();
     if (!imported) throw new Error("No valid CMS clinicians found; check CSV headers.");
-    // A successful full snapshot replaces old locations; an interrupted run leaves old rows usable.
-    if (prisma) for (;;) {
-      const stale = await prisma.clinicalDoctorDirectory.findMany({ where: { sourceVersion: { not: sourceVersion } }, select: { id: true }, take: 500 });
-      if (!stale.length) break;
-      await prisma.clinicalDoctorDirectory.deleteMany({ where: { id: { in: stale.map(row => row.id) }, sourceVersion: { not: sourceVersion } } });
+    if (imported < minRows) {
+      throw new Error(`CMS clinician count (${imported}) is below --min-rows (${minRows}); skipping stale row cleanup.`);
     }
-    return { imported, unsupported, skipped, unresolvedAffiliations, dryRun: Boolean(values["dry-run"]), sourceVersion };
+    // A successful full snapshot replaces old locations; an interrupted or truncated run leaves old rows usable.
+    const deletedStale = prisma ? await deleteStaleCmsDoctors(prisma, sourceVersion) : 0;
+    return {
+      imported, unsupported, skipped, unresolvedAffiliations, deletedStale,
+      skippedUnchanged: false, dryRun, sourceVersion,
+    };
   } finally { await prisma?.$disconnect(); }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  importCmsDoctors(process.argv.slice(2)).then(summary => console.log(JSON.stringify(summary))).catch(() => {
-    console.error("CMS import failed. Check arguments, CSV format, and database availability."); process.exitCode = 1;
+  importCmsDoctors(process.argv.slice(2)).then(summary => console.log(JSON.stringify(summary))).catch(error => {
+    const safeMessage = error instanceof Error && /^(Expected |Invalid |CSV headers|No valid CMS|CMS clinician count|Duplicate CMS|Unclosed CMS|CMS CSV)/u.test(error.message)
+      ? error.message
+      : "CMS import failed. Check arguments, CSV format, and database availability.";
+    console.error(safeMessage);
+    process.exitCode = 1;
   });
 }
