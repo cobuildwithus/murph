@@ -9,6 +9,7 @@ import {
   resolveCmsDatasetDownload,
   resolveNppesMonthlyUrl,
 } from "../scripts/fetch-cms-clinical-doctors";
+import { DOCTOR_PORTAL_SYSTEM_BITS } from "../src/lib/clinical-records/doctor-matching";
 import {
   assertCmsClinicianHeaders,
   createCmsCsvParser,
@@ -120,6 +121,18 @@ describe("public CMS clinician import", () => {
     expect(match({ ...doctor, street: [], practiceName: "Silver Meadow Medicine, PLLC" })[0])
       .toMatchObject({ providerDirectoryEntryId: syntheticAthena.id, matchBasis: "cms_org_name", confidence: "high" });
     expect(match({ ...suite, street: ["47 Cedar Rd", "Suite 150"], postalCode: "02109", city: "Hillstead" })).toEqual([]);
+  });
+
+  it("records which portal systems a doctor's candidates use, for ranking from the indexes", () => {
+    const match = createDoctorPortalMatcher([syntheticEpic, syntheticAthena]);
+    const doctor = parseCmsClinician(parseCmsCsv(csv)[0]!, "test")!;
+    const epic = match({ ...doctor, street: ["47 Cedar Rd"], practiceName: null });
+    const athena = match({ ...doctor, street: ["83 Pine Ave"], practiceName: null });
+    expect(match.portalSystems(epic)).toBe(DOCTOR_PORTAL_SYSTEM_BITS["epic-fhir"]);
+    expect(match.portalSystems(athena)).toBe(DOCTOR_PORTAL_SYSTEM_BITS["athena-fhir"]);
+    expect(match.portalSystems([...epic, ...athena])).toBe(DOCTOR_PORTAL_SYSTEM_BITS["epic-fhir"] | DOCTOR_PORTAL_SYSTEM_BITS["athena-fhir"]);
+    expect(match.portalSystems([])).toBe(0);
+    expect(match.portalSystems([{ providerDirectoryEntryId: "epic-removed", matchBasis: "cms_address", confidence: "high" }])).toBe(0);
   });
 
   it("puts direct medium evidence ahead of hospital-affiliation guesses", () => {

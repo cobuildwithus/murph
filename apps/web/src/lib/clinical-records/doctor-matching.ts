@@ -1,4 +1,4 @@
-import type { ClinicalProviderDirectoryEntry } from "./provider-directory-artifact";
+import type { ClinicalProviderDirectoryEntry, ClinicalProviderSourceSystem } from "./provider-directory-artifact";
 import { addressKey, buildingKey, withoutEntitySuffix } from "./provider-display";
 import { normalizeDoctorText } from "./doctor-query";
 import { CLINICAL_DOCTOR_MATCH_BASES } from "./client-contracts";
@@ -11,6 +11,9 @@ export type DoctorPortalCandidate = {
 };
 export type DoctorPractice = { practiceName: string | null; street: readonly string[]; city: string | null; state: string | null; postalCode: string | null };
 export type DoctorAffiliation = { name: string; state: string };
+
+/** One bit per portal system. The search indexes carry each doctor's bits, so search can rank before reading rows. */
+export const DOCTOR_PORTAL_SYSTEM_BITS: Readonly<Record<ClinicalProviderSourceSystem, number>> = { "epic-fhir": 1, "athena-fhir": 2, "cerner-fhir": 4 };
 
 type Place = { id: string; city: string; state: string };
 type NamedPlaces = { id: string; places: readonly Place[] };
@@ -33,7 +36,9 @@ export function createDoctorPortalMatcher(entries: readonly ClinicalProviderDire
   const addresses = new Map<string, Place[]>();
   const buildings = new Map<string, Place[]>();
   const names = new Map<string, NamedPlaces[]>();
+  const systems = new Map<string, number>();
   for (const entry of entries) {
+    systems.set(entry.id, DOCTOR_PORTAL_SYSTEM_BITS[entry.sourceSystem]);
     const places = entry.facilities.map(facility => ({ id: entry.id, city: normalizeDoctorText(facility.city), state: normalizeDoctorText(facility.state) }));
     const entryNames = new Set([entry.brandName, ...entry.aliases].map(practiceKey).filter(Boolean));
     const namedEntry = { id: entry.id, places: [...new Map(places.map(place => [`${place.city}|${place.state}`, place])).values()] };
@@ -49,7 +54,7 @@ export function createDoctorPortalMatcher(entries: readonly ClinicalProviderDire
       }
     }
   }
-  return (practice: DoctorPractice, affiliations: readonly DoctorAffiliation[] = []): DoctorPortalCandidate[] => {
+  const match = (practice: DoctorPractice, affiliations: readonly DoctorAffiliation[] = []): DoctorPortalCandidate[] => {
     const candidates = new Map<string, DoctorPortalCandidate>();
     const keep = (id: string, matchBasis: DoctorPortalCandidate["matchBasis"], confidence: "high" | "medium") => {
       const prior = candidates.get(id);
@@ -75,6 +80,10 @@ export function createDoctorPortalMatcher(entries: readonly ClinicalProviderDire
     return [...candidates.values()].sort((a, b) => Number(b.confidence === "high") - Number(a.confidence === "high")
       || affiliated(a) - affiliated(b) || a.providerDirectoryEntryId.localeCompare(b.providerDirectoryEntryId)).slice(0, 8);
   };
+  /** The systems a doctor's portal candidates use, as DOCTOR_PORTAL_SYSTEM_BITS. */
+  const portalSystems = (candidates: readonly DoctorPortalCandidate[]) =>
+    candidates.reduce((bits, candidate) => bits | (systems.get(candidate.providerDirectoryEntryId) ?? 0), 0);
+  return Object.assign(match, { portalSystems });
 }
 
 export function readDoctorPortalCandidates(value: unknown): DoctorPortalCandidate[] {

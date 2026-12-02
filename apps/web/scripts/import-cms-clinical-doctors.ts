@@ -253,6 +253,8 @@ export interface CmsDoctorRow {
   readonly latitude: number | null;
   readonly longitude: number | null;
   readonly portalCandidates: readonly DoctorPortalCandidate[];
+  /** DOCTOR_PORTAL_SYSTEM_BITS of the candidates' systems. */
+  readonly portalSystems: number;
   readonly sourceVersion: string;
 }
 
@@ -265,7 +267,8 @@ export function parseMinRowsArg(raw: string | undefined): number {
   return Number.parseInt(raw, 10);
 }
 
-const SEARCH_PLACE_COLUMNS = "state, normalized_city, latitude, longitude";
+/** What ranking reads besides the name: place, coordinates and portal systems. */
+const SEARCH_RANK_COLUMNS = "state, normalized_city, latitude, longitude, portal_systems";
 
 function doctorTableSql(table: string, ifNotExists: boolean): string[] {
   return [`
@@ -286,6 +289,7 @@ function doctorTableSql(table: string, ifNotExists: boolean): string[] {
       latitude DOUBLE PRECISION,
       longitude DOUBLE PRECISION,
       portal_candidates JSONB NOT NULL,
+      portal_systems SMALLINT NOT NULL DEFAULT 0,
       source_version TEXT NOT NULL,
       CONSTRAINT clinical_doctor_candidates_bound CHECK (
         jsonb_typeof(portal_candidates) = 'array' AND jsonb_array_length(portal_candidates) <= 8
@@ -294,13 +298,13 @@ function doctorTableSql(table: string, ifNotExists: boolean): string[] {
     )`,
   // Search only filters on name and surname (equality and prefix). The pattern operator
   // class keeps both indexable under the database's en_US collation.
-  // Search walks these in key order and stops at its LIMIT; the place columns ride along so
-  // filtering never touches the 2+ GB heap (see doctorDirectoryQuery). The table is read-only
-  // once published, so pages are packed full.
+  // Search walks these in key order and stops at its LIMIT; the columns ranking needs ride along
+  // so filtering and ranking never touch the 2+ GB heap, and only the rows shown are read (see
+  // doctorDirectoryQuery). The table is read-only once published, so pages are packed full.
   `CREATE INDEX IF NOT EXISTS ${table}_name_prefix_idx ON ${table} (normalized_name text_pattern_ops, id)
-    INCLUDE (${SEARCH_PLACE_COLUMNS}) WITH (fillfactor = 100)`,
+    INCLUDE (normalized_last_name, ${SEARCH_RANK_COLUMNS}) WITH (fillfactor = 100)`,
   `CREATE INDEX IF NOT EXISTS ${table}_last_name_prefix_idx ON ${table} (normalized_last_name text_pattern_ops, normalized_name text_pattern_ops, id)
-    INCLUDE (${SEARCH_PLACE_COLUMNS}) WITH (fillfactor = 100)`];
+    INCLUDE (${SEARCH_RANK_COLUMNS}) WITH (fillfactor = 100)`];
 }
 
 export async function ensureDoctorDirectory(db: CmsDoctorDatabase): Promise<void> {
@@ -336,19 +340,19 @@ export async function insertCmsDoctorBatch(db: CmsDoctorDatabase, rows: readonly
     INSERT INTO ${NEXT_TABLE} (
       id, npi, normalized_name, normalized_last_name, display_name, credentials, primary_specialty,
       practice_name, street, city, normalized_city, state, postal_code, latitude, longitude,
-      portal_candidates, source_version
+      portal_candidates, portal_systems, source_version
     )
     SELECT
       r."id", r."npi", r."normalizedName", r."normalizedLastName", r."displayName", r."credentials",
       r."primarySpecialty", r."practiceName",
       COALESCE(ARRAY(SELECT jsonb_array_elements_text(r."street")), ARRAY[]::text[]),
       r."city", r."normalizedCity", r."state", r."postalCode", r."latitude", r."longitude",
-      COALESCE(r."portalCandidates", '[]'::jsonb), r."sourceVersion"
+      COALESCE(r."portalCandidates", '[]'::jsonb), COALESCE(r."portalSystems", 0), r."sourceVersion"
     FROM jsonb_to_recordset($1::jsonb) AS r(
       "id" text, "npi" text, "normalizedName" text, "normalizedLastName" text, "displayName" text,
       "credentials" text, "primarySpecialty" text, "practiceName" text, "street" jsonb, "city" text,
       "normalizedCity" text, "state" text, "postalCode" text, "latitude" double precision,
-      "longitude" double precision, "portalCandidates" jsonb, "sourceVersion" text
+      "longitude" double precision, "portalCandidates" jsonb, "portalSystems" smallint, "sourceVersion" text
     )
     ON CONFLICT (id) DO NOTHING
   `, [JSON.stringify(rows)]));
@@ -549,7 +553,7 @@ async function streamCliniciansIntoDb({
     seenIds.add(doctor.id);
     const portalCandidates = match(doctor, affiliations.get(doctor.npi));
     if (!portalCandidates.length) unsupported++;
-    batch.push({ ...doctor, portalCandidates });
+    batch.push({ ...doctor, portalCandidates, portalSystems: match.portalSystems(portalCandidates) });
     progress.imported++;
     if (batch.length >= INSERT_BATCH_SIZE) await flush();
     if (progress.imported % PROGRESS_LOG_INTERVAL === 0) {

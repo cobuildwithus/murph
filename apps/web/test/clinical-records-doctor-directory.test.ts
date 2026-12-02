@@ -27,6 +27,12 @@ describe("doctor directory store", () => {
     // The first-and-last form takes a surname prefix, so a surname still being typed works.
     expect(plain.values).toEqual(["marin vale%", "vale%", ["%marin%", "%vale%"]]);
 
+    // A one-letter surname: the name prefix finds the exact first name without walking every surname under the letter.
+    const typing = doctorDirectoryQuery({ ...filter, name: "marin v", lastName: "v" });
+    expect(windows(typing.text)).toBe(2);
+    expect(typing.values).toEqual(["marin v%"]);
+    expect(windows(doctorDirectoryQuery({ ...filter, name: "marin va", lastName: "va" }).text)).toBe(3);
+
     // One word: the first-and-last form is already inside the last-name prefix.
     const single = doctorDirectoryQuery({ ...filter, name: "vale" });
     expect(windows(single.text)).toBe(2);

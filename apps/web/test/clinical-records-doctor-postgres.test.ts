@@ -37,7 +37,7 @@ function doctor(id: string, name: string, lastName: string, sourceVersion: strin
     street: ['100 Main St, Ste "A"', "Floor 2"], city: "Sampleton", normalizedCity: "sampleton", state: "MA",
     postalCode: "02108", latitude: 42.36, longitude: -71.06,
     portalCandidates: [{ providerDirectoryEntryId: "epic-sample", matchBasis: "cms_address", confidence: "high" }],
-    sourceVersion, ...overrides,
+    portalSystems: 1, sourceVersion, ...overrides,
   };
 }
 
@@ -175,6 +175,17 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
         "clinical_doctor_directory_name_prefix_idx", "clinical_doctor_directory_pkey",
         "clinical_doctor_last_name", "clinical_doctor_last_name_pkey", "clinical_doctor_last_name_trgm_idx",
       ]);
+      // Both search indexes carry everything ranking reads, so it can rank before reading rows.
+      const included = await db.query<{ name: string; def: string }>(`
+        SELECT c.relname AS name, pg_get_indexdef(i.indexrelid) AS def FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE '%prefix_idx' ORDER BY 1
+      `, [schemaName]);
+      expect(included.rows.map(row => [row.name, row.def.replace(/^.*INCLUDE /u, "").replace(/ WITH .*$/u, "")])).toEqual([
+        ["clinical_doctor_directory_last_name_prefix_idx", "(state, normalized_city, latitude, longitude, portal_systems)"],
+        ["clinical_doctor_directory_name_prefix_idx", "(normalized_last_name, state, normalized_city, latitude, longitude, portal_systems)"],
+      ]);
+      expect((await db.query<{ portal_systems: number }>("SELECT portal_systems FROM clinical_doctor_directory WHERE id = 'cms-marlow'")).rows)
+        .toEqual([{ portal_systems: 1 }]);
     } finally {
       await db.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
       await db.end();
