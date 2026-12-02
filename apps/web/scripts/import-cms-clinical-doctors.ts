@@ -476,6 +476,17 @@ export async function readNppesNames(archive: string, npis: ReadonlySet<string>)
   return { names, found };
 }
 
+/** NPPES names for the CMS file's clinicians (none without an archive), or an error when the archive lists too few of them. */
+async function readNppesForClinicians(cliniciansFile: string, archive: string | undefined) {
+  if (!archive) return { names: undefined, found: null, kept: null };
+  const npis = await readCmsNpis(cliniciansFile);
+  const nppes = await readNppesNames(archive, npis);
+  if (nppes.found < npis.size * NPPES_MIN_COVERAGE) {
+    throw new Error(`NPPES listed ${nppes.found} of ${npis.size} CMS clinicians; keeping the live snapshot.`);
+  }
+  return { names: nppes.names, found: nppes.found, kept: nppes.names.size };
+}
+
 async function streamCliniciansIntoDb({
   cliniciansFile,
   sourceVersion,
@@ -570,17 +581,9 @@ export async function importCmsDoctors(
     progress.stage = "affiliations";
     const { affiliations, unresolvedAffiliations } = await readAffiliations(values.affiliations, values.facilities);
     // The sync always passes NPPES; without it (local runs) names stay exactly as CMS gives them.
-    let names: Map<string, NppesName> | undefined, nppesFound: number | null = null;
-    if (values.nppes) {
-      progress.stage = "nppes";
-      const npis = await readCmsNpis(values.clinicians);
-      const nppes = await readNppesNames(values.nppes, npis);
-      if (nppes.found < npis.size * NPPES_MIN_COVERAGE) {
-        throw new Error(`NPPES listed ${nppes.found} of ${npis.size} CMS clinicians; keeping the live snapshot.`);
-      }
-      names = nppes.names;
-      nppesFound = nppes.found;
-    }
+    progress.stage = "nppes";
+    const nppes = await readNppesForClinicians(values.clinicians, values.nppes);
+    const names = nppes.names;
     progress.stage = "matcher_index";
     const match = deps?.match
       ?? createDoctorPortalMatcher([...parseClinicalProviderDirectory(directoryArtifact).entries, ...readAthenaDirectoryEntries()]);
@@ -599,7 +602,7 @@ export async function importCmsDoctors(
     }
     return {
       imported: progress.imported, deduped: progress.deduped, unsupported, skipped, unresolvedAffiliations,
-      nppesFound, nppesNames: names?.size ?? null, skippedUnchanged: false, dryRun, sourceVersion,
+      nppesFound: nppes.found, nppesNames: nppes.kept, skippedUnchanged: false, dryRun, sourceVersion,
     };
   } catch (error) {
     if (database) await discardNextDoctorTable(database);
