@@ -14,6 +14,7 @@ import {
 } from "@murphai/contracts";
 import {
   isVaultError,
+  readClinicalPresentationAliases,
   listAuditShardSources,
   readAuditShardRows,
   listEventLedgerShardSources,
@@ -92,7 +93,7 @@ const CANONICAL_OPTIONAL_FILES = VAULT_QUERY_SOURCE.optionalFiles;
 
 // The three source sets are nested. Metrics add goal targets to wearable
 // evidence, and entities/search consume the complete canonical query surface.
-const ledgerRoots = [VAULT_LAYOUT.eventLedgerDirectory, VAULT_LAYOUT.metricSampleLedgerDirectory];
+const ledgerRoots = [VAULT_LAYOUT.eventLedgerDirectory, VAULT_LAYOUT.metricSampleLedgerDirectory, VAULT_LAYOUT.clinicalChangeReceiptDirectory];
 const projectionSources = {
   entities: VAULT_QUERY_SOURCE,
   metrics: { optionalFiles: [VAULT_LAYOUT.metadata], markdownRoots: [VAULT_LAYOUT.goalsDirectory], jsonlRoots: ledgerRoots },
@@ -200,10 +201,11 @@ export async function readVaultSourceStrict(
 
 export async function readVaultSourceTolerant(
   vaultRoot: string,
+  options: { rawEvents?: boolean } = {},
 ): Promise<VaultSourceSnapshot> {
   const metadata = await readOptionalVaultMetadata(path.join(vaultRoot, VAULT_LAYOUT.metadata));
   const [baseEntities, healthEntities] = await Promise.all([
-    readBaseEntities(vaultRoot, metadata, "tolerant", {}),
+    readBaseEntities(vaultRoot, metadata, "tolerant", options),
     collectCanonicalEntities(vaultRoot, { mode: "tolerant" }),
   ]);
 
@@ -599,7 +601,7 @@ async function readBaseEntities(
   vaultRoot: string,
   metadata: QueryRecordData | null,
   markdownMode: MarkdownParseMode,
-  { audits: includeAudits = true, signal, ledgerFiles }: { audits?: boolean; signal?: AbortSignal; ledgerFiles?: ProjectionLedgerFiles },
+  { audits: includeAudits = true, signal, ledgerFiles, rawEvents }: { rawEvents?: boolean; audits?: boolean; signal?: AbortSignal; ledgerFiles?: ProjectionLedgerFiles },
 ): Promise<CanonicalEntity[]> {
   signal?.throwIfAborted();
   const [
@@ -615,7 +617,7 @@ async function readBaseEntities(
     readExperimentEntities(vaultRoot, markdownMode, signal),
     readProtocolEntities(vaultRoot, markdownMode, signal),
     readJournalEntities(vaultRoot, markdownMode, signal),
-    readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.eventLedgerDirectory, "event", signal, ledgerFiles),
+    readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.eventLedgerDirectory, "event", signal, ledgerFiles, rawEvents),
     readMetricSampleEntities(vaultRoot, signal, ledgerFiles),
     includeAudits
       ? readJsonlRecordFamily(vaultRoot, VAULT_LAYOUT.auditDirectory, "audit", signal)
@@ -1048,6 +1050,7 @@ async function readJsonlRecordFamily(
   recordType: JsonlLedgerRecordType,
   signal?: AbortSignal,
   ledgerFiles?: ProjectionLedgerFiles,
+  rawEvents = false,
 ): Promise<CanonicalEntity[]> {
   const entities = await readSortedJsonlRecords(
     vaultRoot,
@@ -1060,7 +1063,25 @@ async function readJsonlRecordFamily(
     ledgerFiles,
   );
 
-  return recordType === "event" ? collapseEventLedgerEntities(entities) : entities;
+  if (recordType !== "event") return entities;
+  const heads = collapseEventLedgerEntities(entities);
+  return rawEvents ? heads : presentClinicalEvents(heads, await readClinicalPresentationAliases(vaultRoot, signal));
+}
+
+function presentClinicalEvents(events: CanonicalEntity[], aliases: ReadonlyMap<string, string | null>) {
+  if (!aliases.size) return events;
+  const byTarget = new Map<string, string[]>();
+  for (const [id, target] of aliases) {
+    if (target) {
+      const ids = byTarget.get(target) ?? [];
+      ids.push(id);
+      byTarget.set(target, ids);
+    }
+  }
+  return events.filter(event => !aliases.has(event.primaryLookupId)).map(event => {
+    const ids = byTarget.get(event.primaryLookupId);
+    return ids ? { ...event, lookupIds: uniqueStrings([...event.lookupIds, ...ids]), clinicalAliases: ids } : event;
+  });
 }
 
 /**
@@ -1097,13 +1118,14 @@ export async function readEventLedgerEntitiesOfKinds(
 
   // A later shard or a different kind can supersede a candidate. All shards
   // participate, but unrelated rows need neither normalization nor sorting.
-  return collapseEventRevisions(
-    heads.filter(head => candidateIds.has(head.primaryLookupId)).sort(compareJsonlLedgerRowHeads),
+  const aliases = await readClinicalPresentationAliases(vaultRoot, signal);
+  return presentClinicalEvents(collapseEventRevisions(
+    heads.filter(head => !aliases.has(head.primaryLookupId) && candidateIds.has(head.primaryLookupId)).sort(compareJsonlLedgerRowHeads),
     eventLedgerRowHeadRevisionFields,
   )
     .filter((head) => selectedKinds.has(head.kind))
     .map(buildJsonlLedgerEntity)
-    .sort(compareCanonicalEntities);
+    .sort(compareCanonicalEntities), aliases);
 }
 
 // Mirrors compareCanonicalEntities for ledger rows, whose occurredAt is required.

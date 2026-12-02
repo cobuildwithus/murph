@@ -1,13 +1,28 @@
-import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   clinicalRawManifestSchema, hashClinicalFhirBaseUrl, hashClinicalFhirPatientId, isCompleteWholeFamilyClinicalFhirRetrieval,
 } from "@murphai/clinical-records";
-import { findEventByExternalRef, initializeVault } from "@murphai/core";
+import { importEventBatch, clinicalChangeRunRef, findEventByExternalRef, initializeVault, readCanonicalEventAvailabilityInterruptible, readClinicalPresentationAliases, readClinicalReviewChanges } from "@murphai/core";
 import { importAppleHealthClinicalBatch, importClinicalFhirSnapshot } from "@murphai/vault-usecases/clinical-records";
+import { buildJournalView, readMeasurementEntrySource, listCanonicalEntities, listCanonicalEventEntities, listMetricPoints, readVaultRawTolerant, readVaultTolerant, searchVaultRuntime } from "@murphai/query";
+import { createBrowserVaultReplica, readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
+import { createBrowserVaultQueryClient } from "@murphai/query/browser-replica-client";
+import { showEventRecord } from "../src/usecases/provider-event.ts";
+import { deleteEventRecord, editEventRecord } from "../src/usecases/event-record-mutations.ts";
+import { readExactEventRecord, readPhysicalEventRecord } from "../src/usecases/exact-event-record.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const io = vi.hoisted(() => ({ counting: false, pages: 0 }));
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, readFile: (...args: Parameters<typeof fs.readFile>) => {
+    if (io.counting && typeof args[0] === "string" && args[0].includes("/raw/clinical/fhir/") && /page-\d+\.json$/.test(args[0])) io.pages++;
+    return fs.readFile(...args);
+  } };
+});
 
 const chart = {
   sourceBundleHash: "b".repeat(64),
@@ -142,5 +157,273 @@ describe("Apple Health through the clinical vault importer", () => {
     } finally {
       fetch.mockRestore();
     }
+  });
+});
+
+const slice = { coverage: "whole-family" as const, queryFingerprint: "c".repeat(64), resourceType: "Observation" as const,
+  queryScopeId: "vitals", sliceId: "whole" };
+
+function direct(values: unknown[], runId = randomUUID(), patientIdHash = chart.patientIdHash) {
+  return importClinicalFhirSnapshot({ vaultRoot, connectionId: "synthetic-direct", retrievalJobId: runId + "-batch-0",
+    batch: { runId, index: 0 }, generation: 1, assertCurrent: async () => {}, evidenceRepresentation: "original-json-v1",
+    fetchedAt: acceptedAt, fhirBaseUrlHash: chart.fhirBaseUrlHash, patientIdHash, sourceSystem: "epic-fhir",
+    retrievalProtocol: "query-slices-v2", requestedScopes: [], grantedScopes: [],
+    retrievalSlices: [slice], completedRetrievalSlices: [], pages: [{ ...slice,
+      content: JSON.stringify({ resourceType: "Bundle", entry: values.map(value => ({ resource: value })) }) }] });
+}
+
+const correction = { ...resource, valueQuantity: { ...resource.valueQuantity, value: 168 }, meta: { lastUpdated: "2021-03-03T10:00:00Z" } };
+const withdrawal = { ...resource, status: "entered-in-error", meta: { lastUpdated: "2022-03-03T10:00:00Z" } };
+
+describe("verified cross-source clinical presentation", () => {
+  it.each(["apple", "direct"])("freezes both arrivals and projects one parent when %s arrives first", async order => {
+    const bytes = body([r4(resource)]);
+    const run = randomUUID();
+    const apple = async () => (await upload(bytes)).snapshot!;
+    const smart = () => direct([resource], run);
+    const [first, second] = order === "apple" ? [await apple(), await smart()] : [await smart(), await apple()];
+    expect([first.canonical.createdCount, second.canonical.createdCount]).toEqual([1, 0]);
+    expect(second.receipt.witnesses?.length).toBe(1);
+    expect(second.receipt.presentation?.visibleChanges.length).toBe(0);
+    expect((await smart()).canonical.createdCount).toBe(order === "direct" ? 1 : 0);
+    expect((await apple()).canonical.createdCount).toBe(order === "apple" ? 1 : 0);
+    const a = (await event())!.id;
+    const d = (await event("epic-fhir"))!.id;
+    const input = { vault: vaultRoot, entityLabel: "event", lookup: a };
+    expect((await readExactEventRecord(input)).event.id === d).toBe(true);
+    expect((await readPhysicalEventRecord(input)).event.id === a).toBe(true);
+    expect((await readVaultRawTolerant(vaultRoot)).events.length).toBe(2);
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(1);
+    expect((await listCanonicalEventEntities(vaultRoot, { kinds: ["measurement"] })).length).toBe(1);
+    expect((await listCanonicalEntities(vaultRoot, { families: ["event"] })).length).toBe(1);
+    const browser = createBrowserVaultQueryClient(await createBrowserVaultReplica({
+      ...await readBrowserVaultReplicaSource(vaultRoot), sourceBundleHash: "a".repeat(64),
+    }));
+    expect(browser.entities.get(a)?.id === d).toBe(true);
+    expect(browser.search("measurement", { families: ["event"] }).length).toBe(1);
+    expect((await searchVaultRuntime(vaultRoot, "measurement", { recordTypes: ["event"] })).hits.length).toBe(1);
+    expect((await listMetricPoints(vaultRoot)).filter(p => p.metricKey === "body-height").length).toBe(1);
+  });
+
+  it("keeps direct authority across correction, divergent Apple evidence, withdrawal and reinstatement", async () => {
+    await upload(body([r4(resource)]));
+    await direct([resource]);
+    const a = (await event())!.id;
+    expect((await direct([correction])).canonical.supersededCount).toBe(1);
+    const divergence = { ...correction, valueQuantity: resource.valueQuantity };
+    const sameRevision = (await upload(body([r4({ ...resource, valueQuantity: correction.valueQuantity })]))).snapshot!;
+    expect([sameRevision.canonical.createdCount, sameRevision.reviewDecisionCount]).toEqual([0, 1]);
+    const held = (await upload(body([r4(divergence)]))).snapshot!;
+    expect([held.canonical.supersededCount, held.reviewDecisionCount]).toEqual([0, 1]);
+    expect((await direct([withdrawal])).canonical.retractedCount).toBe(1);
+    await upload(body([r4(resource)]));
+    expect((await readClinicalPresentationAliases(vaultRoot)).get(a)).toBeNull();
+    expect((await readCanonicalEventAvailabilityInterruptible({ vaultRoot })).latestBodyMeasurementOccurredAt).toBeNull();
+    expect((await listCanonicalEntities(vaultRoot, { families: ["event"] })).length).toBe(0);
+    const restored = await direct([{ ...correction, meta: { lastUpdated: "2024-01-01T10:00:00Z" } }]);
+    expect(restored.receipt.presentation?.visibleChanges.length).toBe(1);
+    expect((await readClinicalPresentationAliases(vaultRoot)).get(a) === (await event("epic-fhir"))?.id).toBe(true);
+  });
+
+  it("discovers a historical direct revision after withdrawal and fails closed on a corrupt named page after restore", async () => {
+    await direct([resource]);
+    await direct([withdrawal]);
+    const late = (await upload(body([r4(resource)]))).snapshot!;
+    const a = (await event())!.id;
+    expect(late.canonical.createdCount).toBe(0);
+    const witness = late.receipt.witnesses?.[0];
+    expect(Boolean(witness)).toBe(true);
+    const restored = await mkdtemp(path.join(tmpdir(), "clinical-restored-"));
+    try {
+      for (const name of ["ledger", "raw"]) await cp(path.join(vaultRoot, name), path.join(restored, name), { recursive: true });
+      expect((await readClinicalPresentationAliases(restored)).get(a)).toBeNull();
+      await writeFile(path.join(restored, witness!.direct.rawRef), "[]");
+      expect((await readClinicalPresentationAliases(restored)).get(a)).toBeNull();
+    } finally { await rm(restored, { recursive: true, force: true }); }
+  });
+
+  it("reattests live evidence after a cold restore and withholds a damaged match", async () => {
+    await direct([resource]);
+    const paired = (await upload(body([r4(resource)]))).snapshot!;
+    const a = (await event())!.id;
+    const d = (await event("epic-fhir"))!.id;
+    const restored = await mkdtemp(path.join(tmpdir(), "clinical-cold-"));
+    try {
+      for (const name of ["ledger", "raw"]) await cp(path.join(vaultRoot, name), path.join(restored, name), { recursive: true });
+      expect((await readClinicalPresentationAliases(restored)).get(a) === d).toBe(true);
+      await writeFile(path.join(restored, paired.receipt.witnesses![0]!.apple.rawRef), "[]");
+      expect((await readClinicalPresentationAliases(restored)).get(a)).toBeNull();
+      expect((await readVaultTolerant(restored)).events.filter(e => e.primaryLookupId === a).length).toBe(0);
+    } finally { await rm(restored, { recursive: true, force: true }); }
+  });
+
+  it.each([true, false])("binds explicit-base no-op evidence with direct already present %s", async directFirst => {
+    const missing = JSON.parse(body([r4(resource)]).toString());
+    delete missing.chart.fhirBaseUrlHash;
+    await upload(Buffer.from(JSON.stringify(missing)));
+    if (directFirst) await direct([resource]);
+    expect((await readClinicalPresentationAliases(vaultRoot)).size).toBe(0);
+    expect((await listCanonicalEntities(vaultRoot, { families: ["event"] })).length).toBe(directFirst ? 2 : 1);
+    const next = (await upload(body([r4(resource)]))).snapshot!;
+    expect(next.canonical.createdCount).toBe(0);
+    expect(next.receipt.binding?.parents.length).toBe(1);
+    if (!directFirst) await direct([resource]);
+    expect((await listCanonicalEntities(vaultRoot, { families: ["event"] })).length).toBe(1);
+    expect((await readClinicalPresentationAliases(vaultRoot)).size).toBe(1);
+  });
+
+  it("keeps distinct id, patient, and unverified conflicting content independently visible", async () => {
+    await upload(body([r4(resource)]));
+    await direct([{ ...resource, id: "other" }, { ...resource, valueQuantity: { ...resource.valueQuantity, value: 170 } }]);
+    await direct([{ ...resource, subject: { reference: "Patient/other" } }], randomUUID(), hashClinicalFhirPatientId("other"));
+    expect((await readClinicalPresentationAliases(vaultRoot)).size).toBe(0);
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(4);
+  });
+
+  it("uses physical authority for real edits and deletes through the prior Apple id", async () => {
+    await upload(body([r4(resource)]));
+    await direct([resource]);
+    const a = (await event())!.id;
+    const d = await event("epic-fhir");
+    const input = { vault: vaultRoot, entityLabel: "measurement", lookup: a };
+    await editEventRecord({ ...input, set: ["note=Member detail"], clear: ["externalRef"], expectedRevision: 1 });
+    expect((await readPhysicalEventRecord(input)).event.note === "Member detail").toBe(true);
+    const detail = await showEventRecord(vaultRoot, a);
+    expect(detail.sourceContext?.entity.data.note === "Member detail").toBe(true);
+    expect((await readExactEventRecord(input)).event.id === d?.id).toBe(true);
+    await expect(deleteEventRecord({ ...input, expectedRevision: 1 })).rejects.toMatchObject({ code: "conflict" });
+    await deleteEventRecord({ ...input, expectedRevision: 2 });
+    expect(JSON.stringify(await event("epic-fhir")) === JSON.stringify(d)).toBe(true);
+  });
+
+  it("counts only named page reads for discovery and no raw reads on warm queries", async () => {
+    for (let i = 0; i < 8; i++) await direct([{ ...resource, id: "unrelated-" + i }]);
+    await direct([resource]);
+    io.pages = 0;
+    io.counting = true;
+    try {
+      await upload(body([r4(resource)]));
+      expect(io.pages).toBe(2);
+      await listCanonicalEntities(vaultRoot, { families: ["event"] });
+      await listMetricPoints(vaultRoot);
+      io.pages = 0;
+      const full = await listCanonicalEntities(vaultRoot, { families: ["event"] });
+      await readMeasurementEntrySource(vaultRoot, ["measurement"], {});
+      await searchVaultRuntime(vaultRoot, "measurement");
+      await listMetricPoints(vaultRoot);
+      expect(full.length).toBe(9);
+      expect(io.pages).toBe(0);
+    } finally { io.counting = false; }
+  });
+
+  it("finishes raw-only staging exactly once and preserves the original receipt on redelivery", async () => {
+    await direct([resource]);
+    const bytes = body([r4(resource)]);
+    let calls = 0;
+    await expect(importAppleHealthClinicalBatch({ body: bytes, vaultRoot, acceptedAt, assertCurrent: async () => {
+      if (++calls === 3) throw new Error("Synthetic interruption after raw staging");
+    } })).rejects.toThrow("Synthetic interruption");
+    expect(await event()).toBeNull();
+    expect((await readClinicalPresentationAliases(vaultRoot)).size).toBe(0);
+    const outcome = (await upload(bytes)).snapshot!;
+    expect(outcome.receipt.witnesses?.length).toBe(1);
+    expect(outcome.canonical.createdCount).toBe(0);
+    expect(JSON.stringify((await upload(bytes)).snapshot?.receipt) === JSON.stringify(outcome.receipt)).toBe(true);
+  });
+
+  it("applies a cross-kind correction before kind, lab, journal, search and metric derivation", async () => {
+    await direct([resource]);
+    await upload(body([r4(resource)]));
+    const oldId = (await event())!.id;
+    const lab = { ...correction, valueQuantity: undefined, code: { text: "Synthetic panel" },
+      category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "laboratory" }] }],
+      component: [{ code: { text: "Copper" }, valueString: "Pending" }, { code: { text: "Zinc" }, valueString: "Pending" }] };
+    const updated = await direct([lab]);
+    expect(updated.receipt.presentation?.visibleChanges.length).toBe(1);
+    expect((await readMeasurementEntrySource(vaultRoot, ["measurement"], {})).records.length).toBe(0);
+    const source = await readBrowserVaultReplicaSource(vaultRoot);
+    const client = createBrowserVaultQueryClient(await createBrowserVaultReplica({ ...source, sourceBundleHash: "b".repeat(64) }));
+    expect(client.entities.get(oldId)?.kind).toBe("test");
+    expect(client.entities.list({ families: ["event"] }).length).toBe(1);
+    expect(client.labResults.list().length).toBe(2);
+    expect(client.search("test", { families: ["event"] }).length).toBe(1);
+    const journal = buildJournalView(source.vault, source.metricPoints, { asOf: resource.effectiveDateTime, windowDays: 1 });
+    expect(journal.eventCount).toBe(1);
+    expect((await listMetricPoints(vaultRoot)).some(p => p.metricKey === "body-height")).toBe(false);
+  });
+
+  it("keeps a manually imported SMART namespace outside issuer authority", async () => {
+    const manual = { kind: "measurement", source: "import", occurredAt: resource.effectiveDateTime, title: "Height",
+      measurements: [{ metric: "body-height", unit: "cm", value: 161 }],
+      externalRef: { system: "epic-fhir-" + chart.fhirBaseUrlHash + "-" + chart.patientIdHash, resourceType: "observation",
+        resourceId: resource.id, version: resource.meta.lastUpdated } };
+    await importEventBatch({ vaultRoot, apply: true, payloads: [manual] });
+    const apple = (await upload(body([r4(resource)]))).snapshot!;
+    expect(apple.canonical.createdCount).toBe(1);
+    expect(apple.receipt.witnesses).toBeUndefined();
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(2);
+  });
+
+  it("requires an unambiguous issuer for an Apple lineage", async () => {
+    await upload(body([r4(resource)]));
+    const other = JSON.parse(body([r4(resource)]).toString());
+    other.chart.fhirBaseUrlHash = hashClinicalFhirBaseUrl("https://other.example/r4");
+    await upload(Buffer.from(JSON.stringify(other)));
+    const smart = await direct([resource]);
+    expect(smart.receipt.witnesses).toBeUndefined();
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(2);
+  });
+
+  it("adds a directly retrieved document's first visible content and keeps its own dependent findings", async () => {
+    const doc = { resourceType: "DocumentReference", id: "report", status: "current", docStatus: "final", date: resource.effectiveDateTime,
+      meta: resource.meta, subject: resource.subject, content: [{ attachment: { contentType: "text/plain", url: "Binary/report" } }] };
+    const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, enrollmentId, batchId: randomUUID(), clinicalType: "clinicalNoteRecord", chart, records: [r4(doc)] }));
+    expect((await upload(bytes)).snapshot?.canonical.createdCount).toBe(0);
+    const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+    const page = JSON.stringify({ resourceType: "Bundle", entry: [{ resource: doc }] });
+    const text = "Synthetic visit report.";
+    const sha256 = digest(text);
+    const relativePath = "attachments/" + sha256 + ".bin";
+    const scope = { ...slice, resourceType: "DocumentReference" as const };
+    const runId = randomUUID();
+    const imported = await importClinicalFhirSnapshot({ vaultRoot, connectionId: "direct-docs", retrievalJobId: runId + "-batch-0",
+      batch: { runId, index: 0 }, generation: 1, assertCurrent: async () => {}, evidenceRepresentation: "original-json-v1",
+      fetchedAt: acceptedAt, fhirBaseUrlHash: chart.fhirBaseUrlHash, patientIdHash: chart.patientIdHash, sourceSystem: "epic-fhir",
+      retrievalProtocol: "query-slices-v2", requestedScopes: [], grantedScopes: [], retrievalSlices: [scope], completedRetrievalSlices: [],
+      pages: [{ ...scope, content: page }], attachments: [{ relativePath, contentBase64: Buffer.from(text).toString("base64") }],
+      documentAttachments: [{ status: "downloaded", resourceType: "DocumentReference", resourceId: doc.id, attachmentIndex: 0,
+        parentPageSha256: digest(page), relativePath, mediaType: "text/plain", byteLength: Buffer.byteLength(text), sha256 }] });
+    expect(imported.receipt.witnesses?.length).toBe(1);
+    expect(imported.canonical.createdCount).toBe(1);
+    expect(imported.receipt.presentation?.visibleChanges.length).toBe(1);
+    const parent = imported.receipt.changes[0]!.externalRef;
+    await importEventBatch({ vaultRoot, apply: true, decisions: [{ action: "upsert", sourceParent: parent, payload: {
+      kind: "measurement", source: "import", title: "Extracted height", occurredAt: resource.effectiveDateTime,
+      measurements: [{ metric: "body-height", unit: "cm", value: 161 }], externalRef: { ...parent, facet: "document-extraction-height" },
+    } }] });
+    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(2);
+  });
+
+  it("keeps both blood pressure components in a single shared parent", async () => {
+    const code = (code: string) => ({ coding: [{ system: "http://loinc.org", code }] });
+    const pressure = { ...resource, code: code("85354-9"), valueQuantity: undefined,
+      component: [["8480-6", 116], ["8462-4", 76]].map(([id, value]) => ({
+        code: code(String(id)), valueQuantity: { value, system: "http://unitsofmeasure.org", code: "mm[Hg]" },
+      })) };
+    await direct([pressure]);
+    const apple = (await upload(body([r4(pressure)]))).snapshot!;
+    expect(apple.canonical.createdCount).toBe(0);
+    expect(apple.receipt.witnesses?.length).toBe(1);
+    expect((await listMetricPoints(vaultRoot)).filter(point => point.metricKey.endsWith("blood-pressure")).length).toBe(2);
+  });
+
+  it("only offers the real current change to a mixed daily review", async () => {
+    await upload(body([r4(resource)]));
+    const run = randomUUID();
+    const result = await direct([resource, { ...resource, id: "another" }], run);
+    expect(result.receipt.changes.length).toBe(2);
+    const visible = await readClinicalReviewChanges(vaultRoot, clinicalChangeRunRef(run));
+    expect(visible.items.length).toBe(1);
+    expect(visible.items[0]?.eventId === result.receipt.presentation?.visibleChanges[0]?.eventId).toBe(true);
   });
 });

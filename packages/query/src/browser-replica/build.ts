@@ -436,7 +436,7 @@ function projectEntityLinks(entity: CanonicalEntity): BrowserVaultEntity["links"
 
 function projectEntityLookupIds(entity: CanonicalEntity): string[] {
   if (entity.family === "event") {
-    return [entity.entityId];
+    return [entity.entityId, ...(entity.clinicalAliases ?? [])];
   }
 
   return uniqueStrings([entity.primaryLookupId, ...entity.lookupIds, entity.entityId]);

@@ -43,7 +43,8 @@ export const QUERY_PROJECTION_SCHEMA_ID = "murph.query-projection";
 // 41: Rebuild daily steps after excluding invalid competing totals.
 // 42: Rebuild projections without individual Apple Health streams on combined-count days.
 // 43: Section-scoped source manifests and the reporting timezone in wearable generations.
-export const QUERY_PROJECTION_SQLITE_VERSION = 43;
+// 44: Present witnessed cross-source clinical parents before building entities and metrics.
+export const QUERY_PROJECTION_SQLITE_VERSION = 44;
 
 /** The absolute vault root whose projection section files are read or published. */
 export interface QueryProjectionLocation {

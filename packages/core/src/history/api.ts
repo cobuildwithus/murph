@@ -1,3 +1,4 @@
+import { readClinicalPresentationAliases } from "../clinical-presentation.ts";
 import {
   BLOOD_TEST_CATEGORY,
   BLOOD_TEST_FASTING_STATUSES,
@@ -1321,7 +1322,9 @@ export async function listHistoryEvents({
   const records: HistoryEventRecord[] = [];
   const latestEntries = collapseEventSpineEntries(await loadStoredHistoryEntries(vaultRoot));
 
+  const aliases = await readClinicalPresentationAliases(vaultRoot);
   for (const { record } of latestEntries) {
+    if (aliases.has(record.id)) continue;
     if (kindFilter && !kindFilter.has(record.kind)) {
       continue;
     }
@@ -1404,11 +1407,14 @@ export async function readCanonicalEventAvailabilityInterruptible(
   let latestBodyMeasurementDayKey: string | null = null;
   let latestBodyMeasurementOccurredAt: string | null = null;
   let latestOtherTestOccurredAt: string | null = null;
+  if (!shouldContinue()) return interruptedCanonicalEventAvailability();
+  const aliases = await readClinicalPresentationAliases(input.vaultRoot);
+  if (!shouldContinue()) return interruptedCanonicalEventAvailability();
   for (const candidate of latestByEventId.values()) {
     if (!shouldContinue()) {
       return interruptedCanonicalEventAvailability();
     }
-    if (candidate.value === null || isDeletedEventSpineRecord(candidate.record)) {
+    if (aliases.has(candidate.record.id) || candidate.value === null || isDeletedEventSpineRecord(candidate.record)) {
       continue;
     }
 
@@ -1747,8 +1753,10 @@ export async function readHistoryEvent({
     throw new VaultError("VAULT_INVALID_INPUT", "eventId is required.");
   }
 
+  const aliases = await readClinicalPresentationAliases(vaultRoot);
+  const target = aliases.has(normalizedEventId) ? aliases.get(normalizedEventId) : normalizedEventId;
   const latestEntry = collapseEventSpineEntries(await loadStoredHistoryEntries(vaultRoot)).find(
-    ({ record }) => record.id === normalizedEventId,
+    ({ record }) => record.id === target,
   );
 
   if (latestEntry) {

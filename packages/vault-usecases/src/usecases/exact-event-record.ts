@@ -8,6 +8,7 @@ import { loadRuntimeModule } from '../runtime-import.js'
 import { toVaultCliError } from './vault-usecase-helpers.js'
 
 interface ExactEventCoreRuntime {
+  readClinicalPresentationAliases(vaultRoot: string): Promise<Map<string, string | null>>
   readEvent(input: {
     vaultRoot: string
     eventId: string
@@ -60,7 +61,24 @@ export function isExactEventLookup(lookup: string): boolean {
   return /^evt_[0-9A-Za-z]+$/u.test(lookup.trim())
 }
 
-export async function readExactEventRecord(input: {
+/** Normal display may resolve the old Apple id. Core mutation readers always use the requested id. */
+export async function readExactEventRecord(input: Parameters<typeof readPhysicalEventRecord>[0]): Promise<ExactEventRecord> {
+  const core = await loadRuntimeModule<ExactEventCoreRuntime>('@murphai/core/event-read')
+  const aliases = await core.readClinicalPresentationAliases(input.vault)
+  const id = input.lookup.trim()
+  const target = aliases.has(id) ? aliases.get(id) : id
+  if (!target) throw notFound(input.entityLabel, id)
+  const exact = await readPhysicalEventRecord({ ...input, lookup: target })
+  const appleIds = [...aliases].filter(([, direct]) => direct === target).map(([apple]) => apple)
+  if (appleIds.length) {
+    exact.record.attributes = { ...exact.record.attributes, clinicalSources: [
+      { source: 'direct', eventId: target }, ...appleIds.map(eventId => ({ source: 'apple-health-fhir', eventId })),
+    ] }
+  }
+  return exact
+}
+
+export async function readPhysicalEventRecord(input: {
   vault: string
   lookup: string
   entityLabel: string

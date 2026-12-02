@@ -11,7 +11,7 @@ import {
   type QueryCanonicalEntity,
 } from '../query-runtime.js'
 import { editEventRecord } from './event-record-mutations.js'
-import { readExactEventRecord } from './exact-event-record.js'
+import { readPhysicalEventRecord } from './exact-event-record.js'
 import { showEventRecord } from './provider-event.js'
 import { normalizeOptionalText } from './vault-usecase-helpers.js'
 
@@ -160,7 +160,7 @@ export async function attachInterventionSessionToExperiment(input: {
 }) {
   const query = await loadQueryRuntime()
   const [exactEvent, metadata, experiments] = await Promise.all([
-    readExactEventRecord({
+    readPhysicalEventRecord({
       vault: input.vault,
       lookup: input.eventId,
       entityLabel: 'intervention',
@@ -224,7 +224,7 @@ export async function detachInterventionSessionFromExperiment(input: {
   vault: string
   eventId: string
 }) {
-  const exactEvent = await readExactEventRecord({
+  const exactEvent = await readPhysicalEventRecord({
     vault: input.vault,
     lookup: input.eventId,
     entityLabel: 'intervention',

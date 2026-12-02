@@ -22,6 +22,8 @@ export interface CanonicalEntity {
   entityId: string;
   primaryLookupId: string;
   lookupIds: string[];
+  /** Only proof-backed event aliases may cross the Browser replica boundary. */
+  clinicalAliases?: string[];
   family: CanonicalEntityFamily;
   recordClass: CanonicalRecordClass;
   kind: string;
