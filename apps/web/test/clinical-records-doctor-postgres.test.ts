@@ -146,10 +146,13 @@ describe.skipIf(!enabled)("clinical doctor tables (PostgreSQL)", () => {
 
       // The next snapshot replaces the old one whole, under the same index names.
       await prepareNextDoctorTable(db);
-      await insertCmsDoctorBatch(db, [doctor("cms-cruz", "elena de la cruz", "de la cruz", "v2")]);
+      await insertCmsDoctorBatch(db, [doctor("cms-cruz", "elena de la cruz", "de la cruz", "v2"),
+        doctor("cms-marlow", "jonathan q marlow", "marlow", "v2")]);
       await publishNextDoctorTable(db);
-      expect(await isCmsSnapshotUnchanged(db, "v2", 1)).toEqual({ unchanged: true, existingCount: 1 });
+      expect(await isCmsSnapshotUnchanged(db, "v2", 2)).toEqual({ unchanged: true, existingCount: 2 });
       expect((await search({ name: "de la cruz", lastName: "cruz", state: "", city: "", box: null })).map(row => row.id)).toContain("cms-cruz");
+      // A short first name with a surname still being typed.
+      expect((await search({ name: "jon marl", lastName: "marl", state: "", city: "", box: null })).map(row => row.id)).toEqual(["cms-marlow"]);
       const objects = await db.query<{ relname: string }>(`
         SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 ORDER BY c.relname

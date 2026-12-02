@@ -1,5 +1,5 @@
-// Downloads the three public CMS Provider Data Catalog CSV snapshots used by
-// import-cms-clinical-doctors.ts. Only official *.cms.gov HTTPS hosts are allowed.
+// Downloads the three public CMS Provider Data Catalog CSV snapshots and the NPPES monthly
+// archive used by import-cms-clinical-doctors.ts. Only official *.cms.gov HTTPS hosts are allowed.
 import { createWriteStream } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
@@ -22,6 +22,8 @@ export const CMS_DATASET_SPECS: readonly CmsDatasetSpec[] = [
 ];
 
 const METASTORE_BASE = "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/";
+const NPPES_FILES_PAGE = "https://download.cms.gov/nppes/NPI_Files.html";
+const NPPES_MAX_BYTES = 3 * 1024 * 1024 * 1024;
 const METADATA_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 
@@ -84,7 +86,22 @@ async function fetchDatasetMetadata(spec: CmsDatasetSpec): Promise<CmsDatasetDow
   return resolveCmsDatasetDownload(spec, await response.json());
 }
 
-async function streamToFile(download: CmsDatasetDownload, destPath: string): Promise<number> {
+/** The one monthly full NPPES archive the files page links (not a weekly update or a deactivation report). */
+export function resolveNppesMonthlyUrl(html: string, pageUrl = NPPES_FILES_PAGE): string {
+  const links = [...new Set([...html.matchAll(/href\s*=\s*(["'])([^"']*NPPES_Data_Dissemination_[A-Za-z]+_\d{4}_V2\.zip)\1/giu)].map(match => match[2]!))];
+  if (links.length !== 1) throw new Error(`Expected one NPPES monthly archive link, found ${links.length}.`);
+  return assertCmsDownloadUrl(new URL(links[0]!, pageUrl).href).href;
+}
+
+async function fetchNppesMonthlyDownload(): Promise<Pick<CmsDatasetDownload, "datasetId" | "downloadUrl" | "maxBytes">> {
+  const response = await fetch(NPPES_FILES_PAGE, {
+    headers: { "User-Agent": "murph-clinical-doctor-sync/1.0" }, redirect: "error", signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`NPPES files page request failed with HTTP ${response.status}.`);
+  return { datasetId: "nppes-monthly", downloadUrl: resolveNppesMonthlyUrl(await response.text()), maxBytes: NPPES_MAX_BYTES };
+}
+
+async function streamToFile(download: Pick<CmsDatasetDownload, "datasetId" | "downloadUrl" | "maxBytes">, destPath: string): Promise<number> {
   const response = await fetch(download.downloadUrl, {
     headers: { "User-Agent": "murph-clinical-doctor-sync/1.0" },
     redirect: "follow",
@@ -147,6 +164,9 @@ export async function fetchCmsDoctorDatasets(args: string[]) {
     const bytes = await streamToFile(download, destPath);
     files[download.key] = { path: destPath, bytes, modified: download.modified, datasetId: download.datasetId };
   }
+  const nppes = await fetchNppesMonthlyDownload();
+  const nppesPath = path.join(outDir, "nppes.zip");
+  files.nppes = { path: nppesPath, bytes: await streamToFile(nppes, nppesPath), modified: null, datasetId: nppes.datasetId };
   return { outDir, files };
 }
 

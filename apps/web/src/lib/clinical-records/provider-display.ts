@@ -157,6 +157,27 @@ export function addressKey(street: readonly string[], city: string | null, state
   return directoryDisplayKey(words.join(" "), city, state, postalCode?.slice(0, 5));
 }
 
+const SUITE_PART = new RegExp(String.raw`(?:^|,)\s*(?:${SUITE})(?=\s*(?:,|$))`, "giu");
+
+/**
+ * The address without its suite, floor or room: the building. A building has
+ * many tenants, so a match by it alone is weaker evidence than addressKey.
+ * Empty when nothing but a unit is left.
+ */
+export function buildingKey(street: readonly string[], city: string | null, state: string | null, postalCode: string | null): string {
+  const lines = cleanStreetLines(street).map(line => line.replace(SUITE_PART, "").replace(/^[,\s]+|[,\s]+$/gu, "")).filter(Boolean);
+  return lines.length ? addressKey(lines, city, state, postalCode) : "";
+}
+
+const ENTITY_SUFFIX = /[,\s]+(?:inc|incorporated|llc|pllc|pc|pa|psc|sc|ltd|llp|lp|corp|corporation|p\.l\.l\.c|p\.s\.c|p\.c|p\.a|s\.c)\.?$/iu;
+
+/** A practice name without its legal-entity suffix: "Lark Family Care, P.C." is "Lark Family Care". */
+export function withoutEntitySuffix(name: string): string {
+  let text = name.trim();
+  while (ENTITY_SUFFIX.test(text)) text = text.replace(ENTITY_SUFFIX, "").trim();
+  return text;
+}
+
 // Words that name where an office is rather than whose it is.
 const PLACE_WORDS = new Set(["campus", "central", "downtown", "east", "location", "main", "midtown", "north", "office",
   "offices", "satellite", "site", "south", "test", "testing", "uptown", "west"]);

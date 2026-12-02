@@ -82,6 +82,10 @@ export function doctorNameScore(row: Pick<DoctorDirectoryRow, "normalizedName" |
   const wanted = query.name.split(" ");
   const lastWords = row.normalizedLastName.split(" ");
   if ((row.normalizedLastName === query.lastName || lastWords.at(-1) === query.lastName) && wanted.every(word => words.includes(word))) return 3;
+  // Short forms, initials and a surname still being typed: "jon marlow" for Jonathan, "q a marlow"
+  // for Quinn Avery, "jon marl" while typing. Anchored on the surname, below whole words.
+  if (wanted.length > 1 && (row.normalizedLastName.startsWith(query.lastName) || lastWords.at(-1)?.startsWith(query.lastName))
+    && wanted.every(word => words.some(nameWord => nameWord.startsWith(word)))) return 2;
   if (row.normalizedName.startsWith(query.name)) return 2;
   return row.normalizedLastName.startsWith(query.name) ? 1 : 0;
 }
