@@ -1,5 +1,5 @@
 import { factor } from "./daily";
-import { model, publishedLogEffect, type Contribution, type Sex } from "./model";
+import { model, publishedLogEffect, type Contribution, type FactorSwap, type Sex } from "./model";
 
 const field = model.catalog.lifting;
 const levels = field.curve.rows.map(row => row.value);
@@ -10,7 +10,8 @@ function frequencyCategory(daysPerWeek: number) {
   return levels[1 + rule.active_thresholds.filter(cutoff => daysPerWeek >= cutoff).length];
 }
 
-export function liftingFactor(value: number | string, unit: string, age: number, sex: Sex, mult: number) {
+export function liftingFactor(observed: number | string, unit: string, age: number, sex: Sex, mult: number, swap?: FactorSwap) {
+  const value = swap?.key === "lifting" && swap.unit === unit ? swap.value : observed;
   const category = typeof value === "number" ? frequencyCategory(value) : value;
   const amount = publishedLogEffect(field, category, age, sex === "1" ? "male" : "female");
   if (amount === null) return null;
@@ -28,6 +29,12 @@ export function chooseLifting(candidates: Record<string, Contribution | null | u
     if (!best || (rule.higher_frequency_wins && rank > bestRank)) {
       best = row;
       bestRank = rank;
+    }
+  }
+  if (best && best === candidates.verified && best.confidence !== undefined && best.confidence < 1) {
+    for (const source of rule.priority) {
+      const row = candidates[source];
+      if (row && row.years < best.years) best = row;
     }
   }
   return best;

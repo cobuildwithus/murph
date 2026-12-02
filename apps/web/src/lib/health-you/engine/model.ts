@@ -2,6 +2,12 @@ import aggregate from "./model.json";
 
 export type Sex = "1" | "2";
 export type Scalar = number | string;
+/** One resolved measurement, expressed in the selected r26 instrument's units. */
+export interface FactorSwap { key: string; value: Scalar; unit: string }
+
+export function swappedNumber(swap: FactorSwap | undefined, key: string, value: number) {
+  return swap?.key === key && typeof swap.value === "number" ? swap.value : value;
+}
 export type Observation = Readonly<Record<string, unknown>>;
 export interface MemberEvidence {
   profile: Observation;

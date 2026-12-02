@@ -12,6 +12,8 @@ import {
   pick,
   released,
   rowDay,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -128,7 +130,7 @@ function dailyZoneDoses(data: MemberEvidence, at: string) {
   return days;
 }
 
-export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult: number) {
+export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult: number, swap?: FactorSwap) {
   const limit = restrictions(data.profile);
   if (core.activity || core.hip_minutes || limit.pulse || limit.restricted) return null;
   const days = dailyZoneDoses(data, at);
@@ -158,7 +160,7 @@ export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult:
     mod = sessions.reduce((s, d) => s + d.mod, 0) / span;
     vig = sessions.reduce((s, d) => s + d.vig, 0) / span;
     const overlap = core.steps ? sumYears(sessions.map((s) => (s.steps ? s.mod + s.vig : 0))) / span : 0;
-    const log = 0.58 * (dose("mvpa_device", mod + 2 * vig) - dose("mvpa_device", overlap));
+    const log = 0.58 * (dose("mvpa_device", swappedNumber(swap, "zone_intensity", mod + 2 * vig)) - dose("mvpa_device", overlap));
     if (state === null) start = date;
     state = updateLevel(state, mult * q * log);
   }
@@ -177,7 +179,7 @@ export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult:
     session_pace: weighted.length ? -0.25 * Math.tanh(sumYears(weighted) / recent.length / 20) : 0,
     ...factor(
       "zone_intensity",
-      mod + 2 * vig,
+      swappedNumber(swap, "zone_intensity", mod + 2 * vig),
       "recorded moderate-equivalent min/day",
       null,
       state,

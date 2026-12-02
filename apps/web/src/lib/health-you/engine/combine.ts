@@ -12,6 +12,8 @@ import {
   released,
   rowDay,
   unique,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Sex,
@@ -217,6 +219,7 @@ export function tapeFactors(
   sex: Sex,
   rows: Rows,
   mult: number,
+  swap?: FactorSwap,
 ): Rows {
   const key = eligibleTape(data.profile, rows, age);
   if (!key) return {};
@@ -224,12 +227,13 @@ export function tapeFactors(
   const current = tapeReadings(data, at, key);
   if (!current.length) return {};
   if (thigh) {
-    const value = unique(current.map((r) => number(r.value)));
+    const measured = unique(current.map((r) => number(r.value)));
     if (
-      !between(value, 25, 100) ||
+      !between(measured, 25, 100) ||
       current.some((r) => r.free_of_cvd_and_cancer !== true || r.tape_method !== "right_below_gluteal_fold")
     )
       return {};
+    const value = swappedNumber(swap, key, measured);
     const spec = model.combine.thigh_cm,
       site = spec.reference[sex],
       q = spec.retained_log_fraction;
@@ -255,16 +259,17 @@ export function tapeFactors(
     current.some((r) => r.tape_method !== "standing_midwaist_maxhip")
   )
     return {};
+  const value = swappedNumber(swap, key, waist / hip);
   const spec = model.combine.waist_hip_ratio,
     [origin, rate] = spec.reference_and_rr[sex],
     q = spec.retained_log_fraction;
   return {
     [key]: factor(
       key,
-      waist / hip,
+      value,
       "waist / hip",
       null,
-      mult * q * Math.log(rate) * clamp((waist / hip - origin) / 0.1, 0, 1),
+      mult * q * Math.log(rate) * clamp((value - origin) / 0.1, 0, 1),
       q,
       "C, home tape comparison at a given BMI",
       "https://doi.org/10.1056/NEJMoa0801891",

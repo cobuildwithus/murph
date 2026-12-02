@@ -53,7 +53,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 20;
+export const YOU_SCHEMA_VERSION = 22;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
@@ -303,7 +303,8 @@ async function previewAccepted(
   // Every accepted answer is already in the replica: publish it as usual.
   if (!inputs.publishedInputs) return rebuild(ctx, snapshot, source, inputs);
   timing.cache = "preview";
-  const preview = buildCurrentViews(inputs, cached?.views);
+  // Only Lifestyle uses the pending answers. Its lines need signed years alone.
+  const preview = buildCurrentViews(inputs, cached?.views, "lifestyle");
   if (kind !== "you") return { views: preview, timeZone: inputs.timeZone, revision: null, workingOn: inputs.workingOn, stale: null };
   // Installed clients' headline, weekly summary and daily card use published evidence.
   const canonical = matching?.views ?? buildCurrentViews(inputs.publishedInputs(inputs.evidence.habits), cached?.views);

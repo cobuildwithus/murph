@@ -13,6 +13,7 @@ import {
   YEAR,
   sumYears,
   unique,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -44,14 +45,15 @@ function instrumentOrder(row: Observation, at: string, days?: number | null, cov
   return { date, revision, release };
 }
 
-function collect(groups: Map<string, Group>, key: string, order: Order, source: Source) {
+function collect(groups: Map<string, Group>, key: string, order: Order, source: Source, swap?: FactorSwap) {
+  if (swap?.key === key && source.value != null) source = { ...source, value: swap.value };
   const prev = groups.get(key);
   const cmp = prev ? compareOrder(order, prev) : 1;
   if (cmp > 0) groups.set(key, { ...order, sources: [source] });
   else if (prev && !cmp) prev.sources.push(source);
 }
 
-function observations(data: MemberEvidence, at: string) {
+function observations(data: MemberEvidence, at: string, swap?: FactorSwap) {
   const groups = new Map<string, Group>();
   for (const family of ["extensions", "checkins"] as const)
     for (const row of data[family] ?? []) {
@@ -65,7 +67,7 @@ function observations(data: MemberEvidence, at: string) {
       let value = family === "extensions" ? row.value : row.answer;
       if (value == null && row.form === "murph-habits-v1")
         value = lookup(habitSpec(key)?.legacy_interpretation ?? {}, row._legacy_option) ?? null;
-      collect(groups, key, order, { row, value });
+      collect(groups, key, order, { row, value }, swap);
     }
   return groups;
 }
@@ -268,7 +270,7 @@ export function reportedLifting(data: MemberEvidence, at: string, age: number, c
     distance(at, rowDay(row)) <= model.policy.protocol.check_valid_days), "lifting");
 }
 
-function deriveStudies(groups: Map<string, Group>) {
+function deriveStudies(groups: Map<string, Group>, swap?: FactorSwap) {
   for (const [key, rule] of Object.entries(evidence.derivations)) {
     const primary = groups.get(rule.inputs[0]);
     if (!primary) continue;
@@ -279,7 +281,7 @@ function deriveStudies(groups: Map<string, Group>) {
     const inputs = rule.inputs.map(k => contextValue(groups, k));
     const value = inputs.includes(null) ? null : lookup(rule.codes, inputs.join("|")) ?? null;
     const { unit, protocol, source, family } = lookup(evidence.factors, key)!;
-    collect(groups, key, order, { row: { unit, protocol, source, ...(family === "tobacco" && { lifetime_other_tobacco: false }) }, value });
+    collect(groups, key, order, { row: { unit, protocol, source, ...(family === "tobacco" && { lifetime_other_tobacco: false }) }, value }, swap);
   }
 }
 
@@ -343,6 +345,18 @@ function ownerFraction(key: string, spec: EvidenceFactor, rows: Rows) {
   return fraction;
 }
 
+export const exclusiveStudyReason = "Overlapping or contradictory measurements share one comparison.";
+
+function studyLogTerm(key: string, spec: EvidenceFactor, ratio: number, fraction: number, rows: Rows, scale: number) {
+  const cap = evidence.individual_log_cap;
+  const weighted = Math.log(ratio) * spec.weight;
+  const usual = clamp(weighted * fraction, -cap, cap);
+  if (usual >= 0 || !rows.lifting || !spec.suppress.includes("lifting")) return usual;
+  const { lifting, ...otherOwners } = rows;
+  const withoutLifting = Math.max(-cap, weighted * ownerFraction(key, spec, otherOwners));
+  return Math.min(usual, withoutLifting + Math.max(0, -lifting.years) / scale);
+}
+
 function resolveExclusiveStudies(terms: Terms, groups: Map<string, Group>, reasons: Record<string, string>) {
   for (const group of evidence.exclusive_groups) {
     const keys = group.filter((k) => terms[k]);
@@ -378,7 +392,7 @@ function resolveExclusiveStudies(terms: Terms, groups: Map<string, Group>, reaso
     for (const k of keys)
       if (k !== winner) {
         delete terms[k];
-        reasons[k] = "Overlapping or contradictory measurements share one comparison.";
+        reasons[k] = exclusiveStudyReason;
       }
   }
 }
@@ -439,8 +453,9 @@ export function studyFactors(
   age: number,
   sex: Sex,
   reasons: Record<string, string>,
+  swap?: FactorSwap,
 ) {
-  const groups = observations(data, at);
+  const groups = observations(data, at, swap);
   if (!groups.size) return;
   const p = data.profile,
     birth = day(p.birth_date),
@@ -463,7 +478,7 @@ export function studyFactors(
   const scale =
     interp(age, evidence.age_knots, evidence.age_values) * evidence.strength * evidence.years_per_log_unit;
   const terms: Terms = {};
-  deriveStudies(groups);
+  deriveStudies(groups, swap);
   const disease = diseaseContext(data, rows, at);
   const negativeMenopause = latestNegativeMenopause(groups);
   for (const [k, g] of groups) {
@@ -489,7 +504,7 @@ export function studyFactors(
     }
     terms[k] = {
       value: v,
-      log: clamp(Math.log(ratio) * s.weight * fraction, -evidence.individual_log_cap, evidence.individual_log_cap),
+      log: studyLogTerm(k, s, ratio, fraction, rows, scale),
       family: s.family,
     };
   }

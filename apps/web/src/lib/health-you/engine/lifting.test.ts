@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { fromRaw } from "./index";
+import { fromRaw, snapshot } from "./index";
+import { adapt } from "./feeds";
 import { isStrengthSession } from "@murphai/contracts";
 import { model, offset, publishedLogEffect, type Contribution, type Observation } from "./model";
 
@@ -31,6 +32,26 @@ it("requires 28 explicit negatives through the snapshot and scales partial posit
   expect(row({ habits: partial })).toMatchObject({ value: 2, quality: model.catalog.lifting.shrinkage * (24 / 28) });
 });
 
+it.each([2, 3])("keeps the stronger weekly report with partial proof of %i lifts per week", frequency => {
+  const checkins = [{ ...answer, answer: "Once or twice a week" }];
+  const full = game.map((r, i) => ({ ...r, done: i % 7 < frequency }));
+  const partial = full.filter((_, i) => i % 7 !== 4);
+  const internal = (history: Observation) => snapshot(adapt(member, history), at, member.age, "2").lifting;
+  const report = internal({ checkins });
+  const verified = internal({ habits: full });
+  const incomplete = internal({ habits: partial });
+  expect(verified).toMatchObject({ confidence: 1, unit: "verified days/week",
+    lifting_category: frequency === 2 ? "1–2/week" : "3+/week", source: model.catalog.lifting.source });
+  expect(incomplete.confidence).toBe(24 / 28);
+  expect(incomplete.years).toBeGreaterThan(report.years);
+  expect(report.unit).toBe(model.catalog.lifting.unit);
+  expect(report.confidence).toBeUndefined();
+  expect(internal({ checkins, habits: partial })).toEqual(report);
+  expect(internal({ checkins, habits: full })).toEqual(verified);
+  expect(row({ checkins, habits: partial })).toEqual(row({ checkins }));
+  expect(row({ checkins, habits: full })).toEqual(row({ habits: full }));
+});
+
 it.each(["invalid", "retracted", "partial", "refusal"])("falls back from a %s quiz response to the dated direct category", status => {
   const invalid = status === "refusal" ? { ...answer, answer: null } : { ...answer, [status]: true };
   expect(row({ checkins: [{ date: offset(at, -90), method_verified: true, lifting: "under monthly" }, invalid] }))
@@ -56,8 +77,10 @@ it.each([" STRENGTH ", "strength-training", "resistance_training", "Weight-Train
 it("uses the published reference and eligible peer bands for the standalone contrast", () => {
   const field = model.catalog.lifting;
   expect(publishedLogEffect(field, "never", 80, "male")).toBe(0);
-  expect(publishedLogEffect(field, "under monthly", 59, "female")).toBe(-0.09);
-  expect(publishedLogEffect(field, "3+/week", 59, "female")).toBe(field.shrinkage * Math.log(0.93));
+  const ratios = [1, 0.9878425869977033, 0.9245927978167109, 0.86, 0.86];
+  expect(field.curve.rows.map(row => row.ratio)).toEqual(ratios);
+  for (const [i, rung] of field.curve.rows.entries())
+    expect(publishedLogEffect(field, rung.value, 59, "female")).toBe(0.52 * Math.log(ratios[i]));
   expect(publishedLogEffect(field, "3+/week", 81, "female")).toBeNull();
   for (const type of ["strength training", "weights", "resistance workout", "gym", "weightlifting class"])
     expect(isStrengthSession(type)).toBe(false);

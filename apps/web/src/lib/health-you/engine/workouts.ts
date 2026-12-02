@@ -14,6 +14,8 @@ import {
   rowDay,
   sumYears,
   type Contribution,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -43,7 +45,9 @@ function sessionDose(r: Observation, age: number, sex: Sex, core: Rows): [string
   const proxy = lookup(config.workout_proxy, kind);
   return proxy === undefined ? null : ["aerobic", minutes * proxy];
 }
-function sessionFactor(key: string, value: number, age: number, sex: Sex, mult: number) {
+function sessionFactor(key: string, measured: number, age: number, sex: Sex, mult: number, swap?: FactorSwap) {
+  if (key === "lifting") return liftingFactor(measured, "days/week", age, sex, mult, swap);
+  const value = swappedNumber(swap, key, measured);
   if (key === "aerobic")
     return factor(
       key,
@@ -59,7 +63,6 @@ function sessionFactor(key: string, value: number, age: number, sex: Sex, mult: 
         ),
       config.workout_quality,
     );
-  if (key === "lifting") return liftingFactor(value, "days/week", age, sex, mult);
   return factor(
     key,
     value,
@@ -108,6 +111,7 @@ export function workoutFactors(
   sex: Sex,
   core: Rows,
   mult: number,
+  swap?: FactorSwap,
 ) {
   const result: Rows = {};
   if (restrictions(data.profile).restricted) return result;
@@ -134,7 +138,7 @@ export function workoutFactors(
         continue;
       }
       const sum = sumYears(dates.slice(left, right).map((d) => days.get(d)!));
-      rec = sessionFactor(key, sum / config.workout_weeks, age, sex, mult);
+      rec = sessionFactor(key, sum / config.workout_weeks, age, sex, mult, swap);
       if (!rec) break;
       if (level === null) start = date;
       level = updateLevel(level, rec.years);
@@ -155,6 +159,7 @@ function habitFactor(
   core: Rows,
   mult: number,
   legacy: boolean,
+  swap?: FactorSwap,
 ): [string, Contribution] | null {
   const restricted = restrictions(data.profile).restricted,
     q = config.habit_quality;
@@ -164,7 +169,7 @@ function habitFactor(
     !restricted &&
     !["steps", "activity", "hip_minutes", "aerobic", "zone_intensity"].some((k) => core[k])
   ) {
-    const rec = device("steps", sum / config.habit_days, age, sex, legacy);
+    const rec = device("steps", swappedNumber(swap, "steps", sum / config.habit_days), age, sex, legacy);
     if (rec)
       return [
         "steps",
@@ -180,12 +185,13 @@ function habitFactor(
     const rec = native("alcohol", 0, age, sex, q);
     if (rec) return ["alcohol", { ...rec, reference: "verified alcohol-free dates" }];
   }
-  const v = sum / 4;
+  const measured = sum / 4;
   if (key === "strength_training" && !restricted) {
-    if (!v && values.length < model.catalog.lifting.peer_comparison.complete_negative_days) return null;
-    const row = liftingFactor(v, "verified days/week", age, sex, mult);
+    if (!measured && values.length < model.catalog.lifting.peer_comparison.complete_negative_days) return null;
+    const row = liftingFactor(measured, "verified days/week", age, sex, mult, swap);
     return row && ["lifting", row];
   }
+  const v = swappedNumber(swap, key, measured);
   if (key === "sauna" && !core.sauna && !restricted && sex === "1" && between(age, 42, 60))
     return [
       "sauna",
@@ -229,7 +235,7 @@ export function verifiedHabits(
   sex: Sex,
   core: Rows,
   mult: number,
-  options: { legacy?: boolean; strengthOnly?: boolean } = {},
+  options: { legacy?: boolean; strengthOnly?: boolean; swap?: FactorSwap } = {},
 ) {
   const result: Rows = {};
   const streams = verifiedHabitDays(data, at, options.strengthOnly === true);
@@ -253,6 +259,7 @@ export function verifiedHabits(
         core,
         mult,
         options.legacy === true,
+        options.swap,
       );
       if (!rec) {
         level = null;

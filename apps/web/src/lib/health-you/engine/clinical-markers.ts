@@ -12,6 +12,8 @@ import {
   released,
   rowDay,
   unique,
+  swappedNumber,
+  type FactorSwap,
   type MemberEvidence,
   type Observation,
   type Rows,
@@ -219,8 +221,13 @@ export function clinicalMarkers(
   mult: number,
   nonHdl: number | null,
   legacy = false,
+  swap?: FactorSwap,
 ) {
   const { values: vals, egfrCreatinineYear } = collect(data, at, age, sex, nonHdl);
+  if (swap) {
+    const key = swap.key === "lpa_molar" ? "lpa" : swap.key;
+    if (Object.hasOwn(vals, key)) vals[key] = swappedNumber(swap, swap.key, vals[key]);
+  }
   const trend = leanChange(data, at);
   if (trend !== null)
     core.lean_change = factor(

@@ -5,15 +5,56 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-VERSION = "r26.0"
-MODEL_SHA256 = "c80713e556d9d341d0c64d28ea747a78f4a1c72100140f5f70c687c676a6f1d6"
-REFERENCE_SHA256 = "ef752c3a2cb375e245bf20cecb2493e611b15f0a5728b6563f90455eaa72a286"
+VERSION = "r26.1"
+MODEL_SHA256 = "9bc76a88884f7a7b8710bad1080cc5365ebd10d2fd82c105400e77c1d46e1961"
+REFERENCE_SHA256 = "08c7742715c06796543ffb3166c1d65467c482d24e79480a5f2fb93261d7bf81"
+
+
+TARGETS_SHA256 = "af3f539cf747ea2309d30a23bb32786b3c62e536549f2727d76863f320c11cec"
+
+
+def list_targets(study, questions):
+    raw = (study.parent / "work-r27/candidate/model/targets.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != TARGETS_SHA256:
+        raise ValueError("List target fingerprint mismatch")
+    source = json.loads(raw)
+    targets = {}
+    for key, row in source["factors"].items():
+        record = {k: row[k] for k in ("role", "edges", "bar", "ticks", "tick_labels", "edge_rule", "engine_edges") if k in row}
+        question = "lifting_frequency" if key == "lifting" else key
+        choices = []
+        for label, tone in source["choices"].get(question, []):
+            code = questions[question]["options"][label]
+            healthy = tone == "at target" or (key != "lifting" and tone == "takes years off")
+            choices.append(dict(value=code, text=label, healthy=healthy))
+        if not choices and row["bar"] is None:
+            better = (row.get("better_region") or {}).get("options", [])
+            values = row["ticks"]
+            if key == "visits_household":
+                values = [f"{v}_{household}" for v in questions["visit_frequency"]["options"].values()
+                          for household in ("shared", "alone") if f"{v}_{household}" in values]
+            choices = [dict(value=v, healthy=v in row["edges"] or v in better) for v in values]
+        if key in ("smoking", "health"):
+            choices = [dict(value=v, text=label, healthy=v in row["edges"] or (key == "smoking" and label == "Former"))
+                       for v, label in zip(row["ticks"], row["tick_labels"])]
+        if key == "vision":
+            choices = [dict(value=v, healthy=v in row["edges"]) for v in row["ticks"]]
+        if choices:
+            record["choices"] = choices
+        elif len(row["edges"]) == 2 and row["edges"][0] == row["edges"][1] and row["role"] not in ("history", "descriptive"):
+            region = row.get("better_region") or {}
+            if set(region) in ({"above"}, {"below"}):
+                boundary = next(iter(region.values()))
+                if isinstance(boundary, (int, float)) or boundary == "current reference":
+                    record["better_region"] = region
+        targets[key] = record
+    return targets
 
 
 def release_cases(study):
     receipt = json.loads((study / "qa/freeze.json").read_bytes())
     if receipt["version"] != VERSION:
-        raise ValueError("Expected frozen release r26.0")
+        raise ValueError("Expected frozen release r26.1")
     digest = hashlib.sha256()
     for path in sorted((study / "model").iterdir()):
         if path.is_file():
@@ -27,12 +68,13 @@ def release_cases(study):
     if golden != json.loads(raw):
         raise ValueError("Golden files differ from frozen reference")
     cases = [row for rows in golden.values() for row in rows]
-    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 1316
+    if not (len(cases) == len({r["case"] for r in cases}) == receipt["reference_histories"] == 2084
             and len(golden.get("round25.json", [])) == 147
-            and len(golden.get("round26.json", [])) == receipt["new_reference_histories"] == 98):
-        raise ValueError("Expected 1316 distinct cases, including 98 new histories")
-    if not all(r["history"] and r["expected"]["version"] == VERSION for r in cases):
-        raise ValueError("Every history must be nonempty and scored with R26")
+            and len(golden.get("round26.json", [])) == 98
+            and len(golden.get("round261.json", [])) == receipt["new_reference_histories"] == 768):
+        raise ValueError("Expected 2084 distinct cases, including 147 R25, 98 R26 and 768 R26.1 histories")
+    if not all(any(r["history"].values()) and r["expected"]["version"] == VERSION for r in cases):
+        raise ValueError(f"Every history must be nonempty and scored with {VERSION}")
     return cases
 
 
@@ -43,7 +85,7 @@ def main(study):
     from hazard import BACKGROUND
 
     if age.M["version"] != VERSION:
-        raise ValueError("Expected frozen release r26.0")
+        raise ValueError("Expected frozen release r26.1")
 
     web = Path(__file__).resolve().parents[2]
     def write(path, data):
@@ -75,6 +117,7 @@ def main(study):
                  landmark=age.projection.FIT, bootstrap=age.projection.BOOT, projection=age.projection.POL,
                  coverage=age.coverage_inputs.PARAMS, evidence=age.evidence_inputs.PARAMS,
                  panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
+    model["targets"] = list_targets(study, age.evidence_inputs.QUESTIONS)
     model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
     write(web / "src/lib/health-you/engine/model.json", model)
     # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
