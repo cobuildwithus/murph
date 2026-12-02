@@ -1,7 +1,7 @@
 import { cp, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  initializeVault, patchAutomation, readAutomation, readScheduledLog,
+  hasClinicalRunChanges, initializeVault, patchAutomation, readAutomation, readScheduledLog,
   registerAutomationFollowUp, scaffoldScheduledLogPayload, upsertAutomation, upsertScheduledLog,
 } from '@murphai/core'
 import { createAssistantModelTarget } from '@murphai/operator-config/assistant-backend'
@@ -21,6 +21,7 @@ import { getAssistantCronAutomationTimingProjection, processDueAssistantCronJobs
 import { createAssistantOutboxIntent } from '../src/assistant/outbox.ts'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.ts'
 import { createTempVaultContext } from './test-helpers.ts'
+import { importLegacySmartReviewFixture } from './support/clinical-review-fixture.ts'
 
 const boundary = vi.hoisted(() => ({
   provider: vi.fn<typeof executeCodexTurnWithRecovery>(),
@@ -143,6 +144,10 @@ describe('one-shot completion against real registries', () => {
     await initializeVault({ vaultRoot: vault })
     const threadId = 'synthetic-private-thread'
     const input = { runId: 'synthetic-origin', occurredAt: today, decision: { mode: 'detail' as const, threadId }, vault }
+    const { receipt } = await importLegacySmartReviewFixture(vault, input.runId, input.occurredAt)
+    expect(Object.hasOwn(receipt, 'presentation')).toBe(false)
+    expect(receipt.changes.length).toBe(1)
+    expect(await hasClinicalRunChanges(vault, input.runId)).toBe(true)
     await queueClinicalChange(input)
     const [job] = (await cronStore.readAssistantCronStore(resolveAssistantStatePaths(vault))).jobs
     let authorized = true
