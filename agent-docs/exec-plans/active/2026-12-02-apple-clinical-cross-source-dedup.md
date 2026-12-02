@@ -23,6 +23,8 @@ Count visible facts at the existing owners. Freeze additions, supersessions, ret
 
 Unverified mismatches, distinct origins and distinct IDs remain independently source-labelled. After proof, divergent Apple revisions remain private evidence for reconciliation. Physical edits/deletes always target the requested event. Member-authored revisions remain on that event, accessible through provenance/detail. The direct source supplies the displayed fact.
 
+If two uncorroborated imports each reported an addition, a later proof-only import collapses the current view. Those earlier receipts retain their original counts. A base-less repeat of the exact witnessed revision contributes no change or review and supplies no new issuer proof.
+
 ## ReviewGPT plan review (2026-12-02)
 
 1. **Accepted.** Keep the immutable witness and frozen outcome in the existing receipt. Bind no-op retrievals. Discover history once at import and re-attest named pages on cold reads.
@@ -66,4 +68,16 @@ An Apple resource from the same Epic R4 deployment will match if the **whole** b
 
 ## Deploy order
 
-Keep the unshipped iOS client held. Deploy readers supporting the old SMART format and new receipt/representation first, including the serving Web and Cloudflare worker/container. Finish old-format units unchanged. Enable the new trusted SMART representation only where both sides can consume it. Rehearse two-source import through checkpoint and Web in a synthetic environment. Before releasing iOS, confirm both serving revisions and run the read-only aggregate `SELECT count(*) FROM apple_clinical_enrollment`, expecting zero. Keep `MURPH_APPLE_CLINICAL_UPLOAD_ENABLED=1`. If an early upload appears, hold the release and assess it. After the first upload, retain compatible readers for all admitted work. Production release and the iOS merge belong to their respective owners.
+Keep the unshipped iOS client held. Deploy the compatible Cloudflare runner/container and worker first. Verify both serving revisions, then deploy Vercel Web. Web pins original-token evidence for newly created SMART runs at that deployment. Runs admitted earlier finish with their old bytes. An old SMART page can be corroborated only after a new eligible retrieval supplies original evidence. Rehearse two-source import through checkpoint and Web in a synthetic environment. Before releasing iOS, confirm the serving versions and run the read-only aggregate `SELECT count(*) FROM apple_clinical_enrollment`, expecting zero. Keep `MURPH_APPLE_CLINICAL_UPLOAD_ENABLED=1`.
+
+An upload processed by an old runner can record two physical additions, surface the duplicate and send an unfiltered direct review. A new runner with old Web can preserve Apple evidence, but earlier SMART runs still lack original-token proof. Either early admission invalidates the zero-Apple launch premise. Hold the release and assess affected work before proceeding. After first admission, retain compatible readers for admitted work. Production release and the iOS merge belong to their respective owners.
+
+## Implementation handoff
+
+Core extends the existing per-shard event identity index and caches receipt metadata by file identity. Initial discovery probes the affected resource/revision buckets. Cold work includes indexing member ledger and receipt shards. Raw comparison opens only candidate pages. On restore the immutable witnesses name the exact pages to check. Warm projections require zero raw FHIR page reads. Corrupt proof withholds the Apple record through both direct withdrawal and live exact lookup.
+
+The owning changes are in Clinical Records' original-token comparator, Web's stored plan and page transport, Vault Use Cases' clinical importer and exact readers, Core's ledger, receipt and history readers, Query's vault source and Browser replica, Assistant Runtime's checkpoint and silent ack, and Assistant Engine's snapshot and daily reviewer. Executable release cases live in `apple-health-clinical.test.ts`, `hosted-runtime-clinical-records.test.ts`, the Web intake/retrieval tests, `clinical-change-notification.test.ts`, and the focused mixed-review Codex journey. Tests use synthetic charts and count physical, displayed and published effects independently.
+
+The local gate exercised both arrival orders through the real import adapters, checkpoint fence, Web batch receipt and companion Sources. Discovery read two candidate pages with eight unrelated retrievals present. Warm queries read zero raw pages, including a certification test with 2,049 resource pairs. All 978 focused Vitest cases and all nine owner typechecks passed. The separate live Codex mixed-review journey read only the newly visible synthetic result. Scenario integrity, focused Web lint, documentation drift and the complexity check passed.
+
+Production deployment, the zero-enrollment check and release of the native client remain with the release owner.
