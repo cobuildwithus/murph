@@ -225,6 +225,24 @@ export const PINNED_CODEX_OPENAI_EGRESS_INVENTORY = {
   ],
   nonProviderBinaryCandidates: [
     {
+      candidate: "/v1/decisionstracing",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The optimized Linux build places tracing after the fixed Guardian decisions URL.",
+    },
+    {
+      candidate: "/v1/decisionstracing::span::activecalled",
+      disposition: "binary_false_positive",
+      owner: "codex",
+      reason: "The optimized Linux build places a tracing span label and called after the fixed Guardian decisions URL.",
+    },
+    {
+      candidate: "/v1/environment-configs100omit",
+      disposition: "binary_false_positive",
+      owner: "codex-cloud",
+      reason: "The environment picker uses /v1/environment-configs with limit=100 and omitDraft=true. The optimized Linux build places those query literals after the path.",
+    },
+    {
       candidate: "/v1/decisionshttps",
       disposition: "binary_false_positive",
       owner: "codex",
