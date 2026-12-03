@@ -32,9 +32,15 @@ stay in the list with no number. (Owner direction 12-03.)
   same dose curve and weight. Restricted profiles, pulse limits and
   questionnaire or hip activity rows still get no row. Without `fill`, nothing
   changes, so Needs work and the age are untouched.
-- Goal pricing compares unrounded ages. A factor with a row moves that row as
-  before. A factor with no row compares last week's dose with this week's
-  goal, each filled.
+- Goal pricing compares two kept doses of one factor, unrounded, so a
+  slow-moving row's lag never counts as a gain (the zone row moves at most
+  0.0004 years a day). A factor with a row moves it from its value. Cardio goes
+  through the row the age counts it in now: the zone row, then steps for runs
+  (a run as 30 minutes at 160 steps a minute, since the age counts runs in
+  steps once it has them), then the workout `aerobic` row. Only with none of
+  those, and no questionnaire or hip activity, does it fill a zone row. The
+  engine also never fills zone minutes over an `aerobic` row.
+- Strength fills a lifting row only when there is none.
 - Bedtime moves the sleep row by the minutes earlier on the nights kept,
   assuming the same wake time. Sauna moves an existing sauna row; the model
   counts sauna only for some members.
@@ -44,12 +50,24 @@ stay in the list with no number. (Owner direction 12-03.)
   sending `good` until a build without it is out, because build 137 requires
   the field; delete it from the catalog and contract after that.
 
+## Review
+
+ReviewGPT round 1 (lane mountain) found one High issue, accepted: a filled
+zone row deleted an existing `aerobic` row, so a member who already cycles got
+a worse baseline and an inflated quote (50 weeks where real runs added
+nothing). Fixed by pricing cardio through its current row as above, plus the
+engine guard. The new cardio test fails on the reviewed head.
+
 ## Verification
 
 - `commitments/facts.test.ts`: an Apple member with no zone or lifting row gets
   weeks on zone 2, runs, strength and bedtime. Steps weeks match the unrounded
   comparison. Unmodeled ideas stay null. The test fails on the previous code.
 - `engine/lifting.test.ts`: fill prices lifting and zone minutes only when asked.
+- `commitments/facts.test.ts` cardio test: a rider with a saturated
+  `aerobic` row gets no zone 2 quote and no filled zone row; a WHOOP member on
+  confirmed standard zones prices zone 2 through the zone row.
 - Health You suite (27 files) and web typecheck pass. Goldens regenerated:
-  strength 41 weeks, steps 20 (was 21, from the rounding fix).
+  strength 41 weeks, steps 16 (was 21; the old figure counted the steps row's
+  lag as a gain).
 Completed: 2026-12-03

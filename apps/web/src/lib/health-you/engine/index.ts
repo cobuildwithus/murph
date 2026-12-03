@@ -126,6 +126,11 @@ function selectedWorkouts(
   return workouts;
 }
 
+/** A filled zone dose never replaces cardio the age already counts from workouts. */
+function zoneSwap(swap: FactorSwap | undefined, workouts: Rows) {
+  return swap?.fill && workouts.aerobic ? undefined : swap;
+}
+
 export function snapshot(
   data: MemberEvidence,
   at: string,
@@ -147,7 +152,7 @@ export function snapshot(
   Object.assign(result, wear);
   const mult = model.policy.years_per_published_log_unit * shrink(age) * model.strength;
   const workouts = selectedWorkouts(data, at, age, sex, result, mult, ci, swap);
-  const zones = !legacy && workoutZones(data, at, wear, mult, swap);
+  const zones = !legacy && workoutZones(data, at, wear, mult, zoneSwap(swap, workouts));
   if (zones) {
     delete result.activity;
     delete workouts.aerobic;

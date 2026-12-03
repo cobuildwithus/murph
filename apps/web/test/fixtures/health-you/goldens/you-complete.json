@@ -79,7 +79,7 @@
       "title": "Daily steps",
       "icon": "steps",
       "hint": "Days with 9k steps or more.",
-      "weeks": 20,
+      "weeks": 16,
       "good": "For your heart",
       "plan": {
         "last": 1,
