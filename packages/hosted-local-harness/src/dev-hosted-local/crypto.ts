@@ -13,14 +13,6 @@ export interface LocalAuthoritySigningKey {
   publicKeyPem: string;
 }
 
-export function createMlDsa65JwkPair() {
-  const { privateKey, publicKey } = generateKeyPairSync("ml-dsa-65");
-  return {
-    privateJwkJson: JSON.stringify(privateKey.export({ format: "jwk" })),
-    publicJwkJson: JSON.stringify(publicKey.export({ format: "jwk" })),
-  };
-}
-
 export function createEcP256JwkPairJson(): EcP256JwkPairJson {
   const pair = generateKeyPairSync("ec", {
     namedCurve: "prime256v1",
