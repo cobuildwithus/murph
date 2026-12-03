@@ -3191,13 +3191,18 @@ schema is required. Validate profile save/remove, locked/unlocked player reads,
 concurrent duplicate upload, account deletion and airplane-mode app relaunch with
 synthetic members before release. Local mocks are not proof of live CDN privacy.
 
-Deletion uses versioned, opaque operational objects in the existing R2 bucket:
-`game-image-uploads/<creator>/<random>.json` records admitted/ambiguous uploads;
-`game-image-deletions/<creator>.json` permanently fences deleted owners. Neither
+In the existing R2 bucket, `game-image-uploads/<creator>/<random>.json` records
+an admitted operation. The permanent account-deletion
+fence lives at `game-image-deletions/<creator>.json`. Neither
 stores user identifiers, bytes or signed URLs. Do not apply expiry policies to
-these prefixes. The ordinary `hosted-game-media/objects/` namespace holds only
-provider UUID/size pointers for new images. Creator tags derive from the existing
-opaque namespace plus the canonical `CF_PUBLIC_BASE_URL` origin and allow deletion
+these prefixes. Under the member's `hosted-game-media/objects/` prefix, game hash
+keys retain their provider UUID and size until account deletion. Exclusive JPEGs
+use `x/{uuid}` keys and pin the SHA-256 supplied to `game-images/stage`. The
+owner-bound `DELETE game-images/purge` tombstones an exclusive key before provider
+deletion. If deleting a confirmed-private upload that lost pointer election fails,
+its receipt is released and the creator sweep removes the orphan at account deletion.
+Creator tags derive from the existing opaque namespace plus the canonical
+`CF_PUBLIC_BASE_URL` origin and allow deletion
 to include unreferenced provider uploads. Distinct preview origins isolate creator
 sweeps even when Workers share one Cloudflare account. Keep this origin stable
 for the lifetime of stored images; changing it requires an explicit migration or

@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { createGameImageStore, deleteGameImagesForUser, GameImageInvalidError, type GameImagesBinding } from "../src/game-image-store.ts";
+import { createGameImageStore, deleteGameImagesForUser, GameImageConflictError, GameImageInvalidError, type GameImagesBinding } from "../src/game-image-store.ts";
 import { assertPrivateGameImageVariants } from "../scripts/deploy-game-images.ts";
 import { gameImageRoutes } from "../src/worker/route-handlers/game-images.ts";
+import { gameMediaRoutes } from "../src/worker/route-handlers/game-media.ts";
+import { hostedGameMediaObjectKey, hostedGameMediaUserPrefix } from "../src/storage-paths.ts";
+import { deleteHostedUserR2DataBeforeStateDeletion } from "../src/user-runner/user-data-deletion.ts";
 import { readHostedExecutionEnvironment } from "../src/env.ts";
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures.ts";
 import type { WorkerRouteContext } from "../src/worker-routes/shared.ts";
@@ -10,7 +13,10 @@ import { MemoryEncryptedR2Bucket } from "./test-helpers.ts";
 
 const deploymentOrigin = "https://runner.example.test";
 const bytes = new Uint8Array([255, 216, 255, 224, 1, 2, 3]);
-const mediaId = `${createHash("sha256").update(bytes).digest("hex")}.jpg`;
+const sha256 = createHash("sha256").update(bytes).digest("hex");
+const mediaId = `${sha256}.jpg`;
+const exclusiveId = "x/72f6db2e-0367-4da1-a8aa-41e23dd50327";
+const tombstone = { schema: "murph.game-image-tombstone.v1" };
 
 class IndexBucket extends MemoryEncryptedR2Bucket {
   async list({ prefix = "", limit = 1000 }: { prefix?: string; limit?: number }) {
@@ -20,11 +26,20 @@ class IndexBucket extends MemoryEncryptedR2Bucket {
   readonly reads: string[] = [];
   override async get(key: string) {
     this.reads.push(key);
-    return super.get(key);
+    const etag = this.etag(key);
+    const object = await super.get(key);
+    return object && { ...object, etag };
+  }
+  private etag(key: string) {
+    const value = this.objects.get(key);
+    return value === undefined ? undefined : createHash("sha256").update(value).digest("hex");
   }
   // Like R2: the stored object, or null when an `onlyIf` condition failed.
-  override async put(key: string, value: string, options?: { onlyIf?: unknown }): Promise<unknown> {
-    return options?.onlyIf && this.objects.has(key) ? null : super.put(key, value);
+  override async put(key: string, value: string, options?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }): Promise<unknown> {
+    const condition = options?.onlyIf;
+    if (condition?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
+    if (condition?.etagMatches !== undefined && this.etag(key) !== condition.etagMatches) return null;
+    return super.put(key, value);
   }
 }
 
@@ -49,7 +64,180 @@ function provider() {
   return { images, info, upload, sign, deleted, stored };
 }
 
+function exclusiveStore() {
+  const bucket = new IndexBucket(), p = provider(), userId = "synthetic-owner";
+  const store = createGameImageStore({ deploymentOrigin, bucket, images: p.images, userId });
+  return { store, bucket, p, userId };
+}
+
 describe("private game Images", () => {
+  it.each([exclusiveId.replace("db", "DB"), exclusiveId.replace("x/", "X/"), exclusiveId.replace("4da1", "1da1"), exclusiveId.replace("a8aa", "78aa"),
+    exclusiveId.slice(2), exclusiveId + ".jpg", exclusiveId + "/extra", "x/" + mediaId, " " + exclusiveId])(
+    "rejects a malformed exclusive id %s before accessing the index", async invalid => {
+      const { store, bucket } = exclusiveStore();
+      await expect(store.stat(invalid)).rejects.toThrow();
+      await expect(store.upload(invalid, bytes, sha256)).rejects.toThrow();
+      await expect(store.purge(invalid)).rejects.toThrow();
+      expect(bucket.reads).toEqual([]);
+      expect(bucket.objects.size).toBe(0);
+    },
+  );
+
+  it("keeps the existing game pointer path and isolates identical bytes under exclusive keys", async () => {
+    const { store, p, bucket, userId } = exclusiveStore();
+    const secondId = `x/${randomUUID()}`;
+    await store.upload(mediaId, bytes);
+    await expect(store.stat(exclusiveId)).resolves.toBeNull();
+    await expect(store.delivery(exclusiveId, "photo")).resolves.toBeNull();
+    await store.upload(exclusiveId, bytes, sha256);
+    await store.upload(secondId, bytes, sha256);
+    const gameKey = (await hostedGameMediaObjectKey({ mediaId, userId })).replace(/\.json\.enc$/u, ".image.json");
+    const prefix = await hostedGameMediaUserPrefix({ userId });
+    expect([...bucket.objects.keys()]).toEqual([gameKey, `${prefix}${exclusiveId}.image.json`, `${prefix}${secondId}.image.json`]);
+    expect(p.stored.size).toBe(3);
+    await expect(store.purge(mediaId)).rejects.toThrow("exclusive");
+    await store.purge(exclusiveId);
+    expect(p.stored.size).toBe(2);
+    await expect(store.delivery(mediaId, "photo")).resolves.not.toBeNull();
+    await expect(store.delivery(secondId, "photo")).resolves.not.toBeNull();
+  });
+
+  it("verifies an exclusive JPEG's digest on every upload and rejects a different payload", async () => {
+    const { store, p, bucket } = exclusiveStore();
+    for (const size of [0, 4 * 1024 * 1024 + 1]) {
+      await expect(store.upload(exclusiveId, new Uint8Array(size), sha256)).rejects.toThrow("size is invalid");
+    }
+    for (const invalid of [undefined, "bad-digest", "0".repeat(64)]) {
+      await expect(store.upload(exclusiveId, bytes, invalid)).rejects.toBeInstanceOf(GameImageInvalidError);
+    }
+    expect(p.info).not.toHaveBeenCalled();
+    p.info.mockResolvedValueOnce({ format: "image/heic", width: 10, height: 10 });
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toBeInstanceOf(GameImageInvalidError);
+    expect(bucket.objects.size).toBe(0);
+    await store.upload(exclusiveId, bytes, sha256.toUpperCase());
+    await store.upload(exclusiveId, bytes, sha256);
+    const different = new Uint8Array([1, 2]);
+    await expect(store.upload(exclusiveId, different, sha256)).rejects.toBeInstanceOf(GameImageInvalidError);
+    await expect(store.upload(exclusiveId, different, createHash("sha256").update(different).digest("hex")))
+      .rejects.toBeInstanceOf(GameImageConflictError);
+    expect(p.upload).toHaveBeenCalledExactlyOnceWith(bytes.buffer, expect.objectContaining({ filename: "game.jpg", requireSignedURLs: true }));
+    expect(JSON.parse([...bucket.objects.values()][0]!)).toMatchObject({ sha256, byteLength: bytes.length });
+  });
+
+  it("rejects a conflicting concurrent upload after deleting its losing provider object", async () => {
+    const { store, p, bucket } = exclusiveStore();
+    const different = new Uint8Array([1, 2]);
+    const upload = p.upload.getMockImplementation()!;
+    p.upload.mockImplementationOnce(async (...args) => {
+      await store.upload(exclusiveId, bytes, sha256);
+      return upload(...args);
+    });
+    await expect(store.upload(exclusiveId, different, createHash("sha256").update(different).digest("hex")))
+      .rejects.toBeInstanceOf(GameImageConflictError);
+    expect([...p.stored.keys()]).toEqual([JSON.parse([...bucket.objects.values()][0]!).imageId]);
+    await expect(store.stat(exclusiveId)).resolves.toEqual({ byteLength: bytes.length });
+    expect(bucket.objects.size).toBe(1);
+  });
+
+  it.each([true, false])("permanently tombstones an exclusive key, initially present=%s", async present => {
+    const { store, bucket, p } = exclusiveStore();
+    if (present) await store.upload(exclusiveId, bytes, sha256);
+    await store.purge(exclusiveId);
+    await store.purge(exclusiveId);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([tombstone]);
+    await expect(store.stat(exclusiveId)).resolves.toBeNull();
+    await expect(store.delivery(exclusiveId, "photo")).resolves.toBeNull();
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toThrow("purged");
+    expect(p.stored.size).toBe(0);
+    expect(p.deleted).toHaveBeenCalledTimes(present ? 1 : 0);
+    expect(p.sign).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("retains the cleanup id across a failed delete, already gone=%s", async gone => {
+    const { store, bucket, p } = exclusiveStore();
+    await store.upload(exclusiveId, bytes, sha256);
+    const [imageId] = p.stored.keys();
+    p.deleted.mockImplementationOnce(async id => {
+      if (gone) p.stored.delete(id);
+      throw new Error("Synthetic provider failure.");
+    });
+    await expect(store.purge(exclusiveId)).rejects.toThrow("Synthetic provider failure");
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([{ ...tombstone, imageId }]);
+    await expect(store.stat(exclusiveId)).resolves.toBeNull();
+    await expect(store.delivery(exclusiveId, "photo")).resolves.toBeNull();
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toThrow("purged");
+    await store.purge(exclusiveId);
+    expect(p.deleted.mock.calls).toEqual([[imageId], [imageId]]);
+    expect(p.stored.size).toBe(0);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([tombstone]);
+  });
+
+  it("disposes of a provider upload when purge wins pointer creation", async () => {
+    const { store, bucket, p } = exclusiveStore();
+    const upload = p.upload.getMockImplementation()!;
+    p.upload.mockImplementationOnce(async (...args) => {
+      const image = await upload(...args);
+      await store.purge(exclusiveId);
+      expect([...bucket.objects.keys()].some(key => key.startsWith("game-image-uploads/"))).toBe(true);
+      return image;
+    });
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toThrow("purged");
+    expect(p.stored.size).toBe(0);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([tombstone]);
+  });
+
+  it("retries the missing-pointer condition when upload publishes before purge", async () => {
+    const { store, bucket, p } = exclusiveStore();
+    const put = bucket.put.bind(bucket);
+    vi.spyOn(bucket, "put").mockImplementation(async (key, value, options) => {
+      if (value === JSON.stringify(tombstone) && options?.onlyIf?.etagDoesNotMatch === "*") {
+        await store.upload(exclusiveId, bytes, sha256);
+      }
+      return put(key, value, options);
+    });
+    await store.purge(exclusiveId);
+    expect(p.deleted).toHaveBeenCalledTimes(1);
+    expect(p.stored.size).toBe(0);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([tombstone]);
+  });
+
+  it("releases a confirmed-private loser's receipt so account deletion can sweep the orphan", async () => {
+    const { store, bucket, p, userId } = exclusiveStore();
+    const upload = p.upload.getMockImplementation()!;
+    p.upload.mockImplementationOnce(async (...args) => {
+      await store.purge(exclusiveId);
+      return upload(...args);
+    });
+    p.deleted.mockRejectedValueOnce(new Error("Synthetic cleanup failure."));
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toThrow("Synthetic cleanup failure");
+    expect(p.stored.size).toBe(1);
+    const [orphanId] = p.stored.keys();
+    expect(p.deleted.mock.calls).toEqual([[orphanId]]);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([tombstone]);
+    await expect(store.delivery(exclusiveId, "photo")).resolves.toBeNull();
+    await deleteGameImagesForUser(p.images, userId, bucket, deploymentOrigin);
+    expect(p.deleted.mock.calls).toEqual([[orphanId], [orphanId]]);
+    expect(p.stored.size).toBe(0);
+  });
+
+  it("rechecks the live pointer ETag when a concurrent purge finishes first", async () => {
+    const { store, bucket, p } = exclusiveStore();
+    await store.upload(exclusiveId, bytes, sha256);
+    const [key] = bucket.objects.keys();
+    const put = bucket.put.bind(bucket);
+    let intervened = false;
+    vi.spyOn(bucket, "put").mockImplementation(async (target, value, options) => {
+      if (target === key && !intervened) {
+        intervened = true;
+        await store.purge(exclusiveId);
+      }
+      return put(target, value, options);
+    });
+    await store.purge(exclusiveId);
+    expect(p.deleted).toHaveBeenCalledTimes(1);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([tombstone]);
+  });
+
   it("identifies a mismatched content key before inspection or storage", async () => {
     const bucket = new IndexBucket(), p = provider();
     const store = createGameImageStore({ deploymentOrigin, bucket, images: p.images, userId: "synthetic-owner" });
@@ -248,6 +436,17 @@ describe("private game Images", () => {
     expect(bucket.objects.size).toBe(0);
   });
 
+  it("keeps the ordinary receipt when deletion of a privacy-unconfirmed image fails", async () => {
+    const { store, bucket, p, userId } = exclusiveStore();
+    const id = randomUUID();
+    p.upload.mockResolvedValueOnce({ id, requireSignedURLs: false });
+    p.deleted.mockRejectedValueOnce(new Error("Synthetic cleanup failure."));
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toThrow("Synthetic cleanup failure");
+    expect(p.deleted).toHaveBeenCalledExactlyOnceWith(id);
+    expect([...bucket.objects.values()].map(value => JSON.parse(value))).toEqual([{ schema: "murph.game-image-upload.v1" }]);
+    await expect(deleteGameImagesForUser(p.images, userId, bucket, deploymentOrigin)).rejects.toThrow("not drained");
+  });
+
   it("rejects unsigned URLs and unexpected delivery origins", async () => {
     const p = provider(), bucket = new IndexBucket();
     const store = createGameImageStore({ deploymentOrigin, bucket, images: p.images, userId: "member_leo" });
@@ -259,15 +458,25 @@ describe("private game Images", () => {
   });
 
   it("account deletion removes referenced and orphaned images, preserving other members", async () => {
-    const p = provider(), bucket = new IndexBucket();
-    await createGameImageStore({ deploymentOrigin, bucket, images: p.images, userId: "member_leo" }).upload(mediaId, bytes);
+    const { p, bucket, store, userId } = exclusiveStore();
+    await store.upload(mediaId, bytes);
+    await store.upload(exclusiveId, bytes, sha256);
+    await store.purge(`x/${randomUUID()}`);
     const creator = p.upload.mock.calls[0]![1].creator;
     p.stored.set(randomUUID(), { creator });
-    await createGameImageStore({ deploymentOrigin, bucket, images: p.images, userId: "member_ava" }).upload(mediaId, bytes);
-    await deleteGameImagesForUser(p.images, "member_leo", bucket, deploymentOrigin);
+    const other = createGameImageStore({ deploymentOrigin, bucket, images: p.images, userId: "synthetic-neighbor" });
+    await other.upload(exclusiveId, bytes, sha256);
+    await deleteGameImagesForUser(p.images, userId, bucket, deploymentOrigin);
+    const cleanup = await deleteHostedUserR2DataBeforeStateDeletion({ bucket, userId });
+    expect(cleanup.deletedObjectCount).toBe(3);
+    await expect(store.stat(exclusiveId)).resolves.toBeNull();
+    await expect(other.stat(exclusiveId)).resolves.toEqual({ byteLength: bytes.length });
+    await expect(store.purge(exclusiveId)).rejects.toThrow("owner was deleted");
+    const prefix = await hostedGameMediaUserPrefix({ userId });
+    expect([...bucket.objects.keys()].some(key => key.startsWith(prefix))).toBe(false);
     expect(p.stored.size).toBe(1);
     expect([...p.stored.values()][0]?.creator).not.toBe(creator);
-    await expect(deleteGameImagesForUser(undefined, "member_leo", bucket, deploymentOrigin)).rejects.toThrow("unavailable");
+    await expect(deleteGameImagesForUser(undefined, userId, bucket, deploymentOrigin)).rejects.toThrow("unavailable");
   });
 
   it("isolates account-wide Images deletion between deployment origins", async () => {
@@ -318,40 +527,67 @@ describe("private game Images", () => {
     await expect(deleteGameImagesForUser(p.images, "member_leo", bucket, deploymentOrigin)).rejects.toThrow("not drained");
   });
 
-  it("composes stage, stat and private delivery through the bound Worker routes", async () => {
+  it("retains the receipt when a conditional write fails and its winner cannot be found", async () => {
+    const { store, bucket, p, userId } = exclusiveStore();
+    const put = bucket.put.bind(bucket);
+    vi.spyOn(bucket, "put").mockImplementation((key, value, options) =>
+      options?.onlyIf?.etagDoesNotMatch === "*" ? Promise.resolve(null) : put(key, value, options));
+    await expect(store.upload(exclusiveId, bytes, sha256)).rejects.toThrow("storage was not confirmed");
+    expect(p.deleted).not.toHaveBeenCalled();
+    await expect(deleteGameImagesForUser(p.images, userId, bucket, deploymentOrigin)).rejects.toThrow("not drained");
+  });
+
+  it("composes stage, stat, delivery and exclusive purge through the bound Worker routes", async () => {
     const p = provider(), bucket = new IndexBucket();
     const configured = createHostedExecutionTestEnv();
     const unused = { getByName() { throw new Error("Unexpected runtime access"); } };
-    async function call(name: string, options: { body?: Uint8Array; variant?: string; owner?: string } = {}) {
-      const route = gameImageRoutes.find(candidate => candidate.name === name)!;
-      const headers = new Headers({ "x-murph-game-media-id": mediaId, "x-hosted-execution-user-id": options.owner ?? "member_leo",
-        "content-type": "image/jpeg", "x-murph-image-variant": options.variant ?? "avatar" });
-      const request = new Request("https://runner.example.test/internal/users/member_leo/game-images/stage", {
-        method: options.body ? "POST" : "GET", headers, ...(options.body ? { body: new Uint8Array(options.body) } : {}),
+    async function call(path: string, options: { body?: Uint8Array; variant?: string; owner?: string; id?: string; digest?: string; type?: string } = {}) {
+      const url = new URL(`/internal/users/member_leo/${path}`, deploymentOrigin);
+      const route = [...gameImageRoutes, ...gameMediaRoutes].find(candidate => candidate.match(url.pathname))!;
+      const params = route.match(url.pathname)!;
+      const headers = new Headers({ "x-murph-game-media-id": options.id ?? mediaId, "x-hosted-execution-user-id": options.owner ?? "member_leo",
+        "content-type": options.type ?? "image/jpeg", "x-murph-image-variant": options.variant ?? "avatar" });
+      if (options.digest) headers.set("x-murph-image-sha256", options.digest);
+      const request = new Request(url, {
+        method: route.methods[0], headers, ...(options.body ? { body: new Uint8Array(options.body) } : {}),
       });
-      const context: WorkerRouteContext = { request, url: new URL(request.url), environment: readHostedExecutionEnvironment(configured),
+      const context: WorkerRouteContext = { request, url, environment: readHostedExecutionEnvironment(configured),
         env: { ...configured, CF_PUBLIC_BASE_URL: deploymentOrigin, BUNDLES: bucket, GAME_IMAGES: p.images, RUNNER_CONTAINER: unused, RUNNER_CONTAINER_SMOKE: unused } };
-      const denied = await route.beforeMethod?.(context, { userId: "member_leo" });
-      return denied ?? await route.handle(context, { userId: "member_leo" });
+      const denied = await route.beforeMethod?.(context, params);
+      return denied ?? await route.handle(context, params);
     }
-    expect((await call("gameImageStage", { body: bytes, owner: "member_ava" })).status).toBe(401);
+    expect((await call("game-images/stage", { body: bytes, owner: "member_ava" })).status).toBe(401);
     expect(p.upload).not.toHaveBeenCalled();
-    expect((await call("gameImageStage", { body: bytes })).status).toBe(200);
-    expect(await (await call("gameImageStat")).json()).toEqual({ byteLength: bytes.length });
-    expect((await call("gameImageDelivery", { variant: "public" })).status).toBe(400);
-    expect((await call("gameImageDelivery", { variant: "toString" })).status).toBe(400);
+    expect((await call("game-images/stage", { body: bytes })).status).toBe(200);
+    expect(await (await call("game-images/stat")).json()).toEqual({ byteLength: bytes.length });
+    expect((await call("game-images/delivery", { variant: "public" })).status).toBe(400);
+    expect((await call("game-images/delivery", { variant: "toString" })).status).toBe(400);
     expect(p.sign).not.toHaveBeenCalled();
     for (const variant of ["avatar", "photo", "thumb", "face"]) {
-      const delivered = await call("gameImageDelivery", { variant });
+      const delivered = await call("game-images/delivery", { variant });
       expect(delivered.status).toBe(200);
       expect(delivered.headers.get("cache-control")).toBe("private, no-store");
       expect(await delivered.json()).toMatchObject({ url: expect.stringContaining("sig=") });
       expect(p.sign).toHaveBeenLastCalledWith({ variant: `game${variant}`, expiresIn: 300 });
     }
+    const exclusive = { id: exclusiveId, digest: sha256 };
+    expect((await call("game-images/stage", { id: exclusiveId, body: bytes })).status).toBe(400);
+    expect((await call("game-images/stage", { ...exclusive, body: bytes, type: "image/heic" })).status).toBe(400);
+    expect((await call("game-images/stage", { ...exclusive, body: bytes })).status).toBe(200);
+    expect((await call("game-images/purge")).status).toBe(400);
+    expect((await call("game-images/purge", { ...exclusive, owner: "synthetic-neighbor" })).status).toBe(401);
+    expect((await call("game-images/stat", exclusive)).status).toBe(200);
+    for (const operation of ["stage", "read", "stat", "delete"]) {
+      expect((await call(`game-media/${operation}`, { id: exclusiveId })).status).toBe(400);
+    }
+    expect(await (await call("game-images/purge", exclusive)).json()).toEqual({ deleted: true });
+    expect((await call("game-images/stat", exclusive)).status).toBe(404);
+    expect((await call("game-images/delivery", exclusive)).status).toBe(404);
+    expect((await call("game-images/stage", { ...exclusive, body: bytes })).status).toBe(409);
   });
 
   it("keeps the Images routes behind the existing owner-bound Vercel OIDC gate", () => {
-    expect(gameImageRoutes).toHaveLength(3);
+    expect(gameImageRoutes).toHaveLength(4);
     for (const route of gameImageRoutes) {
       expect(route.authorization).toBe("vercel-oidc");
       expect(route.authorizeBeforeMethod).toBe(true);

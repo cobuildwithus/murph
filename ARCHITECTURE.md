@@ -7562,10 +7562,15 @@ The 3:4 photo preview preserves detail after landscape-to-portrait cropping;
 faces use their own smaller square rendition. Rendered cards retain their whole image. All account
 variants must honor signed access; public-bypass variants are prohibited.
 
-Only a versioned provider UUID/size pointer lives at the existing opaque R2
-namespace (`.image.json`), conditionally created for concurrent retry election.
-The additive member-bound `game-images/{stage,delivery,stat}` control routes
-need no hosted workspace. Native clients request `?delivery=signed&variant=thumb`,
+The member-bound `game-images/{stage,delivery,stat,purge}` routes need no hosted
+workspace. Staging conditionally creates a `.image.json` pointer under the
+member's opaque R2 prefix, using the existing hash path for game images retained
+until account deletion or a separate `x/{uuid}` path for exclusive JPEGs that
+also records the verified SHA-256. Purge tombstones an exclusive key before
+deleting its provider image and clears the provider UUID once deletion is confirmed.
+A confirmed-private upload that loses pointer election releases its admission
+receipt after attempting deletion. Account deletion sweeps any surviving orphan by creator.
+Native clients request `?delivery=signed&variant=thumb`,
 `face`, `avatar` or `photo`; old clients still receive a bounded image-byte proxy. A post sent
 with `?delivery=signed` answers with the same signed `photo` capability on each
 other player's entry that post unlocked (`GameEntryView.delivery`), after the
