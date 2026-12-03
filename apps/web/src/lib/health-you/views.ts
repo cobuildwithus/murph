@@ -5,9 +5,10 @@ import { offerings } from "./offerings";
 import { youLabel } from "./labels";
 import { markerCopy } from "./marker-copy";
 import { dailyQuestions } from "./questions";
-import type { Bundle, Factor, Person, ThisWeekRow, YouView } from "./contract";
+import type { Bundle, Factor, Person, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
+import { commitmentFacts } from "./commitments/facts";
 import { MODEL_VERSION, pauseReason, score, targetHeadline, type DateReadings } from "./engine";
 import { derivedFrom } from "./engine/clinical-markers";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
@@ -213,47 +214,6 @@ function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs,
     markerKey: marker?.key,
   };
 }
-export function ownTargets(input: YouInputs): ThisWeekRow[] {
-  const monday = weekStart(input.asOf),
-    inWeek = (date: string) => date >= monday && date <= input.asOf;
-  const rows: ThisWeekRow[] = [];
-  function add(
-    factor: string,
-    title: string,
-    icon: "lifts" | "active" | "bedtime",
-    value: number,
-    goal: number,
-  ) {
-    rows.push({
-      kind: "target",
-      factor,
-      title,
-      icon,
-      value,
-      goal,
-      text: fmt(value) + " of " + goal,
-      progress: Math.min(1, value / goal),
-    });
-  }
-  if (input.lifts) add("lifts", "Strength sessions", "lifts", input.lifts.filter(inWeek).length, 2);
-  if (input.activeMinutes?.some((r) => inWeek(r.date)))
-    add(
-      "activeMinutes",
-      "Active minutes",
-      "active",
-      input.activeMinutes.filter((r) => inWeek(r.date)).reduce((s, r) => s + r.value, 0),
-      150,
-    );
-  if (input.bedtime?.some((r) => inWeek(r.date)))
-    add(
-      "bedtime",
-      "Usual bedtime",
-      "bedtime",
-      input.bedtime.filter((r) => inWeek(r.date) && r.inTarget).length,
-      7,
-    );
-  return rows;
-}
 function weekStart(date: string) {
   return offset(date, -((new Date(date).getUTCDay() + 6) % 7));
 }
@@ -404,6 +364,7 @@ export function emptyYou(profile: Person, asOf: string): YouView {
     profile,
     state: "unavailable",
     thisWeek: [],
+    ideas: [],
     factors: [],
     notCounted: [],
     questions: [],
@@ -620,7 +581,6 @@ function currentHealth(input: YouInputs, previous: Bundle | undefined, mode: "hi
   you.factors = factors;
   if (current || pause === "age")
     you.notCounted = offerings(input, rows, you.state, current?.age);
-  you.thisWeek = ownTargets(input);
   const cards = dailyQuestions(input, rows, you.state === "paused", previous);
   you.questions = cards.questions;
   if (you.state === "ready" && current) {
@@ -653,6 +613,7 @@ export function buildViews(raw: YouInputs, previous?: Bundle): Bundle {
     ...bloodViews(input, factors, you.notCounted),
     sleep: section(input, "sleep", factors, you.notCounted),
     fitness: section(input, "fitness", factors, you.notCounted),
+    commitments: commitmentFacts(input, you.state === "ready" ? current : null),
   };
 }
 

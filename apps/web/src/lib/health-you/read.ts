@@ -26,7 +26,7 @@ import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settl
 import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { YouReadTiming, type ReadKind } from "./read-timing";
 import { getPrisma } from "../prisma";
-import { bundleSchema, workingOnSnapshotSchema, type Person, type WorkingOnSnapshot } from "./contract";
+import { bundleSchema, type Person } from "./contract";
 import type { AcceptedAnswer } from "./checkins";
 import { MODEL_VERSION } from "./engine";
 import { mondayOf, saveShownWeeks, withShownWeeks } from "./age-history";
@@ -40,11 +40,11 @@ import { offset } from "./engine/model";
 const cacheSchema = z.object({
   timeZone: z.string(),
   generatedAt: z.iso.datetime().optional(),
-  workingOn: workingOnSnapshotSchema.optional(),
   views: bundleSchema,
   // The quiz answers this publication already holds, so a read scores only newer ones.
   publication: z.object({ dataVersion: z.string(), answerIds: z.array(z.string()).max(128) }).optional(),
 });
+// 23: the bundle holds the daily numbers weekly goals count from; This week has no fixed targets.
 // 19: R26 selects one lifting frequency across the three evidence sources.
 // 17: model adjustments (similar-people comparison, estimate range) get no factor row.
 // 16: the sealed bundle includes the optional Working on preview and the
@@ -53,7 +53,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 22;
+export const YOU_SCHEMA_VERSION = 23;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
@@ -140,7 +140,6 @@ type ViewResult = {
   timeZone: string;
   /** Null for a quiz preview: it is never published. */
   revision: string | null;
-  workingOn?: WorkingOnSnapshot;
   stale: { since: string; text: string } | null;
   /** The replica is current and this saved view is being rebuilt after the response: read again shortly. */
   refreshing?: true;
@@ -230,7 +229,7 @@ async function rebuild(
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
-      timeZone: inputs.timeZone, generatedAt: ref.generatedAt, workingOn: inputs.workingOn, views,
+      timeZone: inputs.timeZone, generatedAt: ref.generatedAt, views,
       publication: { dataVersion: ref.dataVersion, answerIds: inputs.publishedAnswerIds ?? [] },
     }) }, ...weeks],
     signal,
@@ -253,7 +252,7 @@ async function rebuild(
     if (!stored) throw unavailable();
     return { ...stored, revision: winner.revision, stale: null };
   }
-  return { views, revision, timeZone: inputs.timeZone, workingOn: inputs.workingOn, stale: null };
+  return { views, revision, timeZone: inputs.timeZone, stale: null };
 }
 
 /** Quiz answers the runtime accepted that this view's publication doesn't hold yet. */
@@ -287,7 +286,7 @@ async function previewAccepted(
   const { member, clock, signal, timing } = ctx, { cached, observed } = snapshot;
   const matching = cached && observed && observed.dependency === dependencyKey(
     member.id, source.ref, cached.timeZone, toLocalDayKey(clock, cached.timeZone), source.proofs.revision,
-  ) ? { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn, stale: null } : null;
+  ) ? { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, stale: null } : null;
   const fallback = () => {
     const saved = savedView(ctx, snapshot, source, kind);
     if (saved) return saved;
@@ -305,11 +304,11 @@ async function previewAccepted(
   timing.cache = "preview";
   // Only Lifestyle uses the pending answers. Its lines need signed years alone.
   const preview = buildCurrentViews(inputs, cached?.views, "lifestyle");
-  if (kind !== "you") return { views: preview, timeZone: inputs.timeZone, revision: null, workingOn: inputs.workingOn, stale: null };
+  if (kind !== "you") return { views: preview, timeZone: inputs.timeZone, revision: null, stale: null };
   // Installed clients' headline, weekly summary and daily card use published evidence.
   const canonical = matching?.views ?? buildCurrentViews(inputs.publishedInputs(inputs.evidence.habits), cached?.views);
   const views = { ...canonical, you: { ...canonical.you, lifestyle: preview.you.lifestyle } };
-  return { views, timeZone: inputs.timeZone, revision: null, workingOn: inputs.workingOn, stale: null };
+  return { views, timeZone: inputs.timeZone, revision: null, stale: null };
 }
 
 // Only pending work is shared. The publication transaction arbitrates across Web instances.
@@ -372,7 +371,7 @@ function savedView(
 ): ViewResult | null {
   const { member, clock, timing } = ctx;
   if (!cached || !observed) return null;
-  const result = { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, workingOn: cached.workingOn };
+  const result = { views: cached.views, timeZone: cached.timeZone, revision: observed.revision };
   if (source && observed.dependency === dependencyKey(member.id, source.ref, cached.timeZone,
     toLocalDayKey(clock, cached.timeZone), source.proofs.revision)) {
     timing.cache = "hit";
@@ -465,11 +464,12 @@ export async function readPrivateYou(
         const you = views.you;
         // A view rebuilding after midnight still dates from yesterday: live rows are today's.
         const today = refreshing ? toLocalDayKey(clock, result.timeZone) : you.asOf;
-        const live = await timing.measure("thisWeek", () => readThisWeek(memberId, today, clock, signal, result.workingOn, timing)).catch(error => {
+        const facts = "commitments" in views ? views.commitments : null;
+        const live = await timing.measure("thisWeek", () => readThisWeek(memberId, today, clock, signal, facts, timing)).catch(error => {
           preserveDenial(error);
           requestSignal.throwIfAborted();
           if (!stale && !refreshing) throw error;
-          return [];
+          return null;
         });
         return {
           ...you,
@@ -478,7 +478,9 @@ export async function readPrivateYou(
           stale,
           ...(refreshing && { refreshing }),
           factors: you.factors.map(f => stale ? { ...f, state: "stale" as const } : f),
-          thisWeek: [...live, ...you.thisWeek],
+          thisWeek: live?.rows ?? [],
+          ideas: live?.ideas ?? [],
+          reminders: live?.reminders,
         };
       }
       const { views, stale, refreshing } = await computed(ctx, kind, key).catch(error => {
@@ -499,12 +501,28 @@ export async function readPrivateYou(
   );
 }
 
+/** The daily numbers in the member's saved view, for a commitment write or detail. Never starts a model run. */
+export async function readCommitmentFacts(memberId: string, signal: AbortSignal) {
+  const row = await getPrisma().healthYouCache.findUnique({ where: { memberId } });
+  const saved = row ? await open(row, signal) : null;
+  return saved?.views.commitments ?? null;
+}
+
 /** Profile callers authorize the audience and the selector. The owner still needs vault authority. */
 export async function readYouAgeForPin(memberId: string) {
   return readDisplayableAge(memberId, AbortSignal.timeout(12000));
 }
 
 export async function readDisplayableAge(memberId: string, signal: AbortSignal) {
+  const current = await readCurrentViews(memberId, signal);
+  const age = current?.views.you.age;
+  return current && current.views.you.state === "ready" && age
+    ? { value: age.value, gap: age.gap, revision: current.revision, timeZone: current.timeZone }
+    : null;
+}
+
+/** The member's current published view, rebuilt if it's behind; null when it can't be shown now. */
+async function readCurrentViews(memberId: string, signal: AbortSignal) {
   if (!isHealthYouEnabled(memberId)) return null;
   const db = getPrisma();
   const check = (tx: Prisma.TransactionClient) => assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
@@ -519,10 +537,7 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal) 
         const { views, revision, timeZone, stale } = await computed({
           member, clock: new Date(), signal, checkAuthority: check, timing: new YouReadTiming(),
         });
-        const age = views.you.age;
-        return !stale && revision !== null && views.you.state === "ready" && age
-          ? { value: age.value, gap: age.gap, revision, timeZone }
-          : null;
+        return !stale && revision !== null ? { views, revision, timeZone } : null;
       },
     );
   } catch (error) {
@@ -533,6 +548,12 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal) 
       return null;
     throw error;
   }
+}
+
+/** Current daily numbers for a weekly text, rebuilding the saved view if it's behind. */
+export async function readCurrentCommitmentFacts(memberId: string, signal: AbortSignal) {
+  const current = await readCurrentViews(memberId, signal);
+  return current && "commitments" in current.views ? current.views.commitments : null;
 }
 
 /** Read only the owner's existing estimate. A cache miss never starts a model run here. */

@@ -59,6 +59,9 @@ export interface YouInputs {
   lifts?: string[];
   activeMinutes?: { date: string; value: number }[];
   bedtime?: { date: string; inTarget: boolean }[];
+  /** Local bedtime minute of the day, per night. */
+  bedtimes?: { date: string; minute: number }[];
+  workouts?: { runs: string[]; lifts: string[]; zone2: { date: string; minutes: number }[]; recent: boolean };
 }
 export function inputState(dates: string[], asOf: string, maxAge: number): InputState {
   const latest = dates

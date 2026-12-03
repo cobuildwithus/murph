@@ -1,5 +1,4 @@
 import "server-only";
-import { settleHealthReads } from "../health-wins/input-authority";
 
 import { isStrengthSession, toLocalDayKey } from "@murphai/contracts";
 import {
@@ -14,9 +13,6 @@ import type {
   BrowserVaultEntity,
 } from "@murphai/query/browser-replica-client";
 import type { BrowserVaultLabResultRow } from "@murphai/query/browser-replica";
-import type { WorkingOnSnapshot } from "./contract";
-import { isHostedOnboardingError } from "../hosted-onboarding/errors";
-import { workingOnSnapshot } from "../health-profile/working-on";
 import type { YouReadTiming } from "./read-timing";
 import { isRecord } from "../primitives";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
@@ -36,7 +32,7 @@ import {
   type Observation,
 } from "./engine/model";
 import { markerSystem, youLabel } from "./labels";
-import { bedtimeProgress } from "./bedtime";
+import { bedtimeProgress, localBedtime } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
 import { inputState, labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
@@ -121,6 +117,7 @@ export function projectYouInputs(
   const publication = toLocalDayKey(replica.generatedAt, timeZone);
   const { sessions, training } = projectWorkouts(replica, trainingRows, publication, asOf, timeZone);
   const { timing, sleep_sessions } = sleepTimingEvidence(replica, from, asOf);
+  const workouts = workoutDays(sessions, training, lifts, asOf);
   const meals = client.replica.meals.days
     .filter((d) => d.date >= from && d.date <= asOf)
     .flatMap((d) =>
@@ -176,6 +173,8 @@ export function projectYouInputs(
     markers,
     lifts,
     activeMinutes,
+    workouts,
+    bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
     historyFrom,
     ageHistoryFrom: [
@@ -229,6 +228,7 @@ function projectWorkouts(
     const z = r.zones;
     return [{date:r.date, minutes:r.minutes, type, id:String(index), ...(z && {
       provider:z.provider, zone_min: z.first === 0 || (z.provider !== "whoop" && z.first===1) ? z.minutes : undefined,
+      zone2_min: z.minutes[2 - z.first],
       reported_at: type !== "strength_training" && z.reportedAt ? toLocalDayKey(z.reportedAt, timeZone) : undefined,
     })}];
   });
@@ -258,6 +258,39 @@ function projectWorkouts(
     sessions: sessions.filter(r => r.type !== "strength_training"),
     training: [...training.filter(r => r.type !== "strength_training"), ...strength],
   };
+}
+/** Runs, zone 2 minutes and lifting days, for weekly goals. A run in both lists counts once. */
+function workoutDays(sessions: { date: string; type: string; zone2_min?: number }[], training: { date: string; type: string }[],
+  lifts: string[], asOf: string) {
+  const runs = new Map<string, number[]>(), zone2 = new Map<string, number>(), lifted = new Set(lifts);
+  for (const [i, list] of [sessions, training].entries()) {
+    for (const r of list) {
+      if (r.type === "running" || r.type === "run") {
+        const counts = runs.get(r.date) ?? [0, 0];
+        counts[i]++;
+        runs.set(r.date, counts);
+      }
+      if (r.type === "strength_training") lifted.add(r.date);
+      const minutes = "zone2_min" in r ? r.zone2_min : undefined;
+      if (typeof minutes === "number" && minutes >= 0 && minutes <= 480) zone2.set(r.date, (zone2.get(r.date) ?? 0) + minutes);
+    }
+  }
+  return {
+    runs: [...runs].flatMap(([date, counts]) => Array<string>(Math.max(...counts)).fill(date)),
+    lifts: [...lifted].sort(),
+    zone2: [...zone2].map(([date, minutes]) => ({ date, minutes })),
+    recent: [...sessions, ...training].some(r => r.date >= offset(asOf, -28)),
+  };
+}
+/** Each night's local bedtime; a night with two different ones has none. */
+function bedtimeNights(timing: unknown) {
+  if (!Array.isArray(timing)) return undefined;
+  const nights = new Map<string, number | null>();
+  for (const row of timing) {
+    const t = localBedtime(row);
+    if (t) nights.set(t.date, nights.has(t.date) && nights.get(t.date) !== t.minute ? null : t.minute);
+  }
+  return [...nights].flatMap(([date, minute]) => (minute === null ? [] : [{ date, minute }]));
 }
 function workoutType(value: unknown) {
   if (typeof value !== "string") return null;
@@ -289,7 +322,7 @@ export async function readYouInputs(
   joinedAt: Date,
   replicaState: Parameters<typeof loadPublishedCompanionMetricReplica>[0]["replicaState"],
   options: { timing?: YouReadTiming; accepted?: readonly AcceptedAnswer[]; allowStale?: boolean } = {},
-): Promise<YouInputs & { workingOn?: WorkingOnSnapshot; publishedInputs?: (habits: MemberEvidence["habits"]) => YouInputs }> {
+): Promise<YouInputs & { publishedInputs?: (habits: MemberEvidence["habits"]) => YouInputs }> {
   const { timing, accepted = [], allowStale = false } = options;
   const saved = await loadPublishedCompanionMetricReplica({
     memberId,
@@ -314,22 +347,7 @@ export async function readYouInputs(
     return { ...inputs, publishedInputs };
   };
   const project = () => withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted));
-  if (!timing) return project(); // Check-in validation needs only the dated inputs.
-  const preview = async () => {
-    try {
-      return await workingOnSnapshot(memberId, clock, { client: saved.client });
-    } catch (error) {
-      if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
-      // Optional preview. A selection outside the loaded buckets uses the independent live reader.
-      signal.throwIfAborted();
-      return undefined;
-    }
-  };
-  const [inputs, workingOn] = await settleHealthReads([
-    timing.measure("projectInputs", project),
-    timing.measure("workingPreview", preview),
-  ]);
-  return { ...inputs, workingOn };
+  return timing ? timing.measure("projectInputs", project) : project();
 }
 
 function validMetric(row: BrowserVaultMetricRow, from: string, asOf: string) {

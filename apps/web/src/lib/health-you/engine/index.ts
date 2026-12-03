@@ -344,8 +344,8 @@ export function targetHeadline(
   } else if (swap && rows[swap.key]?.value !== swap.value
     // A joint answer that loses its row was compared against a household the member does not have.
     && (reasons[swap.key] !== exclusiveStudyReason || Object.hasOwn(model.evidence.derivations, swap.key))) return null;
-  const { tenths, outside } = headline(rows, age);
-  return { rows, keys: countedKeys(rows), tenths, outside };
+  const { tenths, outside, value } = headline(rows, age);
+  return { rows, keys: countedKeys(rows), tenths, value, outside };
 }
 
 export function score(data: MemberEvidence, at: string, period = 7) {

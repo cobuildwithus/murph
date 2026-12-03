@@ -2,7 +2,7 @@ import { formatTimeZoneDateTimeParts, normalizeIanaTimeZone, toLocalDayKey } fro
 import { isRecord } from "../primitives";
 import { day, offset } from "./engine/model";
 
-function localBedtime(row: unknown) {
+export function localBedtime(row: unknown) {
   if (
     !isRecord(row) ||
     typeof row.date !== "string" ||

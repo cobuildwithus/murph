@@ -832,6 +832,9 @@ model HostedMember {
   areaArtBudget                  GameAreaArtMemberBudget?
   healthProfilePins              HealthProfilePin[]
   healthWorkingOn                HealthWorkingOn[]
+  healthCommitments              HealthCommitment[]
+  healthIdeaSnoozes              HealthIdeaSnooze[]
+  healthCommitmentReminder       HealthCommitmentReminder?
   healthWorkingOnCheers          HealthWorkingOnCheer[]
   healthActivities               HealthActivity[]
   healthPosts                    HealthPost[]
@@ -3555,6 +3558,56 @@ model HealthYouCache {
 }
 
 /// A null due time retires the member's one-time age notice.
+/// A weekly goal the member started from a Health page idea. The idea, goal and
+/// priced weeks are sealed; the idea's keyed lookup holds one active row per idea.
+model HealthCommitment {
+  id            String       @id @default(cuid())
+  memberId      String       @map("member_id")
+  ideaKey       String       @map("idea_key")
+  specEncrypted String       @map("spec_encrypted")
+  startedOn     DateTime     @map("started_on") @db.Date
+  pausedUntil   DateTime?    @map("paused_until") @db.Date
+  stoppedAt     DateTime?    @map("stopped_at") @db.Timestamptz(3)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  member        HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  days          HealthCommitmentDay[]
+
+  @@index([memberId, stoppedAt])
+  @@map("health_commitment")
+}
+
+/// A day the member marked a tap-counted commitment done.
+model HealthCommitmentDay {
+  commitmentId String           @map("commitment_id")
+  date         DateTime         @db.Date
+  commitment   HealthCommitment @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+
+  @@id([commitmentId, date])
+  @@map("health_commitment_day")
+}
+
+/// Not now on an idea: hidden until the date.
+model HealthIdeaSnooze {
+  memberId String       @map("member_id")
+  ideaKey  String       @map("idea_key")
+  until    DateTime     @db.Date
+  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, ideaKey])
+  @@map("health_idea_snooze")
+}
+
+/// The member's answer to Murph's reminder texts. A next_at means on.
+model HealthCommitmentReminder {
+  memberId String       @id @map("member_id")
+  nextAt   DateTime?    @map("next_at") @db.Timestamptz(3)
+  askedAt  DateTime     @default(now()) @map("asked_at") @db.Timestamptz(3)
+  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@index([nextAt, memberId])
+  @@map("health_commitment_reminder")
+}
+
 model HealthAgeNotice {
   memberId    String       @id @map("member_id")
   nextCheckAt DateTime?    @map("next_check_at") @db.Timestamptz(3)

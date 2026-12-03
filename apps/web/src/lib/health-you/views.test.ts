@@ -1,10 +1,9 @@
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
-import type { YouInputs } from "./evidence";
 import { score } from "./engine";
 import { adapt } from "./engine/feeds";
 import type { Observation } from "./engine/model";
-import { buildCurrentViews, buildViews, factorChange, featureFactors, ownTargets } from "./views";
+import { buildCurrentViews, buildViews, factorChange, featureFactors } from "./views";
 import type { Contribution } from "./engine/model";
 
 function featured(years: number[], inTarget: number[] = [], lifestyle: number[] = []) {
@@ -50,20 +49,6 @@ it("counts the similar-people comparison in the age but never lists it as aging 
   expect(keys).not.toContain("panel_reference");
   expect(views.you.factors.map((f) => f.label)).not.toContain("Comparison with similar people");
   for (const r of [...(views.week?.helped ?? []), ...(views.week?.cost ?? [])]) expect(r.key).not.toBe("panel_reference");
-});
-
-it("titles the bedtime row in two words so it fits one line", () => {
-  // 2033-06-16 is a Thursday: Monday the 13th through today count.
-  const asOf = "2033-06-16";
-  const input: YouInputs = {
-    asOf, historyFrom: asOf, timeZone: "UTC", sourceRevision: "fixture", markers: [], availability: {},
-    hasRecentLabReport: false, hasWearableData: false, evidence: { profile: { sex: "female" } },
-    bedtime: [
-      { date: "2033-06-12", inTarget: true }, { date: "2033-06-13", inTarget: true },
-      { date: "2033-06-14", inTarget: false }, { date: "2033-06-16", inTarget: true },
-    ],
-  };
-  expect(ownTargets(input)).toEqual([expect.objectContaining({ factor: "bedtime", title: "Usual bedtime", value: 2, goal: 7 })]);
 });
 
 function reading(value: Contribution["value"], years: number, unit = "mg/dL") {

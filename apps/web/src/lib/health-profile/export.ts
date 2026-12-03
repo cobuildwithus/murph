@@ -1,5 +1,6 @@
 import "server-only";
 import { getPrisma } from "../prisma";
+import { exportCommitments } from "../health-you/commitments/store";
 import { openPinRows, readPinRows, readWorkingSelections, workingFactor } from "./storage";
 
 /** Settings approval covers the owner's retained choices and outgoing cheers after withdrawal. */
@@ -14,7 +15,8 @@ export async function prepareHealthProfileExport(memberId: string, assertCurrent
     orderBy: [{ ownerId: "asc" }, { factor: "asc" }], take: 64, select: { ownerId: true, factor: true, createdAt: true },
   });
   const first = await readCheers();
-  if (!readMark && !pinRows.length && !working.length && !first.length && (!cover || cover.coverKind === "none")) return null;
+  const goals = await exportCommitments(memberId);
+  if (!readMark && !pinRows.length && !working.length && !first.length && (!cover || cover.coverKind === "none") && !goals) return null;
   return async function* records() {
     await assertCurrent();
     const pins = await openPinRows(memberId, pinRows);
@@ -25,6 +27,10 @@ export async function prepareHealthProfileExport(memberId: string, assertCurrent
       pins: pins.map(({ row, stored }) => ({ key: row.sourceKey, ...stored })),
       workingOn: working.map(({ factor, since }) => ({ factor, since })),
     } }) + "\n";
+    if (goals) {
+      await assertCurrent();
+      yield JSON.stringify({ healthWeeklyGoals: await goals() }) + "\n";
+    }
     let page = first;
     while (page.length) {
       await assertCurrent();

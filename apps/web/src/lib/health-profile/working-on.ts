@@ -1,6 +1,5 @@
 import "server-only";
 import type { BrowserVaultCoreCapableQueryClient } from "@murphai/query/browser-replica-client";
-import type { WorkingOnSnapshot } from "../health-you/contract";
 import { toLocalDayKey } from "@murphai/contracts";
 import { resolveMetricDefinition } from "@murphai/health-metrics";
 import * as z from "@murphai/contracts/zod-runtime";
@@ -19,7 +18,7 @@ import { getPrisma } from "../prisma";
 import { lastSettledStepDay } from "../settled-step-day";
 import { addDays } from "../game/time";
 import { assertProfileAccess, withProfileWrite, type ProfileAuth } from "./access";
-import { bedtimePoint, dailyReading, formatReading, factorInfo, factors, strengthReading, workingRow, type Factor, type Reading } from "./factors";
+import { bedtimePoint, dailyReading, factorInfo, factors, strengthReading, workingRow, type Factor, type Reading } from "./factors";
 
 const sleepTiming = z.array(z.object({ date: z.iso.date(), startAt: z.iso.datetime({ offset: true }), timeZone: z.string() })).max(366);
 
@@ -132,37 +131,3 @@ export async function setWorkingCheer(auth: ProfileAuth, ownerId: string, factor
   return { cheered: enabled };
 }
 
-/** The sealed preview holds only displayed rows. Selection order, start dates and step settlement can change independently. */
-export async function workingOnSnapshot(
-  memberId: string,
-  clock: Date,
-  source: { client: BrowserVaultCoreCapableQueryClient } | { cached?: WorkingOnSnapshot },
-): Promise<WorkingOnSnapshot> {
-  const db = getPrisma();
-  const check = () => assertBrowserVaultMemberAuthority({ memberId, prisma: db });
-  await check();
-  const items = await readWorkingSelections(memberId);
-  if (!items.length) return { selection: "", rows: [] };
-  const { timeZone } = await db.gameProfile.findUniqueOrThrow({ where: { memberId }, select: { timeZone: true } });
-  const today = toLocalDayKey(clock, timeZone);
-  const stepsThrough = lastSettledStepDay(clock, timeZone);
-  const selected = items.map(i => i.factor);
-  const selection = JSON.stringify([today, selected.includes("steps") ? stepsThrough : null, items.map(i => [i.factor, i.since])]);
-  if ("cached" in source && source.cached?.selection === selection) return source.cached;
-
-  const readings = "client" in source
-    ? projectWorkingReadings(source.client, selected, today, stepsThrough)
-    : await ownReadings(memberId, timeZone, selected, AbortSignal.timeout(6000), check, clock);
-  const rows = items.flatMap(({ factor, since }) => {
-    const row = workingRow(factor, since, today, readings.get(factor) ?? { state: "pending" }, false);
-    const latest = row.series?.at(-1);
-    return latest ? [{ kind: "workingOn" as const, factor, title: row.title, icon: factorInfo[factor].icon,
-      text: formatReading(factor, latest.value), change: row.change || null }] : [];
-  });
-  return { selection, rows };
-}
-
-/** Private S1 this-week rows. The caller owns native session admission. */
-export async function listWorkingOn(memberId: string, cached?: WorkingOnSnapshot) {
-  return (await workingOnSnapshot(memberId, new Date(), { cached })).rows;
-}
