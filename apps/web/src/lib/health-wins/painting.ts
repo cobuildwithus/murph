@@ -123,3 +123,21 @@ export async function paintRunPost(memberId: string, postId: string, route: Rout
     if (stored.count) return;
   }
 }
+
+/**
+ * A member's newest live recorded posts that still carry their map and have
+ * no painting, at most `limit`: posts made before paintings were per post,
+ * or whose painting failed. Each paints exactly as a new post would.
+ */
+export async function unpaintedRunPosts(memberId: string, limit = DAILY_POSTS) {
+  const posts = await getPrisma().healthPost.findMany({
+    where: { authorMemberId: memberId, deletedAt: null, paintingEncrypted: null, activity: { isNot: null } },
+    select: { id: true, cardsEncrypted: true }, orderBy: { createdAt: "desc" }, take: limit,
+  });
+  const runs: Array<{ postId: string; route: RoutePainting }> = [];
+  for (const post of posts) {
+    const map = postedRouteMap(await openHealthPostCards(memberId, post.id, post.cardsEncrypted));
+    if (map) runs.push({ postId: post.id, route: { paths: map.paths, frame: map.frame } });
+  }
+  return runs;
+}

@@ -37,6 +37,7 @@ import * as board from "../src/lib/game/board";
 import * as gameCrypto from "../src/lib/game/crypto";
 import * as moderation from "../src/lib/game/moderation";
 import { GET as readPainting } from "../app/api/game/v1/health/posts/[id]/painting/route";
+import { POST as repaintRuns } from "../app/api/ops/run-paintings/route";
 import { encodePolyline } from "../src/lib/game/progress/route-geometry";
 import * as audience from "../src/lib/health-wins/audience";
 import * as crypto from "../src/lib/health-wins/crypto";
@@ -48,6 +49,7 @@ import { experimentReplica } from "./support/health-win-experiment-replica";
 const deferred = vi.hoisted(() => [] as Array<() => Promise<void>>);
 const readPhotoObject = vi.hoisted(() => vi.fn());
 vi.mock("next/server", async original => ({ ...await original<object>(), after: (task: () => Promise<void>) => deferred.push(task) }));
+vi.mock("../src/lib/hosted-ops/access", () => ({ requireHostedOpsRequestAccess: vi.fn() }));
 vi.mock("../src/lib/game/progress/media-store", async original => ({
   ...await original<object>(), progressMediaStore: () => ({ readProgressPic: readPhotoObject }),
 }));
@@ -908,6 +910,37 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await stored(left.id)).not.toBeNull();
     expect((await paintingOf(partner, left.id)).status).toBe(404);
     expect((await paintingOf(author, left.id)).status).toBe(404);
+  });
+
+  it("paints a member's unpainted run posts from Ops, as each would have been when posted", async () => {
+    const author = await person(), other = await person();
+    enablePainting(author);
+    const providers = stubPainters();
+    const posted = async () => { const run = await postRun(author); deferred.length = 0; return run; };
+    // Posted before paintings were per post: none was made.
+    const older = await posted(), newer = await posted(), unmapped = await posted(), painted = await posted();
+    expect((await editPost(author.request(`posts/${unmapped.id}`, "PATCH", { expectedVersion: 1, removeCardIds: [unmapped.mapId] }),
+      context(unmapped.id))).status).toBe(200);
+    const kept = await fakeSeal({ memberId: author.id, postId: painted.id, value: new Uint8Array([7]) });
+    await db.healthPost.update({ where: { id: painted.id }, data: { paintingEncrypted: kept } });
+    const ops = (body: object) => repaintRuns(new Request("https://www.withmurph.ai/api/ops/run-paintings", {
+      method: "POST", headers: { origin: "https://www.withmurph.ai", "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+
+    const response = await ops({ memberId: author.id });
+    expect(await response.json()).toEqual({ posts: 2 });
+    for (const task of deferred.splice(0)) await task();
+    expect(providers.filter(host => host === "api.openai.com")).toHaveLength(2);
+    expect(await stored(older.id)).not.toBeNull();
+    expect(await stored(newer.id)).not.toBeNull();
+    expect(await stored(unmapped.id)).toBeNull();
+    expect(await stored(painted.id)).toBe(kept);
+    // Nothing left to paint, nobody else's posts, and nothing but a member id.
+    expect(await (await ops({ memberId: author.id })).json()).toEqual({ posts: 0 });
+    expect(await (await ops({ memberId: other.id })).json()).toEqual({ posts: 0 });
+    expect((await ops({ memberId: author.id, postId: older.id })).status).toBe(400);
+    expect((await ops({ memberId: "../x" })).status).toBe(400);
+    expect(deferred).toHaveLength(0);
   });
 
   it("paints the first five recorded posts of a UTC day, retries once, and never retries a refusal", async () => {

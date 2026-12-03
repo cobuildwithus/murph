@@ -6977,7 +6977,9 @@ and the JPEG is sealed under the author's key into the post's
 `painting_encrypted`. Member identity, post ID and activity time stay out of
 provider requests; the frame and the drawn paths are what the card already
 shares. Removing the route card or deleting the post clears the painting in the
-same update, and it is served only to viewers who can see the post.
+same update, and it is served only to viewers who can see the post. An operator
+can repaint a member's unpainted run posts through `POST /api/ops/run-paintings`,
+which runs the same job.
 Raw heart-rate samples (1 Hz) and GPS fixes stay on the phone. Save-without-posting
 accepts summary fields only. Settings export includes saved summaries under the
 member's account export authority, even after health consent withdrawal. Account
