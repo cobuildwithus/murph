@@ -1176,8 +1176,18 @@ Hosted managed crypto:
 - `HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME`
 - `HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION`
 - `HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM`
-- `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON` for additional `verify_only` or
-  `disabled` authority public keys
+- `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON` and optional
+  `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2` for additional `verify_only` or
+  `disabled` authority public keys. Split standby keys across these variables to
+  fit the Worker’s per-variable limit. Each key version belongs in one ring.
+  Deploy dual verification and the database constraint before activating an
+  ML-DSA-65 signer. Retain the previous P-256 key for verification while
+  `resignHostedDomainRootEnvelopesBatch` advances by ID. Start another sweep
+  after reaching the end to pick up concurrent writes. Once any domain-root
+  envelope has an ML-DSA-65 signature, both Web and Cloudflare readers must
+  continue accepting P-256 and ML-DSA-65. Before rolling either reader back
+  to P-256-only verification, re-sign every ML-DSA-65 envelope with P-256 and
+  verify that all stored envelopes have valid P-256 signatures.
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK`
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID`
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_KEYRING_JSON` for additional

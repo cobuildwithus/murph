@@ -151,7 +151,7 @@ export interface HostedDomainRootKeyEnvelopeBodyV1 {
 }
 
 export interface HostedDomainRootKeyAuthoritySignatureV1 {
-  alg: "GCP-KMS-EC-P256-SHA256";
+  alg: "GCP-KMS-EC-P256-SHA256" | "GCP-KMS-ML-DSA-65";
   keyVersionName: string;
   signedAt: string;
   signature: string;
@@ -264,6 +264,7 @@ export function buildHostedDomainRootEnvelopeSigningPayload(
 }
 
 export function attachHostedDomainRootEnvelopeSignature(input: {
+  alg: HostedDomainRootKeyAuthoritySignatureV1["alg"];
   body: HostedDomainRootKeyEnvelopeBodyV1;
   keyVersionName: string;
   signature: string;
@@ -272,7 +273,7 @@ export function attachHostedDomainRootEnvelopeSignature(input: {
   return {
     ...input.body,
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: input.alg,
       keyVersionName: requireNonEmptyString(
         input.keyVersionName,
         "Hosted domain root authority signature keyVersionName",
@@ -313,15 +314,15 @@ export function parseHostedDomainRootKeyEnvelope(
     signatureRecord.alg,
     `${label}.authoritySignature.alg`,
   );
-  if (alg !== "GCP-KMS-EC-P256-SHA256") {
+  if (alg !== "GCP-KMS-EC-P256-SHA256" && alg !== "GCP-KMS-ML-DSA-65") {
     throw new ContractValidationError(
-      `${label}.authoritySignature.alg must be GCP-KMS-EC-P256-SHA256.`,
+      `${label}.authoritySignature.alg must be GCP-KMS-EC-P256-SHA256 or GCP-KMS-ML-DSA-65.`,
     );
   }
   return {
     ...body,
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg,
       keyVersionName: requireNonEmptyString(
         signatureRecord.keyVersionName,
         `${label}.authoritySignature.keyVersionName`,
@@ -659,15 +660,20 @@ export async function verifyHostedDomainRootEnvelopeSignatureWithPublicKey(input
   envelope: HostedDomainRootKeyEnvelopeV1;
   publicKeyPem: string;
 }): Promise<boolean> {
-  const publicKey = await importP256PublicKeyFromPem(input.publicKeyPem);
+  const publicKey = await importHostedAuthorityVerifyPublicKeyFromPem(input.publicKeyPem);
+  const mlDsa = publicKey.algorithm.name === "ML-DSA-65";
+  if (input.envelope.authoritySignature.alg !== (mlDsa ? "GCP-KMS-ML-DSA-65" : "GCP-KMS-EC-P256-SHA256")) {
+    return false;
+  }
   const signature = tryNormalizeHostedDomainRootEnvelopeAuthoritySignature(
     input.envelope.authoritySignature.signature,
+    mlDsa,
   );
   if (!signature) {
     return false;
   }
   return crypto.subtle.verify(
-    { hash: "SHA-256", name: "ECDSA" },
+    mlDsa ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
     publicKey,
     toArrayBuffer(signature),
     toArrayBuffer(
@@ -679,7 +685,7 @@ export async function verifyHostedDomainRootEnvelopeSignatureWithPublicKey(input
 export async function assertHostedAuthorityVerifyPublicKeyPem(
   publicKeyPem: string,
 ): Promise<void> {
-  await importP256PublicKeyFromPem(publicKeyPem);
+  await importHostedAuthorityVerifyPublicKeyFromPem(publicKeyPem);
 }
 
 async function deriveHostedSecureBoxKey(input: {
@@ -1100,15 +1106,43 @@ function normalizeHostedTeePolicyId(
   return null;
 }
 
-async function importP256PublicKeyFromPem(pem: string): Promise<CryptoKey> {
-  const base64 = pem
-    .replace(/-----BEGIN PUBLIC KEY-----/g, "")
-    .replace(/-----END PUBLIC KEY-----/g, "")
-    .replace(/\s+/g, "");
+function decodeAuthoritySpki(pem: string): Uint8Array {
+  const match = /^-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+?)\s+-----END PUBLIC KEY-----$/u.exec(pem.trim());
+  if (!match) throw new ContractValidationError("Hosted authority key must be a public SPKI PEM.");
+  return decodeBase64(match[1]!.replace(/\s+/gu, ""));
+}
+
+// DER AlgorithmIdentifiers including parameters: id-ecPublicKey + prime256v1,
+// or id-ml-dsa-65 (2.16.840.1.101.3.4.3.18) with absent parameters.
+const EC_P256_ALGORITHM_ID = [
+  0x30, 0x13,
+  0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+  0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+];
+const ML_DSA_65_ALGORITHM_ID = [
+  0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+];
+
+function authoritySpkiAlgorithm(spki: Uint8Array): "ES256" | "ML-DSA-65" {
+  const { length, nextOffset } = readDerLength(spki, 1);
+  if (spki[0] === 0x30 && nextOffset + length === spki.length) {
+    const matches = (id: number[]) => id.every((byte, i) => spki[nextOffset + i] === byte);
+    if (matches(ML_DSA_65_ALGORITHM_ID)) return "ML-DSA-65";
+    if (matches(EC_P256_ALGORITHM_ID)) return "ES256";
+  }
+  throw new ContractValidationError("Unsupported hosted authority SPKI algorithm.");
+}
+
+export function detectHostedAuthorityVerifyPublicKeyAlgorithm(publicKeyPem: string): "ES256" | "ML-DSA-65" {
+  return authoritySpkiAlgorithm(decodeAuthoritySpki(publicKeyPem));
+}
+
+export async function importHostedAuthorityVerifyPublicKeyFromPem(publicKeyPem: string): Promise<CryptoKey> {
+  const spki = decodeAuthoritySpki(publicKeyPem);
   return crypto.subtle.importKey(
     "spki",
-    toArrayBuffer(decodeBase64(base64)),
-    { name: "ECDSA", namedCurve: "P-256" },
+    toArrayBuffer(spki),
+    authoritySpkiAlgorithm(spki) === "ML-DSA-65" ? "ML-DSA-65" : { name: "ECDSA", namedCurve: "P-256" },
     false,
     ["verify"],
   );
@@ -1138,9 +1172,12 @@ function normalizeP256EcdsaSignature(signature: Uint8Array): Uint8Array {
 
 function tryNormalizeHostedDomainRootEnvelopeAuthoritySignature(
   signature: string,
+  mlDsa: boolean,
 ): Uint8Array | null {
   try {
-    return normalizeP256EcdsaSignature(decodeBase64(signature));
+    const bytes = decodeBase64(signature);
+    if (mlDsa) return bytes.length === 3309 ? bytes : null;
+    return normalizeP256EcdsaSignature(bytes);
   } catch {
     return null;
   }

@@ -82,6 +82,7 @@ test("hosted web dev uses the exact crypto state shared with the local Worker", 
   });
   const environment = createEnv({
     HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: "stale-value-with-whitespace\n",
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: "stale-pem",
   });
 
   try {
@@ -93,6 +94,7 @@ test("hosted web dev uses the exact crypto state shared with the local Worker", 
 
     loadHostedWebDevCryptoState(tempDir, environment, statePath);
 
+    assert.equal(environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM, "");
     assert.equal(
       environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK,
       exactSharedValue,
@@ -101,6 +103,10 @@ test("hosted web dev uses the exact crypto state shared with the local Worker", 
       JSON.parse(environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK ?? ""),
       JSON.parse(exactSharedValue),
     );
+    await writeFile(statePath, 'HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM="persisted-pem"\n');
+    loadHostedWebDevCryptoState(tempDir, environment, statePath);
+    assert.equal(environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM, "persisted-pem");
+    assert.equal(environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK, "");
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }

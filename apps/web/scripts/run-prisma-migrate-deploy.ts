@@ -107,6 +107,11 @@ const hostedWebPrismaPredeployHistoricalMigrationIds = new Set([
 
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
+    "20261203220000_hosted_domain_root_authority_ml_dsa_65",
+    // The replacement accepts every existing P-256 envelope and adds ML-DSA-65.
+    new Set(["ADD CONSTRAINT CHECK", "DROP CONSTRAINT"]),
+  ],
+  [
     "20261130040000_game_everyone_photo_hidden",
     // Earlier writers omit the flag, so every profile keeps its photo on Everyone.
     new Set(["ADD COLUMN NOT NULL"]),

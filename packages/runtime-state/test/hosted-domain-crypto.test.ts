@@ -2,9 +2,11 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import {
+  assertHostedAuthorityVerifyPublicKeyPem,
+  detectHostedAuthorityVerifyPublicKeyAlgorithm,
   attachHostedDomainRootEnvelopeSignature,
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
@@ -34,9 +36,11 @@ test("secure-box parsing owns IV length for both caller and stored envelopes", a
     .rejects.toThrow(ContractValidationError);
 });
 
-test("hosted domain roots sign, verify, wrap, and unwrap by Cloudflare recipient", async () => {
+test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify with %s", async (algorithm) => {
   const recipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const signer = await generateSigningKeyPair(algorithm);
+  expect(detectHostedAuthorityVerifyPublicKeyAlgorithm(signer.publicKeyPem)).toBe(algorithm);
+  await assertHostedAuthorityVerifyPublicKeyPem(signer.publicKeyPem);
   const rootKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
   const rootKeyId = "udrk:ingress:test-root";
   const encryptionContext = buildHostedDomainRootWrapContext({
@@ -67,6 +71,7 @@ test("hosted domain roots sign, verify, wrap, and unwrap by Cloudflare recipient
   };
   const signature = await signHostedDomainRootBody(signer.privateKey, body);
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: algorithm === "ES256" ? "GCP-KMS-EC-P256-SHA256" : "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
     signature,
@@ -74,6 +79,28 @@ test("hosted domain roots sign, verify, wrap, and unwrap by Cloudflare recipient
   });
 
   const parsed = parseHostedDomainRootKeyEnvelope(envelope);
+  const verifySignature = (authoritySignature: typeof parsed.authoritySignature) =>
+    verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
+      envelope: { ...parsed, authoritySignature }, publicKeyPem: signer.publicKeyPem,
+    });
+  await expect(verifySignature({
+    ...parsed.authoritySignature,
+    alg: algorithm === "ES256" ? "GCP-KMS-ML-DSA-65" : "GCP-KMS-EC-P256-SHA256",
+  })).resolves.toBe(false);
+  if (algorithm === "ML-DSA-65") {
+    const bytes = Buffer.from(signature, "base64");
+    expect(bytes.length).toBe(3309);
+    const verify = vi.spyOn(crypto.subtle, "verify");
+    try {
+      for (const wrongLength of [bytes.subarray(1), Buffer.concat([bytes, Buffer.alloc(1)])]) {
+        const invalid = { ...parsed.authoritySignature, signature: wrongLength.toString("base64") };
+        await expect(verifySignature(invalid)).resolves.toBe(false);
+      }
+      expect(verify).not.toHaveBeenCalled();
+    } finally {
+      verify.mockRestore();
+    }
+  }
   assert.equal(parsed.wraps[0]?.recipient, "cloudflare-automation-secret");
   assert.equal(
     serializeAdditionalAuthenticatedData(encryptionContext),
@@ -260,15 +287,17 @@ async function generateP256EcdhKeyPair(): Promise<{
   };
 }
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateSigningKeyPair(algorithm: "ES256" | "ML-DSA-65"): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
+  const ec = { name: "ECDSA", namedCurve: "P-256" };
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    algorithm === "ES256" ? ec : algorithm,
     true,
     ["sign", "verify"],
   );
+  assert.ok("privateKey" in keyPair);
   return {
     privateKey: keyPair.privateKey,
     publicKeyPem: toSpkiPem(await crypto.subtle.exportKey("spki", keyPair.publicKey)),
@@ -280,7 +309,7 @@ async function signHostedDomainRootBody(
   body: HostedDomainRootKeyEnvelopeBodyV1,
 ): Promise<string> {
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    privateKey.algorithm.name === "ML-DSA-65" ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
     privateKey,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );

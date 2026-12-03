@@ -29,6 +29,8 @@ export async function listHostedCryptoStandbyEnvErrors(
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
       authorityVerifyKeyringJson:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+      authorityVerifyKeyringJson2:
+        source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
       cloudflarePublicKeyringJson:

@@ -415,6 +415,7 @@ async function createSignedControlRoot(input: {
   );
   signingPayload.fill(0);
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

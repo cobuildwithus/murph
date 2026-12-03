@@ -1,5 +1,6 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createPrivateKey } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import type {
@@ -147,6 +148,7 @@ export interface GcpKmsDecryptInput {
 export interface GcpKmsAsymmetricSignInput {
   keyVersionName: string;
   message: Uint8Array;
+  mode?: "digest-sha256" | "raw-data";
   signal?: AbortSignal;
 }
 
@@ -192,18 +194,19 @@ export interface HostedGcpKmsDecryptResponse {
   usedPrimary: boolean | null;
 }
 
-export interface HostedGcpKmsAsymmetricSignRequest {
-  digest: Uint8Array;
-  digestCrc32c: number;
-  name: string;
-}
+export type HostedGcpKmsAsymmetricSignRequest = { name: string } & (
+  | { digest: Uint8Array; digestCrc32c: number }
+  | { data: Uint8Array; dataCrc32c: number }
+);
 
-export interface HostedGcpKmsAsymmetricSignResponse {
+export type HostedGcpKmsAsymmetricSignResponse = {
   name: string | null;
   signature: Uint8Array | null;
   signatureCrc32c: number | null;
-  verifiedDigestCrc32c: boolean | null;
-}
+} & (
+  | { verifiedDigestCrc32c: boolean | null; verifiedDataCrc32c?: never }
+  | { verifiedDataCrc32c: boolean | null; verifiedDigestCrc32c?: never }
+);
 
 export interface HostedGcpKmsMacSignRequest {
   data: Uint8Array;
@@ -404,10 +407,8 @@ export function createHostedGcpKmsClientFromEnv(
     }
 
     return new HostedLocalGcpKmsClient({
-      authoritySignPrivateJwk: parseLocalP256PrivateJwk(
-        readRequiredExactEnv(source, "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK"),
-        "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
-      ),
+      authorityKeyVersionName: readOptionalExactEnv(source, "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION"),
+      authoritySignKey: importLocalAuthoritySigningKey(source),
       wrapKey: decodeFixedBase64Key(
         readRequiredExactEnv(source, "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY"),
         "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
@@ -589,17 +590,16 @@ class ManagedHostedGcpKmsClient implements HostedGcpKmsClient {
     let responseSignature: OwnedBytes | null = null;
 
     try {
-      digest = new Uint8Array(await crypto.subtle.digest("SHA-256", message));
-      const request: HostedGcpKmsAsymmetricSignRequest = {
-        digest,
-        digestCrc32c: crc32c(digest),
-        name: keyVersionName,
-      };
+      const raw = input.mode === "raw-data";
+      digest = raw ? null : new Uint8Array(await crypto.subtle.digest("SHA-256", message));
+      const request: HostedGcpKmsAsymmetricSignRequest = digest
+        ? { digest, digestCrc32c: crc32c(digest), name: keyVersionName }
+        : { data: message, dataCrc32c: crc32c(message), name: keyVersionName };
       const response = await this.callProvider(
         "asymmetricSign",
         input.signal,
         (options) => this.transport.asymmetricSign(request, options),
-        { providerPayloadBytes: digest.byteLength },
+        { providerPayloadBytes: (digest ?? message).byteLength },
       );
       responseSignature = claimResponseBytes(
         response.signature,
@@ -610,9 +610,9 @@ class ManagedHostedGcpKmsClient implements HostedGcpKmsClient {
       );
 
       requireVerifiedFlag(
-        response.verifiedDigestCrc32c,
+        (raw ? response.verifiedDataCrc32c : response.verifiedDigestCrc32c) ?? null,
         "asymmetricSign",
-        "verified_digest_crc32c",
+        raw ? "verified_data_crc32c" : "verified_digest_crc32c",
       );
       const responseKeyVersionName = requireResponseKmsCryptoKeyVersionName(
         response.name,
@@ -866,23 +866,38 @@ class ManagedHostedGcpKmsClient implements HostedGcpKmsClient {
   }
 }
 
+function importLocalAuthoritySigningKey(source: NodeJS.ProcessEnv): Promise<CryptoKey> {
+  const pem = readOptionalEnv(source, "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM");
+  const ec = { name: "ECDSA", namedCurve: "P-256" };
+  if (pem) {
+    if (source.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK) {
+      throw new TypeError("Configure exactly one local authority signing key.");
+    }
+    const privateKey = createPrivateKey(pem.replaceAll("\\n", "\n"));
+    if (privateKey.asymmetricKeyType !== "ml-dsa-65" && privateKey.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
+      throw new TypeError("Local authority signing key must be ML-DSA-65 or EC P-256.");
+    }
+    const der = privateKey.export({ format: "der", type: "pkcs8" });
+    const algorithm = privateKey.asymmetricKeyType === "ml-dsa-65" ? "ML-DSA-65" : ec;
+    return crypto.subtle.importKey("pkcs8", der, algorithm, false, ["sign"]).finally(() => der.fill(0));
+  }
+  const name = "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK";
+  const jwk = parseLocalP256PrivateJwk(readRequiredExactEnv(source, name), name);
+  return crypto.subtle.importKey("jwk", jwk, ec, false, ["sign"]).finally(() => {
+    delete jwk.d;
+    delete jwk.x;
+    delete jwk.y;
+  });
+}
+
 class HostedLocalGcpKmsClient implements HostedGcpKmsClient {
+  private readonly authorityKeyVersionName: string | null;
   private readonly authoritySignKey: Promise<CryptoKey>;
   private readonly localKeys: Promise<{ mac: CryptoKey; wrap: CryptoKey }>;
 
-  constructor(config: { authoritySignPrivateJwk: JsonWebKey; wrapKey: OwnedBytes }) {
-    const authoritySignPrivateJwk = config.authoritySignPrivateJwk;
-    this.authoritySignKey = crypto.subtle.importKey(
-      "jwk",
-      authoritySignPrivateJwk,
-      { name: "ECDSA", namedCurve: "P-256" },
-      false,
-      ["sign"],
-    ).finally(() => {
-      delete authoritySignPrivateJwk.d;
-      delete authoritySignPrivateJwk.x;
-      delete authoritySignPrivateJwk.y;
-    });
+  constructor(config: { authorityKeyVersionName: string | null; authoritySignKey: Promise<CryptoKey>; wrapKey: OwnedBytes }) {
+    this.authorityKeyVersionName = config.authorityKeyVersionName;
+    this.authoritySignKey = config.authoritySignKey;
 
     const wrapMaterial = new Uint8Array(config.wrapKey);
     const macMaterial = new Uint8Array(config.wrapKey);
@@ -1013,6 +1028,9 @@ class HostedLocalGcpKmsClient implements HostedGcpKmsClient {
       input.keyVersionName,
       "Local KMS Sign keyVersionName",
     );
+    if (this.authorityKeyVersionName !== null && keyVersionName !== this.authorityKeyVersionName) {
+      throw new TypeError("Local KMS signing key version does not match the configured authority.");
+    }
     const message = copyBoundedBytes(
       input.message,
       GCP_KMS_MAX_MESSAGE_BYTES,
@@ -1023,8 +1041,12 @@ class HostedLocalGcpKmsClient implements HostedGcpKmsClient {
     try {
       const key = await this.authoritySignKey;
       throwIfCallerAborted(input.signal);
+      const raw = input.mode === "raw-data";
+      if (key.algorithm.name !== (raw ? "ML-DSA-65" : "ECDSA")) {
+        throw new TypeError("Local KMS signing mode does not match the authority key.");
+      }
       signature = new Uint8Array(await crypto.subtle.sign(
-        { hash: "SHA-256", name: "ECDSA" },
+        raw ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
         key,
         message,
       ));
@@ -1141,7 +1163,11 @@ class HostedGcpKmsRestTransport implements HostedGcpKmsTransport {
     request: HostedGcpKmsAsymmetricSignRequest,
     options: HostedGcpKmsCallOptions,
   ): Promise<HostedGcpKmsAsymmetricSignResponse> {
-    const restRequest = {
+    const restRequest = "data" in request ? {
+      data: encodeBase64(request.data),
+      dataCrc32c: String(request.dataCrc32c),
+      name: request.name,
+    } : {
       digest: { sha256: encodeBase64(request.digest) },
       digestCrc32c: String(request.digestCrc32c),
       name: request.name,
@@ -1155,7 +1181,9 @@ class HostedGcpKmsRestTransport implements HostedGcpKmsTransport {
       name: normalizeRestString(response.name),
       signature: normalizeRestBytes(response.signature),
       signatureCrc32c: normalizeRestCrc32c(response.signatureCrc32c),
-      verifiedDigestCrc32c: normalizeRestBoolean(response.verifiedDigestCrc32c),
+      ...("data" in request
+        ? { verifiedDataCrc32c: normalizeRestBoolean(response.verifiedDataCrc32c) }
+        : { verifiedDigestCrc32c: normalizeRestBoolean(response.verifiedDigestCrc32c) }),
     };
   }
 

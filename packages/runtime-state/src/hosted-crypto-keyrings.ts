@@ -78,6 +78,7 @@ export function assertHostedCryptoStandbyKeyringJsons(input: {
   activeAuthorityKeyVersionName?: string | null;
   activeCloudflareRecipientKeyId?: string | null;
   authorityVerifyKeyringJson?: string | null;
+  authorityVerifyKeyringJson2?: string | null;
   cloudflarePrivateKeyringJson?: string | null;
   cloudflarePublicKeyringJson?: string | null;
   proposedAuthorityKeyVersionName?: string | null;
@@ -86,6 +87,7 @@ export function assertHostedCryptoStandbyKeyringJsons(input: {
 }): void {
   const authorityEntries = readHostedAuthorityStandbyEntries(
     input.authorityVerifyKeyringJson,
+    input.authorityVerifyKeyringJson2,
   );
   const publicEntries = readHostedCloudflarePublicStandbyEntries(
     input.cloudflarePublicKeyringJson,
@@ -198,6 +200,7 @@ export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: {
   activeAuthorityKeyVersionName?: string | null;
   activeCloudflareRecipientKeyId?: string | null;
   authorityVerifyKeyringJson?: string | null;
+  authorityVerifyKeyringJson2?: string | null;
   cloudflarePrivateKeyringJson?: string | null;
   cloudflarePublicKeyringJson?: string | null;
   proposedAuthorityKeyVersionName?: string | null;
@@ -219,6 +222,7 @@ export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: {
   }
   const authorityEntry = readHostedAuthorityStandbyEntries(
     input.authorityVerifyKeyringJson,
+    input.authorityVerifyKeyringJson2,
   ).find(
     (entry) => entry.keyVersionName === proposedAuthorityKeyVersionName,
   );
@@ -280,10 +284,11 @@ export function createHostedAuthorityVerifyKeyring(input: {
   activeKeyVersionName: string;
   activePublicKeyPem: string;
   keyringJson?: string | null;
+  keyringJson2?: string | null;
 }): HostedAuthorityVerifyKeyring {
   const keyring = new Map<string, HostedAuthorityVerifyKeyringEntry>();
 
-  for (const entry of parseHostedAuthorityVerifyKeyringJson(input.keyringJson)) {
+  for (const entry of mergedAuthorityVerifyEntries(input.keyringJson, input.keyringJson2)) {
     keyring.set(entry.keyVersionName, entry);
   }
 
@@ -291,12 +296,14 @@ export function createHostedAuthorityVerifyKeyring(input: {
     input.activeKeyVersionName,
     "Hosted authority active key version name",
   );
+  const publicKeyPem = normalizePem(input.activePublicKeyPem, "Hosted authority active public key PEM");
+  const existing = keyring.get(activeKeyVersionName);
+  if (existing && (existing.publicKeyPem !== publicKeyPem || existing.status !== "active")) {
+    throw new TypeError("Hosted authority verify keyring conflicts with the configured active key.");
+  }
   keyring.set(activeKeyVersionName, {
     keyVersionName: activeKeyVersionName,
-    publicKeyPem: normalizePem(
-      input.activePublicKeyPem,
-      "Hosted authority active public key PEM",
-    ),
+    publicKeyPem,
     status: "active",
   });
 
@@ -430,15 +437,25 @@ export function selectHostedRecipientPrivateKeyForDecrypt(input: {
   return entry;
 }
 
+function mergedAuthorityVerifyEntries(primary?: string | null, overflow?: string | null): HostedAuthorityVerifyKeyringEntry[] {
+  const standby = parseHostedAuthorityVerifyKeyringJson(overflow);
+  if (standby.some((entry) => entry.status === "active")) {
+    throw new TypeError("Hosted authority overflow keyring entries must be standby keys.");
+  }
+  const entries = [...parseHostedAuthorityVerifyKeyringJson(primary), ...standby];
+  if (hasDuplicateStrings(entries.map((entry) => entry.keyVersionName))) {
+    throw new TypeError("Duplicate hosted authority verify key version.");
+  }
+  return entries;
+}
+
 function readHostedAuthorityStandbyEntries(
-  value: string | null | undefined,
+  primary?: string | null,
+  overflow?: string | null,
 ): HostedAuthorityVerifyKeyringEntry[] {
   try {
-    const entries = parseHostedAuthorityVerifyKeyringJson(value);
-    if (
-      hasDuplicateStrings(entries.map((entry) => entry.keyVersionName))
-      || entries.some((entry) => entry.status === "active")
-    ) {
+    const entries = mergedAuthorityVerifyEntries(primary, overflow);
+    if (entries.some((entry) => entry.status === "active")) {
       throw new TypeError(HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR);
     }
     return entries;
@@ -560,11 +577,15 @@ function parseHostedAuthorityVerifyKeyringJson(
       rawEntry,
       `Hosted authority verify keyring ${keyVersionName}`,
     );
+    if (!hasOnlyKeys(record, ["keyVersionName", "publicKeyPem", "status"])) {
+      throw new TypeError("Hosted authority verify keyring entry contains an unexpected field.");
+    }
+    const version = requireNonEmptyString(keyVersionName, "Hosted authority verify keyring key version");
+    if (record.keyVersionName !== undefined && record.keyVersionName !== version) {
+      throw new TypeError("Hosted authority verify keyring entry does not match its key version.");
+    }
     return {
-      keyVersionName: requireNonEmptyString(
-        keyVersionName,
-        "Hosted authority verify keyring key version",
-      ),
+      keyVersionName: version,
       publicKeyPem: normalizePem(
         record.publicKeyPem,
         `Hosted authority verify keyring ${keyVersionName}.publicKeyPem`,
@@ -908,7 +929,7 @@ function requireHostedCryptoEcdhRecipientKind(
 }
 
 function normalizePem(value: unknown, label: string): string {
-  return requireNonEmptyString(value, label).replace(/\\n/g, "\n");
+  return requireNonEmptyString(typeof value === "string" ? value.replace(/\\n/g, "\n") : value, label);
 }
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {

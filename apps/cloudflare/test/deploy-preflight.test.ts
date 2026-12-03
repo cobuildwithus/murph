@@ -315,6 +315,18 @@ describe("deploy preflight helpers", () => {
     ]));
   });
 
+  it.each(["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"])(
+    "enforces the UTF-8 byte limit for %s", (name) => {
+      const ring = JSON.stringify({ ["é".repeat(100)]: { publicKeyPem: "standby", status: "verify_only" } });
+      const atLimit = ring + " ".repeat(5120 - Buffer.byteLength(ring, "utf8"));
+      const preflight = (value: string) => assertHostedDeployEnvironment(
+        createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
+      );
+      expect(() => preflight(atLimit)).not.toThrow();
+      expect(() => preflight(atLimit + " ")).toThrow(`${name} exceeds the 5120-byte Worker variable limit`);
+    },
+  );
+
   it("accepts non-active hosted crypto standby keyrings", () => {
     expect(() => assertHostedDeployEnvironment(
       createRequiredWorkerDeployEnv({

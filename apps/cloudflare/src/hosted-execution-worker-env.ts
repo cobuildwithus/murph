@@ -15,6 +15,7 @@ export interface HostedExecutionWorkerEnvironment {
   hostedCryptoAuthoritySignKeyVersion: string;
   hostedCryptoAuthoritySignPublicKeyPem: string;
   hostedCryptoAuthorityVerifyKeyringJson: string | null;
+  hostedCryptoAuthorityVerifyKeyringJson2: string | null;
   hostedCryptoCloudflareAutomationKeyId: string;
   hostedCryptoCloudflareAutomationPrivateJwk: string;
   hostedCryptoCloudflareAutomationPrivateKeyringJson: string | null;
@@ -109,6 +110,9 @@ export function readHostedExecutionWorkerEnvironment(
     ),
     hostedCryptoAuthorityVerifyKeyringJson: normalizeHostedExecutionString(
       source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+    ),
+    hostedCryptoAuthorityVerifyKeyringJson2: normalizeHostedExecutionString(
+      source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
     ),
     hostedCryptoCloudflareAutomationKeyId: requireHostedExecutionString(
       source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,

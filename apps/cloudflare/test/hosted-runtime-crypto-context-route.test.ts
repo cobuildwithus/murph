@@ -208,6 +208,7 @@ async function createSignedWorkerEnvelope(input: {
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: input.keyVersionName,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
