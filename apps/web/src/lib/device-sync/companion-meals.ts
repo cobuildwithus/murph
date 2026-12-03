@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { companionMealIdSchema, type CompanionMeal, type CompanionMealsProjection } from "@murphai/contracts";
 import { assessBrowserVaultReplicaFreshness, createHostedMediaReferenceId } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 import { assertHostedNativeMemberAuthCurrentTx } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "../browser-vault/loader";
@@ -56,7 +56,7 @@ async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
     if (!replicaRef) throw projectionUnavailable("replica_ref_missing");
     if ((replicaRef.generation ?? 0) < 17) throw projectionUnavailable("replica_legacy");
     if (!control) throw projectionUnavailable("control_unconfigured");
-    const keys = await generateHostedUserRecipientKeyPair();
+    const keys = await generateHostedUserRecipientMlKem768KeyPair();
     const session = parseBrowserVaultSessionResponse({
       ...await control.createBrowserVaultSession({
         browserPublicKeyJwk: keys.publicKeyJwk, replicaRef, requestedShards: ["core"], userId: memberId,

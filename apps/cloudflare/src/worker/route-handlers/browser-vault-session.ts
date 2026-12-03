@@ -4,7 +4,7 @@ import {
   emitHostedExecutionStructuredLog,
 } from "@murphai/hosted-execution";
 import {
-  parseHostedUserRecipientPublicKeyJwk,
+  parseHostedBrowserSessionPublicKeyJwk,
   wrapHostedBrowserSessionKey,
   type HostedCipherEnvelope,
 } from "@murphai/runtime-state";
@@ -279,7 +279,7 @@ export async function handleBrowserVaultSessionRoute(
 }
 
 export function parseBrowserVaultSessionRequest(value: unknown): {
-  browserPublicKeyJwk: ReturnType<typeof parseHostedUserRecipientPublicKeyJwk>;
+  browserPublicKeyJwk: ReturnType<typeof parseHostedBrowserSessionPublicKeyJwk>;
   replicaRef: HostedBrowserVaultReplicaRef;
   requestedMetricBuckets?: HostedBrowserVaultReplicaMetricBucketId[];
   requestedShards?: HostedBrowserVaultReplicaShardKind[];
@@ -315,7 +315,7 @@ export function parseBrowserVaultSessionRequest(value: unknown): {
   }
 
   return {
-    browserPublicKeyJwk: parseHostedUserRecipientPublicKeyJwk(
+    browserPublicKeyJwk: parseHostedBrowserSessionPublicKeyJwk(
       record.browserPublicKeyJwk,
       "Browser vault session request browserPublicKeyJwk",
     ),

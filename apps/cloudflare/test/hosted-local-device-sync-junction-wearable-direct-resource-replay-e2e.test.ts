@@ -25,7 +25,7 @@ import type {
 import {
   buildHostedStorageAad,
   decryptHostedStoragePayload,
-  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
   parseHostedBrowserSessionKeyEnvelope,
   parseHostedCipherEnvelope,
   unwrapHostedBrowserSessionKey,
@@ -1182,7 +1182,7 @@ async function readBrowserVaultReplica(input: {
   scenario: HostedLocalFullStackScenario;
   userId: string;
 }): Promise<unknown> {
-  const { privateKeyJwk, publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+  const { privateKeyJwk, publicKeyJwk } = await generateHostedUserRecipientMlKem768KeyPair();
   const session = await input.scenario.harness.requestJson<{
     encryptedReplica: unknown;
     replicaKeyEnvelope: unknown;

@@ -1,6 +1,14 @@
 # Security
 
-Last verified: 2026-11-25
+Last verified: 2026-12-03
+
+## Browser vault session key transport
+
+Server readers generate ephemeral native ML-KEM-768 recipients. The Worker binds the v2 wrapped replica key to the member, replica key ID, session creation time, purpose and KEM ciphertext using HKDF-SHA256 and AES-256-GCM.
+
+Deploy the Worker first. It accepts both P-256 (v1) and ML-KEM-768 (v2) on the existing session route, including unmarked P-256 reads from older Web servers. Then deploy Web. Every updated server reader sends ML-KEM-768 immediately, so keep the dual-accept Worker in place while those readers are live. PR 9 retires non-export P-256 acceptance after the old Web servers drain.
+
+Settings export prefers ML-KEM-768 and falls back to an ephemeral P-256 recipient when the browser lacks native support. Review this export exception by 2027-03-03. Remove v1 export negotiation and Worker acceptance once the minimum supported Chrome, Edge, Firefox and Safari releases can generate an AKP key pair, export its public JWK and decapsulate a Worker-produced session in the export interoperability test. Continued use beyond the review date requires a renewed security review.
 
 ## Private You reads
 

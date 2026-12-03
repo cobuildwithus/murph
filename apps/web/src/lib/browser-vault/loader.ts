@@ -7,7 +7,7 @@ import {
   unwrapHostedBrowserSessionKey,
   type HostedBrowserSessionKeyEnvelope,
   type HostedCipherEnvelope,
-  type HostedUserRecipientPrivateKeyJwk,
+  type HostedBrowserSessionPrivateKeyJwk,
 } from "@murphai/runtime-state";
 import {
   BROWSER_VAULT_CORE_SHARD_SCHEMA,
@@ -77,7 +77,7 @@ export async function decodeReadyBrowserVaultSession({
   signal,
 }: {
   session: Extract<BrowserVaultSessionResponse, { state: "ready" }>;
-  privateKeyJwk: HostedUserRecipientPrivateKeyJwk;
+  privateKeyJwk: HostedBrowserSessionPrivateKeyJwk;
   expectedMemberId: string;
   knownReplicaRef?: HostedBrowserVaultReplicaRef | null;
   knownReplicaShards?: BrowserVaultReplicaShardSelection | null;

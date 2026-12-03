@@ -12,7 +12,7 @@ import { createBrowserVaultQueryClient, parseBrowserVaultReplica } from "@murpha
 import {
   buildHostedStorageAad,
   decryptHostedStoragePayload,
-  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
   parseHostedBrowserSessionKeyEnvelope,
   parseHostedCipherEnvelope,
   unwrapHostedBrowserSessionKey,
@@ -183,7 +183,7 @@ export async function readCanaryBrowserVaultReplica(input: {
   scenario: GarminCanaryScenario;
   signal: AbortSignal;
 }): Promise<unknown> {
-  const { privateKeyJwk, publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+  const { privateKeyJwk, publicKeyJwk } = await generateHostedUserRecipientMlKem768KeyPair();
   const session = await input.scenario.harness.requestJson<{
     encryptedReplica: unknown;
     replicaKeyEnvelope: unknown;

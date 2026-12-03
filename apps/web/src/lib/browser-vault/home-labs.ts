@@ -2,7 +2,7 @@ import "server-only";
 
 import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
@@ -49,7 +49,7 @@ async function loadHomeLabBiomarkers(memberId: string, signal: AbortSignal) {
   if (!replicaRef) return false;
   const control = readHostedExecutionControlClientIfConfigured(HOME_LABS_TIMEOUT_MS);
   if (!control) return null;
-  const keys = await generateHostedUserRecipientKeyPair();
+  const keys = await generateHostedUserRecipientMlKem768KeyPair();
   signal.throwIfAborted();
   const response = await control.createBrowserVaultSession({
     browserPublicKeyJwk: keys.publicKeyJwk,

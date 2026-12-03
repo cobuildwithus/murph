@@ -14,7 +14,7 @@ import {
   buildHostedStorageAad,
   encryptHostedStoragePayload,
   wrapHostedBrowserSessionKey,
-  type HostedUserRecipientPublicKeyJwk,
+  type HostedBrowserSessionPublicKeyJwk,
 } from "@murphai/runtime-state";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -63,7 +63,7 @@ describe("production canary canonical outcome observer", () => {
     vi.clearAllMocks();
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    vi.spyOn(runtimeState, "generateHostedUserRecipientKeyPair");
+    vi.spyOn(runtimeState, "generateHostedUserRecipientMlKem768KeyPair");
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(generatedAt) + 60_000);
     mocks.memberId.mockReset().mockResolvedValue(memberId);
     mocks.authority.mockReset().mockResolvedValue(undefined);
@@ -341,7 +341,7 @@ describe("production canary canonical outcome observer", () => {
     { stage: "initial_readiness", reads: 4, fail: (error: Error) => mocks.workspace.mockRejectedValueOnce(error) },
     { stage: "control_configuration", reads: 5, fail: () => mocks.control.mockReturnValueOnce(null) },
     { stage: "control_configuration", reads: 5, fail: (error: Error) => mocks.control.mockImplementationOnce(() => { throw error; }) },
-    { stage: "key_generation", reads: 6, fail: (error: Error) => vi.mocked(runtimeState.generateHostedUserRecipientKeyPair).mockRejectedValueOnce(error) },
+    { stage: "key_generation", reads: 6, fail: (error: Error) => vi.mocked(runtimeState.generateHostedUserRecipientMlKem768KeyPair).mockRejectedValueOnce(error) },
     { stage: "session_request", reads: 7, fail: (error: Error) => mocks.session.mockRejectedValueOnce(error) },
     { stage: "session_parsing", reads: 7, fail: () => mocks.session.mockResolvedValueOnce(null) },
     { stage: "session_parsing", reads: 7, fail: () => mocks.session.mockResolvedValueOnce({ state: "ready", privatePayload: "synthetic-private-response" }) },
@@ -628,7 +628,7 @@ describe("production canary canonical outcome observer", () => {
 
 function expectReadOrder(expected: readonly string[]): void {
   const { runtimeAccess: _runtimeAccess, latency: _latency, ...stageOperations } = mocks;
-  const operations = { ...stageOperations, keys: vi.mocked(runtimeState.generateHostedUserRecipientKeyPair) };
+  const operations = { ...stageOperations, keys: vi.mocked(runtimeState.generateHostedUserRecipientMlKem768KeyPair) };
   const actual = Object.entries(operations).flatMap(([operation, mock]) =>
     mock.mock.invocationCallOrder.map((order) => ({ operation, order })));
   expect(actual.sort((a, b) => a.order - b.order).map(({ operation }) => operation)).toEqual(expected);
@@ -740,7 +740,7 @@ async function installEncryptedReplica(
     ciphertext[0] = ciphertext[0]! ^ 1;
     encryptedReplica.ciphertext = ciphertext.toString("base64");
   }
-  mocks.session.mockImplementation(async ({ browserPublicKeyJwk }: { browserPublicKeyJwk: HostedUserRecipientPublicKeyJwk }) => ({
+  mocks.session.mockImplementation(async ({ browserPublicKeyJwk }: { browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk }) => ({
     encryptedReplica, replicaAad, replicaRef, state: "ready",
     replicaKeyEnvelope: await wrapHostedBrowserSessionKey({
       keyBytes: key, keyId: replicaRef.keyId, publicKeyJwk: browserPublicKeyJwk,

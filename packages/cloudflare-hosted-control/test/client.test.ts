@@ -1265,8 +1265,31 @@ describe("createCloudflareHostedControlClient", () => {
     expect(body).not.toHaveProperty("requestedShards");
   });
 
-  it("accepts an old Worker legacy response for an export session", async () => {
+  it("uses the original monolithic request shape and rejects an upstream transport downgrade", async () => {
+    const replicaRef = createReplicaRef();
+    const response = createBrowserVaultSession({
+      encryptedReplica: createReplicaEnvelope(), replicaAad: createReplicaAad(), replicaKeyEnvelope: createReplicaKeyEnvelope(),
+      replicaRef, state: "ready",
+    });
+    const { publicKeyJwk } = await runtimeState.generateHostedUserRecipientMlKem768KeyPair();
+    const client = createCloudflareHostedControlClient({
+      baseUrl: "https://runner.example.test/",
+      fetchImpl: async (_url, init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({ browserPublicKeyJwk: publicKeyJwk, replicaRef });
+        return createJsonResponse(response);
+      },
+      getBearerToken: async () => "test-token",
+    });
+    await expect(client.createBrowserVaultExportSession({
+      acceptsBucketedReplica: false, browserPublicKeyJwk: publicKeyJwk, replicaRef, userId: "user_123",
+    })).rejects.toMatchObject({
+      name: "CloudflareHostedControlMalformedResponseError", cause: { message: expect.stringContaining("recipient algorithm") },
+    });
+  });
+
+  it.each([true, false])("uses the old Worker P-256 export contract with bucket support %s", async (acceptsBucketedReplica) => {
     const replicaRef = createShardedReplicaRef();
+    const { publicKeyJwk } = await runtimeState.generateHostedUserRecipientKeyPair();
     const responseBody = createBrowserVaultSession({
       encryptedReplica: createReplicaEnvelope(),
       replicaAad: createReplicaAad(),
@@ -1276,17 +1299,19 @@ describe("createCloudflareHostedControlClient", () => {
     });
     const client = createCloudflareHostedControlClient({
       baseUrl: "https://runner.example.test/root/",
-      fetchImpl: vi.fn(async () => createJsonResponse(responseBody)) as typeof fetch,
+      fetchImpl: async (_url, init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          browserPublicKeyJwk: publicKeyJwk, replicaRef,
+          ...(acceptsBucketedReplica ? { sessionPurpose: "export" } : {}),
+        });
+        return createJsonResponse(responseBody);
+      },
       getBearerToken: async () => "token-123",
     });
 
     await expect(client.createBrowserVaultExportSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      acceptsBucketedReplica,
+      browserPublicKeyJwk: publicKeyJwk,
       replicaRef,
       userId: "user_123",
     })).resolves.toEqual({
@@ -2354,14 +2379,14 @@ function createReplicaKeyEnvelope() {
     purpose: "browser-vault-replica" as const,
     recipients: [
       {
-        ciphertext: "ciphertext",
+        ciphertext: Buffer.alloc(48).toString("base64"),
         ephemeralPublicKeyJwk: {
           crv: "P-256",
           kty: "EC",
-          x: "ephemeral-x",
-          y: "ephemeral-y",
+          x: Buffer.alloc(32, 1).toString("base64url"),
+          y: Buffer.alloc(32, 2).toString("base64url"),
         },
-        iv: "iv",
+        iv: Buffer.alloc(12).toString("base64"),
         keyId: "hdk:browser-vault-replica:d",
         kind: "browser-session" as const,
       },

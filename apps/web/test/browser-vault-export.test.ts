@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts";
+import { unwrapHostedBrowserSessionKey, wrapHostedBrowserSessionKey } from "@murphai/runtime-state";
 
 import {
   BROWSER_VAULT_METRIC_BUCKET_IDS,
@@ -20,8 +21,6 @@ import {
 
 const runtimeMocks = vi.hoisted(() => ({
   decryptHostedStoragePayload: vi.fn(),
-  generateHostedUserRecipientKeyPair: vi.fn(),
-  unwrapHostedBrowserSessionKey: vi.fn(),
 }));
 const queryBucketLifetime = vi.hoisted(() => ({
   active: 0,
@@ -37,9 +36,7 @@ vi.mock("@murphai/runtime-state", async () => {
   return {
     ...actual,
     decryptHostedStoragePayload: runtimeMocks.decryptHostedStoragePayload,
-    generateHostedUserRecipientKeyPair:
-      runtimeMocks.generateHostedUserRecipientKeyPair,
-    unwrapHostedBrowserSessionKey: runtimeMocks.unwrapHostedBrowserSessionKey,
+    unwrapHostedBrowserSessionKey: vi.fn(actual.unwrapHostedBrowserSessionKey),
   };
 });
 
@@ -107,25 +104,25 @@ beforeEach(() => {
   queryBucketLifetime.parsed = 0;
   queryBucketLifetime.peak = 0;
   queryBucketLifetime.remainingByBucket = new WeakMap();
-  runtimeMocks.generateHostedUserRecipientKeyPair.mockResolvedValue({
-    privateKeyJwk: { kty: "EC" },
-    publicKeyJwk: { kty: "EC" },
-  });
-  runtimeMocks.unwrapHostedBrowserSessionKey.mockResolvedValue(
-    new Uint8Array([1, 2, 3]),
-  );
 });
+afterEach(() => vi.restoreAllMocks());
 
-test("Settings export decrypts all children sequentially and preserves semantic rows", async () => {
+const replicaKeyBytes = crypto.getRandomValues(new Uint8Array(32));
+
+test.each(["ML-KEM-768", "P-256"])("Settings export decrypts all children sequentially with %s and preserves semantic rows", async (algorithm) => {
+  if (algorithm === "P-256") vi.spyOn(crypto.subtle, "generateKey").mockRejectedValueOnce(new DOMException("Unsupported algorithm", "NotSupportedError"));
   const fixture = await createBucketedExportFixture();
   let activeDecrypts = 0;
   let maxActiveDecrypts = 0;
   const decryptOrder: string[] = [];
   runtimeMocks.decryptHostedStoragePayload.mockImplementation(async ({
     envelope,
+    key,
   }: {
     envelope: { ciphertext: string };
+    key: Uint8Array;
   }) => {
+    expect(key).toEqual(replicaKeyBytes);
     activeDecrypts += 1;
     maxActiveDecrypts = Math.max(maxActiveDecrypts, activeDecrypts);
     decryptOrder.push(envelope.ciphertext);
@@ -137,14 +134,14 @@ test("Settings export decrypts all children sequentially and preserves semantic 
     }
     return bytes;
   });
-  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(fixture.response);
+  const fetchImpl = createExportFetch(fixture.session);
 
   const result = await loadBrowserVaultExport({
     authorization: createAuthorization(),
     fetchImpl,
   });
 
-  expect(runtimeMocks.unwrapHostedBrowserSessionKey).toHaveBeenCalledTimes(1);
+  expect(unwrapHostedBrowserSessionKey).toHaveBeenCalledTimes(1);
   expect(runtimeMocks.decryptHostedStoragePayload).toHaveBeenCalledTimes(35);
   expect(maxActiveDecrypts).toBe(1);
   expect(queryBucketLifetime.parsed).toBe(BROWSER_VAULT_METRIC_BUCKET_IDS.length);
@@ -161,7 +158,7 @@ test("Settings export decrypts all children sequentially and preserves semantic 
   ) as Record<string, unknown>;
   expect(requestBody).toMatchObject({
     authorization: createAuthorization(),
-    browserPublicKeyJwk: { kty: "EC" },
+    browserPublicKeyJwk: algorithm === "P-256" ? { kty: "EC", crv: "P-256" } : { kty: "AKP", alg: "ML-KEM-768" },
     includeRecordedActivities: true,
     requestedMetricBuckets: BROWSER_VAULT_METRIC_BUCKET_IDS,
     requestedShards: ["core", "labs", "metricsIndex"],
@@ -181,11 +178,7 @@ test("includes streamed share metadata and JPEG bytes in the approved export", a
   const fixture = await createBucketedExportFixture();
   runtimeMocks.decryptHostedStoragePayload.mockImplementation(async ({ envelope }) => fixture.plaintextByCiphertext.get(envelope.ciphertext));
   const share = { awardId: 'opaque-award', status: 'ready', createdAt: '2026-11-01T00:00:00.000Z', failureCode: null, jpegBase64: 'AQID' };
-  const encoded = new TextEncoder().encode(await fixture.response.text() + '\n' + JSON.stringify({ progressShare: share }) + '\n');
-  const response = new Response(new ReadableStream({ start(controller) {
-    controller.enqueue(encoded.slice(0, 37)); controller.enqueue(encoded.slice(37)); controller.close();
-  } }));
-  const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(response) });
+  const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: createExportFetch(fixture.session, [{ progressShare: share }]) });
   expect(JSON.parse(await result.blob.text())).toEqual({ ...fixture.replica, progressShares: [share] });
 });
 
@@ -195,8 +188,8 @@ test("includes the medal photo after the shares in the approved export", async (
   const share = { awardId: 'opaque-award', status: 'ready', createdAt: '2026-11-01T00:00:00.000Z', failureCode: null, jpegBase64: 'AQID' };
   const photo = { createdAt: '2026-11-02T00:00:00.000Z', jpegBase64: 'BAUG' };
   const activity = { id: "activity-a", day: "2032-03-04", kind: "lift", elapsedSec: 554 };
-  const body = [await fixture.response.text(), JSON.stringify({ recordedActivities: [activity] }), JSON.stringify({ progressShare: share }), JSON.stringify({ progressSharePhoto: photo })].join('\n') + '\n';
-  const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response(body)) });
+  const records = [{ recordedActivities: [activity] }, { progressShare: share }, { progressSharePhoto: photo }];
+  const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: createExportFetch(fixture.session, records) });
   expect(JSON.parse(await result.blob.text())).toEqual({ ...fixture.replica, recordedActivities: [activity], progressShares: [share], progressSharePhoto: photo });
 });
 
@@ -206,8 +199,7 @@ test("includes retained profile choices and paged outgoing cheers in the approve
   const healthProfile = { workingOn: [{ factor: "steps", since: "2033-02-10" }], pins: [], cover: null };
   const cheers = [{ ownerId: "fixture-a", factor: "steps" }, { ownerId: "fixture-b", factor: "bedtime" }];
   const records = [{ healthProfile }, ...cheers.map(cheer => ({ workingOnCheers: [cheer] }))];
-  const body = [await fixture.response.text(), ...records.map(record => JSON.stringify(record))].join("\n") + "\n";
-  const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response(body)) });
+  const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: createExportFetch(fixture.session, records) });
   expect(JSON.parse(await result.blob.text())).toMatchObject({ healthProfile, workingOnCheers: cheers });
 });
 
@@ -233,20 +225,18 @@ test.each([
   pattern,
 }) => {
   const fixture = await createBucketedExportFixture();
-  const responseValue = await fixture.response.json() as Record<string, unknown>;
-  mutate(responseValue);
+  mutate(fixture.session);
 
   await expect(loadBrowserVaultExport({
     authorization: createAuthorization(),
-    fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(
-      jsonResponse(responseValue),
-    ),
+    fetchImpl: createExportFetch(fixture.session),
   })).rejects.toThrow(pattern);
-  expect(runtimeMocks.unwrapHostedBrowserSessionKey).not.toHaveBeenCalled();
+  expect(unwrapHostedBrowserSessionKey).not.toHaveBeenCalled();
   expect(runtimeMocks.decryptHostedStoragePayload).not.toHaveBeenCalled();
 });
 
-test("Settings export retains the legacy monolith fallback", async () => {
+test.each(["ML-KEM-768", "P-256"])("Settings export decrypts a monolithic replica with %s", async (algorithm) => {
+  if (algorithm === "P-256") vi.spyOn(crypto.subtle, "generateKey").mockRejectedValueOnce(new DOMException("Unsupported algorithm", "NotSupportedError"));
   const originalDecompressionStream = globalThis.DecompressionStream;
   vi.stubGlobal("DecompressionStream", undefined);
   try {
@@ -257,13 +247,11 @@ test("Settings export retains the legacy monolith fallback", async () => {
       byteLength: plaintext.byteLength,
     };
     runtimeMocks.decryptHostedStoragePayload.mockResolvedValue(plaintext);
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
+    const fetchImpl = createExportFetch({
       encryptedReplica: createCipherEnvelope("legacy"),
       replicaAad: createBaseAad(ref, ref.objectKey, false),
-      replicaKeyEnvelope: createReplicaKeyEnvelope(),
-      replicaRef: ref,
-      state: "ready",
-    }));
+      replicaRef: ref, state: "ready",
+    });
 
     const result = await loadBrowserVaultExport({
       authorization: createAuthorization(),
@@ -273,14 +261,39 @@ test("Settings export retains the legacy monolith fallback", async () => {
     const requestBody = JSON.parse(
       String(fetchImpl.mock.calls[0]?.[1]?.body),
     ) as Record<string, unknown>;
+    expect(requestBody.browserPublicKeyJwk).toMatchObject({ kty: algorithm === "P-256" ? "EC" : "AKP" });
+    expect(requestBody.browserPublicKeyJwk).not.toHaveProperty("priv");
+    expect(requestBody.browserPublicKeyJwk).not.toHaveProperty("d");
     expect(requestBody.requestedShards).toBeUndefined();
     expect(requestBody.requestedMetricBuckets).toBeUndefined();
-    expect(runtimeMocks.unwrapHostedBrowserSessionKey).toHaveBeenCalledTimes(1);
-    expect(runtimeMocks.decryptHostedStoragePayload).toHaveBeenCalledTimes(1);
+    expect(unwrapHostedBrowserSessionKey).toHaveBeenCalledTimes(1);
+    expect(runtimeMocks.decryptHostedStoragePayload).toHaveBeenCalledWith(expect.objectContaining({ key: replicaKeyBytes }));
     expect(JSON.parse(await result.blob.text())).toEqual({ ...replica, progressShares: [] });
   } finally {
     vi.stubGlobal("DecompressionStream", originalDecompressionStream);
   }
+});
+
+test("Settings export uses P-256 on browsers without WebCrypto decapsulation", async () => {
+  const { subtle } = crypto;
+  const generateKey = vi.fn(subtle.generateKey.bind(subtle));
+  vi.stubGlobal("crypto", { subtle: { generateKey, exportKey: subtle.exportKey.bind(subtle) } });
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 403 }));
+  try {
+    await expect(loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl })).rejects.toMatchObject({ status: 403 });
+    expect(generateKey).toHaveBeenCalledExactlyOnceWith({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)).browserPublicKeyJwk).toMatchObject({ kty: "EC", crv: "P-256" });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+test("Settings export propagates key generation failures without downgrading", async () => {
+  const fetchImpl = vi.fn<typeof fetch>();
+  const generate = vi.spyOn(crypto.subtle, "generateKey").mockRejectedValueOnce(new DOMException("Unavailable", "OperationError"));
+  try {
+    await expect(loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl })).rejects.toMatchObject({ name: "OperationError" });
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  } finally { generate.mockRestore(); }
 });
 
 test("Settings export rejects a legacy plaintext length mismatch", async () => {
@@ -297,16 +310,15 @@ test("Settings export rejects a legacy plaintext length mismatch", async () => {
 
     await expect(loadBrowserVaultExport({
       authorization: createAuthorization(),
-      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
+      fetchImpl: createExportFetch({
         encryptedReplica: createCipherEnvelope("legacy"),
         replicaAad: createBaseAad(ref, ref.objectKey, false),
-        replicaKeyEnvelope: createReplicaKeyEnvelope(),
         replicaRef: ref,
         state: "ready",
-      })),
+      }),
     })).rejects.toThrow(/length did not match its session ref/u);
 
-    expect(runtimeMocks.unwrapHostedBrowserSessionKey).toHaveBeenCalledTimes(1);
+    expect(unwrapHostedBrowserSessionKey).toHaveBeenCalledTimes(1);
     expect(runtimeMocks.decryptHostedStoragePayload).toHaveBeenCalledTimes(1);
   } finally {
     vi.stubGlobal("DecompressionStream", originalDecompressionStream);
@@ -367,17 +379,16 @@ async function createBucketedExportFixture() {
   return {
     plaintextByCiphertext,
     replica,
-    response: jsonResponse({
+    session: {
       deviceSyncImportPending: true,
       freshness: "stale",
       metricBuckets,
       refreshPending: true,
-      replicaKeyEnvelope: createReplicaKeyEnvelope(),
       replicaRef: ref,
       shards,
       state: "ready",
       workspaceVersion: "7",
-    }),
+    },
   };
 }
 
@@ -507,26 +518,29 @@ function createBaseAad(
   };
 }
 
-function createReplicaKeyEnvelope() {
-  return {
-    createdAt: "2026-08-13T12:00:00.000Z",
-    keyId: "browser-vault-replica:test",
-    purpose: "browser-vault-replica",
-    recipients: [{
-      ciphertext: "wrapped-replica-key",
-      ephemeralPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "ephemeral-x",
-        y: "ephemeral-y",
-      },
-      iv: "recipient-iv",
-      keyId: "browser-vault-replica:test",
-      kind: "browser-session",
-    }],
-    schema: "murph.hosted-browser-session-key-envelope.v1",
-    userId: "member_123",
-  };
+function createExportFetch(
+  session: Record<string, unknown> & { replicaRef: { keyId: string } },
+  records: readonly unknown[] = [],
+) {
+  return vi.fn<typeof fetch>(async (_url, init) => {
+    const { browserPublicKeyJwk } = JSON.parse(String(init?.body));
+    const replicaKeyEnvelope = await wrapHostedBrowserSessionKey({
+      keyBytes: replicaKeyBytes,
+      keyId: session.replicaRef.keyId,
+      publicKeyJwk: browserPublicKeyJwk,
+      purpose: "browser-vault-replica",
+      userId: "member_123",
+    });
+    const ready = { ...session, replicaKeyEnvelope };
+    if (!records.length) return jsonResponse(ready);
+    const body = [ready, ...records].map(record => JSON.stringify(record)).join("\n") + "\n";
+    const encoded = new TextEncoder().encode(body);
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(encoded.slice(0, 37));
+      controller.enqueue(encoded.slice(37));
+      controller.close();
+    } }));
+  });
 }
 
 function createCipherEnvelope(ciphertext: string) {

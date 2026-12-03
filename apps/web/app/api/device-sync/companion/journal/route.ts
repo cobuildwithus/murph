@@ -1,7 +1,7 @@
 import { isCloudflareHostedControlBrowserVaultReplicaNotFoundError } from "@murphai/cloudflare-hosted-control/client";
 import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 
 import { assertHostedNativeMemberAuthCurrentTx } from "@/src/lib/better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "@/src/lib/browser-vault/authority";
@@ -29,7 +29,7 @@ export const GET = withJsonError(async (request: Request) => {
   if (!control) {
     throw hostedOnboardingError({ code: "HOSTED_EXECUTION_CONTROL_NOT_CONFIGURED", message: "Journal is temporarily unavailable.", httpStatus: 503 });
   }
-  const keys = await generateHostedUserRecipientKeyPair();
+  const keys = await generateHostedUserRecipientMlKem768KeyPair();
   try {
     const session = parseBrowserVaultSessionResponse({
       ...await control.createBrowserVaultSession({

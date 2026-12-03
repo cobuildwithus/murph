@@ -69,6 +69,29 @@ test("replica decode rejects canceled work and invalid metric demand before key 
   assert.equal(runtimeMocks.unwrapHostedBrowserSessionKey.mock.calls.length, 0);
 });
 
+test.each(["v1", "v2"])("loader opens a %s session for its matching recipient", async (version) => {
+  const runtime = await vi.importActual<typeof import("@murphai/runtime-state")>("@murphai/runtime-state");
+  const keys = version === "v2" ? await runtime.generateHostedUserRecipientMlKem768KeyPair() : await runtime.generateHostedUserRecipientKeyPair();
+  const fixture = createShardedReadyFixture(["core"]);
+  const response = await fixture.response.json();
+  const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+  response.replicaKeyEnvelope = await runtime.wrapHostedBrowserSessionKey({
+    keyBytes, keyId: response.replicaKeyEnvelope.keyId, publicKeyJwk: keys.publicKeyJwk,
+    purpose: "browser-vault-replica", userId: "member_123",
+  });
+  runtimeMocks.unwrapHostedBrowserSessionKey.mockImplementationOnce(runtime.unwrapHostedBrowserSessionKey);
+  runtimeMocks.decryptHostedStoragePayload.mockImplementation(async ({ envelope, key }) => {
+    assert.deepEqual(key, keyBytes);
+    return readFixtureEncodedPayload(fixture, envelope.ciphertext);
+  });
+  const session = parseBrowserVaultSessionResponse(response);
+  assert.equal(session.state, "ready");
+  const result = await decodeReadyBrowserVaultSession({
+    session, expectedMemberId: "member_123", privateKeyJwk: keys.privateKeyJwk, requestedShards: ["core"],
+  });
+  assert.equal(result.state, "ready");
+});
+
 test("route query construction ignores loaded capabilities outside the route demand", async () => {
   const fixture = createShardedReadyFixture(["core", "metricsIndex"]);
   runtimeMocks.decryptHostedStoragePayload.mockImplementation(async ({ envelope }) =>
@@ -837,14 +860,14 @@ function createReplicaKeyEnvelope(keyId: string, userId = "member_123") {
     keyId,
     purpose: "browser-vault-replica",
     recipients: [{
-      ciphertext: "ciphertext",
+      ciphertext: Buffer.alloc(48).toString("base64"),
       ephemeralPublicKeyJwk: {
         crv: "P-256",
         kty: "EC",
-        x: "ephemeral-x",
-        y: "ephemeral-y",
+        x: Buffer.alloc(32, 1).toString("base64url"),
+        y: Buffer.alloc(32, 2).toString("base64url"),
       },
-      iv: "iv",
+      iv: Buffer.alloc(12).toString("base64"),
       keyId,
       kind: "browser-session",
     }],

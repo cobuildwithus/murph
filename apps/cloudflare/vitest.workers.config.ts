@@ -1,5 +1,7 @@
 import { webcrypto } from "node:crypto";
 
+import type { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
+
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineProject } from "vitest/config";
 
@@ -13,6 +15,8 @@ import { murphVitestTempGlobalSetup } from "../../config/vitest-temp-lifecycle.j
 import { cloudflareVitestAliases } from "./vitest.shared.js";
 import { checkVector, makeVector, type PqcVector } from "./test/workers/pqc-interop.js";
 
+let nodeRecipient: ReturnType<typeof generateHostedUserRecipientMlKem768KeyPair> | undefined;
+
 export default defineProject({
   plugins: [
     cloudflareTest({
@@ -20,6 +24,17 @@ export default defineProject({
       miniflare: {
         serviceBindings: {
           // Function bindings execute in the Node host, outside the workerd isolate.
+          NODE_VAULT_PEER: async (request) => {
+            const runtime = await import("@murphai/runtime-state");
+            nodeRecipient ??= runtime.generateHostedUserRecipientMlKem768KeyPair();
+            const keys = await nodeRecipient;
+            if (request.method === "GET") return Response.json(keys.publicKeyJwk);
+            const recovered = await runtime.unwrapHostedBrowserSessionKey({
+              envelope: runtime.parseHostedBrowserSessionKeyEnvelope(await request.json()),
+              recipientPrivateKeyJwk: keys.privateKeyJwk,
+            });
+            return Response.json(Array.from(recovered));
+          },
           NODE_PQC_PEER: async (request) => {
             const vector = await request.json() as PqcVector;
             await checkVector(webcrypto.subtle, vector);
