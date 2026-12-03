@@ -141,12 +141,6 @@ export interface HostedAccountDataStoreCoverageEntry {
 
 export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
   {
-    slug: "prisma.game_area_art_member_budget",
-    label: "Daily area painting allowance",
-    deletion: "live-delete",
-    note: "Deleting the member removes their latest UTC claim day and the count of area paintings claimed that day.",
-  },
-  {
     slug: "prisma.health_activity",
     label: "Recorded health activities",
     deletion: "live-delete",
@@ -156,7 +150,7 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     slug: "prisma.health_post",
     label: "Health feed posts",
     deletion: "live-delete",
-    note: "Deleting the author cascades their posts, including sealed captions and frozen cards. Payoff cards include both players’ profile names, scores and stake. Deleting the game preserves the post’s game scope and restricts access to its author.",
+    note: "Deleting the author cascades their posts, including sealed captions, frozen cards and run paintings. Payoff cards include both players’ profile names, scores and stake. Deleting the game preserves the post’s game scope and restricts access to its author.",
   },
   {
     slug: "prisma.health_post_comment",

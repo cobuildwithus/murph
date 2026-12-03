@@ -7,18 +7,16 @@ import type { ClientUnits } from "../companion/client-info";
 import { lockGamePair } from "../game/blocks";
 import { assertGameMemberAuthCurrentTx, requireCurrentTermsFor } from "../game/http/auth";
 import { invalidGameRequest } from "../game/http/errors";
-import { ArtSkipped } from "../game/progress/place-art";
-import type { AreaPainting } from "../game/progress/place-art-make";
 import { redeemGameTicketTx } from "../game/service";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { describeKnownLoggedErrorType } from "../http";
 import { getPrisma } from "../prisma";
 import { admitActivityName } from "./activity-name";
 import { findVisibleHealthPost, visibleHealthCommentOnPostSql } from "./audience";
-import { type CachedHealthCandidate, type FrozenHealthCard, type HealthCardSelection, resolveRecordedSelection } from "./card-options";
-import { openHealthTexts, sealHealthTexts } from "./crypto";
+import { type CachedHealthCandidate, type FrozenHealthCard, type HealthCardSelection, postedRouteMap, resolveRecordedSelection } from "./card-options";
+import { openHealthPostCards, sealHealthTexts } from "./crypto";
 import type { RecordedActivity } from "./engine/types";
-import { assertHealthRecordEnabled, healthRecordCapability } from "./flag";
+import { assertHealthRecordEnabled } from "./flag";
 import { publishHealthAttachmentTx, purgeRetiredHealthAttachments, retireHealthPostAttachmentTx } from "./media";
 import { CHEER_WINDOW_MS, commentNotificationTargets, prepareHealthNotifications, sendHealthNotificationsAfterCommit } from "./notifications";
 import { assertPayoffCurrentTx, preparePayoffSelection } from "./payoff";
@@ -112,56 +110,26 @@ async function sealPostContent(memberId: string, id: string, caption: string | n
   };
 }
 
-async function openFrozenCards(memberId: string, id: string, encrypted: string[]) {
-  const target = { memberId, table: "health_post", rowId: id } as const;
-  const opened = await openHealthTexts(encrypted.map((value, index) => ({ ...target, field: `card:${index}`, value })));
-  return opened.map(text => JSON.parse(text) as FrozenHealthCard);
-}
-
 // Card ciphertext is bound to its array position. Re-seal the retained specs at their new positions.
 async function removeFrozenCards(memberId: string, id: string, encrypted: string[], removeIds: readonly string[]) {
-  const opened = await openFrozenCards(memberId, id, encrypted);
+  const opened = await openHealthPostCards(memberId, id, encrypted);
   const remove = new Set(removeIds);
   const keep = opened.filter(card => !remove.has(card.id));
   if (opened.length - keep.length !== remove.size) throw invalidGameRequest("Choose a card on this post.");
   return keep;
 }
 
-function routePainting(cards: readonly FrozenHealthCard[]): AreaPainting | null {
-  for (const { spec } of cards) {
-    if (spec.kind === "activity_route" && spec.chart.type === "route_map" && spec.chart.art) {
-      return { key: spec.chart.art.key, frame: spec.chart.frame };
-    }
-  }
-  return null;
-}
-
-function paintRouteAfterCommit(memberId: string, postId: string, painting: AreaPainting) {
+/** Paint a new run post after the response. The app shows its own map until the painting is stored. */
+function paintRunPostAfterCommit(memberId: string, postId: string, cards: readonly FrozenHealthCard[]) {
+  const route = postedRouteMap(cards);
+  if (!route) return;
   const paint = async () => {
-    const { ensureAreaArt } = await import("../game/progress/place-art-make");
-    const db = getPrisma();
-    // The insert committed the selected route card at version 1.
-    let verifiedVersion = 1;
-    const currentVersion = async () => {
-      if (process.env.MURPH_HEALTH_PAINTED_RUNS !== "true" || !healthRecordCapability(memberId)?.route) throw new ArtSkipped();
-      const current = await findVisibleHealthPost(db, memberId, postId);
-      if (current?.authorMemberId !== memberId) throw new ArtSkipped();
-      return current.version;
-    };
-    await ensureAreaArt(painting, memberId, async () => {
-      const version = await currentVersion();
-      if (version === verifiedVersion) return;
-      // Caption edits and removal of other cards may leave the route card intact.
-      const row = await db.healthPost.findFirst({ where: { id: postId, version, deletedAt: null, authorMemberId: memberId },
-        select: { cardsEncrypted: true } });
-      if (!row || routePainting(await openFrozenCards(memberId, postId, row.cardsEncrypted))?.key !== painting.key) throw new ArtSkipped();
-      if (await currentVersion() !== version) throw new ArtSkipped();
-      verifiedVersion = version;
-    });
+    const { paintRunPost } = await import("./painting");
+    await paintRunPost(memberId, postId, { paths: route.paths, frame: route.frame });
   };
   try {
     after(() => paint().catch((error: unknown) => {
-      if (!(error instanceof ArtSkipped)) console.error("Health wins area painting failed.", { errorClass: describeKnownLoggedErrorType(error) });
+      console.error("Health wins run painting failed.", { errorClass: describeKnownLoggedErrorType(error) });
     }));
   } catch {
     // A runtime without after() still returns the committed receipt and uses the native map.
@@ -212,10 +180,7 @@ export async function createHealthPost(
     if (payoff) await redeemGameTicketTx(tx, { actor: memberId, gameId: payoff.gameId, ticketId: payoff.ticketId });
     return { receipt: { id, version: 1 }, created: true };
   });
-  if (created && input.activity?.route && process.env.MURPH_HEALTH_PAINTED_RUNS === "true") {
-    const painting = routePainting(cards ?? []);
-    if (painting) paintRouteAfterCommit(memberId, id, painting);
-  }
+  if (created && input.activity?.route && process.env.MURPH_HEALTH_PAINTED_RUNS === "true") paintRunPostAfterCommit(memberId, id, cards ?? []);
   return receipt;
 }
 
@@ -241,8 +206,10 @@ export async function patchHealthPost(auth: Auth, postId: string, input: Content
     await assertGameMemberAuthCurrentTx(auth, tx);
     await assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
     if (day && input.setRevision) await assertHealthSetCurrent(tx, memberId, day, input.setRevision);
+    // The painting is the route card's. It goes with it.
+    const painting = cards && !postedRouteMap(cards) ? { paintingEncrypted: null } : {};
     const updated = await tx.healthPost.updateMany({ where: { id, authorMemberId: memberId, deletedAt: null, version: input.expectedVersion },
-      data: { ...data, version: { increment: 1 } } });
+      data: { ...data, ...painting, version: { increment: 1 } } });
     if (!updated.count) throw conflict();
     if (await tx.healthPost.findFirst({ where: { id, captionEncrypted: null, cardsEncrypted: { isEmpty: true }, attachment: null },
       select: { id: true } })) throw invalidGameRequest("Keep words, a card, or a photo.");
@@ -258,7 +225,7 @@ export async function deleteHealthPost(auth: Auth, postId: string): Promise<void
     if (!owned) throw notFound();
     const now = new Date();
     const changed = await tx.healthPost.updateMany({ where: { id, authorMemberId: memberId, deletedAt: null },
-      data: { deletedAt: now, captionEncrypted: null, cardsEncrypted: [], postedCardKeys: [], version: { increment: 1 } } });
+      data: { deletedAt: now, captionEncrypted: null, cardsEncrypted: [], postedCardKeys: [], paintingEncrypted: null, version: { increment: 1 } } });
     if (changed.count) {
       await tx.healthPostComment.updateMany({ where: { postId: id, deletedAt: null }, data: { deletedAt: now, bodyEncrypted: null } });
       await tx.healthPostCheer.deleteMany({ where: { postId: id } });

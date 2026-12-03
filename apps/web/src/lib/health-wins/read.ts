@@ -14,7 +14,7 @@ import { getPrisma } from "../prisma";
 import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
 import { isHealthYouEnabled } from "./flag";
 import { prepareExtendedProfile } from "../health-profile/profile";
-import { openHealthPostPageTexts, openHealthTexts } from "./crypto";
+import { openHealthPainting, openHealthPostPageTexts, openHealthTexts } from "./crypto";
 import type { FrozenHealthCard } from "./card-options";
 import { withCardPicture } from "./pictures";
 import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./cursor";
@@ -25,7 +25,7 @@ type Auth = HostedNativeMemberAuth;
 interface Identity { authorMemberId: string; firstNameEncrypted: string | null; photoKey: string | null }
 interface PostRow extends Identity, HealthPagePosition {
   receiptOnly: boolean;
-  version: number; captionEncrypted: string | null; cardsEncrypted: string[]; attachmentId: string | null; cheered: boolean;
+  version: number; captionEncrypted: string | null; cardsEncrypted: string[]; attachmentId: string | null; painted: boolean; cheered: boolean;
 }
 interface CommentRow extends Identity, HealthPagePosition {
   postId: string; parentId: string | null; bodyEncrypted: string; visibility: "everyone" | "poster";
@@ -80,11 +80,25 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
       p.caption_encrypted AS "captionEncrypted", p.cards_encrypted AS "cardsEncrypted",
       profile.first_name_encrypted AS "firstNameEncrypted", profile.photo_key AS "photoKey",
       photo.id AS "attachmentId",
+      (p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted,
       EXISTS (SELECT 1 FROM health_post_cheer cheer WHERE cheer.post_id = p.id AND cheer.member_id = ${viewerId}) AS cheered
     FROM page picked JOIN health_post p ON p.id = picked.id
     LEFT JOIN game_profile profile ON profile.member_id = p.author_member_id
     LEFT JOIN health_post_attachment photo ON photo.post_id = p.id AND photo.status = 'published'
     ORDER BY p.created_at DESC, p.id DESC`;
+}
+
+/**
+ * A run's map card carries its post's painting once it is stored, and for
+ * the first minutes while it is being made: until then the app asks again
+ * every couple of minutes and draws its own map. Cards posted before
+ * paintings were per post name a retired shared area painting.
+ */
+function withRoutePainting(spec: FrozenHealthCard["spec"], postId: string, painted: boolean): FrozenHealthCard["spec"] {
+  if (spec.chart.type !== "route_map") return spec;
+  const { art: _retired, ...chart } = spec.chart as typeof spec.chart & { art?: unknown };
+  const painting = painted ? `/api/game/v1/health/posts/${postId}/painting` : undefined;
+  return { ...spec, chart: { ...chart, ...(painting && { painting }) } } as FrozenHealthCard["spec"];
 }
 
 function readFrozenCards(fields: readonly (string | null)[]): FrozenHealthCard[] | null {
@@ -133,7 +147,7 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
     return { receipt, post: {
       ...receipt, authorMemberId: row.authorMemberId, ...identities.get(row.authorMemberId)!,
       attachmentId: row.attachmentId, cheered: row.cheered,
-      caption, cards: cards.map(card => ({ ...card, spec: withCardPicture(card.spec, card.id, row.id) })),
+      caption, cards: cards.map(card => ({ ...card, spec: withCardPicture(withRoutePainting(card.spec, row.id, row.painted), card.id, row.id) })),
     } };
   });
   const available = posts.filter(row => row !== null);
@@ -193,6 +207,23 @@ export function assertVisibleFrozenCardCurrent(auth: Auth, postId: string, versi
     await assertBrowserVaultMemberAuthority({ memberId: viewer, prisma: tx });
     if ((await findVisibleHealthPost(tx, viewer, postId))?.version !== version) throw gameNotFound();
   });
+}
+
+/** A run post's painting, for the post's audience only. */
+export async function readVisiblePostPainting(auth: Auth, postId: string): Promise<Uint8Array> {
+  const db = getPrisma();
+  const post = await findVisibleHealthPost(db, auth.member.id, postId);
+  const row = post && await db.healthPost.findUnique({ where: { id: postId }, select: { paintingEncrypted: true } });
+  if (!post || !row?.paintingEncrypted) throw gameNotFound();
+  const bytes = await openHealthPainting({ memberId: post.authorMemberId, postId, value: row.paintingEncrypted });
+  try {
+    // Removing the route card or the post bumps the version.
+    await assertVisibleFrozenCardCurrent(auth, postId, post.version);
+    return bytes;
+  } catch (error) {
+    bytes.fill(0);
+    throw error;
+  }
 }
 
 function recipientFirstNameSql(viewerId: string) {

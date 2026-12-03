@@ -829,7 +829,6 @@ model HostedMember {
   progressPics                   GameProgressPic[]
   progressShares                 GameProgressShare[]
   progressSharePhotos            GameProgressSharePhoto[]
-  areaArtBudget                  GameAreaArtMemberBudget?
   healthProfilePins              HealthProfilePin[]
   healthWorkingOn                HealthWorkingOn[]
   healthWorkingOnCheers          HealthWorkingOnCheer[]
@@ -3418,6 +3417,8 @@ model HealthPost {
   cardsEncrypted     String[]              @default([]) @map("cards_encrypted")
   postedCardKeys     String[]              @default([]) @map("posted_card_keys")
   cheerPushClaimedAt DateTime?             @map("cheer_push_claimed_at") @db.Timestamptz(3)
+  /// A run post's painting, its route painted in, sealed under the author's key. Cleared with the route card.
+  paintingEncrypted  String?               @map("painting_encrypted")
   author             HostedMember          @relation(fields: [authorMemberId], references: [id], onDelete: Cascade)
   cheers             HealthPostCheer[]
   comments           HealthPostComment[]
@@ -3627,15 +3628,14 @@ model HealthPostAttachment {
 
 /// Shared, non-personal place art: one poster per public place, one painting per route map.
 model GamePlaceArt {
-  key            String    @id
-  kind           String
-  status         String
-  bytes          Bytes?
-  attempts       Int       @default(1)
-  releasedClaims Int       @default(0) @map("released_claims")
-  startedAt      DateTime  @default(now()) @map("started_at")
-  readyAt        DateTime? @map("ready_at")
-  failureCode    String?   @map("failure_code")
+  key         String    @id
+  kind        String
+  status      String
+  bytes       Bytes?
+  attempts    Int       @default(1)
+  startedAt   DateTime  @default(now()) @map("started_at")
+  readyAt     DateTime? @map("ready_at")
+  failureCode String?   @map("failure_code")
 
   @@map("game_place_art")
 }
@@ -3645,16 +3645,6 @@ model GamePlaceArtBudget {
   attempts Int
 
   @@map("game_place_art_budget")
-}
-
-/// Only the latest UTC day is kept. This counter has no area or post reference.
-model GameAreaArtMemberBudget {
-  memberId String       @id @map("member_id")
-  day      DateTime     @db.Date
-  attempts Int
-  member   HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
-
-  @@map("game_area_art_member_budget")
 }
 
 model GameProgressTaskMeasure {

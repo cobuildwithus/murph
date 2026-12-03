@@ -1,6 +1,6 @@
 import { invalidGameRequest } from "../../game/http/errors";
-import { routeBounds } from "../../game/progress/area-art";
 import { decodePolyline, distanceM, encodePolyline, type Coordinate } from "../../game/progress/route-geometry";
+import { routeBounds } from "./route-frame";
 import type { RecordedActivity, RecordedActivityKind, RecordedRouteSummary } from "./types";
 
 export const splitUnitMeters = { km: 1000, mi: 1609.344 } as const;

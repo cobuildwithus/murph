@@ -1,10 +1,11 @@
-import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import pg from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPrisma } from "../src/lib/prisma";
 
 const after = vi.hoisted(() => ({ jobs: [] as (() => Promise<void>)[] }));
 vi.mock("next/server", () => ({ after: (job: () => Promise<void>) => { after.jobs.push(job); } }));
-import { ART_DEADLINE_MS, ArtSkipped, artPath, artState, claimArt, ensureArt, finishArt, readArtBytes, readArtRows } from "../src/lib/game/progress/place-art";
+import { ART_DEADLINE_MS, artState, claimArt, ensureArt, finishArt, readArtBytes, readArtRows, spendImageAttempt } from "../src/lib/game/progress/place-art";
 import { readPlaceStory, storyKey } from "../src/lib/game/progress/place-story";
 import type OpenAI from "openai";
 
@@ -15,15 +16,11 @@ const day = new Date("2031-03-04T12:00:00.000Z");
 const at = (ms: number) => new Date(day.getTime() + ms);
 const STORY = { deadlineMs: 12_000, retryAfterMs: 60_000, budgeted: false };
 const story = { title: "River mills town", facts: ["It sits on a river.", "Mills once ran here.", "A college is nearby."] };
-const areas = Array.from({ length: 7 }, (_, index) => "area:v2:" + createHash("sha256").update(`synthetic area ${index}`).digest("base64url"));
-const area = areas[0]!, nextArea = areas[1]!;
-const firstMember = "fixture-art-budget-one", otherMember = "fixture-art-budget-two";
 const firstDay = new Date("2031-03-04"), nextDay = new Date("2031-03-05");
 
 async function clear() {
-  await db.gamePlaceArt.deleteMany({ where: { OR: [{ key: { startsWith: "poster:v1:test-" } }, { key: { startsWith: "story:v1:test-" } }, { key: { in: areas } }] } });
+  await db.gamePlaceArt.deleteMany({ where: { OR: [{ key: { startsWith: "poster:v1:test-" } }, { key: { startsWith: "story:v1:test-" } }] } });
   await db.gamePlaceArtBudget.deleteMany({ where: { day: { in: [firstDay, nextDay] } } });
-  await db.hostedMember.deleteMany({ where: { id: { in: [firstMember, otherMember] } } });
 }
 
 describe.skipIf(!enabled)("shared place art store", () => {
@@ -43,84 +40,43 @@ describe.skipIf(!enabled)("shared place art store", () => {
     expect((await db.gamePlaceArtBudget.findUniqueOrThrow({ where: { day: new Date("2031-03-04") } })).attempts).toBe(1);
   });
 
-  it("makes the same area once and shares its image allowance with game maps", async () => {
-    await db.hostedMember.create({ data: { id: firstMember } });
+  it("spends one day's image allowance across place art and run paintings, and starts again the next UTC day", async () => {
     await db.gamePlaceArtBudget.create({ data: { day: firstDay, attempts: 149 } });
-    const make = vi.fn(async () => Buffer.from("synthetic painting"));
-    const job = { key: area, kind: "map" as const, areaMemberId: firstMember, make };
-    await Promise.all([ensureArt([job], new Map()), ensureArt([job], new Map())]);
-    expect(after.jobs).toHaveLength(1);
-    await after.jobs[0]!();
-    await ensureArt([job], new Map());
-    await ensureArt([{ ...job, key: nextArea }], new Map());
-    expect(make).toHaveBeenCalledOnce();
-    expect(after.jobs).toHaveLength(1);
-    expect(artState((await readArtRows([area])).get(area), "map")).toEqual({
-      state: "ready", path: artPath(area),
-    });
-    expect(await db.gamePlaceArt.findUnique({ where: { key: nextArea } })).toBeNull();
+    const spent = await Promise.all([spendImageAttempt(undefined, day), spendImageAttempt(undefined, day)]);
+    expect(spent.filter(Boolean)).toHaveLength(1);
+    expect(await claimArt("poster:v1:test-d", "poster", day)).toBeNull();
+    expect(await db.gamePlaceArt.count({ where: { key: "poster:v1:test-d" } })).toBe(0);
     expect((await db.gamePlaceArtBudget.findUniqueOrThrow({ where: { day: firstDay } })).attempts).toBe(150);
-    expect((await db.gameAreaArtMemberBudget.findUniqueOrThrow({ where: { memberId: firstMember } })).attempts).toBe(1);
-  });
-
-  it("admits five concurrent area claims per member per UTC day and charges only the winner", async () => {
-    await db.hostedMember.createMany({ data: [firstMember, otherMember].map(id => ({ id })) });
-    const claim = (key: string, memberId: string, when = day) => claimArt(key, "map", when, undefined, memberId);
-    expect(await claimArt(area, "map", day)).toBeNull();
-    const claims = await Promise.all(areas.map(key => claim(key, firstMember)));
-    const admitted = areas.filter((_, index) => claims[index] === 1);
-    const denied = areas.filter((_, index) => claims[index] === null);
-    expect(admitted).toHaveLength(5);
-    expect(denied).toHaveLength(2);
-    expect(await db.gamePlaceArt.count({ where: { key: { in: denied } } })).toBe(0);
-    expect(await claim(admitted[0]!, otherMember)).toBeNull();
-    expect(await finishArt(admitted[0]!, 1, { bytes: Buffer.from("synthetic") })).toBe(true);
-    expect(await claim(admitted[0]!, otherMember)).toBeNull();
-    expect(await db.gameAreaArtMemberBudget.findUnique({ where: { memberId: otherMember } })).toBeNull();
-    expect(await claim(denied[0]!, otherMember)).toBe(1);
-    expect((await db.gamePlaceArtBudget.findUniqueOrThrow({ where: { day: firstDay } })).attempts).toBe(6);
-    expect((await db.gameAreaArtMemberBudget.findUniqueOrThrow({ where: { memberId: firstMember } })).attempts).toBe(5);
-
-    expect(await claim(denied[1]!, firstMember, nextDay)).toBe(1);
-    expect(await db.gameAreaArtMemberBudget.findUniqueOrThrow({ where: { memberId: firstMember } }))
-      .toMatchObject({ day: nextDay, attempts: 1 });
-  });
-
-  it("logs only an error class when a member disappears during a claim", async () => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const job = { key: area, kind: "map" as const, areaMemberId: firstMember, make: vi.fn() };
-      await ensureArt([job], new Map());
-      expect(log.mock.calls).toEqual([["Place art claim update failed.", { errorClass: "PrismaClientKnownRequestError" }]]);
-      expect(after.jobs).toHaveLength(0);
-      expect(await db.gamePlaceArt.findUnique({ where: { key: area } })).toBeNull();
-    } finally { log.mockRestore(); }
-  });
-
-  it("refunds a skipped claim to its original day without reviving stale finishers", async () => {
-    await db.hostedMember.create({ data: { id: firstMember } });
-    const job = { key: area, kind: "map" as const, areaMemberId: firstMember, make: async () => { throw new ArtSkipped(); } };
-    await ensureArt([job], new Map());
-    // A new UTC day's first claim resets the member counter before yesterday's refund.
-    vi.setSystemTime(nextDay);
-    expect(await claimArt(nextArea, "map", nextDay, undefined, firstMember)).toBe(1);
-    await after.jobs[0]!();
-    expect(await db.gamePlaceArt.findUniqueOrThrow({ where: { key: area } })).toMatchObject({
-      status: "available", attempts: 0, failureCode: null,
-    });
-    expect((await db.gamePlaceArtBudget.findUniqueOrThrow({ where: { day: firstDay } })).attempts).toBe(0);
+    expect(await spendImageAttempt(undefined, nextDay)).toBe(true);
     expect((await db.gamePlaceArtBudget.findUniqueOrThrow({ where: { day: nextDay } })).attempts).toBe(1);
-    expect(await db.gameAreaArtMemberBudget.findUniqueOrThrow({ where: { memberId: firstMember } }))
-      .toMatchObject({ day: nextDay, attempts: 1 });
+  });
 
-    await ensureArt([{ ...job, make: async () => Buffer.from("new painting") }], await readArtRows([area]));
-    expect(after.jobs).toHaveLength(2);
-    expect(await finishArt(area, 1, { failure: "timeout" })).toBe(false);
-    await after.jobs[0]!();
-    await after.jobs[1]!();
-    expect((await readArtBytes(area))?.toString()).toBe("new painting");
-    expect((await db.gamePlaceArtBudget.findUniqueOrThrow({ where: { day: nextDay } })).attempts).toBe(2);
-    expect((await db.gameAreaArtMemberBudget.findUniqueOrThrow({ where: { memberId: firstMember } })).attempts).toBe(2);
+  it("retires shared area paintings after the drain, and clears paintings an older function left on deleted posts", async () => {
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    const migration = await readFile(new URL("../prisma/contract-migrations/20261203130000_retire_area_paintings/migration.sql", import.meta.url), "utf8");
+    await client.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL search_path = pg_temp");
+      await client.query(`CREATE TEMP TABLE game_place_art (key text PRIMARY KEY, status text NOT NULL DEFAULT 'ready', released_claims int NOT NULL DEFAULT 0,
+          CONSTRAINT game_place_art_status_check CHECK (status IN ('making', 'ready', 'failed', 'available')));
+        CREATE TEMP TABLE game_area_art_member_budget (member_id text PRIMARY KEY);
+        CREATE TEMP TABLE health_post (id text PRIMARY KEY, deleted_at timestamptz, painting_encrypted text);
+        INSERT INTO game_place_art (key) VALUES ('area:v2:fixture'), ('poster:v1:fixture'), ('map:v1:card:fixture');
+        INSERT INTO health_post VALUES ('live', NULL, 'sealed'), ('deleted', now(), 'sealed'), ('plain', now(), NULL);`);
+      await client.query(migration);
+      await client.query(migration);
+      expect((await client.query("SELECT key FROM game_place_art ORDER BY key")).rows.map(row => row.key)).toEqual(["map:v1:card:fixture", "poster:v1:fixture"]);
+      expect((await client.query("SELECT to_regclass('pg_temp.game_area_art_member_budget') AS name")).rows[0].name).toBeNull();
+      expect((await client.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE column_name = 'released_claims' AND table_schema LIKE 'pg_temp%'")).rows[0].n).toBe(0);
+      expect((await client.query("SELECT id, painting_encrypted FROM health_post ORDER BY id")).rows).toEqual([
+        { id: "deleted", painting_encrypted: null }, { id: "live", painting_encrypted: "sealed" }, { id: "plain", painting_encrypted: null },
+      ]);
+      await expect(client.query("UPDATE game_place_art SET status = 'available'")).rejects.toThrow(/game_place_art_status_check/u);
+    } finally {
+      await client.query("ROLLBACK").catch(() => undefined);
+      await client.end();
+    }
   });
 
   it("lets only the claiming attempt finish, and never changes ready bytes", async () => {

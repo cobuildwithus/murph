@@ -2,10 +2,9 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import OpenAI, { toFile } from 'openai';
 import sharp from 'sharp';
-import { isAreaArtKey, type AreaFrame } from './area-art';
 import { coastAgreement } from './coast-check';
 import { satelliteImage } from './mapbox';
-import { ArtError, artState, ensureArt, readArtRows } from './place-art';
+import { ArtError } from './place-art';
 import { cutPolyline, decodePolyline, expandBbox, MAP_SIZES, routeBbox, townPosition, type Bbox, type Coordinate } from './route-geometry';
 import type { MapQuery } from './contract';
 import type { RouteLeg } from './state';
@@ -66,37 +65,27 @@ export async function makePaintedMap(polyline: string, size: MapQuery['size'], s
   return makePaintedFrame(routeBbox(decodePolyline(polyline), width, height), size, signal);
 }
 
-export interface AreaPainting { key: string; frame: AreaFrame }
-
-/** The selected card supplies only its tiled frame and shared art ID. */
-export async function ensureAreaArt({ key, frame }: AreaPainting, memberId: string, beforeProvider: () => Promise<void>): Promise<void> {
-  if (process.env.MURPH_HEALTH_PAINTED_RUNS !== 'true' || !isAreaArtKey(key)) return;
-  const rows = await readArtRows([key]);
-  if (artState(rows.get(key), 'map')) return;
-  await beforeProvider();
-  const bbox: Bbox = [frame.west, frame.south, frame.east, frame.north];
-  await ensureArt([{ key, kind: 'map', areaMemberId: memberId, make: signal => makePaintedFrame(bbox, 'area', signal, beforeProvider) }], rows);
+/** One repainting of a picture (PNG in, PNG out) at the model's 3:2 or square size. */
+export async function repaint(picture: Buffer, prompt: string, size: '1536x1024' | '1024x1024', signal: AbortSignal): Promise<Buffer> {
+  const image = await toFile(picture, 'map.png', { type: 'image/png' });
+  const result = await providerCall(() => client(signal).images.edit({ model: MODEL, image,
+    prompt, n: 1, size, quality: 'high', output_format: 'png' }, { signal, maxRetries: 0 }));
+  return decoded(result);
 }
 
 /** Paint the satellite canvas, crop it to the frame and verify that its coast lines up. */
-async function makePaintedFrame(bbox: Bbox, size: MapQuery['size'] | 'area', signal: AbortSignal,
-  beforeProvider?: () => Promise<void>): Promise<Buffer> {
-  const { width, height } = size === 'area' ? { width: 768, height: 512 } : MAP_SIZES[size];
+async function makePaintedFrame(bbox: Bbox, size: MapQuery['size'], signal: AbortSignal): Promise<Buffer> {
+  const { width, height } = MAP_SIZES[size];
   const canvas = size === 'drawer' ? { width: 1024, height: 1024, edit: '1024x1024' as const } : { width: 1536, height: 1024, edit: '1536x1024' as const };
-  // The three-by-two public grid already fits the edit canvas exactly.
-  const bounds = size === 'area' ? bbox : expandBbox(bbox, canvas.width / canvas.height);
-  await beforeProvider?.();
-  const photo = await satelliteImage(bounds, canvas.width, canvas.height, signal, size === 'area' ? 'center' : 'bounds');
-  const image = await toFile(photo, 'map.png', { type: 'image/png' });
-  await beforeProvider?.();
-  const result = await providerCall(() => client(signal).images.edit({ model: MODEL, image,
-    prompt: MAP_PROMPT, n: 1, size: canvas.edit, quality: 'high', output_format: 'png' }, { signal, maxRetries: 0 }));
+  const bounds = expandBbox(bbox, canvas.width / canvas.height);
+  const photo = await satelliteImage(bounds, canvas.width, canvas.height, signal);
+  const painted = await repaint(photo, MAP_PROMPT, canvas.edit, signal);
   const frame = Math.round(canvas.width * height / width);
   const crop = { left: 0, top: Math.round((canvas.height - frame) / 2), width: canvas.width, height: frame };
   // One resize per sharp pipeline: to the canvas and cut, then down to the map size.
   const cut = async (bytes: Buffer) => sharp(await sharp(bytes, { limitInputPixels: 40_000_000 })
     .resize(canvas.width, canvas.height, { fit: 'fill' }).extract(crop).png().toBuffer()).resize(width, height, { fit: 'fill' }).png().toBuffer();
-  const [paintedFrame, photoFrame] = await Promise.all([cut(decoded(result)), cut(photo)]);
+  const [paintedFrame, photoFrame] = await Promise.all([cut(painted), cut(photo)]);
   if (await coastAgreement(photoFrame, paintedFrame, width / height) < MIN_COAST_AGREEMENT) throw new ArtError('drifted');
   return sharp(paintedFrame).jpeg({ quality: 88 }).toBuffer();
 }
