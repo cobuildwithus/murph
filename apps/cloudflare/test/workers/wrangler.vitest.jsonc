@@ -3,7 +3,7 @@
   "name": "hosted-runner-vitest",
   "main": "./worker-entry.ts",
   "compatibility_date": "2026-03-27",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "webcrypto_modern_algorithms"],
   "durable_objects": {
     "bindings": [
       {

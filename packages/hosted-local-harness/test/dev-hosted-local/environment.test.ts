@@ -1701,6 +1701,7 @@ describe("buildWranglerLocalDevConfig", () => {
       "nodejs_compat",
       "containers_pid_namespace",
       "enable_request_signal",
+      "webcrypto_modern_algorithms",
     ]);
     for (const entry of containers) {
       expect(entry.ssh).toEqual({ enabled: false });

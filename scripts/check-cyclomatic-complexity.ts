@@ -473,9 +473,10 @@ const sourceMetadataKeys = new Set([
 ]);
 
 function fingerprintFunction(name: string, node: t.Node): string {
-  const syntax = JSON.stringify([name, node], (key, value: unknown) =>
-    sourceMetadataKeys.has(key) ? undefined : value
-  );
+  const syntax = JSON.stringify([name, node], (key, value: unknown) => {
+    if (sourceMetadataKeys.has(key)) return undefined;
+    return typeof value === "bigint" ? `${value}n` : value;
+  });
   return createHash("sha256").update(syntax).digest("hex");
 }
 
