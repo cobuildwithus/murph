@@ -644,14 +644,14 @@ describe("mergeCloudflareLocalEnv", () => {
     ).toThrow("Persisted local hosted crypto authority state is incomplete");
   });
 
-  it("generates ML-DSA-65 callback keys and reuses persisted keys of either kind", () => {
+  it("generates production's v1 P-256 callback key and reuses persisted keys of either kind", () => {
     const fresh = mergeCloudflareLocalEnv({ config: localConfig, existing: {}, oidcIdentity });
     const freshJwk = JSON.parse(fresh.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK);
-    expect(freshJwk).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
+    expect(freshJwk).toMatchObject({ crv: "P-256", kty: "EC" });
     expect(JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK).crv).toBe("P-256");
-    const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+    const mlDsa = generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" });
 
-    for (const jwk of [freshJwk, legacy]) {
+    for (const jwk of [freshJwk, mlDsa]) {
       const privateJson = JSON.stringify(jwk);
       const existing = { ...fresh, HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJson };
       const reloaded = mergeCloudflareLocalEnv({ config: localConfig, existing, oidcIdentity });

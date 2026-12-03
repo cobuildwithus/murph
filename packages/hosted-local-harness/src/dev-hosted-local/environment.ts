@@ -31,7 +31,6 @@ import { assertNoDeprecatedHostedLocalCodexBridgeEnv } from "./config.ts";
 import {
   createEcP256JwkPairJson,
   createLocalAuthoritySigningKey,
-  createMlDsa65JwkPair,
   parsePrivateCallbackSigningJwk,
   parsePrivateEcP256Jwk,
   type EcP256JwkPairJson,
@@ -553,9 +552,12 @@ function isHostedLocalWorktreeEnvironment(
   return normalizeOptionalString(env[HOSTED_LOCAL_WORKTREE_SCOPE_ENV]) !== null;
 }
 
+// New local keys match production's v1 ES256 signer. Hosted Temporal signs with
+// EC P-256 only until the planned ML-DSA-65 rotation, and integration proofs run
+// the hosted worker on these keys.
 function resolveCallbackSigningEnv(
   readKey: (name: string) => string | null,
-  createPair = createMlDsa65JwkPair,
+  createPair = createEcP256JwkPairJson,
 ) {
   const privateJwkJson = readKey("HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK") ?? createPair().privateJwkJson;
   const keyId = readKey("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID") ?? "v1";
