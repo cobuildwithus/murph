@@ -8,9 +8,18 @@ export const CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_KEY_HEADER =
   "x-murph-meal-photo-key";
 export const CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_SHA256_HEADER =
   "x-murph-meal-photo-sha256";
-/** A weekly game photo's own name: `<sha256 of the plaintext>.<jpg|heic>`. */
+/** A stored image's name: a game photo's `<sha256 of the plaintext>.<jpg|heic>`,
+ * kept until account deletion, or an exclusive `x/<uuid>` that can be purged alone. */
 export const CLOUDFLARE_HOSTED_CONTROL_GAME_MEDIA_ID_HEADER =
   "x-murph-game-media-id";
+/** The SHA-256 an exclusive image's bytes must have; a game photo's name carries its own. */
+export const CLOUDFLARE_HOSTED_CONTROL_IMAGE_SHA256_HEADER = "x-murph-image-sha256";
+
+/** An exclusive image: one product row owns it, and its own purge removes it. */
+export function isExclusiveImageId(value: string): boolean {
+  return /^x\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(value);
+}
+
 export const CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS = {
   progressPicStage: { method: "POST", suffix: "progress-pics/stage" },
   progressPicRead: { method: "GET", suffix: "progress-pics/read" },
@@ -23,6 +32,7 @@ export const CLOUDFLARE_HOSTED_CONTROL_USER_ROUTE_SPECS = {
   gameImageStage: { method: "POST", suffix: "game-images/stage" },
   gameImageDelivery: { method: "GET", suffix: "game-images/delivery" },
   gameImageStat: { method: "GET", suffix: "game-images/stat" },
+  gameImagePurge: { method: "DELETE", suffix: "game-images/purge" },
   gameMediaDelete: {
     method: "DELETE",
     suffix: "game-media/delete",
@@ -131,7 +141,7 @@ export function buildCloudflareHostedControlMealPhotoDeletePath(userId: string):
 }
 
 export function buildCloudflareHostedControlGameMediaPath(
-  routeName: "gameMediaDelete" | "gameMediaRead" | "gameMediaStage" | "gameMediaStat" | "gameImageStage" | "gameImageDelivery" | "gameImageStat" | "recapMediaRead" | "recapMediaStage" | "progressPicRead" | "progressPicStage",
+  routeName: "gameMediaDelete" | "gameMediaRead" | "gameMediaStage" | "gameMediaStat" | "gameImageStage" | "gameImageDelivery" | "gameImageStat" | "gameImagePurge" | "recapMediaRead" | "recapMediaStage" | "progressPicRead" | "progressPicStage",
   userId: string,
 ): string {
   return buildCloudflareHostedControlUserRoutePath(routeName, userId);

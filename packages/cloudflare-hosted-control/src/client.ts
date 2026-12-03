@@ -52,6 +52,8 @@ import { normalizeHostedExecutionBaseUrl } from "@murphai/hosted-execution/env";
 import {
   CLOUDFLARE_HOSTED_CONTROL_BROWSER_VAULT_REPLICA_NOT_FOUND_CODE,
   CLOUDFLARE_HOSTED_CONTROL_GAME_MEDIA_ID_HEADER,
+  CLOUDFLARE_HOSTED_CONTROL_IMAGE_SHA256_HEADER,
+  isExclusiveImageId,
   CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_CAPTURE_ID_HEADER,
   CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_KEY_HEADER,
   CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_SHA256_HEADER,
@@ -227,6 +229,11 @@ export type CloudflareHostedControlTelegramUsageLimitNoticeResponse =
     status: "failed";
   };
 
+type ImageKey = { mediaId: string; userId: string };
+type ImageDeliveryInput = ImageKey & { variant: "face" | "thumb" | "avatar" | "photo" };
+type ImageDelivery = { url: string; expiresAt: string } | null;
+type ImageStat = { byteLength: number } | null;
+
 export interface CloudflareHostedControlClient {
   readClinicalNoticeReaders(): Promise<{ runner: number; cloudflarePort: number }>;
   enqueueDeviceWebhook(
@@ -260,8 +267,12 @@ export interface CloudflareHostedControlClient {
   }): Promise<void>;
   putGameImage(input: { bytes: Uint8Array; contentType: "image/jpeg" | "image/heic"; mediaId: string; userId: string }): Promise<void>;
   mealThumbnailDeliveries(input: { userId: string; photos: Array<{ mediaId: string; sha256: string; byteSize: number }> }): Promise<Array<{ mediaId: string; url: string }> | null>;
-  gameImageDelivery(input: { mediaId: string; userId: string; variant: "face" | "thumb" | "avatar" | "photo" }): Promise<{ url: string; expiresAt: string } | null>;
-  statGameImage(input: { mediaId: string; userId: string }): Promise<{ byteLength: number } | null>;
+  gameImageDelivery(input: ImageDeliveryInput): Promise<ImageDelivery>;
+  statGameImage(input: ImageKey): Promise<ImageStat>;
+  putPrivateImage(input: ImageKey & { bytes: Uint8Array; sha256: string }): Promise<void>;
+  statPrivateImage(input: ImageKey): Promise<ImageStat>;
+  privateImageDelivery(input: ImageDeliveryInput): Promise<ImageDelivery>;
+  purgePrivateImage(input: ImageKey): Promise<void>;
   /** Legacy weekly game photos: Web seals them; the Worker stores the sealed envelope. */
   putRecapMedia(input: { envelope: string; hash: string; mediaId: string; userId: string }): Promise<void>;
   readRecapMedia(input: { mediaId: string; userId: string }): Promise<{ envelope: string; hash: string } | null>;
@@ -498,6 +509,47 @@ export function createCloudflareHostedControlClient(
     return session;
   };
 
+  async function stageImage(input: ImageKey & { bytes: Uint8Array }, headers: Record<string, string>) {
+    const userId = requireCloudflareHostedControlUserId(input.userId);
+    await requestHostedExecutionAuthorizedJson({
+      baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader,
+      label: "game image staging",
+      parse: (value) => {
+        if (requireRecord(value, "Game image stage").stored !== true) throw new ContractValidationError("Game image storage was not confirmed.");
+      },
+      path: buildCloudflareHostedControlGameMediaPath("gameImageStage", userId),
+      request: { body: new Uint8Array(input.bytes), method: "POST", headers },
+      timeoutMs: options.timeoutMs,
+    });
+  }
+
+  function deliverImage(input: ImageDeliveryInput, headers: Record<string, string>) {
+    const userId = requireCloudflareHostedControlUserId(input.userId);
+    return nullWhenNotFound(requestHostedExecutionAuthorizedJson({
+      baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader,
+      label: "game image delivery",
+      parse: (value) => {
+        const record = requireRecord(value, "Game image delivery");
+        if (typeof record.url !== "string" || typeof record.expiresAt !== "string") throw new ContractValidationError("Game image delivery is invalid.");
+        return { url: record.url, expiresAt: record.expiresAt };
+      },
+      path: buildCloudflareHostedControlGameMediaPath("gameImageDelivery", userId),
+      request: { method: "GET", headers: { ...headers, "x-murph-image-variant": input.variant } },
+      timeoutMs: options.timeoutMs,
+    }));
+  }
+
+  function statImage(input: ImageKey, headers: Record<string, string>) {
+    const userId = requireCloudflareHostedControlUserId(input.userId);
+    return nullWhenNotFound(requestHostedExecutionAuthorizedJson({
+      baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader,
+      label: "game image stat",
+      parse: (value) => ({ byteLength: requireNumber(requireRecord(value, "Game image stat").byteLength, "Game image byteLength") }),
+      path: buildCloudflareHostedControlGameMediaPath("gameImageStat", userId),
+      request: { method: "GET", headers }, timeoutMs: options.timeoutMs,
+    }));
+  }
+
   return {
     readClinicalNoticeReaders() {
       const nonce = crypto.randomUUID();
@@ -642,19 +694,7 @@ export function createCloudflareHostedControlClient(
       });
     },
     async putGameImage(input) {
-      const userId = requireCloudflareHostedControlUserId(input.userId);
-      await requestHostedExecutionAuthorizedJson({
-        baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader,
-        label: "game image staging",
-        parse: (value) => {
-          if (requireRecord(value, "Game image stage").stored !== true) throw new ContractValidationError("Game image storage was not confirmed.");
-          return true;
-        },
-        path: buildCloudflareHostedControlGameMediaPath("gameImageStage", userId),
-        request: { body: new Uint8Array(input.bytes), method: "POST",
-          headers: { ...gameMediaHeaders(input.mediaId), "content-type": input.contentType } },
-        timeoutMs: options.timeoutMs,
-      });
+      await stageImage(input, { ...gameMediaHeaders(input.mediaId), "content-type": input.contentType });
     },
     async mealThumbnailDeliveries(input) {
       const userId = requireCloudflareHostedControlUserId(input.userId);
@@ -673,29 +713,34 @@ export function createCloudflareHostedControlClient(
       }));
     },
     async gameImageDelivery(input) {
-      const userId = requireCloudflareHostedControlUserId(input.userId);
-      return await nullWhenNotFound(requestHostedExecutionAuthorizedJson({
-        baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader,
-        label: "game image delivery",
-        parse: (value) => {
-          const record = requireRecord(value, "Game image delivery");
-          if (typeof record.url !== "string" || typeof record.expiresAt !== "string") throw new ContractValidationError("Game image delivery is invalid.");
-          return { url: record.url, expiresAt: record.expiresAt };
-        },
-        path: buildCloudflareHostedControlGameMediaPath("gameImageDelivery", userId),
-        request: { method: "GET", headers: { ...gameMediaHeaders(input.mediaId), "x-murph-image-variant": input.variant } },
-        timeoutMs: options.timeoutMs,
-      }));
+      return deliverImage(input, gameMediaHeaders(input.mediaId));
     },
     async statGameImage(input) {
+      return statImage(input, gameMediaHeaders(input.mediaId));
+    },
+    async putPrivateImage(input) {
+      await stageImage(input, {
+        ...privateImageHeaders(input.mediaId),
+        "content-type": "image/jpeg",
+        [CLOUDFLARE_HOSTED_CONTROL_IMAGE_SHA256_HEADER]: requireSha256(input.sha256.toLowerCase(), "Private image digest"),
+      });
+    },
+    async privateImageDelivery(input) {
+      return deliverImage(input, privateImageHeaders(input.mediaId));
+    },
+    async statPrivateImage(input) {
+      return statImage(input, privateImageHeaders(input.mediaId));
+    },
+    async purgePrivateImage(input) {
       const userId = requireCloudflareHostedControlUserId(input.userId);
-      return await nullWhenNotFound(requestHostedExecutionAuthorizedJson({
+      await requestHostedExecutionAuthorizedJson({
         baseUrl, boundUserId: userId, fetchImpl, getAuthorizationHeader,
-        label: "game image stat",
-        parse: (value) => ({ byteLength: requireNumber(requireRecord(value, "Game image stat").byteLength, "Game image byteLength") }),
-        path: buildCloudflareHostedControlGameMediaPath("gameImageStat", userId),
-        request: { method: "GET", headers: gameMediaHeaders(input.mediaId) }, timeoutMs: options.timeoutMs,
-      }));
+        label: "private image purge",
+        parse: value => requireDeleted(value, "Private image purge"),
+        path: buildCloudflareHostedControlGameMediaPath("gameImagePurge", userId),
+        request: { method: "DELETE", headers: privateImageHeaders(input.mediaId) },
+        timeoutMs: options.timeoutMs,
+      });
     },
     async putRecapMedia(input) {
       const userId = requireCloudflareHostedControlUserId(input.userId);
@@ -992,6 +1037,11 @@ function gameMediaHeaders(mediaId: string): Record<string, string> {
   if (typeof mediaId !== "string" || !GAME_MEDIA_ID_PATTERN.test(mediaId)) {
     throw new ContractValidationError("Cloudflare game media id must be <sha256>.<jpg|heic>.");
   }
+  return { [CLOUDFLARE_HOSTED_CONTROL_GAME_MEDIA_ID_HEADER]: mediaId };
+}
+
+function privateImageHeaders(mediaId: string): Record<string, string> {
+  if (!isExclusiveImageId(mediaId)) throw new ContractValidationError("Private image id must be x/<uuid v4>.");
   return { [CLOUDFLARE_HOSTED_CONTROL_GAME_MEDIA_ID_HEADER]: mediaId };
 }
 

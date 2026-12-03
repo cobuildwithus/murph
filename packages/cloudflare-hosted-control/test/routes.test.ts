@@ -50,6 +50,7 @@ describe("cloudflare hosted control routes", () => {
       ["gameImageStage", "game-images/stage"],
       ["gameImageDelivery", "game-images/delivery"],
       ["gameImageStat", "game-images/stat"],
+      ["gameImagePurge", "game-images/purge"],
       ["gameMediaRead", "game-media/read"],
       ["gameMediaStage", "game-media/stage"],
       ["gameMediaStat", "game-media/stat"],
@@ -157,6 +158,7 @@ describe("cloudflare hosted control routes", () => {
       gameImageStage: { method: "POST", suffix: "game-images/stage" },
       gameImageDelivery: { method: "GET", suffix: "game-images/delivery" },
       gameImageStat: { method: "GET", suffix: "game-images/stat" },
+      gameImagePurge: { method: "DELETE", suffix: "game-images/purge" },
       gameMediaRead: { method: "GET", suffix: "game-media/read" },
       gameMediaStage: { method: "POST", suffix: "game-media/stage" },
       gameMediaStat: { method: "GET", suffix: "game-media/stat" },
@@ -217,6 +219,7 @@ describe("cloudflare hosted control routes", () => {
     expect(Object.keys(routesModule).sort()).toEqual([
       "CLOUDFLARE_HOSTED_CONTROL_BROWSER_VAULT_REPLICA_NOT_FOUND_CODE",
       "CLOUDFLARE_HOSTED_CONTROL_GAME_MEDIA_ID_HEADER",
+      "CLOUDFLARE_HOSTED_CONTROL_IMAGE_SHA256_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_CAPTURE_ID_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_KEY_HEADER",
       "CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_SHA256_HEADER",
@@ -233,6 +236,7 @@ describe("cloudflare hosted control routes", () => {
       "buildCloudflareHostedControlTelegramUsageLimitNoticePath",
       "buildCloudflareHostedControlUserDataDeletionPath",
       "buildCloudflareHostedControlUserStatusPath",
+      "isExclusiveImageId",
       "matchCloudflareHostedControlUserRoutePath",
     ]);
     expect(routesModule).toMatchObject({

@@ -212,9 +212,12 @@ describe("createCloudflareHostedControlClient", () => {
       "gameImageDelivery",
       "getRunnerStatus",
       "mealThumbnailDeliveries",
+      "privateImageDelivery",
+      "purgePrivateImage",
       "purgeRuntimeResource",
       "putGameImage",
       "putGameMedia",
+      "putPrivateImage",
       "putProgressPic",
       "putRecapMedia",
       "readClinicalBatch",
@@ -228,6 +231,7 @@ describe("createCloudflareHostedControlClient", () => {
       "stageMealPhoto",
       "statGameImage",
       "statGameMedia",
+      "statPrivateImage",
     ]);
   });
 
@@ -2008,6 +2012,57 @@ describe("createCloudflareHostedControlClient", () => {
       const missing = gameMediaClient(() => createJsonResponse({}, { status: 404 }));
       await expect(missing.client.gameImageDelivery({ mediaId, userId: "user_123", variant: "photo" })).resolves.toBeNull();
       await expect(missing.client.statGameImage({ mediaId, userId: "user_123" })).resolves.toBeNull();
+    });
+
+    it("stages, stats, signs and purges exclusive images under the bound owner", async () => {
+      const key = { mediaId: "x/e48decb7-2afd-4cb8-966d-c55c691ceb12", userId: "synthetic-owner" };
+      const bytes = new Uint8Array([255, 216, 255]), sha256 = "a".repeat(64);
+      const stage = gameMediaClient(() => createJsonResponse({ stored: true }));
+      await stage.client.putPrivateImage({ ...key, bytes, sha256: sha256.toUpperCase() });
+      const staged = observed(stage.fetchImpl);
+      expect(staged.headers.get("x-murph-image-sha256")).toBe(sha256);
+      expect(staged.headers.get("content-type")).toBe("image/jpeg");
+      expect(staged.init.body).toEqual(bytes);
+
+      const stat = gameMediaClient(() => createJsonResponse({ byteLength: bytes.length }));
+      await expect(stat.client.statPrivateImage(key)).resolves.toEqual({ byteLength: bytes.length });
+      const capability = { url: "https://imagedelivery.net/a/b/c?exp=1&sig=synthetic", expiresAt: "2030-01-01T00:00:00Z" };
+      const signed = gameMediaClient(() => createJsonResponse(capability));
+      await expect(signed.client.privateImageDelivery({ ...key, variant: "photo" })).resolves.toEqual(capability);
+      expect(observed(signed.fetchImpl).headers.get("x-murph-image-variant")).toBe("photo");
+      const purge = gameMediaClient(() => createJsonResponse({ deleted: true }));
+      await purge.client.purgePrivateImage(key);
+      for (const [call, method, suffix] of [
+        [stage, "POST", "stage"], [stat, "GET", "stat"], [signed, "GET", "delivery"], [purge, "DELETE", "purge"],
+      ] as const) {
+        const request = observed(call.fetchImpl);
+        expect(request.url).toBe(`https://runner.example.test/internal/users/${key.userId}/game-images/${suffix}`);
+        expect(request.init.method).toBe(method);
+        expect(request.headers.get("x-murph-game-media-id")).toBe(key.mediaId);
+        expect(request.headers.get("x-hosted-execution-user-id")).toBe(key.userId);
+        expect(request.headers.get("authorization")).toBe("Bearer token-123");
+      }
+      const missing = gameMediaClient(() => createJsonResponse({}, { status: 404 }));
+      await expect(missing.client.statPrivateImage(key)).resolves.toBeNull();
+      await expect(missing.client.privateImageDelivery({ ...key, variant: "avatar" })).resolves.toBeNull();
+      const unconfirmed = gameMediaClient(() => createJsonResponse({ deleted: false }));
+      await expect(unconfirmed.client.purgePrivateImage(key)).rejects.toMatchObject({ cause: { message: expect.stringContaining("deleted must be true") } });
+    });
+
+    it("keeps game and exclusive client keys disjoint before issuing requests", async () => {
+      const { client, fetchImpl } = gameMediaClient(() => createJsonResponse({}));
+      const privateKey = { mediaId: "x/e48decb7-2afd-4cb8-966d-c55c691ceb12", userId: "synthetic-owner" };
+      const gameKey = { ...privateKey, mediaId };
+      const bytes = new Uint8Array([1]);
+      await expect(client.gameImageDelivery({ ...privateKey, variant: "photo" })).rejects.toThrow();
+      await expect(client.statGameImage(privateKey)).rejects.toThrow();
+      await expect(client.putGameImage({ ...privateKey, bytes, contentType: "image/jpeg" })).rejects.toThrow();
+      await expect(client.privateImageDelivery({ ...gameKey, variant: "photo" })).rejects.toThrow();
+      await expect(client.statPrivateImage(gameKey)).rejects.toThrow();
+      await expect(client.purgePrivateImage(gameKey)).rejects.toThrow();
+      await expect(client.putPrivateImage({ ...gameKey, bytes, sha256: "a".repeat(64) })).rejects.toThrow();
+      await expect(client.putPrivateImage({ ...privateKey, bytes, sha256: "bad-digest" })).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
     });
 
     it("binds recap storage to its owner and preserves storage failures", async () => {
