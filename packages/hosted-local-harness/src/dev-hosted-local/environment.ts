@@ -1,4 +1,5 @@
 import { removeHostedLocalWebAuthorityEnvironment } from "../authority-env.ts";
+import { parseCallbackKeyJsonObject, parseCallbackPublicKeyring } from "@murphai/hosted-execution/auth";
 import { createHash, createPrivateKey, createPublicKey, randomBytes } from "node:crypto";
 import { lstat, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
@@ -30,9 +31,12 @@ import { assertNoDeprecatedHostedLocalCodexBridgeEnv } from "./config.ts";
 import {
   createEcP256JwkPairJson,
   createEcP256SigningKeyJson,
+  createMlDsa65JwkPair,
+  parsePrivateCallbackSigningJwk,
   parsePrivateEcP256Jwk,
   type EcP256JwkPairJson,
   type EcP256SigningKeyJson,
+  toPublicCallbackSigningJwk,
   toPublicEcP256Jwk,
 } from "./crypto.ts";
 import type {
@@ -263,20 +267,7 @@ export function mergeCloudflareLocalEnv(input: {
   const cloudflareAutomationKeyId =
     readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID")
     ?? "cloudflare-automation:local";
-  const callbackSigningPrivateJwkJson =
-    readHostedLocalKey("HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK")
-    ?? createJwkPair().privateJwkJson;
-  const callbackSigningKeyId =
-    readHostedLocalKey("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID")
-    ?? "v1";
-  const callbackSigningPublicJwkJson = JSON.stringify(
-    toPublicEcP256Jwk(parsePrivateEcP256Jwk(callbackSigningPrivateJwkJson)),
-  );
-  const callbackSigningPublicKeyringJson = buildCallbackSigningPublicKeyringJson({
-    currentKeyId: callbackSigningKeyId,
-    currentPublicJwkJson: callbackSigningPublicJwkJson,
-    existingKeyringJson: readHostedLocalKey("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON"),
-  });
+  const callbackSigningEnv = resolveCallbackSigningEnv(readHostedLocalKey, input.createJwkPair);
   const hostedDeviceRoutingIndexKey =
     readHostedLocalKey("HOSTED_DEVICE_ROUTING_INDEX_KEY") ?? createEnvelopeKey();
   const hostedLogFingerprintSecret =
@@ -357,9 +348,7 @@ export function mergeCloudflareLocalEnv(input: {
             normalizedOverrides.HOSTED_EXECUTION_RUNNER_HOST_ALIAS.trim(),
         }
       : {}),
-    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackSigningPrivateJwkJson,
-    HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: callbackSigningKeyId,
-    HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: callbackSigningPublicKeyringJson,
+    ...callbackSigningEnv,
     HOSTED_WEB_BASE_URL: webOrigin,
   };
 
@@ -586,13 +575,33 @@ function isHostedLocalWorktreeEnvironment(
   return normalizeOptionalString(env[HOSTED_LOCAL_WORKTREE_SCOPE_ENV]) !== null;
 }
 
+function resolveCallbackSigningEnv(
+  readKey: (name: string) => string | null,
+  createPair = createMlDsa65JwkPair,
+) {
+  const privateJwkJson = readKey("HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK") ?? createPair().privateJwkJson;
+  const keyId = readKey("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID") ?? "v1";
+  return {
+    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwkJson,
+    HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: keyId,
+    HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: buildCallbackSigningPublicKeyringJson({
+      currentKeyId: keyId,
+      currentPublicJwkJson: JSON.stringify(toPublicCallbackSigningJwk(parsePrivateCallbackSigningJwk(privateJwkJson))),
+      existingKeyringJson: readKey("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON"),
+    }),
+  };
+}
+
 function buildCallbackSigningPublicKeyringJson(input: {
   currentKeyId: string;
   currentPublicJwkJson: string;
   existingKeyringJson: string | null;
 }): string {
-  const keyring = parseOptionalJsonObject(input.existingKeyringJson) ?? {};
-  keyring[input.currentKeyId] = JSON.parse(input.currentPublicJwkJson);
+  const existing = input.existingKeyringJson
+    ? parseCallbackKeyJsonObject(input.existingKeyringJson, "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON")
+    : {};
+  const keyring = { ...existing, [input.currentKeyId]: JSON.parse(input.currentPublicJwkJson) };
+  parseCallbackPublicKeyring(keyring);
   return JSON.stringify(keyring);
 }
 
@@ -719,7 +728,7 @@ export function buildHostedLocalDevOverrides(
     cloudflareDevVars.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID?.trim();
   const hostedCryptoEnv = cloudflareDevVars.HOSTED_CRYPTO_ENV?.trim();
   const callbackPublicJwkJson = callbackPrivateJwkJson
-    ? JSON.stringify(toPublicEcP256Jwk(parsePrivateEcP256Jwk(callbackPrivateJwkJson)))
+    ? JSON.stringify(toPublicCallbackSigningJwk(parsePrivateCallbackSigningJwk(callbackPrivateJwkJson)))
     : null;
   const callbackPublicKeyringJson =
     callbackPublicJwkJson && callbackKeyId

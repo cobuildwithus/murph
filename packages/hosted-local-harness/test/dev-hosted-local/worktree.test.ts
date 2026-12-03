@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import process from "node:process";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -64,19 +65,9 @@ const ports = {
 function buildValidHostedLocalWorktreeCryptoStateText(
   overrides: Record<string, string> = {},
 ): string {
-  const privateJwk = JSON.stringify({
-    crv: "P-256",
-    d: "test-d",
-    kty: "EC",
-    x: "test-x",
-    y: "test-y",
-  });
-  const publicJwkRecord = {
-    crv: "P-256",
-    kty: "EC",
-    x: "test-x",
-    y: "test-y",
-  };
+  const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const privateJwk = JSON.stringify(pair.privateKey.export({ format: "jwk" }));
+  const publicJwkRecord = pair.publicKey.export({ format: "jwk" });
   const publicJwk = JSON.stringify(publicJwkRecord);
   const publicKeyPem =
     "-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----";
@@ -688,7 +679,7 @@ describe("hosted-local worktree config", () => {
     ).toThrow("worktree slug");
   });
 
-  it("validates paired crypto state when the explicit database create skip flag is set", async () => {
+  it.each(["ES256", "ML-DSA-65"])("validates persisted %s callback keys before reusing a worktree", async (alg) => {
     const config = buildHostedLocalWorktreeConfig({
       env: {
         MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1",
@@ -696,8 +687,14 @@ describe("hosted-local worktree config", () => {
       ports,
       slug: "feature-a",
     });
+    const pair = alg === "ES256"
+      ? generateKeyPairSync("ec", { namedCurve: "P-256" })
+      : generateKeyPairSync("ml-dsa-65");
     worktreeMocks.readFile.mockResolvedValueOnce(
-      buildValidHostedLocalWorktreeCryptoStateText(),
+      buildValidHostedLocalWorktreeCryptoStateText({
+        HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: JSON.stringify(pair.privateKey.export({ format: "jwk" })),
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ v1: pair.publicKey.export({ format: "jwk" }) }),
+      }),
     );
 
     await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({
@@ -708,6 +705,33 @@ describe("hosted-local worktree config", () => {
       expect.stringContaining(".tmp/hosted-local-worktrees/feature-a/hosted-local-crypto-state.dev.vars"),
       "utf8",
     );
+    expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it("refuses persisted callback keys with mismatched private and public material", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "feature-a" });
+    for (const generate of [
+      () => generateKeyPairSync("ml-dsa-65"),
+      () => generateKeyPairSync("ec", { namedCurve: "P-256" }),
+    ]) {
+      const jwk = { ...generate().privateKey.export({ format: "jwk" }), ...generate().publicKey.export({ format: "jwk" }) };
+      worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+        HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: JSON.stringify(jwk),
+      }));
+      await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow("has invalid HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK");
+    }
+    expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it("refuses persisted keyrings containing private fields or malformed retained keys", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "feature-a" });
+    const publicJwk = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "jwk" });
+    for (const invalid of [{ ...publicJwk, priv: "" }, { ...publicJwk, d: "" }, { ...publicJwk, y: "AA" }]) {
+      worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ retained: invalid }),
+      }));
+      await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow("has invalid HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON");
+    }
     expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
   });
 

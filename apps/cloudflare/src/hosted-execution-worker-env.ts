@@ -1,3 +1,4 @@
+import type { HostedWebCallbackSigningEnvironment } from "@murphai/hosted-execution/auth";
 import {
   assertHostedRuntimeProcessingTimeoutMs,
   HOSTED_EXECUTION_DEFAULT_RUNNER_IDLE_TTL_MS,
@@ -42,6 +43,19 @@ export interface HostedExecutionWorkerEnvironmentOptions {
 
 interface HostedExecutionWorkerBaseUrlOptions extends HostedExecutionBaseUrlNormalizationOptions {
   rejectHttpLoopbackInProduction?: boolean;
+}
+
+export function readHostedWebCallbackSigningEnvironment(
+  source: EnvSource = process.env,
+): HostedWebCallbackSigningEnvironment {
+  return {
+    keyId: normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID) ?? "v1",
+    privateKeyJwkJson: requireHostedExecutionString(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK,
+      "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
+    ),
+    publicKeyringJson: normalizeHostedExecutionString(source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON),
+  };
 }
 
 export function readHostedExecutionWorkerEnvironment(

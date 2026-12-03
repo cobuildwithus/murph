@@ -1,3 +1,4 @@
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -70,26 +71,13 @@ const oidcIdentity: HostedExecutionOidcIdentity = {
   teamSlug: "murph",
 };
 
-const callbackPrivateJwkJson = JSON.stringify({
-  crv: "P-256",
-  d: "callback-d",
-  kty: "EC",
-  x: "callback-x",
-  y: "callback-y",
-});
-const generatedPrivateJwkJson = JSON.stringify({
-  crv: "P-256",
-  d: "generated-d",
-  kty: "EC",
-  x: "generated-x",
-  y: "generated-y",
-});
-const generatedPublicJwkJson = JSON.stringify({
-  crv: "P-256",
-  kty: "EC",
-  x: "generated-x",
-  y: "generated-y",
-});
+const callbackPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const callbackPrivateJwkJson = JSON.stringify(callbackPair.privateKey.export({ format: "jwk" }));
+const callbackPublicJwk = callbackPair.publicKey.export({ format: "jwk" });
+const generatedPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const generatedPrivateJwkJson = JSON.stringify(generatedPair.privateKey.export({ format: "jwk" }));
+const generatedPublicJwk = generatedPair.publicKey.export({ format: "jwk" });
+const generatedPublicJwkJson = JSON.stringify(generatedPublicJwk);
 const generatedAuthorityPrivateJwkJson = JSON.stringify({
   crv: "P-256",
   d: "authority-d",
@@ -228,8 +216,8 @@ describe("mergeCloudflareLocalEnv", () => {
       }),
     });
 
-    expect(merged.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK).toContain("generated-d");
-    expect(merged.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK).toContain("generated-x");
+    expect(merged.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK).toBe(generatedPrivateJwkJson);
+    expect(merged.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK).toBe(generatedPublicJwkJson);
     expect(merged.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID).toBe(
       "cloudflare-automation:local",
     );
@@ -254,16 +242,7 @@ describe("mergeCloudflareLocalEnv", () => {
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBe("generated-envelope");
     expect(merged.HOSTED_LOG_FINGERPRINT_SECRET).toBe("generated-envelope");
     expect(merged.HOSTED_PROVIDER_EGRESS_CREDENTIAL_SIGNING_SECRET).toBeUndefined();
-    expect(merged.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON).toBe(
-      JSON.stringify({
-        v1: {
-          crv: "P-256",
-          kty: "EC",
-          x: "callback-x",
-          y: "callback-y",
-        },
-      }),
-    );
+    expect(JSON.parse(merged.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON)).toEqual({ v1: callbackPublicJwk });
     expect(merged.HOSTED_EXECUTION_INTERNAL_PROXY_UPSTREAM_BASE_URL).toBeUndefined();
     expect(merged.HOSTED_EXECUTION_LOCAL_LOOPBACK_PROXY_TOKEN).toBeUndefined();
     expect(merged.HOSTED_EXECUTION_VERCEL_OIDC_TEAM_SLUG).toBe("murph");
@@ -647,6 +626,38 @@ describe("mergeCloudflareLocalEnv", () => {
     ).toThrow("Persisted local hosted crypto authority state is incomplete");
   });
 
+  it("generates ML-DSA-65 callback keys and reuses persisted keys of either kind", () => {
+    const fresh = mergeCloudflareLocalEnv({ config: localConfig, existing: {}, oidcIdentity });
+    const freshJwk = JSON.parse(fresh.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK);
+    expect(freshJwk).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
+    expect(JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK).crv).toBe("P-256");
+    const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+
+    for (const jwk of [freshJwk, legacy]) {
+      const privateJson = JSON.stringify(jwk);
+      const existing = { ...fresh, HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJson };
+      const reloaded = mergeCloudflareLocalEnv({ config: localConfig, existing, oidcIdentity });
+      expect(reloaded.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK).toBe(privateJson);
+      const web = buildHostedLocalDevOverrides(localConfig, reloaded);
+      const expected = createPublicKey(createPrivateKey({ format: "jwk", key: jwk })).export({ format: "jwk" });
+      expect(JSON.parse(web.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK!)).toEqual(expected);
+      expect(JSON.parse(web.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON!)).toEqual({ v1: expected });
+    }
+  });
+
+  it("rejects invalid retained keys before passing a local keyring to the Worker or Web", () => {
+    for (const invalid of [{ ...callbackPublicJwk, d: "" }, { ...callbackPublicJwk, priv: "" }, { ...callbackPublicJwk, x: "AA" }]) {
+      const existing = {
+        HOSTED_CRYPTO_ENV: "local",
+        HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "v1",
+        HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackPrivateJwkJson,
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ retained: invalid }),
+      };
+      expect(() => mergeCloudflareLocalEnv({ config: localConfig, existing, oidcIdentity })).toThrow("PUBLIC_KEYRING_JSON.retained");
+      expect(() => buildHostedLocalDevOverrides(localConfig, existing)).toThrow("PUBLIC_KEYRING_JSON.retained");
+    }
+  });
+
   it("repairs stale callback keyring entries for the current signing key", () => {
     const merged = mergeCloudflareLocalEnv({
       config: localConfig,
@@ -655,12 +666,7 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v1",
         HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackPrivateJwkJson,
         HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({
-          "callback:v0": {
-            crv: "P-256",
-            kty: "EC",
-            x: "older-x",
-            y: "older-y",
-          },
+          "callback:v0": generatedPublicJwk,
           "callback:v1": {
             crv: "P-256",
             kty: "EC",
@@ -682,18 +688,8 @@ describe("mergeCloudflareLocalEnv", () => {
     });
 
     expect(JSON.parse(merged.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON)).toEqual({
-      "callback:v0": {
-        crv: "P-256",
-        kty: "EC",
-        x: "older-x",
-        y: "older-y",
-      },
-      "callback:v1": {
-        crv: "P-256",
-        kty: "EC",
-        x: "callback-x",
-        y: "callback-y",
-      },
+      "callback:v0": generatedPublicJwk,
+      "callback:v1": callbackPublicJwk,
     });
   });
 
@@ -1031,19 +1027,9 @@ describe("buildHostedLocalDevOverrides", () => {
       x: "cloudflare-x",
       y: "cloudflare-y",
     });
-    expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK ?? "")).toEqual({
-      crv: "P-256",
-      kty: "EC",
-      x: "callback-x",
-      y: "callback-y",
-    });
+    expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK ?? "")).toEqual(callbackPublicJwk);
     expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON ?? "")).toEqual({
-      "callback:v1": {
-        crv: "P-256",
-        kty: "EC",
-        x: "callback-x",
-        y: "callback-y",
-      },
+      "callback:v1": callbackPublicJwk,
     });
   });
 
@@ -1159,19 +1145,9 @@ describe("buildHostedLocalDevOverrides", () => {
       }),
     });
 
-    expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK ?? "")).toEqual({
-      crv: "P-256",
-      kty: "EC",
-      x: "callback-x",
-      y: "callback-y",
-    });
+    expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK ?? "")).toEqual(callbackPublicJwk);
     expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON ?? "")).toEqual({
-      "callback:v1": {
-        crv: "P-256",
-        kty: "EC",
-        x: "callback-x",
-        y: "callback-y",
-      },
+      "callback:v1": callbackPublicJwk,
     });
   });
 });
@@ -1306,6 +1282,7 @@ describe("buildWranglerVarArgs", () => {
         HOSTED_EXECUTION_VERCEL_OIDC_JWKS_URL: "http://127.0.0.1:4010/.well-known/jwks",
         HOSTED_WEB_BASE_URL: "http://localhost:3000",
         HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v1",
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: "{}",
         LINQ_ATTACHMENT_CDN_BASE_URL: "http://127.0.0.1:4011/attachment-downloads",
         [HOSTED_RUNTIME_CODEX_MODEL_PROVIDER_BASE_URL_ENV]:
           "http://127.0.0.1:4222/v1",
@@ -1322,6 +1299,8 @@ describe("buildWranglerVarArgs", () => {
       "HOSTED_WEB_BASE_URL:http://localhost:3000",
       "--var",
       "HOSTED_WEB_CALLBACK_SIGNING_KEY_ID:callback:v1",
+      "--var",
+      "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON:{}",
       "--var",
       "LINQ_ATTACHMENT_CDN_BASE_URL:http://127.0.0.1:4011/attachment-downloads",
       "--var",
