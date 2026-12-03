@@ -55,31 +55,11 @@
   ],
   "ideas": [
     {
-      "key": "steps",
-      "title": "Daily steps",
-      "icon": "steps",
-      "hint": "Days with 9k steps or more.",
-      "weeks": 21,
-      "good": "For your heart",
-      "plan": {
-        "last": 1,
-        "goal": 5,
-        "lastText": "1 day",
-        "goalText": "5 days"
-      },
-      "counts": "Your watch counts it",
-      "watches": null,
-      "texts": {
-        "monday": "New week: 9k steps on 5 days (1 last week).",
-        "thursday": "Halfway through the week: 2 of 5 days at 9k steps so far."
-      }
-    },
-    {
       "key": "strength",
       "title": "Strength",
       "icon": "lifts",
       "hint": "Weights, bands or body weight. Record it as a strength workout on your watch.",
-      "weeks": null,
+      "weeks": 41,
       "good": "For strength",
       "plan": {
         "last": 0,
@@ -92,6 +72,26 @@
       "texts": {
         "monday": "New week: 1 strength session.",
         "thursday": "Halfway through the week: 0 of 1 strength session so far."
+      }
+    },
+    {
+      "key": "steps",
+      "title": "Daily steps",
+      "icon": "steps",
+      "hint": "Days with 9k steps or more.",
+      "weeks": 16,
+      "good": "For your heart",
+      "plan": {
+        "last": 1,
+        "goal": 5,
+        "lastText": "1 day",
+        "goalText": "5 days"
+      },
+      "counts": "Your watch counts it",
+      "watches": null,
+      "texts": {
+        "monday": "New week: 9k steps on 5 days (1 last week).",
+        "thursday": "Halfway through the week: 2 of 5 days at 9k steps so far."
       }
     },
     {

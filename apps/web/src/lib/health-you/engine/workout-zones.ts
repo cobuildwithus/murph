@@ -130,13 +130,36 @@ function dailyZoneDoses(data: MemberEvidence, at: string) {
   return days;
 }
 
+const zoneGrade = "C, workout HR reserve to hip activity bridge",
+  zoneSource = "https://doi.org/10.1136/bmj.l4570";
+
+function zoneLog(minutes: number, overlap: number) {
+  return 0.58 * (dose("mvpa_device", minutes) - dose("mvpa_device", overlap));
+}
+
+/** A kept dose of zone minutes, at its steady level, for a member with no zone sessions to count yet. */
+function filledZones(core: Rows, mult: number, swap?: FactorSwap) {
+  if (!swap?.fill || swap.key !== "zone_intensity" || typeof swap.value !== "number") return null;
+  const q = model.projection.zone_quality,
+    years = mult * q * zoneLog(swap.value, 0);
+  return {
+    session_pace: 0,
+    ...factor("zone_intensity", swap.value, swap.unit, null, years, q, zoneGrade, zoneSource),
+    moderate_min_day: swap.value,
+    vigorous_min_day: 0,
+    level: years,
+    confidence: 1,
+    series: JSON.stringify(["zones", Boolean(core.steps), ""]),
+  };
+}
+
 export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult: number, swap?: FactorSwap) {
   const limit = restrictions(data.profile);
   if (core.activity || core.hip_minutes || limit.pulse || limit.restricted) return null;
   const days = dailyZoneDoses(data, at);
   const dates = [...days.keys()].sort(),
     latest = dates.at(-1);
-  if (!latest || distance(at, latest) > 7) return null;
+  if (!latest || distance(at, latest) > 7) return filledZones(core, mult, swap);
   const span = model.projection.zone_max_days,
     q = model.projection.zone_quality;
   let start = "",
@@ -160,11 +183,11 @@ export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult:
     mod = sessions.reduce((s, d) => s + d.mod, 0) / span;
     vig = sessions.reduce((s, d) => s + d.vig, 0) / span;
     const overlap = core.steps ? sumYears(sessions.map((s) => (s.steps ? s.mod + s.vig : 0))) / span : 0;
-    const log = 0.58 * (dose("mvpa_device", swappedNumber(swap, "zone_intensity", mod + 2 * vig)) - dose("mvpa_device", overlap));
+    const log = zoneLog(swappedNumber(swap, "zone_intensity", mod + 2 * vig), overlap);
     if (state === null) start = date;
     state = updateLevel(state, mult * q * log);
   }
-  if (state === null) return null;
+  if (state === null) return filledZones(core, mult, swap);
   const recent = dates.filter((d) => distance(at, d) < 7).map((d) => days.get(d)!);
   const prior = dates.filter((d) => between(distance(at, d), 14, 55)).map((d) => days.get(d)!);
   const weighted: number[] = [];
@@ -184,8 +207,8 @@ export function workoutZones(data: MemberEvidence, at: string, core: Rows, mult:
       null,
       state,
       q,
-      "C, workout HR reserve to hip activity bridge",
-      "https://doi.org/10.1136/bmj.l4570",
+      zoneGrade,
+      zoneSource,
     ),
     moderate_min_day: mod,
     vigorous_min_day: vig,

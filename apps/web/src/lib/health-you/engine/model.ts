@@ -3,7 +3,13 @@ import aggregate from "./model.json";
 export type Sex = "1" | "2";
 export type Scalar = number | string;
 /** One resolved measurement, expressed in the selected r26 instrument's units. */
-export interface FactorSwap { key: string; value: Scalar; unit: string }
+export interface FactorSwap {
+  key: string;
+  value: Scalar;
+  unit: string;
+  /** Price this dose of lifting or zone minutes even where the evidence has no row for it yet. */
+  fill?: boolean;
+}
 
 export function swappedNumber(swap: FactorSwap | undefined, key: string, value: number) {
   return swap?.key === key && typeof swap.value === "number" ? swap.value : value;
