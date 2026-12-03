@@ -1446,7 +1446,14 @@ Callback auth contract:
 - `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID` selects the active callback key id and
   defaults to `v1`
 - `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON` is the optional
-  `{ keyId: publicJwk }` verification keyring for staged rotation
+  `{ keyId: publicJwk }` verification keyring for staged rotation. Preload the
+  P-256 public key under `v1` and the ML-DSA-65 public key under `v2` on
+  both Web and Cloudflare. Once both verifiers accept both IDs, switch Web's
+  `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK` and `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID`
+  together. Switch `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK` and
+  `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID` together on each signer. Retain `v1`
+  on both verifiers until Cloudflare, Temporal, and smoke tooling have switched
+  and the last `v1` callbacks have expired.
 - `apps/cloudflare` signs those callbacks with
   `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK`
 - `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK` stays in the Cloudflare worker

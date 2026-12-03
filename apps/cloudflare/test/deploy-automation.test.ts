@@ -165,6 +165,7 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_EMAIL_FROM_ADDRESS: "assistant@mail.example.test",
       HOSTED_EMAIL_LOCAL_PART: "assistant",
       HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v2",
+      HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: "{}",
       TELEGRAM_BOT_USERNAME: "hosted_bot",
     });
     const config = buildHostedWranglerDeployConfig(environment) as {
@@ -446,6 +447,7 @@ describe("hosted deploy automation helpers", () => {
     expect(config.vars.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID).toBe("cloudflare-automation:v2");
     expect(config.vars.HOSTED_CRYPTO_ENV).toBe("production");
     expect(config.vars.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID).toBe("callback:v2");
+    expect(config.vars.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON).toBe("{}");
     expect(config.vars.HOSTED_ASSISTANT_APPROVAL_POLICY).toBe("never");
     expect(config.vars.HOSTED_ASSISTANT_MODEL).toBe("gpt-6.2-sol");
     expect(config.vars.HOSTED_ASSISTANT_PROVIDER).toBe("openai");

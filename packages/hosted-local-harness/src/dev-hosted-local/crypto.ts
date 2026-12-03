@@ -1,5 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 
+export { parsePrivateCallbackSigningJwk, toPublicCallbackSigningJwk } from "@murphai/hosted-execution/auth";
+
 export interface EcP256JwkPairJson {
   privateJwkJson: string;
   publicJwkJson: string;
@@ -8,6 +10,14 @@ export interface EcP256JwkPairJson {
 export interface EcP256SigningKeyJson {
   privateJwkJson: string;
   publicKeyPem: string;
+}
+
+export function createMlDsa65JwkPair() {
+  const { privateKey, publicKey } = generateKeyPairSync("ml-dsa-65");
+  return {
+    privateJwkJson: JSON.stringify(privateKey.export({ format: "jwk" })),
+    publicJwkJson: JSON.stringify(publicKey.export({ format: "jwk" })),
+  };
 }
 
 export function createEcP256JwkPairJson(): EcP256JwkPairJson {

@@ -6,6 +6,19 @@ import {
   HOSTED_EXECUTION_TIMESTAMP_HEADER,
 } from "./contracts.ts";
 
+import { signCallbackPayload } from "./callback-signing-keys.ts";
+export {
+  decodeCallbackSignature,
+  parseCallbackKeyJsonObject,
+  parseCallbackPublicKeyring,
+  parseCallbackVerificationKey,
+  parsePrivateCallbackSigningJwk,
+  readCallbackVerificationKeyring,
+  toPublicCallbackSigningJwk,
+  verifyCallbackSignature,
+  type CallbackVerificationKey,
+} from "./callback-signing-keys.ts";
+
 // Query material already participates in the callback signature. Using it keeps
 // consumer-first deployment compatible with the existing signing protocol.
 const RUNTIME_AUTHORITY_QUERY = "runtimeAuthority";
@@ -160,4 +173,41 @@ function encodeUtf8(value: string): ArrayBuffer {
   const buffer = new ArrayBuffer(encoded.byteLength);
   new Uint8Array(buffer).set(encoded);
   return buffer;
+}
+
+export interface HostedWebCallbackSigningEnvironment {
+  keyId: string;
+  privateKeyJwkJson: string;
+  publicKeyringJson?: string | null;
+}
+
+export async function createHostedWebCallbackSignatureHeaders(input: {
+  environment: HostedWebCallbackSigningEnvironment;
+  method?: string;
+  nonce?: string | null;
+  path?: string;
+  payload: string;
+  search?: string;
+  timestamp?: string;
+  userId?: string | null;
+}): Promise<Record<string, string>> {
+  const nonce = input.nonce?.trim() || createNonce();
+  const timestamp = input.timestamp?.trim() || new Date().toISOString();
+  const signature = await signCallbackPayload(
+    input.environment.privateKeyJwkJson,
+    encodeHostedExecutionSignedRequestPayload({ ...input, nonce, timestamp }),
+  );
+
+  return {
+    [HOSTED_EXECUTION_SIGNING_KEY_ID_HEADER]: input.environment.keyId,
+    [HOSTED_EXECUTION_NONCE_HEADER]: nonce,
+    [HOSTED_EXECUTION_SIGNATURE_HEADER]: Buffer.from(signature).toString("base64url"),
+    [HOSTED_EXECUTION_TIMESTAMP_HEADER]: timestamp,
+  };
+}
+
+function createNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

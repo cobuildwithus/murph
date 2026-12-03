@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { parseCallbackKeyJsonObject, parseCallbackPublicKeyring } from "@murphai/hosted-execution/auth";
 
 import {
   sanitizeHostedLocalGenericEnvironment,
@@ -22,7 +23,7 @@ import {
   repoRoot,
 } from "./constants.ts";
 import { resolveHostedLocalDevConfig } from "./config.ts";
-import { parsePrivateEcP256Jwk } from "./crypto.ts";
+import { parsePrivateCallbackSigningJwk, parsePrivateEcP256Jwk } from "./crypto.ts";
 import {
   buildHostedRunnerLocalBuildId,
   isHostedLocalTruthyEnvValue,
@@ -608,7 +609,11 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
     "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
   ] as const) {
     try {
-      parsePrivateEcP256Jwk(parsed[name]!, name);
+      if (name === "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK") {
+        createPrivateKey({ format: "jwk", key: parsePrivateCallbackSigningJwk(parsed[name], name) });
+      } else {
+        parsePrivateEcP256Jwk(parsed[name], name);
+      }
     } catch {
       throw new Error(`has invalid ${name}`);
     }
@@ -617,9 +622,15 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
   for (const name of [
     "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
     "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK",
-    "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON",
   ] as const) {
     assertJsonRecordEnv(parsed[name]!, name);
+  }
+
+  const keyringName = "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON";
+  try {
+    parseCallbackPublicKeyring(parseCallbackKeyJsonObject(parsed[keyringName], keyringName));
+  } catch {
+    throw new Error(`has invalid ${keyringName}`);
   }
 
   const authorityPublicKey = parsed.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM;
