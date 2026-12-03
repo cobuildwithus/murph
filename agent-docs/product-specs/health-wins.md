@@ -360,38 +360,34 @@ Each entry has a `label`, a formatted string `value` and an optional `unit`.
 
 Heart rate stays on its own card, so leaving that card out or hiding its numbers never shares a heart rate.
 The original chart also includes `chips: [distance, pace]` for older apps: speed for a ride, moving time for a hike.
-The frame covers three by two Web Mercator tiles. Zoom 15 gives the smallest geographic frame. Larger
-routes use a coarser zoom. A block may slide by whole tiles to enclose a route
-that crosses a block edge. A date-line crossing can have an east bound above
-180 degrees to keep the frame continuous. Latitudes beyond the Mercator limit
-project to the outermost tile row.
-
-The published chart can also carry `art: {key}`. The key is `area:v2:` followed
-by an unpadded base64url HMAC-SHA256 of the northwest tile's `z/x/y`. The server
-uses a purpose-specific key from `HOSTED_CONTACT_PRIVACY_KEYS`, selected by
-`HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION`. Runs in the same frame share
-a key under that version. Rotation changes the painting key on future cards.
-Published cards keep their original painting keys and can still fetch ready
-JPEGs. The key reveals no coordinates. Previews use the native map. If Web
-lacks a usable key, the published chart also uses the native map.
+The frame is the route's own box on the Web Mercator projection: 3:2, centered
+on the paths, with the route filling 60% of the binding side and at least one
+kilometre across. A date-line crossing can have an east bound above 180 degrees
+to keep the frame continuous. The frame reveals no more than the paths.
 
 With `MURPH_HEALTH_PAINTED_RUNS=true`, committing a new post with a selected
-route map schedules a painting after the response. Before each provider call,
-Web checks the author's current access and consent and confirms the post
-still contains that route card. Mapbox receives the frame from the card. The
-image provider repaints its satellite image. Everyone with the same key shares
-one painting and the phone draws the sealed path on top.
+route map paints it once after the response. Mapbox receives the card's frame.
+Web draws each path as its own orange stroke on the satellite picture, so a gap
+the phone cut stays a gap, and the image provider repaints the picture with the
+route painted in as a cream line. Nothing is drawn over it afterwards. Before
+the satellite request, before each image attempt and before storing, Web checks
+the author's current access and consent, their route recording, and that the
+post still carries the route card. A member's first five recorded posts of a UTC
+day (deleted ones included) are painted. Each post gets two image attempts at
+most, each from the allowance of 150 image attempts per UTC day that game art
+shares. A refusal or the deadline ends it, and nothing is retried later.
 
-The authenticated `GET /api/game/v1/progress/art/{key}` takes the URL-encoded
-key and serves the ready JPEG. A missing painting returns 404. Reading a key
-uses no generation budget. Area and game paintings share the allowance of
-150 image attempts per UTC day. A member can start at most five area claims
-per UTC day. Reusing a ready painting or one already in progress is free.
-If the post loses admission before a provider call, Web refunds both allowances
-and the attempt, and another eligible post can claim the area immediately.
-While art is pending, over budget or unavailable, the phone uses its muted map.
-Turning the flag off stops new
-generation. Previously painted keys continue to serve their immutable JPEGs.
+The painting is the post's `painting_encrypted`, a JPEG of 1200 by 800 sealed
+under the author's key and bound to the post. Removing the route card or
+deleting the post clears it in the same update; deleting the account cascades
+it. Published reads give the route chart `painting:
+"/api/game/v1/health/posts/{id}/painting"` once it is stored, and also during
+the post's first five minutes, while it is being made. The authenticated `GET`
+there serves the JPEG to anyone who can see the post while it still carries its
+route card, and answers 404 until it exists. The app shows the painting without drawing the route over it, and its
+muted map with the route line until then or when there is none. Previews never
+carry a painting. Cards posted before per-post paintings may hold an `art` key
+for a retired shared area painting; reads drop it.
 
 The `activity_splits` card's `splits` chart contains `unit` (`mi` or `km`), a formatted
 summary `line`, and `splits: [{label, seconds, text, partial?}]`. Each row's

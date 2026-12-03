@@ -5,6 +5,7 @@ import {
   sealHostedUserSecureBoxBytes,
   sealHostedUserSecureBoxStrings,
 } from "../hosted-crypto/secure-box";
+import type { FrozenHealthCard } from "./card-options";
 
 const scope = "health-post";
 const lane = "hosted-member-private-field";
@@ -69,4 +70,24 @@ export function sealHealthPhoto({ memberId, id, value }: { memberId: string; id:
 
 export function openHealthPhoto({ memberId, id, value }: { memberId: string; id: string; value: string }) {
   return openHostedUserSecureBoxBytes({ ...photoBinding(memberId, id), value });
+}
+
+/** A post's frozen cards. Each is sealed at its position. */
+export async function openHealthPostCards(memberId: string, postId: string, encrypted: readonly string[]) {
+  const target = { memberId, table: "health_post", rowId: postId } as const;
+  const opened = await openHealthTexts(encrypted.map((value, index) => ({ ...target, field: `card:${index}`, value })));
+  return opened.map(text => JSON.parse(text) as FrozenHealthCard);
+}
+
+// A run post's painting, bound to its author and post.
+function paintingBinding(memberId: string, postId: string) {
+  return { lane, scope, userId: memberId, aad: aad({ memberId, table: "health_post", rowId: postId, field: "painting" }) } as const;
+}
+
+export function sealHealthPainting({ memberId, postId, value }: { memberId: string; postId: string; value: Uint8Array }) {
+  return sealHostedUserSecureBoxBytes({ ...paintingBinding(memberId, postId), value });
+}
+
+export function openHealthPainting({ memberId, postId, value }: { memberId: string; postId: string; value: string }) {
+  return openHostedUserSecureBoxBytes({ ...paintingBinding(memberId, postId), value });
 }

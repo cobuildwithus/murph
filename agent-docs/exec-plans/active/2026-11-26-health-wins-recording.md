@@ -16,9 +16,9 @@ GPS capture, map rendering, splits and painting have separate rollout gates.
 
 - A partner can scrub the minute averages on a published heart-rate card. Choosing
   **Hide my numbers** removes the series and numeric labels before the card is sealed.
-- For future route cards, offer a painting keyed only by a public map tile area behind
-  `MURPH_HEALTH_PAINTED_RUNS`. Start with owner evaluation. Use Apple's muted map
-  during recording and as the fallback when art is unavailable.
+- Route cards get a painting behind `MURPH_HEALTH_PAINTED_RUNS`: one per post since
+  2026-12-03 (`2026-12-03-run-paintings.md`), replacing shared tile-area paintings.
+  Use Apple's muted map during recording and as the fallback when art is unavailable.
 - Trim a fixed 200 metres at each route end. The phone can also exclude a private
   region with a radius of 200, 400 or 800 metres.
 - Saving keeps a sealed summary on the server for session wins. The phone keeps the
@@ -102,5 +102,5 @@ the submit, private-save and card-option shapes for iOS. A local PostgreSQL
 run verified the partner's number-free map, a private save followed by a
 splits-only post, a stale preview conflict and post replay after disabling
 route recording. The Health wins product spec defines the card's frame and
-optional opaque painting key. Companion
+per-post painting. Companion
 capture and rendering, painting and session counting have separate owners.

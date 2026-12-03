@@ -125,3 +125,14 @@ The weekly import writes only to that database, so nothing refills the primary
 copy. This Web version is the rollback floor after cleanup: older Web reads the
 dropped table during provider search, so restoring it requires re-creating the
 table first.
+
+`20261203130000_retire_area_paintings` retires the shared area paintings once
+the Web deployment that paints each run post itself
+(`health_post.painting_encrypted`) is live and drained. It deletes the `area:`
+rows from `game_place_art`, drops the per-member area allowance, drops
+`released_claims`, which only area refunds ever set (every production row held
+0 on 2026-12-03), and removes `available`, the refunded-claim status, from the
+status check. It also clears the painting from any post an older function
+deleted during the rollout. This Web version is the rollback floor after
+cleanup: older Web reads `released_claims` in every place-art claim, so
+restoring it requires re-adding the column with default 0 first.

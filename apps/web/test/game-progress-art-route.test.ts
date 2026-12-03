@@ -8,11 +8,10 @@ import { GET } from '../app/api/game/v1/progress/art/[key]/route';
 import { hostedOnboardingError } from '../src/lib/hosted-onboarding/errors';
 
 const get = (key: string) => GET(new Request(`https://example.test/api/game/v1/progress/art/${encodeURIComponent(key)}`), { params: Promise.resolve({ key }) });
-const areaKey = 'area:v2:' + Buffer.alloc(32, 251).toString('base64url');
 beforeEach(() => { vi.resetAllMocks(); mocks.auth.mockResolvedValue({ member: { id: 'member-ava' } }); mocks.art.mockResolvedValue(null); });
 describe('shared place art HTTP contract', () => {
   it.each([
-    'poster:v1:dplace-dm', 'map:v1:card:fixture', areaKey,
+    'poster:v1:dplace-dm', 'map:v1:card:fixture',
   ])('serves ready %s to a signed-in member, cached for good', async key => {
     mocks.art.mockResolvedValue({ bytes: new Uint8Array([255, 216, 255]) });
     const response = await get(key);
@@ -22,17 +21,13 @@ describe('shared place art HTTP contract', () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([255, 216, 255]));
     expect(mocks.art).toHaveBeenCalledWith({ where: { key, status: 'ready' }, select: { bytes: true } });
   });
-  it('leaves a missing area unclaimed and schedules no work', async () => {
-    expect((await get(areaKey)).status).toBe(404);
-    expect(mocks.art).toHaveBeenCalledWith({ where: { key: areaKey, status: 'ready' }, select: { bytes: true } });
+  it('leaves missing art unclaimed and schedules no work', async () => {
+    expect((await get('poster:v1:dplace-missing')).status).toBe(404);
     expect(mocks.transaction).not.toHaveBeenCalled();
     expect(mocks.after).not.toHaveBeenCalled();
   });
-  it.each([
-    'area:v1:15/4095/16384', 'area:v2:15/4095/16384', 'area:v2:', areaKey.slice(0, -1),
-    areaKey + '=', areaKey.replace('-', '+'), areaKey.replace('_', '/'), areaKey.slice(0, -1) + 'B',
-  ])('rejects invalid area key %s before looking up art', async key => {
-    expect((await get(key)).status).toBe(404);
+  it('no longer serves retired area paintings', async () => {
+    expect((await get('area:v2:' + Buffer.alloc(32, 251).toString('base64url'))).status).toBe(404);
     expect(mocks.art).not.toHaveBeenCalled();
   });
   it.each(['poster:v1:dplace-missing', 'progress/abc.jpg', 'poster:v2:x', 'map:v1:card:has space'])('answers 404 for %s', async key => {

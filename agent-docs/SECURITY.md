@@ -37,21 +37,25 @@ accepts up to 360 per-minute heart-rate averages and, on a route-enabled run or
 walk, trimmed route paths for stateless preview and explicit card publication.
 Only a selected, sealed health post card may persist those paths or that series.
 The private activity row and its Settings export hold the summary alone. Keep
-request bodies, map coordinates, area keys and decrypted data out of logs and telemetry.
+request bodies, map coordinates, paintings and decrypted data out of logs and telemetry.
 
 The phone owns route privacy. It trims both ends and enforces any private zone
 on every final segment after simplification, rounding and point capping. Web
 checks the shape, grid, size and plausibility of the submitted route.
 **Hide my numbers** removes measurements and keeps the map. **Hide the map**
-omits the entire route card, including its paths, frame and painting key.
+omits the entire route card, including its paths and frame, and the post gets no painting.
 
-Only the sealed post card stores the map frame. Its painting key reveals no
-coordinates, route or member. Web derives the key from the tile origin with
-HMAC-SHA256 under the hosted contact-privacy keyring. Stateless previews omit
-the key. An authenticated game member who has a key can fetch the ready JPEG.
-Before each provider call, Web checks that the author still has access and
-consent and the post still holds the map. Mapbox receives the frame and the
-image provider receives the satellite image. Neither receives the member's path.
+Only the sealed post card stores the map frame. A post that keeps the map gets
+one painting. Mapbox receives the frame, and the image provider receives its
+satellite picture with the shared paths drawn on it: the same trimmed paths the
+card shows partners, never the raw track, the member, the post or the time.
+Before the satellite request, each provider call and storing, Web checks that
+the author still has access, consent and route recording, and the post still
+holds the map. The JPEG is sealed under the author's key, bound to the post, in
+`health_post.painting_encrypted`. It is served with `no-store` only to viewers
+who can see the post, only while the post still carries its route card, and
+after a second visibility check. Removing the map or deleting the post clears
+it in the same update.
 
 ## Typed-word game ideas
 

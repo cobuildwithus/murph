@@ -172,9 +172,7 @@ export function specDigest(spec: FrozenHealthCard["spec"] | null): string {
 export function prepareRecordedCandidate(card: CardSpec, hiddenTitle: string): CachedHealthCandidate {
   const safe = hidden(card, hiddenTitle);
   const withoutNumbers = card.kind === "activity_route"
-    ? { ...safe, kind: card.kind, chart: {
-      type: card.chart.type, paths: card.chart.paths, frame: card.chart.frame, art: card.chart.art,
-    } }
+    ? { ...safe, kind: card.kind, chart: { type: card.chart.type, paths: card.chart.paths, frame: card.chart.frame } }
     : safe;
   const variants: CachedHealthCandidate["variants"] = [
     { option: "original", spec: card, specRevision: specDigest(card) },
@@ -207,21 +205,22 @@ export function previewHealthCandidate(candidate: CachedHealthCandidate, option 
     caption_tips: spec.share.caption_tips.length ? spec.share.caption_tips : defaultCaptionTips(spec.kind) };
 }
 
-/** A preview can contain caller-chosen paths. Only a published card discloses the shared art handle. */
-function recordedPreviewDisplay<T extends FrozenHealthCard["spec"]>(spec: T) {
-  if (spec.chart.type !== "route_map") return spec;
-  const { type, paths, frame, chips, stats } = spec.chart;
-  return { ...spec, chart: { type, paths, frame, ...(chips && { chips }), ...(stats && { stats }) } };
-}
-
 /** Recorded previews have no stored set or change endpoint, so include each alternate display. */
 export function previewRecordedCandidate(candidate: CachedHealthCandidate) {
-  return { ...recordedPreviewDisplay(previewHealthCandidate(candidate)), candidateId: candidate.id,
+  return { ...previewHealthCandidate(candidate), candidateId: candidate.id,
     change_options: candidate.variants.map(({ option, specRevision, spec }) => ({
       id: option, label: labels[option], specRevision,
-      ...(option === "original" ? {} : { spec: spec && recordedPreviewDisplay(withCardPicture(spec, candidate.id)) }),
+      ...(option === "original" ? {} : { spec: spec && withCardPicture(spec, candidate.id) }),
     })),
   };
+}
+
+/** A recorded run's map card, while the post still carries it. */
+export function postedRouteMap(cards: readonly FrozenHealthCard[]) {
+  for (const { spec } of cards) {
+    if (spec.kind === "activity_route" && spec.chart.type === "route_map") return spec.chart;
+  }
+  return null;
 }
 
 export function findCandidate(

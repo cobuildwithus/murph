@@ -4,6 +4,7 @@ import type { ClientUnits } from "../../companion/client-info";
 import { encodePolyline } from "../../game/progress/route-geometry";
 import { previewRecordedCandidate, resolveRecordedSelection } from "../card-options";
 import { buildRecordedCards } from "./recorded";
+import { routeFrame } from "./route-frame";
 import type { RecordedActivity } from "./types";
 
 // Two disjoint lines on a synthetic grid in open ocean.
@@ -54,28 +55,19 @@ describe("recorded route cards", () => {
     expect(JSON.stringify([map, splits])).not.toContain("08:23");
   });
 
-  it("only gives the opaque art key to a published selection, including one with hidden numbers", () => {
+  it("publishes the map with its own frame and nothing else, including with hidden numbers", () => {
     const { candidates } = buildRecordedCards(run, context);
     const preview = previewRecordedCandidate(candidates[0]);
-    expect(JSON.stringify(preview)).not.toContain("area:v2:");
     for (const option of preview.change_options.filter(item => item.id !== "hide_map")) {
       const frozen = resolveRecordedSelection(candidates, {
         candidateId: preview.candidateId, option: option.id, specRevision: option.specRevision,
       });
       const displayed = option.id === "original" ? preview : option.spec;
-      expect(frozen?.spec.chart).toEqual({ ...displayed?.chart, art: { key: expect.stringMatching(/^area:v2:[\w-]{43}$/u) } });
+      expect(frozen?.spec.chart).toEqual(displayed?.chart);
+      expect(Object.keys(frozen?.spec.chart ?? {}).sort()).toEqual(
+        option.id === "original" ? ["chips", "frame", "paths", "stats", "type"] : ["frame", "paths", "type"]);
     }
-  });
-
-  it("retains the native map on publication when the privacy key is missing", () => {
-    vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", "");
-    const { candidates } = buildRecordedCards(run, context);
-    const preview = previewRecordedCandidate(candidates[0]);
-    const frozen = resolveRecordedSelection(candidates, {
-      candidateId: preview.candidateId, option: "original", specRevision: preview.specRevision,
-    });
-    expect(frozen?.spec.chart).toMatchObject({ paths, frame: expect.any(Object) });
-    expect(frozen?.spec.chart).not.toHaveProperty("art");
+    expect(preview.chart).toMatchObject({ frame: routeFrame(paths) });
   });
 
   it("keeps the splits and drops the map when trimming left no path", () => {

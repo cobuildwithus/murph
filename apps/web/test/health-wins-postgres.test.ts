@@ -36,8 +36,7 @@ import * as applePush from "../src/lib/apple-push/send";
 import * as board from "../src/lib/game/board";
 import * as gameCrypto from "../src/lib/game/crypto";
 import * as moderation from "../src/lib/game/moderation";
-import { GET as readArt } from "../app/api/game/v1/progress/art/[key]/route";
-import { claimArt } from "../src/lib/game/progress/place-art";
+import { GET as readPainting } from "../app/api/game/v1/health/posts/[id]/painting/route";
 import { encodePolyline } from "../src/lib/game/progress/route-geometry";
 import * as audience from "../src/lib/health-wins/audience";
 import * as crypto from "../src/lib/health-wins/crypto";
@@ -59,7 +58,6 @@ if (enabled && !/^postgres(?:ql)?:\/\/[^/]*@(?:127\.0\.0\.1|localhost):\d+\/murp
 }
 const db = getPrisma();
 const games: string[] = [];
-const areaKeys: string[] = [];
 const members: string[] = [];
 const context = (id: string) => ({ params: Promise.resolve({ id }) });
 const memberContext = (memberId: string) => ({ params: Promise.resolve({ memberId }) });
@@ -196,7 +194,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   afterEach(async () => {
     await db.game.deleteMany({ where: { id: { in: games.splice(0) } } });
     await db.hostedMember.deleteMany({ where: { id: { in: members.splice(0) } } });
-    if (areaKeys.length) await db.gamePlaceArt.deleteMany({ where: { key: { in: areaKeys.splice(0) } } });
     deferred.length = 0;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -705,10 +702,10 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await (await publish()).json()).toEqual(await receipt.json());
     const shared = await readPost(partner, id);
     expect(shared.status).toBe(200);
+    // A painting may still be coming for a new post, so its map links one.
     expect((await shared.json()).post.cards).toEqual([{ id: map.candidateId, specRevision: choice.specRevision,
-      spec: { ...choice.spec, chart: { ...choice.spec.chart, art: { key: expect.stringMatching(/^area:v2:/u) } } } }]);
+      spec: { ...choice.spec, chart: { ...choice.spec.chart, painting: `/api/game/v1/health/posts/${id}/painting` } } }]);
     expect(choice.spec.chart).toEqual({ type: "route_map", paths, frame: map.chart.frame });
-    expect(map.chart).not.toHaveProperty("art");
     expect(deferred).toHaveLength(0);
   });
 
@@ -750,103 +747,186 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect((await previewActivity(author.request("activities/cards", "POST", { activity }))).status).toBe(404);
   });
 
-  it.each(["removed map", "deleted post", "withdrawn before claim", "withdrawn before painting", "admission read failed", "retained map"] as const)(
-    "rechecks post and consent after the route post commits: %s", async change => {
-      const author = await person();
-      vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
-      vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
-      vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "true");
-      const activity = {
-        id: randomUUID(), kind: "walk", startedAt: "2033-06-15T09:00:00Z", movingSec: 532, elapsedSec: 540,
-        route: { distanceM: 1000, climbM: 0, splits: [{ distanceM: 1000, seconds: 532 }],
-          paths: [encodePolyline([[-132, -41], [-131.999, -41]])] },
-      };
-      const preview = await previewActivity(author.request("activities/cards", "POST", { activity }));
-      const { cards } = await preview.json();
-      const map = cards.find((card: { kind: string }) => card.kind === "activity_route");
-      const choice = map.change_options.find((option: { id: string }) => option.id === "hide_numbers");
-      expect(map.chart).not.toHaveProperty("art");
-      expect(choice.spec.chart).not.toHaveProperty("art");
-      expect(deferred).toHaveLength(0);
-      const body = { id: randomUUID(), activity, caption: "An ocean fixture", cards: [
-        { candidateId: map.candidateId, option: choice.id, specRevision: choice.specRevision },
-      ] };
-      const photo = await sharp({ create: { width: 48, height: 32, channels: 3, background: "#125c8c" } }).png().toBuffer();
-      vi.stubEnv("OPENAI_API_KEY", "fixture-image-service");
-      vi.stubEnv("MAPBOX_ACCESS_TOKEN", "fixture-basemap");
-      const providers: string[] = [];
-      vi.stubGlobal("fetch", async (input: URL | RequestInfo) => {
-        const url = new URL(input instanceof Request ? input.url : input);
-        // The image SDK probes local FormData support before its first multipart request.
-        if (url.href === "data:,") return new Response("");
-        providers.push(url.hostname);
-        if (url.origin === "https://api.mapbox.com") {
-          if (change === "withdrawn before painting") {
-            await revokeHostedConsentScope({ memberId: author.id, scope: "launch.health-data", prisma: db });
-          }
-          return new Response(new Uint8Array(photo), { headers: { "Content-Type": "image/png" } });
-        }
-        if (url.href === "https://api.openai.com/v1/images/edits") {
-          return Response.json({ data: [{ b64_json: photo.toString("base64") }] });
-        }
-        throw new Error("Unexpected provider in painting test.");
-      });
-      const publish = () => post(author.request("posts", "POST", body));
-      expect((await publish()).status).toBe(200);
-      expect((await publish()).status).toBe(200);
-      expect(deferred).toHaveLength(1);
-      const published = await (await readPost(author, body.id)).json();
-      const key: string = published.post.cards[0].spec.chart.art.key;
-      areaKeys.push(key);
-      const painting = () => readArt(author.request("art"), { params: Promise.resolve({ key }) });
-      expect((await painting()).status).toBe(404);
-      expect(providers).toEqual([]);
+  async function postRun(author: Person, { paths = [encodePolyline([[-132, -41], [-131.999, -41]])], option = "hide_numbers" } = {}) {
+    const activity = {
+      id: randomUUID(), kind: "walk", startedAt: "2033-06-15T09:00:00Z", movingSec: 532, elapsedSec: 540,
+      route: { distanceM: 1000, climbM: 0, splits: [{ distanceM: 1000, seconds: 532 }], paths },
+    };
+    const preview = await previewActivity(author.request("activities/cards", "POST", { activity }));
+    const { cards } = await preview.json();
+    const map = cards.find((card: { kind: string }) => card.kind === "activity_route");
+    const choice = map.change_options.find((item: { id: string }) => item.id === option);
+    const body = { id: randomUUID(), activity, caption: "An ocean fixture", cards: [
+      { candidateId: map.candidateId, option: choice.id, specRevision: choice.specRevision },
+    ] };
+    expect((await post(author.request("posts", "POST", body))).status).toBe(200);
+    return { id: body.id, mapId: map.candidateId as string, body };
+  }
 
-      const path = `posts/${body.id}`;
+  /** Mapbox and the image service, answering with a small picture; `onMapbox` runs inside the satellite request. */
+  function stubPainters({ onMapbox, edits = [] }: { onMapbox?: () => Promise<void>; edits?: Array<() => Response | undefined> } = {}) {
+    vi.stubEnv("OPENAI_API_KEY", "fixture-image-service");
+    vi.stubEnv("MAPBOX_ACCESS_TOKEN", "fixture-basemap");
+    const providers: string[] = [];
+    vi.stubGlobal("fetch", async (input: URL | RequestInfo) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      // The image SDK probes local FormData support before its first multipart request.
+      if (url.href === "data:,") return new Response("");
+      providers.push(url.hostname);
+      const photo = await sharp({ create: { width: 48, height: 32, channels: 3, background: "#125c8c" } }).png().toBuffer();
+      if (url.origin === "https://api.mapbox.com") {
+        await onMapbox?.();
+        return new Response(new Uint8Array(photo), { headers: { "Content-Type": "image/png" } });
+      }
+      if (url.href === "https://api.openai.com/v1/images/edits") {
+        return edits.shift()?.() ?? Response.json({ data: [{ b64_json: photo.toString("base64") }] });
+      }
+      throw new Error("Unexpected provider in painting test.");
+    });
+    return providers;
+  }
+
+  const today = () => new Date(new Date().toISOString().slice(0, 10));
+  const allowance = async () => (await db.gamePlaceArtBudget.findUnique({ where: { day: today() } }))?.attempts ?? 0;
+  const paintingOf = (who: Person, id: string) => readPainting(who.request(`posts/${id}/painting`), context(id));
+  const stored = async (id: string) => (await db.healthPost.findUniqueOrThrow({ where: { id }, select: { paintingEncrypted: true } })).paintingEncrypted;
+
+  // Byte seals have no string test codec. This stand-in keeps the post binding visible.
+  const fakeSeal = async ({ memberId, postId, value }: { memberId: string; postId: string; value: Uint8Array }) =>
+    `${memberId}:${postId}:${Buffer.from(value).toString("base64")}`;
+  function enablePainting(author: Person) {
+    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
+    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
+    vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "true");
+    vi.spyOn(crypto, "sealHealthPainting").mockImplementation(fakeSeal);
+    vi.spyOn(crypto, "openHealthPainting").mockImplementation(async ({ memberId, postId, value }) => {
+      const [owner, post, bytes] = value.split(":");
+      if (owner !== memberId || post !== postId) throw new Error("Wrong painting binding.");
+      return new Uint8Array(Buffer.from(bytes!, "base64"));
+    });
+  }
+
+  it.each(["removed map", "deleted post", "withdrawn before painting", "withdrawn during the satellite request", "admission read failed", "retained map"] as const)(
+    "rechecks post and consent after the route post commits: %s", async change => {
+      const author = await person(), partner = await person(), stranger = await person();
+      await pair(author, partner);
+      enablePainting(author);
+      const providers = stubPainters({ onMapbox: change === "withdrawn during the satellite request"
+        ? () => revokeHostedConsentScope({ memberId: author.id, scope: "launch.health-data", prisma: db }).then(() => undefined) : undefined });
+      const run = await postRun(author);
+      // A replayed post schedules nothing more.
+      expect((await post(author.request("posts", "POST", run.body))).status).toBe(200);
+      expect(deferred).toHaveLength(1);
+      expect(providers).toEqual([]);
+      expect((await paintingOf(author, run.id)).status).toBe(404);
+
+      const path = `posts/${run.id}`;
       if (change === "deleted post") {
-        expect((await deletePost(author.request(path, "DELETE"), context(body.id))).status).toBe(204);
-      } else if (change === "withdrawn before claim") {
+        expect((await deletePost(author.request(path, "DELETE"), context(run.id))).status).toBe(204);
+      } else if (change === "withdrawn before painting") {
         await revokeHostedConsentScope({ memberId: author.id, scope: "launch.health-data", prisma: db });
       } else if (change === "removed map" || change === "retained map") {
-        const update = change === "removed map" ? { removeCardIds: [map.candidateId] } : { caption: "Revised fixture" };
-        expect((await editPost(author.request(path, "PATCH", { expectedVersion: 1, ...update }), context(body.id))).status).toBe(200);
+        const update = change === "removed map" ? { removeCardIds: [run.mapId] } : { caption: "Revised fixture" };
+        expect((await editPost(author.request(path, "PATCH", { expectedVersion: 1, ...update }), context(run.id))).status).toBe(200);
       }
       const log = vi.spyOn(console, "error").mockImplementation(() => {});
       if (change === "admission read failed") {
-        vi.spyOn(audience, "findVisibleHealthPost").mockRejectedValueOnce(new TypeError("Synthetic private payload", { cause: key }));
+        vi.spyOn(audience, "findVisibleHealthPost").mockRejectedValueOnce(new TypeError("Synthetic private payload"));
       }
-      const day = new Date(new Date().toISOString().slice(0, 10));
-      const budget = async () => (await db.gamePlaceArtBudget.findUnique({ where: { day } }))?.attempts ?? 0;
-      const before = await budget();
-      // The first callback claims the key and registers the painter with after().
+      const before = await allowance();
       for (const task of deferred) await task();
       if (change === "admission read failed") {
-        expect(log).toHaveBeenCalledExactlyOnceWith("Health wins area painting failed.", { errorClass: "TypeError" });
+        expect(log).toHaveBeenCalledExactlyOnceWith("Health wins run painting failed.", { errorClass: "TypeError" });
       } else {
         expect(log).not.toHaveBeenCalled();
       }
-      const response = await painting();
       if (change === "retained map") {
         expect(providers).toEqual(["api.mapbox.com", "api.openai.com"]);
-        expect(response.status).toBe(200);
-        expect(await sharp(Buffer.from(await response.arrayBuffer())).metadata()).toMatchObject({
-          format: "jpeg", width: 768, height: 512,
-        });
-      } else {
-        expect(providers).toEqual(change === "withdrawn before painting" ? ["api.mapbox.com"] : []);
-        expect(response.status).toBe(404);
-        const row = await db.gamePlaceArt.findUnique({ where: { key }, select: { status: true, attempts: true, failureCode: true } });
-        if (change === "withdrawn before painting") {
-          expect(row).toEqual({ status: "available", attempts: 0, failureCode: null });
-          expect(await budget()).toBe(before);
-          expect(await db.gameAreaArtMemberBudget.findUnique({ where: { memberId: author.id } })).toMatchObject({ attempts: 0 });
-          expect(await claimArt(key, "map", new Date(), undefined, author.id)).not.toBeNull();
-        } else {
-          expect(row).toBeNull();
+        expect(await allowance()).toBe(before + 1);
+        for (const viewer of [author, partner]) {
+          const response = await paintingOf(viewer, run.id);
+          expect(response.status).toBe(200);
+          expect(response.headers.get("cache-control")).toBe("private, no-store");
+          expect(await sharp(Buffer.from(await response.arrayBuffer())).metadata()).toMatchObject({ format: "jpeg", width: 1200, height: 800 });
         }
+        expect((await paintingOf(stranger, run.id)).status).toBe(404);
+        const card = (await (await readPost(partner, run.id)).json()).post.cards[0];
+        expect(card.spec.chart.painting).toBe(`/api/game/v1/health/posts/${run.id}/painting`);
+      } else {
+        expect(providers).toEqual(change === "withdrawn during the satellite request" ? ["api.mapbox.com"] : []);
+        expect(await allowance()).toBe(before);
+        expect(await stored(run.id)).toBeNull();
+        expect((await paintingOf(author, run.id)).status).toBe(404);
       }
     },
   );
+
+  it("clears a painting with its route card or its post, and never stores one after either", async () => {
+    const author = await person(), partner = await person();
+    await pair(author, partner);
+    enablePainting(author);
+    stubPainters();
+    const paint = async (between?: (id: string, mapId: string) => Promise<unknown>) => {
+      deferred.length = 0;
+      const run = await postRun(author);
+      vi.mocked(crypto.sealHealthPainting).mockImplementationOnce(async input => {
+        await between?.(run.id, run.mapId);
+        return fakeSeal(input);
+      });
+      for (const task of deferred) await task();
+      return run;
+    };
+    const edit = (id: string, expectedVersion: number, update: object) =>
+      editPost(author.request(`posts/${id}`, "PATCH", { expectedVersion, ...update }), context(id));
+
+    // A caption edit while the painting is sealed moves the version on; the painting still lands.
+    const captioned = await paint((id) => edit(id, 1, { caption: "Edited while painting" }));
+    expect(await stored(captioned.id)).not.toBeNull();
+    expect((await paintingOf(partner, captioned.id)).status).toBe(200);
+    // Removing the map afterwards clears it, in the same update.
+    expect((await edit(captioned.id, 2, { removeCardIds: [captioned.mapId] })).status).toBe(200);
+    expect(await stored(captioned.id)).toBeNull();
+    expect((await paintingOf(partner, captioned.id)).status).toBe(404);
+
+    // Removed or deleted after the last check, before storing: nothing is stored.
+    const removed = await paint((id, mapId) => edit(id, 1, { removeCardIds: [mapId] }));
+    expect(await stored(removed.id)).toBeNull();
+    const deleted = await paint(id => deletePost(author.request(`posts/${id}`, "DELETE"), context(id)));
+    expect(await stored(deleted.id)).toBeNull();
+
+    // Deleting a painted post clears it on the tombstone.
+    const painted = await paint();
+    expect(await stored(painted.id)).not.toBeNull();
+    expect((await deletePost(author.request(`posts/${painted.id}`, "DELETE"), context(painted.id))).status).toBe(204);
+    expect(await stored(painted.id)).toBeNull();
+
+    // An older Web's edits leave the painting stored. It is served while the map stays, never after it goes.
+    const left = await paint();
+    await db.healthPost.update({ where: { id: left.id }, data: { version: { increment: 1 } } });
+    expect((await paintingOf(partner, left.id)).status).toBe(200);
+    await db.healthPost.update({ where: { id: left.id }, data: { cardsEncrypted: [], version: { increment: 1 } } });
+    expect(await stored(left.id)).not.toBeNull();
+    expect((await paintingOf(partner, left.id)).status).toBe(404);
+    expect((await paintingOf(author, left.id)).status).toBe(404);
+  });
+
+  it("paints the first five recorded posts of a UTC day, retries once, and never retries a refusal", async () => {
+    const author = await person();
+    enablePainting(author);
+    const busy = () => Response.json({ error: { message: "busy", type: "server_error" } }, { status: 500 });
+    const refused = () => Response.json({ error: { message: "no", type: "image_generation_user_error", code: "moderation_blocked" } }, { status: 400 });
+    const providers = stubPainters({ edits: [busy, () => undefined, refused] });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const runs = [];
+    for (let index = 0; index < 6; index++) runs.push(await postRun(author));
+    const before = await allowance();
+    for (const task of deferred.splice(0)) await task();
+    // The first post's painting fails once and succeeds on its retry; the second is refused; three more paint; the sixth is over the day's five.
+    expect(providers.filter(host => host === "api.openai.com")).toHaveLength(6);
+    expect(await allowance()).toBe(before + 6);
+    expect(await Promise.all(runs.map(run => stored(run.id).then(Boolean)))).toEqual([true, false, true, true, true, false]);
+    expect(log).not.toHaveBeenCalled();
+  });
 
   it("shows a frozen recorded chart to existing game partners and closes it after consent withdrawal", async () => {
     const author = await person(), partner = await person(), stranger = await person();

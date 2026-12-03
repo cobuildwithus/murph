@@ -1,7 +1,7 @@
 import type { ClientUnits } from "../../companion/client-info";
-import { areaFrame } from "../../game/progress/area-art";
 import { formatHeight } from "../../game/progress/format";
 import { splitUnit, splitUnitMeters } from "./recorded-route";
+import { routeFrame, type RouteFrame } from "./route-frame";
 import { formatHealthWinDistance } from "./shared";
 import type { CardSpec, RecordedActivity } from "./types";
 
@@ -9,7 +9,7 @@ type DistanceUnit = keyof typeof splitUnitMeters;
 type SplitRow = { label: string; seconds: number; text: string; partial?: true };
 type RouteStat = { label: string; value: string; unit?: string };
 export interface RouteCharts {
-  activity_route: ReturnType<typeof areaFrame> & { type: "route_map"; paths: string[]; chips?: string[]; stats?: RouteStat[] };
+  activity_route: { type: "route_map"; paths: string[]; frame: RouteFrame; chips?: string[]; stats?: RouteStat[] };
   activity_splits: { type: "splits"; unit: DistanceUnit; line: string; splits: SplitRow[]; fastest: number | null };
 }
 
@@ -90,7 +90,7 @@ export function routeCards(activity: RecordedActivity, recorded: string, units: 
     map.push({
       ...base, id: `activity:${activity.id}:activity_route`, kind: "activity_route",
       subtitle: summary, source_note: recorded,
-      chart: { type: "route_map", paths: [...route.paths], ...areaFrame(route.paths), chips: [distance, rate?.chip ?? duration], stats },
+      chart: { type: "route_map", paths: [...route.paths], frame: routeFrame(route.paths), chips: [distance, rate?.chip ?? duration], stats },
     });
   }
   const fastestWords = fastest === null ? null
