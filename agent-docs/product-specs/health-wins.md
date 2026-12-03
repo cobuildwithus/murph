@@ -383,8 +383,8 @@ deleting the post clears it in the same update; deleting the account cascades
 it. Published reads give the route chart `painting:
 "/api/game/v1/health/posts/{id}/painting"` once it is stored, and also during
 the post's first five minutes, while it is being made. The authenticated `GET`
-there serves the JPEG to anyone who can see the post and answers 404 until it
-exists. The app shows the painting without drawing the route over it, and its
+there serves the JPEG to anyone who can see the post while it still carries its
+route card, and answers 404 until it exists. The app shows the painting without drawing the route over it, and its
 muted map with the route line until then or when there is none. Previews never
 carry a painting. Cards posted before per-post paintings may hold an `art` key
 for a retired shared area painting; reads drop it.

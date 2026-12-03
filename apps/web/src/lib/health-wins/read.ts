@@ -14,8 +14,8 @@ import { getPrisma } from "../prisma";
 import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
 import { isHealthYouEnabled } from "./flag";
 import { prepareExtendedProfile } from "../health-profile/profile";
-import { openHealthPainting, openHealthPostPageTexts, openHealthTexts } from "./crypto";
-import type { FrozenHealthCard } from "./card-options";
+import { openHealthPainting, openHealthPostCards, openHealthPostPageTexts, openHealthTexts } from "./crypto";
+import { postedRouteMap, type FrozenHealthCard } from "./card-options";
 import { withCardPicture } from "./pictures";
 import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./cursor";
 
@@ -90,8 +90,8 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
 
 /**
  * A run's map card carries its post's painting once it is stored, and for
- * the first minutes while it is being made: until then the app asks again
- * every couple of minutes and draws its own map. Cards posted before
+ * the first five minutes while it is being made: until then the app asks
+ * again every 15 seconds and draws its own map. Cards posted before
  * paintings were per post name a retired shared area painting.
  */
 function withRoutePainting(spec: FrozenHealthCard["spec"], postId: string, painted: boolean): FrozenHealthCard["spec"] {
@@ -209,12 +209,15 @@ export function assertVisibleFrozenCardCurrent(auth: Auth, postId: string, versi
   });
 }
 
-/** A run post's painting, for the post's audience only. */
+/** A run post's painting, for the post's audience only, while the post still carries its map. */
 export async function readVisiblePostPainting(auth: Auth, postId: string): Promise<Uint8Array> {
   const db = getPrisma();
   const post = await findVisibleHealthPost(db, auth.member.id, postId);
-  const row = post && await db.healthPost.findUnique({ where: { id: postId }, select: { paintingEncrypted: true } });
+  const row = post && await db.healthPost.findFirst({ where: { id: postId, version: post.version, deletedAt: null },
+    select: { paintingEncrypted: true, cardsEncrypted: true } });
   if (!post || !row?.paintingEncrypted) throw gameNotFound();
+  // An older Web that removed the map left its painting stored: never serve one without its route.
+  if (!postedRouteMap(await openHealthPostCards(post.authorMemberId, postId, row.cardsEncrypted))) throw gameNotFound();
   const bytes = await openHealthPainting({ memberId: post.authorMemberId, postId, value: row.paintingEncrypted });
   try {
     // Removing the route card or the post bumps the version.

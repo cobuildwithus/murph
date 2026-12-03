@@ -899,6 +899,15 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await stored(painted.id)).not.toBeNull();
     expect((await deletePost(author.request(`posts/${painted.id}`, "DELETE"), context(painted.id))).status).toBe(204);
     expect(await stored(painted.id)).toBeNull();
+
+    // An older Web's edits leave the painting stored. It is served while the map stays, never after it goes.
+    const left = await paint();
+    await db.healthPost.update({ where: { id: left.id }, data: { version: { increment: 1 } } });
+    expect((await paintingOf(partner, left.id)).status).toBe(200);
+    await db.healthPost.update({ where: { id: left.id }, data: { cardsEncrypted: [], version: { increment: 1 } } });
+    expect(await stored(left.id)).not.toBeNull();
+    expect((await paintingOf(partner, left.id)).status).toBe(404);
+    expect((await paintingOf(author, left.id)).status).toBe(404);
   });
 
   it("paints the first five recorded posts of a UTC day, retries once, and never retries a refusal", async () => {

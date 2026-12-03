@@ -44,7 +44,7 @@ Updated: 2026-12-03
    - Allowance: `spendImageAttempt()` charges `game_place_art_budget` (150 per UTC day, shared with game art) before each attempt. Two attempts at most. A refusal or the 270 s deadline ends it quietly; no refunds and no later retries.
 3. **Storage.** One nullable `health_post.painting_encrypted`: the JPEG sealed under the author's key with its own binding (`health_post`, post id, field `painting`). Publication is a conditional update on the post: author, live, the checked version, painting still empty. It does not bump the version.
 4. **Read.** The page query projects `painted` (painting stored, or post under five minutes old). At the response boundary a route card drops any old `art` and gains `painting: "/api/game/v1/health/posts/{id}/painting"` when painted. Previews never carry one.
-5. **Serve.** `GET /api/game/v1/health/posts/{id}/painting`: visible post, open the painting, recheck visibility and version, zero the buffer on failure. `withHealthRoute` sends `private, no-store`. 404 until stored.
+5. **Serve.** `GET /api/game/v1/health/posts/{id}/painting`: visible post, the route card still on it at that version, open the painting, recheck visibility and version, zero the buffer on failure. `withHealthRoute` sends `private, no-store`. 404 until stored.
 6. **Lifecycle.** The patch that removes the route card and the soft delete both set `painting_encrypted` to null in their own update. Account deletion cascades through `health_post`. Posts stay outside the Settings export, paintings with them.
 7. **Prompt.** It describes a hand-painted animated film background (gouache and watercolour, soft tree canopies, warm light, a few clouds), keeps the real streets, buildings, water and relief, and keeps every orange stroke where it is as a cream line with a thin dark outline, never joining separate strokes. It names no artist or studio.
 8. **Deletions.** `area-art.ts` (`routeBounds` moved to the frame); `ensureAreaArt`, `AreaPainting` and the area branch of `makePaintedFrame`; in `place-art.ts` the member area budget, `releaseArt`, `ArtSkipped`, the `available` status and `released_claims` (claim version is `attempts`); the area branch of the art route; `routePainting` and `paintRouteAfterCommit`; `recordedPreviewDisplay`; the hide-numbers variant's `art`; the `GameAreaArtMemberBudget` model and its account-data entry.
@@ -68,7 +68,7 @@ Updated: 2026-12-03
 3. Risk: cost and abuse.
    Mitigation: only validated recorded posts from route-allowlisted members, at most 5 painted posts per member per UTC day, 2 charged attempts each, and the shared 150 per day still bounds total spend.
 4. Risk: deploy skew. An old function that removes a route card or deletes a post during the rollout doesn't clear a new painting.
-   Mitigation: the contract migration clears paintings on tombstones. Route removal can't be found in SQL (cards are sealed), so after the drain check `count(*) where painting_encrypted is not null and version > 1`: zero means no post with a painting was edited during the window. Route recording is allowlisted, so this is a handful of members over a few minutes.
+   Mitigation: the contract migration clears paintings on tombstones. The serving route requires the route card at the post's current version, so a painting an older writer left behind is never served (this also covers a rollback before the contract migration). Route removal can't be found in SQL (cards are sealed), so after the drain `count(*) where painting_encrypted is not null and version > 1` lists any post whose leftover bytes to inspect.
 5. Risk: an in-flight composer preview made before the deploy carries the old tile frame, so its submit returns `HEALTH_ACTIVITY_CARD_CHANGED`.
    Mitigation: existing behavior; the app re-previews.
 
@@ -92,6 +92,7 @@ Updated: 2026-12-03
   - Extra deletions: all taken. `released_claims` was 0 on every production row (checked 2026-12-03), so `attempts` alone is the claim version.
   - Export rationale corrected: posts are outside the Settings export, so paintings are too.
 - A model refusal is an outcome, not a fault: the job stops without logging.
+- PR ReviewGPT round 1 (#5591): one High finding, accepted. After a supported rollback, older Web could remove a map without clearing the painting, and the URL would still serve it. Fixed in the serving route: it opens the cards at the observed version and requires the route card. A PostgreSQL case simulates an older writer's version bump (painting still served) and map removal (404 for partner and author).
 
 ## Verification
 

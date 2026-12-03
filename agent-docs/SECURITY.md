@@ -53,8 +53,9 @@ Before the satellite request, each provider call and storing, Web checks that
 the author still has access, consent and route recording, and the post still
 holds the map. The JPEG is sealed under the author's key, bound to the post, in
 `health_post.painting_encrypted`. It is served with `no-store` only to viewers
-who can see the post, after a second visibility check. Removing the map or
-deleting the post clears it in the same update.
+who can see the post, only while the post still carries its route card, and
+after a second visibility check. Removing the map or deleting the post clears
+it in the same update.
 
 ## Typed-word game ideas
 
