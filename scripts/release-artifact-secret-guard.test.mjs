@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import { link, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -662,6 +663,149 @@ test('rejects complete private-key blocks and private JWKs', async () => {
     );
   } finally {
     await fixture.cleanup();
+  }
+});
+
+test('pairs AKP members in the same object across full-size public keys and nested metadata', () => {
+  const pub = Buffer.alloc(1952, 0x61).toString('base64url');
+  const priv = Buffer.alloc(32, 0x72).toString('base64url');
+  const metadata = { labels: ['}', { note: 'nested "{"' }], description: 'm'.repeat(8192) };
+  for (const jwk of [
+    { kty: 'AKP', pub, metadata, priv },
+    { priv, metadata, pub, kty: 'AKP' },
+    { kty: 'AKP', priv: `replace-me-${priv}` },
+  ]) {
+    const json = JSON.stringify(jwk);
+    assert.ok(contentRuleIds(json).includes('private-key:jwk'));
+    assert.ok(contentRuleIds(JSON.stringify(json)).includes('private-key:jwk'));
+  }
+
+  for (const value of [
+    { kty: 'AKP', pub, metadata },
+    { 'x-priv': priv, kty: 'AKP', pub },
+    [{ kty: 'AKP', pub }, { priv }],
+    [{ priv }, { kty: 'AKP', pub }],
+    { kty: 'AKP', metadata: { priv } },
+    { metadata: { kty: 'AKP' }, priv },
+  ]) {
+    const json = JSON.stringify(value);
+    assert.deepEqual(contentRuleIds(json), []);
+    assert.deepEqual(contentRuleIds(JSON.stringify(json)), []);
+  }
+});
+
+test('recognizes seed key parts across algorithms, naming styles and encodings', () => {
+  const kem = Buffer.alloc(64, 0xff);
+  const dsa = Buffer.alloc(32, 0xfb);
+  for (const [key, value] of [
+    ['seed', kem.toString('base64url')],
+    ['privateSeed', kem.toString('base64url')],
+    ['private_seed', dsa.toString('base64')],
+    ['seedBase64', kem.toString('base64')],
+    ['mlKemSeed', kem.toString('hex')],
+    ['mlDsaSeed', dsa.toString('hex')],
+    ['rawSeed', dsa.toString('base64url')],
+    ['TEST_PRIVATE_SEED', kem.toString('hex')],
+    ['ML_KEM_768_SEED', kem.toString('base64')],
+    ['recoveryPrivateSeed', dsa.toString('base64url')],
+    ['kemPrivateSeed', kem.toString('base64url')],
+    ['privateKeySeed', dsa.toString('base64')],
+    ['privateSeedHex', '0x' + dsa.toString('hex')],
+    ['privateSeedB64', kem.toString('base64')],
+    ['SIGNING_SEED', dsa.toString('base64url')],
+    ['SEEDBASE64URL', kem.toString('base64url')],
+    ['publicSeed', dsa.toString('hex')],
+    ['signing-seed', 'replace-me-'.padEnd(43, 'z')],
+  ]) {
+    const json = JSON.stringify({ algorithm: 'ML-KEM-768', [key]: value });
+    for (const assignment of [json, JSON.stringify(json), `${key}=${value}`, `keys["${key}"] = "${value}"`]) {
+      assert.ok(contentRuleIds(assignment).includes('private-key:pq-seed'), key);
+    }
+  }
+
+  const base64WithSlash = kem.toString('base64');
+  assert.ok(base64WithSlash.includes('/'));
+  const escapedSlashBase64 = `{"seed":"${base64WithSlash.replaceAll('/', '\\/')}"}`;
+  assert.ok(contentRuleIds(escapedSlashBase64).includes('private-key:pq-seed'));
+
+  for (const length of [32, 64]) {
+    const bytes = Array(length).fill(197);
+    const bufferJson = JSON.stringify({ privateSeed: Buffer.alloc(length, 197) });
+    assert.ok(contentRuleIds(bufferJson).includes('private-key:pq-seed'));
+    assert.ok(contentRuleIds(JSON.stringify(bufferJson)).includes('private-key:pq-seed'));
+    assert.ok(contentRuleIds(`const seed = new Uint8Array(${JSON.stringify(bytes)});`).includes('private-key:pq-seed'));
+    for (const seed of ["'".repeat(length), '"'.repeat(length), '\0'.repeat(length), '\\'.repeat(length), bytes]) {
+      const json = JSON.stringify({ seed });
+      assert.ok(contentRuleIds(json).includes('private-key:pq-seed'));
+      assert.ok(contentRuleIds(JSON.stringify(json)).includes('private-key:pq-seed'));
+    }
+  }
+  for (const object of [
+    { seeded: dsa.toString('hex'), seedling: kem.toString('hex') },
+    { seedFile: '/tmp/fixtures/thirty-two-bytes!!' },
+    { rawSeed: 'string', seed: 'placeholder', other: dsa.toString('hex') },
+    { seed: 'x'.repeat(42) },
+    { seed: Array(33).fill(42) },
+    { seed: Array(32).fill(256) },
+  ]) {
+    assert.deepEqual(contentRuleIds(JSON.stringify(object)), []);
+  }
+  assert.deepEqual(
+    contentRuleIds('const seed = someFortyThreeCharacterIdentifierVariableName;', {
+      includeUnquotedColonAssignments: false,
+      includeUnquotedEqualsAssignments: false,
+    }),
+    [],
+  );
+});
+
+test('rejects private keyring object assignments as soon as the object starts', () => {
+  const key = 'TEST_PRIVATE_KEYRING_JSON';
+  const ring = { first: 'replace-me', second: { material: 'opaque' } };
+  const json = JSON.stringify(ring);
+  for (const assignment of [
+    `${key}=${json}`,
+    `${key}='${json}'`,
+    `${key}=\`${json}\``,
+    `${key}=${JSON.stringify(json)}`,
+    JSON.stringify({ [key]: ring }),
+    JSON.stringify({ PRIVATE_KEYRING_JSON: ring }),
+    JSON.stringify({ [key]: json }),
+    JSON.stringify(JSON.stringify({ [key]: ring })),
+    JSON.stringify(JSON.stringify({ [key]: json })),
+    `const options = { ${key}: { current: 'opaque', } };`,
+    `config["${key}"] = ${json};`,
+    `{"${key}":{"same":"opaque","same":"replace-me"}}`,
+    `${key}={}`,
+    `${key}={`,
+  ]) {
+    assert.ok(contentRuleIds(assignment).includes('private-key:keyring'));
+  }
+  assert.deepEqual(
+    contentRuleIds(`export interface Env { ${key}: { current: string }; }`, {
+      includeUnquotedColonAssignments: false,
+      includeUnquotedEqualsAssignments: true,
+      isDeclarationFile: true,
+    }),
+    [],
+  );
+  assert.ok(
+    contentRuleIds(`${key} = ${json}`, {
+      includeUnquotedColonAssignments: false,
+      includeUnquotedEqualsAssignments: true,
+      isDeclarationFile: true,
+    }).includes('private-key:keyring'),
+  );
+  assert.ok(contentRuleIds(`${key}=replace-me-with-a-private-keyring`).includes('credential:generic-assignment'));
+  assert.deepEqual(contentRuleIds(`const name = "${key}";`), []);
+  assert.deepEqual(contentRuleIds(`${key}=$KEYRING`), []);
+});
+
+test('detects native PQ PKCS#8 PEM exports at the current block bound', () => {
+  for (const algorithm of ['ml-kem-768', 'ml-kem-1024', 'ml-dsa-65']) {
+    const { privateKey } = generateKeyPairSync(algorithm);
+    const pem = privateKey.export({ format: 'pem', type: 'pkcs8' });
+    assert.ok(contentRuleIds(pem).includes('private-key:block'), algorithm);
   }
 });
 

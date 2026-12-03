@@ -1111,7 +1111,12 @@ export function buildWranglerLocalDevConfig(
       path.join(cloudflareAppDir, "src", resolveWranglerLocalDevWorkerEntrypoint(source)),
     ),
     compatibility_date: "2026-03-27",
-    compatibility_flags: ["nodejs_compat", "containers_pid_namespace", "enable_request_signal"],
+    compatibility_flags: [
+      "nodejs_compat",
+      "containers_pid_namespace",
+      "enable_request_signal",
+      "webcrypto_modern_algorithms",
+    ],
     containers: [
       buildRunnerContainerConfig({ className: "RunnerContainer", maxInstances: 50 }),
       buildRunnerContainerConfig({ className: "NextRunnerContainer", maxInstances: 50 }),

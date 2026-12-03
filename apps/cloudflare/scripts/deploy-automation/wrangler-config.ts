@@ -78,7 +78,12 @@ export function buildHostedWranglerDeployConfig(
     name: environment.workerName,
     main: "../src/index.ts",
     compatibility_date: environment.compatibilityDate,
-    compatibility_flags: ["nodejs_compat", "containers_pid_namespace", "enable_request_signal"],
+    compatibility_flags: [
+      "nodejs_compat",
+      "containers_pid_namespace",
+      "enable_request_signal",
+      "webcrypto_modern_algorithms",
+    ],
     placement: {
       mode: "smart",
     },

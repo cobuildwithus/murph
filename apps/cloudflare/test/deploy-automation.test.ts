@@ -381,6 +381,7 @@ describe("hosted deploy automation helpers", () => {
       "nodejs_compat",
       "containers_pid_namespace",
       "enable_request_signal",
+      "webcrypto_modern_algorithms",
     ]);
     expect(config.placement).toEqual({ mode: "smart" });
     expect(config.r2_buckets).toEqual([
@@ -951,6 +952,7 @@ describe("hosted deploy automation helpers", () => {
       "nodejs_compat",
       "containers_pid_namespace",
       "enable_request_signal",
+      "webcrypto_modern_algorithms",
     ]);
     expect(config.containers).toHaveLength(5);
     for (const container of config.containers) {
