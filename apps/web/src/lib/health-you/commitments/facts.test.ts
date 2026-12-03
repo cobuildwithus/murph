@@ -59,8 +59,10 @@ it("prices this week's steps, cardio, lifts and bedtime with the age model, and 
   const current = score(evidence, asOf)!;
   expect(current.rows.zone_intensity).toBeUndefined();
   expect(current.rows.lifting).toBeUndefined();
-  for (const idea of ["zone2", "runs", "strength", "bedtime"])
+  for (const idea of ["zone2", "strength", "bedtime"])
     expect(facts.offers.find((o) => o.idea === idea)?.weeks, idea).toBeGreaterThanOrEqual(1);
+  // The age counts runs only in the day's steps, scored as a median one more run a week doesn't move.
+  expect(facts.offers.find((o) => o.idea === "runs")?.weeks).toBeNull();
   // Both ends at kept doses, before either is rounded to a tenth.
   const now = current.rows.steps.value as number;
   expect(steps.weeks).toBe(weeksMoving(evidence, asOf, "steps", now, now + (5 / 7) * (8000 - 6600)));

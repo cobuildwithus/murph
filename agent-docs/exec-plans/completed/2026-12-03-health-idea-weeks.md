@@ -35,11 +35,12 @@ stay in the list with no number. (Owner direction 12-03.)
 - Goal pricing compares two kept doses of one factor, unrounded, so a
   slow-moving row's lag never counts as a gain (the zone row moves at most
   0.0004 years a day). A factor with a row moves it from its value. Cardio goes
-  through the row the age counts it in now: the zone row, then steps for runs
-  (a run as 30 minutes at 160 steps a minute, since the age counts runs in
-  steps once it has them), then the workout `aerobic` row. Only with none of
-  those, and no questionnaire or hip activity, does it fill a zone row. The
-  engine also never fills zone minutes over an `aerobic` row.
+  through the row the age counts it in now: the zone row, then the workout
+  `aerobic` row. Only with none of those, and no questionnaire or hip activity,
+  does it fill a zone row. The engine also never fills zone minutes over an
+  `aerobic` row. Runs get no quote once the member has steps: the age then
+  counts runs only in the day's steps, scored as a 9-day median that one more
+  run a week doesn't move, and nets them out of zone minutes.
 - Strength fills a lifting row only when there is none.
 - Bedtime moves the sleep row by the minutes earlier on the nights kept,
   assuming the same wake time. Sauna moves an existing sauna row; the model
@@ -57,6 +58,12 @@ zone row deleted an existing `aerobic` row, so a member who already cycles got
 a worse baseline and an inflated quote (50 weeks where real runs added
 nothing). Fixed by pricing cardio through its current row as above, plus the
 engine guard. The new cardio test fails on the reviewed head.
+
+Round 2 (same thread) found one High issue in that fix, accepted: runs were
+priced as a weekly-average step increase, but the steps row scores a median
+that a weekly run day doesn't move, so the quote promised a gain the age would
+never show. Runs now get no quote when the member has steps. The runs
+assertion fails on the round 2 head.
 
 ## Verification
 

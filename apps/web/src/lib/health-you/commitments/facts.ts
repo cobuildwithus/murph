@@ -67,8 +67,6 @@ function moved(input: YouInputs, current: Score, key: string, change: (now: numb
 }
 
 const zoneUnit = "recorded moderate-equivalent min/day";
-// Steps a minute on an easy run.
-const RUN_CADENCE = 160;
 
 /**
  * Cardio minutes a week from last week's to this week's goal, priced through
@@ -77,9 +75,10 @@ const RUN_CADENCE = 160;
 function cardio(input: YouInputs, current: Score, last: number, goal: number, stepBased: boolean) {
   const { rows } = current,
     extra = goal - last;
+  // With steps, the age counts runs only in the day's steps, scored as a median a
+  // weekly run doesn't move, and nets them out of zone minutes.
+  if (stepBased && rows.steps) return null;
   if (rows.zone_intensity) return moved(input, current, "zone_intensity", (now) => now + extra / 7);
-  // Once the age has steps, it counts runs and walks there, not as workouts.
-  if (stepBased && rows.steps) return moved(input, current, "steps", (now) => now + (extra * RUN_CADENCE) / 7);
   if (rows.aerobic) return moved(input, current, "aerobic", (now) => now + extra);
   if (rows.activity || rows.hip_minutes) return null;
   return weeksBetween(input, current, { key: "zone_intensity", unit: zoneUnit, fill: true }, last / 7, goal / 7);
