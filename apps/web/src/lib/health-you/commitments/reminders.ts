@@ -6,7 +6,7 @@ import { queueDirectText } from "../direct-text";
 import { distance, offset } from "../engine/model";
 import { readCurrentCommitmentFacts } from "../read";
 import { goalPhrase, idea, list, mondayOf, progressPhrase, week, type Facts } from "./catalog";
-import type { Commitment } from "./store";
+import type { Commitment } from "./page";
 import { memberToday, nextReminder, readCommitments } from "./store";
 
 /** A slot missed by more than this waits for the next one. */

@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { offset } from "../engine/model";
 import { clock, easier, mondayOf, stepUp, week, type Facts, type Spec } from "./catalog";
 import { reminderText } from "./reminders";
-import { commitmentDetail, commitmentIdeas, commitmentRows, nextReminder, type Commitment } from "./store";
+import { commitmentDetail, commitmentIdeas, commitmentRows, type Commitment } from "./page";
+import { nextReminder } from "./store";
 
 // 2033-06-16 is a Thursday: this week began Monday the 13th, last week on the 6th.
 const asOf = "2033-06-16";
@@ -124,8 +125,18 @@ describe("the page", () => {
     expect(ideas[0]).toMatchObject({
       hint: "Days with 8k steps or more.", weeks: 3, counts: "Your watch counts it",
       plan: { last: 1, goal: 5, lastText: "1 day", goalText: "5 days" },
+      texts: {
+        monday: "New week: 8k steps on 5 days (1 last week).",
+        thursday: "Halfway through the week: 2 of 5 days at 8k steps so far.",
+      },
     });
-    expect(ideas[1]).toMatchObject({ weeks: null, good: "For sleep", counts: "Tap Done each night", plan: { last: null, goalText: "4 nights" } });
+    expect(ideas[1]).toMatchObject({
+      weeks: null, good: "For sleep", counts: "Tap Done each night", plan: { last: null, goalText: "4 nights" },
+      texts: {
+        monday: "New week: red light glasses on 4 nights.",
+        thursday: "Halfway through the week: red light glasses on 1 of 4 nights so far.",
+      },
+    });
     // Without the member's numbers, only what a tap can count.
     expect(commitmentIdeas(null, [], new Set()).map((i) => i.key)).toEqual(["noDrinks", "glasses", "sauna", "daylight", "breathing"]);
   });
@@ -149,7 +160,12 @@ describe("the page", () => {
       easier: "7k steps on 5 days",
     });
     const glasses = commitmentDetail(item({ idea: "glasses", goal: 4, threshold: null, weeks: null }, "2033-06-13", [asOf]), f, asOf, "unasked");
-    expect(glasses).toMatchObject({ tap: true, doneToday: true, figure: { big: "1 of 4", small: "nights this week" } });
+    expect(glasses).toMatchObject({
+      tap: true, doneToday: true, figure: { big: "1 of 4", small: "nights this week" },
+      easier: "Red light glasses on 3 nights", share: "Red light glasses on 1 of 4 nights this week",
+    });
+    const runs = commitmentDetail(item({ idea: "runs", goal: 2, threshold: null, weeks: 3 }), { ...f, runs: ["2033-06-14"] }, asOf, "on");
+    expect(runs).toMatchObject({ easier: "1 run a week", share: "1 of 2 runs this week" });
   });
 });
 

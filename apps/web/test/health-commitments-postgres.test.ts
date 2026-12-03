@@ -5,8 +5,9 @@ import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth"
 import { recordHostedLaunchRequiredConsent } from "../src/lib/legal/consent";
 import { offset } from "../src/lib/health-you/engine/model";
 import type { Facts } from "../src/lib/health-you/commitments/catalog";
+import { commitmentDetail } from "../src/lib/health-you/commitments/page";
 import {
-  actOnCommitment, commitmentDetail, exportCommitments, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment,
+  actOnCommitment, exportCommitments, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment,
 } from "../src/lib/health-you/commitments/store";
 import { getPrisma } from "../src/lib/prisma";
 

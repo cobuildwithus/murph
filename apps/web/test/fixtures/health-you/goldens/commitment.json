@@ -1,0 +1,46 @@
+{
+  "id": "synthetic-commitment",
+  "idea": "glasses",
+  "title": "Red light glasses",
+  "icon": "glasses",
+  "hint": "Wear them for the hour before bed.",
+  "figure": {
+    "big": "2 of 4",
+    "small": "nights this week"
+  },
+  "days": [
+    "rest",
+    "rest",
+    "rest",
+    "rest",
+    "done",
+    "done",
+    "rest"
+  ],
+  "bars": null,
+  "weeks": [
+    {
+      "label": "Mar 17",
+      "count": 0
+    },
+    {
+      "label": "Mar 24",
+      "count": 2
+    }
+  ],
+  "goal": 4,
+  "watch": {
+    "metric": "sleep",
+    "name": "Sleep",
+    "value": "6h 37m",
+    "words": "down from 6h 48m on Mar 20",
+    "better": false
+  },
+  "gain": null,
+  "tap": true,
+  "doneToday": true,
+  "paused": null,
+  "easier": "Red light glasses on 3 nights",
+  "reminders": "on",
+  "share": "Red light glasses on 2 of 4 nights this week"
+}

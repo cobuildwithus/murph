@@ -40,34 +40,139 @@
       ]
     },
     {
-      "kind": "target",
-      "factor": "lifts",
-      "title": "Strength sessions",
+      "kind": "commitment",
+      "id": "synthetic-commitment",
+      "idea": "glasses",
+      "title": "Red light glasses",
+      "icon": "glasses",
+      "count": 2,
+      "goal": 4,
+      "text": "2 of 4",
+      "progress": 0.5,
+      "paused": false,
+      "watch": null
+    }
+  ],
+  "ideas": [
+    {
+      "key": "steps",
+      "title": "Daily steps",
+      "icon": "steps",
+      "hint": "Days with 9k steps or more.",
+      "weeks": 21,
+      "good": "For your heart",
+      "plan": {
+        "last": 1,
+        "goal": 5,
+        "lastText": "1 day",
+        "goalText": "5 days"
+      },
+      "counts": "Your watch counts it",
+      "watches": null,
+      "texts": {
+        "monday": "New week: 9k steps on 5 days (1 last week).",
+        "thursday": "Halfway through the week: 2 of 5 days at 9k steps so far."
+      }
+    },
+    {
+      "key": "strength",
+      "title": "Strength",
       "icon": "lifts",
-      "value": 1,
-      "goal": 2,
-      "text": "1 of 2",
-      "progress": 0.5
+      "hint": "Weights, bands or body weight. Record it as a strength workout on your watch.",
+      "weeks": null,
+      "good": "For strength",
+      "plan": {
+        "last": 0,
+        "goal": 1,
+        "lastText": "0 sessions",
+        "goalText": "1 session"
+      },
+      "counts": "Your watch counts it",
+      "watches": null,
+      "texts": {
+        "monday": "New week: 1 strength session.",
+        "thursday": "Halfway through the week: 0 of 1 strength session so far."
+      }
     },
     {
-      "kind": "target",
-      "factor": "activeMinutes",
-      "title": "Active minutes",
-      "icon": "active",
-      "value": 28,
-      "goal": 150,
-      "text": "28 of 150",
-      "progress": 0.18666666666666668
+      "key": "noDrinks",
+      "title": "No drinks on weeknights",
+      "icon": "alcohol",
+      "hint": "Nothing to drink on a night before work.",
+      "weeks": null,
+      "good": "For sleep",
+      "plan": {
+        "last": null,
+        "goal": 3,
+        "lastText": null,
+        "goalText": "3 nights"
+      },
+      "counts": "Tap Done each night",
+      "watches": "Murph watches your sleep: 6h 37m now",
+      "texts": {
+        "monday": "New week: no drinks on 3 weeknights.",
+        "thursday": "Halfway through the week: 1 of 3 dry weeknights so far."
+      }
     },
     {
-      "kind": "target",
-      "factor": "bedtime",
-      "title": "Usual bedtime",
-      "icon": "bedtime",
-      "value": 1,
-      "goal": 7,
-      "text": "1 of 7",
-      "progress": 0.14285714285714285
+      "key": "sauna",
+      "title": "Sauna",
+      "icon": "sauna",
+      "hint": "15 to 20 minutes, with water after.",
+      "weeks": null,
+      "good": "For your heart",
+      "plan": {
+        "last": null,
+        "goal": 2,
+        "lastText": null,
+        "goalText": "2 sessions"
+      },
+      "counts": "Tap Done each session",
+      "watches": "Murph watches your resting heart rate: 61 bpm now",
+      "texts": {
+        "monday": "New week: 2 sauna sessions.",
+        "thursday": "Halfway through the week: 0 of 2 sauna sessions so far."
+      }
+    },
+    {
+      "key": "daylight",
+      "title": "Morning daylight",
+      "icon": "sun",
+      "hint": "10 minutes outside within an hour of waking.",
+      "weeks": null,
+      "good": "For sleep",
+      "plan": {
+        "last": null,
+        "goal": 4,
+        "lastText": null,
+        "goalText": "4 mornings"
+      },
+      "counts": "Tap Done each morning",
+      "watches": "Murph watches your sleep: 6h 37m now",
+      "texts": {
+        "monday": "New week: morning daylight on 4 mornings.",
+        "thursday": "Halfway through the week: morning daylight on 1 of 4 mornings so far."
+      }
+    },
+    {
+      "key": "breathing",
+      "title": "Breathing",
+      "icon": "meditation",
+      "hint": "10 minutes of slow breathing.",
+      "weeks": null,
+      "good": "For recovery",
+      "plan": {
+        "last": null,
+        "goal": 4,
+        "lastText": null,
+        "goalText": "4 days"
+      },
+      "counts": "Tap Done each day",
+      "watches": "Murph watches your HRV: 58 ms now",
+      "texts": {
+        "monday": "New week: breathing on 4 days.",
+        "thursday": "Halfway through the week: breathing on 1 of 4 days so far."
+      }
     }
   ],
   "factors": [
@@ -1008,5 +1113,6 @@
     "answered": 0,
     "total": 38,
     "toUpdate": 0
-  }
+  },
+  "reminders": "on"
 }

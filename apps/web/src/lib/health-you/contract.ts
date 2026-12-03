@@ -112,6 +112,8 @@ const idea = z.object({
   counts: s,
   /** "Murph watches your sleep: 7h 12m now" */
   watches: maybe(s),
+  /** Murph's Monday and Thursday texts for this goal, as the reminders ask shows them. */
+  texts: z.object({ monday: s, thursday: s }),
 });
 const reminders = z.enum(["on", "off", "unasked"]);
 const dayMark = z.enum(["done", "today", "rest"]);

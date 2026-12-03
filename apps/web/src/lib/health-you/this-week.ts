@@ -20,7 +20,8 @@ import type { YouReadTiming } from "./read-timing";
 import type { ThisWeekRow } from "./contract";
 import { distance, offset } from "./engine/model";
 import type { Facts } from "./commitments/catalog";
-import { commitmentIdeas, commitmentRows, readCommitments } from "./commitments/store";
+import { commitmentIdeas, commitmentRows } from "./commitments/page";
+import { readCommitments } from "./commitments/store";
 
 /** Friend games first, then the member's own commitments; and what Murph suggests next. */
 export async function readThisWeek(

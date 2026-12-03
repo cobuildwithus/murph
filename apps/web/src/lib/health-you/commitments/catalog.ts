@@ -171,6 +171,14 @@ export function goalPhrase(spec: Spec) {
     default: return `${ideas[spec.idea].title.toLowerCase()} on ${count(spec.goal, unit)}`;
   }
 }
+/** The whole goal, as Make it easier offers it: "1 run a week", "Red light glasses on 3 nights". */
+export function goalTitle(spec: Spec) {
+  const weekly = spec.idea === "zone2" || spec.idea === "runs" || spec.idea === "strength" || spec.idea === "sauna";
+  return upper(goalPhrase(spec) + (weekly ? " a week" : ""));
+}
+export function upper(text: string) {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
 /** Where the week stands, in a text: "10 of 45 min of zone 2", "red light glasses on 1 of 4 nights". */
 export function progressPhrase(spec: Spec, done: number) {
   const unit = ideas[spec.idea].unit;

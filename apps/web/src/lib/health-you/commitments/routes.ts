@@ -12,9 +12,9 @@ import { readHostedOnboardingJsonObject } from "../../hosted-onboarding/http";
 import { getPrisma } from "../../prisma";
 import { readCommitmentFacts } from "../read";
 import { isIdea } from "./catalog";
+import { commitmentDetail } from "./page";
 import {
-  actOnCommitment, commitmentDetail, memberToday, readCommitment, readCommitments, setReminders, snoozeIdea,
-  startCommitment, type Action,
+  actOnCommitment, memberToday, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment, type Action,
 } from "./store";
 
 type Context = { params: Promise<Record<string, string | undefined>> };

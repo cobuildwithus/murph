@@ -12,12 +12,10 @@ import { healthIdeaLookupKeys } from "../../hosted-onboarding/contact-privacy-co
 import { hostedOnboardingError } from "../../hosted-onboarding/errors";
 import { settleHealthReads } from "../../health-wins/input-authority";
 import { getPrisma } from "../../prisma";
-import type { CommitmentDetail, Idea, Reminders, ThisWeekRow } from "../contract";
+import type { Reminders } from "../contract";
 import { distance, offset } from "../engine/model";
-import {
-  at, count, dateLabel, easier, goalPhrase, hint, idea, ideaKeys, isIdea, mondayOf, pageTitle, rowTitle,
-  thousands, week, type Facts, type IdeaKey, type Spec, type Watch,
-} from "./catalog";
+import { easier, idea, ideaKeys, isIdea, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
+import type { Commitment } from "./page";
 
 /** Enough to try a few at once without the page becoming a to-do list. */
 const MAX_ACTIVE = 6;
@@ -59,13 +57,6 @@ async function openSpecs(memberId: string, rows: Row[], signal?: AbortSignal) {
   return texts.map((text) => specSchema.parse(JSON.parse(text)) as Spec);
 }
 
-export interface Commitment {
-  id: string;
-  spec: Spec;
-  startedOn: string;
-  pausedUntil: string | null;
-  taps: Set<string>;
-}
 function commitment(row: Row, spec: Spec): Commitment {
   return {
     id: row.id, spec, startedOn: day(row.startedOn), pausedUntil: row.pausedUntil ? day(row.pausedUntil) : null,
@@ -86,160 +77,6 @@ export async function readCommitments(memberId: string, today: string, signal: A
   const later = new Set(ideaKeys.filter((key) => healthIdeaLookupKeys(memberId, key).candidates.some((c) => snoozed.has(c))));
   const reminders: Reminders = !reminder ? "unasked" : reminder.nextAt ? "on" : "off";
   return { items: rows.map((row, i) => commitment(row, specs[i])), later, reminders };
-}
-
-// MARK: - The page
-
-const watchNames: Record<Watch, { name: string; your: string; metric: "restingHeartRate" | "steps" | "sleep" | "hrv" }> = {
-  rhr: { name: "Resting heart rate", your: "your resting heart rate", metric: "restingHeartRate" },
-  steps: { name: "Daily steps", your: "your daily steps", metric: "steps" },
-  sleep: { name: "Sleep", your: "your sleep", metric: "sleep" },
-  hrv: { name: "HRV", your: "your HRV", metric: "hrv" },
-};
-function format(watch: Watch, value: number) {
-  if (watch === "rhr") return `${Math.round(value)} bpm`;
-  if (watch === "steps") return thousands(value);
-  if (watch === "hrv") return `${Math.round(value)} ms`;
-  const minutes = Math.round(value);
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
-const step: Record<Watch, number> = { rhr: 1, steps: 300, sleep: 10, hrv: 2 };
-
-function average(facts: Facts, watch: Watch, end: string, days: number) {
-  const values = Array.from({ length: days }, (_, n) => at(facts[watch], facts, offset(end, -n))).filter(
-    (v): v is number => v !== null,
-  );
-  return values.length >= Math.min(3, days) ? values.reduce((a, b) => a + b, 0) / values.length : null;
-}
-/** The number a commitment watches now, and how it moved since the commitment began. */
-function watched(facts: Facts | null, watch: Watch | null, startedOn: string) {
-  if (!facts || !watch) return null;
-  // Today's steps aren't finished.
-  const now = average(facts, watch, watch === "steps" ? offset(facts.asOf, -1) : facts.asOf, 7);
-  if (now === null) return null;
-  const { name, metric } = watchNames[watch];
-  const base = average(facts, watch, offset(startedOn, -1), 14);
-  const value = format(watch, now);
-  if (base === null || distance(facts.asOf, startedOn) < 7) return { metric, name, value, words: "starting point", better: null };
-  const change = now - base;
-  if (Math.abs(change) < step[watch]) return { metric, name, value, words: `no change since ${dateLabel(startedOn)}`, better: null };
-  return {
-    metric, name, value,
-    words: `${change < 0 ? "down" : "up"} from ${format(watch, base).replace(/ (bpm|ms)$/, "")} on ${dateLabel(startedOn)}`,
-    better: watch === "rhr" ? change < 0 : change > 0,
-  };
-}
-
-function isPaused(item: Commitment, today: string) {
-  return item.pausedUntil !== null && item.pausedUntil > today;
-}
-
-export function commitmentRows(items: Commitment[], facts: Facts | null, today: string): ThisWeekRow[] {
-  return items.map((item) => {
-    const { spec } = item;
-    const { count: done } = week(facts, spec, mondayOf(today), item.taps);
-    const paused = isPaused(item, today);
-    const watch = paused ? null : watched(facts, idea(spec.idea).watches, item.startedOn);
-    return {
-      kind: "commitment" as const,
-      id: item.id,
-      idea: spec.idea,
-      title: rowTitle(spec),
-      icon: idea(spec.idea).icon,
-      count: done,
-      goal: spec.goal,
-      text: paused ? "Paused" : `${done} of ${spec.goal}`,
-      progress: Math.min(1, done / spec.goal),
-      paused,
-      watch: watch?.better ? { text: `${watch.name} ${watch.value.replace(/ bpm$/, "")}`, words: watch.words } : null,
-    };
-  });
-}
-
-function planTexts(key: IdeaKey, offer: { goal: number; last: number | null }) {
-  const unit = idea(key).unit;
-  return {
-    last: offer.last,
-    goal: offer.goal,
-    lastText: offer.last === null ? null : count(offer.last, unit),
-    goalText: count(offer.goal, unit),
-  };
-}
-
-/** Murph's ideas the member hasn't started or put off, the ones worth the most first. */
-export function commitmentIdeas(facts: Facts | null, items: Commitment[], later: ReadonlySet<IdeaKey>): Idea[] {
-  const taken = new Set(items.map((i) => i.spec.idea));
-  const offers = facts?.offers ?? ideaKeys.flatMap((key) => {
-    const goal = (idea(key) as { goal?: number }).goal;
-    return goal ? [{ idea: key, goal, threshold: null, weeks: null, last: null }] : [];
-  });
-  return offers
-    .filter((o): o is typeof o & { idea: IdeaKey } => isIdea(o.idea) && !taken.has(o.idea) && !later.has(o.idea))
-    .sort((a, b) => (b.weeks ?? 0) - (a.weeks ?? 0))
-    .map((offer) => {
-      const def = idea(offer.idea);
-      const now = def.watches && facts ? average(facts, def.watches, facts.asOf, 7) : null;
-      return {
-        key: offer.idea,
-        title: def.title,
-        icon: def.icon,
-        hint: hint(offer as Spec),
-        weeks: offer.weeks,
-        good: def.good,
-        plan: planTexts(offer.idea, offer),
-        counts: def.counter === "tap" ? `Tap Done each ${def.unit[1]}` : "Your watch counts it",
-        watches: now !== null && def.watches && def.counter === "tap"
-          ? `Murph watches ${watchNames[def.watches].your}: ${format(def.watches, now)} now` : null,
-      };
-    });
-}
-
-export function commitmentDetail(item: Commitment, facts: Facts | null, today: string, reminders: Reminders): CommitmentDetail {
-  const { spec } = item;
-  const def = idea(spec.idea);
-  const monday = mondayOf(today);
-  const now = week(facts, spec, monday, item.taps);
-  const index = distance(today, monday);
-  const marks = now.done.map((hit, i) => (hit ? "done" : i === index ? "today" : "rest") as "done" | "today" | "rest");
-  const first = [mondayOf(item.startedOn), offset(monday, -35)].sort().at(-1)!;
-  const weeks = Array.from({ length: distance(monday, first) / 7 + 1 }, (_, n) => {
-    const start = offset(first, 7 * n);
-    return { label: dateLabel(start), count: week(facts, spec, start, item.taps).count };
-  });
-  const minutes = def.counter === "zone2";
-  const watch = watched(facts, def.watches, item.startedOn);
-  const softer = easier(spec);
-  return {
-    id: item.id,
-    idea: spec.idea,
-    title: pageTitle(spec),
-    icon: def.icon,
-    hint: hint(spec),
-    figure: minutes
-      ? { big: `${now.count} min`, small: `of ${spec.goal} this week` }
-      : { big: `${now.count} of ${spec.goal}`, small: def.unit[0] === "runs" || def.unit[0] === "sessions" ? "this week" : `${def.unit[0]} this week` },
-    days: def.counter === "steps" ? null : marks,
-    bars: def.counter === "steps" && facts
-      ? {
-        values: Array.from({ length: 7 }, (_, n) => (n <= index ? at(facts.steps, facts, offset(monday, n)) : null)),
-        line: spec.threshold ?? 0,
-        lineText: thousands(spec.threshold ?? 0),
-        today: index,
-      }
-      : null,
-    weeks,
-    goal: spec.goal,
-    watch: watch && { metric: watch.metric, name: watch.name, value: watch.value, words: watch.words, better: watch.better },
-    gain: spec.weeks,
-    tap: def.counter === "tap",
-    doneToday: item.taps.has(today),
-    paused: isPaused(item, today) ? `Paused until ${dateLabel(item.pausedUntil!)}` : null,
-    easier: softer && pageTitle(softer),
-    reminders,
-    share: now.count > 0 || weeks.length > 1
-      ? `${minutes ? `${now.count} of ${spec.goal} min of zone 2` : `${now.count} of ${goalPhrase(spec)}`} this week`
-      : null,
-  };
 }
 
 // MARK: - Writes

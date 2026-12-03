@@ -2,7 +2,8 @@
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { dated, lookup, model } from "../../src/lib/health-you/engine/model";
+import { dated, lookup, model, offset } from "../../src/lib/health-you/engine/model";
+import { commitmentDetail, commitmentIdeas, commitmentRows, type Commitment } from "../../src/lib/health-you/commitments/page";
 import { adapt } from "../../src/lib/health-you/engine/feeds";
 import type { Observation } from "../../src/lib/health-you/engine/model";
 import { bundleSchema } from "../../src/lib/health-you/contract";
@@ -122,6 +123,18 @@ for (const [name, id] of [
       partner: { memberId: "synthetic-partner", firstName: "Teammate" },
       days: ["done", "todo", "todo", "todo", "todo", "none", "none"],
     });
+    // One goal started last week and counted by taps, and the ideas left, as the live read adds them.
+    const started: Commitment = {
+      id: "synthetic-commitment",
+      spec: { idea: "glasses", goal: 4, threshold: null, weeks: null },
+      startedOn: offset(asOf, -9),
+      pausedUntil: null,
+      taps: new Set([offset(asOf, -1), asOf]),
+    };
+    bundle.you.thisWeek.push(...commitmentRows([started], bundle.commitments, asOf));
+    bundle.you.ideas = commitmentIdeas(bundle.commitments, [started], new Set());
+    bundle.you.reminders = "on";
+    write("commitment", commitmentDetail(started, bundle.commitments, asOf, "on"));
     for (const key of ["age", "week", "sleep", "fitness", "blood", "lifestyle"] as const) write(key, bundle[key]);
     write("marker", bundle.markers["alkaline-phosphatase"]);
   }

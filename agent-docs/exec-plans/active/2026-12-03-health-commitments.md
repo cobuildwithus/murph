@@ -16,8 +16,9 @@ Paper mock rounds 1-7, round 7 option 3 "open spots in This week" chosen.)
 
 ## Success criteria
 
-- `GET health/you` returns `ideas` (ordered, not started, not snoozed) and
-  commitment rows in `thisWeek` after friend games. The fixed target rows and
+- `GET health/you` returns `ideas` (ordered, not started, not snoozed; each
+  with the Monday and Thursday texts `reminderText` would send, for the
+  reminders ask) and commitment rows in `thisWeek` after friend games. The fixed target rows and
   Working on rows are gone from This week.
 - Start, Not now, Done today, Make it easier, Pause, Stop and reminders on/off
   work end to end from the iOS app against a local server.
@@ -153,3 +154,12 @@ stays). iOS drops the target and Working on row kinds.
 - `pnpm --dir apps/web exec vitest run src/lib/health-you`
 - `pnpm --dir apps/web typecheck`
 - Local server + iOS simulator: start, log, change, stop, reminders.
+
+## As built
+
+- `commitments/page.ts` builds the rows, ideas and detail page with no storage,
+  so the golden generator (`scripts/health-you/views.ts`) writes real output:
+  `you-complete.json` carries a commitment row, ideas and `reminders`, and
+  `commitment.json` a goal page. The iOS app copies these byte for byte.
+- Make it easier names the whole next goal ("Red light glasses on 3 nights",
+  "1 run a week"); Share reads "Red light glasses on 2 of 4 nights this week".
