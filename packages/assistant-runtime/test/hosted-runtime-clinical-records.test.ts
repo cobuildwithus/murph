@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,6 +20,7 @@ import {
 } from "@murphai/vault-usecases/clinical-records";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { importAppleClinicalWake } from "../src/hosted-runtime/events/apple-clinical.ts";
 import { runHostedClinicalRecordsSyncWakeLane } from "../src/hosted-runtime/clinical-records-maintenance.ts";
 import { readHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
 import { readNextClinicalEnrichment } from "@murphai/vault-usecases/clinical-enrichment";
@@ -52,6 +53,41 @@ beforeEach(async () => { vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cl
 afterEach(async () => { vi.useRealTimers(); await rm(vaultRoot, { force: true, recursive: true }); });
 
 describe("hosted clinical records maintenance", () => {
+  it.each([true, false])("returns frozen two-source counts through SMART completion and silent Apple ack, Apple first=%s", async appleFirst => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const resource = lab("shared-result");
+    const enrollmentId = randomUUID();
+    const batchId = randomUUID();
+    const bytes = JSON.stringify({ schemaVersion: 1, enrollmentId, batchId, clinicalType: "labResultRecord",
+      chart: { sourceBundleHash: "b".repeat(64), fhirBaseUrlHash: RUN.fhirBaseUrlHash, patientIdHash: RUN.patientIdHash },
+      records: [{ release: "R4", resourceJson: JSON.stringify(resource) }] });
+    const appleWake = { ...WAKE, kind: "clinical-records.apple-batch" as const, enrollmentId, batchId };
+    const ack = vi.fn(async () => {});
+    const port = { ...createPort({ readRun: async () => ({ status: "ready", run: { ...RUN, evidenceRepresentation: "original-json-v1" } }),
+      fetchPage: async () => ({ status: "page", nextCursor: null, body: bundle([resource]) }) }),
+      ackAppleBatch: ack, readAppleBatch: async ({ includeBody }: { includeBody: boolean }) => includeBody
+        ? { state: "staged" as const, acceptedAt: RUN.fetchedAt, sha256: hash(bytes), body: Buffer.from(bytes).toString("base64") } : { state: "current" as const } };
+    const apple = async () => {
+      const result = await importAppleClinicalWake(appleWake, port, vaultRoot);
+      expect(result.deliveryIntentIds).toBeUndefined();
+      expect(result.redactedLogEntries?.length).toBe(0);
+      const record = result.postCheckpointRecord;
+      if (record?.kind !== "clinical-records.apple-ack" || record.request.outcome.status !== "complete") throw new Error("Expected completed staged ack");
+      return record.request.outcome.created;
+    };
+    if (appleFirst) expect(await apple()).toBe(1);
+    // Fail after the canonical write, before the import result advances the checkpoint.
+    const crash = vi.fn<ImportSnapshot>(async snapshot => { await importClinicalFhirSnapshot(snapshot); throw new Error("Checkpoint interrupted"); });
+    await expect(run(port, crash)).rejects.toThrow("Checkpoint interrupted");
+    const result = await run(port, importClinicalFhirSnapshot);
+    expect(result.outcome?.counts?.createdCount).toBe(appleFirst ? 0 : 1);
+    expect(result.outcome?.counts?.labResultCount).toBe(appleFirst ? 0 : 1);
+    // Redelivery after import but before Web ack must reproduce the original outcome.
+    expect(await apple()).toBe(appleFirst ? 1 : 0);
+    expect(await apple()).toBe(appleFirst ? 1 : 0);
+    expect(ack).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("runs a synthetic cerner-fhir descriptor through read-run, fetch-page, fetch-document and record-outcome (referral gap=%s)", async (referralGap) => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const referralFailure = referralGap ? { status: "unavailable" as const, errorCode: "provider-response-invalid", retryable: false } : null;

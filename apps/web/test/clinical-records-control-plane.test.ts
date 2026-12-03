@@ -709,6 +709,7 @@ describe("Clinical Records authorization persistence", () => {
         generation: 1,
         grantedScopesJson: ["patient/Patient.rs", "patient/Observation.rs"],
         retrievalPlanJson: {
+          evidenceRepresentation: "original-json-v1",
           schemaVersion: "murph.clinical-retrieval-plan.v1",
           slices: [
             expect.objectContaining({

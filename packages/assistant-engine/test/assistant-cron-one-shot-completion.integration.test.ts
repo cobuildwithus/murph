@@ -1,7 +1,7 @@
 import { cp, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  initializeVault, patchAutomation, readAutomation, readScheduledLog,
+  clinicalChangeRunRef, hasClinicalRunChanges, initializeVault, patchAutomation, readAutomation, readScheduledLog,
   registerAutomationFollowUp, scaffoldScheduledLogPayload, upsertAutomation, upsertScheduledLog,
 } from '@murphai/core'
 import { createAssistantModelTarget } from '@murphai/operator-config/assistant-backend'
@@ -21,6 +21,7 @@ import { getAssistantCronAutomationTimingProjection, processDueAssistantCronJobs
 import { createAssistantOutboxIntent } from '../src/assistant/outbox.ts'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.ts'
 import { createTempVaultContext } from './test-helpers.ts'
+import { importLegacySmartReviewFixture } from './support/clinical-review-fixture.ts'
 
 const boundary = vi.hoisted(() => ({
   provider: vi.fn<typeof executeCodexTurnWithRecovery>(),
@@ -143,8 +144,13 @@ describe('one-shot completion against real registries', () => {
     await initializeVault({ vaultRoot: vault })
     const threadId = 'synthetic-private-thread'
     const input = { runId: 'synthetic-origin', occurredAt: today, decision: { mode: 'detail' as const, threadId }, vault }
+    const { receipt } = await importLegacySmartReviewFixture(vault, input.runId, input.occurredAt)
+    expect(Object.hasOwn(receipt, 'presentation')).toBe(false)
+    expect(receipt.changes.length).toBe(1)
+    expect(await hasClinicalRunChanges(vault, input.runId)).toBe(true)
     await queueClinicalChange(input)
     const [job] = (await cronStore.readAssistantCronStore(resolveAssistantStatePaths(vault))).jobs
+    expect(job?.clinicalChange?.receiptRef === clinicalChangeRunRef(input.runId)).toBe(true)
     let authorized = true
     const context = { hosted: { ...executionContext.hosted, resolveScheduledLinqRoute: async () => ({
       clinicalReplyAuthorized: authorized, target: threadId, threadIsDirect: true,
@@ -161,7 +167,8 @@ describe('one-shot completion against real registries', () => {
         targetKind: 'thread', providerMessageId: 'synthetic-message', providerThreadId: threadId, sentAt: today } })
     const result = await runAssistantCronJobNow({ vault, job: job!.jobId, trigger: 'scheduled', executionContext: context })
     expect(boundary.provider).toHaveBeenCalledOnce()
-    expect(boundary.provider.mock.calls[0]![0].input.prompt).toContain(job!.clinicalChange!.receiptRef)
+    const change = receipt.changes[0]!
+    expect(boundary.provider.mock.calls[0]![0].input.prompt.includes(`${change.action} ${change.eventId}`)).toBe(true)
     if (scenario === 'model unavailable') {
       expect(result.run.outcome).toBe('failed')
       expect(boundary.deliver).not.toHaveBeenCalled()

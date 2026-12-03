@@ -16,7 +16,7 @@ import {
   toListEntity,
 } from './shared.js'
 import { applyRecordPatch } from './record-mutations.js'
-import { readExactEventRecord } from './exact-event-record.js'
+import { readExactEventRecord, readPhysicalEventRecord } from './exact-event-record.js'
 import {
   compactObject,
   inferVaultLinkKind,
@@ -601,13 +601,21 @@ export async function upsertEventRecordFromInput(input: {
 }
 
 export async function showEventRecord(vault: string, eventId: string) {
-  const { record } = await readExactEventRecord({
+  const { event, record } = await readExactEventRecord({
     vault,
     lookup: eventId,
     entityLabel: 'event',
   })
 
+  // An explicit lookup of the secondary source opens its detail alongside the direct fact.
+  const sourceContext = event.id === eventId.trim() ? undefined : await readPhysicalEventRecord({
+    vault, lookup: eventId, entityLabel: 'event',
+  }).then(physical => ({ source: 'apple-health-fhir', entity: toCommandShowEntity(physical.record) }), error => {
+    if (error instanceof VaultCliError && error.code === 'not_found') return undefined
+    throw error
+  })
   return {
+    ...(sourceContext && { sourceContext }),
     vault,
     entity: toCommandShowEntity(record),
   }

@@ -27,13 +27,9 @@ export async function importAppleClinicalWake(wake: HostedExecutionAppleClinical
     const { skipped, snapshot, r4 } = await importAppleHealthClinicalBatch({
       body: bytes, acceptedAt: stage.acceptedAt, expectedBatchId: batchId, signal: signal ?? undefined, assertCurrent, vaultRoot,
     });
-    const changes = { created: 0, superseded: 0, retracted: 0 };
-    for (const change of snapshot?.receipt.changes ?? []) {
-      if (change.action === "created") changes.created++;
-      else if (change.action === "superseded") changes.superseded++;
-      else if (change.action === "retracted") changes.retracted++;
-    }
-    outcome = { status: "complete", ...skipped, ...changes, r4, reviewed: snapshot?.reviewDecisionCount ?? 0 };
+    outcome = { status: "complete", ...skipped, r4, created: snapshot?.canonical.createdCount ?? 0,
+      superseded: snapshot?.canonical.supersededCount ?? 0, retracted: snapshot?.canonical.retractedCount ?? 0,
+      reviewed: snapshot?.reviewDecisionCount ?? 0 };
   } catch (error) {
     if (!(error instanceof ClinicalFhirSnapshotRejectedError)) throw error;
     outcome = { status: "failed", code: "CLINICAL_IMPORT_CONFLICT" };

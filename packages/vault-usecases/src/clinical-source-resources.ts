@@ -1,18 +1,19 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, clinicalFhirResourceText, clinicalRawManifestSchema, clinicalRawPathSchema,
+  clinicalFhirResourceText, clinicalRawPathSchema,
   indexClinicalFhirResources, type ClinicalDocumentAttachment, type ClinicalRawManifest,
 } from "@murphai/clinical-records";
 import { compareIsoTimestampsAscending, isWritableIsoDateTime, type EventImportDecision, type EventRecord } from "@murphai/contracts";
-import { findEventsByExternalRefs, resolveVaultPathOnDisk } from "@murphai/core";
+import { findEventsByExternalRefs, readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "@murphai/core";
 
 import {
   CLINICAL_GENERATED_SUMMARY_QUERY_SCOPES, clinicalDocumentContentDigest, hasClinicalDocumentContentDigest,
 } from "./clinical-document-content.ts";
+
+export { readAttestedClinicalPage } from "@murphai/core";
 
 type SourceBinding = Pick<ClinicalRawManifest, "connectionId" | "sourceSystem" | "fhirBaseUrlHash" | "patientIdHash">;
 type Evidence = NonNullable<EventRecord["evidence"]>[number];
@@ -29,38 +30,6 @@ type KeptDocument = { index: number; sha256?: string };
 /** A record a later read kept, with the documents it downloaded again. */
 export type ClinicalKeptSource = { recordId: string; attachments: ClinicalKeptAttachment[] };
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
-
-async function readBounded(vaultRoot: string, rawRef: string, maxBytes: number, label: string) {
-  const file = await resolveVaultPathOnDisk(vaultRoot, clinicalRawPathSchema.parse(rawRef));
-  const info = await stat(file.absolutePath);
-  if (!info.isFile() || info.size > maxBytes) throw new Error(`Clinical ${label} evidence exceeds its bound.`);
-  const bytes = await readFile(file.absolutePath);
-  if (bytes.length > maxBytes) throw new Error(`Clinical ${label} evidence exceeds its bound.`);
-  return bytes;
-}
-
-/** The manifest of the retrieval that wrote one raw file, checked against the current source binding. */
-async function readAttestedClinicalManifest(vaultRoot: string, rawRef: string, binding: SourceBinding, label = "source"): Promise<AttestedManifest> {
-  const parts = clinicalRawPathSchema.parse(rawRef).split("/");
-  const manifestPath = `${parts.slice(0, 5).join("/")}/manifest.json`;
-  const manifest = clinicalRawManifestSchema.parse(JSON.parse((await readBounded(vaultRoot, manifestPath, 4 * 1024 * 1024, label)).toString("utf8")));
-  if (parts[3] !== manifest.connectionId || parts[4] !== manifest.retrievalJobId
-    || manifest.sourceSystem !== binding.sourceSystem || manifest.fhirBaseUrlHash !== binding.fhirBaseUrlHash
-    || (manifest.sourceSystem === "apple-health-fhir" && manifest.connectionId !== binding.connectionId)
-    || manifest.patientIdHash !== binding.patientIdHash) throw new Error(`Clinical ${label} source binding is invalid.`);
-  return { manifest, manifestPath };
-}
-
-/** Read one immutable raw page, checked against its own manifest and the current source binding. */
-export async function readAttestedClinicalPage(vaultRoot: string, rawRef: string, binding: SourceBinding, resourceType: string, label = "source") {
-  const { manifest, manifestPath } = await readAttestedClinicalManifest(vaultRoot, rawRef, binding, label);
-  const files = manifest.resourceFiles.filter((file) => file.resourceType === resourceType
-    && path.posix.join(path.posix.dirname(manifestPath), file.relativePath) === rawRef);
-  if (files.length !== 1) throw new Error(`Clinical ${label} page is not manifest-bound.`);
-  const page = await readBounded(vaultRoot, rawRef, CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES, label);
-  if (sha256(page) !== files[0]!.sha256) throw new Error(`Clinical ${label} page integrity mismatch.`);
-  return page;
-}
 
 /** Everything in a source resource except `meta`, which carries no clinical content. */
 export function clinicalSourceDigest(resource: Record<string, unknown>): string {
@@ -101,7 +70,7 @@ function clinicalDocumentDigests(vaultRoot: string): DocumentDigests {
   return ({ manifestPath }, attachment) => {
     const key = `${attachment.sha256}\n${attachment.mediaType}`;
     if (!digests.has(key)) {
-      digests.set(key, readBounded(vaultRoot, path.posix.join(path.posix.dirname(manifestPath), attachment.relativePath), MAX_DOCUMENT_BYTES, "document")
+      digests.set(key, readBoundedClinicalFile(vaultRoot, path.posix.join(path.posix.dirname(manifestPath), attachment.relativePath), MAX_DOCUMENT_BYTES, "document")
         .then((bytes) => {
           if (sha256(bytes) !== attachment.sha256) throw new Error("Clinical document integrity mismatch.");
           return clinicalDocumentContentDigest(bytes, attachment.mediaType);

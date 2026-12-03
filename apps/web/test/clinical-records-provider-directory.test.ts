@@ -7,7 +7,8 @@ import {
   parseClinicalProviderDirectory,
   searchClinicalProviderDirectorySnapshot,
 } from "@/src/lib/clinical-records/provider-directory";
-import { resolveClinicalProviderDirectoryEntry, readClinicalProviderDirectory } from "@/src/lib/clinical-records/provider-directory-store";
+import { hashClinicalFhirBaseUrl as hashPhoneBase } from "@murphai/clinical-records";
+import { hashClinicalFhirBaseUrl as hashPinnedBase, resolveClinicalProviderDirectoryEntry, readClinicalProviderDirectory } from "@/src/lib/clinical-records/provider-directory-store";
 import { readLocationCell } from "@/src/lib/clinical-records/provider-search-input";
 import {
   EPIC_ACQUISITION_POLICY,
@@ -39,6 +40,7 @@ describe("Clinical Records provider directory", () => {
     expect(directory.schema).toBe(CLINICAL_PROVIDER_DIRECTORY_SCHEMA);
     expect(directory.sourceBundleSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(new Set(directory.entries.map((entry) => entry.id)).size).toBe(directory.entries.length);
+    expect(directory.entries.every(entry => hashPinnedBase(entry.fhirBaseUrl) === hashPhoneBase(entry.fhirBaseUrl))).toBe(true);
     const epicEntries = directory.entries.filter(entry => entry.sourceSystem === "epic-fhir");
     const oracleEntries = directory.entries.filter(entry => entry.sourceSystem === "cerner-fhir");
     expect(oracleEntries.length).toBeGreaterThan(1000);

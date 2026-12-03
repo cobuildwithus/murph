@@ -304,6 +304,9 @@
       "@murphai/core/event-read": [
         "../../packages/core/src/event-read.ts"
       ],
+      "@murphai/core/clinical-event-read": [
+        "../../packages/core/src/clinical-event-read.ts"
+      ],
       "@murphai/importers": [
         "../../packages/importers/src/index.ts"
       ],

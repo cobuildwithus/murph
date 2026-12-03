@@ -359,6 +359,7 @@ export const clinicalFhirRetrievalSlicesSchema = z
 export const clinicalFhirRetrievalPlanSchema = z
   .object({
     schemaVersion: z.literal("murph.clinical-retrieval-plan.v1"),
+    evidenceRepresentation: z.literal("original-json-v1").optional(),
     slices: clinicalFhirRetrievalSlicesSchema,
   })
   .strict();
@@ -1159,3 +1160,5 @@ function isExpectedEpicPatientNotice(issue: object): boolean {
 }
 
 export { selectClinicalFhirResource, clinicalFhirResourceText, clinicalFhirResourceExtractionText, indexClinicalFhirResources } from "./enrichment.ts";
+
+export { indexOriginalClinicalResources } from "./original-fhir.ts";

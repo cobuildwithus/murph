@@ -137,6 +137,11 @@ function parseR4Record(
   };
 }
 
+/** Private namespace for relative patient references when HealthKit supplies no issuer. */
+export function appleHealthChartFallbackBaseHash(sourceBundleHash: string): string {
+  return hashClinicalFhirBaseUrl(`https://healthkit.invalid/source/${sourceBundleHash}`);
+}
+
 /** Accepts the original, stream-limited HTTP body, also used at vault consumption. */
 export function parseAppleHealthClinicalBatch(bytes: Uint8Array) {
   const { batchId, clinicalType, enrollmentId, records, chart: source } = decodeEnvelope(bytes);
@@ -144,7 +149,7 @@ export function parseAppleHealthClinicalBatch(bytes: Uint8Array) {
     ...source,
     // A sourceURL is optional in HealthKit. Relative references still bind to
     // this chart. An absolute reference requires an independently supplied base.
-    fhirBaseUrlHash: source.fhirBaseUrlHash ?? hashClinicalFhirBaseUrl(`https://healthkit.invalid/source/${source.sourceBundleHash}`),
+    fhirBaseUrlHash: source.fhirBaseUrlHash ?? appleHealthChartFallbackBaseHash(source.sourceBundleHash),
   };
   const skipped = { dstu2: 0, unknownRelease: 0, unorderableRevision: 0 };
   const resources: { resourceType: ResourceType; content: string }[] = [];

@@ -1,6 +1,6 @@
 # Clinical Records Intake
 
-Last verified: 2026-12-01
+Last verified: 2026-12-02
 
 See the [hospital connector expectation matrix](../references/clinical-connector-expectations.md) for test ownership and gaps.
 
@@ -84,11 +84,11 @@ retrieval batches admit their eligible records through the ordinary import path.
 
 ## Companion API
 
-The Apple Health importer foundation accepts patient-bound R4 evidence already
-read by HealthKit. It retains original resources with Apple provenance, counts
-legacy releases and uses FHIR dates and revisions. The public upload and native
-app are pending. Their contract and release gates are in the
-[Apple Health clinical records plan](../exec-plans/active/2026-12-01-apple-health-clinical-records.md).
+Companion Apple Health uploads retain the patient-bound R4 resources that HealthKit supplied. The importer counts legacy releases separately and uses hospital dates and revisions. The native release is held until Web and the serving runner implement verified cross-source presentation. [Apple Health intake contract](../exec-plans/completed/2026-12-01-apple-health-clinical-records.md)
+
+Within a member vault, a completed direct SMART retrieval can corroborate an Apple resource's explicit issuer, patient, case-sensitive resource identity, revision and original content. Object key order is insignificant. Array order, numeric tokens and clinical modifiers are significant. Ambiguous or uncorroborated copies retain their source identities. Original-token proof starts with newly pinned hosted retrievals. A future completed retrieval can supply evidence for an existing physical parent, including an Apple resend that first supplies an issuer.
+
+The clinical receipt retains both evidence locations, their integrity bindings and the import's outward counts. Default vault, assistant and Browser reads show the direct parent. A subsequent direct correction, withdrawal or reinstatement governs that presentation. An exact lookup through the old Apple ID shows the direct fact with labelled physical source detail. Edits and deletes operate on the requested physical event. Explicit raw vault inspection retains each source. Direct document enrichment continues to follow its existing source parent.
 
 The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 
@@ -1116,8 +1116,10 @@ The run row retains publication through queue cleanup. Private scheduling leaves
 Missing and empty evidence leave the member's conversation alone.
 
 Off suppresses publication. When texts are on, the runtime stages one scheduled
-assistant job per eligible run. Its private receipt pointer tells the assistant
-which new records to review. A fresh review waits for restored model allowance.
+assistant job per eligible run. Immediately before the turn, the scheduler reads
+the frozen visible changes and verifies the current event revisions. It gives
+the reviewer up to 32 current event IDs and actions. A run with no current
+visible changes produces no new message. A fresh review waits for restored model allowance.
 An unavailable model backs off and retries. Both holds stay silent and current
 authority and the 24-hour expiry apply before any retry. Web binds the first
 durably saved private reply to the originating run. Replays drain that reply under the original

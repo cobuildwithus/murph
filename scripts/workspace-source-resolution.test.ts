@@ -39,6 +39,7 @@ describe("workspace source resolution", () => {
     { packageName: "contracts", entry: "zod.ts", specifier: "@murphai/contracts/zod", symbol: "jsonObjectSchema" },
     { packageName: "contracts", entry: "constants.ts", specifier: "@murphai/contracts/constants", symbol: "CONDITION_CLINICAL_STATUSES" },
     { packageName: "core", entry: "event-read.ts", specifier: "@murphai/core/event-read", symbol: "readEvent" },
+    { packageName: "core", entry: "clinical-event-read.ts", specifier: "@murphai/core/clinical-event-read", symbol: "readClinicalPresentationAliases" },
     { packageName: "contracts", entry: "recap-show.ts", specifier: "@murphai/contracts/recap-show", symbol: "gameRecapDraftSchema" },
     { packageName: "contracts", entry: "recap-material.ts", specifier: "@murphai/contracts/recap-material", symbol: "recapMaterialSchema" },
     { packageName: "contracts", entry: "recap-validation.ts", specifier: "@murphai/contracts/recap-validation", symbol: "withValidGameSuperlatives" },

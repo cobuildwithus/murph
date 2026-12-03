@@ -238,7 +238,7 @@ async function admitClinicalRun(input: DailyAdmission, readLockedSample: () => C
       const notification = await freezeClinicalDailyNotification(tx, connection, grantedScopesJson, readLockedSample());
       await tx.clinicalRecordRetrievalRun.create({ data: {
         id: runId, memberId: input.memberId, connectionId: connection.id, generation,
-        createdAt: input.now, status: "queued", retrievalProtocol: "query-slices-v2", retrievalPlanJson,
+        createdAt: input.now, status: "queued", retrievalProtocol: "query-slices-v2", retrievalPlanJson: { ...retrievalPlanJson, evidenceRepresentation: "original-json-v1" },
         grantedScopesJson, ...notification,
       } });
       return appendClinicalRetrievalWakeTx({ generation, memberId: input.memberId, occurredAt: input.now, runId, tx });

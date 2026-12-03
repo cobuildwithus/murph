@@ -1,7 +1,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { APPLE_HEALTH_CLINICAL_BODY_BYTES } from "@murphai/clinical-records/apple-health";
-import { hashClinicalFhirPatientId } from "@murphai/clinical-records";
+import { hashClinicalFhirBaseUrl, hashClinicalFhirPatientId } from "@murphai/clinical-records";
+import { initializeVault } from "@murphai/core";
+import { importAppleHealthClinicalBatch, importClinicalFhirSnapshot } from "@murphai/vault-usecases/clinical-records";
 
 const mocks = vi.hoisted(() => ({
   requireActiveHostedMemberAuthFromBearerToken: vi.fn(),
@@ -101,13 +106,13 @@ function makeAuth(memberId = MEMBER_ID) {
   return { member: { id: memberId }, sessionId: "sess_1" };
 }
 
-function makeBatchPayload(enrollmentId: string, batchId: string, value = 98) {
+function makeBatchPayload(enrollmentId: string, batchId: string, value = 98, fhirBaseUrlHash?: string) {
   return JSON.stringify({
     schemaVersion: 1,
     enrollmentId,
     batchId,
     clinicalType: "labResultRecord",
-    chart: { sourceBundleHash: SOURCE_BUNDLE_HASH, patientIdHash: PATIENT_ID_HASH },
+    chart: { sourceBundleHash: SOURCE_BUNDLE_HASH, patientIdHash: PATIENT_ID_HASH, fhirBaseUrlHash },
     records: [{
       release: "R4",
       resourceJson: JSON.stringify({
@@ -116,6 +121,7 @@ function makeBatchPayload(enrollmentId: string, batchId: string, value = 98) {
         status: "final",
         meta: { lastUpdated: "2026-11-01T10:00:00Z" },
         subject: { reference: "Patient/patient-1" },
+        category: [{ coding: [{ system: "http://terminology.hl7.org/CodeSystem/observation-category", code: "laboratory" }] }],
         code: { text: "Glucose" },
         effectiveDateTime: "2026-11-01T09:00:00Z",
         valueQuantity: { value, unit: "mg/dL" },
@@ -296,13 +302,15 @@ describe("Apple Health clinical records companion intake and runtime handoff", (
     expect(await second.json()).toEqual({ enrollmentId });
   });
 
-  it("admits a batch, replays idempotently, rejects content conflict, and runs runtime read/ack through sources projection", async () => {
+  it.each([0, 1])("projects the frozen addition count %i through checkpoint, batch receipt and companion source", async created => {
     const enrollRes = await enrollPost(new Request("https://app.example.test/api/device-sync/companion/clinical-records/enrollment", {
       method: "POST", body: "{}", headers: { "content-type": "application/json" },
     }));
     const { enrollmentId } = await enrollRes.json();
     const batchId = randomUUID();
-    const payload = makeBatchPayload(enrollmentId, batchId, 98);
+    const fhirBaseUrlHash = hashClinicalFhirBaseUrl("https://slateharbor.example/r4");
+    const payload = makeBatchPayload(enrollmentId, batchId, 98, fhirBaseUrlHash);
+    const fact = JSON.parse(JSON.parse(payload).records[0].resourceJson);
 
     const badCt = await uploadPost(new Request("https://app.example.test/api/device-sync/companion/clinical-records", {
       method: "POST", body: payload, headers: { "content-type": "text/plain" },
@@ -328,7 +336,7 @@ describe("Apple Health clinical records companion intake and runtime handoff", (
     expect(storageClient.stageClinicalBatch).toHaveBeenCalledTimes(1);
 
     const conflict = await uploadPost(new Request("https://app.example.test/api/device-sync/companion/clinical-records", {
-      method: "POST", body: makeBatchPayload(enrollmentId, batchId, 110), headers: { "content-type": "application/json" },
+      method: "POST", body: makeBatchPayload(enrollmentId, batchId, 110, fhirBaseUrlHash), headers: { "content-type": "application/json" },
     }));
     expect(conflict.status).toBe(409);
 
@@ -346,10 +354,35 @@ describe("Apple Health clinical records companion intake and runtime handoff", (
     expect(readRes.status).toBe(200);
     const readJson = await readRes.json();
     expect(readJson.state).toBe("staged");
-    expect(Buffer.from(readJson.body, "base64").toString("utf8")).toBe(payload);
+    const bytes = Buffer.from(readJson.body, "base64");
+    expect(bytes.toString("utf8") === payload).toBe(true);
+
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "clinical-web-pair-"));
+    onTestFinished(() => rm(vaultRoot, { recursive: true, force: true }));
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const runId = randomUUID();
+    const slice = { coverage: "whole-family" as const, queryFingerprint: "c".repeat(64), resourceType: "Observation" as const,
+      queryScopeId: "labs", sliceId: "whole" };
+    const direct = () => importClinicalFhirSnapshot({
+      vaultRoot, connectionId: "synthetic-direct", retrievalJobId: runId + "-batch-0", batch: { runId, index: 0 }, generation: 1,
+      assertCurrent: async () => {}, evidenceRepresentation: "original-json-v1", fetchedAt: readJson.acceptedAt,
+      fhirBaseUrlHash, patientIdHash: PATIENT_ID_HASH, sourceSystem: "epic-fhir", retrievalProtocol: "query-slices-v2",
+      requestedScopes: [], grantedScopes: [], retrievalSlices: [slice], completedRetrievalSlices: [],
+      pages: [{ ...slice, content: JSON.stringify({ resourceType: "Bundle", entry: [{ resource: fact }] }) }],
+    });
+    if (created === 0) expect((await direct()).canonical.createdCount).toBe(1);
+    const { snapshot, skipped, r4 } = await importAppleHealthClinicalBatch({
+      vaultRoot, acceptedAt: readJson.acceptedAt, expectedBatchId: batchId, body: bytes, assertCurrent: async () => {},
+    });
+    expect(snapshot?.canonical.createdCount).toBe(created);
+    const paired = created === 1 ? await direct() : snapshot!;
+    expect(paired.canonical.createdCount).toBe(0);
+    expect(paired.receipt.witnesses?.length).toBe(1);
 
     // Ack before workspace checkpoint version advances must fail with 409 CLINICAL_CHECKPOINT_REQUIRED.
-    const outcome = { status: "complete" as const, r4: 1, dstu2: 0, unknownRelease: 0, unorderableRevision: 0, reviewed: 0, created: 1, superseded: 0, retracted: 0 };
+    const { createdCount, supersededCount, retractedCount } = snapshot!.canonical;
+    const outcome = { status: "complete" as const, ...skipped, r4, reviewed: snapshot!.reviewDecisionCount,
+      created: createdCount, superseded: supersededCount, retracted: retractedCount };
     const prematureAck = await runtimeAckPost(new Request("https://app.example.test/api/internal/clinical-records/runtime/apple-batches/ack", {
       method: "POST",
       body: JSON.stringify({ batchId, enrollmentId, eventId, outcome }),
@@ -374,8 +407,8 @@ describe("Apple Health clinical records companion intake and runtime handoff", (
 
     const sourcesAfterAck = await readCompanionSources(makeAuth() as never);
     expect(sourcesAfterAck.sources).toMatchObject([{
-      id: enrollmentId, name: "Apple Health", kind: "apple_health", state: "ready", chartCount: 1, subtitle: "1 chart",
-      lastImport: { addedCount: 1, labResultCount: null },
+      id: enrollmentId, name: "Apple Health", kind: "apple_health", state: created ? "ready" : "nothing_new", chartCount: 1, subtitle: "1 chart",
+      lastImport: { addedCount: created, labResultCount: null },
     }]);
   });
 

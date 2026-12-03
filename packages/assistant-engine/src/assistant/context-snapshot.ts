@@ -357,7 +357,7 @@ export function listAssistantContextSnapshotDirtyDomainsForPath(
     return ['health_context']
   }
 
-  if (isPathUnder(normalized, VAULT_LAYOUT.eventLedgerDirectory)) {
+  if (isPathUnder(normalized, VAULT_LAYOUT.eventLedgerDirectory) || isPathUnder(normalized, VAULT_LAYOUT.clinicalChangeReceiptDirectory)) {
     return ['blood_tests', 'journal_plans']
   }
 

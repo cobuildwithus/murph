@@ -34,7 +34,7 @@ export async function readVaultTolerant(
 export async function readVaultRawTolerant(
   vaultRoot: string,
 ): Promise<VaultReadModel> {
-  const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceTolerant(vaultRoot));
+  const snapshot = await timeCliPhase("query-source-read", () => readVaultSourceTolerant(vaultRoot, { rawEvents: true }));
 
   return createVaultReadModel({
     vaultRoot,

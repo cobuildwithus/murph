@@ -408,7 +408,7 @@ const externalIdentityKey = (ref: unknown): string => {
  * replaced file has a new inode. A revision without an event id keeps its row,
  * so a lookup it matches still fails validation.
  */
-type IdentityRevision = { id?: string; row?: JsonObject; version: unknown; facet: unknown };
+type IdentityRevision = { id?: string; row?: JsonObject; version: unknown; facet: unknown; admitted: boolean };
 type ShardIdentityIndex = { stamp: string; size: number; ids: ReadonlySet<string>; byIdentity: ReadonlyMap<string, readonly IdentityRevision[]> };
 const shardIdentityIndexes = new Map<string, ShardIdentityIndex>();
 // Bounds what indexes retain; past it, older indexes are dropped and read again.
@@ -432,7 +432,7 @@ async function readShardIdentityIndex(vaultRoot: string, source: EventLedgerShar
     const identity = externalIdentityKey(row.externalRef);
     if (!identity) continue;
     const { version, facet } = row.externalRef as JsonObject;
-    const revision = { ...(id ? { id } : { row: row as JsonObject }), version, facet };
+    const revision = { ...(id ? { id } : { row: row as JsonObject }), version, facet, admitted: !(row.lifecycle && typeof row.lifecycle === "object" && "state" in row.lifecycle && row.lifecycle.state === "deleted") };
     const bucket = byIdentity.get(identity);
     if (bucket) bucket.push(revision);
     else byIdentity.set(identity, [revision]);
@@ -452,6 +452,21 @@ async function readShardIdentityIndex(vaultRoot: string, source: EventLedgerShar
     indexedRows += index.size;
   }
   return index;
+}
+
+/** All physical ids ever bound to each requested parent, including replaced and edited events. */
+export async function historicalClinicalParentIds(vaultRoot: string, refs: readonly { system: string; resourceType: string; resourceId: string; version?: string }[]) {
+  const ids = refs.map(() => new Set<string>());
+  if (!refs.length) return ids;
+  for (const shard of await listEventLedgerShardSources(vaultRoot)) {
+    const index = await readShardIdentityIndex(vaultRoot, shard);
+    refs.forEach((ref, i) => {
+      for (const revision of index.byIdentity.get(externalIdentityKey(ref)) ?? []) {
+        if (revision.id && revision.facet === undefined && (ref.version === undefined || (revision.admitted && ref.version === revision.version))) ids[i]!.add(revision.id);
+      }
+    });
+  }
+  return ids;
 }
 
 /** The events with a revision matching one of the requests, as a full scan would choose them. */

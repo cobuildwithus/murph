@@ -77,6 +77,8 @@ import {
   type InboxDocumentDefaultPromotionCorrelation,
 } from "./domains/documents/source-evidence.ts";
 import { VaultError } from "./errors.ts";
+import { clinicalRefKey } from "./clinical-proof-types.ts";
+import { clinicalUnitPublication, type ClinicalUnitEvidence } from "./clinical-presentation.ts";
 import { inspectClinicalChangeReceipt, stageClinicalChangeReceipt, type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, type ClinicalRecordChange } from "./clinical-change-receipts.ts";
 import {
   listEventLedgerShardPaths,
@@ -8321,6 +8323,7 @@ export interface ImportEventPayloadBatchInput {
 }
 
 export interface ImportEventDecisionBatchInput {
+  clinicalEvidence?: ClinicalUnitEvidence;
   receiptIdentity?: ClinicalChangeReceiptIdentity;
   vaultRoot: string;
   decisions: readonly LooseRecord[];
@@ -8430,11 +8433,13 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
     );
   }
   const receiptIdentity = usesDecisions ? input.receiptIdentity : undefined;
+  let clinicalEvidence: ClinicalUnitEvidence | undefined;
   let invalidated: ReadonlyMap<string, number> | undefined;
   if (usesDecisions && receiptIdentity) {
     const history = await inspectClinicalChangeReceipt(vaultRoot, receiptIdentity);
     const completed = await replayOrCompleteEmptyClinicalImport(input, receiptIdentity, history.receipt);
     invalidated = history.invalidated;
+    clinicalEvidence = input.clinicalEvidence;
     if (completed) return completed;
   }
   const normalizedRows = usesDecisions
@@ -8561,7 +8566,7 @@ export async function importEventBatch(input: ImportEventBatchInput): Promise<Im
     sourceCompletionTargetId = sourceState.completionTargetId;
   }
 
-  return publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, invalidated, sourceCompletionTargetId, apply });
+  return publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, clinicalEvidence, invalidated, sourceCompletionTargetId, apply });
 }
 
 async function replayOrCompleteEmptyClinicalImport(input: ImportEventDecisionBatchInput, identity: ClinicalChangeReceiptIdentity, saved: ClinicalChangeReceipt | null) {
@@ -8573,7 +8578,8 @@ async function replayOrCompleteEmptyClinicalImport(input: ImportEventDecisionBat
   if (!saved) await loadVault({ vaultRoot: input.vaultRoot });
   const receipt = saved ?? await runCanonicalWrite({
     vaultRoot: input.vaultRoot, operationType: "event_batch_import", summary: "Complete empty clinical import",
-    mutate: ({ batch }) => stageClinicalChangeReceipt(batch, identity, []),
+    mutate: async ({ batch }) => stageClinicalChangeReceipt(batch, identity, [], [], input.clinicalEvidence
+      ? await clinicalUnitPublication(input.vaultRoot, input.clinicalEvidence, { createdCount: 0, supersededCount: 0, retractedCount: 0 }, []) : undefined),
   });
   return { receipt, applied: false, receivedCount, createdCount: 0, supersededCount: 0, retractedCount: 0,
     skippedExistingCount: receivedCount, eventIds: [], retractedEventIds: [], eventShardPaths: [], auditPath: null };
@@ -8625,10 +8631,11 @@ function clinicalChangeForAppend({ record, previous }: EventImportAppendEntry, i
   return { action, eventId: record.id, revision: eventSpineRevision(record), externalRef: record.externalRef };
 }
 
-async function publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, invalidated, sourceCompletionTargetId, apply }: {
+async function publishEventImportBatch({ vaultRoot, decisions, signal, receiptIdentity, clinicalEvidence, invalidated, sourceCompletionTargetId, apply }: {
   vaultRoot: string;
   decisions: PreparedEventImportDecision[];
   signal?: AbortSignal | null;
+  clinicalEvidence?: ClinicalUnitEvidence;
   receiptIdentity?: ClinicalChangeReceiptIdentity;
   sourceCompletionTargetId: string | null;
   invalidated?: ReadonlyMap<string, number>;
@@ -8684,7 +8691,11 @@ async function publishEventImportBatch({ vaultRoot, decisions, signal, receiptId
     occurredAt,
     mutate: async ({ batch }) => {
       await stageJsonlAppendPlan(batch, appendPlan);
-      const receipt = receiptIdentity ? await stageClinicalChangeReceipt(batch, receiptIdentity, changes, invalidatedFacets) : undefined;
+      const publication = clinicalEvidence ? await clinicalUnitPublication(vaultRoot, clinicalEvidence, {
+        createdCount: counts.createdCount, supersededCount: counts.supersededCount, retractedCount: counts.retractedCount,
+      }, changes, new Set(reconciliation.appendEntries.flatMap(({ record }) =>
+        record.externalRef && !isDeletedEventSpineRecord(record) ? [clinicalRefKey(record.externalRef)] : []))) : undefined;
+      const receipt = receiptIdentity ? await stageClinicalChangeReceipt(batch, receiptIdentity, changes, invalidatedFacets, publication) : undefined;
       if (appendedCount === 0) return { receipt, ...counts, applied: false, eventShardPaths: reconciliation.eventShardPaths, auditPath: null };
       const audit = await emitAuditRecord({
         vaultRoot,

@@ -27,7 +27,7 @@ const narrowReaderContracts = new Map<string, readonly string[]>([
   ],
   [
     "packages/vault-usecases/src/usecases/event-record-mutations.ts",
-    ["resolveCanonicalEntityInFamily"],
+    ["resolveCanonicalEntityInFamily", "readPhysicalEventRecord("],
   ],
   [
     "packages/vault-usecases/src/usecases/experiment-journal-vault.ts",
@@ -39,7 +39,7 @@ const narrowReaderContracts = new Map<string, readonly string[]>([
   ],
   [
     "packages/vault-usecases/src/usecases/intervention-experiment-link.ts",
-    ["readCanonicalEntityFamilySource", "readExactEventRecord", "readVaultMetadataSource"],
+    ["readCanonicalEntityFamilySource", "readPhysicalEventRecord(", "readVaultMetadataSource"],
   ],
   [
     "packages/vault-usecases/src/usecases/measurement-read.ts",

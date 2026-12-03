@@ -307,6 +307,16 @@ describe("Clinical Records retrieval control plane", () => {
     }
   });
 
+  it.each([true, false])("freezes original-token eligibility with the retrieval plan (%s)", async original => {
+    const harness = createHarness(["Observation"]);
+    if (original) harness.state.run.retrievalPlanJson = { ...Object(harness.state.run.retrievalPlanJson), evidenceRepresentation: "original-json-v1" };
+    const text = '  {"resourceType":"Bundle","entry":[{"resource":{"resourceType":"Observation","id":"token-test","valueInteger":9007199254740993}}]} ';
+    const result = await fetchClinicalRetrievalPage({ memberId: MEMBER_ID, fetchImpl: async () => new Response(text, { headers: { "Content-Type": "application/fhir+json" } }),
+      request: queryObservationPageRequest("synthetic-representation") });
+    expect(result.status).toBe("page");
+    expect(result.status === "page" && result.body === (original ? text : JSON.stringify(JSON.parse(text)))).toBe(true);
+  });
+
   it("charges padded UTF-8 provider bytes on every replay while counting one served page", async () => {
     const harness = createHarness(["Observation"]);
     const body = '  {"resourceType":"Bundle","type":"searchset","entry":[],"text":{"status":"generated","div":"漢"}}  ';

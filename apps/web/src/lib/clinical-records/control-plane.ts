@@ -603,14 +603,14 @@ async function persistClinicalConnection(input: {
     id: retrievalRunId,
     memberId: input.memberId,
     grantedScopesJson: toClinicalJsonArray(input.token.grantedScopes),
-    retrievalPlanJson: input.provider.sourceSystem === "cerner-fhir"
+    retrievalPlanJson: { evidenceRepresentation: "original-json-v1", ...(input.provider.sourceSystem === "cerner-fhir"
       ? buildOracleRetrievalPlan({ resourceTypes: input.resourceTypes })
       : input.provider.sourceSystem === "athena-fhir" ? buildAthenaRetrievalPlan(input.resourceTypes) : buildEpicBetaRetrievalPlan({
           hospitalApprovedImports: input.hospitalApprovedImports,
           frozenAt: input.now,
           pageCount: EPIC_BETA_FHIR_PAGE_COUNT,
           resourceTypes: input.resourceTypes,
-        }),
+        })) },
     retrievalProtocol: "query-slices-v2",
     status: "queued",
   } satisfies Omit<Prisma.ClinicalRecordRetrievalRunUncheckedCreateInput, "generation">;

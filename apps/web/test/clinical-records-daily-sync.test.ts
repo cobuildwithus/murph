@@ -297,7 +297,7 @@ describe("athenahealth saved grants", () => {
     vi.stubEnv("ATHENA_PREVIEW_SMART_CLIENT_ID", "example-preview-client");
     await expect(renew()).resolves.toBe("fixture-renewed");
     expect(await admitClinicalDailySync({ memberId: f.row.memberId, connectionId: f.row.id, now })).toBe(true);
-    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ retrievalPlanJson: plan }) }));
+    expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ retrievalPlanJson: { ...plan, evidenceRepresentation: "original-json-v1" } }) }));
   });
 });
 
