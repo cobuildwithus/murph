@@ -1053,16 +1053,16 @@ describe("deleteHostedAccountData", () => {
     );
   });
 
-  it("retires health and Progress objects before member cascades and stops deletion when retirement fails", async () => {
+  it("retires health photos, paintings and Progress objects before member cascades and stops deletion when retirement fails", async () => {
     const order: string[] = [];
-    serviceMocks.deleteHealthAttachmentsForAccount.mockImplementation(async () => { order.push("retire:health-photos"); });
+    serviceMocks.deleteHealthAttachmentsForAccount.mockImplementation(async () => { order.push("retire:health-attachments"); });
     serviceMocks.deleteProgressSharesForAccount.mockImplementation(async () => { order.push("retire:progress-shares"); });
     serviceMocks.deleteSharePhotosForAccount.mockImplementation(async () => { order.push("retire:share-photos"); });
     serviceMocks.deleteProgressPicsForAccount.mockImplementation(async () => { order.push("retire:progress-pics"); });
     const prisma = createHostedAccountDeletionPrismaForTest({ onTransaction: () => {}, operationOrder: order });
     await deleteHostedAccountData({ memberId: "member_123", prisma, request: new Request("https://join.example.test/settings") });
-    expect(order.indexOf("retire:health-photos")).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf("retire:health-photos")).toBeLessThan(order.indexOf("retire:progress-shares"));
+    expect(order.indexOf("retire:health-attachments")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("retire:health-attachments")).toBeLessThan(order.indexOf("retire:progress-shares"));
     expect(order.indexOf("retire:progress-shares")).toBeLessThan(order.indexOf("retire:share-photos"));
     expect(order.indexOf("retire:share-photos")).toBeLessThan(order.indexOf("retire:progress-pics"));
     expect(order.indexOf("retire:progress-pics")).toBeLessThan(order.indexOf("delete:hostedMember"));

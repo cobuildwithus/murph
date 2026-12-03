@@ -1,3 +1,4 @@
+import { healthImageResponse, healthImageVariant } from "@/src/lib/health-wins/image-response";
 import { assertBrowserVaultMemberAuthority } from "@/src/lib/browser-vault/authority";
 import { readProgressJpeg } from "@/src/lib/game/progress/jpeg";
 import { withHealthRoute } from "@/src/lib/health-wins/http";
@@ -18,13 +19,8 @@ export const PUT = withHealthRoute(async (request, auth, context: HealthIdContex
   }
 });
 
-export const GET = withHealthRoute(async (_request, auth, context: HealthIdContext) => {
-  const bytes = await readHealthPhoto(auth, await healthRowId(context));
-  try {
-    return new Response(new Uint8Array(bytes), { headers: { "Content-Type": "image/jpeg", "X-Content-Type-Options": "nosniff" } });
-  } finally {
-    bytes.fill(0);
-  }
+export const GET = withHealthRoute(async (request, auth, context: HealthIdContext) => {
+  return healthImageResponse(await readHealthPhoto(auth, await healthRowId(context), healthImageVariant(request)));
 });
 
 export const DELETE = withHealthRoute(async (_request, auth, context: HealthIdContext) => {

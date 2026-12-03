@@ -6122,8 +6122,7 @@ painting. Members' route legs keep each town's place ID and name inside sealed
 `state_encrypted`. Ready bytes are immutable. A claim can finish its row only
 while its generation matches its charged attempts. Image claims reserve a unit
 from the UTC day's shared budget, which Health wins run paintings also spend.
-A Health wins run painting is not shared: it is the post's own sealed
-`health_post.painting_encrypted`, described with Health wins posts.
+Each Health wins run painting belongs to its post and uses the painting attachment described with Health wins posts.
 
 Each share row is one picture attempt, keyed by its storage key, with the
 member/award foreign key. Change photo adds an attempt for the same award; the
@@ -6973,8 +6972,7 @@ route privacy. Web checks plausibility and derives a 3:2 frame around the
 paths. Only the sealed post card stores the frame. A committed post that keeps
 the map gets one painting: Web draws the shared paths on the Mapbox satellite
 picture of the frame, the image provider repaints it with the route painted in,
-and the JPEG is sealed under the author's key into the post's
-`painting_encrypted`. Member identity, post ID and activity time stay out of
+and Web stages the JPEG under the author’s exclusive Cloudflare Images key. Member identity, post ID and activity time stay out of
 provider requests; the frame and the drawn paths are what the card already
 shares. Removing the route card or deleting the post clears the painting in the
 same update, and it is served only to viewers who can see the post. An operator
@@ -6988,7 +6986,7 @@ deletion cascades to these rows.
 ### Storage and lifecycle
 
 The classification below covers the Health wins tables. Approved metadata
-supports ownership, access, ordering and retry checks. Content is sealed under
+supports ownership, access, ordering and retry checks. Text and card content is sealed under
 the author's member-private-field key with the `health-post` scope and the
 table, row and field bound to the envelope. Web batches crypto outside
 database transactions.
@@ -7014,7 +7012,7 @@ database transactions.
 | `health_working_on_cheer` | No health values | Cheering member, selection owner, keyed factor reference and event time for newly created cheers. Either account deletion or selection removal cascades. |
 | `health_win_set` | `candidates_encrypted`, including unpublished card specs, options and private achievement descriptors | `member_id` and local calendar `day` identify the daily set. `revision` identifies the published set, `created_at` records generation time and `checked_at` bounds hourly revalidation. The keyed lookup is described above. |
 | `health_win_nudge` | None | `member_id` owns the row. `seen_keys` holds lifetime member-bound keyed digests under a separate purpose from link references. `seen_version` identifies the keyring and achievement identity versions. `baseline_at` marks the first complete nonempty observation, `last_presented_at` fences pending delivery and `last_evaluated_day` claims a local day once. An incompatible version disables sending pending explicit handling. Account deletion cascades this operational state. |
-| `health_post_attachment` | `storage_key_encrypted` identifies the reserved Progress object. Its sealed JPEG bytes live in the object store. | `id` identifies the attachment, `member_id` owns it, nullable `post_id` binds it to a post, `status` tracks its lifecycle and `created_at` records admission. |
+| `health_post_attachment` | `storage_key_encrypted` identifies a legacy sealed photo until its Progress object is purged. | `id` identifies the attachment, `member_id` owns it, nullable `post_id` binds it to a post, `kind` selects the photo or painting slot, `image_key` identifies its private Images object, `status` tracks its lifecycle and `created_at` records admission. |
 
 Post and comment IDs bind a retry to its actor and target. Deletion keeps a
 tombstone so delayed requests cannot recreate content. Post edits compare
@@ -7033,15 +7031,13 @@ Deploy the migration first, then the audience-aware readers. Enable the payoff
 writer only after older readers have drained. Once a scoped post exists, this
 audience-aware revision is the rollback floor.
 
-Web strips photo metadata and registers a random exclusive key before
-uploading the sealed JPEG to the Progress store. The reservation transaction
+Cloudflare stores and resizes health post photos and run paintings and can read those images. Murph checks that each viewer can see the post before issuing a link that works for up to five minutes.
+Web strips photo metadata and reserves a random exclusive key before uploading the JPEG. The reservation transaction
 admits up to 20 pending or ready unpublished photos per member. Publication
 binds the ready attachment to its owner's post. Retirement closes reads before
 purge. Account deletion retires and purges the member's attachments before
 member-owned rows and keys cascade.
-A failed purge preserves its cleanup record for retry. Deploy the compatible
-Progress store and deletion-aware Web server before enabling uploads, and
-retain that cleanup capability on rollback.
+A failed purge preserves its cleanup record for retry. For a legacy photo, `migration_image_key` holds the exclusive key until a signed rendition is verified. The conditional write promotes it to `image_key`, then clears the old locator after Progress confirms deletion. During migration, Web can also serve sealed Progress photos and inline paintings. The first Images write requires compatible readers and cleanup on rollback.
 
 See the [Health wins product spec](agent-docs/product-specs/health-wins.md).
 

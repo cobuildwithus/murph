@@ -150,7 +150,7 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     slug: "prisma.health_post",
     label: "Health feed posts",
     deletion: "live-delete",
-    note: "Deleting the author cascades their posts, including sealed captions, frozen cards and run paintings. Payoff cards include both players’ profile names, scores and stake. Deleting the game preserves the post’s game scope and restricts access to its author.",
+    note: "Deleting the author cascades their posts, including sealed captions, frozen cards and any legacy inline paintings. Payoff cards include both players’ profile names, scores and stake. Deleting the game preserves the post’s game scope and restricts access to its author.",
   },
   {
     slug: "prisma.health_post_comment",
@@ -230,9 +230,9 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
   },
   {
     slug: "prisma.health_post_attachment",
-    label: "Health post photos",
+    label: "Health post photos and run paintings",
     deletion: "live-delete",
-    note: "After account suspension, tombstones every registered photo in the sealed Progress store before removing the ownership row or the member’s encryption keys. Cleanup retries retain the encrypted object key.",
+    note: "After account suspension, purges photos and paintings from private Cloudflare Images and legacy photos from Progress storage. Each attachment keeps its locators until cleanup succeeds, before member rows or keys are removed.",
   },
   {
     slug: "prisma.game_progress_share",

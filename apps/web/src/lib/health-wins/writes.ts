@@ -202,19 +202,22 @@ export async function patchHealthPost(auth: Auth, postId: string, input: Content
     ? { cards: await removeFrozenCards(memberId, id, current.cardsEncrypted, input.removeCardIds), day: undefined }
     : await resolvePostCards(auth, input);
   const data = await sealPostContent(memberId, id, input.caption, cards);
-  return db.$transaction(async tx => {
+  const removePainting = cards && !postedRouteMap(cards);
+  const receipt = await db.$transaction(async tx => {
     await assertGameMemberAuthCurrentTx(auth, tx);
     await assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
     if (day && input.setRevision) await assertHealthSetCurrent(tx, memberId, day, input.setRevision);
     // The painting is the route card's. It goes with it.
-    const painting = cards && !postedRouteMap(cards) ? { paintingEncrypted: null } : {};
     const updated = await tx.healthPost.updateMany({ where: { id, authorMemberId: memberId, deletedAt: null, version: input.expectedVersion },
-      data: { ...data, ...painting, version: { increment: 1 } } });
+      data: { ...data, ...(removePainting && { paintingEncrypted: null }), version: { increment: 1 } } });
     if (!updated.count) throw conflict();
-    if (await tx.healthPost.findFirst({ where: { id, captionEncrypted: null, cardsEncrypted: { isEmpty: true }, attachment: null },
+    if (removePainting) await retireHealthPostAttachmentTx(tx, memberId, id, "painting");
+    if (await tx.healthPost.findFirst({ where: { id, captionEncrypted: null, cardsEncrypted: { isEmpty: true }, attachments: { none: { kind: "photo", status: "published" } } },
       select: { id: true } })) throw invalidGameRequest("Keep words, a card, or a photo.");
     return { id, version: input.expectedVersion + 1 };
   });
+  if (removePainting) await purgeRetiredHealthAttachments(memberId, id);
+  return receipt;
 }
 
 export async function deleteHealthPost(auth: Auth, postId: string): Promise<void> {
@@ -229,8 +232,8 @@ export async function deleteHealthPost(auth: Auth, postId: string): Promise<void
     if (changed.count) {
       await tx.healthPostComment.updateMany({ where: { postId: id, deletedAt: null }, data: { deletedAt: now, bodyEncrypted: null } });
       await tx.healthPostCheer.deleteMany({ where: { postId: id } });
-      await retireHealthPostAttachmentTx(tx, memberId, id);
     }
+    await retireHealthPostAttachmentTx(tx, memberId, id);
   });
   // The durable retirement survives a failed purge. Replaying DELETE resumes cleanup.
   await purgeRetiredHealthAttachments(memberId, id);

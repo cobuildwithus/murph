@@ -3420,12 +3420,12 @@ model HealthPost {
   cardsEncrypted     String[]              @default([]) @map("cards_encrypted")
   postedCardKeys     String[]              @default([]) @map("posted_card_keys")
   cheerPushClaimedAt DateTime?             @map("cheer_push_claimed_at") @db.Timestamptz(3)
-  /// A run post's painting, its route painted in, sealed under the author's key. Cleared with the route card.
+  /// Legacy inline painting. Migration clears it when publishing the painting attachment.
   paintingEncrypted  String?               @map("painting_encrypted")
   author             HostedMember          @relation(fields: [authorMemberId], references: [id], onDelete: Cascade)
   cheers             HealthPostCheer[]
   comments           HealthPostComment[]
-  attachment         HealthPostAttachment?
+  attachments        HealthPostAttachment[]
   activity           HealthActivity?
 
   @@index([authorMemberId, deletedAt, createdAt(sort: Desc), id(sort: Desc), gameId])
@@ -3668,8 +3668,12 @@ model HealthWinNudge {
 model HealthPostAttachment {
   id                  String       @id @db.Uuid
   memberId            String       @map("member_id")
-  postId              String?      @unique @map("post_id") @db.Uuid
-  storageKeyEncrypted String       @map("storage_key_encrypted")
+  postId              String?      @map("post_id") @db.Uuid
+  kind                String       @default("photo")
+  imageKey            String?      @unique @map("image_key")
+  // Owns an interrupted legacy copy until signed delivery is verified.
+  migrationImageKey   String?      @map("migration_image_key")
+  storageKeyEncrypted String?      @map("storage_key_encrypted")
   status              String
   createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   member              HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)

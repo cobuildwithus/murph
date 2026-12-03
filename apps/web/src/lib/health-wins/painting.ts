@@ -4,10 +4,12 @@ import { satelliteImage } from "../game/progress/mapbox";
 import { ArtError, spendImageAttempt } from "../game/progress/place-art";
 import { repaint } from "../game/progress/place-art-make";
 import { decodePolyline, mercatorY } from "../game/progress/route-geometry";
+import { stagePrivateImage } from "../private-images";
+import { cleanPaintingReservations, discardPaintingReservation, publishPainting, reservePainting } from "./media";
 import { getPrisma } from "../prisma";
 import { findVisibleHealthPost } from "./audience";
 import { postedRouteMap } from "./card-options";
-import { openHealthPostCards, sealHealthPainting } from "./crypto";
+import { openHealthPostCards } from "./crypto";
 import type { RouteFrame } from "./engine/route-frame";
 import { healthRecordCapability } from "./flag";
 
@@ -98,6 +100,7 @@ export async function paintRunPost(memberId: string, postId: string, route: Rout
     version = post.version;
     return true;
   };
+  await cleanPaintingReservations(memberId, postId);
   if (!await current() || await recordedPostsSoFar(memberId, postId) > DAILY_POSTS) return;
   const signal = AbortSignal.timeout(DEADLINE_MS);
   const picture = await routePicture(route, signal);
@@ -112,15 +115,19 @@ export async function paintRunPost(memberId: string, postId: string, route: Rout
       if (attempt === 2 || signal.aborted) throw error;
     }
   }
-  const sealed = await sealHealthPainting({ memberId, postId, value: painting });
-  // An edit or delete bumps the version, and one that removes the route clears the painting in the same update.
-  // This update waits on one in flight, then stores nothing. A caption edit just moves the version on.
-  for (let tries = 0; tries < 3 && await current(); tries++) {
-    const stored = await db.healthPost.updateMany({
-      where: { id: postId, authorMemberId: memberId, deletedAt: null, version, paintingEncrypted: null },
-      data: { paintingEncrypted: sealed },
-    });
-    if (stored.count) return;
+  if (!await current()) return;
+  const slot = await reservePainting(memberId, postId, version, null);
+  if (!slot) return;
+  let published = false;
+  try {
+    await stagePrivateImage(memberId, slot.imageKey, painting);
+    for (let tries = 0; tries < 3 && await current(); tries++) {
+      published = await publishPainting(slot, version, null);
+      if (published) return;
+    }
+  } finally {
+    painting.fill(0);
+    if (!published) await discardPaintingReservation(slot);
   }
 }
 
@@ -131,7 +138,7 @@ export async function paintRunPost(memberId: string, postId: string, route: Rout
  */
 export async function unpaintedRunPosts(memberId: string, limit = DAILY_POSTS) {
   const posts = await getPrisma().healthPost.findMany({
-    where: { authorMemberId: memberId, deletedAt: null, paintingEncrypted: null, activity: { isNot: null } },
+    where: { authorMemberId: memberId, deletedAt: null, paintingEncrypted: null, attachments: { none: { kind: "painting", status: "published" } }, activity: { isNot: null } },
     select: { id: true, cardsEncrypted: true }, orderBy: { createdAt: "desc" }, take: limit,
   });
   const runs: Array<{ postId: string; route: RoutePainting }> = [];

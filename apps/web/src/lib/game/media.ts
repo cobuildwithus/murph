@@ -6,11 +6,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { readCloudflareHostedControlHttpError, type CloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
+import type { CloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
 
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
 import { mediaKeyOwner } from "./access";
-import { gameMediaUnavailable, invalidGameRequest } from "./http/errors";
+import { assertImageDeliveryURL, imageUploadError } from "../private-images";
+import { gameMediaUnavailable } from "./http/errors";
 import { openGameMedia } from "./crypto";
 import { readRawBodyBuffer } from "../http";
 
@@ -98,10 +99,7 @@ export async function putGameMedia(input: {
     try {
       await store.control.putGameImage({ bytes: input.bytes, contentType: input.contentType, mediaId, userId: owner });
     } catch (error) {
-      const refusal = readCloudflareHostedControlHttpError(error);
-      if (refusal?.status === 400) throw invalidGameRequest("The upload isn't a valid image.");
-      if (refusal?.status === 413) throw invalidGameRequest("The image is too large.");
-      throw gameMediaUnavailable(error);
+      throw imageUploadError(error);
     }
     return key;
   }
@@ -142,7 +140,6 @@ export async function readGameMedia(key: string): Promise<{ bytes: Uint8Array; c
   if (store.kind === "hosted") {
     const delivery = await hostedDelivery(store.control, key, "photo");
     if (!delivery) return null;
-    assertImageDeliveryURL(delivery.url);
     try {
       // Compatibility for released clients which request image bytes. New
       // clients fetch the signed URL directly with no Murph credentials.
@@ -200,13 +197,6 @@ async function recoverLegacyGameMedia(control: CloudflareHostedControlClient, ke
   } catch {
     throw new Error("Game image recovery failed.");
   }
-}
-
-function assertImageDeliveryURL(value: string): void {
-  let url: URL;
-  try { url = new URL(value); } catch { throw new Error("Game image delivery URL is invalid."); }
-  if (url.protocol !== "https:" || url.hostname !== "imagedelivery.net" || url.port || url.username || url.password
-    || !url.searchParams.get("sig") || !url.searchParams.get("exp")) throw new Error("Game image delivery URL is invalid.");
 }
 
 function requireStore(): Store {

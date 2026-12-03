@@ -32,8 +32,10 @@ const state = vi.hoisted(() => ({
   resolve: vi.fn(), measure: vi.fn(), sent: vi.fn<(notification: Parameters<typeof deliverHealthNotification>[0]) => void>(), queued: [] as Array<() => Promise<void>>,
   putPhoto: vi.fn(),
 }));
+vi.mock("@/src/lib/hosted-execution/control", () => ({
+  readHostedExecutionControlClientIfConfigured: () => ({ putPrivateImage: state.putPhoto, purgePrivateImage: vi.fn() }),
+}));
 vi.mock("@/src/lib/game/progress/media-store", () => ({
-  progressMediaStore: () => ({ putProgressPic: state.putPhoto }),
   purgeProgressMedia: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("next/server", async original => ({ ...await original<object>(), after: (task: () => Promise<void>) => state.queued.push(task) }));
@@ -493,7 +495,7 @@ describe.skipIf(!enabled)("health write transactions", () => {
       id: randomUUID(), memberId: owner.member.id, storageKeyEncrypted: "unused-test-binding", status: "ready",
     })) });
     state.putPhoto.mockRejectedValueOnce(new Error("Storage temporarily unavailable"));
-    await expect(uploadHealthPhoto(owner, pendingId, bytes)).rejects.toThrow("Storage temporarily unavailable");
+    await expect(uploadHealthPhoto(owner, pendingId, bytes)).rejects.toMatchObject({ httpStatus: 503 });
 
     const ids = [randomUUID(), randomUUID()];
     const results = await Promise.allSettled(ids.map(id => uploadHealthPhoto(owner, id, bytes)));

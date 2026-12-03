@@ -385,6 +385,18 @@ const healthProfileCoverExpansion = [
   ") NOT VALID",
 ].join(" ");
 
+// Existing rows and writers take the photo default. The live-slot index replaces the post-only index.
+const healthPrivateImageExpansion = new Set([
+  [
+    'ALTER TABLE "health_post_attachment"',
+    `ADD COLUMN "kind" TEXT NOT NULL DEFAULT 'photo' CHECK ("kind" IN ('photo', 'painting')),`,
+    'ADD COLUMN "image_key" TEXT,',
+    'ADD COLUMN "migration_image_key" TEXT,',
+    'ALTER COLUMN "storage_key_encrypted" DROP NOT NULL',
+  ].join(" "),
+  'DROP INDEX "health_post_attachment_post_id_key"',
+]);
+
 // Every legacy position satisfies this widening. Keep the nonnegative check on writes.
 const workingOnPositionExpansion = [
   "ALTER TABLE health_working_on DROP CONSTRAINT health_working_on_position_check,",
@@ -597,6 +609,8 @@ export async function findHostedWebPrismaPredeployDestructiveMigrations(
     if (entry.name === "20261102230000_game_seat_storage"
       && createHash("sha256").update(sql).digest("hex") === "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff") continue;
     const sqlStatements = splitSqlStatements(sql)
+      .filter(statement => entry.name !== "20261203140000_health_private_images"
+        || !healthPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
       .filter((statement) => entry.name !== "20261129120000_health_working_on_positions"
         || statement.replace(/\s+/gu, " ").trim() !== workingOnPositionExpansion)
       .filter((statement) => entry.name !== "20261127130000_health_profile"

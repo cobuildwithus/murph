@@ -50,7 +50,7 @@ describe("run paintings", () => {
     expect(await orangeAt(picture, [[middle, 512], [100, 512]])).toEqual([true, false]);
   });
 
-  it("asks for one high quality repainting that keeps the strokes apart, and stores a smaller JPEG", async () => {
+  it("asks for one high quality repainting that keeps the strokes apart, and stages a metadata-free JPEG", async () => {
     mocks.repaint.mockResolvedValue(await sharp({ create: { width: 1536, height: 1024, channels: 3, background: "#406040" } }).png().toBuffer());
     const painting = await paintPicture(Buffer.from("route picture"), signal);
     const [picture, prompt, size] = mocks.repaint.mock.calls[0]!;
@@ -58,5 +58,6 @@ describe("run paintings", () => {
     expect(prompt).toMatch(/Never join separate strokes/u);
     expect(prompt).not.toMatch(/ghibli|miyazaki|studio/iu);
     expect(await sharp(painting).metadata()).toMatchObject({ width: 1200, height: 800, format: "jpeg" });
+    expect((await sharp(painting).metadata()).exif).toBeUndefined();
   });
 });

@@ -17,9 +17,9 @@ import {
 
 // Published versions: what every new acceptance records.
 export const HOSTED_TERMS_OF_SERVICE_VERSION = "2026-11-12";
-export const HOSTED_PRIVACY_POLICY_VERSION = "2026-11-12";
-/** Shared by the Consumer Health Data Notice and the Health AI Safety Disclosure. */
-export const HOSTED_HEALTH_NOTICE_DOCUMENT_VERSION = "2026-11-12";
+export const HOSTED_PRIVACY_POLICY_VERSION = "2026-12-03";
+export const HOSTED_HEALTH_NOTICE_DOCUMENT_VERSION = "2026-12-03";
+export const HOSTED_HEALTH_AI_DISCLOSURE_VERSION = "2026-11-12";
 
 /**
  * The oldest recorded version of each document that a grant still satisfies.
@@ -60,7 +60,7 @@ export const HOSTED_CONSENT_DOCUMENTS = [
   {
     id: "health-ai-safety-disclosure",
     title: "Murph Health AI Safety Disclosure",
-    version: HOSTED_HEALTH_NOTICE_DOCUMENT_VERSION,
+    version: HOSTED_HEALTH_AI_DISCLOSURE_VERSION,
     href: "/legal/health-ai-safety-disclosure",
     pdfHref: "/legal/health-ai-safety-disclosure.pdf",
   },
