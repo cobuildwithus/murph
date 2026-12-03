@@ -4244,9 +4244,9 @@ transaction. There is no wallet fallback. Removing the old verifier requires
 prior protected-account qualification, including retained passkey/recovery access,
 as specified in `docs/hosted-auth-migration.md`.
 
-`sensitive-actions/legacy-passkey-repair.ts` owns the narrow never-migrated
-exception: canonical legacy binding, strictly absent approval aggregate and
-fresh first-party primary proof with an already-adopted canonical verified login.
+`sensitive-actions/initial-passkey-enrollment.ts` admits a missing approval
+aggregate or a readable RSA-only aggregate with no saved recovery key. Both
+require fresh phone or Telegram proof with a canonical verified login.
 `better-auth/bound-reauthentication.ts` reuses the encrypted login/canonical
 owners and existing OTP/Telegram issuers for same-member inline reauthentication;
 it has no contact discovery, import or linking branch. A separate one-use
@@ -4256,7 +4256,8 @@ outside locks and rejects changed snapshots inside provider-disabled commits.
 Registration writes the first credential, consumes the challenge and fences
 other sessions atomically; it never grants primary login or approves the action.
 The shared enrollment/approval hooks then obtain a fresh exact-action challenge
-and native assertion. Existing/corrupt native state can never enter repair.
+and native assertion. A saved recovery key gates RSA-only replacement through
+independent recovery. Unreadable state stays closed.
 The migration and Security owners define the explicit reduction in assurance and
 require reconciled usable primary login before provider retirement.
 

@@ -9,6 +9,7 @@ import { readApprovalPasskeyState } from "@/src/lib/sensitive-actions/passkey-st
 import { buildSensitiveActionMessage, buildSettingsSensitiveActionBinding } from "@/src/lib/sensitive-actions/server";
 import { isSensitiveActionKind, isSensitiveActionToken, isSettingsSensitiveActionKind } from "@/src/lib/sensitive-actions/shared";
 import { approvalPasskeyAuthenticationOptions } from "@/src/lib/sensitive-actions/webauthn";
+import { approvalPasskeyStatus } from "@/src/lib/sensitive-actions/secure-approval-status";
 import { hostedCredentialChangeBinding, parseHostedCredentialChange } from "@/src/lib/better-auth/credential-change";
 
 import { isInitialApprovalEnrollmentEligible } from "@/src/lib/sensitive-actions/initial-passkey-enrollment";
@@ -37,10 +38,11 @@ export const POST = withJsonError(async (request: Request) => {
       : null;
   if (bindingHash !== challenge.bindingHash) throw unavailable();
   const state = await readApprovalPasskeyState({ memberId: session.member.id, prisma });
-  if (state.credentials.length === 0) {
-    if (!await isInitialApprovalEnrollmentEligible(prisma, session)) throw hostedOnboardingError({
+  const status = approvalPasskeyStatus(state);
+  if (status.method !== "passkey") {
+    if (!await isInitialApprovalEnrollmentEligible(prisma, session, status)) throw hostedOnboardingError({
       code: "SENSITIVE_ACTION_AUTHORIZATION_REQUIRED", httpStatus: 403,
-      message: "Set up a passkey in account settings before approving this action.",
+      message: "Open account settings to recover your approval passkey.",
     });
     return jsonOk({ method: "initial" });
   }

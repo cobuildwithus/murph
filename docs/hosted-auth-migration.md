@@ -227,14 +227,15 @@ After the first enrollment, the rollback floor is a build with this credential r
 
 Use the same action challenge and member/session binding for both proof formats. WebAuthn options and server verification require user verification and the canonical origin/RP. The verifier signs the complete action challenge, including expiry. Do not infer freshness from session renewal.
 
-Enrollment must be authorized by the member's existing approved factor, or by a separately defined independent recovery operation. A normal authenticated session alone cannot replace established protection. Verify authorization at options generation and final registration, then consume it with the credential write. Do not issue a login session from enrollment.
+Adding another passkey requires the member's existing approved factor. Replacing an established aggregate follows the independent recovery or RSA-only replacement policy below. Verify authorization at options generation and final registration, then consume it with the credential write. Do not issue a login session from enrollment.
 
 Accounts with no established approval aggregate use one first-passkey enrollment
 owner after retirement. Fresh proof must come from a canonical linked primary
 sign-in within five minutes; silent exchange and session renewal do not qualify.
 The newer repair protections remain in this shared path, including canonical
-login generation binding and revocation of other first-party sessions. An existing
-approval aggregate always requires its current factor or saved-key recovery.
+login generation binding and revocation of other first-party sessions. Registration
+offers ML-DSA-65, ML-DSA-44, ML-DSA-87, EdDSA and ES256 in that order. Only
+those algorithms can approve actions, add passkeys or rotate recovery keys.
 
 Credential state is bounded and encrypted under the existing member crypto owner. Verify and prepare crypto before the transaction; recheck the exact state and current session under member locks. Commit signature-counter changes, one-use challenge acceptance and the protected mutation together. Counterless synced passkeys still depend on challenge consumption for replay protection.
 
@@ -252,8 +253,12 @@ inbox, so an email code alone never enrolls a first passkey. Phone or Telegram
 compromise can therefore permit initial enrollment. A member whose only sign-in
 is email cannot enroll until a phone or Telegram is linked, and initial
 messaging setup still lets a fresh email session link the first one, so that
-inbox remains such a member's root of trust. Any approval row, including empty
-or corrupt state, excludes this path. MCP writes go further and need an account
+inbox remains such a member's root of trust. Replacement through first-passkey
+enrollment requires a phone or Telegram sign-in within five minutes, a nonempty
+row containing only valid retired RSA public keys, and no saved recovery key.
+An RSA-only account with a saved key must use independent recovery. An empty
+or unreadable row, or any malformed or unrecognized credential, blocks both paths.
+MCP writes go further and need an account
 established by phone or Telegram (`hosted_member.first_sign_in_method`, written
 once by the claiming sign-in; see `agent-docs/SECURITY.md`).
 
@@ -269,8 +274,8 @@ revert. Older builds never read the record, so this needs no rollback floor.
 Sessions issued before this change, or by an older build during rollout, have
 no record and must sign in again by phone or Telegram; there is no backfill.
 
-`initial-passkey-enrollment.ts` requires a current first-party session, no approval
-row, fresh non-future primary proof by phone or Telegram and an encrypted login
+`initial-passkey-enrollment.ts` requires a current first-party session, eligible
+approval state, fresh non-future primary proof by phone or Telegram and an encrypted login
 projection exactly matching canonical verified methods. It binds the challenge
 to member, session, primary proof, its factor and canonical generation, then
 rechecks all state under locks.
@@ -299,11 +304,11 @@ canonical-generation-bound challenge is pending per member; a new attempt
 supersedes an abandoned one. Member/IP admission and the existing twenty-session
 ceiling bound work. Prepare WebAuthn, encrypted writes, login/root state and all
 session roots outside locks. Under the member/current-session locks, a
-provider-disabled database-only transaction rechecks exact authority, absence of
-any native aggregate, freshness and rollout gates; consumes the challenge with
-its absent-state credential CAS; stamps `credentialsChangedAt`; revokes other
-first-party sessions and all legacy browser sessions. The fresh authorizing
-browser remains signed in. No provider/KMS call is permitted under these locks.
+provider-disabled database-only transaction rechecks exact authority, the
+original credential ciphertext (or row absence), absence of a saved recovery
+key, freshness and rollout gates. It consumes the challenge, writes the new
+credential, stamps `credentialsChangedAt` and revokes other first-party sessions.
+The fresh authorizing browser remains signed in. No provider/KMS call is permitted under these locks.
 
 Registration **does not approve the requested action**. The client requests a
 fresh challenge for the captured approval ID (reauthentication may have changed
@@ -323,8 +328,12 @@ new Settings product or generic recovery framework.
 canonical-login and browser qualification. This patch adds no new switch,
 changes no deployment configuration and needs no new schema migration. Pausing
 either switch blocks repair options and commit, not existing native approvals.
-Keep the native credential reader and session fences as the rollback floor;
-never restore wallet fallback for a repaired member or delete their aggregate.
+Before retiring RSA, confirm that no RSA-only account has email as its only
+verified sign-in. Resolve any such accounts before rollout, since both replacement
+paths require fresh phone or Telegram proof. All reachable Web builds must
+enforce the approved algorithms. Rolling back to a verifier that accepts RSA
+would restore its approval authority. Preserve repaired members' credential
+aggregates and session fences across deployments.
 
 **Retirement prerequisite:** every in-scope legacy account must already have an
 independently reconciled Better Auth login projection and a usable canonical
@@ -350,7 +359,7 @@ retrieval endpoint exists. Keep the saved key separate from the passkey.
 **Use a recovery key** requires first-party primary authentication by phone or
 Telegram within five minutes and the previously saved key; an email code alone
 is refused, since a saved key may sit where the assistant can read it. A member
-whose only sign-in is email therefore cannot recover without support. A five-minute challenge binds the current
+whose only sign-in is email cannot redeem a saved key. A five-minute challenge binds the current
 member, browser session and exact recovery-key generation. Final registration
 requires a new user-verified WebAuthn credential. One transaction replaces all
 previous approval credentials, consumes the challenge/key, revokes other
@@ -368,12 +377,13 @@ simultaneous redemption, another member/session, changed keys, revoked sessions,
 and provider-independent completion. Qualify storage/copying and WebAuthn on
 supported browsers before widening.
 
-A previously saved key remains mandatory for replacement of any established
-Murph approval aggregate. Primary proof alone cannot provision or redeem that
-path. Accounts without an approval aggregate use the first-passkey
-enrollment policy above; accounts outside its canonical-ownership prerequisites
-remain unresolved retirement gates, not an email/SMS support override. Saved-key
-recovery follows [OWASP's MFA recovery guidance](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html#resetting-mfa).
+Replacing an established approval aggregate requires a previously saved key
+and fresh phone or Telegram proof, with one exception. A member with only valid
+retired RSA credentials and no saved key can use first-passkey enrollment after
+the same fresh sign-in. Accounts with no approval row use first-passkey
+enrollment. Corrupt or unreadable rows and email-only accounts remain
+ineligible for replacement. Saved-key recovery follows
+[OWASP's MFA recovery guidance](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html#resetting-mfa).
 
 ## Credential settings
 
