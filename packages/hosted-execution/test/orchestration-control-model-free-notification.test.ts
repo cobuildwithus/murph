@@ -46,4 +46,15 @@ describe("model-free system mailbox notification identity", () => {
     expect(classify("assistant.notification.requested:health-win:v2:synthetic:2026-04-27")).toBe("default_owned");
     expect(classify("health-win:v1:synthetic:2026-04-27")).toBe("default_owned");
   });
+
+  it.each([false, true])("classifies weekly goal texts when assistant execution is blocked=%s", (assistantExecutionBlocked) => {
+    const classify = (dedupeKey: string) => classifyHostedSystemMailboxExecutionClass({
+      assistantExecutionBlocked,
+      dedupeKey,
+      kind: "assistant.notification.requested",
+    });
+    expect(classify("assistant.notification.requested:health-commitments:v1:synthetic:2026-12-07T14:00:00.000Z")).toBe("model_free");
+    expect(classify("assistant.notification.requested:health-commitments:v1:")).toBe("default_owned");
+    expect(classify("assistant.notification.requested:health-commitments:synthetic:2026-12-07T14:00:00.000Z")).toBe("default_owned");
+  });
 });

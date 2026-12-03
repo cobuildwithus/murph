@@ -133,7 +133,7 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
       const date = new Date().toISOString().slice(0, 10);
       const revision = (withLabs ? "f" : "a").repeat(64);
       vi.mocked(readYouInputs).mockResolvedValue({ asOf: date, timeZone: "UTC", historyFrom: date,
-        sourceRevision: revision, hasRecentLabReport: withLabs, hasWearableData: false, availability: {}, markers: [],
+        sourceRevision: revision, hasRecentLabReport: withLabs, hasWearableData: false, markers: [],
         evidence: { profile: { age: 46, age_as_of: date, sex: "male" },
           labs: withLabs ? [{ marker: "rdw", date, value: 14, unit: "%" }] : [] } });
       const ref = { schema: "murph.hosted-browser-vault-replica-ref.v1", replicaSchema: "murph.browser-vault-replica",

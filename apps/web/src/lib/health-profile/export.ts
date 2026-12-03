@@ -1,6 +1,6 @@
 import "server-only";
 import { getPrisma } from "../prisma";
-import { exportCommitments } from "../health-you/commitments/store";
+import { exportCommitments } from "../health-you/commitments/export";
 import { openPinRows, readPinRows, readWorkingSelections, workingFactor } from "./storage";
 
 /** Settings approval covers the owner's retained choices and outgoing cheers after withdrawal. */

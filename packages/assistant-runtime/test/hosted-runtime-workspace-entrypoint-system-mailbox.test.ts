@@ -2226,11 +2226,12 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     }
   });
 
-  test.each(["group join", "age ready", "age ready overnight", "health win", "health win link fallback"])("blocked system mailbox mode delivers one exact %s while a generic notification and a records review wait for allowance", async (kind) => {
+  test.each(["group join", "age ready", "age ready overnight", "health win", "health win link fallback", "health goals"])("blocked system mailbox mode delivers one exact %s while a generic notification and a records review wait for allowance", async (kind) => {
     const ageReady = kind.startsWith("age ready");
     const overnight = kind === "age ready overnight";
     const healthWin = kind.startsWith("health win");
     const linkFallback = kind === "health win link fallback";
+    const healthGoals = kind === "health goals";
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
     const events: string[] = [];
@@ -2238,11 +2239,13 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
     const winLink = `https://www.withmurph.ai/wins/${"a".repeat(43)}`;
     const exactText = healthWin
       ? `${winQuestion}\n${winLink}`
-      : ageReady ? "Your estimate is ready in Health." : "You are now part of the synthetic group.";
+      : ageReady ? "Your estimate is ready in Health."
+      : healthGoals ? "New week: 8k steps on 5 days." : "You are now part of the synthetic group.";
     const deliveryBodies: unknown[] = [];
     const exactDeliveryKey = healthWin
       ? `health-win:v1:${TEST_USER_ID}:${TEST_NOW.slice(0, 10)}`
-      : ageReady ? `health-age-ready:v1:${TEST_USER_ID}` : "group-join:membership_blocked_exact";
+      : ageReady ? `health-age-ready:v1:${TEST_USER_ID}`
+      : healthGoals ? `health-commitments:v1:${TEST_USER_ID}:${TEST_NOW}` : "group-join:membership_blocked_exact";
     const exactDedupeKey = `assistant.notification.requested:${exactDeliveryKey}`;
     const genericDeliveryKey = "generic:blocked_after_group_join";
     const genericDedupeKey =

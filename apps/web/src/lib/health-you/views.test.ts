@@ -40,7 +40,7 @@ it("counts the similar-people comparison in the age but never lists it as aging 
   expect(scored.rows.panel_reference).toBeDefined();
   const views = buildViews({
     asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
-    markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
+    markers: [], hasRecentLabReport: true, hasWearableData: true, evidence,
   });
   expect(views.you.state).toBe("ready");
   expect(views.you.age?.value).toBe(scored.value);
@@ -93,7 +93,7 @@ it("compares a row with the age chart's week six months back, or its oldest week
   const evidence = adapt(row.member, row.history);
   const views = buildViews({
     asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
-    markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
+    markers: [], hasRecentLabReport: true, hasWearableData: true, evidence,
   });
   expect(views.you.state).toBe("ready");
   const grip = views.you.factors.find((f) => f.key === "grip")!;
@@ -104,6 +104,6 @@ it("compares a row with the age chart's week six months back, or its oldest week
   // The preview scores no history, so it carries no earlier value.
   expect(buildCurrentViews({
     asOf: row.as_of, historyFrom: evidence.joined!, timeZone: "UTC", sourceRevision: "fixture",
-    markers: [], availability: {}, hasRecentLabReport: true, hasWearableData: true, evidence,
+    markers: [], hasRecentLabReport: true, hasWearableData: true, evidence,
   }, views).you.factors.every((f) => !f.change)).toBe(true);
 });

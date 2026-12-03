@@ -1,5 +1,6 @@
 import "server-only";
 import { toLocalDayKey } from "@murphai/contracts";
+import { HOSTED_HEALTH_COMMITMENT_TEXT_KEY_PREFIX } from "@murphai/hosted-execution";
 import { runWithHostedDomainRootUnwrapCache } from "../../hosted-crypto/domain-root-unwrap-cache";
 import { getPrisma } from "../../prisma";
 import { queueDirectText } from "../direct-text";
@@ -48,7 +49,7 @@ async function remind(memberId: string, slot: Date, next: Date, signal: AbortSig
   if (!text) return false;
   return queueDirectText({
     memberId,
-    key: `health-commitments:${memberId}:${slot.toISOString()}`,
+    key: `${HOSTED_HEALTH_COMMITMENT_TEXT_KEY_PREFIX}${memberId}:${slot.toISOString()}`,
     text,
     instructions: "The member asked Murph for weekly texts about their Health goals. The text is in responsePolicy.",
     signal,

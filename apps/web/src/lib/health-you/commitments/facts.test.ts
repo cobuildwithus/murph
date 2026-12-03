@@ -15,8 +15,7 @@ it("prices this week's steps and cardio steps with the age model, and counts run
   const evidence = adapt({ profile: { age: 40, sex: "male" }, joined: offset(asOf, -200), metrics,
     checkins: [{ date: asOf, smoking: "never" }] });
   const views = buildViews({
-    evidence, asOf, historyFrom: offset(asOf, -200), timeZone: "UTC", markers: [], availability: {},
-    sourceRevision: "synthetic", hasWearableData: true, hasRecentLabReport: false,
+    evidence, asOf, historyFrom: offset(asOf, -200), timeZone: "UTC", markers: [],    sourceRevision: "synthetic", hasWearableData: true, hasRecentLabReport: false,
     workouts: { runs: ["2032-04-06", "2032-04-06"], lifts: [], zone2: [{ date: "2032-04-07", minutes: 20 }], recent: true },
   });
   const facts = views.commitments!;

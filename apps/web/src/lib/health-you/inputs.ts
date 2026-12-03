@@ -17,7 +17,6 @@ import type { YouReadTiming } from "./read-timing";
 import { isRecord } from "../primitives";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
 import { comparableLabSpecimen, resolvedDraws, labDraw, type LabDraw } from "./engine/lab-draws";
-import { WEARABLE_FRESH_DAYS } from "./engine/daily";
 import { adapt } from "./engine/feeds";
 import {
   day,
@@ -32,9 +31,9 @@ import {
   type Observation,
 } from "./engine/model";
 import { markerSystem, youLabel } from "./labels";
-import { bedtimeProgress, localBedtime } from "./bedtime";
+import { localBedtime } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
-import { inputState, labFlag, type MarkerInput, type YouInputs } from "./evidence";
+import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
@@ -144,15 +143,6 @@ export function projectYouInputs(
     checkins: [...assessments.checkins, ...conditions],
     fitness_tests: assessments.tests,
   });
-  const availability = inputAvailability(evidence, asOf, markers);
-  const bedtime = bedtimeProgress(timing, asOf);
-  if (bedtime)
-    availability.bedtime = inputState(
-      bedtime.map((night) => night.date),
-      asOf,
-      2,
-    );
-
   const historyFrom = [from, evidence.joined!].sort().at(-1)!;
 
   const generation = replica.generation ?? 0;
@@ -160,7 +150,6 @@ export function projectYouInputs(
     asOf,
     timeZone,
     evidence,
-    bedtime,
     hasRecentLabReport,
     hasWearableData: hasWearableData(metrics, minutes.size, timing, asOf),
     answers: assessments.choices,
@@ -169,7 +158,6 @@ export function projectYouInputs(
     hasAnswerProjection: generation >= 21 && Array.isArray(timing),
     hasHabitQuestions: generation >= 22 && Array.isArray(timing),
     ...whoopEligibility(evidence, asOf, Array.isArray(timing)),
-    availability,
     markers,
     lifts,
     activeMinutes,
@@ -620,46 +608,6 @@ function readLabs(
   }
   appendLatestMarkers(byMarker, display, markers);
   return hasRecentLabReport;
-}
-
-function inputAvailability(evidence: MemberEvidence, asOf: string, markers: MarkerInput[]) {
-  const availability: YouInputs["availability"] = Object.fromEntries(
-    [...Object.keys(model.coef), ...model.optional, "bedtime", "hip_minutes", "steps"].map((k) => [
-      k,
-      "unavailable",
-    ]),
-  );
-  for (const [k, field] of [
-    ["sleep", "asleep_min"],
-    ["pulse", "rhr"],
-    ["steps", "steps"],
-    ["vo2_peak", "value"],
-    ["bmi", "weight_kg"],
-    ["waist", "waist_cm"],
-  ]) {
-    const rows =
-      k === "sleep"
-        ? evidence.sleep_sessions
-        : k === "pulse" || k === "steps"
-          ? evidence.daily
-          : k === "vo2_peak"
-            ? evidence.vo2
-            : evidence.body;
-    availability[k] = inputState(
-      (rows ?? []).filter((r) => r[field] != null).map(rowDay),
-      asOf,
-      k === "vo2_peak" ? 42 : ["bmi", "waist"].includes(k) ? 180 : WEARABLE_FRESH_DAYS,
-    );
-  }
-  for (const [k, f] of Object.entries(fields))
-    if (f.group === "blood")
-      availability[k] = inputState(
-        markers.filter((m) => m.modelKey === k).map((m) => m.date),
-        asOf,
-        365,
-      );
-  if (evidence.bp?.length) availability.sbp = inputState(evidence.bp.map(rowDay), asOf, 28);
-  return availability;
 }
 
 function completedLifts(rows: BrowserVaultEntity[], asOf: string) {

@@ -196,7 +196,6 @@ describe("dated private replica projections", () => {
       approximate_birth_date: true,
       birth_date: "1982-07-01",
     });
-    expect(input.availability).toMatchObject({ sleep: "counted", bedtime: "unavailable", pulse: "counted" });
     expect(views.you.state).toBe("ready");
     expect(views.you.notCounted.map(tile => tile.action)).toContain("foodWeek");
     expect(views.you.age?.real).toBe(49.7);
@@ -640,7 +639,6 @@ describe("dated private replica projections", () => {
     expect(buildViews(missing).you).toMatchObject({ state: "building" });
     expect(buildViews(missing).you.age).toBeUndefined();
     const old = read({ ...r, metricRows: r.metricRows.map(row => ({ ...row, date: offset(row.date, -18) })) });
-    expect(old.availability.sleep).toBe("stale");
     expect(buildViews(old).you).toMatchObject({ state: "building", building: { have: 0 } });
     const partial = read({ ...r, metricRows: r.metricRows.slice(0, 2) });
     expect(buildViews(partial).you.building).toEqual({ have: 2, need: 3, text: "Wear your band for 1 more night." });
@@ -996,7 +994,7 @@ describe("canonical check-in and sleep timing projections", () => {
     );
     expect(read({ ...r, metricRows: split }).evidence.bp).toEqual([]);
   });
-  it("uses observed nights on both sides of midnight for the weekly bedtime target", () => {
+  it("counts bedtimes on both sides of midnight for weekly goals", () => {
     const r = replica();
     const timing = Array.from({ length: 14 }, (_, i) => {
       const date = offset(today, -i);
@@ -1009,7 +1007,6 @@ describe("canonical check-in and sleep timing projections", () => {
     });
     Object.assign(r, { sleepTiming: timing });
     const input = read(r);
-    expect(input.bedtime).toEqual([{ date: today, inTarget: true }]);
     // Weekly goals count bedtimes in minutes after noon: 11:50 pm and 12:15 am stay in order.
     const nights = buildViews(input).commitments!.bedtime.filter((v) => v !== null);
     expect(new Set(nights)).toEqual(new Set([710, 735]));

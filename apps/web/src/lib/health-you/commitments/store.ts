@@ -2,39 +2,27 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { resolveFloatingIsoTimestampInTimeZone, toLocalDayKey } from "@murphai/contracts";
 import { Prisma } from "@prisma/client";
-import * as z from "@murphai/contracts/zod-runtime";
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../../browser-vault/authority";
 import { assertGameMemberAuthCurrentTx } from "../../game/http/auth";
 import { gameNotFound } from "../../game/http/errors";
-import { openHealthTexts, sealHealthTexts } from "../../health-wins/crypto";
+import { sealHealthTexts } from "../../health-wins/crypto";
 import { healthIdeaLookupKeys } from "../../hosted-onboarding/contact-privacy-core";
 import { hostedOnboardingError } from "../../hosted-onboarding/errors";
 import { settleHealthReads } from "../../health-wins/input-authority";
 import { getPrisma } from "../../prisma";
 import type { Reminders } from "../contract";
 import { distance, offset } from "../engine/model";
-import { easier, idea, ideaKeys, isIdea, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
+import { easier, idea, ideaKeys, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
 import type { Commitment } from "./page";
+import { binding, day, dbDate, openSpecs } from "./sealed";
 
 /** Enough to try a few at once without the page becoming a to-do list. */
 const MAX_ACTIVE = 6;
 const SNOOZE_DAYS = 14;
 
-const specSchema = z.object({
-  idea: z.string().refine(isIdea),
-  goal: z.number().int().positive(),
-  threshold: z.number().int().nullable(),
-  weeks: z.number().int().positive().nullable(),
-});
-
 function conflict(message: string) {
   return hostedOnboardingError({ code: "HEALTH_COMMITMENT_CONFLICT", httpStatus: 409, message });
-}
-const day = (value: Date) => value.toISOString().slice(0, 10);
-const dbDate = (value: string) => new Date(value + "T00:00:00Z");
-function binding(memberId: string, id: string) {
-  return { memberId, table: "health_commitment", rowId: id, field: "spec" } as const;
 }
 
 export async function memberToday(memberId: string, now = new Date()) {
@@ -51,10 +39,6 @@ async function activeRows(memberId: string, today: string, where: Prisma.HealthC
     take: MAX_ACTIVE + 1,
     include: { days: { where: { date: { gte: dbDate(offset(today, -182)) } }, select: { date: true } } },
   });
-}
-async function openSpecs(memberId: string, rows: Row[], signal?: AbortSignal) {
-  const texts = await openHealthTexts(rows.map((r) => ({ ...binding(memberId, r.id), value: r.specEncrypted })), signal);
-  return texts.map((text) => specSchema.parse(JSON.parse(text)) as Spec);
 }
 
 function commitment(row: Row, spec: Spec): Commitment {
@@ -196,31 +180,4 @@ export async function setReminders(auth: HostedNativeMemberAuth, on: boolean) {
     await tx.healthCommitmentReminder.upsert({ where: { memberId }, create: { memberId, nextAt }, update: { nextAt } });
   });
   return { reminders: (on ? "on" : "off") as Reminders };
-}
-
-
-/** Settings export: every goal with its dates and done days, ideas put off, and the texts answer. Null when there's none. */
-export async function exportCommitments(memberId: string) {
-  const db = getPrisma();
-  const [rows, snoozes, reminder] = await settleHealthReads([
-    db.healthCommitment.findMany({
-      where: { memberId }, orderBy: { createdAt: "asc" }, take: 500,
-      include: { days: { orderBy: { date: "asc" }, take: 400, select: { date: true } } },
-    }),
-    db.healthIdeaSnooze.findMany({ where: { memberId }, take: 50 }),
-    db.healthCommitmentReminder.findUnique({ where: { memberId }, select: { nextAt: true } }),
-  ]);
-  if (!rows.length && !snoozes.length && !reminder) return null;
-  return async () => {
-    const specs = await openSpecs(memberId, rows);
-    const named = new Map(ideaKeys.flatMap((key) => healthIdeaLookupKeys(memberId, key).candidates.map((c) => [c, key] as const)));
-    return {
-      goals: rows.map((row, i) => ({
-        ...specs[i], startedOn: day(row.startedOn), pausedUntil: row.pausedUntil && day(row.pausedUntil),
-        stoppedAt: row.stoppedAt, done: row.days.map((d) => day(d.date)),
-      })),
-      putOff: snoozes.map((s) => ({ idea: named.get(s.ideaKey) ?? null, until: day(s.until) })),
-      texts: !reminder ? null : reminder.nextAt ? "on" : "off",
-    };
-  };
 }

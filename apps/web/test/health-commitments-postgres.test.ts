@@ -6,8 +6,9 @@ import { recordHostedLaunchRequiredConsent } from "../src/lib/legal/consent";
 import { offset } from "../src/lib/health-you/engine/model";
 import type { Facts } from "../src/lib/health-you/commitments/catalog";
 import { commitmentDetail } from "../src/lib/health-you/commitments/page";
+import { exportCommitments } from "../src/lib/health-you/commitments/export";
 import {
-  actOnCommitment, exportCommitments, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment,
+  actOnCommitment, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment,
 } from "../src/lib/health-you/commitments/store";
 import { getPrisma } from "../src/lib/prisma";
 

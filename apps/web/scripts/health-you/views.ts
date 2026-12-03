@@ -99,7 +99,6 @@ for (const [name, id] of [
       evidence,
       sourceRevision: "synthetic",
       historyFrom: evidence.joined!,
-      availability: {},
       markers,
       lifts: name === "complete" ? [asOf] : [],
       hasRecentLabReport: dated(evidence, "labs", asOf, 365).some(row => row.status !== "pending"),
@@ -108,7 +107,6 @@ for (const [name, id] of [
       hasHabitQuestions: true,
       needsWhoopAnswer: name === "wearable",
       activeMinutes: name === "complete" ? [{ date: asOf, value: 28 }] : undefined,
-      bedtime: name === "complete" ? [{ date: asOf, inTarget: true }] : undefined,
     }),
   );
   const expectedState = name === "paused" || name === "building" ? name : "ready";

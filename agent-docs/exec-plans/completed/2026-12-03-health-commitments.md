@@ -164,3 +164,9 @@ stays). iOS drops the target and Working on row kinds.
 - Make it easier names the whole next goal ("Red light glasses on 3 nights",
   "1 run a week"); Share reads "Red light glasses on 2 of 4 nights this week".
 Completed: 2026-12-03
+- ReviewGPT round 1 (PR #5592): the weekly texts' key prefix
+  `health-commitments:v1:` is registered as a model-free notification, so a
+  member who has used up their AI allowance still gets them. The old weekly
+  bedtime target and the unused input-availability projection are deleted. The
+  Settings export reads goals from `commitments/export.ts`, which stays clear of
+  game auth.

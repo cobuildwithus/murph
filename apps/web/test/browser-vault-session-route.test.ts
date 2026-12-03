@@ -808,6 +808,9 @@ describe("browser vault session route", () => {
       gameProfile: { findUnique: vi.fn().mockResolvedValue({ coverKind: "art", coverArt: "gold" }) },
       healthWorkingOn: { findMany: vi.fn().mockResolvedValue([]) },
       healthWorkingOnCheer: { findMany: vi.fn().mockResolvedValue([]) },
+      healthCommitment: { findMany: vi.fn().mockResolvedValue([]) },
+      healthIdeaSnooze: { findMany: vi.fn().mockResolvedValue([]) },
+      healthCommitmentReminder: { findUnique: vi.fn().mockResolvedValue(null) },
       $transaction: (run: (tx: object) => Promise<void>) => run(mocks.prismaClient),
     });
     mocks.readHostedHealthDataConsentState.mockResolvedValue("revoked");

@@ -89,7 +89,6 @@ const profile = { age: 46, age_as_of: asOf, sex: "male" },
     sourceRevision: ref.dataVersion,
     hasWearableData: false,
     hasRecentLabReport: false,
-    availability: {},
     markers: [],
   };
 const signal = new AbortController().signal;
@@ -537,7 +536,8 @@ describe("private view authority and dependency lifecycle", () => {
     vi.setSystemTime(later);
     mocks.extras.mockRejectedValueOnce(new Error("Challenge read failed"));
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ asOf, stale: null, refreshing: true });
-    expect(mocks.extras).toHaveBeenCalledWith(memberId, "2031-04-13", later, expect.any(AbortSignal), undefined, expect.anything());
+    // The goals still count from the cached view's daily facts.
+    expect(mocks.extras).toHaveBeenCalledWith(memberId, "2031-04-13", later, expect.any(AbortSignal), expect.objectContaining({ asOf }), expect.anything());
   });
   it("keeps the quiz readable after the first habit answer with no measurements", async () => {
     warm();
