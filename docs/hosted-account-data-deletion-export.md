@@ -1,6 +1,6 @@
 # Hosted account data deletion and vault export
 
-Last verified: 2026-11-25
+Last verified: 2026-12-03
 
 ## Purpose
 
@@ -14,7 +14,9 @@ Settings supports private vault export and canonical account deletion. Vault exp
 
 ## Security model
 
-Account deletion is intentionally deliberate but does not introduce a separate passkey identity requirement. The current authenticated Murph app session identifies the member, browser mutation-origin protection blocks cross-origin admission, and the exact typed phrase records explicit destructive intent before any vendor cancel, Prisma delete, or vendor-account cleanup runs. Vault export remains an explicit user-intent confirmation gesture for the bulk JSON download, not a stricter session-trust upgrade: an active hosted session can already read the same encrypted browser-vault replica through `POST /api/browser-vault/session` to render the dashboard, so the user-verified passkey assertion on export protects against confused-deputy and forced-action paths (browser extensions, embedded iframes, accidental UI activation) rather than against an attacker who already has the live session cookie.
+Account deletion is intentionally deliberate but does not introduce a separate passkey identity requirement. The current authenticated Murph app session identifies the member, browser mutation-origin protection blocks cross-origin admission, and the exact typed phrase records explicit destructive intent before any vendor cancel, Prisma delete, or vendor-account cleanup runs. Settings export requires a fresh user-verified passkey assertion for the bulk download. Server-side dashboard reads use the internal Worker session route under their own member-authority checks.
+
+Deploy the Worker first so both P-256 (v1) and ML-KEM-768 (v2) recipients work on the existing wire contract, including unmarked requests from older Web servers. Then deploy Web. All updated server readers immediately use v2. Settings export prefers v2 and falls back to v1 when the browser lacks native ML-KEM-768 support. Bucketed exports keep the existing `sessionPurpose: "export"` field, and monolithic exports omit it. PR 9 retires non-export v1 acceptance after the old Web servers drain.
 
 1. For vault export, `POST /api/settings/sensitive-action-challenge` derives a binding from the authenticated member, action kind, and Murph app-session id. It stores only a SHA-256 hash of the random challenge token and expires the row after 15 minutes. The endpoint temporarily admits the legacy `account.delete` kind so Settings pages loaded before the deletion change can finish during rollout, but the deletion route neither requires nor consumes that challenge.
 2. The browser obtains a WebAuthn assertion for the complete server-generated action challenge with user verification required.

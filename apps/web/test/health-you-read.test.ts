@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   observe: vi.fn(),
   proofs: vi.fn(),
   refresh: vi.fn(),
+  signalRefresh: vi.fn(),
   vault: vi.fn(),
   session: vi.fn(),
   workspace: vi.fn(),
@@ -48,6 +49,7 @@ vi.mock("../src/lib/prisma", () => ({
 }));
 vi.mock("../src/lib/game/http/auth", () => ({ assertGameMemberAuthCurrentForRead: mocks.session }));
 vi.mock("../src/lib/browser-vault/session-handler", () => ({ scheduleBrowserVaultRefresh: mocks.refresh }));
+vi.mock("../src/lib/hosted-orchestration/signal-runtime", () => ({ signalHostedBrowserVaultRefreshRuntime: mocks.signalRefresh }));
 vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.vault }));
 vi.mock("../src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.workspace }));
 vi.mock("../src/lib/game/crypto", () => ({ openGameTexts: mocks.profileName }));
@@ -239,6 +241,39 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.publish).toHaveBeenCalledTimes(2);
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
+  it("defers the missing vault refresh until after the private You response", async () => {
+    const { scheduleBrowserVaultRefresh } = await vi.importActual<typeof import("../src/lib/browser-vault/session-handler")>(
+      "../src/lib/browser-vault/session-handler",
+    );
+    mocks.refresh.mockImplementationOnce(scheduleBrowserVaultRefresh);
+    warm();
+    mocks.workspace.mockResolvedValueOnce({ browserVaultReplicaRef: null });
+    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
+    expect(mocks.signalRefresh).not.toHaveBeenCalled();
+    const [refresh] = mocks.after.mock.calls[0]!;
+    await refresh();
+    expect(mocks.signalRefresh).toHaveBeenCalledExactlyOnceWith({ userId: memberId });
+  });
+
+  it("returns the private You read while the fallback refresh is pending when after() throws", async () => {
+    const { scheduleBrowserVaultRefresh } = await vi.importActual<typeof import("../src/lib/browser-vault/session-handler")>(
+      "../src/lib/browser-vault/session-handler",
+    );
+    mocks.refresh.mockImplementationOnce(scheduleBrowserVaultRefresh);
+    mocks.after.mockImplementationOnce(() => { throw new Error("Request lifecycle unavailable"); });
+    let finishRefresh!: () => void;
+    mocks.signalRefresh.mockReturnValueOnce(new Promise<void>(resolve => { finishRefresh = resolve; }));
+    warm();
+    mocks.workspace.mockResolvedValueOnce({ browserVaultReplicaRef: null });
+    try {
+      const read = readPrivateYou(auth, "age", signal);
+      await vi.waitFor(() => expect(mocks.signalRefresh).toHaveBeenCalledExactlyOnceWith({ userId: memberId }));
+      await expect(read).resolves.toMatchObject({ real: 46 });
+    } finally {
+      finishRefresh();
+    }
+  }, 5000);
+
   it("recovers on retry after an owner read requests a missing, expired or older publication", async () => {
     warm();
     for (const pointer of [

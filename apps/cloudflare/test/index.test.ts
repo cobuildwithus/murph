@@ -17,8 +17,13 @@ import {
   createVaultReadModel,
 } from "@murphai/query/browser";
 import {
+  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
+  HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA,
+  HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2,
   parseHostedBrowserSessionKeyEnvelope,
 } from "@murphai/runtime-state";
+import { readCanaryBrowserVaultReplica } from "./helpers/hosted-local-junction-live-data.ts";
 import {
   createHostedWebCallbackSignatureHeaders,
 } from "../src/web-callback-auth.ts";
@@ -2519,6 +2524,27 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     expect(body.replicaAad).not.toHaveProperty("generation");
   });
 
+  it("decrypts the Garmin canary's browser-vault replica with an ML-KEM-768 session", async () => {
+    const env = createWorkerEnv();
+    const memberId = "member_123";
+    const root = await resolveHostedUserCryptoContextForTest(env, memberId);
+    const ref = await createStoredBrowserVaultReplicaRefForTest(env, memberId, root);
+    const replica = await readCanaryBrowserVaultReplica({
+      memberId, ref, signal: new AbortController().signal,
+      scenario: { harness: {
+        async requestJson(pathname, init) {
+          const request = new Request(new URL(pathname, "https://runner.example.test"), init);
+          const response = await worker.fetch(await signControlRequest(request), env);
+          expect(response.status).toBe(200);
+          const session = JSON.parse(await response.text());
+          expect(session.replicaKeyEnvelope.schema).toBe(HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2);
+          return session;
+        },
+      } },
+    });
+    expect(replica).toMatchObject({ generatedAt: ref.generatedAt, schema: ref.replicaSchema });
+  });
+
   it("returns only requested encrypted browser-vault shards", async () => {
     const env = createWorkerEnv();
     const runtimeRoot = await resolveHostedUserCryptoContextForTest(env, "member_123");
@@ -2589,6 +2615,7 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     });
     expect(Object.keys(body.shards as Record<string, unknown>)).toEqual(["core", "labs"]);
     const sessionKeyEnvelope = parseHostedBrowserSessionKeyEnvelope(body.replicaKeyEnvelope);
+    expect(sessionKeyEnvelope.schema).toBe(HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2);
     expect(sessionKeyEnvelope.keyId).toBe(replicaRef.dataKeyEnvelope?.dataKeyId ?? replicaRef.keyId);
     expect(env.__bucketStore.getCalls.filter((key) => key.includes("/browser-vault-replicas/"))).toEqual([
       coreRef?.objectKey,
@@ -2834,6 +2861,30 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     expect(env.__bucketStore.getCalls.filter((key) => key.includes("/browser-vault-replicas/"))).toEqual([
       coreObjectKey,
     ]);
+  });
+
+  it("serves P-256 requests from the previous Web build during Worker-first rollout", async () => {
+    const env = createWorkerEnv();
+    const member = "member_123";
+    const root = await resolveHostedUserCryptoContextForTest(env, member);
+    const replicaRef = await createStoredBrowserVaultReplicaRefForTest(env, member, root);
+    const { publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+    for (const [selection, expectedPayload] of [
+      [{}, "encryptedReplica"],
+      [{ requestedShards: ["core"] }, "shards.core"],
+      [{ sessionPurpose: "export" }, "metricBuckets.1f"],
+    ] as const) {
+      const res = await worker.fetch(await signControlRequest(new Request(
+        "https://runner.example.test/internal/users/member_123/browser-vault/session", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ browserPublicKeyJwk: publicKeyJwk, replicaRef, ...selection }),
+        },
+      )), env);
+      expect(res.status).toBe(200);
+      const result = await res.json();
+      expect(result).toHaveProperty(expectedPayload);
+      expect(result).toHaveProperty("replicaKeyEnvelope.schema", HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA);
+    }
   });
 
   it("rejects empty, duplicate, and unsupported browser-vault shard requests", async () => {
@@ -4432,13 +4483,8 @@ function createWake(eventId: string): HostedExecutionWake {
   };
 }
 
-async function createBrowserSessionPublicKeyJwk(): Promise<JsonWebKey> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
-  return crypto.subtle.exportKey("jwk", keyPair.publicKey);
+async function createBrowserSessionPublicKeyJwk() {
+  return (await generateHostedUserRecipientMlKem768KeyPair()).publicKeyJwk;
 }
 
 async function createMissingBrowserVaultReplicaRefForTest(

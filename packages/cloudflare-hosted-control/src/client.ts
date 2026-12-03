@@ -1,13 +1,15 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { parseHostedRuntimeResourcePurge, parseHostedRuntimeResourcePurgeResponse, type HostedRuntimeResourcePurge } from "@murphai/hosted-execution/runtime-resource-purge";
 import {
+  HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA,
+  HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2,
   parseHostedCipherEnvelope,
   parseHostedSecureBoxEnvelope,
-  parseHostedUserRecipientPublicKeyJwk,
+  parseHostedBrowserSessionPublicKeyJwk,
   parseHostedBrowserSessionKeyEnvelope,
   type HostedBrowserSessionKeyEnvelope,
   type HostedCipherEnvelope,
-  type HostedUserRecipientPublicKeyJwk,
+  type HostedBrowserSessionPublicKeyJwk,
 } from "@murphai/runtime-state";
 import {
   assertHostedRuntimeProcessingTimeoutMs,
@@ -240,7 +242,7 @@ export interface CloudflareHostedControlClient {
     envelope: DeviceWebhookQueueEnvelopeV1,
   ): Promise<{ accepted: true; transportId: string }>;
   createBrowserVaultSession(input: {
-    browserPublicKeyJwk: HostedUserRecipientPublicKeyJwk;
+    browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     requestedMetricBuckets?: readonly CloudflareHostedControlBrowserVaultMetricBucketId[];
     requestedShards?: readonly CloudflareHostedControlBrowserVaultShardKind[];
@@ -248,7 +250,8 @@ export interface CloudflareHostedControlClient {
     userId: string;
   }): Promise<CloudflareHostedControlBrowserVaultSession>;
   createBrowserVaultExportSession(input: {
-    browserPublicKeyJwk: HostedUserRecipientPublicKeyJwk;
+    acceptsBucketedReplica?: boolean;
+    browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     userId: string;
   }): Promise<CloudflareHostedControlBrowserVaultExportSession>;
@@ -404,7 +407,7 @@ export function createCloudflareHostedControlClient(
   );
 
   const requestBrowserVaultSession = (input: {
-    browserPublicKeyJwk: HostedUserRecipientPublicKeyJwk;
+    browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     requestedMetricBuckets?: readonly CloudflareHostedControlBrowserVaultMetricBucketId[];
     requestedShards?: readonly CloudflareHostedControlBrowserVaultShardKind[];
@@ -413,7 +416,7 @@ export function createCloudflareHostedControlClient(
     userId: string;
   }): Promise<CloudflareHostedControlBrowserVaultSession> => {
     const userId = requireCloudflareHostedControlUserId(input.userId);
-    const browserPublicKeyJwk = parseHostedUserRecipientPublicKeyJwk(input.browserPublicKeyJwk);
+    const browserPublicKeyJwk = parseHostedBrowserSessionPublicKeyJwk(input.browserPublicKeyJwk);
     const replicaRef = parseHostedBrowserVaultReplicaRef(
       input.replicaRef,
       "Cloudflare browser vault session request replicaRef",
@@ -457,13 +460,21 @@ export function createCloudflareHostedControlClient(
       fetchImpl,
       getAuthorizationHeader,
       label: "browser vault session",
-      parse: (value) =>
-        parseCloudflareHostedControlBrowserVaultSession(value, {
+      parse: (value) => {
+        const session = parseCloudflareHostedControlBrowserVaultSession(value, {
           replicaRef,
           requestedMetricBuckets: expectedRequestedMetricBuckets,
           requestedShards: expectedRequestedShards,
           userId,
-        }),
+        });
+        const expectedSchema = browserPublicKeyJwk.kty === "AKP"
+          ? HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2
+          : HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA;
+        if (session.replicaKeyEnvelope.schema !== expectedSchema) {
+          throw new ContractValidationError("Browser vault session envelope does not match the requested recipient algorithm.");
+        }
+        return session;
+      },
       path: buildCloudflareHostedControlBrowserVaultSessionPath(userId),
       signal: input.signal,
       request: {
@@ -490,13 +501,14 @@ export function createCloudflareHostedControlClient(
   };
 
   const requestBrowserVaultExportSession = async (input: {
-    browserPublicKeyJwk: HostedUserRecipientPublicKeyJwk;
+    acceptsBucketedReplica?: boolean;
+    browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     userId: string;
   }): Promise<CloudflareHostedControlBrowserVaultExportSession> => {
     const session = await requestBrowserVaultSession({
       ...input,
-      sessionPurpose: "export",
+      ...(input.acceptsBucketedReplica === false ? {} : { sessionPurpose: "export" }),
     });
     if ("encryptedReplica" in session) {
       return session;

@@ -3,7 +3,7 @@ import "server-only";
 import type { GameProfile } from "@prisma/client";
 import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "../browser-vault/loader";
@@ -77,7 +77,7 @@ async function loadVaultGameProfile(memberId: string, phoneTimeZone: string | nu
   if (!replicaRef) return null;
   const control = readHostedExecutionControlClientIfConfigured();
   if (!control) return null;
-  const keys = await generateHostedUserRecipientKeyPair();
+  const keys = await generateHostedUserRecipientMlKem768KeyPair();
   signal.throwIfAborted();
   const session = parseBrowserVaultSessionResponse({
     ...await control.createBrowserVaultSession({

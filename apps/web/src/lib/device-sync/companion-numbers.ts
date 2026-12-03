@@ -7,7 +7,7 @@ import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS } from "@murphai/hosted-execution/vault-share";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
 import { getBrowserVaultMetricBucketId, type BrowserVaultMetricSeriesCapableQueryClient } from "@murphai/query/browser-replica-client";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 
 import { assertHostedNativeMemberAuthCurrentForRead, type HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
@@ -208,7 +208,7 @@ async function loadMetricReplica({
     metricKeys.map(key => getBrowserVaultMetricBucketId(key)),
   ))].sort();
   signal.throwIfAborted();
-  const keys = await generateHostedUserRecipientKeyPair();
+  const keys = await generateHostedUserRecipientMlKem768KeyPair();
   signal.throwIfAborted();
   const session = parseBrowserVaultSessionResponse({
     ...await measure("replicaRead", () => control.createBrowserVaultSession({

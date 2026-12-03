@@ -7,7 +7,7 @@ description: One-pass seam audit prompt for apps/web browser-vault and experimen
 ## Scope
 
 - `apps/web/src/lib/{browser-vault/**,experiments/**,health-commons/**}`
-- `apps/web/app/api/browser-vault/session/route.ts`
+- `apps/web/app/api/settings/vault-export/session/route.ts`
 - `apps/web/app/(dashboard)/experiments/**`
 - directly coupled `apps/web/test/**`
 

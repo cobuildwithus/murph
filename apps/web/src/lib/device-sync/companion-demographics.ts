@@ -3,7 +3,7 @@ import "server-only";
 import { companionDemographicsRequestSchema } from "@murphai/contracts";
 import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
-import { generateHostedUserRecipientKeyPair } from "@murphai/runtime-state";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "../browser-vault/loader";
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
@@ -24,7 +24,7 @@ async function requireDemographicsConsumer(memberId: string, signal: AbortSignal
     const replicaRef = parseHostedBrowserVaultReplicaRef(workspace?.browserVaultReplicaRef ?? null, "Demographics replica");
     const control = readHostedExecutionControlClientIfConfigured();
     if (!replicaRef || (replicaRef.generation ?? 0) < 18 || !control) throw new Error("Unavailable");
-    const keys = await generateHostedUserRecipientKeyPair();
+    const keys = await generateHostedUserRecipientMlKem768KeyPair();
     const session = parseBrowserVaultSessionResponse({
       ...await control.createBrowserVaultSession({
         browserPublicKeyJwk: keys.publicKeyJwk, replicaRef, requestedShards: ["core"], userId: memberId,

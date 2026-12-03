@@ -3,12 +3,13 @@ import {
   buildHostedStorageAad,
   decryptHostedStoragePayload,
   generateHostedUserRecipientKeyPair,
+  tryGenerateHostedUserRecipientMlKem768KeyPair,
   parseHostedBrowserSessionKeyEnvelope,
   parseHostedCipherEnvelope,
   unwrapHostedBrowserSessionKey,
   type HostedBrowserSessionKeyEnvelope,
   type HostedCipherEnvelope,
-  type HostedUserRecipientPrivateKeyJwk,
+  type HostedBrowserSessionPrivateKeyJwk,
 } from "@murphai/runtime-state";
 import {
   getHostedBrowserVaultReplicaStorageKeyId,
@@ -80,7 +81,8 @@ export async function loadBrowserVaultExport({
 }: LoadBrowserVaultExportInput): Promise<BrowserVaultExportResult> {
   assertNotAborted(signal);
   const { privateKeyJwk, publicKeyJwk } =
-    await generateHostedUserRecipientKeyPair();
+    await tryGenerateHostedUserRecipientMlKem768KeyPair()
+    ?? await generateHostedUserRecipientKeyPair();
   assertNotAborted(signal);
   const acceptsBucketedReplica = typeof DecompressionStream === "function";
   const response = await fetchImpl(SETTINGS_VAULT_EXPORT_ENDPOINT, {
@@ -178,7 +180,7 @@ function appendExportRows(parts: BlobPart[], rows: unknown[], label: string) {
 }
 
 async function loadRetainedVaultPayload(
-  record: Record<string, unknown>, privateKeyJwk: HostedUserRecipientPrivateKeyJwk, signal?: AbortSignal,
+  record: Record<string, unknown>, privateKeyJwk: HostedBrowserSessionPrivateKeyJwk, signal?: AbortSignal,
 ): Promise<BrowserVaultExportResult> {
   assertNotAborted(signal);
   if (record.state === "no_replica") {

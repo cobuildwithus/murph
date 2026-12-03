@@ -11,7 +11,7 @@ import {
   HOSTED_BROWSER_VAULT_REPLICA_SHARD_KINDS,
   type HostedBrowserVaultReplicaRef,
 } from "@murphai/hosted-execution/browser-vault";
-import { parseHostedUserRecipientPublicKeyJwk, type HostedUserRecipientPublicKeyJwk } from "@murphai/runtime-state";
+import { parseHostedBrowserSessionPublicKeyJwk, type HostedBrowserSessionPublicKeyJwk } from "@murphai/runtime-state";
 import { after } from "next/server";
 
 import { PrismaHostedDirtyConnectionStore } from "@/src/lib/device-sync/prisma-store/dirty-connections";
@@ -60,7 +60,7 @@ export const POST = withJsonError(async (request: Request) => {
   });
   const browserPublicKeyJwk = parseInput(
     body.browserPublicKeyJwk,
-    (value) => parseHostedUserRecipientPublicKeyJwk(
+    (value) => parseHostedBrowserSessionPublicKeyJwk(
       value,
       "Settings vault export browserPublicKeyJwk",
     ),
@@ -176,7 +176,7 @@ export const POST = withJsonError(async (request: Request) => {
 });
 
 async function fetchExportSession(input: {
-  browserPublicKeyJwk: HostedUserRecipientPublicKeyJwk;
+  browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
   replicaRef: HostedBrowserVaultReplicaRef;
   userId: string;
 }, acceptsBucketedReplica: boolean) {
@@ -189,9 +189,7 @@ async function fetchExportSession(input: {
     });
   }
   try {
-    return acceptsBucketedReplica
-      ? await client.createBrowserVaultExportSession(input)
-      : await client.createBrowserVaultSession(input);
+    return await client.createBrowserVaultExportSession({ ...input, acceptsBucketedReplica });
   } catch (error) {
     if (error instanceof Error && error.message === "Hosted execution browser vault replica was not found.") return null;
     if (error instanceof CloudflareHostedControlMalformedResponseError) {
