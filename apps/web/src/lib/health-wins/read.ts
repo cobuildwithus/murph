@@ -10,6 +10,7 @@ import { gameNotFound } from "../game/http/errors";
 import { gameMediaUrl } from "../game/views";
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
 import { hostedLaunchConsentGrantedSql } from "../legal/consent";
+import { signedPrivateImage, type PrivateImageVariant } from "../private-images";
 import { getPrisma } from "../prisma";
 import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
 import { isHealthYouEnabled } from "./flag";
@@ -80,11 +81,12 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
       p.caption_encrypted AS "captionEncrypted", p.cards_encrypted AS "cardsEncrypted",
       profile.first_name_encrypted AS "firstNameEncrypted", profile.photo_key AS "photoKey",
       photo.id AS "attachmentId",
-      (p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted,
+      (painting.id IS NOT NULL OR p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted,
       EXISTS (SELECT 1 FROM health_post_cheer cheer WHERE cheer.post_id = p.id AND cheer.member_id = ${viewerId}) AS cheered
     FROM page picked JOIN health_post p ON p.id = picked.id
     LEFT JOIN game_profile profile ON profile.member_id = p.author_member_id
-    LEFT JOIN health_post_attachment photo ON photo.post_id = p.id AND photo.status = 'published'
+    LEFT JOIN health_post_attachment photo ON photo.post_id = p.id AND photo.kind = 'photo' AND photo.status = 'published'
+    LEFT JOIN health_post_attachment painting ON painting.post_id = p.id AND painting.kind = 'painting' AND painting.status = 'published'
     ORDER BY p.created_at DESC, p.id DESC`;
 }
 
@@ -96,7 +98,8 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
  */
 function withRoutePainting(spec: FrozenHealthCard["spec"], postId: string, painted: boolean): FrozenHealthCard["spec"] {
   if (spec.chart.type !== "route_map") return spec;
-  const { art: _retired, ...chart } = spec.chart as typeof spec.chart & { art?: unknown };
+  const chart: typeof spec.chart & { art?: unknown } = { ...spec.chart };
+  delete chart.art;
   const painting = painted ? `/api/game/v1/health/posts/${postId}/painting` : undefined;
   return { ...spec, chart: { ...chart, ...(painting && { painting }) } } as FrozenHealthCard["spec"];
 }
@@ -210,21 +213,26 @@ export function assertVisibleFrozenCardCurrent(auth: Auth, postId: string, versi
 }
 
 /** A run post's painting, for the post's audience only, while the post still carries its map. */
-export async function readVisiblePostPainting(auth: Auth, postId: string): Promise<Uint8Array> {
+export async function readVisiblePostPainting(auth: Auth, postId: string, variant: PrivateImageVariant) {
   const db = getPrisma();
   const post = await findVisibleHealthPost(db, auth.member.id, postId);
-  const row = post && await db.healthPost.findFirst({ where: { id: postId, version: post.version, deletedAt: null },
-    select: { paintingEncrypted: true, cardsEncrypted: true } });
-  if (!post || !row?.paintingEncrypted) throw gameNotFound();
+  if (!post) throw gameNotFound();
+  const row = await db.healthPost.findFirst({ where: { id: postId, version: post.version, deletedAt: null },
+    select: { paintingEncrypted: true, cardsEncrypted: true, attachments: {
+      where: { memberId: post.authorMemberId, kind: "painting", status: "published" }, select: { imageKey: true }, take: 1,
+    } } });
+  const imageKey = row?.attachments[0]?.imageKey;
+  if (!row || (!imageKey && !row.paintingEncrypted)) throw gameNotFound();
   // An older Web that removed the map left its painting stored: never serve one without its route.
   if (!postedRouteMap(await openHealthPostCards(post.authorMemberId, postId, row.cardsEncrypted))) throw gameNotFound();
-  const bytes = await openHealthPainting({ memberId: post.authorMemberId, postId, value: row.paintingEncrypted });
+  const image = imageKey ? await signedPrivateImage(post.authorMemberId, imageKey, variant)
+    : await openHealthPainting({ memberId: post.authorMemberId, postId, value: row.paintingEncrypted! });
+  if (!image) throw gameNotFound();
   try {
-    // Removing the route card or the post bumps the version.
     await assertVisibleFrozenCardCurrent(auth, postId, post.version);
-    return bytes;
+    return image;
   } catch (error) {
-    bytes.fill(0);
+    if (image instanceof Uint8Array) image.fill(0);
     throw error;
   }
 }

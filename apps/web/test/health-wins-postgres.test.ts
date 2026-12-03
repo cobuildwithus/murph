@@ -37,6 +37,7 @@ import * as board from "../src/lib/game/board";
 import * as gameCrypto from "../src/lib/game/crypto";
 import * as moderation from "../src/lib/game/moderation";
 import { GET as readPainting } from "../app/api/game/v1/health/posts/[id]/painting/route";
+import { POST as migrateImages } from "../app/api/ops/image-migration/route";
 import { POST as repaintRuns } from "../app/api/ops/run-paintings/route";
 import { encodePolyline } from "../src/lib/game/progress/route-geometry";
 import * as audience from "../src/lib/health-wins/audience";
@@ -47,11 +48,15 @@ import { issueHostedAppSession } from "./support/hosted-auth-session";
 import { experimentReplica } from "./support/health-win-experiment-replica";
 
 const deferred = vi.hoisted(() => [] as Array<() => Promise<void>>);
+const imageControl = vi.hoisted(() => ({ putPrivateImage: vi.fn(), privateImageDelivery: vi.fn(), purgePrivateImage: vi.fn() }));
+vi.mock("../src/lib/hosted-execution/control", () => ({ readHostedExecutionControlClientIfConfigured: () => imageControl }));
+const delivery = { url: "https://imagedelivery.net/example/photo?sig=test&exp=1", expiresAt: "2032-04-01T12:00:00Z" };
 const readPhotoObject = vi.hoisted(() => vi.fn());
+const purgePhotoObject = vi.hoisted(() => vi.fn());
 vi.mock("next/server", async original => ({ ...await original<object>(), after: (task: () => Promise<void>) => deferred.push(task) }));
 vi.mock("../src/lib/hosted-ops/access", () => ({ requireHostedOpsRequestAccess: vi.fn() }));
 vi.mock("../src/lib/game/progress/media-store", async original => ({
-  ...await original<object>(), progressMediaStore: () => ({ readProgressPic: readPhotoObject }),
+  ...await original<object>(), progressMediaStore: () => ({ readProgressPic: readPhotoObject }), purgeProgressMedia: purgePhotoObject,
 }));
 
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === "1";
@@ -189,6 +194,10 @@ async function commentIds(who: Person, postId: string) {
 
 describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", () => {
   beforeEach(() => {
+    imageControl.privateImageDelivery.mockReset().mockResolvedValue(delivery);
+    imageControl.putPrivateImage.mockReset();
+    imageControl.purgePrivateImage.mockReset();
+    purgePhotoObject.mockReset();
     vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", Buffer.alloc(32, 41).toString("base64url"));
     vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 42).toString("base64url"));
     vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://example.test");
@@ -505,7 +514,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       table: "health_post_attachment", memberId: poster.id, rowId: photoId, field: "storage_key", value: "synthetic-photo",
     }]);
     await db.healthPost.create({ data: { id, gameId, authorMemberId: poster.id,
-      attachment: { create: { id: photoId, memberId: poster.id, storageKeyEncrypted, status: "published" } },
+      attachments: { create: { id: photoId, memberId: poster.id, storageKeyEncrypted, status: "published" } },
     } });
     const bytes = Uint8Array.of(20, 30, 40);
     readPhotoObject.mockReset().mockResolvedValue({ envelope: "synthetic-photo-envelope" });
@@ -537,6 +546,10 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const response = await readPhoto(player);
     expect(response.status).toBe(200);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    await db.healthPostAttachment.update({ where: { id: photoId }, data: { imageKey: "x/" + randomUUID() } });
+    for (const viewer of [poster, player]) expect(await (await readPhoto(viewer)).json()).toEqual(delivery);
+    expect((await readPhoto(otherPartner)).status).toBe(404);
+    expect(imageControl.privateImageDelivery).toHaveBeenCalledTimes(2);
     expect((await addCheer(player)).status).toBe(204);
     expect((await addComment(player)).status).toBe(200);
     expect(await commentIds(player, id)).toEqual([commentId]);
@@ -791,7 +804,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   const today = () => new Date(new Date().toISOString().slice(0, 10));
   const allowance = async () => (await db.gamePlaceArtBudget.findUnique({ where: { day: today() } }))?.attempts ?? 0;
   const paintingOf = (who: Person, id: string) => readPainting(who.request(`posts/${id}/painting`), context(id));
-  const stored = async (id: string) => (await db.healthPost.findUniqueOrThrow({ where: { id }, select: { paintingEncrypted: true } })).paintingEncrypted;
+  const stored = (postId: string) => db.healthPostAttachment.findFirst({ where: { postId, kind: "painting", status: "published" } });
 
   // Byte seals have no string test codec. This stand-in keeps the post binding visible.
   const fakeSeal = async ({ memberId, postId, value }: { memberId: string; postId: string; value: Uint8Array }) =>
@@ -800,7 +813,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
     vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
     vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "true");
-    vi.spyOn(crypto, "sealHealthPainting").mockImplementation(fakeSeal);
     vi.spyOn(crypto, "openHealthPainting").mockImplementation(async ({ memberId, postId, value }) => {
       const [owner, post, bytes] = value.split(":");
       if (owner !== memberId || post !== postId) throw new Error("Wrong painting binding.");
@@ -849,9 +861,11 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
           const response = await paintingOf(viewer, run.id);
           expect(response.status).toBe(200);
           expect(response.headers.get("cache-control")).toBe("private, no-store");
-          expect(await sharp(Buffer.from(await response.arrayBuffer())).metadata()).toMatchObject({ format: "jpeg", width: 1200, height: 800 });
+          expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+          expect(await response.json()).toEqual(delivery);
         }
         expect((await paintingOf(stranger, run.id)).status).toBe(404);
+        expect(imageControl.privateImageDelivery).toHaveBeenCalledTimes(2);
         const card = (await (await readPost(partner, run.id)).json()).post.cards[0];
         expect(card.spec.chart.painting).toBe(`/api/game/v1/health/posts/${run.id}/painting`);
       } else {
@@ -871,9 +885,8 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const paint = async (between?: (id: string, mapId: string) => Promise<unknown>) => {
       deferred.length = 0;
       const run = await postRun(author);
-      vi.mocked(crypto.sealHealthPainting).mockImplementationOnce(async input => {
+      imageControl.putPrivateImage.mockImplementationOnce(async () => {
         await between?.(run.id, run.mapId);
-        return fakeSeal(input);
       });
       for (const task of deferred) await task();
       return run;
@@ -885,9 +898,18 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const captioned = await paint((id) => edit(id, 1, { caption: "Edited while painting" }));
     expect(await stored(captioned.id)).not.toBeNull();
     expect((await paintingOf(partner, captioned.id)).status).toBe(200);
-    // Removing the map afterwards clears it, in the same update.
+    const photoId = randomUUID();
+    const photoKey = "x/" + randomUUID();
+    await db.healthPostAttachment.create({ data: {
+      id: photoId, memberId: author.id, postId: captioned.id, kind: "photo", status: "published", imageKey: photoKey,
+    } });
+    const page = await (await readPost(partner, captioned.id)).json();
+    expect(page.post.attachmentId).toBe(photoId);
+    // Removing the map afterwards clears only the painting, in the same transaction.
     expect((await edit(captioned.id, 2, { removeCardIds: [captioned.mapId] })).status).toBe(200);
     expect(await stored(captioned.id)).toBeNull();
+    expect(await db.healthPostAttachment.findUnique({ where: { id: photoId } })).toMatchObject({ status: "published", imageKey: photoKey });
+    expect(imageControl.purgePrivateImage).not.toHaveBeenCalledWith({ userId: author.id, mediaId: photoKey });
     expect((await paintingOf(partner, captioned.id)).status).toBe(404);
 
     // Removed or deleted after the last check, before storing: nothing is stored.
@@ -898,9 +920,16 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
     // Deleting a painted post clears it on the tombstone.
     const painted = await paint();
-    expect(await stored(painted.id)).not.toBeNull();
+    const paintingKey = (await stored(painted.id))!.imageKey;
+    const otherPhoto = "x/" + randomUUID();
+    await db.healthPostAttachment.create({ data: {
+      id: randomUUID(), memberId: author.id, postId: painted.id, status: "published", imageKey: otherPhoto,
+    } });
     expect((await deletePost(author.request(`posts/${painted.id}`, "DELETE"), context(painted.id))).status).toBe(204);
     expect(await stored(painted.id)).toBeNull();
+    expect(imageControl.purgePrivateImage).toHaveBeenCalledWith({ userId: author.id, mediaId: paintingKey });
+    expect(imageControl.purgePrivateImage).toHaveBeenCalledWith({ userId: author.id, mediaId: otherPhoto });
+    expect(await db.healthPostAttachment.count({ where: { postId: painted.id } })).toBe(0);
 
     // An older Web's edits leave the painting stored. It is served while the map stays, never after it goes.
     const left = await paint();
@@ -910,6 +939,103 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await stored(left.id)).not.toBeNull();
     expect((await paintingOf(partner, left.id)).status).toBe(404);
     expect((await paintingOf(author, left.id)).status).toBe(404);
+  });
+
+  it("replays an interrupted painting reservation and retires a failed stage without consuming a photo draft", async () => {
+    const author = await person();
+    enablePainting(author);
+    stubPainters();
+    const run = await postRun(author);
+    const abandoned = "x/" + randomUUID();
+    await db.healthPostAttachment.create({ data: {
+      id: randomUUID(), memberId: author.id, postId: run.id, kind: "painting", status: "pending", imageKey: abandoned,
+    } });
+    const paint = deferred.splice(0)[0]!;
+    imageControl.putPrivateImage.mockRejectedValueOnce(new Error("Interrupted stage"));
+    await paint();
+    expect(imageControl.purgePrivateImage).toHaveBeenCalledWith({ userId: author.id, mediaId: abandoned });
+    expect(imageControl.purgePrivateImage).toHaveBeenCalledTimes(2);
+    expect(await db.healthPostAttachment.count({ where: { memberId: author.id } })).toBe(0);
+    // Retirement fences this publisher even though the parent's version and route still match.
+    imageControl.putPrivateImage.mockImplementationOnce(async () => {
+      await db.healthPostAttachment.updateMany({ where: { postId: run.id, status: "pending" }, data: { status: "retired" } });
+    });
+    await paint();
+    expect(await stored(run.id)).toBeNull();
+    await paint();
+    expect(await stored(run.id)).toMatchObject({ status: "published" });
+    expect((await readPainting(author.request(`posts/${run.id}/painting?variant=face`), context(run.id))).status).toBe(400);
+  });
+
+  const migrate = (memberId: string) => migrateImages(new Request("https://example.test/api/ops/image-migration", {
+    method: "POST", headers: { origin: "https://example.test", "content-type": "application/json" }, body: JSON.stringify({ memberId }),
+  }));
+
+  it("resumes photo migration after stage, election and old-object purge, and clears an inline painting atomically", async () => {
+    const author = await person();
+    enablePainting(author);
+    const run = await postRun(author);
+    deferred.length = 0;
+    const legacy = await fakeSeal({ memberId: author.id, postId: run.id, value: Uint8Array.of(9, 7) });
+    await db.healthPost.update({ where: { id: run.id }, data: { paintingEncrypted: legacy } });
+    const id = randomUUID();
+    const [storageKeyEncrypted] = await crypto.sealHealthTexts([{
+      memberId: author.id, table: "health_post_attachment", rowId: id, field: "storage_key", value: "legacy-photo",
+    }]);
+    await db.healthPostAttachment.create({ data: { id, memberId: author.id, postId: run.id, status: "published", storageKeyEncrypted } });
+    const photoRow = () => db.healthPostAttachment.findUniqueOrThrow({ where: { id } });
+    readPhotoObject.mockResolvedValue({ envelope: "synthetic" });
+    vi.spyOn(crypto, "openHealthPhoto").mockImplementation(async () => Uint8Array.of(4, 6));
+    const verified = vi.fn().mockResolvedValueOnce(new Response(null, { status: 200, headers: { "content-type": "text/html" } }))
+      .mockImplementation(async () => new Response(null, { headers: { "content-type": "image/jpeg" } }));
+    vi.stubGlobal("fetch", verified);
+    expect((await migrate(author.id)).ok).toBe(false);
+    const staged = await photoRow();
+    expect(staged.imageKey).toBeNull();
+    expect(staged.migrationImageKey).toMatch(/^x\//u);
+    expect(staged.storageKeyEncrypted).toBe(storageKeyEncrypted);
+    expect(purgePhotoObject).not.toHaveBeenCalled();
+
+    let oldObject = true;
+    purgePhotoObject.mockRejectedValueOnce(new Error("Old store offline")).mockImplementationOnce(async () => {
+      oldObject = false;
+      throw new Error("Purge acknowledgement lost");
+    });
+    expect((await migrate(author.id)).ok).toBe(false);
+    expect(await photoRow()).toMatchObject({ imageKey: staged.migrationImageKey, migrationImageKey: null, storageKeyEncrypted });
+    expect(imageControl.putPrivateImage.mock.calls.slice(0, 2).map(([input]) => input.mediaId)).toEqual([staged.migrationImageKey, staged.migrationImageKey]);
+    expect((await migrate(author.id)).ok).toBe(false);
+    expect(oldObject).toBe(false);
+    expect((await photoRow()).storageKeyEncrypted).toBe(storageKeyEncrypted);
+
+    expect(await (await migrate(author.id)).json()).toMatchObject({ photos: { migrated: 1 }, paintings: 1 });
+    expect((await photoRow()).storageKeyEncrypted).toBeNull();
+    expect(await stored(run.id)).toMatchObject({ memberId: author.id, status: "published" });
+    expect((await db.healthPost.findUniqueOrThrow({ where: { id: run.id } })).paintingEncrypted).toBeNull();
+    expect(await (await migrate(author.id)).json()).toMatchObject({ photos: { migrated: 0, purged: 0 }, paintings: 0 });
+    expect(imageControl.putPrivateImage).toHaveBeenCalledTimes(3);
+    expect(verified.mock.calls.every(([url, init]) => url === delivery.url && init.redirect === "error" && !init.headers)).toBe(true);
+  });
+
+  it("purges the staged migration key when retirement wins during delivery verification", async () => {
+    const author = await person(), id = randomUUID();
+    const [storageKeyEncrypted] = await crypto.sealHealthTexts([{
+      memberId: author.id, table: "health_post_attachment", rowId: id, field: "storage_key", value: "draft-r2",
+    }]);
+    await db.healthPostAttachment.create({ data: { id, memberId: author.id, storageKeyEncrypted, status: "ready" } });
+    readPhotoObject.mockResolvedValue({ envelope: "legacy" });
+    vi.spyOn(crypto, "openHealthPhoto").mockResolvedValue(Uint8Array.of(5));
+    vi.stubGlobal("fetch", async () => {
+      await db.healthPostAttachment.update({ where: { id }, data: { status: "retired" } });
+      return new Response(null, { headers: { "content-type": "image/jpeg" } });
+    });
+    expect(await (await migrate(author.id)).json()).toMatchObject({ photos: { migrated: 0, skipped: 1 } });
+    const retired = await db.healthPostAttachment.findUniqueOrThrow({ where: { id } });
+    expect(retired.imageKey).toBeNull();
+    expect(imageControl.purgePrivateImage).toHaveBeenCalledExactlyOnceWith({ userId: author.id, mediaId: retired.migrationImageKey });
+    expect(await (await migrate(author.id)).json()).toMatchObject({ photos: { purged: 1 } });
+    expect(purgePhotoObject).toHaveBeenCalledWith(author.id, "draft-r2");
+    expect(await db.healthPostAttachment.findUnique({ where: { id } })).toBeNull();
   });
 
   it("paints a member's unpainted run posts from Ops, as each would have been when posted", async () => {
@@ -934,7 +1060,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await stored(older.id)).not.toBeNull();
     expect(await stored(newer.id)).not.toBeNull();
     expect(await stored(unmapped.id)).toBeNull();
-    expect(await stored(painted.id)).toBe(kept);
+    expect(new Uint8Array(await (await paintingOf(author, painted.id)).arrayBuffer())).toEqual(Uint8Array.of(7));
     // Nothing left to paint, nobody else's posts, and nothing but a member id.
     expect(await (await ops({ memberId: author.id })).json()).toEqual({ posts: 0 });
     expect(await (await ops({ memberId: other.id })).json()).toEqual({ posts: 0 });
@@ -958,6 +1084,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(providers.filter(host => host === "api.openai.com")).toHaveLength(6);
     expect(await allowance()).toBe(before + 6);
     expect(await Promise.all(runs.map(run => stored(run.id).then(Boolean)))).toEqual([true, false, true, true, true, false]);
+    expect(await db.healthPostAttachment.count({ where: { postId: runs[1]!.id } })).toBe(0);
     expect(log).not.toHaveBeenCalled();
   });
 

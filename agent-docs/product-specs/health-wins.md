@@ -258,7 +258,7 @@ when recording is disabled.
 | `GET payoffs` | Returns `{cards}` with up to 24 eligible original-only game previews, newest settlement first. A feed member outside the payoff allowlist receives an empty list. Each preview includes its `candidateId` and `specRevision`. |
 | `POST wins/{candidateId}/change` | Send `{setRevision, option}` using an ID from the candidate's `change_options`. Returns `{card}` for preview. |
 | `GET wins/{candidateId}/picture` | Returns the signed-in member's candidate as a PNG when it has a renderer. An unknown candidate or a chart without a renderer returns 404. |
-| `PUT photos/{id}` | Upload a JPEG up to 2 MiB and 2048 pixels per side under a client-generated UUID. Each member can have 20 unpublished uploads. A new upload over the limit returns 409. Use the returned `attachmentId` at publication. `DELETE` discards an unpublished upload. `GET` reads an authorized published photo. |
+| `PUT photos/{id}` | Upload a JPEG up to 2 MiB and 2048 pixels per side under a client-generated UUID. Each member can have 20 unpublished uploads. A new upload over the limit returns 409. Use the returned `attachmentId` at publication. `DELETE` discards an unpublished upload. `GET` returns a signed link for an authorized published photo, or JPEG bytes for a legacy photo. Photos and paintings accept `?delivery=signed&variant=photo\|avatar` and default to `photo`. |
 | `POST activities/kind` | Send `{name}` when the member chooses a custom name. Returns `{name, kind, timer, decided}` with the cleaned name. Send that name back unchanged on preview, save and post. |
 | `POST activities/cards` | Send `{activity}` to preview without saving. Returns `{suggestedTitle, cards}`. Each card includes the flat spec, `candidateId`, `specRevision` and `change_options`. Each option carries its own revision. Alternate options include the exact display spec, or `null` for map removal. |
 | `PUT activities/{id}` | Send `{activity}` with the matching UUID and summary fields only. Returns `{id}`. Repeating the same save returns the same receipt. Reusing the UUID for a different summary returns 409. |
@@ -383,14 +383,13 @@ takes the member's five newest live recorded posts without a painting, starts
 one job for each that still carries its map, with the same checks, daily limit
 and allowance, and answers `{posts}`, how many it started.
 
-The painting is the post's `painting_encrypted`, a JPEG of 1200 by 800 sealed
-under the author's key and bound to the post. Removing the route card or
-deleting the post clears it in the same update; deleting the account cascades
-it. Published reads give the route chart `painting:
+Cloudflare stores and resizes health post photos and run paintings and can read those images. Murph checks that each viewer can see the post before issuing a link that works for up to five minutes.
+The Ops action `POST /api/ops/image-migration {memberId}` converts up to 25 legacy photos and 25 inline paintings per call. Repeating it resumes interrupted copies and old-object cleanup.
+
+The 1200 by 800 painting has its own attachment slot. Removing the route card retires it. Deleting the post retires both slots. Published reads give the route chart `painting:
 "/api/game/v1/health/posts/{id}/painting"` once it is stored, and also during
 the post's first five minutes, while it is being made. The authenticated `GET`
-there serves the JPEG to anyone who can see the post while it still carries its
-route card, and answers 404 until it exists. The app shows the painting without drawing the route over it, and its
+there returns the signed link while the post still carries its route card and answers 404 until the painting exists. During migration, an inline painting still returns JPEG bytes. The app shows the painting without drawing the route over it, and its
 muted map with the route line until then or when there is none. Previews never
 carry a painting. Cards posted before per-post paintings may hold an `art` key
 for a retired shared area painting; reads drop it.
@@ -508,10 +507,7 @@ The feed uses `MURPH_HEALTH_FEED_MEMBER_IDS`. Timed recording also requires memb
 `MURPH_HEALTH_ROUTE_MEMBER_IDS`. Deploy route-capable Web and the companion's
 final route privacy transform before enabling this subset. After strict request
 parsing, a new route-bearing request from a member without route recording returns 404. An already committed
-post ID replays for its author after the recording flags turn off. Deploy the Progress
-media worker that accepts health-post envelopes and the Web server that
-purges them during account deletion before enabling uploads. Both capabilities
-must remain available as long as health photos exist.
+post ID replays for its author after the recording flags turn off. Deploy the private Images Worker and the signed-image client before switching Web. Keep the legacy Progress reader and purge path until all existing photo locators are cleared.
 
 The native Home design keeps the games row and adds the feed below it. The
 native composer, profile sheet, and **Try it** actions have a separate client

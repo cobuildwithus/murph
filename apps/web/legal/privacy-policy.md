@@ -1,7 +1,7 @@
 # Murph Privacy Policy
 
 **Effective Date:** April 9, 2026  
-**Last Updated:** November 12, 2026
+**Last Updated:** December 3, 2026
 
 Murph (“**Murph**,” “**we**,” “**us**,” or “**our**”) provides software and services designed to help people understand their bodies and lives better through tools such as health journaling, meal tracking, wearable and device sync, messaging-based interactions, hosted onboarding, invite, import, export, and related local or hosted experiences.
 
@@ -149,6 +149,8 @@ If you play Murph's game, we collect:
 - **notifications:** if you turn them on, a device address so we can tell you about new posts. These notifications don't include names, photos, tasks, or words.
 
 Before a photo you take in the game leaves your iPhone, the app removes its location and camera details. We encrypt game words and numbers at rest, and we show game photos only through short-lived links to people allowed to see them.
+
+**Health posts.** Cloudflare stores and resizes health post photos and run paintings and can read those images. Murph checks that each viewer can see the post before issuing a link that works for up to five minutes. Deleting a post removes its images. Removing the route card removes the painting.
 
 **Why we collect game data.** We collect your game photos, words, rep counts and routes because the game you asked to play cannot run without them. We do not sell them or use them for advertising. Heart rate is health data: the app asks for your permission before your first heart rate post, and you can withdraw that permission in Settings.
 
