@@ -119,6 +119,10 @@ function selectedWorkouts(
     reported: typeof code === "string" ? liftingFactor(code, model.catalog.lifting.unit, age, sex, mult, swap) : null,
   });
   if (lifting) workouts.lifting = lifting;
+  else if (swap?.fill && swap.key === "lifting") {
+    const filled = liftingFactor(swap.value, swap.unit, age, sex, mult);
+    if (filled) workouts.lifting = filled;
+  }
   return workouts;
 }
 

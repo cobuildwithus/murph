@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { fromRaw, snapshot } from "./index";
+import { fromRaw, snapshot, targetHeadline } from "./index";
 import { adapt } from "./feeds";
 import { isStrengthSession } from "@murphai/contracts";
 import { model, offset, publishedLogEffect, type Contribution, type Observation } from "./model";
@@ -96,4 +96,17 @@ it("keeps credit earned before a four-week gap when lifting restarts", () => {
   expect(row({ workouts: [...before, session(2), session(0)] })).toEqual(stopped);
   // Once the gap's end is itself 27 days back, nothing before it is in reach.
   expect(row({ workouts: [...before.map((s, i) => session(58 + 2 * i)), session(27)] })).toBeUndefined();
+});
+
+it("prices a kept dose of lifting or zone minutes with no row yet only when asked to fill it", () => {
+  const data = adapt(member, {});
+  const lifts = (value: number, fill?: boolean) =>
+    targetHeadline(data, at, member.age, "2", { key: "lifting", value, unit: "verified days/week", fill });
+  expect(lifts(1)).toBeNull();
+  expect(lifts(1, true)!.rows.lifting).toMatchObject({ value: 1, unit: "verified days/week" });
+  expect(lifts(1, true)!.value).toBeLessThan(lifts(0, true)!.value);
+  const zones = (value: number, fill?: boolean) =>
+    targetHeadline(data, at, member.age, "2", { key: "zone_intensity", value, unit: "recorded moderate-equivalent min/day", fill });
+  expect(zones(60 / 7)).toBeNull();
+  expect(zones(60 / 7, true)!.value).toBeLessThan(zones(0, true)!.value);
 });

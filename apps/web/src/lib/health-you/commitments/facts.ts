@@ -1,5 +1,5 @@
 import { score, targetHeadline } from "../engine";
-import { number, offset, rowDay, type Observation } from "../engine/model";
+import { number, offset, rowDay, type FactorSwap, type Observation } from "../engine/model";
 import type { YouInputs } from "../evidence";
 import { ideaKeys, median, stepUp, type Facts, type Offer, type Spec } from "./catalog";
 
@@ -40,34 +40,67 @@ function dated<T>(rows: T[] | undefined, from: string, asOf: string, pick: (row:
   return Array.from({ length: DAYS }, (_, n) => days.get(offset(from, n)) ?? null);
 }
 
-/** Weeks younger if the member keeps this step, from the same comparison Needs work uses. */
-function price(input: YouInputs, current: Score, key: string, value: (now: number) => number | null) {
+/** The age with one factor changed, or null where the model can't say. */
+function ageWith(input: YouInputs, current: Score, swap: FactorSwap) {
+  const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, swap);
+  return target && !target.outside ? target.value : null;
+}
+
+/**
+ * Weeks younger if the member keeps this step, from the same comparison Needs
+ * work uses. A factor with no row yet is priced from `filled`: last week's
+ * dose against this week's goal, each as if kept.
+ */
+function price(
+  input: YouInputs,
+  current: Score,
+  key: string,
+  change: (now: number) => number,
+  filled?: { unit: string; from: number; to: number },
+) {
   const row = current.rows[key];
-  if (!row || typeof row.value !== "number") return null;
-  const next = value(row.value);
-  if (next === null || next <= row.value) return null;
-  const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, { key, value: next, unit: row.unit });
-  if (!target || target.outside) return null;
-  const weeks = Math.round((current.value - target.value) * 52);
+  let before: number | null, after: number | null;
+  if (row) {
+    if (typeof row.value !== "number") return null;
+    before = current.unrounded;
+    after = ageWith(input, current, { key, value: change(row.value), unit: row.unit });
+  } else {
+    if (!filled) return null;
+    before = ageWith(input, current, { key, value: filled.from, unit: filled.unit, fill: true });
+    after = ageWith(input, current, { key, value: filled.to, unit: filled.unit, fill: true });
+  }
+  if (before === null || after === null) return null;
+  const weeks = Math.round((before - after) * 52);
   return weeks >= 1 ? weeks : null;
 }
 
+const zoneUnit = "recorded moderate-equivalent min/day";
+
 function weeksFor(input: YouInputs, current: Score | null, offer: Omit<Offer, "weeks">, facts: Facts) {
   if (!current) return null;
-  const extra = offer.goal - (offer.last ?? 0);
+  const last = offer.last ?? 0,
+    extra = offer.goal - last;
+  const usual = (series: (number | null)[]) => median(series.slice(-15, -1).filter((v): v is number => v !== null));
   switch (offer.idea) {
-    case "steps": {
-      const usual = median(facts.steps.slice(-15, -1).filter((v): v is number => v !== null));
+    case "steps":
       // Five days at the new mark, the other two as usual.
-      return price(input, current, "steps", (now) => now + (5 / 7) * ((offer.threshold ?? now) - usual));
-    }
+      return price(input, current, "steps", (now) => now + (5 / 7) * ((offer.threshold ?? now) - usual(facts.steps)));
     case "zone2":
-      return price(input, current, "zone_intensity", (now) => now + extra / 7);
+      return price(input, current, "zone_intensity", (now) => now + extra / 7,
+        { unit: zoneUnit, from: last / 7, to: offer.goal / 7 });
     case "runs":
       // A run as half an hour of moderate effort.
-      return price(input, current, "zone_intensity", (now) => now + (30 * extra) / 7);
+      return price(input, current, "zone_intensity", (now) => now + (30 * extra) / 7,
+        { unit: zoneUnit, from: (30 * last) / 7, to: (30 * offer.goal) / 7 });
     case "strength":
-      return price(input, current, "lifting", () => offer.goal);
+      return price(input, current, "lifting", () => offer.goal,
+        { unit: "verified days/week", from: last, to: offer.goal });
+    case "bedtime":
+      // The minutes earlier on the nights kept, with the same wake time.
+      return price(input, current, "sleep",
+        (now) => now + ((usual(facts.bedtime) - (offer.threshold ?? 0)) / 60) * (extra / 7));
+    case "sauna":
+      return price(input, current, "sauna", () => offer.goal);
     default:
       return null;
   }

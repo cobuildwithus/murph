@@ -44,6 +44,7 @@ const cacheSchema = z.object({
   // The quiz answers this publication already holds, so a read scores only newer ones.
   publication: z.object({ dataVersion: z.string(), answerIds: z.array(z.string()).max(128) }).optional(),
 });
+// 24: weekly goal ideas price lifting, zone minutes and bedtime with no row yet.
 // 23: the bundle holds the daily numbers weekly goals count from; This week has no fixed targets.
 // 19: R26 selects one lifting frequency across the three evidence sources.
 // 17: model adjustments (similar-people comparison, estimate range) get no factor row.
@@ -53,7 +54,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 23;
+export const YOU_SCHEMA_VERSION = 24;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
