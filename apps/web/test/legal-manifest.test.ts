@@ -49,10 +49,10 @@ test("legal manifest keeps the current PDF set versioned and deterministic", () 
   }
 
   const expectedVersions = new Map([
-    ["consumer-health-data-notice", "2026-12-03"],
+    ["consumer-health-data-notice", "2026-12-04"],
     ["health-ai-safety-disclosure", "2026-11-12"],
-    ["legal-documents", "2026-12-03"],
-    ["privacy-policy", "2026-12-03"],
+    ["legal-documents", "2026-12-04"],
+    ["privacy-policy", "2026-12-04"],
     ["subprocessors", "2026-11-26"],
     ["terms-of-service", "2026-11-12"],
   ]);
@@ -78,6 +78,6 @@ test("legal manifest keeps the current PDF set versioned and deterministic", () 
   assert.equal(consumerHealthNotice?.latest.path, "/legal/consumer-health-data-notice.pdf");
   assert.equal(
     consumerHealthNotice?.versions[0]?.path,
-    "/legal/consumer-health-data-notice-2026-12-03.pdf",
+    "/legal/consumer-health-data-notice-2026-12-04.pdf",
   );
 });

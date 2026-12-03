@@ -1,3 +1,4 @@
+import { imageResponse, imageVariant } from '@/src/lib/private-images';
 import { assertGameMemberAuthCurrentTx, requireGameMemberAuth } from '@/src/lib/game/http/auth';
 import { parseSharePhoto } from '@/src/lib/game/progress/contract';
 import { progressEffect, withProgressJsonError } from '@/src/lib/game/progress/http';
@@ -12,9 +13,7 @@ export const runtime = 'nodejs';
 /** The medal photo the Settings row and the photo step show. */
 export const GET = withProgressJsonError(async (request: Request) => runWithHostedDomainRootUnwrapCache(async () => {
   const auth = await requireGameMemberAuth(request);
-  return progressEffect('read_share_photo', async () => new Response(new Uint8Array(await readSharePhoto(auth.member.id)), {
-    headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' },
-  }));
+  return progressEffect('read_share_photo', async () => imageResponse(await readSharePhoto(auth.member.id, imageVariant(request))));
 }));
 
 /** The pick: { from: 'profile' }, { from: 'post', entryId }, or the JPEG itself. */

@@ -2,7 +2,7 @@
 
 **Effective Date:** April 29, 2026
 
-**Last Updated:** December 3, 2026
+**Last Updated:** December 4, 2026
 
 **Company:** Just Cobuild, Co. ("**Murph**," "**we**," "**us**," or "**our**")
 
@@ -118,7 +118,7 @@ Murph may share Consumer Health Data with:
 - professional advisers and legal, compliance, and safety recipients where disclosure is required or permitted by law or needed to protect rights, safety, privacy, or property; and
 - successors or transaction participants, subject to appropriate legal and confidentiality protections.
 
-Cloudflare stores and resizes health post photos and run paintings and can read those images. Murph checks that each viewer can see the post before issuing a link that works for up to five minutes.
+Cloudflare stores, resizes, and can read health post photos, run paintings, your medal photo, and the medal pictures made from it. Murph checks that each viewer has permission to see the image before issuing a link that works for up to five minutes.
 
 Murph does not currently share Consumer Health Data with any corporate affiliate. If that changes, Murph will update this notice and obtain any consent required by law before sharing Consumer Health Data with that affiliate.
 

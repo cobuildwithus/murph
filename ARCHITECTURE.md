@@ -6109,8 +6109,8 @@ inference. The following classification covers every column of exactly
 | `game_progress_measure` | `state_encrypted`: goal, latest checked found goal, frozen route legs/geometry/towns, per-day amount, frozen baseline, health settlement receipt | `lookup`: member-bound measure identity | `member_id`: owner FK; `updated_at`: mutation time |
 | `game_progress_pic` | `meta_encrypted`: measure identity | None | `id`: client UUID; `member_id`: owner FK; `storage_key`: random exclusive Progress object identity; `taken_at`: capture ordering; `staging_since`: outstanding upload reservation time; `retired_at`: permanent retirement time |
 | `game_progress_task_measure` | `measure_encrypted`: inferred name, quantity and unit | `lookup`: member-bound normalized task text plus check-in kind | `member_id`: owner FK; `created_at`: insertion time |
-| `game_progress_share` | None in the row; generated JPEG bytes are sealed in the Progress store | `award_lookup`: existing member-bound award identity | `storage_key`: primary key, the random Progress object identity of one picture attempt; `member_id`: owner FK; `status`: generating, ready, failed or retired; `created_at`: admission time, also the public attempt id (base 36); `failure_code`: nullable generation_failed, timeout or refused |
-| `game_progress_share_photo` | None in the row; the prepared medal photo JPEG is sealed in the Progress store | None | `storage_key`: primary key, random Progress object identity; `member_id`: owner FK; `status`: pending, current or retired; `created_at`: pick time |
+| `game_progress_share` | None in the row; new generated JPEGs live in private Cloudflare Images | `award_lookup`: existing member-bound award identity | `storage_key`: random attempt primary key and legacy Progress locator; `image_key`: nullable unique private Images key; `member_id`: owner FK; `status`: generating, ready, failed or retired; `created_at`: admission time, also the public attempt id (base 36); `failure_code`: nullable generation_failed, timeout or refused |
+| `game_progress_share_photo` | None in the row; new prepared medal photos live in private Cloudflare Images | None | `storage_key`: random copy primary key and legacy Progress locator; `image_key`: nullable unique private Images key; `member_id`: owner FK; `status`: pending, current or retired; `created_at`: pick time |
 | `game_place_art` | None. Shared `bytes` hold a JPEG or place story. | None | `key` is `poster:v1:<place id>`, `story:v1:<place id>` or `map:v1:<size>:<geometry hash>`. `kind` selects poster, story or map. `status` is making, ready or failed. `attempts` counts up to three charged claims and is the claim's generation. `started_at` and `ready_at` record claim and completion time. A failure sets `failure_code` to generation_failed, timeout, refused or drifted. |
 | `game_place_art_budget` | None | None | `day`: UTC date; `attempts`: image attempts that day, by game art and Health wins run paintings |
 
@@ -6137,15 +6137,15 @@ store write, swapped to `current` (retiring the member's other copies) after it,
 and forgotten only after its object is purged, so a failed purge replays on the
 next pick, Turn off or account deletion. Pictures start from the current copy, so
 start reads no game media and runs no image preparation. Profile photo changes
-leave both the copy and admitted shares alone. Photo bytes use the same lane,
-scope and purpose with the `game_progress_share_photo` table, storage key row AAD
-and `bytes` field. Share
-bytes use the member-private-field lane, `game-progress` scope and purpose,
-`game_progress_share` table, storage key row AAD and `bytes` field. They are
-private health-related content, including likeness and activity, and never enter
-the Progress album or game media. The existing Progress R2 record classification
-also covers shares: encrypted envelope, operational version/hash/retired marker,
-random object identity and keyed owner namespace.
+leave both the copy and admitted shares alone. New picks and generated pictures use exclusive Images keys.
+Cloudflare stores and resizes the images and can read them. Both GETs check
+owner access and consent before signing a link valid for up to five minutes,
+then recheck selection and consent before answering. Generation and export read
+the signed photo rendition. Legacy JPEGs remain readable under their original
+table and storage-key AAD until migration verifies signed delivery, elects the
+new key on the live row, and purges the old object. Retirement purges both stores.
+An interrupted stage without an elected key is covered by the creator sweep
+at account deletion.
 
 `feature.progress-share-images` is a revocable scope in the existing legal
 consent owner, referencing the current Privacy, Consumer Health Data Notice and
@@ -6167,19 +6167,19 @@ coupling. Account suspension fences new work before
 share cleanup, medal photo cleanup, picture cleanup and row/key cascades, in that order. Failures block
 successful deletion and retain cleanup identities. Each share collection reads
 at most 10,001 keys, rejects more than 10,000 before effects, and purges serially
-outside transactions (one connection at a time, no decryption or provider calls).
+outside transactions.
 
 Account export includes every attempt's metadata and ready JPEG through the
 existing passkey-approved Settings export. It reads at most 10,001 rows, rejects
-overflow before effects, and opens pictures serially under share AAD with session
+overflow before effects, and opens pictures serially with session
 and status rechecks. No source key or prompt is exported; plaintext buffers are
 cleared. The full export contract and maximum query counts live in
 `docs/hosted-account-data-deletion-export.md`.
 
-Deploy this additive table and deletion-aware Web consumer before exposing any
-share producer, verify the exact deployment, and drain predecessor functions.
-That Web release and schema are the rollback floor once share objects exist.
-No backfill, Worker API change, queue, retry worker or flag is required.
+Deploy the nullable image keys and ship the iOS signed-image loader before
+Web starts writing medal images to Cloudflare Images. The first new write is
+the rollback boundary for Web. After deployment the member-scoped Ops image
+migration converts existing medal images and replays legacy object purges.
 
 Share drawers read one exact stored owner award; they never settle, recompute
 health or query games. Rungs and the current route carry nullable `shareAwardId`;

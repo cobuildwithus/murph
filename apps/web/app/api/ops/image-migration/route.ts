@@ -1,6 +1,7 @@
 import { requireHostedOpsRequestAccess } from "@/src/lib/hosted-ops/access";
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { jsonOk, readHostedOnboardingJsonObject, withJsonError } from "@/src/lib/hosted-onboarding/http";
+import { migrateMedalImages } from "@/src/lib/game/progress/image-migration";
 import { migrateHealthImages } from "@/src/lib/health-wins/image-migration";
 
 export const dynamic = "force-dynamic";
@@ -18,6 +19,5 @@ export const POST = withJsonError(async (request: Request) => {
   if (Object.keys(body).some(key => key !== "memberId") || !/^[A-Za-z0-9_-]{1,128}$/u.test(memberId)) {
     throw hostedOnboardingError({ code: "HOSTED_OPS_IMAGE_MIGRATION_INVALID", httpStatus: 400, message: "Give one member id." });
   }
-  // Medal photos and generated shares join this operation when their stores move.
-  return jsonOk(await migrateHealthImages(memberId));
+  return jsonOk({ ...await migrateHealthImages(memberId), ...await migrateMedalImages(memberId) });
 });

@@ -58,7 +58,7 @@ The Settings **Export vault** workflow downloads the browser-vault replica schem
 contains its opaque award ID, admission timestamp, current attempt status, closed
 failure code and a base64 JPEG only when ready. No storage key, source photo key,
 prompt or provider response is exported. Retired/failed/generating attempts export
-metadata only. Changing the profile photo does not remove a made share.
+metadata only. The current medal photo is exported as a JPEG in its own record. Changing the profile photo does not remove a made share.
 
 The authenticated, passkey-approved session endpoint emits newline-delimited JSON.
 Settings requests recorded activities with `includeRecordedActivities: true`.
@@ -77,11 +77,13 @@ even when health recording is disabled.
 Progress selects at most 10,001 narrow share rows and refuses overflow before
 consuming the approval or loading media. Processing is serial, with one image in
 memory and one pooled transaction at a time. For N shares there is one collection
-query, N status reads and up to N post-decryption status reads; the existing
-session owner rechecks in a short transaction at each of those boundaries.
-There are at most N storage reads and N secure-box opens, outside transactions.
-Ready bytes use share-specific AAD and are cleared after encoding, including on
-failure. Privacy denial atomically retires rows, so a download racing denial or
+query, N status reads and up to N final status reads. The session owner rechecks in a
+short transaction at each of those boundaries. Each ready picture and the
+current medal photo require either one signed Images delivery and a bounded
+JPEG download or one legacy Progress read and a secure-box open with the
+original table and storage-key AAD. These reads run serially outside
+transactions. Web rechecks the current photo selection after reading it and
+clears each buffer after encoding or on failure. Privacy denial atomically retires rows, so a download racing denial or
 account deletion fails before releasing that image. Revoked health-processing
 consent still allows export of retained data without starting new processing,
 matching vault export. A missing object or failed read fails the download; it is

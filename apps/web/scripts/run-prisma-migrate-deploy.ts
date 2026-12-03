@@ -397,6 +397,14 @@ const healthPrivateImageExpansion = new Set([
   'DROP INDEX "health_post_attachment_post_id_key"',
 ]);
 
+// Both medal tables keep their primary keys during the Images expansion.
+const medalPrivateImageExpansion = new Set([
+  'ALTER TABLE "game_progress_share_photo" ADD COLUMN "image_key" TEXT',
+  'CREATE UNIQUE INDEX "game_progress_share_photo_image_key_key" ON "game_progress_share_photo" ("image_key")',
+  'ALTER TABLE "game_progress_share" ADD COLUMN "image_key" TEXT',
+  'CREATE UNIQUE INDEX "game_progress_share_image_key_key" ON "game_progress_share" ("image_key")',
+]);
+
 // Every legacy position satisfies this widening. Keep the nonnegative check on writes.
 const workingOnPositionExpansion = [
   "ALTER TABLE health_working_on DROP CONSTRAINT health_working_on_position_check,",
@@ -609,6 +617,8 @@ export async function findHostedWebPrismaPredeployDestructiveMigrations(
     if (entry.name === "20261102230000_game_seat_storage"
       && createHash("sha256").update(sql).digest("hex") === "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff") continue;
     const sqlStatements = splitSqlStatements(sql)
+      .filter(statement => entry.name !== "20261204120000_medal_private_images"
+        || !medalPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
       .filter(statement => entry.name !== "20261203140000_health_private_images"
         || !healthPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
       .filter((statement) => entry.name !== "20261129120000_health_working_on_positions"

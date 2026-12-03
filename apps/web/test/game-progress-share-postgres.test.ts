@@ -1,14 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { beforeEach, afterEach, afterAll, describe, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ after: vi.fn(), make: vi.fn(), read: vi.fn(), readProfile: vi.fn(), put: vi.fn(), purge: vi.fn(), height: vi.fn() }));
+const mocks = vi.hoisted(() => ({ after: vi.fn(), make: vi.fn(), sign: vi.fn(), readLegacy: vi.fn(), putLegacy: vi.fn(), purgeImage: vi.fn(), readProfile: vi.fn(), stage: vi.fn(), purge: vi.fn(), height: vi.fn() }));
 vi.mock('../src/lib/device-sync/companion-numbers', () => ({ readSavedCompanionBody: mocks.height }));
+vi.mock('../src/lib/hosted-ops/access', () => ({ requireHostedOpsRequestAccess: vi.fn() }));
 vi.mock('next/server', async original => ({ ...await original<object>(), after: mocks.after }));
 vi.mock('../src/lib/game/progress/share-image', async original => ({ ...await original<object>(), makeShareImage: mocks.make }));
 vi.mock('../src/lib/game/media', () => ({ readGameMedia: mocks.readProfile }));
-vi.mock('../src/lib/game/progress/media-store', async original => ({ ...await original<object>(), progressMediaStore: () => ({ readProgressPic: mocks.read, putProgressPic: mocks.put }), purgeProgressMedia: mocks.purge }));
+vi.mock('../src/lib/hosted-execution/control', () => ({ readHostedExecutionControlClientIfConfigured: () => ({
+  readProgressPic: mocks.readLegacy, putProgressPic: mocks.putLegacy, putPrivateImage: mocks.stage,
+  privateImageDelivery: mocks.sign, purgePrivateImage: mocks.purgeImage,
+}) }));
+vi.mock('../src/lib/game/progress/media-store', async original => ({ ...await original<object>(), purgeProgressMedia: mocks.purge }));
 import { getPrisma } from '../src/lib/prisma';
-import { openHostedUserSecureBoxBytes } from '../src/lib/hosted-crypto/secure-box';
+import { POST as migrateImages } from '../app/api/ops/image-migration/route';
+import { migrateMedalImages } from '../src/lib/game/progress/image-migration';
 import * as secureBox from '../src/lib/hosted-crypto/secure-box';
 import * as roots from '../src/lib/hosted-crypto/domain-root-store';
 import { HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA, type HostedCryptoDomain, type HostedDomainRootKeyEnvelopeV1 } from '@murphai/runtime-state';
@@ -26,11 +32,11 @@ import { lockHostedMemberRow } from '../src/lib/hosted-onboarding/shared';
 const enabled = process.env.MURPH_TEST_POSTGRES_CONCURRENCY === '1';
 if (enabled && !/^postgres(?:ql)?:\/\/[^/]*@(?:127\.0\.0\.1|localhost):\d+\/murph_test_[a-z0-9_]+$/u.test(process.env.DATABASE_URL ?? '')) throw new Error('Share proof needs an isolated loopback test database.');
 const db = getPrisma(), members: string[] = [];
-const stored = new Map<string, string>(), tombstones = new Set<string>();
+const stored = new Map<string, Buffer>(), legacy = new Map<string, string>(), tombstones = new Set<string>();
 let tasks: (() => Promise<void>)[] = [], source: Buffer, reference: Uint8Array | undefined, output: Buffer | undefined;
 const key = (userId: string, mediaId: string) => `${userId}:${mediaId}`;
 beforeEach(async () => {
-  vi.resetAllMocks(); tasks = []; stored.clear(); tombstones.clear(); reference = undefined; output = undefined;
+  vi.resetAllMocks(); tasks = []; stored.clear(); legacy.clear(); tombstones.clear(); reference = undefined; output = undefined;
   mocks.height.mockResolvedValue({ heightCm: null, weightKg: null });
   // Keep real byte encryption/AAD; replace only the provider-backed root lookup.
   const root = async ({ userId, domain }: { userId: string; domain: HostedCryptoDomain }) => {
@@ -44,16 +50,30 @@ beforeEach(async () => {
   source = await sharp({ create: { width: 30, height: 40, channels: 3, background: '#96afba' } }).jpeg().toBuffer();
   mocks.readProfile.mockImplementation(async () => ({ bytes: Buffer.from(source), contentType: 'image/jpeg' }));
   mocks.after.mockImplementation(task => tasks.push(task));
-  mocks.read.mockImplementation(async ({ userId, mediaId }) => {
-    const envelope = stored.get(key(userId, mediaId)); return envelope ? { envelope } : null;
+  mocks.readLegacy.mockImplementation(async ({ userId, mediaId }) => {
+    const envelope = legacy.get(key(userId, mediaId));
+    return envelope ? { envelope } : null;
   });
-  mocks.put.mockImplementation(async ({ userId, mediaId, envelope }) => {
-    const id = key(userId, mediaId); if (tombstones.has(id)) throw new Error('synthetic tombstone'); stored.set(id, envelope);
+  mocks.stage.mockImplementation(async ({ userId, mediaId, bytes }) => {
+    const id = key(userId, mediaId);
+    if (tombstones.has(id)) throw new Error('synthetic tombstone');
+    stored.set(id, Buffer.from(bytes));
   });
-  mocks.purge.mockImplementation(async (userId, mediaId) => { const id = key(userId, mediaId); tombstones.add(id); stored.delete(id); });
+  mocks.sign.mockImplementation(async ({ userId, mediaId }) => stored.has(key(userId, mediaId)) ? delivery(userId, mediaId) : null);
+  vi.stubGlobal('fetch', async (url: string) => {
+    const bytes = stored.get(decodeURIComponent(new URL(url).pathname.slice(1)));
+    return bytes ? new Response(new Uint8Array(bytes), { headers: { 'Content-Type': 'image/jpeg' } }) : new Response(null, { status: 404 });
+  });
+  mocks.purgeImage.mockImplementation(async ({ userId, mediaId }) => {
+    const id = key(userId, mediaId); tombstones.add(id); stored.delete(id);
+  });
+  mocks.purge.mockImplementation(async (userId, mediaId) => { const id = key(userId, mediaId); tombstones.add(id); legacy.delete(id); });
   mocks.make.mockImplementation(async bytes => { reference = bytes; output = Buffer.from(source); return output; });
 });
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+function delivery(memberId: string, imageKey: string) {
+  return { url: `https://imagedelivery.net/${encodeURIComponent(key(memberId, imageKey))}?sig=test&exp=1`, expiresAt: '2026-12-04T00:05:00Z' };
+}
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks(); });
 afterAll(async () => { if (enabled) await db.hostedMember.deleteMany({ where: { id: { in: members } } }); });
 
 async function fixture(measureId = 'pushups.reps', { photo = true } = {}) {
@@ -85,7 +105,7 @@ async function fixture(measureId = 'pushups.reps', { photo = true } = {}) {
   const pick = () => putSharePhoto(memberId, { from: 'profile' }, beforeMutationTx);
   const photos = () => db.gameProgressSharePhoto.findMany({ where: { memberId }, orderBy: { createdAt: 'asc' } });
   // The medal photo: one real pick, then a clean slate for the source and store mocks.
-  if (photo) { await pick(); mocks.readProfile.mockClear(); mocks.put.mockClear(); mocks.read.mockClear(); }
+  if (photo) { await pick(); mocks.readProfile.mockClear(); mocks.stage.mockClear(); mocks.sign.mockClear(); }
   return { memberId, sourceKey, input, award, decide, share, pick, photos, sessionId: row.id };
 }
 
@@ -137,39 +157,30 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
     expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0);
     expect(await db.hostedConsentGrant.count({ where: { memberId: f.memberId } })).toBe(0);
   });
-  it('resolves simultaneous opens once, keeps saved dates and returns the same encrypted photo', async () => {
+  it('resolves simultaneous opens once, keeps saved dates and signs the saved picture', async () => {
     const f = await fixture(); await f.decide('allow');
-    const opened: Uint8Array[] = [], open = secureBox.openHostedUserSecureBoxBytes;
-    vi.spyOn(secureBox, 'openHostedUserSecureBoxBytes').mockImplementation(async request => {
-      const bytes = await open(request); if (request.aad.table === 'game_progress_share_photo') opened.push(bytes); return bytes;
-    });
     let release!: () => void, reads = 0;
-    const bothReading = new Promise<void>(resolve => { release = resolve; }), read = mocks.read.getMockImplementation()!;
-    mocks.read.mockImplementation(async request => { if (++reads <= 2) { if (reads === 2) release(); await bothReading; } return read(request); });
+    const bothReading = new Promise<void>(resolve => { release = resolve; }), read = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementation(async request => { if (++reads <= 2) { if (reads === 2) release(); await bothReading; } return read(request); });
     const before = await db.gameProgressAward.findMany({ where: { memberId: f.memberId } });
     const [a, b] = await Promise.all([startProgressShare(f.input), startProgressShare(f.input)]);
     expect(a.presentation.state).toBe('generating'); expect(b.presentation).toEqual(a.presentation); expect(tasks).toHaveLength(1);
-    expect(opened).toHaveLength(2); expect(opened.filter(bytes => bytes.every(byte => byte === 0))).toHaveLength(1);
+    expect(reads).toBe(2);
     await tasks[0](); expect(mocks.make).toHaveBeenCalledTimes(1);
     const row = (await f.share())!; expect(row.status).toBe('ready');
-    const envelope = stored.get(key(f.memberId, row.storageKey))!;
-    expect(envelope).not.toContain(source.toString('base64')); expect(reference!.every(byte => byte === 0)).toBe(true); expect(output!.every(byte => byte === 0)).toBe(true);
-    expect(Buffer.from(await readProgressShareImage(f.input))).toEqual(source);
+    expect(stored.get(key(f.memberId, row.imageKey!))).toEqual(source);
+    expect(mocks.putLegacy).not.toHaveBeenCalled();
+    expect(reference!.every(byte => byte === 0)).toBe(true); expect(output!.every(byte => byte === 0)).toBe(true);
+    expect(await readProgressShareImage(f.input, 'photo')).toEqual(delivery(f.memberId, row.imageKey!));
     expect((await startProgressShare(f.input)).presentation.state).toBe('photo'); expect(tasks).toHaveLength(1);
     expect(await db.gameProgressAward.findMany({ where: { memberId: f.memberId } })).toEqual(before);
     expect(await db.gameProgressPic.count({ where: { memberId: f.memberId } })).toBe(0);
-    expect(opened.every(bytes => bytes.every(byte => byte === 0))).toBe(true);
-    const target = { userId: f.memberId, lane: 'hosted-member-private-field' as const, scope: 'game-progress',
-      aad: { purpose: 'game-progress', table: 'game_progress_share', rowId: row.storageKey, field: 'bytes' }, value: envelope };
-    for (const change of [{ userId: 'member-leo' }, { aad: { ...target.aad, rowId: 'other' } }, { aad: { ...target.aad, table: 'game_progress_pic' } }]) {
-      await expect(openHostedUserSecureBoxBytes({ ...target, ...change })).rejects.toThrow();
-    }
   });
   it('GET never starts a picture: only POST spends an attempt', async () => {
     const f = await fixture(); await f.decide('allow');
     for (let n = 0; n < 3; n++) expect((await readProgressShare(f.input)).presentation).toEqual({ state: 'available' });
     expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0);
-    expect(mocks.readProfile).not.toHaveBeenCalled(); expect(mocks.make).not.toHaveBeenCalled(); expect(mocks.put).not.toHaveBeenCalled();
+    expect(mocks.readProfile).not.toHaveBeenCalled(); expect(mocks.make).not.toHaveBeenCalled(); expect(mocks.stage).not.toHaveBeenCalled();
     expect((await startProgressShare(f.input)).presentation.state).toBe('generating'); expect(tasks).toHaveLength(1);
   });
   it('admits only one different-award attempt concurrently; the other is later until that one is made', async () => {
@@ -191,26 +202,26 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
     // Made 23 hours ago, so the day passes within the session's life.
     const madeAt = Date.now() - 23 * 3_600_000;
     await db.gameProgressShare.updateMany({ where: { memberId: f.memberId }, data: { createdAt: new Date(madeAt) } });
-    mocks.read.mockClear();
+    mocks.sign.mockClear();
     const later = await readProgressShare(f.input);
     expect(later.presentation.state).toBe('later');
     const availableAt = Date.parse((later.presentation as { availableAt: string }).availableAt);
     expect(availableAt).toBe(madeAt + 86_400_000);
     expect((await startProgressShare(f.input)).presentation).toEqual(later.presentation);
-    expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(5); expect(mocks.read).not.toHaveBeenCalled();
+    expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(5); expect(mocks.sign).not.toHaveBeenCalled();
     vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(availableAt);
     expect((await readProgressShare(f.input)).presentation).toEqual({ state: 'available' });
     expect((await startProgressShare(f.input)).presentation.state).toBe('generating');
   });
   it.each(['missing', 'store failure'])('a medal photo copy %s spends no attempt and keeps the pick', async phase => {
     const f = await fixture(); await f.decide('allow');
-    if (phase === 'missing') mocks.read.mockResolvedValueOnce(null);
-    else mocks.read.mockRejectedValueOnce(new Error('PRIVATE_SOURCE_SENTINEL'));
+    if (phase === 'missing') mocks.sign.mockResolvedValueOnce(null);
+    else mocks.sign.mockRejectedValueOnce(new Error('PRIVATE_SOURCE_SENTINEL'));
     await expect(startProgressShare(f.input)).rejects.toMatchObject({ httpStatus: 503 });
     expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0);
     expect((await f.photos()).map(row => row.status)).toEqual(['current']);
   });
-  it('starts from the sealed medal photo: no game media read, no Progress pics, no recorded choice', async () => {
+  it('starts from the private medal photo: no game media read, no Progress pics, no recorded choice', async () => {
     const f = await fixture('sleep');
     await startProgressShare(f.input);
     expect(mocks.readProfile).not.toHaveBeenCalled();
@@ -233,8 +244,8 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
   });
   it('a new pick between the photo read and admission spends no attempt', async () => {
     const f = await fixture();
-    const read = mocks.read.getMockImplementation()!;
-    mocks.read.mockImplementationOnce(async request => { const result = await read(request); await f.pick(); return result; });
+    const download = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string) => { const result = await download(url); await f.pick(); return result; });
     await expect(startProgressShare(f.input)).rejects.toMatchObject({ httpStatus: 503 });
     expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0);
   });
@@ -251,15 +262,15 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
     expect(view.presentation.state).toBe('later');
     expect(Date.parse((view.presentation as { availableAt: string }).availableAt)).toBe(createdAt[nth] + windowDays * 86400000);
     expect((await readProgressShare(f.input)).presentation).toEqual(view.presentation);
-    expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0); expect(mocks.read).not.toHaveBeenCalled();
-    expect(mocks.put).not.toHaveBeenCalled(); expect(mocks.purge).not.toHaveBeenCalled();
+    expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0); expect(mocks.sign).not.toHaveBeenCalled();
+    expect(mocks.stage).not.toHaveBeenCalled(); expect(mocks.purge).not.toHaveBeenCalled();
   });
   it.each(['generation_failed', 'refused', 'timeout'] as const)('terminal %s is a medal with no repeat dispatch', async code => {
     const f = await fixture(); await f.decide('allow');
     mocks.make.mockRejectedValue(new ShareImageError(code));
     await startProgressShare(f.input); await tasks[0]();
     expect(await f.share()).toMatchObject({ status: 'failed', failureCode: code });
-    mocks.read.mockRejectedValue(new Error('Duplicate POST must not read source bytes'));
+    mocks.sign.mockRejectedValue(new Error('Duplicate POST must not read source bytes'));
     expect((await startProgressShare(f.input)).presentation).toEqual({ state: 'medal' });
     expect(tasks).toHaveLength(1); expect(mocks.purge).toHaveBeenCalledTimes(1);
   });
@@ -276,14 +287,14 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
     if (phase === 'before-dispatch') await revoke();
     if (phase === 'after-provider') mocks.make.mockImplementationOnce(async bytes => { reference = bytes; await revoke(); output = Buffer.from(source); return output; });
     if (phase === 'after-stage') {
-      const stage = mocks.put.getMockImplementation()!;
-      mocks.put.mockImplementationOnce(async request => { await stage(request); await revoke(); });
+      const stage = mocks.stage.getMockImplementation()!;
+      mocks.stage.mockImplementationOnce(async request => { await stage(request); await revoke(); });
     }
     await tasks[0](); expect(await f.share()).toMatchObject({ status: 'retired' });
     expect((await readProgressShare(f.input)).presentation).toEqual({ state: 'medal' });
-    await expect(readProgressShareImage(f.input)).rejects.toMatchObject({ httpStatus: 404 });
+    await expect(readProgressShareImage(f.input, 'photo')).rejects.toMatchObject({ httpStatus: 404 });
     if (phase === 'before-dispatch') expect(mocks.make).not.toHaveBeenCalled();
-    expect(stored.has(key(f.memberId, (await f.share())!.storageKey))).toBe(false);
+    expect(stored.has(key(f.memberId, (await f.share())!.imageKey!))).toBe(false);
   });
   it.each(['before-dispatch', 'after-provider', 'ready'])('profile removal at %s leaves admitted pictures alone', async phase => {
     const f = await fixture(); await startProgressShare(f.input);
@@ -294,14 +305,14 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
     if (phase === 'ready') await remove();
     expect(await f.share()).toMatchObject({ status: 'ready' });
     expect((await readProgressShare(f.input)).presentation.state).toBe('photo');
-    expect(Buffer.from(await readProgressShareImage(f.input))).toEqual(source);
+    expect(await readProgressShareImage(f.input, 'photo')).toEqual(delivery(f.memberId, (await db.gameProgressShare.findFirstOrThrow({ where: { memberId: f.memberId, status: 'ready' } })).imageKey!));
     expect((await startProgressShare(f.input)).presentation.state).toBe('photo');
     expect(mocks.make).toHaveBeenCalledTimes(1);
   });
   it('account suspension during pre-admission source access blocks the insert', async () => {
     const f = await fixture(); await f.decide('allow');
-    const read = mocks.read.getMockImplementation()!;
-    mocks.read.mockImplementationOnce(async request => { await db.hostedMember.update({ where: { id: f.memberId }, data: { suspendedAt: new Date() } }); return read(request); });
+    const read = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementationOnce(async request => { await db.hostedMember.update({ where: { id: f.memberId }, data: { suspendedAt: new Date() } }); return read(request); });
     await expect(startProgressShare(f.input)).rejects.toMatchObject({ code: 'HOSTED_MEMBER_SUSPENDED' });
     expect(await f.share()).toBeNull(); expect(tasks).toHaveLength(0);
   });
@@ -312,25 +323,23 @@ describe.skipIf(!enabled)('stored award share admission and publication', () => 
   });
   it('deadline reached during staging rejects ready publication', async () => {
     const f = await fixture(); await f.decide('allow'); await startProgressShare(f.input);
-    const started = (await f.share())!.createdAt, put = mocks.put.getMockImplementation()!;
-    mocks.put.mockImplementationOnce(async request => { await put(request); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(started.getTime() + 240000); });
+    const started = (await f.share())!.createdAt, put = mocks.stage.getMockImplementation()!;
+    mocks.stage.mockImplementationOnce(async request => { await put(request); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(started.getTime() + 240000); });
     await tasks[0](); expect(await f.share()).toMatchObject({ status: 'failed', failureCode: 'timeout' });
-    expect(stored.has(key(f.memberId, (await f.share())!.storageKey))).toBe(false);
+    expect(stored.has(key(f.memberId, (await f.share())!.imageKey!))).toBe(false);
   });
-  it('revalidates after decryption and clears a late denied image buffer', async () => {
-    const f = await fixture(); await f.decide('allow'); await startProgressShare(f.input); await tasks[0]();
-    const open = secureBox.openHostedUserSecureBoxBytes; let decrypted: Uint8Array | undefined;
-    vi.spyOn(secureBox, 'openHostedUserSecureBoxBytes').mockImplementationOnce(async input => {
-      decrypted = await open(input); await f.decide('deny'); return decrypted;
-    });
-    await expect(readProgressShareImage(f.input)).rejects.toMatchObject({ httpStatus: 404 });
-    expect(decrypted!.every(byte => byte === 0)).toBe(true);
+  it('refuses a signed picture when consent changes during signing', async () => {
+    const f = await fixture(); await startProgressShare(f.input); await tasks[0]();
+    const sign = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementationOnce(async request => { const signed = await sign(request); await f.decide('deny'); return signed; });
+    await expect(readProgressShareImage(f.input, 'avatar')).rejects.toMatchObject({ httpStatus: 404 });
+    expect(mocks.sign).toHaveBeenLastCalledWith({ userId: f.memberId, mediaId: (await f.share())!.imageKey, variant: 'avatar' });
   });
   it.each(['sleep', 'steps'])('%s withdrawal blocks even a cached card and image', async measure => {
     const f = await fixture(measure); await f.decide('allow'); await startProgressShare(f.input); await tasks[0]();
     await revokeHostedConsentScope({ memberId: f.memberId, prisma: db, scope: 'launch.health-data' });
     await expect(readProgressShare(f.input)).rejects.toMatchObject({ httpStatus: 403 });
-    await expect(readProgressShareImage(f.input)).rejects.toMatchObject({ httpStatus: 403 });
+    await expect(readProgressShareImage(f.input, 'photo')).rejects.toMatchObject({ httpStatus: 403 });
   });
   it('launch health withdrawal blocks exercise dispatch without imposing a paid gate', async () => {
     const f = await fixture(); await f.decide('allow'); await startProgressShare(f.input);
@@ -371,12 +380,12 @@ describe.skipIf(!enabled)('Change photo attempts', () => {
     await f.pick();
     const [a, b] = await Promise.all([startProgressShare(f.input, first), startProgressShare(f.input, first)]);
     expect(a.presentation.state).toBe('generating'); expect(b.presentation).toEqual(a.presentation); expect(tasks).toHaveLength(2);
-    expect(stored.has(key(f.memberId, old.storageKey))).toBe(true);
+    expect(stored.has(key(f.memberId, old.imageKey!))).toBe(true);
     await tasks[1]();
     const now = await readProgressShare(f.input), attempt = (now.presentation as { attempt: string }).attempt;
     expect(now.presentation.state).toBe('photo'); expect(attempt).not.toBe(first);
     expect(await db.gameProgressShare.findUnique({ where: { storageKey: old.storageKey } })).toMatchObject({ status: 'retired' });
-    expect(stored.has(key(f.memberId, old.storageKey))).toBe(false);
+    expect(stored.has(key(f.memberId, old.imageKey!))).toBe(false);
     expect((await startProgressShare(f.input, first)).presentation).toEqual(now.presentation);
     expect(tasks).toHaveLength(2); expect(mocks.make).toHaveBeenCalledTimes(2);
     expect(await db.gameProgressShare.count({ where: { memberId: f.memberId } })).toBe(2);
@@ -385,7 +394,14 @@ describe.skipIf(!enabled)('Change photo attempts', () => {
     const f = await fixture(), first = await made(f);
     await startProgressShare(f.input, first);
     expect((await readProgressShare(f.input)).presentation.state).toBe('generating');
-    expect(Buffer.from(await readProgressShareImage(f.input))).toEqual(source);
+    expect(await readProgressShareImage(f.input, 'photo')).toEqual(delivery(f.memberId, (await db.gameProgressShare.findFirstOrThrow({ where: { memberId: f.memberId, status: 'ready' } })).imageKey!));
+  });
+  it('withholds a signed picture if its replacement publishes during signing', async () => {
+    const f = await fixture(), first = await made(f);
+    await startProgressShare(f.input, first);
+    const sign = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementationOnce(async request => { const signed = await sign(request); await tasks[1](); return signed; });
+    await expect(readProgressShareImage(f.input, 'photo')).rejects.toMatchObject({ httpStatus: 404 });
   });
   it('a failed Change photo shows the picture it would have replaced', async () => {
     const f = await fixture(), first = await made(f);
@@ -393,7 +409,7 @@ describe.skipIf(!enabled)('Change photo attempts', () => {
     await startProgressShare(f.input, first); await tasks[1]();
     const view = await readProgressShare(f.input);
     expect(view.presentation).toMatchObject({ state: 'photo', attempt: first });
-    expect(Buffer.from(await readProgressShareImage(f.input))).toEqual(source);
+    expect(await readProgressShareImage(f.input, 'photo')).toEqual(delivery(f.memberId, (await db.gameProgressShare.findFirstOrThrow({ where: { memberId: f.memberId, status: 'ready' } })).imageKey!));
   });
   it('says when Change photo can next make one and spends nothing before then', async () => {
     const f = await fixture(); await made(f);
@@ -409,7 +425,10 @@ describe.skipIf(!enabled)('Change photo attempts', () => {
     await f.decide('deny');
     const rows = await db.gameProgressShare.findMany({ where: { memberId: f.memberId } });
     expect(rows.map(row => row.status)).toEqual(['retired', 'retired']);
-    for (const row of rows) expect(stored.has(key(f.memberId, row.storageKey))).toBe(false);
+    for (const row of rows) {
+      expect(tombstones.has(key(f.memberId, row.storageKey))).toBe(true);
+      expect(tombstones.has(key(f.memberId, row.imageKey!))).toBe(true);
+    }
   });
 });
 
@@ -420,9 +439,16 @@ describe.skipIf(!enabled)('medal photo copies', () => {
     const rows = await f.photos();
     expect(rows.map(row => row.status)).toEqual(['current']); expect(rows[0]!.storageKey).not.toBe(first!.storageKey);
     expect(tombstones.has(key(f.memberId, first!.storageKey))).toBe(true);
-    const bytes = Buffer.from(await readSharePhoto(f.memberId));
-    expect((await sharp(bytes).metadata()).format).toBe('jpeg');
-    expect(stored.get(key(f.memberId, rows[0]!.storageKey))).not.toContain(bytes.toString('base64'));
+    expect(tombstones.has(key(f.memberId, first!.imageKey!))).toBe(true);
+    expect(await readSharePhoto(f.memberId, 'avatar')).toEqual(delivery(f.memberId, rows[0]!.imageKey!));
+    expect(mocks.sign).toHaveBeenLastCalledWith({ userId: f.memberId, mediaId: rows[0]!.imageKey, variant: 'avatar' });
+    expect(mocks.putLegacy).not.toHaveBeenCalled();
+  });
+  it('withholds a signed photo when a different selection wins during signing', async () => {
+    const f = await fixture();
+    const sign = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementationOnce(async request => { const signed = await sign(request); await f.pick(); return signed; });
+    await expect(readSharePhoto(f.memberId, 'photo')).rejects.toMatchObject({ httpStatus: 404 });
   });
   it('a failed purge keeps the retired row, and Turn off purges it', async () => {
     const f = await fixture();
@@ -431,11 +457,11 @@ describe.skipIf(!enabled)('medal photo copies', () => {
     expect((await f.photos()).map(row => row.status).sort()).toEqual(['current', 'retired']);
     await f.decide('deny');
     expect(await f.photos()).toEqual([]);
-    await expect(readSharePhoto(f.memberId)).rejects.toMatchObject({ httpStatus: 404 });
+    await expect(readSharePhoto(f.memberId, 'photo')).rejects.toMatchObject({ httpStatus: 404 });
   });
   it('a store failure retires and purges the request\'s own copy', async () => {
     const f = await fixture(), [first] = await f.photos();
-    mocks.put.mockRejectedValueOnce(new Error('PRIVATE_STORAGE_SENTINEL'));
+    mocks.stage.mockRejectedValueOnce(new Error('PRIVATE_STORAGE_SENTINEL'));
     await expect(f.pick()).rejects.toThrow();
     expect((await f.photos()).map(row => row.storageKey)).toEqual([first!.storageKey]);
     expect(mocks.purge).toHaveBeenCalledTimes(1);
@@ -447,11 +473,11 @@ describe.skipIf(!enabled)('medal photo copies', () => {
     const bytes = await sharp(pixels, { raw: { width, height, channels: 3 } }).jpeg({ quality: 45 }).toBuffer();
     expect(bytes.byteLength).toBeLessThan(2 * 1024 * 1024);
     await putSharePhoto(f.memberId, { from: 'bytes', bytes }, f.input.beforeMutationTx);
-    expect((await readSharePhoto(f.memberId)).byteLength).toBeLessThanOrEqual(2 * 1024 * 1024);
+    expect(stored.get(key(f.memberId, (await f.photos())[0]!.imageKey!))!.byteLength).toBeLessThanOrEqual(2 * 1024 * 1024);
   });
   it('reports a superseded pick when a second upload publishes first', async () => {
-    const f = await fixture(), put = mocks.put.getMockImplementation()!;
-    mocks.put.mockImplementationOnce(async request => { await put(request); await f.pick(); });
+    const f = await fixture(), put = mocks.stage.getMockImplementation()!;
+    mocks.stage.mockImplementationOnce(async request => { await put(request); await f.pick(); });
     await expect(f.pick()).rejects.toMatchObject({ httpStatus: 409, code: 'PROGRESS_SHARE_PHOTO_SUPERSEDED' });
     expect((await f.photos()).map(row => row.status)).toEqual(['current']);
   });
@@ -459,11 +485,11 @@ describe.skipIf(!enabled)('medal photo copies', () => {
     const f = await fixture('pushups.reps', { photo: false });
     await f.decide('deny');
     await expect(f.pick()).rejects.toMatchObject({ httpStatus: 409, code: 'PROGRESS_SHARE_PHOTO_OFF' });
-    expect(await f.photos()).toEqual([]); expect(mocks.put).not.toHaveBeenCalled();
+    expect(await f.photos()).toEqual([]); expect(mocks.stage).not.toHaveBeenCalled();
   });
   it('a Turn off during the upload wins: the copy is purged and the pick fails', async () => {
-    const f = await fixture('pushups.reps', { photo: false }), put = mocks.put.getMockImplementation()!;
-    mocks.put.mockImplementationOnce(async request => { await put(request); await f.decide('deny'); });
+    const f = await fixture('pushups.reps', { photo: false }), put = mocks.stage.getMockImplementation()!;
+    mocks.stage.mockImplementationOnce(async request => { await put(request); await f.decide('deny'); });
     await expect(f.pick()).rejects.toMatchObject({ code: 'PROGRESS_SHARE_PHOTO_OFF' });
     expect(await f.photos()).toEqual([]); expect(stored.size).toBe(0);
   });
@@ -471,5 +497,99 @@ describe.skipIf(!enabled)('medal photo copies', () => {
     const f = await fixture('pushups.reps', { photo: false });
     await expect(putSharePhoto(f.memberId, { from: 'post', entryId: 'entry-not-mine' }, f.input.beforeMutationTx)).rejects.toMatchObject({ httpStatus: 404 });
     expect(mocks.readProfile).not.toHaveBeenCalled(); expect(await f.photos()).toEqual([]);
+  });
+});
+
+async function legacyImage(f: Awaited<ReturnType<typeof fixture>>, kind: 'photo' | 'picture') {
+  const storageKey = `progress/${randomUUID()}.jpg`;
+  const table = kind === 'photo' ? 'game_progress_share_photo' : 'game_progress_share';
+  const envelope = await secureBox.sealHostedUserSecureBoxBytes({
+    userId: f.memberId, lane: 'hosted-member-private-field', scope: 'game-progress',
+    aad: { purpose: 'game-progress', table, rowId: storageKey, field: 'bytes' }, value: source,
+  });
+  legacy.set(key(f.memberId, storageKey), envelope);
+  const data = { memberId: f.memberId, storageKey };
+  if (kind === 'photo') await db.gameProgressSharePhoto.create({ data: { ...data, status: 'current' } });
+  else await db.gameProgressShare.create({ data: { ...data, status: 'ready', awardLookup: f.input.awardId } });
+  return storageKey;
+}
+
+describe.skipIf(!enabled)('medal image migration', () => {
+  it('reports conversions for both medal kinds on the same Ops action and skips them on replay', async () => {
+    const f = await fixture('pushups.reps', { photo: false });
+    await legacyImage(f, 'photo');
+    await legacyImage(f, 'picture');
+    const migrate = async () => {
+      const response = await migrateImages(new Request('https://example.test/api/ops/image-migration', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ memberId: f.memberId }),
+      }));
+      expect(response.ok).toBe(true);
+      return response.json();
+    };
+    const moved = { migrated: 1, purged: 0, skipped: 0 };
+    expect(await migrate()).toMatchObject({ medalPhotos: moved, medalPictures: moved, photos: { migrated: 0 }, paintings: 0 });
+    const replayed = { migrated: 0, purged: 0, skipped: 1 };
+    expect(await migrate()).toMatchObject({ medalPhotos: replayed, medalPictures: replayed });
+    expect(mocks.stage).toHaveBeenCalledTimes(2);
+    expect(mocks.purge).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(['photo', 'picture'] as const)('recovers a legacy %s after stage, election and the old purge', async kind => {
+    const f = await fixture('pushups.reps', { photo: false });
+    const storageKey = await legacyImage(f, kind);
+    const where = { storageKey };
+    const row = () => kind === 'photo' ? db.gameProgressSharePhoto.findUniqueOrThrow({ where }) : db.gameProgressShare.findUniqueOrThrow({ where });
+    const read = () => kind === 'photo' ? readSharePhoto(f.memberId, 'photo') : readProgressShareImage(f.input, 'photo');
+    expect(await read()).toEqual(source);
+    const migrate = () => migrateMedalImages(f.memberId);
+    // Losing the process after verification leaves only the creator tag for this first key.
+    if (kind === 'photo') vi.spyOn(db.gameProgressSharePhoto, 'updateMany').mockRejectedValueOnce(new Error('interrupted'));
+    else vi.spyOn(db.gameProgressShare, 'updateMany').mockRejectedValueOnce(new Error('interrupted'));
+    await expect(migrate()).rejects.toThrow('interrupted');
+    expect((await row()).imageKey).toBeNull();
+    expect(legacy.has(key(f.memberId, storageKey))).toBe(true);
+    mocks.purge.mockRejectedValueOnce(new Error('purge unavailable'));
+    await expect(migrate()).rejects.toThrow('purge unavailable');
+    const elected = (await row()).imageKey!;
+    const attempts = mocks.stage.mock.calls.map(([input]) => input.mediaId);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).not.toBe(elected);
+    expect(attempts[1]).toBe(elected);
+    expect(await read()).toEqual(delivery(f.memberId, elected));
+
+    const purge = mocks.purge.getMockImplementation()!;
+    mocks.purge.mockImplementationOnce(async (owner, id) => { await purge(owner, id); throw new Error('acknowledgement lost'); });
+    await expect(migrate()).rejects.toThrow('acknowledgement lost');
+    expect(legacy.has(key(f.memberId, storageKey))).toBe(false);
+    for (let n = 0; n < 2; n++) {
+      expect(await migrate()).toMatchObject({ medalPhotos: { migrated: 0 }, medalPictures: { migrated: 0 } });
+    }
+    expect(await row()).toMatchObject({ storageKey, imageKey: elected });
+    expect(mocks.stage).toHaveBeenCalledTimes(2);
+    if (kind === 'photo') {
+      mocks.make.mockImplementationOnce(async bytes => { expect(bytes).toEqual(source); return Buffer.from(source); });
+      await startProgressShare(f.input); await tasks[0]();
+      expect(await f.share()).toMatchObject({ status: 'ready' });
+    }
+  });
+
+  it.each(['photo', 'picture'] as const)('purges a losing %s election and replays terminal cleanup', async kind => {
+    const f = await fixture('pushups.reps', { photo: false });
+    const storageKey = await legacyImage(f, kind);
+    const where = { storageKey };
+    const sign = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementationOnce(async request => {
+      if (kind === 'photo') await db.gameProgressSharePhoto.update({ where, data: { status: 'retired' } });
+      else await db.gameProgressShare.update({ where, data: { status: 'failed', failureCode: 'timeout' } });
+      return sign(request);
+    });
+    const counts = kind === 'photo' ? 'medalPhotos' : 'medalPictures';
+    expect((await migrateMedalImages(f.memberId))[counts]).toMatchObject({ skipped: 1, migrated: 0 });
+    expect(mocks.purgeImage).toHaveBeenCalledExactlyOnceWith({ userId: f.memberId, mediaId: mocks.stage.mock.calls[0][0].mediaId });
+    expect(mocks.purge).not.toHaveBeenCalled();
+    expect((await migrateMedalImages(f.memberId))[counts]).toMatchObject({ purged: 1, migrated: 0 });
+    expect(mocks.purge).toHaveBeenCalledWith(f.memberId, storageKey);
+    if (kind === 'photo') expect(await f.photos()).toEqual([]);
+    else expect(await f.share()).toMatchObject({ status: 'failed', failureCode: 'timeout', storageKey, imageKey: null });
   });
 });

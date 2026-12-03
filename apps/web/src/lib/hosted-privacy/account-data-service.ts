@@ -238,13 +238,13 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     slug: "prisma.game_progress_share",
     label: "Private Progress share pictures",
     deletion: "live-delete",
-    note: "After suspension, retires share rows and permanently tombstones generated objects before source pictures or member rows cascade. Failed cleanup retains identities and blocks deletion. The approved account export includes share attempt metadata and ready JPEGs; it omits storage keys and private prompts.",
+    note: "After suspension, retires share rows and purges generated pictures from private Cloudflare Images and legacy Progress storage before member rows cascade. Failed cleanup retains identities and blocks deletion. The approved account export includes share attempt metadata and ready JPEGs and omits storage keys and private prompts.",
   },
   {
     slug: "prisma.game_progress_share_photo",
     label: "Private medal photo copies",
     deletion: "live-delete",
-    note: "After suspension, retires every medal photo row and permanently tombstones each sealed copy before member rows cascade; a row is forgotten only after its copy is purged, so failed cleanup retains the key and blocks deletion. The approved account export includes the current copy's JPEG and omits storage keys.",
+    note: "After suspension, retires every medal photo and purges private Cloudflare Images and legacy Progress storage before member rows cascade. Failed cleanup keeps the row and blocks deletion. The approved account export includes the current copy's JPEG and omits storage keys.",
   },
   {
     slug: "prisma.hosted_member",

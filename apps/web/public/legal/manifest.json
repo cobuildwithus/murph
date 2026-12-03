@@ -7,19 +7,19 @@
       "effectiveDate": "2026-04-09",
       "id": "privacy-policy",
       "latest": {
-        "bytes": 99620,
+        "bytes": 99736,
         "path": "/legal/privacy.pdf",
-        "sha256": "ddc27d37446fca6ebc8bb2901c20696e1ada4e71c136adba78f5ace9c0cfe9af"
+        "sha256": "bba4e8e25b465ea40b1ace86b9cc491598efe5f8dcd9612ba8be18894fac8a7a"
       },
-      "lastUpdated": "2026-12-03",
+      "lastUpdated": "2026-12-04",
       "source": "apps/web/legal/privacy-policy.md",
       "title": "Murph Privacy Policy",
-      "version": "2026-12-03",
+      "version": "2026-12-04",
       "versions": [
         {
-          "bytes": 99620,
-          "path": "/legal/privacy-2026-12-03.pdf",
-          "sha256": "ddc27d37446fca6ebc8bb2901c20696e1ada4e71c136adba78f5ace9c0cfe9af"
+          "bytes": 99736,
+          "path": "/legal/privacy-2026-12-04.pdf",
+          "sha256": "bba4e8e25b465ea40b1ace86b9cc491598efe5f8dcd9612ba8be18894fac8a7a"
         }
       ]
     },
@@ -47,27 +47,27 @@
     {
       "aliases": [
         {
-          "bytes": 41997,
+          "bytes": 42094,
           "path": "/legal/consumer-health-data-privacy.pdf",
-          "sha256": "077a1d5ffca342ae00afc7911f8ca30a24d13c132c286c888a2af76b186adb6b"
+          "sha256": "6269b12f35ebd010c7ac8fb88168d6256bc2a52001e17a50ca71e995d58ffd0d"
         }
       ],
       "effectiveDate": "2026-04-29",
       "id": "consumer-health-data-notice",
       "latest": {
-        "bytes": 41997,
+        "bytes": 42094,
         "path": "/legal/consumer-health-data-notice.pdf",
-        "sha256": "077a1d5ffca342ae00afc7911f8ca30a24d13c132c286c888a2af76b186adb6b"
+        "sha256": "6269b12f35ebd010c7ac8fb88168d6256bc2a52001e17a50ca71e995d58ffd0d"
       },
-      "lastUpdated": "2026-12-03",
+      "lastUpdated": "2026-12-04",
       "source": "apps/web/legal/consumer-health-data-notice.md",
       "title": "Murph Consumer Health Data Notice",
-      "version": "2026-12-03",
+      "version": "2026-12-04",
       "versions": [
         {
-          "bytes": 41997,
-          "path": "/legal/consumer-health-data-notice-2026-12-03.pdf",
-          "sha256": "077a1d5ffca342ae00afc7911f8ca30a24d13c132c286c888a2af76b186adb6b"
+          "bytes": 42094,
+          "path": "/legal/consumer-health-data-notice-2026-12-04.pdf",
+          "sha256": "6269b12f35ebd010c7ac8fb88168d6256bc2a52001e17a50ca71e995d58ffd0d"
         }
       ]
     },
@@ -120,17 +120,17 @@
       "latest": {
         "bytes": 4614,
         "path": "/legal/legal-documents.pdf",
-        "sha256": "750a96ed21ffbcc631323698ef3b29d9c1fc14cd8a1eeff5305dbd8a2bb3110d"
+        "sha256": "bc1297d24c1cfc97d45aa2b7d09cc5c1b4480638e3a8f47d5313ec2de5ae140b"
       },
-      "lastUpdated": "2026-12-03",
+      "lastUpdated": "2026-12-04",
       "source": "apps/web/legal/legal-documents.md",
       "title": "Murph Legal Documents",
-      "version": "2026-12-03",
+      "version": "2026-12-04",
       "versions": [
         {
           "bytes": 4614,
-          "path": "/legal/legal-documents-2026-12-03.pdf",
-          "sha256": "750a96ed21ffbcc631323698ef3b29d9c1fc14cd8a1eeff5305dbd8a2bb3110d"
+          "path": "/legal/legal-documents-2026-12-04.pdf",
+          "sha256": "bc1297d24c1cfc97d45aa2b7d09cc5c1b4480638e3a8f47d5313ec2de5ae140b"
         }
       ]
     }

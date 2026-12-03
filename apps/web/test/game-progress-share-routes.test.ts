@@ -64,6 +64,16 @@ describe('private Progress share HTTP contract', () => {
     expect(malformed.status).toBe(404); expect(unknown.status).toBe(404); expect(await unknown.json()).toEqual(await malformed.json());
     expect(unknown.headers.get('cache-control')).toBe('private, no-store');
   });
+  it.each([imageGET, photoGET])('returns a private signed response for the requested rendition', async handler => {
+    const signed = { url: 'https://imagedelivery.net/test?exp=1&sig=test', expiresAt: '2026-12-04T00:05:00Z' };
+    const read = handler === imageGET ? mocks.image : mocks.photo;
+    read.mockResolvedValue(signed);
+    const response = await handler(new Request('https://example.test/image?delivery=signed&variant=avatar'), context);
+    expect(await response.json()).toEqual(signed);
+    expect(read.mock.calls[0].at(-1)).toBe('avatar');
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+  });
   it('returns exact JPEG bytes and clears the service buffer after copying', async () => {
     const bytes = new Uint8Array([255, 216, 255, 217]); mocks.image.mockResolvedValue(bytes);
     const response = await imageGET(req(), context);

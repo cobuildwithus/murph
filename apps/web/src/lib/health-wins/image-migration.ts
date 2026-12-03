@@ -1,29 +1,11 @@
 import "server-only";
 import { getPrisma } from "../prisma";
-import { newPrivateImageKey, purgePrivateImage, signedPrivateImage, stagePrivateImage } from "../private-images";
+import { newPrivateImageKey, purgePrivateImage, stageVerified } from "../private-images";
 import { openHealthPainting } from "./crypto";
 import {
   attachmentKeys, cleanPaintingReservations, discardPaintingReservation, publishPainting,
   purgeLegacyHealthPhoto, purgeRetiredHealthAttachment, readLegacyHealthPhoto, reservePainting,
 } from "./media";
-
-async function stageVerified(memberId: string, key: string, bytes: Uint8Array) {
-  try {
-    await stagePrivateImage(memberId, key, bytes);
-  } finally {
-    bytes.fill(0);
-  }
-  const delivery = await signedPrivateImage(memberId, key, "photo");
-  if (!delivery) throw new Error("Staged image is unavailable.");
-  try {
-    const response = await fetch(delivery.url, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15_000) });
-    await response.body?.cancel();
-    if (response.status === 200 && /^image\//iu.test(response.headers.get("content-type") ?? "")) return;
-  } catch {
-    // Fetch errors may contain the signed URL.
-  }
-  throw new Error("Staged image delivery could not be verified.");
-}
 
 // More than the 20 draft slots, so pending legacy uploads with no bytes cannot hide live photos.
 const pageSize = 25;
