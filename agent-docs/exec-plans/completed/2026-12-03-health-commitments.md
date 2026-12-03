@@ -1,6 +1,6 @@
 # Health page commitments: ideas, weekly goals and reminders
 
-Status: active
+Status: completed
 Created: 2026-12-03
 Updated: 2026-12-03
 
@@ -163,3 +163,4 @@ stays). iOS drops the target and Working on row kinds.
   `commitment.json` a goal page. The iOS app copies these byte for byte.
 - Make it easier names the whole next goal ("Red light glasses on 3 nights",
   "1 run a week"); Share reads "Red light glasses on 2 of 4 nights this week".
+Completed: 2026-12-03
