@@ -107,12 +107,16 @@ export const HOSTED_AGE_READY_KEY_PREFIX = "health-age-ready:v1:";
 
 export const HOSTED_HEALTH_WIN_NOTIFICATION_KEY_PREFIX = "health-win:v1:";
 
+/** Murph's weekly texts about a member's Health goals: exact text, no model. */
+export const HOSTED_HEALTH_COMMITMENT_TEXT_KEY_PREFIX = "health-commitments:v1:";
+
 export const HOSTED_SYSTEM_MAILBOX_MODEL_FREE_NOTIFICATION_DEDUPE_KEY_PREFIXES =
   [
     "assistant.notification.requested:device-delivery-stalled:v1:",
     "assistant.notification.requested:group-join:",
     `assistant.notification.requested:${HOSTED_HEALTH_WIN_NOTIFICATION_KEY_PREFIX}`,
     `assistant.notification.requested:${HOSTED_AGE_READY_KEY_PREFIX}`,
+    `assistant.notification.requested:${HOSTED_HEALTH_COMMITMENT_TEXT_KEY_PREFIX}`,
   ] as const;
 
 export function isHostedSystemMailboxModelFreeNotification(input: {

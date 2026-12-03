@@ -8,7 +8,7 @@ import * as crypto from "../src/lib/health-wins/crypto";
 import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { storedPins, readWorkingSelections } from "../src/lib/health-profile/storage";
 import { pinCandidates, setPins } from "../src/lib/health-profile/pins";
-import { listWorkingOn, workingOptions, setWorking, setWorkingCheer } from "../src/lib/health-profile/working-on";
+import { workingOptions, setWorking, setWorkingCheer } from "../src/lib/health-profile/working-on";
 import { readExtendedProfile } from "../src/lib/health-profile/profile";
 import { factors } from "../src/lib/health-profile/factors";
 import { profileAge } from "../src/lib/health-profile/age";
@@ -167,11 +167,9 @@ describe.skipIf(!enabled)("Health profile publication", () => {
     await setWorking(auth, ["restingHeartRate"], signal);
     const { extras } = await readExtendedProfile(auth, owner, signal);
     expect(extras.workingOn[0]).toMatchObject({ since: today, series: [{ date: today, value: 51 }] });
-    expect(await listWorkingOn(owner)).toEqual([{ kind: "workingOn", factor: "restingHeartRate", title: "Resting heart rate",
-      icon: "heart", text: "51", change: "0" }]);
   });
 
-  it("round-trips every available factor in order for the owner, a friend, This week and export", async () => {
+  it("round-trips every available factor in order for the owner, a friend and export", async () => {
     const auth = await member(), peer = await member(), owner = auth.member.id;
     await seedHealthPayoff({ winnerId: owner, debtorId: peer.member.id });
     const today = new Date().toISOString().slice(0, 10);
@@ -208,9 +206,6 @@ describe.skipIf(!enabled)("Health profile publication", () => {
         latestText: "Today · " + value, changeUnit: "minutes a day", series: [{ date: today, value }],
       });
     }
-    const week = await listWorkingOn(owner);
-    expect(week.map(row => row.factor)).toEqual(selected);
-    expect(week.find(row => row.factor === "strength")).toMatchObject({ icon: "strength", text: "41" });
     replica.mockClear();
     const shared = (await readExtendedProfile(peer, owner, signal)).extras.workingOn;
     expect(shared.map(row => row.factor)).toEqual(selected);

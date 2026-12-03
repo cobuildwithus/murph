@@ -1,6 +1,5 @@
-import { distance, type MemberEvidence } from "./engine/model";
+import type { MemberEvidence } from "./engine/model";
 
-export type InputState = "counted" | "absent" | "stale" | "unavailable";
 export interface LabBounds {
   low?: number;
   high?: number;
@@ -40,7 +39,6 @@ export interface YouInputs {
   timeZone: string;
   sourceRevision: string;
   evidence: MemberEvidence;
-  availability: Record<string, InputState>;
   markers: MarkerInput[];
   /** First date for which this projection can supply any dated evidence. */
   historyFrom: string;
@@ -58,12 +56,7 @@ export interface YouInputs {
   needsWhoopAnswer?: boolean;
   lifts?: string[];
   activeMinutes?: { date: string; value: number }[];
-  bedtime?: { date: string; inTarget: boolean }[];
-}
-export function inputState(dates: string[], asOf: string, maxAge: number): InputState {
-  const latest = dates
-    .filter((d) => d <= asOf)
-    .sort()
-    .at(-1);
-  return !latest ? "absent" : distance(asOf, latest) > maxAge ? "stale" : "counted";
+  /** Local bedtime minute of the day, per night. */
+  bedtimes?: { date: string; minute: number }[];
+  workouts?: { runs: string[]; lifts: string[]; zone2: { date: string; minutes: number }[]; recent: boolean };
 }

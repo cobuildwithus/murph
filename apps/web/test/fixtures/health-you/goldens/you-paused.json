@@ -9,18 +9,8 @@
   "paused": {
     "text": "Murph works out ages 20 to 80"
   },
-  "thisWeek": [
-    {
-      "kind": "target",
-      "factor": "lifts",
-      "title": "Strength sessions",
-      "icon": "lifts",
-      "value": 0,
-      "goal": 2,
-      "text": "0 of 2",
-      "progress": 0
-    }
-  ],
+  "thisWeek": [],
+  "ideas": [],
   "factors": [],
   "notCounted": [
     {

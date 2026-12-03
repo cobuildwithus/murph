@@ -25,7 +25,7 @@ function assessment(answer: Answer, daysAgo = 0, hour = 12, at = asOf): BrowserV
 function input(age: number, sex: string, records: BrowserVaultEntity[] = [], at = asOf): YouInputs {
   const { choices, checkins } = assessmentInputs(records, at, at, "UTC");
   return {
-    asOf: at, historyFrom: at, sourceRevision: "example", timeZone: "UTC", availability: {}, markers: [],
+    asOf: at, historyFrom: at, sourceRevision: "example", timeZone: "UTC", markers: [],
     hasRecentLabReport: true, hasWearableData: false, hasAnswerProjection: true, hasHabitQuestions: true,
     evidence: adapt({
       profile: { age, sex }, checkins,

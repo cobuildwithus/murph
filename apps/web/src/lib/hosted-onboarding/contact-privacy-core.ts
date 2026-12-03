@@ -27,6 +27,7 @@ export type HostedBlindIndexKind =
   | "external-thread"
   | "external-thread-identity"
   | "group-disclosure-permission"
+  | "health-idea"
   | "profile-factor"
   | "game-audience"
   | "linq-chat"
@@ -92,6 +93,12 @@ export function createHostedPhoneLookupKey(value: string | null | undefined): st
 export function profileFactorLookupKeys(memberId: string, factor: string) {
   const value = JSON.stringify([memberId, factor]);
   return { current: createHostedLookupKey("profile-factor", value)!, candidates: createHostedLookupKeyReadCandidates("profile-factor", value) };
+}
+
+/** One member's Health page idea, so stored commitments and snoozes don't name it. */
+export function healthIdeaLookupKeys(memberId: string, idea: string) {
+  const value = JSON.stringify([memberId, idea]);
+  return { current: createHostedLookupKey("health-idea", value)!, candidates: createHostedLookupKeyReadCandidates("health-idea", value) };
 }
 
 /** Exact normalized handle set, serialized by the game audience owner. */

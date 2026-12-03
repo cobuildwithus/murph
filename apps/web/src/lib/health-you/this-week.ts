@@ -17,24 +17,30 @@ import { readNamesForViewer } from "../game/viewer-names";
 import { weekdayOf } from "../game/time";
 import { getPrisma } from "../prisma";
 import type { YouReadTiming } from "./read-timing";
-import type { ThisWeekRow, WorkingOnSnapshot } from "./contract";
+import type { ThisWeekRow } from "./contract";
 import { distance, offset } from "./engine/model";
+import type { Facts } from "./commitments/catalog";
+import { commitmentIdeas, commitmentRows } from "./commitments/page";
+import { readCommitments } from "./commitments/store";
 
-import { listWorkingOn } from "../health-profile/working-on";
-
+/** Friend games first, then the member's own commitments; and what Murph suggests next. */
 export async function readThisWeek(
   memberId: string,
   today: string,
   clock: Date,
   signal: AbortSignal,
-  cached: WorkingOnSnapshot | undefined,
+  facts: Facts | null,
   timing: YouReadTiming,
-): Promise<ThisWeekRow[]> {
-  const [challenges, working] = await settleHealthReads([
+) {
+  const [challenges, mine] = await settleHealthReads([
     timing.measure("challenges", () => readChallenges(memberId, today, clock, signal)),
-    timing.measure("workingOn", () => listWorkingOn(memberId, cached)),
+    timing.measure("commitments", () => readCommitments(memberId, today, signal)),
   ]);
-  return [...challenges, ...working];
+  return {
+    rows: [...challenges, ...commitmentRows(mine.items, facts, today)],
+    ideas: commitmentIdeas(facts, mine.items, mine.later),
+    reminders: mine.reminders,
+  };
 }
 
 async function readChallenges(memberId: string, today: string, clock: Date, signal: AbortSignal) {

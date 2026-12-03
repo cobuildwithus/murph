@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-03",
+  "order": 500,
+  "item": {
+    "id": "health-weekly-goals",
+    "kind": "feature",
+    "priority": 5,
+    "title": "Weekly goals on Health",
+    "summary": "Health's This week now suggests goals one step up from your own last week, like more zone 2 minutes, one more run or an earlier bedtime, and keeps the ones you start next to your games.",
+    "details": "Your watch counts runs, steps, zone 2 and bedtime, and you tap Done for habits it can't see. Murph texts you on Mondays, and on Thursdays only when you're behind, once you say yes in the app. Any goal can be made easier, paused for a week or stopped.",
+    "relevanceTags": ["health", "games", "reminders"],
+    "sourcePullRequests": [5592]
+  }
+}

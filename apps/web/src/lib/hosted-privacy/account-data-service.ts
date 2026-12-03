@@ -183,6 +183,22 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "A hide cascades when either member leaves.",
   },
   {
+    slug: "prisma.health_commitment", label: "Health weekly goals", deletion: "live-delete",
+    note: "Settings exports each goal, its start and end dates and the days marked done. Deleting the member cascades them.",
+  },
+  {
+    slug: "prisma.health_commitment_day", label: "Health weekly goal days", deletion: "live-delete",
+    note: "Exported with its goal. Deleting the goal or the member cascades the dates.",
+  },
+  {
+    slug: "prisma.health_idea_snooze", label: "Health ideas put off", deletion: "live-delete",
+    note: "Settings exports which ideas are hidden and until when. Deleting the member cascades them.",
+  },
+  {
+    slug: "prisma.health_commitment_reminder", label: "Weekly goal texts", deletion: "live-delete",
+    note: "Settings exports whether texts are on. Deleting the member cascades the schedule.",
+  },
+  {
     slug: "prisma.health_age_notice", label: "Age readiness text", deletion: "live-delete",
     note: "Deleting the member cascades the one-time notification schedule. It contains no estimate.",
   },

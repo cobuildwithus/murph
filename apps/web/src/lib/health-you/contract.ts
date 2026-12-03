@@ -1,5 +1,6 @@
 import { healthYouQuestionSchema as question } from "@murphai/contracts";
 import * as z from "@murphai/contracts/zod-runtime";
+import { ideaKeys, type IdeaKey } from "./commitments/catalog";
 
 const date = z.iso.date(),
   n = z.number(),
@@ -68,9 +69,22 @@ const lifestylePart = z.object({
     expired: z.boolean(),
   })),
 });
-const workingOnRow = z.object({ kind: z.literal("workingOn"), factor: s, title: s, icon: s, text: s, change: maybe(s) });
-export const workingOnSnapshotSchema = z.object({ selection: s, rows: z.array(workingOnRow).max(7) });
-export type WorkingOnSnapshot = z.infer<typeof workingOnSnapshotSchema>;
+const commitmentRow = z.object({
+  kind: z.literal("commitment"),
+  id: s,
+  idea: s,
+  /** "2 runs", "45 min of zone 2" */
+  title: s,
+  icon: s,
+  count: n,
+  goal: n,
+  /** "1 of 2" */
+  text: s,
+  progress: n.min(0).max(1),
+  paused: z.boolean(),
+  /** Shown only once the watched number has moved the right way: "Resting heart rate 59", "down from 61 on Nov 10". */
+  watch: maybe(z.object({ text: s, words: s })),
+});
 const weekRow = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("challenge"),
@@ -80,19 +94,76 @@ const weekRow = z.discriminatedUnion("kind", [
     streak: maybe(n),
     days: z.array(mark).length(7),
   }),
-  z.object({
-    kind: z.literal("target"),
-    factor: s,
-    title: s,
-    icon: z.enum(["lifts", "active", "bedtime", "steps", "sleep", "heart", "other"]),
-    value: n,
-    goal: n,
-    text: s,
-    progress: n.min(0).max(1),
-    days: maybe(z.array(mark).length(7)),
-  }),
-  workingOnRow,
+  commitmentRow,
 ]);
+/** Something Murph suggests taking on this week. Never the word experiment. */
+const idea = z.object({
+  key: s,
+  title: s,
+  icon: s,
+  hint: s,
+  /** Weeks younger if the member keeps it; null when the age can't price it. */
+  weeks: n.int().positive().nullable(),
+  /** What it's for, when unpriced: "For sleep". */
+  good: s,
+  /** The plan page: last week beside this week's step, or just this week's goal. */
+  plan: z.object({ last: n.nullable(), goal: n, lastText: s.nullable(), goalText: s }),
+  /** "Your watch counts it", "Tap Done each night". */
+  counts: s,
+  /** "Murph watches your sleep: 7h 12m now" */
+  watches: maybe(s),
+  /** Murph's Monday and Thursday texts for this goal, as the reminders ask shows them. */
+  texts: z.object({ monday: s, thursday: s }),
+});
+const reminders = z.enum(["on", "off", "unasked"]);
+const dayMark = z.enum(["done", "today", "rest"]);
+export const commitmentDetailSchema = z.object({
+  id: s,
+  idea: s,
+  title: s,
+  icon: s,
+  hint: s,
+  /** "1 of 2" over "this week", or "20 min" over "of 45 this week". */
+  figure: z.object({ big: s, small: s }),
+  days: z.array(dayMark).length(7).nullable(),
+  /** Steps: each day against its mark. */
+  bars: z.object({ values: z.array(n.nullable()).length(7), line: n, lineText: s, today: n.int().min(0).max(6) }).nullable(),
+  /** Oldest first, this week last. */
+  weeks: z.array(z.object({ label: s, count: n })),
+  goal: n,
+  watch: z.object({
+    metric: z.enum(["restingHeartRate", "steps", "sleep", "hrv"]),
+    name: s,
+    value: s,
+    words: s,
+    better: z.boolean().nullable(),
+  }).nullable(),
+  gain: n.int().positive().nullable(),
+  /** Counted by tapping Done. */
+  tap: z.boolean(),
+  doneToday: z.boolean(),
+  paused: maybe(s),
+  /** The next step down, for Make it easier: "1 run a week". */
+  easier: maybe(s),
+  reminders,
+  share: maybe(s),
+});
+export type CommitmentDetail = z.infer<typeof commitmentDetailSchema>;
+const series = z.array(n.nullable()).max(182);
+export const commitmentFactsSchema = z.object({
+  asOf: date,
+  from: date,
+  steps: series,
+  rhr: series,
+  sleep: series,
+  hrv: series,
+  zone2: series,
+  bedtime: series,
+  runs: z.array(date).max(2000),
+  lifts: z.array(date).max(400),
+  workouts: z.boolean(),
+  offers: z.array(z.object({ idea: z.enum(ideaKeys as [IdeaKey, ...IdeaKey[]]), goal: n, threshold: n.nullable(), weeks: n.nullable(), last: n.nullable() })).max(20),
+});
 const age = z.object({ value: n, real: n, gap: n, low: n, high: n });
 const stale = z.object({ since: s, text: s });
 export const youViewSchema = z.object({
@@ -107,7 +178,10 @@ export const youViewSchema = z.object({
   week: maybe(
     z.object({ daysAged: n, saved: n, partial: z.boolean(), basis: maybe(z.enum(["observed", "referenceOnly"])) }),
   ),
-  thisWeek: z.array(weekRow),
+  // Live rows only: a view saved before commitments may hold rows no reader shows any more.
+  thisWeek: z.array(weekRow).catch([]),
+  ideas: z.array(idea).default([]),
+  reminders: reminders.optional(),
   factors: z.array(factor),
   notCounted: z.array(notCounted),
   questions: z.array(question),
@@ -186,9 +260,12 @@ export const bundleSchema = z.object({
   fitness: section,
   blood,
   markers: z.record(s, marker),
+  commitments: commitmentFactsSchema.nullable().default(null),
 });
 export type Bundle = z.infer<typeof bundleSchema>;
 export type YouView = z.infer<typeof youViewSchema>;
 export type Factor = z.infer<typeof factor>;
 export type ThisWeekRow = z.infer<typeof weekRow>;
+export type Idea = z.infer<typeof idea>;
+export type Reminders = z.infer<typeof reminders>;
 export type Person = z.infer<typeof person>;

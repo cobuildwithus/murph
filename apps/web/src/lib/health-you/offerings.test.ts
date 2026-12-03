@@ -6,8 +6,7 @@ import { buildViews } from "./views";
 
 const asOf = "2033-06-16";
 const input: YouInputs = {
-  asOf, historyFrom: asOf, timeZone: "UTC", sourceRevision: "fixture", markers: [], availability: {},
-  hasRecentLabReport: false, hasWearableData: false, evidence: { profile: { sex: "female" } },
+  asOf, historyFrom: asOf, timeZone: "UTC", sourceRevision: "fixture", markers: [],  hasRecentLabReport: false, hasWearableData: false, evidence: { profile: { sex: "female" } },
 };
 
 it.each([18, 30, 51, 75, 86])("places the Combine first at age %i, including when the estimate is paused for age", age => {

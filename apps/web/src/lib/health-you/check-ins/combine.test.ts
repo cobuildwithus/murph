@@ -70,7 +70,7 @@ describe("Combine published reference anchors", () => {
     const demographics = { birthYear: 2004, biologicalSex: "female", status: "resolved",
       birthYearPrecision: "approximate", revision: "fixture" } as const;
     const input: YouInputs = { asOf: date, timeZone: "UTC", historyFrom: date, sourceRevision: "fixture",
-      availability: {}, markers: [], hasRecentLabReport: true, hasWearableData: false,
+      markers: [], hasRecentLabReport: true, hasWearableData: false,
       evidence: { profile: { age: 30, sex: "female" }, labs: [
         { date, marker: "albumin", unit: "g/dL", value: 4.3 }, { date, marker: "rdw", unit: "%", value: 13.2 },
       ] } };

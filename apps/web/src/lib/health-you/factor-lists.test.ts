@@ -13,7 +13,7 @@ const date = "2032-04-12";
 const profile = { age: 54, sex: "female" };
 function input(evidence: MemberEvidence, asOf = date) {
   return { evidence, asOf, historyFrom: evidence.joined ?? asOf, timeZone: "UTC", markers: [],
-    availability: {}, sourceRevision: "synthetic", hasWearableData: false, hasRecentLabReport: false };
+    sourceRevision: "synthetic", hasWearableData: false, hasRecentLabReport: false };
 }
 
 function labPanel(apob: number, sodium = 140) {

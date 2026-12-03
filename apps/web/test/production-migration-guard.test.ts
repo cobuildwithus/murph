@@ -2808,6 +2808,7 @@ esac
     assert.deepEqual(cronPaths, [
       "/api/internal/device-sync/apple-health-reopen-push/cron",
       "/api/internal/health/age-texts/cron",
+      "/api/internal/health/commitment-texts/cron",
       "/api/internal/health/win-texts/cron",
       "/api/internal/hosted-execution/product-feedback/digest/cron",
       "/api/internal/hosted-execution/retention/control-plane/cron",
