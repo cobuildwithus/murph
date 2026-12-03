@@ -375,7 +375,13 @@ the author's current access and consent, their route recording, and that the
 post still carries the route card. A member's first five recorded posts of a UTC
 day (deleted ones included) are painted. Each post gets two image attempts at
 most, each from the allowance of 150 image attempts per UTC day that game art
-shares. A refusal or the deadline ends it, and nothing is retried later.
+shares. A refusal or the deadline ends it, and nothing is retried later on its
+own. An operator can start the same job for a member's run posts that have no
+painting (posted before paintings were per post, or whose painting failed) with
+the Ops-authenticated, same-origin `POST /api/ops/run-paintings {memberId}`. It
+takes the member's five newest live recorded posts without a painting, starts
+one job for each that still carries its map, with the same checks, daily limit
+and allowance, and answers `{posts}`, how many it started.
 
 The painting is the post's `painting_encrypted`, a JPEG of 1200 by 800 sealed
 under the author's key and bound to the post. Removing the route card or
