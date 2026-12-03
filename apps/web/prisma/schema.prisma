@@ -3691,6 +3691,8 @@ model GamePlaceArt {
   kind        String
   status      String
   bytes       Bytes?
+  imageKey    String?   @unique @map("image_key")
+  storyJson   String?   @map("story_json")
   attempts    Int       @default(1)
   startedAt   DateTime  @default(now()) @map("started_at")
   readyAt     DateTime? @map("ready_at")

@@ -405,6 +405,22 @@ const medalPrivateImageExpansion = new Set([
   'CREATE UNIQUE INDEX "game_progress_share_image_key_key" ON "game_progress_share" ("image_key")',
 ]);
 
+// Old ready rows and writers keep bytes. New writes carry exactly one kind-specific payload.
+const placeArtPrivateImageExpansion = new Set([
+  [
+    'ALTER TABLE "game_place_art"',
+    'ADD COLUMN "image_key" TEXT,',
+    'ADD COLUMN "story_json" TEXT,',
+    'DROP CONSTRAINT "game_place_art_ready_bytes_check",',
+    'ADD CONSTRAINT "game_place_art_payload_check" CHECK (',
+    "num_nonnulls(bytes, image_key, story_json) = CASE WHEN status = 'ready' THEN 1 ELSE 0 END",
+    "AND (image_key IS NULL OR kind IN ('poster', 'map'))",
+    "AND (story_json IS NULL OR kind = 'story')",
+    ") NOT VALID",
+  ].join(" "),
+  'CREATE UNIQUE INDEX "game_place_art_image_key_key" ON "game_place_art" ("image_key")',
+]);
+
 // Every legacy position satisfies this widening. Keep the nonnegative check on writes.
 const workingOnPositionExpansion = [
   "ALTER TABLE health_working_on DROP CONSTRAINT health_working_on_position_check,",
@@ -617,6 +633,8 @@ export async function findHostedWebPrismaPredeployDestructiveMigrations(
     if (entry.name === "20261102230000_game_seat_storage"
       && createHash("sha256").update(sql).digest("hex") === "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff") continue;
     const sqlStatements = splitSqlStatements(sql)
+      .filter(statement => entry.name !== "20261205120000_place_art_private_images"
+        || !placeArtPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
       .filter(statement => entry.name !== "20261204120000_medal_private_images"
         || !medalPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))
       .filter(statement => entry.name !== "20261203140000_health_private_images"
@@ -661,6 +679,7 @@ async function main(): Promise<void> {
 }
 
 function loadHostedWebEnvFiles(): void {
+  if (process.env.MURPH_PRISMA_SKIP_ENV_FILES === "1") return;
   for (const envPath of [".env.local", ".env"]) {
     const absoluteEnvPath = path.join(CONFIG_DIR, envPath);
 

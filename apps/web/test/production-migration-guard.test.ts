@@ -743,6 +743,7 @@ describe("hosted web production migration guard", () => {
     "20261119213000_game_place_art_story",
     "20261126060000_game_area_art_claims",
     "20261129230000_health_activity_kind_ride_hike",
+    "20261205120000_place_art_private_images",
   ])("accepts the widened check in %s and rejects an unrelated column drop", async migrationId => {
     const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-web-prisma-migrations-"));
     try {

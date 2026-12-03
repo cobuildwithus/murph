@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('server-only', () => ({}));
 const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), series: vi.fn(), resolve: vi.fn(), render: vi.fn(),
-  raw: vi.fn(), health: vi.fn(), profile: vi.fn(), state: vi.fn(), open: vi.fn(), awards: vi.fn(), art: vi.fn() }));
+  raw: vi.fn(), health: vi.fn(), profile: vi.fn(), state: vi.fn(), open: vi.fn(), awards: vi.fn(), art: vi.fn(), sign: vi.fn() }));
 vi.mock('@/src/lib/game/http/auth', () => ({ requireGameMemberAuth: mocks.auth, assertGameMemberAuthCurrentTx: mocks.current }));
 vi.mock('@/src/lib/game/progress/vault-runs', async original => ({ ...await original<typeof import('../src/lib/game/progress/vault-runs')>(), readOwnSeries: mocks.series }));
 vi.mock('@/src/lib/game/progress/mapbox', () => ({ resolveRouteGeometry: mocks.resolve, renderRouteMap: mocks.render }));
@@ -10,6 +10,7 @@ vi.mock('@/src/lib/browser-vault/authority', () => ({ assertBrowserVaultMemberAu
 vi.mock('@/src/lib/game/progress/crypto', () => ({ openProgress: mocks.open,
   progressLookup: (_member: string, _purpose: string, parts: string[]) => parts.join(':') }));
 vi.mock('@/src/lib/game/progress/awards', () => ({ readAwards: mocks.awards }));
+vi.mock('@/src/lib/hosted-execution/control', () => ({ readHostedExecutionControlClientIfConfigured: () => ({ privateImageDelivery: mocks.sign }) }));
 vi.mock('@/src/lib/prisma', () => ({ getPrisma: () => ({
   gameProfile: { findUnique: mocks.profile }, gameProgressMeasure: { findUnique: mocks.state }, gamePlaceArt: { findFirst: mocks.art },
   $transaction: (run: (tx: object) => Promise<void>) => run({ synthetic: true }),
@@ -36,8 +37,13 @@ beforeEach(() => {
 describe('Progress map HTTP contract', () => {
   it('serves the painted map with today\'s line when one is ready, else the plain map', async () => {
     const sharp = (await import('sharp')).default;
-    mocks.art.mockResolvedValue({ bytes: await sharp({ create: { width: 708, height: 405, channels: 3, background: '#8aa060' } }).jpeg().toBuffer() });
+    const bytes = await sharp({ create: { width: 708, height: 405, channels: 3, background: '#8aa060' } }).jpeg().toBuffer();
+    const imageKey = 'x/dc6dcdbe-e01b-4fb9-a801-81e8d694dd3f';
+    mocks.art.mockResolvedValue({ bytes: null, imageKey });
+    mocks.sign.mockResolvedValue({ url: 'https://imagedelivery.net/test/photo?sig=test&exp=1', expiresAt: '2031-05-07T12:05:00Z' });
+    vi.stubGlobal('fetch', async () => new Response(new Uint8Array(bytes), { headers: { 'Content-Type': 'image/jpeg' } }));
     const painted = await GET(request('measure=walk.meters&size=card'));
+    expect(mocks.sign).toHaveBeenCalledExactlyOnceWith({ userId: 'shared:place-art', mediaId: imageKey, variant: 'photo' });
     expect(painted.status).toBe(200);
     expect(painted.headers.get('content-type')).toBe('image/jpeg');
     expect(painted.headers.get('cache-control')).toBe('private, no-store');
