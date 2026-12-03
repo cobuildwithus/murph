@@ -191,6 +191,24 @@ describe("resolveHostedLocalStripeEnvFilePath", () => {
 });
 
 describe("mergeCloudflareLocalEnv", () => {
+  it("generates ML-DSA-65 authority keys and reloads persisted ML-DSA-65 and P-256 PEMs", () => {
+    const args = { config: localConfig, oidcIdentity };
+    const fresh = mergeCloudflareLocalEnv({ ...args, existing: {} });
+    expect(createPrivateKey(fresh.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).asymmetricKeyType).toBe("ml-dsa-65");
+    expect(createPublicKey(fresh.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM).asymmetricKeyType).toBe("ml-dsa-65");
+    const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const publicKeyPem = legacy.publicKey.export({ type: "spki", format: "pem" }).toString();
+    for (const existing of [fresh, {
+      ...fresh,
+      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: legacy.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: publicKeyPem,
+    }]) {
+      const reloaded = mergeCloudflareLocalEnv({ ...args, existing });
+      expect(reloaded.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM.trim()).toBe(existing.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM.trim());
+      expect(reloaded.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.trim()).toBe(existing.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM.trim());
+    }
+  });
+
   it("fills the local worker env contract from existing values and generated defaults", () => {
     const merged = mergeCloudflareLocalEnv({
       config: localConfig,

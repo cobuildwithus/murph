@@ -1,3 +1,4 @@
+import { HOSTED_LOCAL_REQUIRED_STATE_ENV_NAMES } from "./persisted-state.ts";
 import { spawnSync } from "node:child_process";
 import { createHash, createPrivateKey } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -14,7 +15,6 @@ import {
   DEFAULT_DATABASE_URL,
   HOSTED_LOCAL_CLOUDFLARE_ACCOUNT_ID,
   HOSTED_LOCAL_HTTPS_ORIGIN,
-  HOSTED_LOCAL_PERSISTED_STATE_ENV_NAMES,
   HOSTED_LOCAL_PUBLIC_WEB_BASE_URL_ENV,
   HOSTED_LOCAL_WORKTREE_ROOT,
   HOSTED_LOCAL_WORKTREE_SCOPE_ENV,
@@ -592,7 +592,7 @@ async function isHostedLocalWorktreeCryptoStateMissing(
 
 function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
   const parsed = parseEnvText(contents);
-  const missing = HOSTED_LOCAL_PERSISTED_STATE_ENV_NAMES.filter(
+  const missing = HOSTED_LOCAL_REQUIRED_STATE_ENV_NAMES.filter(
     (name) => !parsed[name]?.trim(),
   );
   if (missing.length > 0) {
@@ -605,7 +605,6 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
 
   for (const name of [
     "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-    "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
     "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
   ] as const) {
     try {
@@ -633,6 +632,8 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
     throw new Error(`has invalid ${keyringName}`);
   }
 
+  assertLocalAuthorityPrivateKey(parsed);
+
   const authorityPublicKey = parsed.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM;
   if (
     !authorityPublicKey.includes("-----BEGIN PUBLIC KEY-----")
@@ -640,6 +641,27 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
   ) {
     throw new Error("has invalid HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM");
   }
+}
+
+function assertLocalAuthorityPrivateKey(parsed: Record<string, string>): void {
+  const overflow = parsed.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2;
+  if (overflow) {
+    assertJsonRecordEnv(overflow, "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2");
+  }
+  const pem = parsed.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM;
+  const jwk = parsed.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK;
+  if (Boolean(pem) === Boolean(jwk)) {
+    throw new Error("requires exactly one local authority private key");
+  }
+  if (pem) {
+    try {
+      createPrivateKey(pem.replaceAll("\\n", "\n"));
+    } catch {
+      throw new Error("has invalid HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM");
+    }
+    return;
+  }
+  parsePrivateEcP256Jwk(jwk!, "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK");
 }
 
 function assertJsonRecordEnv(value: string, name: string): void {

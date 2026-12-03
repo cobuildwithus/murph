@@ -94,6 +94,7 @@ async function createSignedTestWorkerEnvelope(input: {
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

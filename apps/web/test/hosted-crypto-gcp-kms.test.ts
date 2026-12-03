@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import { getVercelOidcToken } from "@vercel/oidc";
@@ -354,6 +355,7 @@ describe("hosted crypto Google KMS integrity transport", () => {
     let digestBeforeClear = new Uint8Array();
     const client = createClientHarness(STATIC_ENV, createTransport({
       asymmetricSign: async (request) => {
+        if (!("digest" in request)) throw new Error("Expected digest signing");
         captured.request = request;
         digestBeforeClear = new Uint8Array(request.digest);
         return {
@@ -374,6 +376,7 @@ describe("hosted crypto Google KMS integrity transport", () => {
     });
 
     const request = requireValue(captured.request, "Sign request");
+    if (!("digest" in request)) throw new Error("Expected digest signing");
     expect(digestBeforeClear).toEqual(expectedDigest);
     expect(request.digestCrc32c).toBe(crc32c(expectedDigest));
     expect(message).toEqual(new TextEncoder().encode("sign this envelope"));
@@ -879,6 +882,25 @@ describe("hosted crypto Google KMS aborts and redacted errors", () => {
 });
 
 describe("hosted crypto local KMS", () => {
+  it("signs raw ML-DSA-65 data and rejects mismatched signing modes", async () => {
+    const pair = generateKeyPairSync("ml-dsa-65");
+    const source = localEnv("", 5);
+    source.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION = SIGN_KEY_VERSION_NAME;
+    source.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const client = createHostedGcpKmsClientFromEnv(source);
+    const input = { keyVersionName: SIGN_KEY_VERSION_NAME, message: Uint8Array.of(4, 9) };
+    await expect(client.asymmetricSign({ ...input, keyVersionName: MAC_KEY_VERSION_NAME, mode: "raw-data" }))
+      .rejects.toThrow(/key version does not match/);
+    const signed = await client.asymmetricSign({ ...input, mode: "raw-data" });
+    const publicKey = await crypto.subtle.importKey("spki", pair.publicKey.export({ type: "spki", format: "der" }), "ML-DSA-65", false, ["verify"]);
+    const signature = Buffer.from(signed.signature, "base64");
+    expect(signature.length).toBe(3309);
+    await expect(crypto.subtle.verify("ML-DSA-65", publicKey, signature, input.message)).resolves.toBe(true);
+    await expect(client.asymmetricSign(input)).rejects.toThrow(/mode/);
+    const legacy = createLocalClient((await createLocalSigningKey()).privateJwkJson, 5);
+    await expect(legacy.asymmetricSign({ ...input, mode: "raw-data" })).rejects.toThrow(/mode/);
+  });
+
   it("encrypts, decrypts, signs, and MACs without Google credentials", async () => {
     const signingKey = await createLocalSigningKey();
     const client = createLocalClient(signingKey.privateJwkJson, 7);

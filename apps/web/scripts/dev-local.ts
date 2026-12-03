@@ -126,6 +126,13 @@ export function loadHostedWebDevCryptoState(
   }
 
   const state = parseHostedWebDevCryptoState(readFileSync(statePath, "utf8"));
+  // Next reloads local env files at startup. An empty binding keeps an old encoding from returning.
+  if (state.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM) {
+    environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK = "";
+  }
+  if (state.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK) {
+    environment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM = "";
+  }
   for (const name of HOSTED_LOCAL_PERSISTED_STATE_ENV_NAMES) {
     const value = state[name];
     if (value !== undefined) {

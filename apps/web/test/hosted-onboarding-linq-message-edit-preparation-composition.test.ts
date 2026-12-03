@@ -991,6 +991,7 @@ async function createSignedIngressRoot(input: {
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

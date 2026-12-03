@@ -152,6 +152,7 @@ describe("hosted deploy automation helpers", () => {
       HOSTED_WEB_BASE_URL: "https://web.example.test",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "cloudflare-automation:v2",
       HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: authorityVerifyKeyringJson,
+      HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2: "{}",
       HOSTED_EXECUTION_RUNNER_IDLE_TTL_MS: "180000",
       HOSTED_EXECUTION_RUNNER_LIFECYCLE_REEVALUATION_MS: "60000",
       HOSTED_PHYSICAL_NOTES_ENABLED: "true",
@@ -444,6 +445,7 @@ describe("hosted deploy automation helpers", () => {
     expect(config.vars.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON).toBe(
       authorityVerifyKeyringJson,
     );
+    expect(config.vars.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2).toBe("{}");
     expect(config.vars.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID).toBe("cloudflare-automation:v2");
     expect(config.vars.HOSTED_CRYPTO_ENV).toBe("production");
     expect(config.vars.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID).toBe("callback:v2");

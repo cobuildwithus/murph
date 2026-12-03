@@ -735,6 +735,19 @@ describe("hosted-local worktree config", () => {
     expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
   });
 
+  it("admits persisted ML-DSA-65 authority state for an existing worktree database", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "pqc-state" });
+    const pair = generateKeyPairSync("ml-dsa-65");
+    const pem = pair.publicKey.export({ format: "pem", type: "spki" }).toString();
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+      HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: pem,
+      HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: pem,
+      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: "",
+      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+    }));
+    await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({ created: false });
+  });
+
   it("refuses the database create skip flag when paired crypto state is missing", async () => {
     const config = buildHostedLocalWorktreeConfig({
       env: {

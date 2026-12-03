@@ -130,7 +130,7 @@ test.each(["ingress", "runtime"] as const)("rendered production standby keyrings
     CF_WORKER_NAME: "hosted-worker",
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: activeAuthorityKeyVersion,
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: activeSigner.publicKeyPem,
-    HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
+    HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2: JSON.stringify({
       [standbyAuthorityKeyVersion]: {
         publicKeyPem: standbySigner.publicKeyPem,
         status: "verify_only",
@@ -1229,6 +1229,7 @@ async function createSignedWorkerEnvelope(input: {
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: input.keyVersionName,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

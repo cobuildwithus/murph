@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 
@@ -265,6 +266,7 @@ test("hosted crypto standby acceptance matches complete Cloudflare keypairs", as
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   const envelope = attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: STANDBY_AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -667,4 +669,40 @@ test.each([
 
   expect(message).toBe(expectedError);
   expect(message).not.toContain("standby-secret-canary");
+});
+
+test("split authority standby rings merge unique versions and reject collisions", () => {
+  const pem = () => generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "pem", type: "spki" }).toString();
+  const first = { status: "verify_only", publicKeyPem: pem() };
+  const second = { status: "verify_only", publicKeyPem: pem() };
+  const keyringJson = JSON.stringify({ first });
+  const keyringJson2 = JSON.stringify({ second });
+  expect(Buffer.byteLength(keyringJson)).toBeLessThan(5120);
+  expect(Buffer.byteLength(keyringJson2)).toBeLessThan(5120);
+  expect(Buffer.byteLength(JSON.stringify({ first, second }))).toBeGreaterThan(5120);
+  const config = { activeKeyVersionName: "current", activePublicKeyPem: pem(), keyringJson };
+  const keys = createHostedAuthorityVerifyKeyring({ ...config, keyringJson2 });
+  expect(keys.first?.publicKeyPem).toBe(first.publicKeyPem.trim());
+  expect(keys.second?.publicKeyPem).toBe(second.publicKeyPem.trim());
+  expect(() => createHostedAuthorityVerifyKeyring({
+    ...config, keyringJson2: JSON.stringify({ " first ": second }),
+  })).toThrow(/duplicate/i);
+  expect(() => createHostedAuthorityVerifyKeyring({
+    ...config, keyringJson2: JSON.stringify({ second: { ...second, status: "active" } }),
+  })).toThrow(/standby/i);
+});
+
+test("authority keyrings accept an identical active entry and reject conflicting material or extra fields", () => {
+  const active = { keyVersionName: "current", publicKeyPem: "active-public-key", status: "active" };
+  const ring = (entry: object) => createHostedAuthorityVerifyKeyring({
+    activeKeyVersionName: active.keyVersionName,
+    activePublicKeyPem: active.publicKeyPem,
+    keyringJson: JSON.stringify({ current: entry }),
+  });
+  expect(ring(active).current).toEqual(active);
+  expect(ring({ ...active, publicKeyPem: active.publicKeyPem + "\\n" }).current).toEqual(active);
+  expect(() => ring({ ...active, keyVersionName: "other" })).toThrow(/does not match/);
+  expect(() => ring({ ...active, status: "verify_only" })).toThrow(/conflicts/);
+  expect(() => ring({ ...active, publicKeyPem: "other-public-key" })).toThrow(/conflicts/);
+  expect(() => ring({ ...active, privateKeyPem: "extra-material" })).toThrow(/unexpected field/);
 });

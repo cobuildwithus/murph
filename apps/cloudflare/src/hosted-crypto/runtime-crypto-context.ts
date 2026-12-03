@@ -26,6 +26,7 @@ export interface HostedWorkerCryptoEnv {
   HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION?: string;
   HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: string;
   HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON?: string;
+  HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2?: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: string;
   HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON?: string;
@@ -150,6 +151,7 @@ async function unwrapWorkerDomainRoot(input: {
       ?? input.envelope.authoritySignature.keyVersionName,
     activePublicKeyPem: input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.replace(/\\n/g, "\n"),
     keyringJson: input.env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+    keyringJson2: input.env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
   });
   const authorityPublicKeyPem = selectHostedAuthorityVerifyPublicKeyPem({
     keyring: authorityVerifyKeyring,

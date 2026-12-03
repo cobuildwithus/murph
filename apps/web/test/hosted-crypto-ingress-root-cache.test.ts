@@ -555,6 +555,7 @@ function createFixture() {
     resign(row: EnvelopeRow, keyVersionName = SIGN_KEY) {
       const body = getHostedDomainRootEnvelopeBody(row.signedEnvelopeJson);
       row.signedEnvelopeJson = attachHostedDomainRootEnvelopeSignature({
+        alg: "GCP-KMS-EC-P256-SHA256",
         body, keyVersionName, signature: signer.signature(buildHostedDomainRootEnvelopeSigningPayload(body)),
         signedAt: row.signedEnvelopeJson.authoritySignature.signedAt,
       });

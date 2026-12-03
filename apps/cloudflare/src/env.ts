@@ -41,6 +41,12 @@ export function readHostedExecutionEnvironment(
               workerEnvironment.hostedCryptoAuthorityVerifyKeyringJson,
           }
         : {}),
+      ...(workerEnvironment.hostedCryptoAuthorityVerifyKeyringJson2
+        ? {
+            HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2:
+              workerEnvironment.hostedCryptoAuthorityVerifyKeyringJson2,
+          }
+        : {}),
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:
         workerEnvironment.hostedCryptoCloudflareAutomationKeyId,
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK:

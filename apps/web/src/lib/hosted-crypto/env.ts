@@ -79,6 +79,10 @@ export function getHostedWebCryptoConfig(
         source,
         "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
       ),
+      keyringJson2: readOptionalEnv(
+        source,
+        "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",
+      ),
     }),
     cloudflareAutomationPublicKeyring,
     cloudflareAutomationPublicJwk: cloudflareAutomation.publicJwk,

@@ -1,5 +1,6 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
@@ -7,8 +8,10 @@ import {
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
   createHostedDomainRootKeyId,
+  detectHostedAuthorityVerifyPublicKeyAlgorithm,
   findHostedDomainRootWrap,
   generateHostedDomainRootKey,
+  getHostedDomainRootEnvelopeBody,
   parseHostedDomainRootKeyEnvelope,
   serializeAdditionalAuthenticatedData,
   selectHostedAuthorityVerifyPublicKeyPem,
@@ -17,6 +20,7 @@ import {
   type HostedCryptoDomain,
   type HostedCryptoKmsRecipientKind,
   type HostedCryptoRecipientKind,
+  type HostedDomainRootKeyAuthoritySignatureV1,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
   type HostedDomainRootKeyWrap,
@@ -25,6 +29,7 @@ import {
 } from "@murphai/runtime-state";
 
 import { getPrisma } from "../prisma";
+import { isRecord } from "../primitives";
 import {
   areHostedDomainRootProviderCallsDisabled,
   cacheHostedIngressRootKey,
@@ -43,6 +48,7 @@ type HostedCryptoClient = PrismaClient | Prisma.TransactionClient;
 type HostedCryptoTransactionRoot = {
   $transaction<T>(fn: (tx: HostedCryptoTx) => Promise<T>): Promise<T>;
 };
+type HostedCryptoBatchClient = Pick<PrismaClient, "$queryRaw"> & HostedCryptoTransactionRoot;
 
 const ALL_DOMAINS: readonly HostedCryptoDomain[] = ["control", "device", "ingress", "runtime"];
 const WEB_UNWRAP_DOMAINS = new Set<HostedCryptoDomain>(["control", "device", "ingress"]);
@@ -1187,25 +1193,108 @@ async function createSignedHostedDomainRootEnvelope(input: {
       userId: input.userId,
       wraps,
     };
-    const signingPayload = buildHostedDomainRootEnvelopeSigningPayload(body);
-    let signature: Awaited<ReturnType<typeof config.gcpKms.asymmetricSign>>;
-    try {
-      signature = await config.gcpKms.asymmetricSign({
-        keyVersionName: config.authoritySignKeyVersionName,
-        message: signingPayload,
-      });
-    } finally {
-      signingPayload.fill(0);
-    }
-    return attachHostedDomainRootEnvelopeSignature({
-      body,
-      keyVersionName: signature.keyVersionName,
-      signature: signature.signature,
-      signedAt: nowIso,
-    });
+    return await signDomainRootEnvelope(body, config, activeAuthorityAlgorithm(config), nowIso);
   } finally {
     rootKey.fill(0);
   }
+}
+
+function activeAuthorityAlgorithm(config: HostedWebCryptoConfig): HostedDomainRootKeyAuthoritySignatureV1["alg"] {
+  return detectHostedAuthorityVerifyPublicKeyAlgorithm(config.authoritySignPublicKeyPem) === "ML-DSA-65"
+    ? "GCP-KMS-ML-DSA-65"
+    : "GCP-KMS-EC-P256-SHA256";
+}
+
+async function signDomainRootEnvelope(
+  body: HostedDomainRootKeyEnvelopeBodyV1,
+  config: HostedWebCryptoConfig,
+  alg: HostedDomainRootKeyAuthoritySignatureV1["alg"],
+  signedAt?: string,
+): Promise<HostedDomainRootKeyEnvelopeV1> {
+  const message = buildHostedDomainRootEnvelopeSigningPayload(body);
+  try {
+    const signature = await config.gcpKms.asymmetricSign({
+      keyVersionName: config.authoritySignKeyVersionName,
+      message,
+      mode: alg === "GCP-KMS-ML-DSA-65" ? "raw-data" : "digest-sha256",
+    });
+    if (signature.keyVersionName !== config.authoritySignKeyVersionName) {
+      throw new Error("Hosted domain root signer returned an unexpected key version.");
+    }
+    const envelope = attachHostedDomainRootEnvelopeSignature({ alg, body, signedAt, ...signature });
+    await assertValidAuthoritySignature(envelope, config.authoritySignPublicKeyPem);
+    return envelope;
+  } finally {
+    message.fill(0);
+  }
+}
+
+/** Resume after nextCursor. A subsequent sweep picks up skipped concurrent writes. */
+export async function resignHostedDomainRootEnvelopesBatch(input: {
+  afterId?: string | null;
+  limit?: number;
+  prisma?: HostedCryptoBatchClient;
+} = {}): Promise<{ resigned: number; conflicts: number; nextCursor: string | null }> {
+  const limit = input.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new RangeError("Hosted authority re-sign batch limit must be between 1 and 100.");
+  }
+  const prisma: HostedCryptoBatchClient = input.prisma ?? getPrisma();
+  const config = getHostedWebCryptoConfig();
+  const alg = activeAuthorityAlgorithm(config);
+  const rows = await prisma.$queryRaw<Array<HostedUserCryptoEnvelopeRow & { signedEnvelopeJson: Prisma.JsonObject }>>`
+    SELECT id, user_id AS "userId", domain, root_key_id AS "rootKeyId", status,
+           signed_envelope_json AS "signedEnvelopeJson",
+           to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS.US') AS "updatedAt"
+    FROM hosted_user_crypto_envelope
+    WHERE status IN ('active', 'decrypt_only')
+      ${input.afterId == null ? Prisma.empty : Prisma.sql`AND id > ${input.afterId}`}
+    ORDER BY id ASC
+    LIMIT ${limit}
+  `;
+  let resigned = 0;
+  const pending = rows.filter(({ signedEnvelopeJson }) => {
+    const signature = signedEnvelopeJson.authoritySignature;
+    return !isRecord(signature)
+      || signature.keyVersionName !== config.authoritySignKeyVersionName
+      || signature.alg !== alg;
+  });
+  for (const row of pending) {
+    const prior = await parseAssertAndVerifyEnvelope(row, row, config);
+    const body = getHostedDomainRootEnvelopeBody(prior);
+    if (!isDeepStrictEqual(row.signedEnvelopeJson, { ...body, authoritySignature: row.signedEnvelopeJson.authoritySignature })) {
+      throw new Error("Stored domain root envelope body differs from its verified signing payload.");
+    }
+    const signed = await signDomainRootEnvelope(body, config, alg);
+    resigned += await prisma.$transaction(async (tx) => {
+      const count = await tx.$executeRaw`
+        UPDATE hosted_user_crypto_envelope
+        SET signed_envelope_json = jsonb_set(signed_envelope_json, '{authoritySignature}', ${JSON.stringify(signed.authoritySignature)}::jsonb),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ${row.id} AND updated_at = ${row.updatedAt}::timestamp
+          AND status IN ('active', 'decrypt_only')
+          AND signed_envelope_json = ${JSON.stringify(row.signedEnvelopeJson)}::jsonb
+      `;
+      if (count === 1) {
+        await recordHostedCryptoAuditTx({
+          action: "resign",
+          actor: "web",
+          domain: row.domain,
+          reason: "authority key migration",
+          recipientKinds: prior.wraps.map((wrap) => wrap.recipient),
+          rootKeyId: row.rootKeyId,
+          tx,
+          userId: row.userId,
+        });
+      }
+      return count;
+    });
+  }
+  return {
+    resigned,
+    conflicts: pending.length - resigned,
+    nextCursor: rows.at(-1)?.id ?? null,
+  };
 }
 
 async function createEcdhWrap(input: {
@@ -1300,7 +1389,7 @@ async function unwrapEnvelopeForWeb(input: {
   }
 }
 
-async function verifyEnvelopeAuthoritySignature(
+function verifyEnvelopeAuthoritySignature(
   envelope: HostedDomainRootKeyEnvelopeV1,
   config: HostedWebCryptoConfig = getHostedWebCryptoConfig(),
 ): Promise<void> {
@@ -1308,6 +1397,13 @@ async function verifyEnvelopeAuthoritySignature(
     keyring: config.authorityVerifyKeyring,
     keyVersionName: envelope.authoritySignature.keyVersionName,
   });
+  return assertValidAuthoritySignature(envelope, publicKeyPem);
+}
+
+async function assertValidAuthoritySignature(
+  envelope: HostedDomainRootKeyEnvelopeV1,
+  publicKeyPem: string,
+): Promise<void> {
   const valid = await verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
     envelope,
     publicKeyPem,
@@ -1554,6 +1650,7 @@ export async function readHostedDomainRootEnvelopeByRootKeyIdOrThrow(input: {
 async function parseAssertAndVerifyEnvelope(
   row: HostedUserCryptoEnvelopeRow,
   expected: { domain: HostedCryptoDomain; rootKeyId?: string | null; userId: string },
+  config?: HostedWebCryptoConfig,
 ): Promise<HostedDomainRootKeyEnvelopeV1> {
   let envelope: HostedDomainRootKeyEnvelopeV1;
   try {
@@ -1575,7 +1672,7 @@ async function parseAssertAndVerifyEnvelope(
       { cause: error },
     );
   }
-  await verifyEnvelopeAuthoritySignature(envelope);
+  await verifyEnvelopeAuthoritySignature(envelope, config);
   return envelope;
 }
 

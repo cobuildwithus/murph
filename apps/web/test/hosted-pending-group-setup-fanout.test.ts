@@ -254,6 +254,7 @@ async function createSignedTestControlEnvelope(input: {
     signingPayload,
   );
   return attachHostedDomainRootEnvelopeSignature({
+    alg: "GCP-KMS-EC-P256-SHA256",
     body,
     keyVersionName: HISTORICAL_AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

@@ -10,6 +10,7 @@ import {
 import {
   buildHostedSecureBoxAad,
   findHostedDomainRootWrap,
+  getHostedDomainRootEnvelopeBody,
   HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
   parseHostedDomainRootKeyEnvelope,
   parseSerializedHostedSecureBoxEnvelope,
@@ -1877,6 +1878,111 @@ test("batch metadata query failures are retryable in the same cache scope withou
   });
   expect(envelopeFindMany).toHaveBeenCalledTimes(2);
   expect(decryptMetrics.calls).toHaveLength(1);
+});
+
+test("fresh provisioning writes nothing when the signer and configured authority PEM differ", async () => {
+  const { provisionActiveHostedDomainRootEnvelopeForUserOnly } = await import("../src/lib/hosted-crypto/domain-root-store");
+  const signer = await generateP256SigningKeyPair();
+  const configured = await generateP256SigningKeyPair();
+  const recipient = await generateP256EcdhKeyPair();
+  const tx = createCapturingTransaction();
+  const write = vi.spyOn(tx.prisma, "$executeRaw");
+  const signCalls: GcpKmsAsymmetricSignInput[] = [];
+  gcpKmsMock.client = createLocalKmsClient({ encryptCalls: [], signCalls, signer: signer.privateKey });
+  stubHostedCryptoEnv({ cloudflarePublicJwk: recipient.publicJwk, signerPublicKeyPem: configured.publicKeyPem });
+  await expect(provisionActiveHostedDomainRootEnvelopeForUserOnly({
+    domain: "control", prisma: tx.prisma, userId: "member-signing-check",
+  })).rejects.toThrow(/signature verification failed/);
+  expect(signCalls).toHaveLength(1);
+  expect(write).not.toHaveBeenCalled();
+  expect(tx.persistedEnvelopes).toHaveLength(0);
+});
+
+test("authority migration verifies legacy roots, re-signs by CAS and audits only committed changes", async () => {
+  const { provisionActiveHostedDomainRootEnvelopeForUserOnly, resignHostedDomainRootEnvelopesBatch } =
+    await import("../src/lib/hosted-crypto/domain-root-store");
+  const legacy = await generateP256SigningKeyPair();
+  const recipient = await generateP256EcdhKeyPair();
+  const signCalls: GcpKmsAsymmetricSignInput[] = [];
+  const tx = createCapturingTransaction();
+  const userId = "member-authority-rollover";
+  const provision = () => provisionActiveHostedDomainRootEnvelopeForUserOnly({
+    domain: "control", prisma: tx.prisma, reason: "authority rollover", userId,
+  });
+  gcpKmsMock.client = createLocalKmsClient({ encryptCalls: [], signCalls, signer: legacy.privateKey });
+  stubHostedCryptoEnv({ cloudflarePublicJwk: recipient.publicJwk, signerPublicKeyPem: legacy.publicKeyPem });
+  await provision();
+  const [old] = tx.persistedEnvelopes;
+  assert.ok(old);
+  expect(old.authoritySignature.alg).toBe("GCP-KMS-EC-P256-SHA256");
+
+  const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+  assert.ok("privateKey" in keys);
+  const pem = toSpkiPem(await crypto.subtle.exportKey("spki", keys.publicKey));
+  const active = AUTHORITY_KEY_VERSION.replace(/1$/, "2");
+  stubHostedCryptoEnv({ authorityKeyVersionName: active, cloudflarePublicJwk: recipient.publicJwk, signerPublicKeyPem: pem });
+  vi.stubEnv("HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2", JSON.stringify({
+    [AUTHORITY_KEY_VERSION]: { status: "verify_only", publicKeyPem: legacy.publicKeyPem },
+  }));
+  gcpKmsMock.client = createLocalKmsClient({ encryptCalls: [], signCalls, signer: keys.privateKey });
+  await provisionActiveHostedDomainRootEnvelopeForUserOnly({
+    domain: "device", prisma: tx.prisma, reason: "authority rollover", userId,
+  });
+  const fresh = tx.persistedEnvelopes[1]!;
+  expect(fresh.authoritySignature.alg).toBe("GCP-KMS-ML-DSA-65");
+  await expect(verifyHostedDomainRootEnvelopeSignatureWithPublicKey({ envelope: fresh, publicKeyPem: pem })).resolves.toBe(true);
+
+  const row = { id: "batch-02", userId, domain: old.domain, rootKeyId: old.rootKeyId, status: "active",
+    updatedAt: "2026-10-12 13:06:00.214000", signedEnvelopeJson: old };
+  const select = vi.spyOn(tx.prisma, "$queryRaw").mockResolvedValue([row]);
+  const write = vi.spyOn(tx.prisma, "$executeRaw").mockResolvedValue(1);
+  const transaction = vi.fn(async <T>(fn: (client: Prisma.TransactionClient) => Promise<T>) => {
+    // The new signature already exists before this transaction starts.
+    expect(signCalls.at(-1)?.mode).toBe("raw-data");
+    const count = signCalls.length;
+    try { return await fn(tx.prisma); } finally { expect(signCalls).toHaveLength(count); }
+  });
+  const prisma = Object.assign(tx.prisma, { $transaction: transaction });
+  const batch = () => resignHostedDomainRootEnvelopesBatch({ afterId: "batch-01", limit: 1, prisma });
+  await expect(resignHostedDomainRootEnvelopesBatch({ limit: 101, prisma })).rejects.toThrow(/limit/);
+  expect(select).not.toHaveBeenCalled();
+  await expect(batch()).resolves.toEqual({ resigned: 1, conflicts: 0, nextCursor: row.id });
+  const [template, ...values] = select.mock.calls[0]!;
+  assert.ok(!("sql" in template));
+  const selection = Prisma.sql(template, ...values);
+  expect(selection.text.replace(/\s+/gu, " ")).toContain(
+    "WHERE status IN ('active', 'decrypt_only') AND id > $1 ORDER BY id ASC LIMIT $2",
+  );
+  expect(selection.values).toEqual(["batch-01", 1]);
+  const update = write.mock.calls[0]!;
+  expect(String(update[0])).toContain("AND status IN ('active', 'decrypt_only')");
+  expect(update.slice(2)).toEqual([row.id, row.updatedAt, JSON.stringify(old)]);
+  const signed = { ...old, authoritySignature: JSON.parse(String(update[1])) };
+  expect(getHostedDomainRootEnvelopeBody(signed)).toEqual(getHostedDomainRootEnvelopeBody(old));
+  await expect(verifyHostedDomainRootEnvelopeSignatureWithPublicKey({ envelope: signed, publicKeyPem: pem })).resolves.toBe(true);
+  expect(String(write.mock.calls[1]![0])).toContain("INSERT INTO hosted_user_crypto_audit");
+
+  write.mockClear().mockResolvedValueOnce(0);
+  await expect(batch()).resolves.toEqual({ resigned: 0, conflicts: 1, nextCursor: row.id });
+  expect(write).toHaveBeenCalledTimes(1);
+  select.mockResolvedValue([{ ...row, signedEnvelopeJson: { ...old, generation: old.generation + 1 } }]);
+  const beforeFailure = signCalls.length;
+  await expect(batch()).rejects.toThrow(/signature verification failed/);
+  expect(signCalls).toHaveLength(beforeFailure);
+  expect(transaction).toHaveBeenCalledTimes(2);
+  select.mockResolvedValue([{ ...row, signedEnvelopeJson: { ...old, unsignedExtension: true } }]);
+  await expect(batch()).rejects.toThrow(/differs from its verified signing payload/);
+  expect(signCalls).toHaveLength(beforeFailure);
+  select.mockResolvedValue([{ ...row, signedEnvelopeJson: signed }]);
+  await expect(resignHostedDomainRootEnvelopesBatch({ limit: 8, prisma })).resolves.toEqual({
+    resigned: 0, conflicts: 0, nextCursor: row.id,
+  });
+  expect(signCalls).toHaveLength(beforeFailure);
+  expect(transaction).toHaveBeenCalledTimes(2);
+  select.mockResolvedValue([]);
+  await expect(resignHostedDomainRootEnvelopesBatch({ afterId: row.id, prisma })).resolves.toEqual({
+    resigned: 0, conflicts: 0, nextCursor: null,
+  });
 });
 
 test("historical authority verify-key omissions stay retryable across request scopes", async () => {
@@ -4110,7 +4216,7 @@ function createLocalKmsClient(input: {
       beginLocalKmsOperation(input.operationMetrics);
       try {
         const signature = await crypto.subtle.sign(
-          { hash: "SHA-256", name: "ECDSA" },
+          signInput.mode === "raw-data" ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
           input.signer,
           toArrayBuffer(signInput.message),
         );

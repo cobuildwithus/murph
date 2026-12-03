@@ -7,8 +7,9 @@ export interface EcP256JwkPairJson {
   publicJwkJson: string;
 }
 
-export interface EcP256SigningKeyJson {
-  privateJwkJson: string;
+export interface LocalAuthoritySigningKey {
+  privateJwkJson?: string;
+  privateKeyPem?: string;
   publicKeyPem: string;
 }
 
@@ -33,17 +34,12 @@ export function createEcP256JwkPairJson(): EcP256JwkPairJson {
   };
 }
 
-export function createEcP256SigningKeyJson(): EcP256SigningKeyJson {
-  const pair = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+export function createLocalAuthoritySigningKey(): LocalAuthoritySigningKey {
+  const pair = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-
-  return {
-    privateJwkJson: JSON.stringify(pair.privateKey),
-    publicKeyPem: pair.publicKey,
-  };
+  return { privateKeyPem: pair.privateKey, publicKeyPem: pair.publicKey };
 }
 
 export function parsePrivateEcP256Jwk(

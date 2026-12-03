@@ -467,6 +467,11 @@ function appendHostedCryptoKeyringInvariantErrors(
   source: EnvSource,
   errors: string[],
 ): void {
+  for (const name of ["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"]) {
+    if (Buffer.byteLength(source[name] ?? "", "utf8") > 5120) {
+      errors.push(`${name} exceeds the 5120-byte Worker variable limit.`);
+    }
+  }
   try {
     assertHostedCryptoStandbyKeyringJsons({
       activeAuthorityKeyVersionName:
@@ -475,6 +480,8 @@ function appendHostedCryptoKeyringInvariantErrors(
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
       authorityVerifyKeyringJson:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+      authorityVerifyKeyringJson2:
+        source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
     });
