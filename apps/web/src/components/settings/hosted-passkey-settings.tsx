@@ -24,8 +24,8 @@ export function HostedPasskeySettings({
     return null;
   }
 
-  if (secureApprovalStatus.method === "passkey") {
-    return <HostedApprovalRecoverySettings enabled={enrollmentEnabled} />;
+  if (secureApprovalStatus.method === "passkey" || secureApprovalStatus.method === "recovery") {
+    return <HostedApprovalRecoverySettings enabled={enrollmentEnabled} recoveryRequired={secureApprovalStatus.method === "recovery"} />;
   }
   if (secureApprovalStatus.method === "initial") {
     return <InitialPasskeySetup enrollmentEnabled={enrollmentEnabled} />;
@@ -62,7 +62,7 @@ export function InitialPasskeySetupView({ enrollmentEnabled, pending, registered
       </Button>}
     />}
     {!registered ? <SettingsStatusLine tone="neutral"
-      message={pendingLabel ?? "Add a Murph passkey using a sign-in method already linked to your account. Your existing Murph passkeys cannot be replaced here."}
+      message={pendingLabel ?? "Add a Murph passkey using a phone or Telegram sign-in already linked to your account."}
     /> : null}
     {error ? <SettingsStatusLine message={error} tone="destructive" /> : null}
   </div>;

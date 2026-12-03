@@ -23,7 +23,7 @@ import {
   readApprovalPasskeyState,
   type PreparedApprovalPasskeyWrite,
 } from "./passkey-store";
-import { verifyApprovalPasskeyAssertion, type ApprovalPasskey } from "./webauthn";
+import { isApprovedApprovalPasskey, verifyApprovalPasskeyAssertion, type ApprovalPasskey } from "./webauthn";
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS, lockHostedMemberRow } from "../hosted-onboarding/shared";
 import { assertHostedAppSessionCurrentTx } from "../hosted-onboarding/app-session";
 
@@ -138,7 +138,7 @@ export async function verifySensitiveActionChallenge(input: {
   }
 
   const state = await readApprovalPasskeyState({ memberId: input.memberId, prisma: input.prisma });
-  if (state.credentials.length === 0) throw sensitiveActionSetupRequired();
+  if (!state.credentials.some(isApprovedApprovalPasskey)) throw sensitiveActionSetupRequired();
   const credentials = await verifyApprovalPasskeyAssertion({
     credentials: state.credentials,
     message: buildSensitiveActionMessage({

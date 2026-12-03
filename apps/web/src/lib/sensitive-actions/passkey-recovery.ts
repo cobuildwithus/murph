@@ -63,14 +63,15 @@ async function readRecoveryProof(input: Input & { key: unknown }) {
   if (typeof input.key !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(input.key)
     || Buffer.from(input.key, "base64url").toString("base64url") !== input.key) throw unavailable();
   const memberId = input.session.member.id;
-  const state = await readApprovalPasskeyState({ memberId, prisma: input.prisma });
-  const row = await input.prisma.hostedMemberApprovalCredentials.findUnique({ where: { memberId } });
-  if (!row?.recoveryHashEncrypted || state.encrypted !== row.credentialsEncrypted) throw unavailable();
-  const hash = await decryptHostedWebNullableString({ field: RECOVERY_FIELD, memberId, prisma: input.prisma, value: row.recoveryHashEncrypted });
+  const state = await readApprovalPasskeyState({ memberId, prisma: input.prisma })
+    .catch(() => { throw unavailable(); });
+  const encrypted = state.recoveryHashEncrypted;
+  if (!encrypted) throw unavailable();
+  const hash = await decryptHostedWebNullableString({ field: RECOVERY_FIELD, memberId, prisma: input.prisma, value: encrypted });
   if (!hash || !/^[a-f0-9]{64}$/u.test(hash) || !timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(digest(input.key), "hex"))) throw unavailable();
   const origin = requireSensitiveActionOrigin();
-  const bindingHash = digest(JSON.stringify(["murph-approval-recovery-v1", memberId, input.session.sessionId, row.recoveryHashEncrypted]));
-  return { bindingHash, encrypted: row.recoveryHashEncrypted, state, origin };
+  const bindingHash = digest(JSON.stringify(["murph-approval-recovery-v1", memberId, input.session.sessionId, encrypted]));
+  return { bindingHash, encrypted, state, origin };
 }
 
 export async function createApprovalRecoveryOptions(input: Input & { key: unknown }) {

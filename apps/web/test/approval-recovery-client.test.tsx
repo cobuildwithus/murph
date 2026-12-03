@@ -85,6 +85,18 @@ test("recovery requires an explicit replacement and the newly created WebAuthn p
   await rendered.cleanup();
 });
 
+test("saved-key-only recovery opens at key entry and can rotate after successful replacement", async () => {
+  const rendered = await renderClientComponent(createElement(ApprovalRecoveryDialog, { recoveryRequired: true, onClose: mocks.close }));
+  expect(rendered.container.textContent).toContain("Saved recovery key");
+  expect(rendered.container.textContent).not.toContain("Create recovery key");
+  expect(rendered.container.textContent).not.toContain("Back");
+  await act(async () => { mocks.enterKey?.(key); });
+  await click(rendered, "Replace passkey");
+  expect(mocks.authorize).not.toHaveBeenCalled();
+  expect(rendered.container.textContent).toContain("Create recovery key");
+  await rendered.cleanup();
+});
+
 test("closing during WebAuthn prevents a late registration from replacing the factor", async () => {
   let finish!: (response: { id: string }) => void;
   mocks.register.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));

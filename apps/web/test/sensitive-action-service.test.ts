@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { COSEALG } from "@simplewebauthn/server/helpers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticator } from "./approval-webauthn-fixture";
 
@@ -274,6 +275,20 @@ describe("sensitive action challenges", () => {
 
     })).rejects.toMatchObject({ code: "SENSITIVE_ACTION_INVALID_SIGNATURE" });
 
+    expect(prisma.__rows.size).toBe(1);
+  });
+
+  it.each(["approval.passkey.enroll", "approval.recovery-key.rotate"] as const)("rejects RSA proof for %s without changing credentials or consuming the challenge", async (kind) => {
+    const prisma = createPrismaFake();
+    const memberId = "member_rsa";
+    const rsa = authenticator(undefined, undefined, COSEALG.RS256);
+    mocks.readApprovalPasskeyState.mockResolvedValue({ credentials: [rsa.credential], memberId, encrypted: "stored" });
+    const bindingHash = buildSettingsSensitiveActionBinding({ kind, memberId, sessionId: "rsa_session" });
+    const challenge = await createSensitiveActionChallenge({ bindingHash, kind, memberId, now, prisma });
+    const authorization = { method: "passkey", token: challenge.token, assertion: rsa.assertion({ customMessage: challenge.message }) };
+    await expect(verifyAndConsumeSensitiveActionChallenge({ authorization, bindingHash, kind, memberId, now, prisma }))
+      .rejects.toMatchObject({ code: "SENSITIVE_ACTION_SETUP_REQUIRED" });
+    expect(mocks.prepareApprovalPasskeyWrite).not.toHaveBeenCalled();
     expect(prisma.__rows.size).toBe(1);
   });
 

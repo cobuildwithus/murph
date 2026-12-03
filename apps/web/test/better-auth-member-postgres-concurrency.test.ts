@@ -1,5 +1,6 @@
 import { removeHostedMemberLinkedAccountProjectionTx } from "../src/lib/hosted-onboarding/linked-account-removal";
 import { randomUUID } from "node:crypto";
+import { COSEALG } from "@simplewebauthn/server/helpers";
 import type { AuthRecord } from "../src/lib/better-auth/record";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -219,8 +220,10 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
     return { key, options, payload: { initialToken: options.token, response: key.registration(true, options.options.challenge) } };
   }
 
-  it("first enrollment: registration alone leaves the exact pending action untouched; native assertion completes it", () => withUnprotectedMember(async (f) => {
+  it.each(["absent", "RSA-only"])("first enrollment with %s credentials replaces protection and still requires an assertion for the pending action", (previous) => withUnprotectedMember(async (f) => {
     const otherCookie = await f.loginAgain();
+    const retired = previous === "RSA-only" ? await establishPasskey(f, COSEALG.RS256) : null;
+    expect(await (await passkeyStatus(f.request({}))).json()).toMatchObject({ configured: false, initialEnrollmentAllowed: true });
     const session = await getHostedAppSessionFromRequest(f.request({}));
     const original = await requestHostedActionApproval({ ...f, request: {
       actionFingerprint: "b".repeat(64), actionId: `vault-file-send:${"a".repeat(64)}`, actionKind: "vault.file.send.v1",
@@ -229,6 +232,11 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
     const originalChallenge = await issueHostedActionApprovalChallenge({ ...f, approvalId: original.approvalId, sessionId: session!.sessionId });
     expect((await (await credentialAuthenticationOptions(f.request({ token: originalChallenge.token }))).json()).method).toBe("initial");
     const registration = await firstEnrollment(f.request);
+    expect(registration.options.options).toMatchObject({ excludeCredentials: [] });
+    if (retired) {
+      const duplicate = registration.key.registration(true, registration.options.options.challenge, { ...registration.key.credential, id: retired.credential.id });
+      expect((await registerPasskey(f.request({ ...registration.payload, response: duplicate }))).status).toBe(409);
+    }
     const authRowsBefore = await f.prisma.hostedAuthRecord.count({ where: { memberId: f.memberId, model: "session" } });
     expect(authRowsBefore).toBe(2);
     expect((await registerPasskey(f.request(registration.payload))).status).toBe(200);
@@ -251,6 +259,25 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
     expect(decided.approval).toMatchObject({ approvalId: original.approvalId, status: "approved" });
     expect((await registerPasskey(f.request(registration.payload))).status).toBe(409); // lost response/replay cannot overwrite
     expect((await (await passkeyStatus(f.request({}))).json())).toMatchObject({ configured: true, initialEnrollmentAllowed: false });
+  }));
+
+  it.each(["credentialsEncrypted", "recoveryHashEncrypted"] as const)("RSA replacement rejects a concurrent change to %s under the member lock", (field) => withUnprotectedMember(async (f) => {
+    const rsa = await establishPasskey(f, COSEALG.RS256);
+    const registration = await firstEnrollment(f.request);
+    const before = await readApprovalPasskeyState(f);
+    const prepare = passkeyStore.prepareApprovalPasskeyWrite;
+    vi.spyOn(passkeyStore, "prepareApprovalPasskeyWrite").mockImplementationOnce(async (input) => {
+      expect(input.state.encrypted).toBe(before.encrypted);
+      const write = await prepare(input);
+      const changed = field === "credentialsEncrypted"
+        ? (await prepare({ ...f, state: before, credentials: [{ ...rsa.credential, counter: 9 }] })).nextEncrypted!
+        : "concurrently-saved-recovery-hash";
+      await f.prisma.hostedMemberApprovalCredentials.update({ where: { memberId: f.memberId }, data: { [field]: changed } });
+      return write;
+    });
+    expect((await registerPasskey(f.request(registration.payload))).status).toBe(409);
+    expect((await readApprovalPasskeyState(f)).credentials.map(({ id }) => id)).toEqual([rsa.credential.id]);
+    expect(await f.prisma.hostedSensitiveActionChallenge.count({ where: { memberId: f.memberId, kind: "approval.passkey.initial-enrollment" } })).toBe(1);
   }));
 
   it("first enrollment: at most one concurrent registration commits and canceled options are superseded", () => withUnprotectedMember(async (f) => {
@@ -468,8 +495,8 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
   }, "email"), "email"));
 
   // A passkey that predates the phone-or-Telegram rule for a first passkey.
-  async function establishPasskey(f: { memberId: string; prisma: ReturnType<typeof getPrisma> }) {
-    const key = authenticator();
+  async function establishPasskey(f: { memberId: string; prisma: ReturnType<typeof getPrisma> }, alg: COSEALG.ES256 | COSEALG.RS256 = COSEALG.ES256) {
+    const key = authenticator(undefined, undefined, alg);
     const write = await prepareApprovalPasskeyWrite({ ...f, state: await readApprovalPasskeyState(f), credentials: [key.credential] });
     await f.prisma.$transaction((prisma) => commitApprovalPasskeyWriteTx({ prepared: write, prisma }));
     return key;
@@ -892,13 +919,22 @@ describe.skipIf(!enabled)("Better Auth canonical member PostgreSQL composition",
     expect((await getHostedAppSessionFromRequest(f.request("/home", {}, otherCookie)))?.member.id).toBe(f.memberId);
   }));
 
-  it("uses a saved key once to replace lost passkeys and revoke other first-party sessions", () => withCredentialMember(async (f) => {
+  it.each(["approved", "RSA-only"])("uses a saved key once to replace %s passkeys and revoke other first-party sessions", (previous) => withCredentialMember(async (f) => {
     const otherCookie = await f.loginAgain();
-    const old = await readApprovalPasskeyState({ memberId: f.memberId, prisma: f.prisma });
     const key = await f.recoveryKey();
+    if (previous === "RSA-only") {
+      // Seed a historical RSA credential while retaining the independent saved key.
+      await establishPasskey(f, COSEALG.RS256);
+      expect(await (await passkeyStatus(f.request("/api/settings/approval-passkeys", {}))).json()).toMatchObject({
+        configured: false, initialEnrollmentAllowed: false,
+      });
+      expect((await firstEnrollmentOptions(f.request("/api/settings/approval-passkeys/initial-options", {}))).status).toBe(409);
+    }
+    const old = await readApprovalPasskeyState(f);
     const result = await recoveryOptions(f.request("/api/settings/approval-passkeys/recovery/options", { key }));
     const options = await result.json();
     expect(result.status).toBe(200);
+    expect(options.options.excludeCredentials).toEqual([]);
     const replacement = authenticator();
     const payload = { key, token: options.token, response: replacement.registration(true, options.options.challenge) };
     expect((await recoveryRegister(f.request("/api/settings/approval-passkeys/recovery/register", payload))).status).toBe(200);

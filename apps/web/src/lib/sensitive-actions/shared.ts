@@ -100,4 +100,4 @@ export type HostedSecureApprovalStatus = (
   | { status: "needs_support" }
   | { status: "not_configured" }
   | { status: "unavailable" }
-) & { method?: "passkey" | "initial" };
+) & { method?: "passkey" | "initial" | "recovery" };
