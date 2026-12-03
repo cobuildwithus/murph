@@ -16,8 +16,9 @@ import { createHostedBrowserVaultReplicaStore } from "../src/browser-vault-store
 import { verifyHostedWebCallbackSignatureHeaders } from "../src/web-callback-auth.ts";
 import { createSyntheticBrowserVaultReplica } from "./fixtures/browser-vault-replica.ts";
 import { MemoryEncryptedR2Bucket } from "./test-helpers.ts";
+import { recoveryKeyEnv, recoveryRecipient } from "./fixtures/checkpoint-recovery-key.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
-import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM } from "./hosted-execution-fixtures.ts";
 
 const builder = vi.hoisted(() => vi.fn());
@@ -105,11 +106,11 @@ async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, ke
     if (!object) throw new Error("Unexpected synthetic object");
     return new Response(await object.arrayBuffer());
   };
-  const env = { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud", GITHUB_REF: "refs/heads/main",
+  const env = { ...recoveryKeyEnv, GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud", GITHUB_REF: "refs/heads/main",
     RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: mode,
     RECOVERY_SEALED_REQUEST: sealRecoveryAssessmentRequest({ schema: "murph.checkpoint-recovery-assessment.v1", userId,
       expectedWorkspaceVersion: "7", before: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-      partialRecovery: { timezone: "UTC", completedOnboarding: true } }, recipient.publicJwk),
+      partialRecovery: { timezone: "UTC", completedOnboarding: true } }, recoveryRecipient),
     CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CF_BUNDLES_ENAM_BUCKET: "synthetic-bucket",
     HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwk,
     HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "synthetic-access", HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "synthetic-secret",
