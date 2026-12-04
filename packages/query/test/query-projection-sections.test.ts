@@ -7,6 +7,9 @@ import path from "node:path";
 import { initializeVault, withCanonicalWriteLock } from "@murphai/core";
 import { afterEach, test, vi } from "vitest";
 import * as query from "../src/query-projection.ts";
+import { readPublicSourceWindow, isManualMetricSource, type MetricPoint } from "../src/index.ts";
+import * as composition from "../src/projection/wearable-summary-compose.ts";
+import { createWearableSummaryEncoder } from "../src/projection/wearable-summary-shapes.ts";
 import * as source from "../src/vault-source.ts";
 import * as summaries from "../src/summaries.ts";
 import * as metrics from "../src/metrics/projection.ts";
@@ -445,6 +448,93 @@ test("a certified provider batch opens one wearable file across all providers an
   assert.deepEqual(await batch(), expected);
   assert.deepEqual(open.mock.calls.map(([file]) => path.basename(file)), ["query-wearables.sqlite"]);
   assert.equal(build.mock.calls.length, 0);
+});
+
+test("public source windows match independent reads with one summary, dictionary and metric query", async () => {
+  const { root, events } = await fixture();
+  const extraEvents = [
+    { ...events[0], id: "evt_second_daily", externalRef: { system: "oura", resourceType: "daily", resourceId: "second" }, value: 1700 },
+    { ...events[0], id: "evt_stage_entry", source: "manual", externalRef: undefined, metric: "deep-sleep-minutes", unit: "minutes", value: 83 },
+  ];
+  await appendFile(path.join(root, eventPath), extraEvents.map(event => JSON.stringify(event)).join("\n") + "\n");
+  const range = { from: "2026-07-10", to: "2026-07-10" };
+  const keys = ["deep-sleep-minutes", "steps", "total-sleep-minutes", "workout-minutes"];
+  const includeStoredPoint = (point: MetricPoint) => isManualMetricSource(point.provenance.sourceLabel);
+  const health = await query.summarizeWearableSourceHealthRuntime(root, range);
+  const providers = health.map(row => row.provider).sort();
+  const expected = new Map<string, MetricPoint[]>();
+  for (const metricKey of keys) {
+    const wearable = await query.listMetricPointsByPublicSourceRuntime(root, { ...range, providers, metricKeys: [metricKey] });
+    const stored = await query.listMetricPointsRuntime(root, { ...range, metricKey, limit: null });
+    expected.set(metricKey, [...wearable.flatMap(group => group.points), ...stored.filter(includeStoredPoint)]);
+  }
+  assert.equal(expected.get("steps")?.length, 2);
+  assert.ok(expected.get("deep-sleep-minutes")?.some(includeStoredPoint));
+  const expectedSleep = new Map();
+  for (const { provider, sleepNights } of health) {
+    if (!sleepNights) continue;
+    const nights = await query.summarizeWearableSleepRuntime(root, { ...range, providers: [provider] });
+    expectedSleep.set(provider, nights.map(({ date, sleepStartAt, sleepEndAt, sleepType, sleepState }) =>
+      ({ date, sleepStartAt, sleepEndAt, sleepType, sleepState })));
+  }
+  assert.ok(expectedSleep.size > 0);
+  const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+  const compose = vi.spyOn(composition, "composePublicWearableSummaryBundleFromStoredRows");
+  const derive = vi.spyOn(metrics, "buildWearableMetricEvidenceFromBundle");
+  const result = await readPublicSourceWindow(root, { ...range, metricKeys: [...keys, "steps"], includeSleepTimes: true, includeStoredPoint });
+  for (const key of keys) assert.equal(JSON.stringify(result.metricPoints([key])), JSON.stringify(expected.get(key)));
+  assert.deepEqual(result.sleepTimesByProvider, expectedSleep);
+  const statementsFor = (table: string) => prepare.mock.calls.filter(([sql]) => sql.includes(`FROM ${table}`));
+  assert.equal(statementsFor("query_wearable_summaries").length, 1);
+  assert.equal(statementsFor("query_wearable_summary_shapes").length, 1);
+  assert.equal(statementsFor("query_metric_points").length, 1);
+  assert.equal(compose.mock.calls.filter(([, , options]) => options?.sourceHealthOnly).length, 1);
+  assert.equal(derive.mock.calls.length, providers.length);
+
+  prepare.mockClear();
+  const sleepOnly = await readPublicSourceWindow(root, { ...range, metricKeys: [], includeSleepTimes: true });
+  assert.deepEqual(sleepOnly.sleepTimesByProvider, expectedSleep);
+  assert.equal(statementsFor("query_metric_points").length, 0);
+  assert.equal(derive.mock.calls.length, providers.length);
+});
+
+test("a malformed provider summary fails the window even when its broken field was not requested", async () => {
+  const { root } = await fixture();
+  await query.rebuildQueryProjection(root);
+  const location = currentQueryProjectionLocation(root);
+  const [row] = readWearableSummaryRows(location, { providers: ["garmin"], summaryKinds: ["activity"] }).rows;
+  assert.ok(row);
+  const summary = JSON.parse(row.summaryJson);
+  delete summary.walkingAverageHeartRate;
+  const db = new DatabaseSync(queryProjectionSectionPath(location, "wearables"));
+  try {
+    const encode = createWearableSummaryEncoder(db);
+    db.prepare("UPDATE query_wearable_summaries SET summary_json = ? WHERE id = ?").run(encode(JSON.stringify(summary)), row.id);
+  } finally {
+    db.close();
+  }
+  const request = { from: "2026-07-10", to: "2026-07-10", metricKeys: ["steps"] };
+  await assert.rejects(query.listMetricPointsByPublicSourceRuntime(root, { ...request, providers: ["garmin"] }));
+  await assert.rejects(readPublicSourceWindow(root, request));
+});
+
+test("a corrupt fallback point fails its metric and preserves other complete series", async () => {
+  const { root, events } = await fixture();
+  await appendFile(path.join(root, eventPath), JSON.stringify({
+    ...events[0], id: "evt_window_hrv", metric: "hrv-rmssd", value: 42, unit: "ms",
+  }) + "\n");
+  await query.rebuildQueryProjection(root);
+  const db = new DatabaseSync(queryProjectionSectionPath(currentQueryProjectionLocation(root), "metrics"));
+  try {
+    assert.ok(db.prepare("UPDATE query_metric_points SET grain = 'invalid' WHERE metric_key = 'steps'").run().changes);
+  } finally {
+    db.close();
+  }
+  const window = await readPublicSourceWindow(root, {
+    from: "2026-07-10", to: "2026-07-10", metricKeys: ["steps", "hrv-rmssd"],
+  });
+  assert.throws(() => window.metricPoints(["steps"]), /grain/u);
+  assert.ok(window.metricPoints(["hrv-rmssd"]).length);
 });
 
 test("failed post-commit certification preserves tentative bytes and retries without rederiving rows", async () => {

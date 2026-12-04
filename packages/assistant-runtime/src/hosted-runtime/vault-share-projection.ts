@@ -69,16 +69,14 @@ import {
   type ProjectedWearableSleepSummary,
   listCanonicalEntities,
   isManualMetricSource,
-  listMetricPointsBatch,
-  listMetricPointsByPublicSource,
+  readPublicSourceWindow,
+  type PublicSourceWindowRequest,
   readMealNutritionTotals,
   readMemoryDocument,
   resolveAdherenceObservationActivityKind,
   resolveWearablePublicSourceProvider,
   selectAuthoritativeMetricPoint,
   selectMetricSeries,
-  summarizeWearableSleepRuntime,
-  summarizeWearableSourceHealthRuntime,
   type CanonicalEntity,
   type MealNutritionDayTotal,
   type MealNutritionTotalsResult,
@@ -103,6 +101,7 @@ const DAY_MAX_DISTANCE_METERS = 1_000_000;
 const DAY_MAX_SESSIONS = 100;
 const ACTIVITY_SESSION_DUPLICATE_MIN_OVERLAP_RATIO = 0.8;
 const HEART_RATE_ZONE_MINUTES_METRIC_KEY_PATTERN = /^heart-rate-zone-(\d+)-minutes$/u;
+const WORKOUT_DAY_METRIC_KEYS = ["workout-count", "workout-minutes"];
 const HEART_RATE_ZONE_MINUTES_METRIC_KEYS = Array.from(
   { length: 21 },
   (_, zone) => `heart-rate-zone-${zone}-minutes`,
@@ -390,8 +389,8 @@ export async function captureHostedVaultShareProjectionBestEffort(input: {
   vaultRoot: string;
 }): Promise<HostedVaultShareProjectionCaptureResult> {
   const snapshots: HostedVaultShareProjectionCapture["snapshots"] = [];
-  const context: HostedVaultShareProjectionReadContext = {};
   const memberTimeZone = await readProjectableVaultTimeZone(input.vaultRoot);
+  const context = createProjectionReadContext(input.vaultRoot, input.projectionScopes, memberTimeZone);
   const ageGroupForScope = createAgeGroupCaptureReader(input.vaultRoot, memberTimeZone);
 
   for (const projectionScope of input.projectionScopes) {
@@ -461,6 +460,7 @@ type HostedVaultShareOfferOutcome =
   | "no-projectable-records";
 
 export interface HostedVaultShareProjectionReadContext {
+  readPublicSourceWindow?: (historyDays: number) => ReturnType<typeof loadProjectionWindow>;
   activityRowsByVaultAndCutoff?: Map<
     string,
     Promise<ActivitySessionProjectionReadResult>
@@ -627,15 +627,15 @@ function resolveProjectableRecordReader(
     case "group-email.v0":
       return null;
     case "heart-rate-zones-days.v0":
-      return ({ vaultRoot }) => readProjectableHeartRateZoneDays(vaultRoot);
+      return ({ context, vaultRoot }) => readProjectableHeartRateZoneDays(vaultRoot, context);
     case "profile-name.v0":
       return ({ vaultRoot }) => readProjectableProfileName(vaultRoot);
     case "time-zone.v0":
       return ({ vaultRoot }) => readProjectableTimeZone(vaultRoot);
     case "sleep-times.v0":
-      return ({ vaultRoot }) => readProjectableSleepNights(vaultRoot);
+      return ({ context, vaultRoot }) => readProjectableSleepNights(vaultRoot, context);
     case "workout-days.v0":
-      return ({ vaultRoot }) => readProjectableWorkoutDays(vaultRoot);
+      return ({ context, vaultRoot }) => readProjectableWorkoutDays(vaultRoot, context);
     case "workouts.v0":
       return ({ context, vaultRoot }) =>
         readProjectableWorkoutsDays(vaultRoot, context);
@@ -664,7 +664,7 @@ function resolveProjectableRecordReader(
           return ({ context, vaultRoot }) =>
             readProjectableMealNutritionDays(vaultRoot, spec, context);
         }
-        return ({ vaultRoot }) => readProjectableDailyMetricDays(vaultRoot, spec);
+        return ({ context, vaultRoot }) => readProjectableDailyMetricDays(vaultRoot, spec, context);
       }
       return null;
     }
@@ -847,40 +847,20 @@ export async function readProjectableTimeZone(
 
 export async function readProjectableSleepNights(
   vaultRoot: string,
+  context?: HostedVaultShareProjectionReadContext,
 ): Promise<HostedVaultShareDeliveryRecord[]> {
-  const dateContext = await readProjectableVaultDateContext(vaultRoot, Date.now());
-  if (!dateContext) {
-    return [];
-  }
-  const cutoffDate = projectionCutoffDate(dateContext.currentDate, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS - 1);
-  if (!cutoffDate) return [];
-  const sourceHealth = await summarizeWearableSourceHealthRuntime(vaultRoot, {
-    from: cutoffDate,
-    to: dateContext.currentDate,
-  });
-  const providers = [...new Set(sourceHealth
-    .filter((source) => source.sleepNights > 0)
-    .map((source) => source.provider))]
-    .sort();
-  if (providers.length > HOSTED_VAULT_SHARE_DATA_SOURCE_MAX_SOURCES) {
+  const window = await readProjectionWindow(vaultRoot, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS, {
+    includeSleepTimes: true, metricKeys: [],
+  }, context);
+  if (!window) return [];
+  if (window.sleepTimesByProvider.size > HOSTED_VAULT_SHARE_DATA_SOURCE_MAX_SOURCES) {
     throw new TypeError("Vault share sleep sources exceed the complete projection bound.");
   }
   const records: HostedVaultShareDeliveryRecord[] = [];
-  for (const provider of providers) {
+  for (const [provider, summaries] of window.sleepTimesByProvider) {
     const source = resolveHostedVaultShareDataSource(provider);
-    if (!source) {
-      return [];
-    }
-    const summaries = await summarizeWearableSleepRuntime(vaultRoot, {
-      from: cutoffDate,
-      to: dateContext.currentDate,
-      providers: [provider],
-    });
-    records.push(...selectProjectableSleepNights(
-      summaries,
-      dateContext.currentDate,
-      source,
-    ));
+    if (!source) return [];
+    records.push(...selectProjectableSleepNights(summaries, window.currentDate, source));
   }
   assertCompleteProjectionRecords(records, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS * HOSTED_VAULT_SHARE_DATA_SOURCE_MAX_SOURCES);
   return records.sort(compareHostedVaultShareDeliveryRecords);
@@ -889,16 +869,17 @@ export async function readProjectableSleepNights(
 export async function readProjectableDailyMetricDays(
   vaultRoot: string,
   spec: HostedVaultShareDailyMetricProjectionSpec,
+  context?: HostedVaultShareProjectionReadContext,
 ): Promise<HostedVaultShareDeliveryRecord[]> {
   // A longer window never costs a member the default one. Older dates can bring
   // an unresolvable source, or more source/dates than the unchanged record
   // ceiling holds; both publish the complete default window instead.
   const retainedDays = hostedVaultShareRetainedHistoryDays(spec.projectionKind);
   const retained = retainedDays > HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS
-    ? await readProjectableDailyMetricWindow(vaultRoot, spec, retainedDays).catch(() => null)
+    ? await readProjectableDailyMetricWindow(vaultRoot, spec, retainedDays, context).catch(() => null)
     : null;
   return retained
-    ?? await readProjectableDailyMetricWindow(vaultRoot, spec, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS)
+    ?? await readProjectableDailyMetricWindow(vaultRoot, spec, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS, context)
     ?? [];
 }
 
@@ -906,22 +887,12 @@ async function readProjectableDailyMetricWindow(
   vaultRoot: string,
   spec: HostedVaultShareDailyMetricProjectionSpec,
   historyDays: number,
+  context?: HostedVaultShareProjectionReadContext,
 ): Promise<HostedVaultShareDeliveryRecord[] | null> {
-  const nowMs = Date.now();
-  const dateContext = await readProjectableVaultDateContext(vaultRoot, nowMs);
-  if (!dateContext) {
-    return null;
-  }
-  const cutoffDate = projectionCutoffDate(dateContext.currentDate, historyDays - 1);
-  if (!cutoffDate) {
-    return null;
-  }
-  const sourcePoints = await readMetricPointsByPublicSource({
-    cutoffDate,
-    throughDate: dateContext.currentDate,
-    metricKeys: [spec.metricKey],
-    vaultRoot,
-  });
+  const window = await readProjectionWindow(vaultRoot, historyDays, { metricKeys: [spec.metricKey] }, context);
+  if (!window) return null;
+  const { cutoffDate, currentDate, nowMs, timeZone: memberTimeZone } = window;
+  const sourcePoints = uniqueMetricPointsByPublicSource(window.metricPoints([spec.metricKey]));
   const acceptsManualSleepStage = spec.metricKey === "deep-sleep-minutes"
     || spec.metricKey === "rem-sleep-minutes";
   // A nap does not establish a reported night; retain other metrics from naps.
@@ -955,16 +926,15 @@ async function readProjectableDailyMetricWindow(
     "rem-sleep-sources-days.v1",
   ].includes(spec.projectionKind);
   if (!completedDateScope) {
-    return selectProjectableDailyMetricDays(rows, spec, nowMs, dateContext.currentDate, historyDays);
+    return selectProjectableDailyMetricDays(rows, spec, nowMs, currentDate, historyDays);
   }
 
   return selectProjectableDailyMetricDays(rows.flatMap((row) => {
     const timeZone = normalizeIanaTimeZone(readContextString(row.context, "timeZone"))
-      ?? dateContext.timeZone;
-    if (!timeZone) return [];
+      ?? memberTimeZone;
     const currentDate = formatTimeZoneDateTimeParts(nowMs, timeZone).dayKey;
     return row.date > currentDate ? [] : [row];
-  }), spec, nowMs, dateContext.currentDate, historyDays);
+  }), spec, nowMs, currentDate, historyDays);
 }
 
 function selectPublicSourceMetricSeries(input: {
@@ -1035,39 +1005,73 @@ function uniqueMetricPointsByPublicSource(
   })).values()];
 }
 
-async function readMetricPointsByPublicSource(input: {
-  cutoffDate: string;
-  throughDate: string;
-  metricKeys: readonly string[];
-  vaultRoot: string;
-}): Promise<MetricPoint[]> {
-  const sourceHealth = await summarizeWearableSourceHealthRuntime(
-    input.vaultRoot,
-    { from: input.cutoffDate, to: input.throughDate },
-  );
-  const providers = [...new Set(sourceHealth.map((source) => source.provider))]
-    .sort();
-  const [sourceGroups, fallbackPoints] = await Promise.all([
-    listMetricPointsByPublicSource(input.vaultRoot, {
-      from: input.cutoffDate,
-      to: input.throughDate,
-      metricKeys: input.metricKeys,
-      providers,
-    }),
-    listMetricPointsBatch(input.vaultRoot, input.metricKeys.map((metricKey) => ({
-      from: input.cutoffDate,
-      to: input.throughDate,
-      limit: null,
-      metricKey,
-    }))),
-  ]);
-  return uniqueMetricPointsByPublicSource([
-    ...sourceGroups.flatMap((group) => group.points),
-    ...fallbackPoints.filter((point) => {
+type ProjectionWindowRequest = Pick<PublicSourceWindowRequest, "metricKeys" | "includeSleepTimes">;
+
+function publicSourceMetricKeys(kind: HostedVaultShareProjectionKind): readonly string[] {
+  if (kind === "workout-days.v0") return WORKOUT_DAY_METRIC_KEYS;
+  if (kind === "heart-rate-zones-days.v0") return HEART_RATE_ZONE_MINUTES_METRIC_KEYS;
+  const spec = getHostedVaultShareDailyMetricProjectionSpec(kind);
+  return spec?.source.kind === "metric-series" ? [spec.metricKey] : [];
+}
+
+function createProjectionReadContext(
+  vaultRoot: string,
+  scopes: readonly HostedVaultShareProjectionScope[],
+  timeZone: string | null,
+): HostedVaultShareProjectionReadContext {
+  const nowMs = Date.now();
+  const windows = new Map<number, ReturnType<typeof loadProjectionWindow>>();
+  return {
+    readPublicSourceWindow(historyDays) {
+      const existing = windows.get(historyDays);
+      if (existing) return existing;
+      // A board metric can require either window. Only open a window when a
+      // selector needs it, including a failed longer-window selection.
+      const kinds = scopes.map(scope => scope.projectionKind)
+        .filter(kind => hostedVaultShareRetainedHistoryDays(kind) >= historyDays);
+      const request = {
+        metricKeys: [...new Set(kinds.flatMap(publicSourceMetricKeys))],
+        includeSleepTimes: kinds.includes("sleep-times.v0"),
+      };
+      const read = loadProjectionWindow(vaultRoot, nowMs, timeZone, historyDays, request);
+      windows.set(historyDays, read);
+      return read;
+    },
+  };
+}
+
+async function readProjectionWindow(
+  vaultRoot: string,
+  historyDays: number,
+  request: ProjectionWindowRequest,
+  context?: HostedVaultShareProjectionReadContext,
+) {
+  if (context?.readPublicSourceWindow) return context.readPublicSourceWindow(historyDays);
+  return loadProjectionWindow(vaultRoot, Date.now(), await readProjectableVaultTimeZone(vaultRoot), historyDays, request);
+}
+
+async function loadProjectionWindow(
+  vaultRoot: string,
+  nowMs: number,
+  timeZone: string | null,
+  historyDays: number,
+  request: ProjectionWindowRequest,
+) {
+  if (!timeZone) return null;
+  const currentDate = readTimeZoneDate(nowMs, timeZone);
+  if (!currentDate) return null;
+  const cutoffDate = projectionCutoffDate(currentDate, historyDays - 1);
+  if (!cutoffDate) return null;
+  const { metricPoints, sleepTimesByProvider } = await readPublicSourceWindow(vaultRoot, {
+    ...request,
+    from: cutoffDate,
+    to: currentDate,
+    includeStoredPoint(point) {
       const source = resolveMetricPointPublicSource(point);
       return source?.source === "manual" || source?.source === "murph";
-    }),
-  ]);
+    },
+  });
+  return { cutoffDate, currentDate, nowMs, metricPoints, sleepTimesByProvider, timeZone };
 }
 
 function isManualSleepStageCorrection(point: MetricPoint): boolean {
@@ -1150,41 +1154,26 @@ function selectAuthoritativeManualSleepStageCorrections(
 
 export async function readProjectableWorkoutDays(
   vaultRoot: string,
+  context?: HostedVaultShareProjectionReadContext,
 ): Promise<HostedVaultShareDeliveryRecord[]> {
-  const nowMs = Date.now();
-  const dateContext = await readProjectableVaultDateContext(vaultRoot, nowMs);
-  if (!dateContext) {
-    return [];
-  }
-  const cutoffDate = projectionCutoffDate(
-    dateContext.currentDate,
-    HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS - 1,
-  );
-  if (!cutoffDate) {
-    return [];
-  }
-  const points = await readMetricPointsByPublicSource({
-    cutoffDate,
-    throughDate: dateContext.currentDate,
-    metricKeys: ["workout-count", "workout-minutes"],
-    vaultRoot,
-  });
+  const window = await readProjectionWindow(vaultRoot, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS, {
+    metricKeys: WORKOUT_DAY_METRIC_KEYS,
+  }, context);
+  if (!window) return [];
+  const { cutoffDate, currentDate } = window;
+  const points = uniqueMetricPointsByPublicSource(window.metricPoints(WORKOUT_DAY_METRIC_KEYS));
   const countRows = selectPublicSourceMetricSeries({
-    cutoffDate,
-    metricKey: "workout-count",
-    points,
+    cutoffDate, metricKey: "workout-count", points,
   });
   const minuteRows = selectPublicSourceMetricSeries({
-    cutoffDate,
-    metricKey: "workout-minutes",
-    points,
+    cutoffDate, metricKey: "workout-minutes", points,
   });
   if (!countRows || !minuteRows) {
     return [];
   }
   return selectProjectableWorkoutDays({
     countRows,
-    currentDate: dateContext.currentDate,
+    currentDate,
     minuteRows,
   });
 }
@@ -1347,29 +1336,17 @@ export async function readProjectableActivitySessionCountDays(
 
 export async function readProjectableHeartRateZoneDays(
   vaultRoot: string,
+  context?: HostedVaultShareProjectionReadContext,
 ): Promise<HostedVaultShareDeliveryRecord[]> {
-  const nowMs = Date.now();
-  const dateContext = await readProjectableVaultDateContext(vaultRoot, nowMs);
-  if (!dateContext) {
-    return [];
-  }
-  const cutoffDate = projectionCutoffDate(
-    dateContext.currentDate,
-    HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS - 1,
-  );
-  if (!cutoffDate) {
-    return [];
-  }
-  const points = await readMetricPointsByPublicSource({
-    cutoffDate,
-    throughDate: dateContext.currentDate,
+  const window = await readProjectionWindow(vaultRoot, HOSTED_VAULT_SHARE_DEFAULT_HISTORY_DAYS, {
     metricKeys: HEART_RATE_ZONE_MINUTES_METRIC_KEYS,
-    vaultRoot,
-  });
+  }, context);
+  if (!window) return [];
+  const points = uniqueMetricPointsByPublicSource(window.metricPoints(HEART_RATE_ZONE_MINUTES_METRIC_KEYS));
   const rows: HeartRateZoneMetricProjectionRow[] = [];
   for (const metricKey of HEART_RATE_ZONE_MINUTES_METRIC_KEYS) {
     const metricRows = selectPublicSourceMetricSeries({
-      cutoffDate,
+      cutoffDate: window.cutoffDate,
       metricKey,
       points,
     });
@@ -1379,7 +1356,7 @@ export async function readProjectableHeartRateZoneDays(
     rows.push(...metricRows);
   }
   return requireCompleteRecordSources(
-    selectProjectableHeartRateZoneDays(rows, dateContext.currentDate),
+    selectProjectableHeartRateZoneDays(rows, window.currentDate),
   );
 }
 

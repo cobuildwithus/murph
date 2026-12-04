@@ -87,6 +87,21 @@ export function insertWearableSummaryRows(
   });
 }
 
+/** Provider-filtered views of one ordered row read, with the same scope keys as SQLite. */
+export function groupWearableSummaryRowsByProvider(rows: readonly QueryWearableSummaryRow[]) {
+  const groups = new Map<string, QueryWearableSummaryRow[]>();
+  for (const row of rows) {
+    const group = groups.get(row.providerScopeKey);
+    if (group) group.push(row);
+    else groups.set(row.providerScopeKey, [row]);
+  }
+  return (provider: string): QueryWearableSummaryRowSet => {
+    const providers = normalizeWearableProviders([provider]);
+    const [scopeKey] = wearableProviderRowKeys(providers);
+    return { providerFilterWasProvided: true, providers, rows: scopeKey ? groups.get(scopeKey) ?? [] : [] };
+  };
+}
+
 export function readWearableSummaryRows(
   source: QueryProjectionLocation | DatabaseSync,
   filters: ReadWearableSummaryRowsFilters = {},
@@ -167,7 +182,7 @@ function readRows(
   const shapes = readWearableSummaryShapes(database);
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
-  return database.prepare(`
+  const rows = database.prepare(`
     SELECT
       id,
       provider_scope_key AS providerScopeKey,
@@ -179,7 +194,8 @@ function readRows(
     FROM query_wearable_summaries
     ${whereSql}
     ORDER BY summary_kind ASC, summary_date DESC, sort_rank ASC
-  `).all(...parameters).map((row) => decodeStoredWearableSummaryRow(row, shapes));
+  `).iterate(...parameters);
+  return Array.from(rows, row => decodeStoredWearableSummaryRow(row, shapes));
 }
 
 function decodeStoredWearableSummaryRow(

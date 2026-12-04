@@ -8,12 +8,16 @@ import {
   isValidIanaTimeZone,
 } from "@murphai/contracts";
 import {
+  resolveMetricInputKey,
   selectMetricGoalProgress,
   type MetricGoalProgress,
   type MetricPoint,
 } from "@murphai/health-metrics";
 
 import type {
+  PublicSourceSleepTimes,
+  PublicSourceWindow,
+  PublicSourceWindowRequest,
   QueryCanonicalEntityFilters,
   QueryMetricPointFilters,
   QueryMetricTargetRow,
@@ -42,6 +46,7 @@ import {
   type ProjectedWearableRecoverySummary,
   type ProjectedWearableSleepSummary,
   type ProjectedWearableSourceHealthSummary,
+  type ProjectedWearableSummaryBundle,
   type WearableMetricSummaryFilters,
   type WearableSleepPatternFilters,
   type WearableSleepPatternSummary,
@@ -73,6 +78,7 @@ import {
   listStoredMetricTargets,
   metricPointFiltersForGoalTarget,
   normalizeMetricPointFilters,
+  readStoredMetricPointsForWindow,
 } from "./projection/metric-store.ts";
 import {
   buildWearableMetricEvidenceFromBundle,
@@ -95,7 +101,9 @@ import {
   readMeta,
 } from "./projection/schema.ts";
 import {
+  groupWearableSummaryRowsByProvider,
   readWearableSummaryRows,
+  type QueryWearableSummaryRowSet,
 } from "./projection/wearable-summary-store.ts";
 import { resolveWearableSleepPatternReadFilters } from "./wearables/sleep-pattern.ts";
 
@@ -273,15 +281,80 @@ export async function listMetricPointsByPublicSourceRuntime(
       providers: [provider],
       ...(input.to ? { to: input.to } : {}),
     });
-    const points = extractMetricPointsFromMetricRows(
-      buildWearableMetricEvidenceFromBundle(bundle),
-    ).filter((point) =>
-      metricKeys.has(point.metricKey)
-      && (input.from === undefined || point.effectiveDate >= input.from)
-      && (input.to === undefined || point.effectiveDate <= input.to)
-    );
-    return { points, provider };
+    return { points: publicSourceMetricPoints(bundle, metricKeys, input), provider };
   });
+}
+
+function publicSourceMetricPoints(
+  bundle: ProjectedWearableSummaryBundle,
+  metricKeys: ReadonlySet<string>,
+  { from, to }: { from?: string; to?: string },
+) {
+  // Derive the complete provider evidence so malformed summaries still fail.
+  // Only requested points need to survive extraction, deduplication and sorting.
+  return extractMetricPointsFromMetricRows(buildWearableMetricEvidenceFromBundle(bundle), metricKeys)
+    .filter(point => (from === undefined || point.effectiveDate >= from)
+      && (to === undefined || point.effectiveDate <= to));
+}
+
+function collectPublicSourceWindow(
+  stored: QueryWearableSummaryRowSet,
+  input: PublicSourceWindowRequest,
+) {
+  // Health needs every summary kind for cross-provider conflict reconciliation.
+  // Reuse the same ordered, decoded rows for each provider's individual results.
+  const { sourceHealth } = composePublicWearableSummaryBundleFromStoredRows(stored, input, { sourceHealthOnly: true });
+  const sleepProviders = new Set(sourceHealth.filter(row => row.sleepNights > 0).map(row => row.provider));
+  const providers = [...new Set(sourceHealth.map(row => row.provider))].sort();
+  const providerRows = groupWearableSummaryRowsByProvider(stored.rows);
+  const metricKeys = new Set(input.metricKeys);
+  const points: MetricPoint[] = [];
+  const sleepTimesByProvider = new Map<string, PublicSourceSleepTimes[]>();
+  for (const provider of providers) {
+    const includeSleep = input.includeSleepTimes && sleepProviders.has(provider);
+    if (!metricKeys.size && !includeSleep) continue;
+    const bundle = composePublicWearableSummaryBundleFromStoredRows(providerRows(provider), input);
+    if (metricKeys.size) {
+      for (const point of publicSourceMetricPoints(bundle, metricKeys, input)) points.push(point);
+    }
+    if (includeSleep) {
+      sleepTimesByProvider.set(provider, summarizeWearableSleepFromBundle(bundle, input).map(
+        ({ date, sleepStartAt, sleepEndAt, sleepType, sleepState }) =>
+          ({ date, sleepStartAt, sleepEndAt, sleepType, sleepState }),
+      ));
+    }
+  }
+  return { points, sleepTimesByProvider };
+}
+
+export async function readPublicSourceWindowRuntime(
+  vaultRoot: string,
+  input: PublicSourceWindowRequest,
+): Promise<PublicSourceWindow> {
+  const metricKeys = new Set(input.metricKeys.map(resolveMetricInputKey));
+  const request = { ...input, metricKeys: [...metricKeys] };
+  const wearable = collectPublicSourceWindow(
+    await readFreshWearableSummaryRows(vaultRoot, {
+      from: normalizeWearableReadDate(input.from),
+      to: normalizeWearableReadDate(input.to),
+    }),
+    request,
+  );
+  const storedPoints = metricKeys.size
+    ? await readFreshQueryProjectionSection(vaultRoot, "metrics", db => readStoredMetricPointsForWindow(db, request))
+    : () => [];
+  return {
+    sleepTimesByProvider: wearable.sleepTimesByProvider,
+    metricPoints(keys: readonly string[]): MetricPoint[] {
+      // Keep provider order, followed by fallbacks in the selector's key order.
+      const selected = new Set(keys.map(resolveMetricInputKey));
+      for (const key of selected) {
+        if (!metricKeys.has(key)) throw new RangeError("Metric was not requested for this public-source window.");
+      }
+      return wearable.points.filter(point => selected.has(point.metricKey))
+        .concat([...selected].flatMap(storedPoints));
+    },
+  };
 }
 
 export async function summarizeWearableDayRuntime(

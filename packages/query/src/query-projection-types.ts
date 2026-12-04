@@ -1,4 +1,5 @@
-import type { GoalMetricTarget } from "@murphai/health-metrics";
+import type { GoalMetricTarget, MetricPoint } from "@murphai/health-metrics";
+import type { ProjectedWearableSleepSummary } from "./wearables.ts";
 
 export interface QueryProjectionStatus {
   dbPath: string;
@@ -50,3 +51,21 @@ export interface QueryMetricTarget {
 }
 
 export type QueryMetricTargetRow = QueryMetricTarget;
+
+/** Inclusive civil dates. Stored metric points can be restricted to the caller's fallback sources. */
+export interface PublicSourceWindowRequest {
+  from: string;
+  to: string;
+  metricKeys: readonly string[];
+  includeSleepTimes?: boolean;
+  includeStoredPoint?: (point: MetricPoint) => boolean;
+}
+
+export type PublicSourceSleepTimes = Pick<ProjectedWearableSleepSummary,
+  "date" | "sleepStartAt" | "sleepEndAt" | "sleepType" | "sleepState">;
+
+export interface PublicSourceWindow {
+  sleepTimesByProvider: ReadonlyMap<string, readonly PublicSourceSleepTimes[]>;
+  /** Select already-read points in provider order, followed by stored points in key order. */
+  metricPoints(keys: readonly string[]): MetricPoint[];
+}
