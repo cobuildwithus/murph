@@ -1826,7 +1826,8 @@ safely ignores the extra variable. Merging the reader first makes
 After the merge, run `describe-key` and use the v2 descriptor to re-seal any
 pending v1 request before dispatch.
 
-The P-256 automation key continues to serve runtime root access. Production
+The dedicated ML-KEM-768 PKCS#8 recovery key opens the sealed request, while
+the ML-KEM-768 Cloudflare automation private JWK opens the runtime root. Production
 private keys and plaintext stay inside the protected hosted environment.
 The job never uploads recovery files or raw errors.
 The census performs no restoration, checkpoint publication, mailbox

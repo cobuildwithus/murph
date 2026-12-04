@@ -10,16 +10,20 @@ type EnvSource = Readonly<Record<string, string | undefined>>;
 
 export const HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR =
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON must not be configured in the Web runtime.";
+export const HOSTED_CLOUDFLARE_PRIVATE_KEY_WEB_RUNTIME_ERROR =
+  "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK must not be configured in the Web runtime.";
 
 export async function listHostedCryptoStandbyEnvErrors(
   source: EnvSource = process.env,
   input: { requireCompletePreload?: boolean } = {},
 ): Promise<string[]> {
-  if (
-    !input.requireCompletePreload
-    && source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON?.trim()
-  ) {
-    return [HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR];
+  if (!input.requireCompletePreload) {
+    if (source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON?.trim()) {
+      return [HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR];
+    }
+    if (source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK?.trim()) {
+      return [HOSTED_CLOUDFLARE_PRIVATE_KEY_WEB_RUNTIME_ERROR];
+    }
   }
 
   try {

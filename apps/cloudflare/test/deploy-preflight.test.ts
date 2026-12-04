@@ -326,11 +326,21 @@ describe("deploy preflight helpers", () => {
     for (const [name, value] of [
       ["HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM", ec.publicKey.export({ format: "pem", type: "spki" })],
       ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK", JSON.stringify(ec.privateKey.export({ format: "jwk" }))],
+      ["HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK", JSON.stringify(ec.privateKey.export({ format: "jwk" }))],
+      ["HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", JSON.stringify({ v0: ec.publicKey.export({ format: "jwk" }) })],
     ] as const) {
       expect(() => assertHostedDeployEnvironment(
         createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
       )).toThrow(name);
     }
+    const mismatchedCallbackPub = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" });
+    expect(() => assertHostedDeployEnvironment(
+      createRequiredWorkerDeployEnv({
+        HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "v2",
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ v2: mismatchedCallbackPub }),
+      }),
+      { deployWorker: true },
+    )).toThrow("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID v2 must match the active public JWK");
   });
 
   const authorityEntry = { publicKeyPem: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM, status: "verify_only" };

@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   assertHostedCryptoStandbyEnv,
+  HOSTED_CLOUDFLARE_PRIVATE_KEY_WEB_RUNTIME_ERROR,
   HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR,
   listHostedCryptoStandbyEnvErrors,
 } from "../scripts/check-hosted-crypto-standby-env";
@@ -35,10 +36,13 @@ describe("hosted crypto standby environment preflight", () => {
     await expect(assertHostedCryptoStandbyEnv({ [field]: value })).rejects.toThrow(field);
   });
 
-  it("reports only the binding name for malformed private JWK JSON", async () => {
-    const field = "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK";
-    expect(await listHostedCryptoStandbyEnvErrors({ [field]: "private-json-canary" }))
-      .toEqual([`${field} must contain a valid post-quantum key.`]);
+  it("rejects HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK in the Web runtime without echoing key material", async () => {
+    const mlKemPrivate = JSON.stringify(generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" }));
+    for (const value of [mlKemPrivate, "private-json-canary"]) {
+      expect(await listHostedCryptoStandbyEnvErrors({
+        HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: value,
+      })).toEqual([HOSTED_CLOUDFLARE_PRIVATE_KEY_WEB_RUNTIME_ERROR]);
+    }
   });
 
   it("accepts structurally valid Web standby keyrings", async () => {
