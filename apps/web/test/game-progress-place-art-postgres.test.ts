@@ -3,6 +3,8 @@ import pg from "pg";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPrisma } from "../src/lib/prisma";
 
+const images = vi.hoisted(() => ({ putPrivateImage: vi.fn(), purgePrivateImage: vi.fn(), privateImageDelivery: vi.fn() }));
+vi.mock("../src/lib/hosted-execution/control", () => ({ readHostedExecutionControlClientIfConfigured: () => images }));
 const after = vi.hoisted(() => ({ jobs: [] as (() => Promise<void>)[] }));
 vi.mock("next/server", () => ({ after: (job: () => Promise<void>) => { after.jobs.push(job); } }));
 import { ART_DEADLINE_MS, artState, claimArt, ensureArt, finishArt, readArtBytes, readArtRows, spendImageAttempt } from "../src/lib/game/progress/place-art";
@@ -25,6 +27,7 @@ async function clear() {
 
 describe.skipIf(!enabled)("shared place art store", () => {
   beforeEach(async () => {
+    vi.resetAllMocks();
     after.jobs.length = 0;
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(day);
@@ -79,15 +82,36 @@ describe.skipIf(!enabled)("shared place art store", () => {
     }
   });
 
-  it("lets only the claiming attempt finish, and never changes ready bytes", async () => {
-    expect(await claimArt("poster:v1:test-b", "poster", day)).toBe(1);
-    // The first attempt went stale and a second reader took the row over.
-    expect(await claimArt("poster:v1:test-b", "poster", at(ART_DEADLINE_MS + 1))).toBe(2);
-    expect(await finishArt("poster:v1:test-b", 1, { bytes: Buffer.from("late") })).toBe(false);
-    expect(await finishArt("poster:v1:test-b", 2, { bytes: Buffer.from("fresh") })).toBe(true);
-    expect(await finishArt("poster:v1:test-b", 2, { bytes: Buffer.from("again") })).toBe(false);
-    expect(await claimArt("poster:v1:test-b", "poster", at(10 * ART_DEADLINE_MS))).toBeNull();
-    expect((await readArtBytes("poster:v1:test-b"))?.toString()).toBe("fresh");
+  it("publishes only the current claim and purges the late finisher's exclusive key", async () => {
+    const key = "poster:v1:test-b";
+    await ensureArt([{ key, kind: "poster", make: async () => Buffer.from("late") }], new Map());
+    vi.setSystemTime(at(ART_DEADLINE_MS + 1));
+    await ensureArt([{ key, kind: "poster", make: async () => Buffer.from("fresh") }], await readArtRows([key]));
+    await after.jobs[1]!();
+    await after.jobs[0]!();
+    const [winner, loser] = images.putPrivateImage.mock.calls.map(([input]) => input);
+    expect(winner).toMatchObject({ userId: "shared:place-art", mediaId: expect.stringMatching(/^x\//u), bytes: Buffer.from("fresh") });
+    expect(loser.mediaId).not.toBe(winner.mediaId);
+    expect(images.purgePrivateImage).toHaveBeenCalledExactlyOnceWith({ userId: winner.userId, mediaId: loser.mediaId });
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where: { key } })).toMatchObject({
+      attempts: 2, status: "ready", bytes: null, imageKey: winner.mediaId,
+    });
+    expect(await claimArt(key, "poster", at(10 * ART_DEADLINE_MS))).toBeNull();
+    images.privateImageDelivery.mockResolvedValue({ url: "https://imagedelivery.net/test/photo?exp=1&sig=test", expiresAt: day.toISOString() });
+    vi.stubGlobal("fetch", async () => new Response(winner.bytes, { headers: { "Content-Type": "image/jpeg" } }));
+    expect(await readArtBytes(key)).toEqual(Buffer.from("fresh"));
+    expect(images.privateImageDelivery).toHaveBeenCalledExactlyOnceWith({ userId: winner.userId, mediaId: winner.mediaId, variant: "photo" });
+  });
+
+  it("marks an unsuccessful stage failed even when best-effort cleanup fails", async () => {
+    const key = "poster:v1:test-stage";
+    images.putPrivateImage.mockRejectedValueOnce(new Error("upload unavailable"));
+    images.purgePrivateImage.mockRejectedValueOnce(new Error("cleanup unavailable"));
+    await ensureArt([{ key, kind: "poster", make: async () => Buffer.from("poster") }], new Map());
+    await after.jobs[0]!();
+    const { userId, mediaId } = images.putPrivateImage.mock.calls[0]![0];
+    expect(images.purgePrivateImage).toHaveBeenCalledExactlyOnceWith({ userId, mediaId });
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where: { key } })).toMatchObject({ status: "failed", imageKey: null, bytes: null });
   });
 
   it("retries a failure after an hour, three attempts in all", async () => {
@@ -172,6 +196,8 @@ describe.skipIf(!enabled)("shared place art store", () => {
     expect(views.filter(view => view.state === "making")).toHaveLength(5);
     expect(await readPlaceStory(place, { client })).toEqual({ state: "ready", ...story });
     expect(write).toHaveBeenCalledTimes(1);
-    expect(storyKey(place.id)).toBe("story:v1:test-c");
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where: { key: storyKey(place.id) } })).toMatchObject({
+      bytes: null, storyJson: JSON.stringify(story), imageKey: null,
+    });
   });
 });

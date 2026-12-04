@@ -26,6 +26,16 @@ signed URL is persisted or logged. Other private/health data keeps its encryptio
 contract. See `ARCHITECTURE.md` § Weekly Game and `apps/cloudflare/DEPLOY.md`
 § Private weekly game images for variant isolation and deletion requirements.
 
+Place posters and base maps are shared, non-personal imagery. Web draws the
+member's route overlay separately for each request. Place art uses the same
+private Images routes with a reserved storage owner. Hosted member IDs start
+with `hbm_`, so none can take that value, and account deletion sweeps only its
+target members' creators.
+Web OIDC authenticates the deployment. The Worker requires the bound-user header
+to match the route owner. The place-art module supplies that owner after Web
+authenticates the art request or authorizes the Ops migration. A shared upload
+left without an elected key requires operator reconciliation.
+
 Game summary payloads use per-poster secure-box encryption bound to the entry
 row and payload field. Seal before opening a database transaction; decrypt only
 entries in the existing viewer-visible set. Strict closed shapes exclude raw

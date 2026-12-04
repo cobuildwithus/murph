@@ -19,7 +19,7 @@ const story = { title: 'River mills town', facts: ['It sits on a river.', 'Mills
 const client = (output: unknown, status = 'completed') => ({ responses: { create: mocks.create.mockResolvedValue({ status, output_text: JSON.stringify(output) }) },
   post: mocks.post }) as unknown as OpenAI;
 const row = (status: string, ageMs: number, attempts = 1, bytes: Uint8Array | null = null) =>
-  ({ status, bytes, attempts, startedAt: new Date(Date.now() - ageMs) });
+  ({ status, bytes, storyJson: null, attempts, startedAt: new Date(Date.now() - ageMs) });
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -32,14 +32,17 @@ describe('Progress postcard stories', () => {
     const admit = vi.fn(async () => true);
     expect(await readPlaceStory(place, { client: client(story), admit })).toEqual({ state: 'ready', ...story });
     expect(mocks.claim).toHaveBeenCalledWith(storyKey('dplace-mid'), 'story', expect.any(Date), { deadlineMs: 12_000, retryAfterMs: 60_000, budgeted: false });
-    expect(mocks.finish).toHaveBeenCalledWith('story:v1:dplace-mid', 1, { bytes: Buffer.from(JSON.stringify(story)) });
+    expect(mocks.finish).toHaveBeenCalledWith('story:v1:dplace-mid', 1, { storyJson: JSON.stringify(story) });
     const request = mocks.create.mock.calls[0]![0];
     expect(request).toMatchObject({ model: 'gpt-6-luna', store: false, reasoning: { effort: 'none' }, input: JSON.stringify({ place: place.label }) });
     expect(admit).toHaveBeenCalledTimes(1);
   });
 
-  it('reads a saved story with no write, no claim and no allowance', async () => {
-    mocks.find.mockResolvedValue(row('ready', 60_000, 1, Buffer.from(JSON.stringify(story))));
+  it.each([
+    { bytes: Buffer.from(JSON.stringify(story)), storyJson: null },
+    { bytes: null, storyJson: JSON.stringify(story) },
+  ])('reads either saved representation without spending a write', async payload => {
+    mocks.find.mockResolvedValue({ ...row('ready', 60_000), ...payload });
     const admit = vi.fn(async () => true);
     expect(await readPlaceStory(place, { client: client(story), admit })).toEqual({ state: 'ready', ...story });
     expect(mocks.create).not.toHaveBeenCalled(); expect(mocks.claim).not.toHaveBeenCalled(); expect(admit).not.toHaveBeenCalled();
@@ -52,6 +55,13 @@ describe('Progress postcard stories', () => {
     mocks.claim.mockResolvedValue(null);
     expect(await readPlaceStory(place, { client: client(story) })).toEqual({ state: 'making', typicalSeconds: 3 });
     expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it('returns the elected story when a late writer loses its claim', async () => {
+    const saved = { ...story, title: 'Harbor marker' };
+    mocks.find.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...row('ready', 0), storyJson: JSON.stringify(saved) });
+    mocks.finish.mockResolvedValueOnce(false);
+    expect(await readPlaceStory(place, { client: client(story) })).toEqual({ state: 'ready', ...saved });
   });
 
   it('records a refused write and says it failed', async () => {

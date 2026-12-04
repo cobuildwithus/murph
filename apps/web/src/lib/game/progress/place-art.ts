@@ -2,6 +2,10 @@ import 'server-only';
 import { after } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { getPrisma } from '../../prisma';
+import { newPrivateImageKey, purgePrivateImage, readPrivateImage, signedPrivateImage, stagePrivateImage, stageVerified, type PrivateImageVariant } from '../../private-images';
+
+// Hosted member IDs start with hbm_. Only this module selects the shared Images owner.
+const PLACE_ART_OWNER = 'shared:place-art';
 
 /**
  * Shared place art: a poster per public place and a painting per route map,
@@ -82,23 +86,68 @@ export async function claimArt(key: string, kind: ArtKind, now = new Date(), rul
   }
 }
 
-/** Only the attempt that claimed the row may finish it; ready bytes never change. */
-export async function finishArt(key: string, version: number, result: { bytes: Buffer } | { failure: ArtFailure }): Promise<boolean> {
-  const outcome = 'bytes' in result
-    ? Prisma.sql`status = 'ready', bytes = ${result.bytes}, ready_at = ${new Date()}`
-    : Prisma.sql`status = 'failed', failure_code = ${result.failure}`;
-  const done = await getPrisma().$executeRaw`
-    UPDATE game_place_art SET ${outcome}
-    WHERE key = ${key} AND attempts = ${version} AND status = 'making'`;
-  return done === 1;
+/** Only the attempt that claimed the row may publish its payload. */
+export async function finishArt(key: string, version: number, result: { imageKey: string } | { storyJson: string } | { failure: ArtFailure }): Promise<boolean> {
+  const { count } = await getPrisma().gamePlaceArt.updateMany({
+    where: { key, attempts: version, status: 'making' },
+    data: 'failure' in result ? { status: 'failed', failureCode: result.failure }
+      : { ...result, status: 'ready', readyAt: new Date(), bytes: null },
+  });
+  return count === 1;
 }
 
-export async function readArtBytes(key: string): Promise<Buffer | null> {
-  const row = await getPrisma().gamePlaceArt.findFirst({ where: { key, status: 'ready' }, select: { bytes: true } });
-  return row?.bytes ? Buffer.from(row.bytes) : null;
+async function purgeArtImage(imageKey: string) {
+  await purgePrivateImage(PLACE_ART_OWNER, imageKey).catch(() => undefined);
 }
 
-export interface ArtJob { key: string; kind: ArtKind; make: (signal: AbortSignal) => Promise<Buffer> }
+async function stageArtImage(imageKey: string, bytes: Uint8Array, stage = stagePrivateImage) {
+  try {
+    await stage(PLACE_ART_OWNER, imageKey, bytes);
+  } catch (error) {
+    await purgeArtImage(imageKey);
+    throw error;
+  }
+}
+
+export function readArtBytes(key: string): Promise<Buffer | null>;
+export function readArtBytes(key: string, variant: PrivateImageVariant): Promise<Buffer | Awaited<ReturnType<typeof signedPrivateImage>>>;
+export async function readArtBytes(key: string, variant?: PrivateImageVariant) {
+  const row = await getPrisma().gamePlaceArt.findFirst({
+    where: { key, status: 'ready' }, select: { imageKey: true, bytes: true },
+  });
+  if (!row?.imageKey) return row?.bytes ? Buffer.from(row.bytes) : null;
+  return variant ? signedPrivateImage(PLACE_ART_OWNER, row.imageKey, variant) : readPrivateImage(PLACE_ART_OWNER, row.imageKey);
+}
+
+export async function migratePlaceArt() {
+  const db = getPrisma();
+  const stories = await db.$executeRaw`
+    UPDATE game_place_art SET story_json = convert_from(bytes, 'UTF8'), bytes = NULL
+    WHERE kind = 'story' AND status = 'ready' AND story_json IS NULL AND bytes IS NOT NULL`;
+  const images = { migrated: 0, skipped: 0 };
+  // The shared backlog fits one batch. A larger backlog resumes from the remaining legacy rows.
+  const legacy = { kind: { in: ['poster', 'map'] }, status: 'ready', imageKey: null, bytes: { not: null } };
+  let lastKey = '';
+  for (let i = 0; i < 32; i++) {
+    const row = await db.gamePlaceArt.findFirst({ where: { ...legacy, key: { gt: lastKey } },
+      orderBy: { key: 'asc' }, select: { key: true, bytes: true } });
+    if (!row?.bytes) break;
+    lastKey = row.key;
+    const imageKey = newPrivateImageKey();
+    await stageArtImage(imageKey, row.bytes, stageVerified);
+    const { count } = await db.gamePlaceArt.updateMany({
+      where: { ...legacy, key: row.key }, data: { imageKey, bytes: null },
+    });
+    if (count) images.migrated++;
+    else {
+      await purgeArtImage(imageKey);
+      images.skipped++;
+    }
+  }
+  return { stories, images };
+}
+
+export interface ArtJob { key: string; kind: 'poster' | 'map'; make: (signal: AbortSignal) => Promise<Buffer> }
 
 /**
  * Claims up to `limit` missing pieces and makes them after the response, each
@@ -117,11 +166,13 @@ export async function ensureArt(jobs: readonly ArtJob[], rows: ReadonlyMap<strin
     const startedAt = new Date();
     const version = await claimArt(job.key, job.kind, startedAt).catch(() => null);
     if (version === null) continue;
+    const imageKey = newPrivateImageKey();
     started.set(job.key, { key: job.key, status: 'making', startedAt });
     after(async () => {
       const signal = AbortSignal.timeout(ART_DEADLINE_MS);
       try {
-        await finishArt(job.key, version, { bytes: await job.make(signal) });
+        await stageArtImage(imageKey, await job.make(signal));
+        if (!await finishArt(job.key, version, { imageKey })) await purgeArtImage(imageKey);
       } catch (error) {
         const failure = signal.aborted ? 'timeout' : error instanceof ArtError ? error.code : 'generation_failed';
         await finishArt(job.key, version, { failure }).catch(() => undefined);

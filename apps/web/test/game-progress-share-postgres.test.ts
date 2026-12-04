@@ -593,3 +593,70 @@ describe.skipIf(!enabled)('medal image migration', () => {
     else expect(await f.share()).toMatchObject({ status: 'failed', failureCode: 'timeout', storageKey, imageKey: null });
   });
 });
+
+describe.skipIf(!enabled)('shared place art Ops migration', () => {
+  const poster = 'poster:v1:ops-copy', story = 'story:v1:ops-copy', map = 'map:v1:ops-copy';
+  const where = { key: poster };
+  const post = (body: object = { placeArt: true }) => migrateImages(new Request('https://example.test/api/ops/image-migration', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  const migrate = async () => {
+    const response = await post();
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  afterEach(async () => { await db.gamePlaceArt.deleteMany({ where: { key: { in: [poster, story, map] } } }); });
+
+  it('rejects the storage owner on the member path', async () => {
+    const memberId = 'shared:place-art';
+    expect((await post({ memberId })).status).toBe(400);
+    expect((await post({ placeArt: true, memberId: 'hbm_fixture' })).status).toBe(400);
+    expect((await post({ placeArt: false })).status).toBe(400);
+    expect(mocks.stage).not.toHaveBeenCalled();
+  });
+
+  it('copies stories once and purges only the image that loses a concurrent copy', async () => {
+    const json = JSON.stringify({ title: 'Harbor cliffs', facts: ['A lighthouse marks the harbor entrance.', 'The cliffs shelter a small cove.', 'Fishing boats use the stone quay.'] });
+    await db.gamePlaceArt.createMany({ data: [
+      { key: poster, kind: 'poster', status: 'ready', bytes: new Uint8Array(source) },
+      { key: story, kind: 'story', status: 'ready', bytes: Buffer.from(json) },
+      { key: map, kind: 'map', status: 'failed', failureCode: 'refused' },
+    ] });
+    const sign = mocks.sign.getMockImplementation()!;
+    mocks.sign.mockImplementationOnce(async input => {
+      expect(await migrate()).toEqual({ stories: 0, images: { migrated: 1, skipped: 0 } });
+      return sign(input);
+    });
+    expect(await migrate()).toEqual({ stories: 1, images: { migrated: 0, skipped: 1 } });
+    const [loser, winner] = mocks.stage.mock.calls.map(([input]) => input.mediaId);
+    expect(loser).not.toBe(winner);
+    expect(mocks.purgeImage).toHaveBeenCalledExactlyOnceWith({ userId: 'shared:place-art', mediaId: loser });
+    expect(stored.get(key('shared:place-art', winner))).toEqual(source);
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where })).toMatchObject({ imageKey: winner, bytes: null });
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where: { key: story } })).toMatchObject({ storyJson: json, bytes: null });
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where: { key: map } })).toMatchObject({ status: 'failed', failureCode: 'refused', imageKey: null });
+    expect(await migrate()).toEqual({ stories: 0, images: { migrated: 0, skipped: 0 } });
+    expect(mocks.stage).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries from bytes after an interrupted stage and keeps a committed key after a lost response', async () => {
+    await db.gamePlaceArt.create({ data: { ...where, kind: 'poster', status: 'ready', bytes: new Uint8Array(source) } });
+    vi.spyOn(db.gamePlaceArt, 'updateMany').mockRejectedValueOnce(new Error('interrupted after verification'));
+    expect((await post()).ok).toBe(false);
+    const legacy = await db.gamePlaceArt.findUniqueOrThrow({ where });
+    expect(legacy.imageKey).toBeNull();
+    expect(Buffer.from(legacy.bytes!)).toEqual(source);
+
+    // The copy commits, then the process loses the response before checking for the next row.
+    vi.spyOn(db.gamePlaceArt, 'findFirst').mockResolvedValueOnce(legacy).mockRejectedValueOnce(new Error('interrupted after commit'));
+    expect((await post()).ok).toBe(false);
+    const [abandoned, elected] = mocks.stage.mock.calls.map(([input]) => input.mediaId);
+    expect(elected).toBeTruthy();
+    expect(elected).not.toBe(abandoned);
+    expect(await db.gamePlaceArt.findUniqueOrThrow({ where })).toMatchObject({ imageKey: elected, bytes: null });
+    expect(await migrate()).toEqual({ stories: 0, images: { migrated: 0, skipped: 0 } });
+    expect(mocks.stage).toHaveBeenCalledTimes(2);
+    expect(stored.get(key('shared:place-art', elected))).toEqual(source);
+    expect(mocks.purgeImage).not.toHaveBeenCalled();
+  });
+});

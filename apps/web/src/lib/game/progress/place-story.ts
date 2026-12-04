@@ -53,7 +53,7 @@ export function cleanStory(value: unknown): Story | null {
   return fits(title, 40) && facts.every(fact => fits(fact, 220)) ? { title, facts } : null;
 }
 
-type Row = { status: string; bytes: Uint8Array | null; startedAt: Date; attempts: number } | null;
+type Row = { status: string; storyJson: string | null; bytes: Uint8Array | null; startedAt: Date; attempts: number } | null;
 
 /**
  * What a row shows: ready, someone else still writing it, or failed; null only when a claim could take it (the
@@ -63,7 +63,8 @@ export function shown(row: Row, now = Date.now()): StoryView | null {
   if (!row) return null;
   if (row.status === 'ready') {
     let story: Story | null = null;
-    try { story = row.bytes ? cleanStory(JSON.parse(Buffer.from(row.bytes).toString('utf8'))) : null; } catch { /* failed below */ }
+    const json = row.storyJson ?? (row.bytes && Buffer.from(row.bytes).toString('utf8'));
+    try { story = json ? cleanStory(JSON.parse(json)) : null; } catch { /* failed below */ }
     return story ? { state: 'ready', ...story } : { state: 'failed' };
   }
   const age = now - row.startedAt.getTime();
@@ -94,7 +95,7 @@ async function write(label: string, client: OpenAI, signal: AbortSignal): Promis
 export async function readPlaceStory(place: { id: string; label: string },
   options: { client?: OpenAI; admit?: () => Promise<boolean> } = {}): Promise<StoryView> {
   const key = storyKey(place.id), db = getPrisma();
-  const read = (): Promise<Row> => db.gamePlaceArt.findUnique({ where: { key }, select: { status: true, bytes: true, startedAt: true, attempts: true } });
+  const read = (): Promise<Row> => db.gamePlaceArt.findUnique({ where: { key }, select: { status: true, storyJson: true, bytes: true, startedAt: true, attempts: true } });
   const before = shown(await read());
   if (before) return before;
   const apiKey = process.env.OPENAI_API_KEY;
@@ -108,7 +109,7 @@ export async function readPlaceStory(place: { id: string; label: string },
     const client = options.client ?? new OpenAI({ apiKey, adminAPIKey: null, baseURL: 'https://api.openai.com/v1',
       organization: null, project: null, webhookSecret: null, maxRetries: 0, logLevel: 'off' });
     const story = await write(place.label, client, signal);
-    await finishArt(key, attempt, { bytes: Buffer.from(JSON.stringify(story), 'utf8') });
+    if (!await finishArt(key, attempt, { storyJson: JSON.stringify(story) })) return shown(await read()) ?? { state: 'failed' };
     return { state: 'ready', ...story };
   } catch (error) {
     const failure: ArtFailure = signal.aborted ? 'timeout' : error instanceof ArtError ? error.code : 'generation_failed';

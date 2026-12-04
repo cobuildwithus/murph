@@ -6112,7 +6112,7 @@ inference. The following classification covers every column of exactly
 | `game_progress_task_measure` | `measure_encrypted`: inferred name, quantity and unit | `lookup`: member-bound normalized task text plus check-in kind | `member_id`: owner FK; `created_at`: insertion time |
 | `game_progress_share` | None in the row; new generated JPEGs live in private Cloudflare Images | `award_lookup`: existing member-bound award identity | `storage_key`: random attempt primary key and legacy Progress locator; `image_key`: nullable unique private Images key; `member_id`: owner FK; `status`: generating, ready, failed or retired; `created_at`: admission time, also the public attempt id (base 36); `failure_code`: nullable generation_failed, timeout or refused |
 | `game_progress_share_photo` | None in the row; new prepared medal photos live in private Cloudflare Images | None | `storage_key`: random copy primary key and legacy Progress locator; `image_key`: nullable unique private Images key; `member_id`: owner FK; `status`: pending, current or retired; `created_at`: pick time |
-| `game_place_art` | None. Shared `bytes` hold a JPEG or place story. | None | `key` is `poster:v1:<place id>`, `story:v1:<place id>` or `map:v1:<size>:<geometry hash>`. `kind` selects poster, story or map. `status` is making, ready or failed. `attempts` counts up to three charged claims and is the claim's generation. `started_at` and `ready_at` record claim and completion time. A failure sets `failure_code` to generation_failed, timeout, refused or drifted. |
+| `game_place_art` | None. Shared posters and base maps live in private Cloudflare Images. `story_json` holds postcard text. Legacy rows hold JPEG or UTF-8 JSON in `bytes`. | None | `key` is `poster:v1:<place id>`, `story:v1:<place id>` or `map:v1:<size>:<geometry hash>`. `kind` selects poster, story or map. `image_key` identifies the private Images object. `status` is making, ready or failed. `attempts` counts up to three charged claims and is the claim's generation. `started_at` and `ready_at` record claim and completion time. A failure sets `failure_code` to generation_failed, timeout, refused or drifted. |
 | `game_place_art_budget` | None | None | `day`: UTC date; `attempts`: image attempts that day, by game art and Health wins run paintings |
 
 Posters use a public Mapbox place name (`types=place`) and its place ID. Game
@@ -6120,8 +6120,13 @@ route paintings use satellite imagery for legs of 50 km or more. The server
 draws the member's line on the painting per request. The shared JPEGs omit
 route overlays and member details, so everyone requesting a key can reuse its
 painting. Members' route legs keep each town's place ID and name inside sealed
-`state_encrypted`. Ready bytes are immutable. A claim can finish its row only
-while its generation matches its charged attempts. Image claims reserve a unit
+`state_encrypted`. A ready version has immutable content. The place-art module stages each generated
+JPEG under a fresh exclusive key owned by `shared:place-art`. Only the matching
+attempt can publish the key while the row is making. A losing attempt purges its
+staged key best effort. The authenticated art route returns a five-minute signed
+link with private, no-store caching. The map compositor reads the signed photo
+rendition through `readArtBytes` before drawing the member's line. Both readers
+accept legacy JPEG bytes until Ops verifies each copy and swaps its locator. Image claims reserve a unit
 from the UTC day's shared budget, which Health wins run paintings also spend.
 Each Health wins run painting belongs to its post and uses the painting attachment described with Health wins posts.
 

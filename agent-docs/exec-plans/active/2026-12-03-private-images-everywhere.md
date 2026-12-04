@@ -141,7 +141,10 @@ The release order puts the updated app before any converted Web response; PRs ca
    - disclosure copy.
    - After deploy, run the migration for the owner and verify.
 4. **Web medal photo and shares:** the same pattern, plus migration in the same Ops route.
-5. **Place art:** reserved storage owner, `story_json`, `readArtBytes` over both stores, and a copy step.
+5. **Place art:** stage each poster and base map under `shared:place-art` and publish its fresh key against the making attempt. Hosted member IDs start with `hbm_`, and the member migration path rejects this owner, so no member can hold it. Stories finish into `story_json`.
+   - Deploy the additive columns and widened ready-payload check before Web. Once a write or copy publishes an image key or story JSON, a rollback must retain the dual reader.
+   - Run `POST /api/ops/image-migration` with `{"placeArt":true}`. It copies ready stories first, then verifies up to 32 ready JPEGs per call, one at a time, before swapping each row’s bytes for the elected key. Repeat until the action reports zero conversions. Failed rows retain their claim history.
+   - Check a signed poster in the app and a painted map with its route line before the contract step. Known losers purge best effort. An interrupted upload or an unacknowledged publish can leave an object for shared-owner reconciliation.
 6. **Contract:** drop `painting_encrypted`, `storage_key_encrypted`, the medal and share sealed paths, `game_place_art.bytes` and the migration route; enforce `image_key` NOT NULL where live.
 
 ## Verification
