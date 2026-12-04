@@ -1008,6 +1008,23 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       .toEqual([...Array(6).fill(true), ...Array(14).fill(false)]);
   });
 
+  it("leaves out a link that is not signed in time, and still answers the page", async () => {
+    const author = await person();
+    const posts = [{ id: randomUUID(), authorMemberId: author.id }];
+    await db.healthPost.createMany({ data: posts });
+    await db.healthPostAttachment.createMany({ data: posts.map(({ id }) => ({
+      id: randomUUID(), memberId: author.id, postId: id, status: "published", imageKey: `x/${randomUUID()}`,
+    })) });
+    imageControl.privateImageDelivery.mockImplementation(() => new Promise(() => {}));
+    const started = performance.now();
+    const response = await feed(author.request("feed?delivery=signed"));
+    expect(response.status).toBe(200);
+    expect(performance.now() - started).toBeLessThan(5_000);
+    const [post] = (await response.json()).posts;
+    expect(post.attachmentId).toBeTruthy();
+    expect(post.photoDelivery).toBeUndefined();
+  });
+
   it("clears a painting with its route card or its post, and never stores one after either", async () => {
     const author = await person(), partner = await person();
     await pair(author, partner);

@@ -2807,8 +2807,8 @@ esac
     const cronPaths = (vercelJson.crons ?? []).map((cron) => cron.path).sort();
 
     assert.deepEqual(cronPaths, [
+      "/api/game/v1/health/feed",
       "/api/internal/device-sync/apple-health-reopen-push/cron",
-      "/api/internal/game/warm/cron",
       "/api/internal/health/age-texts/cron",
       "/api/internal/health/commitment-texts/cron",
       "/api/internal/health/win-texts/cron",
@@ -2885,10 +2885,10 @@ esac
     );
     assert.deepEqual(
       (vercelJson.crons ?? []).find(
-        (cron) => cron.path === "/api/internal/game/warm/cron",
+        (cron) => cron.path === "/api/game/v1/health/feed",
       ),
       {
-        path: "/api/internal/game/warm/cron",
+        path: "/api/game/v1/health/feed",
         schedule: "* * * * *",
       },
     );
