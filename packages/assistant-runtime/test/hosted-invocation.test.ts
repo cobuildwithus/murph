@@ -221,6 +221,50 @@ describe("runHostedWorkspaceInvocation", () => {
     expect(capturedOptions[0]?.preparedWorkspaceRestore).toBe(preparedWorkspaceRestore);
   });
 
+  it.each(["returns", "throws"] as const)("releases the committed checkpoint archive after the runtime %s", async (outcome) => {
+    const durableRoot = await mkdtemp(path.join(tmpdir(), "hosted-invocation-release-"));
+    cleanupPaths.push(durableRoot);
+    const vaultRoot = path.join(durableRoot, "durable", "vault");
+    await mkdir(vaultRoot, { recursive: true });
+    const events: string[] = [];
+    mocks.runHostedWorkspaceRuntimeJobInProcess.mockImplementation(async () => {
+      events.push("runtime");
+      if (outcome === "throws") throw new Error("Synthetic runtime failure");
+      return { nextWakeAt: null, redactedStatus: null, status: "idle" as const };
+    });
+    const platform = createRuntimePlatform();
+    platform.workspaceSnapshotPort = {
+      ...platform.workspaceSnapshotPort!,
+      async releaseCommittedSnapshotArchive() {
+        events.push("release");
+        // A failed cleanup must not replace the invocation outcome.
+        throw new Error("Synthetic release failure");
+      },
+    };
+    const job = createWorkspaceJob();
+
+    const invocation = runHostedWorkspaceInvocation({
+      job,
+      mailboxPayloadDecoder: createMailboxPayloadDecoder(),
+      platform,
+      readCurrentLease: () => ({
+        attemptId: job.request.attemptId,
+        leaseGeneration: job.request.leaseGeneration,
+        providerEgressToken: job.request.providerEgressToken ?? null,
+        userId: job.request.userId,
+        workspaceVersion: job.request.workspaceVersion,
+      }),
+      runtimeWakeSignal: createTestRuntimeWakeSignal(),
+      snapshotArchiveBuilder: createSnapshotArchiveBuilder(),
+      vaultRoot,
+      waitForBackgroundAssistantWork: async () => undefined,
+    });
+
+    if (outcome === "throws") await expect(invocation).rejects.toThrow("Synthetic runtime failure");
+    else await expect(invocation).resolves.toMatchObject({ status: "idle" });
+    expect(events).toEqual(["runtime", "release"]);
+  });
+
   it("fails before runtime launch when the current lease reader is missing", async () => {
     mocks.runHostedWorkspaceRuntimeJobInProcess.mockClear();
     const durableRoot = await mkdtemp(path.join(tmpdir(), "hosted-invocation-"));

@@ -993,6 +993,51 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each([true, false])("hands only a committed archive to the snapshot port (committed=%s)", async (committed) => {
+    const log = vi.spyOn(observability, "emitHostedExecutionStructuredLog");
+    const vaultRoot = await createVaultRoot();
+    const { calls, platform } = createRuntimePlatform();
+    const retainCommittedSnapshotArchive = vi.fn<
+      NonNullable<WorkspaceSnapshotPort["retainCommittedSnapshotArchive"]>
+    >(async () => {});
+    platform.workspaceSnapshotPort = { ...platform.workspaceSnapshotPort!, retainCommittedSnapshotArchive };
+    if (!committed) {
+      const complete = calls.completeSnapshotSession.getMockImplementation()!;
+      calls.completeSnapshotSession.mockImplementationOnce(async input => {
+        const completed = await complete(input);
+        completed.checkpoint.checkpointed = false;
+        return completed;
+      });
+    }
+    const snapshotArchiveBuilder = createSnapshotArchiveBuilder();
+    const options = createBridgeOptions({ platform, vaultRoot, snapshotArchiveBuilder });
+
+    await options.createCheckpointSnapshot(createCheckpointInput("idle_shutdown"));
+
+    const built = await vi.mocked(snapshotArchiveBuilder.buildEncryptedSnapshot).mock.results[0]!.value;
+    // Every archive reports its size breakdown; below the threshold it is info.
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      details: expect.objectContaining({ encryptedByteSize: built.encryptedByteSize, warnEncryptedBytes: 512 }),
+      level: "info",
+      message: "Hosted workspace snapshot archive built.",
+      phase: "checkpoint",
+    }));
+    if (committed) {
+      expect(retainCommittedSnapshotArchive).toHaveBeenCalledExactlyOnceWith({
+        dataKey: "data-key-base64",
+        encryptedFilePath: built.encryptedFilePath,
+        ref: calls.completeSnapshotSession.mock.lastCall![0].ref,
+        temporaryDirectoryPath: built.temporaryDirectoryPath,
+      });
+      // The port owns the retained bytes now; the bridge must not delete them.
+      expect(existsSync(built.encryptedFilePath)).toBe(true);
+      await rm(built.temporaryDirectoryPath, { force: true, recursive: true });
+    } else {
+      expect(retainCommittedSnapshotArchive).not.toHaveBeenCalled();
+      expect(existsSync(built.temporaryDirectoryPath)).toBe(false);
+    }
+  });
+
   it("fails closed when the mailbox decoder is missing", () => {
     const { platform } = createRuntimePlatform();
 
