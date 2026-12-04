@@ -107,6 +107,10 @@ export async function runHostedWorkspaceInvocation(
       signal: input.signal ?? null,
     });
   } finally {
+    // The runtime has drained its vault-share reader; no restore needs the
+    // committed local archive after this invocation.
+    await input.platform.workspaceSnapshotPort?.releaseCommittedSnapshotArchive?.()
+      .catch(() => undefined);
     await drainHostedAssistantDeliveryControlPlaneWritesBestEffort({
       timeoutMs: 2_000,
     });

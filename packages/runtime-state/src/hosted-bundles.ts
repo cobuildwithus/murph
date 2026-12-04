@@ -70,6 +70,8 @@ export interface HostedWorkspaceSnapshotArchiveEntry {
   absolutePath: string;
   archivePath: string;
   kind: "directory" | "file";
+  /** Plan-time file mtime; the archiver proves files are unchanged after tar. */
+  mtimeMs: number | null;
   relativePath: string;
   root: "operator-home" | "vault";
   size: number | null;
@@ -404,14 +406,7 @@ async function collectHostedWorkspaceRootArchiveEntries(input: {
 
   const explicitRelativePaths = input.explicitRelativePaths ?? new Set<string>();
   const excludedRelativePaths = input.excludedRelativePaths ?? new Set<string>();
-
-  function hasExplicitDescendant(relativePath: string): boolean {
-    return [...explicitRelativePaths].some((explicitPath) =>
-      relativePath.length === 0
-      || explicitPath === relativePath
-      || explicitPath.startsWith(`${relativePath}${path.posix.sep}`)
-    );
-  }
+  const walkedRelativePaths = collectWorkspaceSnapshotWalkedRelativePaths(explicitRelativePaths);
 
   async function visit(currentPath: string): Promise<void> {
     assertHostedWorkspaceSnapshotArchivePlanLive(input.signal);
@@ -425,7 +420,7 @@ async function collectHostedWorkspaceRootArchiveEntries(input: {
     }
     const policyIncluded = relativePath.length > 0 && input.includeRelativePath(relativePath);
     const explicitIncluded = explicitRelativePaths.has(relativePath);
-    const explicitDescendant = hasExplicitDescendant(relativePath);
+    const explicitDescendant = walkedRelativePaths.has(relativePath);
     const archivePath = joinHostedWorkspaceArchivePath(rootArchivePrefix, relativePath);
     if (relativePath.length > 0 && !policyIncluded && !explicitDescendant) {
       return;
@@ -461,6 +456,7 @@ async function collectHostedWorkspaceRootArchiveEntries(input: {
         absolutePath: currentPath,
         archivePath,
         kind: "file",
+        mtimeMs: stats.mtimeMs,
         relativePath,
         root: input.root,
         size: stats.size,
@@ -493,6 +489,7 @@ async function collectHostedWorkspaceRootArchiveEntries(input: {
         absolutePath: currentPath,
         archivePath,
         kind: "directory",
+        mtimeMs: null,
         relativePath,
         root: input.root,
         size: null,
@@ -505,6 +502,18 @@ async function collectHostedWorkspaceRootArchiveEntries(input: {
   } finally {
     assertHostedWorkspaceSnapshotArchivePlanLive(input.signal);
   }
+}
+
+// The root, each explicit path, and every ancestor directory on the way down to
+// it are walked even when the inclusion policy would skip them.
+function collectWorkspaceSnapshotWalkedRelativePaths(paths: ReadonlySet<string>): Set<string> {
+  const closure = new Set<string>([""]);
+  for (const explicitPath of paths) {
+    for (let candidate = explicitPath; candidate !== "." && !closure.has(candidate); candidate = path.posix.dirname(candidate)) {
+      closure.add(candidate);
+    }
+  }
+  return closure;
 }
 
 function isEmptyHostedWorkspaceInboxDirectory(

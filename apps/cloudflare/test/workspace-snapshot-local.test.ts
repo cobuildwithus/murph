@@ -55,7 +55,7 @@ import {
   type EncryptedWorkspaceSnapshotFile,
   restoreEncryptedWorkspaceSnapshot,
   restoreEncryptedWorkspaceSnapshotFromEncryptedStream,
-  waitForHostedWorkspaceSnapshotProcessPipe,
+  type WorkspaceSnapshotArchiveEntryInput,
 } from "../src/workspace-snapshot-local.js";
 import { readHostedWorkspaceSnapshotProcessFailureDiagnostics } from "../src/workspace-snapshot-process-diagnostics.ts";
 
@@ -80,35 +80,6 @@ describe("workspace snapshot process pipes", () => {
       maxEncryptedBytes: cap,
       totalPlainBytes: cap - 1024,
     })).toEqual(["-9", "--long=27", "--no-progress", "-T2"]);
-  });
-
-  it("ignores premature stream closes when the child commands exit cleanly", async () => {
-    await expect(waitForHostedWorkspaceSnapshotProcessPipe(
-      Promise.reject(Object.assign(new Error("Premature close"), {
-        code: "ERR_STREAM_PREMATURE_CLOSE",
-      })),
-      [Promise.resolve(), Promise.resolve()],
-    )).resolves.toBeUndefined();
-  });
-
-  it("keeps the child command failure when a premature stream close accompanies it", async () => {
-    const processError = new Error("Hosted workspace snapshot zstd command failed with exit code 1.");
-    const processExit = Promise.reject(processError);
-    processExit.catch(() => undefined);
-
-    await expect(waitForHostedWorkspaceSnapshotProcessPipe(
-      Promise.reject(Object.assign(new Error("Premature close"), {
-        code: "ERR_STREAM_PREMATURE_CLOSE",
-      })),
-      [Promise.resolve(), processExit],
-    )).rejects.toBe(processError);
-  });
-
-  it("does not hide ordinary stream errors", async () => {
-    await expect(waitForHostedWorkspaceSnapshotProcessPipe(
-      Promise.reject(new Error("snapshot stream transform failed")),
-      [Promise.resolve(), Promise.resolve()],
-    )).rejects.toThrow("snapshot stream transform failed");
   });
 });
 
@@ -677,7 +648,9 @@ describe("workspace snapshot local restore", () => {
       // accept that authenticated archive even though new snapshots omit it.
       const archiveEntries = layout === "sections" ? archivePlan.entries : [
         ...archivePlan.entries.filter(entry => !expectedQueryEntries.includes(entry.archivePath)),
-        { absolutePath: legacyPath, archivePath: "vault/.runtime/projections/query.sqlite", kind: "file" as const },
+        ...await withPlannedStats([
+          { absolutePath: legacyPath, archivePath: "vault/.runtime/projections/query.sqlite", kind: "file" },
+        ]),
       ];
       const encrypted = await createEncryptedWorkspaceSnapshotFile({
         aad,
@@ -991,11 +964,11 @@ describe("workspace snapshot local restore", () => {
 
       await expect(createEncryptedWorkspaceSnapshotFile({
         aad,
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: largeFilePath,
           archivePath: "vault/large.bin",
           kind: "file",
-        }],
+        }]),
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
         durableRoot,
         ivBase64: Buffer.from(Uint8Array.from({ length: 12 }, (_, index) => index + 10))
@@ -1077,7 +1050,7 @@ describe("workspace snapshot local restore", () => {
           objectKey: "users/hsn_test/workspace-snapshots/snapshot_create_failure.snapshot.enc",
           snapshotId: "snapshot_create_failure", userId: "member_synthetic",
         }),
-        archiveEntries: [{ absolutePath: notePath, archivePath: "note.bin", kind: "file" }],
+        archiveEntries: await withPlannedStats([{ absolutePath: notePath, archivePath: "note.bin", kind: "file" }]),
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(Buffer.alloc(32, 7)),
         durableRoot, outputDir, ivBase64: "AQIDBAUGBwgJCgsM",
         maxEncryptedBytes: 8 * 1024 * 1024,
@@ -1124,7 +1097,7 @@ setTimeout(() => process.exit(19), 10_000);
           objectKey: "users/hsn_test/workspace-snapshots/snapshot_active_abort.snapshot.enc",
           snapshotId: "snapshot_active_abort", userId: "member_synthetic",
         }),
-        archiveEntries: [{ absolutePath: notePath, archivePath: "note.md", kind: "file" }],
+        archiveEntries: await withPlannedStats([{ absolutePath: notePath, archivePath: "note.md", kind: "file" }]),
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(Buffer.alloc(32, 7)),
         durableRoot, outputDir, ivBase64: "AQIDBAUGBwgJCgsM",
         maxEncryptedBytes: 1024 * 1024, signal: controller.signal,
@@ -1193,11 +1166,11 @@ while :; do sleep 0.01; done
           snapshotId,
           userId: "member_123",
         }),
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: notePath,
           archivePath: "vault/note.md",
           kind: "file",
-        }],
+        }]),
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
         durableRoot,
         ivBase64: Buffer.from(Uint8Array.from({ length: 12 }, (_, index) => index + 10))
@@ -1320,7 +1293,7 @@ while :; do sleep 0.01; done
       const aad = buildHostedWorkspaceSnapshotV2Aad({ objectKey, snapshotId, userId });
       const encrypted = await createEncryptedWorkspaceSnapshotFile({
         aad, dataKey, durableRoot: source,
-        archiveEntries: [{ absolutePath: path.join(source, "note.md"), archivePath: "note.md", kind: "file" }],
+        archiveEntries: await withPlannedStats([{ absolutePath: path.join(source, "note.md"), archivePath: "note.md", kind: "file" }]),
         ivBase64: "AQIDBAUGBwgJCgsM", maxEncryptedBytes: 1024 * 1024,
         outputDir: path.join(root, "archive"),
       });
@@ -1420,7 +1393,7 @@ while :; do sleep 0.01; done
   });
 
   it.each([0, 127, 4095])(
-    "erases all received plaintext after an early stream failure (%i bytes)", async (receivedBytes) => {
+    "keeps received plaintext in a private temp file and removes it after an early stream failure (%i bytes)", async (receivedBytes) => {
     const tempRoot = await mkdtemp(path.join(tmpdir(), "snapshot-restore-partial-clear-"));
     const durableRoot = path.join(tempRoot, "durable");
     const archiveBytes = 65_537;
@@ -1445,17 +1418,17 @@ while :; do sleep 0.01; done
     const plaintext = Buffer.alloc(receivedBytes, 0x3a);
     const ciphertext = cipher.update(plaintext);
     const streamFailure = new Error("synthetic object download interrupted");
-    const allocate = Buffer.allocUnsafe;
-    let archive: ReturnType<typeof Buffer.allocUnsafe> | undefined;
-    const allocation = vi.spyOn(Buffer, "allocUnsafe").mockImplementation((size) => {
-      if (size !== archiveBytes) return allocate(size);
-      // Observe plaintext erasure without reading uninitialized memory.
-      archive = Buffer.alloc(size, 0x7d);
-      return archive;
-    });
     async function* interruptedStream() {
       yield ciphertext;
-      expect(archive?.subarray(0, receivedBytes).equals(plaintext)).toBe(true);
+      // Unauthenticated plaintext is never retained in memory; it waits in a
+      // 0600 file inside the private restore directory.
+      const [restoreDir] = (await readdir(tempRoot)).filter((name) => name.startsWith(".workspace-snapshot-restore-"));
+      const archivePath = path.join(tempRoot, restoreDir ?? "missing", "workspace.tar.zst");
+      await vi.waitFor(async () => {
+        expect((await stat(archivePath)).size).toBe(receivedBytes);
+      });
+      expect((await stat(archivePath)).mode & 0o777).toBe(0o600);
+      expect((await stat(path.dirname(archivePath))).mode & 0o777).toBe(0o700);
       throw streamFailure;
     }
     try {
@@ -1465,16 +1438,112 @@ while :; do sleep 0.01; done
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey), durableRoot,
         encryptedStream: interruptedStream(), ref,
       })).rejects.toBe(streamFailure);
-      expect(archive?.subarray(0, receivedBytes).equals(Buffer.alloc(receivedBytes))).toBe(true);
-      // The unwritten suffix never held snapshot plaintext. Failed downloads
-      // must not dirty pages proportional to the advertised full archive size.
-      expect(archive?.subarray(receivedBytes).every((byte) => byte === 0x7d)).toBe(true);
       await expect(readFile(path.join(durableRoot, "existing.txt"), "utf8"))
         .resolves.toBe("existing workspace");
       await expect(readdir(tempRoot)).resolves.toEqual(["durable"]);
     } finally {
-      allocation.mockRestore();
       dataKey.fill(0);
+      await rm(tempRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("extracts only the requested archive members and rejects unsafe member paths", async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), "workspace-snapshot-extract-paths-"));
+    const sourceDurableRoot = path.join(tempRoot, "source", "durable");
+    const sourceVaultRoot = path.join(sourceDurableRoot, "vault");
+    const sourceOperatorHomeRoot = path.join(sourceDurableRoot, "home");
+    const restoredDurableRoot = path.join(tempRoot, "restored", "durable");
+    const snapshotId = "snapshot_extract_paths";
+    const objectKey = "users/hsn_test/workspace-snapshots/snapshot_extract_paths.snapshot.enc";
+    const userId = "member_123";
+    const dataKey = encodeHostedWorkspaceSnapshotV2DataKey(Buffer.alloc(32, 11));
+    try {
+      await mkdir(path.join(sourceVaultRoot, "bank"), { recursive: true });
+      await mkdir(path.join(sourceOperatorHomeRoot, ".codex", "memories"), { recursive: true });
+      await writeFile(path.join(sourceVaultRoot, "bank", "note.md"), "vault only\n");
+      await writeFile(path.join(sourceOperatorHomeRoot, ".codex", "memories", "MEMORY.md"), "operator\n");
+      const aad = buildHostedWorkspaceSnapshotV2Aad({ objectKey, snapshotId, userId });
+      const archivePlan = await collectHostedWorkspaceSnapshotArchivePlan({
+        durableRoot: sourceDurableRoot,
+        operatorHomeRoot: sourceOperatorHomeRoot,
+        vaultRoot: sourceVaultRoot,
+      });
+      expect(archivePlan.entries.some((entry) => entry.root === "operator-home")).toBe(true);
+      const encrypted = await createEncryptedWorkspaceSnapshotFile({
+        aad,
+        archiveEntries: archivePlan.entries,
+        dataKey,
+        durableRoot: sourceDurableRoot,
+        ivBase64: Buffer.alloc(12, 4).toString("base64url"),
+        maxEncryptedBytes: 16 * 1024 * 1024,
+        outputDir: path.join(tempRoot, "scratch"),
+      });
+      const ref = createHostedWorkspaceSnapshotTestRef({ aad, encrypted, objectKey, snapshotId, userId });
+
+      for (const extractPaths of [[], ["../vault"], ["/vault"], ["vault/"], ["vault/./bank"]]) {
+        await expect(restoreEncryptedWorkspaceSnapshot({
+          dataKey, durableRoot: restoredDurableRoot, encryptedFilePath: encrypted.encryptedFilePath,
+          extractPaths, ref,
+        })).rejects.toThrow(/extract path|extractPaths|path is unsafe/u);
+      }
+      // Validation runs before any restore directory exists.
+      await expect(access(path.dirname(restoredDurableRoot))).rejects.toThrow();
+
+      await restoreEncryptedWorkspaceSnapshot({
+        dataKey, durableRoot: restoredDurableRoot, encryptedFilePath: encrypted.encryptedFilePath,
+        extractPaths: ["./vault"], ref,
+      });
+      await expect(readFile(path.join(restoredDurableRoot, "vault", "bank", "note.md"), "utf8"))
+        .resolves.toBe("vault only\n");
+      await expect(readdir(restoredDurableRoot)).resolves.toEqual(["vault"]);
+      await expect(readdir(path.dirname(restoredDurableRoot))).resolves.toEqual(["durable"]);
+    } finally {
+      await rm(tempRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("rejects an input that changed between the plan walk and the post-archive check", async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), "workspace-snapshot-plan-window-"));
+    const durableRoot = path.join(tempRoot, "durable");
+    const vaultRoot = path.join(durableRoot, "vault");
+    const outputDir = path.join(tempRoot, "scratch");
+    try {
+      await mkdir(vaultRoot, { recursive: true });
+      await writeFile(path.join(vaultRoot, "note.md"), "planned\n");
+      const archivePlan = await collectHostedWorkspaceSnapshotArchivePlan({ durableRoot, vaultRoot });
+      // Same size, later mtime: only the carried plan-time stats can see it.
+      await writeFile(path.join(vaultRoot, "note.md"), "changed\n");
+      await utimes(path.join(vaultRoot, "note.md"), new Date(), new Date(Date.now() + 60_000));
+      await expect(createEncryptedWorkspaceSnapshotFile({
+        aad: buildHostedWorkspaceSnapshotV2Aad({
+          objectKey: "users/hsn_test/workspace-snapshots/snapshot_plan_window.snapshot.enc",
+          snapshotId: "snapshot_plan_window",
+          userId: "member_123",
+        }),
+        archiveEntries: archivePlan.entries,
+        dataKey: encodeHostedWorkspaceSnapshotV2DataKey(Buffer.alloc(32, 5)),
+        durableRoot,
+        ivBase64: Buffer.alloc(12, 6).toString("base64url"),
+        maxEncryptedBytes: 16 * 1024 * 1024,
+        outputDir,
+      })).rejects.toThrow("Hosted workspace snapshot durable root changed while archiving.");
+      await expect(readdir(outputDir)).resolves.toEqual([]);
+
+      const [file] = archivePlan.entries.filter((entry) => entry.kind === "file");
+      await expect(createEncryptedWorkspaceSnapshotFile({
+        aad: buildHostedWorkspaceSnapshotV2Aad({
+          objectKey: "users/hsn_test/workspace-snapshots/snapshot_plan_window.snapshot.enc",
+          snapshotId: "snapshot_plan_window",
+          userId: "member_123",
+        }),
+        archiveEntries: file ? [{ ...file, mtimeMs: null }] : [],
+        dataKey: encodeHostedWorkspaceSnapshotV2DataKey(Buffer.alloc(32, 5)),
+        durableRoot,
+        ivBase64: Buffer.alloc(12, 6).toString("base64url"),
+        maxEncryptedBytes: 16 * 1024 * 1024,
+        outputDir,
+      })).rejects.toThrow("Hosted workspace snapshot archive file entry is missing plan-time stats.");
+    } finally {
       await rm(tempRoot, { force: true, recursive: true });
     }
   });
@@ -1512,24 +1581,24 @@ while :; do sleep 0.01; done
       };
       await expect(createEncryptedWorkspaceSnapshotFile({
         ...baseInput,
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: path.join(durableRoot, "vault", "link", "file.txt"),
           archivePath: "vault/link/file.txt",
           kind: "file",
-        }],
+        }]),
       })).rejects.toThrow("Hosted workspace snapshot durable root contains symlinks.");
       await expect(createEncryptedWorkspaceSnapshotFile({
         ...baseInput,
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: path.join(durableRoot, "vault", "note.md"),
           archivePath: "vault/./note.md",
           kind: "file",
-        }],
+        }]),
       })).rejects.toThrow("Hosted workspace snapshot path is unsafe.");
 
       await expect(createEncryptedWorkspaceSnapshotFile({
         ...baseInput,
-        archiveEntries: [
+        archiveEntries: await withPlannedStats([
           {
             absolutePath: path.join(durableRoot, "vault", "note.md"),
             archivePath: "vault/note.md",
@@ -1540,37 +1609,37 @@ while :; do sleep 0.01; done
             archivePath: "./vault//note.md",
             kind: "file",
           },
-        ],
+        ]),
       })).rejects.toThrow("Hosted workspace snapshot archive contains duplicate entries.");
       await expect(createEncryptedWorkspaceSnapshotFile({
         ...baseInput,
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: path.join(durableRoot, "vault", ".env"),
           archivePath: "vault/.env",
           kind: "file",
-        }],
+        }]),
       })).rejects.toThrow("Hosted workspace snapshot durable root contains environment files.");
 
       const hardlinkPath = path.join(durableRoot, "vault", "note-hardlink.md");
       await link(path.join(durableRoot, "vault", "note.md"), hardlinkPath);
       await expect(createEncryptedWorkspaceSnapshotFile({
         ...baseInput,
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: hardlinkPath,
           archivePath: "vault/note-hardlink.md",
           kind: "file",
-        }],
+        }]),
       })).rejects.toThrow("Hosted workspace snapshot durable root contains hardlinks.");
 
       const fifoPath = path.join(durableRoot, "vault", "snapshot.fifo");
       await execFileAsync("mkfifo", [fifoPath]);
       await expect(createEncryptedWorkspaceSnapshotFile({
         ...baseInput,
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: fifoPath,
           archivePath: "vault/snapshot.fifo",
           kind: "file",
-        }],
+        }]),
       })).rejects.toThrow("Hosted workspace snapshot durable root contains unsupported special files.");
     } finally {
       await rm(tempRoot, { force: true, recursive: true });
@@ -1600,9 +1669,9 @@ while :; do sleep 0.01; done
       }
       const encrypted = await createEncryptedWorkspaceSnapshotFile({
         aad,
-        archiveEntries: archivePaths.map((archivePath) => ({
+        archiveEntries: await withPlannedStats(archivePaths.map((archivePath) => ({
           absolutePath: path.join(durableRoot, archivePath), archivePath, kind: "file" as const,
-        })),
+        }))),
         dataKey, durableRoot,
         ivBase64: Buffer.alloc(12, 9).toString("base64url"),
         maxEncryptedBytes: 32 * 1024 * 1024,
@@ -1681,7 +1750,7 @@ exec "\${MURPH_TEST_REAL_ZSTD:?}" "$@"
       const aad = buildHostedWorkspaceSnapshotV2Aad({ objectKey, snapshotId, userId });
       const encrypted = await createEncryptedWorkspaceSnapshotFile({
         aad,
-        archiveEntries: [
+        archiveEntries: await withPlannedStats([
           {
             absolutePath: vaultRoot,
             archivePath: "vault",
@@ -1692,7 +1761,7 @@ exec "\${MURPH_TEST_REAL_ZSTD:?}" "$@"
             archivePath: "vault/note.md",
             kind: "file",
           },
-        ],
+        ]),
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
         durableRoot,
         ivBase64: Buffer.alloc(12, 9).toString("base64url"),
@@ -1794,11 +1863,11 @@ exec "$REAL_TAR" "$@"
           snapshotId,
           userId: "member_123",
         }),
-        archiveEntries: [{
+        archiveEntries: await withPlannedStats([{
           absolutePath: notePath,
           archivePath: "vault/note.md",
           kind: "file",
-        }],
+        }]),
         dataKey: encodeHostedWorkspaceSnapshotV2DataKey(dataKey),
         durableRoot,
         ivBase64: Buffer.from(Uint8Array.from({ length: 12 }, (_, index) => index + 10))
@@ -2076,3 +2145,16 @@ it("restores a sparse encrypted checkpoint without cold bytes, then verifies a l
     expect(materialize).toHaveBeenCalledOnce();
   } finally { await rm(tempRoot, { recursive: true, force: true }); }
 });
+
+// Hand-built archive entries carry the same plan-time stats the plan walk records.
+async function withPlannedStats(
+  entries: readonly Omit<WorkspaceSnapshotArchiveEntryInput, "mtimeMs" | "size">[],
+): Promise<WorkspaceSnapshotArchiveEntryInput[]> {
+  return await Promise.all(entries.map(async (entry) => {
+    if (entry.kind === "directory") {
+      return { ...entry, mtimeMs: null, size: null };
+    }
+    const stats = await stat(entry.absolutePath);
+    return { ...entry, mtimeMs: stats.mtimeMs, size: stats.size };
+  }));
+}

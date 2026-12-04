@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, type DecipherGCM, type Hash } from "node:crypto";
 import { createReadStream, createWriteStream, type Stats } from "node:fs";
 import {
-  access,
   appendFile,
   lstat,
   mkdir,
@@ -15,7 +14,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { Readable, Transform } from "node:stream";
+import { type Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import {
@@ -77,6 +76,9 @@ export interface WorkspaceSnapshotArchiveEntryInput {
   absolutePath: string;
   archivePath: string;
   kind: "directory" | "file";
+  /** Plan-time stats: required for files and proved unchanged after archiving. */
+  mtimeMs: number | null;
+  size: number | null;
 }
 
 export async function createEncryptedWorkspaceSnapshotFile(input: {
@@ -108,19 +110,17 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
 
   try {
     assertHostedWorkspaceSnapshotConstructionLive(input.signal);
-    const preflight = await readHostedWorkspaceSnapshotSelectedEntryState({
+    const plan = readHostedWorkspaceSnapshotPlannedEntryState({
       archiveEntries: input.archiveEntries,
       durableRoot,
-      signal: input.signal,
     });
-    assertHostedWorkspaceSnapshotConstructionLive(input.signal);
-    if (preflight.totalPlainBytes >= HOSTED_WORKSPACE_SNAPSHOT_MAX_TOTAL_PLAIN_BYTES) {
+    if (plan.totalPlainBytes >= HOSTED_WORKSPACE_SNAPSHOT_MAX_TOTAL_PLAIN_BYTES) {
       throw new RangeError("Hosted workspace snapshot exceeds the total plain size limit.");
     }
     const tarListPath = path.join(tempDir, "workspace-snapshot-tar-list.txt");
     await writeFile(
       tarListPath,
-      Buffer.from(preflight.tarEntryPaths.map((entryPath) => `./${entryPath}\0`).join("")),
+      Buffer.from(plan.tarEntryPaths.map((entryPath) => `./${entryPath}\0`).join("")),
       { mode: 0o600 },
     );
     const iv = decodeHostedWorkspaceSnapshotIv(input.ivBase64);
@@ -154,7 +154,7 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
     // archive through Node. The child duplicates the descriptor during spawn.
     const zstdArgs = buildHostedWorkspaceSnapshotZstdArgs({
       maxEncryptedBytes: input.maxEncryptedBytes,
-      totalPlainBytes: preflight.totalPlainBytes,
+      totalPlainBytes: plan.totalPlainBytes,
     });
     const zstd = spawn("zstd", [...zstdArgs], {
       stdio: [tar.stdout, "pipe", "pipe"],
@@ -168,11 +168,12 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
     const zstdExit = waitForHostedWorkspaceSnapshotProcess(zstd, "zstd");
     const pipelineOptions = input.signal ? { signal: input.signal } : {};
 
+    let tarEntries: string[];
     try {
       if (!zstd.stdout) {
         throw new Error("Hosted workspace snapshot zstd stdout is unavailable.");
       }
-      const [, , , tarEntries] = await Promise.all([
+      [, , , tarEntries] = await Promise.all([
         pipeline(
           zstd.stdout,
           createHashTransform(plaintextArchiveHash),
@@ -185,11 +186,6 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
         zstdExit,
         emittedTarEntries,
       ]);
-      assertHostedWorkspaceSnapshotArchiveMatchesState({
-        entries: tarEntries,
-        expected: preflight,
-        signal: input.signal,
-      });
     } catch (error) {
       const constructionInterruption =
         readHostedWorkspaceSnapshotConstructionInterruption(error, input.signal);
@@ -211,7 +207,18 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
       throw error;
     }
 
-    assertHostedWorkspaceSnapshotConstructionLive(input.signal);
+    // One post-archive walk proves every input kept its plan-time stats, so
+    // the archive covers the whole plan-to-archive window.
+    await assertHostedWorkspaceSnapshotEntriesUnchanged({
+      durableRoot,
+      plan,
+      signal: input.signal,
+    });
+    assertHostedWorkspaceSnapshotArchiveMatchesState({
+      entries: tarEntries,
+      expected: plan,
+      signal: input.signal,
+    });
     const authTag = cipher.getAuthTag();
     await appendFile(encryptedFilePath, authTag);
     encryptedObjectHash.update(authTag);
@@ -225,13 +232,7 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
       throw new Error("Hosted workspace snapshot encrypted size accounting failed.");
     }
     const encryptedObjectSha256 = encryptedObjectHash.digest("hex");
-    const postArchivePreflight = await readHostedWorkspaceSnapshotSelectedEntryState({
-      archiveEntries: input.archiveEntries,
-      durableRoot,
-      signal: input.signal,
-    });
     assertHostedWorkspaceSnapshotConstructionLive(input.signal);
-    assertHostedWorkspaceSnapshotDurableRootUnchanged(preflight, postArchivePreflight);
 
     completed = true;
     return {
@@ -239,11 +240,11 @@ export async function createEncryptedWorkspaceSnapshotFile(input: {
       encryptedByteSize,
       encryptedFilePath,
       encryptedObjectSha256,
-      fileCount: preflight.fileCount,
+      fileCount: plan.files.size,
       ivBase64: input.ivBase64,
       plaintextArchiveSha256: plaintextArchiveHash.digest("hex"),
       temporaryDirectoryPath: tempDir,
-      totalPlainBytes: preflight.totalPlainBytes,
+      totalPlainBytes: plan.totalPlainBytes,
     };
   } finally {
     dataKey?.fill(0);
@@ -356,19 +357,20 @@ export async function restoreEncryptedWorkspaceSnapshot(input: {
   dataKey: string;
   durableRoot: string;
   encryptedFilePath: string;
+  extractPaths?: readonly string[];
   ref: HostedWorkspaceSnapshotV2Ref;
+  signal?: AbortSignal | null;
 }): Promise<RestoreEncryptedWorkspaceSnapshotTimings> {
-  const encryptedFilePath = path.resolve(input.encryptedFilePath);
-  const encryptedStat = await stat(encryptedFilePath);
+  const { encryptedFilePath, ...restore } = input;
+  const resolvedEncryptedFilePath = path.resolve(encryptedFilePath);
+  const encryptedStat = await stat(resolvedEncryptedFilePath);
   if (encryptedStat.size !== input.ref.archive.encryptedByteSize) {
     throw new Error("Hosted workspace snapshot encrypted size does not match its ref.");
   }
 
   return await restoreEncryptedWorkspaceSnapshotFromEncryptedStream({
-    dataKey: input.dataKey,
-    durableRoot: input.durableRoot,
-    encryptedStream: createReadStream(encryptedFilePath),
-    ref: input.ref,
+    ...restore,
+    encryptedStream: createReadStream(resolvedEncryptedFilePath),
   });
 }
 
@@ -376,6 +378,8 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
   dataKey: string;
   durableRoot: string;
   encryptedStream: AsyncIterable<Uint8Array>;
+  /** Archive members to extract, for example `./vault`; omitted extracts everything. */
+  extractPaths?: readonly string[];
   ref: HostedWorkspaceSnapshotV2Ref;
   signal?: AbortSignal | null;
 }): Promise<RestoreEncryptedWorkspaceSnapshotTimings> {
@@ -393,6 +397,7 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
   if (input.ref.archive.totalPlainBytes >= HOSTED_WORKSPACE_SNAPSHOT_MAX_TOTAL_PLAIN_BYTES) {
     throw new RangeError("Hosted workspace snapshot exceeds the total plain size limit.");
   }
+  const extractArchivePaths = normalizeHostedWorkspaceSnapshotExtractPaths(input.extractPaths);
 
   const durableRoot = path.resolve(input.durableRoot);
   const durableParent = path.dirname(durableRoot);
@@ -400,8 +405,8 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
   const restoreTempDir = await mkdtemp(path.join(durableParent, ".workspace-snapshot-restore-"));
   const restoreRoot = path.join(restoreTempDir, "durable-root");
   const backupRoot = path.join(restoreTempDir, "previous-durable-root");
+  const plaintextArchivePath = path.join(restoreTempDir, "workspace.tar.zst");
   let dataKey: Uint8Array | null = null;
-  let plaintextArchiveBuffer: Buffer | null = null;
   let decryptMs = 0;
   let archiveExtractMs = 0;
   let durableRootReplaceMs = 0;
@@ -422,25 +427,18 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
 
     const encryptedObjectHash = createHash("sha256");
     const plaintextArchiveHash = createHash("sha256");
-    const plaintextArchiveCollector = createFixedSizeArchiveBufferCollector({
-      byteLength: expectedEncryptedByteSize - HOSTED_WORKSPACE_SNAPSHOT_AUTH_TAG_BYTES,
-      hash: plaintextArchiveHash,
-    });
-    let plaintextArchive: Buffer;
-    try {
-      await decryptHostedWorkspaceSnapshotEncryptedStream({
+    // Unauthenticated plaintext only reaches this private file; nothing reads
+    // it until the size, GCM tag, and both digests verify below.
+    await pipeline(
+      decryptHostedWorkspaceSnapshotEncryptedStream({
         decipher,
         encryptedObjectHash,
         encryptedStream: input.encryptedStream,
         expectedEncryptedByteSize,
-        plaintextArchiveCollector,
-      });
-      plaintextArchive = plaintextArchiveCollector.readBuffer();
-      plaintextArchiveBuffer = plaintextArchive;
-    } catch (error) {
-      plaintextArchiveCollector.clear();
-      throw error;
-    }
+        plaintextArchiveHash,
+      }),
+      createWriteStream(plaintextArchivePath, { flags: "wx", mode: 0o600 }),
+    );
 
     const encryptedObjectSha256 = encryptedObjectHash.digest("hex");
     if (encryptedObjectSha256 !== input.ref.archive.encryptedObjectSha256) {
@@ -454,64 +452,12 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
     decryptMs = Date.now() - decryptStartedAt;
 
     const extractStartedAt = Date.now();
-    const archiveExtractStartedAt = Date.now();
-    const tar = spawn("tar", [
-      "-C",
+    await extractHostedWorkspaceSnapshotArchive({
+      extractArchivePaths,
+      plaintextArchivePath,
       restoreRoot,
-      "--no-same-owner",
-      "--no-same-permissions",
-      ...HOSTED_WORKSPACE_SNAPSHOT_LEGACY_SHARED_PROJECTION_ARCHIVE_PATHS.map(
-        (archivePath) => `--exclude=${archivePath}`,
-      ),
-      "-xf",
-      "-",
-    ], {
-      stdio: ["pipe", "ignore", "pipe"],
     });
-    const tarExit = waitForHostedWorkspaceSnapshotProcess(tar, "tar");
-    // Share the pipe with zstd directly. Relaying the expanded tar through Node
-    // adds stream scheduling and copies proportional to the unpacked workspace.
-    const zstd = spawn("zstd", [
-      "-d",
-      "--stdout",
-    ], {
-      stdio: ["pipe", tar.stdin, "pipe"],
-    });
-    const zstdExit = waitForHostedWorkspaceSnapshotProcess(zstd, "zstd");
-    // The child owns its duplicated descriptor. Close the parent's copy so tar
-    // receives EOF when zstd closes stdout, including on decoder failure.
-    tar.stdin?.destroy();
-    let zstdInputPipe: Promise<void> | null = null;
-    try {
-      if (!zstd.stdin) {
-        throw new Error("Hosted workspace snapshot restore archive streams are unavailable.");
-      }
-      zstdInputPipe = waitForHostedWorkspaceSnapshotProcessPipe(
-        pipeline(Readable.from([plaintextArchive]), zstd.stdin),
-        [zstdExit, tarExit],
-      );
-      await Promise.all([
-        zstdInputPipe,
-        zstdExit,
-        tarExit,
-      ]);
-    } catch (error) {
-      zstd.kill("SIGTERM");
-      tar.kill("SIGTERM");
-      const processFailure = await readHostedWorkspaceSnapshotProcessFailure([
-        zstdExit,
-        tarExit,
-      ]);
-      await zstdInputPipe?.catch(() => {});
-      if (
-        processFailure
-        && shouldPreferHostedWorkspaceSnapshotProcessFailure(error)
-      ) {
-        throw processFailure;
-      }
-      throw error;
-    }
-    archiveExtractMs = Date.now() - archiveExtractStartedAt;
+    archiveExtractMs = Date.now() - extractStartedAt;
     assertHostedWorkspaceSnapshotRestoreLive(input.signal);
 
     const durableRootReplaceStartedAt = Date.now();
@@ -523,10 +469,10 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
     durableRootReplaceMs = Date.now() - durableRootReplaceStartedAt;
     extractMs = Date.now() - extractStartedAt;
   } finally {
-    plaintextArchiveBuffer?.fill(0);
     dataKey?.fill(0);
     const cleanupStartedAt = Date.now();
     try {
+      // Also removes the decrypted archive, authenticated or not.
       await rm(restoreTempDir, { force: true, recursive: true });
     } finally {
       cleanupMs = Date.now() - cleanupStartedAt;
@@ -542,21 +488,84 @@ export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input
   };
 }
 
-async function decryptHostedWorkspaceSnapshotEncryptedStream(input: {
+function normalizeHostedWorkspaceSnapshotExtractPaths(
+  extractPaths: readonly string[] | undefined,
+): string[] {
+  if (extractPaths === undefined) {
+    return [];
+  }
+  if (extractPaths.length === 0) {
+    throw new Error("Hosted workspace snapshot extractPaths must name at least one archive path.");
+  }
+  // Members are passed to tar as `./<path>`, so none can read as an option.
+  return [...new Set(extractPaths.map((extractPath) => {
+    const archivePath = normalizeHostedWorkspaceSnapshotArchivePath(extractPath);
+    if (extractPath !== archivePath && extractPath !== `./${archivePath}`) {
+      throw new Error("Hosted workspace snapshot extract path is unsafe.");
+    }
+    return `./${archivePath}`;
+  }))];
+}
+
+async function extractHostedWorkspaceSnapshotArchive(input: {
+  extractArchivePaths: readonly string[];
+  plaintextArchivePath: string;
+  restoreRoot: string;
+}): Promise<void> {
+  const tar = spawn("tar", [
+    "-C",
+    input.restoreRoot,
+    "--no-same-owner",
+    "--no-same-permissions",
+    ...HOSTED_WORKSPACE_SNAPSHOT_LEGACY_SHARED_PROJECTION_ARCHIVE_PATHS.map(
+      (archivePath) => `--exclude=${archivePath}`,
+    ),
+    "-xf",
+    "-",
+    ...input.extractArchivePaths,
+  ], {
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  const tarExit = waitForHostedWorkspaceSnapshotProcess(tar, "tar");
+  // zstd reads the verified file and writes straight into tar's pipe; no
+  // archive bytes pass through Node.
+  const zstd = spawn("zstd", [
+    "-d",
+    "--stdout",
+    "--",
+    input.plaintextArchivePath,
+  ], {
+    stdio: ["ignore", tar.stdin, "pipe"],
+  });
+  const zstdExit = waitForHostedWorkspaceSnapshotProcess(zstd, "zstd");
+  // The child owns its duplicated descriptor. Close the parent's copy so tar
+  // receives EOF when zstd closes stdout, including on decoder failure.
+  tar.stdin?.destroy();
+  try {
+    await Promise.all([zstdExit, tarExit]);
+  } catch (error) {
+    zstd.kill("SIGTERM");
+    tar.kill("SIGTERM");
+    throw await readHostedWorkspaceSnapshotProcessFailure([zstdExit, tarExit]) ?? error;
+  }
+}
+
+async function* decryptHostedWorkspaceSnapshotEncryptedStream(input: {
   decipher: DecipherGCM;
   encryptedObjectHash: Hash;
   encryptedStream: AsyncIterable<Uint8Array>;
   expectedEncryptedByteSize: number;
-  plaintextArchiveCollector: {
-    clear(): void;
-    readBuffer(): Buffer;
-    append(chunk: Buffer): void;
-  };
-}): Promise<void> {
+  plaintextArchiveHash: Hash;
+}): AsyncGenerator<Buffer> {
   let encryptedByteCount = 0;
   const ciphertextByteSize = input.expectedEncryptedByteSize - HOSTED_WORKSPACE_SNAPSHOT_AUTH_TAG_BYTES;
   const authTag = Buffer.alloc(HOSTED_WORKSPACE_SNAPSHOT_AUTH_TAG_BYTES);
   let authTagByteCount = 0;
+  const decrypt = (ciphertext: Buffer): Buffer => {
+    const plaintext = input.decipher.update(ciphertext);
+    input.plaintextArchiveHash.update(plaintext);
+    return plaintext;
+  };
   try {
     for await (const rawChunk of input.encryptedStream) {
       const chunk = Buffer.isBuffer(rawChunk)
@@ -573,14 +582,13 @@ async function decryptHostedWorkspaceSnapshotEncryptedStream(input: {
       input.encryptedObjectHash.update(chunk);
 
       // The ref fixes the ciphertext/tag boundary independently of stream
-      // chunks. Consume ciphertext synchronously without copying or retaining
-      // the caller's buffer; authentication still completes before extraction.
-      if (ciphertextBytes > 0) {
-        input.plaintextArchiveCollector.append(
-          input.decipher.update(chunk.subarray(0, ciphertextBytes)),
-        );
-      }
+      // chunks. Finish with the caller's buffer before yielding so a producer
+      // that reuses it cannot change hashed, decrypted, or tag bytes.
+      const plaintext = ciphertextBytes > 0 ? decrypt(chunk.subarray(0, ciphertextBytes)) : null;
       authTagByteCount += chunk.copy(authTag, authTagByteCount, ciphertextBytes);
+      if (plaintext) {
+        yield plaintext;
+      }
     }
 
     if (encryptedByteCount !== input.expectedEncryptedByteSize) {
@@ -591,7 +599,11 @@ async function decryptHostedWorkspaceSnapshotEncryptedStream(input: {
     }
 
     input.decipher.setAuthTag(authTag);
-    input.plaintextArchiveCollector.append(input.decipher.final());
+    const finalPlaintext = input.decipher.final();
+    input.plaintextArchiveHash.update(finalPlaintext);
+    if (finalPlaintext.byteLength > 0) {
+      yield finalPlaintext;
+    }
   } finally {
     authTag.fill(0);
   }
@@ -609,10 +621,7 @@ function assertHostedWorkspaceSnapshotRestoreLive(
 }
 
 interface HostedWorkspaceSnapshotDurableRootState {
-  directoryCount: number;
   entries: Map<string, "directory" | "file">;
-  entryCount: number;
-  fileCount: number;
   files: Map<string, HostedWorkspaceSnapshotDurableRootFileState>;
   tarEntryPaths: string[];
   totalPlainBytes: number;
@@ -623,89 +632,86 @@ interface HostedWorkspaceSnapshotDurableRootFileState {
   size: number;
 }
 
-async function readHostedWorkspaceSnapshotSelectedEntryState(input: {
+// Validates the plan without touching the filesystem; the plan walk already
+// produced each file's stats, and the post-archive walk proves them.
+function readHostedWorkspaceSnapshotPlannedEntryState(input: {
   archiveEntries: readonly WorkspaceSnapshotArchiveEntryInput[];
   durableRoot: string;
-  signal?: AbortSignal | null;
-}): Promise<HostedWorkspaceSnapshotDurableRootState> {
-  assertHostedWorkspaceSnapshotConstructionLive(input.signal);
-  const root = path.resolve(input.durableRoot);
-  try {
-    await access(root);
-  } catch (error) {
-    assertHostedWorkspaceSnapshotConstructionLive(input.signal);
-    throw error;
+}): HostedWorkspaceSnapshotDurableRootState {
+  if (input.archiveEntries.length > HOSTED_WORKSPACE_SNAPSHOT_MAX_TAR_ENTRIES) {
+    throw new Error("Hosted workspace snapshot durable root contains too many entries.");
   }
-  assertHostedWorkspaceSnapshotConstructionLive(input.signal);
-  let directoryCount = 0;
-  let entryCount = 0;
-  let fileCount = 0;
   const entries = new Map<string, "directory" | "file">();
   const files = new Map<string, HostedWorkspaceSnapshotDurableRootFileState>();
-  const seen = new Set<string>();
-  const statsByPath = new Map<string, Stats>();
   const tarEntryPaths: string[] = [];
   let totalPlainBytes = 0;
 
   for (const entry of input.archiveEntries) {
-    assertHostedWorkspaceSnapshotConstructionLive(input.signal);
     const archivePath = normalizeHostedWorkspaceSnapshotArchivePath(entry.archivePath);
-    if (seen.has(archivePath)) {
+    if (entries.has(archivePath)) {
       throw new Error("Hosted workspace snapshot archive contains duplicate entries.");
     }
-    seen.add(archivePath);
-    entryCount += 1;
-    if (entryCount > HOSTED_WORKSPACE_SNAPSHOT_MAX_TAR_ENTRIES) {
-      throw new Error("Hosted workspace snapshot durable root contains too many entries.");
-    }
-
-    const absolutePath = path.resolve(entry.absolutePath);
-    const expectedPath = path.resolve(root, archivePath);
-    if (absolutePath !== expectedPath) {
+    if (path.resolve(entry.absolutePath) !== path.resolve(input.durableRoot, archivePath)) {
       throw new Error("Hosted workspace snapshot archive entry path escaped durableRoot.");
     }
-    assertHostedWorkspaceSnapshotRelativePathSafe(archivePath);
-    const stats = await readHostedWorkspaceSnapshotSelectedEntryStats({
-      archivePath,
-      root,
-      signal: input.signal,
-      statsByPath,
-    });
-    assertHostedWorkspaceSnapshotConstructionLive(input.signal);
     if (isHostedWorkspaceSnapshotEnvPath(archivePath)) {
       throw new Error("Hosted workspace snapshot durable root contains environment files.");
     }
-    if (stats.isSymbolicLink()) {
-      throw new Error("Hosted workspace snapshot durable root contains symlinks.");
-    }
-    if (stats.isSocket() || stats.isFIFO() || stats.isBlockDevice() || stats.isCharacterDevice()) {
-      throw new Error("Hosted workspace snapshot durable root contains unsupported special files.");
-    }
+    entries.set(archivePath, entry.kind);
+    tarEntryPaths.push(archivePath);
     if (entry.kind === "file") {
-      if (!stats.isFile()) {
-        throw new Error("Hosted workspace snapshot archive entry is not a regular file.");
-      }
-      if (stats.nlink > 1) {
-        throw new Error("Hosted workspace snapshot durable root contains hardlinks.");
-      }
-      entries.set(archivePath, "file");
-      fileCount += 1;
-      files.set(archivePath, {
-        mtimeMs: stats.mtimeMs,
-        size: stats.size,
-      });
-      totalPlainBytes += stats.size;
-    } else {
+      const file = readHostedWorkspaceSnapshotPlannedFileState(entry);
+      files.set(archivePath, file);
+      totalPlainBytes += file.size;
+    }
+  }
+
+  return { entries, files, tarEntryPaths, totalPlainBytes };
+}
+
+function readHostedWorkspaceSnapshotPlannedFileState(
+  entry: WorkspaceSnapshotArchiveEntryInput,
+): HostedWorkspaceSnapshotDurableRootFileState {
+  const { mtimeMs, size } = entry;
+  if (
+    typeof size !== "number" || !Number.isSafeInteger(size) || size < 0
+    || typeof mtimeMs !== "number" || !Number.isFinite(mtimeMs)
+  ) {
+    throw new Error("Hosted workspace snapshot archive file entry is missing plan-time stats.");
+  }
+  return { mtimeMs, size };
+}
+
+async function assertHostedWorkspaceSnapshotEntriesUnchanged(input: {
+  durableRoot: string;
+  plan: HostedWorkspaceSnapshotDurableRootState;
+  signal?: AbortSignal | null;
+}): Promise<void> {
+  const statsByPath = new Map<string, Stats>();
+  for (const [archivePath, kind] of input.plan.entries) {
+    const stats = await readHostedWorkspaceSnapshotSelectedEntryStats({
+      archivePath,
+      root: input.durableRoot,
+      signal: input.signal,
+      statsByPath,
+    });
+    if (kind === "directory") {
       if (!stats.isDirectory()) {
         throw new Error("Hosted workspace snapshot archive entry is not a directory.");
       }
-      entries.set(archivePath, "directory");
-      directoryCount += 1;
+      continue;
     }
-    tarEntryPaths.push(archivePath);
+    if (!stats.isFile()) {
+      throw new Error("Hosted workspace snapshot archive entry is not a regular file.");
+    }
+    if (stats.nlink > 1) {
+      throw new Error("Hosted workspace snapshot durable root contains hardlinks.");
+    }
+    const planned = input.plan.files.get(archivePath);
+    if (!planned || planned.size !== stats.size || planned.mtimeMs !== stats.mtimeMs) {
+      throw new Error("Hosted workspace snapshot durable root changed while archiving.");
+    }
   }
-
-  return { directoryCount, entries, entryCount, fileCount, files, tarEntryPaths, totalPlainBytes };
 }
 
 async function readHostedWorkspaceSnapshotSelectedEntryStats(input: {
@@ -790,7 +796,7 @@ function assertHostedWorkspaceSnapshotArchiveMatchesState(input: {
       fileCount += 1;
       totalPlainBytes += parsed.size;
       if (
-        fileCount > expected.fileCount
+        fileCount > expected.files.size
         || !Number.isSafeInteger(totalPlainBytes)
         || totalPlainBytes > expected.totalPlainBytes
       ) {
@@ -802,7 +808,7 @@ function assertHostedWorkspaceSnapshotArchiveMatchesState(input: {
   if (
     remaining.size > 0
     || seenPaths.size !== expected.entries.size
-    || fileCount !== expected.fileCount
+    || fileCount !== expected.files.size
     || totalPlainBytes !== expected.totalPlainBytes
   ) {
     throw new Error("Hosted workspace snapshot archive manifest does not match its plan.");
@@ -883,26 +889,6 @@ function normalizeHostedWorkspaceSnapshotTarEntryPath(archivePath: string): stri
     .replace(/\/+$/u, "");
 }
 
-function assertHostedWorkspaceSnapshotDurableRootUnchanged(
-  before: HostedWorkspaceSnapshotDurableRootState,
-  after: HostedWorkspaceSnapshotDurableRootState,
-): void {
-  if (
-    before.directoryCount !== after.directoryCount
-    || before.entryCount !== after.entryCount
-    || before.fileCount !== after.fileCount
-    || before.totalPlainBytes !== after.totalPlainBytes
-  ) {
-    throw new Error("Hosted workspace snapshot durable root changed while archiving.");
-  }
-  for (const [relativePath, beforeFile] of before.files) {
-    const afterFile = after.files.get(relativePath);
-    if (!afterFile || afterFile.size !== beforeFile.size || afterFile.mtimeMs !== beforeFile.mtimeMs) {
-      throw new Error("Hosted workspace snapshot durable root changed while archiving.");
-    }
-  }
-}
-
 function isHostedWorkspaceSnapshotEnvPath(relativePath: string): boolean {
   return relativePath
     .split("/")
@@ -954,46 +940,6 @@ function createHashTransform(hash: Hash): Transform {
       callback(null, chunk);
     },
   });
-}
-
-function createFixedSizeArchiveBufferCollector(input: {
-  byteLength: number;
-  hash: Hash;
-}): {
-  append(chunk: Buffer): void;
-  clear(): void;
-  readBuffer(): Buffer;
-} {
-  if (!Number.isSafeInteger(input.byteLength) || input.byteLength < 0) {
-    throw new Error("Hosted workspace snapshot decrypted archive size is unsafe.");
-  }
-  const buffer = Buffer.allocUnsafe(input.byteLength);
-  let offset = 0;
-  return {
-    append: (chunk) => {
-      if (chunk.byteLength === 0) {
-        return;
-      }
-      const nextOffset = offset + chunk.byteLength;
-      if (nextOffset > buffer.byteLength) {
-        throw new Error("Hosted workspace snapshot decrypted archive size accounting failed.");
-      }
-      input.hash.update(chunk);
-      chunk.copy(buffer, offset);
-      offset = nextOffset;
-    },
-    clear: () => {
-      // An interrupted download may have initialized only a small prefix.
-      // Erase its plaintext without dirtying the untouched archive pages.
-      buffer.fill(0, 0, offset);
-    },
-    readBuffer: () => {
-      if (offset !== buffer.byteLength) {
-        throw new Error("Hosted workspace snapshot decrypted archive size accounting failed.");
-      }
-      return buffer;
-    },
-  };
 }
 
 async function replaceHostedWorkspaceSnapshotDurableRoot(input: {
@@ -1102,23 +1048,6 @@ async function readHostedWorkspaceSnapshotProcessFailure(
   }
   const firstFailure = results.find((result) => result.status === "rejected");
   return firstFailure?.status === "rejected" ? firstFailure.reason : null;
-}
-
-export async function waitForHostedWorkspaceSnapshotProcessPipe(
-  pipe: Promise<void>,
-  processExits: readonly Promise<void>[],
-): Promise<void> {
-  try {
-    await pipe;
-  } catch (error) {
-    if (!isHostedWorkspaceSnapshotPipeCloseError(error)) {
-      throw error;
-    }
-    const processFailure = await readHostedWorkspaceSnapshotProcessFailure(processExits);
-    if (processFailure) {
-      throw processFailure;
-    }
-  }
 }
 
 function shouldPreferHostedWorkspaceSnapshotProcessFailure(error: unknown): boolean {

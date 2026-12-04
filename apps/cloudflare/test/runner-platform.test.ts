@@ -3,7 +3,7 @@ import { isAssistantOutboxRetryableError } from "@murphai/assistant-engine/assis
 import { createHostedWebActionApprovalPort } from "../src/runtime-platform/action-approval-port.ts";
 import { HostedCanonicalWriteOutcomeUnknownError } from "@murphai/core";
 import { createCipheriv, createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -3603,6 +3603,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           absolutePath: path.join(sourceRoot, "note.md"),
           archivePath: "note.md",
           kind: "file",
+          ...await readPlannedFileStats(path.join(sourceRoot, "note.md")),
         }],
         dataKey: dataKeyBase64,
         durableRoot: sourceRoot,
@@ -3820,6 +3821,7 @@ describe("buildHostedExecutionRuntimePlatform", () => {
           absolutePath: path.join(sourceRoot, "note.md"),
           archivePath: "note.md",
           kind: "file",
+          ...await readPlannedFileStats(path.join(sourceRoot, "note.md")),
         }],
         dataKey: dataKeyBase64,
         durableRoot: sourceRoot,
@@ -11227,3 +11229,8 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     });
   });
 });
+
+async function readPlannedFileStats(filePath: string): Promise<{ mtimeMs: number; size: number }> {
+  const { mtimeMs, size } = await stat(filePath);
+  return { mtimeMs, size };
+}
