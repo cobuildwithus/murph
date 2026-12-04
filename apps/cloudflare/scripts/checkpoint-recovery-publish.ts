@@ -25,7 +25,9 @@ export async function publishPartialCheckpointRecovery(env: Env, fetchImpl: type
   requireHostedRecoveryBoundary(env);
   if (env.RECOVERY_MODE !== "prepare-partial" && env.RECOVERY_MODE !== "recover-partial") throw new Error("invalid_recovery_mode");
   const privateJwk = required(env, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
-  const request = openRecoveryAssessmentRequest(required(env, "RECOVERY_SEALED_REQUEST"), privateJwk);
+  const request = openRecoveryAssessmentRequest(
+    required(env, "RECOVERY_SEALED_REQUEST"), env.HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY,
+  );
   if (!request.partialRecovery) throw new Error("partial_recovery_instruction_required");
   const signal = AbortSignal.timeout(25 * 60_000);
   const boundedFetch: typeof fetch = (url, init) => fetchImpl(url, {

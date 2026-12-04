@@ -1788,10 +1788,32 @@ The separately authorized checkpoint recovery assessment entrypoint is
 private repository's protected production job. It reads one member's artifact
 namespace after checking the expected canonical workspace version, obtains
 signed runtime root envelopes through the existing Web callback boundary, and
-returns only bounded aggregate counts. The member selector is sealed to the
-automation public key and expires within one hour. Production private keys stay
-inside the hosted process and plaintext stays in the protected hosted environment; no recovery files or raw errors are
-uploaded. The census performs no restoration, checkpoint publication, mailbox
+returns only bounded aggregate counts. Operators seal selectors on demand to
+the dedicated ML-KEM-768 recovery public key. Requests expire within one hour.
+The protected Node 24 job receives
+`HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY` as a standard PKCS#8 PEM.
+Generate the pair with `generateKeyPairSync("ml-kem-768")`. Export the private
+key with `{ type: "pkcs8", format: "pem" }` for the compact seed encoding.
+The job's `describe-key` mode returns the public SPKI and its SHA-256
+fingerprint (`recipientKeyId`), both in base64url, with the v2 descriptor schema
+and suite. Callers pass that descriptor to `sealRecoveryAssessmentRequest`
+and supply the resulting string as `RECOVERY_SEALED_REQUEST`. Both ends cap
+the complete v2 string at 10,240 characters, including its `v2.` prefix.
+
+The protected recovery workflow checks out `main` directly and explicitly maps
+each step's environment variables. Before merging the v2 reader into `main`,
+add the `HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY` secret to the protected
+environment and land its mapping to the recovery step's environment variable
+of the same name in the private deployment workflow. The existing `main`
+safely ignores the extra variable. Merging the reader first makes
+`describe-key` and all recovery modes fail closed without the dedicated key.
+After the merge, run `describe-key` and use the v2 descriptor to re-seal any
+pending v1 request before dispatch.
+
+The P-256 automation key continues to serve runtime root access. Production
+private keys and plaintext stay inside the protected hosted environment.
+The job never uploads recovery files or raw errors.
+The census performs no restoration, checkpoint publication, mailbox
 mutation, or retention extension. Authenticated uploaded receipts are candidates
 until accepted history, deletion ordering, and content expiry are separately
 proven. A complete scan does not prove complete recovery.

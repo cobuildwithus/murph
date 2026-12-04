@@ -42,7 +42,7 @@ table, for the contract. Completed plans live in git history, not here.
 
 | Path | Purpose | Last verified |
 | --- | --- | --- |
-| `agent-docs/SECURITY.md` | Security constraints, secrets, auth, keyrings, moderation and escalation. | 2026-12-03 |
+| `agent-docs/SECURITY.md` | Security constraints, secrets, auth, keyrings, moderation and escalation. | 2026-12-04 |
 | `agent-docs/RELIABILITY.md` | Retries, queues, ordering, idempotency and failure recovery. | 2026-12-01 |
 | `agent-docs/compliance/README.md` | Compliance pack, launch minimums and health-data obligations. | 2026-04-29 |
 | `agent-docs/compliance/2026-07-23-connected-source-launch-gate.md` | Connected-source launch status and provider controls. | 2026-07-23 |

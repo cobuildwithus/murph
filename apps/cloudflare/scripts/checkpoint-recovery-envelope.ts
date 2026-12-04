@@ -1,18 +1,34 @@
 import {
   createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
-  decapsulate, diffieHellman, encapsulate, generateKeyPairSync, hkdfSync, randomBytes,
+  decapsulate, encapsulate, hkdfSync, randomBytes, type KeyObject,
 } from "node:crypto";
 import {
   buildHostedStorageAad, decryptHostedStoragePayload, deriveHostedStorageKey,
-  parseHostedCipherEnvelope, parseHostedRecipientPrivateJwk, parseHostedRecipientPublicJwk,
+  parseHostedCipherEnvelope,
 } from "@murphai/runtime-state";
 import { hostedArtifactObjectKey } from "@murphai/hosted-execution/storage-paths";
 
-const REQUEST_CONTEXT = Buffer.from("murph.checkpoint-recovery-assessment.v1");
+const ASSESSMENT_SCHEMA = "murph.checkpoint-recovery-assessment.v1";
 const INSPECTION_SCHEMA = "murph.checkpoint-mailbox-inspection.v1";
-function isRequestSchema(value: unknown): boolean { return value === REQUEST_CONTEXT.toString() || value === INSPECTION_SCHEMA; }
+// The tuple index is the v2 wire schema byte.
+const REQUEST_SCHEMAS = [ASSESSMENT_SCHEMA, INSPECTION_SCHEMA] as const;
+const V2_PREFIX = "v2.";
+const SUITE = "ml-kem-768-hkdf-sha256-aes-256-gcm";
+const V2_DOMAIN = Buffer.from(`murph.checkpoint-recovery-envelope.v2/${SUITE}`);
+const HOUR_MS = 60 * 60_000;
+
+// After "v2.", encode once: schema byte | SHA-256(SPKI) | KEM ciphertext |
+// 12-byte IV | AES-GCM ciphertext | 16-byte tag. Offsets are in decoded bytes.
+const KEY_ID_END = 1 + 32;
+const HEADER_BYTES = KEY_ID_END + 1088;
+const PAYLOAD_START = HEADER_BYTES + 12;
+const TAG_BYTES = 16;
+// Includes the prefix. Allows 12 maximum-width selectors, ISO timestamps and
+// even six JSON escape bytes for each of the 256 UTF-16 code units in userId.
+export const MAX_RECOVERY_ENVELOPE_CHARS = 10_240;
+
 export interface RecoveryAssessmentRequest {
-  schema: "murph.checkpoint-recovery-assessment.v1" | "murph.checkpoint-mailbox-inspection.v1";
+  schema: typeof REQUEST_SCHEMAS[number];
   userId: string;
   expectedWorkspaceVersion: string;
   before: string;
@@ -21,88 +37,128 @@ export interface RecoveryAssessmentRequest {
   mailboxInspection?: { snapshotFingerprint: string; items: { mailboxItemId: string; laneSeq: string; inputId: string | null }[] };
 }
 
-export function recoveryPublicJwk(privateJwkJson: string): JsonWebKey {
-  return createPublicKey(recoveryPrivateKey(privateJwkJson)).export({ format: "jwk" });
+type RecoverySchema = RecoveryAssessmentRequest["schema"];
+
+function isRequestSchema(value: unknown): value is RecoverySchema {
+  return value === ASSESSMENT_SCHEMA || value === INSPECTION_SCHEMA;
 }
 
-function recoveryPrivateKey(json: string) {
-  return createPrivateKey({ key: parseHostedRecipientPrivateJwk(JSON.parse(json)), format: "jwk" });
+function invalidRequest(): never {
+  throw new Error("invalid_recovery_request");
 }
 
-function recoveryCipherKey(shared: Buffer) {
-  try {
-    return Buffer.from(hkdfSync("sha256", shared, REQUEST_CONTEXT, REQUEST_CONTEXT, 32));
-  } finally { shared.fill(0); }
+function checkSize(chars: number): void {
+  if (chars > MAX_RECOVERY_ENVELOPE_CHARS) invalidRequest();
 }
 
-function sealRecoveryKey(jwk: JsonWebKey) {
-  const recipient = parseHostedRecipientPublicJwk(jwk);
-  const publicKey = createPublicKey({ key: recipient, format: "jwk" });
-  if (recipient.kty === "AKP") {
-    const { sharedKey, ciphertext } = encapsulate(publicKey);
-    return { key: recoveryCipherKey(sharedKey), header: { kemCiphertext: ciphertext.toString("base64url") } };
-  }
-  const ephemeral = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+function decodeBase64url(encoded: string): Buffer {
+  const bytes = Buffer.from(encoded, "base64url");
+  if (!bytes.length || bytes.toString("base64url") !== encoded) invalidRequest();
+  return bytes;
+}
+
+function recoveryPrivateKey(pem: string): KeyObject {
+  const key = createPrivateKey(pem);
+  if (key.asymmetricKeyType !== "ml-kem-768") throw new Error("invalid_recovery_key");
+  return key;
+}
+
+function publicSpki(key: KeyObject): Buffer {
+  return key.export({ format: "der", type: "spki" });
+}
+
+function recipientId(spki: Buffer): Buffer {
+  return createHash("sha256").update(spki).digest();
+}
+
+export function recoveryPublicKey(privateKeyPem: string) {
+  const spki = publicSpki(createPublicKey(recoveryPrivateKey(privateKeyPem)));
   return {
-    key: recoveryCipherKey(diffieHellman({ privateKey: ephemeral.privateKey, publicKey })),
-    header: { ephemeral: ephemeral.publicKey.export({ format: "jwk" }) },
-  };
+    schema: "murph.recovery-public-key.v2",
+    suite: SUITE,
+    recipientKeyId: recipientId(spki).toString("base64url"),
+    publicKeySpki: spki.toString("base64url"),
+  } as const;
 }
 
-function openRecoveryKey(envelope: { ephemeral?: unknown; kemCiphertext?: unknown }, privateJwkJson: string) {
-  const privateKey = recoveryPrivateKey(privateJwkJson);
-  if (privateKey.asymmetricKeyType === "ml-kem-768") {
-    const kem = envelope.kemCiphertext;
-    if (envelope.ephemeral !== undefined || typeof kem !== "string") {
-      throw new Error("invalid_recovery_request");
-    }
-    const ciphertext = Buffer.from(kem, "base64url");
-    if (ciphertext.length !== 1088 || ciphertext.toString("base64url") !== kem) {
-      throw new Error("invalid_recovery_request");
-    }
-    return recoveryCipherKey(decapsulate(privateKey, ciphertext));
+function v2Context(schema: RecoverySchema, header: Buffer) {
+  // HKDF info in Node is limited to 1024 bytes. Commit to the entire
+  // domain-separated transcript with SHA-256 and authenticate it verbatim as AAD.
+  const aad = Buffer.concat([V2_DOMAIN, Buffer.from(`\0${schema}\0`), header]);
+  return { aad, info: createHash("sha256").update(aad).digest(), salt: V2_DOMAIN };
+}
+
+export function sealRecoveryAssessmentRequest(
+  request: RecoveryAssessmentRequest, recipient: ReturnType<typeof recoveryPublicKey>,
+): string {
+  if (!isRequestSchema(request.schema)) invalidRequest();
+  const serialized = JSON.stringify(request);
+  const frameBytes = PAYLOAD_START + Buffer.byteLength(serialized) + TAG_BYTES;
+  checkSize(V2_PREFIX.length + Math.ceil(frameBytes * 4 / 3));
+
+  const spki = decodeBase64url(recipient.publicKeySpki);
+  const publicKey = createPublicKey({ key: spki, type: "spki", format: "der" });
+  const id = recipientId(spki);
+  if (recipient.schema !== "murph.recovery-public-key.v2" || recipient.suite !== SUITE
+    || publicKey.asymmetricKeyType !== "ml-kem-768" || !publicSpki(publicKey).equals(spki)
+    || recipient.recipientKeyId !== id.toString("base64url")) {
+    throw new Error("invalid_recovery_key");
   }
-  if (envelope.kemCiphertext !== undefined || !envelope.ephemeral) throw new Error("invalid_recovery_request");
-  const peer = parseHostedRecipientPublicJwk(envelope.ephemeral);
-  if (peer.kty !== "EC") throw new Error("invalid_recovery_request");
-  return recoveryCipherKey(diffieHellman({ privateKey, publicKey: createPublicKey({ key: peer, format: "jwk" }) }));
-}
-
-// The caller needs only this public key. Member selectors never appear in
-// workflow inputs, logs, files, or command-line arguments in plaintext.
-export function sealRecoveryAssessmentRequest(request: RecoveryAssessmentRequest, publicJwk: JsonWebKey): string {
-  const iv = randomBytes(12);
-  const { key, header } = sealRecoveryKey(publicJwk);
+  const { ciphertext: kemCiphertext, sharedKey } = encapsulate(publicKey);
+  let key: Buffer | undefined;
   try {
-    const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
-    cipher.setAAD(REQUEST_CONTEXT);
-    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(request)), cipher.final(), cipher.getAuthTag()]);
-    return Buffer.from(JSON.stringify({
-      schema: request.schema, ...header,
-      iv: iv.toString("base64url"), ciphertext: ciphertext.toString("base64url"),
-    })).toString("base64url");
-  } finally { key.fill(0); }
+    const header = Buffer.concat([Buffer.from([REQUEST_SCHEMAS.indexOf(request.schema)]), id, kemCiphertext]);
+    const { aad, salt, info } = v2Context(request.schema, header);
+    key = Buffer.from(hkdfSync("sha256", sharedKey, salt, info, 32));
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: TAG_BYTES });
+    cipher.setAAD(aad);
+    const frame = Buffer.concat([header, iv, cipher.update(serialized, "utf8"), cipher.final(), cipher.getAuthTag()]);
+    return V2_PREFIX + frame.toString("base64url");
+  } finally {
+    sharedKey.fill(0);
+    key?.fill(0);
+  }
 }
 
-export function openRecoveryAssessmentRequest(sealed: string, privateJwkJson: string, now = Date.now()): RecoveryAssessmentRequest {
-  if (!/^[A-Za-z0-9_-]{1,10240}$/.test(sealed)) throw new Error("invalid_recovery_request");
-  const envelope = JSON.parse(Buffer.from(sealed, "base64url").toString("utf8"));
-  if (!isRequestSchema(envelope.schema)) throw new Error("invalid_recovery_request");
-  const iv = Buffer.from(envelope.iv, "base64url");
-  const ciphertext = Buffer.from(envelope.ciphertext, "base64url");
-  if (iv.length !== 12 || ciphertext.length < 16) throw new Error("invalid_recovery_request");
-  const key = openRecoveryKey(envelope, privateJwkJson);
+export function openRecoveryAssessmentRequest(
+  sealed: string, privateKeyPem: string | undefined, now = Date.now(),
+): RecoveryAssessmentRequest {
+  let sharedKey: Buffer | undefined;
+  let key: Buffer | undefined;
   let plaintext: Buffer | undefined;
   try {
-    const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
-    decipher.setAAD(REQUEST_CONTEXT);
-    decipher.setAuthTag(ciphertext.subarray(-16));
-    plaintext = decipher.update(ciphertext.subarray(0, -16));
+    checkSize(sealed.length);
+    if (!sealed.startsWith(V2_PREFIX)) invalidRequest();
+    const frame = decodeBase64url(sealed.slice(V2_PREFIX.length));
+    if (frame.length <= PAYLOAD_START + TAG_BYTES) invalidRequest();
+    const schema = REQUEST_SCHEMAS[frame.readUInt8(0)];
+    if (!schema) invalidRequest();
+    const privateKey = recoveryPrivateKey(privateKeyPem ?? "");
+    const spki = publicSpki(createPublicKey(privateKey));
+    if (!recipientId(spki).equals(frame.subarray(1, KEY_ID_END))) invalidRequest();
+
+    const { aad, salt, info } = v2Context(schema, frame.subarray(0, HEADER_BYTES));
+    const iv = frame.subarray(HEADER_BYTES, PAYLOAD_START);
+    const ciphertext = frame.subarray(PAYLOAD_START);
+    sharedKey = decapsulate(privateKey, frame.subarray(KEY_ID_END, HEADER_BYTES));
+    key = Buffer.from(hkdfSync("sha256", sharedKey, salt, info, 32));
+    const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: TAG_BYTES });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(ciphertext.subarray(-TAG_BYTES));
+    plaintext = decipher.update(ciphertext.subarray(0, -TAG_BYTES));
     decipher.final();
     const request = validateRequest(JSON.parse(plaintext.toString("utf8")), now);
-    if (request.schema !== envelope.schema) throw new Error("invalid_recovery_request");
+    if (request.schema !== schema) invalidRequest();
     return request;
-  } finally { key.fill(0); plaintext?.fill(0); }
+  } catch {
+    // Crypto, key import and JSON errors may contain private input.
+    return invalidRequest();
+  } finally {
+    sharedKey?.fill(0);
+    key?.fill(0);
+    plaintext?.fill(0);
+  }
 }
 
 function validateRequest(request: RecoveryAssessmentRequest, now: number): RecoveryAssessmentRequest {
@@ -111,7 +167,7 @@ function validateRequest(request: RecoveryAssessmentRequest, now: number): Recov
       || typeof request.expectedWorkspaceVersion !== "string" || !/^[0-9]{1,20}$/.test(request.expectedWorkspaceVersion)
       || typeof request.before !== "string" || !Number.isFinite(Date.parse(request.before)) || Date.parse(request.before) > now
       || typeof request.expiresAt !== "string" || !Number.isFinite(Date.parse(request.expiresAt))
-      || Date.parse(request.expiresAt) <= now || Date.parse(request.expiresAt) > now + 60 * 60_000) {
+      || Date.parse(request.expiresAt) <= now || Date.parse(request.expiresAt) > now + HOUR_MS) {
       throw new Error("invalid_recovery_request");
     }
     validatePartialRecoveryInstruction(request.partialRecovery);
