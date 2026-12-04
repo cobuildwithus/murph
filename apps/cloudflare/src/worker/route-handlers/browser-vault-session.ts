@@ -306,7 +306,7 @@ export function parseBrowserVaultSessionRequest(value: unknown): {
     ? undefined
     : parseBrowserVaultSessionPurpose(record.sessionPurpose);
   if (
-    sessionPurpose === "export"
+    (sessionPurpose === "export" || record.settingsExportP256Fallback === true)
     && (requestedMetricBuckets !== undefined || requestedShards !== undefined)
   ) {
     throw new ContractValidationError(

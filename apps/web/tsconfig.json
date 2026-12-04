@@ -88,6 +88,9 @@
       "@murphai/cloudflare-hosted-control/device-webhook-queue": [
         "../../packages/cloudflare-hosted-control/src/device-webhook-queue.ts"
       ],
+      "@murphai/cloudflare-hosted-control/runtime-root-rewrap": [
+        "../../packages/cloudflare-hosted-control/src/runtime-root-rewrap.ts"
+      ],
       "@murphai/cloudflare-hosted-control/routes": [
         "../../packages/cloudflare-hosted-control/src/routes.ts"
       ],

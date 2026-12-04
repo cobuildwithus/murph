@@ -226,6 +226,7 @@ describe("createCloudflareHostedControlClient", () => {
       "readProgressPic",
       "readRecapMedia",
       "reconcileRuntimeHealthDataConsent",
+      "rewrapDecryptOnlyRuntimeRoot",
       "sendTelegramUsageLimitNotice",
       "stageClinicalBatch",
       "stageMealPhoto",
@@ -1302,6 +1303,7 @@ describe("createCloudflareHostedControlClient", () => {
       fetchImpl: async (_url, init) => {
         expect(JSON.parse(String(init?.body))).toEqual({
           browserPublicKeyJwk: publicKeyJwk, replicaRef,
+          settingsExportP256Fallback: true,
           ...(acceptsBucketedReplica ? { sessionPurpose: "export" } : {}),
         });
         return createJsonResponse(responseBody);
@@ -1311,6 +1313,7 @@ describe("createCloudflareHostedControlClient", () => {
 
     await expect(client.createBrowserVaultExportSession({
       acceptsBucketedReplica,
+      settingsExportP256Fallback: true,
       browserPublicKeyJwk: publicKeyJwk,
       replicaRef,
       userId: "user_123",

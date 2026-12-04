@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { expect, it } from "vitest";
 
-import { parseCallbackVerificationKey, parsePrivateCallbackSigningJwk } from "../src/auth.ts";
+import { parseCallbackVerificationKey, parsePrivateCallbackSigningJwk, readCallbackVerificationKeyring } from "../src/auth.ts";
 
 const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const privateJwk = pair.privateKey.export({ format: "jwk" });
@@ -29,4 +29,10 @@ it("accepts absent or explicit ES256 and rejects conflicting P-256 algorithms", 
     expect(() => parsePrivateCallbackSigningJwk(JSON.stringify({ ...privateJwk, alg }))).toThrow("ES256");
     expect(() => parseCallbackVerificationKey({ ...publicJwk, alg }, "key")).toThrow("ES256");
   }
+});
+
+it("rejects duplicate callback public key material aliased under distinct key IDs", () => {
+  const active = parseCallbackVerificationKey(publicJwk, "active");
+  expect(readCallbackVerificationKeyring("v1", active, JSON.stringify({ v1: publicJwk })).size).toBe(1);
+  expect(() => readCallbackVerificationKeyring("v1", active, JSON.stringify({ v2: publicJwk }))).toThrow("reuses the same public key");
 });
