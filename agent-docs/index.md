@@ -204,5 +204,5 @@ Point-in-time evidence, not operating policy.
 - One row per doc, one short purpose. What a doc says belongs in that doc.
 - Add, remove or move a row with its doc; `pnpm docs:gardening` fails on an
   unindexed doc or a missing target, and `pnpm docs:hygiene` enforces sizes.
-- `pnpm docs:drift` requires this file to change with any agent doc: update the
-  row's `Last verified` date and purpose. Change notes go in the PR, not here.
+- Body-only doc edits do not require touching this file; change notes belong
+  in PRs, not here.
