@@ -16,6 +16,7 @@ import {
   HOSTED_VAULT_SHARE_DATA_SOURCE_MAX_SOURCES,
   HOSTED_VAULT_SHARE_DEVICE_SYNC_STATUS_PROJECTION_KIND,
   HOSTED_VAULT_SHARE_KNOWN_PROJECTION_SCOPES,
+  HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS,
   HOSTED_VAULT_SHARE_FIRST_MATERIALIZATION_MODE,
   HOSTED_VAULT_SHARE_HEART_RATE_ZONE_LABEL_MAX_LENGTH,
   HOSTED_VAULT_SHARE_HEART_RATE_ZONES_MAX_PER_DAY,
@@ -34,6 +35,7 @@ import {
 import {
   HOSTED_RUNTIME_GROUP_MEMBERSHIPS_MAX,
 } from "@murphai/hosted-execution/runtime-control";
+import * as query from "@murphai/query";
 import {
   selectMetricSeries,
   type MealNutritionDayTotal,
@@ -6228,8 +6230,12 @@ describe("selectProjectableHeartRateZoneDays", () => {
       expect(exactBound).toHaveLength(56);
       expect(new Set(exactBound.map((record) => record.source?.source)).size)
         .toBe(8);
-      await expect(readProjectableHeartRateZoneDays(overBoundVaultRoot))
-        .rejects.toThrow();
+      await expect(readProjectableHeartRateZoneDays(overBoundVaultRoot)).rejects.toThrow();
+      const active = activeProjectionResponse(SLEEP_SCOPE, hostedVaultShareProjectionKindToScope("heart-rate-zones-days.v0"));
+      await expect(captureHostedVaultShareProjectionBestEffort({
+        ...active, hasDeferredProjectionWork: false,
+        sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot: overBoundVaultRoot,
+      })).resolves.toEqual({ outcome: "error" });
     } finally {
       dateNow.mockRestore();
       await rm(exactBoundVaultRoot, { recursive: true, force: true });
@@ -6621,6 +6627,23 @@ describe("readProjectableProfileName", () => {
 });
 
 
+// The former per-scope query sequence is the oracle for capture bytes and digests.
+async function readUnbatchedPublicSourceWindow(vaultRoot: string, request: query.PublicSourceWindowRequest) {
+  const range = { from: request.from, to: request.to };
+  const health = await query.summarizeWearableSourceHealthRuntime(vaultRoot, range);
+  const providers = [...new Set(health.map(row => row.provider))].sort();
+  const wearable = await query.listMetricPointsByPublicSource(vaultRoot, { ...range, metricKeys: request.metricKeys, providers });
+  const stored = await query.listMetricPointsBatch(vaultRoot, request.metricKeys.map(metricKey => ({ ...range, metricKey, limit: null })));
+  const points = [...wearable.flatMap(group => group.points), ...stored.filter(point => request.includeStoredPoint?.(point) ?? true)];
+  const sleepTimesByProvider = new Map<string, query.ProjectedWearableSleepSummary[]>();
+  if (request.includeSleepTimes) {
+    for (const provider of health.filter(row => row.sleepNights > 0).map(row => row.provider).sort()) {
+      sleepTimesByProvider.set(provider, await query.summarizeWearableSleepRuntime(vaultRoot, { ...range, providers: [provider] }));
+    }
+  }
+  return { metricPoints: (keys: readonly string[]) => points.filter(point => keys.includes(point.metricKey)), sleepTimesByProvider };
+}
+
 describe("canonical history capture", () => {
   it("carries resolved demographics through capture and offer only on ranking scopes", async () => {
     const vaultRoot = await createActivitySessionVault([]);
@@ -6712,6 +6735,76 @@ describe("canonical history capture", () => {
     }
   }
   const dates = (records: readonly { occurredAt: string }[]) => new Set(records.map((record) => record.occurredAt.slice(0, 10)));
+
+  it("captures all public-source scopes in two window reads with byte-identical snapshots", async () => {
+    const ages = [0, 89, 90, 120, 179, 180];
+    const days = new Set(ages.map(boardDate));
+    const today = boardDate(0);
+    const providers = ["garmin", "oura"];
+    const events = [
+      ...metricEvents("steps", "count", providers, 181, 120).filter(event => days.has(event.dayKey)),
+      ...metricEvents("resting-heart-rate", "bpm", providers, 181).filter(event => days.has(event.dayKey)),
+      ...metricEvents("steps", "count", providers, 1).map(event => ({
+        ...event, id: event.id + "_tomorrow", dayKey: boardDate(-1), occurredAt: boardDate(-1) + "T12:00:00Z",
+      })),
+      ...sparseNinthSourceActivityRecords().slice(0, 1),
+      ...providers.map(provider => ({
+        schemaVersion: "murph.event.v1", id: `evt_window_night_${provider}`, kind: "sleep_session",
+        source: "device", dayKey: today, occurredAt: today + "T08:00:00Z", recordedAt: today + "T16:00:00Z",
+        startAt: today + "T08:00:00Z", endAt: today + "T16:00:00Z", durationMinutes: 480, sleepType: "main_sleep",
+        externalRef: { system: provider, resourceType: "sleep", resourceId: `night-${provider}` },
+      })),
+      ...[55, 78].map((value, index) => ({
+        schemaVersion: "murph.event.v1", id: `evt_window_correction_${index}`, kind: "observation",
+        source: "manual", dayKey: today, occurredAt: today + "T15:00:00Z", recordedAt: `${today}T1${6 + index}:00:00Z`,
+        metric: "deep-sleep-minutes", title: "Deep sleep", value, unit: "minutes",
+      })),
+    ];
+    const vaultRoot = await createActivitySessionVault(events, "America/Los_Angeles");
+    // The UTC calendar has already advanced to the next date.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse(boardDate(-1) + "T01:00:00Z"));
+    const read = vi.spyOn(query, "readPublicSourceWindow");
+    const scopes = [
+      ...HOSTED_VAULT_SHARE_DAILY_METRIC_PROJECTION_SPECS.filter(spec => spec.source.kind === "metric-series")
+        .map(spec => hostedVaultShareProjectionKindToScope(spec.projectionKind)),
+      WORKOUT_DAYS_SCOPE, hostedVaultShareProjectionKindToScope("heart-rate-zones-days.v0"), SLEEP_SCOPE,
+    ];
+    const capture = async (projectionScopes: HostedVaultShareProjectionScope[]) => {
+      const { generationTokensByProjectionScopeKey } = activeProjectionResponse(...projectionScopes);
+      const result = await captureHostedVaultShareProjectionBestEffort({
+        generationTokensByProjectionScopeKey, hasDeferredProjectionWork: false, projectionScopes,
+        sourceWorkspaceVersion: TEST_SOURCE_WORKSPACE_VERSION, vaultRoot,
+      });
+      if (result.outcome !== "captured") throw new Error("Expected a complete capture.");
+      return result.capture.snapshots;
+    };
+    try {
+      const actual = await capture(scopes);
+      expect(read.mock.calls.map(([, input]) => [input.from, input.to])).toEqual([
+        [boardDate(89), today], [boardDate(179), today],
+      ]);
+      const records = (kind: string) => actual.find(snapshot => snapshot.projectionScope.projectionKind === kind)!.records;
+      expect(dates(records("steps-days.v0"))).toEqual(new Set([today, boardDate(89)]));
+      expect(dates(records("resting-heart-rate-days.v0"))).toContain(boardDate(179));
+      expect(records("deep-sleep-days.v0")).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ value: 78 }), source: MANUAL_SOURCE,
+      }));
+      expect(records("sleep-times.v0")).toHaveLength(2);
+      expect(records("workout-days.v0")).toHaveLength(1);
+      expect(records("heart-rate-zones-days.v0")).toHaveLength(1);
+      expect(records("floors-climbed-days.v0")).toEqual([]);
+
+      read.mockClear().mockImplementation(readUnbatchedPublicSourceWindow);
+      const expected = [];
+      for (const scope of scopes) expected.push(...await capture([scope]));
+      expect(read).toHaveBeenCalledTimes(scopes.length + 1); // One steps fallback.
+      expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+    } finally {
+      read.mockRestore();
+      now.mockRestore();
+      await rm(vaultRoot, { recursive: true, force: true });
+    }
+  });
 
   it("publishes 180 dates for a board metric and stops there", async () => {
     const records = await captureMetric("steps-days.v0", metricEvents("steps", "count", ["garmin", "oura"], 182));
