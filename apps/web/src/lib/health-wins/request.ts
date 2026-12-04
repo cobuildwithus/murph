@@ -108,6 +108,8 @@ export const commentBody = z.union([
 export const changeWinBody = z.strictObject({ setRevision: uuid, option });
 const winsQuery = z.strictObject({ refresh: z.enum(["0", "1"]).optional() });
 const pageQuery = z.strictObject({ cursor: z.string().min(1).max(2048).optional() });
+const postPageQuery = pageQuery.extend({ delivery: z.literal("signed").optional() });
+export type HealthPostPageQuery = z.infer<typeof postPageQuery>;
 const seeYoursQuery = z.strictObject({ card: candidateId });
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -121,6 +123,9 @@ export async function readHealthBody<T>(request: Request, schema: z.ZodType<T>):
 }
 export function readHealthCursor(request: Request) {
   return parse(pageQuery, Object.fromEntries(new URL(request.url).searchParams)).cursor;
+}
+export function readHealthPostPageQuery(request: Request) {
+  return parse(postPageQuery, Object.fromEntries(new URL(request.url).searchParams));
 }
 export function readSeeYoursCardId(request: Request) {
   return parse(seeYoursQuery, Object.fromEntries(new URL(request.url).searchParams)).card;

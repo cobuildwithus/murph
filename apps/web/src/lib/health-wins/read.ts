@@ -10,23 +10,34 @@ import { gameNotFound } from "../game/http/errors";
 import { gameMediaUrl } from "../game/views";
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
 import { hostedLaunchConsentGrantedSql } from "../legal/consent";
-import { signedPrivateImage, type PrivateImageVariant } from "../private-images";
+import { signedPrivateImage, type PrivateImageDelivery, type PrivateImageVariant } from "../private-images";
 import { getPrisma } from "../prisma";
-import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
+import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthMemberAccessSql, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
 import { isHealthYouEnabled } from "./flag";
 import { prepareExtendedProfile } from "../health-profile/profile";
 import { openHealthPainting, openHealthPostCards, openHealthPostPageTexts, openHealthTexts } from "./crypto";
-import { postedRouteMap, type FrozenHealthCard } from "./card-options";
+import { isPostedRouteMap, postedRouteMap, type FrozenHealthCard } from "./card-options";
 import { withCardPicture } from "./pictures";
 import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./cursor";
+import type { HealthPostPageQuery } from "./request";
 
 const PAGE_SIZE = 20;
+// Signed links last five minutes, so only the first screen comes signed, all at once; the
+// feed waits for one round of signing. Further posts' images use the image GETs as they show.
+const SIGNED_POSTS = 6;
 type Db = Prisma.TransactionClient;
 type Auth = HostedNativeMemberAuth;
 interface Identity { authorMemberId: string; firstNameEncrypted: string | null; photoKey: string | null }
-interface PostRow extends Identity, HealthPagePosition {
+interface PostAttachments {
+  attachmentId: string | null; paintingId: string | null;
+  photoImageKey?: string | null; paintingImageKey?: string | null;
+}
+interface PostRow extends Identity, HealthPagePosition, Partial<PostAttachments> {
   receiptOnly: boolean;
-  version: number; captionEncrypted: string | null; cardsEncrypted: string[]; attachmentId: string | null; painted: boolean; cheered: boolean;
+  version: number; captionEncrypted: string | null; cardsEncrypted: string[]; cheered: boolean;
+}
+interface CurrentPostRow extends Pick<PostRow, "id" | "authorMemberId" | "version" | "receiptOnly">, PostAttachments {
+  painted: boolean;
 }
 interface CommentRow extends Identity, HealthPagePosition {
   postId: string; parentId: string | null; bodyEncrypted: string; visibility: "everyone" | "poster";
@@ -53,11 +64,30 @@ async function names(rows: readonly Identity[]) {
   }]));
 }
 
-interface PostFilter { author?: string; postId?: string; cursor?: HealthPagePosition }
+interface PostFilter { author?: string; postId?: string; cursor?: HealthPagePosition; signed?: boolean }
+interface HealthPostReceipt { id: string; createdAt: string; version: number }
+export interface PublishedHealthPost extends HealthPostReceipt {
+  authorMemberId: string; firstName: string | null; avatarUrl: string | null;
+  caption: string | null; cheered: boolean; cards: Array<FrozenHealthCard & { spec: { picture?: string } }>;
+  attachmentId: string | null; photoDelivery?: PrivateImageDelivery;
+}
 
 // A withdrawn author still needs an ID to delete a post. Its content stays sealed.
 function ownerReceiptOnlySql(viewer: string) {
   return Prisma.sql`(p.author_member_id = ${viewer} AND NOT (${hostedLaunchConsentGrantedSql(Prisma.sql`${viewer}::text`)}))`;
+}
+
+const publishedAttachments = Prisma.sql`
+  LEFT JOIN health_post_attachment photo ON photo.post_id = p.id AND photo.member_id = p.author_member_id
+    AND photo.kind = 'photo' AND photo.status = 'published'
+  LEFT JOIN health_post_attachment painting ON painting.post_id = p.id AND painting.member_id = p.author_member_id
+    AND painting.kind = 'painting' AND painting.status = 'published'`;
+const attachmentIds = Prisma.sql`photo.id AS "attachmentId", painting.id AS "paintingId"`;
+
+// Like the painting GET, require the viewer's active access and launch consent as well as the post audience.
+function imageKeysSql(viewer: string) {
+  return Prisma.sql`photo.image_key AS "photoImageKey",
+    CASE WHEN ${healthMemberAccessSql(Prisma.sql`${viewer}::text`)} THEN painting.image_key END AS "paintingImageKey"`;
 }
 
 export function healthPostPageSql(viewerId: string, filter: PostFilter) {
@@ -80,13 +110,11 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
     SELECT p.id, p.author_member_id AS "authorMemberId", p.created_at AS "createdAt", p.version, ${ownerReceiptOnlySql(viewerId)} AS "receiptOnly",
       p.caption_encrypted AS "captionEncrypted", p.cards_encrypted AS "cardsEncrypted",
       profile.first_name_encrypted AS "firstNameEncrypted", profile.photo_key AS "photoKey",
-      photo.id AS "attachmentId",
-      (painting.id IS NOT NULL OR p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted,
+      ${filter.signed ? Prisma.sql`${attachmentIds}, ${imageKeysSql(viewerId)},` : Prisma.empty}
       EXISTS (SELECT 1 FROM health_post_cheer cheer WHERE cheer.post_id = p.id AND cheer.member_id = ${viewerId}) AS cheered
     FROM page picked JOIN health_post p ON p.id = picked.id
     LEFT JOIN game_profile profile ON profile.member_id = p.author_member_id
-    LEFT JOIN health_post_attachment photo ON photo.post_id = p.id AND photo.kind = 'photo' AND photo.status = 'published'
-    LEFT JOIN health_post_attachment painting ON painting.post_id = p.id AND painting.kind = 'painting' AND painting.status = 'published'
+    ${filter.signed ? publishedAttachments : Prisma.empty}
     ORDER BY p.created_at DESC, p.id DESC`;
 }
 
@@ -96,12 +124,13 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
  * again every 15 seconds and draws its own map. Cards posted before
  * paintings were per post name a retired shared area painting.
  */
-function withRoutePainting(spec: FrozenHealthCard["spec"], postId: string, painted: boolean): FrozenHealthCard["spec"] {
-  if (spec.chart.type !== "route_map") return spec;
+function withRoutePainting(spec: FrozenHealthCard["spec"], painting: string | undefined, paintingDelivery?: PrivateImageDelivery): FrozenHealthCard["spec"] {
+  if (!isPostedRouteMap(spec)) return spec;
   const chart: typeof spec.chart & { art?: unknown } = { ...spec.chart };
   delete chart.art;
-  const painting = painted ? `/api/game/v1/health/posts/${postId}/painting` : undefined;
-  return { ...spec, chart: { ...chart, ...(painting && { painting }) } } as FrozenHealthCard["spec"];
+  delete chart.painting;
+  delete chart.paintingDelivery;
+  return { ...spec, chart: { ...chart, ...(painting && { painting }), ...(paintingDelivery && { paintingDelivery }) } };
 }
 
 function readFrozenCards(fields: readonly (string | null)[]): FrozenHealthCard[] | null {
@@ -121,6 +150,29 @@ function readFrozenCards(fields: readonly (string | null)[]): FrozenHealthCard[]
   return cards;
 }
 
+type PostImage = { id: string; postId: string; memberId: string; kind: "photo" | "painting"; imageKey: string };
+type SignedPostImages = Map<string, PostImage & { delivery: PrivateImageDelivery }>;
+
+async function signPostImages(images: PostImage[]) {
+  const signed: SignedPostImages = new Map();
+  await Promise.all(images.map(async image => {
+    const delivery = await signedPrivateImage(image.memberId, image.imageKey, "photo").catch(() => null);
+    if (delivery) signed.set(image.id, { ...image, delivery });
+  }));
+  return signed;
+}
+
+/** A published slot can change without a post edit. Match its binding after signing. */
+function currentDelivery(
+  signed: SignedPostImages, row: Pick<PostRow, "id" | "authorMemberId">, kind: PostImage["kind"],
+  id: string | null, key?: string | null,
+) {
+  const image = id && signed.get(id);
+  if (image && image.kind === kind && image.imageKey === key && image.memberId === row.authorMemberId && image.postId === row.id) {
+    return image.delivery;
+  }
+}
+
 async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
   const fetched = await db.$queryRaw<PostRow[]>(healthPostPageSql(viewer, filter));
   const rows = fetched.slice(0, PAGE_SIZE);
@@ -136,6 +188,8 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
     sealHealthCursor(viewer, filter.author ? `profile:${filter.author}` : "feed", fetched.length > PAGE_SIZE ? rows.at(-1) : undefined),
   ]);
   let index = 0;
+  const images: PostImage[] = [];
+  let signedPosts = 0;
   const posts = rows.map(row => {
     const receipt = { id: row.id, createdAt: row.createdAt.toISOString(), version: row.version };
     if (row.receiptOnly) return { receipt };
@@ -147,44 +201,63 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
       if (filter.postId) throw new Error("Unreadable health post.");
       return null;
     }
+    const binding = { memberId: row.authorMemberId, postId: row.id };
+    if (signedPosts++ < SIGNED_POSTS) {
+      if (row.attachmentId && row.photoImageKey) {
+        images.push({ ...binding, kind: "photo", id: row.attachmentId, imageKey: row.photoImageKey });
+      }
+      if (row.paintingId && row.paintingImageKey && postedRouteMap(cards)) {
+        images.push({ ...binding, kind: "painting", id: row.paintingId, imageKey: row.paintingImageKey });
+      }
+    }
     return { receipt, post: {
       ...receipt, authorMemberId: row.authorMemberId, ...identities.get(row.authorMemberId)!,
-      attachmentId: row.attachmentId, cheered: row.cheered,
-      caption, cards: cards.map(card => ({ ...card, spec: withCardPicture(withRoutePainting(card.spec, row.id, row.painted), card.id, row.id) })),
+      cheered: row.cheered, caption, cards,
     } };
   });
   const available = posts.filter(row => row !== null);
   if (available.length < rows.length) {
     console.warn("Unreadable health posts omitted from page.", { count: rows.length - available.length });
   }
-  return { posts: available, nextCursor };
+  return { posts: available, nextCursor, signed: await signPostImages(images) };
 }
 
 /** Reject edits, deletion, revoked consent and changed relationships after all slow work. */
 async function finishPosts(db: Db, viewer: string, page: Awaited<ReturnType<typeof preparePosts>>) {
   if (!page.posts.length) return { posts: [], nextCursor: page.nextCursor };
   const ids = page.posts.map(({ receipt }) => Prisma.sql`${receipt.id}::uuid`);
-  const rows = await db.$queryRaw<Array<Pick<PostRow, "id" | "version" | "receiptOnly">>>`
-    SELECT p.id, p.version, ${ownerReceiptOnlySql(viewer)} AS "receiptOnly" FROM health_post p
+  const rows = await db.$queryRaw<CurrentPostRow[]>`
+    SELECT p.id, p.author_member_id AS "authorMemberId", p.version, ${ownerReceiptOnlySql(viewer)} AS "receiptOnly",
+      ${attachmentIds}, ${page.signed.size ? Prisma.sql`${imageKeysSql(viewer)},` : Prisma.empty}
+      (painting.id IS NOT NULL OR p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted
+    FROM health_post p ${publishedAttachments}
     WHERE p.id IN (${Prisma.join(ids)}) AND ${visibleHealthPostSql(viewer, "includeOwnerReceipt")}`;
   const current = new Map(rows.map(row => [row.id, row]));
-  const posts = page.posts.flatMap(({ receipt, post }) => {
+  const posts = page.posts.flatMap<HealthPostReceipt | PublishedHealthPost>(({ receipt, post }) => {
     const row = current.get(receipt.id);
     if (row?.version !== receipt.version) return [];
-    return [row.receiptOnly ? receipt : post ?? receipt];
+    if (row.receiptOnly || !post) return [receipt];
+    const photoDelivery = currentDelivery(page.signed, row, "photo", row.attachmentId, row.photoImageKey);
+    const paintingDelivery = currentDelivery(page.signed, row, "painting", row.paintingId, row.paintingImageKey);
+    const paintingVersion = row.paintingId ? `?v=${row.paintingId}` : "";
+    const painting = row.painted ? `/api/game/v1/health/posts/${row.id}/painting${paintingVersion}` : undefined;
+    const cards = post.cards.map(card => ({
+      ...card, spec: withCardPicture(withRoutePainting(card.spec, painting, paintingDelivery), card.id, receipt.id),
+    }));
+    return [{ ...post, attachmentId: row.attachmentId, ...(photoDelivery && { photoDelivery }), cards } satisfies PublishedHealthPost];
   });
   return { posts, nextCursor: page.nextCursor };
 }
 
-export async function readHealthFeed(auth: Auth, cursor?: string | null) {
+export async function readHealthFeed(auth: Auth, query: HealthPostPageQuery = {}) {
   const db = getPrisma(), viewer = auth.member.id;
-  const page = await preparePosts(db, viewer, { cursor: await openHealthCursor(viewer, "feed", cursor) });
+  const page = await preparePosts(db, viewer, { cursor: await openHealthCursor(viewer, "feed", query.cursor), signed: query.delivery === "signed" });
   return finishRead(auth, tx => finishPosts(tx, viewer, page));
 }
 
-export async function readHealthPost(auth: Auth, postId: string) {
+export async function readHealthPost(auth: Auth, postId: string, signed = false) {
   const db = getPrisma(), viewer = auth.member.id;
-  const page = await preparePosts(db, viewer, { postId });
+  const page = await preparePosts(db, viewer, { postId, signed });
   const { posts } = await finishRead(auth, tx => finishPosts(tx, viewer, page));
   if (!posts[0]) throw gameNotFound();
   return { post: posts[0] };
@@ -367,11 +440,13 @@ async function profileNumbers(viewer: string, memberId: string) {
   }
 }
 
-export async function readHealthProfile(auth: Auth, memberId: string, cursor?: string | null, signal = AbortSignal.timeout(15000)) {
+export async function readHealthProfile(auth: Auth, memberId: string, query: HealthPostPageQuery = {}, signal = AbortSignal.timeout(15000)) {
   const db = getPrisma(), viewer = auth.member.id;
   const identity = await profileIdentity(db, viewer, memberId);
-  const position = await openHealthCursor(viewer, `profile:${memberId}`, cursor);
-  const [opened, prepared] = await settleHealthReads([names([identity]), preparePosts(db, viewer, { author: memberId, cursor: position })]);
+  const position = await openHealthCursor(viewer, `profile:${memberId}`, query.cursor);
+  const [opened, prepared] = await settleHealthReads([names([identity]), preparePosts(db, viewer, {
+    author: memberId, cursor: position, signed: query.delivery === "signed",
+  })]);
   const [allowed] = isHealthYouEnabled(viewer) ? await db.$queryRaw<{ allowed: boolean }[]>`
     SELECT (${visibleHealthPersonSql(viewer, Prisma.sql`${memberId}::text`)}) AS allowed` : [];
   const finishProfile = allowed?.allowed ? await prepareExtendedProfile(auth, memberId, signal) : null;

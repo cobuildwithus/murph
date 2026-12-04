@@ -9,7 +9,7 @@ type Db = Pick<Prisma.TransactionClient, "$queryRaw">;
 
 type PostAccess = "content" | "includeOwnerReceipt";
 
-function healthAuthorSql(memberId: Prisma.Sql, receiptOwner?: string) {
+export function healthMemberAccessSql(memberId: Prisma.Sql, receiptOwner?: string) {
   const authors = healthFeedAuthors();
   // Keep PostgreSQL checking this author by ID instead of joining the whole eligible population.
   return Prisma.sql`EXISTS (SELECT 1 FROM hosted_member author WHERE author.id = ${memberId}
@@ -30,12 +30,12 @@ function unblockedSql(first: string | Prisma.Sql, subject: Prisma.Sql, hides: "b
 
 function healthPersonAllowedSql(viewerId: string, subject: Prisma.Sql, access: PostAccess) {
   return Prisma.sql`${unblockedSql(viewerId, subject)}
-    AND ${healthAuthorSql(subject, access === "includeOwnerReceipt" ? viewerId : undefined)}`;
+    AND ${healthMemberAccessSql(subject, access === "includeOwnerReceipt" ? viewerId : undefined)}`;
 }
 
 /** A hide can identify someone the viewer could see through a game or a comment before hiding them. */
 export function hiddenHealthIdentitySql(viewerId: string, subject: Prisma.Sql) {
-  return Prisma.sql`${unblockedSql(viewerId, subject, "bySubject")} AND ${healthAuthorSql(subject)}
+  return Prisma.sql`${unblockedSql(viewerId, subject, "bySubject")} AND ${healthMemberAccessSql(subject)}
     AND (EXISTS (${gamePartnersSql(viewerId, subject)}) OR EXISTS (
       SELECT 1 FROM health_post_comment c JOIN health_post p ON p.id = c.post_id
       WHERE c.author_member_id = ${subject} AND ${visibleHealthPostSql(viewerId)}
@@ -80,7 +80,7 @@ function commentContextOnPostSql(viewerId: string, poster: Prisma.Sql) {
 export function visibleHealthCommentOnPostSql(viewerId: string, poster: Prisma.Sql) {
   const commenter = Prisma.sql`c.author_member_id`;
   return Prisma.sql`${commentContextOnPostSql(viewerId, poster)}
-    AND ${unblockedSql(viewerId, commenter)} AND ${healthAuthorSql(commenter)}`;
+    AND ${unblockedSql(viewerId, commenter)} AND ${healthMemberAccessSql(commenter)}`;
 }
 
 export function visibleHealthCommentSql(viewerId: string) {
