@@ -51,6 +51,8 @@ export function createHostedWebWorkspacePort(input: {
             }
           : {}),
         route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.workspaceRead,
+        replayOnceOnRetryableFailure: true,
+        replayOnceOnTruncatedJson: true,
         signal: context?.signal ?? null,
         timeoutMs: input.timeoutMs,
         transport: input.transport,
