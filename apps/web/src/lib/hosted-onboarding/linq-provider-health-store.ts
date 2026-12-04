@@ -23,7 +23,7 @@ import { normalizeNullableString } from "./shared";
 
 type HostedLinqProviderHealthClient = PrismaClient | Prisma.TransactionClient;
 
-export const HOSTED_LINQ_CHAT_HEALTH_PROJECTION_CHUNK_SIZE = 250;
+export const HOSTED_LINQ_CHAT_HEALTH_PROJECTION_CHUNK_SIZE = 50;
 const HOSTED_LINQ_CHAT_HEALTH_CHUNK_LOCK_TIMEOUT_MS = 2_000;
 
 export type HostedLinqChatHealthSnapshot = {
