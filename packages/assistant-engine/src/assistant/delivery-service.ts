@@ -1076,6 +1076,7 @@ export async function finalizeAssistantTurnFromDeliveryOutcome(input: {
   firstContactStateDocIds?: readonly string[]
   outcome: AssistantDeliveryOutcome
   response: string
+  scheduleBestEffortDiagnostic?: ((task: Promise<void>) => void) | null
   turnId: string
   vault: string
 }): Promise<void> {
@@ -1112,12 +1113,20 @@ export async function finalizeAssistantTurnFromDeliveryOutcome(input: {
   // observability only and must never fail an already-accepted delivery (a
   // thrown error here would abandon a queued outbox intent upstream).
   const diagnosticStartedAt = performance.now()
-  await state.diagnostics.recordEvent(plan.diagnostic).catch((error) => {
-    warnAssistantBestEffortFailure({
-      error,
-      operation: 'turn delivery diagnostic',
-    })
-  })
+  const diagnosticTask = state.diagnostics.recordEvent(plan.diagnostic).then(
+    () => undefined,
+    (error) => {
+      warnAssistantBestEffortFailure({
+        error,
+        operation: 'turn delivery diagnostic',
+      })
+    },
+  )
+  if (input.outcome.kind === 'queued' && input.scheduleBestEffortDiagnostic) {
+    input.scheduleBestEffortDiagnostic(diagnosticTask)
+  } else {
+    await diagnosticTask
+  }
   timing.turnTimingTerminalDiagnosticMs = performance.now() - diagnosticStartedAt
   reportHostedAssistantPersistenceTiming(input.onPersistenceTiming, timing)
 }

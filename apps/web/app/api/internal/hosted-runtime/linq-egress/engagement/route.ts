@@ -22,6 +22,7 @@ import {
   resolveHostedLinqEgressPolicyForRuntime,
 } from "@/src/lib/hosted-onboarding/linq-egress-engagement";
 import {
+  hasAnyHostedLinqInstantFirstTurnRowForChat,
   recordHostedLinqRuntimeProviderDispatchFenceTx,
   resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx,
   type HostedLinqInstantFirstTurnRuntimeEgressDisposition,
@@ -45,6 +46,8 @@ import {
 import type { Prisma } from "@prisma/client";
 
 import { getPrisma } from "@/src/lib/prisma";
+import { prepareHostedDomainRootForWeb } from "@/src/lib/hosted-crypto/domain-root-store";
+import { runWithHostedDomainRootUnwrapCache } from "@/src/lib/hosted-crypto/domain-root-unwrap-cache";
 import {
   acquireHostedLinqChatOwnershipLockTx,
 } from "@/src/lib/hosted-routing/linq-chat-ownership-lock";
@@ -136,261 +139,315 @@ export const POST = withJsonError(async (request: Request) => {
   const replyToMessageId = readOptionalBodyString(body.replyToMessageId);
   const target = readOptionalBodyString(body.target);
   const targetKind = readOptionalBodyString(body.targetKind);
+  const turnCommitProbe = parseOptionalTurnCommitProbe(body.turnCommitProbe);
   const prisma = getPrisma();
+
+  if (
+    turnCommitProbe === true
+    && (
+      authorityCheckOnly !== true
+      || idempotencyKey !== null
+      || intentId !== null
+      || body.deliveryPurpose !== undefined
+      || body.homeRouteFallbackAllowed === true
+      || targetKind !== "thread"
+      || target === null
+      || replyToMessageId === null
+    )
+  ) {
+    throw hostedOnboardingError({
+      code: "HOSTED_LINQ_EGRESS_TURN_COMMIT_PROBE_INVALID",
+      httpStatus: 400,
+      message: "Hosted Linq egress turnCommitProbe requires a direct thread authority probe.",
+      retryable: false,
+    });
+  }
+  const exactTurnCommitProbe = turnCommitProbe === true;
 
   const winKey = healthWinTextEgressKey(idempotencyKey, userId, { answeredMailboxItemIds, replyToMessageId, deliveryPurpose: body.deliveryPurpose });
   const clinicalKey = clinicalProactiveKey({ idempotencyKey, answeredMailboxItemIds, replyToMessageId,
     deliveryPurpose: body.deliveryPurpose, assistantAskFallback, assistantAskCompletionExpiresAt,
     homeRouteFallbackAllowed: body.homeRouteFallbackAllowed, targetKind, target });
 
-  // Advisory typing coverage is read-only and never enters delivery serialization.
-  if (authorityCheckOnly && body.deliveryPurpose === "typing") {
-    return jsonOk({ ok: true, ackCovered: await readHostedLinqTypingCoverage({
-      answeredMailboxItemIds, authorityCheckOnly, directRecipientPhoneNumber,
-      expectedResolvedRoute, fromPhoneNumber, memberId: userId, prisma,
-      replyToMessageId, target, targetKind, homeRouteFallbackAllowed: false,
-    }) });
-  }
-
-  const { groupMoveAlias, gameTarget, lockTarget } = await prepareGroupMoveEgressRequest({
-    authorityCheckOnly, expectedResolvedRoute, replyToMessageId, targetKind,
-    deliveryPurpose: body.deliveryPurpose, memberId: userId, target, prisma,
-  });
-  const gameChatAuthority = await readGameProposalDeliveryPlayers(idempotencyKey, userId, gameTarget);
-  const rematchTermsVersion = await readGameRematchDeliveryRevision(idempotencyKey, userId);
-  const privateEveningAuthority = idempotencyKey?.startsWith("game-evening-private:")
-    ? await readPrivateEveningDeliveryAuthority(idempotencyKey, userId) : null;
-  const privateKickoffPolicy = idempotencyKey?.startsWith("game-dm:")
-    ? await readPrivateKickoffDeliveryAuthority(idempotencyKey, userId) : null;
-
-  // A recap message's accepted video: whether it may still go with the line. Read before the
-  // claim's transaction, which never reads media or decrypts anything.
-  const recapVideoCurrent = await readRecapVideoDeliveryCurrent(idempotencyKey, body.recapVideo);
-
-  const gameAuthority = gameChatAuthority && "policy" in gameChatAuthority
-    ? "memberIds" in gameChatAuthority
-      ? { playerMemberIds: gameChatAuthority.memberIds, audience: gameChatAuthority.audience, eveningPolicy: gameChatAuthority.policy }
-      : { playerMemberIds: gameChatAuthority.audience.memberIds, audience: gameChatAuthority.audience, groupMissedPolicy: gameChatAuthority.policy }
-    : { audience: gameChatAuthority };
-
-  const clinicalWindowPhone = clinicalKey
-    ? await (await import("@/src/lib/clinical-records/notification")).readClinicalWindowPhone(userId) : null;
-  const assertion = await prisma.$transaction(async (tx) => {
-    await lockGameEgressRouteTx({ tx, targetKind, expectedResolvedRoute, target: lockTarget, userId });
-
-    const asserted = await assertHostedLinqRecentInboundEngagementForRuntime({
-      groupMoveAlias,
+  return runWithHostedDomainRootUnwrapCache(async () => {
+    const fastPathResponse = await maybeHandleHostedLinqEngagementFastPath({
       answeredMailboxItemIds,
       authorityCheckOnly,
+      deliveryPurpose: body.deliveryPurpose,
       directRecipientPhoneNumber,
+      exactTurnCommitProbe,
       expectedResolvedRoute,
       fromPhoneNumber,
-      homeRouteFallbackAllowed: body.homeRouteFallbackAllowed === true,
-      idempotencyKey,
-      memberId: userId,
-      prisma: tx,
+      prisma,
       replyToMessageId,
       target,
       targetKind,
+      userId,
     });
-    const finalAuthority = asserted;
-    assertResolvedLinqDeliveryAuthority({
-      authorityCheckOnly, expectedResolvedRoute,
-      resolvedRoute: finalAuthority.resolvedRoute, target,
-    });
-
-    const requestedGameProposal = await assertGameProposalDeliveryCurrentTx({
-      deliveryIdempotencyKey: idempotencyKey,
-      containerMemberId: userId,
-      privateEveningAuthority: privateEveningAuthority ?? undefined,
-      privateKickoffPolicy: privateKickoffPolicy ?? undefined,
-      ...gameAuthority,
-      rematchTermsVersion,
-      tx,
-    });
-
-    const sourceEpisode = await isHostedSourceDeliveryStallEpisodeCurrentTx({
-      deliveryIdempotencyKey: idempotencyKey,
-      memberId: userId,
-      now: new Date().toISOString(),
-      tx,
-    });
-    if (sourceEpisode === "superseded") {
-      throw hostedOnboardingError({
-        code: "HOSTED_DEVICE_DELIVERY_STALL_EPISODE_SUPERSEDED",
-        httpStatus: 409,
-        message: "The queued wearable recovery check is no longer current.",
-        retryable: false,
-      });
+    if (fastPathResponse) {
+      return fastPathResponse;
     }
 
-    if (
-      finalAuthority.sourceEventId
-      && finalAuthority.resolvedRoute.targetKind === "thread"
-      && finalAuthority.resolvedRoute.threadIsDirect
-    ) {
-      const instantFirstTurn =
-        await resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx({
-          eventId: finalAuthority.sourceEventId,
-          linqChatId: finalAuthority.resolvedRoute.target,
-          prisma: tx,
-        });
-      assertHostedLinqInstantFirstTurnEgress({
-        disposition: instantFirstTurn,
-        deliveryPurpose: body.deliveryPurpose,
-        laterMemberMessage: instantFirstTurn === "held" && await hasLaterHostedLinqMemberMessage({
-          memberId: userId,
-          prisma: tx,
-          replyToMessageId,
-          sourceEventId: finalAuthority.sourceEventId,
-          target: finalAuthority.resolvedRoute.target,
-        }),
-        turnCommitProbe: isHostedLinqTurnCommitProbe({
-          authorityCheckOnly, idempotencyKey, intentId,
-          deliveryPurpose: body.deliveryPurpose,
-        }),
-      });
-    }
-
-    const health = await resolveHostedLinqEgressPolicyForRuntime({
-      fromPhoneNumber: finalAuthority.resolvedRoute.fromPhoneNumber,
-      linePhoneNumberLookupKey:
-        finalAuthority.linePhoneNumberLookupKey,
-      prisma: tx,
-      target: finalAuthority.resolvedRoute.target,
-      targetKind: finalAuthority.resolvedRoute.targetKind,
+    const { groupMoveAlias, gameTarget, lockTarget } = await prepareGroupMoveEgressRequest({
+      authorityCheckOnly, expectedResolvedRoute, replyToMessageId, targetKind,
+      deliveryPurpose: body.deliveryPurpose, memberId: userId, target, prisma,
     });
-    if (winKey) {
-      assertHealthWinTextRoute(finalAuthority.resolvedRoute, health);
-      await assertHealthWinTextCurrentTx(tx, winKey);
-    }
-    async function recordClinicalBlock(code: import("@murphai/hosted-execution/routes").HostedRuntimeLinqDeliveryBlockCode) {
-      if (!clinicalKey) return;
-      const { recordClinicalPolicyBlock } = await import("@/src/lib/clinical-records/notification");
-      await recordClinicalPolicyBlock(tx, userId, clinicalKey, code, finalAuthority.resolvedRoute);
-    }
-    if (health.policy.kind === "block") {
-      await recordClinicalBlock(health.policy.code);
-      return {
-        assistantAskFallbackRequired: false,
-        asserted: finalAuthority,
-        deliveryBlockCode: health.policy.code,
-        deliveryPosture: null,
-        ackReaction: null,
-        progressUpdateSuppressed: false,
-        providerDispatchClaimed: null,
-      };
-    }
+    const gameChatAuthority = await readGameProposalDeliveryPlayers(idempotencyKey, userId, gameTarget);
+    const rematchTermsVersion = await readGameRematchDeliveryRevision(idempotencyKey, userId);
+    const privateEveningAuthority = idempotencyKey?.startsWith("game-evening-private:")
+      ? await readPrivateEveningDeliveryAuthority(idempotencyKey, userId) : null;
+    const privateKickoffPolicy = idempotencyKey?.startsWith("game-dm:")
+      ? await readPrivateKickoffDeliveryAuthority(idempotencyKey, userId) : null;
 
-    const assistantAskAuthority =
-      await assertHostedAssistantAskCompletionDeliveryAuthorityTx({
+    // A recap message's accepted video: whether it may still go with the line. Read before the
+    // claim's transaction, which never reads media or decrypts anything.
+    const recapVideoCurrent = await readRecapVideoDeliveryCurrent(idempotencyKey, body.recapVideo);
+
+    const gameAuthority = gameChatAuthority && "policy" in gameChatAuthority
+      ? "memberIds" in gameChatAuthority
+        ? { playerMemberIds: gameChatAuthority.memberIds, audience: gameChatAuthority.audience, eveningPolicy: gameChatAuthority.policy }
+        : { playerMemberIds: gameChatAuthority.audience.memberIds, audience: gameChatAuthority.audience, groupMissedPolicy: gameChatAuthority.policy }
+      : { audience: gameChatAuthority };
+
+    const clinicalWindowPhone = clinicalKey
+      ? await (await import("@/src/lib/clinical-records/notification")).readClinicalWindowPhone(userId) : null;
+    const assertion = await prisma.$transaction(async (tx) => {
+      await lockGameEgressRouteTx({ tx, targetKind, expectedResolvedRoute, target: lockTarget, userId });
+
+      const asserted = await assertHostedLinqRecentInboundEngagementForRuntime({
+        groupMoveAlias,
         answeredMailboxItemIds,
-        assistantAskCompletionExpiresAt,
-        assistantAskFallback,
+        authorityCheckOnly,
+        directRecipientPhoneNumber,
+        expectedResolvedRoute,
+        fromPhoneNumber,
+        homeRouteFallbackAllowed: body.homeRouteFallbackAllowed === true,
+        idempotencyKey,
+        memberId: userId,
+        prisma: tx,
+        replyToMessageId,
+        target,
+        targetKind,
+      });
+      const finalAuthority = asserted;
+      assertResolvedLinqDeliveryAuthority({
+        authorityCheckOnly, expectedResolvedRoute,
+        resolvedRoute: finalAuthority.resolvedRoute, target,
+      });
+
+      const requestedGameProposal = await assertGameProposalDeliveryCurrentTx({
+        deliveryIdempotencyKey: idempotencyKey,
+        containerMemberId: userId,
+        privateEveningAuthority: privateEveningAuthority ?? undefined,
+        privateKickoffPolicy: privateKickoffPolicy ?? undefined,
+        ...gameAuthority,
+        rematchTermsVersion,
+        tx,
+      });
+
+      const sourceEpisode = await isHostedSourceDeliveryStallEpisodeCurrentTx({
+        deliveryIdempotencyKey: idempotencyKey,
+        memberId: userId,
+        now: new Date().toISOString(),
+        tx,
+      });
+      if (sourceEpisode === "superseded") {
+        throw hostedOnboardingError({
+          code: "HOSTED_DEVICE_DELIVERY_STALL_EPISODE_SUPERSEDED",
+          httpStatus: 409,
+          message: "The queued wearable recovery check is no longer current.",
+          retryable: false,
+        });
+      }
+
+      if (
+        finalAuthority.sourceEventId
+        && finalAuthority.resolvedRoute.targetKind === "thread"
+        && finalAuthority.resolvedRoute.threadIsDirect
+      ) {
+        const instantFirstTurn =
+          await resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx({
+            eventId: finalAuthority.sourceEventId,
+            linqChatId: finalAuthority.resolvedRoute.target,
+            prisma: tx,
+          });
+        assertHostedLinqInstantFirstTurnEgress({
+          disposition: instantFirstTurn,
+          deliveryPurpose: body.deliveryPurpose,
+          laterMemberMessage: instantFirstTurn === "held" && await hasLaterHostedLinqMemberMessage({
+            memberId: userId,
+            prisma: tx,
+            replyToMessageId,
+            sourceEventId: finalAuthority.sourceEventId,
+            target: finalAuthority.resolvedRoute.target,
+          }),
+          turnCommitProbe: isHostedLinqTurnCommitProbe({
+            authorityCheckOnly, idempotencyKey, intentId,
+            deliveryPurpose: body.deliveryPurpose,
+          }),
+        });
+      }
+
+      const health = await resolveHostedLinqEgressPolicyForRuntime({
+        fromPhoneNumber: finalAuthority.resolvedRoute.fromPhoneNumber,
+        linePhoneNumberLookupKey:
+          finalAuthority.linePhoneNumberLookupKey,
+        prisma: tx,
+        target: finalAuthority.resolvedRoute.target,
+        targetKind: finalAuthority.resolvedRoute.targetKind,
+      });
+      if (winKey) {
+        assertHealthWinTextRoute(finalAuthority.resolvedRoute, health);
+        await assertHealthWinTextCurrentTx(tx, winKey);
+      }
+      async function recordClinicalBlock(code: import("@murphai/hosted-execution/routes").HostedRuntimeLinqDeliveryBlockCode) {
+        if (!clinicalKey) return;
+        const { recordClinicalPolicyBlock } = await import("@/src/lib/clinical-records/notification");
+        await recordClinicalPolicyBlock(tx, userId, clinicalKey, code, finalAuthority.resolvedRoute);
+      }
+      if (health.policy.kind === "block") {
+        await recordClinicalBlock(health.policy.code);
+        return {
+          assistantAskFallbackRequired: false,
+          asserted: finalAuthority,
+          deliveryBlockCode: health.policy.code,
+          deliveryPosture: null,
+          ackReaction: null,
+          progressUpdateSuppressed: false,
+          providerDispatchClaimed: null,
+        };
+      }
+
+      const assistantAskAuthority =
+        await assertHostedAssistantAskCompletionDeliveryAuthorityTx({
+          answeredMailboxItemIds,
+          assistantAskCompletionExpiresAt,
+          assistantAskFallback,
+          boundRuntimeMemberId: userId,
+          idempotencyKey,
+          tx,
+        });
+
+      // The reviewed validator returns void on success, so its return value is
+      // not an authorization discriminator. It has already validated this key.
+      const requestedAskReply = await isRequestedAskReply({
+        answeredMailboxItemIds,
         boundRuntimeMemberId: userId,
         idempotencyKey,
+        target: finalAuthority.resolvedRoute.target,
+        targetKind: finalAuthority.resolvedRoute.targetKind,
         tx,
       });
-
-    // The reviewed validator returns void on success, so its return value is
-    // not an authorization discriminator. It has already validated this key.
-    const requestedAskReply = await isRequestedAskReply({
-      answeredMailboxItemIds,
-      boundRuntimeMemberId: userId,
-      idempotencyKey,
-      target: finalAuthority.resolvedRoute.target,
-      targetKind: finalAuthority.resolvedRoute.targetKind,
-      tx,
-    });
-    // App-requested proposals may start a new room with no inbound history.
-    // Only the current proposal and freshly proven exact audience qualify.
-    if (!gameProposalBypassesPause(requestedGameProposal, idempotencyKey) && !requestedAskReply && await isHostedLinqProactivityPaused({
-      answeredMailboxItemIds,
-      replyToMessageId,
-      service: health.service,
-      authority: finalAuthority,
-      memberId: userId,
-      now: new Date(),
-      prisma: tx,
-    })) {
-      await recordClinicalBlock("automation_engagement_paused");
-      return {
-        assistantAskFallbackRequired: false,
-        asserted: finalAuthority,
-        deliveryBlockCode: "automation_engagement_paused" as const,
-        deliveryPosture: null,
-        ackReaction: null,
-        progressUpdateSuppressed: false,
-        providerDispatchClaimed: null,
-      };
-    }
-
-    if (clinicalKey) {
-      return authorizeClinicalDispatch(tx, userId, clinicalKey, clinicalWindowPhone, finalAuthority, authorityCheckOnly, body.deliveryPurpose, intentId);
-    }
-    const dispatch = await claimHostedLinqEngagementProviderDispatchTx({
-      assistantAskFallbackRequired:
-        assistantAskAuthority?.assistantAskFallbackRequired === true,
-      authorityCheckOnly,
-      deliveryPurpose: body.deliveryPurpose,
-      idempotencyKey,
-      intentId,
-      resolvedRoute: finalAuthority.resolvedRoute,
-      tx,
-    });
-    return {
-      ackReaction: await readHostedLinqEngagementAckReactionTx({
-        deliveryPurpose: body.deliveryPurpose,
+      // App-requested proposals may start a new room with no inbound history.
+      // Only the current proposal and freshly proven exact audience qualify.
+      if (!gameProposalBypassesPause(requestedGameProposal, idempotencyKey) && !requestedAskReply && await isHostedLinqProactivityPaused({
+        answeredMailboxItemIds,
         replyToMessageId,
+        service: health.service,
+        authority: finalAuthority,
+        memberId: userId,
+        now: new Date(),
+        prisma: tx,
+      })) {
+        await recordClinicalBlock("automation_engagement_paused");
+        return {
+          assistantAskFallbackRequired: false,
+          asserted: finalAuthority,
+          deliveryBlockCode: "automation_engagement_paused" as const,
+          deliveryPosture: null,
+          ackReaction: null,
+          progressUpdateSuppressed: false,
+          providerDispatchClaimed: null,
+        };
+      }
+
+      if (clinicalKey) {
+        return authorizeClinicalDispatch(tx, userId, clinicalKey, clinicalWindowPhone, finalAuthority, authorityCheckOnly, body.deliveryPurpose, intentId);
+      }
+      const dispatch = await claimHostedLinqEngagementProviderDispatchTx({
+        assistantAskFallbackRequired:
+          assistantAskAuthority?.assistantAskFallbackRequired === true,
+        authorityCheckOnly,
+        deliveryPurpose: body.deliveryPurpose,
+        idempotencyKey,
+        intentId,
         resolvedRoute: finalAuthority.resolvedRoute,
         tx,
-      }),
-      assistantAskFallbackRequired:
-        assistantAskAuthority?.assistantAskFallbackRequired === true,
-      asserted: finalAuthority,
-      deliveryBlockCode: null,
-      deliveryPosture: health.policy.posture === "normal"
-        ? null
-        : health.policy.posture,
-      ...dispatch,
-    };
-  });
+      });
+      return {
+        ackReaction: await readHostedLinqEngagementAckReactionTx({
+          deliveryPurpose: body.deliveryPurpose,
+          replyToMessageId,
+          resolvedRoute: finalAuthority.resolvedRoute,
+          tx,
+        }),
+        assistantAskFallbackRequired:
+          assistantAskAuthority?.assistantAskFallbackRequired === true,
+        asserted: finalAuthority,
+        deliveryBlockCode: null,
+        deliveryPosture: health.policy.posture === "normal"
+          ? null
+          : health.policy.posture,
+        ...dispatch,
+      };
+    });
 
-  const resolvedRoute = assertion.asserted.resolvedRoute;
-  return jsonOk({
-    ok: true,
-    ...("clinicalReplyAuthorized" in assertion && assertion.clinicalReplyAuthorized === true ? { clinicalReplyAuthorized: true } : {}),
-    ...(idempotencyKey?.startsWith("game-rematch:") ? { gameRematchAuthorityChecked: true } : {}),
-    ...(assertion.assistantAskFallbackRequired
-      ? { assistantAskFallbackRequired: true }
-      : {}),
-    resolvedRoute,
-    ...(assertion.deliveryBlockCode
-      ? { deliveryBlockCode: assertion.deliveryBlockCode }
-      : {}),
-    ...(assertion.deliveryPosture
-      ? { deliveryPosture: assertion.deliveryPosture }
-      : {}),
-    ...(assertion.providerDispatchClaimed === null
-      ? {}
-      : { providerDispatchClaimed: assertion.providerDispatchClaimed }),
-    ...(recapVideoCurrent === null ? {} : { recapVideoCurrent }),
-    ...readHostedLinqAckEngagementResponseFields(assertion),
+    const resolvedRoute = assertion.asserted.resolvedRoute;
+    return jsonOk({
+      ok: true,
+      ...("clinicalReplyAuthorized" in assertion && assertion.clinicalReplyAuthorized === true ? { clinicalReplyAuthorized: true } : {}),
+      ...(idempotencyKey?.startsWith("game-rematch:") ? { gameRematchAuthorityChecked: true } : {}),
+      ...(assertion.assistantAskFallbackRequired
+        ? { assistantAskFallbackRequired: true }
+        : {}),
+      resolvedRoute,
+      ...(assertion.deliveryBlockCode
+        ? { deliveryBlockCode: assertion.deliveryBlockCode }
+        : {}),
+      ...(assertion.deliveryPosture
+        ? { deliveryPosture: assertion.deliveryPosture }
+        : {}),
+      ...(assertion.providerDispatchClaimed === null
+        ? {}
+        : { providerDispatchClaimed: assertion.providerDispatchClaimed }),
+      ...(recapVideoCurrent === null ? {} : { recapVideoCurrent }),
+      ...readHostedLinqAckEngagementResponseFields(assertion),
+    });
   });
 });
 
 async function readHostedLinqTypingCoverage(
   input: Parameters<typeof assertHostedLinqRecentInboundEngagementForRuntime>[0],
 ): Promise<boolean> {
-  if (input.targetKind === "participant") return false;
-  const asserted = await assertHostedLinqRecentInboundEngagementForRuntime(input);
+  if (
+    input.targetKind === "participant"
+    || !getHostedOnboardingEnvironment().linqAckReactionOpenAiApiKey
+  ) {
+    return false;
+  }
+  const speculativeCoveragePromise = input.target
+    ? isHostedLinqAckReactionCoveringCurrentBurst({
+        linqChatId: input.target,
+        prisma: input.prisma,
+      }).then(
+        (covered) => ({ ok: true as const, covered }),
+        () => ({ ok: false as const, covered: false }),
+      )
+    : null;
+  const asserted = await assertHostedLinqRecentInboundEngagementForRuntime({
+    ...input,
+    resolveFromPhoneNumber: false,
+  });
   assertResolvedLinqDeliveryAuthority({
     authorityCheckOnly: false, expectedResolvedRoute: input.expectedResolvedRoute ?? null,
     resolvedRoute: asserted.resolvedRoute, target: input.target,
   });
   const route = asserted.resolvedRoute;
-  if (route.targetKind !== "thread" || !route.threadIsDirect
-    || !getHostedOnboardingEnvironment().linqAckReactionOpenAiApiKey) return false;
+  if (route.targetKind !== "thread" || !route.threadIsDirect) return false;
+  if (speculativeCoveragePromise && route.target === input.target) {
+    const speculative = await speculativeCoveragePromise;
+    if (speculative.ok) return speculative.covered;
+  }
   // Tapbacks only exist on direct iMessage, and the runner asks only for those.
   return isHostedLinqAckReactionCoveringCurrentBurst({ linqChatId: route.target, prisma: input.prisma });
 }
@@ -620,6 +677,23 @@ function parseOptionalAssistantAskFallback(
   });
 }
 
+function parseOptionalTurnCommitProbe(
+  value: unknown,
+): boolean | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === "boolean") {
+    return value;
+  }
+  throw hostedOnboardingError({
+    code: "HOSTED_LINQ_EGRESS_TURN_COMMIT_PROBE_INVALID",
+    httpStatus: 400,
+    message: "Hosted Linq egress turnCommitProbe must be a boolean.",
+    retryable: false,
+  });
+}
+
 function parseOptionalAssistantAskCompletionExpiresAt(
   value: unknown,
 ): string | undefined {
@@ -700,4 +774,185 @@ async function authorizeClinicalDispatch(tx: Prisma.TransactionClient, userId: s
   if (typeof dispatch.providerDispatchClaimed === "boolean") await recordClinicalDispatchClaim(tx, userId, clinicalKey, dispatch.providerDispatchClaimed);
   return { assistantAskFallbackRequired: false, asserted: finalAuthority, deliveryBlockCode,
     clinicalReplyAuthorized: deliveryBlockCode === null, deliveryPosture: null, ackReaction: null, ...dispatch };
+}
+
+async function maybeHandleHostedLinqEngagementFastPath(input: {
+  answeredMailboxItemIds: readonly string[] | undefined;
+  authorityCheckOnly: boolean;
+  deliveryPurpose: unknown;
+  directRecipientPhoneNumber: string | null;
+  exactTurnCommitProbe: boolean;
+  expectedResolvedRoute: NonNullable<Parameters<typeof assertHostedLinqRecentInboundEngagementForRuntime>[0]["expectedResolvedRoute"]> | null;
+  fromPhoneNumber: string | null;
+  prisma: ReturnType<typeof getPrisma>;
+  replyToMessageId: string | null;
+  target: string | null;
+  targetKind: string | null;
+  userId: string;
+}) {
+  // Advisory typing coverage is read-only and never enters delivery serialization.
+  if (input.authorityCheckOnly && input.deliveryPurpose === "typing") {
+    return jsonOk({
+      ok: true,
+      ackCovered: await readHostedLinqTypingCoverage({
+        answeredMailboxItemIds: input.answeredMailboxItemIds,
+        authorityCheckOnly: input.authorityCheckOnly,
+        directRecipientPhoneNumber: input.directRecipientPhoneNumber,
+        expectedResolvedRoute: input.expectedResolvedRoute,
+        fromPhoneNumber: input.fromPhoneNumber,
+        memberId: input.userId,
+        prisma: input.prisma,
+        replyToMessageId: input.replyToMessageId,
+        target: input.target,
+        targetKind: input.targetKind,
+        homeRouteFallbackAllowed: false,
+      }),
+    });
+  }
+
+  await prewarmHostedIngressDomainRootBestEffort(input.prisma, input.userId);
+
+  if (input.exactTurnCommitProbe) {
+    return jsonOk({
+      ok: true,
+      resolvedRoute: await runHostedLinqTurnCommitProbe({
+        answeredMailboxItemIds: input.answeredMailboxItemIds,
+        directRecipientPhoneNumber: input.directRecipientPhoneNumber,
+        expectedResolvedRoute: input.expectedResolvedRoute,
+        fromPhoneNumber: input.fromPhoneNumber,
+        prisma: input.prisma,
+        replyToMessageId: input.replyToMessageId,
+        target: input.target,
+        targetKind: input.targetKind,
+        userId: input.userId,
+      }),
+    });
+  }
+
+  return null;
+}
+
+async function prewarmHostedIngressDomainRootBestEffort(
+  prisma: ReturnType<typeof getPrisma>,
+  userId: string,
+): Promise<void> {
+  // Prewarm the member's ingress domain root before opening DB locks so a
+  // cold process-cache miss does not perform a GCP KMS call inside the
+  // locked transaction. Missing roots fall through cleanly to DB reads.
+  try {
+    await prepareHostedDomainRootForWeb({
+      domain: "ingress",
+      prepareMissing: false,
+      prisma,
+      reason: "linq_egress_engagement",
+      userId,
+    });
+  } catch {
+    // Best-effort prewarm; the locked transaction still enforces canonical reads.
+  }
+}
+
+async function runHostedLinqTurnCommitProbe(input: {
+  answeredMailboxItemIds: readonly string[] | undefined;
+  directRecipientPhoneNumber: string | null;
+  expectedResolvedRoute: NonNullable<Parameters<typeof assertHostedLinqRecentInboundEngagementForRuntime>[0]["expectedResolvedRoute"]> | null;
+  fromPhoneNumber: string | null;
+  prisma: ReturnType<typeof getPrisma>;
+  replyToMessageId: string | null;
+  target: string | null;
+  targetKind: string | null;
+  userId: string;
+}) {
+  // Fast lock-free path when no instant-first-turn row exists for this chat.
+  // Route + exact inbound authority are still proven concurrently on the pool;
+  // chats with any instant-first-turn history fall through to the locked tx.
+  const [instantFirstTurnRowExists, unlockedAsserted] = await Promise.all([
+    hasAnyHostedLinqInstantFirstTurnRowForChat({
+      linqChatId: input.target,
+      prisma: input.prisma,
+    }),
+    assertHostedLinqRecentInboundEngagementForRuntime({
+      groupMoveAlias: null,
+      answeredMailboxItemIds: input.answeredMailboxItemIds,
+      authorityCheckOnly: true,
+      directRecipientPhoneNumber: input.directRecipientPhoneNumber,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      fromPhoneNumber: input.fromPhoneNumber,
+      homeRouteFallbackAllowed: false,
+      idempotencyKey: null,
+      memberId: input.userId,
+      prisma: input.prisma,
+      replyToMessageId: input.replyToMessageId,
+      resolveFromPhoneNumber: false,
+      target: input.target,
+      targetKind: input.targetKind,
+    }),
+  ]);
+  if (!instantFirstTurnRowExists && unlockedAsserted.resolvedRoute.target === input.target) {
+    assertResolvedLinqDeliveryAuthority({
+      authorityCheckOnly: true,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      resolvedRoute: unlockedAsserted.resolvedRoute,
+      target: input.target,
+    });
+    return unlockedAsserted.resolvedRoute;
+  }
+
+  const probeAssertion = await input.prisma.$transaction(async (tx) => {
+    await lockGameEgressRouteTx({
+      tx,
+      targetKind: input.targetKind,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      target: input.target,
+      userId: input.userId,
+    });
+    const asserted = await assertHostedLinqRecentInboundEngagementForRuntime({
+      groupMoveAlias: null,
+      answeredMailboxItemIds: input.answeredMailboxItemIds,
+      authorityCheckOnly: true,
+      directRecipientPhoneNumber: input.directRecipientPhoneNumber,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      fromPhoneNumber: input.fromPhoneNumber,
+      homeRouteFallbackAllowed: false,
+      idempotencyKey: null,
+      memberId: input.userId,
+      prisma: tx,
+      replyToMessageId: input.replyToMessageId,
+      resolveFromPhoneNumber: false,
+      target: input.target,
+      targetKind: input.targetKind,
+    });
+    assertResolvedLinqDeliveryAuthority({
+      authorityCheckOnly: true,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      resolvedRoute: asserted.resolvedRoute,
+      target: input.target,
+    });
+    if (
+      asserted.sourceEventId
+      && asserted.resolvedRoute.targetKind === "thread"
+      && asserted.resolvedRoute.threadIsDirect
+    ) {
+      const instantFirstTurn =
+        await resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx({
+          eventId: asserted.sourceEventId,
+          linqChatId: asserted.resolvedRoute.target,
+          prisma: tx,
+        });
+      assertHostedLinqInstantFirstTurnEgress({
+        disposition: instantFirstTurn,
+        deliveryPurpose: undefined,
+        laterMemberMessage: instantFirstTurn === "held" && await hasLaterHostedLinqMemberMessage({
+          memberId: input.userId,
+          prisma: tx,
+          replyToMessageId: input.replyToMessageId,
+          sourceEventId: asserted.sourceEventId,
+          target: asserted.resolvedRoute.target,
+        }),
+        turnCommitProbe: true,
+      });
+    }
+    return asserted;
+  });
+  return probeAssertion.resolvedRoute;
 }

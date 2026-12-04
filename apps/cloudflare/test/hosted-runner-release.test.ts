@@ -125,8 +125,11 @@ describe("staged runner release", () => {
     router.getByName(oldName);
     router.getByName(newName);
     router.getByName(oldName);
-    expect(primaryGet.mock.calls).toEqual([[oldName], [oldName]]);
-    expect(nextGet.mock.calls).toEqual([[newName]]);
+    expect(primaryGet.mock.calls).toEqual([
+      [oldName, { locationHint: "enam" }],
+      [oldName, { locationHint: "enam" }],
+    ]);
+    expect(nextGet.mock.calls).toEqual([[newName, { locationHint: "enam" }]]);
   });
 
   it("authorizes cleanup against the promoted release while preserving the old target identity", () => {

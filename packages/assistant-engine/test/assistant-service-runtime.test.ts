@@ -3754,6 +3754,7 @@ describe("assistant turn finalizer seam", () => {
       turnId: "turn-finalizer-1",
     });
 
+    expect(runtimeState.transcripts.append).toHaveBeenCalledTimes(1);
     expect(runtimeState.transcripts.append).toHaveBeenNthCalledWith(
       1,
       session.sessionId,
@@ -3763,6 +3764,10 @@ describe("assistant turn finalizer seam", () => {
           kind: "user",
           text: "What changed today?",
         },
+        {
+          kind: "assistant",
+          text: "Here is the summary.",
+        },
       ]
     );
     expect(runtimeState.turns.appendEvent).toHaveBeenCalledWith({
@@ -3771,16 +3776,6 @@ describe("assistant turn finalizer seam", () => {
       kind: "user.persisted",
       turnId: "turn-finalizer-1",
     });
-    expect(runtimeState.transcripts.append).toHaveBeenNthCalledWith(
-      2,
-      session.sessionId,
-      [
-        {
-          kind: "assistant",
-          text: "Here is the summary.",
-        },
-      ]
-    );
     expect(runtimeState.sessions.save).toHaveBeenCalledWith(
       expect.objectContaining({
         lastTurnAt: "2026-04-08T14:00:00.000Z",

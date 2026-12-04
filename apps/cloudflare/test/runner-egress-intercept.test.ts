@@ -1611,6 +1611,50 @@ describe("hostedRunnerIntercept", () => {
     expect(consume).not.toHaveBeenCalled();
     expect(upstream).toHaveBeenCalledTimes(1);
   });
+
+  it("caps the WebSocket Responses image-generation access check at 5s and falls back without calling OpenAI", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn<typeof fetch>(async (target, init) => {
+      const url = new URL(readFetchTargetUrl(target));
+      if (url.pathname.endsWith("/image-generation/access")) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(init.signal?.reason ?? new Error("aborted"));
+          });
+        });
+      }
+      return new Response("unexpected upstream");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const responsePromise = hostedRunnerIntercept(
+      new Request("https://api.openai.com/v1/responses", {
+        headers: {
+          ...BOUND_USER_WRITE_FENCE_HEADERS,
+          authorization: `Bearer ${HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL}`,
+          connection: "Upgrade",
+          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "sec-websocket-version": "13",
+          upgrade: "websocket",
+        },
+        method: "GET",
+      }),
+      {
+        ...createInterceptEnv({
+          OPENAI_API_KEY: "openai-worker-secret",
+          validateRuntimeWriteFence: async () => true,
+        }),
+        HOSTED_EXECUTION_WEB_CONTROL_TIMEOUT_MS: "30000",
+      },
+      { className: "RunnerContainer", containerId: "member_123--v-version_1" },
+    );
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const response = await responsePromise;
+    expect(response.status).toBe(426);
+    expect(findFetchCall(fetchMock, "api.openai.com")).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
   it.each(["generations", "edits"])("denies image %s before OpenAI when the subscription gate rejects", async (operation) => {
     const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ allowed: false, reason: "subscription_required" }));
     vi.stubGlobal("fetch", fetchMock);

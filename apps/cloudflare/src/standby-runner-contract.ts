@@ -3,7 +3,9 @@ export { isHostedStandbyClaimId } from "@murphai/hosted-execution/runtime-owner"
 import { readHostedRunnerActiveReleaseId, readHostedRunnerBankFromName, readHostedRunnerDeployment } from "./hosted-runner-release.ts";
 import type {
   HostedExecutionContainerStubLike,
+  RunnerContainerEnsureReadyForProcessingResult,
 } from "./runner-container.js";
+import type { HostedWorkspaceInvocationProcessingMode } from "@murphai/hosted-execution/runtime-control";
 
 export const HOSTED_RUNNER_REGION = "GLOBAL" as const;
 // Only persisted legacy standby identities use a geographic region.
@@ -70,7 +72,7 @@ export interface HostedStandbyCoordinatorStubLike {
   readStandbyCoordinatorState?(): Promise<HostedStandbyCoordinatorState>;
 }
 
-interface HostedStandbyNamespaceLocationOptions {
+export interface HostedStandbyNamespaceLocationOptions {
   locationHint?: typeof HOSTED_STANDBY_LOCATION_HINT;
 }
 
@@ -81,21 +83,58 @@ export interface HostedStandbyCoordinatorNamespaceLike {
   ): HostedStandbyCoordinatorStubLike;
 }
 
+export interface HostedRunnerSlotBoundResult {
+  bound: true;
+  claimId: string;
+  releaseId: string;
+  region: HostedRunnerRegion;
+  slotName: string;
+  userId: string;
+}
+
+export type HostedRunnerSlotBindAndReadyResult =
+  | {
+      stage: "ready";
+      binding: HostedRunnerSlotBoundResult;
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+    }
+  | {
+      stage: "readiness_cleanup_unsettled";
+      binding: HostedRunnerSlotBoundResult;
+    }
+  | {
+      stage: "readiness_failed";
+      binding: HostedRunnerSlotBoundResult;
+      errorMessage: string;
+    };
+
+export type HostedRunnerSlotBindReadyAndStartResult =
+  | HostedRunnerSlotBindAndReadyResult
+  | {
+      accepted: true;
+      binding: HostedRunnerSlotBoundResult;
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+      stage: "started";
+    };
+
 export interface HostedRunnerSlotLifecycle {
+  bindAndEnsureReadyForProcessing?(input: {
+    claimId: string;
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<HostedRunnerSlotBindAndReadyResult>;
   bindStandbySlot(input: {
     claimId: string;
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
     userId: string;
-  }): Promise<{
-    bound: true;
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }>;
+  }): Promise<HostedRunnerSlotBoundResult>;
   prepareStandbySlot(input: {
     releaseId: string;
     region: HostedRunnerRegion;
@@ -396,9 +435,9 @@ function isRunnerBindingRecord(value: unknown): value is Record<string, unknown>
 
 /** Every caller resolves persisted targets from the complete namespace environment. */
 export function createHostedRunnerContainerNamespaceRouter<T>(input: {
-  RUNNER_CONTAINER?: { getByName?(name: string): T } | null;
-  NEXT_RUNNER_CONTAINER?: { getByName?(name: string): T } | null;
-  SMALL_RUNNER_CONTAINER?: { getByName?(name: string): T } | null;
+  RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
+  NEXT_RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
+  SMALL_RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
   STANDBY_RUNNER_CONTAINER?: { getByName?(name: string, options?: HostedStandbyNamespaceLocationOptions): T } | null;
 }): { getByName(name: string): T } | null {
   const runner = input.RUNNER_CONTAINER;
@@ -407,25 +446,28 @@ export function createHostedRunnerContainerNamespaceRouter<T>(input: {
   }
 
   const primary = runner.getByName.bind(runner);
+  const locationOptions: HostedStandbyNamespaceLocationOptions = {
+    locationHint: HOSTED_STANDBY_LOCATION_HINT,
+  };
   return {
     getByName(name: string) {
       if (isHostedSmallRunnerSlotName(name)) {
         if (!input.SMALL_RUNNER_CONTAINER?.getByName) throw new Error("Hosted small runner container binding is unavailable.");
-        return input.SMALL_RUNNER_CONTAINER.getByName(name);
+        return input.SMALL_RUNNER_CONTAINER.getByName(name, locationOptions);
       }
       if (readHostedRunnerBankFromName(name) === "next") {
         if (!input.NEXT_RUNNER_CONTAINER?.getByName) throw new Error("Hosted next runner container binding is unavailable.");
-        return input.NEXT_RUNNER_CONTAINER.getByName(name);
+        return input.NEXT_RUNNER_CONTAINER.getByName(name, locationOptions);
       }
       if (isHostedStandbySlotName(name)) {
         if (!input.STANDBY_RUNNER_CONTAINER?.getByName) {
           throw new Error("Hosted standby runner container binding is unavailable.");
         }
-        return input.STANDBY_RUNNER_CONTAINER.getByName(name, {
-          locationHint: HOSTED_STANDBY_LOCATION_HINT,
-        });
+        return input.STANDBY_RUNNER_CONTAINER.getByName(name, locationOptions);
       }
-      return primary(name);
+      return isHostedRunnerSlotName(name)
+        ? primary(name, locationOptions)
+        : primary(name);
     },
   };
 }

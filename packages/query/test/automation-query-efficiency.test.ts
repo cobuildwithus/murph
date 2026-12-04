@@ -128,3 +128,32 @@ it.each([
   await expect(listAutomations(vault, { limit: 1 })).rejects.toThrow(error);
   await expect(listAutomationPage(vault, { status: "archived", limit: 1 })).rejects.toThrow(error);
 });
+
+it("skips non-follow-up markdown files without parsing frontmatter when followUpsOnly is set", async () => {
+  const vault = await createVault();
+  await writeAutomation(vault, "01-follow-up", { id: "auto_follow_up", status: "active" });
+  // Non-follow-up file with broken schema that would fail full automation parsing if read.
+  await writeFile(path.join(vault, "bank/automations", "02-regular-invalid.md"), [
+    "---",
+    "schemaVersion: murph.frontmatter.automation.v1",
+    "docType: automation",
+    "automationId: auto_regular_invalid",
+    "slug: regular",
+    "title: Regular automation",
+    "status: active",
+    "schedule:",
+    "  kind: every",
+    "  everyMs: 0",
+    "---",
+    "",
+    "Regular body.",
+    "",
+  ].join("\n"));
+
+  const followUps = await listAutomations(vault, {
+    followUpsOnly: true,
+    status: ["active", "paused"],
+  });
+  expect(followUps.map((record) => record.automationId)).toEqual(["auto_follow_up"]);
+  await expect(listAutomations(vault, { status: ["active", "paused"] })).rejects.toThrow(/schedule\.everyMs/u);
+});

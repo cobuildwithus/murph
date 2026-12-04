@@ -13,6 +13,7 @@ import { getPrisma } from "../prisma";
 import { readHostedRuntimeDirectWakeOwner } from "./runtime-owner";
 import { projectHostedRuntimeOwner } from "./runtime-owner-snapshot";
 
+import { createHostedExecutionVercelOidcBearerTokenProvider } from "./auth-adapter";
 import { readHostedExecutionControlClientIfConfigured } from "./control";
 import { describeHostedExecutionSafeLogErrorCode } from "./logging";
 
@@ -122,6 +123,10 @@ async function runHostedDirectRuntimeWakeBestEffort(input: {
       attemptNumber += 1
     ) {
       signal.throwIfAborted();
+      // Overlap any cold OIDC bearer token refresh with the bounded advisory
+      // owner lookup via the shared process-scoped refresh cache. Failures
+      // still surface on the real ensure request below.
+      void createHostedExecutionVercelOidcBearerTokenProvider()().catch(() => undefined);
       // A failed optional read must preserve the ordinary Worker admission path.
       let ownerReadTimeout: ReturnType<typeof setTimeout> | undefined;
       const owner = await Promise.race([
