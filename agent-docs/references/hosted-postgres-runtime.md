@@ -147,9 +147,16 @@ starts combine slot binding and container readiness into one
 `bindAndEnsureReadyForProcessing` Durable Object RPC under a single lifecycle
 lock (returning typed `ready`, `readiness_cleanup_unsettled`, or
 `readiness_failed` outcomes that preserve in-place retirement on owned-start
-readiness failures), with mixed-version fallback to `bindStandbySlot` +
-`ensureReadyForProcessing` when a rolling receiver does not implement the
-composite method. Older Web
+readiness failures), and warm standby hits whose preparation inputs are already
+ready combine bind, readiness, and supervised launch into one
+`bindReadyAndStartSupervisedInvocation` RPC (preserving in-process
+`prepare_launch`, durable receipt registration, and typed non-ready stages),
+with mixed-version fallback to `bindAndEnsureReadyForProcessing` or
+`bindStandbySlot` + `ensureReadyForProcessing` + `startSupervisedInvocation`
+when a rolling receiver does not implement the composite methods. Unified
+runner slot and per-release standby coordinator lookups pass the existing
+best-effort `enam` `locationHint` on first creation while preserving global
+slot naming and eligibility. Older Web
 releases ignore the optional request flags and older Workers never send them, so
 Web and Worker remain deployable in either order.
 

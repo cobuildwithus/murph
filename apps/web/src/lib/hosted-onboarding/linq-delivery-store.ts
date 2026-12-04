@@ -898,6 +898,26 @@ function resolveHostedLinqInstantFirstTurnDeliveryDisposition(input: {
   return "held";
 }
 
+export async function hasAnyHostedLinqInstantFirstTurnRowForChat(input: {
+  linqChatId: string | null | undefined;
+  prisma: HostedLinqDeliveryClient;
+}): Promise<boolean> {
+  const linqChatLookupKeys = createHostedLinqChatLookupKeyReadCandidates(
+    input.linqChatId,
+  );
+  if (linqChatLookupKeys.length === 0) {
+    return true;
+  }
+  const existing = await input.prisma.hostedLinqDelivery.findFirst({
+    select: { id: true },
+    where: {
+      linqChatLookupKey: { in: linqChatLookupKeys },
+      template: HOSTED_LINQ_INSTANT_FIRST_TURN_TEMPLATE,
+    },
+  });
+  return existing !== null;
+}
+
 export async function resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx(
   input: {
     eventId: string;

@@ -22,6 +22,7 @@ import {
   resolveHostedLinqEgressPolicyForRuntime,
 } from "@/src/lib/hosted-onboarding/linq-egress-engagement";
 import {
+  hasAnyHostedLinqInstantFirstTurnRowForChat,
   recordHostedLinqRuntimeProviderDispatchFenceTx,
   resolveHostedLinqInstantFirstTurnRuntimeEgressDispositionTx,
   type HostedLinqInstantFirstTurnRuntimeEgressDisposition,
@@ -418,15 +419,35 @@ export const POST = withJsonError(async (request: Request) => {
 async function readHostedLinqTypingCoverage(
   input: Parameters<typeof assertHostedLinqRecentInboundEngagementForRuntime>[0],
 ): Promise<boolean> {
-  if (input.targetKind === "participant") return false;
-  const asserted = await assertHostedLinqRecentInboundEngagementForRuntime(input);
+  if (
+    input.targetKind === "participant"
+    || !getHostedOnboardingEnvironment().linqAckReactionOpenAiApiKey
+  ) {
+    return false;
+  }
+  const speculativeCoveragePromise = input.target
+    ? isHostedLinqAckReactionCoveringCurrentBurst({
+        linqChatId: input.target,
+        prisma: input.prisma,
+      }).then(
+        (covered) => ({ ok: true as const, covered }),
+        () => ({ ok: false as const, covered: false }),
+      )
+    : null;
+  const asserted = await assertHostedLinqRecentInboundEngagementForRuntime({
+    ...input,
+    resolveFromPhoneNumber: false,
+  });
   assertResolvedLinqDeliveryAuthority({
     authorityCheckOnly: false, expectedResolvedRoute: input.expectedResolvedRoute ?? null,
     resolvedRoute: asserted.resolvedRoute, target: input.target,
   });
   const route = asserted.resolvedRoute;
-  if (route.targetKind !== "thread" || !route.threadIsDirect
-    || !getHostedOnboardingEnvironment().linqAckReactionOpenAiApiKey) return false;
+  if (route.targetKind !== "thread" || !route.threadIsDirect) return false;
+  if (speculativeCoveragePromise && route.target === input.target) {
+    const speculative = await speculativeCoveragePromise;
+    if (speculative.ok) return speculative.covered;
+  }
   // Tapbacks only exist on direct iMessage, and the runner asks only for those.
   return isHostedLinqAckReactionCoveringCurrentBurst({ linqChatId: route.target, prisma: input.prisma });
 }
@@ -842,6 +863,41 @@ async function runHostedLinqTurnCommitProbe(input: {
   targetKind: string | null;
   userId: string;
 }) {
+  // Fast lock-free path when no instant-first-turn row exists for this chat.
+  // Route + exact inbound authority are still proven concurrently on the pool;
+  // chats with any instant-first-turn history fall through to the locked tx.
+  const [instantFirstTurnRowExists, unlockedAsserted] = await Promise.all([
+    hasAnyHostedLinqInstantFirstTurnRowForChat({
+      linqChatId: input.target,
+      prisma: input.prisma,
+    }),
+    assertHostedLinqRecentInboundEngagementForRuntime({
+      groupMoveAlias: null,
+      answeredMailboxItemIds: input.answeredMailboxItemIds,
+      authorityCheckOnly: true,
+      directRecipientPhoneNumber: input.directRecipientPhoneNumber,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      fromPhoneNumber: input.fromPhoneNumber,
+      homeRouteFallbackAllowed: false,
+      idempotencyKey: null,
+      memberId: input.userId,
+      prisma: input.prisma,
+      replyToMessageId: input.replyToMessageId,
+      resolveFromPhoneNumber: false,
+      target: input.target,
+      targetKind: input.targetKind,
+    }),
+  ]);
+  if (!instantFirstTurnRowExists && unlockedAsserted.resolvedRoute.target === input.target) {
+    assertResolvedLinqDeliveryAuthority({
+      authorityCheckOnly: true,
+      expectedResolvedRoute: input.expectedResolvedRoute,
+      resolvedRoute: unlockedAsserted.resolvedRoute,
+      target: input.target,
+    });
+    return unlockedAsserted.resolvedRoute;
+  }
+
   const probeAssertion = await input.prisma.$transaction(async (tx) => {
     await lockGameEgressRouteTx({
       tx,
@@ -862,6 +918,7 @@ async function runHostedLinqTurnCommitProbe(input: {
       memberId: input.userId,
       prisma: tx,
       replyToMessageId: input.replyToMessageId,
+      resolveFromPhoneNumber: false,
       target: input.target,
       targetKind: input.targetKind,
     });

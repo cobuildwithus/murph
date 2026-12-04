@@ -1351,11 +1351,59 @@ describe("hosted Linq egress authority", () => {
       },
     });
     // Exact answered hit skips the 100-row scan, send-only line/proactivity
-    // policy, and Ask completion checks while keeping route + first-turn locks.
+    // policy, Ask completion, hostedLinqLine lookup, and chat-locked tx when
+    // no instant-first-turn row exists for this chat.
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.hostedLinqLine.findFirst).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).not.toHaveBeenCalled();
     expect(mocks.readGameProposalDeliveryPlayers).not.toHaveBeenCalled();
     expect(mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx).not.toHaveBeenCalled();
     expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+    expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledTimes(1);
+
+    // When an instant-first-turn row exists for the chat, turnCommitProbe enters
+    // the chat-locked transaction (after pre-tx KMS prewarm) and enforces first-turn ownership.
+    prisma.$transaction.mockClear();
+    mocks.prepareHostedDomainRootForWeb.mockClear();
+    mocks.acquireHostedLinqChatOwnershipLockTx.mockClear();
+    prisma.hostedLinqDelivery.findFirst.mockResolvedValue({
+      acceptedAt: new Date(Date.now() - 500),
+      attemptedAt: new Date(Date.now() - 1_000),
+      deliveredAt: null,
+      failedAt: null,
+      failureCode: null,
+      id: "hld_first_turn_answered",
+      lastReceiptAt: null,
+      messageLookupKey: "msg-lookup-answered",
+      payloadCiphertext: null,
+      payloadOwnerMemberId: null,
+      payloadSchema: null,
+      skippedAt: null,
+      status: "accepted",
+    });
+
+    const answeredResponse = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        answeredMailboxItemIds: ["mailbox-probe"],
+        authorityCheckOnly: true,
+        replyToMessageId: "message-probe",
+        target: "chat-inbound",
+        targetKind: "thread",
+        turnCommitProbe: true,
+      }),
+    }));
+
+    expect(answeredResponse.status).toBe(409);
+    await expect(answeredResponse.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_LINQ_INSTANT_FIRST_TURN_ALREADY_ANSWERED",
+      },
+    });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).toHaveBeenCalledTimes(1);
     expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledTimes(1);
     expect(mocks.prepareHostedDomainRootForWeb.mock.invocationCallOrder[0]).toBeLessThan(
       prisma.$transaction.mock.invocationCallOrder[0],

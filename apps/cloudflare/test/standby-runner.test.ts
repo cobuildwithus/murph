@@ -184,7 +184,10 @@ describe("standby health observation", () => {
     const error = new Error("synthetic container loss");
     if (hook === "onError") expect(() => h.container.onError(error)).toThrow(error);
     else expect(() => h.container.onStop({ exitCode: 137, reason: "runtime_signal" })).not.toThrow();
-    expect(getByName).toHaveBeenCalledExactlyOnceWith(resolveHostedStandbyCoordinatorName(identity));
+    expect(getByName).toHaveBeenCalledExactlyOnceWith(
+      resolveHostedStandbyCoordinatorName(identity),
+      { locationHint: HOSTED_STANDBY_LOCATION_HINT },
+    );
     expect(reportStandbySlotStopped).toHaveBeenCalledExactlyOnceWith(identity);
     gate.resolve(undefined);
     await expect(h.flushWaitUntil()).resolves.toBeUndefined();
@@ -2077,6 +2080,7 @@ describe("standby scheduled bootstrap", () => {
 
     expect(getByName).toHaveBeenCalledWith(
       "standby-coordinator--v-release_1--r-global",
+      { locationHint: HOSTED_STANDBY_LOCATION_HINT },
     );
     expect(ensureReadyStandby).toHaveBeenCalledWith({
       releaseId: RELEASE_ID,
@@ -2149,7 +2153,10 @@ describe("hosted-local standby readiness route", () => {
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), state);
       assert.equal(ensureReadyStandby.mock.calls.length, expectedEnsures);
-      assert.deepEqual(getByName.mock.calls, [["standby-coordinator--v-release_1--r-global"]]);
+      assert.deepEqual(getByName.mock.calls, [[
+        "standby-coordinator--v-release_1--r-global",
+        { locationHint: HOSTED_STANDBY_LOCATION_HINT },
+      ]]);
     });
   }
 

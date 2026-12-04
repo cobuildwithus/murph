@@ -44,6 +44,7 @@ import {
   type HostedRunnerRegion,
   type HostedRunnerSlotLifecycle,
   type HostedStandbySlotBinding,
+  HOSTED_STANDBY_LOCATION_HINT,
   type HostedStandbySlotCoordinatorState,
   type HostedStandbyCoordinatorNamespaceLike,
 } from "./standby-runner-contract.js";
@@ -310,6 +311,19 @@ export interface HostedExecutionContainerStubLike extends Partial<HostedRunnerSl
   ): Promise<RunnerContainerEnsureReadyForProcessingResult>;
   ensureProcessing?(input: RunnerContainerEnsureProcessingInput): Promise<RunnerContainerEnsureProcessingResult>;
   invoke(input: HostedExecutionContainerInvokeRequest): Promise<HostedExecutionRunnerJobResult>;
+  bindReadyAndStartSupervisedInvocation?(input: {
+    claimId: string;
+    job: HostedExecutionContainerSupervisedInvocationRequest["job"];
+    launch: HostedExecutionContainerSupervisedInvocationRequest["launch"];
+    orchestration?: HostedExecutionContainerSupervisedInvocationRequest["orchestration"];
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindReadyAndStartResult>;
   startSupervisedInvocation?(input: HostedExecutionContainerSupervisedInvocationRequest): Promise<{ accepted: true }>;
   // Keep result: older controllers read input.result, and the outbound route still validates it.
   recordSupervisedRuntimeCompletion?(input: { userId: string; attemptId: string; generation: string; result: HostedWorkspaceInvocationResult }): Promise<HostedRuntimeCompletionReceipt>;
@@ -330,7 +344,10 @@ export interface HostedExecutionContainerStubLike extends Partial<HostedRunnerSl
 
 export interface HostedExecutionContainerNamespaceLike {
   get?(id: unknown): HostedExecutionContainerStubLike;
-  getByName(name: string): HostedExecutionContainerStubLike;
+  getByName(
+    name: string,
+    options?: import("./standby-runner-contract.ts").HostedStandbyNamespaceLocationOptions,
+  ): HostedExecutionContainerStubLike;
   idFromString?(id: string): unknown;
 }
 
@@ -811,6 +828,46 @@ export class RunnerContainer extends Container {
   }> {
     this.assertRunnerSlotAllocationIdentity(input);
     return await this.withLifecycleLock(async () => this.bindStandbySlotLocked(input));
+  }
+
+  async bindReadyAndStartSupervisedInvocation(input: {
+    claimId: string;
+    job: HostedExecutionContainerSupervisedInvocationRequest["job"];
+    launch: HostedExecutionContainerSupervisedInvocationRequest["launch"];
+    orchestration?: HostedExecutionContainerSupervisedInvocationRequest["orchestration"];
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindReadyAndStartResult> {
+    const bound = await this.bindAndEnsureReadyForProcessing({
+      claimId: input.claimId,
+      orchestrationAttemptId: input.orchestrationAttemptId,
+      processingMode: input.processingMode,
+      releaseId: input.releaseId,
+      region: input.region,
+      slotName: input.slotName,
+      timeoutMs: input.timeoutMs,
+      userId: input.userId,
+    });
+    if (bound.stage !== "ready" || bound.readiness.kind !== "ready") {
+      return bound;
+    }
+    const started = await this.startSupervisedInvocation({
+      job: input.job,
+      launch: input.launch,
+      orchestration: input.orchestration,
+      userId: input.userId,
+    });
+    return {
+      accepted: started.accepted,
+      binding: bound.binding,
+      readiness: bound.readiness,
+      stage: "started",
+    };
   }
 
   async bindAndEnsureReadyForProcessing(input: {
@@ -2758,7 +2815,9 @@ export class RunnerContainer extends Container {
       const binding = this.readRunnerSlotBindingOptional();
       const namespace = this.environment.STANDBY_COORDINATOR;
       if (!namespace || binding?.state !== "unbound" || binding.userId !== null) return;
-      await namespace.getByName(resolveHostedStandbyCoordinatorName(binding))
+      await namespace.getByName(resolveHostedStandbyCoordinatorName(binding), {
+        locationHint: HOSTED_STANDBY_LOCATION_HINT,
+      })
         .reportStandbySlotStopped({
           releaseId: binding.releaseId,
           region: binding.region,

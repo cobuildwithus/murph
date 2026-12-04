@@ -278,6 +278,30 @@ describe("unified runner identity and binding", () => {
     assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
   });
 
+  it("stops bindReadyAndStartSupervisedInvocation at readiness_failed without calling prepare_launch", async () => {
+    const { container, sql } = runnerHarness({
+      fetchHealth: async () => {
+        throw new Error("synthetic startup readiness failure");
+      },
+    });
+    const input = claimInput();
+    const result = await container.bindReadyAndStartSupervisedInvocation({
+      ...input,
+      job: {
+        kind: "workspace-invocation",
+        request: { attemptId: "attempt-1", leaseGeneration: "1", userId: MEMBER, workspaceVersion: "0" },
+      } as never,
+      launch: { platformAiUsageAllowed: true, providerEgressTokenHash: null },
+      orchestrationAttemptId: "orchestration-bind-ready-start-fail",
+      processingMode: "default",
+      timeoutMs: 50,
+    });
+    assert.equal(result.stage, "readiness_failed");
+    assert.deepEqual(result.binding, { bound: true, ...input });
+    assert.equal(vi.mocked(commandHostedRuntimeOwner).mock.calls.length, 0);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
   it("prepares global pristine inventory through ordinary health without waiting for hydration", async () => {
     const { container, calls } = runnerHarness({ health: { heavyRuntimeHydrationStatus: "pending" } });
     await container.prepareStandbySlot({ releaseId: RELEASE, region: HOSTED_RUNNER_REGION, slotName: GLOBAL_SLOT, timeoutMs: 1_000 });

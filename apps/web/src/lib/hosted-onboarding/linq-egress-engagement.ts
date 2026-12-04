@@ -288,6 +288,7 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
   memberId: string;
   prisma: HostedLinqEngagementClient;
   replyToMessageId?: string | null;
+  resolveFromPhoneNumber?: boolean;
   target: string | null;
   targetKind?: string | null;
 }): Promise<HostedLinqRuntimeEgressAssertionResult> {
@@ -388,29 +389,11 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
     target: input.target,
   });
   if (persistedDirectInbound) {
-    const linePhoneNumberLookupKey =
-      persistedDirectInbound.accountLookupKey
-      ?? (await readHostedLinqChatHealth({
-        chatId: persistedDirectInbound.target,
-        prisma: input.prisma,
-      }))?.phoneNumberLookupKey
-      ?? null;
-    return {
-      ...(linePhoneNumberLookupKey ? { linePhoneNumberLookupKey } : {}),
-      resolvedRoute: {
-        conversationThreadId: null,
-        directRecipientPhoneNumber:
-          normalizePhoneNumber(persistedDirectInbound.directRecipient),
-        fromPhoneNumber: await readHostedLinqLinePhoneNumberByLookupKey({
-          phoneNumberLookupKey: linePhoneNumberLookupKey,
-          prisma: input.prisma,
-        }),
-        target: persistedDirectInbound.target,
-        targetKind: "thread",
-        threadIsDirect: true,
-      },
-      sourceEventId: persistedDirectInbound.sourceEventId,
-    };
+    return await buildPersistedDirectInboundAssertionResult({
+      persistedDirectInbound,
+      prisma: input.prisma,
+      resolveFromPhoneNumber: input.resolveFromPhoneNumber !== false,
+    });
   }
 
   return await assertHostedMemberLinqRouteMatchesEgressTarget({
@@ -426,6 +409,54 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
     homeRouteFallbackAllowed:
       input.homeRouteFallbackAllowed === true && input.authorityCheckOnly === true,
   });
+}
+
+async function buildPersistedDirectInboundAssertionResult(input: {
+  persistedDirectInbound: MatchingPersistedHostedLinqDirectInbound;
+  prisma: HostedLinqEngagementClient;
+  resolveFromPhoneNumber: boolean;
+}): Promise<HostedLinqRuntimeEgressAssertionResult> {
+  const { persistedDirectInbound } = input;
+  if (!input.resolveFromPhoneNumber) {
+    return {
+      ...(persistedDirectInbound.accountLookupKey
+        ? { linePhoneNumberLookupKey: persistedDirectInbound.accountLookupKey }
+        : {}),
+      resolvedRoute: {
+        conversationThreadId: null,
+        directRecipientPhoneNumber:
+          normalizePhoneNumber(persistedDirectInbound.directRecipient),
+        fromPhoneNumber: null,
+        target: persistedDirectInbound.target,
+        targetKind: "thread",
+        threadIsDirect: true,
+      },
+      sourceEventId: persistedDirectInbound.sourceEventId,
+    };
+  }
+  const linePhoneNumberLookupKey =
+    persistedDirectInbound.accountLookupKey
+    ?? (await readHostedLinqChatHealth({
+      chatId: persistedDirectInbound.target,
+      prisma: input.prisma,
+    }))?.phoneNumberLookupKey
+    ?? null;
+  return {
+    ...(linePhoneNumberLookupKey ? { linePhoneNumberLookupKey } : {}),
+    resolvedRoute: {
+      conversationThreadId: null,
+      directRecipientPhoneNumber:
+        normalizePhoneNumber(persistedDirectInbound.directRecipient),
+      fromPhoneNumber: await readHostedLinqLinePhoneNumberByLookupKey({
+        phoneNumberLookupKey: linePhoneNumberLookupKey,
+        prisma: input.prisma,
+      }),
+      target: persistedDirectInbound.target,
+      targetKind: "thread",
+      threadIsDirect: true,
+    },
+    sourceEventId: persistedDirectInbound.sourceEventId,
+  };
 }
 
 interface MatchingPersistedHostedLinqDirectInbound {

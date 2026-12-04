@@ -14,6 +14,12 @@ import type {
   PrismaClient,
 } from "@prisma/client";
 
+import {
+  createHostedExecutionVercelOidcBearerTokenProvider,
+} from "../hosted-execution/auth-adapter";
+import {
+  readHostedRuntimeTemporalSignalClientIfConfigured,
+} from "../hosted-orchestration/temporal-client";
 import { getPrisma } from "../prisma";
 import {
   requireHostedLinqMessageEditedEvent,
@@ -440,6 +446,10 @@ async function handleHostedOnboardingLinqWebhookInternal(input: {
       });
       return editPlan.response;
     }
+
+    // Prewarm cold-lambda Temporal client and OIDC bearer token concurrently
+    // with Postgres webhook planning before direct wake / Temporal signal.
+    prewarmHostedLinqWebhookWakeDependenciesBestEffort();
 
     const planningResolution = await resolveHostedLinqPlanningEvent({
       event,
@@ -3475,4 +3485,18 @@ async function handleHostedLinqNonMessageWebhook(event: HostedLinqWebhookEvent):
   if (event.event_type !== "chat.typing_indicator.started") return null;
   requireHostedLinqTypingIndicatorStartedEvent(event);
   return { ok: true, ignored: true, reason: "typing-ignored" };
+}
+
+function prewarmHostedLinqWebhookWakeDependenciesBestEffort(): void {
+  try {
+    void readHostedRuntimeTemporalSignalClientIfConfigured().catch(() => undefined);
+  } catch {
+    // Best-effort prewarm only.
+  }
+  try {
+    const tokenProvider = createHostedExecutionVercelOidcBearerTokenProvider();
+    void tokenProvider().catch(() => undefined);
+  } catch {
+    // Best-effort prewarm only.
+  }
 }
