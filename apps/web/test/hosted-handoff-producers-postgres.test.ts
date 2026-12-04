@@ -51,7 +51,7 @@ describe.skipIf(!enabled)("committed producer handoff PostgreSQL", () => {
     const id = randomUUID(); ids.push(id);
     await db.hostedMember.create({ data: { id, billingStatus: "active", groupJournalCaptureEnabled: true } });
     await db.hostedConsentGrant.createMany({ data: ["launch.health-data", "launch.legal"].map(scope => ({ memberId: id, scope, status: "granted", grantedAt: new Date(), source: "synthetic", documentVersionsJson: {} })) });
-    await db.hostedUserCryptoEnvelope.createMany({ data: (["control", "device", "ingress", "runtime"] as const).map(domain => ({ id: randomUUID(), userId: id, domain, rootKeyId: "synthetic-root", signedEnvelopeJson: { authoritySignature: { alg: "GCP-KMS-EC-P256-SHA256", signedAt: new Date().toISOString(), keyVersionName: "synthetic-key", signature: "synthetic-signature" } } })) });
+    await db.hostedUserCryptoEnvelope.createMany({ data: (["control", "device", "ingress", "runtime"] as const).map(domain => ({ id: randomUUID(), userId: id, domain, rootKeyId: "synthetic-root", signedEnvelopeJson: { authoritySignature: { alg: "GCP-KMS-ML-DSA-65", signedAt: new Date().toISOString(), keyVersionName: "synthetic-key", signature: "synthetic-signature" } } })) });
     await db.hostedWorkspace.create({ data: { userId: id } });
     return id;
   }

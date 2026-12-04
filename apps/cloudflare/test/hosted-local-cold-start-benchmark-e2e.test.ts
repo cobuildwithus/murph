@@ -1204,7 +1204,7 @@ function buildBenchmarkRestartEnvironment(source: NodeJS.ProcessEnv): NodeJS.Pro
       restartEnvironment[key] = value;
     }
   }
-  if (!restartEnvironment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM && !restartEnvironment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK) {
+  if (!restartEnvironment.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM) {
     throw new Error("Hosted local restart requires a persisted authority signing key.");
   }
   for (const key of HOSTED_LOCAL_REQUIRED_RESTART_ENV_KEYS) {
@@ -1236,7 +1236,6 @@ const HOSTED_LOCAL_RESTART_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
   "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
   "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
   "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",

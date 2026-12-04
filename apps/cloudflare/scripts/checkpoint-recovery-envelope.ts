@@ -1,6 +1,6 @@
 import {
   createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
-  decapsulate, diffieHellman, encapsulate, generateKeyPairSync, hkdfSync, randomBytes,
+  decapsulate, encapsulate, hkdfSync, randomBytes,
 } from "node:crypto";
 import {
   buildHostedStorageAad, decryptHostedStoragePayload, deriveHostedStorageKey,
@@ -38,34 +38,21 @@ function recoveryCipherKey(shared: Buffer) {
 function sealRecoveryKey(jwk: JsonWebKey) {
   const recipient = parseHostedRecipientPublicJwk(jwk);
   const publicKey = createPublicKey({ key: recipient, format: "jwk" });
-  if (recipient.kty === "AKP") {
-    const { sharedKey, ciphertext } = encapsulate(publicKey);
-    return { key: recoveryCipherKey(sharedKey), header: { kemCiphertext: ciphertext.toString("base64url") } };
-  }
-  const ephemeral = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  return {
-    key: recoveryCipherKey(diffieHellman({ privateKey: ephemeral.privateKey, publicKey })),
-    header: { ephemeral: ephemeral.publicKey.export({ format: "jwk" }) },
-  };
+  const { sharedKey, ciphertext } = encapsulate(publicKey);
+  return { key: recoveryCipherKey(sharedKey), header: { kemCiphertext: ciphertext.toString("base64url") } };
 }
 
 function openRecoveryKey(envelope: { ephemeral?: unknown; kemCiphertext?: unknown }, privateJwkJson: string) {
   const privateKey = recoveryPrivateKey(privateJwkJson);
-  if (privateKey.asymmetricKeyType === "ml-kem-768") {
-    const kem = envelope.kemCiphertext;
-    if (envelope.ephemeral !== undefined || typeof kem !== "string") {
-      throw new Error("invalid_recovery_request");
-    }
-    const ciphertext = Buffer.from(kem, "base64url");
-    if (ciphertext.length !== 1088 || ciphertext.toString("base64url") !== kem) {
-      throw new Error("invalid_recovery_request");
-    }
-    return recoveryCipherKey(decapsulate(privateKey, ciphertext));
+  const kem = envelope.kemCiphertext;
+  if (envelope.ephemeral !== undefined || typeof kem !== "string") {
+    throw new Error("invalid_recovery_request");
   }
-  if (envelope.kemCiphertext !== undefined || !envelope.ephemeral) throw new Error("invalid_recovery_request");
-  const peer = parseHostedRecipientPublicJwk(envelope.ephemeral);
-  if (peer.kty !== "EC") throw new Error("invalid_recovery_request");
-  return recoveryCipherKey(diffieHellman({ privateKey, publicKey: createPublicKey({ key: peer, format: "jwk" }) }));
+  const ciphertext = Buffer.from(kem, "base64url");
+  if (ciphertext.length !== 1088 || ciphertext.toString("base64url") !== kem) {
+    throw new Error("invalid_recovery_request");
+  }
+  return recoveryCipherKey(decapsulate(privateKey, ciphertext));
 }
 
 // The caller needs only this public key. Member selectors never appear in

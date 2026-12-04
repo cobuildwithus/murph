@@ -8,7 +8,6 @@ import {
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
   createHostedDomainRootKeyId,
-  detectHostedAuthorityVerifyPublicKeyAlgorithm,
   findHostedDomainRootWrap,
   generateHostedDomainRootKey,
   getHostedDomainRootEnvelopeBody,
@@ -18,10 +17,9 @@ import {
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
   wrapHostedDomainRootKeyForRecipient,
   type HostedCryptoDomain,
-  type HostedCryptoEcdhRecipientKind,
+  type HostedCryptoKemRecipientKind,
   type HostedCryptoKmsRecipientKind,
   type HostedCryptoRecipientKind,
-  type HostedDomainRootKeyAuthoritySignatureV1,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
   type HostedDomainRootKeyWrap,
@@ -1164,22 +1162,15 @@ async function createSignedHostedDomainRootEnvelope(input: {
       userId: input.userId,
       wraps,
     };
-    return await signDomainRootEnvelope(body, config, activeAuthorityAlgorithm(config), nowIso);
+    return await signDomainRootEnvelope(body, config, nowIso);
   } finally {
     rootKey.fill(0);
   }
 }
 
-export function activeAuthorityAlgorithm(config: Pick<HostedWebCryptoConfig, "authoritySignPublicKeyPem">) {
-  return detectHostedAuthorityVerifyPublicKeyAlgorithm(config.authoritySignPublicKeyPem) === "ML-DSA-65"
-    ? "GCP-KMS-ML-DSA-65"
-    : "GCP-KMS-EC-P256-SHA256";
-}
-
 async function signDomainRootEnvelope(
   body: HostedDomainRootKeyEnvelopeBodyV1,
   config: HostedWebCryptoConfig,
-  alg: HostedDomainRootKeyAuthoritySignatureV1["alg"],
   signedAt?: string,
 ): Promise<HostedDomainRootKeyEnvelopeV1> {
   const message = buildHostedDomainRootEnvelopeSigningPayload(body);
@@ -1187,12 +1178,12 @@ async function signDomainRootEnvelope(
     const signature = await config.gcpKms.asymmetricSign({
       keyVersionName: config.authoritySignKeyVersionName,
       message,
-      mode: alg === "GCP-KMS-ML-DSA-65" ? "raw-data" : "digest-sha256",
+      mode: "raw-data",
     });
     if (signature.keyVersionName !== config.authoritySignKeyVersionName) {
       throw new Error("Hosted domain root signer returned an unexpected key version.");
     }
-    const envelope = attachHostedDomainRootEnvelopeSignature({ alg, body, signedAt, ...signature });
+    const envelope = attachHostedDomainRootEnvelopeSignature({ alg: "GCP-KMS-ML-DSA-65", body, signedAt, ...signature });
     await assertValidAuthoritySignature(envelope, config.authoritySignPublicKeyPem);
     return envelope;
   } finally {
@@ -1212,7 +1203,6 @@ export async function resignHostedDomainRootEnvelopesBatch(input: {
   }
   const prisma: HostedCryptoBatchClient = input.prisma ?? getPrisma();
   const config = getHostedWebCryptoConfig();
-  const alg = activeAuthorityAlgorithm(config);
   const rows = await prisma.$queryRaw<Array<HostedUserCryptoEnvelopeRow & { signedEnvelopeJson: Prisma.JsonObject }>>`
     SELECT id, user_id AS "userId", domain, root_key_id AS "rootKeyId", status,
            signed_envelope_json AS "signedEnvelopeJson",
@@ -1228,7 +1218,7 @@ export async function resignHostedDomainRootEnvelopesBatch(input: {
     const signature = signedEnvelopeJson.authoritySignature;
     return !isRecord(signature)
       || signature.keyVersionName !== config.authoritySignKeyVersionName
-      || signature.alg !== alg;
+      || signature.alg !== "GCP-KMS-ML-DSA-65";
   });
   for (const row of pending) {
     const prior = await parseAssertAndVerifyEnvelope(row, row, config);
@@ -1236,7 +1226,7 @@ export async function resignHostedDomainRootEnvelopesBatch(input: {
     if (!isDeepStrictEqual(row.signedEnvelopeJson, { ...body, authoritySignature: row.signedEnvelopeJson.authoritySignature })) {
       throw new Error("Stored domain root envelope body differs from its verified signing payload.");
     }
-    const signed = await signDomainRootEnvelope(body, config, alg);
+    const signed = await signDomainRootEnvelope(body, config);
     resigned += await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM hosted_member WHERE id = ${row.userId} FOR KEY SHARE`;
       const count = await tx.$executeRaw`
@@ -1283,7 +1273,6 @@ export async function rotateHostedDomainRootsToActiveRecipientBatch(input: {
   const config = getHostedWebCryptoConfig();
   // Ingress and runtime share the same configured recipient set.
   const recipients = activeDomainRecipients("runtime", config);
-  requireMlKemRecipients(recipients);
   const rows = await prisma.$queryRaw<HostedUserCryptoEnvelopeRow[]>`
     SELECT id, user_id AS "userId", domain, root_key_id AS "rootKeyId", status,
            signed_envelope_json AS "signedEnvelopeJson",
@@ -1330,7 +1319,7 @@ async function lockDomainRootMigrationTx(tx: HostedCryptoTx, row: HostedUserCryp
 
 interface ActiveDomainRecipient {
   publicJwk: HostedRecipientPublicJwk;
-  recipient: HostedCryptoEcdhRecipientKind;
+  recipient: HostedCryptoKemRecipientKind;
   recipientKeyId: string;
   teePolicyId?: string;
 }
@@ -1354,12 +1343,6 @@ function activeDomainRecipients(domain: HostedCryptoDomain, config: HostedWebCry
   return recipients;
 }
 
-function requireMlKemRecipients(recipients: ActiveDomainRecipient[]) {
-  if (recipients.some(({ publicJwk }) => publicJwk.kty !== "AKP")) {
-    throw new Error("Hosted recipient migration requires active ML-KEM-768 recipients.");
-  }
-}
-
 function hasCurrentRecipientWraps(envelope: HostedDomainRootKeyEnvelopeV1, env: string, recipients: ActiveDomainRecipient[]) {
   const { domain, rootKeyId, userId } = envelope;
   const expectedCount = recipients.length + Number(kmsRecipientForDomain(domain) !== null);
@@ -1380,7 +1363,6 @@ async function prepareKmsReadableRewrap(row: HostedUserCryptoEnvelopeRow, config
   assertExpectedGcpKmsWrap({ envelope: prior, recipient: kmsRecipient, wrap: kmsWrap }, config);
 
   const recipients = activeDomainRecipients(row.domain, config);
-  requireMlKemRecipients(recipients);
   if (hasCurrentRecipientWraps(prior, config.env, recipients)) return null;
 
   const identity = { domain: row.domain, env: config.env, rootKeyId: prior.rootKeyId, userId: row.userId };
@@ -1394,7 +1376,7 @@ async function prepareKmsReadableRewrap(row: HostedUserCryptoEnvelopeRow, config
       wraps.push(await createRecipientWrap({ ...identity, ...target, rootKey }));
     }
     const body = { ...getHostedDomainRootEnvelopeBody(prior), updatedAt: new Date().toISOString(), wraps };
-    return await signDomainRootEnvelope(body, config, activeAuthorityAlgorithm(config));
+    return await signDomainRootEnvelope(body, config);
   } finally {
     rootKey.fill(0);
   }

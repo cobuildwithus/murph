@@ -17,7 +17,7 @@ import { verifyHostedWebCallbackSignatureHeaders } from "../src/web-callback-aut
 import { createSyntheticBrowserVaultReplica } from "./fixtures/browser-vault-replica.ts";
 import { MemoryEncryptedR2Bucket } from "./test-helpers.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
-import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+import { TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM } from "./hosted-execution-fixtures.ts";
 
 const builder = vi.hoisted(() => vi.fn());
@@ -25,10 +25,9 @@ vi.mock("../scripts/checkpoint-recovery-snapshot.ts", () => ({ withPartialRecove
 const scratch: string[] = [];
 afterEach(async () => { for (const directory of scratch.splice(0)) await rm(directory, { recursive: true, force: true }); });
 
-async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "P-256") {
+async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "ML-KEM-768") {
   const userId = "synthetic-recovery-member";
   const rootKeyId = "udrk:runtime:test-root";
-  const privateJwk = JSON.stringify(TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK);
   const recipient = recoveryRecipientFixture(keyMode);
   const context = await createTestHostedRuntimeCryptoContext(userId, recipient.rootRecipient);
   const bucket = new MemoryEncryptedR2Bucket();
@@ -73,7 +72,7 @@ async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, ke
   const fetchImpl: typeof fetch = async (url, init) => {
     const target = new URL(String(url));
     if (target.origin === "https://www.withmurph.ai") {
-      expect(await verifyHostedWebCallbackSignatureHeaders({ environment: { keyId: "test", privateKeyJwkJson: privateJwk },
+      expect(await verifyHostedWebCallbackSignatureHeaders({ environment: { keyId: "test", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON },
         method: init?.method ?? "GET", nonceStore: { consume: async () => true }, path: target.pathname, search: target.search,
         payload: String(init?.body ?? ""), request: new Request(target, init), userId })).toBe(true);
       if (target.pathname.endsWith("/crypto-context/root")) return Response.json({
@@ -111,7 +110,7 @@ async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, ke
       expectedWorkspaceVersion: "7", before: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
       partialRecovery: { timezone: "UTC", completedOnboarding: true } }, recipient.publicJwk),
     CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CF_BUNDLES_ENAM_BUCKET: "synthetic-bucket",
-    HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwk,
+    HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
     HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "synthetic-access", HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "synthetic-secret",
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,

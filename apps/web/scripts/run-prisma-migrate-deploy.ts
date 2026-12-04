@@ -105,6 +105,14 @@ const hostedWebPrismaPredeployHistoricalMigrationIds = new Set([
   "20260707180000_hosted_vault_share_projection_scopes",
 ]);
 
+// These cutovers depend on completed operational prerequisites and the exact reviewed SQL.
+const hostedWebPrismaCutoverDigests = new Map([
+  // Old Web game routes are unavailable until the replacement deploy is live.
+  ["20261102230000_game_seat_storage", "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff"],
+  // All readable domain roots have been rotated before this constraint is installed.
+  ["20261204000000_hosted_domain_root_authority_ml_dsa_65_only", "57018d60430bf5728f7a240eca59932295bdc9b1918781f0c9201226576657a1"],
+]);
+
 const hostedWebPrismaPredeployCompatibleMigrationReasons = new Map([
   [
     "20261203220000_hosted_domain_root_authority_ml_dsa_65",
@@ -633,10 +641,8 @@ export async function findHostedWebPrismaPredeployDestructiveMigrations(
 
     const sqlPath = path.join(migrationsDir, entry.name, "migration.sql");
     const sql = await readFile(sqlPath, "utf8");
-    // Owner-approved direct game cutover (2026-11-02): exact bytes only.
-    // Old Web game routes are unavailable until the replacement deploy is live.
-    if (entry.name === "20261102230000_game_seat_storage"
-      && createHash("sha256").update(sql).digest("hex") === "4e0e426e22ebeda0969b90e91f0543dc1efcc33eaeb6eb24bf78e1397be18dff") continue;
+    const cutoverDigest = hostedWebPrismaCutoverDigests.get(entry.name);
+    if (cutoverDigest && createHash("sha256").update(sql).digest("hex") === cutoverDigest) continue;
     const sqlStatements = splitSqlStatements(sql)
       .filter(statement => entry.name !== "20261205120000_place_art_private_images"
         || !placeArtPrivateImageExpansion.has(statement.replace(/\s+/gu, " ").trim()))

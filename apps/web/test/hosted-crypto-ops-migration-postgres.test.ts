@@ -28,11 +28,10 @@ const postgres = test.skipIf(process.env.MURPH_TEST_POSTGRES_CONCURRENCY !== "1"
 const userId = "synthetic-pqc-fixture";
 const kemKind = "ml-kem-768-hkdf-sha256-aes-256-gcm";
 const healthy = { activeConfigReady: true, readableMissingRequiredWrapCount: 0, readableMalformedEnvelopeCount: 0 };
-const classicalKind = "p256-ecdh-aesgcm";
 afterEach(() => vi.unstubAllEnvs());
 
 async function withFixture(check: (fixture: {
-  prisma: PrismaClient; pool: pg.Pool; legacy: ReturnType<typeof localCryptoEnv>; statements: string[];
+  prisma: PrismaClient; pool: pg.Pool; initialEnv: ReturnType<typeof localCryptoEnv>; statements: string[];
 }) => Promise<void>) {
   const url = new URL(process.env.DATABASE_URL!);
   if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || !/^\/murph_test(?:_\w+)?$/u.test(url.pathname)) {
@@ -49,70 +48,64 @@ async function withFixture(check: (fixture: {
       ALTER TABLE hosted_user_crypto_envelope ADD FOREIGN KEY (user_id) REFERENCES hosted_member(id);
       ALTER TABLE hosted_user_crypto_audit ADD FOREIGN KEY (user_id) REFERENCES hosted_member(id)`);
     await pool.query("INSERT INTO hosted_member VALUES ($1)", [userId]);
-    const legacy = localCryptoEnv();
-    for (const [key, value] of Object.entries(legacy)) vi.stubEnv(key, value);
-    await check({ pool, prisma, legacy, statements });
+    const initialEnv = localCryptoEnv();
+    for (const [key, value] of Object.entries(initialEnv)) vi.stubEnv(key, value);
+    await check({ pool, prisma, initialEnv, statements });
   } finally {
     await prisma.$disconnect();
     await pool.end();
   }
 }
 
-function activateKem(slot: "CLOUDFLARE_AUTOMATION" | "TEE_RUNTIME" | "RECOVERY") {
+function activateKem(slot: "CLOUDFLARE_AUTOMATION" | "TEE_RUNTIME" | "RECOVERY", version: "v1" | "v2" = "v2") {
   const pair = generateKeyPairSync("ml-kem-768");
-  vi.stubEnv(`HOSTED_CRYPTO_${slot}_KEY_ID`, `${slot}-kem`);
+  vi.stubEnv(`HOSTED_CRYPTO_${slot}_KEY_ID`, `${slot}-${version}`);
   vi.stubEnv(`HOSTED_CRYPTO_${slot}_PUBLIC_JWK`, JSON.stringify(pair.publicKey.export({ format: "jwk" })));
   return pair.privateKey.export({ format: "jwk" });
 }
 
-function configureClassical(slot: "TEE_RUNTIME" | "RECOVERY", legacy: ReturnType<typeof localCryptoEnv>) {
-  vi.stubEnv(`HOSTED_CRYPTO_${slot}_KEY_ID`, `${slot}-old`);
-  vi.stubEnv(`HOSTED_CRYPTO_${slot}_PUBLIC_JWK`, legacy.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK);
-  if (slot === "TEE_RUNTIME") vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID", "test-policy");
-}
-
-function activateSigner(legacy: ReturnType<typeof localCryptoEnv>) {
+function activateSigner(initialEnv: ReturnType<typeof localCryptoEnv>) {
   const signing = generateKeyPairSync("ml-dsa-65");
   vi.stubEnv("HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", JSON.stringify({
-    [legacy.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION]: { status: "verify_only", publicKeyPem: legacy.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM },
+    [initialEnv.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION]: { status: "verify_only", publicKeyPem: initialEnv.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM },
   }));
-  vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION", legacy.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION.replace(/1$/u, "2"));
+  vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION", initialEnv.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION.replace(/1$/u, "2"));
   vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM", signing.publicKey.export({ type: "spki", format: "pem" }).toString());
-  vi.stubEnv("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK", undefined);
   vi.stubEnv("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM", signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
 }
 
 postgres("SQL readiness and cryptographic continuity across authority, rotation and KMS rewrap sweeps", async () => {
-  await withFixture(async ({ prisma, pool, legacy, statements }) => {
-    configureClassical("TEE_RUNTIME", legacy);
-    configureClassical("RECOVERY", legacy);
+  await withFixture(async ({ prisma, pool, initialEnv, statements }) => {
+    activateKem("TEE_RUNTIME", "v1");
+    vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID", "test-policy");
+    activateKem("RECOVERY", "v1");
     for (const domain of ["control", "device"] as const) await provision({ domain, userId, prisma });
     const old = await provision({ domain: "ingress", userId, prisma });
     const { rootKey } = await unwrapHostedDomainRootForWeb({ userId, prisma, domain: "ingress" });
     try {
-      activateSigner(legacy);
+      activateSigner(initialEnv);
       const activeKeys = {
         "cloudflare-automation-secret": activateKem("CLOUDFLARE_AUTOMATION"),
         "tee-runtime-attested": activateKem("TEE_RUNTIME"), "recovery-offline": activateKem("RECOVERY"),
       };
       const initial = await status({ prisma });
-      expect(initial.readiness).toEqual({ ...healthy, readableMissingRequiredWrapCount: 1, readableNonMlDsaAuthorityCount: 3, readableNonMlKemRecipientWrapCount: 5,
-        activeStaleAutomationWrapCount: 1, decryptOnlyRuntimeLegacyWrapCount: 0, readyForHardCut: false });
+      expect(initial.readiness).toEqual({ ...healthy, readableNonMlDsaAuthorityCount: 0, readableNonMlKemRecipientWrapCount: 0,
+        activeStaleAutomationWrapCount: 1, decryptOnlyRuntimeLegacyWrapCount: 0, readyForHardCut: true });
       expect(initial.authority.alg).toBe("GCP-KMS-ML-DSA-65");
       expect(initial.authorityCounts).toEqual(["control", "device", "ingress"].map(domain => ({
-        domain, alg: "GCP-KMS-EC-P256-SHA256", status: "active", count: 1,
+        domain, alg: "GCP-KMS-ML-DSA-65", status: "active", count: 1,
       })));
       expect(initial.recipientWrapCounts).toContainEqual({ domain: "control", status: "active", recipient: "web-control-kms",
         kind: "gcp-kms", recipientKeyId: null, count: 1 });
       expect(initial.recipientWrapCounts).toContainEqual({ domain: "ingress", status: "active", recipient: "recovery-offline",
-        kind: classicalKind, recipientKeyId: "RECOVERY-old", count: 1 });
+        kind: kemKind, recipientKeyId: "RECOVERY-v1", count: 1 });
       expect(JSON.stringify(initial)).not.toContain(userId);
       expect(JSON.stringify(initial)).not.toContain(old.rootKeyId);
 
       expect(await run({ operation: "resign-authority-batch", prisma })).toMatchObject({ resigned: 3, conflicts: 0 });
       expect(await run({ operation: "rotate-active-recipient-batch", prisma })).toMatchObject({ rotated: 1, conflicts: 0 });
       expect((await status({ prisma })).readiness).toMatchObject({
-        readableNonMlDsaAuthorityCount: 0, activeStaleAutomationWrapCount: 0, readyForHardCut: false,
+        readableNonMlDsaAuthorityCount: 0, activeStaleAutomationWrapCount: 0, readyForHardCut: true,
       });
       statements.length = 0;
       expect(await run({ operation: "rewrap-kms-readable-batch", prisma })).toMatchObject({ scanned: 3, rewrapped: 3, skipped: 0, conflicts: 0 });
@@ -126,6 +119,8 @@ postgres("SQL readiness and cryptographic continuity across authority, rotation 
       const { rows: [stored] } = await pool.query("SELECT status, signed_envelope_json FROM hosted_user_crypto_envelope WHERE root_key_id = $1", [old.rootKeyId]);
       const updated = parseHostedDomainRootKeyEnvelope(stored.signed_envelope_json);
       expect(stored.status).toBe("decrypt_only");
+      expect(new Date(updated.authoritySignature.signedAt).toISOString()).toBe(updated.authoritySignature.signedAt);
+      expect(updated.authoritySignature.keyVersionName).toBe(initial.authority.keyVersionName);
       expect(updated).toMatchObject({ rootKeyId: old.rootKeyId, userId, generation: old.generation, createdAt: old.createdAt });
       expect(updated.wraps.find(w => w.kind === "gcp-kms")).toEqual(old.wraps.find(w => w.kind === "gcp-kms"));
       for (const wrap of updated.wraps) {
@@ -138,7 +133,7 @@ postgres("SQL readiness and cryptographic continuity across authority, rotation 
       expect(complete.readiness).toEqual({ ...healthy, readableNonMlDsaAuthorityCount: 0, readableNonMlKemRecipientWrapCount: 0,
         activeStaleAutomationWrapCount: 0, decryptOnlyRuntimeLegacyWrapCount: 0, readyForHardCut: true });
       expect(complete.recipientWrapCounts).toContainEqual({ domain: "ingress", status: "decrypt_only", recipient: "tee-runtime-attested",
-        kind: kemKind, recipientKeyId: "TEE_RUNTIME-kem", count: 1 });
+        kind: kemKind, recipientKeyId: "TEE_RUNTIME-v2", count: 1 });
       expect(await rewrap({ prisma })).toMatchObject({ scanned: 3, skipped: 3, rewrapped: 0, conflicts: 0 });
       vi.stubEnv("HOSTED_CRYPTO_ENV", "other-test-env");
       await expect(rewrap({ prisma })).rejects.toThrow(/AAD mismatch|context mismatch/u);
@@ -196,7 +191,7 @@ postgres("current automation still picks up optional key and TEE policy changes 
     });
     const config = cryptoEnv.getHostedWebCryptoConfig();
     const signature = await config.gcpKms.asymmetricSign({
-      keyVersionName: config.authoritySignKeyVersionName, message: buildHostedDomainRootEnvelopeSigningPayload(body), mode: "digest-sha256",
+      keyVersionName: config.authoritySignKeyVersionName, message: buildHostedDomainRootEnvelopeSigningPayload(body), mode: "raw-data",
     });
     await pool.query("UPDATE hosted_user_crypto_envelope SET signed_envelope_json = $1::jsonb", [{
       ...body, authoritySignature: { ...original.authoritySignature, ...signature },
@@ -227,16 +222,16 @@ postgres("current automation still picks up optional key and TEE policy changes 
 });
 
 postgres("rejects an untrusted prior or replacement signature before committing, wiping a failed rewrap", async () => {
-  await withFixture(async ({ prisma, pool, legacy, statements }) => {
+  await withFixture(async ({ prisma, pool, initialEnv, statements }) => {
     const old = await provision({ domain: "ingress", userId, prisma });
     await pool.query("UPDATE hosted_user_crypto_envelope SET status = 'decrypt_only'");
-    await expect(rewrap({ prisma })).rejects.toThrow(/ML-KEM-768/u);
+    expect(await rewrap({ prisma })).toMatchObject({ skipped: 1, rewrapped: 0 });
     activateKem("CLOUDFLARE_AUTOMATION");
     const config = cryptoEnv.getHostedWebCryptoConfig();
     vi.spyOn(cryptoEnv, "getHostedWebCryptoConfig").mockReturnValue(config);
     const decrypt = vi.spyOn(config.gcpKms, "decrypt");
     const sign = vi.spyOn(config.gcpKms, "asymmetricSign").mockResolvedValue({
-      keyVersionName: legacy.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION,
+      keyVersionName: initialEnv.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION,
       signature: Buffer.alloc(64).toString("base64"),
     });
     await pool.query("UPDATE hosted_user_crypto_envelope SET signed_envelope_json = jsonb_set(signed_envelope_json, '{generation}', '8')");
@@ -256,11 +251,15 @@ postgres("readiness counts missing automation and legacy runtime rows once, excl
     const old = await provision({ domain: "runtime", userId, prisma });
     await pool.query("UPDATE hosted_user_crypto_envelope SET status = 'decrypt_only'");
     await provision({ domain: "runtime", userId, prisma });
-    // Exercise missing fields directly in SQL; malformed history cannot pass a signed mutation.
-    const wraps = [{ recipient: "recovery-offline" }, { recipient: "tee-runtime-attested", kind: null }];
+    // Model pre-cutover rows on the temporary table. Strict writers reject this metadata.
+    await pool.query("ALTER TABLE pg_temp.hosted_user_crypto_envelope DROP CONSTRAINT IF EXISTS hosted_user_crypto_envelope_readable_authority_alg");
+    await pool.query("UPDATE hosted_user_crypto_envelope SET signed_envelope_json = jsonb_set(signed_envelope_json, '{authoritySignature,alg}', to_jsonb($1::text))",
+      ["GCP-KMS-EC-P256-SHA256"]);
+    const wraps = [{ recipient: "recovery-offline", kind: "p256-ecdh-aesgcm" }, { recipient: "tee-runtime-attested", kind: null }];
     await pool.query("UPDATE hosted_user_crypto_envelope SET signed_envelope_json = jsonb_set(signed_envelope_json, '{wraps}', $1::jsonb)", [JSON.stringify(wraps)]);
     expect((await status({ prisma })).readiness).toMatchObject({
-      readableNonMlKemRecipientWrapCount: 4, activeStaleAutomationWrapCount: 1, decryptOnlyRuntimeLegacyWrapCount: 1,
+      readableNonMlDsaAuthorityCount: 2, readableNonMlKemRecipientWrapCount: 4, activeStaleAutomationWrapCount: 1,
+      decryptOnlyRuntimeLegacyWrapCount: 1, readyForHardCut: false,
     });
     await pool.query("UPDATE hosted_user_crypto_envelope SET status = 'retired' WHERE root_key_id = $1", [old.rootKeyId]);
     const report = await status({ prisma });
@@ -271,8 +270,8 @@ postgres("readiness counts missing automation and legacy runtime rows once, excl
 });
 
 postgres("rewrap migrates both readable control/device generations and only historical ingress", async () => {
-  await withFixture(async ({ prisma, pool, legacy }) => {
-    configureClassical("RECOVERY", legacy);
+  await withFixture(async ({ prisma, pool }) => {
+    activateKem("RECOVERY", "v1");
     for (const domain of ["control", "device", "ingress", "runtime"] as const) await provision({ domain, userId, prisma });
     await pool.query("UPDATE hosted_user_crypto_envelope SET status = 'decrypt_only'");
     for (const domain of ["control", "device", "ingress", "runtime"] as const) await provision({ domain, userId, prisma });
@@ -296,16 +295,16 @@ postgres("rewrap migrates both readable control/device generations and only hist
   });
 });
 
-postgres("current automation with classical optional wraps rotates to fresh ML-KEM root material", async () => {
-  await withFixture(async ({ prisma, pool, legacy }) => {
+postgres("current automation with stale optional keys rotates to fresh ML-KEM root material", async () => {
+  await withFixture(async ({ prisma, pool }) => {
     const automation = activateKem("CLOUDFLARE_AUTOMATION");
-    configureClassical("TEE_RUNTIME", legacy);
-    configureClassical("RECOVERY", legacy);
+    activateKem("TEE_RUNTIME", "v1");
+    vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID", "test-policy");
+    activateKem("RECOVERY", "v1");
     const prior = await provision({ domain: "runtime", userId, prisma });
     const rotate = () => run({ operation: "rotate-active-recipient-batch", prisma });
-    await expect(rotate()).rejects.toThrow(/ML-KEM-768/u);
+    expect(await rotate()).toMatchObject({ rotated: 0 });
     const tee = activateKem("TEE_RUNTIME");
-    await expect(rotate()).rejects.toThrow(/ML-KEM-768/u);
     const recovery = activateKem("RECOVERY");
 
     expect(await rotate()).toMatchObject({ rotated: 1, conflicts: 0 });
@@ -339,32 +338,25 @@ postgres("current automation with classical optional wraps rotates to fresh ML-K
 });
 
 postgres("an empty database requires a PQ signer and every configured recipient to be PQ", async () => {
-  await withFixture(async ({ prisma, legacy }) => {
-    const ready = async (expected: boolean) => expect((await status({ prisma })).readiness).toMatchObject({
-      readableNonMlDsaAuthorityCount: 0, readableNonMlKemRecipientWrapCount: 0,
-      activeConfigReady: expected, readyForHardCut: expected,
-    });
-    activateKem("CLOUDFLARE_AUTOMATION");
-    await ready(false);
-    activateSigner(legacy);
-    await ready(true);
-    vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", legacy.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK);
-    await ready(false);
-    activateKem("CLOUDFLARE_AUTOMATION");
-    for (const slot of ["TEE_RUNTIME", "RECOVERY"] as const) {
-      configureClassical(slot, legacy);
-      await ready(false);
+  await withFixture(async ({ prisma, initialEnv }) => {
+    const ecKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey;
+    vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM", ecKey.export({ format: "pem", type: "spki" }).toString());
+    await expect(status({ prisma })).rejects.toThrow(/ML-DSA-65/u);
+    vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM", initialEnv.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM);
+    vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID", "test-policy");
+    for (const slot of ["TEE_RUNTIME", "CLOUDFLARE_AUTOMATION", "RECOVERY"] as const) {
+      vi.stubEnv(`HOSTED_CRYPTO_${slot}_KEY_ID`, `${slot}-invalid`);
+      vi.stubEnv(`HOSTED_CRYPTO_${slot}_PUBLIC_JWK`, JSON.stringify(ecKey.export({ format: "jwk" })));
+      await expect(status({ prisma })).rejects.toThrow(/ML-KEM-768/u);
       await expect(run({ operation: "rotate-active-recipient-batch", prisma })).rejects.toThrow(/ML-KEM-768/u);
       activateKem(slot);
-      await ready(true);
+      expect((await status({ prisma })).readiness).toMatchObject({ ...healthy, readyForHardCut: true });
     }
   });
 });
 
 postgres("PQ recovery alone cannot satisfy a domain's required KMS or automation wrap", async () => {
-  await withFixture(async ({ prisma, pool, legacy }) => {
-    activateSigner(legacy);
-    activateKem("CLOUDFLARE_AUTOMATION");
+  await withFixture(async ({ prisma, pool }) => {
     activateKem("RECOVERY");
     for (const domain of ["runtime", "ingress", "control", "device"] as const) {
       const row = await provision({ domain, userId, prisma });
@@ -379,9 +371,7 @@ postgres("PQ recovery alone cannot satisfy a domain's required KMS or automation
 });
 
 postgres("malformed readable wraps block cutover and retired malformed wraps remain reportable by GET", async () => {
-  await withFixture(async ({ prisma, pool, legacy }) => {
-    activateSigner(legacy);
-    activateKem("CLOUDFLARE_AUTOMATION");
+  await withFixture(async ({ prisma, pool }) => {
     const row = await provision({ domain: "runtime", userId, prisma });
     // Model pre-constraint rows only in this connection's temporary fixture.
     await pool.query("ALTER TABLE pg_temp.hosted_user_crypto_envelope DROP CONSTRAINT hosted_user_crypto_envelope_wraps_array_nonempty");

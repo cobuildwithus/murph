@@ -14,7 +14,7 @@ import { assessCheckpointRecovery, inspectReceiptCandidate, readArtifactInventor
 import { verifyHostedWebCallbackSignatureHeaders } from "../src/web-callback-auth.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
 import {
-  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON, TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
 } from "./hosted-execution-fixtures.ts";
 
@@ -40,7 +40,8 @@ async function artifact(value: Uint8Array, aadUser = userId) {
 }
 
 describe("hosted recovery request boundary", () => {
-  it.each(["P-256", "ML-KEM-768"] as const)("describes the active %s key and opens its sealed request", async (mode) => {
+  it("describes the active ML-KEM-768 key and opens its sealed request", async () => {
+    const mode = "ML-KEM-768";
     const { env, publicJwk } = recoveryRecipientFixture(mode);
     const described = await assessCheckpointRecovery({
       ...env, GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud", GITHUB_REF: "refs/heads/main",
@@ -79,11 +80,12 @@ describe("hosted recovery request boundary", () => {
     const sealed = sealRecoveryAssessmentRequest(request, kem.publicJwk);
     const legacy = sealRecoveryAssessmentRequest(request, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);
     const kemEnvelope = JSON.parse(Buffer.from(sealed, "base64url").toString());
-    const legacyEnvelope = JSON.parse(Buffer.from(legacy, "base64url").toString());
+    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "jwk" });
+    expect(() => sealRecoveryAssessmentRequest(request, ec)).toThrow(/ML-KEM/);
     expect(() => openRecoveryAssessmentRequest(sealed, privateJwk)).toThrow();
     expect(() => openRecoveryAssessmentRequest(legacy, kemPrivate)).toThrow();
     for (const key of [privateJwk, kemPrivate]) {
-      const mixed = { ...kemEnvelope, ephemeral: legacyEnvelope.ephemeral };
+      const mixed = { ...kemEnvelope, ephemeral: ec };
       expect(() => openRecoveryAssessmentRequest(encode(mixed).toString("base64url"), key)).toThrow();
     }
     for (const ciphertext of [kemEnvelope.kemCiphertext.slice(1), "A".repeat(1451)]) {
@@ -269,7 +271,7 @@ describe("bounded recovery census", () => {
         workspaceReads++;
         const signedRequest = new Request(target, init);
         const verification = {
-          environment: { keyId: "test", privateKeyJwkJson: privateJwk }, method: "GET",
+          environment: { keyId: "test", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON }, method: "GET",
           nonceStore: { consume: async () => true }, path: target.pathname, payload: "",
           request: signedRequest, userId,
         };
@@ -305,7 +307,7 @@ describe("bounded recovery census", () => {
       RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: "assess",
       RECOVERY_SEALED_REQUEST: sealRecoveryAssessmentRequest(request, recipient.publicJwk),
       CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "synthetic-token", CF_BUNDLES_ENAM_BUCKET: "synthetic-bucket",
-      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwk,
+      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
       HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "synthetic-access", HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "synthetic-secret",
       HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
       HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,

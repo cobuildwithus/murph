@@ -65,7 +65,7 @@ describe("hosted crypto migration route", () => {
     const config = localCryptoEnv();
     for (const [key, value] of Object.entries(config)) vi.stubEnv(key, value);
     // A readiness read only needs the public configuration.
-    vi.stubEnv("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK", undefined);
+    vi.stubEnv("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM", undefined);
     vi.stubEnv("HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY", undefined);
     const counts = { readableMissingRequiredWrapCount: 0, readableMalformedEnvelopeCount: 0, readableNonMlDsaAuthorityCount: 2, readableNonMlKemRecipientWrapCount: 1,
       activeStaleAutomationWrapCount: 1, decryptOnlyRuntimeLegacyWrapCount: 0 };
@@ -74,9 +74,9 @@ describe("hosted crypto migration route", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual({
-      env: "test", authority: { keyVersionName: config.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION, alg: "GCP-KMS-EC-P256-SHA256" },
-      recipients: { cloudflareAutomation: { keyId: config.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID, alg: "P-256" }, teeRuntime: null, recovery: null },
-      authorityCounts: [], recipientWrapCounts: [], readiness: { ...counts, activeConfigReady: false, readyForHardCut: false },
+      env: "test", authority: { keyVersionName: config.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION, alg: "GCP-KMS-ML-DSA-65" },
+      recipients: { cloudflareAutomation: { keyId: config.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID, alg: "ML-KEM-768" }, teeRuntime: null, recovery: null },
+      authorityCounts: [], recipientWrapCounts: [], readiness: { ...counts, activeConfigReady: true, readyForHardCut: false },
     });
   });
 

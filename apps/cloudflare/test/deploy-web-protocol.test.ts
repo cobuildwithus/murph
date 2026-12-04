@@ -12,7 +12,8 @@ import { assertHostedWebProtocolAdmission, HOSTED_WEB_PROTOCOL_PROBE_TIMEOUT_MS 
 let source: Record<string, string>;
 let publicKey: CryptoKey;
 beforeEach(async () => {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
   publicKey = keys.publicKey;
   source = { HOSTED_WEB_BASE_URL: "https://web.example.test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: JSON.stringify(await crypto.subtle.exportKey("jwk", keys.privateKey)) };
 });
@@ -37,7 +38,7 @@ it("signs fresh spaced samples using the public wire contract, without caching a
     expect(request.headers.get(HOSTED_EXECUTION_USER_ID_HEADER)).toBeNull();
     if (!signed.signature || !signed.timestamp) throw new Error("Missing synthetic request signature.");
     expect(await crypto.subtle.verify(
-      { name: "ECDSA", hash: "SHA-256" }, publicKey,
+      "ML-DSA-65", publicKey,
       Uint8Array.from(Buffer.from(signed.signature, "base64url")).buffer,
       encodeHostedExecutionSignedRequestPayload({
         method: request.method, path: url.pathname, search: url.search,

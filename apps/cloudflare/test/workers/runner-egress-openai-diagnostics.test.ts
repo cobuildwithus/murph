@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { HOSTED_RUNTIME_LOG_PATH } from "@murphai/hosted-execution/routes";
 import { HOSTED_RUNTIME_OWNER_PATH } from "@murphai/hosted-execution/runtime-owner";
 import { createPostgresTestOwner, forbiddenLegacyRuntime, nativeProviderTestNamespace } from "../postgres-owner-fixtures.ts";
-import { createHostedExecutionTestEnv } from "../hosted-execution-fixtures.ts";
+import { env } from "cloudflare:workers";
 import {
   hostedRunnerIntercept,
   HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL,
@@ -31,7 +31,7 @@ test("returns the OpenAI Responses body and emits its diagnostic as a Worker log
   vi.stubEnv("MURPH_HOSTED_EXECUTION_STDIO_LOGS", "1");
   const info = vi.spyOn(console, "info").mockImplementation(() => {});
   const environment: RunnerOutboundEnvironmentSource = {
-    ...createHostedExecutionTestEnv(),
+    ...env,
     BUNDLES: {} as RunnerOutboundEnvironmentSource["BUNDLES"],
     OPENAI_API_KEY: "synthetic-provider-key",
     USER_RUNNER: forbiddenLegacyRuntime,

@@ -622,6 +622,22 @@ describe("hosted web production migration guard", () => {
     assert.deepEqual([...previouslyApplied].sort(), expected);
   });
 
+  test("admits only the reviewed post-rotation domain-root constraint migration", async () => {
+    const migrationId = "20261204000000_hosted_domain_root_authority_ml_dsa_65_only";
+    const migrationsDir = await mkdtemp(path.join(tmpdir(), "hosted-authority-cutover-"));
+    try {
+      const sql = await readFile(path.join(appRoot, "prisma", "migrations", migrationId, "migration.sql"), "utf8");
+      await writeMigrationSql(migrationsDir, migrationId, sql);
+      assert.deepEqual(await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir), []);
+      for (const changed of [sql.replace("NOT VALID", ""), sql.replace("'decrypt_only'", "'retired'"), sql.replaceAll("'5s'", "'0'")]) {
+        await writeMigrationSql(migrationsDir, migrationId, changed);
+        assert.equal((await findHostedWebPrismaPredeployDestructiveMigrations(migrationsDir))[0]?.reason, "ADD CONSTRAINT CHECK");
+      }
+    } finally {
+      await rm(migrationsDir, { force: true, recursive: true });
+    }
+  });
+
   test("keeps existing hosted web Prisma migration history exempt", async () => {
     await assert.doesNotReject(() =>
       assertHostedWebPrismaPredeployMigrationsAreExpandOnly(

@@ -1,23 +1,25 @@
 import "server-only";
 
-import type { HostedRecipientPublicJwk } from "@murphai/runtime-state";
+import { detectHostedAuthorityVerifyPublicKeyAlgorithm, type HostedRecipientPublicJwk } from "@murphai/runtime-state";
 import { Prisma, type PrismaClient } from "@prisma/client";
 
 import {
-  activeAuthorityAlgorithm,
   resignHostedDomainRootEnvelopesBatch,
   rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch,
   rotateHostedDomainRootsToActiveRecipientBatch,
 } from "../hosted-crypto/domain-root-store";
 import { readHostedWebCryptoPublicConfig } from "../hosted-crypto/env";
 import { getPrisma } from "../prisma";
-import { isActiveConfigReady, migrationRecipients, migrationRequest, migrationStatus, readyForHardCut, type MigrationRequest, type MigrationStatus } from "./hosted-crypto-migration-contract";
+import { migrationRecipients, migrationRequest, migrationStatus, readyForHardCut, type MigrationRequest, type MigrationStatus } from "./hosted-crypto-migration-contract";
 
 function readHostedWebCryptoConfigMetadata(): Pick<MigrationStatus, "env" | "authority" | "recipients"> {
   const active = readHostedWebCryptoPublicConfig();
   return {
     env: active.env,
-    authority: { keyVersionName: active.authoritySignKeyVersionName, alg: activeAuthorityAlgorithm(active) },
+    authority: {
+      keyVersionName: active.authoritySignKeyVersionName,
+      alg: `GCP-KMS-${detectHostedAuthorityVerifyPublicKeyAlgorithm(active.authoritySignPublicKeyPem)}`,
+    },
     recipients: {
       cloudflareAutomation: recipientMetadata(active.cloudflareAutomationRecipientKeyId, active.cloudflareAutomationPublicJwk),
       teeRuntime: active.teeRuntimePublicJwk && active.teeRuntimeRecipientKeyId
@@ -29,7 +31,7 @@ function readHostedWebCryptoConfigMetadata(): Pick<MigrationStatus, "env" | "aut
 }
 
 function recipientMetadata(keyId: string, key: HostedRecipientPublicJwk) {
-  return { keyId, alg: key.kty === "AKP" ? key.alg : key.crv };
+  return { keyId, alg: key.alg };
 }
 
 // jsonb_array_elements throws on JSON nulls, objects and scalars. Keep the
@@ -37,7 +39,7 @@ function recipientMetadata(keyId: string, key: HostedRecipientPublicJwk) {
 const mlKem = "ml-kem-768-hkdf-sha256-aes-256-gcm";
 const wrapMetadata = Prisma.sql`(
   SELECT CASE WHEN entry->>'recipient' IN (${Prisma.join(migrationRecipients)}) THEN entry->>'recipient' ELSE 'unknown' END AS recipient,
-         CASE WHEN entry->>'kind' IN ('gcp-kms', 'p256-ecdh-aesgcm', ${mlKem}) THEN entry->>'kind' END AS kind,
+         CASE WHEN entry->>'kind' IN ('gcp-kms', ${mlKem}) THEN entry->>'kind' END AS kind,
          CASE WHEN jsonb_typeof(entry->'recipientKeyId') = 'string' AND length(entry->>'recipientKeyId') <= 1024
                 AND entry->>'recipientKeyId' ~ '^[A-Za-z0-9_.:/+-]+$' THEN entry->>'recipientKeyId' END AS key_id
   FROM jsonb_array_elements(CASE WHEN jsonb_typeof(signed_envelope_json->'wraps') = 'array'
@@ -86,7 +88,7 @@ export async function readHostedCryptoMigrationStatus(input: { prisma?: PrismaCl
     `,
   ], { isolationLevel: "RepeatableRead" });
 
-  const readiness = { ...counts, activeConfigReady: isActiveConfigReady(metadata) };
+  const readiness = { ...counts, activeConfigReady: true as const };
   return migrationStatus.parse({
     ...metadata,
     authorityCounts,

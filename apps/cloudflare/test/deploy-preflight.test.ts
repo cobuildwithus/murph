@@ -1,3 +1,8 @@
+import {
+  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
+  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
+} from "./hosted-execution-fixtures.ts";
 import { generateKeyPairSync } from "node:crypto";
 import {
   HOSTED_RUNTIME_PRIVATE_MEDIA_DELIVERY_ORIGIN,
@@ -35,9 +40,9 @@ function createRequiredWorkerDeployEnv(overrides: Record<string, string | undefi
     HOSTED_PRIVATE_MEDIA_CAPABILITY_SECRET:
       "private-media-capability-secret-fixture",
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
-    HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: "-----BEGIN PUBLIC KEY-----\\n...\\n-----END PUBLIC KEY-----",
+    HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "cloudflare-automation:v1",
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: "{\"kty\":\"EC\",\"crv\":\"P-256\",\"d\":\"secret\",\"x\":\"public-x\",\"y\":\"public-y\"}",
+    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
     HOSTED_CRYPTO_ENV: "production",
     HOSTED_DATABASE_ALERT_ENABLED: "1",
     HOSTED_DATABASE_ALERT_LINQ_CHAT_ID: "chat-test",
@@ -64,7 +69,7 @@ function createRequiredWorkerDeployEnv(overrides: Record<string, string | undefi
     HOSTED_LOG_FINGERPRINT_SECRET: "log-fingerprint-secret",
     LINQ_API_TOKEN: "linq-token-test",
     HOSTED_WEB_BASE_URL: "https://app.example.test",
-    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"public-x\",\"y\":\"public-y\",\"d\":\"private-d\"}",
+    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
     HOSTED_WEB_PRODUCTION_BASE_URL: "https://app.example.test",
     MURPH_DATA_API_KEY: "data-api-key",
     OPENAI_API_KEY: "openai-key",
@@ -316,9 +321,26 @@ describe("deploy preflight helpers", () => {
     ]));
   });
 
-  it.each(["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"])(
-    "enforces the UTF-8 byte limit for %s", (name) => {
-      const ring = JSON.stringify({ ["é".repeat(100)]: { publicKeyPem: "standby", status: "verify_only" } });
+  it("rejects classical active Worker keys before deployment", () => {
+    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    for (const [name, value] of [
+      ["HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM", ec.publicKey.export({ format: "pem", type: "spki" })],
+      ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK", JSON.stringify(ec.privateKey.export({ format: "jwk" }))],
+    ] as const) {
+      expect(() => assertHostedDeployEnvironment(
+        createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
+      )).toThrow(name);
+    }
+  });
+
+  const authorityEntry = { publicKeyPem: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM, status: "verify_only" };
+  it.each([
+    ["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", authorityEntry],
+    ["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2", authorityEntry],
+    ["HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" })],
+  ] as const)(
+    "enforces the UTF-8 byte limit for %s", (name, entry) => {
+      const ring = JSON.stringify({ ["é".repeat(100)]: entry });
       const atLimit = ring + " ".repeat(5120 - Buffer.byteLength(ring, "utf8"));
       const preflight = (value: string) => assertHostedDeployEnvironment(
         createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
@@ -349,21 +371,14 @@ describe("deploy preflight helpers", () => {
       createRequiredWorkerDeployEnv({
         HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
           "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/2": {
-            publicKeyPem:
-              "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+            publicKeyPem: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
             status: "verify_only",
           },
         }),
         HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON:
           JSON.stringify({
             "cloudflare-automation:v2": {
-              privateJwk: {
-                crv: "P-256",
-                d: "standby-private-coordinate",
-                kty: "EC",
-                x: "standby-public-x",
-                y: "standby-public-y",
-              },
+              privateJwk: generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" }),
               recipient: "cloudflare-automation-secret",
               status: "decrypt_only",
             },

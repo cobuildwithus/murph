@@ -41,6 +41,7 @@ const recursiveScanTargets = [
 ];
 
 const explicitScanFiles = [
+  ".env.example",
   "apps/cloudflare/DEPLOY.md",
   "apps/web/README.md",
   "scripts/hosted-local.ts",
@@ -77,6 +78,10 @@ const allowedPathSegments = new Set([
 
 const forbiddenTextPatterns = [
   {
+    label: "retired hosted crypto",
+    pattern: /p256-ecdh-aesgcm|GCP-KMS-EC-P256-SHA256|HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK/u,
+  },
+  {
     label: "removed hosted shared secret codec factory",
     pattern: /\bcreateHostedSecretCodec\b/u,
   },
@@ -85,6 +90,17 @@ const forbiddenTextPatterns = [
     pattern: /hosted-encryption-shared/u,
   },
 ];
+
+const callbackSigningOwners = new Set([
+  "packages/hosted-execution/src/callback-signing-keys.ts",
+  "apps/cloudflare/src/web-callback-auth.ts",
+  "apps/web/src/lib/hosted-execution/cloudflare-callback-auth.ts",
+]);
+
+const callbackSigningPattern = {
+  label: "retired EC callback signing",
+  pattern: /\b(?:EC|ECDSA|ES256|P-256|prime256v1|secp256r1)\b/iu,
+};
 
 const forbiddenImportPatterns = [
   {
@@ -119,7 +135,6 @@ if (findings.length > 0) {
   console.error("Hosted crypto hard-cut guard failed:");
   for (const finding of findings) {
     console.error(`- ${finding.file}:${finding.line}: ${finding.label}`);
-    console.error(`  ${finding.text.trim()}`);
   }
   process.exitCode = 1;
 }
@@ -167,31 +182,21 @@ function checkFile(absolutePath, options) {
   }
 
   const lines = contents.split(/\r?\n/u);
-  for (const { label, pattern } of [...forbiddenTextPatterns, ...forbiddenImportPatterns]) {
+  const patterns = [...forbiddenTextPatterns, ...forbiddenImportPatterns];
+  if (callbackSigningOwners.has(relativePath)) patterns.push(callbackSigningPattern);
+  for (const { label, pattern } of patterns) {
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index];
       if (!pattern.test(line)) {
-        continue;
-      }
-      if (isAllowedFinding(relativePath, label)) {
         continue;
       }
       findings.push({
         file: relativePath,
         label,
         line: index + 1,
-        text: formatFindingText(line, label),
       });
     }
   }
-}
-
-function formatFindingText(line, label) {
-  return line;
-}
-
-function isAllowedFinding(relativePath, label) {
-  return false;
 }
 
 function shouldIgnoreDirectory(name) {
@@ -227,5 +232,5 @@ function discoverAppEnvExamples() {
 
   return entries
     .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(appsRoot, entry.name, ".env.example"));
+    .flatMap((entry) => [".env.example", ".dev.vars.example"].map((name) => path.join(appsRoot, entry.name, name)));
 }

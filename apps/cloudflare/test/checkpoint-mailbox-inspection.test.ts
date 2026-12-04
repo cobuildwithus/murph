@@ -15,7 +15,7 @@ import { inspectMailboxSnapshotRecords } from "../scripts/checkpoint-mailbox-ins
 import { sealRecoveryAssessmentRequest, openRecoveryAssessmentRequest } from "../scripts/checkpoint-recovery-envelope.ts";
 import { createEncryptedWorkspaceSnapshotFile } from "../src/workspace-snapshot-local.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
-import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+import { TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM } from "./hosted-execution-fixtures.ts";
 const scratch: string[] = [];
 afterEach(async()=>{for(const dir of scratch.splice(0)) await rm(dir,{recursive:true,force:true});});
@@ -32,7 +32,7 @@ async function fixture() {
  const items=[{mailboxItemId:"synthetic-item",laneSeq:"12",inputId:event.inputId},{mailboxItemId:"synthetic-next",laneSeq:"13",inputId:null}];
  return {root,durableRoot,vault,stateRoot,event,items,evidence,evidencePath};
 }
-async function hostedFixture(mode: RecoveryRecipient = "P-256") {
+async function hostedFixture(mode: RecoveryRecipient = "ML-KEM-768") {
  const recipient = recoveryRecipientFixture(mode);
  const f=await fixture();const userId="synthetic-recovery-member";const context=await createTestHostedRuntimeCryptoContext(userId, recipient.rootRecipient);
  const rootKeyId="udrk:runtime:test-root";const rootKey=getTestHostedRuntimeRootKey("runtime");const dataKey=randomBytes(32);
@@ -42,8 +42,8 @@ async function hostedFixture(mode: RecoveryRecipient = "P-256") {
  const archive=await createEncryptedWorkspaceSnapshotFile({aad,archiveEntries:plan.entries,durableRoot:f.durableRoot,dataKey:encodeHostedWorkspaceSnapshotV2DataKey(dataKey),ivBase64:randomBytes(12).toString("base64url"),outputDir:f.root,maxEncryptedBytes:32*1024*1024});
  const source=parseHostedWorkspaceSnapshotV2Ref({schema:"murph.hosted-workspace-snapshot.v2",userId,snapshotId,objectKey,createdAt:"2026-02-01T00:00:00.000Z",upload:"direct-r2-presigned-put",archive:{...archive,format:"tar"},encryption:{aad,ivBase64:archive.ivBase64,rootKeyId,scheme:"murph.hosted-workspace-snapshot-single-object.v1",wrappedDataKey:await wrapHostedWorkspaceSnapshotV2DataKey({aad,dataKey,rootKey,rootKeyId})}});dataKey.fill(0);
  const request={schema:"murph.checkpoint-mailbox-inspection.v1" as const,userId,expectedWorkspaceVersion:"7",before:new Date(Date.now()-1000).toISOString(),expiresAt:new Date(Date.now()+30*60_000).toISOString(),mailboxInspection:{snapshotFingerprint:fingerprint(source),items:f.items}};
- const privateJwk=JSON.stringify(TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK);
- const env={GITHUB_ACTIONS:"true",GITHUB_REPOSITORY:"cobuildwithus/murph-cloud",GITHUB_REF:"refs/heads/main",RECOVERY_PROTECTED_ENVIRONMENT:"production",RECOVERY_MODE:"assess",RECOVERY_SEALED_REQUEST:sealRecoveryAssessmentRequest(request,recipient.publicJwk),CLOUDFLARE_ACCOUNT_ID:"a".repeat(32),CF_BUNDLES_ENAM_BUCKET:"synthetic-bucket",HOSTED_WEB_CALLBACK_SIGNING_KEY_ID:"test",HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK:privateJwk,HOSTED_R2_PRESIGN_ACCESS_KEY_ID:"synthetic-access",HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY:"synthetic-secret",HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,...recipient.env,HOSTED_CRYPTO_ENV:"test"};
+ const privateJwk=recipient.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK;
+ const env={GITHUB_ACTIONS:"true",GITHUB_REPOSITORY:"cobuildwithus/murph-cloud",GITHUB_REF:"refs/heads/main",RECOVERY_PROTECTED_ENVIRONMENT:"production",RECOVERY_MODE:"assess",RECOVERY_SEALED_REQUEST:sealRecoveryAssessmentRequest(request,recipient.publicJwk),CLOUDFLARE_ACCOUNT_ID:"a".repeat(32),CF_BUNDLES_ENAM_BUCKET:"synthetic-bucket",HOSTED_WEB_CALLBACK_SIGNING_KEY_ID:"test",HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK:TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,HOSTED_R2_PRESIGN_ACCESS_KEY_ID:"synthetic-access",HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY:"synthetic-secret",HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,...recipient.env,HOSTED_CRYPTO_ENV:"test"};
  let reads=0,change=false,corrupt=false;const operations:string[]=[];
  const fetchImpl:typeof fetch=async(url,init)=>{const target=new URL(String(url));operations.push(init?.method??"GET");expect(init?.method??"GET").toBe(target.pathname.endsWith("/crypto-context/root")?"POST":"GET");
  if(target.origin==="https://www.withmurph.ai") {
@@ -53,7 +53,7 @@ async function hostedFixture(mode: RecoveryRecipient = "P-256") {
  expect(target.origin).toBe(`https://${"a".repeat(32)}.r2.cloudflarestorage.com`);expect(target.pathname).toBe("/synthetic-bucket/"+source.objectKey);
  const bytes=await readFile(archive.encryptedFilePath);if(corrupt)bytes[0]^=1;return new Response(bytes);
  };
- return {...f,env,request,privateJwk,operations,fetchImpl,change:()=>{change=true;},corrupt:()=>{corrupt=true;}};
+ return {...f,env,request,publicJwk:recipient.publicJwk,privateJwk,operations,fetchImpl,change:()=>{change=true;},corrupt:()=>{corrupt=true;}};
 }
 it("finds a terminal input missing from pending without changing source files or exposing content",async()=>{
  const f=await fixture();const before=await readFile(f.evidencePath);const result=await inspectMailboxSnapshotRecords({vaultRoot:f.vault,items:f.items,signal:new AbortController().signal});
@@ -84,12 +84,12 @@ it.each(["change","corrupt"] as const)("rejects %s and removes scratch without m
 it("rejects invalid selectors, mixed recovery authority, wrong fingerprint and alternate modes",async()=>{
  const f=await hostedFixture();
  for(const mailboxInspection of [{...f.request.mailboxInspection,items:Array(13).fill(f.items[0])},{...f.request.mailboxInspection,items:[{...f.items[0],inputId:"../escape"}]},{...f.request.mailboxInspection,snapshotFingerprint:"bad"}]) {
- const sealed=sealRecoveryAssessmentRequest({...f.request,mailboxInspection},TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);expect(()=>openRecoveryAssessmentRequest(sealed,f.privateJwk)).toThrow();}
- const legacy=sealRecoveryAssessmentRequest({...f.request,schema:"murph.checkpoint-recovery-assessment.v1"},TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);expect(()=>openRecoveryAssessmentRequest(legacy,f.privateJwk)).toThrow();
- const missing=sealRecoveryAssessmentRequest({...f.request,mailboxInspection:undefined},TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);expect(()=>openRecoveryAssessmentRequest(missing,f.privateJwk)).toThrow();
- const mixed=sealRecoveryAssessmentRequest({...f.request,partialRecovery:{timezone:"UTC",completedOnboarding:true}},TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);expect(()=>openRecoveryAssessmentRequest(mixed,f.privateJwk)).toThrow();
+ const sealed=sealRecoveryAssessmentRequest({...f.request,mailboxInspection},f.publicJwk);expect(()=>openRecoveryAssessmentRequest(sealed,f.privateJwk)).toThrow();}
+ const legacy=sealRecoveryAssessmentRequest({...f.request,schema:"murph.checkpoint-recovery-assessment.v1"},f.publicJwk);expect(()=>openRecoveryAssessmentRequest(legacy,f.privateJwk)).toThrow();
+ const missing=sealRecoveryAssessmentRequest({...f.request,mailboxInspection:undefined},f.publicJwk);expect(()=>openRecoveryAssessmentRequest(missing,f.privateJwk)).toThrow();
+ const mixed=sealRecoveryAssessmentRequest({...f.request,partialRecovery:{timezone:"UTC",completedOnboarding:true}},f.publicJwk);expect(()=>openRecoveryAssessmentRequest(mixed,f.privateJwk)).toThrow();
  await expect(assessCheckpointRecovery({...f.env,RECOVERY_MODE:"validate"},f.fetchImpl)).rejects.toThrow("invalid_recovery_mode");expect(f.operations).toEqual([]);
- const wrong=sealRecoveryAssessmentRequest({...f.request,mailboxInspection:{...f.request.mailboxInspection,snapshotFingerprint:"0".repeat(64)}},TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);await expect(assessCheckpointRecovery({...f.env,RECOVERY_SEALED_REQUEST:wrong},f.fetchImpl)).rejects.toThrow("recovery_workspace_changed");expect(f.operations).toEqual(["GET"]);
+ const wrong=sealRecoveryAssessmentRequest({...f.request,mailboxInspection:{...f.request.mailboxInspection,snapshotFingerprint:"0".repeat(64)}},f.publicJwk);await expect(assessCheckpointRecovery({...f.env,RECOVERY_SEALED_REQUEST:wrong},f.fetchImpl)).rejects.toThrow("recovery_workspace_changed");expect(f.operations).toEqual(["GET"]);
 });
 function createAssistantInputEvent(input: {
   actorIsSelf?: boolean;

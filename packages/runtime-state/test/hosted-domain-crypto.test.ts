@@ -1,9 +1,11 @@
+import { generateKeyPairSync, webcrypto } from "node:crypto";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 
 import { expect, test, vi } from "vitest";
 
+import { createHostedAuthorityVerifyKeyring } from "../src/hosted-crypto-keyrings.ts";
 import {
   assertHostedAuthorityVerifyPublicKeyPem,
   detectHostedAuthorityVerifyPublicKeyAlgorithm,
@@ -18,8 +20,8 @@ import {
   sealHostedSecureBox,
   serializeAdditionalAuthenticatedData,
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
-  wrapHostedDomainRootKeyWithP256Ecdh,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
+  unwrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
 } from "../src/hosted-domain-crypto.ts";
 
@@ -36,10 +38,21 @@ test("secure-box parsing owns IV length for both caller and stored envelopes", a
     .rejects.toThrow(ContractValidationError);
 });
 
-test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify with %s", async (algorithm) => {
-  const recipient = await generateP256EcdhKeyPair();
-  const signer = await generateSigningKeyPair(algorithm);
-  expect(detectHostedAuthorityVerifyPublicKeyAlgorithm(signer.publicKeyPem)).toBe(algorithm);
+test("authority keyrings reject classical SPKI for active and retained authorities", async () => {
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "pem", type: "spki" }).toString();
+  const active = await generateSigningKeyPair();
+  expect(() => createHostedAuthorityVerifyKeyring({ activeKeyVersionName: "current", activePublicKeyPem: ec })).toThrow();
+  expect(() => createHostedAuthorityVerifyKeyring({
+    activeKeyVersionName: "current", activePublicKeyPem: active.publicKeyPem,
+    keyringJson: JSON.stringify({ previous: { publicKeyPem: ec, status: "verify_only" } }),
+  })).toThrow();
+  await expect(assertHostedAuthorityVerifyPublicKeyPem(ec)).rejects.toThrow();
+});
+
+test("hosted domain roots sign and verify with ML-DSA-65", async () => {
+  const recipient = await generateKemKeyPair();
+  const signer = await generateSigningKeyPair();
+  expect(detectHostedAuthorityVerifyPublicKeyAlgorithm(signer.publicKeyPem)).toBe("ML-DSA-65");
   await assertHostedAuthorityVerifyPublicKeyPem(signer.publicKeyPem);
   const rootKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
   const rootKeyId = "udrk:ingress:test-root";
@@ -51,7 +64,7 @@ test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify 
     userId: "user-1",
   });
 
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext,
     recipient: "cloudflare-automation-secret",
     recipientKeyId: "cf-key-v1",
@@ -71,7 +84,7 @@ test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify 
   };
   const signature = await signHostedDomainRootBody(signer.privateKey, body);
   const envelope = attachHostedDomainRootEnvelopeSignature({
-    alg: algorithm === "ES256" ? "GCP-KMS-EC-P256-SHA256" : "GCP-KMS-ML-DSA-65",
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
     signature,
@@ -83,11 +96,10 @@ test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify 
     verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
       envelope: { ...parsed, authoritySignature }, publicKeyPem: signer.publicKeyPem,
     });
-  await expect(verifySignature({
-    ...parsed.authoritySignature,
-    alg: algorithm === "ES256" ? "GCP-KMS-ML-DSA-65" : "GCP-KMS-EC-P256-SHA256",
-  })).resolves.toBe(false);
-  if (algorithm === "ML-DSA-65") {
+  expect(() => parseHostedDomainRootKeyEnvelope({
+    ...parsed, authoritySignature: { ...parsed.authoritySignature, alg: "GCP-KMS-EC-P256-SHA256" },
+  })).toThrow(/ML-DSA-65/);
+  {
     const bytes = Buffer.from(signature, "base64");
     expect(bytes.length).toBe(3309);
     const verify = vi.spyOn(crypto.subtle, "verify");
@@ -114,7 +126,7 @@ test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify 
     true,
   );
   assert.deepEqual(
-    await unwrapHostedDomainRootKeyWithP256Ecdh({
+    await unwrapHostedDomainRootKeyForRecipient({
       privateJwk: recipient.privateJwk,
       wrap,
     }),
@@ -145,7 +157,7 @@ test.each(["ES256", "ML-DSA-65"] as const)("hosted domain roots sign and verify 
 });
 
 test("hosted domain crypto helpers fail closed for wrong lanes, private public keys, and aad", async () => {
-  const recipient = await generateP256EcdhKeyPair();
+  const recipient = await generateKemKeyPair();
   const rootKey = Uint8Array.from({ length: 32 }, (_, index) => 255 - index);
   const aad = buildHostedSecureBoxAad({
     domain: "ingress",
@@ -166,7 +178,7 @@ test("hosted domain crypto helpers fail closed for wrong lanes, private public k
   ).toThrow(/mailbox-payload belongs to ingress, not runtime/u);
 
   await expect(
-    wrapHostedDomainRootKeyWithP256Ecdh({
+    wrapHostedDomainRootKeyForRecipient({
       encryptionContext: buildHostedDomainRootWrapContext({
         domain: "runtime",
         env: "test",
@@ -179,7 +191,7 @@ test("hosted domain crypto helpers fail closed for wrong lanes, private public k
       recipientPublicJwk: { ...recipient.publicJwk, d: "private" },
       rootKey,
     }),
-  ).rejects.toThrow(/must be a public P-256 EC JWK/u);
+  ).rejects.toThrow(/must not include private key material/u);
 
   const envelope = await sealHostedSecureBox({
     aad,
@@ -272,28 +284,24 @@ test("clinical page cursors use the device domain and round-trip through their d
   }))).toBe("opaque-page-cursor");
 });
 
-async function generateP256EcdhKeyPair(): Promise<{
+async function generateKemKeyPair(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keyPair.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
   };
 }
 
-async function generateSigningKeyPair(algorithm: "ES256" | "ML-DSA-65"): Promise<{
+async function generateSigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
-  const ec = { name: "ECDSA", namedCurve: "P-256" };
   const keyPair = await crypto.subtle.generateKey(
-    algorithm === "ES256" ? ec : algorithm,
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
@@ -309,7 +317,7 @@ async function signHostedDomainRootBody(
   body: HostedDomainRootKeyEnvelopeBodyV1,
 ): Promise<string> {
   const signature = await crypto.subtle.sign(
-    privateKey.algorithm.name === "ML-DSA-65" ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     privateKey,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );

@@ -19,31 +19,26 @@ export const migrationPage = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("rewrap-kms-readable-batch"), scanned: count, rewrapped: count, skipped: count, ...page }),
 ]);
 
-const recipientKey = z.strictObject({ keyId: metadataId, alg: z.enum(["ML-KEM-768", "P-256"]) });
+const recipientKey = z.strictObject({ keyId: metadataId, alg: z.literal("ML-KEM-768") });
 const group = {
   domain: z.enum(["control", "device", "ingress", "runtime"]),
   status: z.enum(["active", "decrypt_only", "retired", "disabled"]),
   count,
 };
 const activeConfig = z.strictObject({
-  authority: z.strictObject({ keyVersionName: metadataId, alg: z.enum(["GCP-KMS-ML-DSA-65", "GCP-KMS-EC-P256-SHA256"]) }),
+  authority: z.strictObject({ keyVersionName: metadataId, alg: z.literal("GCP-KMS-ML-DSA-65") }),
   recipients: z.strictObject({ cloudflareAutomation: recipientKey, teeRuntime: recipientKey.nullable(), recovery: recipientKey.nullable() }),
 });
 const blockers = z.strictObject({
-  activeConfigReady: z.boolean(),
+  activeConfigReady: z.literal(true),
   readableNonMlDsaAuthorityCount: count,
   readableNonMlKemRecipientWrapCount: count,
   readableMissingRequiredWrapCount: count,
   readableMalformedEnvelopeCount: count,
 });
 
-export function isActiveConfigReady(config: z.infer<typeof activeConfig>) {
-  return config.authority.alg === "GCP-KMS-ML-DSA-65"
-    && Object.values(config.recipients).every(key => key === null || key.alg === "ML-KEM-768");
-}
-
 export function readyForHardCut(counts: z.infer<typeof blockers>) {
-  return counts.activeConfigReady && counts.readableNonMlDsaAuthorityCount === 0
+  return counts.readableNonMlDsaAuthorityCount === 0
     && counts.readableNonMlKemRecipientWrapCount === 0 && counts.readableMissingRequiredWrapCount === 0
     && counts.readableMalformedEnvelopeCount === 0;
 }
@@ -61,5 +56,5 @@ export const migrationStatus = z.strictObject({
   readiness: blockers.extend({
     activeStaleAutomationWrapCount: count, decryptOnlyRuntimeLegacyWrapCount: count, readyForHardCut: z.boolean(),
   }).refine(readiness => readiness.readyForHardCut === readyForHardCut(readiness)),
-}).refine(status => status.readiness.activeConfigReady === isActiveConfigReady(status));
+});
 export type MigrationStatus = z.infer<typeof migrationStatus>;

@@ -2863,16 +2863,27 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     ]);
   });
 
-  it("serves P-256 requests from the previous Web build during Worker-first rollout", async () => {
+  it("requires ML-KEM for server reads and accepts P-256 only for an explicitly scoped Settings export", async () => {
     const env = createWorkerEnv();
     const member = "member_123";
     const root = await resolveHostedUserCryptoContextForTest(env, member);
     const replicaRef = await createStoredBrowserVaultReplicaRefForTest(env, member, root);
     const { publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+    for (const fallback of [undefined, false, "true"]) {
+      expect(() => parseBrowserVaultSessionRequest({ browserPublicKeyJwk: publicKeyJwk, replicaRef, settingsExportP256Fallback: fallback })).toThrow(/ML-KEM/);
+    }
+    for (const selection of [{}, { sessionPurpose: "export" }, { settingsExportP256Fallback: true, requestedShards: ["core"] }]) {
+      const response = await worker.fetch(await signControlRequest(new Request(
+        "https://runner.example.test/internal/users/member_123/browser-vault/session", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ browserPublicKeyJwk: publicKeyJwk, replicaRef, ...selection }),
+        },
+      )), env);
+      expect(response.status).toBe(400);
+    }
     for (const [selection, expectedPayload] of [
-      [{}, "encryptedReplica"],
-      [{ requestedShards: ["core"] }, "shards.core"],
-      [{ sessionPurpose: "export" }, "metricBuckets.1f"],
+      [{ settingsExportP256Fallback: true }, "encryptedReplica"],
+      [{ settingsExportP256Fallback: true, sessionPurpose: "export" }, "metricBuckets.1f"],
     ] as const) {
       const res = await worker.fetch(await signControlRequest(new Request(
         "https://runner.example.test/internal/users/member_123/browser-vault/session", {

@@ -34,11 +34,16 @@ export async function listHostedCryptoStandbyEnvErrors(
         source.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION,
       activeCloudflareRecipientKeyId:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+      authoritySignPublicKeyPem: source.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+      gcpAuthoritySignPublicKeyPem: source.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
       authorityVerifyKeyringJson:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
       authorityVerifyKeyringJson2:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
       cloudflarePrivateJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
+      cloudflarePublicJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK,
+      teeRuntimePublicJwkJson: source.HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK,
+      recoveryPublicJwkJson: source.HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
       cloudflarePublicKeyringJson:

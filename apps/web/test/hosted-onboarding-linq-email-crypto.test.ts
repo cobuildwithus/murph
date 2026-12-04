@@ -19,7 +19,7 @@ test("Linq participant ciphertext retains authenticated member binding when copi
   const scope = `hosted-member-private-field:${field}`;
   const envelope: HostedDomainRootKeyEnvelopeV1 = {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256", keyVersionName: "test-key-version",
+      alg: "GCP-KMS-ML-DSA-65", keyVersionName: "test-key-version",
       signedAt: "2026-08-11T18:00:00.000Z", signature: "test-signature",
     },
     createdAt: "2026-08-11T18:00:00.000Z", updatedAt: "2026-08-11T18:00:00.000Z",

@@ -21,10 +21,8 @@ export interface HostedMlKem768PublicJwk {
   pub: string;
 }
 
-export type HostedRecipientPublicJwk = HostedMlKem768PublicJwk | HostedUserRecipientPublicKeyJwk;
-export type HostedRecipientPrivateJwk =
-  | (HostedMlKem768PublicJwk & { priv: string })
-  | HostedUserRecipientPrivateKeyJwk;
+export type HostedRecipientPublicJwk = HostedMlKem768PublicJwk;
+export type HostedRecipientPrivateJwk = HostedMlKem768PublicJwk & { priv: string };
 
 export function parseHostedRecipientPublicJwk(value: unknown, label = "Hosted recipient public JWK"): HostedRecipientPublicJwk {
   const record = requireRecord(value, label);
@@ -32,30 +30,24 @@ export function parseHostedRecipientPublicJwk(value: unknown, label = "Hosted re
   if (record.priv !== undefined || record.d !== undefined) {
     throw new ContractValidationError(`${label} must not include private key material.`);
   }
-  return record.kty === "AKP" ? parseMlKemPublicMaterial(record, label) : parseHostedUserRecipientPublicKeyJwk(record, label);
+  return parseMlKemPublicMaterial(record, label);
 }
 
 export function parseHostedRecipientPrivateJwk(value: unknown, label = "Hosted recipient private JWK"): HostedRecipientPrivateJwk {
   const record = requireRecord(value, label);
-  if (record.kty === "AKP") {
-    if (record.d !== undefined) throw new ContractValidationError(`${label} must not include d.`);
-    return {
-      ...parseMlKemPublicMaterial(record, label),
-      priv: requireCanonicalBase64Url(record.priv, 64, `${label}.priv`),
-    };
-  }
-  if (record.priv !== undefined) throw new ContractValidationError(`${label} must not include priv.`);
-  return parseHostedUserRecipientPrivateKeyJwk(record, label);
+  if (record.d !== undefined) throw new ContractValidationError(`${label} must not include d.`);
+  return {
+    ...parseMlKemPublicMaterial(record, label),
+    priv: requireCanonicalBase64Url(record.priv, 64, `${label}.priv`),
+  };
 }
 
 export function hostedRecipientPublicMaterial(jwk: HostedRecipientPublicJwk): HostedRecipientPublicJwk {
-  return jwk.kty === "AKP"
-    ? { kty: jwk.kty, alg: jwk.alg, pub: jwk.pub }
-    : { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y };
+  return { kty: jwk.kty, alg: jwk.alg, pub: jwk.pub };
 }
 
 function parseMlKemPublicMaterial(record: Record<string, unknown>, label: string): HostedMlKem768PublicJwk {
-  if (record.alg !== "ML-KEM-768") throw new ContractValidationError(`${label} must use ML-KEM-768.`);
+  if (record.kty !== "AKP" || record.alg !== "ML-KEM-768") throw new ContractValidationError(`${label} must use ML-KEM-768.`);
   return {
     ...readJwkOptions(record, label),
     kty: "AKP",

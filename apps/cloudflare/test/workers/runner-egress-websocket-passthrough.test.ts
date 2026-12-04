@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { HOSTED_RUNTIME_OWNER_PATH } from "@murphai/hosted-execution/runtime-owner";
 import { createPostgresTestOwner, forbiddenLegacyRuntime, nativeProviderTestNamespace } from "../postgres-owner-fixtures.ts";
-import { createHostedExecutionTestEnv } from "../hosted-execution-fixtures.ts";
+import { env } from "cloudflare:workers";
 import { hostedRunnerIntercept, HOSTED_CLOUDFLARE_INJECTED_CREDENTIAL } from "../../src/runner-egress-intercept.ts";
 import { HOSTED_RUNNER_BOUND_USER_ID_HEADER } from "../../src/runner-outbound/headers.ts";
 import type { RunnerOutboundEnvironmentSource } from "../../src/runner-outbound.ts";
@@ -34,7 +34,7 @@ async function openSocket(allowed: boolean | null, authorized = true) {
     throw new Error("Unexpected synthetic upstream");
   }));
   const environment: RunnerOutboundEnvironmentSource = {
-    ...createHostedExecutionTestEnv(),
+    ...env,
     BUNDLES: {} as RunnerOutboundEnvironmentSource["BUNDLES"],
     OPENAI_API_KEY: "synthetic-provider-key",
     USER_RUNNER: forbiddenLegacyRuntime,

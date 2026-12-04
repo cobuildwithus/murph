@@ -1,11 +1,12 @@
+import { generateKeyPairSync } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { readFile } from "node:fs/promises";
 
 import {
-  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
   HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR,
   HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR,
-  HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR,
+  HOSTED_CLOUDFLARE_PRIVATE_STANDBY_KEYRING_ERROR,
   HOSTED_CRYPTO_COMPLETE_STANDBY_PRELOAD_ERROR,
 } from "@murphai/runtime-state";
 import { describe, expect, it } from "vitest";
@@ -16,27 +17,49 @@ import {
   listHostedCryptoStandbyEnvErrors,
 } from "../scripts/check-hosted-crypto-standby-env";
 
+const standbyPem = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "pem", type: "spki" });
+const standbyPublicJwk = generateKeyPairSync("ml-kem-768").publicKey.export({ format: "jwk" });
+
 describe("hosted crypto standby environment preflight", () => {
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const ecPublic = JSON.stringify(ec.publicKey.export({ format: "jwk" }));
+  const ecPem = ec.publicKey.export({ format: "pem", type: "spki" });
+  it.each([
+    ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", ecPublic],
+    ["HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK", ecPublic],
+    ["HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK", ecPublic],
+    ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK", JSON.stringify(ec.privateKey.export({ format: "jwk" }))],
+    ["HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM", ecPem],
+    ["HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM", ecPem],
+  ])("rejects an active EC key in %s before build", async (field, value) => {
+    await expect(assertHostedCryptoStandbyEnv({ [field]: value })).rejects.toThrow(field);
+  });
+
+  it("reports only the binding name for malformed private JWK JSON", async () => {
+    const field = "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK";
+    expect(await listHostedCryptoStandbyEnvErrors({ [field]: "private-json-canary" }))
+      .toEqual([`${field} must contain a valid post-quantum key.`]);
+  });
+
   it("accepts structurally valid Web standby keyrings", async () => {
     await expect(listHostedCryptoStandbyEnvErrors({
+      HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: standbyPem.replaceAll("\n", "\\n"),
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(standbyPublicJwk),
+      HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK: JSON.stringify(standbyPublicJwk),
+      HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK: JSON.stringify(standbyPublicJwk),
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:
         "cloudflare-automation:v1",
       HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
         "authority-v2": {
           publicKeyPem:
-            "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+            standbyPem,
           status: "verify_only",
         },
       }),
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_KEYRING_JSON:
         JSON.stringify({
           "cloudflare-automation:v2": {
-            publicJwk: {
-              crv: "P-256",
-              kty: "EC",
-              x: "standby-public-x",
-              y: "standby-public-y",
-            },
+            publicJwk: standbyPublicJwk,
             recipient: "cloudflare-automation-secret",
             recipientKeyId: "cloudflare-automation:v2",
             status: "disabled",
@@ -51,7 +74,7 @@ describe("hosted crypto standby environment preflight", () => {
     ["HOSTED_CRYPTO_RECOVERY", "recovery-offline"],
   ])("checks the %s standby ring before build", async (prefix, recipient) => {
     const field = `${prefix}_PUBLIC_KEYRING_JSON`;
-    const { publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+    const { publicKeyJwk } = await generateHostedUserRecipientMlKem768KeyPair();
     const entry = { publicJwk: publicKeyJwk, recipient, status: "disabled" };
     const check = (value: string) => assertHostedCryptoStandbyEnv({ [field]: value, [`${prefix}_KEY_ID`]: "current" });
     await expect(check(JSON.stringify({ next: entry }))).resolves.toBeUndefined();
@@ -83,7 +106,7 @@ describe("hosted crypto standby environment preflight", () => {
   });
 
   it("rejects sibling private material from Web public-ring payloads", async () => {
-    const standbyRecipient = await generateHostedUserRecipientKeyPair();
+    const standbyRecipient = await generateHostedUserRecipientMlKem768KeyPair();
     const publicRingWithPrivateSibling = JSON.stringify({
       "cloudflare-automation:v2": {
         privateJwk: { d: "web-public-ring-private-canary" },
@@ -102,7 +125,7 @@ describe("hosted crypto standby environment preflight", () => {
       HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
         "authority-v2": {
           publicKeyPem:
-            "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+            standbyPem,
           status: "verify_only",
         },
       }),
@@ -136,7 +159,7 @@ describe("hosted crypto standby environment preflight", () => {
   });
 
   it("rejects private material hidden by duplicate raw JSON members", async () => {
-    const standbyRecipient = await generateHostedUserRecipientKeyPair();
+    const standbyRecipient = await generateHostedUserRecipientMlKem768KeyPair();
     const publicJwkJson = JSON.stringify(standbyRecipient.publicKeyJwk);
     const safeEntry = `{"publicJwk":${publicJwkJson},"recipient":"cloudflare-automation-secret","status":"disabled"}`;
     const rawPublicRings = [
@@ -147,7 +170,7 @@ describe("hosted crypto standby environment preflight", () => {
       HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON: JSON.stringify({
         "authority-v2": {
           publicKeyPem:
-            "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+            standbyPem,
           status: "verify_only",
         },
       }),
@@ -196,12 +219,7 @@ describe("hosted crypto standby environment preflight", () => {
       "an active public standby",
       {
         "cloudflare-automation:v2": {
-          publicJwk: {
-            crv: "P-256",
-            kty: "EC",
-            x: "public-x",
-            y: "public-y",
-          },
+          publicJwk: standbyPublicJwk,
           recipient: "cloudflare-automation-secret",
           status: "active",
         },
@@ -235,12 +253,7 @@ describe("hosted crypto standby environment preflight", () => {
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_KEYRING_JSON:
         JSON.stringify({
           "cloudflare-automation:v1": {
-            publicJwk: {
-              crv: "P-256",
-              kty: "EC",
-              x: "standby-public-x",
-              y: "standby-public-y",
-            },
+            publicJwk: standbyPublicJwk,
             recipient: "cloudflare-automation-secret",
             status: "disabled",
           },
@@ -253,8 +266,8 @@ describe("hosted crypto standby environment preflight", () => {
       assertHostedCryptoStandbyEnv({}, { requireCompletePreload: true }),
     ).rejects.toThrow(HOSTED_CRYPTO_COMPLETE_STANDBY_PRELOAD_ERROR);
 
-    const standbyRecipient = await generateHostedUserRecipientKeyPair();
-    const authorityPublicKeyPem = await generateP256SigningPublicKeyPem();
+    const standbyRecipient = await generateHostedUserRecipientMlKem768KeyPair();
+    const authorityPublicKeyPem = await generateAuthoritySigningPublicKeyPem();
     const completeEnv = {
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:
         "cloudflare-automation:v1",
@@ -332,7 +345,7 @@ describe("hosted crypto standby environment preflight", () => {
       HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR,
     ]);
     expect(invalidPrivateErrors).toEqual([
-      HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR,
+      HOSTED_CLOUDFLARE_PRIVATE_STANDBY_KEYRING_ERROR,
     ]);
     expect([...invalidAuthorityErrors, ...invalidPrivateErrors].join(" "))
       .not.toContain("operator-private-canary");
@@ -354,12 +367,13 @@ describe("hosted crypto standby environment preflight", () => {
   });
 });
 
-async function generateP256SigningPublicKeyPem(): Promise<string> {
+async function generateAuthoritySigningPublicKeyPem(): Promise<string> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   const spki = await crypto.subtle.exportKey("spki", keyPair.publicKey);
   const base64 = Buffer.from(spki).toString("base64");
   return `-----BEGIN PUBLIC KEY-----\n${base64}\n-----END PUBLIC KEY-----`;

@@ -118,7 +118,7 @@ async function requireHostedCloudflareSignedRequest(
     throw unauthorizedCloudflareCallbackError();
   }
 
-  const signatureBytes = decodeCallbackSignature(signature, trustedKey.alg);
+  const signatureBytes = decodeCallbackSignature(signature);
   if (!signatureBytes) {
     throw unauthorizedCloudflareCallbackError();
   }

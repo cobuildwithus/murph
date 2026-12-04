@@ -6,9 +6,26 @@ Last verified: 2026-12-03
 
 Server readers generate ephemeral native ML-KEM-768 recipients. The Worker binds the v2 wrapped replica key to the member, replica key ID, session creation time, purpose and KEM ciphertext using HKDF-SHA256 and AES-256-GCM.
 
-Deploy the Worker first. It accepts both P-256 (v1) and ML-KEM-768 (v2) on the existing session route, including unmarked P-256 reads from older Web servers. Then deploy Web. Every updated server reader sends ML-KEM-768 immediately, so keep the dual-accept Worker in place while those readers are live. PR 9 retires non-export P-256 acceptance after the old Web servers drain.
+The Worker requires v2 for server reads. Only the passkey-confirmed Settings export handler may request v1 by setting `settingsExportP256Fallback: true` on its authenticated Worker request. This applies to monolithic and sharded exports.
 
 Settings export prefers ML-KEM-768 and falls back to an ephemeral P-256 recipient when the browser lacks native support. Review this export exception by 2027-03-03. Remove v1 export negotiation and Worker acceptance once the minimum supported Chrome, Edge, Firefox and Safari releases can generate an AKP key pair, export its public JWK and decapsulate a Worker-produced session in the export interoperability test. Continued use beyond the review date requires a renewed security review.
+
+## Hosted crypto cutover
+
+Complete the production rotations on the dual-accept releases **before merging or deploying PR 9**. Verify the following across Web, Cloudflare, Temporal and operational callers.
+
+1. Switch callback signers and verifier keyrings to ML-DSA-65 AKP keys. Confirm callbacks succeed under the new key IDs and the last ES256 callbacks have expired.
+2. Activate the GCP KMS ML-DSA-65 authority version. Re-sign every active and decrypt-only domain-root envelope, across all domains. Repeat the cursor-based backfill until a fresh sweep finds zero old signatures.
+3. Activate ML-KEM-768 for Cloudflare automation on Web and Worker and for every configured attested TEE and offline recovery recipient. Only then run fresh active-root rotation for ingress and runtime. Each successor uses the configured recipients and leaves the prior generation `decrypt_only`.
+4. Inspect every recipient wrap on every `active` and `decrypt_only` root in control, device, ingress and runtime. Rewrap historical roots that still have classical recipient wraps, or migrate their dependent data and retire those roots. Repeat the sweep until zero readable roots have any classical recipient wrap. Confirm device-webhook producers and the Worker persistence writer use the new automation recipient. Drain classical messages from the Queue and its DLQ, including pending retries and redrives.
+
+Remove obsolete classical entries from active, standby and verify-only configuration before starting the strict readers. Confirm the PR #5604 Web release is deployed and older server readers have drained. Deploy PR 9 Web before its Worker so every Settings server that needs the v1 exception sends the explicit export flag. Retired audit rows may retain a classical authority signature.
+
+For rollback, restore a dual-accept Worker configured with the post-quantum keys **before** reverting Web below the Settings export-flag release. A strict Worker returns HTTP 400 for legitimate Settings v1 exports from older Web instances that omit the flag.
+
+If `VALIDATE CONSTRAINT` fails in `20261204000000_hosted_domain_root_authority_ml_dsa_65_only`, Prisma records a failed migration and blocks subsequent deploys. The committed `NOT VALID` constraint still enforces ML-DSA-65 on new writes to readable rows. On the dual-accept release, re-sign all remaining readable non-ML-DSA-65 envelopes. Then run `prisma migrate resolve --rolled-back 20261204000000_hosted_domain_root_authority_ml_dsa_65_only` and redeploy.
+
+Apple push provider JWTs continue to use APNs ES256 with KMS SHA-256 digest signing. External OIDC issuers continue using RS256 until those providers migrate. Browser export has the separate compatibility deadline above.
 
 ## Private You reads
 
@@ -1112,8 +1129,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   payloads, reject required-active-ID collisions, require the intended
   `verify_only` / `disabled` / `decrypt_only` statuses under explicit proposed
   IDs, reject duplicate normalized IDs, and match Cloudflare recipients by
-  key ID, algorithm and public material (ML-KEM-768 public bytes or P-256
-  coordinates). Web public entries and public JWKs must use closed raw schemas so sibling private material or another ignored field cannot
+  key ID, algorithm and public material (ML-KEM-768 public bytes). Web public entries and public JWKs must use closed raw schemas so sibling private material or another ignored field cannot
   enter Vercel. All three ring strings must reject duplicate JSON object members
   before the first ordinary parse, so discarded earlier members cannot remain
   in provider-bound text. Before provider mutation, the complete-only command

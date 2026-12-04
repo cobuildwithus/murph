@@ -60,7 +60,7 @@ test("prepared secure-box sealing is an exact local cache hit with no provider o
   const scope = buildHostedMailboxPayloadScope(metadata.payloadStorage);
   const envelope: HostedDomainRootKeyEnvelopeV1 = {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: "GCP-KMS-ML-DSA-65",
       keyVersionName: "test-key-version",
       signedAt: "2026-08-11T18:00:00.000Z",
       signature: "test-signature",

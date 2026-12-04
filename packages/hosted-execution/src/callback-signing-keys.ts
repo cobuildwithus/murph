@@ -1,25 +1,11 @@
-type AkpPublicJwk = { alg: "ML-DSA-65"; kty: "AKP"; pub: string };
-type EcP256PublicJwk = { crv: "P-256"; kty: "EC"; x: string; y: string };
-type CallbackPublicJwk = AkpPublicJwk | EcP256PublicJwk;
-type CallbackPrivateJwk = (AkpPublicJwk & { priv: string }) | (EcP256PublicJwk & { d: string });
+type CallbackPublicJwk = { alg: "ML-DSA-65"; kty: "AKP"; pub: string };
+type CallbackPrivateJwk = CallbackPublicJwk & { priv: string };
 
-export type CallbackVerificationKey =
-  | { alg: "ML-DSA-65"; jwk: AkpPublicJwk }
-  | { alg: "ES256"; jwk: EcP256PublicJwk };
+export type CallbackVerificationKey = { alg: "ML-DSA-65"; jwk: CallbackPublicJwk };
 
 const akpPrivateFields = new Set(["kty", "alg", "pub", "priv", "ext", "key_ops"]);
 
-const algorithms = {
-  "ML-DSA-65": { import: "ML-DSA-65", signature: "ML-DSA-65", bytes: 3309 },
-  ES256: {
-    import: { name: "ECDSA", namedCurve: "P-256" },
-    signature: { name: "ECDSA", hash: "SHA-256" },
-    bytes: 64,
-  },
-} as const;
-
-type SigningKey = { alg: CallbackVerificationKey["alg"]; key: CryptoKey };
-const privateKeyCache = new Map<string, Promise<SigningKey>>();
+const privateKeyCache = new Map<string, Promise<CryptoKey>>();
 const publicKeyCache = new Map<string, Promise<CryptoKey>>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -34,26 +20,12 @@ function decodeCanonicalBase64Url(value: unknown, byteLength: number) {
   return bytes.byteLength === byteLength && bytes.toString("base64url") === value ? bytes : null;
 }
 
-function isP256Field(value: unknown): value is string {
-  return decodeCanonicalBase64Url(value, 32) !== null;
-}
-
 function readPublicMaterial(value: Record<string, unknown>, label: string): CallbackPublicJwk {
-  if (value.kty === "AKP") {
-    if (value.alg !== "ML-DSA-65" || typeof value.pub !== "string"
-      || !decodeCanonicalBase64Url(value.pub, 1952)) {
-      throw new TypeError(`${label} must contain an ML-DSA-65 public key.`);
-    }
-    return { alg: value.alg, kty: value.kty, pub: value.pub };
+  if (value.kty !== "AKP" || value.alg !== "ML-DSA-65" || typeof value.pub !== "string"
+    || !decodeCanonicalBase64Url(value.pub, 1952)) {
+    throw new TypeError(`${label} must contain an ML-DSA-65 public key.`);
   }
-  if (value.kty !== "EC" || value.crv !== "P-256"
-    || !isP256Field(value.x) || !isP256Field(value.y)) {
-    throw new TypeError(`${label} must be an ML-DSA-65 or EC P-256 JWK.`);
-  }
-  if ("alg" in value && value.alg !== "ES256") {
-    throw new TypeError(`${label} must use ES256.`);
-  }
-  return { crv: value.crv, kty: value.kty, x: value.x, y: value.y };
+  return { alg: value.alg, kty: value.kty, pub: value.pub };
 }
 
 export function parseCallbackKeyJsonObject(json: string, label: string): Record<string, unknown> {
@@ -75,23 +47,15 @@ export function parsePrivateCallbackSigningJwk(
 ): CallbackPrivateJwk {
   const value = parseCallbackKeyJsonObject(json, label);
   const jwk = readPublicMaterial(value, label);
-  if (jwk.kty === "AKP") {
-    if (typeof value.priv !== "string" || !decodeCanonicalBase64Url(value.priv, 32)
-      || Object.keys(value).some((key) => !akpPrivateFields.has(key))) {
-      throw new TypeError(`${label} must be an ML-DSA-65 private JWK.`);
-    }
-    return { ...jwk, priv: value.priv };
+  if (typeof value.priv !== "string" || !decodeCanonicalBase64Url(value.priv, 32)
+    || Object.keys(value).some((key) => !akpPrivateFields.has(key))) {
+    throw new TypeError(`${label} must be an ML-DSA-65 private JWK.`);
   }
-  if (!isP256Field(value.d)) {
-    throw new TypeError(`${label} must be an EC P-256 private JWK.`);
-  }
-  return { ...jwk, d: value.d };
+  return { ...jwk, priv: value.priv };
 }
 
 export function toPublicCallbackSigningJwk(jwk: CallbackPrivateJwk): CallbackPublicJwk {
-  return jwk.kty === "AKP"
-    ? { alg: jwk.alg, kty: jwk.kty, pub: jwk.pub }
-    : { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y };
+  return { alg: jwk.alg, kty: jwk.kty, pub: jwk.pub };
 }
 
 export function parseCallbackVerificationKey(value: unknown, label: string): CallbackVerificationKey {
@@ -100,8 +64,7 @@ export function parseCallbackVerificationKey(value: unknown, label: string): Cal
     throw new TypeError(`${label} must not include a private key component.`);
   }
   const jwk = readPublicMaterial(value, label);
-  if (jwk.kty === "AKP") return { alg: jwk.alg, jwk };
-  return { alg: "ES256", jwk };
+  return { alg: jwk.alg, jwk };
 }
 
 export function parseCallbackPublicKeyring(entries: Record<string, unknown>): Map<string, CallbackVerificationKey> {
@@ -149,19 +112,17 @@ function cacheImportedKey<T>(
 }
 
 export async function signCallbackPayload(privateKeyJwkJson: string, payload: ArrayBuffer) {
-  const { alg, key } = await cacheImportedKey(privateKeyCache, privateKeyJwkJson, async () => {
+  const key = await cacheImportedKey(privateKeyCache, privateKeyJwkJson, async () => {
     const jwk = parsePrivateCallbackSigningJwk(privateKeyJwkJson);
-    const alg = jwk.kty === "AKP" ? jwk.alg : "ES256";
-    const key = await crypto.subtle.importKey(
-      "jwk", { ...jwk, ext: true, key_ops: ["sign"] }, algorithms[alg].import, false, ["sign"],
+    return crypto.subtle.importKey(
+      "jwk", { ...jwk, ext: true, key_ops: ["sign"] }, "ML-DSA-65", false, ["sign"],
     );
-    return { alg, key } satisfies SigningKey;
   });
-  return crypto.subtle.sign(algorithms[alg].signature, key, payload);
+  return crypto.subtle.sign("ML-DSA-65", key, payload);
 }
 
-export function decodeCallbackSignature(signature: string | null, alg: CallbackVerificationKey["alg"]) {
-  return decodeCanonicalBase64Url(signature, algorithms[alg].bytes);
+export function decodeCallbackSignature(signature: string | null) {
+  return decodeCanonicalBase64Url(signature, 3309);
 }
 
 export async function verifyCallbackSignature(
@@ -169,9 +130,8 @@ export async function verifyCallbackSignature(
   signature: Uint8Array<ArrayBuffer>,
   payload: ArrayBuffer,
 ): Promise<boolean> {
-  const algorithm = algorithms[trustedKey.alg];
   const key = await cacheImportedKey(publicKeyCache, JSON.stringify(trustedKey), () => crypto.subtle.importKey(
-    "jwk", { ...trustedKey.jwk, ext: true, key_ops: ["verify"] }, algorithm.import, false, ["verify"],
+    "jwk", { ...trustedKey.jwk, ext: true, key_ops: ["verify"] }, "ML-DSA-65", false, ["verify"],
   ));
-  return crypto.subtle.verify(algorithm.signature, key, signature, payload);
+  return crypto.subtle.verify("ML-DSA-65", key, signature, payload);
 }

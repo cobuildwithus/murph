@@ -305,8 +305,9 @@ export function parseBrowserVaultSessionRequest(value: unknown): {
   const sessionPurpose = record.sessionPurpose === undefined
     ? undefined
     : parseBrowserVaultSessionPurpose(record.sessionPurpose);
+  const settingsExportFallback = record.settingsExportP256Fallback === true;
   if (
-    sessionPurpose === "export"
+    (sessionPurpose === "export" || settingsExportFallback)
     && (requestedMetricBuckets !== undefined || requestedShards !== undefined)
   ) {
     throw new ContractValidationError(
@@ -314,11 +315,14 @@ export function parseBrowserVaultSessionRequest(value: unknown): {
     );
   }
 
+  const browserPublicKeyJwk = parseHostedBrowserSessionPublicKeyJwk(
+    record.browserPublicKeyJwk, "Browser vault session request browserPublicKeyJwk",
+  );
+  if (browserPublicKeyJwk.kty === "EC" && !settingsExportFallback) {
+    throw new ContractValidationError("Browser vault sessions require ML-KEM-768 outside Settings export.");
+  }
   return {
-    browserPublicKeyJwk: parseHostedBrowserSessionPublicKeyJwk(
-      record.browserPublicKeyJwk,
-      "Browser vault session request browserPublicKeyJwk",
-    ),
+    browserPublicKeyJwk,
     replicaRef,
     ...(requestedMetricBuckets === undefined ? {} : { requestedMetricBuckets }),
     ...(requestedShards === undefined ? {} : { requestedShards }),

@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { generateKeyPairSync } from "node:crypto";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
@@ -97,10 +98,10 @@ afterEach(() => {
 });
 
 test("web runtime crypto context reads already-provisioned signed ingress and runtime envelopes", async () => {
-  const signer = await generateP256SigningKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const cloudflareRecipient = generateKeyPairSync("ml-kem-768");
-  const standbySigner = await generateP256SigningKeyPair();
-  const standbyCloudflareRecipient = await generateP256EcdhKeyPair();
+  const standbySigner = await generateAuthoritySigningKeyPair();
+  const standbyCloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   gcpKmsMock.client = createLocalKmsClient({
@@ -240,8 +241,8 @@ test("web runtime crypto context reads already-provisioned signed ingress and ru
 });
 
 test("detects whether all active hosted crypto domain roots exist for a user", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   gcpKmsMock.client = createLocalKmsClient({
     encryptCalls: [],
     signCalls: [],
@@ -344,8 +345,8 @@ test("reads a maximum activation root set with one narrow query and no KMS", asy
 });
 
 test("signs hosted domain root envelopes before the provisioning transaction opens", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const steps: string[] = [];
   gcpKmsMock.client = createStepRecordingKmsClient({
     client: createLocalKmsClient({
@@ -387,8 +388,8 @@ test("signs hosted domain root envelopes before the provisioning transaction ope
 });
 
 test("prepared hosted domain root candidates stay behind the advisory lock and re-read", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const steps: string[] = [];
   gcpKmsMock.client = createStepRecordingKmsClient({
     client: createLocalKmsClient({
@@ -448,8 +449,8 @@ test("prepared hosted domain root candidates stay behind the advisory lock and r
 });
 
 test("candidate preparation drains every started KMS operation before returning the first failure", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   const baseClient = createLocalKmsClient({
@@ -525,8 +526,8 @@ test("candidate preparation drains every started KMS operation before returning 
 });
 
 test("candidate preparation bounds signing work to the requested concurrency", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   const operationMetrics = createLocalKmsOperationMetrics();
@@ -589,8 +590,8 @@ test("candidate preparation rejects a non-positive concurrency bound", async () 
 });
 
 test("legacy transaction provisioning prepares every candidate before its first advisory lock", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   const operationMetrics = createLocalKmsOperationMetrics();
@@ -639,8 +640,8 @@ test("legacy transaction provisioning prepares every candidate before its first 
 });
 
 test("legacy Family transaction provisioning drains candidate failures before rollback", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   const baseClient = createLocalKmsClient({
@@ -728,8 +729,8 @@ test("legacy Family transaction provisioning drains candidate failures before ro
 });
 
 test("prepared-only provisioning fails closed without signing inside the transaction", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   const steps: string[] = [];
@@ -769,8 +770,8 @@ test("prepared-only provisioning fails closed without signing inside the transac
 });
 
 test("discards a prepared hosted domain root candidate when another writer wins the race", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   gcpKmsMock.client = createLocalKmsClient({
     encryptCalls,
@@ -829,8 +830,8 @@ test("discards a prepared hosted domain root candidate when another writer wins 
 });
 
 test("rejects a prepared hosted domain root candidate bound to another user before any database work", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const steps: string[] = [];
   gcpKmsMock.client = createStepRecordingKmsClient({
     client: createLocalKmsClient({
@@ -871,8 +872,8 @@ test("rejects a prepared hosted domain root candidate bound to another user befo
 });
 
 test("rejects a prepared hosted domain root candidate bound to another domain before any database work", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const steps: string[] = [];
   gcpKmsMock.client = createStepRecordingKmsClient({
     client: createLocalKmsClient({
@@ -919,8 +920,8 @@ test("rejects a prepared hosted domain root candidate bound to another domain be
 });
 
 test("web runtime crypto context fails closed instead of provisioning missing worker roots", async () => {
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   gcpKmsMock.client = createLocalKmsClient({
@@ -1878,9 +1879,9 @@ test("batch metadata query failures are retryable in the same cache scope withou
 
 test("fresh provisioning writes nothing when the signer and configured authority PEM differ", async () => {
   const { provisionActiveHostedDomainRootEnvelopeForUserOnly } = await import("../src/lib/hosted-crypto/domain-root-store");
-  const signer = await generateP256SigningKeyPair();
-  const configured = await generateP256SigningKeyPair();
-  const recipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const configured = await generateAuthoritySigningKeyPair();
+  const recipient = await generateKemKeyPair();
   const tx = createCapturingTransaction();
   const write = vi.spyOn(tx.prisma, "$executeRaw");
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
@@ -1894,23 +1895,23 @@ test("fresh provisioning writes nothing when the signer and configured authority
   expect(tx.persistedEnvelopes).toHaveLength(0);
 });
 
-test("authority migration verifies legacy roots, re-signs by CAS and audits only committed changes", async () => {
+test("authority rotation verifies roots signed with the previous ML-DSA key, re-signs by CAS and audits only committed changes", async () => {
   const { provisionActiveHostedDomainRootEnvelopeForUserOnly, resignHostedDomainRootEnvelopesBatch } =
     await import("../src/lib/hosted-crypto/domain-root-store");
-  const legacy = await generateP256SigningKeyPair();
-  const recipient = await generateP256EcdhKeyPair();
+  const previous = await generateAuthoritySigningKeyPair();
+  const recipient = await generateKemKeyPair();
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
   const tx = createCapturingTransaction();
   const userId = "member-authority-rollover";
   const provision = () => provisionActiveHostedDomainRootEnvelopeForUserOnly({
     domain: "control", prisma: tx.prisma, reason: "authority rollover", userId,
   });
-  gcpKmsMock.client = createLocalKmsClient({ encryptCalls: [], signCalls, signer: legacy.privateKey });
-  stubHostedCryptoEnv({ cloudflarePublicJwk: recipient.publicJwk, signerPublicKeyPem: legacy.publicKeyPem });
+  gcpKmsMock.client = createLocalKmsClient({ encryptCalls: [], signCalls, signer: previous.privateKey });
+  stubHostedCryptoEnv({ cloudflarePublicJwk: recipient.publicJwk, signerPublicKeyPem: previous.publicKeyPem });
   await provision();
   const [old] = tx.persistedEnvelopes;
   assert.ok(old);
-  expect(old.authoritySignature.alg).toBe("GCP-KMS-EC-P256-SHA256");
+  expect(old.authoritySignature.alg).toBe("GCP-KMS-ML-DSA-65");
 
   const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
   assert.ok("privateKey" in keys);
@@ -1918,7 +1919,7 @@ test("authority migration verifies legacy roots, re-signs by CAS and audits only
   const active = AUTHORITY_KEY_VERSION.replace(/1$/, "2");
   stubHostedCryptoEnv({ authorityKeyVersionName: active, cloudflarePublicJwk: recipient.publicJwk, signerPublicKeyPem: pem });
   vi.stubEnv("HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2", JSON.stringify({
-    [AUTHORITY_KEY_VERSION]: { status: "verify_only", publicKeyPem: legacy.publicKeyPem },
+    [AUTHORITY_KEY_VERSION]: { status: "verify_only", publicKeyPem: previous.publicKeyPem },
   }));
   gcpKmsMock.client = createLocalKmsClient({ encryptCalls: [], signCalls, signer: keys.privateKey });
   await provisionActiveHostedDomainRootEnvelopeForUserOnly({
@@ -1988,8 +1989,8 @@ test("authority migration verifies legacy roots, re-signs by CAS and audits only
 test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps its prior generation decryptable", async (domain) => {
   const { provisionActiveHostedDomainRootEnvelopeForUserOnly, rotateHostedDomainRootsToActiveRecipientBatch, unwrapHostedDomainRootForWebByRootKeyId } =
     await import("../src/lib/hosted-crypto/domain-root-store");
-  const signer = await generateP256SigningKeyPair();
-  const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const signer = await generateAuthoritySigningKeyPair();
+  const previous = generateKeyPairSync("ml-kem-768");
   const active = generateKeyPairSync("ml-kem-768");
   const tee = generateKeyPairSync("ml-kem-768");
   const recovery = generateKeyPairSync("ml-kem-768");
@@ -1999,12 +2000,12 @@ test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps
   const decrypt = vi.spyOn(gcpKmsMock.client, "decrypt");
   const tx = createCapturingTransaction();
   const userId = "member-recipient-test";
-  stubHostedCryptoEnv({ cloudflarePublicJwk: legacy.publicKey.export({ format: "jwk" }), signerPublicKeyPem: signer.publicKeyPem });
+  stubHostedCryptoEnv({ cloudflarePublicJwk: previous.publicKey.export({ format: "jwk" }), signerPublicKeyPem: signer.publicKeyPem });
   const old = await provisionActiveHostedDomainRootEnvelopeForUserOnly({
     domain, prisma: tx.prisma, reason: "recipient rotation test", userId,
   });
   const oldWrap = findHostedDomainRootWrap({ envelope: old, recipient: "cloudflare-automation-secret" });
-  assert.ok(oldWrap?.kind === "p256-ecdh-aesgcm");
+  assert.ok(oldWrap?.kind === "ml-kem-768-hkdf-sha256-aes-256-gcm");
   const row = {
     id: "batch-02", userId, domain, rootKeyId: old.rootKeyId,
     status: "active", updatedAt: old.updatedAt, signedEnvelopeJson: old,
@@ -2019,8 +2020,8 @@ test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps
   });
   const prisma = Object.assign(tx.prisma, { $transaction: transaction });
   const batch = () => rotateHostedDomainRootsToActiveRecipientBatch({ afterId: "batch-01", limit: 1, prisma });
-  await expect(batch()).rejects.toThrow(/active ML-KEM-768/);
-  expect(query).not.toHaveBeenCalled();
+  await expect(batch()).resolves.toEqual({ conflicts: 0, rotated: 0, nextCursor: row.id });
+  query.mockClear();
   stubHostedCryptoEnv({ cloudflarePublicJwk: active.publicKey.export({ format: "jwk" }), signerPublicKeyPem: signer.publicKeyPem });
   vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID", "automation-v2");
   vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_KEY_ID", "tee-v2");
@@ -2049,13 +2050,16 @@ test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps
   expect(String(audit![0])).toContain("INSERT INTO hosted_user_crypto_audit");
   expect(audit).toContain(fresh.rootKeyId);
   await expect(verifyHostedDomainRootEnvelopeSignatureWithPublicKey({ envelope: fresh, publicKeyPem: signer.publicKeyPem })).resolves.toBe(true);
-  const oldBytes = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: legacy.privateKey.export({ format: "jwk" }), wrap: oldWrap });
+  const oldBytes = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: previous.privateKey.export({ format: "jwk" }), wrap: oldWrap });
   const freshKeys = [];
-  for (const [recipient, pair] of [
-    ["cloudflare-automation-secret", active], ["tee-runtime-attested", tee], ["recovery-offline", recovery],
+  for (const [recipient, recipientKeyId, pair] of [
+    ["cloudflare-automation-secret", "automation-v2", active],
+    ["tee-runtime-attested", "tee-v2", tee],
+    ["recovery-offline", "recovery-v2", recovery],
   ] as const) {
     const wrap = findHostedDomainRootWrap({ envelope: fresh, recipient });
     assert.ok(wrap?.kind === "ml-kem-768-hkdf-sha256-aes-256-gcm");
+    expect(wrap.recipientKeyId).toBe(recipientKeyId);
     const key = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: pair.privateKey.export({ format: "jwk" }), wrap });
     expect(key).toHaveLength(32);
     expect(key).not.toEqual(oldBytes);
@@ -2081,8 +2085,20 @@ test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps
   query.mockResolvedValue([{ ...row, rootKeyId: fresh.rootKeyId, signedEnvelopeJson: fresh }]);
   await expect(batch()).resolves.toEqual({ conflicts: 0, rotated: 0, nextCursor: row.id });
   expect(transaction).toHaveBeenCalledTimes(2);
-  vi.stubEnv("HOSTED_CRYPTO_ENV", "wrong-environment");
+  const signCount = signCalls.length;
+  query.mockResolvedValueOnce([{ ...row, signedEnvelopeJson: {
+    ...old, authoritySignature: { ...old.authoritySignature, alg: "GCP-KMS-EC-P256-SHA256" },
+  } }]);
+  await expect(batch()).rejects.toThrow(/authoritySignature.alg must be GCP-KMS-ML-DSA-65/);
+  query.mockResolvedValueOnce([{ ...row, signedEnvelopeJson: {
+    ...old, wraps: old.wraps.map(w => w === oldWrap ? { ...w, kind: "p256-ecdh-aesgcm" } : w),
+  } }]);
+  await expect(batch()).rejects.toThrow(/kind must be ml-kem-768/);
+  expect(signCalls).toHaveLength(signCount);
+  expect(transaction).toHaveBeenCalledTimes(2);
+
   // A verified recipient context for a previous environment needs a fresh root.
+  vi.stubEnv("HOSTED_CRYPTO_ENV", "next-environment");
   await expect(batch()).resolves.toMatchObject({ rotated: 1 });
   vi.stubEnv("HOSTED_CRYPTO_ENV", "test");
   vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID", "automation-v3");
@@ -2094,9 +2110,9 @@ test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps
 test("historical authority verify-key omissions stay retryable across request scopes", async () => {
   setHostedSecureBoxStringTestCodecForTests(null);
   const historicalAuthorityKeyVersion = `${AUTHORITY_KEY_VERSION}/historical`;
-  const historicalSigner = await generateP256SigningKeyPair();
-  const currentSigner = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const historicalSigner = await generateAuthoritySigningKeyPair();
+  const currentSigner = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const decryptMetrics = createLocalKmsDecryptMetrics();
   gcpKmsMock.client = createLocalKmsClient({
     decryptMetrics,
@@ -3402,7 +3418,7 @@ test("prepared secure-box opening uses only the exact request-scoped root", asyn
   } as const;
   const cachedEnvelope: HostedDomainRootKeyEnvelopeV1 = {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: "GCP-KMS-ML-DSA-65",
       keyVersionName: "test-key-version",
       signedAt: "2026-08-10T18:00:00.000Z",
       signature: "test-signature",
@@ -3841,8 +3857,8 @@ async function createHostedWebCryptoTransactionFixture(
   tx: HostedCryptoTestTransaction;
 }> {
   setHostedSecureBoxStringTestCodecForTests(null);
-  const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
   const decryptMetrics = createLocalKmsDecryptMetrics();
   const encryptCalls: GcpKmsEncryptInput[] = [];
   const signCalls: GcpKmsAsymmetricSignInput[] = [];
@@ -4321,8 +4337,9 @@ function createLocalKmsClient(input: {
       input.signCalls.push(signInput);
       beginLocalKmsOperation(input.operationMetrics);
       try {
+        expect(signInput.mode).toBe("raw-data");
         const signature = await crypto.subtle.sign(
-          signInput.mode === "raw-data" ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
+          "ML-DSA-65",
           input.signer,
           toArrayBuffer(signInput.message),
         );
@@ -4541,28 +4558,26 @@ function stubHostedCryptoEnv(input: {
   }
 }
 
-async function generateP256EcdhKeyPair(): Promise<{
+async function generateKemKeyPair(): Promise<{
   publicJwk: JsonWebKey;
 }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    publicJwk: await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
   };
 }
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateAuthoritySigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
     privateKey: keyPair.privateKey,
     publicKeyPem: toSpkiPem(await crypto.subtle.exportKey("spki", keyPair.publicKey)),

@@ -251,6 +251,7 @@ export interface CloudflareHostedControlClient {
   }): Promise<CloudflareHostedControlBrowserVaultSession>;
   createBrowserVaultExportSession(input: {
     acceptsBucketedReplica?: boolean;
+    settingsExportP256Fallback?: true;
     browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     userId: string;
@@ -414,9 +415,12 @@ export function createCloudflareHostedControlClient(
     sessionPurpose?: "export";
     signal?: AbortSignal;
     userId: string;
-  }): Promise<CloudflareHostedControlBrowserVaultSession> => {
+  }, settingsExportP256Fallback = false): Promise<CloudflareHostedControlBrowserVaultSession> => {
     const userId = requireCloudflareHostedControlUserId(input.userId);
     const browserPublicKeyJwk = parseHostedBrowserSessionPublicKeyJwk(input.browserPublicKeyJwk);
+    if (browserPublicKeyJwk.kty === "EC" && !settingsExportP256Fallback) {
+      throw new ContractValidationError("Browser vault sessions require ML-KEM-768.");
+    }
     const replicaRef = parseHostedBrowserVaultReplicaRef(
       input.replicaRef,
       "Cloudflare browser vault session request replicaRef",
@@ -446,6 +450,7 @@ export function createCloudflareHostedControlClient(
 
     const body = JSON.stringify({
       browserPublicKeyJwk,
+      ...(settingsExportP256Fallback ? { settingsExportP256Fallback: true } : {}),
       replicaRef,
       ...(requestedMetricBuckets === undefined ? {} : { requestedMetricBuckets }),
       ...(requestedShards === undefined ? {} : { requestedShards }),
@@ -502,6 +507,7 @@ export function createCloudflareHostedControlClient(
 
   const requestBrowserVaultExportSession = async (input: {
     acceptsBucketedReplica?: boolean;
+    settingsExportP256Fallback?: true;
     browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     userId: string;
@@ -509,7 +515,7 @@ export function createCloudflareHostedControlClient(
     const session = await requestBrowserVaultSession({
       ...input,
       ...(input.acceptsBucketedReplica === false ? {} : { sessionPurpose: "export" }),
-    });
+    }, input.settingsExportP256Fallback === true);
     if ("encryptedReplica" in session) {
       return session;
     }
