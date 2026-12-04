@@ -196,6 +196,7 @@ describe("cloudflare hosted control routes", () => {
       "./client",
       "./device-webhook-queue",
       "./routes",
+      "./runtime-root-rewrap",
     ]);
     expect(packageJson).not.toHaveProperty("main");
     expect(packageJson).not.toHaveProperty("types");

@@ -130,6 +130,15 @@ export function readCallbackVerificationKeyring(
     throw new TypeError(`HOSTED_WEB_CALLBACK_SIGNING_KEY_ID ${currentKeyId} must match the active public JWK.`);
   }
   keyring.set(currentKeyId, currentKey);
+  const keyIdsByMaterial = new Map<string, string>();
+  for (const [id, entry] of keyring) {
+    const material = JSON.stringify(entry);
+    const existingId = keyIdsByMaterial.get(material);
+    if (existingId && existingId !== id) {
+      throw new TypeError(`HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON reuses the same public key under ${existingId} and ${id}.`);
+    }
+    keyIdsByMaterial.set(material, id);
+  }
   return keyring;
 }
 

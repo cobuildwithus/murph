@@ -69,11 +69,10 @@ satellite picture with the shared paths drawn on it: the same trimmed paths the
 card shows partners, never the raw track, the member, the post or the time.
 Before the satellite request, each provider call and storing, Web checks that
 the author still has access, consent and route recording, and the post still
-holds the map. The JPEG is sealed under the author's key, bound to the post, in
-`health_post.painting_encrypted`. It is served with `no-store` only to viewers
-who can see the post, only while the post still carries its route card, and
-after a second visibility check. Removing the map or deleting the post clears
-it in the same update.
+holds the map. The published painting attachment binds the author's private Images key to the post.
+The image GET and inline delivery both require a visible post with its route card and a viewer with active access and launch consent.
+Web rechecks visibility after signing and serves the result with `private, no-store`. Removing the map or deleting the post retires the attachment in the same update.
+Legacy paintings in `health_post.painting_encrypted` use the authenticated image GET.
 
 ## Typed-word game ideas
 
@@ -2139,7 +2138,12 @@ A KMS-readable rewrap verifies the original signer and environment-bound wrap,
 retains the root and generation, and verifies the replacement signature before
 opening a transaction. The member lock precedes the domain lock. The envelope
 and audit writes commit together only if the original status and signed JSON
-still match. Runtime history requires its own decrypt-capable recipient.
+still match. For decrypt-only runtime history, Web sends an expiring, nonce-bound
+capability and the signed envelope over Vercel OIDC. The Worker accepts one
+P-256 automation wrap signed by an ML-DSA authority, requires a decrypt-only
+source key, and checks the new ML-KEM wrap by unwrapping it locally. Web verifies
+the ML-DSA callback receipt binding the source and replacement before asking KMS
+to sign. Plaintext runtime roots stay within the Worker.
 See the [hosted Web migration commands](../apps/web/README.md#hosted-ops-post-quantum-migration).
 
 ## Hosted operator tasks

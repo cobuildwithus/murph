@@ -10,6 +10,8 @@ const ORIGIN = "https://www.withmurph.ai";
 const ENDPOINT = `${ORIGIN}/api/ops/hosted-crypto-migration`;
 const STATUS_RESPONSE_LIMIT = 64 * 1024;
 const PAGE_RESPONSE_LIMIT = 4096;
+const STATUS_TIMEOUT_MS = 30_000;
+const MUTATION_TIMEOUT_MS = 315_000;
 const HELP = `Usage: scripts/ops-hosted-crypto-migration [--status]
        scripts/ops-hosted-crypto-migration OPERATION [--limit N] [--after-id ID] [--drain [--max-pages N]]
 
@@ -17,13 +19,14 @@ const HELP = `Usage: scripts/ops-hosted-crypto-migration [--status]
   --resign-authority          Re-sign readable envelopes with the active authority
   --rotate-active-recipients  Rotate active ingress and runtime roots with stale recipients
   --rewrap-kms-readable       Re-wrap readable control/device and decrypt-only ingress roots
+  --rewrap-decrypt-only-runtime  Re-wrap eligible historical runtime roots through the Worker
   --limit N                   Scan 1..50 envelopes per request (default 25)
   --after-id ID               Resume after this envelope cursor
   --drain                     Print one JSON result per page until nextAfterId is null
   --max-pages N               Stop the drain after 1..1000 pages (default 200)
   --help                      Show this help
 
-Run --rotate-active-recipients before --rewrap-kms-readable.
+Run --resign-authority → --rotate-active-recipients → --rewrap-kms-readable → --rewrap-decrypt-only-runtime.
 Uses the existing authenticated Ops browser session (scripts/ops-feedback login).
 Database and KMS access run in Vercel Production with zero local production secrets.
 `;
@@ -38,7 +41,7 @@ function integerFlag(raw: string | undefined, fallback: number, max: number) {
 export function parseMigrationCommand(args: string[]) {
   const { values } = parseArgs({ args, strict: true, options: {
     status: { type: "boolean" }, "resign-authority": { type: "boolean" }, "rotate-active-recipients": { type: "boolean" },
-    "rewrap-kms-readable": { type: "boolean" }, limit: { type: "string" }, "after-id": { type: "string" },
+    "rewrap-kms-readable": { type: "boolean" }, "rewrap-decrypt-only-runtime": { type: "boolean" }, limit: { type: "string" }, "after-id": { type: "string" },
     drain: { type: "boolean" }, "max-pages": { type: "string" }, help: { type: "boolean", short: "h" },
   } });
   if (values.help) return null;
@@ -46,6 +49,7 @@ export function parseMigrationCommand(args: string[]) {
   if (values["resign-authority"]) operations.push("resign-authority-batch");
   if (values["rotate-active-recipients"]) operations.push("rotate-active-recipient-batch");
   if (values["rewrap-kms-readable"]) operations.push("rewrap-kms-readable-batch");
+  if (values["rewrap-decrypt-only-runtime"]) operations.push("rewrap-decrypt-only-runtime-batch");
   if (operations.length > 1 || (operations.length && values.status)) throw new Error("Choose one operation.");
   if (!operations.length) {
     if (values.limit !== undefined || values["after-id"] !== undefined || values.drain || values["max-pages"] !== undefined) {
@@ -69,7 +73,7 @@ async function fetchPage(cookie: string, body?: MigrationRequest): Promise<unkno
       headers: { Origin: ORIGIN, Accept: "application/json", Cookie: cookie, ...(body && { "Content-Type": "application/json" }) },
       body: JSON.stringify(body),
       redirect: "manual",
-      signal: AbortSignal.any([AbortSignal.timeout(30_000), controller.signal]),
+      signal: AbortSignal.any([AbortSignal.timeout(body ? MUTATION_TIMEOUT_MS : STATUS_TIMEOUT_MS), controller.signal]),
     });
     if (!response.ok || !response.body) throw new Error("Ops request rejected.");
     if (Number(response.headers.get("content-length")) > limit) throw new Error("Ops response too large.");

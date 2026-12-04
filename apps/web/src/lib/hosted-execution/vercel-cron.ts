@@ -33,6 +33,13 @@ export function requireVercelCronRequest(request: Request): void {
   }
 }
 
+/** Whether Vercel's cron sent this request, for a route that also serves members. */
+export function isVercelCronRequest(request: Request): boolean {
+  const configuredSecret = normalizeOptionalString(process.env.CRON_SECRET);
+  const providedSecret = readBearerAuthorizationToken(request.headers.get("authorization"));
+  return Boolean(configuredSecret && providedSecret && timingSafeEquals(configuredSecret, providedSecret));
+}
+
 function readBearerAuthorizationToken(value: string | null): string | null {
   const normalized = normalizeOptionalString(value);
 

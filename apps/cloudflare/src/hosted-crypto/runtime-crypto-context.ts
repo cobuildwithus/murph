@@ -143,27 +143,7 @@ async function unwrapWorkerDomainRoot(input: {
     envelope: input.envelope,
     userId: input.userId,
   });
-  if (!input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION && isHostedCryptoProductionEnv(input.env)) {
-    throw new Error("HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION is required in production.");
-  }
-  const authorityVerifyKeyring = createHostedAuthorityVerifyKeyring({
-    activeKeyVersionName: input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION
-      ?? input.envelope.authoritySignature.keyVersionName,
-    activePublicKeyPem: input.env.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.replace(/\\n/g, "\n"),
-    keyringJson: input.env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
-    keyringJson2: input.env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
-  });
-  const authorityPublicKeyPem = selectHostedAuthorityVerifyPublicKeyPem({
-    keyring: authorityVerifyKeyring,
-    keyVersionName: input.envelope.authoritySignature.keyVersionName,
-  });
-  const valid = await verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
-    envelope: input.envelope,
-    publicKeyPem: authorityPublicKeyPem,
-  });
-  if (!valid) {
-    throw new Error(`Hosted ${input.domain} root envelope authority signature is invalid.`);
-  }
+  await verifyWorkerDomainRootAuthority(input.envelope, input.env);
   const wrap = findHostedDomainRootWrap({
     envelope: input.envelope,
     recipient: "cloudflare-automation-secret",
@@ -181,14 +161,7 @@ async function unwrapWorkerDomainRoot(input: {
   if (serializeAdditionalAuthenticatedData(expectedContext) !== serializeAdditionalAuthenticatedData(wrap.encryptionContext)) {
     throw new Error(`Hosted ${input.domain} root envelope wrap context mismatch.`);
   }
-  const recipientPrivateKeyring = createHostedRecipientPrivateKeyring({
-    activePrivateJwk: JSON.parse(
-      input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
-    ),
-    activeRecipient: "cloudflare-automation-secret",
-    activeRecipientKeyId: input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
-    keyringJson: input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
-  });
+  const recipientPrivateKeyring = workerAutomationPrivateKeyring(input.env);
   const recipientPrivateKey = selectHostedRecipientPrivateKeyForDecrypt({
     keyring: recipientPrivateKeyring,
     recipient: "cloudflare-automation-secret",
@@ -202,6 +175,41 @@ async function unwrapWorkerDomainRoot(input: {
     throw new Error(`Hosted ${input.domain} root envelope decrypted to an invalid root length.`);
   }
   return { envelope: input.envelope, rootKey };
+}
+
+export async function verifyWorkerDomainRootAuthority(envelope: HostedDomainRootKeyEnvelopeV1, env: HostedWorkerCryptoEnv) {
+  if (!env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION && isHostedCryptoProductionEnv(env)) {
+    throw new Error("HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION is required in production.");
+  }
+  const authorityVerifyKeyring = createHostedAuthorityVerifyKeyring({
+    activeKeyVersionName: env.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION
+      ?? envelope.authoritySignature.keyVersionName,
+    activePublicKeyPem: env.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.replace(/\\n/g, "\n"),
+    keyringJson: env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
+    keyringJson2: env.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+  });
+  const authorityPublicKeyPem = selectHostedAuthorityVerifyPublicKeyPem({
+    keyring: authorityVerifyKeyring,
+    keyVersionName: envelope.authoritySignature.keyVersionName,
+  });
+  const valid = await verifyHostedDomainRootEnvelopeSignatureWithPublicKey({
+    envelope,
+    publicKeyPem: authorityPublicKeyPem,
+  });
+  if (!valid) {
+    throw new Error(`Hosted ${envelope.domain} root envelope authority signature is invalid.`);
+  }
+}
+
+export function workerAutomationPrivateKeyring(env: HostedWorkerCryptoEnv) {
+  return createHostedRecipientPrivateKeyring({
+    activePrivateJwk: JSON.parse(
+      env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
+    ),
+    activeRecipient: "cloudflare-automation-secret",
+    activeRecipientKeyId: env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+    keyringJson: env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
+  });
 }
 
 function isHostedCryptoProductionEnv(env: HostedWorkerCryptoEnv): boolean {

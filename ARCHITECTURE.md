@@ -7037,6 +7037,9 @@ writer only after older readers have drained. Once a scoped post exists, this
 audience-aware revision is the rollback floor.
 
 Cloudflare stores and resizes health post photos and run paintings and can read those images. Murph checks that each viewer can see the post before issuing a link that works for up to five minutes.
+Feed, profile and single-post reads accept `?delivery=signed`. Web signs the `photo` renditions of the first six readable posts (the first screen) in one parallel round, outside the final read transaction; later posts' images use the image GETs.
+That transaction rechecks the session, post audience and version, published attachment bindings and the painting viewer's access and consent. The private, no-store response can include `post.photoDelivery` and `post.cards[].spec.chart.paintingDelivery`. Each contains `{url, expiresAt}`.
+Photos use their attachment ID as the stable first-party reference. A stored route painting's first-party path includes `?v={attachmentId}` so a repaint changes its cache key.
 Web strips photo metadata and reserves a random exclusive key before uploading the JPEG. The reservation transaction
 admits up to 20 pending or ready unpublished photos per member. Publication
 binds the ready attachment to its owner's post. Retirement closes reads before
