@@ -317,6 +317,7 @@ export interface HostedWorkspaceRunnerAssistantPhaseInput {
     providerRequestAcceptedInputIds?: readonly string[],
   ) => Promise<void>) | null;
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  trackLocalWorkspaceMutationCompletion?: ((completion: Promise<void> | null) => void) | null;
   workspace: HostedWorkspaceState | null;
 }
 
@@ -1298,6 +1299,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       return Promise.resolve();
     },
     shouldYieldBackgroundMaintenance,
+    trackLocalWorkspaceMutationCompletion: input.trackLocalWorkspaceMutationCompletion,
     workspace: input.workspace,
   };
   let mailboxPostCheckpointEffectsFinished: Promise<void> | null = null;

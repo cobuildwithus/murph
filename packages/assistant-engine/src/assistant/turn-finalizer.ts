@@ -16,7 +16,10 @@ import {
   serializeAssistantProviderSessionOptions,
 } from '@murphai/operator-config/assistant/provider-config'
 import { buildCodexResumeState, type TranscriptSeenThrough } from '@murphai/operator-config/assistant/codex-resume-state'
-import { advanceBookmarkOverOwnEntries } from './transcript-bookmark.js'
+import {
+  advanceBookmarkOverOwnEntries,
+  findEntriesAfterBookmark,
+} from './transcript-bookmark.js'
 import {
   doesAssistantResumeBindingMatchRoute,
 } from './codex-resume-binding.js'
@@ -276,39 +279,23 @@ export async function persistAssistantTurnAndSession(input: {
       : input.assistantTranscriptText
   const ownEntries: AssistantTranscriptEntry[] = [...(input.ownTranscriptEntries ?? [])]
 
-  if (!input.plan.persistUserPromptOnFailure && persistUserPromptToTranscript) {
-    const startedAt = performance.now()
-    ownEntries.push(...await state.transcripts.append(
-      input.session.sessionId,
-      [
+  const shouldPersistUserPrompt =
+    !input.plan.persistUserPromptOnFailure && persistUserPromptToTranscript
+  const userPromptEntries = shouldPersistUserPrompt
+    ? [
         {
           ...(input.userContentReceivedAt
             ? { contentReceivedAt: input.userContentReceivedAt }
             : {}),
-          kind: 'user',
+          kind: 'user' as const,
           text: input.input.prompt,
           createdAt: input.turnCreatedAt,
         },
-      ],
-    ))
-    await state.turns.appendEvent({
-      turnId: input.turnId,
-      kind: 'user.persisted',
-      detail: 'user prompt persisted after provider completion',
-      at: input.turnCreatedAt,
-    })
-    timing.turnTimingUserPersistenceMs = performance.now() - startedAt
-  }
-
+      ]
+    : []
   const auditEntries = buildAssistantProviderTranscriptAuditEntries({
     routeLabel: input.providerResult.route.label,
   })
-  if (auditEntries.length > 0) {
-    const startedAt = performance.now()
-    ownEntries.push(...await state.transcripts.append(input.session.sessionId, auditEntries))
-    timing.turnTimingAuditTranscriptMs = performance.now() - startedAt
-  }
-
   const assistantTranscriptEntries = [
     ...(input.precedingAssistantTranscriptTexts ?? []).map((text) => ({
       kind: 'assistant' as const,
@@ -338,17 +325,29 @@ export async function persistAssistantTurnAndSession(input: {
       turnId: input.turnId,
     })
   timing.turnTimingGeneratedImageMarkersMs = performance.now() - generatedImageMarkersStartedAt
-  const turnTranscriptEntries = [
+  const combinedTranscriptEntries = [
+    ...userPromptEntries,
+    ...auditEntries,
     ...assistantTranscriptEntries,
     ...generatedImageDeliveryEntries,
   ]
-  if (turnTranscriptEntries.length > 0) {
+  if (combinedTranscriptEntries.length > 0) {
     const startedAt = performance.now()
     ownEntries.push(...await state.transcripts.append(
       input.session.sessionId,
-      turnTranscriptEntries,
+      combinedTranscriptEntries,
     ))
     timing.turnTimingAssistantTranscriptMs = performance.now() - startedAt
+  }
+  if (shouldPersistUserPrompt) {
+    const startedAt = performance.now()
+    await state.turns.appendEvent({
+      turnId: input.turnId,
+      kind: 'user.persisted',
+      detail: 'user prompt persisted after provider completion',
+      at: input.turnCreatedAt,
+    })
+    timing.turnTimingUserPersistenceMs = performance.now() - startedAt
   }
   const acceptedNoReplyDeliveryContextOrdinals =
     normalizeAssistantNoReplyDeliveryContextOrdinals(
@@ -376,6 +375,8 @@ export async function persistAssistantTurnAndSession(input: {
     action: input.providerResumeStateAction,
     boundary: input.providerResult.transcriptBoundary,
     listEntries: () => state.transcripts.list(input.session.sessionId),
+    listTailEntries: (maxBytes) =>
+      state.transcripts.listTail(input.session.sessionId, { maxBytes }),
     ownEntries,
   })
 
@@ -505,16 +506,32 @@ async function resolveAssistantGeneratedImageDeliveryTranscriptEntries(input: {
     }))
 }
 
+const ASSISTANT_TURN_BOOKMARK_TAIL_BYTES = 128 * 1024
+
 // Only a completed provider turn carries a planning boundary. Failed outcomes
 // do not, so their bookmark is never advanced.
 async function walkCompletedTurnBookmark(input: {
   action: AssistantProviderResumeStateAction
   boundary: TranscriptSeenThrough | undefined
   listEntries: () => Promise<readonly AssistantTranscriptEntry[]>
+  listTailEntries?: (maxBytes: number) => Promise<readonly AssistantTranscriptEntry[]>
   ownEntries: readonly AssistantTranscriptEntry[]
 }): Promise<TranscriptSeenThrough | undefined> {
   if (input.boundary === undefined || input.action !== 'persist-from-provider-turn') {
     return undefined
+  }
+  // When the planning boundary sits in the recent suffix of the transcript,
+  // searching backwards from the tail finds the exact same last match without
+  // reading or schema-parsing earlier session history.
+  if (input.boundary !== 'start' && input.listTailEntries) {
+    const tailEntries = await input.listTailEntries(ASSISTANT_TURN_BOOKMARK_TAIL_BYTES)
+    if (findEntriesAfterBookmark(tailEntries, input.boundary) !== null) {
+      return advanceBookmarkOverOwnEntries({
+        boundary: input.boundary,
+        ownEntries: input.ownEntries,
+        entries: tailEntries,
+      })
+    }
   }
   return advanceBookmarkOverOwnEntries({
     boundary: input.boundary,

@@ -698,6 +698,34 @@ describe("hosted Linq instant first turn", () => {
       .toBeLessThan(mocks.abandonHostedLinqInstantFirstTurnDeliveryTx.mock.invocationCallOrder[0]!);
   });
 
+  it("skips the chat-locked transaction when abandoning without expectedAttemptedAt and no ledger row exists", async () => {
+    mocks.hostedLinqDeliveryFindUnique.mockResolvedValueOnce(null);
+    const prisma = createPrisma();
+    await expect(abandonHostedLinqInstantFirstTurn({
+      expectedAttemptedAt: null,
+      eventId: REQUEST.eventId,
+      linqChatId: "chat_123",
+      prisma,
+      reason: "mature-member-message",
+    })).resolves.toBeUndefined();
+    expect(mocks.hostedLinqDeliveryFindUnique).toHaveBeenCalledOnce();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).not.toHaveBeenCalled();
+    expect(mocks.abandonHostedLinqInstantFirstTurnDeliveryTx).not.toHaveBeenCalled();
+
+    mocks.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({ id: "hld_existing" });
+    await expect(abandonHostedLinqInstantFirstTurn({
+      expectedAttemptedAt: null,
+      eventId: REQUEST.eventId,
+      linqChatId: "chat_123",
+      prisma,
+      reason: "existing-ledger-row",
+    })).resolves.toBeUndefined();
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(mocks.acquireHostedLinqChatOwnershipLockTx).toHaveBeenCalledOnce();
+    expect(mocks.abandonHostedLinqInstantFirstTurnDeliveryTx).toHaveBeenCalledOnce();
+  });
+
   it("resumes the same encrypted obligation without regenerating", async () => {
     mocks.hostedLinqDeliveryFindUnique.mockResolvedValueOnce({
       payloadCiphertext: "sealed:Exact prior reply",

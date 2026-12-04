@@ -3194,6 +3194,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     await workspaceSystemWork.recover(
       systemMailboxProcessingMode ? modelFreeRouteActions : undefined,
     );
+    const deferredStartupBackground = createHostedDeferredStartupBackgroundController({
+      initialMailboxImport,
+      systemMailboxProcessingMode,
+    });
     let systemMailboxForegroundRecheckRequested = false;
     const returnSystemMailboxProcessingModeAfterInitialImport = async () => {
       const initialSystemMailboxProgressGeneration =
@@ -4837,7 +4841,17 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                 options.runAssistantPhase ?? runHostedWorkspaceAssistantPhase
               )({
                 ...phaseInput,
-                onProviderRequestStarted: closeDeviceImportAdmission,
+                onProviderRequestStarted: () => {
+                  closeDeviceImportAdmission();
+                  deferredStartupBackground.kickControllers();
+                },
+                ...buildInitialAssistantBootstrapPhaseOptions({
+                  confirmedAssistantTargetEnv,
+                  initialAssistantBootstrap,
+                  invocationAssistantTarget,
+                  passOrdinal,
+                  systemMailboxForegroundWakePrefetch,
+                }),
                 ...(providerStartAtAssistantPhaseCallback
                   ? {
                       providerStartCriticalPath:
@@ -5206,7 +5220,12 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         clinicalEnrichmentController?.closeAndRequeue(),
       ]);
     };
-    clinicalEnrichmentController.kick();
+    deferredStartupBackground.attachControllers({
+      clinicalEnrichmentController,
+      detachedAssistantAskController,
+      ordinaryConsentedAssistantAskSelected,
+      selectedSystemMailboxOwnerItem,
+    });
     if (
       ordinaryConsentedAssistantAskSelected
       && selectedSystemMailboxOwnerItem !== null
@@ -5228,10 +5247,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         void completion.then(releaseExactCompletion, releaseExactCompletion);
         return completion;
       };
-    } else {
-      // Approved continuations retain their foreground-priority drain behavior.
-      detachedAssistantAskController.kick();
     }
+    deferredStartupBackground.kickImmediatelyIfNotDeferred();
     const runDurableCheckpointEffectsBestEffort = async (effectOptions: {
       vaultShareProjectionResult?: HostedVaultShareProjectionOfferResult;
       withholdVaultShareDependentEffects?: boolean;
@@ -7217,6 +7234,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             : {}),
           requestIdKind: "idle-wake",
         });
+        deferredStartupBackground.kickControllers();
         const committedInboxMediaRetentionWakeDue = isHostedInboxMediaRetentionWakeDue({
           nowMs: Date.now(),
           workspace: committedWorkspace,
@@ -10411,6 +10429,71 @@ function hasHostedRuntimeEnvValue(
   key: string,
 ): boolean {
   return typeof env[key] === "string" && env[key].trim().length > 0;
+}
+
+function createHostedDeferredStartupBackgroundController(input: {
+  initialMailboxImport: Parameters<typeof hostedMailboxImportHasForegroundConversationWork>[0];
+  systemMailboxProcessingMode: boolean;
+}) {
+  const defer = !input.systemMailboxProcessingMode
+    && hostedMailboxImportHasForegroundConversationWork(input.initialMailboxImport);
+  let kicked = false;
+  let controllers: {
+    clinicalEnrichmentController: { kick(): void } | null;
+    detachedAssistantAskController: { kick(): void } | null;
+    ordinaryConsentedAssistantAskSelected: boolean;
+    selectedSystemMailboxOwnerItem: unknown;
+  } | null = null;
+
+  const kickControllers = (): void => {
+    if (kicked || !controllers) {
+      return;
+    }
+    kicked = true;
+    controllers.clinicalEnrichmentController?.kick();
+    if (!(controllers.ordinaryConsentedAssistantAskSelected && controllers.selectedSystemMailboxOwnerItem !== null)) {
+      // Approved continuations retain their foreground-priority drain behavior.
+      controllers.detachedAssistantAskController?.kick();
+    }
+  };
+  return {
+    attachControllers(next: NonNullable<typeof controllers>): void {
+      controllers = next;
+    },
+    kickControllers,
+    kickImmediatelyIfNotDeferred(): void {
+      if (!defer) {
+        kickControllers();
+      }
+    },
+  };
+}
+
+function buildInitialAssistantBootstrapPhaseOptions(input: {
+  confirmedAssistantTargetEnv: unknown;
+  initialAssistantBootstrap: import("@murphai/operator-config/hosted-assistant-config").HostedAssistantBootstrapResult | null;
+  invocationAssistantTarget: import("@murphai/operator-config/assistant-backend").AssistantModelTarget | null;
+  passOrdinal: number;
+  systemMailboxForegroundWakePrefetch: unknown;
+}): {
+  initialAssistantBootstrap?: import("@murphai/operator-config/hosted-assistant-config").HostedAssistantBootstrapResult;
+  initialAssistantDefaultTarget?: import("@murphai/operator-config/assistant-backend").AssistantModelTarget;
+} {
+  if (
+    input.passOrdinal !== 1
+    || Boolean(input.confirmedAssistantTargetEnv)
+    || Boolean(input.systemMailboxForegroundWakePrefetch)
+  ) {
+    return {};
+  }
+  return {
+    ...(input.initialAssistantBootstrap
+      ? { initialAssistantBootstrap: input.initialAssistantBootstrap }
+      : {}),
+    ...(input.invocationAssistantTarget
+      ? { initialAssistantDefaultTarget: input.invocationAssistantTarget }
+      : {}),
+  };
 }
 
 // Read-only protected checkpoint diagnostics reuse the pending-index schema owner.

@@ -132,7 +132,8 @@ while ordinary unfenced `/api/internal/hosted-workspace` reads omit it, plus
 active family-sponsorship billing fields for in-memory usage-gate projection)
 and runtime crypto context read in
 parallel outside the transaction under a bounded timeout and response-size guard,
-omitting either optional extension on timeout, error, or size cap so a committed
+retaining any enrichment input that already settled before the deadline and
+omitting only timed-out, failed, or oversized optional extensions so a committed
 claim is never delayed or dropped. The Worker honors bundled start inputs only
 from its own fresh canonical `claim` response (never from a caller-supplied
 admission snapshot), parses `workspaceRead` (forwarding any preloaded
@@ -141,7 +142,21 @@ admission snapshot), parses `workspaceRead` (forwarding any preloaded
 at the consumer with fallback to `/api/internal/hosted-workspace` and
 `/api/internal/hosted-runtime/crypto-context`, and starts target-independent R2
 secrets and snapshot-restore preparation immediately so they overlap with standby
-allocation, target selection, slot binding, and container readiness. Older Web
+allocation, target selection, slot binding, and container readiness. Fresh slot
+starts combine slot binding and container readiness into one
+`bindAndEnsureReadyForProcessing` Durable Object RPC under a single lifecycle
+lock (returning typed `ready`, `readiness_cleanup_unsettled`, or
+`readiness_failed` outcomes that preserve in-place retirement on owned-start
+readiness failures), and warm standby hits whose preparation inputs are already
+ready combine bind, readiness, and supervised launch into one
+`bindReadyAndStartSupervisedInvocation` RPC (preserving in-process
+`prepare_launch`, durable receipt registration, and typed non-ready stages),
+with mixed-version fallback to `bindAndEnsureReadyForProcessing` or
+`bindStandbySlot` + `ensureReadyForProcessing` + `startSupervisedInvocation`
+when a rolling receiver does not implement the composite methods. Unified
+runner slot and per-release standby coordinator lookups pass the existing
+best-effort `enam` `locationHint` on first creation while preserving global
+slot naming and eligibility. Older Web
 releases ignore the optional request flags and older Workers never send them, so
 Web and Worker remain deployable in either order.
 

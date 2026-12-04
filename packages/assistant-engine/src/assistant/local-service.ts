@@ -542,6 +542,30 @@ function buildCompletedAssistantAskResult(input: {
   })
 }
 
+function buildHostedBestEffortDiagnosticOption(
+  executionContext: AssistantExecutionContext | null,
+): { scheduleBestEffortDiagnostic?: (task: Promise<void>) => void } {
+  const scheduler = executionContext?.hosted?.scheduleBestEffortDiagnostic
+  return scheduler ? { scheduleBestEffortDiagnostic: scheduler } : {}
+}
+
+async function teardownAssistantTurnTypingIndicator(input: {
+  deliverySupersededTypingIndicator: boolean
+  executionContext: AssistantExecutionContext | null
+  typingIndicator: Parameters<typeof stopAssistantChannelTypingIndicator>[0]
+}): Promise<void> {
+  const typingCleanup = stopAssistantChannelTypingIndicator(input.typingIndicator, {
+    providerStop: !input.deliverySupersededTypingIndicator,
+  })
+  if (input.deliverySupersededTypingIndicator) {
+    // Delivery never awaits typing teardown (RELIABILITY.md typing contract).
+    input.executionContext?.hosted?.scheduleBestEffortDiagnostic?.(typingCleanup)
+    void typingCleanup
+    return
+  }
+  await typingCleanup
+}
+
 async function completeUnverifiedExternalAudienceTurn(input: {
   message: AssistantMessageInput
   plan: AssistantTurnSharedPlan
@@ -2638,6 +2662,7 @@ export async function sendAssistantMessageLocal(
           firstContactStateDocIds: sharedPlan.firstContactStateDocIds,
           outcome: finalDeliveryOutcome,
           response: finalResponse,
+          ...buildHostedBestEffortDiagnosticOption(executionContext),
           turnId: currentUserTurn.turnId,
           vault: input.vault,
         })
@@ -2744,8 +2769,10 @@ export async function sendAssistantMessageLocal(
         throw error
       } finally {
         activeTurnInputController?.close()
-        await stopAssistantChannelTypingIndicator(typingIndicator, {
-          providerStop: !deliverySupersededTypingIndicator,
+        await teardownAssistantTurnTypingIndicator({
+          deliverySupersededTypingIndicator,
+          executionContext,
+          typingIndicator,
         })
       }
     },

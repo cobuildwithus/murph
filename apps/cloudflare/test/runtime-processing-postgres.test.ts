@@ -91,7 +91,7 @@ describe("Postgres runtime orchestration", () => {
     await expect(ensurePostgresRuntimeProcessing({ ...h.source,
       RUNNER_CONTAINER: { getByName: primaryGet }, SMALL_RUNNER_CONTAINER: { getByName: smallGet },
     }, request)).resolves.toMatchObject({ kind: "runtime_processing_accepted", action: "woken" });
-    expect(smallGet).toHaveBeenCalledWith(retainedTarget);
+    expect(smallGet).toHaveBeenCalledWith(retainedTarget, { locationHint: "enam" });
     expect(primaryGet).not.toHaveBeenCalled();
     expect(h.container.startSupervisedInvocation).not.toHaveBeenCalled();
     expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
@@ -1182,5 +1182,227 @@ describe("completed demand recovery deadline", () => {
     expect(h.commands.filter(c => c.operation === "complete")).toEqual([{ operation: "complete", attemptId: "attempt-a", generation: "1", settledRunnerContainerName: target, immediateRecheckRequested: false }]);
     expect(h.commands.some(c => c.operation === "retire" || c.operation === "release")).toBe(false);
     expect(h.container.retireStandbySlot).not.toHaveBeenCalled();
+  });
+
+  it("uses composite bindAndEnsureReadyForProcessing in one RPC for fresh slots", async () => {
+    const h = harness();
+    const freshSlot = `runner--v-release_1--${"1".repeat(32)}`;
+    const bindAndEnsureReadyForProcessing = vi.fn(async (input) => ({
+      binding: {
+        bound: true as const,
+        claimId: input.claimId,
+        region: input.region,
+        releaseId: input.releaseId,
+        slotName: input.slotName,
+        userId: input.userId,
+      },
+      readiness: { kind: "ready" as const },
+      stage: "ready" as const,
+    }));
+    const compositeContainer = {
+      ...h.container,
+      bindAndEnsureReadyForProcessing,
+    } satisfies HostedExecutionContainerStubLike;
+    const source = { ...h.source, RUNNER_CONTAINER: { getByName: () => compositeContainer } };
+    const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+    const startingSelected = owner({ phase: "starting", runnerContainerName: freshSlot, workspaceVersion: null });
+    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+      if (command.operation === "claim") return response(startingUnassigned, "claimed");
+      if (command.operation === "select_target") return response(startingSelected, "updated");
+      if (command.operation === "accepted") return response({ ...startingSelected, phase: "active" }, "updated");
+      throw new Error(`Unexpected command: ${command.operation}`);
+    });
+
+    await expect(ensurePostgresRuntimeProcessing(source, request)).resolves.toMatchObject({
+      kind: "runtime_processing_accepted",
+      action: "started",
+    });
+    expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
+    expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
+    expect(h.container.ensureReadyForProcessing).not.toHaveBeenCalled();
+    expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
+  });
+
+  it("retires in place on composite readiness_failed for an owned start and retries on unsettled cleanup", async () => {
+    for (const stage of ["readiness_failed", "readiness_cleanup_unsettled"] as const) {
+      vi.clearAllMocks();
+      const h = harness();
+      const freshSlot = `runner--v-release_1--${"1".repeat(32)}`;
+      const bindAndEnsureReadyForProcessing = vi.fn(async (input) => (
+        stage === "readiness_failed"
+          ? {
+              binding: {
+                bound: true as const,
+                claimId: input.claimId,
+                region: input.region,
+                releaseId: input.releaseId,
+                slotName: input.slotName,
+                userId: input.userId,
+              },
+              errorMessage: "synthetic container boot failure",
+              stage: "readiness_failed" as const,
+            }
+          : {
+              binding: {
+                bound: true as const,
+                claimId: input.claimId,
+                region: input.region,
+                releaseId: input.releaseId,
+                slotName: input.slotName,
+                userId: input.userId,
+              },
+              stage: "readiness_cleanup_unsettled" as const,
+            }
+      ));
+      const compositeContainer = {
+        ...h.container,
+        bindAndEnsureReadyForProcessing,
+        readStandbySlotBinding: vi.fn(async () => ({ ...h.binding, state: "retired" as const, userId: null, claimId: null })),
+      } satisfies HostedExecutionContainerStubLike;
+      const source = { ...h.source, RUNNER_CONTAINER: { getByName: () => compositeContainer } };
+      const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+      const startingSelected = owner({ phase: "starting", runnerContainerName: freshSlot, workspaceVersion: null });
+      const operations: string[] = [];
+      let claims = 0;
+      vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+        operations.push(command.operation);
+        if (command.operation === "claim") {
+          claims += 1;
+          return claims === 1
+            ? response(startingUnassigned, "claimed")
+            : response(owner({ phase: "active", runnerContainerName: freshSlot }), "existing");
+        }
+        if (command.operation === "select_target") return response(startingSelected, "updated");
+        if (command.operation === "retire") return response({ ...startingSelected, phase: "retiring" }, "updated");
+        if (command.operation === "release") return response(null, "updated");
+        throw new Error(`Unexpected command: ${command.operation}`);
+      });
+
+      const result = await ensurePostgresRuntimeProcessing(source, request);
+      if (stage === "readiness_failed") {
+        expect(operations).toEqual(["claim", "select_target", "retire", "release", "claim"]);
+        expect(compositeContainer.retireStandbySlot).toHaveBeenCalledOnce();
+      } else {
+        expect(result).toMatchObject({ kind: "retry_later" });
+        expect(operations).toEqual(["claim", "select_target"]);
+        expect(compositeContainer.retireStandbySlot).not.toHaveBeenCalled();
+      }
+      expect(compositeContainer.startSupervisedInvocation).not.toHaveBeenCalled();
+    }
+  });
+
+  it("falls back to bindStandbySlot and ensureReadyForProcessing when composite RPC is missing during rollout", async () => {
+    const h = harness();
+    const freshSlot = `runner--v-release_1--${"1".repeat(32)}`;
+    const bindAndEnsureReadyForProcessing = vi.fn(async () => {
+      throw new Error("The Durable Object does not implement method bindAndEnsureReadyForProcessing.");
+    });
+    const mixedVersionContainer = {
+      ...h.container,
+      bindAndEnsureReadyForProcessing,
+    } satisfies HostedExecutionContainerStubLike;
+    const source = { ...h.source, RUNNER_CONTAINER: { getByName: () => mixedVersionContainer } };
+    const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+    const startingSelected = owner({ phase: "starting", runnerContainerName: freshSlot, workspaceVersion: null });
+    vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+      if (command.operation === "claim") return response(startingUnassigned, "claimed");
+      if (command.operation === "select_target") return response(startingSelected, "updated");
+      if (command.operation === "accepted") return response({ ...startingSelected, phase: "active" }, "updated");
+      throw new Error(`Unexpected command: ${command.operation}`);
+    });
+
+    await expect(ensurePostgresRuntimeProcessing(source, request)).resolves.toMatchObject({
+      kind: "runtime_processing_accepted",
+      action: "started",
+    });
+    expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
+    expect(h.container.bindStandbySlot).toHaveBeenCalledOnce();
+    expect(h.container.ensureReadyForProcessing).toHaveBeenCalledOnce();
+    expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
+  });
+
+  it("starts a warm standby hit in one bindReadyAndStartSupervisedInvocation RPC and falls back cleanly on rollout skew", async () => {
+    for (const mode of ["one_rpc", "missing_method_fallback"] as const) {
+      vi.clearAllMocks();
+      const h = harness();
+      const standbySlot = `runner--v-release_1--${"2".repeat(32)}`;
+      const claimReadyStandby = vi.fn(async () => ({ outcome: "claimed" as const, slotName: standbySlot }));
+      const coordinatorGetByName = vi.fn(() => ({
+        claimReadyStandby,
+        ensureReadyStandby: vi.fn(async () => ({ accepted: true as const })),
+        reportStandbySlotStopped: vi.fn(async () => undefined),
+      }));
+      const bindReadyAndStartSupervisedInvocation = vi.fn(async (input) => {
+        if (mode === "missing_method_fallback") {
+          throw new Error("The Durable Object does not implement method bindReadyAndStartSupervisedInvocation.");
+        }
+        return {
+          accepted: true as const,
+          binding: {
+            bound: true as const,
+            claimId: input.claimId,
+            region: input.region,
+            releaseId: input.releaseId,
+            slotName: input.slotName,
+            userId: input.userId,
+          },
+          readiness: { action: "already_warm" as const, kind: "ready" as const, preparesSupervisedLaunch: true as const },
+          stage: "started" as const,
+        };
+      });
+      const bindAndEnsureReadyForProcessing = vi.fn(async (input) => ({
+        binding: {
+          bound: true as const,
+          claimId: input.claimId,
+          region: input.region,
+          releaseId: input.releaseId,
+          slotName: input.slotName,
+          userId: input.userId,
+        },
+        readiness: { action: "already_warm" as const, kind: "ready" as const, preparesSupervisedLaunch: true as const },
+        stage: "ready" as const,
+      }));
+      const standbyContainer = {
+        ...h.container,
+        bindAndEnsureReadyForProcessing,
+        bindReadyAndStartSupervisedInvocation,
+      } satisfies HostedExecutionContainerStubLike;
+      const source = {
+        ...h.source,
+        HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+        RUNNER_CONTAINER: { getByName: () => standbyContainer },
+        STANDBY_COORDINATOR: { getByName: coordinatorGetByName },
+      };
+      const startingUnassigned = owner({ phase: "starting", runnerContainerName: null, workspaceVersion: null });
+      const startingSelected = owner({ phase: "starting", runnerContainerName: standbySlot, workspaceVersion: null });
+      vi.mocked(commandHostedRuntimeOwner).mockImplementation(async ({ command }) => {
+        if (command.operation === "claim") return response(startingUnassigned, "claimed");
+        if (command.operation === "select_target") return response(startingSelected, "updated");
+        if (command.operation === "accepted") return response({ ...startingSelected, phase: "active" }, "updated");
+        throw new Error(`Unexpected command: ${command.operation}`);
+      });
+
+      await expect(ensurePostgresRuntimeProcessing(source, {
+        ...request,
+        conversationWorkPending: true,
+      })).resolves.toMatchObject({
+        kind: "runtime_processing_accepted",
+        action: "started",
+      });
+      expect(coordinatorGetByName).toHaveBeenCalledWith(
+        "standby-coordinator--v-release_1--r-global",
+        { locationHint: "enam" },
+      );
+      expect(bindReadyAndStartSupervisedInvocation).toHaveBeenCalledOnce();
+      if (mode === "one_rpc") {
+        expect(bindAndEnsureReadyForProcessing).not.toHaveBeenCalled();
+        expect(h.container.bindStandbySlot).not.toHaveBeenCalled();
+        expect(h.container.ensureReadyForProcessing).not.toHaveBeenCalled();
+        expect(h.container.startSupervisedInvocation).not.toHaveBeenCalled();
+      } else {
+        expect(bindAndEnsureReadyForProcessing).toHaveBeenCalledOnce();
+        expect(h.container.startSupervisedInvocation).toHaveBeenCalledOnce();
+      }
+    }
   });
 });

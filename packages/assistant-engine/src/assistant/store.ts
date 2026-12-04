@@ -659,17 +659,48 @@ export async function listAssistantTranscriptTailEntries(
   return readAssistantTranscriptTailEntries(paths, sessionId, options.maxBytes)
 }
 
+function parseAssistantTranscriptEntryInputs(
+  entries: readonly AssistantTranscriptEntryInput[],
+): AssistantTranscriptEntry[] {
+  return entries.map((entry) => {
+    const createdAt =
+      normalizeNullableString(entry.createdAt) ?? new Date().toISOString()
+    const contentReceivedAt =
+      normalizeNullableString(entry.contentReceivedAt)
+      ?? (entry.kind === 'user' ? createdAt : null)
+    return assistantTranscriptEntrySchema.parse({
+      schema: 'murph.assistant-transcript-entry.v1',
+      kind: entry.kind,
+      text: entry.text,
+      createdAt,
+      ...(normalizeNullableString(entry.sourceOutboxIntentId)
+        ? { sourceOutboxIntentId: entry.sourceOutboxIntentId }
+        : {}),
+      ...(entry.standaloneAssistantContext === true
+        ? { standaloneAssistantContext: true as const }
+        : {}),
+      ...(contentReceivedAt
+        ? { contentReceivedAt }
+        : {}),
+    })
+  })
+}
+
 export async function appendAssistantTranscriptEntries(
   vault: string,
   sessionId: string,
   entries: readonly AssistantTranscriptEntryInput[],
 ): Promise<AssistantTranscriptEntry[]> {
-  const result = await appendAssistantTranscriptEntriesWithRefs(
-    vault,
-    sessionId,
-    entries,
-  )
-  return result.entries
+  return withAssistantRuntimeWriteLock(vault, async (paths) => {
+    if (entries.length === 0) {
+      return []
+    }
+
+    await ensureAssistantStateDirectory(paths.transcriptsDirectory)
+    const parsed = parseAssistantTranscriptEntryInputs(entries)
+    await appendTranscriptEntries(paths, sessionId, parsed)
+    return parsed
+  })
 }
 
 export async function appendAssistantTranscriptEntriesWithRefs(
@@ -691,28 +722,7 @@ export async function appendAssistantTranscriptEntriesWithRefs(
     await ensureAssistantStateDirectory(paths.transcriptsDirectory)
     const existingEntries = await readAssistantTranscriptEntries(paths, sessionId)
     const firstEntryIndex = existingEntries.length
-    const parsed = entries.map((entry) => {
-      const createdAt =
-        normalizeNullableString(entry.createdAt) ?? new Date().toISOString()
-      const contentReceivedAt =
-        normalizeNullableString(entry.contentReceivedAt)
-        ?? (entry.kind === 'user' ? createdAt : null)
-      return assistantTranscriptEntrySchema.parse({
-        schema: 'murph.assistant-transcript-entry.v1',
-        kind: entry.kind,
-        text: entry.text,
-        createdAt,
-        ...(normalizeNullableString(entry.sourceOutboxIntentId)
-          ? { sourceOutboxIntentId: entry.sourceOutboxIntentId }
-          : {}),
-        ...(entry.standaloneAssistantContext === true
-          ? { standaloneAssistantContext: true as const }
-          : {}),
-        ...(contentReceivedAt
-          ? { contentReceivedAt }
-          : {}),
-      })
-    })
+    const parsed = parseAssistantTranscriptEntryInputs(entries)
     await appendTranscriptEntries(paths, sessionId, parsed)
 
     return {

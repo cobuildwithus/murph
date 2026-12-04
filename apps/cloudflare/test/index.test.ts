@@ -438,7 +438,10 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
         },
       });
       expect(JSON.stringify(payload)).not.toContain("slot-one");
-      expect(getByName).toHaveBeenCalledWith("standby-coordinator--v-version-123--r-global");
+      expect(getByName).toHaveBeenCalledWith(
+        "standby-coordinator--v-version-123--r-global",
+        { locationHint: HOSTED_STANDBY_LOCATION_HINT },
+      );
       expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
       expect(claimReadyStandby).not.toHaveBeenCalled();
     } finally {
@@ -2079,8 +2082,12 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
       env,
     );
     expect(response.status).toBe(200);
-    expect(bank === "next" ? nextGetByName : exactGetByName)
-      .toHaveBeenCalledWith(selectedName ?? "member_123");
+    if (bank === "legacy") {
+      expect(exactGetByName).toHaveBeenCalledWith("member_123");
+    } else {
+      expect(bank === "next" ? nextGetByName : exactGetByName)
+        .toHaveBeenCalledWith(selectedName, { locationHint: HOSTED_STANDBY_LOCATION_HINT });
+    }
     expect(bank === "next" ? exactGetByName : nextGetByName).not.toHaveBeenCalled();
     expect(expireActivityForTest).toHaveBeenCalledWith({ userId: "member_123" });
   });

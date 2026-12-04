@@ -122,6 +122,13 @@ export interface RuntimeInvocationPreloadedInputs {
   workspaceRead?: Record<string, unknown>;
 }
 
+export type FreshStartRuntimeInvocationPreparer = ((
+  token: RunnerWriteFenceToken,
+  verifiedSlotBinding?: HostedStandbySlotBinding,
+) => Promise<PreparedRuntimeInvocation>) & {
+  waitForInputsReadyWithin?: (waitMs: number) => Promise<boolean>;
+};
+
 export class RuntimeInvocationPreparation {
   constructor(private readonly input: {
     env: HostedExecutionEnvironment;
@@ -142,12 +149,31 @@ export class RuntimeInvocationPreparation {
     commandBudget?: RuntimeProcessingCommandBudget;
     input: RuntimeInvocationInput;
     preloaded?: RuntimeInvocationPreloadedInputs;
-  }): (token: RunnerWriteFenceToken, verifiedSlotBinding?: HostedStandbySlotBinding) => Promise<PreparedRuntimeInvocation> {
+  }): FreshStartRuntimeInvocationPreparer {
     const preparationInputs = this.prepareInputs(input);
-    // Allocation can fail before consuming the reads. Observe rejection while
-    // their original request deadlines bound any remaining read-only work.
-    void preparationInputs.catch(() => undefined);
-    return (token, verifiedSlotBinding) => this.prepareWithInputs({ ...input, token }, preparationInputs, verifiedSlotBinding);
+    let inputsSettled = false;
+    const settled = preparationInputs.then(
+      () => { inputsSettled = true; },
+      () => { inputsSettled = true; },
+    );
+    const prepare: FreshStartRuntimeInvocationPreparer = (token, verifiedSlotBinding) =>
+      this.prepareWithInputs({ ...input, token }, preparationInputs, verifiedSlotBinding);
+    prepare.waitForInputsReadyWithin = async (waitMs: number): Promise<boolean> => {
+      if (inputsSettled) return true;
+      if (waitMs <= 0) return false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          settled.then(() => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), waitMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    };
+    return prepare;
   }
 
   private async prepareInputs(input: {

@@ -223,7 +223,7 @@ describe("completion client, router, and native receipt composition", () => {
     f.env.RUNNER_CONTAINER = { getByName: primaryGet };
     await recordHostedContainerRuntimeCompletionBestEffort({ ...f.input, fetchImpl: f.fetchImpl });
     expect(f.responses).toEqual([{ completed: true }]);
-    expect(smallGet).toHaveBeenCalledExactlyOnceWith(retainedTarget);
+    expect(smallGet).toHaveBeenCalledExactlyOnceWith(retainedTarget, { locationHint: "enam" });
     expect(primaryGet).not.toHaveBeenCalled();
   });
 
@@ -344,7 +344,7 @@ describe("completion client, router, and native receipt composition", () => {
     await expect(recordHostedContainerRuntimeCompletionBestEffort({ ...f.input, fetchImpl: f.fetchImpl })).resolves.toBeUndefined();
     expect(f.responses).toEqual([{ completed: false, reason }]);
     expect(f.fetchImpl).toHaveBeenCalledOnce();
-    expect(f.getByName).toHaveBeenCalledExactlyOnceWith(f.owner.runnerContainerName);
+    expect(f.getByName).toHaveBeenCalledExactlyOnceWith(f.owner.runnerContainerName, { locationHint: "enam" });
     expect(f.nativeCompletion).toHaveBeenCalledExactlyOnceWith({ userId: f.input.job.request.userId, ...f.identity, result: f.input.result });
     expect(f.recorded).not.toHaveBeenCalled();
     const canonicalRejected = reason === "canonical_completion_rejected";

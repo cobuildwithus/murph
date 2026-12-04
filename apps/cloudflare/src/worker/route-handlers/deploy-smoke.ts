@@ -46,6 +46,7 @@ import {
 } from "../public-routes.ts";
 import {
   HOSTED_RUNNER_REGION,
+  HOSTED_STANDBY_LOCATION_HINT,
   HOSTED_STANDBY_READY_TIMEOUT_MS,
   createHostedRunnerSlotName,
   readHostedStandbyMode,
@@ -293,7 +294,7 @@ async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
   }
   const coordinator = namespace.getByName(resolveHostedStandbyCoordinatorName({
     releaseId, region: HOSTED_RUNNER_REGION,
-  }));
+  }), { locationHint: HOSTED_STANDBY_LOCATION_HINT });
   if (!coordinator.readStandbyCoordinatorState) {
     throw new Error("Deploy standby inventory inspection is unavailable.");
   }

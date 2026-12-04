@@ -121,6 +121,8 @@ export function createHostedWebClinicalRecordsPort(input: {
         body: clinicalNotificationRequestSchema.parse({ ...request, purpose: "notification" }),
         boundUserId: input.boundUserId, description: "Hosted clinical notification policy", fetchImpl: input.fetchImpl,
         route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.clinicalRecordsReadRun,
+        replayOnceOnRetryableFailure: true,
+        replayOnceOnTruncatedJson: true,
         sensitiveResponseBody: { maxBytes: HOSTED_CLINICAL_RECORDS_METADATA_RESPONSE_MAX_BYTES },
         signal: options?.signal ?? null, timeoutMs: input.timeoutMs, transport: input.transport,
       });
@@ -130,6 +132,7 @@ export function createHostedWebClinicalRecordsPort(input: {
       const { appleClinicalReadSchema, appleClinicalReadResponseSchema } = await import("@murphai/hosted-execution/clinical-records");
       const result = await fetchHostedWebControlPlaneJson({ ...input, body: appleClinicalReadSchema.parse(request),
         description: "Clinical batch read", route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.appleClinicalRead,
+        replayOnceOnRetryableFailure: true, replayOnceOnTruncatedJson: true,
         sensitiveResponseBody: { maxBytes: 1_400_000 }, signal: options?.signal ?? null });
       return appleClinicalReadResponseSchema.parse(result);
     },
@@ -152,6 +155,8 @@ export function createHostedWebClinicalRecordsPort(input: {
         description: "Hosted clinical records read run",
         fetchImpl: input.fetchImpl,
         route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.clinicalRecordsReadRun,
+        replayOnceOnRetryableFailure: true,
+        replayOnceOnTruncatedJson: true,
         sensitiveResponseBody: {
           maxBytes: HOSTED_CLINICAL_RECORDS_METADATA_RESPONSE_MAX_BYTES,
         },

@@ -1,3 +1,17 @@
+diff --git a/dist/Github.js b/dist/Github.js
+index 32816b6110df063cc638126b06da4734e4978cf9..d2b4805c7580ec9e3091c418d2f88760316ce476 100644
+--- a/dist/Github.js
++++ b/dist/Github.js
+@@ -662,6 +662,9 @@ async function listAll(client, options) {
+     for (let page = 1; page <= 50; page++) {
+         const response = await client.issues.listForRepo({
+             ...split(options.repo),
++            // Only the trusted author's issues can match, so ask GitHub for those alone. An unfiltered
++            // scan stops seeing new issues once a repository passes the page ceiling.
++            ...(options.expectedAuthor ? { creator: options.expectedAuthor } : {}),
+             direction: 'asc',
+             page,
+             per_page: 100,
 diff --git a/dist/cli/internal/publish.d.ts b/dist/cli/internal/publish.d.ts
 index d9b9bef12bfab01c5957bb45ff1fe66f146f1fe4..a31c8d16da94f211fbd6adaabad0c3cfd749179c 100644
 --- a/dist/cli/internal/publish.d.ts
@@ -54,6 +68,29 @@ index 7cde16e8d77d48a9c0e73802cfee6b0cd4e59807..1e62e244e0fcbb641f336b442766290c
      const outcome = () => ({
          commented,
          consumed,
+diff --git a/src/Github.ts b/src/Github.ts
+index c128c8983e2f03eed8a3074326de1badf30c331c..7a6d7cd71d02ee8983ad12f3c5a2d99f5d254baf 100644
+--- a/src/Github.ts
++++ b/src/Github.ts
+@@ -1005,11 +1005,17 @@ export async function list(client: Client, options: index.Options): Promise<read
+   return collected
+ }
+ 
+-async function listAll(client: Client, options: { repo: string }): Promise<readonly Issue[]> {
++async function listAll(
++  client: Client,
++  options: { expectedAuthor?: string | undefined; repo: string },
++): Promise<readonly Issue[]> {
+   const collected: Issue[] = []
+   for (let page = 1; page <= 50; page++) {
+     const response = await client.issues.listForRepo({
+       ...split(options.repo),
++      // Only the trusted author's issues can match, so ask GitHub for those alone. An unfiltered
++      // scan stops seeing new issues once a repository passes the page ceiling.
++      ...(options.expectedAuthor ? { creator: options.expectedAuthor } : {}),
+       direction: 'asc',
+       page,
+       per_page: 100,
 diff --git a/src/cli/internal/publish.ts b/src/cli/internal/publish.ts
 index 605ce711e4be690a364ec7cc451b959b46051996..b3340257001e84f222905056c27589eda4cff169 100644
 --- a/src/cli/internal/publish.ts

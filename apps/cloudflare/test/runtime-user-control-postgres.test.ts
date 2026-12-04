@@ -54,7 +54,7 @@ describe("Postgres runtime user controls", () => {
       // Deletion remains blocked on its separate upload-drain proof after the exact stop.
       await expect(deletePostgresRunnerUserData(source, h.userId)).resolves.toMatchObject({ ok: false, reason: "r2_upload_drain_pending" });
     }
-    expect(smallGet).toHaveBeenCalledExactlyOnceWith(h.target);
+    expect(smallGet).toHaveBeenCalledExactlyOnceWith(h.target, { locationHint: "enam" });
     expect(h.source.RUNNER_CONTAINER.getByName).not.toHaveBeenCalled();
     expect(h.slot.bindStandbySlot).not.toHaveBeenCalled();
     expect(h.slot.retireStandbySlot).toHaveBeenCalledExactlyOnceWith({

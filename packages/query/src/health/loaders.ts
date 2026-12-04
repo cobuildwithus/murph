@@ -263,6 +263,28 @@ export async function readMarkdownDocument(
   return outcome.document;
 }
 
+export async function readMarkdownDocumentIfContains(
+  vaultRoot: string,
+  relativePath: string,
+  requiredSubstring: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<MarkdownDocumentRecord | null> {
+  options.signal?.throwIfAborted();
+  const absolutePath = path.join(vaultRoot, relativePath);
+  const markdown = await readFile(absolutePath, {
+    encoding: "utf8",
+    signal: options.signal,
+  });
+  if (!markdown.includes(requiredSubstring)) {
+    return null;
+  }
+  const outcome = parseMarkdownDocumentOutcome(relativePath, markdown);
+  if (!outcome.ok) {
+    throw toStrictParseError(outcome);
+  }
+  return outcome.document;
+}
+
 export async function readOptionalMarkdownDocument(
   vaultRoot: string,
   relativePath: string,
