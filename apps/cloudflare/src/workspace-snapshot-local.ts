@@ -370,8 +370,19 @@ export async function restoreEncryptedWorkspaceSnapshot(input: {
 
   return await restoreEncryptedWorkspaceSnapshotFromEncryptedStream({
     ...restore,
-    encryptedStream: createReadStream(resolvedEncryptedFilePath),
+    encryptedStream: readEncryptedWorkspaceSnapshotFile(resolvedEncryptedFilePath),
   });
+}
+
+// Open the file lazily inside the consumer pipeline so an intervening unlink
+// rejects through the restore promise instead of emitting an uncaught stream error.
+async function* readEncryptedWorkspaceSnapshotFile(
+  filePath: string,
+): AsyncIterable<Uint8Array> {
+  const stream = createReadStream(filePath);
+  for await (const chunk of stream) {
+    yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  }
 }
 
 export async function restoreEncryptedWorkspaceSnapshotFromEncryptedStream(input: {

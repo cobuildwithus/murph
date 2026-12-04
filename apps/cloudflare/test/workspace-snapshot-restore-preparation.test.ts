@@ -527,6 +527,79 @@ describe("committed checkpoint archive reuse", () => {
       await rm(root, { force: true, recursive: true });
     }
   });
+
+  it("falls back cleanly to R2 without an uncaught stream error when a newer checkpoint replaces the retained archive mid-restore", async () => {
+    const fixture = await createSnapshotFixture();
+    const root = await mkdtemp(path.join(tmpdir(), "snapshot-committed-race-"));
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => {
+      uncaught.push(error);
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const first = await createCommittedArchive(fixture, root);
+      const second = await createCommittedArchive(fixture, root);
+      const firstEncryptedBytes = await readFile(first.encrypted.encryptedFilePath);
+      const fetchMock = vi.fn(async (...args: unknown[]) => {
+        const url = readRequestUrl(args);
+        if (url.endsWith(`/workspace-snapshots/${first.ref.snapshotId}/data-key/unwrap`)) {
+          return jsonResponse({ dataKey: fixture.dataKeyBase64 });
+        }
+        if (url.endsWith(`/workspace-snapshots/${first.ref.snapshotId}/presign-get`)) {
+          return jsonResponse({
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            getUrl: createPreparedGetUrl("first.snapshot.enc"),
+          });
+        }
+        if (url.startsWith("https://r2.example.test/first.snapshot.enc")) {
+          return new Response(new Uint8Array(firstEncryptedBytes), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      const port = createLocalArchivePort(fetchMock);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: first.encrypted.encryptedFilePath,
+        ref: first.ref,
+        temporaryDirectoryPath: first.encrypted.temporaryDirectoryPath,
+      });
+
+      const durableRoot = path.join(root, "raced", "durable");
+      const restorePromise = port.restoreWorkspaceSnapshot({
+        durableRoot,
+        extractPaths: ["./vault"],
+        ref: first.ref,
+        usePreparedRestore: false,
+      });
+      // Replace the retained archive immediately after restore starts so an
+      // intervening unlink races stat/mkdir before stream consumption.
+      await stat(first.encrypted.encryptedFilePath).catch(() => undefined);
+      await port.retainCommittedSnapshotArchive?.({
+        dataKey: fixture.dataKeyBase64,
+        encryptedFilePath: second.encrypted.encryptedFilePath,
+        ref: second.ref,
+        temporaryDirectoryPath: second.encrypted.temporaryDirectoryPath,
+      });
+
+      const timing = await restorePromise;
+      expect(uncaught).toEqual([]);
+      expect(await readFile(path.join(durableRoot, "vault", "note.md"), "utf8")).toBe(
+        "committed vault note\n",
+      );
+      await expect(access(second.encrypted.encryptedFilePath)).resolves.toBeUndefined();
+      // Either the local read won before replacement or it fell back cleanly to R2.
+      if (!timing || timing.localCheckpointArchive !== true) {
+        expect(fetchMock).toHaveBeenCalled();
+      }
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      warn.mockRestore();
+      fixture.dataKey.fill(0);
+      fixture.rootKey.fill(0);
+      await rm(root, { force: true, recursive: true });
+    }
+  });
 });
 
 describe("runHostedWorkspaceSnapshotRestorePreparationWithinBudget", () => {
