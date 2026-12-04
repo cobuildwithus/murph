@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { afterEach, test, vi } from "vitest";
 import type { CanonicalEntity } from "../src/canonical-entities.ts";
+import { readBrowserVaultReplicaSource, readBrowserVaultReplicaVault } from "../src/browser-replica/source.ts";
+import * as sources from "../src/vault-source.ts";
 import { createBrowserVaultReplica } from "../src/browser-replica/build.ts";
 import { createVaultReadModel } from "../src/read-model.ts";
 import { isDefaultProjectedQueryEntity } from "../src/query-visibility.ts";
@@ -97,3 +100,56 @@ for (const checkpoint of [0, 1, 2, 3, 4]) {
     assert.equal(assistant.mock.calls.length, 0);
   });
 }
+
+function replicaSourceFixture(mixed: boolean) {
+  const { vault, sourceBundleHash } = fixture(!mixed);
+  const first = vault.entities[0]!;
+  const audit: CanonicalEntity = { ...first, family: "audit", entityId: "aud_synthetic", kind: "create" };
+  const sample: CanonicalEntity = {
+    ...first, family: "sample", kind: "metric_sample", entityId: "smp_synthetic",
+    stream: "glucose", attributes: { metric: "glucose", quality: "raw", source: "device", value: 127, unit: "mg_dL" },
+  };
+  const entities = [...vault.entities, audit, ...(mixed ? [sample] : [])];
+  vi.spyOn(sources, "readVaultSourceStrict").mockResolvedValue({ entities, metadata: vault.metadata });
+  return { vaultRoot: vault.vaultRoot, sourceBundleHash };
+}
+
+// SHA-256 of the complete serialized replicas produced by the pre-refactor builder.
+test.each([
+  [false, 1, "94e47256f17f3bc555053bcc93dd96e4b3a7ca963688b7df94a9369acdd9bbbc"],
+  [true, 2, "4628a44b992628d80aa1d61a23c0471e97d0319124e7af55136ad6e2b24756f0"],
+] as const)("strict source and replica preserve the published bytes (hidden wearable inputs: %s)", async (mixed, collections, digest) => {
+  const { vaultRoot, sourceBundleHash } = replicaSourceFixture(mixed);
+  const collected = vi.spyOn(candidates, "collectWearableDataset");
+  const { metricPoints, vault } = await readBrowserVaultReplicaSource(vaultRoot);
+  assert.deepEqual(vault.entities, (await readBrowserVaultReplicaVault(vaultRoot)).entities);
+  // The hosted caller extracts these two fields and reads experiments between calls.
+  assert.equal(vault.experiments.length, 0);
+  const replica = await createBrowserVaultReplica({ vault, metricPoints, generatedAt, sourceBundleHash });
+  assert.equal(createHash("sha256").update(JSON.stringify(replica)).digest("hex"), digest);
+  assert.equal(collected.mock.calls.length, collections);
+  assert.ok(vault.entities.every(isDefaultProjectedQueryEntity));
+});
+
+test.each(["visibility", "value"] as const)("a %s change between source and build invalidates prepared wearable inputs", async edit => {
+  const { vaultRoot, sourceBundleHash } = replicaSourceFixture(false);
+  const { metricPoints, vault } = await readBrowserVaultReplicaSource(vaultRoot);
+  const changed = vault.events[0]!;
+  if (edit === "visibility") delete changed.attributes.canonicalFact;
+  else changed.attributes.value = 321;
+  const collected = vi.spyOn(candidates, "collectWearableDataset");
+  const replica = await createBrowserVaultReplica({ vault, metricPoints, generatedAt, sourceBundleHash });
+  assert.equal(collected.mock.calls.length, 1);
+  const referenceVault = createVaultReadModel({ ...vault, entities: vault.entities });
+  const reference = await createBrowserVaultReplica({ vault: referenceVault, metricPoints, generatedAt, sourceBundleHash });
+  assert.equal(JSON.stringify(replica), JSON.stringify(reference));
+  if (edit === "visibility") assert.ok(!replica.entities.some(entity => entity.id === changed.entityId));
+});
+
+test("a browser-only derivation error propagates when building the replica", async () => {
+  const { vaultRoot, sourceBundleHash } = replicaSourceFixture(false);
+  const failure = new Error("Synthetic source health failure");
+  vi.spyOn(wearables, "summarizeWearableSourceHealthFromBundle").mockImplementation(() => { throw failure; });
+  const source = await readBrowserVaultReplicaSource(vaultRoot);
+  await assert.rejects(createBrowserVaultReplica({ ...source, generatedAt, sourceBundleHash }), error => error === failure);
+});

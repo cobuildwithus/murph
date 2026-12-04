@@ -11,7 +11,10 @@ import * as source from "../src/vault-source.ts";
 import * as summaries from "../src/summaries.ts";
 import * as metrics from "../src/metrics/projection.ts";
 import * as candidates from "../src/wearables/candidates.ts";
+import * as searchStore from "../src/projection/search-store.ts";
 import * as metricStore from "../src/projection/metric-store.ts";
+import * as wearableStore from "../src/projection/wearable-summary-store.ts";
+import * as search from "../src/search-shared.ts";
 import * as projector from "../src/projection/wearable-summary-projector.ts";
 import { publishQueryProjectionSections } from "../src/projection/rebuild.ts";
 import { readFreshQueryProjectionSections, readProjectionStatus } from "../src/projection/freshness.ts";
@@ -308,38 +311,99 @@ test("interrupted temporary builds are replaced on the next publication", async 
   finally { database.close(); }
 });
 
-test("a later publication failure leaves earlier sections fresh and the failed file byte-identical, skips capture and retries", async () => {
+function sectionFiles(root: string) {
+  const location = currentQueryProjectionLocation(root);
+  return QUERY_PROJECTION_SECTION_NAMES.map(section => queryProjectionSectionPath(location, section));
+}
+
+test("all staged section files equal independently built sections byte for byte", async () => {
+  const { root } = await fixture();
+  const reference = await tempRoot();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date("2026-07-12T12:00:00Z"));
+    for (const section of QUERY_PROJECTION_SECTION_NAMES) {
+      await publishQueryProjectionSections(root, [section], () => undefined, { location: { vaultRoot: reference } });
+    }
+    await query.rebuildQueryProjection(root);
+    assert.deepEqual(await Promise.all(sectionFiles(root).map(file => readFile(file))),
+      await Promise.all(sectionFiles(reference).map(file => readFile(file))));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a final entity write failure preserves every published file and the next rebuild succeeds", async () => {
   const { root, events } = await fixture();
   await query.rebuildQueryProjection(root);
-  const location = currentQueryProjectionLocation(root);
-  const metricsPath = queryProjectionSectionPath(location, "metrics");
-  const entitiesPath = queryProjectionSectionPath(location, "entities");
-  const previousMetrics = await readFile(metricsPath);
-  const previousEntities = await readFile(entitiesPath);
+  const files = sectionFiles(root);
+  const previous = await Promise.all(files.map(file => readFile(file)));
   await withCanonicalWriteLock(root, () => appendFile(path.join(root, eventPath), JSON.stringify({
     ...events[0], value: 9300, lifecycle: { revision: 2 }, recordedAt: "2026-07-12T12:00:00Z",
   }) + "\n"));
-  const insert = metricStore.insertMetricPoints;
-  const failure = new Error("synthetic metric insertion failure");
-  const fail = vi.spyOn(metricStore, "insertMetricPoints").mockImplementation((...args) => {
+  const metricsWritten = vi.spyOn(metricStore, "insertMetricPoints");
+  const wearablesDerived = vi.spyOn(projector, "buildWearableSummaryProjectionFromDataset");
+  const wearablesWritten = vi.spyOn(wearableStore, "insertWearableSummaryRows");
+  const searchDerived = vi.spyOn(search, "materializeSearchDocuments");
+  const insert = searchStore.insertSearchDocuments;
+  const failure = new Error("Synthetic search insertion failure");
+  const fail = vi.spyOn(searchStore, "insertSearchDocuments").mockImplementation((...args) => {
     insert(...args);
     throw failure;
   });
   const capture = vi.fn();
-  // Reversed requests still publish in the canonical entities/metrics order.
-  await assert.rejects(publishQueryProjectionSections(root, ["metrics", "entities"], capture), error => error === failure);
+  await assert.rejects(publishQueryProjectionSections(root, QUERY_PROJECTION_SECTION_NAMES, capture), error => error === failure);
   assert.equal(capture.mock.calls.length, 0);
-  assert.notDeepEqual(await readFile(entitiesPath), previousEntities);
-  assert.deepEqual(await readFile(metricsPath), previousMetrics);
-  assert.deepEqual(await fresh(root), ["entities"]);
-  assert.equal(listStoredMetricPoints(location, { metricKey: "steps" })[0]?.value, 8000);
+  assert.ok(metricsWritten.mock.invocationCallOrder[0]! < wearablesDerived.mock.invocationCallOrder[0]!);
+  assert.ok(wearablesWritten.mock.invocationCallOrder[0]! < searchDerived.mock.invocationCallOrder[0]!);
+  assert.deepEqual(await Promise.all(files.map(file => readFile(file))), previous);
+  assert.deepEqual(readdirSync(path.dirname(files[0]!)).sort(), files.map(file => path.basename(file)).sort());
+  assert.deepEqual(await fresh(root), []);
   fail.mockRestore();
-  const entitiesAfter = await readFile(entitiesPath);
-  await publishQueryProjectionSections(root, ["entities", "metrics"], capture);
+  await publishQueryProjectionSections(root, QUERY_PROJECTION_SECTION_NAMES, capture);
   assert.equal(capture.mock.calls.length, 1);
-  assert.deepEqual(await readFile(entitiesPath), entitiesAfter);
-  assert.deepEqual(await fresh(root), ["entities", "metrics"]);
-  assert.equal(listStoredMetricPoints(location, { metricKey: "steps" })[0]?.value, 9300);
+  assert.deepEqual(await fresh(root), QUERY_PROJECTION_SECTION_NAMES);
+  assert.equal(listStoredMetricPoints(currentQueryProjectionLocation(root), { metricKey: "steps" })[0]?.value, 9300);
+});
+
+test("a failed certificate write preserves the entire tentative batch", async () => {
+  const { root } = await fixture();
+  await withCanonicalWriteLock(root, () => query.rebuildQueryProjection(root));
+  const files = sectionFiles(root);
+  const previous = await Promise.all(files.map(file => readFile(file)));
+  const schema = await import("../src/projection/schema.ts");
+  const write = schema.writeMeta;
+  const failure = new Error("Synthetic batch certification failure");
+  let stamps = 0;
+  const fail = vi.spyOn(schema, "writeMeta").mockImplementation((database, key, value) => {
+    write(database, key, value);
+    if (key === QUERY_PROJECTION_CERTIFICATE_KEY && ++stamps === 2) throw failure;
+  });
+  const read = vi.spyOn(source, "readVaultSourceStrict");
+  const capture = vi.fn();
+  await assert.rejects(publishQueryProjectionSections(root, QUERY_PROJECTION_SECTION_NAMES, capture), error => error === failure);
+  assert.equal(capture.mock.calls.length, 0);
+  assert.deepEqual(await Promise.all(files.map(file => readFile(file))), previous);
+  fail.mockRestore();
+  await publishQueryProjectionSections(root, QUERY_PROJECTION_SECTION_NAMES, capture);
+  assert.equal(read.mock.calls.length, 0);
+  assert.equal(capture.mock.calls.length, 1);
+  assert.deepEqual(await fresh(root), QUERY_PROJECTION_SECTION_NAMES);
+});
+
+test("a malformed entities source leaves even matching tentative sections untouched", async () => {
+  const { root } = await fixture();
+  await withCanonicalWriteLock(root, () => query.rebuildQueryProjection(root));
+  const files = sectionFiles(root);
+  const previous = await Promise.all(files.map(file => readFile(file)));
+  const food = path.join(root, "bank/foods/broken.md");
+  await mkdir(path.dirname(food), { recursive: true });
+  await writeFile(food, "---\ntitle: Unclosed fixture\n");
+  const capture = vi.fn();
+  await assert.rejects(publishQueryProjectionSections(root, ["metrics", "wearables", "entities"], capture));
+  assert.equal(capture.mock.calls.length, 0);
+  assert.deepEqual(await Promise.all(files.map(file => readFile(file))), previous);
+  assert.deepEqual(await fresh(root), []);
 });
 
 for (const section of QUERY_PROJECTION_SECTION_NAMES) {
