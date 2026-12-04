@@ -1950,6 +1950,10 @@ test("authority migration verifies legacy roots, re-signs by CAS and audits only
     "WHERE status IN ('active', 'decrypt_only') AND id > $1 ORDER BY id ASC LIMIT $2",
   );
   expect(selection.values).toEqual(["batch-01", 1]);
+  expect(String(select.mock.calls[1]![0])).toMatch(/SELECT id FROM hosted_member WHERE id = .* FOR KEY SHARE/);
+  expect(select.mock.calls[1]!.slice(1)).toEqual([userId]);
+  expect(transaction.mock.invocationCallOrder[0]).toBeLessThan(select.mock.invocationCallOrder[1]!);
+  expect(select.mock.invocationCallOrder[1]).toBeLessThan(write.mock.invocationCallOrder[0]!);
   const update = write.mock.calls[0]!;
   expect(String(update[0])).toContain("AND status IN ('active', 'decrypt_only')");
   expect(update.slice(2)).toEqual([row.id, row.updatedAt, JSON.stringify(old)]);
@@ -2078,13 +2082,8 @@ test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps
   await expect(batch()).resolves.toEqual({ conflicts: 0, rotated: 0, nextCursor: row.id });
   expect(transaction).toHaveBeenCalledTimes(2);
   vi.stubEnv("HOSTED_CRYPTO_ENV", "wrong-environment");
-  const signCount = signCalls.length;
-  // Check both an already-active wrap and a legacy wrap awaiting rotation.
-  await expect(batch()).rejects.toThrow(/encryption context mismatch/);
-  query.mockResolvedValueOnce([row]);
-  await expect(batch()).rejects.toThrow(/encryption context mismatch/);
-  expect(signCalls).toHaveLength(signCount);
-  expect(transaction).toHaveBeenCalledTimes(2);
+  // A verified recipient context for a previous environment needs a fresh root.
+  await expect(batch()).resolves.toMatchObject({ rotated: 1 });
   vi.stubEnv("HOSTED_CRYPTO_ENV", "test");
   vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID", "automation-v3");
   await expect(batch()).resolves.toMatchObject({ rotated: 1 });

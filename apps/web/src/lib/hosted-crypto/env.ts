@@ -41,6 +41,31 @@ export function getHostedWebCryptoConfig(
   if (cachedConfig && source === process.env && process.env.NODE_ENV !== "test") {
     return cachedConfig;
   }
+  const active = readHostedWebCryptoPublicConfig(source);
+  const config: HostedWebCryptoConfig = {
+    ...active,
+    authorityVerifyKeyring: createHostedAuthorityVerifyKeyring({
+      activeKeyVersionName: active.authoritySignKeyVersionName,
+      activePublicKeyPem: active.authoritySignPublicKeyPem,
+      keyringJson: readOptionalEnv(
+        source,
+        "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
+      ),
+      keyringJson2: readOptionalEnv(
+        source,
+        "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",
+      ),
+    }),
+    gcpKms: createHostedGcpKmsClientFromEnv(source),
+    webWrapKmsKeyName: readRequiredEnv(source, "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME"),
+  };
+  if (source === process.env && process.env.NODE_ENV !== "test") {
+    cachedConfig = config;
+  }
+  return config;
+}
+
+export function readHostedWebCryptoPublicConfig(source: NodeJS.ProcessEnv = process.env) {
   const recoveryRecipient = readOptionalRecipientKeyPair(source, {
     recipient: "recovery-offline",
     keyringEnv: "HOSTED_CRYPTO_RECOVERY_PUBLIC_KEYRING_JSON",
@@ -74,37 +99,19 @@ export function getHostedWebCryptoConfig(
   const cloudflareAutomation = selectActiveHostedCloudflareAutomationRecipient({
     cloudflareAutomationPublicKeyring,
   });
-  const config: HostedWebCryptoConfig = {
+  return {
     authoritySignKeyVersionName,
     authoritySignPublicKeyPem,
-    authorityVerifyKeyring: createHostedAuthorityVerifyKeyring({
-      activeKeyVersionName: authoritySignKeyVersionName,
-      activePublicKeyPem: authoritySignPublicKeyPem,
-      keyringJson: readOptionalEnv(
-        source,
-        "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON",
-      ),
-      keyringJson2: readOptionalEnv(
-        source,
-        "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2",
-      ),
-    }),
     cloudflareAutomationPublicKeyring,
     cloudflareAutomationPublicJwk: cloudflareAutomation.publicJwk,
     cloudflareAutomationRecipientKeyId: cloudflareAutomation.recipientKeyId,
     env: readHostedCryptoEnv(source),
-    gcpKms: createHostedGcpKmsClientFromEnv(source),
     recoveryPublicJwk: recoveryRecipient.publicJwk,
     recoveryRecipientKeyId: recoveryRecipient.keyId,
     teeRuntimeAttestedPolicyId: teeRuntimeRecipient.policyId,
     teeRuntimePublicJwk: teeRuntimeRecipient.publicJwk,
     teeRuntimeRecipientKeyId: teeRuntimeRecipient.keyId,
-    webWrapKmsKeyName: readRequiredEnv(source, "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME"),
   };
-  if (source === process.env && process.env.NODE_ENV !== "test") {
-    cachedConfig = config;
-  }
-  return config;
 }
 
 export function selectActiveHostedCloudflareAutomationRecipient(

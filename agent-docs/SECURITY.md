@@ -2127,6 +2127,21 @@ usage diagnostics bind the member at signed transport, reject group workspaces,
 and expose only bounded ledger aggregates and sanitized tool byte counters;
 model arguments never choose a member or database.
 
+## Hosted Ops crypto migration
+
+The hosted crypto migration route requires an active, allowlisted Ops session.
+Mutations also require an allowed origin and a closed, bounded batch request.
+Vercel owns database and KMS access. Status exposes configured key identifiers,
+algorithm names and SQL aggregates. Mutation responses carry counts and an
+envelope pagination cursor. The local CLI uses the existing Ops browser profile.
+
+A KMS-readable rewrap verifies the original signer and environment-bound wrap,
+retains the root and generation, and verifies the replacement signature before
+opening a transaction. The member lock precedes the domain lock. The envelope
+and audit writes commit together only if the original status and signed JSON
+still match. Runtime history requires its own decrypt-capable recipient.
+See the [hosted Web migration commands](../apps/web/README.md#hosted-ops-post-quantum-migration).
+
 ## Hosted operator tasks
 
 Linq `leave_group` uses the existing Ops authentication and same-origin boundary,
