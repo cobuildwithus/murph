@@ -2050,6 +2050,7 @@ scans up to 25 rows by default. Set `--limit` to a value from 1 through 50.
 | `--resign-authority` | Verify and re-sign readable envelopes with the configured authority. |
 | `--rotate-active-recipients` | Create a fresh active ingress or runtime generation when any configured recipient wrap is missing or stale. The previous generation becomes decrypt-only. |
 | `--rewrap-kms-readable` | Rebuild recipient wraps in place for active and decrypt-only control and device roots, and for decrypt-only ingress roots. The root bytes, key ID, generation, status and KMS wrap survive. |
+| `--rewrap-decrypt-only-runtime` | Ask the Worker to rewrap historical runtime roots with one P-256 automation wrap. Requires a decrypt-only source key, an active ML-KEM automation key, ML-DSA authority and callback keys, and no optional recipients. |
 
 A single request prints one JSON page. Add `--drain` to follow the cursor
 until `nextAfterId` is null or the page budget is reached. The default budget

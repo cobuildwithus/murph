@@ -1392,6 +1392,8 @@ function leftPadTo32(value: Uint8Array): Uint8Array {
   return out;
 }
 
+export { canonicalJson as canonicalHostedCryptoJson };
+
 function canonicalJson(value: unknown): string {
   if (value === null) {
     return "null";

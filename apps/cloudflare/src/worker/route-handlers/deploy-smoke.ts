@@ -1,3 +1,4 @@
+import { readHostedExecutionSignatureHeaders } from "@murphai/hosted-execution/auth";
 import { CLINICAL_DAILY_NOTICE_REVISION } from "@murphai/hosted-execution/clinical-records-boundary";
 import { readHostedRunnerDeployment, scopeHostedRunnerReleaseEnvironment } from "../../hosted-runner-release.ts";
 import {
@@ -110,12 +111,14 @@ export const deploySmokeRoutes: readonly DeclarativeRoute<WorkerRouteContext>[] 
 export function handleTemporalWorkerBindingAdmissionRoute(
   context: WorkerRouteContext,
 ): Response {
+  const { keyId: signingKeyId } = readHostedExecutionSignatureHeaders(context.request.headers);
+  if (!signingKeyId) return json({ error: "Unauthorized" }, 401);
   const admission = {
     bindingContractRevision: HOSTED_TEMPORAL_WORKER_BINDING_CONTRACT_REVISION,
     environment: "production",
     kind: HOSTED_TEMPORAL_WORKER_BINDING_ADMISSION_KIND,
     owner: "cloudflare",
-    signingKeyId: context.environment.webCallbackSigning.keyId,
+    signingKeyId,
   } satisfies HostedTemporalWorkerBindingAdmission;
   const response = json(admission);
   response.headers.set("cache-control", "no-store");

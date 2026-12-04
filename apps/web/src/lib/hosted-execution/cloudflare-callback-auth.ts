@@ -1,3 +1,4 @@
+import { readHostedCloudflareCallbackKeyring } from "./environment";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { RequestBodyTooLargeError, RequestInputError } from "@murphai/hosted-execution/request-input";
 import {
@@ -6,13 +7,9 @@ import {
 import {
   decodeCallbackSignature,
   encodeHostedExecutionSignedRequestPayload,
-  parseCallbackKeyJsonObject,
-  parseCallbackVerificationKey,
-  readCallbackVerificationKeyring,
   readHostedExecutionRuntimeAuthority,
   readHostedExecutionSignatureHeaders,
   verifyCallbackSignature,
-  type CallbackVerificationKey,
 } from "@murphai/hosted-execution/auth";
 
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
@@ -24,12 +21,10 @@ import {
   type HostedCallbackRequestNonceStore,
 } from "./internal-request-nonces";
 
-const DEFAULT_HOSTED_CLOUDFLARE_CALLBACK_KEY_ID = "v1";
 const HOSTED_CLOUDFLARE_CALLBACK_MAX_TIMESTAMP_SKEW_MS = 60_000;
 const HOSTED_CLOUDFLARE_CALLBACK_NONCE_MIN_LENGTH = 16;
 const HOSTED_TEMPORAL_WORKER_BINDING_ADMISSION_NONCE_OWNER =
   "system:temporal-worker-binding-admission";
-type EnvSource = Readonly<Record<string, string | undefined>>;
 
 interface HostedCloudflareCallbackRequestOptions {
   maxBodyBytes: number;
@@ -221,29 +216,6 @@ async function readHostedCloudflareCallbackPayload(
   }
 
   return (await readRawBodyBuffer(request.clone(), limit)).toString("utf8");
-}
-
-function readHostedCloudflareCallbackKeyring(source: EnvSource): ReadonlyMap<string, CallbackVerificationKey> {
-  const currentKeyId =
-    normalizeOptionalString(source.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID)
-    ?? DEFAULT_HOSTED_CLOUDFLARE_CALLBACK_KEY_ID;
-  const currentPublicKey = requirePublicJwk(
-    normalizeOptionalString(source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK),
-    "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK",
-  );
-  return readCallbackVerificationKeyring(
-    currentKeyId,
-    currentPublicKey,
-    normalizeOptionalString(source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON),
-  );
-}
-
-function requirePublicJwk(value: string | null, label: string): CallbackVerificationKey {
-  if (!value) {
-    throw new TypeError(`${label} is required for hosted Cloudflare callback verification.`);
-  }
-
-  return parseCallbackVerificationKey(parseCallbackKeyJsonObject(value, label), label);
 }
 
 function requireHostedExecutionUserId(request: Request): string {

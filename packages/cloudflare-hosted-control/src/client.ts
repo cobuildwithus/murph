@@ -1,3 +1,6 @@
+import {
+  parseRuntimeRootRewrapResponse, RUNTIME_ROOT_REWRAP_PATH, type RuntimeRootRewrapRequest,
+} from "./runtime-root-rewrap.ts";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { parseHostedRuntimeResourcePurge, parseHostedRuntimeResourcePurgeResponse, type HostedRuntimeResourcePurge } from "@murphai/hosted-execution/runtime-resource-purge";
 import {
@@ -249,8 +252,10 @@ export interface CloudflareHostedControlClient {
     signal?: AbortSignal;
     userId: string;
   }): Promise<CloudflareHostedControlBrowserVaultSession>;
+  rewrapDecryptOnlyRuntimeRoot(input: RuntimeRootRewrapRequest): Promise<ReturnType<typeof parseRuntimeRootRewrapResponse>>;
   createBrowserVaultExportSession(input: {
     acceptsBucketedReplica?: boolean;
+    settingsExportP256Fallback?: true;
     browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     userId: string;
@@ -414,7 +419,7 @@ export function createCloudflareHostedControlClient(
     sessionPurpose?: "export";
     signal?: AbortSignal;
     userId: string;
-  }): Promise<CloudflareHostedControlBrowserVaultSession> => {
+  }, settingsExportP256Fallback = false): Promise<CloudflareHostedControlBrowserVaultSession> => {
     const userId = requireCloudflareHostedControlUserId(input.userId);
     const browserPublicKeyJwk = parseHostedBrowserSessionPublicKeyJwk(input.browserPublicKeyJwk);
     const replicaRef = parseHostedBrowserVaultReplicaRef(
@@ -447,6 +452,7 @@ export function createCloudflareHostedControlClient(
     const body = JSON.stringify({
       browserPublicKeyJwk,
       replicaRef,
+      ...(settingsExportP256Fallback && browserPublicKeyJwk.kty === "EC" && { settingsExportP256Fallback: true }),
       ...(requestedMetricBuckets === undefined ? {} : { requestedMetricBuckets }),
       ...(requestedShards === undefined ? {} : { requestedShards }),
       ...(input.sessionPurpose === undefined
@@ -502,6 +508,7 @@ export function createCloudflareHostedControlClient(
 
   const requestBrowserVaultExportSession = async (input: {
     acceptsBucketedReplica?: boolean;
+    settingsExportP256Fallback?: true;
     browserPublicKeyJwk: HostedBrowserSessionPublicKeyJwk;
     replicaRef: HostedBrowserVaultReplicaRef;
     userId: string;
@@ -509,7 +516,7 @@ export function createCloudflareHostedControlClient(
     const session = await requestBrowserVaultSession({
       ...input,
       ...(input.acceptsBucketedReplica === false ? {} : { sessionPurpose: "export" }),
-    });
+    }, input.settingsExportP256Fallback === true);
     if ("encryptedReplica" in session) {
       return session;
     }
@@ -563,6 +570,13 @@ export function createCloudflareHostedControlClient(
   }
 
   return {
+    rewrapDecryptOnlyRuntimeRoot(input) {
+      return requestHostedExecutionAuthorizedJson({
+        baseUrl, fetchImpl, getAuthorizationHeader, timeoutMs: options.timeoutMs,
+        label: "runtime root rewrap", path: RUNTIME_ROOT_REWRAP_PATH, parse: parseRuntimeRootRewrapResponse,
+        request: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) },
+      });
+    },
     readClinicalNoticeReaders() {
       const nonce = crypto.randomUUID();
       return requestHostedExecutionAuthorizedJson({
