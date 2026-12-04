@@ -362,6 +362,8 @@ describe("unified runner identity and binding", () => {
   });
 
   it("cancels an active bindAndEnsureReadyForProcessing operation when retirement interrupts readiness", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-04T00:00:00.000Z"));
     const healthEntered = deferred<void>();
     const { container, sql } = runnerHarness({
       fetchHealth: async (signal) => {
