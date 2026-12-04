@@ -76,6 +76,7 @@ export async function purgeHostedRuntimeResource(input: {
         key: stores.crypto.rootKey,
         keyId: stores.crypto.rootKeyId,
         keysById: stores.crypto.keysById,
+        resolveKeyById: stores.crypto.resolveKeyById,
         ref,
         userId: input.userId,
       });

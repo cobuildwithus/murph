@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import {
   assertHostedCryptoCompleteStandbyKeyringJsons,
   assertHostedCryptoStandbyKeyringJsons,
+  readHostedRecipientPublicStandbyEntries,
 } from "@murphai/runtime-state";
 
 type EnvSource = Readonly<Record<string, string | undefined>>;
@@ -22,6 +23,12 @@ export async function listHostedCryptoStandbyEnvErrors(
   }
 
   try {
+    for (const [prefix, recipient] of [
+      ["HOSTED_CRYPTO_TEE_RUNTIME", "tee-runtime-attested"],
+      ["HOSTED_CRYPTO_RECOVERY", "recovery-offline"],
+    ] as const) {
+      readHostedRecipientPublicStandbyEntries(recipient, source[`${prefix}_PUBLIC_KEYRING_JSON`], source[`${prefix}_KEY_ID`]);
+    }
     const keyringInput = {
       activeAuthorityKeyVersionName:
         source.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION,
@@ -31,6 +38,7 @@ export async function listHostedCryptoStandbyEnvErrors(
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
       authorityVerifyKeyringJson2:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+      cloudflarePrivateJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
       cloudflarePublicKeyringJson:

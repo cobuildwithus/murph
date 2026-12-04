@@ -1,10 +1,10 @@
 import {
   createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
-  diffieHellman, generateKeyPairSync, hkdfSync, randomBytes,
+  decapsulate, diffieHellman, encapsulate, generateKeyPairSync, hkdfSync, randomBytes,
 } from "node:crypto";
 import {
   buildHostedStorageAad, decryptHostedStoragePayload, deriveHostedStorageKey,
-  parseHostedCipherEnvelope,
+  parseHostedCipherEnvelope, parseHostedRecipientPrivateJwk, parseHostedRecipientPublicJwk,
 } from "@murphai/runtime-state";
 import { hostedArtifactObjectKey } from "@murphai/hosted-execution/storage-paths";
 
@@ -22,42 +22,76 @@ export interface RecoveryAssessmentRequest {
 }
 
 export function recoveryPublicJwk(privateJwkJson: string): JsonWebKey {
-  const key = createPrivateKey({ key: JSON.parse(privateJwkJson), format: "jwk" });
-  if (key.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new Error("invalid_recovery_key");
-  return createPublicKey(key).export({ format: "jwk" });
+  return createPublicKey(recoveryPrivateKey(privateJwkJson)).export({ format: "jwk" });
+}
+
+function recoveryPrivateKey(json: string) {
+  return createPrivateKey({ key: parseHostedRecipientPrivateJwk(JSON.parse(json)), format: "jwk" });
+}
+
+function recoveryCipherKey(shared: Buffer) {
+  try {
+    return Buffer.from(hkdfSync("sha256", shared, REQUEST_CONTEXT, REQUEST_CONTEXT, 32));
+  } finally { shared.fill(0); }
+}
+
+function sealRecoveryKey(jwk: JsonWebKey) {
+  const recipient = parseHostedRecipientPublicJwk(jwk);
+  const publicKey = createPublicKey({ key: recipient, format: "jwk" });
+  if (recipient.kty === "AKP") {
+    const { sharedKey, ciphertext } = encapsulate(publicKey);
+    return { key: recoveryCipherKey(sharedKey), header: { kemCiphertext: ciphertext.toString("base64url") } };
+  }
+  const ephemeral = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  return {
+    key: recoveryCipherKey(diffieHellman({ privateKey: ephemeral.privateKey, publicKey })),
+    header: { ephemeral: ephemeral.publicKey.export({ format: "jwk" }) },
+  };
+}
+
+function openRecoveryKey(envelope: { ephemeral?: unknown; kemCiphertext?: unknown }, privateJwkJson: string) {
+  const privateKey = recoveryPrivateKey(privateJwkJson);
+  if (privateKey.asymmetricKeyType === "ml-kem-768") {
+    const kem = envelope.kemCiphertext;
+    if (envelope.ephemeral !== undefined || typeof kem !== "string") {
+      throw new Error("invalid_recovery_request");
+    }
+    const ciphertext = Buffer.from(kem, "base64url");
+    if (ciphertext.length !== 1088 || ciphertext.toString("base64url") !== kem) {
+      throw new Error("invalid_recovery_request");
+    }
+    return recoveryCipherKey(decapsulate(privateKey, ciphertext));
+  }
+  if (envelope.kemCiphertext !== undefined || !envelope.ephemeral) throw new Error("invalid_recovery_request");
+  const peer = parseHostedRecipientPublicJwk(envelope.ephemeral);
+  if (peer.kty !== "EC") throw new Error("invalid_recovery_request");
+  return recoveryCipherKey(diffieHellman({ privateKey, publicKey: createPublicKey({ key: peer, format: "jwk" }) }));
 }
 
 // The caller needs only this public key. Member selectors never appear in
 // workflow inputs, logs, files, or command-line arguments in plaintext.
 export function sealRecoveryAssessmentRequest(request: RecoveryAssessmentRequest, publicJwk: JsonWebKey): string {
-  const ephemeral = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const shared = diffieHellman({ privateKey: ephemeral.privateKey, publicKey: createPublicKey({ key: publicJwk, format: "jwk" }) });
-  const key = Buffer.from(hkdfSync("sha256", shared, REQUEST_CONTEXT, REQUEST_CONTEXT, 32));
-  shared.fill(0);
   const iv = randomBytes(12);
+  const { key, header } = sealRecoveryKey(publicJwk);
   try {
     const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
     cipher.setAAD(REQUEST_CONTEXT);
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(request)), cipher.final(), cipher.getAuthTag()]);
     return Buffer.from(JSON.stringify({
-      schema: request.schema, ephemeral: ephemeral.publicKey.export({ format: "jwk" }),
+      schema: request.schema, ...header,
       iv: iv.toString("base64url"), ciphertext: ciphertext.toString("base64url"),
     })).toString("base64url");
   } finally { key.fill(0); }
 }
 
 export function openRecoveryAssessmentRequest(sealed: string, privateJwkJson: string, now = Date.now()): RecoveryAssessmentRequest {
-  if (!/^[A-Za-z0-9_-]{1,8192}$/.test(sealed)) throw new Error("invalid_recovery_request");
+  if (!/^[A-Za-z0-9_-]{1,10240}$/.test(sealed)) throw new Error("invalid_recovery_request");
   const envelope = JSON.parse(Buffer.from(sealed, "base64url").toString("utf8"));
   if (!isRequestSchema(envelope.schema)) throw new Error("invalid_recovery_request");
-  const ephemeral = createPublicKey({ key: envelope.ephemeral, format: "jwk" });
-  if (ephemeral.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new Error("invalid_recovery_request");
-  const shared = diffieHellman({ privateKey: createPrivateKey({ key: JSON.parse(privateJwkJson), format: "jwk" }), publicKey: ephemeral });
-  const key = Buffer.from(hkdfSync("sha256", shared, REQUEST_CONTEXT, REQUEST_CONTEXT, 32));
-  shared.fill(0);
   const iv = Buffer.from(envelope.iv, "base64url");
   const ciphertext = Buffer.from(envelope.ciphertext, "base64url");
-  if (iv.length !== 12 || ciphertext.length < 16) { key.fill(0); throw new Error("invalid_recovery_request"); }
+  if (iv.length !== 12 || ciphertext.length < 16) throw new Error("invalid_recovery_request");
+  const key = openRecoveryKey(envelope, privateJwkJson);
   let plaintext: Buffer | undefined;
   try {
     const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });

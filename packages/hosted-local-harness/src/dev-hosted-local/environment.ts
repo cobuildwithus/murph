@@ -30,13 +30,14 @@ import {
 import { assertNoDeprecatedHostedLocalCodexBridgeEnv } from "./config.ts";
 import {
   createEcP256JwkPairJson,
+  createMlKem768JwkPair,
   createLocalAuthoritySigningKey,
   parsePrivateCallbackSigningJwk,
   parsePrivateEcP256Jwk,
-  type EcP256JwkPairJson,
+  type JwkPairJson,
   type LocalAuthoritySigningKey,
   toPublicCallbackSigningJwk,
-  toPublicEcP256Jwk,
+  automationPublicJwkFromPrivateJson,
 } from "./crypto.ts";
 import type {
   HostedExecutionOidcIdentity,
@@ -219,11 +220,11 @@ export function mergeCloudflareLocalEnv(input: {
   oidcIdentity: HostedExecutionOidcIdentity;
   overrides?: Record<string, string | undefined>;
   createEnvelopeKey?: () => string;
-  createJwkPair?: () => EcP256JwkPairJson;
+  createJwkPair?: () => JwkPairJson;
   createSigningKey?: () => LocalAuthoritySigningKey;
 }): Record<string, string> {
   const createEnvelopeKey = input.createEnvelopeKey ?? (() => randomBytes(32).toString("base64"));
-  const createJwkPair = input.createJwkPair ?? createEcP256JwkPairJson;
+  const createJwkPair = input.createJwkPair ?? createMlKem768JwkPair;
   const createSigningKey = input.createSigningKey ?? createLocalAuthoritySigningKey;
   const normalizedOverrides = normalizeOptionalEnvOverrides(input.overrides);
   const resolvedExisting = {
@@ -253,16 +254,13 @@ export function mergeCloudflareLocalEnv(input: {
   const readHostedLocalKey = (key: string): string | null =>
     normalizeOptionalString(hostedLocalKeySource[key]);
 
-  const cloudflareAutomationKeys =
-    readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK")
-      ? {
-        privateJwkJson: readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK")!,
-        publicJwkJson: JSON.stringify(toPublicEcP256Jwk(parsePrivateEcP256Jwk(
-          readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK")!,
-          "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-        ))),
-      }
-      : createJwkPair();
+  const automationPrivateJwk = readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
+  const cloudflareAutomationKeys = automationPrivateJwk
+    ? {
+      privateJwkJson: automationPrivateJwk,
+      publicJwkJson: JSON.stringify(automationPublicJwkFromPrivateJson(automationPrivateJwk)),
+    }
+    : createJwkPair();
   const cloudflareAutomationKeyId =
     readHostedLocalKey("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID")
     ?? "cloudflare-automation:local";
@@ -753,10 +751,7 @@ export function buildHostedLocalDevOverrides(
       && cloudflareAutomationPrivateJwkJson
       ? {
         HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(
-          toPublicEcP256Jwk(parsePrivateEcP256Jwk(
-            cloudflareAutomationPrivateJwkJson,
-            "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
-          )),
+          automationPublicJwkFromPrivateJson(cloudflareAutomationPrivateJwkJson),
         ),
       }
       : {}),

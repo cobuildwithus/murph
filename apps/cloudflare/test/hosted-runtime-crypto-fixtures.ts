@@ -5,7 +5,7 @@ import {
   buildHostedDomainRootEnvelopeSigningPayload,
   buildHostedDomainRootWrapContext,
   HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -28,7 +28,14 @@ export function getTestHostedRuntimeRootKey(domain: RuntimeCryptoDomain): Uint8A
   return TEST_RUNTIME_ROOTS[domain].slice();
 }
 
-export async function createTestHostedRuntimeCryptoContext(userId: string): Promise<{
+const legacyRecipient = {
+  recipientKeyId: TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+  recipientPublicJwk: TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+};
+
+export async function createTestHostedRuntimeCryptoContext(userId: string, recipient: {
+  recipientKeyId: string; recipientPublicJwk: JsonWebKey;
+} = legacyRecipient): Promise<{
   envelopes: {
     ingress: HostedDomainRootKeyEnvelopeV1;
     runtime: HostedDomainRootKeyEnvelopeV1;
@@ -43,12 +50,14 @@ export async function createTestHostedRuntimeCryptoContext(userId: string): Prom
         domain: "ingress",
         rootKey: TEST_RUNTIME_ROOTS.ingress,
         signer,
+        ...recipient,
         userId,
       }),
       runtime: await createSignedTestWorkerEnvelope({
         domain: "runtime",
         rootKey: TEST_RUNTIME_ROOTS.runtime,
         signer,
+        ...recipient,
         userId,
       }),
     },
@@ -61,11 +70,13 @@ async function createSignedTestWorkerEnvelope(input: {
   domain: RuntimeCryptoDomain;
   rootKey: Uint8Array;
   signer: CryptoKey;
+  recipientKeyId: string;
+  recipientPublicJwk: JsonWebKey;
   userId: string;
 }): Promise<HostedDomainRootKeyEnvelopeV1> {
   const rootKeyId = `udrk:${input.domain}:test-root`;
   const now = "2026-05-01T00:00:00.000Z";
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: input.domain,
       env: "test",
@@ -74,8 +85,8 @@ async function createSignedTestWorkerEnvelope(input: {
       userId: input.userId,
     }),
     recipient: "cloudflare-automation-secret",
-    recipientKeyId: TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
-    recipientPublicJwk: TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+    recipientKeyId: input.recipientKeyId,
+    recipientPublicJwk: input.recipientPublicJwk,
     rootKey: input.rootKey,
   });
   const body: HostedDomainRootKeyEnvelopeBodyV1 = {

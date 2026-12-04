@@ -648,7 +648,10 @@ describe("mergeCloudflareLocalEnv", () => {
     const fresh = mergeCloudflareLocalEnv({ config: localConfig, existing: {}, oidcIdentity });
     const freshJwk = JSON.parse(fresh.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK);
     expect(freshJwk).toMatchObject({ crv: "P-256", kty: "EC" });
-    expect(JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK).crv).toBe("P-256");
+    expect(JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK)).toMatchObject({
+      alg: "ML-KEM-768",
+      kty: "AKP",
+    });
     const mlDsa = generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" });
 
     for (const jwk of [freshJwk, mlDsa]) {
@@ -660,6 +663,24 @@ describe("mergeCloudflareLocalEnv", () => {
       const expected = createPublicKey(createPrivateKey({ format: "jwk", key: jwk })).export({ format: "jwk" });
       expect(JSON.parse(web.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK!)).toEqual(expected);
       expect(JSON.parse(web.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON!)).toEqual({ v1: expected });
+    }
+  });
+
+  it("generates ML-KEM automation keys and restores both ML-KEM and legacy automation state", () => {
+    const fresh = mergeCloudflareLocalEnv({ config: localConfig, existing: {}, oidcIdentity });
+    const automation = JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK);
+    expect(automation).toMatchObject({ alg: "ML-KEM-768", kty: "AKP" });
+    const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
+    for (const privateKey of [automation, legacy]) {
+      const privateJson = JSON.stringify(privateKey);
+      const existing = { ...fresh, HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: privateJson };
+      const reloaded = mergeCloudflareLocalEnv({ config: localConfig, existing, oidcIdentity });
+      expect(reloaded.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK).toBe(privateJson);
+      const expected = createPublicKey(createPrivateKey({ format: "jwk", key: privateKey })).export({ format: "jwk" });
+      expect(JSON.parse(reloaded.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK)).toEqual(expected);
+      delete reloaded.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK;
+      const web = buildHostedLocalDevOverrides(localConfig, reloaded);
+      expect(JSON.parse(web.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK!)).toEqual(expected);
     }
   });
 

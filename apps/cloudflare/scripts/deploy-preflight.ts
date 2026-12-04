@@ -482,6 +482,7 @@ function appendHostedCryptoKeyringInvariantErrors(
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
       authorityVerifyKeyringJson2:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
+      cloudflarePrivateJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
     });

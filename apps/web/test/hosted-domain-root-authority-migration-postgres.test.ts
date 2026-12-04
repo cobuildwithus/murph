@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 import { PrismaPg } from "@prisma/adapter-pg";
@@ -5,7 +6,7 @@ import { PrismaClient } from "@prisma/client";
 import pg from "pg";
 import { expect, test, vi } from "vitest";
 
-import { resignHostedDomainRootEnvelopesBatch } from "../src/lib/hosted-crypto/domain-root-store";
+import { provisionActiveHostedDomainRootEnvelopeForUserOnly, resignHostedDomainRootEnvelopesBatch, rotateHostedDomainRootsToActiveRecipientBatch } from "../src/lib/hosted-crypto/domain-root-store";
 import { localCryptoEnv } from "./support/local-crypto-env";
 
 const postgresTest = test.skipIf(process.env.MURPH_TEST_POSTGRES_CONCURRENCY !== "1");
@@ -74,3 +75,39 @@ postgresTest("backfill advances past current rows and excludes retired and disab
     await pool.end();
   }
 });
+
+// The unit-test setup uses port 1 when no database was supplied.
+test.skipIf(new URL(process.env.DATABASE_URL!).port === "1")(
+  "rotation takes the member FK lock before the ingress advisory lock and successor insert",
+  async () => {
+    const pool = new pg.Pool({ connectionString: testDatabaseUrl(), max: 1 });
+    const prisma = new PrismaClient({ adapter: new PrismaPg(pool), log: [{ emit: "event", level: "query" }] });
+    const statements: string[] = [];
+    prisma.$on("query", event => statements.push(event.query));
+    try {
+      // Keep the batch scan and all writes on one connection's temporary tables.
+      await pool.query(`CREATE TEMP TABLE hosted_member (id text PRIMARY KEY);
+        CREATE TEMP TABLE hosted_user_crypto_envelope (LIKE public.hosted_user_crypto_envelope INCLUDING ALL);
+        CREATE TEMP TABLE hosted_user_crypto_audit (LIKE public.hosted_user_crypto_audit INCLUDING ALL);
+        ALTER TABLE hosted_user_crypto_envelope ADD FOREIGN KEY (user_id) REFERENCES hosted_member(id);
+        INSERT INTO hosted_member VALUES ('rotation-fixture')`);
+      for (const [name, value] of Object.entries(localCryptoEnv())) vi.stubEnv(name, value);
+      await provisionActiveHostedDomainRootEnvelopeForUserOnly({ domain: "ingress", userId: "rotation-fixture", prisma });
+      const publicJwk = generateKeyPairSync("ml-kem-768").publicKey.export({ format: "jwk" });
+      vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", JSON.stringify(publicJwk));
+      vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID", "automation-kem");
+      statements.length = 0;
+      await expect(rotateHostedDomainRootsToActiveRecipientBatch({ prisma, limit: 1 })).resolves.toMatchObject({ rotated: 1, conflicts: 0 });
+      const memberLock = statements.findIndex(sql => sql.includes("FOR KEY SHARE"));
+      const advisoryLock = statements.findIndex(sql => sql.includes("pg_advisory_xact_lock"));
+      const insert = statements.findIndex(sql => sql.includes("INSERT INTO hosted_user_crypto_envelope"));
+      expect(memberLock).toBeGreaterThanOrEqual(0);
+      expect(advisoryLock).toBeGreaterThan(memberLock);
+      expect(insert).toBeGreaterThan(advisoryLock);
+    } finally {
+      vi.unstubAllEnvs();
+      await prisma.$disconnect();
+      await pool.end();
+    }
+  },
+);

@@ -1101,17 +1101,16 @@ Existing product admission, delivery and runtime safety rules still apply.
   complete-preload validation must require all three authority/public/private
   payloads, reject required-active-ID collisions, require the intended
   `verify_only` / `disabled` / `decrypt_only` statuses under explicit proposed
-  IDs, reject duplicate normalized IDs, and match the Cloudflare public/private
-  P-256 coordinates by key id. Web public entries and public JWKs must use
-  closed raw schemas so sibling private material or another ignored field cannot
+  IDs, reject duplicate normalized IDs, and match Cloudflare recipients by
+  key ID, algorithm and public material (ML-KEM-768 public bytes or P-256
+  coordinates). Web public entries and public JWKs must use closed raw schemas so sibling private material or another ignored field cannot
   enter Vercel. All three ring strings must reject duplicate JSON object members
   before the first ordinary parse, so discarded earlier members cannot remain
   in provider-bound text. Before provider mutation, the complete-only command
-  must import the exact proposed authority PEM as a P-256 ECDSA verification
-  key and prove the exact Cloudflare public/private JWKs by wrapping and
-  unwrapping an ephemeral challenge;
-  errors may name fields but must never reproduce values. Proposed IDs are
-  non-secret one-shot operator validation metadata, not provider runtime
+  must import the exact proposed authority verification key and prove the
+  Cloudflare public/private JWKs by wrapping and unwrapping an ephemeral
+  challenge with each pair. Validation errors may name fields but must never
+  reproduce values. Proposed IDs are non-secret one-shot operator validation metadata, not provider runtime
   configuration. Record the current
   ready Web deployment, deploy Web first, and prove the unchanged active Web
   crypto context before changing the Worker; a build success is not runtime

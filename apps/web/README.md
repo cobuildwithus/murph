@@ -1188,7 +1188,19 @@ Hosted managed crypto:
   continue accepting P-256 and ML-DSA-65. Before rolling either reader back
   to P-256-only verification, re-sign every ML-DSA-65 envelope with P-256 and
   verify that all stored envelopes have valid P-256 signatures.
-- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK`
+- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK` accepts an ML-KEM-768 AKP
+  or legacy P-256 public key. Deploy Web and the Cloudflare Worker with support
+  for both algorithms and preload the corresponding keys before switching
+  either writer. Web writes domain roots and device-webhook messages. The
+  Worker also reseals device-webhook messages. Keep dual-reader rollback
+  builds for both services while any ML-KEM domain root remains readable or
+  any ML-KEM device-webhook message in the queue or DLQ can be read or
+  redriven. Retain the previous private key as
+  `decrypt_only` on the Worker for historical reads. Run
+  `rotateHostedDomainRootsToActiveRecipientBatch` with its returned cursor
+  until the cursor is null, then repeat the sweep to pick up conflicts. Each
+  replacement ingress or runtime root uses fresh key material and records the
+  previous generation as `decrypt_only`.
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID`
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_KEYRING_JSON` for additional
   `disabled` Cloudflare automation public keys during standby preload
@@ -1207,9 +1219,9 @@ Hosted managed crypto:
   `pnpm --dir apps/web hosted-crypto:env-check -- --require-complete-preload`;
   complete mode rejects active-ID collisions, requires the intended
   `verify_only` / `disabled` / `decrypt_only` entries, imports the exact
-  authority PEM as a P-256 ECDSA verification key, and wraps then unwraps an
-  ephemeral challenge through the exact Cloudflare public/private pair. Do not
-  add the two operator-only identifiers to Vercel runtime.
+  authority verification PEM, and wraps then unwraps an ephemeral challenge
+  through each matched Cloudflare recipient keypair. Keep the two operator-only
+  identifiers out of Vercel runtime.
 - Record the current ready Vercel production deployment before preload. Deploy
   Web first and prove that its active hosted crypto context still reads the
   current ingress/runtime envelopes before changing the Worker. A failed Web
@@ -1237,10 +1249,10 @@ Hosted managed crypto:
   - do not grant project-wide Owner/Editor, broad Cloud KMS admin, or
     `cloud-platform`-only access as a substitute for the IAM/KMS split
 - optional future recipients:
-  `HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK`,
+  `HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK`, optional `HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_KEYRING_JSON`,
   `HOSTED_CRYPTO_TEE_RUNTIME_KEY_ID`,
   `HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID`,
-  `HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK`, and
+  `HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK`, optional `HOSTED_CRYPTO_RECOVERY_PUBLIC_KEYRING_JSON`, and
   `HOSTED_CRYPTO_RECOVERY_KEY_ID`; configure the recovery pair together, and
   configure the TEE runtime public key, key ID, and policy ID together
 

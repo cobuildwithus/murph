@@ -1,4 +1,15 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
+import type { webcrypto } from "node:crypto";
+import {
+  parseHostedRecipientPrivateJwk,
+  parseHostedRecipientPublicJwk,
+  type HostedRecipientPrivateJwk,
+  type HostedRecipientPublicJwk,
+} from "./hosted-ecdh-jwk.ts";
+
+const HOSTED_ML_KEM_WRAP_KIND = "ml-kem-768-hkdf-sha256-aes-256-gcm";
+const HOSTED_ML_KEM_WRAP_SALT = new TextEncoder().encode("murph.hosted-domain-root-mlkem768-wrap.v1");
+const HOSTED_ML_KEM_CIPHERTEXT_BYTES = 1088;
 const HOSTED_DOMAIN_ROOT_KEY_BYTES = 32;
 const HOSTED_SECURE_BOX_IV_BYTES = 12;
 const HOSTED_ECDH_WRAP_IV_BYTES = 12;
@@ -135,9 +146,19 @@ export interface HostedEcdhWrappedDomainRootKey {
   teePolicyId?: string;
 }
 
-export type HostedDomainRootKeyWrap =
-  | HostedGcpKmsWrappedDomainRootKey
-  | HostedEcdhWrappedDomainRootKey;
+export interface HostedMlKem768WrappedDomainRootKey {
+  ciphertext: string;
+  encryptionContext: Record<string, string>;
+  iv: string;
+  kemCiphertext: string;
+  kind: typeof HOSTED_ML_KEM_WRAP_KIND;
+  recipient: HostedCryptoEcdhRecipientKind;
+  recipientKeyId: string;
+  teePolicyId?: string;
+}
+
+export type HostedRecipientWrappedDomainRootKey = HostedEcdhWrappedDomainRootKey | HostedMlKem768WrappedDomainRootKey;
+export type HostedDomainRootKeyWrap = HostedGcpKmsWrappedDomainRootKey | HostedRecipientWrappedDomainRootKey;
 
 export interface HostedDomainRootKeyEnvelopeBodyV1 {
   createdAt: string;
@@ -512,14 +533,127 @@ export function parseHostedSecureBoxEnvelope(
   return envelope;
 }
 
-export async function wrapHostedDomainRootKeyWithP256Ecdh(input: {
+interface HostedRecipientWrapInput {
   encryptionContext: Record<string, string>;
   recipient: HostedCryptoEcdhRecipientKind;
   recipientKeyId: string;
-  recipientPublicJwk: JsonWebKey;
+  recipientPublicJwk: JsonWebKey | HostedRecipientPublicJwk;
   rootKey: Uint8Array;
   teePolicyId?: string | null;
-}): Promise<HostedEcdhWrappedDomainRootKey> {
+}
+
+export async function wrapHostedDomainRootKeyForRecipient(input: HostedRecipientWrapInput): Promise<HostedRecipientWrappedDomainRootKey> {
+  return input.recipientPublicJwk.kty === "AKP"
+    ? wrapHostedDomainRootKeyWithMlKem768(input)
+    : wrapHostedDomainRootKeyWithP256Ecdh(input);
+}
+
+export async function unwrapHostedDomainRootKeyForRecipient(input: {
+  privateJwk: JsonWebKey | HostedRecipientPrivateJwk;
+  wrap: HostedRecipientWrappedDomainRootKey;
+}): Promise<Uint8Array> {
+  if (input.wrap.kind === HOSTED_ML_KEM_WRAP_KIND && input.privateJwk.kty === "AKP") {
+    return unwrapHostedDomainRootKeyWithMlKem768({ privateJwk: input.privateJwk, wrap: input.wrap });
+  }
+  if (input.wrap.kind === "p256-ecdh-aesgcm" && input.privateJwk.kty === "EC") {
+    return unwrapHostedDomainRootKeyWithP256Ecdh({ privateJwk: input.privateJwk, wrap: input.wrap });
+  }
+  throw new ContractValidationError("Hosted recipient private key algorithm does not match the domain root wrap.");
+}
+
+type MlKemWrapBinding = Pick<HostedMlKem768WrappedDomainRootKey,
+  "encryptionContext" | "kemCiphertext" | "recipient" | "recipientKeyId" | "teePolicyId">;
+
+async function deriveMlKemWrapKey(sharedSecret: ArrayBuffer, binding: MlKemWrapBinding) {
+  if (sharedSecret.byteLength !== 32) throw new Error("Invalid ML-KEM-768 shared secret length.");
+  const info = new TextEncoder().encode(canonicalJson({
+    encryptionContext: binding.encryptionContext,
+    kemCiphertext: binding.kemCiphertext,
+    recipient: binding.recipient,
+    recipientKeyId: binding.recipientKeyId,
+    schema: HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA,
+    teePolicyId: binding.teePolicyId ?? null,
+    wrapAlg: "ML-KEM-768-HKDF-SHA256-AES-256-GCM",
+  }));
+  // RFC 5869 extract and expand for L = HashLen. Node's HKDF API caps info
+  // at 1024 bytes, shorter than the canonical transcript containing the KEM ciphertext.
+  const hmac = { name: "HMAC", hash: "SHA-256" };
+  const saltKey = await crypto.subtle.importKey("raw", HOSTED_ML_KEM_WRAP_SALT, hmac, false, ["sign"]);
+  const prk = await crypto.subtle.sign(hmac, saltKey, sharedSecret);
+  let okm: ArrayBuffer | undefined;
+  try {
+    const expandKey = await crypto.subtle.importKey("raw", prk, hmac, false, ["sign"]);
+    const block = new Uint8Array(info.length + 1);
+    block.set(info);
+    block[info.length] = 1;
+    okm = await crypto.subtle.sign(hmac, expandKey, block);
+    const key = await crypto.subtle.importKey("raw", okm, "AES-GCM", false, ["encrypt", "decrypt"]);
+    return { key, additionalData: info };
+  } finally {
+    new Uint8Array(prk).fill(0);
+    if (okm) new Uint8Array(okm).fill(0);
+  }
+}
+
+export async function wrapHostedDomainRootKeyWithMlKem768(input: HostedRecipientWrapInput): Promise<HostedMlKem768WrappedDomainRootKey> {
+  const rootKey = requireRootKey(input.rootKey, "ML-KEM wrap rootKey");
+  const jwk = parseHostedRecipientPublicJwk(input.recipientPublicJwk);
+  if (jwk.kty !== "AKP") throw new ContractValidationError("ML-KEM wrap requires an ML-KEM-768 public key.");
+  const recipient = requireHostedCryptoEcdhRecipientKind(input.recipient, "ML-KEM wrap recipient");
+  const teePolicyId = normalizeHostedTeePolicyId(input.teePolicyId ?? null, recipient, "ML-KEM wrap teePolicyId");
+  const context = normalizeStringRecord(input.encryptionContext, "ML-KEM wrap encryptionContext");
+  const recipientKeyId = requireNonEmptyString(input.recipientKeyId, "ML-KEM wrap recipientKeyId");
+  // Node and workerd expose the modern methods on the native global SubtleCrypto.
+  const subtle = crypto.subtle as webcrypto.SubtleCrypto;
+  const publicKey = await subtle.importKey("jwk", jwk, jwk.alg, false, ["encapsulateBits"]);
+  const { ciphertext, sharedKey } = await subtle.encapsulateBits(jwk.alg, publicKey);
+  const plaintext = Uint8Array.from(rootKey);
+  try {
+    if (ciphertext.byteLength !== HOSTED_ML_KEM_CIPHERTEXT_BYTES) throw new Error("Invalid ML-KEM-768 ciphertext length.");
+    const binding = {
+      encryptionContext: context,
+      kemCiphertext: encodeBase64(new Uint8Array(ciphertext)),
+      recipient,
+      recipientKeyId,
+      ...(teePolicyId ? { teePolicyId } : {}),
+    };
+    const { key, additionalData } = await deriveMlKemWrapKey(sharedKey, binding);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = await crypto.subtle.encrypt({ additionalData, iv, name: "AES-GCM" }, key, plaintext);
+    return {
+      ...binding,
+      ciphertext: encodeBase64(new Uint8Array(sealed)),
+      iv: encodeBase64(iv),
+      kind: HOSTED_ML_KEM_WRAP_KIND,
+    };
+  } finally {
+    new Uint8Array(sharedKey).fill(0);
+    plaintext.fill(0);
+  }
+}
+
+export async function unwrapHostedDomainRootKeyWithMlKem768(input: {
+  privateJwk: JsonWebKey | HostedRecipientPrivateJwk;
+  wrap: HostedMlKem768WrappedDomainRootKey;
+}): Promise<Uint8Array> {
+  const wrap = parseHostedMlKem768WrappedDomainRootKey(input.wrap, "ML-KEM domain root wrap");
+  const jwk = parseHostedRecipientPrivateJwk(input.privateJwk);
+  if (jwk.kty !== "AKP") throw new ContractValidationError("ML-KEM unwrap requires an ML-KEM-768 private key.");
+  const subtle = crypto.subtle as webcrypto.SubtleCrypto;
+  const privateKey = await subtle.importKey("jwk", jwk, jwk.alg, false, ["decapsulateBits"]);
+  const sharedKey = await subtle.decapsulateBits(jwk.alg, privateKey, toArrayBuffer(decodeBase64(wrap.kemCiphertext)));
+  try {
+    const { key, additionalData } = await deriveMlKemWrapKey(sharedKey, wrap);
+    return new Uint8Array(await crypto.subtle.decrypt(
+      { additionalData, iv: toArrayBuffer(decodeBase64(wrap.iv)), name: "AES-GCM" },
+      key, toArrayBuffer(decodeBase64(wrap.ciphertext)),
+    ));
+  } finally {
+    new Uint8Array(sharedKey).fill(0);
+  }
+}
+
+export async function wrapHostedDomainRootKeyWithP256Ecdh(input: HostedRecipientWrapInput): Promise<HostedEcdhWrappedDomainRootKey> {
   const recipient = requireHostedCryptoEcdhRecipientKind(input.recipient, "ECDH wrap recipient");
   const recipientKeyId = requireNonEmptyString(input.recipientKeyId, "ECDH wrap recipientKeyId");
   const rootKey = requireRootKey(input.rootKey, "ECDH wrap rootKey");
@@ -797,10 +931,14 @@ function parseHostedDomainRootKeyWrap(
   if (kind === "gcp-kms") {
     return parseHostedGcpKmsWrappedDomainRootKey(record, label);
   }
-  if (kind === "p256-ecdh-aesgcm") {
-    return parseHostedEcdhWrappedDomainRootKey(record, label);
-  }
-  throw new ContractValidationError(`${label}.kind must be gcp-kms or p256-ecdh-aesgcm.`);
+  return parseHostedRecipientWrappedDomainRootKey(record, label);
+}
+
+export function parseHostedRecipientWrappedDomainRootKey(value: unknown, label: string): HostedRecipientWrappedDomainRootKey {
+  const record = requireRecord(value, label);
+  if (record.kind === HOSTED_ML_KEM_WRAP_KIND) return parseHostedMlKem768WrappedDomainRootKey(record, label);
+  if (record.kind === "p256-ecdh-aesgcm") return parseHostedEcdhWrappedDomainRootKey(record, label);
+  throw new ContractValidationError(`${label}.kind is not a supported recipient wrap algorithm.`);
 }
 
 function parseHostedGcpKmsWrappedDomainRootKey(
@@ -825,6 +963,32 @@ export function parseHostedEcdhWrappedDomainRootKey(
   label: string,
 ): HostedEcdhWrappedDomainRootKey {
   const record = requireRecord(value, label);
+  return {
+    ...parseRecipientWrapFields(record, label),
+    ephemeralPublicJwk: normalizeP256PublicJwk(
+      requireRecord(record.ephemeralPublicJwk, `${label}.ephemeralPublicJwk`), `${label}.ephemeralPublicJwk`,
+    ),
+    kind: requireLiteral(record.kind, "p256-ecdh-aesgcm", `${label}.kind`),
+  };
+}
+
+function parseHostedMlKem768WrappedDomainRootKey(value: unknown, label: string): HostedMlKem768WrappedDomainRootKey {
+  const record = requireRecord(value, label);
+  const fields = parseRecipientWrapFields(record, label);
+  const kemCiphertext = requireNonEmptyString(record.kemCiphertext, `${label}.kemCiphertext`);
+  assertCanonicalBase64(kemCiphertext, HOSTED_ML_KEM_CIPHERTEXT_BYTES, `${label}.kemCiphertext`);
+  assertCanonicalBase64(fields.iv, 12, `${label}.iv`);
+  assertCanonicalBase64(fields.ciphertext, HOSTED_DOMAIN_ROOT_KEY_BYTES + 16, `${label}.ciphertext`);
+  return { ...fields, kemCiphertext, kind: requireLiteral(record.kind, HOSTED_ML_KEM_WRAP_KIND, `${label}.kind`) };
+}
+
+function assertCanonicalBase64(value: string, bytes: number, label: string): void {
+  if (value.length !== 4 * Math.ceil(bytes / 3) || encodeBase64(decodeFixedBase64(value, bytes, label)) !== value) {
+    throw new ContractValidationError(`${label} must contain ${bytes} canonical base64 bytes.`);
+  }
+}
+
+function parseRecipientWrapFields(record: Record<string, unknown>, label: string) {
   const recipient = requireHostedCryptoEcdhRecipientKind(record.recipient, `${label}.recipient`);
   if ("teePolicyId" in record && typeof record.teePolicyId !== "string") {
     throw new ContractValidationError(`${label}.teePolicyId must be a string when present.`);
@@ -837,12 +1001,7 @@ export function parseHostedEcdhWrappedDomainRootKey(
   return {
     ciphertext: requireNonEmptyString(record.ciphertext, `${label}.ciphertext`),
     encryptionContext: requireStringRecord(record.encryptionContext, `${label}.encryptionContext`),
-    ephemeralPublicJwk: normalizeP256PublicJwk(
-      requireRecord(record.ephemeralPublicJwk, `${label}.ephemeralPublicJwk`) as JsonWebKey,
-      `${label}.ephemeralPublicJwk`,
-    ),
     iv: requireNonEmptyString(record.iv, `${label}.iv`),
-    kind: requireLiteral(record.kind, "p256-ecdh-aesgcm", `${label}.kind`),
     recipient,
     recipientKeyId: requireNonEmptyString(record.recipientKeyId, `${label}.recipientKeyId`),
     ...(teePolicyId ? { teePolicyId } : {}),
@@ -1054,6 +1213,7 @@ function normalizeP256PublicJwk(jwk: JsonWebKey, label: string): JsonWebKey {
     || jwk.x.length === 0
     || jwk.y.length === 0
     || jwk.d !== undefined
+    || ("priv" in jwk && jwk.priv !== undefined)
   ) {
     throw new ContractValidationError(`${label} must be a public P-256 EC JWK.`);
   }

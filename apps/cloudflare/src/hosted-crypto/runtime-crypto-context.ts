@@ -7,7 +7,7 @@ import {
   selectHostedAuthorityVerifyPublicKeyPem,
   selectHostedRecipientPrivateKeyForDecrypt,
   serializeAdditionalAuthenticatedData,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
+  unwrapHostedDomainRootKeyForRecipient,
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -168,7 +168,7 @@ async function unwrapWorkerDomainRoot(input: {
     envelope: input.envelope,
     recipient: "cloudflare-automation-secret",
   });
-  if (!wrap || wrap.kind !== "p256-ecdh-aesgcm") {
+  if (!wrap || wrap.recipient !== "cloudflare-automation-secret") {
     throw new Error(`Hosted ${input.domain} root envelope is missing Cloudflare automation wrap.`);
   }
   const expectedContext = buildHostedDomainRootWrapContext({
@@ -182,7 +182,7 @@ async function unwrapWorkerDomainRoot(input: {
     throw new Error(`Hosted ${input.domain} root envelope wrap context mismatch.`);
   }
   const recipientPrivateKeyring = createHostedRecipientPrivateKeyring({
-    activePrivateJwk: parseP256PrivateJwk(
+    activePrivateJwk: JSON.parse(
       input.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
     ),
     activeRecipient: "cloudflare-automation-secret",
@@ -194,7 +194,7 @@ async function unwrapWorkerDomainRoot(input: {
     recipient: "cloudflare-automation-secret",
     recipientKeyId: wrap.recipientKeyId,
   });
-  const rootKey = await unwrapHostedDomainRootKeyWithP256Ecdh({
+  const rootKey = await unwrapHostedDomainRootKeyForRecipient({
     privateJwk: recipientPrivateKey.privateJwk,
     wrap,
   });
@@ -272,21 +272,4 @@ function requireHostedRuntimeCryptoContextEnvelope(
     throw new TypeError(`Hosted runtime crypto context must include ${domain} envelope.`);
   }
   return envelope;
-}
-
-function parseP256PrivateJwk(value: string): JsonWebKey {
-  const jwk = JSON.parse(value) as JsonWebKey;
-  if (
-    jwk.kty !== "EC"
-    || jwk.crv !== "P-256"
-    || typeof jwk.d !== "string"
-    || typeof jwk.x !== "string"
-    || typeof jwk.y !== "string"
-    || jwk.d.length === 0
-    || jwk.x.length === 0
-    || jwk.y.length === 0
-  ) {
-    throw new TypeError("Cloudflare automation private JWK must be a P-256 EC private JWK with x, y, and d.");
-  }
-  return { crv: "P-256", d: jwk.d, kty: "EC", x: jwk.x, y: jwk.y };
 }

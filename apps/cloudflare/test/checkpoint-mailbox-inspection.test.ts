@@ -1,3 +1,4 @@
+import { recoveryRecipientFixture, recoveryRecipients, type RecoveryRecipient } from "./fixtures/checkpoint-recovery-recipient.ts";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,8 +16,7 @@ import { sealRecoveryAssessmentRequest, openRecoveryAssessmentRequest } from "..
 import { createEncryptedWorkspaceSnapshotFile } from "../src/workspace-snapshot-local.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
 import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
- TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
- TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID } from "./hosted-execution-fixtures.ts";
+ TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM } from "./hosted-execution-fixtures.ts";
 const scratch: string[] = [];
 afterEach(async()=>{for(const dir of scratch.splice(0)) await rm(dir,{recursive:true,force:true});});
 async function fixture() {
@@ -32,8 +32,9 @@ async function fixture() {
  const items=[{mailboxItemId:"synthetic-item",laneSeq:"12",inputId:event.inputId},{mailboxItemId:"synthetic-next",laneSeq:"13",inputId:null}];
  return {root,durableRoot,vault,stateRoot,event,items,evidence,evidencePath};
 }
-async function hostedFixture() {
- const f=await fixture();const userId="synthetic-recovery-member";const context=await createTestHostedRuntimeCryptoContext(userId);
+async function hostedFixture(mode: RecoveryRecipient = "P-256") {
+ const recipient = recoveryRecipientFixture(mode);
+ const f=await fixture();const userId="synthetic-recovery-member";const context=await createTestHostedRuntimeCryptoContext(userId, recipient.rootRecipient);
  const rootKeyId="udrk:runtime:test-root";const rootKey=getTestHostedRuntimeRootKey("runtime");const dataKey=randomBytes(32);
  const snapshotId="synthetic-saved";const objectKey=await hostedWorkspaceSnapshotObjectKey({userId,snapshotId});
  const aad=buildHostedWorkspaceSnapshotV2Aad({userId,snapshotId,objectKey});
@@ -42,7 +43,7 @@ async function hostedFixture() {
  const source=parseHostedWorkspaceSnapshotV2Ref({schema:"murph.hosted-workspace-snapshot.v2",userId,snapshotId,objectKey,createdAt:"2026-02-01T00:00:00.000Z",upload:"direct-r2-presigned-put",archive:{...archive,format:"tar"},encryption:{aad,ivBase64:archive.ivBase64,rootKeyId,scheme:"murph.hosted-workspace-snapshot-single-object.v1",wrappedDataKey:await wrapHostedWorkspaceSnapshotV2DataKey({aad,dataKey,rootKey,rootKeyId})}});dataKey.fill(0);
  const request={schema:"murph.checkpoint-mailbox-inspection.v1" as const,userId,expectedWorkspaceVersion:"7",before:new Date(Date.now()-1000).toISOString(),expiresAt:new Date(Date.now()+30*60_000).toISOString(),mailboxInspection:{snapshotFingerprint:fingerprint(source),items:f.items}};
  const privateJwk=JSON.stringify(TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK);
- const env={GITHUB_ACTIONS:"true",GITHUB_REPOSITORY:"cobuildwithus/murph-cloud",GITHUB_REF:"refs/heads/main",RECOVERY_PROTECTED_ENVIRONMENT:"production",RECOVERY_MODE:"assess",RECOVERY_SEALED_REQUEST:sealRecoveryAssessmentRequest(request,TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK),CLOUDFLARE_ACCOUNT_ID:"a".repeat(32),CF_BUNDLES_ENAM_BUCKET:"synthetic-bucket",HOSTED_WEB_CALLBACK_SIGNING_KEY_ID:"test",HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK:privateJwk,HOSTED_R2_PRESIGN_ACCESS_KEY_ID:"synthetic-access",HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY:"synthetic-secret",HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK:privateJwk,HOSTED_CRYPTO_ENV:"test"};
+ const env={GITHUB_ACTIONS:"true",GITHUB_REPOSITORY:"cobuildwithus/murph-cloud",GITHUB_REF:"refs/heads/main",RECOVERY_PROTECTED_ENVIRONMENT:"production",RECOVERY_MODE:"assess",RECOVERY_SEALED_REQUEST:sealRecoveryAssessmentRequest(request,recipient.publicJwk),CLOUDFLARE_ACCOUNT_ID:"a".repeat(32),CF_BUNDLES_ENAM_BUCKET:"synthetic-bucket",HOSTED_WEB_CALLBACK_SIGNING_KEY_ID:"test",HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK:privateJwk,HOSTED_R2_PRESIGN_ACCESS_KEY_ID:"synthetic-access",HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY:"synthetic-secret",HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM:TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,...recipient.env,HOSTED_CRYPTO_ENV:"test"};
  let reads=0,change=false,corrupt=false;const operations:string[]=[];
  const fetchImpl:typeof fetch=async(url,init)=>{const target=new URL(String(url));operations.push(init?.method??"GET");expect(init?.method??"GET").toBe(target.pathname.endsWith("/crypto-context/root")?"POST":"GET");
  if(target.origin==="https://www.withmurph.ai") {
@@ -72,8 +73,8 @@ it("fails closed on record size, malformed pending state and excessive terminal 
  await writeFile(p,"{}");await expect(inspectMailboxSnapshotRecords({vaultRoot:f.vault,items:f.items,signal:new AbortController().signal})).rejects.toThrow();
  await writeFile(p,original);f.evidence.groupInputIds=Array.from({length:257},(_,i)=>"ain_"+i.toString(16).padStart(32,"0"));await writeFile(f.evidencePath,JSON.stringify(f.evidence));await expect(inspectMailboxSnapshotRecords({vaultRoot:f.vault,items:f.items,signal:new AbortController().signal})).rejects.toThrow("inspection_group_limit");
 });
-it("runs through authenticated protected assessment with only read operations and removes private scratch",async()=>{
- const f=await hostedFixture();const before=(await readdir(tmpdir())).filter(x=>x.startsWith("murph-checkpoint-inspection-"));const result=await assessCheckpointRecovery(f.env,f.fetchImpl);
+it.each(recoveryRecipients)("inspects the mailbox read-only with %s and removes private scratch",async(mode)=>{
+ const f=await hostedFixture(mode);const before=(await readdir(tmpdir())).filter(x=>x.startsWith("murph-checkpoint-inspection-"));const result=await assessCheckpointRecovery(f.env,f.fetchImpl);
  expect(result).toMatchObject({schema:"murph.checkpoint-mailbox-inspection.v1",workspaceVersion:"7",workspaceUnchanged:true,runtimeWoken:false,restorationPerformed:false});expect(f.operations).toEqual(["GET","POST","GET","GET"]);
  expect((await readdir(tmpdir())).filter(x=>x.startsWith("murph-checkpoint-inspection-"))).toEqual(before);expect(JSON.stringify(result)).not.toMatch(/PRIVATE_SYNTHETIC|ain_|synthetic-recovery-member/);
 });

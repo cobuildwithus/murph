@@ -1,7 +1,10 @@
 import {
   createHostedAuthorityVerifyKeyring,
   createHostedRecipientPublicKeyring,
+  parseHostedRecipientPublicJwk,
   selectActiveHostedRecipientPublicKey,
+  type HostedCryptoEcdhRecipientKind,
+  type HostedRecipientPublicJwk,
   type HostedAuthorityVerifyKeyring,
   type HostedRecipientPublicKeyring,
 } from "@murphai/runtime-state";
@@ -13,20 +16,20 @@ export interface HostedWebCryptoConfig {
   authoritySignPublicKeyPem: string;
   authorityVerifyKeyring: HostedAuthorityVerifyKeyring;
   cloudflareAutomationPublicKeyring: HostedRecipientPublicKeyring;
-  cloudflareAutomationPublicJwk: JsonWebKey;
+  cloudflareAutomationPublicJwk: HostedRecipientPublicJwk;
   cloudflareAutomationRecipientKeyId: string;
   env: string;
   gcpKms: HostedGcpKmsClient;
-  recoveryPublicJwk: JsonWebKey | null;
+  recoveryPublicJwk: HostedRecipientPublicJwk | null;
   recoveryRecipientKeyId: string | null;
   teeRuntimeAttestedPolicyId: string | null;
-  teeRuntimePublicJwk: JsonWebKey | null;
+  teeRuntimePublicJwk: HostedRecipientPublicJwk | null;
   teeRuntimeRecipientKeyId: string | null;
   webWrapKmsKeyName: string;
 }
 
 export interface HostedCloudflareAutomationRecipient {
-  publicJwk: JsonWebKey;
+  publicJwk: HostedRecipientPublicJwk;
   recipientKeyId: string;
 }
 
@@ -39,6 +42,8 @@ export function getHostedWebCryptoConfig(
     return cachedConfig;
   }
   const recoveryRecipient = readOptionalRecipientKeyPair(source, {
+    recipient: "recovery-offline",
+    keyringEnv: "HOSTED_CRYPTO_RECOVERY_PUBLIC_KEYRING_JSON",
     keyIdEnv: "HOSTED_CRYPTO_RECOVERY_KEY_ID",
     publicJwkEnv: "HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK",
   });
@@ -120,7 +125,7 @@ function readHostedCryptoEnv(source: NodeJS.ProcessEnv): string {
   return readRequiredEnv(source, "HOSTED_CRYPTO_ENV");
 }
 
-function readRequiredJsonWebKey(source: NodeJS.ProcessEnv, key: string): JsonWebKey {
+function readRequiredJsonWebKey(source: NodeJS.ProcessEnv, key: string): HostedRecipientPublicJwk {
   const jwk = readOptionalJsonWebKey(source, key);
   if (!jwk) {
     throw new TypeError(`${key} must be configured for hosted crypto.`);
@@ -131,9 +136,11 @@ function readRequiredJsonWebKey(source: NodeJS.ProcessEnv, key: string): JsonWeb
 function readOptionalTeeRuntimeRecipient(source: NodeJS.ProcessEnv): {
   keyId: string | null;
   policyId: string | null;
-  publicJwk: JsonWebKey | null;
+  publicJwk: HostedRecipientPublicJwk | null;
 } {
   const recipient = readOptionalRecipientKeyPair(source, {
+    recipient: "tee-runtime-attested",
+    keyringEnv: "HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_KEYRING_JSON",
     keyIdEnv: "HOSTED_CRYPTO_TEE_RUNTIME_KEY_ID",
     publicJwkEnv: "HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK",
   });
@@ -157,36 +164,30 @@ function readOptionalTeeRuntimeRecipient(source: NodeJS.ProcessEnv): {
 
 function readOptionalRecipientKeyPair(
   source: NodeJS.ProcessEnv,
-  keys: { keyIdEnv: string; publicJwkEnv: string },
-): { keyId: string | null; publicJwk: JsonWebKey | null } {
+  keys: { keyIdEnv: string; keyringEnv: string; publicJwkEnv: string; recipient: HostedCryptoEcdhRecipientKind },
+): { keyId: string | null; publicJwk: HostedRecipientPublicJwk | null } {
   const publicJwk = readOptionalJsonWebKey(source, keys.publicJwkEnv);
   const keyId = readOptionalEnv(source, keys.keyIdEnv);
-  if ((publicJwk && !keyId) || (!publicJwk && keyId)) {
+  const keyringJson = readOptionalEnv(source, keys.keyringEnv);
+  if (!publicJwk && !keyId && !keyringJson) return { keyId: null, publicJwk: null };
+  if (!publicJwk || !keyId) {
     throw new TypeError(
       `${keys.publicJwkEnv} and ${keys.keyIdEnv} must be configured together for hosted crypto.`,
     );
   }
-  return { keyId, publicJwk };
+  const keyring = createHostedRecipientPublicKeyring({
+    activePublicJwk: publicJwk, activeRecipient: keys.recipient, activeRecipientKeyId: keyId, keyringJson,
+  });
+  const active = selectActiveHostedRecipientPublicKey({ keyring, recipient: keys.recipient });
+  return { keyId: active.recipientKeyId, publicJwk: active.publicJwk };
 }
 
-function readOptionalJsonWebKey(source: NodeJS.ProcessEnv, key: string): JsonWebKey | null {
+function readOptionalJsonWebKey(source: NodeJS.ProcessEnv, key: string): HostedRecipientPublicJwk | null {
   const raw = readOptionalEnv(source, key);
   if (!raw) {
     return null;
   }
-  const parsed = JSON.parse(raw) as JsonWebKey;
-  if (
-    parsed.kty !== "EC"
-    || parsed.crv !== "P-256"
-    || typeof parsed.x !== "string"
-    || typeof parsed.y !== "string"
-    || parsed.x.length === 0
-    || parsed.y.length === 0
-    || "d" in parsed
-  ) {
-    throw new TypeError(`${key} must be a public P-256 EC JWK.`);
-  }
-  return { crv: "P-256", kty: "EC", x: parsed.x, y: parsed.y };
+  return parseHostedRecipientPublicJwk(JSON.parse(raw), key);
 }
 
 function readRequiredEnv(source: NodeJS.ProcessEnv, ...keys: string[]): string {

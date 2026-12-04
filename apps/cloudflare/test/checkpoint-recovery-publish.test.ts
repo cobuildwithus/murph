@@ -1,3 +1,4 @@
+import { recoveryRecipientFixture, recoveryRecipients, type RecoveryRecipient } from "./fixtures/checkpoint-recovery-recipient.ts";
 import { createHash } from "node:crypto";
 import { HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES } from "@murphai/hosted-execution/browser-vault";
 import { RECOVERY_REPLICA_ENVELOPE_MAX_BYTES } from "../scripts/checkpoint-recovery-replica.ts";
@@ -17,19 +18,19 @@ import { createSyntheticBrowserVaultReplica } from "./fixtures/browser-vault-rep
 import { MemoryEncryptedR2Bucket } from "./test-helpers.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
 import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
-  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
-  TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID } from "./hosted-execution-fixtures.ts";
+  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM } from "./hosted-execution-fixtures.ts";
 
 const builder = vi.hoisted(() => vi.fn());
 vi.mock("../scripts/checkpoint-recovery-snapshot.ts", () => ({ withPartialRecoverySnapshot: builder }));
 const scratch: string[] = [];
 afterEach(async () => { for (const directory of scratch.splice(0)) await rm(directory, { recursive: true, force: true }); });
 
-async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4) {
+async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "P-256") {
   const userId = "synthetic-recovery-member";
   const rootKeyId = "udrk:runtime:test-root";
   const privateJwk = JSON.stringify(TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK);
-  const context = await createTestHostedRuntimeCryptoContext(userId);
+  const recipient = recoveryRecipientFixture(keyMode);
+  const context = await createTestHostedRuntimeCryptoContext(userId, recipient.rootRecipient);
   const bucket = new MemoryEncryptedR2Bucket();
   const replica = createSyntheticBrowserVaultReplica(rows);
   const replicaRef = await createHostedBrowserVaultReplicaStore({ bucket, userId, rootKeyId,
@@ -108,14 +109,13 @@ async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4) {
     RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: mode,
     RECOVERY_SEALED_REQUEST: sealRecoveryAssessmentRequest({ schema: "murph.checkpoint-recovery-assessment.v1", userId,
       expectedWorkspaceVersion: "7", before: new Date(Date.now() - 1000).toISOString(), expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-      partialRecovery: { timezone: "UTC", completedOnboarding: true } }, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK),
+      partialRecovery: { timezone: "UTC", completedOnboarding: true } }, recipient.publicJwk),
     CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CF_BUNDLES_ENAM_BUCKET: "synthetic-bucket",
     HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwk,
     HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "synthetic-access", HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "synthetic-secret",
     HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
     HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: privateJwk, HOSTED_CRYPTO_ENV: "test" };
+    ...recipient.env, HOSTED_CRYPTO_ENV: "test" };
   return { env, fetchImpl, operations, oversizeEnvelope: () => { oversizedEnvelope = true; },
     oversizePlaintextReference: () => { replicaRef.byteLength = HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES + 1; }, changeWorkspace: () => { changed = true; }, corruptUpload: () => { corrupt = true; } };
 }
@@ -125,8 +125,8 @@ it("prepares with no storage or runtime mutation", async () => {
   expect(await publishPartialCheckpointRecovery(f.env, f.fetchImpl)).toMatchObject({ restorationPerformed: false, workspaceUnchanged: true });
   expect(f.operations).toEqual([]);
 });
-it("stages, uploads immutable bytes, verifies the upload, publishes, and reads back with bound signatures", async () => {
-  const f = await fixture("recover-partial");
+it.each(recoveryRecipients)("publishes partial recovery and verifies the result with %s", async (keyMode) => {
+  const f = await fixture("recover-partial", 4, keyMode);
   expect(await publishPartialCheckpointRecovery(f.env, f.fetchImpl)).toMatchObject({ restorationPerformed: true, runtimeProgressVerified: false });
   expect(f.operations).toEqual(["stage", "upload", "verify-upload", "publish"]);
 });

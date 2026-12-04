@@ -151,13 +151,13 @@ test("hosted crypto keyrings select old verify and decrypt keys by id", async ()
     }),
   });
 
-  assert.equal(
+  assert.deepEqual(
     selectHostedRecipientPrivateKeyForDecrypt({
       keyring: privateKeyring,
       recipient: "cloudflare-automation-secret",
       recipientKeyId: "cf-key-v1",
-    }).privateJwk.d,
-    oldRecipient.privateKeyJwk.d,
+    }).privateJwk,
+    oldRecipient.privateKeyJwk,
   );
 
   expect(() =>

@@ -22,7 +22,8 @@
   "dependencies": {
     "@murphai/device-syncd": "workspace:*",
     "@murphai/hosted-execution": "workspace:*",
-    "@murphai/operator-config": "workspace:*"
+    "@murphai/operator-config": "workspace:*",
+    "@murphai/runtime-state": "workspace:*"
   },
   "scripts": {
     "build": "node ../../scripts/run-typescript.mjs check -p tsconfig.typecheck.json --pretty false",
