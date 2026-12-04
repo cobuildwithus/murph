@@ -1657,6 +1657,17 @@ function buildHostedDeviceSyncImportTiming(
   };
 }
 
+function memoizeById<T>(read: (id: string) => T): (id: string) => T {
+  const values = new Map<string, T>();
+  return (id) => {
+    const cached = values.get(id);
+    if (cached !== undefined) return cached;
+    const value = read(id);
+    values.set(id, value);
+    return value;
+  };
+}
+
 /**
  * Promotes payloads whose local owner reached a durable terminal decision.
  * Successful companion jobs and generic jobs that ran while their account was
@@ -1674,6 +1685,8 @@ export function promoteHostedCompletedDirtyPayloadAcks(input: {
   }
 
   const store = requireHostedRuntimeDeviceSyncStore(input.service);
+  const getJob = memoizeById((id) => store.getJobById(id));
+  const isAccountActive = memoizeById((id) => store.getAccountById(id)?.status === "active");
   const completedImportsByJobId = new Map<
     string,
     HostedDeviceSyncCompletedImportTiming
@@ -1685,14 +1698,14 @@ export function promoteHostedCompletedDirtyPayloadAcks(input: {
   >();
   const remaining: HostedDeviceSyncRuntimeDirtyPayloadJob[] = [];
   for (const pending of input.state.pendingDirtyPayloadJobs) {
-    const job = store.getJobById(pending.jobId);
+    const job = getJob(pending.jobId);
     const isCompanionHrv = job ? isJunctionCompanionHrvRmssdJob(job) : false;
     const completed = job?.status === "dead"
       ? !isCompanionHrv
         || job.lastErrorCode === JUNCTION_COMPANION_HRV_OBSERVATION_INVALID_CODE
       : job?.status === "succeeded" && (
         isCompanionHrv
-        || store.getAccountById(job.accountId)?.status === "active"
+        || isAccountActive(job.accountId)
       );
     if (!completed) {
       remaining.push(pending);
