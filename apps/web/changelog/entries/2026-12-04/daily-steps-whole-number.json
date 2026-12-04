@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-04",
+  "order": 100,
+  "item": {
+    "id": "daily-steps-whole-number",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Daily steps show as a whole number",
+    "summary": "Daily steps in your age factors on Health now always read as a whole number of steps a day. The row could show half a step, such as 7,412.5.",
+    "details": "Only how the number is written changed. Your age estimate still uses the exact figure.",
+    "relevanceTags": ["health", "biological-age"],
+    "sourcePullRequests": [5643]
+  }
+}

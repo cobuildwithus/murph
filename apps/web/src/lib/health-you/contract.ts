@@ -13,8 +13,9 @@ const target = z.object({
   track: maybe(z.object({ min: n, max: n, you: n, zoneLow: maybe(n), zoneHigh: maybe(n) })),
 });
 /** The row's value in Murph's weekly score six months back, or the oldest chart week at least four weeks back. */
+/** Sent only on a row with a bar, so the move reads against the healthy range. */
 /** No direction for a yes or no answer: "from no". */
-/** A change is better when it moves closer to the target. Two healthy values or an unknown target give null. */
+/** A change is better when it moves closer to the target. Two healthy values, or an earlier value the scale cannot place, give null. */
 const factorChange = z.object({ from: s, direction: z.enum(["up", "down"]).nullable(), better: z.boolean().nullable() });
 const position = n.min(0).max(1);
 const factorBar = z.object({
