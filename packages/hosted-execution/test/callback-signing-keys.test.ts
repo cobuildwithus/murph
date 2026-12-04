@@ -27,7 +27,8 @@ it("requires the ML-DSA-65 algorithm on AKP callback keys", () => {
 });
 
 it("rejects duplicate callback public key material aliased under distinct key IDs", () => {
-  const active = parseCallbackVerificationKey(publicJwk, "active");
-  expect(readCallbackVerificationKeyring("v1", active, JSON.stringify({ v1: publicJwk })).size).toBe(1);
-  expect(() => readCallbackVerificationKeyring("v1", active, JSON.stringify({ v2: publicJwk }))).toThrow("reuses the same public key");
+  const mldsaPublicJwk = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" });
+  const active = parseCallbackVerificationKey(mldsaPublicJwk, "active");
+  expect(readCallbackVerificationKeyring("v1", active, JSON.stringify({ v1: mldsaPublicJwk })).size).toBe(1);
+  expect(() => readCallbackVerificationKeyring("v1", active, JSON.stringify({ v2: mldsaPublicJwk }))).toThrow("reuses the same public key");
 });

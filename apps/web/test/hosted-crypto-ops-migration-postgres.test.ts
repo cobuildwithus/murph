@@ -1,13 +1,8 @@
-import assert from "node:assert/strict";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 
-import { createCloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
 import {
-  parseRuntimeRootRewrapRequest, RUNTIME_ROOT_REWRAP_PATH, RUNTIME_ROOT_REWRAP_SCHEMA, runtimeRootRewrapReceiptPayload, hostedCryptoSha256,
-} from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
-import {
-  buildHostedDomainRootEnvelopeSigningPayload, generateHostedUserRecipientKeyPair, wrapHostedDomainRootKeyForRecipient, getHostedDomainRootEnvelopeBody,
-  hostedRecipientPublicMaterial, parseHostedDomainRootKeyEnvelope, parseHostedRecipientPrivateJwk, unwrapHostedDomainRootKeyForRecipient,
+  buildHostedDomainRootEnvelopeSigningPayload, getHostedDomainRootEnvelopeBody,
+  parseHostedDomainRootKeyEnvelope, unwrapHostedDomainRootKeyForRecipient,
 } from "@murphai/runtime-state";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
@@ -20,7 +15,6 @@ import {
   unwrapHostedDomainRootForWeb,
 } from "../src/lib/hosted-crypto/domain-root-store";
 import { GET } from "../app/api/ops/hosted-crypto-migration/route";
-import * as control from "../src/lib/hosted-execution/control";
 import * as db from "../src/lib/prisma";
 import * as cryptoEnv from "../src/lib/hosted-crypto/env";
 import { readHostedCryptoMigrationStatus as status, runHostedCryptoMigrationOperation as run } from "../src/lib/hosted-ops/hosted-crypto-migration";
@@ -396,116 +390,5 @@ postgres("malformed readable wraps block cutover and retired malformed wraps rem
     expect(report.readiness).toMatchObject({ ...healthy, readyForHardCut: true });
     expect(report.recipientWrapCounts).toContainEqual({ domain: "runtime", status: "retired", recipient: "unknown",
       kind: kemKind, recipientKeyId: null, count: 2 });
-  });
-});
-
-postgres("runtime migration verifies the receipt before KMS, fences concurrent writes, and audits one replacement", async () => {
-  await withFixture(async ({ prisma, pool, legacy, statements }) => {
-    const sourceKey = await generateHostedUserRecipientKeyPair();
-    vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", JSON.stringify(sourceKey.publicKeyJwk));
-    const source = await provision({ domain: "runtime", prisma, userId });
-    const oldWrap = source.wraps[0];
-    assert.ok(oldWrap?.kind === "p256-ecdh-aesgcm");
-    await pool.query("UPDATE hosted_user_crypto_envelope SET status = 'decrypt_only'");
-    const migrate = () => run({ operation: "rewrap-decrypt-only-runtime-batch", limit: 1, prisma });
-
-    statements.length = 0;
-    await expect(migrate()).rejects.toThrow(/ML-DSA/u);
-    activateSigner(legacy);
-    await expect(migrate()).rejects.toThrow(/ML-KEM/u);
-    const target = parseHostedRecipientPrivateJwk(activateKem("CLOUDFLARE_AUTOMATION"));
-    vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", JSON.stringify({
-      ...hostedRecipientPublicMaterial(target), ext: true, key_ops: ["encapsulateBits"],
-    }));
-    configureClassical("RECOVERY", legacy);
-    await expect(migrate()).rejects.toThrow(/sole/u);
-    expect(statements).toEqual([]);
-    vi.stubEnv("HOSTED_CRYPTO_RECOVERY_KEY_ID", undefined);
-    vi.stubEnv("HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK", undefined);
-    expect(await migrate()).toMatchObject({ scanned: 1, skipped: 1, rewrapped: 0 });
-    await run({ operation: "resign-authority-batch", prisma });
-
-    const { rows: [snapshot] } = await pool.query("SELECT id, signed_envelope_json FROM hosted_user_crypto_envelope");
-    const config = cryptoEnv.getHostedWebCryptoConfig();
-    vi.spyOn(cryptoEnv, "getHostedWebCryptoConfig").mockReturnValue(config);
-    const kmsSign = vi.spyOn(config.gcpKms, "asymmetricSign");
-    const callback = generateKeyPairSync("ml-dsa-65");
-    vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID", "web-current");
-    vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK", JSON.stringify(generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "jwk" })));
-    vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", JSON.stringify({ worker: callback.publicKey.export({ format: "jwk" }) }));
-
-    const rootKey = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: sourceKey.privateKeyJwk, wrap: oldWrap });
-    const wrap = await wrapHostedDomainRootKeyForRecipient({
-      rootKey, recipientPublicJwk: config.cloudflareAutomationPublicJwk, recipient: "cloudflare-automation-secret",
-      encryptionContext: oldWrap.encryptionContext, recipientKeyId: config.cloudflareAutomationRecipientKeyId,
-    });
-    let scenario = "valid";
-    const nonces = new Set<string>();
-    const workerFetch = vi.fn<typeof fetch>(async (url, init) => {
-      expect(new URL(String(url)).pathname).toBe(RUNTIME_ROOT_REWRAP_PATH);
-      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-token");
-      const { capability, envelope } = parseRuntimeRootRewrapRequest(JSON.parse(String(init?.body)));
-      expect(envelope).toEqual(snapshot.signed_envelope_json);
-      expect(capability.targetPublicKeySha256).toBe(hostedCryptoSha256(hostedRecipientPublicMaterial(target)));
-      expect(capability.nonce).toMatch(/^[a-f0-9]{64}$/u);
-      expect(nonces.has(capability.nonce)).toBe(false);
-      nonces.add(capability.nonce);
-      expect(statements).not.toContain("BEGIN");
-      const signedWrap = scenario === "wrong target" ? { ...wrap, recipientKeyId: "unbound-key" }
-        : scenario === "wrong context" ? { ...wrap, encryptionContext: { ...wrap.encryptionContext, env: "unbound-env" } } : wrap;
-      const signedCapability = scenario === "wrong nonce" ? { ...capability, nonce: "0".repeat(64) } : capability;
-      const signedPayload = runtimeRootRewrapReceiptPayload(signedCapability, signedWrap);
-      const signature = sign(null, Buffer.from(signedPayload), callback.privateKey);
-      if (scenario === "bad receipt") signature[0] ^= 1;
-      if (scenario === "status conflict") await pool.query("UPDATE hosted_user_crypto_envelope SET status = 'retired'");
-      if (scenario === "generation precision conflict") await pool.query(
-        "UPDATE hosted_user_crypto_envelope SET signed_envelope_json = jsonb_set(signed_envelope_json, '{generation}', to_jsonb((signed_envelope_json->>'generation')::numeric(20,2)))",
-      );
-      if (scenario === "envelope conflict") await pool.query(
-        "UPDATE hosted_user_crypto_envelope SET signed_envelope_json = jsonb_set(signed_envelope_json, '{authoritySignature,signedAt}', '\"changed\"')",
-      );
-      return Response.json({
-        schema: RUNTIME_ROOT_REWRAP_SCHEMA,
-        wrap: scenario === "bad wrap" ? { ...wrap, iv: Buffer.alloc(12, 9).toString("base64") } : signedWrap,
-        receipt: { alg: "ML-DSA-65", signingKeyId: "worker", signature: signature.toString("base64url") },
-      });
-    });
-    vi.spyOn(control, "readHostedExecutionControlClientIfConfigured").mockReturnValue(createCloudflareHostedControlClient({
-      baseUrl: "https://worker.invalid", getBearerToken: async () => "fixture-token", fetchImpl: workerFetch,
-    }));
-    try {
-      for (scenario of ["bad receipt", "bad wrap", "wrong nonce", "wrong target", "wrong context"]) {
-        statements.length = 0;
-        await expect(migrate()).rejects.toThrow(/receipt|target|context/u);
-        expect(kmsSign).not.toHaveBeenCalled();
-        expect(statements).not.toContain("BEGIN");
-      }
-      for (scenario of ["status conflict", "envelope conflict", "generation precision conflict"]) {
-        statements.length = 0;
-        expect(await migrate()).toMatchObject({ scanned: 1, skipped: 0, rewrapped: 0, conflicts: 1 });
-        await pool.query("UPDATE hosted_user_crypto_envelope SET status='decrypt_only', signed_envelope_json=$1", [snapshot.signed_envelope_json]);
-      }
-      scenario = "valid";
-      kmsSign.mockResolvedValueOnce({ signature: "invalid", keyVersionName: config.authoritySignKeyVersionName });
-      statements.length = 0;
-      await expect(migrate()).rejects.toThrow(/signature/u);
-      expect(statements).not.toContain("BEGIN");
-      statements.length = 0;
-      expect(await migrate()).toMatchObject({ scanned: 1, skipped: 0, rewrapped: 1, conflicts: 0, nextAfterId: snapshot.id });
-      const memberLock = statements.findIndex(sql => sql.includes("FOR KEY SHARE"));
-      expect(memberLock).toBeGreaterThan(-1);
-      expect(statements.findIndex(sql => sql.includes("pg_advisory_xact_lock"))).toBeGreaterThan(memberLock);
-      const { rows: [stored] } = await pool.query("SELECT status, signed_envelope_json FROM hosted_user_crypto_envelope");
-      expect(stored.status).toBe("decrypt_only");
-      const replacement = parseHostedDomainRootKeyEnvelope(stored.signed_envelope_json);
-      expect(replacement).toMatchObject({ userId, rootKeyId: source.rootKeyId, generation: source.generation, createdAt: source.createdAt, wraps: [wrap] });
-      expect(await unwrapHostedDomainRootKeyForRecipient({ privateJwk: target, wrap })).toEqual(rootKey);
-      const { rows } = await pool.query("SELECT reason, recipient_kinds_json FROM hosted_user_crypto_audit WHERE action='rewrap'");
-      expect(rows).toEqual([{ reason: "Decrypt-only runtime recipient migration", recipient_kinds_json: ["cloudflare-automation-secret"] }]);
-      workerFetch.mockClear();
-      expect(await migrate()).toMatchObject({ scanned: 1, skipped: 1, conflicts: 0, rewrapped: 0 });
-      expect(await run({ operation: "rewrap-decrypt-only-runtime-batch", afterId: snapshot.id, prisma })).toMatchObject({ scanned: 0, nextAfterId: null });
-      expect(workerFetch).not.toHaveBeenCalled();
-    } finally { rootKey.fill(0); }
   });
 });

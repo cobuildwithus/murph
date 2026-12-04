@@ -6,8 +6,6 @@ import * as runtimeUserControl from "../src/runtime-user-control.ts";
 import * as runtimeProcessing from "../src/runtime-processing.ts";
 import { createLegacyHostedBundleFixtureStore } from "./legacy-bundle-fixtures.js";
 import { HOSTED_RUNTIME_OWNER_PATH, type HostedRuntimeOwnerResponse } from "@murphai/hosted-execution/runtime-owner";
-import { RUNTIME_ROOT_REWRAP_PATH } from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
-import { assertRuntimeRewrapRoundTrip, runtimeRewrapFixture } from "./helpers/runtime-root-rewrap.ts";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -543,29 +541,6 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     expect(activeGetByName).not.toHaveBeenCalled();
     expect(claimReadyStandby).not.toHaveBeenCalled();
     expect(bindStandbySlot).not.toHaveBeenCalled();
-  });
-
-  it("admits a bounded runtime root rewrap only by Vercel OIDC POST", async () => {
-    const fixture = await runtimeRewrapFixture();
-    const { capability, envelope, environment } = fixture;
-    const env = createWorkerEnv(undefined, {
-      ...environment.hostedCrypto,
-      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: environment.webCallbackSigning.keyId,
-      HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: environment.webCallbackSigning.privateKeyJwkJson,
-    });
-    const url = new URL(RUNTIME_ROOT_REWRAP_PATH, "https://runner.example.test");
-    const post = (body: string) => new Request(url, { method: "POST", body });
-    const body = JSON.stringify({ capability, envelope });
-    const wrongMethod = await worker.fetch(new Request(url), env);
-    expect(wrongMethod.status).toBe(405);
-    expect(wrongMethod.headers.get("cache-control")).toBe("no-store");
-    const unauthorized = await worker.fetch(post(body), env);
-    expect(unauthorized.status).toBe(401);
-    expect(unauthorized.headers.get("cache-control")).toBe("no-store");
-    expect((await worker.fetch(await signControlRequest(post(" ".repeat(16 * 1024 + 1))), env)).status).toBe(413);
-    const response = await worker.fetch(await signControlRequest(post(body)), env);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    await assertRuntimeRewrapRoundTrip(fixture, response);
   });
 
   it.each(["active", "secondary"])("echoes the authenticated %s Temporal admission key without caching", async slot => {

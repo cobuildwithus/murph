@@ -26,7 +26,7 @@ vi.mock("../scripts/checkpoint-recovery-snapshot.ts", () => ({ withPartialRecove
 const scratch: string[] = [];
 afterEach(async () => { for (const directory of scratch.splice(0)) await rm(directory, { recursive: true, force: true }); });
 
-async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "P-256") {
+async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "ML-KEM-768") {
   const userId = "synthetic-recovery-member";
   const rootKeyId = "udrk:runtime:test-root";
   const privateJwk = TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON;

@@ -3,7 +3,7 @@ import * as z from "@murphai/contracts/zod-runtime";
 const count = z.number().int().nonnegative();
 const metadataId = z.string().min(1).max(1024).regex(/^[A-Za-z0-9_.:/+-]+$/u);
 const cursor = z.string().min(1).max(128).refine(id => id.trim().length > 0 && !id.includes("\0"));
-const operation = z.enum(["resign-authority-batch", "rotate-active-recipient-batch", "rewrap-kms-readable-batch", "rewrap-decrypt-only-runtime-batch"]);
+const operation = z.enum(["resign-authority-batch", "rotate-active-recipient-batch", "rewrap-kms-readable-batch"]);
 
 export const migrationRequest = z.strictObject({
   operation,
@@ -16,7 +16,7 @@ const page = { conflicts: count, nextAfterId: metadataId.max(128).nullable() };
 export const migrationPage = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("resign-authority-batch"), resigned: count, ...page }),
   z.strictObject({ operation: z.literal("rotate-active-recipient-batch"), rotated: count, ...page }),
-  z.strictObject({ operation: z.literal(["rewrap-kms-readable-batch", "rewrap-decrypt-only-runtime-batch"]), scanned: count, rewrapped: count, skipped: count, ...page }),
+  z.strictObject({ operation: z.literal("rewrap-kms-readable-batch"), scanned: count, rewrapped: count, skipped: count, ...page }),
 ]);
 
 const recipientKey = z.strictObject({ keyId: metadataId, alg: z.literal("ML-KEM-768") });

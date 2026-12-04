@@ -33,7 +33,7 @@ async function fixture() {
  const items=[{mailboxItemId:"synthetic-item",laneSeq:"12",inputId:event.inputId},{mailboxItemId:"synthetic-next",laneSeq:"13",inputId:null}];
  return {root,durableRoot,vault,stateRoot,event,items,evidence,evidencePath};
 }
-async function hostedFixture(mode: RecoveryRecipient = "P-256") {
+async function hostedFixture(mode: RecoveryRecipient = "ML-KEM-768") {
  const recipient = recoveryRecipientFixture(mode);
  const f=await fixture();const userId="synthetic-recovery-member";const context=await createTestHostedRuntimeCryptoContext(userId, recipient.rootRecipient);
  const rootKeyId="udrk:runtime:test-root";const rootKey=getTestHostedRuntimeRootKey("runtime");const dataKey=randomBytes(32);

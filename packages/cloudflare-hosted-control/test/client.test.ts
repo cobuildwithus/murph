@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import * as hostedParsers from "@murphai/hosted-execution/parsers";
 import * as runtimeState from "@murphai/runtime-state";
@@ -226,7 +227,6 @@ describe("createCloudflareHostedControlClient", () => {
       "readProgressPic",
       "readRecapMedia",
       "reconcileRuntimeHealthDataConsent",
-      "rewrapDecryptOnlyRuntimeRoot",
       "sendTelegramUsageLimitNotice",
       "stageClinicalBatch",
       "stageMealPhoto",
@@ -244,11 +244,8 @@ describe("createCloudflareHostedControlClient", () => {
   });
 
   it("enqueues an opaque device-webhook envelope without binding member authority", async () => {
-    const keys = await crypto.subtle.generateKey(
-      { name: "ECDH", namedCurve: "P-256" },
-      true,
-      ["deriveBits"],
-    );
+    const keys = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+    if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
     const { sealDeviceWebhookQueueEnvelope } = await import(
       "../src/device-webhook-queue.ts"
     );
@@ -265,7 +262,7 @@ describe("createCloudflareHostedControlClient", () => {
         traceId: "1".repeat(64),
       },
       recipientKeyId: "automation:test",
-      recipientPublicJwk: await crypto.subtle.exportKey("jwk", keys.publicKey),
+      recipientPublicJwk: await webcrypto.subtle.exportKey("jwk", keys.publicKey),
     });
     const fetchImpl = vi.fn(async () => createJsonResponse({
       accepted: true,
@@ -830,12 +827,7 @@ describe("createCloudflareHostedControlClient", () => {
     ).toThrow("Cloudflare hosted control userId must not be blank.");
     expect(() =>
       client.createBrowserVaultSession({
-        browserPublicKeyJwk: {
-          crv: "P-256",
-          kty: "EC",
-          x: "x-value",
-          y: "y-value",
-        },
+        browserPublicKeyJwk: browserPublicKey,
         replicaRef: createReplicaRef(),
         userId: "\n",
       })
@@ -1037,12 +1029,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     })).resolves.toEqual(responseBody);
@@ -1053,12 +1040,7 @@ describe("createCloudflareHostedControlClient", () => {
     expect(new Headers(request.init?.headers).get("authorization")).toBe("Bearer token-123");
     expect(new Headers(request.init?.headers).get(HOSTED_EXECUTION_USER_ID_HEADER)).toBe("user_123");
     expect(request.init?.body).toBe(JSON.stringify({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
     }));
   });
@@ -1085,24 +1067,14 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedShards: ["core", "labs"],
       userId: "user_123",
     })).resolves.toEqual(responseBody);
 
     expect(JSON.parse(String(requireObservedRequest(observedRequest).init?.body))).toEqual({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedShards: ["core", "labs"],
     });
@@ -1133,12 +1105,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00", "1f"],
       requestedShards: ["metricsIndex"],
@@ -1146,12 +1113,7 @@ describe("createCloudflareHostedControlClient", () => {
     })).resolves.toEqual(responseBody);
 
     expect(JSON.parse(String(requireObservedRequest(observedRequest).init?.body))).toEqual({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00", "1f"],
       requestedShards: ["metricsIndex"],
@@ -1175,12 +1137,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       userId: "user_123",
@@ -1206,12 +1163,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       userId: "user_123",
@@ -1250,12 +1202,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultExportSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       userId: "user_123",
     })).resolves.toEqual(responseBody);
@@ -1269,7 +1216,7 @@ describe("createCloudflareHostedControlClient", () => {
   it("uses the original monolithic request shape and rejects an upstream transport downgrade", async () => {
     const replicaRef = createReplicaRef();
     const response = createBrowserVaultSession({
-      encryptedReplica: createReplicaEnvelope(), replicaAad: createReplicaAad(), replicaKeyEnvelope: createReplicaKeyEnvelope(),
+      encryptedReplica: createReplicaEnvelope(), replicaAad: createReplicaAad(), replicaKeyEnvelope: createExportFallbackEnvelope(),
       replicaRef, state: "ready",
     });
     const { publicKeyJwk } = await runtimeState.generateHostedUserRecipientMlKem768KeyPair();
@@ -1288,13 +1235,13 @@ describe("createCloudflareHostedControlClient", () => {
     });
   });
 
-  it.each([true, false])("uses the old Worker P-256 export contract with bucket support %s", async (acceptsBucketedReplica) => {
+  it.each([true, false])("scopes P-256 to Settings export with bucket support %s", async (acceptsBucketedReplica) => {
     const replicaRef = createShardedReplicaRef();
     const { publicKeyJwk } = await runtimeState.generateHostedUserRecipientKeyPair();
     const responseBody = createBrowserVaultSession({
       encryptedReplica: createReplicaEnvelope(),
       replicaAad: createReplicaAad(),
-      replicaKeyEnvelope: createReplicaKeyEnvelope(),
+      replicaKeyEnvelope: createExportFallbackEnvelope(),
       replicaRef: createReplicaRef(),
       state: "ready",
     });
@@ -1302,8 +1249,7 @@ describe("createCloudflareHostedControlClient", () => {
       baseUrl: "https://runner.example.test/root/",
       fetchImpl: async (_url, init) => {
         expect(JSON.parse(String(init?.body))).toEqual({
-          browserPublicKeyJwk: publicKeyJwk, replicaRef,
-          settingsExportP256Fallback: true,
+          browserPublicKeyJwk: publicKeyJwk, replicaRef, settingsExportP256Fallback: true,
           ...(acceptsBucketedReplica ? { sessionPurpose: "export" } : {}),
         });
         return createJsonResponse(responseBody);
@@ -1312,8 +1258,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultExportSession({
-      acceptsBucketedReplica,
-      settingsExportP256Fallback: true,
+      acceptsBucketedReplica, settingsExportP256Fallback: true,
       browserPublicKeyJwk: publicKeyJwk,
       replicaRef,
       userId: "user_123",
@@ -1339,12 +1284,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       requestedShards: ["core"],
@@ -1368,12 +1308,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef,
       requestedMetricBuckets: ["00"],
       requestedShards: ["core"],
@@ -1398,7 +1333,7 @@ describe("createCloudflareHostedControlClient", () => {
       },
     });
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: { crv: "P-256", kty: "EC", x: "x-value", y: "y-value" },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(), requestedShards: ["core", "labs"],
       signal: controller.signal, userId: "lab-reader",
     })).rejects.toBe(deadline);
@@ -1413,12 +1348,7 @@ describe("createCloudflareHostedControlClient", () => {
       getBearerToken: async () => "token-123",
     });
     const base = {
-      browserPublicKeyJwk: {
-        crv: "P-256" as const,
-        kty: "EC" as const,
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     };
@@ -1448,12 +1378,7 @@ describe("createCloudflareHostedControlClient", () => {
       getBearerToken: async () => "token-123",
     });
     const base = {
-      browserPublicKeyJwk: {
-        crv: "P-256" as const,
-        kty: "EC" as const,
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     };
@@ -1494,12 +1419,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     })).rejects.toMatchObject({ cause: { message: expect.stringContaining("Cloudflare browser vault session state must be ready.") } });
@@ -1518,12 +1438,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     const promise = client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     });
@@ -1547,12 +1462,7 @@ describe("createCloudflareHostedControlClient", () => {
       timeoutMs: 2_500,
     });
     const promise = client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     });
@@ -1710,7 +1620,7 @@ describe("createCloudflareHostedControlClient", () => {
         });
       },
       message:
-        "Cloudflare browser vault session replicaKeyEnvelope.recipients[0].keyId must match the requested replica storage key id.",
+        "Cloudflare browser vault session replicaKeyEnvelope has an invalid ML-KEM recipient.",
       name: "recipient key differs from the request",
     },
   ]) {
@@ -1723,12 +1633,7 @@ describe("createCloudflareHostedControlClient", () => {
       });
 
       await expect(client.createBrowserVaultSession({
-        browserPublicKeyJwk: {
-          crv: "P-256",
-          kty: "EC",
-          x: "x-value",
-          y: "y-value",
-        },
+        browserPublicKeyJwk: browserPublicKey,
         replicaRef: createReplicaRef(),
         userId: "user_123",
       })).rejects.toMatchObject({
@@ -1753,12 +1658,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     })).rejects.toMatchObject({
@@ -1782,12 +1682,7 @@ describe("createCloudflareHostedControlClient", () => {
     });
 
     await expect(client.createBrowserVaultSession({
-      browserPublicKeyJwk: {
-        crv: "P-256",
-        kty: "EC",
-        x: "x-value",
-        y: "y-value",
-      },
+      browserPublicKeyJwk: browserPublicKey,
       replicaRef: createReplicaRef(),
       userId: "user_123",
     })).rejects.toMatchObject({
@@ -2375,7 +2270,19 @@ function createReplicaEnvelope() {
   };
 }
 
+const browserPublicKey = { kty: "AKP", alg: "ML-KEM-768", pub: Buffer.alloc(1184, 2).toString("base64url") } as const;
+
 function createReplicaKeyEnvelope() {
+  const legacy = createExportFallbackEnvelope();
+  const { ephemeralPublicKeyJwk: _, ...recipient } = legacy.recipients[0]!;
+  return {
+    ...legacy,
+    schema: runtimeState.HOSTED_BROWSER_SESSION_KEY_ENVELOPE_SCHEMA_V2,
+    recipients: [{ ...recipient, kind: "ml-kem-768-hkdf-sha256-aes-256-gcm" as const, kemCiphertext: Buffer.alloc(1088).toString("base64") }],
+  };
+}
+
+function createExportFallbackEnvelope() {
   return {
     createdAt: "2026-04-20T08:00:00.000Z",
     keyId: "hdk:browser-vault-replica:d",
