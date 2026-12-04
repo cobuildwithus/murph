@@ -178,9 +178,9 @@ export function isHostedRuntimeAiAccessNoticeCode(
 
 const HOSTED_RUNTIME_AI_ACCESS_RETRY_MS = 15 * 60_000;
 const HOSTED_HEALTH_DATA_CONSENT_SETTINGS_URL =
-  "https://withmurph.ai/settings#data-privacy";
+  "https://www.withmurph.ai/settings#data-privacy";
 // Lapsed paid billing recovers from the Subscription controls.
-const HOSTED_BILLING_RECOVERY_URL = "https://withmurph.ai/settings#subscription";
+const HOSTED_BILLING_RECOVERY_URL = "https://www.withmurph.ai/settings#subscription";
 
 export function hasStrictHostedPersonAccess(person: HostedMemberPersonAccessState): boolean {
   if (isHostedMemberSuspended(person.suspendedAt)) {

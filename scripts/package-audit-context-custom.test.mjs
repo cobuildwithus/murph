@@ -93,6 +93,8 @@ test("full audit packaging includes unchanged native patch and skill imports and
       ".agents/skills/example/cache/residue.mjs",
       ".agents/skills/example/node_modules/residue.mjs",
       ".agents/friction-log/example/friction.md",
+      "agent-docs/exec-plans/completed/2026-01-01-historical-plan.md",
+      "agent-docs/prompts/seam-audits/example.md",
     ];
     const files = {
       [changedSource]: "import { normalize } from './normalize.mjs';\nexport const preview = normalize;\n",

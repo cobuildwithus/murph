@@ -171,6 +171,55 @@ describe("verify-dependency-policy", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("rejects forbidden UI packages (@radix-ui/* and framer-motion) in workspace manifests", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "murph-dependency-policy-"));
+
+    try {
+      writePolicyFixture(tempRoot, [
+        "lockfileVersion: '9.0'",
+        "settings:",
+        "  autoInstallPeers: true",
+        "",
+      ]);
+      mkdirSync(path.join(tempRoot, "apps", "web"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, "apps", "web", "package.json"),
+        JSON.stringify(
+          {
+            name: "@murphai/web",
+            dependencies: {
+              "@radix-ui/react-dialog": "1.1.0",
+              "framer-motion": "12.0.0",
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      try {
+        execFileSync(process.execPath, [path.join(tempRoot, "scripts", "verify-dependency-policy.mjs")], {
+          cwd: tempRoot,
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (error) {
+        const stderr = error instanceof Error && "stderr" in error
+          ? String(error.stderr)
+          : "";
+
+        expect(stderr).toContain("@radix-ui/react-dialog is forbidden");
+        expect(stderr).toContain("framer-motion is forbidden");
+        return;
+      }
+
+      throw new Error("Expected dependency policy verification to reject @radix-ui/* and framer-motion.");
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 function writePolicyFixture(tempRoot: string, lockfileLines: string[]) {

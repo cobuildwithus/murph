@@ -51,7 +51,7 @@ const GENERIC_USAGE_RECOVERY_TEMPLATE_KEYS = [
   "linq.ai_usage.pulse_upgrade_edge",
 ] as const;
 const USAGE_RECOVERY_SETTINGS_URL =
-  "https://withmurph.ai/settings?usageRecovery=true#subscription";
+  "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 
 const TEST_CONTEXT_BY_KEY = {
   "linq.health_win": { winUrl: "https://www.withmurph.ai/wins/" + "a".repeat(43) },
@@ -82,25 +82,25 @@ const TEST_CONTEXT_BY_KEY = {
     providerDisplayName: "Apple Health",
   },
   "linq.ai_usage.starter_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.edge_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.family_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.group_upgrade_pulse": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.max_limit_reached": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.billing_inactive": {
     homeUrl: "https://withmurph.ai/home",
   },
   "linq.ai_usage.pulse_upgrade_edge": {
-    settingsUrl: "https://withmurph.ai/settings?usageRecovery=true#subscription",
+    settingsUrl: USAGE_RECOVERY_SETTINGS_URL,
   },
   "linq.ai_usage.thread_limit_reached": {},
 } satisfies {

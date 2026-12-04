@@ -65,10 +65,13 @@ function matchesIndexTarget(entry) {
 
 function generateDocGardeningArtifacts(index, { exclude, trackedPaths }) {
   const markdown = execFileSync("find", [
-    "agent-docs", "-type", "f", "-name", "*.md",
+    "agent-docs",
+    "-path", "agent-docs/exec-plans/completed", "-prune", "-o",
+    "-type", "f", "-name", "*.md",
     "!", "-path", "agent-docs/index.md",
     "!", "-path", inventoryPath,
     "!", "-path", reportPath,
+    "-print",
   ], { encoding: "utf8" });
   const references = spawnSync("find", [
     "agent-docs/references", "-type", "f", "-name", "*-llms.txt",

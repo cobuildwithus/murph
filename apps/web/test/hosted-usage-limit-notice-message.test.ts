@@ -147,7 +147,7 @@ describe("projectHostedAiUsageLimitNoticeForDelivery", () => {
     const message =
       "Murph is paused because the available AI usage is used. "
       + "Review your options in Settings:\n"
-      + "https://withmurph.ai/settings?usageRecovery=true#subscription";
+      + "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 
     await expect(projectHostedAiUsageLimitNoticeForDelivery({
       memberId: "member_delivery",

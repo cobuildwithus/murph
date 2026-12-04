@@ -1540,6 +1540,9 @@ run_test_coverage() {
   else
     run_repo_acceptance_guards
   fi
+  if [[ -f "scripts/check-agent-docs-hygiene.mjs" ]]; then
+    run_timed_step "Agent docs hygiene" node "scripts/check-agent-docs-hygiene.mjs"
+  fi
   if [[ "$test_lane_parallel" == "1" && "$composed_acceptance_parallel" == "1" ]]; then
     local doc_gardening_pid
     local runtime_artifacts_pid

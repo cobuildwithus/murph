@@ -72,7 +72,7 @@ const handoffGroupMessage = "The weekly check-in is ready for the group.";
 const blockedGroupFollowUpText = `BLOCKED_GROUP_FOLLOW_UP_${runId}`;
 const blockedGroupFollowUpReply = "This response must wait for renewed usage.";
 const usageLimitNoticeUrl =
-  "https://withmurph.ai/settings?usageRecovery=true#subscription";
+  "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 
 const streamDevLogs = process.env.MURPH_E2E_STREAM_DEV_LOGS === "1";
 const workerPersistDirOverride = process.env.MURPH_E2E_CF_PERSIST_DIR?.trim() || null;

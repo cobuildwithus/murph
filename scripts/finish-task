@@ -139,6 +139,26 @@ for target in "$@"; do
   expand_commit_target "$target"
 done
 
+# Mechanize the Frog skill rule: refuse to finish while a modified/untracked
+# friction-log entry is left out of the task commit.
+while IFS= read -r frog_path; do
+  [[ -n "$frog_path" ]] || continue
+  frog_included=false
+  for included in "${resolved_commit_paths[@]}"; do
+    if [[ "$included" == "$frog_path" ]]; then
+      frog_included=true
+      break
+    fi
+  done
+  if [[ "$frog_included" != true ]]; then
+    echo "finish-task: uncommitted Frog entry must be included in the task commit: $frog_path" >&2
+    exit 1
+  fi
+done < <({
+  git diff --name-only -- .agents/friction-log
+  git ls-files --others --exclude-standard -- .agents/friction-log
+} | sort -u)
+
 bash scripts/close-exec-plan.sh "$plan_path"
 if [[ "$plan_indexed" == true ]]; then
   git add -A -- "$plan_path" "$completed_plan_path"

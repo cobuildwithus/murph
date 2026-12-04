@@ -5,87 +5,26 @@ description: Record repository-actionable developer friction with Frog. Use when
 
 # Frog
 
-Capture developer friction while the evidence is fresh without mixing it with
-Murph's product-feedback or runtime-issue systems.
+Log developer friction while the evidence is fresh, apart from product feedback
+and runtime issues.
 
-## Authority
-
-Use this skill only when the current request authorizes repository edits.
-Creating or updating a tracked plan file is edit-authorized repository work and
-follows the normal Frog flow. During review-only, planning-only, or other work
-that does not authorize repository edits, do not create an entry; mention the
-friction in the handoff instead. Logging must not delay or replace the requested
-outcome.
-
-## Before a workaround
-
-Run:
-
-```sh
-scripts/frog list
-```
-
-Use an existing entry or linked issue when it already covers the problem. Do
-not create a title variant for the same friction.
-
-## Log new friction
-
-When the friction is new, reproducible, and actionable in this repository, pipe
-a specific title, a blank line, and a completed body into Frog:
-
-```sh
-cat <<'FROG' | scripts/frog log
-Specific searchable title
-
-## Expected Behavior
-
-Describe what should happen.
-
-## Current Behavior
-
-Describe what happens instead.
-
-## Possible Solution
-
-Optional.
-
-## Minimal Reproducible Example
-
-Use synthetic steps or code.
-
-## Context
-
-Describe the impact and task.
-FROG
-```
-
-Replace the example text with the actual public-safe report. Keep possible
-solutions optional; record the problem even when the correct fix is not yet
-known. Do not create an empty or synthetic "no friction" entry when nothing
-qualifies.
-
-## Commit the entry
-
-A Frog entry created or modified during a task is part of that task's output.
-Read back the returned `friction.md`, verify the public-data boundary below,
-and include it in the same scoped task commit. Do not complete the task with
-that entry untracked, unstaged, or omitted from the commit. If a safe scoped
-commit is blocked, preserve the entry and report the exact blocker instead of
-dropping it.
-
-`scripts/frog` supports only `list` and `log`. Publishing issues is the
-Frog Action's job, so don't publish an entry yourself.
-
-## Public-data boundary
-
-Treat every entry, artifact, and Frog-filed issue as public repository content.
-Use synthetic reproduction data only. Never include user or provider data,
-conversation or model transcripts, health information, member identifiers,
-credentials, raw logs or command output, local usernames, home-directory
-paths, or other private evidence. Closing an issue is not data deletion: its
-public issue, Git history, and issue/path recovery binding can remain.
-
-Do not use Frog for product feedback, support escalation, observed production
-runtime failures, machine-specific setup, global tooling complaints, or
-internal-model friction. Murph's existing owners remain canonical for those
-signals. Inbound and cross-repository Frog reporting are disabled.
+- Log only in tasks that authorize repository edits (a tracked plan edit
+  counts). Otherwise mention the friction in the handoff. Logging never delays
+  the requested outcome.
+- Before a workaround, run `scripts/frog list` and reuse a matching entry or
+  issue; never add a title variant.
+- For new, reproducible, repo-actionable friction, pipe a specific title, a
+  blank line and a body with `## Expected Behavior`, `## Current Behavior`,
+  `## Possible Solution` (optional), `## Minimal Reproducible Example`
+  (synthetic) and `## Context` into `scripts/frog log`. Never log an empty
+  "no friction" entry.
+- Read back the returned `friction.md` and commit it with the task;
+  `scripts/finish-task` refuses to finish without it. If a scoped commit is
+  blocked, keep the entry and report the blocker. The Frog Action publishes;
+  never publish yourself.
+- Entries and Frog issues are public. Use synthetic data only: no user or
+  provider data, transcripts, health information, member ids, credentials, raw
+  logs or command output, usernames or home paths. Closing an issue deletes
+  nothing.
+- Not for product feedback, support escalation, production runtime failures,
+  machine-specific setup, global tooling complaints or model friction.
