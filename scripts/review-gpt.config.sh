@@ -276,6 +276,7 @@ package_script="scripts/package-audit-context-full.sh"
 app_connector="current"
 model="gpt-6-pro"
 thinking="current"
+minimum_marked_response_ms="${minimum_marked_response_ms:-$((2 * 60 * 1000))}"
 response_timeout_ms="${response_timeout_ms:-$((250 * 60 * 1000))}"
 
 review_gpt_register_dir_preset "security" "security-audit.md" \
