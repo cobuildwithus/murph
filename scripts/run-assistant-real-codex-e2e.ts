@@ -195,7 +195,6 @@ export function buildAssistantRealCodexListArgs(
 export function buildAssistantRealCodexVitestArgs(
   fullTestName: string,
 ): string[] {
-  const matcherName = fullTestName.replaceAll(' > ', ' ')
   return [
     '--dir',
     'packages/assistant-engine',
@@ -208,7 +207,7 @@ export function buildAssistantRealCodexVitestArgs(
     '--reporter=default',
     'test/assistant-codex-real-e2e.test.ts',
     '--testNamePattern',
-    `^${escapeRegularExpression(matcherName)}$`,
+    `^${escapeRegularExpression(fullTestName)}$`,
     '--tagsFilter',
     REAL_CODEX_E2E_TAG,
   ]

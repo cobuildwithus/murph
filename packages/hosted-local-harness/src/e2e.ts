@@ -221,9 +221,9 @@ const scenarioRegistry = [
     name: "linq-scheduled-reminder",
     dedicatedVitestProcess: true,
     vitestProcessTestNamePatterns: [
-      "^hosted local Linq scheduled reminder (e2e preserves the scheduled image reminder|timing helpers)",
-      "^hosted local Linq scheduled reminder e2e delivers a due reminder",
-      "^hosted local Linq scheduled reminder e2e delivers a scheduled nutrition card",
+      "^hosted local Linq scheduled reminder (e2e > preserves the scheduled image reminder|timing helpers > )",
+      "^hosted local Linq scheduled reminder e2e > delivers a due reminder",
+      "^hosted local Linq scheduled reminder e2e > delivers a scheduled nutrition card",
     ],
   },
   {
@@ -245,7 +245,6 @@ const scenarioRegistry = [
     file: "apps/cloudflare/test/hosted-local-postgres-runtime-e2e.test.ts",
     manualOnly: true,
     name: "postgres-runtime-warm-reuse",
-    vitestProcessTestNamePatterns: ["empty Postgres: cold reply and warm typing", "rolling migration: cold reply and warm typing"],
   },
   {
     file: "apps/cloudflare/test/hosted-local-runner-warm-auth-recovery-e2e.test.ts",
@@ -725,7 +724,11 @@ function buildHostedLocalVitestBatches(
   let currentBatch: HostedLocalE2eScenario[] = [];
 
   for (const scenario of scenarios) {
-    if (scenario.dedicatedVitestProcess || scenario.testControls === true) {
+    if (
+      scenario.dedicatedVitestProcess
+      || scenario.testControls === true
+      || Boolean(scenario.vitestProcessTestNamePatterns?.length)
+    ) {
       if (currentBatch.length > 0) {
         batches.push(currentBatch);
         currentBatch = [];
