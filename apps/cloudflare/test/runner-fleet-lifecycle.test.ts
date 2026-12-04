@@ -241,6 +241,43 @@ describe("unified runner identity and binding", () => {
     assert.equal(calls.start, 1);
   });
 
+  it("combines cold bind and readiness in one bindAndEnsureReadyForProcessing RPC", async () => {
+    const { container, calls, sql } = runnerHarness();
+    const input = claimInput();
+    const result = await container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-1",
+      processingMode: "default",
+      timeoutMs: 1_000,
+    });
+    assert.deepEqual(result, {
+      binding: { bound: true, ...input },
+      readiness: { action: "started", kind: "ready", preparesSupervisedLaunch: true },
+      stage: "ready",
+    });
+    assert.equal(calls.start, 1);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
+  it("preserves the durable binding and reports readiness_failed when readiness throws after bind", async () => {
+    const { container, sql } = runnerHarness({
+      fetchHealth: async () => {
+        throw new Error("synthetic startup readiness failure");
+      },
+    });
+    const input = claimInput();
+    const result = await container.bindAndEnsureReadyForProcessing({
+      ...input,
+      orchestrationAttemptId: "orchestration-composite-fail",
+      processingMode: "default",
+      timeoutMs: 50,
+    });
+    assert.equal(result.stage, "readiness_failed");
+    assert.deepEqual(result.binding, { bound: true, ...input });
+    assert.match(result.errorMessage, /readiness|timed out|failed|unavailable/iu);
+    assert.deepEqual(new RunnerSlotBindingStore(sql).read(), { state: "bound", ...input });
+  });
+
   it("prepares global pristine inventory through ordinary health without waiting for hydration", async () => {
     const { container, calls } = runnerHarness({ health: { heavyRuntimeHydrationStatus: "pending" } });
     await container.prepareStandbySlot({ releaseId: RELEASE, region: HOSTED_RUNNER_REGION, slotName: GLOBAL_SLOT, timeoutMs: 1_000 });

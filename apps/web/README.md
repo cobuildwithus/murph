@@ -1428,6 +1428,19 @@ voice and reaction effects remain confirmation-pending without provider re-entry
 Runtime support for the legacy `HOSTED_LINQ_PROVIDER_DISPATCH_ALREADY_STARTED`
 409 remains for Web rollback compatibility.
 
+The callback runs inside a request-scoped hosted domain-root unwrap cache and
+prewarms the member's `"ingress"` domain root before opening the chat-locked
+engagement transaction so KMS unwraps happen outside Postgres locks. When
+`answeredMailboxItemIds` are supplied, direct inbound proof resolves those exact
+member-scoped live mailbox rows and encrypted sidecar payloads first, falling
+back to the bounded 100-row recent scan only on miss. Direct turn-commit
+authority checks (`authorityCheckOnly: true` with `turnCommitProbe: true` and
+omitted `deliveryPurpose`) skip send-only policy pre-reads (group-move,
+game/recap, line health, Ask completion, proactivity pause, and dispatch claim)
+while retaining signed auth, chat/route locks, exact inbound/route proof, and
+instant-first-turn disposition. Older Web versions ignore `turnCommitProbe`, and
+older runtimes omit it, so Web and runtime roll out safely in either order.
+
 Member-route `HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH` warnings include the
 private `linqRouteAuthorityMismatchReason` from the existing rejection site:
 `durable_thread_container_mismatch`, `durable_target_missing`,

@@ -1282,8 +1282,13 @@ async function checkHostedOpenAiImageRequestAccess(input: {
     return null;
   }
   // An opaque Responses socket cannot inspect later image-tool requests.
+  // Keep this handshake check tightly bounded so a slow Web callback falls back
+  // promptly to HTTPS (426) instead of stalling a text turn for 30 seconds.
   if (input.request.method === "GET" && input.pathnameSuffix === "/v1/responses") {
-    const denied = await checkHostedImageGenerationAccess(input);
+    const denied = await checkHostedImageGenerationAccess({
+      ...input,
+      maxTimeoutMs: HOSTED_OPENAI_WEBSOCKET_IMAGE_ACCESS_TIMEOUT_MS,
+    });
     return denied ? new Response("Use HTTPS Responses for this account.", { status: 426 }) : null;
   }
   if (input.imageGenerationRequested || input.pathnameSuffix === "/v1/images/generations" || input.pathnameSuffix === "/v1/images/edits") {
@@ -2979,20 +2984,26 @@ function uniqueProviderHosts(...hosts: string[]): string[] {
 function normalizeProviderHostname(hostname: string): string {
   return hostname.toLowerCase().replace(/\.+$/u, "");
 }
+const HOSTED_OPENAI_WEBSOCKET_IMAGE_ACCESS_TIMEOUT_MS = 5_000;
+
 async function checkHostedImageGenerationAccess(input: {
   authorization: HostedProviderEgressAuthorization;
   env: RunnerOutboundEnvironmentSource;
+  maxTimeoutMs?: number;
 }): Promise<Response | null> {
   try {
     const fence = requireHostedDirectUsageWriteFence(input.authorization);
     const environment = readHostedExecutionEnvironment(asWorkerStringEnvironment(input.env));
+    const timeoutMs = input.maxTimeoutMs !== undefined
+      ? Math.min(environment.webControlTimeoutMs, input.maxTimeoutMs)
+      : environment.webControlTimeoutMs;
     const result = await fetchHostedWebControlPlaneJson({
       body: {},
       boundUserId: fence.userId,
       description: "Hosted image generation access",
       fetchImpl: fetch,
       route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.imageGenerationAccess,
-      timeoutMs: environment.webControlTimeoutMs,
+      timeoutMs,
       transport: {
         callbackSigning: environment.webCallbackSigning,
         mode: "direct",

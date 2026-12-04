@@ -439,11 +439,27 @@ export async function abandonHostedLinqInstantFirstTurn(input: {
   reason: string;
 }): Promise<void> {
   const prisma = input.prisma ?? getPrisma();
+  const idempotencyKey = buildHostedLinqInstantFirstTurnIdempotencyKey(input.eventId);
+  if (input.expectedAttemptedAt === null) {
+    // Ordinary direct messages from established members never hold an
+    // instant-first-turn row. Avoid opening a chat-locked transaction when no
+    // ledger row exists for this event.
+    const lookupKey = createHostedLinqDeliveryIdempotencyLookupKey(idempotencyKey);
+    if (lookupKey) {
+      const existing = await prisma.hostedLinqDelivery.findUnique({
+        where: { idempotencyKey: lookupKey },
+        select: { id: true },
+      });
+      if (!existing) {
+        return;
+      }
+    }
+  }
   await prisma.$transaction(async (tx) => {
     await acquireHostedLinqChatOwnershipLockTx({ chatId: input.linqChatId, tx });
     const abandoned = await abandonHostedLinqInstantFirstTurnDeliveryTx({
       expectedAttemptedAt: input.expectedAttemptedAt,
-      idempotencyKey: buildHostedLinqInstantFirstTurnIdempotencyKey(input.eventId),
+      idempotencyKey,
       prisma: tx,
       reason: input.reason,
     });

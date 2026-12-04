@@ -244,9 +244,76 @@ it("checks exact Web ownership before a direct iMessage turn can commit", async 
       replyToMessageId: "linq_message_first_turn",
       target: "linq_chat_first_turn",
       targetKind: "thread",
+      turnCommitProbe: true,
     }),
     { signal: null },
   );
+});
+
+it("sends turnCommitProbe with answeredMailboxItemIds and runs distinct direct commit probes in parallel", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseBoth!: () => void;
+  const bothEntered = new Promise<void>((resolve) => {
+    releaseBoth = resolve;
+  });
+  const assertLinqRecentInboundEngagement = vi.fn(async (request) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    if (inFlight === 2) {
+      releaseBoth();
+    }
+    await bothEntered;
+    inFlight -= 1;
+    return {
+      providerDispatchClaimed: false,
+      resolvedRoute: buildHostedRuntimeResolvedLinqRoute(request, {
+        directRecipientPhoneNumber: "+15555550123",
+        threadIsDirect: true,
+      }),
+    };
+  });
+
+  await assertHostedAssistantLinqTurnCommitAuthority({
+    effectsPort: createHostedRuntimeEffectsPortStub({
+      assertLinqRecentInboundEngagement,
+    }),
+    linqDeliveryContexts: [
+      {
+        directRecipientPhoneNumber: "+15555550123",
+        fromPhoneNumber: null,
+        mailboxItemId: "mailbox_commit_a",
+        replyToMessageId: "linq_msg_a",
+        routeAuthority: null,
+        service: "iMessage",
+        target: "linq_chat_a",
+        threadIsDirect: true,
+      },
+      {
+        directRecipientPhoneNumber: "+15555550124",
+        fromPhoneNumber: null,
+        mailboxItemId: "mailbox_commit_b",
+        replyToMessageId: "linq_msg_b",
+        routeAuthority: null,
+        service: "iMessage",
+        target: "linq_chat_b",
+        threadIsDirect: true,
+      },
+    ],
+    signal: null,
+  });
+
+  expect(maxInFlight).toBe(2);
+  expect(assertLinqRecentInboundEngagement).toHaveBeenCalledTimes(2);
+  for (const [request] of assertLinqRecentInboundEngagement.mock.calls) {
+    expect(request.turnCommitProbe).toBe(true);
+    expect(request.authorityCheckOnly).toBe(true);
+    expect(request.deliveryPurpose).toBeUndefined();
+  }
+  expect(assertLinqRecentInboundEngagement.mock.calls.map(([req]) => req.answeredMailboxItemIds)).toEqual([
+    ["mailbox_commit_a"],
+    ["mailbox_commit_b"],
+  ]);
 });
 
 it("terminally supersedes a stale runtime reply after Web answered the exact first turn", async () => {

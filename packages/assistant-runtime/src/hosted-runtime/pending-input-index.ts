@@ -581,17 +581,33 @@ export async function inspectHostedPendingAssistantInputWakeCandidate(input: {
 }
 
 export async function enqueueHostedPendingAssistantInputId(input: {
+  /** Caller-known classification from the just-staged event avoids re-reading it from disk. */
+  hasImageCompletionCandidate?: boolean;
   inputId: string;
   vaultRoot: string;
 }): Promise<string[]> {
   const inputId = parseHostedPendingAssistantInputId(input.inputId);
-  const indexedEvent = await readAssistantInputEvent({
-    inputId,
-    vault: input.vaultRoot,
-  });
   const hasImageCompletionCandidate =
-    indexedEvent === null
-    || isAssistantHostedImageCompletionEvent(indexedEvent);
+    typeof input.hasImageCompletionCandidate === "boolean"
+      ? input.hasImageCompletionCandidate
+      : (() => null)();
+  const resolvedHasImageCompletionCandidate =
+    hasImageCompletionCandidate !== null
+      ? hasImageCompletionCandidate
+      : (() => {
+          return readAssistantInputEvent({
+            inputId,
+            vault: input.vaultRoot,
+          }).then(
+            (indexedEvent) =>
+              indexedEvent === null
+              || isAssistantHostedImageCompletionEvent(indexedEvent),
+          );
+        })();
+  const finalHasImageCompletionCandidate =
+    typeof resolvedHasImageCompletionCandidate === "boolean"
+      ? resolvedHasImageCompletionCandidate
+      : await resolvedHasImageCompletionCandidate;
   return await withAssistantRuntimeWriteLock(input.vaultRoot, async (paths) => {
     const existing = await readHostedPendingAssistantInputStateForWrite({
       filePath: resolveHostedPendingAssistantInputStatePathFromRoot(
@@ -603,7 +619,7 @@ export async function enqueueHostedPendingAssistantInputId(input: {
     });
     const state = existing.state;
     const nextState = appendHostedPendingAssistantInputId({
-      hasImageCompletionCandidate,
+      hasImageCompletionCandidate: finalHasImageCompletionCandidate,
       inputId,
       state,
     });

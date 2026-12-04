@@ -3,7 +3,9 @@ export { isHostedStandbyClaimId } from "@murphai/hosted-execution/runtime-owner"
 import { readHostedRunnerActiveReleaseId, readHostedRunnerBankFromName, readHostedRunnerDeployment } from "./hosted-runner-release.ts";
 import type {
   HostedExecutionContainerStubLike,
+  RunnerContainerEnsureReadyForProcessingResult,
 } from "./runner-container.js";
+import type { HostedWorkspaceInvocationProcessingMode } from "@murphai/hosted-execution/runtime-control";
 
 export const HOSTED_RUNNER_REGION = "GLOBAL" as const;
 // Only persisted legacy standby identities use a geographic region.
@@ -81,21 +83,49 @@ export interface HostedStandbyCoordinatorNamespaceLike {
   ): HostedStandbyCoordinatorStubLike;
 }
 
+export interface HostedRunnerSlotBoundResult {
+  bound: true;
+  claimId: string;
+  releaseId: string;
+  region: HostedRunnerRegion;
+  slotName: string;
+  userId: string;
+}
+
+export type HostedRunnerSlotBindAndReadyResult =
+  | {
+      stage: "ready";
+      binding: HostedRunnerSlotBoundResult;
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+    }
+  | {
+      stage: "readiness_cleanup_unsettled";
+      binding: HostedRunnerSlotBoundResult;
+    }
+  | {
+      stage: "readiness_failed";
+      binding: HostedRunnerSlotBoundResult;
+      errorMessage: string;
+    };
+
 export interface HostedRunnerSlotLifecycle {
+  bindAndEnsureReadyForProcessing?(input: {
+    claimId: string;
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<HostedRunnerSlotBindAndReadyResult>;
   bindStandbySlot(input: {
     claimId: string;
     releaseId: string;
     region: HostedRunnerRegion;
     slotName: string;
     userId: string;
-  }): Promise<{
-    bound: true;
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }>;
+  }): Promise<HostedRunnerSlotBoundResult>;
   prepareStandbySlot(input: {
     releaseId: string;
     region: HostedRunnerRegion;

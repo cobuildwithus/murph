@@ -49,7 +49,7 @@ type RuntimeProcessingOperation =
   | `owner_${HostedRuntimeOwnerCommand["operation"]}`
   | "retire_target" | "read_retired_binding" | "read_invocation" | "complete_invocation"
   | "container_readiness" | "prepare_invocation" | "start_invocation"
-  | "resolve_retained_target" | "bind_target" | "claim_standby";
+  | "resolve_retained_target" | "bind_target" | "bind_and_readiness" | "claim_standby";
 
 // Cold-path steps whose elapsed time the direct response reports. Input
 // preparation overlaps readiness and is itemised by the runner job instead.
@@ -61,6 +61,7 @@ const RUNTIME_PROCESSING_STEP_LATENCY_LEAVES: Partial<Record<RuntimeProcessingOp
   claim_standby: "standbyClaimElapsedMs",
   owner_select_target: "runnerTargetSelectElapsedMs",
   bind_target: "runnerTargetBindElapsedMs",
+  bind_and_readiness: "containerReadinessElapsedMs",
   resolve_retained_target: "runnerTargetReconcileElapsedMs",
   owner_retire: "runnerTargetRetireElapsedMs",
   retire_target: "runnerTargetRetireElapsedMs",
@@ -358,19 +359,34 @@ async function startClaimedRuntime(
     || binding.slotName !== owner.runnerContainerName) throw new Error("Hosted runtime target binding mismatch.");
   const container = ctx.namespace.getByName(binding.slotName);
   if (!container.ensureReadyForProcessing || !container.startSupervisedInvocation) throw new Error("Native runtime supervision is unavailable.");
-  const readiness = ctx.step("container_readiness", () => container.ensureReadyForProcessing!({ userId: ctx.input.userId, orchestrationAttemptId: ctx.input.orchestrationAttemptId,
-    processingMode: ctx.mode,
-    timeoutMs: readRuntimeProcessingCommandStepTimeoutMs({ budget: ctx.budget, stepTimeoutMs: 15_000 }) }), 15_000);
   // Recover in place only when a rejection is this command's own failure. Foreground
   // priority rejects a background start's readiness on purpose, and a supplied claim
   // can reach a second command that launches meanwhile.
   const ownsStart = ctx.mode === "default" && ctx.input.admission?.owner?.attemptId !== owner.attemptId;
-  const [ready, prepared] = await Promise.all([
-    // A deadline leaves readiness in flight and keeps the existing recovery.
-    !ownsStart ? readiness
-      : readiness.catch((error: unknown) => { if (isProcessingTimeout(error)) throw error; return null; }),
-    ctx.step("prepare_invocation", () => prepare(ownerToken(owner), binding)),
-  ]);
+  let ready: Awaited<ReturnType<NonNullable<typeof container.ensureReadyForProcessing>>> | null;
+  let prepared: Awaited<ReturnType<typeof prepare>>;
+  if (target.compositeReadiness !== undefined) {
+    if (target.compositeReadiness.stage === "readiness_failed") {
+      if (!ownsStart) throw new Error(target.compositeReadiness.errorMessage);
+      return retireRuntime(ctx, owner);
+    }
+    if (target.compositeReadiness.stage === "readiness_cleanup_unsettled") {
+      return retryProcessing(ctx, "container_not_ready");
+    }
+    ready = target.compositeReadiness.readiness;
+    if (ready.kind !== "ready") return retryProcessing(ctx, "container_not_ready");
+    prepared = await ctx.step("prepare_invocation", () => prepare(ownerToken(owner), binding));
+  } else {
+    const readiness = ctx.step("container_readiness", () => container.ensureReadyForProcessing!({ userId: ctx.input.userId, orchestrationAttemptId: ctx.input.orchestrationAttemptId,
+      processingMode: ctx.mode,
+      timeoutMs: readRuntimeProcessingCommandStepTimeoutMs({ budget: ctx.budget, stepTimeoutMs: 15_000 }) }), 15_000);
+    [ready, prepared] = await Promise.all([
+      // A deadline leaves readiness in flight and keeps the existing recovery.
+      !ownsStart ? readiness
+        : readiness.catch((error: unknown) => { if (isProcessingTimeout(error)) throw error; return null; }),
+      ctx.step("prepare_invocation", () => prepare(ownerToken(owner), binding)),
+    ]);
+  }
   // Nothing has launched. Prove the exact target stopped now and re-admit, rather
   // than leave the owner to its startup deadline.
   if (!ready) return retireRuntime(ctx, owner);
@@ -383,7 +399,17 @@ async function startClaimedRuntime(
   return acceptedProcessing(ctx, owner, "started");
 }
 
-async function bindRuntimeTarget(ctx: ProcessingContext, owner: HostedRuntimeOwnerSnapshot): Promise<{ owner: HostedRuntimeOwnerSnapshot; binding: HostedStandbySlotBinding } | null> {
+function isMissingBindAndReadyRpcError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /bindAndEnsureReadyForProcessing/u.test(message)
+    && /(does not implement|not a function|no such method|unimplemented)/iu.test(message);
+}
+
+async function bindRuntimeTarget(ctx: ProcessingContext, owner: HostedRuntimeOwnerSnapshot): Promise<{
+  owner: HostedRuntimeOwnerSnapshot;
+  binding: HostedStandbySlotBinding;
+  compositeReadiness?: import("./standby-runner-contract.ts").HostedRunnerSlotBindAndReadyResult;
+} | null> {
   const releaseId = resolveHostedRunnerReleaseId(ctx.source);
   if (owner.runnerContainerName) {
     const target = owner.runnerContainerName;
@@ -406,6 +432,31 @@ async function bindRuntimeTarget(ctx: ProcessingContext, owner: HostedRuntimeOwn
   const targetIdentity = readHostedRunnerTargetIdentity(target);
   if (!targetIdentity || targetIdentity.releaseId !== releaseId) throw new Error("Hosted runtime target release mismatch.");
   const slot = requireHostedRunnerSlotLifecycle(ctx.namespace.getByName(target));
+  if (typeof slot.bindAndEnsureReadyForProcessing === "function") {
+    try {
+      const composite = await ctx.step("bind_and_readiness", () => slot.bindAndEnsureReadyForProcessing!({
+        claimId: allocationId,
+        orchestrationAttemptId: ctx.input.orchestrationAttemptId,
+        processingMode: ctx.mode,
+        releaseId,
+        region: HOSTED_RUNNER_REGION,
+        slotName: target,
+        timeoutMs: readRuntimeProcessingCommandStepTimeoutMs({ budget: ctx.budget, stepTimeoutMs: 15_000 }),
+        userId: ctx.input.userId,
+      }), 15_000);
+      return {
+        owner: selected.owner,
+        binding: { ...composite.binding, state: "bound" },
+        compositeReadiness: composite,
+      };
+    } catch (error) {
+      if (!isMissingBindAndReadyRpcError(error)) {
+        throw error;
+      }
+      // Mixed-version DO skew: receiver did not implement the composite RPC,
+      // so bind has not run; fall back cleanly to the two-step RPC path.
+    }
+  }
   const bound = await ctx.step("bind_target", () => slot.bindStandbySlot({ claimId: allocationId, releaseId,
     region: HOSTED_RUNNER_REGION, slotName: target, userId: ctx.input.userId }));
   return { owner: selected.owner, binding: { ...bound, state: "bound" } };

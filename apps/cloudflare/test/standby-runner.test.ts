@@ -1028,7 +1028,7 @@ describe("StandbyRunnerCoordinatorDurableObject", () => {
     assert.equal(h.slots.size, 2);
     for (const [name, options] of h.runnerGet.mock.calls) {
       assert.match(name, /^runner--v-release_1--[a-f0-9]{32}$/u);
-      assert.equal(options, undefined);
+      assert.deepEqual(options, { locationHint: HOSTED_STANDBY_LOCATION_HINT });
     }
     for (const slot of h.slots.values()) {
       assert.equal(slot.prepareStandbySlot.mock.calls[0]?.[0].region, HOSTED_RUNNER_REGION);

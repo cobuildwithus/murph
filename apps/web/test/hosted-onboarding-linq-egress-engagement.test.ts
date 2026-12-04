@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   readHostedMailboxWakeByItemId: vi.fn(),
   readHostedMailboxWakeByDedupeKey: vi.fn(),
   readHostedMemberRoutingPrivateState: vi.fn(),
+  prepareHostedDomainRootForWeb: vi.fn(),
   runWithHostedDomainRootUnwrapCache: vi.fn(),
 }));
 
@@ -70,6 +71,11 @@ vi.mock("@/src/lib/hosted-mailbox/store", async (importOriginal) => ({
 vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", () => ({
   runWithHostedDomainRootUnwrapCache:
     mocks.runWithHostedDomainRootUnwrapCache,
+}));
+
+vi.mock("@/src/lib/hosted-crypto/domain-root-store", () => ({
+  prepareHostedDomainRootForWeb:
+    mocks.prepareHostedDomainRootForWeb,
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/member-private-codecs", () => ({
@@ -137,6 +143,7 @@ describe("hosted Linq egress authority", () => {
     mocks.decodeHostedMailboxStoredPayload.mockResolvedValue(null);
     mocks.readHostedMailboxWakeByItemId.mockResolvedValue(null);
     mocks.readHostedMailboxWakeByDedupeKey.mockResolvedValue(null);
+    mocks.prepareHostedDomainRootForWeb.mockResolvedValue(undefined);
     mocks.runWithHostedDomainRootUnwrapCache.mockImplementation(
       async (run: () => Promise<unknown>) => run(),
     );
@@ -1174,7 +1181,7 @@ describe("hosted Linq egress authority", () => {
         threadIsDirect: true,
       },
     });
-    expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(2);
+    expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.hostedMemberRouting.findUnique).not.toHaveBeenCalled();
   });
 
@@ -1267,10 +1274,19 @@ describe("hosted Linq egress authority", () => {
     const answeredFirst = (body?.answeredMailboxItemIds?.length ?? 0) > 0;
     const scansHeldRow = rowKind === "held" && candidate !== "edit";
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(
-      (answeredFirst ? 2 : 1) + (scansHeldRow ? 1 : 0),
+      1 + (scansHeldRow ? 1 : 0),
     );
     expect(prisma.hostedMailboxPayload.findMany).not.toHaveBeenCalled();
-    expect(mocks.runWithHostedDomainRootUnwrapCache).toHaveBeenCalledTimes(scansHeldRow ? 2 : 1);
+    expect(mocks.runWithHostedDomainRootUnwrapCache).toHaveBeenCalledTimes(
+      1 + (scansHeldRow ? 2 : 1),
+    );
+    expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledWith({
+      domain: "ingress",
+      prepareMissing: false,
+      prisma,
+      reason: "linq_egress_engagement",
+      userId: "member-1",
+    });
     expect(mocks.decodeHostedMailboxStoredPayload).toHaveBeenCalledTimes(
       (answeredFirst || candidate === "none" || candidate === "older" || candidate === "edit" ? 1 : 2)
         + (scansHeldRow && candidate !== "none" && candidate !== "older" ? 1 : 0),
@@ -1281,6 +1297,89 @@ describe("hosted Linq egress authority", () => {
       expect(prisma.hostedLinqDelivery.findFirst).toHaveBeenCalledWith(expect.objectContaining({
         where: expect.objectContaining({ sourceRef: createHostedLinqDeliverySourceRefLookupKey(other.item.dedupeKey) }),
       }));
+    }
+  });
+
+  it("fast-paths explicit turnCommitProbe without running send-only policy while preserving first-turn ownership", async () => {
+    const prisma = createPrismaStub({ homeChatId: "chat-inbound" });
+    const occurredAt = "2026-07-14T00:02:00.000Z";
+    const item = buildPersistedLinqMailboxItem({
+      dedupeKey: "linq-event-probe",
+      mailboxItemId: "mailbox-probe",
+      occurredAt,
+    });
+    const wake = buildHostedExecutionLinqConversationMessageWake({
+      eventId: "linq-event-probe",
+      occurredAt,
+      userId: "member-1",
+      phoneLookupKey: "synthetic-contact",
+      linqMessage: {
+        chatId: "chat-inbound",
+        from: "+15550100001",
+        isFromMe: false,
+        messageId: "message-probe",
+        parts: [{ type: "text", value: "Synthetic member message" }],
+        threadIsDirect: true,
+      },
+    });
+    prisma.hostedMailboxItem.findMany.mockResolvedValue([item]);
+    mocks.decodeHostedMailboxStoredPayload.mockResolvedValue(wake);
+    prisma.hostedLinqDelivery.findFirst.mockResolvedValue(null);
+    mocks.getPrisma.mockReturnValue(prisma);
+
+    const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        answeredMailboxItemIds: ["mailbox-probe"],
+        authorityCheckOnly: true,
+        replyToMessageId: "message-probe",
+        target: "chat-inbound",
+        targetKind: "thread",
+        turnCommitProbe: true,
+      }),
+    }));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: true,
+      resolvedRoute: {
+        directRecipientPhoneNumber: "+15550100001",
+        target: "chat-inbound",
+        targetKind: "thread",
+        threadIsDirect: true,
+      },
+    });
+    // Exact answered hit skips the 100-row scan, send-only line/proactivity
+    // policy, and Ask completion checks while keeping route + first-turn locks.
+    expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(1);
+    expect(mocks.readGameProposalDeliveryPlayers).not.toHaveBeenCalled();
+    expect(mocks.assertHostedAssistantAskCompletionDeliveryAuthorityTx).not.toHaveBeenCalled();
+    expect(prisma.hostedLinqDelivery.createMany).not.toHaveBeenCalled();
+    expect(mocks.prepareHostedDomainRootForWeb).toHaveBeenCalledTimes(1);
+    expect(mocks.prepareHostedDomainRootForWeb.mock.invocationCallOrder[0]).toBeLessThan(
+      prisma.$transaction.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("rejects malformed turnCommitProbe shapes with 400", async () => {
+    mocks.getPrisma.mockReturnValue(createPrismaStub({ homeChatId: "chat-inbound" }));
+    for (const badBody of [
+      { authorityCheckOnly: false, replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, idempotencyKey: "assistant-outbox:1", replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, deliveryPurpose: "reaction", replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, target: "chat-inbound", targetKind: "thread", turnCommitProbe: true },
+      { authorityCheckOnly: true, replyToMessageId: "msg-1", target: "chat-inbound", targetKind: "thread", turnCommitProbe: "yes" },
+    ]) {
+      const response = await postHostedLinqEgressEngagement(new Request("https://internal.example.test/engagement", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(badBody),
+      }));
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: { code: "HOSTED_LINQ_EGRESS_TURN_COMMIT_PROBE_INVALID" },
+      });
     }
   });
 
@@ -1586,17 +1685,20 @@ describe("hosted Linq egress authority", () => {
     });
 
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenCalledTimes(2);
-    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenCalledTimes(2);
     expect(mocks.runWithHostedDomainRootUnwrapCache).toHaveBeenCalledTimes(1);
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenNthCalledWith(1, {
       select: expect.any(Object),
       where: {
         createdAt: { gt: expect.any(Date) },
         id: { in: answeredMailboxItemIds },
+        kind: "conversation.message",
+        lane: "conversation",
         OR: [
           { expiresAt: null },
           { expiresAt: { gt: expect.any(Date) } },
         ],
+        userId: "member-1",
       },
     });
     expect(prisma.hostedMailboxItem.findMany).toHaveBeenNthCalledWith(2, {
@@ -1614,7 +1716,7 @@ describe("hosted Linq egress authority", () => {
         userId: "member-1",
       },
     });
-    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenCalledWith({
+    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenNthCalledWith(1, {
       select: {
         mailboxItemId: true,
         payloadCiphertext: true,
@@ -1628,7 +1730,26 @@ describe("hosted Linq egress authority", () => {
           ],
         },
         mailboxItemId: {
-          in: candidates.map((item) => item.id),
+          in: [...answeredRows].reverse().map((item) => item.id),
+        },
+        userId: "member-1",
+      },
+    });
+    expect(prisma.hostedMailboxPayload.findMany).toHaveBeenNthCalledWith(2, {
+      select: {
+        mailboxItemId: true,
+        payloadCiphertext: true,
+      },
+      where: {
+        mailboxItem: {
+          createdAt: { gt: expect.any(Date) },
+          OR: [
+            { expiresAt: null },
+            { expiresAt: { gt: expect.any(Date) } },
+          ],
+        },
+        mailboxItemId: {
+          in: recentRows.map((item) => item.id),
         },
         userId: "member-1",
       },

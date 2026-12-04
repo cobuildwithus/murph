@@ -759,6 +759,42 @@ export class RunnerContainer extends Container {
     });
   }
 
+  private bindStandbySlotLocked(input: {
+    claimId: string;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    userId: string;
+  }): {
+    bound: true;
+    claimId: string;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    userId: string;
+  } {
+    const store = this.requireRunnerSlotStore();
+    if (this.slotNamespace !== "runner" && store.readOptional()?.state !== "bound") {
+      throw new Error("Legacy runner allocation is drain-only.");
+    }
+    const deployment = readHostedRunnerDeployment(this.environment);
+    if (deployment && input.releaseId !== deployment.active.id && store.readOptional()?.state !== "bound") {
+      throw new Error("Only the active runner release admits new member bindings.");
+    }
+    // Cold allocation is initialize-and-bind, not a pristine warm preflight.
+    // The immutable row is also the owner used by prepared inventory.
+    store.initialize(input);
+    const binding = store.bind(input);
+    return {
+      bound: true,
+      claimId: binding.claimId,
+      releaseId: binding.releaseId,
+      region: binding.region,
+      slotName: binding.slotName,
+      userId: binding.userId,
+    };
+  }
+
   async bindStandbySlot(input: {
     claimId: string;
     releaseId: string;
@@ -774,28 +810,156 @@ export class RunnerContainer extends Container {
     userId: string;
   }> {
     this.assertRunnerSlotAllocationIdentity(input);
-    return await this.withLifecycleLock(async () => {
-      const store = this.requireRunnerSlotStore();
-      if (this.slotNamespace !== "runner" && store.readOptional()?.state !== "bound") {
-        throw new Error("Legacy runner allocation is drain-only.");
-      }
-      const deployment = readHostedRunnerDeployment(this.environment);
-      if (deployment && input.releaseId !== deployment.active.id && store.readOptional()?.state !== "bound") {
-        throw new Error("Only the active runner release admits new member bindings.");
-      }
-      // Cold allocation is initialize-and-bind, not a pristine warm preflight.
-      // The immutable row is also the owner used by prepared inventory.
-      store.initialize(input);
-      const binding = store.bind(input);
-      return {
-        bound: true,
-        claimId: binding.claimId,
-        releaseId: binding.releaseId,
-        region: binding.region,
-        slotName: binding.slotName,
-        userId: binding.userId,
-      };
+    return await this.withLifecycleLock(async () => this.bindStandbySlotLocked(input));
+  }
+
+  async bindAndEnsureReadyForProcessing(input: {
+    claimId: string;
+    orchestrationAttemptId: string;
+    processingMode?: HostedWorkspaceInvocationProcessingMode | null;
+    releaseId: string;
+    region: HostedRunnerRegion;
+    slotName: string;
+    timeoutMs: number;
+    userId: string;
+  }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindAndReadyResult> {
+    this.assertRunnerSlotAllocationIdentity(input);
+    this.noteContainerInteraction();
+    const readinessInput = parseRunnerContainerEnsureReadyForProcessingInput({
+      orchestrationAttemptId: input.orchestrationAttemptId,
+      processingMode: input.processingMode,
+      timeoutMs: input.timeoutMs,
+      userId: input.userId,
     });
+    const readinessRequestedAtEpochMs = Date.now();
+    // Start the wall-clock deadline before lifecycle-lock admission so queued
+    // requests do not receive a fresh timeout after the caller's guard elapses.
+    const readinessAbort = new AbortController();
+    this.readinessOperations.add(readinessAbort);
+    const readinessSignal = combineRunnerContainerAbortSignals(
+      readinessAbort.signal,
+      AbortSignal.timeout(readinessInput.timeoutMs),
+    );
+    let lifecycleLockAcquired = false;
+    let cleanupSettlementTimedOut = false;
+    let committedBinding: {
+      bound: true;
+      claimId: string;
+      releaseId: string;
+      region: HostedRunnerRegion;
+      slotName: string;
+      userId: string;
+    } | null = null;
+    const startupFailureObservation: RunnerContainerStartupFailureObservation = {
+      stage: "lifecycle_lock_or_state_read",
+    };
+    const operation = this.withLifecycleLock(async () => {
+      lifecycleLockAcquired = true;
+      throwIfRunnerContainerOperationAborted(readinessSignal);
+      const binding = this.bindStandbySlotLocked(input);
+      committedBinding = binding;
+      this.authorizeBoundUser(readinessInput.userId);
+      throwIfRunnerContainerOperationAborted(readinessSignal);
+      const logContext: RunnerContainerLogContext = {
+        userId: readinessInput.userId,
+      };
+      this.currentLogContext = logContext;
+      try {
+        let readinessResult: RunnerContainerEnsureReadyResult;
+        try {
+          readinessResult = await this.ensureContainerReady(
+            readinessInput,
+            readinessSignal,
+            {
+              startupFailureObservation,
+              surfaceCleanupUnsettled: true,
+              warmCodex: normalizeRunnerRuntimeProcessingMode(readinessInput.processingMode) === "default",
+            },
+          );
+        } catch (error) {
+          if (error instanceof RunnerContainerCleanupUnsettledError) {
+            return {
+              binding,
+              stage: "readiness_cleanup_unsettled" as const,
+            };
+          }
+          if (readinessSignal.aborted) {
+            throw error;
+          }
+          return {
+            binding,
+            errorMessage: error instanceof Error ? error.message : String(error),
+            stage: "readiness_failed" as const,
+          };
+        }
+        if (readinessResult.runnerBusy) {
+          return {
+            binding,
+            stage: "readiness_cleanup_unsettled" as const,
+          };
+        }
+        return {
+          binding,
+          readiness: {
+            action: readinessResult.action,
+            kind: "ready" as const,
+            preparesSupervisedLaunch: true as const,
+          },
+          stage: "ready" as const,
+        };
+      } finally {
+        if (this.currentLogContext === logContext) {
+          this.currentLogContext = null;
+        }
+      }
+    });
+    try {
+      const result = await raceRunnerContainerOperationAbort(
+        operation,
+        readinessSignal,
+        async () => {
+          if (!lifecycleLockAcquired) {
+            return;
+          }
+          const settled = await waitForRunnerContainerOperationSettlement(
+            operation,
+            RUNNER_READINESS_ABORT_SETTLEMENT_TIMEOUT_MS,
+          );
+          cleanupSettlementTimedOut = !settled;
+          return settled ? "use_operation_outcome" : undefined;
+        },
+      );
+      if (result.stage === "readiness_cleanup_unsettled") {
+        emitRunnerContainerStartupFailureObservation({
+          cleanupUnsettled: true,
+          orchestrationAttemptId: readinessInput.orchestrationAttemptId,
+          readinessRequestedAtEpochMs,
+          ...startupFailureObservation,
+          timeoutMs: readinessInput.timeoutMs,
+        });
+      }
+      return result;
+    } catch (error) {
+      emitRunnerContainerStartupFailureObservation({
+        cleanupUnsettled: cleanupSettlementTimedOut,
+        orchestrationAttemptId: readinessInput.orchestrationAttemptId,
+        readinessRequestedAtEpochMs,
+        ...startupFailureObservation,
+        timeoutMs: readinessInput.timeoutMs,
+      });
+      if (cleanupSettlementTimedOut && committedBinding) {
+        return {
+          binding: committedBinding,
+          stage: "readiness_cleanup_unsettled",
+        };
+      }
+      throw error;
+    } finally {
+      void operation.then(
+        () => this.readinessOperations.delete(readinessAbort),
+        () => this.readinessOperations.delete(readinessAbort),
+      );
+    }
   }
 
   async readStandbySlotBinding(): Promise<HostedStandbySlotBinding> {

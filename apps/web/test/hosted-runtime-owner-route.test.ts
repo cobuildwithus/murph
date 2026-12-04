@@ -282,4 +282,60 @@ describe("runtime ownership response", () => {
     expect(edges.readRuntimeCryptoContext).not.toHaveBeenCalled();
   });
 
+  it("preserves an already-completed workspaceRead at the enrichment deadline when runtimeCryptoContext is slow", async () => {
+    vi.useFakeTimers();
+    try {
+      const claimedOwnerRow = {
+        userId: identity.userId,
+        attemptId: "attempt-claimed-partial",
+        generation: 2n,
+        phase: "starting" as const,
+        processingMode: "default" as const,
+        allocationId: "alloc-2",
+        runnerContainerName: null,
+        workspaceVersion: null,
+        platformAiUsageAllowed: false,
+        startedAt: new Date("2026-12-01T00:00:00.000Z"),
+        acceptedAt: null,
+        completedAt: null,
+        failureCount: 0,
+        lastErrorCode: null,
+      };
+      const claimedOwner = {
+        ...claimedOwnerRow,
+        generation: "2",
+        startedAt: "2026-12-01T00:00:00.000Z",
+      };
+      const workspaceRead = {
+        fetchedAt: "2026-12-01T00:00:00.000Z",
+        platformAiUsageAllowed: true,
+        workspace: null,
+      };
+      edges.authenticate.mockResolvedValueOnce({
+        userId: identity.userId,
+        payload: {
+          operation: "claim",
+          processingMode: "default",
+          includeWorkspace: true,
+          includeRuntimeCryptoContext: true,
+        },
+      });
+      edges.claim.mockResolvedValueOnce({ cutover: "postgres", status: "claimed", owner: claimedOwnerRow });
+      edges.readWorkspaceStartPayload.mockResolvedValueOnce({ workspace: { id: "ws-1" }, workspaceRead });
+      edges.readRuntimeCryptoContext.mockReturnValueOnce(new Promise(() => {}));
+
+      const responsePromise = post();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const response = await responsePromise;
+      await expect(response.json()).resolves.toEqual({
+        cutover: "postgres",
+        status: "claimed",
+        owner: claimedOwner,
+        workspaceRead,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 });

@@ -438,7 +438,7 @@ export class StandbyRunnerCoordinatorDurableObject extends DurableObject {
     if (!isHostedRunnerSlotName(slotName) || !namespace) {
       throw new Error("Hosted runner container binding is unavailable.");
     }
-    return namespace.getByName(slotName);
+    return namespace.getByName(slotName, { locationHint: HOSTED_STANDBY_LOCATION_HINT });
   }
 
   private async retireIfOwned(slotName: string): Promise<boolean> {

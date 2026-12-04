@@ -1,4 +1,5 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
+import * as runtimeState from '../src/assistant/runtime-state-service.ts'
 import { createAssistantRuntimeStateService } from '../src/assistant/runtime-state-service.ts'
 import { fingerprintTranscriptEntry, readTranscriptBoundary } from '../src/assistant/transcript-bookmark.ts'
 import {
@@ -133,4 +134,38 @@ it('drops the saved thread when Codex could not resume it, so the retry starts a
 
   expect(saved.codexResume).toBeNull()
   expect(stored.codexResume).toBeNull()
+})
+
+it('advances the bookmark via listTail without reading the full transcript, and falls back when the bookmark predates the tail', async () => {
+  const { boundary, persist, session, state } = await setup()
+  const listSpy = vi.spyOn(state.transcripts, 'list')
+  const listTailSpy = vi.spyOn(state.transcripts, 'listTail')
+  vi.spyOn(runtimeState, 'createAssistantRuntimeStateService').mockReturnValue(state)
+  try {
+    const savedFromTail = await persist({ transcriptBoundary: boundary })
+    expect(listTailSpy).toHaveBeenCalledOnce()
+    expect(listSpy).not.toHaveBeenCalled()
+    expect(savedFromTail.codexResume?.transcriptSeenThrough).toBeDefined()
+
+    // Write >128 KiB of own steered entries so the prior bookmark falls outside the 128 KiB tail window.
+    const largeSteered = await state.transcripts.append(session.sessionId, Array.from({ length: 40 }, (_, index) => ({
+      kind: 'user' as const,
+      text: `Large steered chunk ${index}: ${'x'.repeat(4000)}`,
+      createdAt: `2026-01-10T12:01:${String(index).padStart(2, '0')}.000Z`,
+    })))
+    listSpy.mockClear()
+    listTailSpy.mockClear()
+    const savedFromFallback = await persist({
+      ownTranscriptEntries: largeSteered,
+      transcriptBoundary: savedFromTail.codexResume!.transcriptSeenThrough,
+    })
+    expect(listTailSpy).toHaveBeenCalledOnce()
+    expect(listSpy).toHaveBeenCalledOnce()
+    const fullTranscript = await state.transcripts.list(session.sessionId)
+    expect(savedFromFallback.codexResume?.transcriptSeenThrough).toEqual(
+      fingerprintTranscriptEntry(fullTranscript.at(-1)!),
+    )
+  } finally {
+    vi.restoreAllMocks()
+  }
 })
