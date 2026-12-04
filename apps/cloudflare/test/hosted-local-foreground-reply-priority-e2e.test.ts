@@ -2999,22 +2999,32 @@ function buildEverySystemWake(
   const clinicalRunId = `clinical_run_priority_${runId}`;
   const requestedActionId = "2f1c1fdc-c7b0-4d90-b902-8e6295959243";
   const completedActionId = "3f1c1fdc-c7b0-4d90-b902-8e6295959243";
-  const runtimeControlKinds = [
-    "runtime.manual-requested",
-    "runtime.maintenance-requested",
-    "runtime.browser-vault-refresh-requested",
-    "runtime.device-sync-recovery-requested",
-    "runtime.mailbox-lag-observed",
-  ] as const;
+  const buildRuntimeControlWake = (
+    kind:
+      | "runtime.manual-requested"
+      | "runtime.maintenance-requested"
+      | "runtime.browser-vault-refresh-requested"
+      | "runtime.device-sync-recovery-requested"
+      | "runtime.mailbox-lag-observed",
+  ) =>
+    buildHostedExecutionRuntimeControlWake({
+      eventId: `${kind}:priority:${runId}`,
+      kind,
+      occurredAt: requestedAt,
+      userId: identity.userId,
+    });
 
-  return [
-    buildHostedExecutionDeviceSyncWake({
+  const wakesByKind: Record<
+    Exclude<HostedExecutionWake["kind"], "conversation.message">,
+    HostedExecutionWake
+  > = {
+    "device-sync.wake": buildHostedExecutionDeviceSyncWake({
       eventId: `device-sync.wake:priority:${runId}`,
       occurredAt: requestedAt,
       reason: "webhook_hint",
       userId: identity.userId,
     }),
-    buildHostedExecutionMemberActivatedWake({
+    "member.activated": buildHostedExecutionMemberActivatedWake({
       eventId: `member.activated:priority:${runId}`,
       memberChannels: {
         email: false,
@@ -3024,7 +3034,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionMemberChannelsUpdatedWake({
+    "member.channels.updated": buildHostedExecutionMemberChannelsUpdatedWake({
       eventId: `member.channels.updated:priority:${runId}`,
       memberChannels: {
         email: false,
@@ -3034,7 +3044,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionMemberPreferencesUpdatedWake({
+    "member.preferences.updated": buildHostedExecutionMemberPreferencesUpdatedWake({
       eventId: `member.preferences.updated:priority:${runId}`,
       memberId: identity.userId,
       occurredAt: requestedAt,
@@ -3045,7 +3055,7 @@ function buildEverySystemWake(
         tone: "casual",
       },
     }),
-    buildHostedExecutionMemberActionRequestedWake({
+    "member.action.requested": buildHostedExecutionMemberActionRequestedWake({
       eventId: `member.action.requested:${requestedActionId}`,
       memberId: identity.userId,
       occurredAt: requestedAt,
@@ -3074,7 +3084,7 @@ function buildEverySystemWake(
         schemaVersion: 1,
       },
     }),
-    buildHostedExecutionMemberActionCompletedWake({
+    "member.action.completed": buildHostedExecutionMemberActionCompletedWake({
       eventId: `member.action.completed:${completedActionId}`,
       memberId: identity.userId,
       occurredAt: completedAt,
@@ -3086,7 +3096,7 @@ function buildEverySystemWake(
         status: "rejected",
       },
     }),
-    buildHostedExecutionAssistantNotificationRequestedWake({
+    "assistant.notification.requested": buildHostedExecutionAssistantNotificationRequestedWake({
       eventId: `assistant.notification.requested:priority:${runId}`,
       memberId: identity.userId,
       notification: {
@@ -3105,7 +3115,7 @@ function buildEverySystemWake(
       },
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionAssistantAskRequestedWake({
+    "assistant.ask.requested": buildHostedExecutionAssistantAskRequestedWake({
       ask: {
         expiresAt,
         originAssistantInputId: `ain_${"1".repeat(32)}`,
@@ -3121,7 +3131,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionAssistantAskCompletedWake({
+    "assistant.ask.completed": buildHostedExecutionAssistantAskCompletedWake({
       ask: {
         expiresAt,
         originAssistantInputId: `ain_${"1".repeat(32)}`,
@@ -3138,14 +3148,22 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: completedAt,
     }),
-    buildHostedExecutionClinicalRecordsSyncRequestedWake({
+    "clinical-records.apple-batch": {
+      batchId: randomUUID(),
+      enrollmentId: randomUUID(),
+      eventId: randomUUID(),
+      kind: "clinical-records.apple-batch",
+      occurredAt: requestedAt,
+      userId: identity.userId,
+    },
+    "clinical-records.sync-requested": buildHostedExecutionClinicalRecordsSyncRequestedWake({
       eventId: `clinical-records.sync-requested:priority:${runId}`,
       generation: 1,
       occurredAt: requestedAt,
       runId: clinicalRunId,
       userId: identity.userId,
     }),
-    {
+    "clinical-records.change-recorded": {
       eventId: `clinical-change:v1:${clinicalRunId}`,
       generation: 1,
       kind: "clinical-records.change-recorded",
@@ -3153,14 +3171,14 @@ function buildEverySystemWake(
       runId: clinicalRunId,
       userId: identity.userId,
     },
-    {
+    "clinical-records.enrichment-requested": {
       eventId: `clinical-records.enrichment-requested:priority:${runId}`,
       jobId: createHash("sha256").update(`clinical-enrichment:priority:${runId}`).digest("hex"),
       kind: "clinical-records.enrichment-requested",
       occurredAt: requestedAt,
       userId: identity.userId,
     },
-    buildHostedExecutionDailyMetricReportedWake({
+    "health.daily-metric.reported": buildHostedExecutionDailyMetricReportedWake({
       date: requestedAt.slice(0, 10),
       eventId: `health.daily-metric.reported:priority:${runId}`,
       memberId: identity.userId,
@@ -3169,7 +3187,7 @@ function buildEverySystemWake(
       unit: "count",
       value: 8_000,
     }),
-    buildHostedExecutionGroupJournalFactRecordedWake({
+    "journal.group-fact.recorded": buildHostedExecutionGroupJournalFactRecordedWake({
       eventId: `journal.group-fact.recorded:priority:${runId}`,
       journalFact: {
         date: requestedAt.slice(0, 10),
@@ -3181,7 +3199,7 @@ function buildEverySystemWake(
       memberId: identity.userId,
       occurredAt: requestedAt,
     }),
-    buildHostedExecutionMealPhotoCapturedWake({
+    "meal-photo.captured": buildHostedExecutionMealPhotoCapturedWake({
       byteLength: mealPhoto.byteLength,
       captureId: mealPhoto.captureId,
       capturedAt: requestedAt,
@@ -3195,7 +3213,7 @@ function buildEverySystemWake(
       occurredAt: requestedAt,
       sha256: mealPhoto.sha256,
     }),
-    buildHostedExecutionVaultShareDeliveryWake({
+    "vault-share.delivery": buildHostedExecutionVaultShareDeliveryWake({
       delivery: {
         grantorMemberId: `member_grantor_${runId}`,
         projectionKind: "steps-days.v0",
@@ -3218,7 +3236,7 @@ function buildEverySystemWake(
       eventId: `vault-share.delivery:priority:${runId}`,
       memberId: identity.userId,
     }),
-    buildHostedExecutionVaultShareRevokeWake({
+    "vault-share.revoke": buildHostedExecutionVaultShareRevokeWake({
       eventId: `vault-share.revoke:priority:${runId}`,
       memberId: identity.userId,
       revoke: {
@@ -3232,21 +3250,20 @@ function buildEverySystemWake(
         shareId: `share_priority_${runId}`,
       },
     }),
-    ...runtimeControlKinds.map((kind) =>
-      buildHostedExecutionRuntimeControlWake({
-        eventId: `${kind}:priority:${runId}`,
-        kind,
-        occurredAt: requestedAt,
-        userId: identity.userId,
-      })
-    ),
-    buildHostedExecutionPendingEffectsReconcileRequestedWake({
+    "runtime.manual-requested": buildRuntimeControlWake("runtime.manual-requested"),
+    "runtime.maintenance-requested": buildRuntimeControlWake("runtime.maintenance-requested"),
+    "runtime.browser-vault-refresh-requested": buildRuntimeControlWake("runtime.browser-vault-refresh-requested"),
+    "runtime.device-sync-recovery-requested": buildRuntimeControlWake("runtime.device-sync-recovery-requested"),
+    "runtime.mailbox-lag-observed": buildRuntimeControlWake("runtime.mailbox-lag-observed"),
+    "runtime.pending-effects-reconcile-requested": buildHostedExecutionPendingEffectsReconcileRequestedWake({
       effectId: `effect_priority_${runId}`,
       eventId: `runtime.pending-effects-reconcile-requested:priority:${runId}`,
       occurredAt: requestedAt,
       userId: identity.userId,
     }),
-  ];
+  };
+
+  return Object.values(wakesByKind);
 }
 
 async function stageMealPhotoForProbe(identity: ProbeIdentity): Promise<{
