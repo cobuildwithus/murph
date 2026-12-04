@@ -20,8 +20,8 @@ export {
   OpenAiAuthorizationAlertDurableObject,
 } from "./worker/openai-authorization-alert-durable-object.ts";
 export {
-  StandbyRunnerCoordinatorDurableObject,
-} from "./worker/standby-runner-coordinator-durable-object.ts";
+  HostedLocalTestStandbyRunnerCoordinatorDurableObject as StandbyRunnerCoordinatorDurableObject,
+} from "./hosted-local-test/standby-runner-coordinator.ts";
 
 import {
   handleHostedEmailIngress,

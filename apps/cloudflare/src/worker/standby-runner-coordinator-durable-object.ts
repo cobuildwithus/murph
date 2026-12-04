@@ -22,7 +22,7 @@ import {
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
   readHostedStandbySlotReleaseId,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
   type HostedStandbyClaimRequest,
   type HostedStandbyClaimResult,
   type HostedStandbyCoordinatorState,
@@ -200,12 +200,15 @@ export class StandbyRunnerCoordinatorDurableObject extends DurableObject {
     return readHostedStandbyReleaseId(this.environment);
   }
 
+  protected effectiveConfiguredTarget(environment: StandbyCoordinatorEnvironment): number {
+    return resolveHostedStandbyEffectiveTarget(environment, Date.now());
+  }
+
   private desiredTarget(): number {
-    const target = readHostedStandbyTarget(this.environment);
+    const target = this.effectiveConfiguredTarget(this.environment);
     const state = this.store.readState();
     return state.releaseId !== null && state.region === HOSTED_RUNNER_REGION
-      && state.releaseId === this.currentReleaseId(state.releaseId)
-      && readHostedStandbyMode(this.environment) !== "off" ? target : 0;
+      && state.releaseId === this.currentReleaseId(state.releaseId) ? target : 0;
   }
 
   private rebalance(): void {

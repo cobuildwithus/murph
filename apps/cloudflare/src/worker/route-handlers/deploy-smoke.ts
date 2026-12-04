@@ -50,7 +50,7 @@ import {
   createHostedRunnerSlotName,
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
   resolveHostedStandbyCoordinatorName,
   requireHostedRunnerSlotLifecycle,
 } from "../../standby-runner-contract.ts";
@@ -301,7 +301,7 @@ async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
   // This never claims a slot or invokes a member's runtime.
   await coordinator.ensureReadyStandby({ releaseId, region: HOSTED_RUNNER_REGION });
   const state = await coordinator.readStandbyCoordinatorState();
-  const target = readHostedStandbyTarget(env);
+  const target = resolveHostedStandbyEffectiveTarget(env);
   const readyCount = new Set(state.readySlotNames).size;
   const provisioningCount = state.provisioningSlotNames.length;
   const releaseMatches = state.releaseId === releaseId && state.region === HOSTED_RUNNER_REGION;
