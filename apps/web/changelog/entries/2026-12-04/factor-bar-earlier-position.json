@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-04",
+  "order": 200,
+  "item": {
+    "id": "factor-bar-earlier-position",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "Bars show which way your number moved",
+    "summary": "On Health, the dot on a factor's bar now points from where that number sat earlier, even when it moved only a little.",
+    "details": "Murph compares today with your reading from about six months ago, or the oldest one since then that is at least four weeks old, and only when both were measured the same way. The words like \"down from 142\" and the pointer's color still need a move of a tenth or more.",
+    "relevanceTags": ["health", "biological-age"],
+    "sourcePullRequests": []
+  }
+}

@@ -226,9 +226,57 @@ it("uses the same earlier reading for position and direction, including two heal
   // As far under the range as it is now over it.
   expect(change(17, 28).change?.better).toBeNull();
   expect(change(20, 24).change?.better).toBeNull();
+  // Both readings sit past the end of the bar, so the dot has nowhere to point from.
   const clipped = change(44, 50);
-  expect(clipped.bar).toMatchObject({ from: 1, you: 1 });
+  expect(clipped.bar!.you).toBe(1);
+  expect(clipped.bar).not.toHaveProperty("from");
   expect(clipped.change?.better).toBe(false);
+});
+
+it("puts a comparable earlier reading on the bar however small the move and keeps the words for a tenth", () => {
+  const earlier = "2031-10-13";
+  const bmi = (before: number, now: number) => buildViews(input({ profile, joined: earlier,
+    body: [{ date: earlier, bmi: before }, { date, bmi: now }], checkins: [{ date, smoking: "never" }] }))
+    .you.factors.find(f => f.key === "bmi")!;
+  const drift = bmi(27, 28);
+  expect(drift.change).toBeNull();
+  expect(drift.bar!.you).toBeCloseTo((28 - 15) / 25);
+  expect(drift.bar!.from).toBeCloseTo((27 - 15) / 25);
+  // The same reading twice sits on the dot.
+  expect(bmi(28, 28).bar).not.toHaveProperty("from");
+  const moved = bmi(36, 28);
+  expect(moved.change).toEqual({ from: "36", direction: "down", better: true });
+  expect(moved.bar!.from).toBeCloseTo((36 - 15) / 25);
+});
+
+it("leaves the earlier position off the bar when the earlier reading is another series or its wording is unknown", () => {
+  const joined = offset(date, -200);
+  const steps = (later: string) => {
+    const metrics = Array.from({ length: 201 }, (_, i) => ({ date: offset(joined, i), key: "steps", method: "device",
+      provider: i > 100 ? later : "garmin", unit: "steps", value: i > 100 ? 7600 : 7200 }));
+    return buildViews(input(adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] })))
+      .you.factors.find(f => f.key === "steps")!;
+  };
+  const same = steps("garmin");
+  expect(same.change).toBeNull();
+  expect(same.bar!.from).toBeCloseTo(7200 / 12000);
+  // A new watch starts a new series, and its counts are not the old watch's.
+  const switched = steps("apple");
+  expect(switched).toMatchObject({ value: "7,600", change: null });
+  expect(switched.bar!.you).toBeCloseTo(7600 / 12000);
+  expect(switched.bar).not.toHaveProperty("from");
+
+  // "Rarely or never" and "Sometimes" share one code, so the earlier answer has no known place on the bar.
+  const { source, protocol, unit } = model.evidence.factors.sleep_initiation;
+  const asked = (was: string) => buildViews({ ...input({ profile, joined: "2031-10-13", checkins: [{ date, smoking: "never" }],
+    extensions: [{ key: "sleep_initiation", value: was, date: "2031-10-13", source, protocol, unit },
+      { key: "sleep_initiation", value: "infrequent", date, source, protocol, unit }] }),
+    answers: new Map([["sleep_initiation", { value: "Sometimes", expired: false }]]) })
+    .you.factors.find(f => f.key === "sleep_initiation")!;
+  const unchanged = asked("infrequent").bar;
+  expect(unchanged).toMatchObject({ stepped: true, you: 0.5 });
+  expect(unchanged).not.toHaveProperty("from");
+  expect(asked("most").bar!.from).toBeCloseTo(2.5 / 3);
 });
 
 it("resolves the step plateau on the birthday and writes sleep, step and blood labels in display units", () => {

@@ -414,7 +414,13 @@ function chartWeeks(input: YouInputs) {
 
 /** Several of today's wordings share this answer's code ("Rarely or never" and "Sometimes"). */
 function ambiguousAnswer(k: string, code: Contribution["value"]) {
-  return Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
+  return typeof code !== "number" && Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
+}
+
+/** An earlier reading of today's measurement (unit, source, reference and series) whose wording is known. */
+function comparable(k: string, now: Contribution, before: Contribution) {
+  return now.unit === before.unit && now.source === before.source && now.reference === before.reference
+    && now.series === before.series && !ambiguousAnswer(k, before.value);
 }
 
 /**
@@ -423,8 +429,7 @@ function ambiguousAnswer(k: string, code: Contribution["value"]) {
  * tenth, the measurement differs (unit, source, reference or series), or the earlier wording is unknown.
  */
 export function factorChange(k: string, now: Contribution, before: Contribution | undefined, better: boolean | null = null): Factor["change"] {
-  if (!before || now.unit !== before.unit || now.source !== before.source || now.reference !== before.reference
-    || now.series !== before.series) return null;
+  if (!before || !comparable(k, now, before)) return null;
   const was = displayValue(k, before).value;
   if (was === displayValue(k, now).value) return null;
   // An answer (a habit, smoking, a diagnosis) reads "from never"; only a measured number goes up or down.
@@ -433,7 +438,7 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   if (numeric) {
     const rise = Number(now.value) - Number(before.value);
     if (Math.abs(rise) < 0.1 * Math.abs(Number(before.value)) - 1e-9) return null;
-  } else if (typeof before.value !== "number" && ambiguousAnswer(k, before.value)) return null;
+  }
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
     direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
@@ -481,14 +486,16 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
   // With no age to compare, the row's own years stand in.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
-  const bar = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
+  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
-  const before = bar && earlierReading(k, weeks);
+  if (!bar) return fields;
+  const before = earlierReading(k, weeks);
   if (before) {
     const past = scale?.read(before);
     fields.change = factorChange(k, now, before, movedCloser(point, past));
-    if (fields.change && past && fields.bar) fields.bar.from = past.at;
+    // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
+    if (past && past.at !== bar.you && comparable(k, now, before)) bar.from = past.at;
   }
   return fields;
 }
