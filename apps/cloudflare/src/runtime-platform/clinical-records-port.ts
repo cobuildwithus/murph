@@ -74,6 +74,8 @@ export function createHostedWebClinicalRecordsPort(input: {
         boundUserId: input.boundUserId,
         description: "Hosted clinical records fetch document",
         fetchImpl: input.fetchImpl,
+        replayOnceOnRetryableFailure: true,
+        replayOnceOnTruncatedJson: true,
         route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.clinicalRecordsFetchDocument,
         sensitiveResponseBody: {
           maxBytes: HOSTED_CLINICAL_RECORDS_FETCH_DOCUMENT_RESPONSE_MAX_BYTES,
@@ -95,6 +97,8 @@ export function createHostedWebClinicalRecordsPort(input: {
         boundUserId: input.boundUserId,
         description: "Hosted clinical records fetch page",
         fetchImpl: input.fetchImpl,
+        replayOnceOnRetryableFailure: true,
+        replayOnceOnTruncatedJson: true,
         route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.clinicalRecordsFetchPage,
         sensitiveResponseBody: {
           maxBytes: HOSTED_CLINICAL_RECORDS_FETCH_PAGE_RESPONSE_MAX_BYTES,
