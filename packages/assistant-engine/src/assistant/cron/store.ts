@@ -92,8 +92,10 @@ export async function writeAssistantCronStore(
 export async function readAssistantCronRuns(
   paths: AssistantStatePaths,
   jobId: string,
+  options: { quarantineCorrupt?: boolean } = {},
 ): Promise<AssistantCronRunRecord[]> {
   const runsPath = resolveAssistantCronRunsPath(paths, jobId)
+  const quarantineCorrupt = options.quarantineCorrupt ?? true
   let raw: string | null = null
 
   try {
@@ -102,16 +104,18 @@ export async function readAssistantCronRuns(
       assistantCronRunRecordSchema.parse(value),
     )
     if (parsed.malformedLineCount > 0) {
-      await quarantineAssistantStateFile({
-        artifactKind: 'cron-run',
-        error: new VaultCliError(
-          'ASSISTANT_CRON_RUN_CORRUPTED',
-          `Assistant cron run journal contains ${parsed.malformedLineCount} malformed committed line(s).`,
-        ),
-        expectedContent: raw,
-        filePath: runsPath,
-        paths,
-      }).catch(() => undefined)
+      if (quarantineCorrupt) {
+        await quarantineAssistantStateFile({
+          artifactKind: 'cron-run',
+          error: new VaultCliError(
+            'ASSISTANT_CRON_RUN_CORRUPTED',
+            `Assistant cron run journal contains ${parsed.malformedLineCount} malformed committed line(s).`,
+          ),
+          expectedContent: raw,
+          filePath: runsPath,
+          paths,
+        }).catch(() => undefined)
+      }
       return []
     }
 
@@ -123,13 +127,15 @@ export async function readAssistantCronRuns(
       return []
     }
 
-    await quarantineAssistantStateFile({
-      artifactKind: 'cron-run',
-      error,
-      ...(raw === null ? {} : { expectedContent: raw }),
-      filePath: runsPath,
-      paths,
-    }).catch(() => undefined)
+    if (quarantineCorrupt) {
+      await quarantineAssistantStateFile({
+        artifactKind: 'cron-run',
+        error,
+        ...(raw === null ? {} : { expectedContent: raw }),
+        filePath: runsPath,
+        paths,
+      }).catch(() => undefined)
+    }
     return []
   }
 }

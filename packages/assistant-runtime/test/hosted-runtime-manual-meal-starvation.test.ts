@@ -298,10 +298,17 @@ test.each((["pending", "dirty-ack", "continuation", "retained-dirty-ack", "retai
         expect(pending.some((item) => item.wake.kind === "device-sync.wake")).toBe(true);
       }
       if (shape === "retained-future-dirty-ack") {
-        // Real photo intake also installs the ordinary future meal closeout.
-        const closeoutAt = arrival === "fresh" ? "2026-04-27T03:00:00.000Z" : null;
-        expect(workspace.nextDefaultProcessingWakeAt).toBe(closeoutAt);
-        expect(workspace.nextWakeAt).toBe(closeoutAt ?? retainedAt);
+        // Real photo intake also installs the ordinary future managed automations
+        // (earliest is overnight memory consolidation spread across 03:00-03:59 UTC).
+        if (arrival === "fresh") {
+          expect(workspace.nextDefaultProcessingWakeAt).toMatch(
+            /^2026-04-27T03:[0-5][0-9]:00\.000Z$/u,
+          );
+          expect(workspace.nextWakeAt).toBe(workspace.nextDefaultProcessingWakeAt);
+        } else {
+          expect(workspace.nextDefaultProcessingWakeAt).toBeNull();
+          expect(workspace.nextWakeAt).toBe(retainedAt);
+        }
         expect((await resolveHostedSystemMailboxWakeCandidates({ vaultRoot, now: () => now })).next)
           .toMatchObject({ at: retainedAt, executionClass: null });
         expect(pending).toEqual([expect.objectContaining({ status: "pending", attemptCount: 1,

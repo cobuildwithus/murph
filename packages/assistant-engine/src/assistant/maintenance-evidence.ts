@@ -32,6 +32,8 @@ export type AssistantMaintenanceProfile =
   | 'group-room-model'
 
 export interface AssistantMaintenanceConversationEvidence {
+  earliestCreatedAtAfter: string | null
+  latestCreatedAt: string | null
   prompt: string
   status: 'available' | 'empty' | 'unavailable'
 }
@@ -106,6 +108,7 @@ export async function buildAssistantMaintenanceConversationEvidence(input: {
 }
 
 export async function readAssistantMaintenanceConversationEvidence(input: {
+  afterMs?: number
   now: Date
   profile?: AssistantMaintenanceProfile
   vault: string
@@ -134,6 +137,14 @@ export async function readAssistantMaintenanceConversationEvidence(input: {
     candidates,
     limits,
   )
+  const latestCreatedAt = candidates.at(-1)?.createdAt ?? null
+  const earliestCreatedAtAfter =
+    typeof input.afterMs === 'number' && Number.isFinite(input.afterMs)
+      ? candidates.find((message) => {
+          const createdMs = Date.parse(message.createdAt)
+          return Number.isFinite(createdMs) && createdMs >= input.afterMs!
+        })?.createdAt ?? null
+      : null
   const status = collectionFailed
     ? 'unavailable'
     : selected.length === 0 ? 'empty' : 'available'
@@ -149,7 +160,7 @@ export async function readAssistantMaintenanceConversationEvidence(input: {
             (message) => `- [${message.createdAt}] ${message.kind}: ${message.text}`,
           ),
         ].join('\n')
-    return { prompt: `${limits.heading}\n\n${body}`, status }
+    return { earliestCreatedAtAfter, latestCreatedAt, prompt: `${limits.heading}\n\n${body}`, status }
   }
 
   const body = selected.length === 0
@@ -165,7 +176,7 @@ export async function readAssistantMaintenanceConversationEvidence(input: {
         ...selected.map((message) => JSON.stringify(message)),
       ].join('\n')
 
-  return { prompt: `${limits.heading}\n\n${body}`, status }
+  return { earliestCreatedAtAfter, latestCreatedAt, prompt: `${limits.heading}\n\n${body}`, status }
 }
 
 async function collectAssistantMaintenanceEvidenceMessages(input: {

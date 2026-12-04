@@ -267,11 +267,11 @@ describe("quiet member device sync", () => {
     expect(await releaseHostedDeviceSyncReturnedQuietDeferrals({ now: NOW, prisma: prisma as never })).toBe(2);
     const [held] = prisma.$queryRaw.mock.calls[0] as [{ sql: string; values: unknown[] }];
     expect(held.sql).toContain("\"wake_deferred_until\" > ?");
-    expect(held.values[0]).toEqual(new Date("2026-11-17T13:00:00.000Z"));
+    expect(held.values[0]).toEqual(new Date("2026-11-17T14:00:00.000Z"));
     expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
     const [update] = prisma.$executeRaw.mock.calls[0] as [{ sql: string; values: unknown[] }];
     expect(update.sql).toContain("SET \"wake_deferred_until\" = ?");
-    expect(update.values).toEqual([NOW, "member_returned", new Date("2026-11-17T13:00:00.000Z")]);
+    expect(update.values).toEqual([NOW, "member_returned", new Date("2026-11-17T14:00:00.000Z")]);
 
     const stopped = new AbortController();
     stopped.abort();

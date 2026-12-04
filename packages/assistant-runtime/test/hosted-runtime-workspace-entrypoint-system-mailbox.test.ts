@@ -62,6 +62,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  addMeal,
   findEventByExternalRef,
   initializeVault,
   applyCanonicalWriteBatch,
@@ -770,6 +771,24 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           },
           async importItem(item) {
             imported.push(`${item.item.lane}:${item.item.kind}`);
+            const photoStagingDir = await mkdtemp(path.join(tmpdir(), "murph-meal-photo-"));
+            try {
+              const photoPath = path.join(photoStagingDir, "synthetic-meal.jpg");
+              await writeFile(photoPath, "synthetic meal photo");
+              await addMeal({
+                externalRef: {
+                  resourceId: "synthetic-system-mailbox-meal-photo",
+                  resourceType: "photo",
+                  system: "meal-photo-capture",
+                },
+                occurredAt: TEST_NOW,
+                photoPath,
+                source: "device",
+                vaultRoot,
+              });
+            } finally {
+              await removeTempRoot(photoStagingDir);
+            }
             await ensureAutomaticMealCloseoutAutomation({
               defaultRoute: {
                 channel: "linq",

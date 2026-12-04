@@ -14,7 +14,7 @@ type QuietMemberClient = PrismaClient | Prisma.TransactionClient;
 // long sync their devices in one daily window. Their data still lands every day.
 export const HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS = 14;
 /** A routine Junction daily-total batch waits this long before its wake. */
-export const HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS = 60 * 60_000;
+export const HOSTED_DEVICE_SYNC_ROUTINE_WAKE_DEFER_MS = 2 * 60 * 60_000;
 
 const SCHEDULED_POLL_QUIET_AFTER_DAYS = 3;
 type QuietWindowDays = typeof SCHEDULED_POLL_QUIET_AFTER_DAYS | typeof HOSTED_DEVICE_SYNC_QUIET_AFTER_DAYS;
@@ -187,7 +187,7 @@ export async function postponeHostedDeviceSyncQuietReconcile(input: {
 /**
  * Releases the held device batches of members who are no longer quiet: they
  * texted, joined a group chat, opened the app or started paying. Only a
- * deadline beyond the routine 60-minute batch can be a quiet hold. The sweep
+ * deadline beyond the routine two-hour batch can be a quiet hold. The sweep
  * runs this before releasing due batches, so a returning member's data starts
  * syncing in the same sweep (every 15 minutes), with nothing added to message
  * intake.

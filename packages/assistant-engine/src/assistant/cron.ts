@@ -7,7 +7,7 @@ import {
 } from '@murphai/operator-config/assistant-cli-contracts'
 import { VaultCliError } from '@murphai/operator-config/vault-cli-errors'
 import { withAssistantCronWriteLock } from './cron/locking.ts'
-import { buildAssistantCronSchedule } from './cron/schedule.ts'
+import { buildAssistantCronSchedule, computeAssistantCronNextRunAt } from './cron/schedule.ts'
 import {
   getAssistantCronPresetDefinition,
   listAssistantCronPresets as listBuiltinAssistantCronPresets,
@@ -30,9 +30,11 @@ import {
 import {
   buildVisibleLocalAssistantCronStore,
   findCanonicalAssistantCronRecordInList,
+  isIdleWakeSuppressibleRecurringManagedAutomation,
   listCanonicalAssistantCronRecords,
   projectCanonicalAssistantCronJob,
   readCanonicalAssistantCronAutomationByRelativePath,
+  resolveAssistantCronResolvedSchedule,
   resolveCanonicalAssistantCronNextDeliverableOccurrenceProjection,
   resolveCanonicalAssistantCronJobId,
   resolveCanonicalRuntimeState,
@@ -50,6 +52,7 @@ import {
   executeClaimedAssistantCronJob,
   isAssistantCronBackgroundMaintenanceYieldError,
   type AssistantCronRunnableProjectionInput,
+  type RunnableAssistantCronCanonicalEntry,
 } from './cron/execution.ts'
 import {
   earliestAssistantAutomationWakeAt,
@@ -99,7 +102,10 @@ import {
 } from './cron/delivery-reconciliation.ts'
 import {
   isRecognizedMurphOnboardingFollowupAutomation,
+  MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
 } from './managed-automations.ts'
+import { canSkipManagedAutomaticMealCloseout } from './automatic-meal-closeout-eligibility.ts'
+import { evaluateManagedMaintenanceConsolidationEligibility } from './maintenance-consolidation-eligibility.ts'
 
 export { getAssistantCronAutomationInspection } from './cron/inspection.js'
 export type { AssistantAutomationExecutionInspection } from './cron/inspection.js'
@@ -497,16 +503,53 @@ export async function getAssistantCronStatus(
     listCanonicalAssistantCronRecords(vault),
     readAssistantCronCanonicalRuntimeStore(paths),
   ])
+  const nowDate = new Date()
+  const now = nowDate.toISOString()
   const projection = buildRunnableAssistantCronJobProjection({
     canonicalRecords,
     localStore,
+    now: nowDate,
     runtimeScopeInput: options,
     runtimeStore,
   })
   const canonicalJobs = projection.jobs
-  const now = new Date().toISOString()
   const enabledJobs = canonicalJobs.filter((job) => job.enabled)
-  const dueJobs = enabledJobs.filter((job) => isAssistantCronJobDue(job, now)).length
+  const [canonicalWakes, deferredMaintenanceWakes] = await Promise.all([
+    Promise.all(
+      projection.canonicalEntries.map(async (entry) => ({
+        entry,
+        nextWakeAt: await resolveAssistantCronCanonicalWakeProjection({
+          entry,
+          now: nowDate,
+          paths,
+          vault,
+        }),
+      })),
+    ),
+    Promise.all(
+      projection.yieldDeferredBackgroundMaintenanceEntries.map(async (entry) => ({
+        entry,
+        nextWakeAt: await resolveAssistantCronCanonicalWakeProjection({
+          entry,
+          now: nowDate,
+          paths,
+          vault,
+        }),
+      })),
+    ),
+  ])
+  const localDueJobs = projection.visibleLocalStore.jobs.filter(
+    (job) => job.enabled && isAssistantCronJobDue(job, now),
+  ).length
+  const canonicalDueJobs = canonicalWakes.filter(
+    ({ entry, nextWakeAt }) =>
+      entry.job.enabled &&
+      entry.runtimeState.state.runningAt === null &&
+      entry.job.state.pendingDeliveryIntentId == null &&
+      nextWakeAt !== null &&
+      Date.parse(nextWakeAt) <= nowDate.getTime(),
+  ).length
+  const dueJobs = localDueJobs + canonicalDueJobs
   const runningJobs = canonicalJobs.filter((job) => job.state.runningAt !== null).length
   // A canonical running claim keeps its historical occurrence as nextRunAt so
   // execution can resume that exact occurrence after reclamation. Status owns
@@ -516,21 +559,13 @@ export async function getAssistantCronStatus(
     ...projection.visibleLocalStore.jobs
       .filter((job) => job.enabled)
       .map((job) => job.state.nextRunAt),
-    ...projection.canonicalEntries
-      .filter((entry) => entry.job.enabled)
-      .map((entry) =>
-        entry.runtimeState.state.runningAt === null
-          ? entry.job.state.nextRunAt
-          : computeAssistantCronCanonicalRunningRecoveryAt(
-              entry.runtimeState.state.runningAt,
-            )
-      ),
+    ...canonicalWakes.map(({ nextWakeAt }) => nextWakeAt),
   )
   // Background maintenance hidden by active foreground yield still needs a
-  // wake: preserve future occurrences and persisted retry times, and give a
-  // due but never-claimed occurrence the same short catch-up deferral.
+  // wake when eligible: preserve future occurrences and persisted retry times,
+  // and give a due but never-claimed occurrence the same short catch-up deferral.
   const backgroundMaintenanceRetryWakeAt = earliestAssistantAutomationWakeAt(
-    ...projection.yieldDeferredBackgroundMaintenanceEntries.map((entry) => {
+    ...deferredMaintenanceWakes.map(({ entry, nextWakeAt }) => {
       if (entry.runtimeState.state.runningAt !== null) {
         return computeAssistantCronCanonicalRunningRecoveryAt(
           entry.runtimeState.state.runningAt,
@@ -539,9 +574,12 @@ export async function getAssistantCronStatus(
       if (entry.runtimeState.state.retryAfterAt !== null) {
         return entry.job.state.nextRunAt
       }
-      return isAssistantCronJobDue(entry.job, now)
+      if (nextWakeAt === null) {
+        return null
+      }
+      return Date.parse(nextWakeAt) <= nowDate.getTime()
         ? computeAssistantCronBackgroundMaintenanceYieldRetryAt(now)
-        : entry.job.state.nextRunAt
+        : nextWakeAt
     }),
   )
   const nextRunAt = earliestAssistantAutomationWakeAt(
@@ -555,6 +593,87 @@ export async function getAssistantCronStatus(
     dueJobs,
     runningJobs,
     nextRunAt,
+  }
+}
+
+async function resolveAssistantCronCanonicalWakeProjection(input: {
+  entry: RunnableAssistantCronCanonicalEntry
+  now: Date
+  paths: ReturnType<typeof resolveAssistantStatePaths>
+  vault: string
+}): Promise<string | null> {
+  const { entry } = input
+  if (!entry.job.enabled) {
+    return null
+  }
+  if (entry.runtimeState.state.runningAt !== null) {
+    return computeAssistantCronCanonicalRunningRecoveryAt(
+      entry.runtimeState.state.runningAt,
+    )
+  }
+  const baseNextRunAt = entry.job.state.nextRunAt
+  if (
+    baseNextRunAt === null ||
+    entry.runtimeState.state.pendingOccurrenceAt !== null ||
+    entry.runtimeState.state.retryAfterAt !== null ||
+    entry.runtimeState.state.pendingDeliveryIntentId != null ||
+    !isIdleWakeSuppressibleRecurringManagedAutomation(entry.source)
+  ) {
+    return baseNextRunAt
+  }
+
+  if (entry.source.automationId === MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID) {
+    try {
+      const skippable = await canSkipManagedAutomaticMealCloseout({
+        automationId: entry.source.automationId,
+        occurrenceAt: baseNextRunAt,
+        timeZone: null,
+        vaultRoot: input.vault,
+      })
+      return skippable ? null : baseNextRunAt
+    } catch {
+      return baseNextRunAt
+    }
+  }
+
+  try {
+    const eligibility = await evaluateManagedMaintenanceConsolidationEligibility({
+      automationId: entry.source.automationId,
+      now: input.now,
+      occurrenceAt: baseNextRunAt,
+      paths: input.paths,
+      vaultRoot: input.vault,
+    })
+    const resolvedSchedule = resolveAssistantCronResolvedSchedule({
+      schedule: entry.source.schedule,
+      timeZone: entry.source.timeZone,
+    })
+    if (eligibility.kind === 'run') {
+      if (eligibility.eligibleSinceAt === null) {
+        return baseNextRunAt
+      }
+      const eligibleSinceMs = Date.parse(eligibility.eligibleSinceAt)
+      if (!Number.isFinite(eligibleSinceMs)) {
+        return baseNextRunAt
+      }
+      const eligibleWakeAt = computeAssistantCronNextRunAt(
+        resolvedSchedule,
+        new Date(eligibleSinceMs - 1),
+      )
+      return eligibleWakeAt !== null && Date.parse(eligibleWakeAt) > Date.parse(baseNextRunAt)
+        ? eligibleWakeAt
+        : baseNextRunAt
+    }
+    if (eligibility.wakeAfterAt === null) {
+      return null
+    }
+    const wakeAfterMs = Date.parse(eligibility.wakeAfterAt)
+    if (!Number.isFinite(wakeAfterMs)) {
+      return baseNextRunAt
+    }
+    return computeAssistantCronNextRunAt(resolvedSchedule, new Date(wakeAfterMs - 1))
+  } catch {
+    return baseNextRunAt
   }
 }
 
@@ -807,10 +926,12 @@ async function emitAssistantCronScanEvents(input: {
     listCanonicalAssistantCronRecords(input.vault, ['active']),
     readAssistantCronCanonicalRuntimeStore(input.paths),
   ])
-  const nowIso = new Date().toISOString()
+  const nowDate = new Date()
+  const nowIso = nowDate.toISOString()
   const projection = buildRunnableAssistantCronJobProjection({
     canonicalRecords,
     localStore: store,
+    now: nowDate,
     runtimeScopeInput: input.runtimeScopeInput ?? {},
     runtimeStore,
   })
