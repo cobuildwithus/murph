@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   buildHostedExecutionAssistantNotificationRequestedWake,
   buildHostedExecutionDeviceSyncWake,
+  buildHostedExecutionMemberActionRequestedWake,
 } from "@murphai/hosted-execution";
 import {
   HOSTED_RUNTIME_DEVICE_SYNC_CONTINUATION_OWNER_MAX_COUNT,
@@ -1056,6 +1057,94 @@ describe("hosted runtime system mailbox state", () => {
           at: "2026-04-27T00:00:30.000Z",
           executionClass: "default_owned",
           reason: "assistant",
+        },
+      });
+    } finally {
+      await rm(vaultRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("prioritizes due member actions ahead of device sync while preserving action serialization and continuation precedence", async () => {
+    const now = "2026-04-27T00:00:00.000Z";
+    const deviceWake = buildPendingDeviceSyncMailboxItem({
+      itemId: "pending_device_sync_ahead",
+      mailboxLaneSeq: "1",
+    });
+    const memberActionA = buildPendingMemberActionMailboxItem({
+      actionId: "11111111-1111-4111-8111-111111111111",
+      itemId: "pending_member_action_a",
+      mailboxLaneSeq: "2",
+    });
+    const memberActionB = buildPendingMemberActionMailboxItem({
+      actionId: "22222222-2222-4222-8222-222222222222",
+      itemId: "pending_member_action_b",
+      mailboxLaneSeq: "3",
+    });
+    const approvedContinuation = buildPendingApprovalContinuationMailboxItem({
+      effectId: "effect_approved_ahead_of_action",
+      itemId: "pending_approved_ahead_of_action",
+      mailboxLaneSeq: "4",
+    });
+
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: null,
+      now,
+      state: { pending: [deviceWake, memberActionA, memberActionB] },
+    })).toEqual(memberActionA);
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: ["run-device-sync-wake", "apply-member-action"],
+      now,
+      state: { pending: [deviceWake, memberActionA, memberActionB] },
+    })).toEqual(memberActionA);
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: null,
+      now,
+      state: { pending: [deviceWake, memberActionA, approvedContinuation] },
+    })).toEqual(approvedContinuation);
+    expect(findNextHostedSystemMailboxQueueItem({
+      allowedRouteActions: null,
+      now,
+      state: {
+        pending: [
+          { ...memberActionA, nextAttemptAt: "2026-04-27T00:01:00.000Z" },
+          deviceWake,
+          memberActionB,
+        ],
+      },
+    })).toEqual(deviceWake);
+
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-member-action-priority-"));
+    try {
+      await updateHostedSystemMailboxState(vaultRoot, () => ({
+        pending: [deviceWake, memberActionA, memberActionB],
+      }));
+      await expect(resolveHostedSystemMailboxWakeCandidates({
+        now: () => now,
+        vaultRoot,
+      })).resolves.toEqual({
+        defaultOwned: {
+          at: now,
+          reason: "assistant",
+        },
+        next: {
+          at: now,
+          executionClass: "default_owned",
+          reason: "assistant",
+        },
+      });
+      await expect(resolveHostedSystemMailboxWakeCandidates({
+        assistantExecutionBlocked: true,
+        now: () => now,
+        vaultRoot,
+      })).resolves.toEqual({
+        defaultOwned: {
+          at: null,
+          reason: null,
+        },
+        next: {
+          at: now,
+          executionClass: "model_free",
+          reason: "mailbox",
         },
       });
     } finally {
@@ -2204,5 +2293,44 @@ function buildPendingReportedDailyMetricMailboxItem(input: {
       occurredAt: "2026-04-27T00:00:00.000Z",
       userId: "member_123",
     },
+  };
+}
+
+function buildPendingMemberActionMailboxItem(input: {
+  actionId: string;
+  itemId: string;
+  mailboxLaneSeq: string;
+}): HostedSystemMailboxPendingItem {
+  const mailboxDedupeKey = `member.action.requested:${input.actionId}`;
+  return {
+    attemptCount: 0,
+    itemId: input.itemId,
+    lastAttemptAt: null,
+    lastErrorCode: null,
+    lastErrorMessage: null,
+    mailboxDedupeKey,
+    mailboxLaneSeq: input.mailboxLaneSeq,
+    nextAttemptAt: null,
+    occurredAt: "2026-04-27T00:00:00.000Z",
+    postCheckpointRecord: null,
+    preferenceCausalSeq: null,
+    requestId: null,
+    routeAction: "apply-member-action",
+    status: "pending",
+    wake: buildHostedExecutionMemberActionRequestedWake({
+      eventId: mailboxDedupeKey,
+      memberId: "member_123",
+      occurredAt: "2026-04-27T00:00:00.000Z",
+      request: {
+        action: {
+          kind: "demographics.set",
+          patch: { biologicalSex: "female" },
+          version: 1,
+        },
+        actionId: input.actionId,
+        requestedAt: "2026-04-27T00:00:00.000Z",
+        schemaVersion: 1,
+      },
+    }),
   };
 }

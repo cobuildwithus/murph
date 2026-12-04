@@ -774,6 +774,22 @@ export function findNextHostedSystemMailboxQueueItem(input: {
       return delegatedItem;
     }
   }
+  if (
+    input.allowedRouteActions == null
+    || input.allowedRouteActions.includes("apply-member-action")
+  ) {
+    const memberActionItem = findNextHostedSystemMailboxQueueItemByOrder({
+      allowedRouteActions: input.allowedRouteActions,
+      pendingOnly: input.pendingOnly,
+      now: input.now,
+      state: {
+        pending: state.pending.filter(isHostedMemberActionSystemMailboxItem),
+      },
+    });
+    if (memberActionItem) {
+      return memberActionItem;
+    }
+  }
 
   return findNextHostedSystemMailboxQueueItemByOrder({
     ...input,
@@ -1191,6 +1207,13 @@ function isHostedPendingEffectsContinuationSystemMailboxItem(
 ): boolean {
   return item.routeAction === "apply-runtime-control-request"
     && item.wake.kind === "runtime.pending-effects-reconcile-requested";
+}
+
+function isHostedMemberActionSystemMailboxItem(
+  item: HostedSystemMailboxPendingItem,
+): boolean {
+  return item.routeAction === "apply-member-action"
+    && item.wake.kind === "member.action.requested";
 }
 
 function isHostedUserInvokedDelegatedSystemMailboxItem(
@@ -1793,6 +1816,14 @@ function findNextHostedSystemMailboxQueueItemsForWake(input: {
     }
     appendSerializationFrontier(
       input.state.pending.filter(isHostedUserInvokedDelegatedSystemMailboxItem),
+    );
+  }
+  if (
+    input.allowedRouteActions === null
+    || input.allowedRouteActions.includes("apply-member-action")
+  ) {
+    appendSerializationFrontier(
+      input.state.pending.filter(isHostedMemberActionSystemMailboxItem),
     );
   }
   appendSerializationFrontier(input.state.pending);

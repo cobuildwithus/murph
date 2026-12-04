@@ -4,12 +4,12 @@ import { resolveAssistantStatePaths } from "@murphai/runtime-state/node/assistan
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test, vi } from "vitest";
-import { addMeal, findEventByExternalRef, initializeVault, readMemoryDocument, readPreferencesDocument } from "@murphai/core";
+import { addMeal, findEventByExternalRef, initializeVault, readMemoryDemographics, readMemoryDocument, readPreferencesDocument } from "@murphai/core";
 import { resolveMemoryDisplayName, workoutSessionSchema, type MemberActionOutcomeV1 } from "@murphai/contracts";
 import { readMealNutritionTotals } from "@murphai/query";
 import { addLiveWorkoutExercise, showWorkoutRecord, startLiveWorkout } from "@murphai/vault-usecases/workouts";
 import { deriveWorkoutActionBinding } from "@murphai/operator-config/workout-action-binding";
-import { buildHostedExecutionMemberActionCompletedWake, buildHostedExecutionMemberActionRequestedWake, buildHostedExecutionMemberPreferencesUpdatedWake } from "@murphai/hosted-execution";
+import { buildHostedExecutionDeviceSyncWake, buildHostedExecutionMemberActionCompletedWake, buildHostedExecutionMemberActionRequestedWake, buildHostedExecutionMemberPreferencesUpdatedWake } from "@murphai/hosted-execution";
 import { parseHostedExecutionWake } from "@murphai/hosted-execution/parsers";
 import { buildHostedExecutionClinicalRecordsSyncRequestedWake, type HostedClinicalRecordsRunDescriptor } from "@murphai/hosted-execution/clinical-records";
 import type { HostedWorkspaceCheckpointRequest } from "@murphai/hosted-execution/runtime-control";
@@ -780,6 +780,135 @@ test("AI-allowed meal deletion checks the unimported conversation before mutatin
     expect(mealsAtConversationPrefetch).toEqual([1]);
     expect(await readMealNutritionTotals(vaultRoot)).toMatchObject({ mealCount: 1 });
   } finally {
+    await removeTempRoot(vaultRoot);
+  }
+});
+
+test.each([false, true])("default mode flushes batched demographics actions immediately before vault-share projection (deviceSyncAhead=%s)", async (deviceSyncAhead) => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-demographics-batch-order-"));
+  const events: string[] = [];
+  const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+  const actionIds = [randomUUID(), randomUUID()] as const;
+  const received: string[] = [];
+  const startedAtRealMs = Date.now();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(TEST_NOW));
+  try {
+    await initializeVault({ createdAt: TEST_NOW, timezone: "UTC", vaultRoot });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(vaultRoot);
+    const deviceWake = buildHostedExecutionDeviceSyncWake({
+      connectionId: "dsc_synthetic_ahead",
+      eventId: "device-sync.wake:synthetic-ahead",
+      occurredAt: TEST_NOW,
+      provider: "junction",
+      reason: "reconcile_due",
+      userId: TEST_USER_ID,
+    });
+    const wakes = [
+      ...(deviceSyncAhead ? [deviceWake] : []),
+      buildHostedExecutionMemberActionRequestedWake({
+        eventId: `member.action.requested:${actionIds[0]}`, memberId: TEST_USER_ID, occurredAt: TEST_NOW,
+        request: { actionId: actionIds[0], requestedAt: TEST_NOW, schemaVersion: 1,
+          action: { kind: "demographics.set", version: 1, patch: { birthYear: 1991 } } },
+      }),
+      buildHostedExecutionMemberActionRequestedWake({
+        eventId: `member.action.requested:${actionIds[1]}`, memberId: TEST_USER_ID, occurredAt: TEST_NOW,
+        request: { actionId: actionIds[1], requestedAt: TEST_NOW, schemaVersion: 1,
+          action: { kind: "demographics.set", version: 1, patch: { biologicalSex: "female" } } },
+      }),
+    ] as const;
+    for (const [index, wake] of wakes.entries()) {
+      const item = createMailboxItem({ id: `ordered_${index}`, kind: wake.kind, lane: "system", laneSeq: String(index + 1), dedupeKey: wake.eventId });
+      const route = createHostedMailboxRoutingPlan(item);
+      if (route.state !== "route") throw new Error("Invalid synthetic route");
+      await enqueueHostedSystemMailboxItem({
+        item: { ...createResolvedRuntimeControlSystemMailboxItem(item), route }, vaultRoot, wake,
+      });
+    }
+    await writeMailboxImportStateFile(vaultRoot, {
+      ...createEmptyHostedMailboxImportState(),
+      watermarks: { conversation: "0", system: String(wakes.length) },
+    });
+    const snapshot = await createVaultSnapshotBundle({ vaultRoot });
+    const artifactBytesByHash = new Map([[snapshot.hash, snapshot.bytes]]);
+    let workspace = createWorkspaceState({ snapshotRef: snapshot.snapshotRef, version: "0" });
+    const baseWorkspacePort = createWorkspacePort({ checkpointRequests, events, workspace });
+    const fetchDirtyStates = vi.fn(async () => ({ hasMore: false, items: [], nextWakeAt: null, userId: TEST_USER_ID }));
+    await removeTempRoot(vaultRoot);
+    await runHostedWorkspaceRuntimeJobInProcess(createWorkspaceRuntimeJobInput({ request: {
+      processingMode: "default", runnerIdleTtlMs: 60_000, workspaceVersion: workspace.version,
+    } }), {
+      vaultRoot,
+      async importItem() { throw new Error("Unexpected import"); },
+      async createCheckpointSnapshot() {
+        const next = await createVaultSnapshotBundle({ vaultRoot });
+        artifactBytesByHash.set(next.hash, next.bytes);
+        return { snapshotRef: next.snapshotRef };
+      },
+      platform: createPlatform({
+        artifactBytesByHash,
+        browserVaultReplicaPort: {
+          async write({ replica }) {
+            events.push("browser.write");
+            return createBrowserVaultReplicaRef(replica);
+          },
+          async publishRef({ replicaRef }) {
+            events.push("browser.publish");
+            return { published: true, workspace: { ...workspace, browserVaultReplicaRef: replicaRef } };
+          },
+        },
+        deviceSyncPort: {
+          async ackDirtyStates() { throw new Error("Device sync should stay behind member actions"); },
+          async createConnectLink() { throw new Error("Unexpected connect link"); },
+          fetchDirtyStates,
+          async fetchSnapshot() { throw new Error("Device sync should stay behind member actions"); },
+        },
+        mailboxPort: {
+          ...createMailboxPort({ events, items: [] }),
+          async recordMemberActionOutcome(outcome) {
+            expect(outcome.status).toBe("applied");
+            events.push("receipt.accepted");
+            received.push(outcome.actionId);
+          },
+        },
+        vaultSharePort: {
+          async listActiveProjectionScopes() {
+            events.push("share.projection");
+            return { projectionKinds: [], projectionScopes: [] };
+          },
+          async deliver() { throw new Error("No share delivery expected"); },
+        },
+        workspacePort: {
+          async read() { return { fetchedAt: TEST_NOW, workspace }; },
+          async checkpoint(request) {
+            const response = await baseWorkspacePort.checkpoint(request);
+            workspace = response.workspace;
+            return response;
+          },
+        },
+      }),
+    });
+    // Immediate checkpointStartByMs skips the 60s dirty window and runs ahead of vault-share projection.
+    expect(Date.now() - startedAtRealMs).toBeLessThan(30_000);
+    expect(fetchDirtyStates).not.toHaveBeenCalled();
+    expect(new Set(received)).toEqual(new Set(actionIds));
+    expect(await readMemoryDemographics(vaultRoot)).toMatchObject({
+      birthYear: 1991,
+      birthYearPrecision: "exact",
+      biologicalSex: "female",
+      status: "resolved",
+    });
+    expect((await readHostedSystemMailboxState(vaultRoot)).pending.map((item) => item.itemId))
+      .toEqual(deviceSyncAhead ? ["ordered_0"] : []);
+    expect(events.indexOf("receipt.accepted")).toBeGreaterThan(-1);
+    expect(events.indexOf("browser.publish")).toBeGreaterThan(-1);
+    expect(events.indexOf("share.projection")).toBeGreaterThan(-1);
+    expect(events.indexOf("receipt.accepted")).toBeLessThan(events.indexOf("share.projection"));
+    if (!deviceSyncAhead) {
+      expect(events.indexOf("browser.publish")).toBeLessThan(events.indexOf("share.projection"));
+    }
+  } finally {
+    vi.useRealTimers();
     await removeTempRoot(vaultRoot);
   }
 });

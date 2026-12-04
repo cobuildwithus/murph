@@ -815,6 +815,7 @@ async function inspectHostedPreCheckpointSystemMailboxPrefetch(
       ),
     needsPromptCheckpoint: systemItems.some((item) =>
       item.kind === "clinical-records.sync-requested"
+      || item.kind === "member.action.requested"
       || item.kind === "assistant.ask.requested"
       || item.kind === "assistant.notification.requested"
     ),
@@ -8062,15 +8063,18 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           continue;
         }
         let vaultShareOpportunity: HostedVaultShareProjectionOpportunity | null = null;
-        if (mayOfferVaultShareProjection()) {
-          vaultShareOpportunity = await runOptionalPostCheckpointWork(
+        const offerVaultShareOpportunity = async (): Promise<{
+          dirtyContinue: boolean;
+          opportunity: HostedVaultShareProjectionOpportunity | null;
+        }> => {
+          const opportunity = await runOptionalPostCheckpointWork(
             async () =>
               await offerHostedVaultShareProjectionDuringIdle({
                 deferDeviceSyncWakes: true,
                 deferredDeviceSyncWake,
               }),
           );
-          const vaultShareOfferWake = vaultShareOpportunity?.wake ?? null;
+          const vaultShareOfferWake = opportunity?.wake ?? null;
           if (vaultShareOfferWake?.deferredForProjection === true) {
             deferredDeviceSyncWake = vaultShareOfferWake;
           } else if (vaultShareOfferWake) {
@@ -8089,10 +8093,18 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               mailboxWakeNeedsReplacement = true;
             }
             if (runtimeStateDirty) {
-              continue;
+              return { dirtyContinue: true, opportunity };
             }
           } else if (!mayRunPostCheckpointWork()) {
             scheduleReplacementForRetainedMailboxWake();
+          }
+          return { dirtyContinue: false, opportunity };
+        };
+        if (mayOfferVaultShareProjection()) {
+          const offered = await offerVaultShareOpportunity();
+          vaultShareOpportunity = offered.opportunity;
+          if (offered.dirtyContinue) {
+            continue;
           }
         } else if (!mayRunPostCheckpointWork()) {
           scheduleReplacementForRetainedMailboxWake();
@@ -8175,6 +8187,13 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               deferredBrowserWakeHandled
               && await drainCleanDurableCheckpointEffects()
             ) {
+              continue;
+            }
+          }
+          if (vaultShareOpportunity === null && mayOfferVaultShareProjection()) {
+            const offered = await offerVaultShareOpportunity();
+            vaultShareOpportunity = offered.opportunity;
+            if (offered.dirtyContinue) {
               continue;
             }
           }

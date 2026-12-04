@@ -3953,7 +3953,9 @@ function deferHostedSystemMailboxPostCheckpointRecord(input: Parameters<
             requiresFollowUpCheckpoint: true,
           },
         }
-      : {},
+      : {
+          checkpointStartByMs: Date.now(),
+        },
   );
   return {
     afterDurableCheckpoint,

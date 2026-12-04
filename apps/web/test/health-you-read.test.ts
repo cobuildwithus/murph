@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/browser-vault";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
-import { cachedAgeChange, dependencyKey, readPrivateYou } from "../src/lib/health-you/read";
+import { cachedAgeChange, dependencyKey, readDisplayableAge, readPrivateYou } from "../src/lib/health-you/read";
 import { adapt } from "../src/lib/health-you/engine/feeds";
 import { buildViews } from "../src/lib/health-you/views";
 import { MODEL_VERSION } from "../src/lib/health-you/engine";
@@ -30,7 +30,10 @@ const mocks = vi.hoisted(() => ({
   priorWeek: vi.fn(),
   save: vi.fn(),
 }));
-vi.mock("../src/lib/health-you/accepted-answers", () => ({ readAcceptedQuizAnswers: mocks.accepted }));
+vi.mock("../src/lib/health-you/accepted-answers", async (original) => ({
+  ...await original<typeof import("../src/lib/health-you/accepted-answers")>(),
+  readAcceptedYouAdmissions: mocks.accepted,
+}));
 vi.mock("next/server", async (original) => ({ ...await original<typeof import("next/server")>(), after: mocks.after }));
 vi.mock("../src/lib/health-you/game-habits", () => ({
   gameProofs: mocks.proofs,
@@ -41,6 +44,7 @@ vi.mock("../src/lib/prisma", () => ({
     $transaction: (fn: (tx: object) => unknown) =>
       fn({ healthYouCache: { createMany: mocks.claim, updateMany: mocks.claim }, healthAgeWeek: { upsert: mocks.save } }),
     healthAgeNotice: { findUnique: async () => null },
+    hostedMember: { findUniqueOrThrow: async () => ({ id: memberId, createdAt: now }) },
     $queryRaw: mocks.pointer,
     healthYouCache: { findUnique: mocks.cache },
     healthAgeWeek: { findMany: mocks.weeks, findUnique: mocks.priorWeek },
@@ -123,7 +127,7 @@ beforeEach(() => {
   mocks.cache.mockResolvedValue(null);
   mocks.profile.mockResolvedValue({ timeZone: "UTC", firstNameEncrypted: "fixture" });
   mocks.consume.mockResolvedValue({ allowed: true });
-  mocks.accepted.mockResolvedValue([]);
+  mocks.accepted.mockResolvedValue({ answers: [], demographics: [], hasSettledDemographics: false });
   mocks.profileName.mockResolvedValue(["Example"]);
   mocks.proofs.mockResolvedValue({ rows: [], revision: "" });
   mocks.extras.mockResolvedValue([]);
@@ -489,7 +493,7 @@ describe("private view authority and dependency lifecycle", () => {
   it("serves an accepted answer over a warm publication to both owner views without saving a speculative week", async () => {
     warm();
     const choice = { id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "selfRatedHealth", value: "good" } };
-    mocks.accepted.mockResolvedValue([choice]);
+    mocks.accepted.mockResolvedValue({ answers: [choice], demographics: [], hasSettledDemographics: false });
     mocks.inputs.mockResolvedValue({ ...snapshot, hasAnswerProjection: true, publishedInputs: () => snapshot,
       answers: new Map([["selfRatedHealth", { value: "good", date: asOf, expired: false }]]),
     });
@@ -505,14 +509,14 @@ describe("private view authority and dependency lifecycle", () => {
     });
     expect(mocks.publish).not.toHaveBeenCalled();
     expect(mocks.save).not.toHaveBeenCalled();
-    mocks.accepted.mockClear();
-    await readPrivateYou(auth, "age", signal);
-    expect(mocks.accepted).not.toHaveBeenCalled();
+    mocks.inputs.mockClear();
+    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
+    expect(mocks.inputs).not.toHaveBeenCalled();
   });
   it("preserves the published weekly summary and daily question on a cold Health preview", async () => {
     const published = { ...snapshot, hasAnswerProjection: true, hasHabitQuestions: true };
     const choice = { id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "selfRatedHealth", value: "good" } };
-    mocks.accepted.mockResolvedValue([choice]);
+    mocks.accepted.mockResolvedValue({ answers: [choice], demographics: [], hasSettledDemographics: false });
     mocks.inputs.mockResolvedValue({ ...published, publishedInputs: () => published,
       answers: new Map([["selfRatedHealth", { value: "good", date: asOf, expired: false }]]),
     });
@@ -526,7 +530,11 @@ describe("private view authority and dependency lifecycle", () => {
   });
   it("serves the matching publication when the preview compute budget is exhausted", async () => {
     warm();
-    mocks.accepted.mockResolvedValue([{ id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "diabetes", value: "no" } }]);
+    mocks.accepted.mockResolvedValue({
+      answers: [{ id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "diabetes", value: "no" } }],
+      demographics: [],
+      hasSettledDemographics: false,
+    });
     mocks.consume.mockResolvedValue({ allowed: false });
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: buildViews(snapshot).you.state });
     expect(mocks.inputs).not.toHaveBeenCalled();
@@ -539,25 +547,141 @@ describe("private view authority and dependency lifecycle", () => {
     const next = { ...ref, dataVersion: "b".repeat(64) };
     mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: next });
     const choice = { id: crypto.randomUUID(), requestedAt: savedAt, answer: { key: "selfRatedHealth", value: "good" } };
-    mocks.accepted.mockResolvedValue([choice]);
+    mocks.accepted.mockResolvedValue({ answers: [choice], demographics: [], hasSettledDemographics: false });
     mocks.inputs.mockResolvedValue({ ...snapshot, sourceRevision: next.dataVersion, hasAnswerProjection: true,
       publishedAnswerIds: [choice.id], answers: new Map([["selfRatedHealth", { value: "good", date: asOf, expired: false }]]),
     });
     mocks.publish.mockResolvedValue(["replacement"]);
     await expect(readPrivateYou(auth, "lifestyle", signal)).resolves.toMatchObject({ answered: 1, stale: null });
-    expect(mocks.accepted).toHaveBeenCalledWith(memberId, savedAt, now, []);
+    expect(mocks.accepted).toHaveBeenCalledWith(memberId, savedAt, now, [], next.generatedAt);
     expect(mocks.publish).toHaveBeenCalledOnce();
   });
   it("keeps a saved view one publication behind when an accepted answer can't be scored", async () => {
     warm();
     mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: { ...ref, dataVersion: "b".repeat(64) } });
-    mocks.accepted.mockResolvedValue([{ id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "diabetes", value: "no" } }]);
+    mocks.accepted.mockResolvedValue({
+      answers: [{ id: crypto.randomUUID(), requestedAt: now.toISOString(), answer: { key: "diabetes", value: "no" } }],
+      demographics: [],
+      hasSettledDemographics: false,
+    });
     mocks.consume.mockResolvedValue({ allowed: false });
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({
       state: buildViews(snapshot).you.state, stale: null, refreshing: true,
     });
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.after).toHaveBeenCalled();
+  });
+  it("immediately unlocks paused Health and Age views for an accepted demographics edit without publishing or saving a week", async () => {
+    const pausedSnapshot = {
+      ...snapshot,
+      evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf } },
+    };
+    const pausedViews = buildViews(pausedSnapshot);
+    expect(pausedViews.you.state).toBe("paused");
+    mocks.cache.mockResolvedValue({
+      memberId, revision: "paused", dependency: dependencyKey(memberId, ref, "UTC", asOf), viewsEncrypted: "sealed",
+    });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({
+      timeZone: "UTC",
+      generatedAt: ref.generatedAt,
+      views: pausedViews,
+      publication: {
+        dataVersion: ref.dataVersion,
+        answerIds: [],
+        demographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: null, status: "resolved" },
+      },
+    })]);
+    const patch = {
+      id: crypto.randomUUID(),
+      requestedAt: now.toISOString(),
+      applied: false,
+      patch: { biologicalSex: "female" as const },
+    };
+    mocks.accepted.mockResolvedValue({ answers: [], demographics: [patch], hasSettledDemographics: false });
+    mocks.inputs.mockResolvedValue({
+      ...snapshot,
+      evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf, sex: "female" } },
+      hasPendingDemographics: true,
+      publishedDemographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: null, status: "resolved" },
+      publishedInputs: () => ({
+        ...snapshot,
+        evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf, sex: "female" } },
+        hasPendingDemographics: true,
+      }),
+    });
+
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", age: { real: 46 } });
+    await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
+    expect(mocks.inputs).toHaveBeenCalledWith(memberId, expect.any(AbortSignal), now, now, expect.anything(),
+      expect.objectContaining({ acceptedDemographics: [patch] }));
+    expect(mocks.publish).not.toHaveBeenCalled();
+    expect(mocks.save).not.toHaveBeenCalled();
+
+    // Shared displayable age reads remain strictly on the published vault and never preview pending actions.
+    mocks.accepted.mockClear();
+    mocks.inputs.mockClear();
+    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
+    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
+    try {
+      expect(await readDisplayableAge(memberId, signal)).toBeNull();
+      expect(mocks.accepted).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("serves a warm cache hit without recomputing when published demographics already match a completed action", async () => {
+    mocks.cache.mockResolvedValue({
+      memberId, revision: "current", dependency: dependencyKey(memberId, ref, "UTC", asOf), viewsEncrypted: "sealed",
+    });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({
+      timeZone: "UTC",
+      generatedAt: ref.generatedAt,
+      views: buildViews(snapshot),
+      publication: {
+        dataVersion: ref.dataVersion,
+        answerIds: [],
+        demographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved" },
+      },
+    })]);
+    mocks.accepted.mockResolvedValue({
+      answers: [],
+      demographics: [{
+        id: crypto.randomUUID(), requestedAt: now.toISOString(), applied: true, patch: { biologicalSex: "male" },
+      }],
+      hasSettledDemographics: false,
+    });
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready" });
+    expect(mocks.inputs).not.toHaveBeenCalled();
+    expect(mocks.consume).not.toHaveBeenCalled();
+  });
+  it("synchronously rebuilds instead of flashing stale paused copy when a demographics edit settled in a newer replica", async () => {
+    const pausedSnapshot = {
+      ...snapshot,
+      evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf } },
+    };
+    const savedAt = "2031-04-12T14:00:00.000Z";
+    mocks.cache.mockResolvedValue({
+      memberId, revision: "paused", dependency: dependencyKey(memberId, ref, "UTC", asOf), viewsEncrypted: "sealed",
+    });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({
+      timeZone: "UTC",
+      generatedAt: savedAt,
+      views: buildViews(pausedSnapshot),
+      publication: { dataVersion: ref.dataVersion, answerIds: [] },
+    })]);
+    const next = { ...ref, dataVersion: "b".repeat(64) };
+    mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: next });
+    mocks.accepted.mockResolvedValue({ answers: [], demographics: [], hasSettledDemographics: true });
+    mocks.inputs.mockResolvedValue({
+      ...snapshot,
+      sourceRevision: next.dataVersion,
+      publishedDemographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved" },
+    });
+    mocks.publish.mockResolvedValue(["replacement"]);
+
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", age: { real: 46 } });
+    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(mocks.after).not.toHaveBeenCalled();
   });
   it("never confirms a detail missing while the replica can't be checked", async () => {
     warm();
