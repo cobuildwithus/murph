@@ -983,6 +983,96 @@ describe("StandbyRunnerCoordinatorDurableObject", () => {
       .toEqual([["refill", "failed"]]);
   });
 
+  it("logs intentional standby-retire SIGKILL at info without emitting a non-zero stop warning", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const h = createStandbyContainerHarness();
+    const identity = { releaseId: RELEASE_ID, region: HOSTED_RUNNER_REGION, slotName: h.slotName };
+    h.container.onStart();
+    await h.container.prepareStandbySlot({ ...identity, timeoutMs: 1_000 });
+    h.destroy.mockImplementationOnce(async () => {
+      h.container.onStop({ exitCode: 137, reason: "exit" });
+    });
+    infoSpy.mockClear();
+    warnSpy.mockClear();
+
+    await expect(h.container.retireStandbySlot({})).resolves.toEqual({ retired: true });
+
+    const infoRecords = infoSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(infoRecords).toContainEqual(expect.objectContaining({
+      component: "container",
+      details: expect.objectContaining({
+        destroyRequestPresent: true,
+        destroyRequestReason: "standby-retire",
+        exitCode: 137,
+        stopClassification: "requested-nonzero-stop",
+      }),
+      level: "info",
+      message: "Hosted execution container lifecycle hook reported stop.",
+      phase: "container.ready",
+    }));
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("logs deploy-time image-mismatch reproof recycles at info while preserving refill failure warnings", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(CLAIMED_AT_MS);
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let oldSlot: string | null = null;
+    const h = createCoordinatorHarness({ target: "1", runnerImage: (name) =>
+      oldSlot === null || name === oldSlot ? ACTIVE_IMAGE : CANDIDATE_IMAGE });
+    Object.assign(h.environment, TRANSITION_ENV);
+    h.ensure();
+    await h.flush();
+    oldSlot = h.coordinator.readStandbyCoordinatorState().readySlotNames[0]!;
+    infoSpy.mockClear();
+    warnSpy.mockClear();
+
+    const promoted = new StandbyRunnerCoordinatorDurableObject(h.state, {
+      ...h.environment,
+      HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({ active: CANDIDATE_IMAGE, candidate: null, previous: null }),
+    });
+    vi.setSystemTime(CLAIMED_AT_MS + 60_000);
+    await promoted.alarm();
+    await h.flush();
+
+    const infoRecords = infoSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(infoRecords).toContainEqual(expect.objectContaining({
+      component: "cloudflare.standby",
+      details: expect.objectContaining({
+        standbyFailureReason: "image_mismatch",
+        standbyPreparationKind: "reproof",
+      }),
+      level: "info",
+      message: "Hosted standby slot recycled after release or image update.",
+      phase: "container.ready",
+    }));
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    const failing = createCoordinatorHarness({
+      prepare: async () => {
+        throw new Error("Synthetic RPC outage");
+      },
+      target: "1",
+    });
+    failing.ensure();
+    await failing.flush();
+
+    const warnRecords = warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(warnRecords).toContainEqual(expect.objectContaining({
+      component: "cloudflare.standby",
+      details: expect.objectContaining({
+        errorName: "Error",
+        standbyFailureReason: "rpc_error",
+        standbyPreparationKind: "refill",
+      }),
+      level: "warn",
+      message: "Hosted standby provisioning failed.",
+      phase: "failed",
+    }));
+  });
+
   it.each([
     { label: "steady state", image: CANDIDATE_IMAGE, active: CANDIDATE_IMAGE, candidate: null },
     { label: "transition active", image: ACTIVE_IMAGE, active: ACTIVE_IMAGE, candidate: CANDIDATE_IMAGE },
