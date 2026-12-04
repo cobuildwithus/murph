@@ -10,6 +10,7 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { getHeapStatistics } from "node:v8";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -2985,6 +2986,83 @@ describe("startHostedContainerEntrypoint", () => {
         supervisorEnv: expect.any(Object),
       }),
     );
+  });
+
+  it.each([
+    {
+      case: "Linux /proc/self/status",
+      expected: { processRssAnonBytes: 300 * 1024, processRssFileBytes: 40 * 1024 },
+      procStatus: "Name:\tnode\nVmRSS:\t     340 kB\nRssAnon:\t     300 kB\nRssFile:\t      40 kB\nRssShmem:\t       0 kB\n",
+    },
+    {
+      case: "unreadable /proc/self/status",
+      expected: { processRssAnonBytes: null, processRssFileBytes: null },
+      procStatus: null,
+    },
+  ])("splits V8, external, and native memory on active job diagnostics ($case)", async ({ expected, procStatus }) => {
+    vi.spyOn(process, "memoryUsage").mockReturnValue({
+      arrayBuffers: 5,
+      external: 4,
+      heapTotal: 3,
+      heapUsed: 2,
+      rss: 1,
+    });
+    const files = new Map([
+      ["/proc/self/status", procStatus],
+      ["/sys/fs/cgroup/memory.current", "4096\n"],
+      ["/sys/fs/cgroup/memory.max", "max\n"],
+    ]);
+    const server = await startHostedContainerEntrypoint({
+      port: 0,
+      runtime: {
+        prepareWorkspaceRestore: createTestHostedWorkspaceRestorePreparer(),
+        processApi: {
+          async readFile(filePath) {
+            const contents = files.get(filePath);
+            if (typeof contents !== "string") {
+              throw Object.assign(new Error("missing"), { code: "ENOENT" });
+            }
+            return contents;
+          },
+        },
+        runWorkspaceInvocation: vi.fn().mockResolvedValue(buildWorkspaceRunnerResult()),
+      },
+    });
+    servers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected the hosted container entrypoint to expose a TCP port.");
+    }
+
+    const response = await sendHostedContainerJsonRequest({
+      body: JSON.stringify(buildWorkspaceJobBody()),
+      path: "/internal/workspace-invocation",
+      port: address.port,
+    });
+
+    expect(response.status).toBe(200);
+    const readDiagnostics = () => mocks.emitHostedExecutionStructuredLog.mock.calls
+      .map(([input]) => input.details)
+      .filter((details) => details?.lifecycleStage === "entrypoint-active-job-diagnostic");
+    await vi.waitFor(() => {
+      expect(readDiagnostics().map((details) => details?.stage)).toEqual([
+        "active-job-started",
+        "active-job-finished",
+      ]);
+    });
+    for (const details of readDiagnostics()) {
+      expect(details).toMatchObject({
+        cgroupMemoryCurrentBytes: 4096,
+        cgroupMemoryMaxBytes: null,
+        processArrayBuffersBytes: 5,
+        processExternalBytes: 4,
+        processHeapTotalBytes: 3,
+        processHeapUsedBytes: 2,
+        processRssBytes: 1,
+        v8HeapSizeLimitBytes: getHeapStatistics().heap_size_limit,
+        ...expected,
+      });
+    }
   });
 
   it("rejects malformed workspace snapshot diagnostics keys before direct invocation", async () => {

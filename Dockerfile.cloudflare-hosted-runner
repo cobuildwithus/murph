@@ -20,6 +20,10 @@ FROM ${HOSTED_RUNNER_BASE_IMAGE}
 
 USER root
 
+# Cap glibc malloc arenas (default 8 per core) so freed native memory from
+# worker threads, libuv, and SQLite is reused instead of held in RSS.
+ENV MALLOC_ARENA_MAX=2
+
 ENV MURPH_HOSTED_CODEX_MODEL_CATALOG_JSON="/usr/local/share/murph/codex-model-catalog.openai-flex.json"
 
 # Preserve hosted 6.2 attachment support and keep Sol within the
