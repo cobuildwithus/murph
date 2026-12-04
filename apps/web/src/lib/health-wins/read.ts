@@ -26,6 +26,8 @@ const PAGE_SIZE = 20;
 // Signed links last five minutes, so only the first screen comes signed, in one round beside the
 // text decrypts. Further posts' images use the image GETs as they show.
 const SIGNED_POSTS = 6;
+// A link is optional: one not signed in time is left out, and the app asks the image's own GET.
+const SIGNING_DEADLINE_MS = 2_000;
 type Db = Prisma.TransactionClient;
 type Auth = HostedNativeMemberAuth;
 interface Identity { authorMemberId: string; firstNameEncrypted: string | null; photoKey: string | null }
@@ -165,10 +167,17 @@ function postImages(row: PostRow): PostImage[] {
   ];
 }
 
+async function signedInTime(image: PostImage) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>(resolve => { timer = setTimeout(resolve, SIGNING_DEADLINE_MS, null); });
+  const signing = signedPrivateImage(image.memberId, image.imageKey, "photo").catch(() => null);
+  return Promise.race([signing, late]).finally(() => clearTimeout(timer));
+}
+
 async function signPostImages(images: PostImage[]) {
   const signed: SignedPostImages = new Map();
   await Promise.all(images.map(async image => {
-    const delivery = await signedPrivateImage(image.memberId, image.imageKey, "photo").catch(() => null);
+    const delivery = await signedInTime(image);
     if (delivery) signed.set(image.id, { ...image, delivery });
   }));
   return signed;
