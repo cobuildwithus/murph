@@ -88,6 +88,7 @@ interface HostedWebControlPlaneJsonRequest {
   headers?: Headers;
   preserveInitialFailureOnReplayFailure?: boolean;
   replayOnceOnRetryableFailure?: boolean;
+  replayOnceOnTruncatedJson?: boolean;
   route: HostedRunnerWebControlRoute;
   routeAuthorityResponseMetadata?: Partial<HostedThreadRouteAuthorityResponseMetadata>;
   sensitiveResponseBody?: {
@@ -148,6 +149,17 @@ class HostedWebControlPlaneIncompleteSnapshotResponseError extends Error {
   constructor(description: string) {
     super(`${description} returned an incomplete snapshot response.`);
     this.name = "HostedWebControlPlaneIncompleteSnapshotResponseError";
+  }
+}
+
+class HostedWebControlPlaneTruncatedJsonResponseError extends Error {
+  readonly code = "HOSTED_WEB_CONTROL_TRUNCATED_JSON_RESPONSE" as const;
+  readonly finalError: Error;
+
+  constructor(description: string, finalError: Error) {
+    super(`${description} returned truncated JSON.`);
+    this.name = "HostedWebControlPlaneTruncatedJsonResponseError";
+    this.finalError = finalError;
   }
 }
 
@@ -277,7 +289,7 @@ export async function fetchHostedWebControlPlaneJson(
       || !isRetryableHostedWebControlExactReplayError(error)
       || Date.now() >= deadlineMs
     ) {
-      throw error;
+      throw unwrapHostedWebControlReplayError(error);
     }
     initialFailure = error;
   }
@@ -292,9 +304,9 @@ export async function fetchHostedWebControlPlaneJson(
       throw input.signal.reason ?? error;
     }
     if (input.preserveInitialFailureOnReplayFailure === true) {
-      throw initialFailure;
+      throw unwrapHostedWebControlReplayError(initialFailure);
     }
-    throw error;
+    throw unwrapHostedWebControlReplayError(error);
   }
 }
 
@@ -535,6 +547,7 @@ function decodeHostedWebControlPlaneResponseJson({
     try {
       payload = JSON.parse(text);
     } catch (error) {
+      const responseMimeCategory = readHostedWebControlResponseMimeCategory(response.headers);
       const snapshotDetails = snapshotBodyMetrics
         ? describeHostedSnapshotResponseBody(response, snapshotBodyMetrics.bytesRead, "invalid_json")
         : undefined;
@@ -549,7 +562,7 @@ function decodeHostedWebControlPlaneResponseJson({
           responseStatus: response.status,
           ...(snapshotDetails ?? {
             responseBodyBytes: new TextEncoder().encode(text).byteLength,
-            responseMimeCategory: readHostedWebControlResponseMimeCategory(response.headers),
+            responseMimeCategory,
           }),
         },
         level: "warn",
@@ -564,12 +577,12 @@ function decodeHostedWebControlPlaneResponseJson({
       ) {
         throw new HostedWebControlPlaneIncompleteSnapshotResponseError(input.description);
       }
-      if (input.sensitiveResponseBody) {
-        throw new HostedWebControlPlaneSensitiveResponseInvalidJsonError(
-          input.description,
-        );
-      }
-      throw new Error(`${input.description} returned invalid JSON.`, { cause: error });
+      throw buildHostedWebControlInvalidJsonError({
+        error,
+        input,
+        response,
+        responseMimeCategory,
+      });
     }
   }
 
@@ -748,8 +761,40 @@ export async function readHostedWebControlPlaneResponseText(input: {
   return text;
 }
 
+function buildHostedWebControlInvalidJsonError(params: {
+  error: unknown;
+  input: HostedWebControlPlaneJsonRequest;
+  response: Response;
+  responseMimeCategory: ReturnType<typeof readHostedWebControlResponseMimeCategory>;
+}): Error {
+  const finalError = params.input.sensitiveResponseBody
+    ? new HostedWebControlPlaneSensitiveResponseInvalidJsonError(params.input.description)
+    : new Error(`${params.input.description} returned invalid JSON.`, { cause: params.error });
+  if (
+    params.input.replayOnceOnRetryableFailure === true
+    && params.input.replayOnceOnTruncatedJson === true
+    && params.response.ok
+    && params.responseMimeCategory === "json"
+  ) {
+    return new HostedWebControlPlaneTruncatedJsonResponseError(
+      params.input.description,
+      finalError,
+    );
+  }
+  return finalError;
+}
+
+function unwrapHostedWebControlReplayError(error: unknown): unknown {
+  return error instanceof HostedWebControlPlaneTruncatedJsonResponseError
+    ? error.finalError
+    : error;
+}
+
 function isRetryableHostedWebControlExactReplayError(error: unknown): boolean {
-  if (error instanceof HostedWebControlPlaneIncompleteSnapshotResponseError) {
+  if (
+    error instanceof HostedWebControlPlaneIncompleteSnapshotResponseError
+    || error instanceof HostedWebControlPlaneTruncatedJsonResponseError
+  ) {
     return true;
   }
   if (error instanceof HostedWebControlPlaneResponseError) {
