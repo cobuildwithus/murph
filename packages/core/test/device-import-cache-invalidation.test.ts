@@ -26,7 +26,7 @@ async function withVault(run: (root: string) => Promise<void>) {
   }
 }
 
-test("scoped import rejects an outside ledger write without losing the warm small-vault cache", async () => withVault(async (root) => {
+test("small-vault drains reuse their own index and invalidate it after an outside ledger write", async () => withVault(async (root) => {
   const seed = await importDeviceBatch(input(root, 1));
   const shard = path.join(root, seed.eventShardPaths[0]!);
   const hits: boolean[] = [];
@@ -40,7 +40,31 @@ test("scoped import rejects an outside ledger write without losing the warm smal
   await importDeviceBatch(input(root, 5), {
     onTiming: (timing) => hits.push(timing.eventIdentityIndexCacheHit),
   });
-  assert.deepEqual(hits, [true, true, false, true]);
+  assert.deepEqual(hits, [false, true, false, false]);
+}));
+
+test("overlapping drains keep independent small indexes and release them on exit", async () => withVault(async (root) => {
+  const seed = await importDeviceBatch(input(root, 1));
+  const probe = async (expectedHit: boolean) => {
+    let hit: boolean | undefined;
+    const replay = await importDeviceBatch(input(root, 1), {
+      onTiming: (timing) => { hit = timing.eventIdentityIndexCacheHit; },
+    });
+    assert.equal(hit, expectedHit);
+    assert.equal(replay.applied, false);
+    assert.deepEqual(replay.events, seed.events);
+  };
+  // Keep the fingerprint unchanged so a stale process-owned index would hit.
+  await withDeviceBatchImportPass(async () => {
+    await probe(false);
+    await withDeviceBatchImportPass(async () => {
+      await probe(false);
+      await probe(true);
+    });
+    await probe(true);
+  });
+  await probe(false);
+  await probe(true);
 }));
 
 for (const change of ["append", "delete", "replace", "vault replacement"] as const) {

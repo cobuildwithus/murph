@@ -77,6 +77,7 @@ import {
   type InboxDocumentDefaultPromotionCorrelation,
 } from "./domains/documents/source-evidence.ts";
 import { VaultError } from "./errors.ts";
+import { ReconciliationMap } from "./reconciliation-map.ts";
 import { clinicalRefKey } from "./clinical-proof-types.ts";
 import { clinicalUnitPublication, type ClinicalUnitEvidence } from "./clinical-presentation.ts";
 import { inspectClinicalChangeReceipt, stageClinicalChangeReceipt, type ClinicalChangeReceipt, type ClinicalChangeReceiptIdentity, type ClinicalRecordChange } from "./clinical-change-receipts.ts";
@@ -3269,8 +3270,8 @@ interface LegacyExternalRefReservation {
   indexedMatch: IndexedEventExternalRefMatch;
 }
 
-interface DeviceEventIdentityContext {
-  index: EventExternalRefIndex;
+interface DeviceEventIdentityContext<Index = EventExternalRefIndex> {
+  index: Index;
   legacyReservations: ReadonlyMap<string, LegacyExternalRefReservation>;
 }
 
@@ -3286,8 +3287,7 @@ const deviceEventIdentityPassCache = new AsyncLocalStorage<Map<string, DeviceEve
 const MAX_WARM_IDENTITY_ROWS = 100_000;
 const MAX_PASS_IDENTITY_ROWS = 150_000;
 
-// A hosted device drain owns one scope. The larger index dies at the end of
-// that drain; unrelated imports retain the existing bounded process cache.
+// Each hosted drain owns its index until the last import in that pass finishes.
 export function withDeviceBatchImportPass<T>(work: () => Promise<T>): Promise<T> {
   const cache = new Map<string, DeviceEventIdentityCacheEntry>();
   return deviceEventIdentityPassCache.run(cache, async () => {
@@ -3299,29 +3299,22 @@ export function withDeviceBatchImportPass<T>(work: () => Promise<T>): Promise<T>
   });
 }
 
-function currentDeviceEventIdentityCache(vaultRoot: string): Map<string, DeviceEventIdentityCacheEntry> {
-  const passCache = deviceEventIdentityPassCache.getStore();
-  return passCache?.has(vaultRoot) ? passCache : deviceEventIdentityCache;
-}
-
 function currentDeviceEventIdentityRowLimit(cache: Map<string, DeviceEventIdentityCacheEntry>): number {
   return cache === deviceEventIdentityCache ? MAX_WARM_IDENTITY_ROWS : MAX_PASS_IDENTITY_ROWS;
 }
 
 function retainDeviceEventIdentityIndex(
+  cache: Map<string, DeviceEventIdentityCacheEntry>,
   vaultRoot: string,
   index: EventExternalRefIndex,
   fingerprint?: string,
   pendingPayloads: [string, string][] = [],
 ): void {
   const rows = [...index.shardRowCounts.values()].reduce((sum, count) => sum + count, 0);
-  const passCache = deviceEventIdentityPassCache.getStore();
-  const cache = rows <= MAX_WARM_IDENTITY_ROWS
-    ? deviceEventIdentityCache
-    : rows <= MAX_PASS_IDENTITY_ROWS ? passCache : undefined;
-  deviceEventIdentityCache.clear();
-  passCache?.clear();
-  if (fingerprint && cache) {
+  // A drain also evicts the previous process-resident vault.
+  if (cache !== deviceEventIdentityCache) deviceEventIdentityCache.clear();
+  cache.clear();
+  if (fingerprint && rows <= currentDeviceEventIdentityRowLimit(cache)) {
     // Alias histories belong to one repair request, not the reusable ledger index.
     cache.set(vaultRoot, {
       index: { ...index, aliasRepairHistoryById: new Map() },
@@ -3662,37 +3655,18 @@ async function buildDeviceEventIdentityContext(
   return context;
 }
 
-function cloneDeviceEventIdentityContext(
-  context: DeviceEventIdentityContext,
-): DeviceEventIdentityContext {
+// Alias proofs and reservations are read from the ledger before any repair is
+// staged. Only these four lookups can change during reconciliation.
+function createDeviceEventReconciliationIndex(base: EventExternalRefIndex) {
   return {
-    index: {
-      ...context.index,
-      aliasRepairContaminatedEventIds: new Set(
-        context.index.aliasRepairContaminatedEventIds,
-      ),
-      aliasRepairContaminatedRefKeys: new Set(
-        context.index.aliasRepairContaminatedRefKeys,
-      ),
-      aliasRepairHistoryById: new Map(
-        [...context.index.aliasRepairHistoryById].map(([id, history]) => [id, [...history]]),
-      ),
-      deviceOwnerRevisionsByRefKeyAndFingerprint:
-        context.index.deviceOwnerRevisionsByRefKeyAndFingerprint,
-      junctionNoIdProfilePredecessorsByScope:
-        context.index.junctionNoIdProfilePredecessorsByScope,
-      junctionSparseDayHistoryById: context.index.junctionSparseDayHistoryById,
-      latestByRefKey: new Map(context.index.latestByRefKey),
-      latestById: new Map(context.index.latestById),
-      liveOwnerIdsByRefKey: new Map(context.index.liveOwnerIdsByRefKey),
-      maxRevisionById: new Map(context.index.maxRevisionById),
-      revisionsById: new Map(
-        [...context.index.revisionsById].map(([id, revisions]) => [id, new Set(revisions)]),
-      ),
-    },
-    legacyReservations: new Map(context.legacyReservations),
+    latestByRefKey: new ReconciliationMap(base.latestByRefKey),
+    latestById: new ReconciliationMap(base.latestById),
+    maxRevisionById: new ReconciliationMap(base.maxRevisionById),
+    revisionsById: new ReconciliationMap<ReadonlySet<number>>(base.revisionsById),
   };
 }
+
+type DeviceEventReconciliationIndex = ReturnType<typeof createDeviceEventReconciliationIndex>;
 
 function buildEmptyDeviceEventIdentityContext(
   entries: readonly PreparedDeviceEventEntry[],
@@ -3705,7 +3679,7 @@ function buildEmptyDeviceEventIdentityContext(
 }
 
 function eventSpineRevisionsAreComplete(
-  index: EventExternalRefIndex,
+  index: DeviceEventReconciliationIndex,
   eventId: string,
 ): boolean {
   const maxRevision = index.maxRevisionById.get(eventId) ?? 0;
@@ -4402,7 +4376,7 @@ function buildJunctionDailyAggregateAliasRepairPlan(input: {
 
 function applyJunctionDailyAggregateAliasRepairToIndex(
   plan: JunctionDailyAggregateAliasRepairPlan,
-  index: EventExternalRefIndex,
+  index: DeviceEventReconciliationIndex,
 ): void {
   const survivor = plan.overlaySurvivor ?? plan.providerSurvivor;
   index.latestByRefKey.set(plan.primaryRefKey, {
@@ -4414,8 +4388,6 @@ function applyJunctionDailyAggregateAliasRepairToIndex(
   index.latestByRefKey.delete(plan.legacyRefKey);
   index.latestById.set(survivor.id, survivor);
   index.latestById.set(plan.loserTombstone.id, plan.loserTombstone);
-  index.liveOwnerIdsByRefKey.set(plan.primaryRefKey, new Set([survivor.id]));
-  index.liveOwnerIdsByRefKey.delete(plan.legacyRefKey);
 
   for (const record of [
     plan.providerSurvivor,
@@ -4424,17 +4396,8 @@ function applyJunctionDailyAggregateAliasRepairToIndex(
   ]) {
     const revision = eventSpineRevision(record);
     index.maxRevisionById.set(record.id, revision);
-    const revisions = index.revisionsById.get(record.id) ?? new Set<number>();
-    revisions.add(revision);
-    index.revisionsById.set(record.id, revisions);
-    const history = index.aliasRepairHistoryById.get(record.id) ?? [];
-    history.push({
-      relativePath: record.id === plan.loserTombstone.id
-        ? plan.loserPath
-        : plan.survivorPath,
-      record,
-    });
-    index.aliasRepairHistoryById.set(record.id, history);
+    const revisions = new Set(index.revisionsById.get(record.id));
+    index.revisionsById.set(record.id, revisions.add(revision));
   }
 }
 
@@ -4482,7 +4445,7 @@ function whoopSleepTypeProviderBaselineRevision(
 
 function resolveDeviceEventIdentity(
   entry: PreparedDeviceEventEntry,
-  context: DeviceEventIdentityContext,
+  context: DeviceEventIdentityContext<EventExternalRefIndex | DeviceEventReconciliationIndex>,
   options: { strict?: boolean } = {},
 ): ResolvedDeviceEventIdentity | null {
   const externalRef = entry.record.externalRef;
@@ -4982,7 +4945,7 @@ function canReassertDeviceRetraction(
 }
 
 function retractMissingAuthoritativeDeviceFacets(
-  index: EventExternalRefIndex,
+  index: DeviceEventReconciliationIndex,
   authoritativeEventSets: readonly NormalizedDeviceAuthoritativeEventSet[],
   stageProviderRevision: (input: DeviceProviderRevisionStage) => void,
 ): void {
@@ -4990,21 +4953,18 @@ function retractMissingAuthoritativeDeviceFacets(
     const ownsFacet = (facet: string): boolean => set.facetPrefixes.some((prefix) =>
       facet === prefix || facet.startsWith(`${prefix}-`)
     );
-    const candidates = [...index.latestByRefKey.entries()].filter(([, match]) => {
-      const externalRef = match.record.externalRef;
-      return externalRef?.system === set.system
-        && externalRef.resourceType === set.resourceType
-        && externalRef.resourceId === set.resourceId
-        && typeof externalRef.facet === "string"
-        && ownsFacet(externalRef.facet)
-        && !set.currentFacets.has(externalRef.facet)
-        && !isDeletedEventSpineRecord(match.record);
-    });
-
-    for (const [refKey, latestMatch] of candidates) {
+    for (const [refKey, latestMatch] of index.latestByRefKey.entries()) {
       const latest = latestMatch.record;
       const latestRef = latest.externalRef;
-      if (!latestRef?.facet) {
+      if (
+        !latestRef?.facet
+        || latestRef.system !== set.system
+        || latestRef.resourceType !== set.resourceType
+        || latestRef.resourceId !== set.resourceId
+        || !ownsFacet(latestRef.facet)
+        || set.currentFacets.has(latestRef.facet)
+        || isDeletedEventSpineRecord(latest)
+      ) {
         continue;
       }
       const incomingRef: ExternalRef = { ...latestRef, version: set.version };
@@ -5070,17 +5030,16 @@ function retractMissingAuthoritativeDeviceFacets(
 // skipped; changed content normally appends an event-spine revision onto the
 // existing event id instead of a new event. Callers may mark a capture's
 // externalRef immutable when changed content must be rejected instead.
-async function reconcileDeviceEventEntriesByExternalRef(
+function reconcileDeviceEventEntriesByExternalRef(
   vaultRoot: string,
   entries: readonly PreparedDeviceEventEntry[],
-  existingContext?: DeviceEventIdentityContext,
-  preferredCanonicalIdByPreparedId: ReadonlyMap<string, string> = new Map(),
+  baseline: DeviceEventIdentityContext,
   authoritativeEventSets: readonly NormalizedDeviceAuthoritativeEventSet[] = [],
   aliasRepairContext?: DeviceEventAliasRepairContext,
-): Promise<EventExternalRefReconciliation> {
+): EventExternalRefReconciliation {
   assertCanonicalWriteLockScope(vaultRoot);
-  const context = existingContext ?? await buildDeviceEventIdentityContext(vaultRoot, entries);
-  const { index } = context;
+  const index = createDeviceEventReconciliationIndex(baseline.index);
+  const context = { index, legacyReservations: baseline.legacyReservations };
   const appendEntries: PreparedJsonlEntry<EventRecord>[] = [];
   const appendRecordIdByPreparedRecordId = new Map<string, string>();
   const recordsByEntryIndex = new Map<number, EventRecord>();
@@ -5134,7 +5093,7 @@ async function reconcileDeviceEventEntriesByExternalRef(
 
   const { aliasRepairByEntryIndex, aliasRepairOwnerIds } = planDeviceEventAliasRepairs(
     entries,
-    context,
+    baseline,
     aliasRepairContext,
   );
   for (const [entryIndex, aliasRepair] of aliasRepairByEntryIndex) {
@@ -5203,15 +5162,10 @@ async function reconcileDeviceEventEntriesByExternalRef(
       && matchedEntries.some((match) => match.refKey !== refKey);
 
     if (!latest) {
-      const canonicalRecordId = preferredCanonicalIdByPreparedId.get(entry.record.id)
-        ?? entry.record.id;
-      const canonicalRecord = canonicalRecordId === entry.record.id
-        ? entry.record
-        : { ...entry.record, id: canonicalRecordId };
-      index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(canonicalRecord, externalRef));
-      appendEntries.push({ relativePath: entry.relativePath, record: canonicalRecord });
-      appendRecordIdByPreparedRecordId.set(entry.record.id, canonicalRecord.id);
-      recordsByEntryIndex.set(entryIndex, canonicalRecord);
+      index.latestByRefKey.set(refKey, toIndexedExternalRefMatch(entry.record, externalRef));
+      appendEntries.push({ relativePath: entry.relativePath, record: entry.record });
+      appendRecordIdByPreparedRecordId.set(entry.record.id, entry.record.id);
+      recordsByEntryIndex.set(entryIndex, entry.record);
       continue;
     }
 
@@ -5343,7 +5297,7 @@ async function reconcileDeviceEventEntriesByExternalRef(
       && (
         shouldRetainJunctionSparseRevision(indexedProviderMatch.indexedExternalRef, externalRef)
         || shouldRetainWhoopProviderRevision({
-          index,
+          index: baseline.index,
           refKey,
           latest,
           incoming: entry.record,
@@ -7365,7 +7319,7 @@ timing: DeviceBatchImportTiming,
   const requiresEventIdentityContext = deviceBatchPlan.preparedEvents.length > 0
     || deviceBatchPlan.authoritativeEventSets.length > 0;
   const indexStartedAt = performance.now();
-  const cache = currentDeviceEventIdentityCache(vaultRoot);
+  const cache = deviceEventIdentityPassCache.getStore() ?? deviceEventIdentityCache;
   const cached = requiresEventIdentityContext ? cache.get(vaultRoot) : undefined;
   const fingerprint = requiresEventIdentityContext
     ? await tryBuildDeviceEventLedgerFingerprint(vaultRoot) : undefined;
@@ -7403,7 +7357,7 @@ timing: DeviceBatchImportTiming,
   options.signal?.throwIfAborted();
   timing.eventIdentityIndexElapsedMs = Math.max(0, performance.now() - indexStartedAt);
   if (requiresEventIdentityContext) {
-    retainDeviceEventIdentityIndex(vaultRoot, initialEventIdentityContext.index, fingerprint);
+    retainDeviceEventIdentityIndex(cache, vaultRoot, initialEventIdentityContext.index, fingerprint);
   }
   deviceBatchPlan.preparedEvents = resolveJunctionFloatingFallbackEntries(
     deviceBatchPlan.preparedEvents,
@@ -7424,7 +7378,7 @@ timing: DeviceBatchImportTiming,
     deviceBatchPlan.preparedEvents,
     eventIdentityContext,
   );
-  const baselineEventReconciliation = await reconcileDeviceEventEntriesByExternalRef(
+  const baselineEventReconciliation = reconcileDeviceEventEntriesByExternalRef(
     vaultRoot,
     deviceBatchPlan.preparedEvents,
     buildEmptyDeviceEventIdentityContext(deviceBatchPlan.preparedEvents),
@@ -7487,11 +7441,10 @@ timing: DeviceBatchImportTiming,
     baselineRetainedPreparedIds.has(entry.record.id)
     && !protectedPreparedEventIds.has(entry.record.id)
   );
-  const currentEventReconciliation = await reconcileDeviceEventEntriesByExternalRef(
+  const currentEventReconciliation = reconcileDeviceEventEntriesByExternalRef(
     vaultRoot,
     ordinaryReconciliationEntries,
-    cloneDeviceEventIdentityContext(eventIdentityContext),
-    new Map(),
+    eventIdentityContext,
     deviceBatchPlan.authoritativeEventSets,
     aliasRepairContext,
   );
@@ -7965,11 +7918,10 @@ timing: DeviceBatchImportTiming,
       !storedEventRepairIds.has(entry.record.id)
     );
     const reconciled = evidenceRepairRequired
-      ? await reconcileDeviceEventEntriesByExternalRef(
+      ? reconcileDeviceEventEntriesByExternalRef(
           vaultRoot,
           persistenceReconciliationEntries,
-          cloneDeviceEventIdentityContext(eventIdentityContext),
-          new Map(),
+          eventIdentityContext,
           deviceBatchPlan.authoritativeEventSets,
           aliasRepairContext,
         )
@@ -8296,16 +8248,17 @@ timing: DeviceBatchImportTiming,
     performance.now() - canonicalWriteStartedAt,
   );
   await ingestInspection.recordCommittedAppend(ingestAppendPlan.payloads);
-  const publishedCacheOwner = currentDeviceEventIdentityCache(vaultRoot);
-  const publishedCache = publishedCacheOwner.get(vaultRoot);
+  const publishedCache = cache.get(vaultRoot);
   if (publishedCache && eventAppendPlan.appendedRecordIds.length > 0) {
     // Only the append payloads represent rows actually published. Reconciliation
     // also returns unchanged owners and must never be used to advance this cache.
-    publishedCacheOwner.delete(vaultRoot);
+    cache.delete(vaultRoot);
     try {
-      retainDeviceEventIdentityIndex(vaultRoot, publishedCache.index,
+      retainDeviceEventIdentityIndex(
+        cache, vaultRoot, publishedCache.index,
         await tryBuildDeviceEventLedgerFingerprint(vaultRoot),
-        [...publishedCache.pendingPayloads, ...eventAppendPlan.payloads]);
+        [...publishedCache.pendingPayloads, ...eventAppendPlan.payloads],
+      );
     } catch {
       // Cache failure cannot turn successful publication into an apparent failure.
     }
