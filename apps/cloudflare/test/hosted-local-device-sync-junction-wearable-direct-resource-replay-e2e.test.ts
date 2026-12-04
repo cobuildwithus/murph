@@ -116,6 +116,19 @@ describe("hosted system mailbox frontier proof", () => {
       "pre-trigger hosted system mailbox imported sequence",
     )).toBe("42");
   });
+
+  it("links the historical sleep_cycle replay fixture to its sleep session id", () => {
+    const resources = buildJunctionHistoricalCoverageDirtyResources("2026-06-10T12:00:00.000Z");
+    const sleep = resources.find((entry) => entry.resource === "sleep");
+    const sleepCycle = resources.find((entry) => entry.resource === "sleep_cycle");
+    expect(sleep?.payload.webhookDataJson).toBeTypeOf("string");
+    expect(sleepCycle?.payload.webhookDataJson).toBeTypeOf("string");
+
+    const sleepRecord = readJsonRecord(JSON.parse(String(sleep?.payload.webhookDataJson)));
+    const sleepCycleRecord = readJsonRecord(JSON.parse(String(sleepCycle?.payload.webhookDataJson)));
+    expect(sleepRecord.id).toBeTypeOf("string");
+    expect(sleepCycleRecord.sleep_id).toBe(sleepRecord.id);
+  });
 });
 
 describe("hosted local Junction wearable direct-resource replay e2e", () => {
@@ -247,8 +260,15 @@ describe("hosted local Junction wearable direct-resource replay e2e", () => {
     expect(new Set(retried.eventIds).size).toBe(retried.eventIds.length);
     expect(new Set(retried.metricRowIds).size).toBe(retried.metricRowIds.length);
     expect(retried.eventIds.length).toBeGreaterThan(0);
-    expect(retried.summary.metrics.rowCount).toBeGreaterThan(0);
-    expect(retried.summary.metrics.metricRowsByKey.steps ?? 0).toBeGreaterThan(0);
+    expect(retried.summary.metrics.rowCount).toBe(6);
+    expect(retried.summary.metrics.metricRowsByKey).toEqual({
+      "deep-sleep-minutes": 1,
+      "rem-sleep-minutes": 1,
+      "sleep-awake-minutes": 1,
+      "sleep-light-minutes": 1,
+      steps: 1,
+      "total-sleep-minutes": 1,
+    });
     expect(requireSourceHealthFromSummary(retried.summary, "garmin").sleepNights).toBeGreaterThan(0);
   }, 720_000);
 
@@ -993,6 +1013,7 @@ function buildJunctionHistoricalCoverageDirtyResources(
         date,
         end: sleepEndedAt,
         id: sleepCycleId,
+        sleep_id: sleepId,
         sourceProviderSlug: "garmin",
         stages: [
           {
