@@ -102,4 +102,50 @@ describe("Frog publish batch index reuse", () => {
       await rm(root, { force: true, recursive: true });
     }
   });
+
+  it("asks GitHub for the trusted author's issues alone when the token cannot label", async () => {
+    // An installation token reports no push permission, so matching falls back to a bounded
+    // repository listing. Unfiltered, that listing stops short of newer issues in a large
+    // repository and every run files the same report again.
+    const origin = "example/canary";
+    const entry: Entry.Entry = { id: "synthetic-late", title: "Synthetic late friction",
+      severity: "minor", body: "Synthetic reproduction." };
+    const filed = { number: 5001, title: entry.title, state: "open", user: { login: "canary-bot" },
+      body: Github.renderBody({ body: entry.body,
+        marker: { hash: Github.hash(entry.title), origin },
+        report: Github.report({ entry, origin }), revision: Github.revision({ entry, origin }),
+      }),
+    };
+    const creators: (string | null)[] = [];
+    const server = createServer((request, response) => {
+      response.setHeader("content-type", "application/json");
+      const url = new URL(request.url ?? "/", "http://localhost");
+      if (request.method !== "GET") { response.writeHead(403).end("{}"); return; }
+      if (url.pathname.endsWith("/issues")) {
+        const creator = url.searchParams.get("creator");
+        creators.push(creator);
+        response.end(JSON.stringify(creator === "canary-bot" ? [filed] : []));
+      } else if (url.pathname.endsWith("/comments")) response.end("[]");
+      else response.end(JSON.stringify({ permissions: { push: false } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected local TCP server");
+    const root = await mkdtemp(path.join(tmpdir(), "frog-author-proof-"));
+    try {
+      const config = Config.Schema.parse({ labels: ["friction"], maxPerRun: 5 });
+      const ready = await prepare({ config, repo: origin, env: {
+        GH_TOKEN: "synthetic-token", GITHUB_API_URL: `http://127.0.0.1:${address.port}`,
+      } });
+      if ("code" in ready) throw new Error(ready.code);
+      const result = await file({ ...ready, config, root, origin, repo: origin,
+        entries: [entry], dryRun: true, expectedAuthor: "canary-bot" });
+      expect(result.deferred).toEqual([]);
+      expect(result.created).toEqual([{ id: entry.id, issue: `${origin}#5001`, title: entry.title }]);
+      expect(creators).toEqual(["canary-bot"]);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      await rm(root, { force: true, recursive: true });
+    }
+  });
 });

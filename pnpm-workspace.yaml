@@ -112,7 +112,7 @@ packageManagerStrictVersion: true
 # @cobuild/repo-tools@0.1.18: Preserve scoped staging through ignores, renames and index refreshes.
 # @cobuild/review-gpt@0.5.158: Recover accepted reviews, inspect large archives and keep one session owner.
 # @cloudflare/workers-types: Use the Node typings for Buffer and process in nodejs_compat workers.
-# frog@1.1.0: Reuse the GitHub issue index across bounded publishing batches.
+# frog@1.1.0: Reuse the GitHub issue index across bounded publishing batches; list only the trusted author's issues when matching without a label.
 # incur@0.5.1: CLI privacy-safe validation/errors and canonical skill hashes.
 patchedDependencies:
   '@cloudflare/workers-types@5.20261129.1': patches/@cloudflare__workers-types@5.20261129.1.patch
