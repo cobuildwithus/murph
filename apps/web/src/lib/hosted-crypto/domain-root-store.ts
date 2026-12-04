@@ -1,6 +1,4 @@
-import {
-  assertRuntimeRootWrapContext, hostedCryptoSha256, verifyRuntimeRootRewrapReceipt, type RuntimeRootRewrapCapability,
-} from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
+import type { RuntimeRootRewrapCapability } from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -33,8 +31,6 @@ import {
   type HostedGcpKmsWrappedDomainRootKey,
 } from "@murphai/runtime-state";
 
-import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
-import { readHostedCloudflareCallbackKeyring } from "../hosted-execution/environment";
 import { getPrisma } from "../prisma";
 import { isRecord } from "../primitives";
 import {
@@ -1442,6 +1438,15 @@ async function prepareRuntimeRootRewrap(
     throw new Error("Runtime root identity differs from its row.");
   }
   await verifyEnvelopeAuthoritySignature(envelope, config);
+  const [
+    { assertRuntimeRootWrapContext, hostedCryptoSha256, verifyRuntimeRootRewrapReceipt },
+    { readHostedExecutionControlClientIfConfigured },
+    { readHostedCloudflareCallbackKeyring },
+  ] = await Promise.all([
+    import("@murphai/cloudflare-hosted-control/runtime-root-rewrap"),
+    import("../hosted-execution/control"),
+    import("../hosted-execution/environment"),
+  ]);
   const capability: RuntimeRootRewrapCapability = {
     operation: "rewrap-decrypt-only-runtime-root", expectedStatus: "decrypt_only",
     domain: envelope.domain, env: config.env, generation: envelope.generation, rootKeyId: envelope.rootKeyId,
