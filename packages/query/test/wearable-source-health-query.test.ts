@@ -484,10 +484,11 @@ test("corrupt stored activity evidence fails closed rather than falling back to 
 // above, not a test-only reconstruction of the rebuild pipeline.
 const rebuildPhases = [
   "query-source-read", "query-wearable-dataset", "query-metric-projection",
-  "query-wearable-summary", "query-search-documents", "query-publication",
+  "query-publication", "query-wearable-summary", "query-search-documents",
 ] as const;
-const sourceRebuildPhases = rebuildPhases.filter(phase =>
-  phase !== "query-metric-projection" && phase !== "query-search-documents");
+const sourceRebuildPhases = [
+  "query-source-read", "query-wearable-dataset", "query-wearable-summary", "query-publication",
+] as const;
 // Nested inside query-metric-projection, in completion order.
 const metricSubphases = [
   "query-metric-samples", "query-metric-evidence", "query-metric-extract",
@@ -531,7 +532,11 @@ function assertRebuildTiming(report: CliTiming, expected: readonly CliTimingPhas
     }
     assert.equal(phase.buckets.length, 8);
     assert.equal(phase.buckets.reduce((sum, value) => sum + value, 0), phase.count);
-    if (expected.includes(phase.phase) || expectedMetric.includes(phase.phase)) assert.equal(phase.count, 1);
+    if (phase.phase === "query-publication") {
+      // Each derived section has its own SQLite write span.
+      const writes = expected.filter(name => ["query-metric-projection", "query-wearable-summary", "query-search-documents"].includes(name));
+      assert.equal(phase.count, writes.length);
+    } else if (expected.includes(phase.phase) || expectedMetric.includes(phase.phase)) assert.equal(phase.count, 1);
   }
   const serialized = JSON.stringify(report);
   for (const forbidden of [root, "evt_garmin_steps", "vault_01JNV40W8VFYQ2H7CMJY5A9R4K",
@@ -689,7 +694,7 @@ for (const mode of ["full", "wearable-only"] as const) {
       await assert.rejects(measuredQuery(mode === "full" ? "query projection rebuild" : "wearables sources list",
         run, value => { report = value; }), error => error === failure);
       assertRebuildTiming(report, boundary === "source" ? ["query-source-read"] :
-        mode === "full" ? rebuildPhases : sourceRebuildPhases, root);
+        mode === "full" ? ["query-source-read", "query-wearable-dataset", "query-metric-projection", "query-publication"] : sourceRebuildPhases, root);
       assert.equal(report.commands[0]!.outcome, "error");
       assert.equal(existsSync(path.join(root, CANONICAL_WRITE_LOCK_DIRECTORY)), false);
       vi.restoreAllMocks();

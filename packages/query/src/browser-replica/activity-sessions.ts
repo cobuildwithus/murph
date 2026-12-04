@@ -119,7 +119,9 @@ function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["z
 }
 
 /** The composer counts sessions this month. Retain enough for a delayed publication at a month boundary. */
-export function projectActivitySessions(vault: VaultReadModel, wearables: WearableDataset, today: string) {
+export function projectActivitySessions(
+  vault: VaultReadModel, wearables: Pick<WearableDataset, "activitySessionCandidates">, today: string,
+) {
   const from = addDaysToIsoDate(today, -62);
   const strengthFrom = addDaysToIsoDate(today, -183);
   const candidates = [...wearables.activitySessionCandidates];
