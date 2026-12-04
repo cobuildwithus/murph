@@ -215,10 +215,14 @@ export function previewRecordedCandidate(candidate: CachedHealthCandidate) {
   };
 }
 
+export function isPostedRouteMap(spec: FrozenHealthCard["spec"]): spec is Extract<CardSpec, { kind: "activity_route" }> {
+  return spec.kind === "activity_route" && spec.chart.type === "route_map";
+}
+
 /** A recorded run's map card, while the post still carries it. */
 export function postedRouteMap(cards: readonly FrozenHealthCard[]) {
   for (const { spec } of cards) {
-    if (spec.kind === "activity_route" && spec.chart.type === "route_map") return spec.chart;
+    if (isPostedRouteMap(spec)) return spec.chart;
   }
   return null;
 }

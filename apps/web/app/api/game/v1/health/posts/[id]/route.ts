@@ -4,8 +4,9 @@ import { healthRowId, patchPostBody, readHealthBody, type HealthIdContext } from
 import { deleteHealthPost, patchHealthPost } from "@/src/lib/health-wins/writes";
 import { jsonOk } from "@/src/lib/hosted-onboarding/http";
 
-export const GET = withHealthRoute(async (_request, auth, context: HealthIdContext) => {
-  return jsonOk(await readHealthPost(auth, await healthRowId(context)));
+export const GET = withHealthRoute(async (request, auth, context: HealthIdContext) => {
+  const signed = new URL(request.url).searchParams.get("delivery") === "signed";
+  return jsonOk(await readHealthPost(auth, await healthRowId(context), signed));
 });
 export const PATCH = withHealthRoute(async (request, auth, context: HealthIdContext) => {
   const postId = await healthRowId(context);

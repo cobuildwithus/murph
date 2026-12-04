@@ -117,7 +117,7 @@ async function share(author: Person) {
   return id;
 }
 
-const readPost = (who: Person, id: string) => openPost(who.request(`posts/${id}`), context(id));
+const readPost = (who: Person, id: string, query = "") => openPost(who.request(`posts/${id}${query}`), context(id));
 
 function insulinReading(value: number, today: string): HealthWinsInput {
   return {
@@ -805,6 +805,8 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   const allowance = async () => (await db.gamePlaceArtBudget.findUnique({ where: { day: today() } }))?.attempts ?? 0;
   const paintingOf = (who: Person, id: string) => readPainting(who.request(`posts/${id}/painting`), context(id));
   const stored = (postId: string) => db.healthPostAttachment.findFirst({ where: { postId, kind: "painting", status: "published" } });
+  const attachImage = (memberId: string, postId: string, kind: "photo" | "painting") =>
+    db.healthPostAttachment.create({ data: { id: randomUUID(), memberId, postId, kind, status: "published", imageKey: `x/${randomUUID()}` } });
 
   // Byte seals have no string test codec. This stand-in keeps the post binding visible.
   const fakeSeal = async ({ memberId, postId, value }: { memberId: string; postId: string; value: Uint8Array }) =>
@@ -867,7 +869,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
         expect((await paintingOf(stranger, run.id)).status).toBe(404);
         expect(imageControl.privateImageDelivery).toHaveBeenCalledTimes(2);
         const card = (await (await readPost(partner, run.id)).json()).post.cards[0];
-        expect(card.spec.chart.painting).toBe(`/api/game/v1/health/posts/${run.id}/painting`);
+        expect(card.spec.chart.painting).toBe(`/api/game/v1/health/posts/${run.id}/painting?v=${(await stored(run.id))!.id}`);
       } else {
         expect(providers).toEqual(change === "withdrawn during the satellite request" ? ["api.mapbox.com"] : []);
         expect(await allowance()).toBe(before);
@@ -876,6 +878,135 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       }
     },
   );
+
+  it("inlines requested photo and painting deliveries on the feed, profile and detail reads", async () => {
+    const owner = await person(), peer = await person(), stranger = await person();
+    await pair(owner, peer);
+    enablePainting(owner);
+    const run = await postRun(owner);
+    const path = `posts/${run.id}`;
+    const detail = (who: Person, query: string) => readPost(who, run.id, query);
+    const signed = "?delivery=signed";
+    const paintingPath = `/api/game/v1/health/${path}/painting`;
+    const pending = (await (await detail(peer, signed)).json()).post.cards[0].spec.chart;
+    expect(pending.painting).toBe(paintingPath);
+    expect(pending).not.toHaveProperty("paintingDelivery");
+
+    const photo = await attachImage(owner.id, run.id, "photo");
+    const painting = await attachImage(owner.id, run.id, "painting");
+    const painted = { ...delivery, url: "https://imagedelivery.net/example/map?exp=2&sig=fixture" };
+    imageControl.privateImageDelivery.mockImplementation(async ({ mediaId }) => mediaId === painting.imageKey ? painted : delivery);
+    for (const query of ["", signed]) {
+      const reads = [await feed(peer.request("feed" + query)), await detail(peer, query),
+        await profile(peer.request(`people/${owner.id}/profile${query}`), memberContext(owner.id))];
+      for (const response of reads) {
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toBe("private, no-store");
+        const body = await response.json();
+        const post = body.post ?? body.posts[0];
+        expect(post.attachmentId).toBe(photo.id);
+        expect(post.cards[0].spec.chart.painting).toBe(`${paintingPath}?v=${painting.id}`);
+        if (query) {
+          expect(post.photoDelivery).toEqual(delivery);
+          expect(post.cards[0].spec.chart.paintingDelivery).toEqual(painted);
+        } else {
+          expect(post).not.toHaveProperty("photoDelivery");
+          expect(post.cards[0].spec.chart).not.toHaveProperty("paintingDelivery");
+        }
+      }
+      expect(imageControl.privateImageDelivery).toHaveBeenCalledTimes(query ? 6 : 0);
+    }
+    for (const attachment of [photo, painting]) {
+      expect(imageControl.privateImageDelivery).toHaveBeenCalledWith({ userId: owner.id, mediaId: attachment.imageKey, variant: "photo" });
+    }
+    const fallback = await readPainting(peer.request(`${path}/painting?v=${painting.id}&delivery=signed`), context(run.id));
+    expect(await fallback.json()).toEqual(painted);
+
+    imageControl.privateImageDelivery.mockImplementation(async ({ mediaId }) => {
+      if (mediaId === photo.imageKey) throw new Error("Temporary signing failure");
+      return painted;
+    });
+    const partial = (await (await detail(peer, signed)).json()).post;
+    expect(partial).not.toHaveProperty("photoDelivery");
+    expect(partial.attachmentId).toBe(photo.id);
+    expect(partial.cards[0].spec.chart.paintingDelivery).toEqual(painted);
+
+    await db.healthFeedHide.create({ data: { memberId: peer.id, hiddenMemberId: owner.id } });
+    imageControl.privateImageDelivery.mockClear();
+    for (const excluded of [stranger, peer]) {
+      expect((await (await feed(excluded.request("feed" + signed))).json()).posts).toEqual([]);
+      expect((await detail(excluded, signed)).status).toBe(404);
+      expect((await profile(excluded.request(`people/${owner.id}/profile${signed}`), memberContext(owner.id))).status).toBe(404);
+    }
+    expect(imageControl.privateImageDelivery).not.toHaveBeenCalled();
+  });
+
+  it("rechecks painting identity and viewer consent after signing independently of the post version", async () => {
+    const owner = await person(), peer = await person();
+    await pair(owner, peer);
+    enablePainting(owner);
+    const run = await postRun(owner);
+    const photo = await attachImage(owner.id, run.id, "photo");
+    const original = await attachImage(owner.id, run.id, "painting");
+    const read = async () => (await (await readPost(peer, run.id, "?delivery=signed")).json()).post;
+    imageControl.privateImageDelivery.mockImplementationOnce(async () => {
+      await db.healthPostAttachment.update({ where: { id: original.id }, data: { status: "retired" } });
+      await attachImage(owner.id, run.id, "painting");
+      return delivery;
+    });
+    const repainted = await read();
+    expect(repainted.photoDelivery).toEqual(delivery);
+    const chart = repainted.cards[0].spec.chart;
+    expect(chart).not.toHaveProperty("paintingDelivery");
+    const replacement = (await stored(run.id))!;
+    expect(chart.painting).toBe(`/api/game/v1/health/posts/${run.id}/painting?v=${replacement.id}`);
+    const oldLink = peer.request(`posts/${run.id}/painting?v=${original.id}`);
+    expect(await (await readPainting(oldLink, context(run.id))).json()).toEqual(delivery);
+    expect(imageControl.privateImageDelivery).toHaveBeenLastCalledWith({ userId: owner.id, mediaId: replacement.imageKey, variant: "photo" });
+    expect((await read()).cards[0].spec.chart.paintingDelivery).toEqual(delivery);
+
+    imageControl.privateImageDelivery.mockImplementationOnce(async () => {
+      await revokeHostedConsentScope({ memberId: peer.id, scope: "launch.health-data", prisma: db });
+      return delivery;
+    });
+    const withdrawn = await read();
+    expect(withdrawn.photoDelivery).toEqual(delivery);
+    expect(withdrawn.cards[0].spec.chart).not.toHaveProperty("paintingDelivery");
+    expect((await paintingOf(peer, run.id)).status).toBe(403);
+    imageControl.privateImageDelivery.mockClear();
+    expect((await read()).cards[0].spec.chart).not.toHaveProperty("paintingDelivery");
+    expect(imageControl.privateImageDelivery).toHaveBeenCalledTimes(1);
+    imageControl.privateImageDelivery.mockImplementationOnce(async () => {
+      await db.healthPostAttachment.update({ where: { id: photo.id }, data: { status: "retired" } });
+      return delivery;
+    });
+    const retired = await read();
+    expect(retired.attachmentId).toBeNull();
+    expect(retired).not.toHaveProperty("photoDelivery");
+  });
+
+  it("signs only the first screen of the page, in one round", async () => {
+    const author = await person();
+    const posts = Array.from({ length: 21 }, () => ({ id: randomUUID(), authorMemberId: author.id }));
+    await db.healthPost.createMany({ data: posts });
+    await db.healthPostAttachment.createMany({ data: posts.map(({ id }) => ({
+      id: randomUUID(), memberId: author.id, postId: id, status: "published", imageKey: `x/${randomUUID()}`,
+    })) });
+    let active = 0, peak = 0;
+    imageControl.privateImageDelivery.mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active--;
+      return delivery;
+    });
+    const page = await (await feed(author.request("feed?delivery=signed"))).json();
+    expect(page.posts).toHaveLength(20);
+    expect(page.nextCursor).toBeTruthy();
+    expect(imageControl.privateImageDelivery).toHaveBeenCalledTimes(6);
+    expect(peak).toBe(6);
+    expect(page.posts.map((post: { photoDelivery?: unknown }) => Boolean(post.photoDelivery)))
+      .toEqual([...Array(6).fill(true), ...Array(14).fill(false)]);
+  });
 
   it("clears a painting with its route card or its post, and never stores one after either", async () => {
     const author = await person(), partner = await person();
@@ -939,6 +1070,12 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await stored(left.id)).not.toBeNull();
     expect((await paintingOf(partner, left.id)).status).toBe(404);
     expect((await paintingOf(author, left.id)).status).toBe(404);
+    await attachImage(partner.id, left.id, "photo");
+    imageControl.privateImageDelivery.mockClear();
+    const withoutMap = (await (await readPost(partner, left.id, "?delivery=signed")).json()).post;
+    expect(withoutMap.cards).toEqual([]);
+    expect(withoutMap.attachmentId).toBeNull();
+    expect(imageControl.privateImageDelivery).not.toHaveBeenCalled();
   });
 
   it("replays an interrupted painting reservation and retires a failed stage without consuming a photo draft", async () => {
@@ -983,6 +1120,11 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       memberId: author.id, table: "health_post_attachment", rowId: id, field: "storage_key", value: "legacy-photo",
     }]);
     await db.healthPostAttachment.create({ data: { id, memberId: author.id, postId: run.id, status: "published", storageKeyEncrypted } });
+    const legacyPost = (await (await readPost(author, run.id, "?delivery=signed")).json()).post;
+    expect(legacyPost.attachmentId).toBe(id);
+    expect(legacyPost).not.toHaveProperty("photoDelivery");
+    expect(legacyPost.cards[0].spec.chart).not.toHaveProperty("paintingDelivery");
+    expect(imageControl.privateImageDelivery).not.toHaveBeenCalled();
     const photoRow = () => db.healthPostAttachment.findUniqueOrThrow({ where: { id } });
     readPhotoObject.mockResolvedValue({ envelope: "synthetic" });
     vi.spyOn(crypto, "openHealthPhoto").mockImplementation(async () => Uint8Array.of(4, 6));
@@ -1600,6 +1742,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const author = await person(), partner = await person();
     await pair(author, partner);
     const id = await share(author);
+    await attachImage(author.id, id, "photo");
     const open = crypto.openHealthTexts;
     const opening = vi.spyOn(crypto, "openHealthTexts").mockImplementationOnce(async (...args) => {
       const values = await open(...args);
@@ -1607,11 +1750,13 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       return values;
     });
     const receipt = { id, createdAt: expect.any(String), version: 1 };
-    expect(await (await readPost(author, id)).json()).toEqual({ post: receipt });
+    expect(await (await readPost(author, id, "?delivery=signed")).json()).toEqual({ post: receipt });
     opening.mockClear();
-    expect((await (await feed(author.request("feed"))).json()).posts).toEqual([receipt]);
-    const ownProfile = await profile(author.request(`people/${author.id}/profile`), memberContext(author.id));
+    imageControl.privateImageDelivery.mockClear();
+    expect((await (await feed(author.request("feed?delivery=signed"))).json()).posts).toEqual([receipt]);
+    const ownProfile = await profile(author.request(`people/${author.id}/profile?delivery=signed`), memberContext(author.id));
     expect((await ownProfile.json()).posts).toEqual([receipt]);
+    expect(imageControl.privateImageDelivery).not.toHaveBeenCalled();
     expect(opening.mock.calls.flatMap(([entries]) => entries)).toEqual([]);
     expect((await readPost(partner, id)).status).toBe(404);
     expect((await comments(author.request(`posts/${id}/comments`), context(id))).status).toBe(404);

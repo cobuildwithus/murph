@@ -78,7 +78,7 @@ describe.skipIf(!enabled)("health post query plans", () => {
         );
         return rows[0]["QUERY PLAN"][0].Plan;
       };
-      for (const filter of [{ cursor }, { author: partner, cursor }]) {
+      for (const filter of [{ cursor }, { cursor, signed: true }, { author: partner, cursor }, { author: partner, cursor, signed: true }]) {
         const query = healthPostPageSql(viewer, filter);
         const { rows } = await client.query<{ id: string }>(query.text, query.values);
         expect(rows.map(row => row.id)).toEqual(visible);

@@ -114,7 +114,7 @@ it("passes a bounded cursor and scopes decryption to the current request", async
   expect(await response.json()).toEqual({ posts: [], nextCursor: null });
   expect(response.headers.get("cache-control")).toBe("private, no-store");
   expect(getHostedDomainRootUnwrapCache()).toBeUndefined();
-  expect(service.feed).toHaveBeenCalledExactlyOnceWith(auth, "opaque-cursor");
+  expect(service.feed).toHaveBeenCalledExactlyOnceWith(auth, { cursor: "opaque-cursor" });
   expect((await feed(request("feed?cursor=" + "a".repeat(2049)))).status).toBe(400);
 });
 
