@@ -428,7 +428,7 @@ describe("hosted runtime AI access decision", () => {
         code: "health_data_consent_withdrawn",
         message:
           "Murph is paused because you withdrew health data consent. "
-          + "Use Murph again in Settings: https://withmurph.ai/settings#data-privacy",
+          + "Use Murph again in Settings: https://www.withmurph.ai/settings#data-privacy",
       },
     });
   });

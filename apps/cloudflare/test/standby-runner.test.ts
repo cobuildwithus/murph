@@ -5,7 +5,7 @@ import { RunnerSlotBindingStore } from "../src/runner-slot-binding.js";
 import assert from "node:assert/strict";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HOSTED_RUNTIME_ARCHITECTURE_VERSION } from "../src/hosted-runtime-architecture.js";
 import { destroyHostedExecutionContainer, RunnerContainer } from "../src/runner-container.js";
@@ -20,10 +20,12 @@ import {
   createHostedRunnerSlotName,
   createHostedStandbyClaimId,
   createHostedStandbySlotName,
+  isHostedStandbyQuietWindow,
   isHostedStandbySlotName,
   readHostedStandbyMode,
   readHostedStandbyTarget,
   resolveHostedStandbyCoordinatorName,
+  resolveHostedStandbyEffectiveTarget,
   type HostedStandbyRunnerContainerStubLike,
   type HostedStandbySlotBinding,
 } from "../src/standby-runner-contract.js";
@@ -37,6 +39,9 @@ import { handleTestEnsureStandbyReadyRoute } from "../src/worker/route-handlers/
 import {
   HostedLocalTestStandbyRunnerContainer,
 } from "../src/hosted-local-test/standby-runner-container.js";
+import {
+  HostedLocalTestStandbyRunnerCoordinatorDurableObject,
+} from "../src/hosted-local-test/standby-runner-coordinator.js";
 import type {
   DurableObjectSqlCursorLike,
   DurableObjectSqlStorageLike,
@@ -53,6 +58,13 @@ const CANDIDATE_IMAGE = { ...ACTIVE_IMAGE, bundleFingerprint: "c".repeat(64), so
 const TRANSITION_ENV = {
   HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({ active: ACTIVE_IMAGE, candidate: CANDIDATE_IMAGE, previous: null }),
 };
+
+beforeEach(() => {
+  // Keep non-schedule tests deterministic even when CI runs between 01:00 and
+  // 06:00 America/New_York; schedule tests override the system clock explicitly.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(CLAIMED_AT_MS);
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -76,6 +88,60 @@ describe("hosted standby contract", () => {
       releaseId: RELEASE_ID,
       region: HOSTED_STANDBY_REGION,
     })).toBe("standby-coordinator--v-release_1--r-enam");
+  });
+
+  it("applies the 01:00-06:00 America/New_York quiet window across EST, EDT, and DST transitions", () => {
+    const cases: Array<[string, boolean]> = [
+      // EST (UTC-5)
+      ["2026-01-15T05:00:00Z", false], // 00:00 EST
+      ["2026-01-15T05:59:59Z", false], // 00:59 EST
+      ["2026-01-15T06:00:00Z", true],  // 01:00 EST
+      ["2026-01-15T10:59:59Z", true],  // 05:59 EST
+      ["2026-01-15T11:00:00Z", false], // 06:00 EST
+      // EDT (UTC-4)
+      ["2026-07-15T04:00:00Z", false], // 00:00 EDT
+      ["2026-07-15T04:59:59Z", false], // 00:59 EDT
+      ["2026-07-15T05:00:00Z", true],  // 01:00 EDT
+      ["2026-07-15T09:59:59Z", true],  // 05:59 EDT
+      ["2026-07-15T10:00:00Z", false], // 06:00 EDT
+      // Spring-forward (2026-03-08: 01:59 EST -> 03:00 EDT)
+      ["2026-03-08T05:59:59Z", false], // 00:59 EST
+      ["2026-03-08T06:00:00Z", true],  // 01:00 EST
+      ["2026-03-08T07:00:00Z", true],  // 03:00 EDT
+      ["2026-03-08T09:59:59Z", true],  // 05:59 EDT
+      ["2026-03-08T10:00:00Z", false], // 06:00 EDT
+      // Fall-back (2026-11-01: 01:00 EDT repeated as 01:00 EST)
+      ["2026-11-01T04:59:59Z", false], // 00:59 EDT
+      ["2026-11-01T05:00:00Z", true],  // 01:00 EDT
+      ["2026-11-01T06:00:00Z", true],  // 01:00 EST
+      ["2026-11-01T10:59:59Z", true],  // 05:59 EST
+      ["2026-11-01T11:00:00Z", false], // 06:00 EST
+    ];
+    for (const [iso, expectedQuiet] of cases) {
+      const nowMs = Date.parse(iso);
+      expect(isHostedStandbyQuietWindow(nowMs), iso).toBe(expectedQuiet);
+      expect(resolveHostedStandbyEffectiveTarget({
+        HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+      }, nowMs), iso).toBe(expectedQuiet ? 0 : 2);
+      expect(resolveHostedStandbyEffectiveTarget({
+        HOSTED_EXECUTION_STANDBY_MODE: "shadow",
+        HOSTED_EXECUTION_STANDBY_TARGET: "1",
+      }, nowMs), iso).toBe(expectedQuiet ? 0 : 1);
+      expect(resolveHostedStandbyEffectiveTarget({
+        HOSTED_EXECUTION_STANDBY_MODE: "off",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+      }, nowMs), iso).toBe(0);
+    }
+    const quietMs = Date.parse("2026-01-15T07:00:00Z"); // 02:00 EST
+    expect(() => resolveHostedStandbyEffectiveTarget({
+      HOSTED_EXECUTION_STANDBY_MODE: "invalid",
+      HOSTED_EXECUTION_STANDBY_TARGET: "2",
+    }, quietMs)).toThrow("must be off, shadow, or allocate");
+    expect(() => resolveHostedStandbyEffectiveTarget({
+      HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+      HOSTED_EXECUTION_STANDBY_TARGET: "99",
+    }, quietMs)).toThrow("integer from 0 to 32");
   });
 
   it("routes only opaque standby names through the standby namespace", () => {
@@ -915,6 +981,96 @@ describe("StandbyRunnerCoordinatorDurableObject", () => {
     }
     expect(standbyPoints(h, "prepare").map(({ detail, outcome }) => [detail, outcome]))
       .toEqual([["refill", "failed"]]);
+  });
+
+  it("logs intentional standby-retire SIGKILL at info without emitting a non-zero stop warning", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const h = createStandbyContainerHarness();
+    const identity = { releaseId: RELEASE_ID, region: HOSTED_RUNNER_REGION, slotName: h.slotName };
+    h.container.onStart();
+    await h.container.prepareStandbySlot({ ...identity, timeoutMs: 1_000 });
+    h.destroy.mockImplementationOnce(async () => {
+      h.container.onStop({ exitCode: 137, reason: "exit" });
+    });
+    infoSpy.mockClear();
+    warnSpy.mockClear();
+
+    await expect(h.container.retireStandbySlot({})).resolves.toEqual({ retired: true });
+
+    const infoRecords = infoSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(infoRecords).toContainEqual(expect.objectContaining({
+      component: "container",
+      details: expect.objectContaining({
+        destroyRequestPresent: true,
+        destroyRequestReason: "standby-retire",
+        exitCode: 137,
+        stopClassification: "requested-nonzero-stop",
+      }),
+      level: "info",
+      message: "Hosted execution container lifecycle hook reported stop.",
+      phase: "container.ready",
+    }));
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("logs deploy-time image-mismatch reproof recycles at info while preserving refill failure warnings", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(CLAIMED_AT_MS);
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let oldSlot: string | null = null;
+    const h = createCoordinatorHarness({ target: "1", runnerImage: (name) =>
+      oldSlot === null || name === oldSlot ? ACTIVE_IMAGE : CANDIDATE_IMAGE });
+    Object.assign(h.environment, TRANSITION_ENV);
+    h.ensure();
+    await h.flush();
+    oldSlot = h.coordinator.readStandbyCoordinatorState().readySlotNames[0]!;
+    infoSpy.mockClear();
+    warnSpy.mockClear();
+
+    const promoted = new StandbyRunnerCoordinatorDurableObject(h.state, {
+      ...h.environment,
+      HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({ active: CANDIDATE_IMAGE, candidate: null, previous: null }),
+    });
+    vi.setSystemTime(CLAIMED_AT_MS + 60_000);
+    await promoted.alarm();
+    await h.flush();
+
+    const infoRecords = infoSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(infoRecords).toContainEqual(expect.objectContaining({
+      component: "cloudflare.standby",
+      details: expect.objectContaining({
+        standbyFailureReason: "image_mismatch",
+        standbyPreparationKind: "reproof",
+      }),
+      level: "info",
+      message: "Hosted standby slot recycled after release or image update.",
+      phase: "container.ready",
+    }));
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    const failing = createCoordinatorHarness({
+      prepare: async () => {
+        throw new Error("Synthetic RPC outage");
+      },
+      target: "1",
+    });
+    failing.ensure();
+    await failing.flush();
+
+    const warnRecords = warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(warnRecords).toContainEqual(expect.objectContaining({
+      component: "cloudflare.standby",
+      details: expect.objectContaining({
+        errorName: "Error",
+        standbyFailureReason: "rpc_error",
+        standbyPreparationKind: "refill",
+      }),
+      level: "warn",
+      message: "Hosted standby provisioning failed.",
+      phase: "failed",
+    }));
   });
 
   it.each([
@@ -1901,6 +2057,90 @@ describe("StandbyRunnerCoordinatorDurableObject", () => {
     assert.equal(h.slots.size, 1);
     assert.equal(slot.prepareStandbySlot.mock.calls.length, 1);
     assert.equal(h.db.prepare("SELECT * FROM standby_coordinator_slot").all().length, 0);
+  });
+
+  it("drains idle standby slots at 01:00 ET without touching bound slots, stays dormant overnight, and refills at 06:00 ET", async () => {
+    const beforeQuietMs = Date.parse("2026-01-15T05:59:30Z"); // 00:59:30 EST
+    const quietStartMs = Date.parse("2026-01-15T06:00:00Z");  // 01:00:00 EST
+    const quietMidMs = Date.parse("2026-01-15T08:30:00Z");    // 03:30:00 EST
+    const daytimeResumeMs = Date.parse("2026-01-15T11:00:00Z"); // 06:00:00 EST
+
+    vi.setSystemTime(beforeQuietMs);
+    const h = createCoordinatorHarness({ target: "2" });
+    h.ensure();
+    await h.flush();
+    assert.equal(h.coordinator.readStandbyCoordinatorState().readySlotNames.length, 2);
+
+    // Bind one claimed slot before quiet hours start; it must stay untouched.
+    const preQuietClaimId = createHostedStandbyClaimId();
+    const preQuietClaim = h.claim(preQuietClaimId);
+    assert.equal(preQuietClaim.outcome, "claimed");
+    if (preQuietClaim.outcome !== "claimed") throw new Error("Expected a pre-quiet claim.");
+    const boundSlot = h.slots.get(preQuietClaim.slotName)!;
+    await boundSlot.bindStandbySlot({
+      claimId: preQuietClaimId,
+      releaseId: RELEASE_ID,
+      region: HOSTED_RUNNER_REGION,
+      slotName: preQuietClaim.slotName,
+      userId: "member_overnight",
+    });
+    await h.flush();
+    const idleReadyBeforeQuiet = h.coordinator.readStandbyCoordinatorState().readySlotNames;
+    assert.equal(idleReadyBeforeQuiet.length, 2);
+
+    // Cross into 01:00 EST: recovery alarm drains and retires all idle slots
+    // while preserving the bound member slot and pre-quiet claim replay.
+    vi.setSystemTime(quietStartMs);
+    h.setAlarm.mockClear();
+    await h.coordinator.alarm();
+    await h.flush();
+    assert.deepEqual(h.coordinator.readStandbyCoordinatorState().readySlotNames, []);
+    assert.deepEqual(h.coordinator.readStandbyCoordinatorState().provisioningSlotNames, []);
+    for (const idleName of idleReadyBeforeQuiet) {
+      assert.equal((await h.slots.get(idleName)!.readStandbySlotBinding()).state, "retired");
+    }
+    assert.equal((await boundSlot.readStandbySlotBinding()).state, "bound");
+    assert.equal(boundSlot.retireStandbySlot.mock.calls.length, 0);
+
+    // Pre-quiet claim replay still succeeds during quiet hours; fresh claims
+    // miss cleanly with target: 0 and trigger no refills.
+    assert.deepEqual(h.claim(preQuietClaimId), preQuietClaim);
+    vi.setSystemTime(quietMidMs);
+    const preparedBeforeMid = prepareCount(h);
+    h.analytics.writeDataPoint.mockClear();
+    assert.equal(h.claim().outcome, "no_ready_slot");
+    assert.deepEqual(standbyPoints(h, "claim"), [
+      { detail: "no_ready_slot", outcome: "", ready: 0, provisioning: 0, target: 0 },
+    ]);
+    // After the pre-quiet claim tombstone expires and cleans up, the coordinator
+    // schedules no further recovery alarms while quiet.
+    await h.coordinator.alarm();
+    await h.flush();
+    h.setAlarm.mockClear();
+    h.ensure();
+    await h.flush();
+    assert.equal(prepareCount(h), preparedBeforeMid);
+    assert.equal(h.setAlarm.mock.calls.length, 0);
+    assert.deepEqual(h.coordinator.readStandbyCoordinatorState().readySlotNames, []);
+
+    // Cross 06:00 EST: scheduled ensureReadyStandby refills daytime inventory.
+    vi.setSystemTime(daytimeResumeMs);
+    h.ensure();
+    await h.flush();
+    assert.equal(h.coordinator.readStandbyCoordinatorState().readySlotNames.length, 2);
+    assert.equal(prepareCount(h), preparedBeforeMid + 2);
+  });
+
+  it("keeps the hosted-local test coordinator active during the overnight quiet window", async () => {
+    vi.setSystemTime(Date.parse("2026-01-15T08:00:00Z")); // 03:00 EST
+    const h = createCoordinatorHarness({ target: "2" });
+    const localCoordinator = new HostedLocalTestStandbyRunnerCoordinatorDurableObject(
+      h.state,
+      h.environment as never,
+    );
+    localCoordinator.ensureReadyStandby({ releaseId: RELEASE_ID, region: HOSTED_RUNNER_REGION });
+    await h.flush();
+    assert.equal(localCoordinator.readStandbyCoordinatorState().readySlotNames.length, 2);
   });
 });
 

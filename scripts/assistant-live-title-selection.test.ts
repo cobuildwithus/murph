@@ -29,10 +29,12 @@ it('selects complete live titles while preserving ordinary display and ambiguous
       `export default { ...config, root: ${JSON.stringify(root)}, test: { ...config.test, globalSetup: [], include: ['journey.test.mjs'] } }`,
     ].join('\n'))
     await writeFile(fixturePath, [
-      `import { it } from ${JSON.stringify(vitestModule)}`,
+      `import { describe, it } from ${JSON.stringify(vitestModule)}`,
       "import { appendFileSync } from 'node:fs'",
-      `it.each([{ testName: ${JSON.stringify(selected)} }, { testName: ${JSON.stringify(`${prefix} beta`)} }])`,
-      `('$testName', { tags: ['real-codex-live'] }, ({ testName }) => appendFileSync(${JSON.stringify(receiptPath)}, testName + '\\n'))`,
+      "describe('nested suite', () => {",
+      `  it.each([{ testName: ${JSON.stringify(selected)} }, { testName: ${JSON.stringify(`${prefix} beta`)} }])`,
+      `  ('$testName', { tags: ['real-codex-live'] }, ({ testName }) => appendFileSync(${JSON.stringify(receiptPath)}, testName + '\\n'))`,
+      '})',
     ].join('\n'))
     const requests: AssistantRealCodexCommandRequest[] = []
     const runCommand = (request: AssistantRealCodexCommandRequest) => {

@@ -17,6 +17,10 @@
       "types": "./dist/device-webhook-queue.d.ts",
       "default": "./dist/device-webhook-queue.js"
     },
+    "./runtime-root-rewrap": {
+      "types": "./dist/runtime-root-rewrap.d.ts",
+      "default": "./dist/runtime-root-rewrap.js"
+    },
     "./routes": {
       "types": "./dist/routes.d.ts",
       "default": "./dist/routes.js"

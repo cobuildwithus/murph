@@ -233,6 +233,44 @@ test("canonical write lock queues same-process callers and re-enters within a sc
   assert.equal(nestedAcquired, true);
 });
 
+test("withCanonicalWriteLock serializes concurrent same-process scopes in FIFO order while allowing re-entry", async () => {
+  const vaultRoot = await makeVaultRoot();
+  const { withCanonicalWriteLock } = await loadCanonicalWriteLockModule();
+
+  const order: string[] = [];
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>((resolve) => {
+    void withCanonicalWriteLock(vaultRoot, async () => {
+      order.push("first:start");
+      await withCanonicalWriteLock(vaultRoot, async () => {
+        order.push("first:nested");
+      });
+      resolve();
+      await new Promise<void>((done) => {
+        releaseFirst = done;
+      });
+      order.push("first:end");
+    });
+  });
+
+  await firstEntered;
+
+  const second = withCanonicalWriteLock(vaultRoot, async () => {
+    order.push("second");
+  });
+  const third = withCanonicalWriteLock(vaultRoot, async () => {
+    order.push("third");
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(order, ["first:start", "first:nested"]);
+
+  releaseFirst();
+  await Promise.all([second, third]);
+
+  assert.deepEqual(order, ["first:start", "first:nested", "first:end", "second", "third"]);
+});
+
 test("canonical write lock releases its queue slot after a failed acquisition", async () => {
   const actualRuntimeState = await vi.importActual<typeof import("@murphai/runtime-state/node")>(
     "@murphai/runtime-state/node",

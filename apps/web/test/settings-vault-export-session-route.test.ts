@@ -245,7 +245,7 @@ describe("Settings vault export session route", () => {
 
       });
       expect(createBrowserVaultExportSession).toHaveBeenCalledExactlyOnceWith({
-        ...(browser.publicKeyJwk.kty === "EC" ? { settingsExportP256Fallback: true } : {}),
+        ...(browser.publicKeyJwk.kty === "EC" && { settingsExportP256Fallback: true }),
         acceptsBucketedReplica: true, browserPublicKeyJwk: browser.publicKeyJwk, replicaRef, userId: "member_123",
       });
       expect(createBrowserVaultSession).not.toHaveBeenCalled();
@@ -310,7 +310,7 @@ describe("Settings vault export session route", () => {
     }
     expect(mocks.signalHostedBrowserVaultRefreshRuntime).not.toHaveBeenCalled();
     expect(createBrowserVaultExportSession).toHaveBeenCalledWith({
-      ...(browser.publicKeyJwk.kty === "EC" ? { settingsExportP256Fallback: true } : {}),
+      settingsExportP256Fallback: true,
       acceptsBucketedReplica: true,
       browserPublicKeyJwk: browser.publicKeyJwk,
       replicaRef,
@@ -735,7 +735,7 @@ describe("Settings vault export session route", () => {
     expect(mocks.verifySensitiveActionChallenge).toHaveBeenCalledTimes(1);
     expect(mocks.consumeSensitiveActionChallenge).toHaveBeenCalledTimes(1);
     expect(createBrowserVaultExportSession).toHaveBeenCalledWith({
-      ...(browser.publicKeyJwk.kty === "EC" ? { settingsExportP256Fallback: true } : {}),
+      settingsExportP256Fallback: true,
       acceptsBucketedReplica: false,
       browserPublicKeyJwk: browser.publicKeyJwk,
       replicaRef,

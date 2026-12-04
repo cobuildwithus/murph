@@ -1,5 +1,7 @@
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import type {
+  PublicSourceWindow,
+  PublicSourceWindowRequest,
   QueryCanonicalEntityFilters,
   QueryMetricPointFilters,
   QueryMetricTarget,
@@ -507,6 +509,18 @@ export async function listMetricPointsBatch(
 ): Promise<import("@murphai/health-metrics").MetricPoint[]> {
   const mod = await import("./query-projection.ts");
   return mod.listMetricPointsBatchRuntime(vaultRoot, filtersList);
+}
+
+export type { PublicSourceWindow, PublicSourceWindowRequest } from "./query-projection-types.ts";
+
+/** Materialize one date window. Selecting a subset later performs no I/O and
+ * propagates a stored-row error only when its metric is requested. */
+export async function readPublicSourceWindow(
+  vaultRoot: string,
+  input: PublicSourceWindowRequest,
+): Promise<PublicSourceWindow> {
+  const mod = await import("./query-projection.ts");
+  return mod.readPublicSourceWindowRuntime(vaultRoot, input);
 }
 
 export async function listMetricPointsByPublicSource(

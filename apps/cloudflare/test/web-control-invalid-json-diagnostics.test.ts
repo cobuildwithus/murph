@@ -139,3 +139,92 @@ describe.each([false, true])("non-device MIME diagnostics (sensitive=%s)", (sens
     expectObservations(h, null);
   });
 });
+
+describe("truncated HTTP 200 JSON replay for opt-in replay-safe reads", () => {
+  beforeEach(() => { vi.clearAllMocks(); });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("replays once and recovers when a chunked 200 JSON response is truncated on the first attempt", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"items":[{"id":"1"', {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      }))
+      .mockResolvedValueOnce(new Response('{"items":[{"id":"1"}]}', {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      }));
+
+    await expect(fetchHostedWebControlPlaneJson({
+      boundUserId: "member_web_control_truncated_replay",
+      description: "Hosted device-sync pending dirty state",
+      fetchImpl,
+      replayOnceOnRetryableFailure: true,
+      replayOnceOnTruncatedJson: true,
+      route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.deviceSyncPendingDirtyState,
+      timeoutMs: 10_000,
+      transport: {
+        mode: "direct",
+        callbackSigning: { keyId: "v1", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON },
+        webControlBaseUrl: "https://web.example.test",
+        workspaceCheckpointBridge: null,
+      },
+    })).resolves.toEqual({ items: [{ id: "1" }] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves sensitive invalid-JSON error identity when the replay also returns truncated JSON", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(`{"secret":"${privateBody}`, {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      status: 200,
+    }));
+
+    const result = fetchHostedWebControlPlaneJson({
+      boundUserId: "member_web_control_truncated_sensitive",
+      description: "Hosted clinical records fetch page",
+      fetchImpl,
+      replayOnceOnRetryableFailure: true,
+      replayOnceOnTruncatedJson: true,
+      route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.clinicalRecordsFetchPage,
+      sensitiveResponseBody: { maxBytes: 1024 },
+      timeoutMs: 10_000,
+      transport: {
+        mode: "direct",
+        callbackSigning: { keyId: "v1", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON },
+        webControlBaseUrl: "https://web.example.test",
+        workspaceCheckpointBridge: null,
+      },
+    });
+    await expect(result).rejects.toMatchObject({
+      code: "HOSTED_WEB_CONTROL_SENSITIVE_RESPONSE_INVALID_JSON",
+      message: "Hosted clinical records fetch page returned invalid JSON.",
+      name: "HostedWebControlPlaneSensitiveResponseInvalidJsonError",
+    });
+    await expect(result).rejects.not.toHaveProperty("cause");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not replay non-JSON 200 responses even when replayOnceOnTruncatedJson is enabled", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response("<html>502</html>", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+      status: 200,
+    }));
+
+    await expect(fetchHostedWebControlPlaneJson({
+      boundUserId: "member_web_control_truncated_html",
+      description: "Hosted device-sync pending dirty state",
+      fetchImpl,
+      replayOnceOnRetryableFailure: true,
+      replayOnceOnTruncatedJson: true,
+      route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.deviceSyncPendingDirtyState,
+      timeoutMs: 10_000,
+      transport: {
+        mode: "direct",
+        callbackSigning: { keyId: "v1", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON },
+        webControlBaseUrl: "https://web.example.test",
+        workspaceCheckpointBridge: null,
+      },
+    })).rejects.toThrow("Hosted device-sync pending dirty state returned invalid JSON.");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});

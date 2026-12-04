@@ -161,6 +161,13 @@ class HostedRunnerContainerBundleMismatchError extends Error {
   }
 }
 
+class RunnerContainerActiveWorkError extends Error {
+  constructor() {
+    super("Hosted runner container health still reports active workspace work.");
+    this.name = "Error";
+  }
+}
+
 class HostedRunnerContainerPoisonedError extends Error {
   readonly lastCleanupStatus: string | null;
 
@@ -384,6 +391,7 @@ type RunnerContainerDestroyReason =
   | "invoke-completed"
   | "invoke-failure"
   | "readiness-failure"
+  | "standby-retire"
   | "warm-health-failed"
   | "warm-invalidated";
 
@@ -883,12 +891,14 @@ export class RunnerContainer extends Container {
       // this read from the retirement fence.
       claimId = binding.claimId === null ? undefined : claimId ?? binding.claimId;
     }
+    const destroyReason: RunnerContainerDestroyReason =
+      store.readOptional()?.state === "unbound" ? "standby-retire" : "destroy-instance";
     // Fence new member admissions synchronously, before the stop joins the
     // lifecycle queue. A failed/unknown native stop leaves this durable row retiring.
     if (store.beginRetirement(claimId === undefined ? {} : { claimId }) === "retired") {
       return { retired: true };
     }
-    await this.destroyRunnerInstance();
+    await this.destroyRunnerInstance(destroyReason);
     store.finishRetirement();
     return { retired: true };
   }
@@ -1268,10 +1278,12 @@ export class RunnerContainer extends Container {
       await this.retireStandbySlot(binding.claimId === null ? {} : { claimId: binding.claimId });
       return;
     }
-    await this.destroyRunnerInstance();
+    await this.destroyRunnerInstance("destroy-instance");
   }
 
-  private async destroyRunnerInstance(): Promise<void> {
+  private async destroyRunnerInstance(
+    reason: "destroy-instance" | "standby-retire" = "destroy-instance",
+  ): Promise<void> {
     this.noteContainerInteraction();
     this.pendingCompletionCleanup = null;
     this.recordedCompletionCleanup = null;
@@ -1292,7 +1304,7 @@ export class RunnerContainer extends Container {
     try {
       await this.withLifecycleLock(async () =>
         this.stopWarmContainer({
-          reason: "destroy-instance",
+          reason,
         })
       );
     } catch (error) {
@@ -1332,7 +1344,7 @@ export class RunnerContainer extends Container {
       } else {
         const activeInContainer = await this.readWorkspaceInvocationActiveFromHealth();
         if (activeInContainer) {
-          throw new Error("Hosted runner container health still reports active workspace work.");
+          throw new RunnerContainerActiveWorkError();
         }
       }
       return this.finishInactiveRuntimeFenceRead();
@@ -2492,6 +2504,11 @@ export class RunnerContainer extends Container {
       // pass before destruction; a concurrent successor may now own this slot.
       return false;
     } catch (error) {
+      if (error instanceof RunnerContainerActiveWorkError) {
+        // The child's completion callback still holds activeWorkCount; the
+        // pre-armed lifecycle alarm re-evaluates after it drains.
+        return false;
+      }
       this.logLifecycleCleanupFailure(
         "Hosted execution container could not verify runtime ownership during idle cleanup.",
         error,
@@ -2547,7 +2564,10 @@ export class RunnerContainer extends Container {
       params.exitCode === 137
       && stopClassification === "requested-nonzero-stop"
       && (lifecycleDetails.destroyRequestReason === "invoke-completed"
-        || lifecycleDetails.destroyRequestReason === "activity-expired")
+        || lifecycleDetails.destroyRequestReason === "activity-expired"
+        || lifecycleDetails.destroyRequestReason === "deploy-smoke-cleanup"
+        || lifecycleDetails.destroyRequestReason === "deploy-smoke-recycle"
+        || lifecycleDetails.destroyRequestReason === "standby-retire")
     );
     emitHostedExecutionStructuredLog({
       component: "container",

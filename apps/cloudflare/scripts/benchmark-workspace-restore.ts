@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -105,7 +105,8 @@ try {
     repeatedEntropy?.final();
     await writeFile(absolutePath, content, { mode: 0o600 });
     digests.set(archivePath, createHash("sha256").update(content).digest("hex"));
-    entries.push({ absolutePath, archivePath, kind: "file" });
+    const { mtimeMs, size } = await stat(absolutePath);
+    entries.push({ absolutePath, archivePath, kind: "file", mtimeMs, size });
   }
   entropy.final();
   const createInput = {

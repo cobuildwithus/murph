@@ -182,7 +182,7 @@ describe.skipIf(!runPostgresProof)(
       await f.client.hostedMember.update({ where: { id: f.memberId }, data: { companionLastForegroundAt: f.now } });
       expect(await releaseReturned()).toBe(1);
       expect((await f.read()).dirtyState?.wakeDeferredUntil).toEqual(f.now);
-      // A routine 60-minute batch keeps its own timing.
+      // A routine two-hour batch keeps its own timing.
       await f.client.deviceSyncDirtyConnection.update({
         where: { connectionId: f.connectionId }, data: { wakeDeferredUntil: routine },
       });

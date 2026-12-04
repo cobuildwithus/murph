@@ -465,6 +465,19 @@ describe("runner bundle vault-cli esbuild step", () => {
       ? "../../runtime-state/dist/node/cli-timing.js"
       : "../node_modules/@murphai/runtime-state/dist/node/cli-timing.js";
     await writeFile(entry, `import { startCliPhase } from '${relativeOwner}';\nstartCliPhase('total')();\n`);
+    if (boundary === "entrypoint") {
+      const workerPkg = path.join(bundleDir, "node_modules", "@murphai", "assistant-runtime");
+      await mkdir(path.join(workerPkg, "dist"), { recursive: true });
+      await writeFile(
+        path.join(workerPkg, "package.json"),
+        JSON.stringify({
+          name: "@murphai/assistant-runtime",
+          type: "module",
+          exports: { "./hosted-vault-share-capture-worker": "./dist/hosted-vault-share-capture-worker.js" },
+        }),
+      );
+      await writeFile(path.join(workerPkg, "dist", "hosted-vault-share-capture-worker.js"), "export {};\n");
+    }
     await expect(boundary === "vault-cli"
       ? bundleInstalledVaultCliBinary(bundleDir)
       : bundleRunnerContainerEntrypoint(bundleDir)).rejects.toThrow(

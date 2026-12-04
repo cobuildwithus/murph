@@ -1,5 +1,5 @@
+import { createHash } from "node:crypto";
 import { recoveryRecipientFixture, recoveryRecipients } from "./fixtures/checkpoint-recovery-recipient.ts";
-import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { HostedCanonicalWriteReceipt } from "@murphai/core";
 import { BROWSER_VAULT_REPLICA_SCHEMA } from "@murphai/contracts/browser-vault";
@@ -12,9 +12,10 @@ import {
 } from "../scripts/checkpoint-recovery-envelope.ts";
 import { assessCheckpointRecovery, inspectReceiptCandidate, readArtifactInventory, readRecoveryResponse } from "../scripts/checkpoint-recovery-assessment.ts";
 import { verifyHostedWebCallbackSignatureHeaders } from "../src/web-callback-auth.ts";
+import { recoveryKeyEnv, recoveryPrivateKeyPem, recoveryRecipient } from "./fixtures/checkpoint-recovery-key.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
 import {
-  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON, TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
 } from "./hosted-execution-fixtures.ts";
 
@@ -40,68 +41,12 @@ async function artifact(value: Uint8Array, aadUser = userId) {
 }
 
 describe("hosted recovery request boundary", () => {
-  it("describes the active ML-KEM-768 key and opens its sealed request", async () => {
-    const mode = "ML-KEM-768";
-    const { env, publicJwk } = recoveryRecipientFixture(mode);
-    const described = await assessCheckpointRecovery({
-      ...env, GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud", GITHUB_REF: "refs/heads/main",
-      RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: "describe-key",
-    });
-    expect(described).toEqual({
-      schema: "murph.recovery-public-key.v1",
-      publicJwk: createPublicKey({ key: publicJwk, format: "jwk" }).export({ format: "jwk" }),
-    });
-    if (!("publicJwk" in described) || !described.publicJwk) throw new Error("Missing described key");
-    const sealed = sealRecoveryAssessmentRequest(request, described.publicJwk);
-    expect(Buffer.from(sealed, "base64url").toString()).not.toContain(userId);
-    expect(openRecoveryAssessmentRequest(sealed, env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK, now)).toEqual(request);
-  });
-  it("opens a full ML-KEM mailbox inspection above the legacy size limit", () => {
-    const kem = recoveryRecipientFixture("ML-KEM-768");
-    const inspection: RecoveryAssessmentRequest = {
-      ...request, schema: "murph.checkpoint-mailbox-inspection.v1", userId: "m".repeat(256),
-      mailboxInspection: {
-        snapshotFingerprint: "1".repeat(64),
-        items: Array.from({ length: 12 }, (_, i) => ({
-          mailboxItemId: String(i).padStart(192, "m"), laneSeq: String(i + 1),
-          inputId: `ain_${i.toString(16).padStart(32, "0")}`,
-        })),
-      },
-    };
-    const sealed = sealRecoveryAssessmentRequest(inspection, kem.publicJwk);
-    expect(sealed.length).toBeGreaterThan(8192);
-    const privateJson = kem.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK;
-    expect(openRecoveryAssessmentRequest(sealed, privateJson, now)).toEqual(inspection);
-    expect(() => openRecoveryAssessmentRequest("A".repeat(10241), privateJson)).toThrow("invalid_recovery_request");
-  });
-  it("rejects mixed encapsulations, malformed KEM ciphertexts and cross-algorithm keys", () => {
-    const kem = recoveryRecipientFixture("ML-KEM-768");
-    const kemPrivate = kem.env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK;
-    const sealed = sealRecoveryAssessmentRequest(request, kem.publicJwk);
-    const legacy = sealRecoveryAssessmentRequest(request, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);
-    const kemEnvelope = JSON.parse(Buffer.from(sealed, "base64url").toString());
-    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "jwk" });
-    expect(() => sealRecoveryAssessmentRequest(request, ec)).toThrow(/ML-KEM/);
-    expect(() => openRecoveryAssessmentRequest(sealed, privateJwk)).toThrow();
-    expect(() => openRecoveryAssessmentRequest(legacy, kemPrivate)).toThrow();
-    for (const key of [privateJwk, kemPrivate]) {
-      const mixed = { ...kemEnvelope, ephemeral: ec };
-      expect(() => openRecoveryAssessmentRequest(encode(mixed).toString("base64url"), key)).toThrow();
-    }
-    for (const ciphertext of [kemEnvelope.kemCiphertext.slice(1), "A".repeat(1451)]) {
-      expect(() => openRecoveryAssessmentRequest(encode({ ...kemEnvelope, kemCiphertext: ciphertext }).toString("base64url"), kemPrivate)).toThrow();
-    }
-  });
-  it("rejects expired, overlong-lived, tampered, or incorrectly addressed requests", () => {
-    const sealed = sealRecoveryAssessmentRequest(request, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);
-    expect(() => openRecoveryAssessmentRequest(sealed, privateJwk, now + 31 * 60_000)).toThrow();
-    expect(() => openRecoveryAssessmentRequest(sealed, privateJwk, now - 61 * 60_000)).toThrow();
-    const envelope = JSON.parse(Buffer.from(sealed, "base64url").toString());
-    const bytes = Buffer.from(envelope.ciphertext, "base64url"); bytes[0] ^= 1;
-    envelope.ciphertext = bytes.toString("base64url");
-    expect(() => openRecoveryAssessmentRequest(encode(envelope).toString("base64url"), privateJwk, now)).toThrow();
-    const other = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    expect(() => openRecoveryAssessmentRequest(sealed, JSON.stringify(other.privateKey.export({ format: "jwk" })), now)).toThrow();
+  it("describes only the v2 recovery public key inside the protected job", async () => {
+    const env = { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud",
+      GITHUB_REF: "refs/heads/main", RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: "describe-key" };
+    await expect(assessCheckpointRecovery({ ...env, ...recoveryKeyEnv })).resolves.toEqual(recoveryRecipient);
+    await expect(assessCheckpointRecovery({ ...env, HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: privateJwk }))
+      .rejects.toThrow("missing_recovery_configuration");
   });
   it("rejects local execution before network or key access", async () => {
     const fetchImpl = vi.fn();
@@ -110,10 +55,10 @@ describe("hosted recovery request boundary", () => {
   });
   it("binds explicit partial recovery instructions inside the encrypted request", () => {
     const partialRecovery = { timezone: "UTC", completedOnboarding: true };
-    const sealed = sealRecoveryAssessmentRequest({ ...request, partialRecovery }, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);
-    expect(openRecoveryAssessmentRequest(sealed, privateJwk, now).partialRecovery).toEqual(partialRecovery);
-    const invalid = sealRecoveryAssessmentRequest({ ...request, partialRecovery: { ...partialRecovery, timezone: "invalid-zone" } }, TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK);
-    expect(() => openRecoveryAssessmentRequest(invalid, privateJwk, now)).toThrow("invalid_recovery_request");
+    const sealed = sealRecoveryAssessmentRequest({ ...request, partialRecovery }, recoveryRecipient);
+    expect(openRecoveryAssessmentRequest(sealed, recoveryPrivateKeyPem, now).partialRecovery).toEqual(partialRecovery);
+    const invalid = sealRecoveryAssessmentRequest({ ...request, partialRecovery: { ...partialRecovery, timezone: "invalid-zone" } }, recoveryRecipient);
+    expect(() => openRecoveryAssessmentRequest(invalid, recoveryPrivateKeyPem, now)).toThrow("invalid_recovery_request");
   });
 });
 
@@ -303,9 +248,9 @@ describe("bounded recovery census", () => {
       return new Response(Buffer.from(object.serialized));
     };
     const env = {
-      GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud", GITHUB_REF: "refs/heads/main",
+      ...recoveryKeyEnv, GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "cobuildwithus/murph-cloud", GITHUB_REF: "refs/heads/main",
       RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: "assess",
-      RECOVERY_SEALED_REQUEST: sealRecoveryAssessmentRequest(request, recipient.publicJwk),
+      RECOVERY_SEALED_REQUEST: sealRecoveryAssessmentRequest(request, recoveryRecipient),
       CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "synthetic-token", CF_BUNDLES_ENAM_BUCKET: "synthetic-bucket",
       HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
       HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "synthetic-access", HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "synthetic-secret",

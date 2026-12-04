@@ -100,6 +100,9 @@ describe("background vault-share checkpoint reader", () => {
     const controller = new AbortController();
     const deliveries: HostedVaultShareDeliverRequest[] = [];
     let projection: ReturnType<typeof projectHostedVaultShareCheckpoint> | undefined;
+    // The harness silences structured logs; this test reads the step-timing record.
+    vi.stubEnv("MURPH_HOSTED_EXECUTION_STDIO_LOGS", "1");
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
     try {
       await initializeVault({ vaultRoot });
       await writeName(vaultRoot, "Original");
@@ -119,10 +122,12 @@ describe("background vault-share checkpoint reader", () => {
           ...snapshotPort,
           async restoreWorkspaceSnapshot(request) {
             expect(request.usePreparedRestore).toBe(false);
+            expect(request.extractPaths).toEqual(["./vault"]);
             expect(request.durableRoot).not.toBe(path.dirname(vaultRoot));
             restoreStarted.resolve();
             await finishRestore.promise;
-            return await snapshotPort.restoreWorkspaceSnapshot(request);
+            await snapshotPort.restoreWorkspaceSnapshot(request);
+            return { localCheckpointArchive: true };
           },
         },
         vaultSharePort: {
@@ -151,7 +156,22 @@ describe("background vault-share checkpoint reader", () => {
       expect(JSON.stringify(deliveries[0]?.records)).toContain("Original");
       expect(JSON.stringify(deliveries[0]?.records)).not.toContain("Updated");
       expect(await readdir(path.join(root, "scratch"))).toEqual([]);
+      const stepLogs = info.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("Hosted vault-share projection steps finished."));
+      expect(stepLogs).toHaveLength(1);
+      const stepLog = JSON.parse(stepLogs[0]!) as { details?: Record<string, unknown> };
+      expect(stepLog.details).toEqual({
+        captureMs: expect.any(Number),
+        localCheckpointArchive: true,
+        offerMs: expect.any(Number),
+        restoreMs: expect.any(Number),
+        vaultShareProjectionOutcome: "delivered",
+      });
+      expect(stepLogs[0]).not.toContain("Original");
     } finally {
+      info.mockRestore();
+      vi.unstubAllEnvs();
       finishRestore.resolve();
       controller.abort();
       await projection;

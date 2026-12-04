@@ -6103,6 +6103,45 @@ describe("RunnerContainer", () => {
     },
   );
 
+  it("defers idle cleanup without a warning when container health still reports active workspace work", async () => {
+    const request = createRunnerRequest("evt_idle_cleanup_active_health");
+    const containerFetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({
+          ...createRunnerHealthResult(),
+          activeJobCount: 1,
+        }), {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify(createRunnerResult()), {
+        headers: { "content-type": "application/json" },
+        status: 200,
+      });
+    });
+    const { container, destroy } = createContainerDouble({
+      containerFetch,
+      initialStatus: "running",
+    });
+    await container.invoke({ job: { kind: "workspace-invocation", request }, userId: request.userId });
+    mocks.emitHostedExecutionStructuredLog.mockClear();
+
+    await container.onRuntimeCompletionRecorded({
+      attemptId: request.attemptId,
+      leaseGeneration: request.leaseGeneration,
+      userId: request.userId,
+    });
+
+    expect(destroy).not.toHaveBeenCalled();
+    expect(mocks.emitHostedExecutionStructuredLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        level: "warn",
+        message: "Hosted execution container could not verify runtime ownership during idle cleanup.",
+      }),
+    );
+  });
+
   it("logs container lifecycle errors without aborting active workspace invocations", async () => {
     let markRunnerRequestStarted!: () => void;
     const runnerRequestStarted = new Promise<void>((resolve) => {

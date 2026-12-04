@@ -7,20 +7,13 @@ import { buildCompanionMealsProjection } from "./meals.ts";
 import { projectActivitySessions } from "./activity-sessions.ts";
 import { buildCompanionRunsProjection } from "./runs.ts";
 import { projectSleepTiming } from "./sleep-timing.ts";
-import { collectWearableDataset } from "../wearables/candidates.ts";
+import { readBrowserWearableInputs, takeBrowserReplicaSourceProjection, type BrowserReplicaSourceProjection } from "./source-projection.ts";
 import { isDefaultProjectedQueryEntity } from "../query-visibility.ts";
 import type { OverviewWeeklySampleSummary } from "../overview.ts";
 import { summarizeDailySamples, type DailySampleSummary } from "../summaries.ts";
 import { buildTimeline, type TimelineEntry } from "../timeline.ts";
 import { createVaultReadModel, type VaultReadModel } from "../read-model.ts";
 import { resolveAdherenceObservationActivityKind } from "../experiment-adherence.ts";
-import {
-  buildWearableAssistantSummaryFromBundle,
-  buildWearableSummaryBundleFromDataset,
-  summarizeWearableSourceHealthFromBundle,
-  type WearableAssistantSummary,
-  type WearableSourceHealthSummary,
-} from "../wearables.ts";
 import {
   listMetricDefinitions,
   normalizeMetricKey,
@@ -38,16 +31,13 @@ import {
   EXCLUDED_FAMILIES,
   INCLUDED_FAMILIES,
   METRIC_LOOKBACK_DAYS,
-  SOURCE_HEALTH_LIMIT,
   TIMELINE_LIMIT,
   WEEKLY_SAMPLE_LOOKBACK_DAYS,
-  type BrowserVaultAssistantSummary,
   type BrowserVaultEntity,
   type BrowserVaultMetricGoalProgressRow,
   type BrowserVaultMetricRow,
   type BrowserVaultReplica,
   type BrowserVaultReplicaPolicy,
-  type BrowserVaultSourceHealthRow,
   type BrowserVaultTimelineRow,
   type CreateBrowserVaultReplicaInput,
 } from "./shared.ts";
@@ -72,7 +62,30 @@ export async function createBrowserVaultReplica(
   const generatedAt = input.generatedAt
     ? requireIsoDateTime(input.generatedAt, "Browser vault replica generatedAt")
     : new Date().toISOString();
-  const policy = createBrowserVaultReplicaPolicy();
+  const { hashJson, wearableInputs } = takeBrowserReplicaSourceProjection(input.vault) ?? {};
+  return versionReplica(projectReplica(input, generatedAt, wearableInputs), input.signal, hashJson);
+}
+
+async function versionReplica(
+  projection: Promise<BrowserVaultReplica>, signal?: AbortSignal, hashJson?: BrowserReplicaSourceProjection["hashJson"],
+): Promise<BrowserVaultReplica> {
+  const replicaWithoutVersion = await projection;
+  signal?.throwIfAborted();
+  const dataVersion = await hashReplica(replicaWithoutVersion, signal, hashJson);
+  signal?.throwIfAborted();
+
+  return {
+    ...replicaWithoutVersion,
+    source: {
+      ...replicaWithoutVersion.source,
+      dataVersion,
+    },
+  };
+}
+
+async function projectReplica(
+  input: CreateBrowserVaultReplicaInput, generatedAt: string, wearableInputs?: BrowserReplicaSourceProjection["wearableInputs"],
+): Promise<BrowserVaultReplica> {
   const defaultProjectedVault = createDefaultProjectedVault(input.vault);
   const entities = defaultProjectedVault.entities
     .filter((entity) => isBrowserVaultIncludedFamily(entity.family))
@@ -82,47 +95,16 @@ export async function createBrowserVaultReplica(
   const weeklySampleSummaries = projectWeeklySampleSummaries(defaultProjectedVault, generatedAt);
   await yieldToBrowserVaultReplicaCancellation(input.signal);
   const allMetricPoints = input.metricPoints;
-  const requestedMetrics = collectRequestedBrowserVaultMetrics(defaultProjectedVault.entities);
-  const explicitRequestedMetrics = collectExplicitBrowserVaultMetrics(defaultProjectedVault.entities);
-  const requestedMetricKeys = new Set(requestedMetrics.map((metric) => metric.metricKey));
-  const explicitRequestedMetricKeys = new Set(explicitRequestedMetrics.map((metric) => metric.metricKey));
-  const anchoredMetricRecords = collectExperimentMeasurementAnchorRecords(defaultProjectedVault.entities);
   const zone = input.vault.metadata?.timezone;
   const today = toLocalDayKey(generatedAt, normalizeIanaTimeZone(typeof zone === "string" ? zone : null) ?? "UTC");
   const cutoff = subtractDaysFromIsoDate(today, METRIC_LOOKBACK_DAYS);
-  const metricPoints = allMetricPoints.filter((point) =>
-    isBrowserVaultMetricRowPoint(point, requestedMetricKeys) &&
-    (point.effectiveDate >= cutoff || isAnchoredBrowserMetricPoint(point, anchoredMetricRecords))
+  const { metricRows, labResultRows, metricSelectionRows } = await projectReplicaMetricRows(
+    defaultProjectedVault, allMetricPoints, generatedAt, today, cutoff, input.signal,
   );
-  const selectionMetricPoints = allMetricPoints.filter((point) =>
-    point.effectiveDate <= today && isBrowserVaultRequestedMetricPoint(point, requestedMetricKeys) &&
-    (point.effectiveDate >= cutoff ||
-      UNBOUNDED_SELECTION_METRICS.has(point.metricKey) ||
-      isAnchoredBrowserMetricPoint(point, anchoredMetricRecords) ||
-      isBrowserVaultRequestedMetricPoint(point, explicitRequestedMetricKeys))
-  );
-  await yieldToBrowserVaultReplicaCancellation(input.signal);
-  const metricRows = toBrowserVaultMetricRows({ points: metricPoints });
-  const labResultRows = toBrowserVaultLabResultRows({
-    entities: defaultProjectedVault.entities,
-    points: allMetricPoints,
-  });
-  await yieldToBrowserVaultReplicaCancellation(input.signal);
-  const metricRowPointIds = new Set(metricRows.flatMap((row) => row.pointIds));
-  const metricSelectionRows = createBrowserVaultMetricSelectionRows({
-    generatedAt,
-    metricPoints,
-    metricRowPointIds,
-    requestedMetrics,
-    selectionPoints: selectionMetricPoints,
-  });
-  const wearableDataset = collectWearableDataset(defaultProjectedVault, {});
-  const defaultWearableBundle = buildWearableSummaryBundleFromDataset(wearableDataset);
-  const sourceHealthRows = summarizeWearableSourceHealthFromBundle(defaultWearableBundle, { limit: SOURCE_HEALTH_LIMIT })
-    .map(projectSourceHealthRow);
-  await yieldToBrowserVaultReplicaCancellation(input.signal);
-  const replicaWithoutVersion: BrowserVaultReplica = {
-    assistantSummary: projectWearableAssistantSummary(buildWearableAssistantSummaryFromBundle(defaultWearableBundle)),
+  const wearables = await readBrowserWearableInputs(defaultProjectedVault,
+    () => yieldToBrowserVaultReplicaCancellation(input.signal), wearableInputs);
+  return {
+    assistantSummary: wearables.assistantSummary,
     entities,
     experimentOutcomes: (input.experimentOutcomes ?? []).map((outcome) =>
       experimentOutcomeSchema.parse(outcome)
@@ -133,9 +115,9 @@ export async function createBrowserVaultReplica(
     ...(input.demographics ? { demographics: memoryDemographicsSchema.parse(input.demographics) } : {}),
     ...(input.displayName === undefined ? {} : { displayName: memoryDisplayNameSchema.parse(input.displayName) }),
     meals: buildCompanionMealsProjection(input.vault),
-    ...projectSleepTiming(wearableDataset.sleepWindows, cutoff, today, zone),
-    ...projectActivitySessions(defaultProjectedVault, wearableDataset, today),
-    runs: buildCompanionRunsProjection(defaultProjectedVault, wearableDataset, today),
+    ...projectSleepTiming(wearables.sleepWindows, cutoff, today, zone),
+    ...projectActivitySessions(defaultProjectedVault, wearables, today),
+    runs: buildCompanionRunsProjection(defaultProjectedVault, wearables, today),
     hasLabBiomarkers: metricRows.some((row) =>
       row.sourceKind === "test-result" &&
       row.biomarkerKey !== null &&
@@ -148,31 +130,58 @@ export async function createBrowserVaultReplica(
     metricGoalProgressRows: buildMetricGoalProgressRows(defaultProjectedVault.entities, allMetricPoints, generatedAt),
     metricRows,
     metricSelectionRows,
-    policy,
+    policy: createBrowserVaultReplicaPolicy(),
     schema: BROWSER_VAULT_REPLICA_SCHEMA,
     searchRows: entities.map(projectBrowserVaultSearchRow),
     source: {
       dataVersion: "pending",
       sourceBundleHash: requireString(input.sourceBundleHash, "Browser vault replica sourceBundleHash"),
     },
-    sourceHealthRows,
+    sourceHealthRows: wearables.sourceHealthRows,
     timelineRows,
     weeklySampleSummaries,
   };
-  input.signal?.throwIfAborted();
-  const dataVersion = await hashBrowserVaultReplicaData(
-    replicaWithoutVersion,
-    input.signal,
-  );
-  input.signal?.throwIfAborted();
+}
 
-  return {
-    ...replicaWithoutVersion,
-    source: {
-      ...replicaWithoutVersion.source,
-      dataVersion,
-    },
-  };
+async function projectReplicaMetricRows(
+  defaultProjectedVault: VaultReadModel, allMetricPoints: readonly MetricPoint[], generatedAt: string,
+  today: string, cutoff: string, signal?: AbortSignal,
+) {
+  const explicitRequestedMetrics = collectExplicitBrowserVaultMetrics(defaultProjectedVault.entities);
+  const requestedMetrics = collectRequestedBrowserVaultMetrics(explicitRequestedMetrics);
+  const requestedMetricKeys = new Set(requestedMetrics.map((metric) => metric.metricKey));
+  const explicitRequestedMetricKeys = new Set(explicitRequestedMetrics.map((metric) => metric.metricKey));
+  const anchoredMetricRecords = collectExperimentMeasurementAnchorRecords(defaultProjectedVault.entities);
+  const metricPoints = allMetricPoints.filter((point) =>
+    isBrowserVaultMetricRowPoint(point, requestedMetricKeys) &&
+    (point.effectiveDate >= cutoff || isAnchoredBrowserMetricPoint(point, anchoredMetricRecords))
+  );
+  const selectionMetricPoints = allMetricPoints.filter((point) =>
+    point.effectiveDate <= today && isBrowserVaultRequestedMetricPoint(point, requestedMetricKeys) &&
+    (point.effectiveDate >= cutoff ||
+      UNBOUNDED_SELECTION_METRICS.has(point.metricKey) ||
+      isAnchoredBrowserMetricPoint(point, anchoredMetricRecords) ||
+      isBrowserVaultRequestedMetricPoint(point, explicitRequestedMetricKeys))
+  );
+  await yieldToBrowserVaultReplicaCancellation(signal);
+  const metricRows = toBrowserVaultMetricRows({ points: metricPoints });
+  const labResultRows = toBrowserVaultLabResultRows({
+    entities: defaultProjectedVault.entities,
+    points: allMetricPoints,
+  });
+  await yieldToBrowserVaultReplicaCancellation(signal);
+  const metricRowPointIds = new Set<string>();
+  for (const row of metricRows) {
+    for (const id of row.pointIds) metricRowPointIds.add(id);
+  }
+  const metricSelectionRows = createBrowserVaultMetricSelectionRows({
+    generatedAt,
+    metricPoints,
+    metricRowPointIds,
+    requestedMetrics,
+    selectionPoints: selectionMetricPoints,
+  });
+  return { metricRows, labResultRows, metricSelectionRows };
 }
 
 async function yieldToBrowserVaultReplicaCancellation(
@@ -190,6 +199,12 @@ export async function hashBrowserVaultReplicaData(
   replica: BrowserVaultReplica,
   signal?: AbortSignal,
 ): Promise<string> {
+  return hashReplica(replica, signal);
+}
+
+async function hashReplica(
+  replica: BrowserVaultReplica, signal?: AbortSignal, hashJson?: BrowserReplicaSourceProjection["hashJson"],
+): Promise<string> {
   const stableReplica = {
     ...replica,
     generatedAt: "",
@@ -198,13 +213,10 @@ export async function hashBrowserVaultReplicaData(
       dataVersion: "pending",
     },
   };
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(await stringifyJsonCooperatively(stableReplica, {
-      signal,
-      sortKeys: true,
-    })),
-  );
+  const options = { signal, sortKeys: true };
+  if (hashJson) return hashJson(stableReplica, options);
+  const digest = await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(await stringifyJsonCooperatively(stableReplica, options)));
 
   return [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, "0"))
@@ -250,13 +262,13 @@ function buildMetricGoalProgressRows(
     ));
 }
 
-function collectRequestedBrowserVaultMetrics(entities: readonly CanonicalEntity[]): BrowserVaultRequestedMetric[] {
+function collectRequestedBrowserVaultMetrics(explicit: readonly BrowserVaultRequestedMetric[]): BrowserVaultRequestedMetric[] {
   return dedupeRequestedMetrics([
     ...listMetricDefinitions().map((definition) => ({
       metricKey: definition.key,
       biomarkerKey: definition.biomarkerKey,
     })),
-    ...collectExplicitBrowserVaultMetrics(entities),
+    ...explicit,
   ]);
 }
 
@@ -641,30 +653,6 @@ function projectWeeklySampleSummary(entry: DailySampleSummary): OverviewWeeklySa
     stream: entry.stream,
     sumValue: entry.sumValue,
     unit: entry.unit,
-  };
-}
-
-function projectWearableAssistantSummary(summary: WearableAssistantSummary): BrowserVaultAssistantSummary {
-  return {
-    highlights: summary.highlights.slice(),
-    latestDate: summary.latestDate,
-  };
-}
-
-function projectSourceHealthRow(summary: WearableSourceHealthSummary): BrowserVaultSourceHealthRow {
-  return {
-    activityDays: summary.activityDays,
-    bodyStateDays: summary.bodyStateDays,
-    conflictCount: summary.conflictCount,
-    firstDate: null,
-    lastDate: summary.lastDate,
-    latestRecordedAt: summary.lastDate,
-    provider: summary.provider,
-    providerDisplayName: summary.providerDisplayName,
-    recoveryDays: summary.recoveryDays,
-    selectedMetrics: summary.selectedMetrics,
-    sleepNights: summary.sleepNights,
-    stalenessVsNewestDays: summary.stalenessVsNewestDays,
   };
 }
 

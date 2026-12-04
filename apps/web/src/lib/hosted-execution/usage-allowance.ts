@@ -548,7 +548,7 @@ const HOSTED_AI_USAGE_ALLOWANCE_PRICING_SOURCE =
 const HOSTED_AI_USAGE_ALLOWANCE_GPT_56_PRICING_SOURCE =
   "https://developers.openai.com/api/docs/pricing";
 const HOSTED_AI_USAGE_RECOVERY_URL =
-  "https://withmurph.ai/settings?usageRecovery=true#subscription";
+  "https://www.withmurph.ai/settings?usageRecovery=true#subscription";
 const TOKENS_PER_PRICING_UNIT = 1_000_000n;
 
 // GPT Image API pricing has separate text/image token buckets and is not part

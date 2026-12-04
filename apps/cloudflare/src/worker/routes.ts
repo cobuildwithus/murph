@@ -33,6 +33,7 @@ export interface DeclarativeRoute<Context> {
   match: RouteMatcher;
   methods: readonly string[];
   name: string;
+  noStore?: true;
   signatureBodyLimitBytes?: number;
   wrongMethodResponse?: WrongMethodResponse;
 }
@@ -47,68 +48,78 @@ export async function handleDeclarativeRoute<Context>(
       continue;
     }
 
-    const authorizationContext = context as { request: Request } & Partial<WorkerRouteContext>;
-    if (route.authorizeBeforeMethod) {
-      const authorizationStartedAtEpochMs = Date.now();
-      const authorizationError = await authorizeRoute(
-        route.authorization ?? null,
-        authorizationContext,
-        route.name,
-        { signatureBodyLimitBytes: route.signatureBodyLimitBytes },
-      );
-      recordRuntimeControlAuthTiming(
-        authorizationContext,
-        route.name,
-        authorizationStartedAtEpochMs,
-        Date.now(),
-      );
-      if (authorizationError) {
-        return authorizationError;
-      }
-    }
-
-    if (!route.methods.includes(context.request.method)) {
-      emitHostedExecutionStructuredLog({
-        component: "worker",
-        details: buildWorkerRouteLogDetails({
-          reason: "wrong-method",
-          routeName: route.name,
-        }, context.request),
-        level: "warn",
-        message: "Hosted worker route rejected an unsupported method.",
-        phase: "failed",
-      });
-      return respondToWrongMethod(route.wrongMethodResponse ?? "not-found");
-    }
-
-    const preMethodResponse = await route.beforeMethod?.(context, params);
-    if (preMethodResponse) {
-      return preMethodResponse;
-    }
-
-    if (!route.authorizeBeforeMethod) {
-      const authorizationStartedAtEpochMs = Date.now();
-      const authorizationError = await authorizeRoute(
-        route.authorization ?? null,
-        authorizationContext,
-        route.name,
-        { signatureBodyLimitBytes: route.signatureBodyLimitBytes },
-      );
-      recordRuntimeControlAuthTiming(
-        authorizationContext,
-        route.name,
-        authorizationStartedAtEpochMs,
-        Date.now(),
-      );
-      if (authorizationError) {
-        return authorizationError;
-      }
-    }
-
-    return route.handle(context, params);
+    const response = await dispatchMatchedRoute(route, context, params);
+    if (route.noStore) response.headers.set("cache-control", "no-store");
+    return response;
   }
 
   return null;
+}
+
+async function dispatchMatchedRoute<Context>(
+  route: DeclarativeRoute<Context>,
+  context: Context & { request: Request; url: URL },
+  params: RouteParams,
+): Promise<Response> {
+  const authorizationContext = context as { request: Request } & Partial<WorkerRouteContext>;
+  if (route.authorizeBeforeMethod) {
+    const authorizationStartedAtEpochMs = Date.now();
+    const authorizationError = await authorizeRoute(
+      route.authorization ?? null,
+      authorizationContext,
+      route.name,
+      { signatureBodyLimitBytes: route.signatureBodyLimitBytes },
+    );
+    recordRuntimeControlAuthTiming(
+      authorizationContext,
+      route.name,
+      authorizationStartedAtEpochMs,
+      Date.now(),
+    );
+    if (authorizationError) {
+      return authorizationError;
+    }
+  }
+
+  if (!route.methods.includes(context.request.method)) {
+    emitHostedExecutionStructuredLog({
+      component: "worker",
+      details: buildWorkerRouteLogDetails({
+        reason: "wrong-method",
+        routeName: route.name,
+      }, context.request),
+      level: "warn",
+      message: "Hosted worker route rejected an unsupported method.",
+      phase: "failed",
+    });
+    return respondToWrongMethod(route.wrongMethodResponse ?? "not-found");
+  }
+
+  const preMethodResponse = await route.beforeMethod?.(context, params);
+  if (preMethodResponse) {
+    return preMethodResponse;
+  }
+
+  if (!route.authorizeBeforeMethod) {
+    const authorizationStartedAtEpochMs = Date.now();
+    const authorizationError = await authorizeRoute(
+      route.authorization ?? null,
+      authorizationContext,
+      route.name,
+      { signatureBodyLimitBytes: route.signatureBodyLimitBytes },
+    );
+    recordRuntimeControlAuthTiming(
+      authorizationContext,
+      route.name,
+      authorizationStartedAtEpochMs,
+      Date.now(),
+    );
+    if (authorizationError) {
+      return authorizationError;
+    }
+  }
+
+  return route.handle(context, params);
 }
 
 function recordRuntimeControlAuthTiming(

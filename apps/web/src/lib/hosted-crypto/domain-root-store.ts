@@ -1,5 +1,6 @@
+import type { RuntimeRootRewrapCapability } from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import { Prisma, type PrismaClient } from "@prisma/client";
@@ -11,6 +12,7 @@ import {
   findHostedDomainRootWrap,
   generateHostedDomainRootKey,
   getHostedDomainRootEnvelopeBody,
+  hostedRecipientPublicMaterial,
   parseHostedDomainRootKeyEnvelope,
   serializeAdditionalAuthenticatedData,
   selectHostedAuthorityVerifyPublicKeyPem,
@@ -1382,44 +1384,109 @@ async function prepareKmsReadableRewrap(row: HostedUserCryptoEnvelopeRow, config
   }
 }
 
-export async function rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch(input: {
+interface RewrapBatchInput {
   afterId?: string;
   limit?: number;
   prisma?: PrismaClient;
-} = {}) {
+}
+
+export async function rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch(input: RewrapBatchInput = {}) {
+  const config = getHostedWebCryptoConfig();
+  return rewrapDomainRootPage(input, Prisma.sql`((domain IN ('control', 'device') AND status IN ('active', 'decrypt_only'))
+    OR (domain = 'ingress' AND status = 'decrypt_only'))`, "KMS-readable recipient migration",
+    row => prepareKmsReadableRewrap(row, config));
+}
+
+export async function rewrapDecryptOnlyRuntimeHostedDomainRootsBatch(input: RewrapBatchInput = {}) {
+  const config = getHostedWebCryptoConfig();
+  const target = selectActiveHostedCloudflareAutomationRecipient(config);
+  if (activeAuthorityAlgorithm(config) !== "GCP-KMS-ML-DSA-65" || target.publicJwk.kty !== "AKP"
+    || config.teeRuntimePublicJwk || config.recoveryPublicJwk) {
+    throw new Error("Runtime rewrap requires an ML-DSA authority and a sole ML-KEM automation recipient.");
+  }
+  return rewrapDomainRootPage(input, Prisma.sql`domain = 'runtime' AND status = 'decrypt_only'`,
+    "Decrypt-only runtime recipient migration", row => prepareRuntimeRootRewrap(row, config, target));
+}
+
+async function prepareRuntimeRootRewrap(
+  row: HostedUserCryptoEnvelopeRow,
+  config: HostedWebCryptoConfig,
+  target: Pick<ActiveDomainRecipient, "recipientKeyId" | "publicJwk">,
+) {
+  const envelope = parseHostedDomainRootKeyEnvelope(row.signedEnvelopeJson);
+  const [source] = envelope.wraps;
+  if (envelope.authoritySignature.alg !== "GCP-KMS-ML-DSA-65" || envelope.wraps.length !== 1
+    || source?.kind !== "p256-ecdh-aesgcm" || source.recipient !== "cloudflare-automation-secret") return null;
+  if (envelope.domain !== "runtime" || envelope.rootKeyId !== row.rootKeyId || envelope.userId !== row.userId) {
+    throw new Error("Runtime root identity differs from its row.");
+  }
+  await verifyEnvelopeAuthoritySignature(envelope, config);
+  const [
+    { assertRuntimeRootWrapContext, hostedCryptoSha256, verifyRuntimeRootRewrapReceipt },
+    { readHostedExecutionControlClientIfConfigured },
+    { readHostedCloudflareCallbackKeyring },
+  ] = await Promise.all([
+    import("@murphai/cloudflare-hosted-control/runtime-root-rewrap"),
+    import("../hosted-execution/control"),
+    import("../hosted-execution/environment"),
+  ]);
+  const capability: RuntimeRootRewrapCapability = {
+    operation: "rewrap-decrypt-only-runtime-root", expectedStatus: "decrypt_only",
+    domain: envelope.domain, env: config.env, generation: envelope.generation, rootKeyId: envelope.rootKeyId,
+    userId: envelope.userId, sourceEnvelopeSha256: hostedCryptoSha256(row.signedEnvelopeJson),
+    sourceRecipientKeyId: source.recipientKeyId, targetRecipientKeyId: target.recipientKeyId,
+    targetPublicKeySha256: hostedCryptoSha256(hostedRecipientPublicMaterial(target.publicJwk)),
+    nonce: randomBytes(32).toString("hex"), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  assertRuntimeRootWrapContext(source, capability);
+  const client = readHostedExecutionControlClientIfConfigured();
+  if (!client) throw new Error("Runtime rewrap requires the hosted control client.");
+  const keys = readHostedCloudflareCallbackKeyring();
+  const response = await client.rewrapDecryptOnlyRuntimeRoot({ capability, envelope });
+  const wrap = await verifyRuntimeRootRewrapReceipt(capability, response, keys);
+  const body = { ...getHostedDomainRootEnvelopeBody(envelope), updatedAt: new Date().toISOString(), wraps: [wrap] };
+  return signDomainRootEnvelope(body, config, "GCP-KMS-ML-DSA-65");
+}
+
+async function rewrapDomainRootPage(
+  input: RewrapBatchInput, where: Prisma.Sql, reason: string,
+  prepare: (row: HostedUserCryptoEnvelopeRow) => Promise<HostedDomainRootKeyEnvelopeV1 | null>,
+) {
   const limit = input.limit ?? 25;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new RangeError("Hosted recipient rewrap batch limit must be between 1 and 100.");
   }
   const prisma = input.prisma ?? getPrisma();
-  const config = getHostedWebCryptoConfig();
-  const rows = await prisma.$queryRaw<HostedUserCryptoEnvelopeRow[]>`
+  type Snapshot = Omit<HostedUserCryptoEnvelopeRow, "signedEnvelopeJson"> & { signedEnvelopeText: string };
+  const rows = await prisma.$queryRaw<Snapshot[]>`
     SELECT id, user_id AS "userId", domain, root_key_id AS "rootKeyId", status,
-           signed_envelope_json AS "signedEnvelopeJson", updated_at AS "updatedAt"
+           signed_envelope_json::text AS "signedEnvelopeText", updated_at AS "updatedAt"
     FROM hosted_user_crypto_envelope
-    WHERE ((domain IN ('control', 'device') AND status IN ('active', 'decrypt_only'))
-        OR (domain = 'ingress' AND status = 'decrypt_only'))
+    WHERE ${where}
       ${input.afterId === undefined ? Prisma.empty : Prisma.sql`AND id > ${input.afterId}`}
     ORDER BY id ASC LIMIT ${limit}
   `;
   let rewrapped = 0;
   let skipped = 0;
-  for (const row of rows) {
-    const signed = await prepareKmsReadableRewrap(row, config);
+  for (const snapshot of rows) {
+    const row: HostedUserCryptoEnvelopeRow = { ...snapshot, signedEnvelopeJson: JSON.parse(snapshot.signedEnvelopeText) };
+    const signed = await prepare(row);
     if (!signed) {
       skipped++;
       continue;
     }
     rewrapped += await prisma.$transaction(async (tx) => {
       await lockDomainRootMigrationTx(tx, row);
+      // Compare the database-rendered bytes under both locks, including numeric scale.
       const count = await tx.$executeRaw`
         UPDATE hosted_user_crypto_envelope SET signed_envelope_json = ${JSON.stringify(signed)}::jsonb, updated_at = NOW()
         WHERE id = ${row.id} AND status = ${row.status}::hosted_crypto_envelope_status
-          AND signed_envelope_json = ${JSON.stringify(row.signedEnvelopeJson)}::jsonb
+          AND user_id = ${row.userId} AND domain = ${row.domain}::hosted_crypto_domain AND root_key_id = ${row.rootKeyId}
+          AND signed_envelope_json::text COLLATE "C" = ${snapshot.signedEnvelopeText}
       `;
       if (count === 1) {
         await recordHostedCryptoAuditTx({
-          action: "rewrap", actor: "web", domain: row.domain, reason: "KMS-readable recipient migration",
+          action: "rewrap", actor: "web", domain: row.domain, reason,
           recipientKinds: signed.wraps.map(wrap => wrap.recipient), rootKeyId: row.rootKeyId, tx, userId: row.userId,
         });
       }

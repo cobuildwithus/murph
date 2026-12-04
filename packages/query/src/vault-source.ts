@@ -461,11 +461,13 @@ export function isCanonicalQuerySourcePath(relativePath: string): boolean {
   return false;
 }
 
+/** Pass `manifest` to hash exactly the files a caller already listed. */
 export async function hashCanonicalQuerySources(
   vaultRoot: string,
-  options: { signal?: AbortSignal } = {},
+  options: { manifest?: readonly QuerySourceManifestEntry[]; signal?: AbortSignal } = {},
 ): Promise<CanonicalQuerySourceHash> {
-  const manifest = await listCanonicalSourceManifest(vaultRoot, { signal: options.signal });
+  const manifest = options.manifest
+    ?? await listCanonicalSourceManifest(vaultRoot, { signal: options.signal });
   options.signal?.throwIfAborted();
   const digest = createHash("sha256");
   let totalBytes = 0;

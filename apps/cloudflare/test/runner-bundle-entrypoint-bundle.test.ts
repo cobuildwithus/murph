@@ -13,6 +13,7 @@ import {
   collectLazyRunnerEntrypointOutputPaths,
   resolveRunnerEntrypointBundleBudgets,
   RUNNER_ENTRYPOINT_BUNDLE_DIRECTORY_NAME,
+  RUNNER_VAULT_SHARE_CAPTURE_WORKER_BUNDLE_NAME,
 } from "../scripts/runner-bundle/bundle-entrypoint.js";
 
 // A metafile with a single container-entrypoint.js output sized to `entryBytes`
@@ -211,7 +212,8 @@ afterEach(async () => {
 // A miniature staged runner bundle that exercises the bundle hazards the real
 // entrypoint has: a multi-module graph, a dynamic import (esbuild splitting),
 // an external dependency that must resolve from the staged node_modules at
-// boot, and createRequire interop from the banner.
+// boot, createRequire interop from the banner, and a capture worker entry that
+// a lazy chunk finds beside itself as vault-share-background.ts does.
 async function createFakeRunnerBundle(
   prefix = "murph-entrypoint-bundle-",
   canonicalPath = false,
@@ -242,6 +244,55 @@ async function createFakeRunnerBundle(
     "export const lazyValue = 'lazy';\n",
     "utf8",
   );
+  const assistantRuntimeDist = path.join(bundleDir, "node_modules", "@murphai", "assistant-runtime", "dist");
+  await mkdir(path.join(assistantRuntimeDist, "hosted-runtime"), { recursive: true });
+  await writeFile(
+    path.join(assistantRuntimeDist, "..", "package.json"),
+    `${JSON.stringify({
+      exports: {
+        ".": "./dist/hosted-runtime/background.js",
+        "./hosted-vault-share-capture-worker": "./dist/hosted-vault-share-capture-worker.js",
+      },
+      name: "@murphai/assistant-runtime",
+      type: "module",
+      version: "1.0.0",
+    })}\n`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(assistantRuntimeDist, "shared.js"),
+    "export const sharedValue = 'shared';\n",
+    "utf8",
+  );
+  await writeFile(
+    path.join(assistantRuntimeDist, "hosted-vault-share-capture-worker.js"),
+    [
+      "import { isMainThread, parentPort } from 'node:worker_threads';",
+      "import { sharedValue } from './shared.js';",
+      "if (!isMainThread && parentPort) parentPort.postMessage(`${sharedValue}:${import.meta.url.includes('/dist-bundled/')}`);",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await writeFile(
+    path.join(assistantRuntimeDist, "hosted-runtime", "background.js"),
+    [
+      "import { existsSync } from 'node:fs';",
+      "import { Worker } from 'node:worker_threads';",
+      "import { sharedValue } from '../shared.js';",
+      "const bundledWorkerUrl = new URL('./hosted-vault-share-capture-worker.js', import.meta.url);",
+      "export function runCaptureWorker() {",
+      "  const url = existsSync(bundledWorkerUrl) ? bundledWorkerUrl : new URL(import.meta.resolve('@murphai/assistant-runtime/hosted-vault-share-capture-worker'));",
+      "  return new Promise((resolve, reject) => {",
+      "    const worker = new Worker(url, { env: {}, execArgv: [] });",
+      "    worker.once('message', (value) => resolve(`${sharedValue}:${value}`));",
+      "    worker.once('error', reject);",
+      "  });",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
   await writeFile(
     path.join(bundleDir, "dist", "container-entrypoint.js"),
     [
@@ -252,6 +303,7 @@ async function createFakeRunnerBundle(
       "  return `${sharp()}:${helperValue}:${typeof lazyLoader}`;",
       "}",
       "export async function readLazyValue() { return (await lazyLoader()).lazyValue; }",
+      "export async function runCaptureWorker() { return await (await import('@murphai/assistant-runtime')).runCaptureWorker(); }",
       "",
     ].join("\n"),
     "utf8",
@@ -304,6 +356,39 @@ describe("runner bundle container-entrypoint esbuild step", () => {
 
     // Equal bytes and imports in every output also preserve the static closure.
     expect(chunks[1]).toEqual(chunks[0]);
+  });
+
+  it.each([false, true])("emits the capture worker beside the shared chunks that load it (bundled: %s)", async (bundled) => {
+    const bundleDir = await createFakeRunnerBundle("murph-entrypoint-capture-worker-");
+    const runCaptureWorker = "const entry = await import(process.argv[1]); process.stdout.write(await entry.runCaptureWorker());";
+    if (!bundled) {
+      // Unbundled builds fall back to the package export.
+      const entryUrl = pathToFileURL(path.join(bundleDir, "dist", "container-entrypoint.js")).href;
+      expect(execFileSync(process.execPath, ["--input-type=module", "--eval", runCaptureWorker, entryUrl], {
+        cwd: bundleDir, encoding: "utf8", timeout: 10_000,
+      })).toBe("shared:shared:false");
+      return;
+    }
+    await bundleRunnerContainerEntrypoint(bundleDir);
+    const outputDir = path.join(bundleDir, RUNNER_ENTRYPOINT_BUNDLE_DIRECTORY_NAME);
+    expect(await readdir(outputDir)).toContain(`${RUNNER_VAULT_SHARE_CAPTURE_WORKER_BUNDLE_NAME}.js`);
+    const entryUrl = pathToFileURL(path.join(outputDir, "container-entrypoint.js")).href;
+    expect(execFileSync(process.execPath, ["--input-type=module", "--eval", runCaptureWorker, entryUrl], {
+      cwd: bundleDir, encoding: "utf8", timeout: 10_000,
+    })).toBe("shared:shared:true");
+  });
+
+  it("fails the boot probe when the bundled capture worker cannot evaluate", async () => {
+    const bundleDir = await createFakeRunnerBundle("murph-entrypoint-capture-worker-failure-");
+    await writeFile(
+      path.join(bundleDir, "node_modules", "@murphai", "assistant-runtime", "dist", "hosted-vault-share-capture-worker.js"),
+      "throw new Error('synthetic capture worker evaluation failure');\n",
+      "utf8",
+    );
+
+    await expect(bundleRunnerContainerEntrypoint(bundleDir)).rejects.toThrow(
+      /bundled lazy chunk failed to evaluate: hosted-vault-share-capture-worker\.js[\s\S]*synthetic capture worker evaluation failure/,
+    );
   });
 
   it("fails fast when the staged entry is missing", async () => {
@@ -646,7 +731,7 @@ describe("runner bundle container-entrypoint esbuild step", () => {
     expect(budgets).toEqual({
       entryBytes: 76_589 + 12_000,
       staticClosureBytes: 2_047_343 + 96_000,
-      staticChunkCount: 25,
+      staticChunkCount: 26,
     });
   });
 

@@ -86,11 +86,10 @@ satellite picture with the shared paths drawn on it: the same trimmed paths the
 card shows partners, never the raw track, the member, the post or the time.
 Before the satellite request, each provider call and storing, Web checks that
 the author still has access, consent and route recording, and the post still
-holds the map. The JPEG is sealed under the author's key, bound to the post, in
-`health_post.painting_encrypted`. It is served with `no-store` only to viewers
-who can see the post, only while the post still carries its route card, and
-after a second visibility check. Removing the map or deleting the post clears
-it in the same update.
+holds the map. The published painting attachment binds the author's private Images key to the post.
+The image GET and inline delivery both require a visible post with its route card and a viewer with active access and launch consent.
+Web rechecks visibility after signing and serves the result with `private, no-store`. Removing the map or deleting the post retires the attachment in the same update.
+Legacy paintings in `health_post.painting_encrypted` use the authenticated image GET.
 
 ## Typed-word game ideas
 
@@ -1805,10 +1804,32 @@ The separately authorized checkpoint recovery assessment entrypoint is
 private repository's protected production job. It reads one member's artifact
 namespace after checking the expected canonical workspace version, obtains
 signed runtime root envelopes through the existing Web callback boundary, and
-returns only bounded aggregate counts. The member selector is sealed to the
-automation public key and expires within one hour. Production private keys stay
-inside the hosted process and plaintext stays in the protected hosted environment; no recovery files or raw errors are
-uploaded. The census performs no restoration, checkpoint publication, mailbox
+returns only bounded aggregate counts. Operators seal selectors on demand to
+the dedicated ML-KEM-768 recovery public key. Requests expire within one hour.
+The protected Node 24 job receives
+`HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY` as a standard PKCS#8 PEM.
+Generate the pair with `generateKeyPairSync("ml-kem-768")`. Export the private
+key with `{ type: "pkcs8", format: "pem" }` for the compact seed encoding.
+The job's `describe-key` mode returns the public SPKI and its SHA-256
+fingerprint (`recipientKeyId`), both in base64url, with the v2 descriptor schema
+and suite. Callers pass that descriptor to `sealRecoveryAssessmentRequest`
+and supply the resulting string as `RECOVERY_SEALED_REQUEST`. Both ends cap
+the complete v2 string at 10,240 characters, including its `v2.` prefix.
+
+The protected recovery workflow checks out `main` directly and explicitly maps
+each step's environment variables. Before merging the v2 reader into `main`,
+add the `HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY` secret to the protected
+environment and land its mapping to the recovery step's environment variable
+of the same name in the private deployment workflow. The existing `main`
+safely ignores the extra variable. Merging the reader first makes
+`describe-key` and all recovery modes fail closed without the dedicated key.
+After the merge, run `describe-key` and use the v2 descriptor to re-seal any
+pending v1 request before dispatch.
+
+The P-256 automation key continues to serve runtime root access. Production
+private keys and plaintext stay inside the protected hosted environment.
+The job never uploads recovery files or raw errors.
+The census performs no restoration, checkpoint publication, mailbox
 mutation, or retention extension. Authenticated uploaded receipts are candidates
 until accepted history, deletion ordering, and content expiry are separately
 proven. A complete scan does not prove complete recovery.
@@ -2155,7 +2176,15 @@ A KMS-readable rewrap verifies the original signer and environment-bound wrap,
 retains the root and generation, and verifies the replacement signature before
 opening a transaction. The member lock precedes the domain lock. The envelope
 and audit writes commit together only if the original status and signed JSON
-still match. Runtime history requires its own decrypt-capable recipient.
+still match. For decrypt-only runtime history, Web sends an expiring, nonce-bound
+capability (pinning the target ML-KEM public key digest) and the signed envelope
+over Vercel OIDC. The Worker accepts one P-256 automation wrap signed by an
+ML-DSA authority, unwraps with a non-disabled P-256 automation key, re-wraps to
+a distinct non-disabled ML-KEM-768 key matching the pinned public-key digest, and
+checks the new ML-KEM wrap by unwrapping it locally. Web verifies the Worker's
+callback receipt (`ML-DSA-65`, or `ES256` while an `ML-DSA-65` callback key is
+staged for dual-accept rotation) binding the capability and replacement before
+asking KMS to sign. Plaintext runtime roots stay within the Worker.
 See the [hosted Web migration commands](../apps/web/README.md#hosted-ops-post-quantum-migration).
 
 ## Hosted operator tasks

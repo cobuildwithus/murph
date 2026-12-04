@@ -6,6 +6,7 @@ import { PUT as working } from "../app/api/game/v1/health/me/working-on/route";
 import { DELETE as remove, PUT as cheer } from "../app/api/game/v1/health/people/[memberId]/working-on/[factor]/cheer/route";
 import { parseGameCommand } from "../src/lib/game/command";
 
+import * as companionNumbers from "../src/lib/device-sync/companion-numbers";
 import { factors } from "../src/lib/health-profile/factors";
 import * as access from "../src/lib/health-profile/access";
 import { profileAge } from "../src/lib/health-profile/age";
@@ -13,6 +14,7 @@ import * as streaks from "../src/lib/health-profile/streaks";
 import * as storage from "../src/lib/health-profile/storage";
 import * as wins from "../src/lib/health-wins/wins";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
+import * as prismaModule from "../src/lib/prisma";
 
 const api = vi.hoisted(() => ({ pinCandidates: vi.fn(), setPins: vi.fn(), workingOptions: vi.fn(), setWorking: vi.fn(),
   setWorkingCheer: vi.fn(), readExtendedProfile: vi.fn() }));
@@ -89,4 +91,41 @@ it("parses one cover operation without changing other profile fields", () => {
   expect(parseGameCommand({ type: "setProfile", coverArt: "leaf" })).toEqual({ type: "setProfile", coverArt: "leaf" });
   expect(() => parseGameCommand({ type: "setProfile", coverArt: "leaf", cover: null })).toThrow();
   expect(() => parseGameCommand({ type: "setProfile", coverArt: "blue" })).toThrow();
+});
+it("maps replica timeouts and not_ready states to retryable 503 without logging unhandled errors, while preserving aborts and 403s", async () => {
+  const realWorking = await vi.importActual<typeof import("../src/lib/health-profile/working-on")>("../src/lib/health-profile/working-on");
+  api.workingOptions.mockImplementation(realWorking.workingOptions);
+  vi.spyOn(prismaModule, "getPrisma").mockReturnValue({
+    gameProfile: { findUniqueOrThrow: async () => ({ timeZone: "UTC" }) },
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+  } as never);
+  vi.spyOn(access, "assertProfileAccess").mockResolvedValue(undefined);
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+  vi.spyOn(companionNumbers, "loadPublishedCompanionMetricReplica")
+    .mockRejectedValueOnce(new DOMException("The operation was aborted due to timeout", "TimeoutError"))
+    .mockResolvedValueOnce({ state: "not_ready", freshness: "missing", replicaRef: null } as never)
+    .mockRejectedValueOnce(hostedOnboardingError({ code: "FORBIDDEN", httpStatus: 403, message: "Denied." }));
+
+  const timedOut = await options(request());
+  expect(timedOut.status).toBe(503);
+  expect(await timedOut.json()).toMatchObject({ error: { code: "HEALTH_PROFILE_UNAVAILABLE", retryable: true } });
+
+  const notReady = await options(request());
+  expect(notReady.status).toBe(503);
+  expect(await notReady.json()).toMatchObject({ error: { code: "HEALTH_PROFILE_UNAVAILABLE", retryable: true } });
+
+  const forbidden = await options(request());
+  expect(forbidden.status).toBe(403);
+  expect(errorSpy).not.toHaveBeenCalledWith("Health wins request failed.", expect.anything());
+
+  errorSpy.mockClear();
+  const abortController = new AbortController();
+  vi.spyOn(companionNumbers, "loadPublishedCompanionMetricReplica").mockImplementationOnce(async () => {
+    abortController.abort(new DOMException("Client disconnected", "AbortError"));
+    throw abortController.signal.reason;
+  });
+  const aborted = await options(new Request("https://example.invalid/profile", { method: "GET", signal: abortController.signal }));
+  expect(aborted.status).toBe(499);
+  expect(errorSpy).not.toHaveBeenCalled();
 });

@@ -51,7 +51,7 @@ describe("hosted crypto migration CLI", () => {
     expect(parseMigrationCommand([])).toEqual({ status: true });
     expect(parseMigrationCommand(["--help"])).toBeNull();
     for (const [flag, operation] of [["--rewrap-kms-readable", "rewrap-kms-readable-batch"], ["--resign-authority", "resign-authority-batch"],
-      ["--rotate-active-recipients", "rotate-active-recipient-batch"]]) {
+      ["--rewrap-decrypt-only-runtime", "rewrap-decrypt-only-runtime-batch"], ["--rotate-active-recipients", "rotate-active-recipient-batch"]]) {
       expect(parseMigrationCommand([flag])).toMatchObject({ status: false, request: { operation, limit: 25 }, maxPages: 1 });
     }
     expect(parseMigrationCommand(["--rotate-active-recipients", "--drain"])).toMatchObject({ maxPages: 200 });
@@ -73,6 +73,13 @@ describe("hosted crypto migration CLI", () => {
     expect(fetch).toHaveBeenCalledWith(endpoint, expect.objectContaining({
       method: "GET", body: undefined, redirect: "manual", headers: { Origin: origin, Accept: "application/json", Cookie: cookie },
     }));
+  });
+
+  it("posts the historical runtime sweep and accepts its bounded result", async () => {
+    const page = { operation: "rewrap-decrypt-only-runtime-batch", scanned: 2, rewrapped: 1, skipped: 0, conflicts: 1, nextAfterId: "c2" };
+    const { fetch, collect } = run(["--rewrap-decrypt-only-runtime", "--after-id", "c1", "--limit", "2"], response(page));
+    await expect(collect()).resolves.toEqual([page]);
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ operation: page.operation, afterId: "c1", limit: 2 });
   });
 
   it("returns the resume cursor after a single page", async () => {

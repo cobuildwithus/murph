@@ -11,7 +11,7 @@ import {
   fetchHostedWorkerRuntimeRootByRootKeyId, type HostedWorkerCryptoEnv,
 } from "../src/hosted-crypto/runtime-crypto-context.ts";
 import {
-  authenticateUnindexedArtifact, openRecoveryAssessmentRequest, recoveryPublicJwk, type RecoveryAssessmentRequest,
+  authenticateUnindexedArtifact, openRecoveryAssessmentRequest, recoveryPublicKey, type RecoveryAssessmentRequest,
 } from "./checkpoint-recovery-envelope.ts";
 
 const MAX_OBJECT_BYTES = 32 * 1024 * 1024;
@@ -213,10 +213,13 @@ export async function assessCheckpointRecovery(
   reportProgress?: (progress: RecoveryAssessmentProgress) => void,
 ) {
   requireHostedRecoveryBoundary(env);
-  const privateJwk = required(env, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
-  if (env.RECOVERY_MODE === "describe-key") return { schema: "murph.recovery-public-key.v1", publicJwk: recoveryPublicJwk(privateJwk) };
+  if (env.RECOVERY_MODE === "describe-key") {
+    return recoveryPublicKey(required(env, "HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY"));
+  }
   if (!["assess", "validate"].includes(String(env.RECOVERY_MODE))) throw new Error("invalid_recovery_mode");
-  const request = openRecoveryAssessmentRequest(required(env, "RECOVERY_SEALED_REQUEST"), privateJwk);
+  const request = openRecoveryAssessmentRequest(
+    required(env, "RECOVERY_SEALED_REQUEST"), env.HOSTED_CRYPTO_CHECKPOINT_RECOVERY_PRIVATE_KEY,
+  );
   if (request.mailboxInspection) {
     if (env.RECOVERY_MODE !== "assess") throw new Error("invalid_recovery_mode");
     return (await import("./checkpoint-mailbox-inspection.ts")).inspectCheckpointMailbox(env, request, fetchImpl);

@@ -11,7 +11,11 @@ import { externalizeHostedCanonicalWriteMediaPayloads } from "../src/hosted-runt
 import { appendHostedCanonicalWriteReceiptToArtifactLog, hostedCanonicalWriteReceiptLogStatusFields } from "../src/hosted-runtime/canonical-write-receipt-log.ts";
 import { restoreHostedWorkspaceRuntimeJobWorkspace } from "../src/hosted-runtime/workspace-restore.ts";
 import { publishHostedWorkspaceMediaReferencesForSnapshot, readHostedMediaReferenceCatalogue, writeHostedMediaReferenceCatalogue, HOSTED_MEDIA_REFS_RELATIVE_PATH, releaseHostedPhotoIntents } from "../src/hosted-runtime/media-references.ts";
-import { runHostedMealMediaMaintenance, createHostedMealMediaBudget } from "../src/hosted-runtime/meal-media-maintenance.ts";
+import {
+  runHostedMealMediaMaintenance,
+  createHostedMealMediaBudget,
+  HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS,
+} from "../src/hosted-runtime/meal-media-maintenance.ts";
 import { createMealMediaStore, mediaFailure, type MediaOperation } from "./hosted-meal-media.harness.ts";
 
 const roots: string[] = [];
@@ -226,13 +230,13 @@ test("one invocation attempts at most ten, shares its budget, and resumes after 
   await f.remove(); await assertGone(f);
 });
 
-test("two-second budget includes preparation and a timed-out head does not starve later entries", async () => {
+test("delivery budget includes preparation and a timed-out head does not starve later entries", async () => {
   const f = await fixture(2); await f.maintain();
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   let reached: () => void = () => {};
   const started = new Promise<void>(resolve => { reached = resolve; });
   f.store.hooks.before = async op => { if (op === "record") { reached(); await new Promise(() => {}); } };
-  const running = f.pass(); await started; await vi.advanceTimersByTimeAsync(2_000);
+  const running = f.pass(); await started; await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
   expect(await running).toMatchObject({ pending: 2 });
   const first = f.store.calls[0]!.mediaId;
   await f.restore(await f.snapshot());
@@ -325,7 +329,7 @@ test.each(["media", "unexpected", "window"] as const)("a later entry is charged 
   const error = failure === "media" ? mediaFailure() : new Error("Synthetic unexpected failure");
   f.store.hooks.before = async (op, id) => {
     if (op !== "record" || id !== entries[1]!.mediaId) return;
-    if (failure === "window") vi.setSystemTime(Date.now() + 2_000);
+    if (failure === "window") vi.setSystemTime(Date.now() + HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
     throw error;
   };
   const budget = createHostedMealMediaBudget();
@@ -366,7 +370,7 @@ test("failed tombstone cleanup never rewinds the cursor or starves a healthy pho
   f.store.hooks.before = async (op, id) => {
     if (op === "delete" && id === tombstone!.mediaId) throw mediaFailure();
     if (op === "put" && id === stalled!.mediaId) {
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
       await new Promise(() => {});
     }
   };

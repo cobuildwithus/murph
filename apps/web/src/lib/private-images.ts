@@ -7,6 +7,7 @@ import { gameMediaUnavailable, invalidGameRequest } from "./game/http/errors";
 import { readHostedExecutionControlClientIfConfigured } from "./hosted-execution/control";
 
 export type PrivateImageVariant = "photo" | "avatar";
+export type PrivateImageDelivery = { url: string; expiresAt: string };
 
 export function newPrivateImageKey() {
   return `x/${randomUUID()}`;
@@ -66,7 +67,7 @@ export function imageVariant(request: Request) {
 }
 
 /** A signed link is a five-minute bearer capability: never stored by a cache. */
-export function imageResponse(image: Uint8Array | { url: string; expiresAt: string }) {
+export function imageResponse(image: Uint8Array | PrivateImageDelivery) {
   const headers = { "Cache-Control": "private, no-store" };
   if (!(image instanceof Uint8Array)) return Response.json(image, { headers: { ...headers, "Referrer-Policy": "no-referrer" } });
   try {

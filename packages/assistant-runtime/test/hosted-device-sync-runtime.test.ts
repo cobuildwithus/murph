@@ -6110,7 +6110,9 @@ describe("hosted device-sync runtime", () => {
         assert.equal(iteratePendingJobsForAccount.mock.calls.length, 1);
 
         assert.equal(await service.drainWorker(100, localAccountId), 100);
+        const readAccount = vi.spyOn(store, "getAccountById");
         promoteHostedCompletedDirtyPayloadAcks({ service, state });
+        assert.deepEqual(readAccount.mock.calls, [[localAccountId]]);
         assert.equal(state.pendingDirtyPayloadJobs.length, 0);
         assert.equal(iteratePendingJobsForAccount.mock.calls.length, 1);
         const [ack] = state.pendingDirtyAcks;
@@ -7725,7 +7727,11 @@ describe("hosted device-sync runtime", () => {
         snapshot: null,
       } satisfies HostedDeviceSyncRuntimeSyncState;
 
+      const readJob = vi.spyOn(store, "getJobById");
+      const readAccount = vi.spyOn(store, "getAccountById");
       promoteHostedCompletedDirtyPayloadAcks({ service, state });
+      assert.deepEqual(readJob.mock.calls, [[job.id]]);
+      assert.deepEqual(readAccount.mock.calls, [[account.id]]);
 
       assert.deepEqual(state.pendingDirtyAcks, [{
         completedImports: [{

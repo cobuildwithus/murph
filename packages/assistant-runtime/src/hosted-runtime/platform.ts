@@ -308,6 +308,8 @@ export interface HostedRuntimeBrowserVaultReplicaPort {
   write(input: {
     replica: unknown;
     replacedReplicaRef?: HostedBrowserVaultReplicaRef | null;
+    /** `JSON.stringify(replica)` when the caller already has it; spares a full re-serialization. */
+    serializedReplicaJson?: string;
     signal?: AbortSignal | null;
   }): Promise<HostedBrowserVaultReplicaRef>;
 }
@@ -827,6 +829,8 @@ export interface HostedRuntimeWorkspaceSnapshotRestoreTimingDetails {
   encryptedBytes?: number;
   plainBytes?: number;
   replaySafeReadMaxAttempt?: number;
+  /** True when the exact committed local checkpoint archive replaced the R2 read. */
+  localCheckpointArchive?: boolean;
 }
 
 export interface HostedRuntimeWorkspaceSnapshotPort {
@@ -846,13 +850,32 @@ export interface HostedRuntimeWorkspaceSnapshotPort {
     sourceFilePath: string;
     snapshotId: string;
   }): Promise<HostedRuntimeWorkspaceSnapshotDirectUploadTimingDetails | void>;
+  /** Releases the retained committed archive; the invocation owner calls this on exit. */
+  releaseCommittedSnapshotArchive?(): Promise<void>;
   restoreWorkspaceSnapshot(input: {
     durableRoot: string;
+    /** Archive members to extract, for example `./vault`; omitted extracts everything. */
+    extractPaths?: readonly string[];
     ref: HostedWorkspaceSnapshotV2Ref;
     signal?: AbortSignal | null;
-    /** Later checkpoint readers obtain fresh authorization instead of launch preparation. */
+    /**
+     * Later checkpoint readers obtain fresh authorization instead of launch
+     * preparation, or read the retained committed archive for the same ref.
+     */
     usePreparedRestore?: boolean;
   }): Promise<HostedRuntimeWorkspaceSnapshotRestoreTimingDetails | void>;
+  /**
+   * Takes ownership of the encrypted archive that `ref` committed, replacing
+   * (and deleting) any earlier one, so a later reader of that exact ref can
+   * skip the R2 read. The port deletes `temporaryDirectoryPath`. Never
+   * rejects: the checkpoint has already committed.
+   */
+  retainCommittedSnapshotArchive?(input: {
+    dataKey: string;
+    encryptedFilePath: string;
+    ref: HostedWorkspaceSnapshotV2Ref;
+    temporaryDirectoryPath: string;
+  }): Promise<void>;
   startSnapshotSession(input: {
     expectedWorkspaceVersion: string;
     replacedSnapshotRef?: HostedWorkspaceSnapshotV2Ref | null;

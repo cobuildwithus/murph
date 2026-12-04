@@ -17,7 +17,7 @@ import {
   parseBrowserVaultReplica,
 } from "../src/browser.ts";
 import { analyzeExperimentOutcome, buildMetricProjection } from "../src/index.ts";
-import { stringifyJsonCooperatively } from "../src/browser-replica/json.ts";
+import { stringifyJsonCooperatively, writeJsonCooperatively } from "../src/browser-replica/json.ts";
 
 type BrowserVaultEntity = Parameters<typeof createVaultReadModel>[0]["entities"][number];
 type CreateReplicaInput = Omit<Parameters<typeof createBrowserVaultReplica>[0], "metricPoints">;
@@ -268,6 +268,10 @@ test("cooperative Browser Vault serialization matches JSON across bounded chunks
     sharedSecond: shared,
   };
   assert.equal(await stringifyJsonCooperatively(value), JSON.stringify(value));
+  const chunks: Buffer[] = [];
+  await writeJsonCooperatively(value, { sortKeys: true }, chunk => chunks.push(Buffer.from(chunk)));
+  assert.ok(chunks.length > 1);
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(await stringifyJsonCooperatively(value, { sortKeys: true })));
 });
 
 test("cooperative Browser Vault serialization preserves recursive sorted-key bytes", async () => {

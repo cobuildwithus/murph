@@ -78,6 +78,7 @@ import {
 } from '../onboarding-goal-checkin-automation.js'
 import { canSkipManagedAutomaticMealCloseout } from '../automatic-meal-closeout-eligibility.js'
 import { canSkipManagedJournalConnectedContext } from '../journal-connected-context-eligibility.js'
+import { evaluateManagedMaintenanceConsolidationEligibility } from '../maintenance-consolidation-eligibility.js'
 import { prepareJournalConnectedContext, type PreparedJournalContext } from '../journal-connected-context-prepare.js'
 import { MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID } from '../managed-automations.js'
 import { recordAssistantRuntimeIssueInputsBestEffort, resolveAssistantDiagnosticsPolicy } from '../issue-reporting.js'
@@ -339,6 +340,7 @@ export async function claimResolvedAssistantCronJob(input: {
     resolveCanonicalAssistantCronOccurrenceAt(
       input.job.source,
       currentRuntimeState,
+      new Date(now),
     ) ??
     input.occurrenceFallbackAt ??
     now
@@ -444,6 +446,7 @@ export function assertAssistantCronJobRunnableInRuntime(input: {
 export function buildRunnableAssistantCronJobProjection(input: {
   canonicalRecords: readonly CanonicalAssistantCronJobRecord[]
   localStore: AssistantCronStore
+  now?: Date
   runtimeScopeInput?: AssistantCronRunnableProjectionInput
   runtimeStore: AssistantCronCanonicalRuntimeStore
 }): RunnableAssistantCronJobProjection {
@@ -471,6 +474,7 @@ export function buildRunnableAssistantCronJobProjection(input: {
         (record) => record.jobId === resolveCanonicalAssistantCronJobId(source),
       ),
       job: projectCanonicalAssistantCronJob({
+        now: input.now,
         source,
         runtimeState,
       }),
@@ -787,6 +791,7 @@ export async function executeClaimedAssistantCronJob(
         })
       }
       lifecycleSkipReason = await runAssistantCronAutomationPreconditions({
+        paths: input.paths,
         preparedJournal,
         notificationExpired: staleError !== null,
         trigger: input.trigger,
@@ -2107,6 +2112,7 @@ function assistantCronTimestampIsLater(
 }
 
 async function runAssistantCronAutomationPreconditions(input: {
+  paths: AssistantStatePaths
   preparedJournal: PreparedJournalContext | null
   notificationExpired: boolean
   trigger: AssistantCronTrigger
@@ -2159,6 +2165,19 @@ async function runAssistantCronAutomationPreconditions(input: {
       vaultRoot: input.vault,
     })) {
     lifecycleSkipReason = 'No reminders or eligible connected context require reconciliation.'
+  }
+  if (lifecycleSkipReason === null && input.trigger === 'scheduled' && !input.notificationExpired) {
+    const maintenanceEligibility = await evaluateManagedMaintenanceConsolidationEligibility({
+      automationId: input.source.automationId,
+      now: new Date(),
+      occurrenceAt: input.occurrenceAt,
+      paths: input.paths,
+      signal: input.signal,
+      vaultRoot: input.vault,
+    })
+    if (maintenanceEligibility.kind === 'skip') {
+      lifecycleSkipReason = maintenanceEligibility.reason
+    }
   }
   return lifecycleSkipReason
 }
@@ -3946,6 +3965,7 @@ function resolveNextDueAssistantCronCandidate(input: {
   const projection = buildRunnableAssistantCronJobProjection({
     canonicalRecords: input.canonicalRecords,
     localStore: input.localStore,
+    now: new Date(input.nowIso),
     runtimeScopeInput: input.runtimeScopeInput,
     runtimeStore: input.runtimeStore,
   })

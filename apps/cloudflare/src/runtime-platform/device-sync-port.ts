@@ -240,6 +240,8 @@ export function createHostedWebDeviceSyncPort(input: {
         boundUserId: input.boundUserId,
         description: "Hosted device-sync pending dirty state",
         fetchImpl: input.fetchImpl,
+        replayOnceOnRetryableFailure: true,
+        replayOnceOnTruncatedJson: true,
         route: HOSTED_RUNNER_WEB_CONTROL_ROUTES.deviceSyncPendingDirtyState,
         signal: runtimeInput?.signal ?? null,
         timeoutMs: input.timeoutMs,

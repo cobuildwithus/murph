@@ -202,7 +202,7 @@ function parseItem(value: unknown, label: string): ChangelogItem {
     ],
     label,
   );
-  const details = readOptionalString(value.details, `${label} details`);
+  const details = readOptionalProseString(value.details, `${label} details`);
   const tryIt = value.tryIt === undefined
     ? undefined
     : parseTryIt(value.tryIt, `${label} tryIt`);
@@ -217,8 +217,8 @@ function parseItem(value: unknown, label: string): ChangelogItem {
       value.sourcePullRequests,
       `${label} sourcePullRequests`,
     ),
-    summary: readString(value.summary, `${label} summary`),
-    title: readString(value.title, `${label} title`),
+    summary: readProseString(value.summary, `${label} summary`),
+    title: readProseString(value.title, `${label} title`),
     ...(tryIt === undefined ? {} : { tryIt }),
   };
 }
@@ -227,10 +227,10 @@ function parseTryIt(value: unknown, label: string): ChangelogTryIt {
   assertObject(value, label);
   assertExactKeys(value, ["href", "label", "prompt"], label);
   const href = readOptionalString(value.href, `${label} href`);
-  const prompt = readOptionalString(value.prompt, `${label} prompt`);
+  const prompt = readOptionalProseString(value.prompt, `${label} prompt`);
   return {
     ...(href === undefined ? {} : { href }),
-    label: readString(value.label, `${label} label`),
+    label: readProseString(value.label, `${label} label`),
     ...(prompt === undefined ? {} : { prompt }),
   };
 }
@@ -276,6 +276,18 @@ function readString(value: unknown, label: string): string {
 
 function readOptionalString(value: unknown, label: string): string | undefined {
   return value === undefined ? undefined : readString(value, label);
+}
+
+function readProseString(value: unknown, label: string): string {
+  const text = readString(value, label);
+  if (text.includes("—")) {
+    throw new TypeError(`Changelog ${label} must not contain em dashes (—).`);
+  }
+  return text;
+}
+
+function readOptionalProseString(value: unknown, label: string): string | undefined {
+  return value === undefined ? undefined : readProseString(value, label);
 }
 
 function readStringArray(value: unknown, label: string): readonly string[] {

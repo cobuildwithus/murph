@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { expect, it } from "vitest";
 
-import { parseCallbackVerificationKey, parsePrivateCallbackSigningJwk } from "../src/auth.ts";
+import { parseCallbackVerificationKey, parsePrivateCallbackSigningJwk, readCallbackVerificationKeyring } from "../src/auth.ts";
 
 const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
 const privateJwk = pair.privateKey.export({ format: "jwk" });
@@ -24,4 +24,10 @@ it("requires the ML-DSA-65 algorithm on AKP callback keys", () => {
     expect(() => parsePrivateCallbackSigningJwk(JSON.stringify({ ...privateKey, alg }))).toThrow();
     expect(() => parseCallbackVerificationKey({ ...publicKey, alg }, "key")).toThrow();
   }
+});
+
+it("rejects duplicate callback public key material aliased under distinct key IDs", () => {
+  const active = parseCallbackVerificationKey(publicJwk, "active");
+  expect(readCallbackVerificationKeyring("v1", active, JSON.stringify({ v1: publicJwk })).size).toBe(1);
+  expect(() => readCallbackVerificationKeyring("v1", active, JSON.stringify({ v2: publicJwk }))).toThrow("reuses the same public key");
 });

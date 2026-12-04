@@ -123,7 +123,11 @@ import {
 } from "../src/hosted-runtime/pending-input-index.ts";
 
 import { createHostedArtifactMaterializer } from "../src/hosted-runtime/artifacts.ts";
-import { createHostedMealMediaBudget, withHostedMealMediaRetry } from "../src/hosted-runtime/meal-media-maintenance.ts";
+import {
+  createHostedMealMediaBudget,
+  HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS,
+  withHostedMealMediaRetry,
+} from "../src/hosted-runtime/meal-media-maintenance.ts";
 
 import { runHostedIdleCheckpointMaintenance } from "../src/hosted-runtime/idle-maintenance.ts";
 
@@ -583,7 +587,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
         f.store.hooks.before = async operation => { if (stall === "put" && operation === "put") { started(); await new Promise(() => {}); } };
         const persistRetry = vi.fn(async () => {});
         const running = runPhotoIdleMaintenance(vaultRoot, f.store, { persistRetry });
-        await reached; await vi.advanceTimersByTimeAsync(2_000);
+        await reached; await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
         const idle = await running;
         discovery?.mockRestore();
         if (attempt >= 5) expect(idle.nextWakeAt).toBeUndefined();
@@ -677,7 +681,8 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       expect(thumbnails).toHaveLength(32);
       const expected = await Promise.all(thumbnails.map(entry => readFile(path.join(vaultRoot, entry.relativePath))));
       // Each delivery fits alone; the second record crosses the shared deadline.
-      f.store.hooks.before = async op => { if (op === "record" || op === "put") vi.setSystemTime(Date.now() + 750); };
+      const singleOpBudgetStepMs = Math.floor(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS * 0.375);
+      f.store.hooks.before = async op => { if (op === "record" || op === "put") vi.setSystemTime(Date.now() + singleOpBudgetStepMs); };
       for (let pass = 0; pass < 34; pass++) {
         const wake = f.calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest.inboxMediaRetentionWakeAt;
         if (!wake) break;
@@ -724,7 +729,8 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       catalogue.mealUploadCursor = cleanupFirst ? thumbnail!.mediaId : tombstone!.mediaId;
       await writeHostedMediaReferenceCatalogue({ vaultRoot, catalogue });
       await f.checkpoint();
-      f.store.hooks.before = async () => { vi.setSystemTime(Date.now() + 750); };
+      const singleOpBudgetStepMs = Math.floor(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS * 0.375);
+      f.store.hooks.before = async () => { vi.setSystemTime(Date.now() + singleOpBudgetStepMs); };
       let wakes = 0;
       for (; wakes < 3; wakes++) {
         const wake = f.calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest.inboxMediaRetentionWakeAt;
@@ -775,7 +781,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       f.store.hooks.before = async op => {
         if (op === "delete") {
           deleteAttempts += 1;
-          vi.setSystemTime(Date.now() + 2_001);
+          vi.setSystemTime(Date.now() + HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS + 1);
           throw mediaFailure("Synthetic DELETE timeout");
         }
       };
@@ -852,7 +858,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
           .toMatchObject({ pendingUpload: true, uploadAttempts: 6 });
         vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
         const discovery = vi.spyOn(core, "visitEventLedgerShardRecordsInterruptible").mockImplementation(async () => {
-          await vi.advanceTimersByTimeAsync(2_000);
+          await vi.advanceTimersByTimeAsync(HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS);
           return await new Promise(() => {});
         });
         f.store.hooks.before = async op => {
@@ -900,7 +906,7 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       catalogue.entries[0]!.uploadAttempts = 5;
       await writeHostedMediaReferenceCatalogue({ vaultRoot, catalogue });
       await deleteEvent({ vaultRoot, eventId: meal.event.id });
-      f.store.hooks.before = async op => { if (op === "record") { vi.setSystemTime(Date.now() + 2_000); throw mediaFailure("Synthetic registration outage"); } };
+      f.store.hooks.before = async op => { if (op === "record") { vi.setSystemTime(Date.now() + HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS); throw mediaFailure("Synthetic registration outage"); } };
       for (let pass = 0; pass < 4; pass++) {
         await f.checkpoint(await runPhotoIdleMaintenance(vaultRoot, f.store));
         const wake = f.calls.completeSnapshotSession.mock.lastCall![0].checkpointRequest.inboxMediaRetentionWakeAt;
@@ -991,6 +997,51 @@ describe("createHostedWorkspaceRuntimeBridgeJobOptions", () => {
       expect(laterMaintenance).not.toHaveBeenCalled();
       expect(f.store.calls.map(call => call.operation)).toEqual(["record"]);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])("hands only a committed archive to the snapshot port (committed=%s)", async (committed) => {
+    const log = vi.spyOn(observability, "emitHostedExecutionStructuredLog");
+    const vaultRoot = await createVaultRoot();
+    const { calls, platform } = createRuntimePlatform();
+    const retainCommittedSnapshotArchive = vi.fn<
+      NonNullable<WorkspaceSnapshotPort["retainCommittedSnapshotArchive"]>
+    >(async () => {});
+    platform.workspaceSnapshotPort = { ...platform.workspaceSnapshotPort!, retainCommittedSnapshotArchive };
+    if (!committed) {
+      const complete = calls.completeSnapshotSession.getMockImplementation()!;
+      calls.completeSnapshotSession.mockImplementationOnce(async input => {
+        const completed = await complete(input);
+        completed.checkpoint.checkpointed = false;
+        return completed;
+      });
+    }
+    const snapshotArchiveBuilder = createSnapshotArchiveBuilder();
+    const options = createBridgeOptions({ platform, vaultRoot, snapshotArchiveBuilder });
+
+    await options.createCheckpointSnapshot(createCheckpointInput("idle_shutdown"));
+
+    const built = await vi.mocked(snapshotArchiveBuilder.buildEncryptedSnapshot).mock.results[0]!.value;
+    // Every archive reports its size breakdown; below the threshold it is info.
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({
+      details: expect.objectContaining({ encryptedByteSize: built.encryptedByteSize, warnEncryptedBytes: 512 }),
+      level: "info",
+      message: "Hosted workspace snapshot archive built.",
+      phase: "checkpoint",
+    }));
+    if (committed) {
+      expect(retainCommittedSnapshotArchive).toHaveBeenCalledExactlyOnceWith({
+        dataKey: "data-key-base64",
+        encryptedFilePath: built.encryptedFilePath,
+        ref: calls.completeSnapshotSession.mock.lastCall![0].ref,
+        temporaryDirectoryPath: built.temporaryDirectoryPath,
+      });
+      // The port owns the retained bytes now; the bridge must not delete them.
+      expect(existsSync(built.encryptedFilePath)).toBe(true);
+      await rm(built.temporaryDirectoryPath, { force: true, recursive: true });
+    } else {
+      expect(retainCommittedSnapshotArchive).not.toHaveBeenCalled();
+      expect(existsSync(built.temporaryDirectoryPath)).toBe(false);
+    }
   });
 
   it("fails closed when the mailbox decoder is missing", () => {

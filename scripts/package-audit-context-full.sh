@@ -450,7 +450,7 @@ else
   export COBUILD_AUDIT_CONTEXT_INCLUDE_DOCS_DEFAULT='1'
   export COBUILD_AUDIT_CONTEXT_INCLUDE_CI_DEFAULT='1'
 fi
-export COBUILD_AUDIT_CONTEXT_EXCLUDE_GLOBS="${COBUILD_AUDIT_CONTEXT_BINARY_EXCLUDE_GLOBS:-}"
+export COBUILD_AUDIT_CONTEXT_EXCLUDE_GLOBS="${COBUILD_AUDIT_CONTEXT_BINARY_EXCLUDE_GLOBS:-}"$'\n'"agent-docs/generated/**"$'\n'"agent-docs/exec-plans/completed/**"$'\n'"agent-docs/prompts/**"
 if [[ "$review_gpt_context_mode" != "same_thread_delta" ]] \
   && [[ "$review_gpt_pr_touches_health_commons" != "1" ]]; then
   COBUILD_AUDIT_CONTEXT_EXCLUDE_GLOBS+=$'\n'"packages/health-commons/content/sources/**"

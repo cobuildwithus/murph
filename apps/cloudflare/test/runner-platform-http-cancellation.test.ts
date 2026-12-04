@@ -13,10 +13,11 @@ describe("hosted HTTP cancellation logging", () => {
 
   const url = new URL("http://web-control.worker/api/internal/device-sync/runtime/snapshot");
   const fetchUntilAborted: typeof fetch = async (input, init) => {
-    const request = new Request(input, init);
-    request.signal.throwIfAborted();
+    const request = input instanceof Request ? input : new Request(input, init);
+    const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
+    signal.throwIfAborted();
     return new Promise<Response>((_resolve, reject) => {
-      request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
   };
   const request = (signal: AbortSignal, fetchImpl = fetchUntilAborted, timeoutMs = 1_000) =>

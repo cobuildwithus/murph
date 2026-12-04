@@ -191,7 +191,7 @@ async function fetchExportSession(input: {
   try {
     return await client.createBrowserVaultExportSession({
       ...input, acceptsBucketedReplica,
-      ...(input.browserPublicKeyJwk.kty === "EC" ? { settingsExportP256Fallback: true } : {}),
+      ...(input.browserPublicKeyJwk.kty === "EC" && { settingsExportP256Fallback: true }),
     });
   } catch (error) {
     if (error instanceof Error && error.message === "Hosted execution browser vault replica was not found.") return null;

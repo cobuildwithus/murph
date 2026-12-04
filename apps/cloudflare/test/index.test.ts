@@ -6,6 +6,8 @@ import * as runtimeUserControl from "../src/runtime-user-control.ts";
 import * as runtimeProcessing from "../src/runtime-processing.ts";
 import { createLegacyHostedBundleFixtureStore } from "./legacy-bundle-fixtures.js";
 import { HOSTED_RUNTIME_OWNER_PATH, type HostedRuntimeOwnerResponse } from "@murphai/hosted-execution/runtime-owner";
+import { RUNTIME_ROOT_REWRAP_PATH } from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
+import { assertRuntimeRewrapRoundTrip, runtimeRewrapFixture } from "./helpers/runtime-root-rewrap.ts";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -394,48 +396,97 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     { label: "stale release", ready: ["slot-one", "slot-two"], provisioning: [], releaseId: "version-old", status: 503 },
     { label: "duplicate slots", ready: ["slot-one", "slot-one"], provisioning: [], releaseId: "version-123", status: 503 },
   ])("checks $label standby inventory through the signed smoke route", async ({ ready, provisioning, releaseId, status }) => {
-    const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
-    const claimReadyStandby = vi.fn(async () => ({ outcome: "disabled" as const }));
-    const getByName = vi.fn(() => ({
-      claimReadyStandby,
-      ensureReadyStandby,
-      reportStandbySlotStopped: vi.fn(),
-      async readStandbyCoordinatorState() {
-        return { readySlotNames: ready, provisioningSlotNames: provisioning, releaseId, region: HOSTED_RUNNER_REGION };
-      },
-    }));
-    const env = createWorkerEnv(createUserRunnerStub(), {
-      CF_VERSION_METADATA: { id: "version-123" },
-      HOSTED_EXECUTION_STANDBY_MODE: "shadow",
-      HOSTED_EXECUTION_STANDBY_TARGET: "2",
-      STANDBY_COORDINATOR: { getByName },
-    });
-    const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
-    const unsigned = await worker.fetch(new Request(url, { method: "POST" }), env);
-    expect(unsigned.status).toBe(401);
-    expect(getByName).not.toHaveBeenCalled();
-    const response = await worker.fetch(new Request(url, {
-      headers: await createHostedWebCallbackSignatureHeaders({
-        environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
-        method: "POST", path: url.pathname, payload: "", search: url.search,
-      }),
-      method: "POST",
-    }), env);
-    expect(response.status).toBe(status);
-    const payload = await response.json();
-    expect(payload).toMatchObject({
-      standbyInventory: {
-        ready: status === 200,
-        readyCount: new Set(ready).size,
-        provisioningCount: provisioning.length,
-        target: 2,
-        releaseMatches: releaseId === "version-123",
-      },
-    });
-    expect(JSON.stringify(payload)).not.toContain("slot-one");
-    expect(getByName).toHaveBeenCalledWith("standby-coordinator--v-version-123--r-global");
-    expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
-    expect(claimReadyStandby).not.toHaveBeenCalled();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T17:00:00Z")); // 12:00 EST (active standby window)
+    try {
+      const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
+      const claimReadyStandby = vi.fn(async () => ({ outcome: "disabled" as const }));
+      const getByName = vi.fn(() => ({
+        claimReadyStandby,
+        ensureReadyStandby,
+        reportStandbySlotStopped: vi.fn(),
+        async readStandbyCoordinatorState() {
+          return { readySlotNames: ready, provisioningSlotNames: provisioning, releaseId, region: HOSTED_RUNNER_REGION };
+        },
+      }));
+      const env = createWorkerEnv(createUserRunnerStub(), {
+        CF_VERSION_METADATA: { id: "version-123" },
+        HOSTED_EXECUTION_STANDBY_MODE: "shadow",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+        STANDBY_COORDINATOR: { getByName },
+      });
+      const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
+      const unsigned = await worker.fetch(new Request(url, { method: "POST" }), env);
+      expect(unsigned.status).toBe(401);
+      expect(getByName).not.toHaveBeenCalled();
+      const response = await worker.fetch(new Request(url, {
+        headers: await createHostedWebCallbackSignatureHeaders({
+          environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
+          method: "POST", path: url.pathname, payload: "", search: url.search,
+        }),
+        method: "POST",
+      }), env);
+      expect(response.status).toBe(status);
+      const payload = await response.json();
+      expect(payload).toMatchObject({
+        standbyInventory: {
+          ready: status === 200,
+          readyCount: new Set(ready).size,
+          provisioningCount: provisioning.length,
+          target: 2,
+          releaseMatches: releaseId === "version-123",
+        },
+      });
+      expect(JSON.stringify(payload)).not.toContain("slot-one");
+      expect(getByName).toHaveBeenCalledWith("standby-coordinator--v-version-123--r-global");
+      expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
+      expect(claimReadyStandby).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("expects zero standby inventory during the 01:00-06:00 America/New_York quiet window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T08:00:00Z")); // 03:00 EST (quiet window)
+    try {
+      const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
+      const getByName = vi.fn(() => ({
+        claimReadyStandby: vi.fn(async () => ({ outcome: "disabled" as const })),
+        ensureReadyStandby,
+        reportStandbySlotStopped: vi.fn(),
+        async readStandbyCoordinatorState() {
+          return { readySlotNames: [], provisioningSlotNames: [], releaseId: "version-123", region: HOSTED_RUNNER_REGION };
+        },
+      }));
+      const env = createWorkerEnv(createUserRunnerStub(), {
+        CF_VERSION_METADATA: { id: "version-123" },
+        HOSTED_EXECUTION_STANDBY_MODE: "shadow",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+        STANDBY_COORDINATOR: { getByName },
+      });
+      const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
+      const response = await worker.fetch(new Request(url, {
+        headers: await createHostedWebCallbackSignatureHeaders({
+          environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
+          method: "POST", path: url.pathname, payload: "", search: url.search,
+        }),
+        method: "POST",
+      }), env);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        standbyInventory: {
+          ready: true,
+          readyCount: 0,
+          provisioningCount: 0,
+          target: 0,
+          releaseMatches: true,
+        },
+      });
+      expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([
@@ -494,16 +545,45 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     expect(bindStandbySlot).not.toHaveBeenCalled();
   });
 
-  it("returns the signed Temporal worker binding admission without caching it", async () => {
-    const env = createWorkerEnv();
+  it("admits a bounded runtime root rewrap only by Vercel OIDC POST", async () => {
+    const fixture = await runtimeRewrapFixture();
+    const { capability, envelope, environment } = fixture;
+    const env = createWorkerEnv(undefined, {
+      ...environment.hostedCrypto,
+      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: environment.webCallbackSigning.keyId,
+      HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: environment.webCallbackSigning.privateKeyJwkJson,
+    });
+    const url = new URL(RUNTIME_ROOT_REWRAP_PATH, "https://runner.example.test");
+    const post = (body: string) => new Request(url, { method: "POST", body });
+    const body = JSON.stringify({ capability, envelope });
+    const wrongMethod = await worker.fetch(new Request(url), env);
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("cache-control")).toBe("no-store");
+    const unauthorized = await worker.fetch(post(body), env);
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.headers.get("cache-control")).toBe("no-store");
+    expect((await worker.fetch(await signControlRequest(post(" ".repeat(16 * 1024 + 1))), env)).status).toBe(413);
+    const response = await worker.fetch(await signControlRequest(post(body)), env);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await assertRuntimeRewrapRoundTrip(fixture, response);
+  });
+
+  it.each(["active", "secondary"])("echoes the authenticated %s Temporal admission key without caching", async slot => {
+    const pair = generateKeyPairSync("ml-dsa-65");
+    const env = createWorkerEnv(undefined, {
+      HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ secondary: pair.publicKey.export({ format: "jwk" }) }),
+    });
     const url = new URL(
       "https://runner.example.test/internal/temporal-worker/binding-admission",
     );
     const callbackSigning = readHostedExecutionEnvironment(
       asWorkerStringEnvironment(env),
     ).webCallbackSigning;
+    const signer = slot === "secondary"
+      ? { keyId: "secondary", privateKeyJwkJson: JSON.stringify(pair.privateKey.export({ format: "jwk" })) }
+      : callbackSigning;
     const headers = await createHostedWebCallbackSignatureHeaders({
-      environment: callbackSigning,
+      environment: signer,
       method: "GET",
       path: url.pathname,
       payload: "",
@@ -523,7 +603,7 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
       environment: "production",
       kind: "hosted_temporal_worker_binding_admission",
       owner: "cloudflare",
-      signingKeyId: callbackSigning.keyId,
+      signingKeyId: signer.keyId,
     });
 
     const replay = await worker.fetch(new Request(url, {
@@ -2906,6 +2986,10 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
       replicaRef,
     };
 
+    expect(parseBrowserVaultSessionRequest({ ...base, settingsExportP256Fallback: true })).toMatchObject(base);
+    expect(() => parseBrowserVaultSessionRequest({
+      ...base, settingsExportP256Fallback: true, requestedShards: ["core"],
+    })).toThrow("export session request must not include interactive selections");
     expect(() => parseBrowserVaultSessionRequest({
       ...base,
       requestedShards: [],
@@ -4865,6 +4949,15 @@ function createSmokeHarness(bank: "primary" | "next", failure?: "prepare" | "ret
 }
 
 describe("deployment standby serving proof", { concurrent: false }, () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T17:00:00Z")); // 12:00 EST (active standby window)
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("refuses promotion when matching image fingerprints report an older clinical reader", async () => {
     const h = createSmokeHarness("primary");
     const env = { ...h.context.env, HOSTED_EXECUTION_RUNNER_DEPLOYMENT: JSON.stringify({

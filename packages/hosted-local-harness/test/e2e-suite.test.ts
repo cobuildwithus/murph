@@ -390,9 +390,9 @@ describe("hosted-local E2E suite preparation", () => {
         name: "linq-scheduled-reminder",
         isolated: true,
         patterns: [
-          "^hosted local Linq scheduled reminder (e2e preserves the scheduled image reminder|timing helpers)",
-          "^hosted local Linq scheduled reminder e2e delivers a due reminder",
-          "^hosted local Linq scheduled reminder e2e delivers a scheduled nutrition card",
+          "^hosted local Linq scheduled reminder (e2e > preserves the scheduled image reminder|timing helpers > )",
+          "^hosted local Linq scheduled reminder e2e > delivers a due reminder",
+          "^hosted local Linq scheduled reminder e2e > delivers a scheduled nutrition card",
         ],
       },
       {

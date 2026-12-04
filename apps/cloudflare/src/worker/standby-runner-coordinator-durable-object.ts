@@ -22,7 +22,7 @@ import {
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
   readHostedStandbySlotReleaseId,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
   type HostedStandbyClaimRequest,
   type HostedStandbyClaimResult,
   type HostedStandbyCoordinatorState,
@@ -200,12 +200,15 @@ export class StandbyRunnerCoordinatorDurableObject extends DurableObject {
     return readHostedStandbyReleaseId(this.environment);
   }
 
+  protected effectiveConfiguredTarget(environment: StandbyCoordinatorEnvironment): number {
+    return resolveHostedStandbyEffectiveTarget(environment, Date.now());
+  }
+
   private desiredTarget(): number {
-    const target = readHostedStandbyTarget(this.environment);
+    const target = this.effectiveConfiguredTarget(this.environment);
     const state = this.store.readState();
     return state.releaseId !== null && state.region === HOSTED_RUNNER_REGION
-      && state.releaseId === this.currentReleaseId(state.releaseId)
-      && readHostedStandbyMode(this.environment) !== "off" ? target : 0;
+      && state.releaseId === this.currentReleaseId(state.releaseId) ? target : 0;
   }
 
   private rebalance(): void {
@@ -328,10 +331,13 @@ export class StandbyRunnerCoordinatorDurableObject extends DurableObject {
       );
       if (proof.slotName !== slotName || proof.releaseId !== releaseId
         || proof.region !== HOSTED_RUNNER_REGION || proof.prepared !== true
-        || !proof.runnerImage || !hostedRunnerReleaseImageMatches(
-          this.environment, releaseId, proof.runnerImage.bundleFingerprint, proof.runnerImage.sourceFingerprint,
-        )) {
+        || !proof.runnerImage) {
         throw new Error("Hosted standby preparation proof is invalid.");
+      }
+      if (!hostedRunnerReleaseImageMatches(
+        this.environment, releaseId, proof.runnerImage.bundleFingerprint, proof.runnerImage.sourceFingerprint,
+      )) {
+        throw new Error("Hosted standby preparation proof failed runner_image_fingerprints.");
       }
       if (kind === "reproof" && !this.store.isInventoryPhase(slotName, "ready")) return true;
       this.transactionSync(() => {
@@ -344,15 +350,25 @@ export class StandbyRunnerCoordinatorDurableObject extends DurableObject {
       if (kind === "reproof" && !this.store.isInventoryPhase(slotName, "ready")) return true;
       this.transactionSync(() => this.store.rememberDrain(slotName, Date.now()));
       this.recordPreparation(kind, "failed", startedAtMs);
+      const durationMs = Math.max(0, Date.now() - startedAtMs);
+      const errorCode = deriveHostedExecutionErrorCode(error);
+      const failureReason = classifyStandbyPreparationFailureReason(error, errorCode);
+      const expectedDeployRecycle = kind === "reproof"
+        && (failureReason === "stale_release" || failureReason === "image_mismatch");
       emitHostedExecutionStructuredLog({
         component: "cloudflare.standby",
         details: {
-          errorCode: deriveHostedExecutionErrorCode(error),
+          durationMs,
+          errorCode,
           errorName: readHostedExecutionSafeErrorName(error),
+          standbyFailureReason: failureReason,
+          standbyPreparationKind: kind,
         },
-        level: "warn",
-        message: "Hosted standby provisioning failed.",
-        phase: "failed",
+        level: expectedDeployRecycle ? "info" : "warn",
+        message: expectedDeployRecycle
+          ? "Hosted standby slot recycled after release or image update."
+          : "Hosted standby provisioning failed.",
+        phase: expectedDeployRecycle ? "container.ready" : "failed",
       });
       return false;
     }
@@ -686,6 +702,42 @@ async function withRpcDeadline<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+type StandbyPreparationFailureReason =
+  | "health_unavailable"
+  | "image_mismatch"
+  | "invalid_proof"
+  | "not_eligible"
+  | "rpc_error"
+  | "stale_release"
+  | "timeout";
+
+function classifyStandbyPreparationFailureReason(
+  error: unknown,
+  errorCode: string,
+): StandbyPreparationFailureReason {
+  if (errorCode === "timeout") return "timeout";
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  if (message.includes("release is stale") || message.includes("drain-only")) {
+    return "stale_release";
+  }
+  if (
+    message.includes("runner_image_fingerprints")
+    || message.includes("hosted_worker_release_id")
+  ) {
+    return "image_mismatch";
+  }
+  if (message.includes("preparation proof is invalid") || message.includes("pristine readiness proof")) {
+    return "invalid_proof";
+  }
+  if (message.includes("not eligible")) {
+    return "not_eligible";
+  }
+  if (message.includes("health proof was unavailable")) {
+    return "health_unavailable";
+  }
+  return "rpc_error";
 }
 
 function requireReleaseAndRegion(input: { releaseId: string; region: string }): void {

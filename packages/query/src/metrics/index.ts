@@ -116,8 +116,16 @@ export interface SampleSummaryMetricEvidence {
   unit: string | null;
 }
 
-export function extractMetricPointsFromMetricRows(rows: readonly MetricRowEvidence[]): MetricPoint[] {
-  return dedupeMetricPoints(rows.flatMap(metricPointFromMetricRow)).sort(compareMetricPointDesc);
+export function extractMetricPointsFromMetricRows(
+  rows: readonly MetricRowEvidence[],
+  metricKeys?: ReadonlySet<string>,
+): MetricPoint[] {
+  const points: MetricPoint[] = [];
+  for (const row of rows) {
+    const point = metricPointFromMetricRow(row);
+    if (point && (!metricKeys || metricKeys.has(point.metricKey))) points.push(point);
+  }
+  return dedupeMetricPoints(points).sort(compareMetricPointDesc);
 }
 
 export function extractMetricPointsFromSampleSummaries(summaries: readonly SampleSummaryMetricEvidence[]): MetricPoint[] {
@@ -202,15 +210,15 @@ function metricPointFromSampleSummary(summary: SampleSummaryMetricEvidence): Met
   })];
 }
 
-function metricPointFromMetricRow(row: MetricRowEvidence): MetricPoint[] {
+function metricPointFromMetricRow(row: MetricRowEvidence): MetricPoint | null {
   if (typeof row.value !== "number" || !Number.isFinite(row.value)) {
-    return [];
+    return null;
   }
   const definition = resolveMetricDefinition(row.metricKey) ?? createCustomMetricDefinition(row.metricKey, row.unit);
 
   const observedAt = row.date.includes("T") ? row.date : `${row.date}T00:00:00.000Z`;
   const normalized = normalizeMetricValue({ metricKey: definition.key, unit: row.unit ?? definition.displayUnit, value: row.value });
-  return [createMetricPoint({
+  return createMetricPoint({
     biomarkerKey: definition.biomarkerKey,
     canonicalUnit: normalized.canonicalUnit,
     canonicalValue: normalized.canonicalValue,
@@ -245,7 +253,7 @@ function metricPointFromMetricRow(row: MetricRowEvidence): MetricPoint[] {
     textValue: null,
     unit: row.unit ?? definition.displayUnit,
     value: row.value,
-  })];
+  });
 }
 
 function metricPointsFromCanonicalEntity(entity: CanonicalEntity): MetricPoint[] {

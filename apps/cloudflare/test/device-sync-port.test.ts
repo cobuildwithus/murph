@@ -210,14 +210,15 @@ describe("hosted device-sync runtime port", () => {
       attempt.push(body);
 
       if (attemptIndex === 0 && attempt.length === 2) {
+        const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
         resolveSecondRequestStarted?.();
         return await new Promise<Response>((_resolve, reject) => {
-          const rejectForAbort = () => reject(request.signal.reason);
-          if (request.signal.aborted) {
+          const rejectForAbort = () => reject(signal.reason);
+          if (signal.aborted) {
             rejectForAbort();
             return;
           }
-          request.signal.addEventListener("abort", rejectForAbort, { once: true });
+          signal.addEventListener("abort", rejectForAbort, { once: true });
         });
       }
 

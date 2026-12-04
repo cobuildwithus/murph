@@ -386,10 +386,10 @@ and allowance, and answers `{posts}`, how many it started.
 Cloudflare stores and resizes health post photos and run paintings and can read those images. Murph checks that each viewer can see the post before issuing a link that works for up to five minutes.
 The Ops action `POST /api/ops/image-migration {memberId}` converts up to 25 legacy photos and 25 inline paintings per call. Repeating it resumes interrupted copies and old-object cleanup.
 
-The 1200 by 800 painting has its own attachment slot. Removing the route card retires it. Deleting the post retires both slots. Published reads give the route chart `painting:
-"/api/game/v1/health/posts/{id}/painting"` once it is stored, and also during
-the post's first five minutes, while it is being made. The authenticated `GET`
-there returns the signed link while the post still carries its route card and answers 404 until the painting exists. During migration, an inline painting still returns JPEG bytes. The app shows the painting without drawing the route over it, and its
+The 1200 by 800 painting has its own attachment slot. Removing the route card retires it. Deleting the post retires both slots.
+A published route chart's `painting` is `/api/game/v1/health/posts/{postId}/painting?v={attachmentId}` once the attachment exists.
+A replacement attachment gives the app a new cache key. During the post's first five minutes, a pending painting uses the bare path. A legacy inline painting also uses the bare path.
+The authenticated `GET` ignores `v`, checks that the viewer can still read the painting and returns the current signed link, or JPEG bytes for a legacy inline painting. It answers 404 until a painting exists. The app shows the painting without drawing the route over it, and its
 muted map with the route line until then or when there is none. Previews never
 carry a painting. Cards posted before per-post paintings may hold an `art` key
 for a retired shared area painting; reads drop it.
@@ -427,8 +427,10 @@ have since changed. Deleting the post removes the shared cards. The private
 summary remains available in Settings export.
 
 Posts include `id`, `authorMemberId`, `firstName`, `avatarUrl`, `createdAt`,
-`version`, `caption`, `cards`, `attachmentId` and `cheered`. Each published
-card carries `{id, specRevision, spec}`. When a renderer exists, Web adds
+`version`, `caption`, `cards`, `attachmentId` and `cheered`.
+On feed, profile and single-post reads, `?delivery=signed` adds optional `photoDelivery` beside `attachmentId` and optional `paintingDelivery` beside `painting` in `cards[].spec.chart` for a published route map.
+Each delivery contains `{url, expiresAt}` for the five-minute `photo` rendition. A legacy image or an individual signing failure leaves the corresponding field absent. The app can still use the first-party GET. Responses use `Cache-Control: private, no-store`.
+Each published card carries `{id, specRevision, spec}`. When a renderer exists, Web adds
 `picture` inside the spec at read time. The value is an authenticated API path
 with the card ID encoded as one path segment. Candidate previews use the
 candidate ID and the wins route. Web generates each PNG on request and serves

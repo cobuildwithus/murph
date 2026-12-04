@@ -10,6 +10,7 @@ import {
 import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { getHeapStatistics } from "node:v8";
 
 import {
   buildHostedExecutionSafeErrorDetails,
@@ -2221,9 +2222,10 @@ async function emitHostedContainerActiveJobDiagnosticSnapshot(input: {
   stage: string;
   userId: string;
 }): Promise<void> {
-  const [memoryCurrentRaw, memoryMaxRaw] = await Promise.all([
+  const [memoryCurrentRaw, memoryMaxRaw, processStatusRaw] = await Promise.all([
     readOptionalHostedContainerProcessText(input.processApi, "/sys/fs/cgroup/memory.current"),
     readOptionalHostedContainerProcessText(input.processApi, "/sys/fs/cgroup/memory.max"),
+    readOptionalHostedContainerProcessText(input.processApi, "/proc/self/status"),
   ]);
   const memoryUsage = process.memoryUsage();
 
@@ -2233,10 +2235,16 @@ async function emitHostedContainerActiveJobDiagnosticSnapshot(input: {
       cgroupMemoryCurrentBytes: parseCgroupMemoryValue(memoryCurrentRaw),
       cgroupMemoryMaxBytes: parseCgroupMemoryValue(memoryMaxRaw),
       lifecycleStage: "entrypoint-active-job-diagnostic",
+      processArrayBuffersBytes: memoryUsage.arrayBuffers,
+      processExternalBytes: memoryUsage.external,
+      processHeapTotalBytes: memoryUsage.heapTotal,
       processHeapUsedBytes: memoryUsage.heapUsed,
       processPid: process.pid,
+      processRssAnonBytes: parseProcessStatusBytes(processStatusRaw, "RssAnon"),
       processRssBytes: memoryUsage.rss,
+      processRssFileBytes: parseProcessStatusBytes(processStatusRaw, "RssFile"),
       stage: input.stage,
+      v8HeapSizeLimitBytes: getHeapStatistics().heap_size_limit,
       workspaceAttemptId:
         input.job.kind === "workspace-invocation" ? input.job.request.attemptId : null,
       workspaceVersion:
@@ -2267,6 +2275,16 @@ function parseCgroupMemoryValue(value: string | null): number | null {
 
   const parsed = Number.parseInt(normalized, 10);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+// Linux /proc/self/status reports resident kB: RssAnon is heap (V8 and native)
+// memory, RssFile is file-backed mappings. Null off Linux.
+function parseProcessStatusBytes(
+  status: string | null,
+  field: "RssAnon" | "RssFile",
+): number | null {
+  const kibibytes = status?.match(new RegExp(`^${field}:\\s*(\\d+) kB$`, "mu"))?.[1];
+  return kibibytes === undefined ? null : Number(kibibytes) * 1024;
 }
 
 function isHostedAssistantConfigurationError(

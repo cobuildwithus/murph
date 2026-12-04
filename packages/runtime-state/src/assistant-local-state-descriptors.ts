@@ -136,6 +136,10 @@ export const assistantLocalStateDescriptors: readonly VaultLocalStatePathDescrip
     "Hosted system mailbox pending item state that must move with hosted runtime continuity.",
   ),
   definePortableRebuildableAssistantFile(
+    ".runtime/operations/assistant/hosted-browser-vault-replica-oversize.json",
+    "Source state hash whose browser-vault replica exceeded the size cap, so an unchanged vault skips rebuilding it on every wake; losing it costs one rebuild.",
+  ),
+  definePortableRebuildableAssistantFile(
     ".runtime/operations/assistant/hosted-pending-image-completion-hint.json",
     "Fixed-size hosted image-completion recovery hint that moves with pending-input continuity and can be rebuilt from the canonical pending index.",
   ),

@@ -201,7 +201,7 @@ describe('assistant real Codex local runner', () => {
       '--reporter=default',
       'test/assistant-codex-real-e2e.test.ts',
       '--testNamePattern',
-      '^real Codex adaptive wearable saves \\(10 days\\)$',
+      '^real Codex adaptive wearable > saves \\(10 days\\)$',
       '--tagsFilter',
       'real-codex-live',
     ])

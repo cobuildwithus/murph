@@ -19,7 +19,6 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  clearHostedBrowserVaultWarmSourceStateHash: vi.fn(),
   runPackageHostedWorkspaceInvocation: vi.fn(),
 }));
 
@@ -28,8 +27,6 @@ vi.mock("@murphai/assistant-runtime", async () => {
     "@murphai/assistant-runtime",
   );
   return {
-    clearHostedBrowserVaultWarmSourceStateHash:
-      mocks.clearHostedBrowserVaultWarmSourceStateHash,
     createCoalescingRuntimeWakeSignal: actual.createCoalescingRuntimeWakeSignal,
   };
 });
@@ -260,9 +257,6 @@ describe("runHostedWorkspaceInvocation", () => {
     if (!capturedInput) {
       throw new Error("Expected direct invocation to call the package invocation.");
     }
-    expect(mocks.clearHostedBrowserVaultWarmSourceStateHash).toHaveBeenCalledWith({
-      vaultRoot: expectedVaultRoot,
-    });
     expect(capturedInput.vaultRoot).toBe(expectedVaultRoot);
     expect(capturedInput.mailboxPayloadDecoder).toBeTruthy();
     const capturedConversationActivity = capturedInput.onConversationActivityObserved;
@@ -684,7 +678,6 @@ describe("runHostedWorkspaceInvocation", () => {
       waitForBackgroundAssistantWork,
     })).rejects.toThrow("direct invocation cancelled");
 
-    expect(mocks.clearHostedBrowserVaultWarmSourceStateHash).not.toHaveBeenCalled();
     expect(mocks.runPackageHostedWorkspaceInvocation).not.toHaveBeenCalled();
   });
 

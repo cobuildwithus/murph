@@ -5,6 +5,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 
 import {
   resignHostedDomainRootEnvelopesBatch,
+  rewrapDecryptOnlyRuntimeHostedDomainRootsBatch,
   rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch,
   rotateHostedDomainRootsToActiveRecipientBatch,
 } from "../hosted-crypto/domain-root-store";
@@ -109,8 +110,11 @@ export async function runHostedCryptoMigrationOperation({ prisma, ...request }: 
       const { rotated, conflicts, nextCursor } = await rotateHostedDomainRootsToActiveRecipientBatch(input);
       return { operation, rotated, conflicts, nextAfterId: nextCursor };
     }
+    case "rewrap-decrypt-only-runtime-batch":
     case "rewrap-kms-readable-batch": {
-      const { scanned, rewrapped, skipped, conflicts, nextAfterId } = await rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch(input);
+      const batch = operation === "rewrap-decrypt-only-runtime-batch"
+        ? rewrapDecryptOnlyRuntimeHostedDomainRootsBatch : rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch;
+      const { scanned, rewrapped, skipped, conflicts, nextAfterId } = await batch(input);
       return { operation, scanned, rewrapped, skipped, conflicts, nextAfterId };
     }
   }

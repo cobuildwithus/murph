@@ -1,3 +1,4 @@
+import { readHostedExecutionSignatureHeaders } from "@murphai/hosted-execution/auth";
 import { CLINICAL_DAILY_NOTICE_REVISION } from "@murphai/hosted-execution/clinical-records-boundary";
 import { readHostedRunnerDeployment, scopeHostedRunnerReleaseEnvironment } from "../../hosted-runner-release.ts";
 import {
@@ -49,7 +50,7 @@ import {
   createHostedRunnerSlotName,
   readHostedStandbyMode,
   readHostedStandbyReleaseId,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
   resolveHostedStandbyCoordinatorName,
   requireHostedRunnerSlotLifecycle,
 } from "../../standby-runner-contract.ts";
@@ -110,12 +111,14 @@ export const deploySmokeRoutes: readonly DeclarativeRoute<WorkerRouteContext>[] 
 export function handleTemporalWorkerBindingAdmissionRoute(
   context: WorkerRouteContext,
 ): Response {
+  const { keyId: signingKeyId } = readHostedExecutionSignatureHeaders(context.request.headers);
+  if (!signingKeyId) return json({ error: "Unauthorized" }, 401);
   const admission = {
     bindingContractRevision: HOSTED_TEMPORAL_WORKER_BINDING_CONTRACT_REVISION,
     environment: "production",
     kind: HOSTED_TEMPORAL_WORKER_BINDING_ADMISSION_KIND,
     owner: "cloudflare",
-    signingKeyId: context.environment.webCallbackSigning.keyId,
+    signingKeyId,
   } satisfies HostedTemporalWorkerBindingAdmission;
   const response = json(admission);
   response.headers.set("cache-control", "no-store");
@@ -298,7 +301,7 @@ async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
   // This never claims a slot or invokes a member's runtime.
   await coordinator.ensureReadyStandby({ releaseId, region: HOSTED_RUNNER_REGION });
   const state = await coordinator.readStandbyCoordinatorState();
-  const target = readHostedStandbyTarget(env);
+  const target = resolveHostedStandbyEffectiveTarget(env);
   const readyCount = new Set(state.readySlotNames).size;
   const provisioningCount = state.provisioningSlotNames.length;
   const releaseMatches = state.releaseId === releaseId && state.region === HOSTED_RUNNER_REGION;

@@ -14,6 +14,7 @@ export {
   parseCallbackVerificationKey,
   parsePrivateCallbackSigningJwk,
   readCallbackVerificationKeyring,
+  signCallbackPayload,
   toPublicCallbackSigningJwk,
   verifyCallbackSignature,
   type CallbackVerificationKey,

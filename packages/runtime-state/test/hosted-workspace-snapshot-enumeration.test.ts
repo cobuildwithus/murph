@@ -17,6 +17,7 @@ describe("hosted workspace snapshot enumeration races", () => {
       "journal/entry.md",
       ".runtime/operations/assistant/state/new-continuity.json",
       ".runtime/operations/assistant/diagnostics/snapshot.json",
+      ".runtime/operations/assistant/hosted-browser-vault-replica-oversize.json",
       ".runtime/projections/query-entities.sqlite",
       ".runtime/projections/query-metrics.sqlite",
       ".runtime/projections/query-wearables.sqlite",

@@ -331,11 +331,8 @@ export {
   createHostedBrowserVaultReplicaRefreshFromWorkspace,
   hashHostedBrowserVaultReplicaSources,
   createHostedBrowserVaultReplicaForSourceState,
-  clearHostedBrowserVaultWarmSourceStateHash,
-  readHostedBrowserVaultWarmSourceStateHash,
   refreshHostedBrowserVaultReplicaFromRuntime,
   summarizeHostedBrowserVaultReplicaContent,
-  writeHostedBrowserVaultWarmSourceStateHashBestEffort,
 } from "./hosted-runtime/browser-vault-replica.ts";
 export { parseHostedCanonicalWriteReceiptArtifact } from "./hosted-runtime/canonical-write-receipt.ts";
 export type {

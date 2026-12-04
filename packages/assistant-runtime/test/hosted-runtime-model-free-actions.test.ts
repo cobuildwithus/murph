@@ -559,9 +559,6 @@ test.each([
     } else if (boundary === "permanent oversized replica") {
       mocks.refreshHostedBrowserVaultReplicaFromRuntime.mockImplementationOnce(async () => ({
         status: "refresh_failed_too_large", maxBytes: 1, byteLength: 2,
-        content: { entities: 0, hasPrivateContent: false, labResultRows: 0,
-          metricGoalProgressRows: 0, metricRows: 0, metricSelectionRows: 0,
-          searchRows: 0, sourceHealthRows: 0, timelineRows: 0, weeklySampleSummaries: 0 },
         source: { fileCount: 1, totalBytes: 2 },
       }));
     } else if (boundary === "newer-owner publish conflict") {

@@ -180,3 +180,19 @@ it("credits both strength releases and describes frequency category selection", 
   expect(entry.item.details).toContain("highest frequency category");
   expect(entry.item.sourcePullRequests).toEqual([5522, 5523]);
 });
+
+it("rejects em dashes in member-facing changelog prose", () => {
+  const root = createContentRoot();
+  writeEntry(root, "2026-12-04", "em-dash-check", 1, {
+    item: {
+      id: "em-dash-check",
+      kind: "improvement",
+      priority: 3,
+      relevanceTags: ["games"],
+      sourcePullRequests: [1],
+      summary: "Games now end on Friday — right after the last check-in day.",
+      title: "Faster game results",
+    },
+  });
+  expect(() => loadChangelogFragmentEditions(root)).toThrow(/em dashes/u);
+});
