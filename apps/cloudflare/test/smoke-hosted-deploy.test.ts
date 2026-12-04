@@ -281,14 +281,18 @@ describe("runSmokeHostedDeploy", () => {
   });
 
   it.each([
-    { label: "current ready inventory", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: true }, passes: true, inPlace: false },
-    { label: "missing inventory", proof: null, passes: false, inPlace: false },
-    { label: "wrong target", proof: { ready: true, readyCount: 1, provisioningCount: 0, target: 1, releaseMatches: true }, passes: false, inPlace: false },
-    { label: "stale release", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: false }, passes: false, inPlace: false },
-    { label: "pending preparation", proof: { ready: true, readyCount: 2, provisioningCount: 1, target: 2, releaseMatches: true }, passes: false, inPlace: false },
-    { label: "suppressed transition inventory", proof: { ready: true, readyCount: 0, provisioningCount: 0, target: 0, releaseMatches: true }, passes: false, inPlace: true },
-    { label: "ready transition inventory", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: true }, passes: true, inPlace: true },
-  ])("requires $label proof in the protected standby smoke", async ({ proof, passes, inPlace }) => {
+    { label: "current ready inventory", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: true }, passes: true, inPlace: false, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "missing inventory", proof: null, passes: false, inPlace: false, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "wrong target", proof: { ready: true, readyCount: 1, provisioningCount: 0, target: 1, releaseMatches: true }, passes: false, inPlace: false, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "stale release", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: false }, passes: false, inPlace: false, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "pending preparation", proof: { ready: true, readyCount: 2, provisioningCount: 1, target: 2, releaseMatches: true }, passes: false, inPlace: false, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "suppressed transition inventory", proof: { ready: true, readyCount: 0, provisioningCount: 0, target: 0, releaseMatches: true }, passes: false, inPlace: true, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "ready transition inventory", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: true }, passes: true, inPlace: true, nowIso: "2026-01-15T17:00:00Z" },
+    { label: "quiet-window zero inventory", proof: { ready: true, readyCount: 0, provisioningCount: 0, target: 0, releaseMatches: true }, passes: true, inPlace: false, nowIso: "2026-01-15T08:00:00Z" },
+    { label: "quiet-window stale daytime inventory", proof: { ready: true, readyCount: 2, provisioningCount: 0, target: 2, releaseMatches: true }, passes: false, inPlace: false, nowIso: "2026-01-15T08:00:00Z" },
+  ])("requires $label proof in the protected standby smoke", async ({ proof, passes, inPlace, nowIso }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse(nowIso));
     const root = await mkdtemp(path.join(os.tmpdir(), "cloudflare-standby-smoke-"));
     const manifestPath = path.join(root, "manifest.json");
     const manifest = { buildSkipped: false, bundleFingerprint: "expected-bundle", sourceFingerprint: "expected-source" };
@@ -324,6 +328,7 @@ describe("runSmokeHostedDeploy", () => {
       if (passes) await expect(smoke).resolves.toBeUndefined();
       else await expect(smoke).rejects.toThrow("standby inventory");
     } finally {
+      vi.useRealTimers();
       await rm(root, { recursive: true, force: true });
     }
   });

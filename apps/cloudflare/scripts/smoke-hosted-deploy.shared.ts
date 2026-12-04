@@ -40,7 +40,7 @@ import {
 } from "../src/deploy-smoke-live-model.ts";
 import {
   readHostedStandbyMode,
-  readHostedStandbyTarget,
+  resolveHostedStandbyEffectiveTarget,
 } from "../src/standby-runner-contract.ts";
 import type {
   HostedStandbyMode,
@@ -395,10 +395,13 @@ function assertSmokeStandbyInventory(
 ): void {
   const mode = resolveSmokeExpectedStandbyMode(source);
   if (mode === null || mode === "off") return;
-  const target = readHostedStandbyTarget(source);
+  const target = resolveHostedStandbyEffectiveTarget({
+    HOSTED_EXECUTION_STANDBY_MODE: mode,
+    HOSTED_EXECUTION_STANDBY_TARGET: source.HOSTED_EXECUTION_STANDBY_TARGET,
+  });
   if (!inventory || inventory.ready !== true || inventory.releaseMatches !== true
     || inventory.target !== target || inventory.readyCount !== target || inventory.provisioningCount !== 0) {
-    throw new RunnerContainerSmokeRetryableError("Deploy standby inventory proof is missing or does not match the configured target.");
+    throw new RunnerContainerSmokeRetryableError("Deploy standby inventory proof is missing or does not match the expected target.");
   }
 }
 

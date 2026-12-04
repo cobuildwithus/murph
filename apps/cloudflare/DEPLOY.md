@@ -2034,7 +2034,10 @@ Core execution tuning:
   reconcile before new allocation. Invalid modes fail deploy/runtime parsing.
 - `HOSTED_EXECUTION_STANDBY_TARGET` defaults to `2`, accepts integers from `0`
   through `32`, and cannot exceed the unified application's capacity. This is
-  a total global ready inventory, not a per-region reservation. Rendered Worker
+  a total global ready inventory, not a per-region reservation. During the
+  overnight quiet window (`01:00`–`06:00 America/New_York`), the coordinator's
+  effective target drops to `0` so idle standby slots drain and retire cleanly,
+  then resumes on the `06:00 America/New_York` scheduled tick. Rendered Worker
   config carries its canonical string value.
 - `CF_CONTAINER_MAX_INSTANCES` is the total member fleet budget (default `1000`
   for an unconfigured environment, with zero legacy reservation).
@@ -2997,12 +3000,14 @@ The GitHub deploy workflow enables `HOSTED_EXECUTION_SMOKE_RUNNER_CONTAINER` for
 
 When standby mode is `shadow` or `allocate`, the initial signed container smoke
 asks the candidate-release global coordinator to maintain inventory and reads its
-canonical state. It requires the configured number of distinct ready slots and
-no pending preparation. Incomplete inventory returns a retryable failure before
+canonical state. It requires the effective number of distinct ready slots and
+no pending preparation (`HOSTED_EXECUTION_STANDBY_TARGET`, default two, during
+active hours, or `0` during the `01:00`–`06:00 America/New_York` quiet window).
+Incomplete inventory returns a retryable failure before
 starting the container probe. The response exposes only counts and release-match
 metadata; it never returns slot names or claims a slot. The CLI requires this
-proof when the expected mode is enabled, using `HOSTED_EXECUTION_STANDBY_TARGET`
-(default two). This proves a ready inventory snapshot; the migration checks
+proof when the expected mode is enabled, using the same effective target
+resolver. This proves a ready inventory snapshot; the migration checks
 above still own failed preparation recovery, drain, foreground allocation and
 background exclusion.
 

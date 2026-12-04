@@ -16,6 +16,20 @@ export const HOSTED_STANDBY_CLAIM_TIMEOUT_MS = 1_000;
 export const HOSTED_STANDBY_READY_TIMEOUT_MS = 75_000;
 export const HOSTED_STANDBY_ORPHAN_GRACE_MS = 2 * 60_000;
 export const HOSTED_STANDBY_RETRY_MS = 30_000;
+export const HOSTED_STANDBY_QUIET_TIME_ZONE = "America/New_York" as const;
+export const HOSTED_STANDBY_QUIET_START_HOUR = 1;
+export const HOSTED_STANDBY_QUIET_END_HOUR = 6;
+
+let hostedStandbyQuietHourFormatter: Intl.DateTimeFormat | null = null;
+
+function readHostedStandbyQuietHourFormatter(): Intl.DateTimeFormat {
+  hostedStandbyQuietHourFormatter ??= new Intl.DateTimeFormat("en-US", {
+    hour: "numeric",
+    hourCycle: "h23",
+    timeZone: HOSTED_STANDBY_QUIET_TIME_ZONE,
+  });
+  return hostedStandbyQuietHourFormatter;
+}
 
 export type HostedStandbyMode = "allocate" | "off" | "shadow";
 
@@ -216,6 +230,23 @@ export function readHostedStandbyTarget(
     throw new TypeError("HOSTED_EXECUTION_STANDBY_TARGET must be an integer from 0 to 32.");
   }
   return value;
+}
+
+export function isHostedStandbyQuietWindow(nowMs = Date.now()): boolean {
+  const hour = Number(readHostedStandbyQuietHourFormatter().format(nowMs)) % 24;
+  return hour >= HOSTED_STANDBY_QUIET_START_HOUR && hour < HOSTED_STANDBY_QUIET_END_HOUR;
+}
+
+export function resolveHostedStandbyEffectiveTarget(
+  source: Readonly<Record<string, unknown>>,
+  nowMs = Date.now(),
+): number {
+  const mode = readHostedStandbyMode(source);
+  const target = readHostedStandbyTarget(source);
+  if (mode === "off" || target === 0 || isHostedStandbyQuietWindow(nowMs)) {
+    return 0;
+  }
+  return target;
 }
 
 export function readHostedStandbyReleaseId(

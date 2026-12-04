@@ -183,7 +183,12 @@ target before promotion; both use the same lifecycle implementation. See
 Warm and cold allocations use the same opaque target identity and lifecycle.
 `HOSTED_EXECUTION_STANDBY_TARGET` selects the number of pristine ready slots:
 its default is `2`, and valid values are integers from `0` through `32`. This is
-one global inventory, not a separate target in every region.
+one global inventory, not a separate target in every region. During the
+overnight quiet window (`01:00`–`06:00 America/New_York`), effective ready
+inventory drops to `0` so idle standby slots drain and retire cleanly; normal
+refill resumes at `06:00 America/New_York` on the scheduled coordinator tick,
+while any overnight foreground message falls back directly to the same cold
+allocation lifecycle.
 
 `HOSTED_EXECUTION_STANDBY_MODE` controls inventory only:
 
