@@ -3,6 +3,7 @@ import {
   buildHostedExecutionMemberActivatedWake,
   buildHostedExecutionPendingEffectsReconcileRequestedWake,
 } from "@murphai/hosted-execution";
+import { resolveHostedFlexModel } from "@murphai/hosted-execution/assistant-model";
 import {
   MURPH_ASSISTANT_SIGNUP_WELCOME_MESSAGE,
 } from "@murphai/contracts";
@@ -716,8 +717,10 @@ async function resolveScheduledReminderCronProviderRequestTokenPricingBasis(inpu
       request.method === "POST" && request.url === "/v1/responses"
     );
   const requestSummaries = providerRequests.map(summarizeAssistantProviderRequest);
+  const expectedFlexModel =
+    resolveHostedFlexModel(productionLikeAssistantModel) ?? productionLikeAssistantModel;
   const scheduledReminderRequest = requestSummaries.find((request) =>
-    request.model === productionLikeAssistantModel
+    request.model === expectedFlexModel
   );
   if (!scheduledReminderRequest) {
     throw new Error(await requireScenario().buildFailureMessage(input.userId, [

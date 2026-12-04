@@ -20,7 +20,6 @@ const ROUTES = [
   "/compare/murph-vs-bodybuddy",
   "/compare/murph-vs-commonhealth",
   "/compare/murph-vs-whoop",
-  "/growth",
   "/subprocessors",
   "/consumer-health-data-privacy-policy",
   "/legal",

@@ -427,10 +427,17 @@ describe("hosted clinical records runtime port", () => {
     const controller = new AbortController();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
+      // Listen on the caller's signal directly: undici's Request.signal is a
+      // dependent AbortSignal held weakly and can be GC'd while this promise awaits.
+      const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
       return await new Promise<Response>((_resolve, reject) => {
-        request.signal.addEventListener(
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener(
           "abort",
-          () => reject(request.signal.reason),
+          () => reject(signal.reason),
           { once: true },
         );
       });
@@ -543,11 +550,16 @@ describe("hosted clinical records runtime port", () => {
     const observed: { signal: AbortSignal | null } = { signal: null };
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
-      observed.signal = request.signal;
+      const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
+      observed.signal = signal;
       return await new Promise<Response>((_resolve, reject) => {
-        request.signal.addEventListener(
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener(
           "abort",
-          () => reject(request.signal.reason),
+          () => reject(signal.reason),
           { once: true },
         );
       });

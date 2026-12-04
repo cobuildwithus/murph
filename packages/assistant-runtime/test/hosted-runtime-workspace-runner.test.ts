@@ -7269,12 +7269,13 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
               });
               const deleteStarted = createDeferred<void>();
               const providerFetch = vi.fn<typeof fetch>(async (resource, init) => {
-                const request = new Request(resource, init);
+                const request = resource instanceof Request ? resource : new Request(resource, init);
+                const signal = resource instanceof Request ? resource.signal : (init?.signal ?? request.signal);
                 assert.equal(request.method, "DELETE");
                 return await new Promise<Response>((_resolve, reject) => {
-                  const abort = () => reject(request.signal.reason);
-                  if (request.signal.aborted) abort();
-                  else request.signal.addEventListener("abort", abort, { once: true });
+                  const abort = () => reject(signal.reason);
+                  if (signal.aborted) abort();
+                  else signal.addEventListener("abort", abort, { once: true });
                   deleteStarted.resolve();
                 });
               });

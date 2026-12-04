@@ -8650,18 +8650,19 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     const requestStarted = createDeferred<void>();
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
+      const signal = input instanceof Request ? input.signal : (init?.signal ?? request.signal);
       requestStarted.resolve();
       return await new Promise<Response>((_resolve, reject) => {
         const abort = () => reject(
-          request.signal.reason instanceof Error
-            ? request.signal.reason
+          signal.reason instanceof Error
+            ? signal.reason
             : new DOMException("Synthetic dirty acknowledgement aborted.", "AbortError"),
         );
-        if (request.signal.aborted) {
+        if (signal.aborted) {
           abort();
           return;
         }
-        request.signal.addEventListener("abort", abort, { once: true });
+        signal.addEventListener("abort", abort, { once: true });
       });
     });
     const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({

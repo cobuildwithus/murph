@@ -1205,6 +1205,13 @@ async function createVaultSnapshotBundle(input: {
       {
         root: input.vaultRoot,
         rootKey: "vault",
+        // Match production vault snapshot exclusions so transient lock/temp
+        // directories cleaned up concurrently cannot cause scandir ENOENT.
+        shouldIncludeRelativePath: (relativePath) =>
+          relativePath !== ".runtime/locks"
+          && !relativePath.startsWith(".runtime/locks/")
+          && relativePath !== ".runtime/tmp"
+          && !relativePath.startsWith(".runtime/tmp/"),
       },
     ],
   });
