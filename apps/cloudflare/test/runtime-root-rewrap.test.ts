@@ -1,3 +1,4 @@
+import { parseCallbackVerificationKey } from "@murphai/hosted-execution/auth";
 import * as roots from "@murphai/runtime-state";
 import { beforeAll, expect, it, vi } from "vitest";
 import {
@@ -43,26 +44,69 @@ it.each(["wrong domain", "classical authority", "invalid signature", "optional r
   },
 );
 
-it.each(["active source", "disabled source", "classical target", "classical callback", "untrusted authority", "missing authority version"])(
+it.each(["same source and target", "disabled source", "disabled target", "classical target", "untrusted authority", "missing authority version"])(
   "rejects %s", async kind => {
     const env = structuredClone(fixture.environment);
     const keys = env.hostedCrypto;
     const capability = { ...fixture.capability };
-    if (kind === "active source") {
+    if (kind === "same source and target") {
       keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID = capability.targetRecipientKeyId = "source";
       keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON = "{}";
     }
     if (kind === "disabled source") keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON =
       keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON.replace("decrypt_only", "disabled");
-    if (kind === "active source" || kind === "classical target") keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK = JSON.stringify(fixture.source.privateKeyJwk);
+    if (kind === "disabled target") {
+      keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID = "source";
+      keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK = JSON.stringify(fixture.source.privateKeyJwk);
+      keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON = JSON.stringify({
+        target: { status: "disabled", recipient: "cloudflare-automation-secret", privateJwk: fixture.target.privateKeyJwk },
+      });
+    }
+    if (kind === "same source and target" || kind === "classical target") keys.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK = JSON.stringify(fixture.source.privateKeyJwk);
     if (kind === "missing authority version") keys.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION = "";
     if (kind === "untrusted authority") keys.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2 = "{}";
-    if (kind === "classical callback") env.webCallbackSigning.privateKeyJwkJson = JSON.stringify(
-      generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "jwk" }),
-    );
     expect((await submit({ capability, envelope: fixture.envelope }, env)).status).toBe(400);
   },
 );
+
+it("supports in-place rotation from active P-256 to standby ML-KEM-768 with an ES256 callback receipt and rejects alg confusion", async () => {
+  const ecCallback = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const env = structuredClone(fixture.environment);
+  env.hostedCrypto.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID = "source";
+  env.hostedCrypto.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK = JSON.stringify(fixture.source.privateKeyJwk);
+  env.hostedCrypto.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON = JSON.stringify({
+    target: { status: "decrypt_only", recipient: "cloudflare-automation-secret", privateJwk: fixture.target.privateKeyJwk },
+  });
+  env.webCallbackSigning.privateKeyJwkJson = JSON.stringify(ecCallback.privateKey.export({ format: "jwk" }));
+
+  const response = await submit({ capability: fixture.capability, envelope: fixture.envelope }, env);
+  expect(response.status).toBe(200);
+  const parsed = parseRuntimeRootRewrapResponse(await response.json());
+  expect(parsed.receipt.alg).toBe("ES256");
+
+  const ecPublic = parseCallbackVerificationKey(ecCallback.publicKey.export({ format: "jwk" }), "ec callback");
+  const dualKeyring = new Map([["worker", ecPublic], ["worker-pq", fixture.callbackPublic]]);
+  const wrap = await verifyRuntimeRootRewrapReceipt(fixture.capability, parsed, dualKeyring);
+  const recovered = await roots.unwrapHostedDomainRootKeyForRecipient({ privateJwk: fixture.target.privateKeyJwk, wrap });
+  expect(recovered).toEqual(fixture.rootKey);
+
+  // ES256 receipts are only valid during the dual-accept overlap window once ML-DSA-65 is staged.
+  await expect(verifyRuntimeRootRewrapReceipt(
+    fixture.capability,
+    parsed,
+    new Map([["worker", ecPublic]]),
+  )).rejects.toThrow("Invalid runtime rewrap receipt.");
+  await expect(verifyRuntimeRootRewrapReceipt(
+    fixture.capability,
+    { ...parsed, receipt: { ...parsed.receipt, alg: "ML-DSA-65" } },
+    dualKeyring,
+  )).rejects.toThrow("Invalid runtime rewrap receipt.");
+  await expect(verifyRuntimeRootRewrapReceipt(
+    fixture.capability,
+    parsed,
+    new Map([["worker", fixture.callbackPublic]]),
+  )).rejects.toThrow("Invalid runtime rewrap receipt.");
+});
 
 it.each([false, true])("clears both root buffers after the active-key self-check (mismatch=%s)", async mismatch => {
   const unwrap = roots.unwrapHostedDomainRootKeyForRecipient;

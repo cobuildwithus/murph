@@ -32,12 +32,13 @@ export async function handleRuntimeRootRewrap(request: Request, environment: Rew
   try {
     const body = parseRuntimeRootRewrapRequest(await readJsonObject(request, { limitBytes: 16 * 1024 }));
     const { privateKeyJwkJson, keyId } = environment.webCallbackSigning;
-    if (parsePrivateCallbackSigningJwk(privateKeyJwkJson).kty !== "AKP") throw new Error("ML-DSA-65 callback key required.");
+    const callbackKey = parsePrivateCallbackSigningJwk(privateKeyJwkJson);
+    const alg = callbackKey.kty === "AKP" ? "ML-DSA-65" : "ES256";
     const wrap = await rewrapRuntimeRoot(body, environment.hostedCrypto);
     const signature = await signCallbackPayload(privateKeyJwkJson, runtimeRootRewrapReceiptPayload(body.capability, wrap));
     return Response.json({
       schema: RUNTIME_ROOT_REWRAP_SCHEMA, wrap,
-      receipt: { signingKeyId: keyId, alg: "ML-DSA-65", signature: Buffer.from(signature).toString("base64url") },
+      receipt: { signingKeyId: keyId, alg, signature: Buffer.from(signature).toString("base64url") },
     });
   } catch (error) {
     // Parser and crypto errors may include submitted values. Keep them inside the Worker.
@@ -48,7 +49,7 @@ export async function handleRuntimeRootRewrap(request: Request, environment: Rew
 }
 
 async function rewrapRuntimeRoot({ capability, envelope }: RuntimeRootRewrapRequest, env: RewrapEnvironment["hostedCrypto"]) {
-  if (capability.env !== env.HOSTED_CRYPTO_ENV || capability.targetRecipientKeyId !== env.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID) {
+  if (capability.env !== env.HOSTED_CRYPTO_ENV || capability.sourceRecipientKeyId === capability.targetRecipientKeyId) {
     throw new Error("Invalid runtime rewrap environment or target.");
   }
   const [wrap] = envelope.wraps;
@@ -63,9 +64,8 @@ async function rewrapRuntimeRoot({ capability, envelope }: RuntimeRootRewrapRequ
   const recipient = "cloudflare-automation-secret";
   const source = selectHostedRecipientPrivateKeyForDecrypt({ keyring, recipient, recipientKeyId: capability.sourceRecipientKeyId });
   const target = selectHostedRecipientPrivateKeyForDecrypt({ keyring, recipient, recipientKeyId: capability.targetRecipientKeyId });
-  if (source.status !== "decrypt_only" || source.privateJwk.kty !== "EC"
-    || target.status !== "active" || target.privateJwk.kty !== "AKP") {
-    throw new Error("Runtime rewrap requires decrypt-only P-256 and active ML-KEM-768 keys.");
+  if (source.privateJwk.kty !== "EC" || target.privateJwk.kty !== "AKP") {
+    throw new Error("Runtime rewrap requires a P-256 source and an ML-KEM-768 target key.");
   }
   const targetPublicJwk = hostedRecipientPublicMaterial(target.privateJwk);
   if (hostedCryptoSha256(targetPublicJwk) !== capability.targetPublicKeySha256) {

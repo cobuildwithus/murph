@@ -13,6 +13,7 @@ import {
   findHostedDomainRootWrap,
   generateHostedDomainRootKey,
   getHostedDomainRootEnvelopeBody,
+  hostedRecipientPublicMaterial,
   parseHostedDomainRootKeyEnvelope,
   serializeAdditionalAuthenticatedData,
   selectHostedAuthorityVerifyPublicKeyPem,
@@ -1452,7 +1453,7 @@ async function prepareRuntimeRootRewrap(
     domain: envelope.domain, env: config.env, generation: envelope.generation, rootKeyId: envelope.rootKeyId,
     userId: envelope.userId, sourceEnvelopeSha256: hostedCryptoSha256(row.signedEnvelopeJson),
     sourceRecipientKeyId: source.recipientKeyId, targetRecipientKeyId: target.recipientKeyId,
-    targetPublicKeySha256: hostedCryptoSha256(target.publicJwk),
+    targetPublicKeySha256: hostedCryptoSha256(hostedRecipientPublicMaterial(target.publicJwk)),
     nonce: randomBytes(32).toString("hex"), expiresAt: new Date(Date.now() + 60_000).toISOString(),
   };
   assertRuntimeRootWrapContext(source, capability);
