@@ -25,6 +25,10 @@
       "schedule": "* * * * *"
     },
     {
+      "path": "/api/internal/game/warm/cron",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/internal/hosted-growth/usage-referral/cron",
       "schedule": "*/5 * * * *"
     },

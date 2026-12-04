@@ -1071,11 +1071,13 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect((await paintingOf(partner, left.id)).status).toBe(404);
     expect((await paintingOf(author, left.id)).status).toBe(404);
     await attachImage(partner.id, left.id, "photo");
-    imageControl.privateImageDelivery.mockClear();
+    // Signing starts beside the decrypts, before the cards are open, so a link may be made
+    // for the stored painting; with no posted map it has no card to ride on and never leaves.
     const withoutMap = (await (await readPost(partner, left.id, "?delivery=signed")).json()).post;
     expect(withoutMap.cards).toEqual([]);
     expect(withoutMap.attachmentId).toBeNull();
-    expect(imageControl.privateImageDelivery).not.toHaveBeenCalled();
+    expect(withoutMap.photoDelivery).toBeUndefined();
+    expect(JSON.stringify(withoutMap)).not.toMatch(/delivery|https:/iu);
   });
 
   it("replays an interrupted painting reservation and retires a failed stage without consuming a photo draft", async () => {

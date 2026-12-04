@@ -3027,6 +3027,7 @@ Internal hosted maintenance and Cloudflare callback routes:
 - `POST /api/internal/computer/runs/:runId/pause-for-user`
 - `POST /api/internal/computer/runs/:runId/finish`
 - `GET /api/internal/hosted-onboarding/stripe/cron`
+- `GET /api/internal/game/warm/cron` (each minute, so the app's next open finds a ready instance)
 - `GET /api/internal/hosted-growth/usage-referral/cron`
 - `GET /api/internal/hosted-runtime/latency-alert/cron`
 - `GET /api/internal/device-sync/apple-health-reopen-push/cron`

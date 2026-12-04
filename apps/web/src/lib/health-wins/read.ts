@@ -7,6 +7,7 @@ import { readPairBoard } from "../game/board";
 import { openGameTexts } from "../game/crypto";
 import { assertGameMemberAuthCurrentForRead } from "../game/http/auth";
 import { gameNotFound } from "../game/http/errors";
+import { GameRequestTiming } from "../game/http/timing";
 import { gameMediaUrl } from "../game/views";
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
 import { hostedLaunchConsentGrantedSql } from "../legal/consent";
@@ -22,8 +23,8 @@ import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./c
 import type { HealthPostPageQuery } from "./request";
 
 const PAGE_SIZE = 20;
-// Signed links last five minutes, so only the first screen comes signed, all at once; the
-// feed waits for one round of signing. Further posts' images use the image GETs as they show.
+// Signed links last five minutes, so only the first screen comes signed, in one round beside the
+// text decrypts. Further posts' images use the image GETs as they show.
 const SIGNED_POSTS = 6;
 type Db = Prisma.TransactionClient;
 type Auth = HostedNativeMemberAuth;
@@ -153,6 +154,17 @@ function readFrozenCards(fields: readonly (string | null)[]): FrozenHealthCard[]
 type PostImage = { id: string; postId: string; memberId: string; kind: "photo" | "painting"; imageKey: string };
 type SignedPostImages = Map<string, PostImage & { delivery: PrivateImageDelivery }>;
 
+/** A painting signed for a post whose map is not posted is never attached: see withRoutePainting. */
+function postImages(row: PostRow): PostImage[] {
+  const binding = { memberId: row.authorMemberId, postId: row.id };
+  return [
+    ...(row.attachmentId && row.photoImageKey
+      ? [{ ...binding, kind: "photo" as const, id: row.attachmentId, imageKey: row.photoImageKey }] : []),
+    ...(row.paintingId && row.paintingImageKey
+      ? [{ ...binding, kind: "painting" as const, id: row.paintingId, imageKey: row.paintingImageKey }] : []),
+  ];
+}
+
 async function signPostImages(images: PostImage[]) {
   const signed: SignedPostImages = new Map();
   await Promise.all(images.map(async image => {
@@ -173,8 +185,9 @@ function currentDelivery(
   }
 }
 
-async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
-  const fetched = await db.$queryRaw<PostRow[]>(healthPostPageSql(viewer, filter));
+async function preparePosts(db: Db, viewer: string, filter: PostFilter, timing?: GameRequestTiming) {
+  const measure = <T>(phase: string, work: () => Promise<T>) => timing ? timing.measure(phase, work) : work();
+  const fetched = await measure("page", () => db.$queryRaw<PostRow[]>(healthPostPageSql(viewer, filter)));
   const rows = fetched.slice(0, PAGE_SIZE);
   const readable = rows.filter(row => !row.receiptOnly);
   const fields = readable.flatMap(row => {
@@ -183,13 +196,12 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
     if (row.captionEncrypted !== null) entries.unshift({ ...target, field: "caption", value: row.captionEncrypted });
     return entries;
   });
-  const [identities, content, nextCursor] = await settleHealthReads([names(readable),
+  const signing = measure("sign", () => signPostImages(readable.slice(0, SIGNED_POSTS).flatMap(postImages)));
+  const [identities, content, nextCursor] = await measure("texts", () => settleHealthReads([names(readable),
     filter.postId ? openHealthTexts(fields) : openHealthPostPageTexts(fields),
     sealHealthCursor(viewer, filter.author ? `profile:${filter.author}` : "feed", fetched.length > PAGE_SIZE ? rows.at(-1) : undefined),
-  ]);
+  ]));
   let index = 0;
-  const images: PostImage[] = [];
-  let signedPosts = 0;
   const posts = rows.map(row => {
     const receipt = { id: row.id, createdAt: row.createdAt.toISOString(), version: row.version };
     if (row.receiptOnly) return { receipt };
@@ -201,15 +213,6 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
       if (filter.postId) throw new Error("Unreadable health post.");
       return null;
     }
-    const binding = { memberId: row.authorMemberId, postId: row.id };
-    if (signedPosts++ < SIGNED_POSTS) {
-      if (row.attachmentId && row.photoImageKey) {
-        images.push({ ...binding, kind: "photo", id: row.attachmentId, imageKey: row.photoImageKey });
-      }
-      if (row.paintingId && row.paintingImageKey && postedRouteMap(cards)) {
-        images.push({ ...binding, kind: "painting", id: row.paintingId, imageKey: row.paintingImageKey });
-      }
-    }
     return { receipt, post: {
       ...receipt, authorMemberId: row.authorMemberId, ...identities.get(row.authorMemberId)!,
       cheered: row.cheered, caption, cards,
@@ -219,7 +222,7 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter) {
   if (available.length < rows.length) {
     console.warn("Unreadable health posts omitted from page.", { count: rows.length - available.length });
   }
-  return { posts: available, nextCursor, signed: await signPostImages(images) };
+  return { posts: available, nextCursor, signed: await signing };
 }
 
 /** Reject edits, deletion, revoked consent and changed relationships after all slow work. */
@@ -250,9 +253,12 @@ async function finishPosts(db: Db, viewer: string, page: Awaited<ReturnType<type
 }
 
 export async function readHealthFeed(auth: Auth, query: HealthPostPageQuery = {}) {
-  const db = getPrisma(), viewer = auth.member.id;
-  const page = await preparePosts(db, viewer, { cursor: await openHealthCursor(viewer, "feed", query.cursor), signed: query.delivery === "signed" });
-  return finishRead(auth, tx => finishPosts(tx, viewer, page));
+  const db = getPrisma(), viewer = auth.member.id, timing = new GameRequestTiming("game.health.feed.read.timing");
+  const cursor = await timing.measure("cursor", () => openHealthCursor(viewer, "feed", query.cursor));
+  const page = await preparePosts(db, viewer, { cursor, signed: query.delivery === "signed" }, timing);
+  const feed = await timing.measure("finish", () => finishRead(auth, tx => finishPosts(tx, viewer, page)));
+  timing.log({ posts: feed.posts.length, signed: page.signed.size, next: Boolean(query.cursor) });
+  return feed;
 }
 
 export async function readHealthPost(auth: Auth, postId: string, signed = false) {
