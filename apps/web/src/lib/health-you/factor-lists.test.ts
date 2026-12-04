@@ -311,6 +311,38 @@ it("calls a lab moving out of its healthy side worse and a move inside it neithe
   expect(change(4.5, 5.5).change?.better ?? null).toBeNull();
 });
 
+it("says how a row moved only when it has a bar to read the move against", () => {
+  const earlier = "2031-10-13";
+  const you = buildViews(input({ profile: { ...profile, age: 55 }, joined: earlier, checkins: [{ date, smoking: "never" }],
+    labs: [
+      { date: earlier, marker: "apob", value: 150, unit: "mg/dL" }, { date, marker: "apob", value: 110, unit: "mg/dL" },
+      { date: earlier, marker: "albumin", value: 4.9, unit: "g/dL" }, { date, marker: "albumin", value: 3.9, unit: "g/dL" },
+    ] })).you;
+  const row = (key: string) => you.factors.find(f => f.key === key)!;
+  // ApoB moved by more than a tenth, but its reference draws no bar.
+  expect(row("apob")).toMatchObject({ value: "110", list: "needsWork", bar: null });
+  expect(row("apob")).not.toHaveProperty("change");
+  const albumin = row("albumin");
+  expect(albumin.change).toEqual({ from: "4.9", direction: "down", better: false });
+  expect(albumin.bar!.from).toBeGreaterThan(albumin.bar!.you);
+});
+
+it("writes steps a day as whole numbers in the row, its earlier value, its bar labels and the Fitness page", () => {
+  const joined = offset(date, -200), earlier = offset(date, -182);
+  // Eight readings in each nine-day window put the engine's median on a half step.
+  const missed = [offset(date, -2), offset(earlier, -2)];
+  const metrics = Array.from({ length: 201 }, (_, i) => ({ date: offset(joined, i), key: "steps", method: "device",
+    provider: "garmin", unit: "steps", value: (i > 100 ? 7412 : 5210) + (i % 2) })).filter(r => !missed.includes(r.date));
+  const evidence = adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] });
+  expect(snapshot(evidence, date, profile.age, "2").steps).toMatchObject({ value: 7412.5, unit: "steps/day" });
+  const views = buildViews(input(evidence));
+  const steps = views.you.factors.find(f => f.key === "steps")!;
+  expect(steps).toMatchObject({ value: "7,413", unit: "steps a day", change: { from: "5,211", direction: "up", better: true } });
+  expect(steps.bar!.from).toBeLessThan(steps.bar!.you);
+  expect(steps.bar!.labels.map(l => l.text)).toEqual(["11,000"]);
+  expect(views.fitness.hero).toMatchObject({ value: "7,413", unit: "steps a day" });
+});
+
 it("judges photo-credited step days on the scale that scores them", () => {
   function steps(age: number, goal: number) {
     const habits = Array.from({ length: 28 }, (_, i) => ({ date: offset(date, -i), type: "step_goal", goal_steps: goal,

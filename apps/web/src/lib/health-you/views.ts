@@ -483,7 +483,8 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
   const bar = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
-  const before = earlierReading(k, weeks);
+  // A row says how it moved only beside the bar that shows where healthy is.
+  const before = bar && earlierReading(k, weeks);
   if (before) {
     const past = scale?.read(before);
     fields.change = factorChange(k, now, before, movedCloser(point, past));
@@ -706,6 +707,8 @@ function displayValue(k: string, r: Contribution, saved?: SavedChoice) {
   if (r.unit === "HEI-2015 cohort quintile") value = String(r.value).replace(/^Q/, "");
   if (r.unit === "habitual weightlifting frequency category") value = value.replace("/week", " a week").replace("/month", " a month");
   if (r.unit === "h SD") value = fmt(Number(r.value) * 60, 0);
+  // The median of an even number of days can be half a step.
+  if (r.unit === "steps/day") value = fmt(Number(r.value), 0);
   if (["moderate-equivalent min/day", "recorded moderate-equivalent min/day"].includes(r.unit)) {
     value = fmt(Number(r.value) * 7, 0);
     unit = "active min a week";
