@@ -17,6 +17,10 @@ import {
 } from "./media-references.ts";
 
 export const HOSTED_MEAL_MEDIA_RETRY_MS = 60 * 60_000;
+// Bounded idle background delivery window per invocation. Sized so preparing
+// and uploading a full photo (~400 KB) completes without hourly mid-PUT aborts;
+// foreground wakes and shutdown still cancel immediately via `input.signal`.
+export const HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS = 10_000;
 export interface HostedMealMediaBudget { remaining: number; deadlineMs: number | null; uploaded: number; fullPhotosRetired: number; pending: number | null }
 export function createHostedMealMediaBudget(): HostedMealMediaBudget { return { remaining: 10, deadlineMs: null, uploaded: 0, fullPhotosRetired: 0, pending: null }; }
 export async function hasHostedPendingMealMedia(vaultRoot: string): Promise<boolean> {
@@ -39,7 +43,7 @@ export async function runHostedMealMediaMaintenance(input: {
 }): Promise<{ uploaded: number; retired: number; failed: number; pending: number; failure?: unknown }> {
   const result: { uploaded: number; retired: number; failed: number; pending: number; failure?: unknown } = { uploaded: 0, retired: 0, failed: 0, pending: input.budget.pending ?? 1 };
   const freshWindow = input.budget.deadlineMs === null;
-  const deliveryDeadlineMs = input.budget.deadlineMs ?? Date.now() + 2_000;
+  const deliveryDeadlineMs = input.budget.deadlineMs ?? Date.now() + HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS;
   const projectedDeadlineMs = input.projectedDeadlineMs ?? Infinity;
   const deadlineMs = projectedDeadlineMs > Date.now() ? Math.min(deliveryDeadlineMs, projectedDeadlineMs) : deliveryDeadlineMs;
   const controller = new AbortController();
