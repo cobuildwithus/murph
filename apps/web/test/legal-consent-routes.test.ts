@@ -184,7 +184,7 @@ describe("legal consent routes", () => {
   it("cannot grant Progress likeness permission via the generic legal acceptance route", async () => {
     const response = await consentAcceptRoute.POST(new Request("https://join.example.test/api/legal/consent/accept", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ scope: "feature.progress-share-images",
-        acceptedDocumentVersions: { "privacy-policy": "2026-12-03", "consumer-health-data-notice": "2026-12-03", "health-ai-safety-disclosure": "2026-11-12" } }),
+        acceptedDocumentVersions: { "privacy-policy": "2026-12-04", "consumer-health-data-notice": "2026-12-04", "health-ai-safety-disclosure": "2026-11-12" } }),
     }));
     expect(response.status).toBe(400);
     expect(mocks.grantHostedOptionalFeatureConsent).not.toHaveBeenCalled();
@@ -212,7 +212,7 @@ describe("legal consent routes", () => {
         body: JSON.stringify({
           acceptedDocumentVersions: {
             "health-ai-safety-disclosure": "2026-11-12",
-            "privacy-policy": "2026-12-03",
+            "privacy-policy": "2026-12-04",
             "terms-of-service": "2026-11-12",
           },
           scope: "launch.legal",
@@ -231,7 +231,7 @@ describe("legal consent routes", () => {
     expect(mocks.recordHostedLaunchRequiredConsent).toHaveBeenCalledWith({
       acceptedDocumentVersions: {
         "health-ai-safety-disclosure": "2026-11-12",
-        "privacy-policy": "2026-12-03",
+        "privacy-policy": "2026-12-04",
         "terms-of-service": "2026-11-12",
       },
       memberId: "member_123",
@@ -249,7 +249,7 @@ describe("legal consent routes", () => {
         body: JSON.stringify({
           acceptedDocumentVersions: {
             "health-ai-safety-disclosure": "2026-11-12",
-            "privacy-policy": "2026-12-03",
+            "privacy-policy": "2026-12-04",
             "terms-of-service": "2026-11-12",
           },
           inviteCode,
@@ -284,7 +284,7 @@ describe("legal consent routes", () => {
         body: JSON.stringify({
           acceptedDocumentVersions: {
             "health-ai-safety-disclosure": "2026-11-12",
-            "privacy-policy": "2026-12-03",
+            "privacy-policy": "2026-12-04",
             "terms-of-service": "2026-11-12",
           },
           inviteCode: "invite_123",
@@ -324,7 +324,7 @@ describe("legal consent routes", () => {
       new Request("https://join.example.test/api/legal/consent/accept", {
         body: JSON.stringify({
           acceptedDocumentVersions: {
-            "consumer-health-data-notice": "2026-12-03",
+            "consumer-health-data-notice": "2026-12-04",
           },
           inviteCode: "invite_123",
           scope: "launch.health-data",
@@ -388,7 +388,7 @@ describe("legal consent routes", () => {
       new Request("https://join.example.test/api/legal/consent/accept", {
         body: JSON.stringify({
           acceptedDocumentVersions: {
-            "consumer-health-data-notice": "2026-12-03",
+            "consumer-health-data-notice": "2026-12-04",
           },
           inviteCode: "invite_123",
           scope: "launch.health-data",
@@ -423,7 +423,7 @@ describe("legal consent routes", () => {
       new Request("https://join.example.test/api/legal/consent/accept", {
         body: JSON.stringify({
           acceptedDocumentVersions: {
-            "consumer-health-data-notice": "2026-12-03",
+            "consumer-health-data-notice": "2026-12-04",
           },
           inviteCode: "invite_123",
           scope: "launch.health-data",
@@ -453,7 +453,7 @@ describe("legal consent routes", () => {
       new Request("https://join.example.test/api/legal/consent/accept", {
         body: JSON.stringify({
           acceptedDocumentVersions: {
-            "consumer-health-data-notice": "2026-12-03",
+            "consumer-health-data-notice": "2026-12-04",
           },
           scope: "launch.health-data",
           source: "hosted onboarding",
@@ -469,7 +469,7 @@ describe("legal consent routes", () => {
     expect(response.status).toBe(200);
     expect(mocks.recordHostedLaunchRequiredConsent).toHaveBeenCalledWith({
       acceptedDocumentVersions: {
-        "consumer-health-data-notice": "2026-12-03",
+        "consumer-health-data-notice": "2026-12-04",
       },
       memberId: "member_123",
       prisma: mocks.prismaClient,
@@ -488,7 +488,7 @@ describe("legal consent routes", () => {
       new Request("https://join.example.test/api/legal/consent/accept", {
         body: JSON.stringify({
           acceptedDocumentVersions: {
-            "consumer-health-data-notice": "2026-12-03",
+            "consumer-health-data-notice": "2026-12-04",
           },
           scope: "launch.health-data",
           source: "settings-health-data-resume",
@@ -638,7 +638,7 @@ describe("legal consent routes", () => {
         body: JSON.stringify({
           acceptedDocumentVersions: {
             "health-ai-safety-disclosure": "2026-11-12",
-            "privacy-policy": "2026-12-03",
+            "privacy-policy": "2026-12-04",
             "terms-of-service": "2026-11-12",
           },
           scope: "launch.legal",
@@ -668,7 +668,7 @@ describe("legal consent routes", () => {
         body: JSON.stringify({
           acceptedDocumentVersions: {
             "health-ai-safety-disclosure": "2026-01-01",
-            "privacy-policy": "2026-12-03",
+            "privacy-policy": "2026-12-04",
             "terms-of-service": "2026-11-12",
           },
           scope: "launch.legal",
@@ -702,9 +702,9 @@ describe("legal consent routes", () => {
       new Request("https://join.example.test/api/legal/consent/accept", {
         body: JSON.stringify({
           acceptedDocumentVersions: {
-            "consumer-health-data-notice": "2026-12-03",
+            "consumer-health-data-notice": "2026-12-04",
             "health-ai-safety-disclosure": "2026-11-12",
-            "privacy-policy": "2026-12-03",
+            "privacy-policy": "2026-12-04",
           },
           scope: "feature.health-ai",
           source: "settings",
@@ -720,9 +720,9 @@ describe("legal consent routes", () => {
     expect(response.status).toBe(200);
     expect(mocks.grantHostedOptionalFeatureConsent).toHaveBeenCalledWith({
       acceptedDocumentVersions: {
-        "consumer-health-data-notice": "2026-12-03",
+        "consumer-health-data-notice": "2026-12-04",
         "health-ai-safety-disclosure": "2026-11-12",
-        "privacy-policy": "2026-12-03",
+        "privacy-policy": "2026-12-04",
       },
       memberId: "member_123",
       prisma: mocks.prismaClient,

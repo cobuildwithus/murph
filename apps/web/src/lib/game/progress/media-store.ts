@@ -1,6 +1,8 @@
 import 'server-only';
 import { hostedProgressPicObjectKey } from '@murphai/hosted-execution/storage-paths';
 import { readHostedExecutionControlClientIfConfigured } from '../../hosted-execution/control';
+import { openHostedUserSecureBoxBytes } from '../../hosted-crypto/secure-box';
+import { readPrivateImage } from '../../private-images';
 import { hostedOnboardingError } from '../../hosted-onboarding/errors';
 
 export function progressMediaStore() {
@@ -20,6 +22,16 @@ export async function purgeProgressMedia(memberId: string, storageKey: string): 
   }
 }
 
-export const progressShareBytesTarget = (userId: string, key: string) => ({ userId,
-  lane: 'hosted-member-private-field', scope: 'game-progress',
-  aad: { purpose: 'game-progress', table: 'game_progress_share', rowId: key, field: 'bytes' } } as const);
+export const shareMediaKeys = { storageKey: true, imageKey: true } as const;
+export type ShareMediaKeys = { storageKey: string; imageKey: string | null };
+
+export async function openProgressShareMedia(memberId: string, row: ShareMediaKeys, table: 'game_progress_share' | 'game_progress_share_photo') {
+  if (row.imageKey) return readPrivateImage(memberId, row.imageKey);
+  const stored = await progressMediaStore().readProgressPic({ userId: memberId, mediaId: row.storageKey });
+  if (!stored) return null;
+  const bytes = await openHostedUserSecureBoxBytes({
+    userId: memberId, lane: 'hosted-member-private-field', scope: 'game-progress',
+    aad: { purpose: 'game-progress', table, rowId: row.storageKey, field: 'bytes' }, value: stored.envelope,
+  });
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}

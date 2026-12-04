@@ -1,13 +1,13 @@
 import 'server-only';
 import sharp from 'sharp';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
-import { openHostedUserSecureBoxBytes, sealHostedUserSecureBoxBytes } from '../../hosted-crypto/secure-box';
+import { newPrivateImageKey, signedPrivateImage, stagePrivateImage, type PrivateImageVariant } from '../../private-images';
 import { hostedOnboardingError } from '../../hosted-onboarding/errors';
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS, lockHostedMemberRow } from '../../hosted-onboarding/shared';
 import { getPrisma } from '../../prisma';
 import { readGameMedia } from '../media';
-import { progressMediaStore } from './media-store';
+import { openProgressShareMedia, shareMediaKeys, type ShareMediaKeys } from './media-store';
 import { purgeRetiredSharePhotos } from './share-cleanup';
 import { readProgressShareConsent } from './share-consent';
 import { prepareShareJpeg } from './share-image';
@@ -16,8 +16,6 @@ import type { BeforeProgressMutation } from './state';
 /** Where the medal photo comes from. The server resolves profile and post keys itself. */
 export type SharePhotoSource = { from: 'profile' } | { from: 'post'; entryId: string } | { from: 'bytes'; bytes: Uint8Array };
 
-const bytesTarget = (userId: string, key: string) => ({ userId, lane: 'hosted-member-private-field', scope: 'game-progress',
-  aad: { purpose: 'game-progress', table: 'game_progress_share_photo', rowId: key, field: 'bytes' } } as const);
 const noPhoto = () => hostedOnboardingError({ code: 'PROGRESS_SHARE_PHOTO_NOT_FOUND', httpStatus: 404, message: 'That photo is not available.' });
 const unavailable = () => hostedOnboardingError({ code: 'PROGRESS_SHARE_PHOTO_UNAVAILABLE', httpStatus: 503, retryable: true,
   message: 'Your photo could not be saved. Try again.' });
@@ -56,10 +54,10 @@ export async function putSharePhoto(memberId: string, source: SharePhotoSource, 
   }
   finally { original.fill(0); }
   const storageKey = `progress/${randomBytes(16).toString('hex')}.jpg`;
+  const imageKey = newPrivateImageKey();
   try {
-    await withMember(memberId, beforeMutationTx, tx => tx.gameProgressSharePhoto.create({ data: { storageKey, memberId, status: 'pending' } }));
-    const envelope = await sealHostedUserSecureBoxBytes({ ...bytesTarget(memberId, storageKey), value: prepared });
-    await progressMediaStore().putProgressPic({ userId: memberId, mediaId: storageKey, envelope, hash: createHash('sha256').update(prepared).digest('hex') });
+    await withMember(memberId, beforeMutationTx, tx => tx.gameProgressSharePhoto.create({ data: { storageKey, imageKey, memberId, status: 'pending' } }));
+    await stagePrivateImage(memberId, imageKey, prepared);
     await withMember(memberId, beforeMutationTx, async tx => {
       const mine = await tx.gameProgressSharePhoto.updateMany({ where: { storageKey, status: 'pending' }, data: { status: 'current' } });
       if (mine.count !== 1) throw hostedOnboardingError({ code: 'PROGRESS_SHARE_PHOTO_SUPERSEDED', httpStatus: 409,
@@ -75,29 +73,26 @@ export async function putSharePhoto(memberId: string, source: SharePhotoSource, 
   await purgeRetiredSharePhotos(memberId, getPrisma()).catch(() => undefined);
 }
 
-/** The current copy's key, while pictures of you are on. */
-async function readSharePhotoKey(memberId: string): Promise<string | null> {
+async function currentSharePhoto(memberId: string) {
   const db = getPrisma();
   if ((await readProgressShareConsent({ memberId, prisma: db })).decision !== 'allowed') return null;
-  return (await db.gameProgressSharePhoto.findFirst({ where: { memberId, status: 'current' }, select: { storageKey: true } }))?.storageKey ?? null;
+  return db.gameProgressSharePhoto.findFirst({ where: { memberId, status: 'current' }, select: shareMediaKeys });
 }
 
-/** The stored copy's bytes, already prepared for the image model. Null when the store has no object. */
-export async function openSharePhoto(memberId: string, storageKey: string): Promise<Buffer | null> {
-  const stored = await progressMediaStore().readProgressPic({ userId: memberId, mediaId: storageKey });
-  if (!stored) return null;
-  const bytes = await openHostedUserSecureBoxBytes({ ...bytesTarget(memberId, storageKey), value: stored.envelope });
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+export function openSharePhoto(memberId: string, row: ShareMediaKeys) {
+  return openProgressShareMedia(memberId, row, 'game_progress_share_photo');
 }
 
-/** GET share-photo: rechecks consent and the selection after decrypting. */
-export async function readSharePhoto(memberId: string): Promise<Uint8Array> {
-  const key = await readSharePhotoKey(memberId);
-  if (!key) throw noPhoto();
-  const bytes = await openSharePhoto(memberId, key);
-  if (!bytes) throw noPhoto();
+export async function readSharePhoto(memberId: string, variant: PrivateImageVariant) {
+  const row = await currentSharePhoto(memberId);
+  if (!row) throw noPhoto();
+  const image = row.imageKey ? await signedPrivateImage(memberId, row.imageKey, variant) : await openSharePhoto(memberId, row);
+  if (!image) throw noPhoto();
   try {
-    if (await readSharePhotoKey(memberId) !== key) throw noPhoto();
-    return bytes;
-  } catch (error) { bytes.fill(0); throw error; }
+    if ((await currentSharePhoto(memberId))?.storageKey !== row.storageKey) throw noPhoto();
+    return image;
+  } catch (error) {
+    if (image instanceof Uint8Array) image.fill(0);
+    throw error;
+  }
 }

@@ -3383,6 +3383,7 @@ model GameProgressPic {
 /// One row per picture attempt. Change photo adds an attempt; every row counts toward the quota and keeps its key for cleanup.
 model GameProgressShare {
   storageKey  String       @id @map("storage_key")
+  imageKey    String?      @unique @map("image_key")
   memberId    String       @map("member_id")
   awardLookup String       @map("award_lookup")
   status      String
@@ -3396,10 +3397,11 @@ model GameProgressShare {
   @@map("game_progress_share")
 }
 
-/// The member's medal photo: a sealed, prepared copy in the Progress store. Ownership is written before the store write,
+/// The member's medal photo: a prepared copy in private Images (legacy copies are sealed in Progress storage). Ownership is written before the store write,
 /// and retired rows keep their keys so a failed purge replays on the next Turn off or on account deletion.
 model GameProgressSharePhoto {
   storageKey String       @id @map("storage_key")
+  imageKey   String?      @unique @map("image_key")
   memberId   String       @map("member_id")
   status     String
   createdAt  DateTime     @default(now()) @map("created_at")

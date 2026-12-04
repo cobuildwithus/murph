@@ -16,8 +16,8 @@ Native You routes require game authentication, feed and You allowlists, and curr
 
 ## Private weekly game images
 
-Cloudflare Images stores and resizes weekly game images, health post photos and
-run paintings. Cloudflare can read these images under the approved exception
+Cloudflare Images stores and resizes weekly game images, health post photos, run paintings,
+the member’s medal photo and the medal pictures made from it. Cloudflare can read these images under the approved exception
 to application-level encryption. Murph checks each viewer’s access before
 issuing a signed link. Anyone with that link can use it for up to five minutes.
 Already downloaded private device caches cannot be remotely revoked. Native caches are bounded, account/server scoped,

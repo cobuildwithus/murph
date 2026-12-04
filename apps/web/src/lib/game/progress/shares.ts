@@ -1,12 +1,12 @@
 import 'server-only';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { after } from 'next/server';
 import type { GameProgressShare, Prisma } from '@prisma/client';
 import type { ClientUnits } from '../../companion/client-info';
 import { assertBrowserVaultMemberAuthority } from '../../browser-vault/authority';
 import { readSavedCompanionBody } from '../../device-sync/companion-numbers';
 import { runWithFreshHostedDomainRootUnwrapCache } from '../../hosted-crypto/domain-root-unwrap-cache';
-import { openHostedUserSecureBoxBytes, sealHostedUserSecureBoxBytes } from '../../hosted-crypto/secure-box';
+import { newPrivateImageKey, signedPrivateImage, stagePrivateImage, type PrivateImageVariant } from '../../private-images';
 import { hostedOnboardingError } from '../../hosted-onboarding/errors';
 import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS, lockHostedMemberRow } from '../../hosted-onboarding/shared';
 import { readHostedHealthDataConsentState } from '../../legal/consent';
@@ -14,10 +14,10 @@ import { getPrisma } from '../../prisma';
 import type { ShareView } from './contract';
 import { openProgress } from './crypto';
 import { progressEffect } from './http';
-import { progressMediaStore, purgeProgressMedia, progressShareBytesTarget } from './media-store';
+import { openProgressShareMedia, shareMediaKeys, type ShareMediaKeys } from './media-store';
 import type { Candidate } from './registry';
 import { SHARE_ZONES, shareCard } from './share-card';
-import { purgeProgressShares } from './share-cleanup';
+import { purgeProgressShareMedia, purgeProgressShares } from './share-cleanup';
 import { readProgressShareConsent } from './share-consent';
 import { makeShareImage, SHARE_DEADLINE_MS, ShareImageError } from './share-image';
 import { openSharePhoto } from './share-photo';
@@ -28,8 +28,8 @@ import type { BeforeProgressMutation } from './state';
 const SHARE_TYPICAL_SECONDS = 14;
 
 export interface ShareRequest { memberId: string; awardId: string; units: ClientUnits; beforeMutationTx: BeforeProgressMutation }
-/** row: the attempt the drawer shows. photoKey: the medal photo's current copy. */
-type Selection = { row: GameProgressShare | null; consent: 'allowed' | 'denied'; photoKey: string | null; availableAt: number | null };
+/** row: the attempt the drawer shows. photo: the medal photo's current copy. */
+type Selection = { row: GameProgressShare | null; consent: 'allowed' | 'denied'; photo: ShareMediaKeys | null; availableAt: number | null };
 export const shareNotFound = () => hostedOnboardingError({ code: 'PROGRESS_SHARE_NOT_FOUND', httpStatus: 404, message: 'That share is not available.' });
 const unavailable = () => hostedOnboardingError({ code: 'PROGRESS_SHARE_UNAVAILABLE', httpStatus: 503, retryable: true, message: 'That picture could not load. Try again.' });
 /** An attempt's public identity: Change photo names the picture it replaces. */
@@ -65,12 +65,11 @@ async function shownAttempt(tx: Prisma.TransactionClient, input: ShareRequest): 
 async function readSelection(tx: Prisma.TransactionClient, input: ShareRequest): Promise<Selection> {
   const row = await shownAttempt(tx, input);
   const { decision: consent } = await readProgressShareConsent({ memberId: input.memberId, prisma: tx });
-  const photo = consent === 'allowed' ? await tx.gameProgressSharePhoto.findFirst({ where: { memberId: input.memberId, status: 'current' }, select: { storageKey: true } }) : null;
-  const photoKey = photo?.storageKey ?? null;
+  const photo = consent === 'allowed' ? await tx.gameProgressSharePhoto.findFirst({ where: { memberId: input.memberId, status: 'current' }, select: shareMediaKeys }) : null;
   // A picture that could start (or change) reads the quota too, so no open promises one that POST would refuse.
-  const startable = (row === null && photoKey !== null) || row?.status === 'ready';
+  const startable = (row === null && photo !== null) || row?.status === 'ready';
   const availableAt = startable && consent === 'allowed' ? await readAvailableAt(tx, input.memberId) : null;
-  const selection = { row, consent, photoKey, availableAt } satisfies Selection;
+  const selection = { row, consent, photo, availableAt } satisfies Selection;
   if (row?.status === 'ready' && consent === 'allowed') await assertPhotoAuthority(tx, input, consent);
   return selection;
 }
@@ -83,10 +82,10 @@ async function readAvailableAt(tx: Prisma.TransactionClient, memberId: string): 
 }
 
 function presentation(selection: Selection, awardId: string, eligible: boolean, now: number): ShareView['presentation'] {
-  const { row, consent, photoKey, availableAt } = selection;
+  const { row, consent, photo, availableAt } = selection;
   if (!eligible || row?.status === 'retired' || row?.status === 'failed') return { state: 'medal' };
   if (consent === 'denied') return { state: 'medal' };
-  if (row === null && photoKey === null) return { state: 'needs_photo' };
+  if (row === null && photo === null) return { state: 'needs_photo' };
   if (row === null) return availableAt === null ? { state: 'available' } : { state: 'later', availableAt: new Date(availableAt).toISOString() };
   if (row.status === 'ready') return { state: 'photo', imagePath: `/api/game/v1/progress/shares/${awardId}/image`, attempt: shareAttempt(row),
     ...(availableAt !== null && { availableAt: new Date(availableAt).toISOString() }) };
@@ -128,7 +127,7 @@ export async function readProgressShare(input: ShareRequest): Promise<ShareView>
 
 /** What this POST may start: the first picture, or a new one in place of the shown picture (Change photo). */
 function admits(selection: Selection, replaces: string | undefined): boolean {
-  if (selection.consent !== 'allowed' || selection.photoKey === null || selection.availableAt !== null) return false;
+  if (selection.consent !== 'allowed' || selection.photo === null || selection.availableAt !== null) return false;
   return replaces === undefined ? selection.row === null : selection.row?.status === 'ready' && shareAttempt(selection.row) === replaces;
 }
 
@@ -142,16 +141,16 @@ export async function startProgressShare(input: ShareRequest, replaces?: string)
   let transferred = false;
   try {
     // The copy was prepared when picked. Read it before permanently spending an attempt or budget.
-    reference = await openSharePhoto(input.memberId, current.photoKey!).catch(() => { throw unavailable(); });
+    reference = await openSharePhoto(input.memberId, current.photo!).catch(() => { throw unavailable(); });
     if (!reference) throw unavailable();
     const admission = await withAuthority(input, award, async tx => {
       const selection = await readSelection(tx, input);
       // Another request admitted meanwhile, or the quota filled: the fresh view says so.
       if (!admits(selection, replaces) || selection.row?.storageKey !== current.row?.storageKey) return { selection, inserted: false };
-      if (selection.photoKey !== current.photoKey) throw unavailable();
+      if (selection.photo?.storageKey !== current.photo?.storageKey) throw unavailable();
       await assertPhotoAuthority(tx, input, selection.consent);
       const row = await tx.gameProgressShare.create({ data: { memberId: input.memberId, awardLookup: input.awardId,
-        storageKey: `progress/${randomBytes(16).toString('hex')}.jpg`, status: 'generating', createdAt: new Date() } });
+        storageKey: `progress/${randomBytes(16).toString('hex')}.jpg`, imageKey: newPrivateImageKey(), status: 'generating', createdAt: new Date() } });
       return { selection: { ...selection, row }, inserted: true };
     });
     if (admission.inserted) {
@@ -174,7 +173,7 @@ async function liveAttempt(tx: Prisma.TransactionClient, input: ShareRequest, ad
 
 async function generate(input: ShareRequest, award: Candidate, row: GameProgressShare, reference: Buffer): Promise<void> {
   let output: Buffer | undefined;
-  let replaced: string[] = [];
+  let replaced: ShareMediaKeys[] = [];
   try {
     await withAuthority(input, award, tx => liveAttempt(tx, input, row));
     const deadline = row.createdAt.getTime() + SHARE_DEADLINE_MS;
@@ -184,30 +183,27 @@ async function generate(input: ShareRequest, award: Candidate, row: GameProgress
     const { prompt } = shareCard(award, input.units, body);
     output = await makeShareImage(reference, prompt!, deadline);
     await withAuthority(input, award, tx => liveAttempt(tx, input, row));
-    const envelope = await sealHostedUserSecureBoxBytes({ ...progressShareBytesTarget(row.memberId, row.storageKey), value: output });
-    await progressMediaStore().putProgressPic({ userId: input.memberId, mediaId: row.storageKey, envelope, hash: createHash('sha256').update(output).digest('hex') });
+    await stagePrivateImage(input.memberId, row.imageKey!, output);
     replaced = await withAuthority(input, award, async tx => {
       await liveAttempt(tx, input, row);
       const changed = await tx.gameProgressShare.updateMany({ where: { storageKey: row.storageKey, status: 'generating',
         createdAt: { gt: new Date(Date.now() - SHARE_DEADLINE_MS) } }, data: { status: 'ready' } });
       if (changed.count !== 1) throw new ShareImageError('timeout');
       // The picture it replaces retires; its row keeps the key and still counts toward the quota.
-      const older = await tx.gameProgressShare.findMany({ where: { memberId: input.memberId, awardLookup: input.awardId, status: 'ready',
-        storageKey: { not: row.storageKey } }, select: { storageKey: true } });
-      await tx.gameProgressShare.updateMany({ where: { storageKey: { in: older.map(old => old.storageKey) } }, data: { status: 'retired' } });
-      return older.map(old => old.storageKey);
+      return tx.gameProgressShare.updateManyAndReturn({ where: { memberId: input.memberId, awardLookup: input.awardId, status: 'ready',
+        storageKey: { not: row.storageKey } }, data: { status: 'retired' }, select: shareMediaKeys });
     });
   } catch (error) {
     const failureCode = error instanceof ShareImageError ? error.code : 'generation_failed';
     await getPrisma().gameProgressShare.updateMany({ where: { storageKey: row.storageKey, status: 'generating' }, data: { status: 'failed', failureCode } });
-    await purgeProgressMedia(input.memberId, row.storageKey);
+    await purgeProgressShareMedia(input.memberId, row);
     return;
   } finally { reference.fill(0); output?.fill(0); }
   // Retired rows keep their keys, so a failed purge replays on the next Turn off or account deletion.
   await purgeProgressShares(input.memberId, replaced).catch(() => undefined);
 }
 
-export async function readProgressShareImage(input: ShareRequest): Promise<Uint8Array> {
+export async function readProgressShareImage(input: ShareRequest, variant: PrivateImageVariant) {
   const award = await readAward(input);
   const live = () => withAuthority(input, award, async tx => {
     const row = await tx.gameProgressShare.findFirst({ where: { memberId: input.memberId, awardLookup: input.awardId, status: 'ready' },
@@ -218,11 +214,14 @@ export async function readProgressShareImage(input: ShareRequest): Promise<Uint8
     return row;
   });
   const row = await live();
-  const stored = await progressMediaStore().readProgressPic({ userId: input.memberId, mediaId: row.storageKey });
-  if (!stored) throw shareNotFound();
-  const bytes = await openHostedUserSecureBoxBytes({ ...progressShareBytesTarget(row.memberId, row.storageKey), value: stored.envelope });
+  const image = row.imageKey ? await signedPrivateImage(input.memberId, row.imageKey, variant)
+    : await openProgressShareMedia(input.memberId, row, 'game_progress_share');
+  if (!image) throw shareNotFound();
   try {
     if ((await live()).storageKey !== row.storageKey) throw shareNotFound();
-    return bytes;
-  } catch (error) { bytes.fill(0); throw error; }
+    return image;
+  } catch (error) {
+    if (image instanceof Uint8Array) image.fill(0);
+    throw error;
+  }
 }

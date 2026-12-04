@@ -987,7 +987,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     readPhotoObject.mockResolvedValue({ envelope: "synthetic" });
     vi.spyOn(crypto, "openHealthPhoto").mockImplementation(async () => Uint8Array.of(4, 6));
     const verified = vi.fn().mockResolvedValueOnce(new Response(null, { status: 200, headers: { "content-type": "text/html" } }))
-      .mockImplementation(async () => new Response(null, { headers: { "content-type": "image/jpeg" } }));
+      .mockImplementation(async () => new Response(Uint8Array.of(5), { headers: { "content-type": "image/jpeg" } }));
     vi.stubGlobal("fetch", verified);
     expect((await migrate(author.id)).ok).toBe(false);
     const staged = await photoRow();
@@ -1014,7 +1014,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect((await db.healthPost.findUniqueOrThrow({ where: { id: run.id } })).paintingEncrypted).toBeNull();
     expect(await (await migrate(author.id)).json()).toMatchObject({ photos: { migrated: 0, purged: 0 }, paintings: 0 });
     expect(imageControl.putPrivateImage).toHaveBeenCalledTimes(3);
-    expect(verified.mock.calls.every(([url, init]) => url === delivery.url && init.redirect === "error" && !init.headers)).toBe(true);
+    expect(verified.mock.calls.every(([url, init]) => url === delivery.url && init.redirect === "error" && init.headers.Accept === "image/jpeg")).toBe(true);
   });
 
   it("purges the staged migration key when retirement wins during delivery verification", async () => {
@@ -1027,7 +1027,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     vi.spyOn(crypto, "openHealthPhoto").mockResolvedValue(Uint8Array.of(5));
     vi.stubGlobal("fetch", async () => {
       await db.healthPostAttachment.update({ where: { id }, data: { status: "retired" } });
-      return new Response(null, { headers: { "content-type": "image/jpeg" } });
+      return new Response(Uint8Array.of(5), { headers: { "content-type": "image/jpeg" } });
     });
     expect(await (await migrate(author.id)).json()).toMatchObject({ photos: { migrated: 0, skipped: 1 } });
     const retired = await db.healthPostAttachment.findUniqueOrThrow({ where: { id } });

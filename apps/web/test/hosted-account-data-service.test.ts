@@ -245,6 +245,8 @@ const REQUIRED_STORE_SLUGS = [
   "prisma.health_win_set",
   "prisma.health_win_nudge",
   "prisma.health_post_attachment",
+  "prisma.game_progress_share",
+  "prisma.game_progress_share_photo",
   "prisma.hosted_member",
   "prisma.hosted_sensitive_action_challenge",
   "prisma.hosted_member_identity",
