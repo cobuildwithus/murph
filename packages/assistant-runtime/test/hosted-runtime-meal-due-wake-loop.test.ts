@@ -15,6 +15,7 @@ import {
   createWorkspaceRuntimeJobInput, createWorkspaceState, removeTempRoot,
   runHostedWorkspaceRuntimeJobInProcess,
 } from "./hosted-runtime-workspace-entrypoint.harness.ts";
+import { HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS } from "../src/hosted-runtime/meal-media-maintenance.ts";
 import { publishHostedWorkspaceMediaReferences } from "../src/hosted-runtime/media-references.ts";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADUlEQVQImWP4////fwAJ+wP9CNHoHgAAAABJRU5ErkJggg==";
@@ -52,7 +53,11 @@ test.each([
     await runMealPhotoMaintenance({ vaultRoot: source, now: new Date() });
     await publishHostedWorkspaceMediaReferences({ vaultRoot: source, mediaStore: mealMedia.mediaStore });
     // Slower than the per-invocation delivery budget, so the thumbnail stays pending.
-    mealMedia.hooks.before = async () => { await new Promise((resolve) => setTimeout(resolve, 2_500)); };
+    mealMedia.hooks.before = async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, HOSTED_MEAL_MEDIA_DELIVERY_BUDGET_MS + 500).unref();
+      });
+    };
     let workspace: HostedWorkspaceState = createWorkspaceState({
       version: "0", snapshotRef: await snapshot(source),
       nextWakeAt: committedWakeAt, nextWakeReason: "assistant",
