@@ -5597,18 +5597,6 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
       refreshCalls += 1;
       return {
         byteLength: 51 * 1024 * 1024,
-        content: {
-          entities: 1,
-          hasPrivateContent: true,
-          labResultRows: 0,
-          metricGoalProgressRows: 0,
-          metricRows: 1,
-          metricSelectionRows: 0,
-          searchRows: 0,
-          sourceHealthRows: 0,
-          timelineRows: 0,
-          weeklySampleSummaries: 0,
-        },
         maxBytes: 50 * 1024 * 1024,
         source: { fileCount: 1, totalBytes: 51 * 1024 * 1024 },
         status: "refresh_failed_too_large",
