@@ -3,11 +3,11 @@ import { generateKeyPairSync, sign } from "node:crypto";
 
 import { createCloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
 import {
-  parseRuntimeRootRewrapRequest, RUNTIME_ROOT_REWRAP_PATH, RUNTIME_ROOT_REWRAP_SCHEMA, runtimeRootRewrapReceiptPayload,
+  parseRuntimeRootRewrapRequest, RUNTIME_ROOT_REWRAP_PATH, RUNTIME_ROOT_REWRAP_SCHEMA, runtimeRootRewrapReceiptPayload, hostedCryptoSha256,
 } from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
 import {
   buildHostedDomainRootEnvelopeSigningPayload, generateHostedUserRecipientKeyPair, wrapHostedDomainRootKeyForRecipient, getHostedDomainRootEnvelopeBody,
-  parseHostedDomainRootKeyEnvelope, unwrapHostedDomainRootKeyForRecipient,
+  hostedRecipientPublicMaterial, parseHostedDomainRootKeyEnvelope, parseHostedRecipientPrivateJwk, unwrapHostedDomainRootKeyForRecipient,
 } from "@murphai/runtime-state";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
@@ -423,7 +423,10 @@ postgres("runtime migration verifies the receipt before KMS, fences concurrent w
     await expect(migrate()).rejects.toThrow(/ML-DSA/u);
     activateSigner(legacy);
     await expect(migrate()).rejects.toThrow(/ML-KEM/u);
-    const target = activateKem("CLOUDFLARE_AUTOMATION");
+    const target = parseHostedRecipientPrivateJwk(activateKem("CLOUDFLARE_AUTOMATION"));
+    vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", JSON.stringify({
+      ...hostedRecipientPublicMaterial(target), ext: true, key_ops: ["encapsulateBits"],
+    }));
     configureClassical("RECOVERY", legacy);
     await expect(migrate()).rejects.toThrow(/sole/u);
     expect(statements).toEqual([]);
@@ -453,6 +456,7 @@ postgres("runtime migration verifies the receipt before KMS, fences concurrent w
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-token");
       const { capability, envelope } = parseRuntimeRootRewrapRequest(JSON.parse(String(init?.body)));
       expect(envelope).toEqual(snapshot.signed_envelope_json);
+      expect(capability.targetPublicKeySha256).toBe(hostedCryptoSha256(hostedRecipientPublicMaterial(target)));
       expect(capability.nonce).toMatch(/^[a-f0-9]{64}$/u);
       expect(nonces.has(capability.nonce)).toBe(false);
       nonces.add(capability.nonce);

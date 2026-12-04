@@ -30,7 +30,7 @@ const requestSchema = z.strictObject({ capability: capabilitySchema, envelope: z
 const responseSchema = z.strictObject({
   schema: z.literal(RUNTIME_ROOT_REWRAP_SCHEMA),
   wrap: z.unknown(),
-  receipt: z.strictObject({ signingKeyId: z.string().min(1), alg: z.literal("ML-DSA-65"), signature: z.string().min(1) }),
+  receipt: z.strictObject({ signingKeyId: z.string().min(1), alg: z.enum(["ML-DSA-65", "ES256"]), signature: z.string().min(1) }),
 });
 
 export function hostedCryptoSha256(value: unknown): string {
@@ -92,8 +92,12 @@ export async function verifyRuntimeRootRewrapReceipt(
   assertRuntimeRootWrapContext(wrap, capability);
   if (wrap.recipientKeyId !== capability.targetRecipientKeyId) throw new Error("Invalid runtime rewrap target.");
   const key = keyring.get(receipt.signingKeyId);
-  const signature = decodeCallbackSignature(receipt.signature, "ML-DSA-65");
-  if (key?.alg !== "ML-DSA-65" || !signature
+  const allowReceiptAlg = receipt.alg === "ML-DSA-65"
+    || Array.from(keyring.values()).some((entry) => entry.alg === "ML-DSA-65");
+  const signature = key && key.alg === receipt.alg && allowReceiptAlg
+    ? decodeCallbackSignature(receipt.signature, key.alg)
+    : null;
+  if (!key || !signature
     || !await verifyCallbackSignature(key, signature, runtimeRootRewrapReceiptPayload(capability, wrap))) {
     throw new Error("Invalid runtime rewrap receipt.");
   }

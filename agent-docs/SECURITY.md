@@ -2161,11 +2161,14 @@ retains the root and generation, and verifies the replacement signature before
 opening a transaction. The member lock precedes the domain lock. The envelope
 and audit writes commit together only if the original status and signed JSON
 still match. For decrypt-only runtime history, Web sends an expiring, nonce-bound
-capability and the signed envelope over Vercel OIDC. The Worker accepts one
-P-256 automation wrap signed by an ML-DSA authority, requires a decrypt-only
-source key, and checks the new ML-KEM wrap by unwrapping it locally. Web verifies
-the ML-DSA callback receipt binding the source and replacement before asking KMS
-to sign. Plaintext runtime roots stay within the Worker.
+capability (pinning the target ML-KEM public key digest) and the signed envelope
+over Vercel OIDC. The Worker accepts one P-256 automation wrap signed by an
+ML-DSA authority, unwraps with a non-disabled P-256 automation key, re-wraps to
+a distinct non-disabled ML-KEM-768 key matching the pinned public-key digest, and
+checks the new ML-KEM wrap by unwrapping it locally. Web verifies the Worker's
+callback receipt (`ML-DSA-65`, or `ES256` while an `ML-DSA-65` callback key is
+staged for dual-accept rotation) binding the capability and replacement before
+asking KMS to sign. Plaintext runtime roots stay within the Worker.
 See the [hosted Web migration commands](../apps/web/README.md#hosted-ops-post-quantum-migration).
 
 ## Hosted operator tasks
