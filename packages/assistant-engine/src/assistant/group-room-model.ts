@@ -57,6 +57,7 @@ export type AssistantGroupRoomModelReadState =
     }
   | {
       body: string
+      compiledAt?: string | null
       digest: string
       kind: 'present'
       status: string
@@ -186,6 +187,7 @@ export async function readAssistantGroupRoomModelState(
     }
     return {
       body,
+      compiledAt: readKnowledgeAttribute(document.attributes, 'compiledAt'),
       digest: digestAssistantGroupRoomModelState({ body, status }),
       kind: 'present',
       status,
@@ -251,6 +253,7 @@ export async function replaceAssistantGroupRoomModel(input: {
 
       return {
         body,
+        compiledAt: savedAt,
         digest: digestAssistantGroupRoomModelState({
           body,
           status: 'active',

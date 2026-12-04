@@ -7081,6 +7081,141 @@ describe('assistant cron runtime orchestration', () => {
     expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
   })
 
+  it('omits idle automatic meal closeout wakes and resumes cleanly on the current day after days of idle suppression', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-08T12:00:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-meal-idle-wake-')
+    const automationId = MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID
+    addManagedBackgroundAutomation(vaultRoot, automationId)
+
+    // When no captured meals await closeout, status omits the daily wake.
+    cronMocks.canSkipManagedAutomaticMealCloseout.mockResolvedValue(true)
+    await expect(getAssistantCronStatus(vaultRoot)).resolves.toMatchObject({
+      dueJobs: 0,
+      enabledJobs: 1,
+      nextRunAt: null,
+    })
+
+    // Eight days later at 14:00 a meal photo arrives: status projects tonight's
+    // 21:00 slot (not the stale April 8 occurrence) with zero due jobs now.
+    vi.setSystemTime(new Date('2026-04-16T14:00:00.000Z'))
+    cronMocks.canSkipManagedAutomaticMealCloseout.mockResolvedValue(false)
+    await expect(getAssistantCronStatus(vaultRoot)).resolves.toMatchObject({
+      dueJobs: 0,
+      enabledJobs: 1,
+      nextRunAt: '2026-04-16T21:00:00.000Z',
+    })
+
+    // At 21:00:01 the container wakes and executes April 16's closeout cleanly
+    // instead of expiring an eight-day-old occurrence and skipping tonight.
+    vi.setSystemTime(new Date('2026-04-16T21:00:01.000Z'))
+    expect(await processDueAssistantCronJobsLocal({ limit: 1, vault: vaultRoot }))
+      .toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+    await expect(listAssistantCronRuns({ job: automationId, vault: vaultRoot }))
+      .resolves.toMatchObject({
+        runs: [
+          expect.objectContaining({
+            scheduledOccurrenceAt: '2026-04-16T21:00:00.000Z',
+          }),
+        ],
+      })
+  })
+
+  it('skips unchanged overnight memory consolidation, suppresses idle wakes, and resumes on the next overnight slot after new conversation', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-09T03:05:00.000Z'))
+    const { vaultRoot } = await createRuntimeContext('assistant-cron-overnight-idle-wake-')
+    const automationId = MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID
+    addOvernightMemoryConsolidationAutomation(vaultRoot)
+    await upsertMemory(vaultRoot, {
+      now: new Date('2026-04-08T12:00:00.000Z'),
+      section: 'Preferences',
+      text: 'Prefers brief replies.',
+    })
+    const hostedContext: AssistantExecutionContext = {
+      hosted: { memberId: 'member-hosted', userEnvKeys: [] },
+    }
+    cronMocks.sendAssistantMessageLocal.mockResolvedValue({
+      decision: {
+        kind: 'skip',
+        privateSummary: MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_PRIVATE_SUMMARY,
+      },
+      response: null,
+      session: { sessionId: 'session-overnight-maintenance' },
+    })
+
+    // First pass runs normally (even with no new conversation yet).
+    expect(await processDueAssistantCronJobsLocal({
+      executionContext: hostedContext,
+      limit: 1,
+      vault: vaultRoot,
+    })).toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+
+    // With no new conversation or memory edits, status omits future wakes both
+    // normally and under foreground yield.
+    await expect(getAssistantCronStatus(vaultRoot, {
+      executionContext: hostedContext,
+    })).resolves.toMatchObject({ dueJobs: 0, nextRunAt: null })
+    await expect(getAssistantCronStatus(vaultRoot, {
+      executionContext: hostedContext,
+      shouldYieldBackgroundMaintenance: () => true,
+    })).resolves.toMatchObject({ dueJobs: 0, nextRunAt: null })
+
+    // If another wake runs cron on the next scheduled night while unchanged,
+    // the precondition skips without calling the model.
+    vi.setSystemTime(new Date('2026-04-11T03:05:00.000Z'))
+    expect(await processDueAssistantCronJobsLocal({
+      executionContext: hostedContext,
+      limit: 1,
+      vault: vaultRoot,
+    })).toEqual({ failed: 0, processed: 1, succeeded: 0 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(1)
+    await expect(listAssistantCronRuns({ job: automationId, vault: vaultRoot }))
+      .resolves.toMatchObject({
+        runs: [
+          expect.objectContaining({
+            outcome: 'skipped_gate',
+            reason: 'lifecycle_precondition',
+          }),
+          expect.objectContaining({ outcome: 'no_op' }),
+        ],
+      })
+
+    // Manual runs remain outside unchanged-vault suppression.
+    await runAssistantCronJobNow({
+      executionContext: hostedContext,
+      job: automationId,
+      vault: vaultRoot,
+    })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(2)
+
+    // Days later at 14:00, a new memory edit arrives: status schedules the
+    // next overnight 03:00 slot (not an immediate afternoon wake).
+    vi.setSystemTime(new Date('2026-04-18T14:00:00.000Z'))
+    await upsertMemory(vaultRoot, {
+      now: new Date('2026-04-18T14:00:00.000Z'),
+      section: 'Context',
+      text: 'Started training for a 10K.',
+    })
+    await expect(getAssistantCronStatus(vaultRoot, {
+      executionContext: hostedContext,
+    })).resolves.toMatchObject({
+      dueJobs: 0,
+      nextRunAt: '2026-04-19T03:00:00.000Z',
+    })
+
+    // Waking at that overnight slot executes the maintenance pass.
+    vi.setSystemTime(new Date('2026-04-19T03:05:00.000Z'))
+    expect(await processDueAssistantCronJobsLocal({
+      executionContext: hostedContext,
+      limit: 1,
+      vault: vaultRoot,
+    })).toEqual({ failed: 0, processed: 1, succeeded: 1 })
+    expect(cronMocks.sendAssistantMessageLocal).toHaveBeenCalledTimes(3)
+  })
+
   it('uses flex service tier with a deadline for clean hosted scheduled notification sends', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-04-08T08:20:00.000Z'))

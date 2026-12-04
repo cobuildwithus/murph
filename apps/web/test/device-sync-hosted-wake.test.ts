@@ -2657,12 +2657,12 @@ describe("hosted device-sync wakes", () => {
       });
     }
 
-    it("defers a routine clean-to-dirty transition for sixty minutes from receipt", async () => {
+    it("defers a routine clean-to-dirty transition for two hours from receipt", async () => {
       await admitJunctionDailyWebhook("daily.data.steps.updated");
 
       expect(mocks.deferDirtyConnectionWakeTx).toHaveBeenCalledWith({
         connectionId: "dsc_123",
-        deferredUntil: new Date("2026-03-26T13:00:00.000Z"),
+        deferredUntil: new Date("2026-03-26T14:00:00.000Z"),
         tx: mocks.prismaTx,
         userId: "user-123",
       });

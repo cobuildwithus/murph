@@ -1282,7 +1282,7 @@ describe('applyMurphManagedAutomations core integration', () => {
       route: groupRoute,
       schedule: {
         kind: 'cron',
-        expression: '0 4 * * 2,5',
+        expression: expect.stringMatching(/^\d{1,2} 4 \* \* 2,5$/u),
       },
       slug: 'group-room-model-consolidation',
       status: 'active',
@@ -1365,7 +1365,7 @@ describe('applyMurphManagedAutomations core integration', () => {
       route: defaultRoute,
       schedule: {
         kind: 'cron',
-        expression: '0 3 * * 1,3,5',
+        expression: expect.stringMatching(/^\d{1,2} 3 \* \* 1,3,5$/u),
       },
       slug: 'overnight-memory-consolidation',
       status: 'active',
@@ -2726,6 +2726,66 @@ describe('morning Journal spread cadence through core and cron projection', () =
       expect(await showAutomation({ automationId: seed.automationId, vaultRoot })).toEqual(record)
     },
   )
+
+  it('migrates overnight memory consolidation from :00 to its spread minute without rerunning a consumed day', async () => {
+    const vaultRoot = await createVaultRoot()
+    const vault = await loadVault({ vaultRoot })
+    await writeFile(join(vaultRoot, vault.layout.metadata), JSON.stringify({
+      ...vault.metadata,
+      vaultId: 'vault_01JNV40W8VFYQ2H7CMJY5A9R4K',
+      timezone: 'America/New_York',
+    }))
+    const seed = MURPH_MANAGED_AUTOMATIONS.find(
+      (entry) => entry.automationId === MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
+    )!
+    // 2026-12-04 is a Friday (day 5); 08:05 UTC is 03:05 America/New_York.
+    const previousDay = new Date('2026-12-03T12:00:00.000Z')
+    const now = new Date('2026-12-04T08:05:00.000Z')
+    const options = {
+      defaultRoute,
+      now,
+      runtimeEnv: { [HOSTED_RUNTIME_PROCESS_ENV]: '1' },
+      seeds: [seed],
+      vaultRoot,
+    }
+    await applyMurphManagedAutomations({ ...options, now: previousDay })
+    const initial = await showAutomation({ automationId: seed.automationId, vaultRoot })
+    expect(initial?.schedule.kind).toBe('cron')
+    if (initial?.schedule.kind !== 'cron') throw new Error('Expected cron schedule')
+    const spreadMinute = Number.parseInt(initial.schedule.expression.split(' ')[0]!, 10)
+    expect(spreadMinute).toBeGreaterThanOrEqual(0)
+    expect(spreadMinute).toBeLessThan(60)
+    // Choose a migration time before today's spread minute if spreadMinute > 0.
+    const migrationNow = spreadMinute > 1
+      ? new Date(`2026-12-04T08:${String(spreadMinute - 1).padStart(2, '0')}:00.000Z`)
+      : now
+
+    await patchAutomation({
+      lookup: seed.automationId,
+      now: previousDay,
+      schedule: { kind: 'cron', expression: '0 3 * * 1,3,5' },
+      vaultRoot,
+    })
+    const runtime = assistantCronRuntimeState.createAssistantCronCanonicalRuntimeRecord({
+      jobId: seed.automationId,
+      now: previousDay.toISOString(),
+    })
+    runtime.state.lastSucceededAt = '2026-12-04T08:00:30.000Z'
+    await assistantCronRuntimeState.writeAssistantCronCanonicalRuntimeStore(
+      resolveAssistantStatePaths(vaultRoot),
+      { version: 1, jobs: [runtime] },
+    )
+
+    const result = await applyMurphManagedAutomations({ ...options, now: migrationNow })
+    expect(result.updated).toBe(1)
+    const migrated = await showAutomation({ automationId: seed.automationId, vaultRoot })
+    expect(migrated?.schedule).toEqual(initial.schedule)
+    const job = (await listAssistantCronJobs(vaultRoot)).find((entry) => entry.jobId === seed.automationId)
+    // Must advance to Monday Dec 7 rather than firing a second time on Friday Dec 4.
+    expect(job?.state.nextRunAt).toBe(
+      `2026-12-07T08:${String(spreadMinute).padStart(2, '0')}:00.000Z`,
+    )
+  })
 
   it('clears stale cron continuity bindings while keeping occurrence history on foreground route recovery', async () => {
     const vaultRoot = await createVaultRoot()

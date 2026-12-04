@@ -1783,7 +1783,7 @@ describe('applyMurphManagedAutomations', () => {
       route: defaultRoute,
       schedule: {
         kind: 'cron',
-        expression: '0 3 * * 1,3,5',
+        expression: expect.stringMatching(/^\d{1,2} 3 \* \* 1,3,5$/u),
       },
       slug: 'overnight-memory-consolidation',
       status: 'active',
@@ -1858,7 +1858,10 @@ describe('applyMurphManagedAutomations', () => {
       ),
     ).toMatchObject({
       route: groupChatRoute,
-      schedule: { kind: 'cron', expression: '0 4 * * 2,5' },
+      schedule: {
+        kind: 'cron',
+        expression: expect.stringMatching(/^\d{1,2} 4 \* \* 2,5$/u),
+      },
       status: 'active',
     })
     expect(
@@ -3458,6 +3461,72 @@ describe('morning Journal schedule spread', () => {
     const error = new Error('metadata unavailable')
     managedAutomationMocks.loadVault.mockRejectedValue(error)
     await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ skipped: 1, stableKeyRetryNeeded: true, stableKeyFailure: error })
+  })
+})
+
+describe('managed maintenance minute spreading', () => {
+  it.each([
+    {
+      automationId: MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
+      baseExpression: '0 3 * * 1,3,5',
+      label: 'overnight memory consolidation',
+      pattern: /^([0-5]?[0-9]) 3 \* \* 1,3,5$/u,
+      route: defaultRoute,
+    },
+    {
+      automationId: MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
+      baseExpression: '0 4 * * 2,5',
+      label: 'group room model consolidation',
+      pattern: /^([0-5]?[0-9]) 4 \* \* 2,5$/u,
+      route: groupChatRoute,
+    },
+  ])('spreads $label across all 60 minutes deterministically and migrates existing :00 records once', async ({
+    automationId,
+    baseExpression,
+    pattern,
+    route,
+  }) => {
+    const seed = MURPH_MANAGED_AUTOMATIONS.find((entry) => entry.automationId === automationId)!
+    const options = {
+      defaultRoute: route,
+      now: new Date('2026-12-04T12:00:00.000Z'),
+      runtimeEnv: { [HOSTED_RUNTIME_PROCESS_ENV]: '1' },
+      seeds: [seed],
+      vaultRoot,
+    }
+
+    await applyMurphManagedAutomations(options)
+    const first = managedAutomationMocks.records.get(automationId)?.schedule
+    expect(first?.kind).toBe('cron')
+    if (first?.kind !== 'cron') throw new Error('Expected cron maintenance schedule')
+    expect(first.expression).toMatch(pattern)
+
+    // Migrate an existing legacy :00 record once without flapping.
+    managedAutomationMocks.records.set(automationId, {
+      ...managedAutomationMocks.records.get(automationId)!,
+      schedule: { kind: 'cron', expression: baseExpression },
+    })
+    managedAutomationMocks.upsertAutomation.mockClear()
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ updated: 1 })
+    expect(managedAutomationMocks.records.get(automationId)?.schedule).toEqual(first)
+    await expect(applyMurphManagedAutomations(options)).resolves.toMatchObject({ updated: 0, skipped: 1 })
+    expect(managedAutomationMocks.upsertAutomation).toHaveBeenCalledTimes(1)
+
+    const minutes = new Set<string>()
+    for (let index = 0; index < 800; index += 1) {
+      managedAutomationMocks.records.clear()
+      managedAutomationMocks.loadVault.mockResolvedValue({
+        metadata: { vaultId: `vault_maintenance_spread_${index}` },
+      })
+      await applyMurphManagedAutomations(options)
+      const schedule = managedAutomationMocks.records.get(automationId)?.schedule
+      expect(schedule?.kind).toBe('cron')
+      if (schedule?.kind !== 'cron') throw new Error('Expected cron maintenance schedule')
+      const match = pattern.exec(schedule.expression)
+      expect(match).not.toBeNull()
+      minutes.add(match![1]!)
+    }
+    expect(minutes.size).toBe(60)
   })
 })
 

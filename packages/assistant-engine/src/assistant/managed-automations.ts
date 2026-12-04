@@ -67,18 +67,24 @@ import {
 } from './onboarding-followup-seed.js'
 import { MURPH_WEEKLY_USAGE_OPTIMIZER_AUTOMATION } from './weekly-usage-optimizer.js'
 import {
-  MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
-  MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID,
+  MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+  MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
   MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID,
   MURPH_MONTHLY_IMPROVEMENT_COACH_AUTOMATION_ID,
+  MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
+  MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+  MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID,
 } from './managed-automation-ids.js'
 import { assistantRouteSupportsGroupRoomModel } from './group-room-model.js'
 
 export {
-  MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
-  MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID,
+  MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID,
+  MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID,
   MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID,
   MURPH_MONTHLY_IMPROVEMENT_COACH_AUTOMATION_ID,
+  MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID,
+  MURPH_WEEKLY_HEALTH_DIGEST_AUTOMATION_ID,
+  MURPH_WEEKLY_HEALTH_INSIGHT_AUTOMATION_ID,
 } from './managed-automation-ids.js'
 
 export { MURPH_ONBOARDING_FOLLOWUP_AUTOMATION }
@@ -173,12 +179,8 @@ export interface MurphOnboardingFollowupDiagnostic {
 
 export const MURPH_JOURNAL_CONNECTED_CONTEXT_AFTERNOON_AUTOMATION_ID =
   'automation_01M1J7C8AFT3RN00NC0NT3XT7A'
-export const MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID =
-  'automation_01K4Y0Q5C8M9N2P3R4S5T6V7WX'
 export const MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_PRIVATE_SUMMARY =
   'Overnight memory consolidation maintenance wake completed.'
-export const MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID =
-  'automation_01K4Z8RMM6F7G8H9J0K1P2M3N4'
 export const MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_PRIVATE_SUMMARY =
   'Group room model consolidation maintenance wake completed.'
 const MURPH_RETIRED_GROUP_SUNDAY_SUPERLATIVES_AUTOMATION_ID =
@@ -187,8 +189,6 @@ export const MURPH_RETIRED_WEEKLY_PRODUCT_UPDATES_AUTOMATION_ID =
   'automation_01K0Z7X9Y8W6V5T4S3R2Q1P0NM'
 export const MURPH_RETIRED_PERSONAL_PATTERNS_UPDATE_AUTOMATION_ID =
   'automation_01M0A7T3RN5VPD8C2K4V6X9ZBQ'
-export const MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION_ID =
-  'automation_01KZZM3A9C7P4R6T8V2W5X0YQZ'
 
 export const MURPH_RETIRED_RESEARCH_SCOUT_AUTOMATION_ID =
   'automation_01K0EXA5C0VT9F7X3KG6JMPZ5A'
@@ -252,10 +252,52 @@ export const MURPH_AUTOMATIC_MEAL_CLOSEOUT_AUTOMATION = {
   ].join('\n'),
 } satisfies MurphManagedAutomationSeed
 
-const MURPH_JOURNAL_MORNING_SCHEDULE_SPREAD = {
-  startMinuteOfDay: 8 * 60,
-  slots: 30,
-} as const
+type MurphManagedTimeScheduleSpread =
+  | {
+      hashPrefix: string
+      kind: 'dailyLocal'
+      slots: number
+      startMinuteOfDay: number
+    }
+  | {
+      daysOfWeekExpression: string
+      hashPrefix: string
+      hour: number
+      kind: 'cron'
+      slots: number
+      startMinute: number
+    }
+
+// Same-day minute spreads distribute built-in daily and maintenance wakes
+// across a local window while preserving each automation's cadence days, so
+// existing active/route-unavailable vaults can migrate cleanly in place.
+const MURPH_MANAGED_TIME_SCHEDULE_SPREADS: Partial<Record<
+  string,
+  MurphManagedTimeScheduleSpread
+>> = {
+  [MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID]: {
+    kind: 'dailyLocal',
+    hashPrefix: 'murph-journal-morning',
+    startMinuteOfDay: 8 * 60,
+    slots: 30,
+  },
+  [MURPH_OVERNIGHT_MEMORY_CONSOLIDATION_AUTOMATION_ID]: {
+    kind: 'cron',
+    hashPrefix: 'murph-overnight-memory-consolidation',
+    hour: 3,
+    startMinute: 0,
+    slots: 60,
+    daysOfWeekExpression: '1,3,5',
+  },
+  [MURPH_GROUP_ROOM_MODEL_CONSOLIDATION_AUTOMATION_ID]: {
+    kind: 'cron',
+    hashPrefix: 'murph-group-room-model-consolidation',
+    hour: 4,
+    startMinute: 0,
+    slots: 60,
+    daysOfWeekExpression: '2,5',
+  },
+}
 
 interface MurphManagedWeeklyScheduleSpread {
   daysOfWeek: readonly number[]
@@ -920,11 +962,11 @@ export async function applyMurphManagedAutomations(
     seed: MurphManagedAutomationSeed,
     existing: AutomationRecord | null,
   ): Promise<MurphManagedAutomationSeed | null> => {
-    const spreadJournal = seed.automationId === MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
-    if (existing && (!spreadJournal || !shouldSpreadExistingJournalAutomation(existing))) {
+    const hasTimeSpread = MURPH_MANAGED_TIME_SCHEDULE_SPREADS[seed.automationId] !== undefined
+    if (existing && (!hasTimeSpread || !shouldSpreadExistingTimeSpreadAutomation(existing))) {
       return seed
     }
-    if (!spreadJournal && !shouldSpreadMurphManagedAutomationSchedule(seed)) return seed
+    if (!hasTimeSpread && !shouldSpreadMurphManagedAutomationSchedule(seed)) return seed
     if (scheduleStableKeyUnavailable) return null
     try {
       if (scheduleStableKey === undefined) {
@@ -1287,10 +1329,10 @@ async function reconcileMurphManagedAutomation({
     reconciledStatus = 'archived'
   }
 
-  const journalScheduleAnchor = await resolveMurphManagedJournalScheduleAnchor({
+  const timeSpreadScheduleAnchor = await resolveMurphManagedTimeSpreadScheduleAnchor({
     existing, now, seed, vaultRoot: input.vaultRoot,
   })
-  if (journalScheduleAnchor === null) return 'skipped'
+  if (timeSpreadScheduleAnchor === null) return 'skipped'
 
   const summary = normalizeMurphManagedAutomationSummary(seed)
   if (input.shouldYield?.() === true) {
@@ -1299,7 +1341,7 @@ async function reconcileMurphManagedAutomation({
   if (recoveredRoute !== null) {
     return await persistRecoveredRouteUnavailableManagedAutomation({
       existing,
-      journalScheduleAnchor,
+      journalScheduleAnchor: timeSpreadScheduleAnchor,
       now,
       reconciledSchedule,
       reconciledStatus,
@@ -1317,7 +1359,7 @@ async function reconcileMurphManagedAutomation({
     // preserve the existing route without re-checking deliverability.
     route: existing.route,
     schedule: reconciledSchedule,
-    ...journalScheduleAnchor,
+    ...timeSpreadScheduleAnchor,
     slug: existing.slug,
     status: reconciledStatus,
     vaultRoot: input.vaultRoot,
@@ -1482,14 +1524,28 @@ function resolveMurphManagedAutomationSpreadSeed(input: {
   seed: MurphManagedAutomationSeed
   stableKey: string
 }): MurphManagedAutomationSeed {
-  if (input.seed.automationId === MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID) {
-    const minuteOfDay = MURPH_JOURNAL_MORNING_SCHEDULE_SPREAD.startMinuteOfDay
-      + stableHashToIndex(`murph-journal-morning:${input.stableKey}`, MURPH_JOURNAL_MORNING_SCHEDULE_SPREAD.slots)
+  const timeSpread = MURPH_MANAGED_TIME_SCHEDULE_SPREADS[input.seed.automationId]
+  if (timeSpread) {
+    const slot = stableHashToIndex(
+      `${timeSpread.hashPrefix}:${input.stableKey}`,
+      timeSpread.slots,
+    )
+    if (timeSpread.kind === 'dailyLocal') {
+      const minuteOfDay = timeSpread.startMinuteOfDay + slot
+      return {
+        ...input.seed,
+        schedule: {
+          kind: 'dailyLocal',
+          localTime: `${String(Math.floor(minuteOfDay / 60)).padStart(2, '0')}:${String(minuteOfDay % 60).padStart(2, '0')}`,
+        },
+      }
+    }
+    const minute = timeSpread.startMinute + slot
     return {
       ...input.seed,
       schedule: {
-        kind: 'dailyLocal',
-        localTime: `${String(Math.floor(minuteOfDay / 60)).padStart(2, '0')}:${String(minuteOfDay % 60).padStart(2, '0')}`,
+        kind: 'cron',
+        expression: `${minute} ${timeSpread.hour} * * ${timeSpread.daysOfWeekExpression}`,
       },
     }
   }
@@ -1541,14 +1597,15 @@ function resolveMurphManagedWeeklySpreadSchedule(input: {
 
 // Null defers a schedule migration until the old occurrence finishes; otherwise
 // use core's normal change anchor, with a floor only for a consumed local day.
-async function resolveMurphManagedJournalScheduleAnchor(input: {
+async function resolveMurphManagedTimeSpreadScheduleAnchor(input: {
   existing: AutomationRecord
   now: Date
   seed: MurphManagedAutomationSeed
   vaultRoot: string
 }): Promise<{ scheduleNotBefore?: Date } | null> {
-  if (input.seed.automationId !== MURPH_JOURNAL_CONNECTED_CONTEXT_MORNING_AUTOMATION_ID
-    || input.seed.schedule.kind !== 'dailyLocal'
+  const spread = MURPH_MANAGED_TIME_SCHEDULE_SPREADS[input.seed.automationId]
+  if (!spread
+    || input.seed.schedule.kind !== spread.kind
     || murphManagedAutomationValuesEqual(input.existing.schedule, input.seed.schedule)) return {}
 
   const runtime = (await readAssistantCronCanonicalRuntimeStore(
@@ -2068,7 +2125,7 @@ export function isMurphManagedAutomationRouteUnavailable(
     automation.tags.includes(MURPH_MANAGED_AUTOMATION_ROUTE_UNAVAILABLE_TAG)
 }
 
-function shouldSpreadExistingJournalAutomation(
+function shouldSpreadExistingTimeSpreadAutomation(
   automation: Pick<AutomationRecord, 'status' | 'tags'>,
 ): boolean {
   return automation.status === 'active' ||
