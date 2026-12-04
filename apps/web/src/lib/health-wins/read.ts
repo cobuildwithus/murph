@@ -252,6 +252,11 @@ async function finishPosts(db: Db, viewer: string, page: Awaited<ReturnType<type
   return { posts, nextCursor: page.nextCursor };
 }
 
+/** Vercel's cron, each minute: this route's pool open for the app's next feed. */
+export async function warmHealthFeed() {
+  await getPrisma().$queryRaw`SELECT 1`;
+}
+
 export async function readHealthFeed(auth: Auth, query: HealthPostPageQuery = {}) {
   const db = getPrisma(), viewer = auth.member.id, timing = new GameRequestTiming("game.health.feed.read.timing");
   const cursor = await timing.measure("cursor", () => openHealthCursor(viewer, "feed", query.cursor));

@@ -27,14 +27,14 @@ const service = vi.hoisted(() => ({
   notifications: vi.fn(), mark: vi.fn(), feed: vi.fn(), wins: vi.fn(), change: vi.fn(), readPost: vi.fn(), create: vi.fn(), patch: vi.fn(),
   remove: vi.fn(), cheer: vi.fn(), comments: vi.fn(), comment: vi.fn(), removeComment: vi.fn(),
   profile: vi.fn(), hides: vi.fn(), hide: vi.fn(), photo: vi.fn(), readPhoto: vi.fn(), removePhoto: vi.fn(),
-  previewActivity: vi.fn(), saveActivity: vi.fn(), seeYours: vi.fn(),
+  previewActivity: vi.fn(), saveActivity: vi.fn(), seeYours: vi.fn(), warmFeed: vi.fn(),
 }));
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: async () => ({ allowed: true }) }) }));
 vi.mock("../src/lib/health-notifications/read", () => ({ readNotifications: service.notifications, advanceMark: service.mark }));
 vi.mock("../src/lib/health-wins/see-yours", () => ({ readSeeYours: service.seeYours }));
 vi.mock("../src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => auth }));
 vi.mock("../src/lib/health-wins/read", () => ({
-  readHealthFeed: service.feed, readHealthPost: service.readPost,
+  readHealthFeed: service.feed, warmHealthFeed: service.warmFeed, readHealthPost: service.readPost,
   readHealthComments: service.comments, readHealthProfile: service.profile,
 }));
 vi.mock("../src/lib/health-wins/wins", () => ({ readHealthWins: service.wins, changeHealthWin: service.change }));
@@ -67,6 +67,25 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => vi.unstubAllEnvs());
+
+it("answers Vercel's cron by warming the feed, and anyone else as a member", async () => {
+  vi.stubEnv("CRON_SECRET", "synthetic-cron-value");
+  const cron = new Request("https://fixture.test/api/game/v1/health/feed", {
+    headers: { authorization: "Bearer synthetic-cron-value" },
+  });
+  const warmed = await feed(cron);
+  expect(warmed.status).toBe(204);
+  expect(service.warmFeed).toHaveBeenCalledOnce();
+  expect(service.feed).not.toHaveBeenCalled();
+
+  service.feed.mockResolvedValueOnce({ posts: [], nextCursor: null });
+  const member = new Request("https://fixture.test/api/game/v1/health/feed", {
+    headers: { authorization: "Bearer another-value" },
+  });
+  expect((await feed(member)).status).toBe(200);
+  expect(service.feed).toHaveBeenCalledOnce();
+  expect(service.warmFeed).toHaveBeenCalledOnce();
+});
 
 describe("per-member route gate", () => {
   it("rejects an invalid read timestamp before saving a mark", async () => {
