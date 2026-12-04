@@ -74,6 +74,8 @@ export async function fetchHostedJson(input: {
   exposeResponseBodyInError?: boolean;
   fetchImpl: typeof fetch;
   headers?: Headers;
+  /** Already-serialized JSON body, sent as-is instead of stringifying `body`. */
+  jsonBody?: Blob;
   redactedLogPath?: string;
   method: "DELETE" | "GET" | "POST" | "PUT";
   signal?: AbortSignal | null;
@@ -84,15 +86,7 @@ export async function fetchHostedJson(input: {
     description: input.description,
     fetchImpl: input.fetchImpl,
     init: {
-      ...(input.body === undefined
-        ? {}
-        : {
-            body: JSON.stringify(input.body),
-            headers: mergeHostedRuntimeJsonHeaders(input.headers),
-          }),
-      ...(input.body === undefined && input.headers
-        ? { headers: input.headers }
-        : {}),
+      ...createHostedJsonRequestBody(input),
       method: input.method,
     },
     signal: input.signal ?? null,
@@ -177,6 +171,19 @@ export async function fetchHostedJson(input: {
   } catch (error) {
     throw new Error(`${input.description} returned invalid JSON.`, { cause: error });
   }
+}
+
+function createHostedJsonRequestBody(input: {
+  body?: unknown;
+  headers?: Headers;
+  jsonBody?: Blob;
+}): Pick<RequestInit, "body" | "headers"> {
+  const body = input.jsonBody
+    ?? (input.body === undefined ? undefined : JSON.stringify(input.body));
+  if (body === undefined) {
+    return input.headers ? { headers: input.headers } : {};
+  }
+  return { body, headers: mergeHostedRuntimeJsonHeaders(input.headers) };
 }
 
 async function readHostedResponseText(input: {

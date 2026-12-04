@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -1105,6 +1105,156 @@ describe("hosted browser-vault replica refresh preparation", () => {
     }
   });
 
+  it("remembers an oversized source, skips rebuilding it while unchanged, and forgets it once a replica fits", async () => {
+    const vaultRoot = await mkdtemp(path.join(os.tmpdir(), "murph-browser-vault-oversize-"));
+    const ledgerPath = "ledger/events/2026/2026-05.jsonl";
+    const generatedAt = "2026-05-10T00:01:00.000Z";
+    let maxBytes = Number.MAX_SAFE_INTEGER;
+    let constructions = 0;
+    vi.doMock("@murphai/hosted-execution", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("@murphai/hosted-execution")>();
+      return { ...actual, get HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES() { return maxBytes; } };
+    });
+    vi.doMock("@murphai/query/browser-replica-server", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("@murphai/query/browser-replica-server")>();
+      return {
+        ...actual,
+        readBrowserVaultReplicaSource(...args: Parameters<typeof actual.readBrowserVaultReplicaSource>) {
+          constructions += 1;
+          return actual.readBrowserVaultReplicaSource(...args);
+        },
+      };
+    });
+    const {
+      createHostedBrowserVaultReplicaForSourceState,
+      hashHostedBrowserVaultReplicaSources,
+      refreshHostedBrowserVaultReplicaFromRuntime,
+    } = await import("../src/hosted-runtime/browser-vault-replica.ts");
+    const { HOSTED_BROWSER_VAULT_REPLICA_OVERSIZE_RELATIVE_PATH } =
+      await import("../src/hosted-runtime/browser-vault-replica-oversize.ts");
+    const markerPath = path.join(vaultRoot, HOSTED_BROWSER_VAULT_REPLICA_OVERSIZE_RELATIVE_PATH);
+    const measure = async () => Buffer.byteLength(JSON.stringify(
+      await createHostedBrowserVaultReplicaForSourceState({
+        generatedAt,
+        sourceStateHash: "0".repeat(64),
+        vaultRoot,
+      }),
+    ));
+    const write = vi.fn(async (input: { replica: unknown }) => createReplicaRefFromReplica(input.replica));
+    const publishRef = vi.fn(async () => ({ published: true as const, workspace: createWorkspaceState() }));
+    const refresh = (force?: boolean) => refreshHostedBrowserVaultReplicaFromRuntime({
+      force,
+      generatedAt,
+      platform: createPlatform({ browserVaultReplicaPort: { publishRef, write } }),
+      vaultRoot,
+      workspace: createWorkspaceState(),
+    });
+
+    try {
+      await writeBrowserVaultStageSource(vaultRoot);
+      const fittingBytes = await measure();
+      await writeVaultFile(vaultRoot, ledgerPath, createBrowserVaultCancellationLedger(40));
+      const oversizedBytes = await measure();
+      maxBytes = Math.floor((fittingBytes + oversizedBytes) / 2);
+      constructions = 0;
+
+      const oversized = await refresh();
+      expect(oversized).toEqual({
+        byteLength: oversizedBytes,
+        maxBytes,
+        source: expect.objectContaining({ fileCount: 2 }),
+        status: "refresh_failed_too_large",
+      });
+      expect(constructions).toBe(1);
+      expect(JSON.parse(await readFile(markerPath, "utf8"))).toEqual({
+        schema: "murph.hosted-browser-vault-replica-oversize.v1",
+        schemaVersion: 1,
+        value: {
+          byteLength: oversizedBytes,
+          sourceStateHash: (await hashHostedBrowserVaultReplicaSources(vaultRoot)).hash,
+        },
+      });
+
+      // Unchanged source: the same outcome without rebuilding the replica.
+      await expect(refresh()).resolves.toEqual(oversized);
+      expect(constructions).toBe(1);
+      // An explicit forced refresh always rebuilds.
+      await expect(refresh(true)).resolves.toEqual(oversized);
+      expect(constructions).toBe(2);
+      expect(write).not.toHaveBeenCalled();
+
+      // Changed source: rebuilt at once; the replica fits, publishes, and the marker goes.
+      await rm(path.join(vaultRoot, ledgerPath));
+      await expect(refresh()).resolves.toMatchObject({ byteLength: fittingBytes, status: "published" });
+      expect(constructions).toBe(3);
+      expect(write).toHaveBeenCalledOnce();
+      expect(publishRef).toHaveBeenCalledOnce();
+      await expect(readFile(markerPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      vi.doUnmock("@murphai/hosted-execution");
+      vi.doUnmock("@murphai/query/browser-replica-server");
+      await rm(vaultRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("detects a same-size edit during construction from the stat manifest alone and publishes on retry", async () => {
+    const vaultRoot = await mkdtemp(path.join(os.tmpdir(), "murph-browser-vault-stat-race-"));
+    const sourcePath = path.join(vaultRoot, "bank/experiments/timeout-stage.md");
+    let canonicalHashes = 0;
+    let editDuringConstruction = true;
+    vi.doMock("@murphai/query/browser-replica-server", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("@murphai/query/browser-replica-server")>();
+      return {
+        ...actual,
+        hashCanonicalQuerySources(...args: Parameters<typeof actual.hashCanonicalQuerySources>) {
+          canonicalHashes += 1;
+          return actual.hashCanonicalQuerySources(...args);
+        },
+        async createBrowserVaultReplica(input: Parameters<typeof actual.createBrowserVaultReplica>[0]) {
+          const replica = await actual.createBrowserVaultReplica(input);
+          if (editDuringConstruction) {
+            editDuringConstruction = false;
+            // Same byte length, so only the modification time can reveal it.
+            await writeFile(sourcePath, BROWSER_VAULT_STAGE_SOURCE_DOCUMENT.replace("# timeout-stage", "# timeout-stagf"));
+            await utimes(sourcePath, new Date("2030-01-01T00:00:00.000Z"), new Date("2030-01-01T00:00:00.000Z"));
+          }
+          return replica;
+        },
+      };
+    });
+    const {
+      hashHostedBrowserVaultReplicaSources,
+      refreshHostedBrowserVaultReplicaFromRuntime,
+    } = await import("../src/hosted-runtime/browser-vault-replica.ts");
+    const write = vi.fn(async (input: { replica: unknown }) => createReplicaRefFromReplica(input.replica));
+    const publishRef = vi.fn(async () => ({ published: true as const, workspace: createWorkspaceState() }));
+    const refresh = () => refreshHostedBrowserVaultReplicaFromRuntime({
+      generatedAt: "2026-05-10T00:01:00.000Z",
+      platform: createPlatform({ browserVaultReplicaPort: { publishRef, write } }),
+      vaultRoot,
+      workspace: createWorkspaceState(),
+    });
+
+    try {
+      const expectedSource = await writeBrowserVaultStageSource(vaultRoot);
+      await expect(refresh()).resolves.toEqual({ source: expectedSource, status: "deferred_source_changed" });
+      expect(canonicalHashes).toBe(1);
+      expect(write).not.toHaveBeenCalled();
+
+      const retried = await refresh();
+      expect(retried).toMatchObject({
+        replicaRef: { sourceBundleHash: (await hashHostedBrowserVaultReplicaSources(vaultRoot)).hash },
+        source: expectedSource,
+        status: "published",
+      });
+      expect(write).toHaveBeenCalledOnce();
+      expect(publishRef).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock("@murphai/query/browser-replica-server");
+      await rm(vaultRoot, { force: true, recursive: true });
+    }
+  });
+
   it("force refreshes a metadata-current replica when web reported it unreadable", async () => {
     const { VAULT_LAYOUT } = await import("@murphai/contracts");
     const {
@@ -1264,8 +1414,8 @@ describe("hosted browser-vault replica refresh preparation", () => {
     }
   });
 
-  it("publishes after 35 seconds with three narrow hashes and only one full canonical build", async () => {
-    const reads = { canonicalHash: 0, experiments: 0, fullVault: 0, construction: 0 };
+  it("publishes after 35 seconds with one content hash, stat-only rechecks, and one build and serialization", async () => {
+    const reads = { canonicalHash: 0, manifest: 0, experiments: 0, fullVault: 0, construction: 0, stringify: 0 };
     vi.doMock("@murphai/query/browser-replica-server", async (importOriginal) => {
       const actual = await importOriginal<typeof import("@murphai/query/browser-replica-server")>();
       return {
@@ -1273,6 +1423,14 @@ describe("hosted browser-vault replica refresh preparation", () => {
         hashCanonicalQuerySources(...args: Parameters<typeof actual.hashCanonicalQuerySources>) {
           reads.canonicalHash += 1;
           return actual.hashCanonicalQuerySources(...args);
+        },
+        listCanonicalSourceManifest(...args: Parameters<typeof actual.listCanonicalSourceManifest>) {
+          reads.manifest += 1;
+          return actual.listCanonicalSourceManifest(...args);
+        },
+        stringifyJsonCooperatively(...args: Parameters<typeof actual.stringifyJsonCooperatively>) {
+          reads.stringify += 1;
+          return actual.stringifyJsonCooperatively(...args);
         },
         readBrowserVaultReplicaExperiments(...args: Parameters<typeof actual.readBrowserVaultReplicaExperiments>) {
           reads.experiments += 1;
@@ -1292,7 +1450,7 @@ describe("hosted browser-vault replica refresh preparation", () => {
       await import("../src/hosted-runtime/browser-vault-replica.ts");
     const vaultRoot = await mkdtemp(path.join(os.tmpdir(), "murph-browser-vault-budget-"));
     const workspace = createWorkspaceState();
-    const write = vi.fn(async (input: { replica: unknown }) => {
+    const write = vi.fn(async (input: { replica: unknown; serializedReplicaJson?: string }) => {
       await vi.advanceTimersByTimeAsync(35_000);
       return createReplicaRefFromReplica(input.replica);
     });
@@ -1317,7 +1475,12 @@ describe("hosted browser-vault replica refresh preparation", () => {
       expect(result).toMatchObject({ status: "published" });
       expect(write).toHaveBeenCalledOnce();
       expect(publishRef).toHaveBeenCalledOnce();
-      expect(reads).toEqual({ canonicalHash: 3, experiments: 3, fullVault: 0, construction: 1 });
+      // Mid- and post-build checks compare the stat manifest; file contents are hashed once.
+      expect(reads).toEqual({ canonicalHash: 1, manifest: 3, experiments: 3, fullVault: 0, construction: 1, stringify: 1 });
+      // The measured JSON is the payload written: exact bytes, no second stringify.
+      const { replica, serializedReplicaJson } = write.mock.calls[0]![0];
+      expect(serializedReplicaJson).toBe(JSON.stringify(replica));
+      expect(result).toMatchObject({ byteLength: Buffer.byteLength(serializedReplicaJson!, "utf8") });
     } finally {
       timers.mockRestore();
       vi.useRealTimers();
@@ -1863,8 +2026,8 @@ describe("hosted browser-vault replica refresh preparation", () => {
     }
   });
 
-  it("attributes a timeout during the second source hash before replica write", async () => {
-    let hashCallCount = 0;
+  it("attributes a timeout during the second source check before replica write", async () => {
+    let manifestCallCount = 0;
     let resolveSecondHashStarted: (() => void) | null = null;
     const secondHashStarted = new Promise<void>((resolve) => {
       resolveSecondHashStarted = resolve;
@@ -1884,23 +2047,23 @@ describe("hosted browser-vault replica refresh preparation", () => {
             const { signal: _signal, ...uncancelledInput } = input;
             return await actual.createBrowserVaultReplica(uncancelledInput);
           },
-          async hashCanonicalQuerySources(
-            vaultRoot: Parameters<typeof actual.hashCanonicalQuerySources>[0],
-            options?: Parameters<typeof actual.hashCanonicalQuerySources>[1],
+          async listCanonicalSourceManifest(
+            vaultRoot: Parameters<typeof actual.listCanonicalSourceManifest>[0],
+            options?: Parameters<typeof actual.listCanonicalSourceManifest>[1],
           ) {
-            hashCallCount += 1;
-            if (hashCallCount === 1) {
-              return await actual.hashCanonicalQuerySources(vaultRoot, options);
+            manifestCallCount += 1;
+            if (manifestCallCount === 1) {
+              return await actual.listCanonicalSourceManifest(vaultRoot, options);
             }
             const signal = options?.signal;
             if (!signal) {
-              throw new Error("Browser Vault source hashing must receive cancellation.");
+              throw new Error("Browser Vault source checks must receive cancellation.");
             }
             resolveSecondHashStarted?.();
             await waitForAbort(signal);
             secondHashStopped = true;
             signal.throwIfAborted();
-            return await actual.hashCanonicalQuerySources(vaultRoot, options);
+            return await actual.listCanonicalSourceManifest(vaultRoot, options);
           },
         };
       },

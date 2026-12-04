@@ -51,13 +51,18 @@ export function createCloudflareBrowserVaultReplicaPort(input: {
     async write(writeInput: {
       replica: unknown;
       replacedReplicaRef?: NonNullable<ReturnType<typeof parseHostedBrowserVaultReplicaRef>> | null;
+      serializedReplicaJson?: string;
       signal?: AbortSignal | null;
     }) {
+      const replicaJson = writeInput.serializedReplicaJson ?? JSON.stringify(writeInput.replica);
       const payload = await fetchHostedJson({
-        body: {
-          replica: writeInput.replica,
-          replacedReplicaRef: writeInput.replacedReplicaRef ?? null,
-        },
+        // Same bytes as JSON.stringify({ replica, replacedReplicaRef }), but the
+        // replica JSON is encoded straight into the body instead of re-stringified.
+        jsonBody: new Blob([
+          '{"replica":',
+          replicaJson,
+          `,"replacedReplicaRef":${JSON.stringify(writeInput.replacedReplicaRef ?? null)}}`,
+        ]),
         description: "Hosted browser-vault replica write",
         fetchImpl: input.fetchImpl,
         headers: await createHostedBrowserVaultReplicaWriteHeaders({

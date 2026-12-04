@@ -9,5 +9,6 @@ export { listMetricPointsRuntime as listMetricPoints } from "./query-projection.
 export { readVault } from "./vault-reader.ts";
 export {
   hashCanonicalQuerySources,
+  listCanonicalSourceManifest,
   readBrowserVaultReplicaExperiments,
 } from "./vault-source.ts";

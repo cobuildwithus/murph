@@ -10201,6 +10201,54 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     });
   });
 
+  it("sends a pre-serialized browser-vault replica as the exact body without stringifying it again", async () => {
+    const sourceBundleHash = "d".repeat(64);
+    const replica = {
+      generatedAt: "2026-04-26T00:00:00.000Z",
+      schema: "murph.browser-vault-replica",
+      source: {
+        dataVersion: "runner-platform-serialized-test",
+        sourceBundleHash,
+      },
+      title: "Café ☕ notes",
+    };
+    const serializedReplicaJson = JSON.stringify(replica);
+    const toJSON = vi.fn(() => {
+      throw new Error("The pre-serialized replica must not be stringified again.");
+    });
+    const replicaRef = createBrowserVaultReplicaRef(sourceBundleHash);
+    const replacedReplicaRef = createBrowserVaultReplicaRef("a".repeat(64));
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ replicaRef }), {
+      headers: { "content-type": "application/json; charset=utf-8" },
+      status: 200,
+    }));
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+      workspaceCheckpointBridge: {
+        readCurrentLease: () => ({
+          attemptId: "attempt_1",
+          leaseGeneration: "9",
+          userId: "member_123",
+          workspaceVersion: "5",
+        }),
+      },
+    });
+
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: { ...replica, toJSON },
+      replacedReplicaRef,
+      serializedReplicaJson,
+    })).resolves.toEqual(replicaRef);
+
+    expect(toJSON).not.toHaveBeenCalled();
+    const request = requireFetchRequest(fetchMock.mock.calls[0], "pre-serialized browser-vault replica write");
+    expect(request.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(new Uint8Array(await request.arrayBuffer())).toEqual(
+      new TextEncoder().encode(JSON.stringify({ replica, replacedReplicaRef })),
+    );
+  });
+
   it("exposes callback-only browser-vault writes without legacy provider delivery effects", async () => {
     const sourceBundleHash = "c".repeat(64);
     const replica = {

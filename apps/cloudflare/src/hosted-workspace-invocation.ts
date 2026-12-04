@@ -1,7 +1,6 @@
 import path from "node:path";
 
 import {
-  clearHostedBrowserVaultWarmSourceStateHash,
   createCoalescingRuntimeWakeSignal,
   type HostedAssistantRuntimeConfig,
   type HostedAssistantWorkspaceRuntimeJobResult,
@@ -152,9 +151,6 @@ export async function runHostedWorkspaceInvocation(
 
   const vaultRoot = options.preparedWorkspaceRestore?.vaultRoot
     ?? await prepareHostedRunnerWarmWorkspaceVaultRoot(input.request.userId);
-  await clearHostedBrowserVaultWarmSourceStateHash({
-    vaultRoot,
-  });
 
   assertNoHostedRunnerDeprecatedCodexAppServerProxyEnv(input.runtime?.forwardedEnv ?? {});
   assertNoHostedRunnerDeprecatedCodexAppServerProxyEnv(input.runtime?.userEnv ?? {});

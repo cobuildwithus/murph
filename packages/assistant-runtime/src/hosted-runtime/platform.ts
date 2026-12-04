@@ -308,6 +308,8 @@ export interface HostedRuntimeBrowserVaultReplicaPort {
   write(input: {
     replica: unknown;
     replacedReplicaRef?: HostedBrowserVaultReplicaRef | null;
+    /** `JSON.stringify(replica)` when the caller already has it; spares a full re-serialization. */
+    serializedReplicaJson?: string;
     signal?: AbortSignal | null;
   }): Promise<HostedBrowserVaultReplicaRef>;
 }
