@@ -9,7 +9,8 @@ import { jsonOk } from "@/src/lib/hosted-onboarding/http";
 // maxDuration no other route uses gives it a function of its own, so the app's launch burst
 // to other routes cannot take its instance; 120 s also covers its 25 s key-service and 15 s
 // text budgets. Vercel's cron calls each minute, which keeps one instance with this route's
-// code loaded and its database pool open.
+// code loaded and its database client started. pg still closes idle connections after 5 s
+// (prisma.ts), so a member's read may open a fresh connection.
 export const maxDuration = 120;
 
 const read = withHealthRoute(async (request, auth) => {
