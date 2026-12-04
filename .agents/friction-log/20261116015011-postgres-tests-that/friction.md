@@ -1,6 +1,7 @@
 ---
 title: 'Postgres tests that seed CURRENT_TIMESTAMP disagree with Prisma when the local server time zone isn''t UTC'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5647'
 ---
 
 ## Expected Behavior

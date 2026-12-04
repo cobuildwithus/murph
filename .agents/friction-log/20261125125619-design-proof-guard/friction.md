@@ -1,6 +1,7 @@
 ---
 title: 'Design-proof guard asks for a Web design page when a PR adds images only the native app loads'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5653'
 ---
 
 ## Expected Behavior

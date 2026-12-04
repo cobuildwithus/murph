@@ -1,6 +1,7 @@
 ---
 title: 'PostgreSQL receipt self-test rejects a passing file under a symlinked temp directory'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5654'
 ---
 
 ## Expected Behavior

@@ -1,6 +1,7 @@
 ---
 title: 'Progress presentation fixtures cannot serve as scoring goldens'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5648'
 ---
 
 ## Expected Behavior

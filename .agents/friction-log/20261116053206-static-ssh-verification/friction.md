@@ -1,6 +1,7 @@
 ---
 title: 'Static SSH verification waits twenty minutes for an unreachable worker'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5650'
 ---
 
 ## Expected Behavior
