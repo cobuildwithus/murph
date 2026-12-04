@@ -2032,6 +2032,40 @@ The postdeploy runner retires the immutable one-off
 departure column. Existing lifecycle receipts remain; subsequent recap recovery
 uses the existing Ops regeneration owner. It must not be replayed on the new schema.
 
+### Hosted Ops post-quantum migration
+
+Sign in with `scripts/ops-feedback login`, then run
+`scripts/ops-hosted-crypto-migration --status`. The CLI uses that browser
+session against the production Ops route. Vercel reads PostgreSQL and calls
+KMS. The report includes the active environment, authority and recipient key
+IDs and algorithms, counts grouped by domain and status, and readable-envelope
+cutover blockers.
+
+After dual-reader deployment and active key configuration, run the operations
+in the order below. Finish each sweep before starting the next. Each request
+scans up to 25 rows by default. Set `--limit` to a value from 1 through 50.
+
+| Operation | Effect |
+| --- | --- |
+| `--resign-authority` | Verify and re-sign readable envelopes with the configured authority. |
+| `--rotate-active-recipients` | Create a fresh active ingress or runtime generation when any configured recipient wrap is missing or stale. The previous generation becomes decrypt-only. |
+| `--rewrap-kms-readable` | Rebuild recipient wraps in place for active and decrypt-only control and device roots, and for decrypt-only ingress roots. The root bytes, key ID, generation, status and KMS wrap survive. |
+
+A single request prints one JSON page. Add `--drain` to follow the cursor
+until `nextAfterId` is null or the page budget is reached. The default budget
+is 200 pages and `--max-pages` accepts up to 1000. Resume a capped run with
+`--after-id` and its last cursor. After conflicts or an interrupted request,
+start another sweep from the beginning and read status again.
+
+`readyForHardCut` requires ML-DSA-65 on every readable envelope and ML-KEM-768
+on every readable non-KMS recipient wrap. The active authority and all configured
+recipients must also use those algorithms. Malformed readable wrap metadata,
+missing domain KMS wraps on control, device or ingress, and missing ML-KEM
+automation wraps on ingress or runtime each block cutover. Check
+`activeStaleAutomationWrapCount` separately. Historical runtime roots have
+no Web KMS wrap. When `decryptOnlyRuntimeLegacyWrapCount`
+is positive, retain the legacy runtime decrypt keys and compatible readers.
+
 ### Production-secret boundary for maintenance
 
 Murph's production `DATABASE_URL` and `DIRECT_DATABASE_URL` are Vercel
