@@ -411,6 +411,34 @@ interface RunnerContainerDestroyRequestRecord {
   statusBeforeDestroy: string | null;
 }
 
+interface RunnerContainerSlotBindingInput {
+  claimId: string;
+  releaseId: string;
+  region: HostedRunnerRegion;
+  slotName: string;
+  userId: string;
+}
+
+type RunnerContainerCommittedSlotBinding = RunnerContainerSlotBindingInput & {
+  bound: true;
+};
+
+type RunnerContainerReadinessLifecycleOutcome =
+  | {
+      binding: RunnerContainerCommittedSlotBinding | null;
+      kind: "ready";
+      readiness: Extract<RunnerContainerEnsureReadyForProcessingResult, { kind: "ready" }>;
+    }
+  | {
+      binding: RunnerContainerCommittedSlotBinding | null;
+      kind: "cleanup_unsettled";
+    }
+  | {
+      binding: RunnerContainerCommittedSlotBinding;
+      errorMessage: string;
+      kind: "readiness_failed";
+    };
+
 interface HostedExecutionContainerSmokeHealthResult {
   codexShell?: {
     cliSurfaceContractBytes: number | null;
@@ -776,20 +804,9 @@ export class RunnerContainer extends Container {
     });
   }
 
-  private bindStandbySlotLocked(input: {
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }): {
-    bound: true;
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  } {
+  private bindStandbySlotLocked(
+    input: RunnerContainerSlotBindingInput,
+  ): RunnerContainerCommittedSlotBinding {
     const store = this.requireRunnerSlotStore();
     if (this.slotNamespace !== "runner" && store.readOptional()?.state !== "bound") {
       throw new Error("Legacy runner allocation is drain-only.");
@@ -812,20 +829,9 @@ export class RunnerContainer extends Container {
     };
   }
 
-  async bindStandbySlot(input: {
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }): Promise<{
-    bound: true;
-    claimId: string;
-    releaseId: string;
-    region: HostedRunnerRegion;
-    slotName: string;
-    userId: string;
-  }> {
+  async bindStandbySlot(
+    input: RunnerContainerSlotBindingInput,
+  ): Promise<RunnerContainerCommittedSlotBinding> {
     this.assertRunnerSlotAllocationIdentity(input);
     return await this.withLifecycleLock(async () => this.bindStandbySlotLocked(input));
   }
@@ -881,142 +887,42 @@ export class RunnerContainer extends Container {
     userId: string;
   }): Promise<import("./standby-runner-contract.ts").HostedRunnerSlotBindAndReadyResult> {
     this.assertRunnerSlotAllocationIdentity(input);
-    this.noteContainerInteraction();
-    const readinessInput = parseRunnerContainerEnsureReadyForProcessingInput({
-      orchestrationAttemptId: input.orchestrationAttemptId,
-      processingMode: input.processingMode,
-      timeoutMs: input.timeoutMs,
-      userId: input.userId,
+    const outcome = await this.runReadinessLifecycleForProcessing({
+      readinessInput: {
+        orchestrationAttemptId: input.orchestrationAttemptId,
+        processingMode: input.processingMode,
+        timeoutMs: input.timeoutMs,
+        userId: input.userId,
+      },
+      slotBinding: {
+        claimId: input.claimId,
+        releaseId: input.releaseId,
+        region: input.region,
+        slotName: input.slotName,
+        userId: input.userId,
+      },
     });
-    const readinessRequestedAtEpochMs = Date.now();
-    // Start the wall-clock deadline before lifecycle-lock admission so queued
-    // requests do not receive a fresh timeout after the caller's guard elapses.
-    const readinessAbort = new AbortController();
-    this.readinessOperations.add(readinessAbort);
-    const readinessSignal = combineRunnerContainerAbortSignals(
-      readinessAbort.signal,
-      AbortSignal.timeout(readinessInput.timeoutMs),
-    );
-    let lifecycleLockAcquired = false;
-    let cleanupSettlementTimedOut = false;
-    let committedBinding: {
-      bound: true;
-      claimId: string;
-      releaseId: string;
-      region: HostedRunnerRegion;
-      slotName: string;
-      userId: string;
-    } | null = null;
-    const startupFailureObservation: RunnerContainerStartupFailureObservation = {
-      stage: "lifecycle_lock_or_state_read",
-    };
-    const operation = this.withLifecycleLock(async () => {
-      lifecycleLockAcquired = true;
-      throwIfRunnerContainerOperationAborted(readinessSignal);
-      const binding = this.bindStandbySlotLocked(input);
-      committedBinding = binding;
-      this.authorizeBoundUser(readinessInput.userId);
-      throwIfRunnerContainerOperationAborted(readinessSignal);
-      const logContext: RunnerContainerLogContext = {
-        userId: readinessInput.userId,
-      };
-      this.currentLogContext = logContext;
-      try {
-        let readinessResult: RunnerContainerEnsureReadyResult;
-        try {
-          readinessResult = await this.ensureContainerReady(
-            readinessInput,
-            readinessSignal,
-            {
-              startupFailureObservation,
-              surfaceCleanupUnsettled: true,
-              warmCodex: normalizeRunnerRuntimeProcessingMode(readinessInput.processingMode) === "default",
-            },
-          );
-        } catch (error) {
-          if (error instanceof RunnerContainerCleanupUnsettledError) {
-            return {
-              binding,
-              stage: "readiness_cleanup_unsettled" as const,
-            };
-          }
-          if (readinessSignal.aborted) {
-            throw error;
-          }
-          return {
-            binding,
-            errorMessage: error instanceof Error ? error.message : String(error),
-            stage: "readiness_failed" as const,
-          };
-        }
-        if (readinessResult.runnerBusy) {
-          return {
-            binding,
-            stage: "readiness_cleanup_unsettled" as const,
-          };
-        }
-        return {
-          binding,
-          readiness: {
-            action: readinessResult.action,
-            kind: "ready" as const,
-            preparesSupervisedLaunch: true as const,
-          },
-          stage: "ready" as const,
-        };
-      } finally {
-        if (this.currentLogContext === logContext) {
-          this.currentLogContext = null;
-        }
-      }
-    });
-    try {
-      const result = await raceRunnerContainerOperationAbort(
-        operation,
-        readinessSignal,
-        async () => {
-          if (!lifecycleLockAcquired) {
-            return;
-          }
-          const settled = await waitForRunnerContainerOperationSettlement(
-            operation,
-            RUNNER_READINESS_ABORT_SETTLEMENT_TIMEOUT_MS,
-          );
-          cleanupSettlementTimedOut = !settled;
-          return settled ? "use_operation_outcome" : undefined;
-        },
-      );
-      if (result.stage === "readiness_cleanup_unsettled") {
-        emitRunnerContainerStartupFailureObservation({
-          cleanupUnsettled: true,
-          orchestrationAttemptId: readinessInput.orchestrationAttemptId,
-          readinessRequestedAtEpochMs,
-          ...startupFailureObservation,
-          timeoutMs: readinessInput.timeoutMs,
-        });
-      }
-      return result;
-    } catch (error) {
-      emitRunnerContainerStartupFailureObservation({
-        cleanupUnsettled: cleanupSettlementTimedOut,
-        orchestrationAttemptId: readinessInput.orchestrationAttemptId,
-        readinessRequestedAtEpochMs,
-        ...startupFailureObservation,
-        timeoutMs: readinessInput.timeoutMs,
-      });
-      if (cleanupSettlementTimedOut && committedBinding) {
-        return {
-          binding: committedBinding,
-          stage: "readiness_cleanup_unsettled",
-        };
-      }
-      throw error;
-    } finally {
-      void operation.then(
-        () => this.readinessOperations.delete(readinessAbort),
-        () => this.readinessOperations.delete(readinessAbort),
-      );
+    if (!outcome.binding) {
+      throw new Error("Hosted runner slot readiness completed without a committed binding.");
     }
+    if (outcome.kind === "ready") {
+      return {
+        binding: outcome.binding,
+        readiness: outcome.readiness,
+        stage: "ready",
+      };
+    }
+    if (outcome.kind === "readiness_failed") {
+      return {
+        binding: outcome.binding,
+        errorMessage: outcome.errorMessage,
+        stage: "readiness_failed",
+      };
+    }
+    return {
+      binding: outcome.binding,
+      stage: "readiness_cleanup_unsettled",
+    };
   }
 
   async readStandbySlotBinding(): Promise<HostedStandbySlotBinding> {
@@ -1593,8 +1499,20 @@ export class RunnerContainer extends Container {
     payload: RunnerContainerEnsureReadyForProcessingInput,
   ): Promise<RunnerContainerEnsureReadyForProcessingResult> {
     this.authorizeBoundUser(payload.userId);
+    const outcome = await this.runReadinessLifecycleForProcessing({
+      readinessInput: payload,
+    });
+    return outcome.kind === "ready"
+      ? outcome.readiness
+      : { kind: "cleanup_unsettled" };
+  }
+
+  private async runReadinessLifecycleForProcessing(params: {
+    readinessInput: RunnerContainerEnsureReadyForProcessingInput;
+    slotBinding?: RunnerContainerSlotBindingInput;
+  }): Promise<RunnerContainerReadinessLifecycleOutcome> {
     this.noteContainerInteraction();
-    const input = parseRunnerContainerEnsureReadyForProcessingInput(payload);
+    const input = parseRunnerContainerEnsureReadyForProcessingInput(params.readinessInput);
     const readinessRequestedAtEpochMs = Date.now();
     // Start the wall-clock deadline before lifecycle-lock admission. A queued
     // readiness request must not receive a fresh timeout after its caller-side
@@ -1602,16 +1520,25 @@ export class RunnerContainer extends Container {
     const readinessAbort = new AbortController();
     this.readinessOperations.add(readinessAbort);
     const readinessSignal = combineRunnerContainerAbortSignals(
-      readinessAbort.signal, AbortSignal.timeout(input.timeoutMs),
+      readinessAbort.signal,
+      AbortSignal.timeout(input.timeoutMs),
     );
     let lifecycleLockAcquired = false;
     let cleanupSettlementTimedOut = false;
+    let committedBinding: RunnerContainerCommittedSlotBinding | null = null;
     const startupFailureObservation: RunnerContainerStartupFailureObservation = {
       stage: "lifecycle_lock_or_state_read",
     };
     const readiness = this.withLifecycleLock(async () => {
-      this.authorizeBoundUser(input.userId);
-      lifecycleLockAcquired = true;
+      if (params.slotBinding) {
+        lifecycleLockAcquired = true;
+        throwIfRunnerContainerOperationAborted(readinessSignal);
+        committedBinding = this.bindStandbySlotLocked(params.slotBinding);
+        this.authorizeBoundUser(input.userId);
+      } else {
+        this.authorizeBoundUser(input.userId);
+        lifecycleLockAcquired = true;
+      }
       throwIfRunnerContainerOperationAborted(readinessSignal);
       const logContext: RunnerContainerLogContext = {
         userId: input.userId,
@@ -1631,17 +1558,28 @@ export class RunnerContainer extends Container {
           );
         } catch (error) {
           if (error instanceof RunnerContainerCleanupUnsettledError) {
-            return { kind: "cleanup_unsettled" as const };
+            return { binding: committedBinding, kind: "cleanup_unsettled" as const };
+          }
+          if (committedBinding && !readinessSignal.aborted) {
+            return {
+              binding: committedBinding,
+              errorMessage: error instanceof Error ? error.message : String(error),
+              kind: "readiness_failed" as const,
+            };
           }
           throw error;
         }
         if (readinessResult.runnerBusy) {
-          return { kind: "cleanup_unsettled" as const };
+          return { binding: committedBinding, kind: "cleanup_unsettled" as const };
         }
         return {
-          action: readinessResult.action,
+          binding: committedBinding,
           kind: "ready" as const,
-          preparesSupervisedLaunch: true as const,
+          readiness: {
+            action: readinessResult.action,
+            kind: "ready" as const,
+            preparesSupervisedLaunch: true as const,
+          },
         };
       } finally {
         if (this.currentLogContext === logContext) {
@@ -1687,8 +1625,8 @@ export class RunnerContainer extends Container {
         ...startupFailureObservation,
         timeoutMs: input.timeoutMs,
       });
-      if (cleanupSettlementTimedOut) {
-        return { kind: "cleanup_unsettled" };
+      if (cleanupSettlementTimedOut && (!params.slotBinding || committedBinding !== null)) {
+        return { binding: committedBinding, kind: "cleanup_unsettled" };
       }
       throw error;
     } finally {

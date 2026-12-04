@@ -3191,13 +3191,13 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
       settleOwnedMutations: drainLocalWorkspaceMutationsBestEffort,
     });
     systemWork = workspaceSystemWork;
+    await workspaceSystemWork.recover(
+      systemMailboxProcessingMode ? modelFreeRouteActions : undefined,
+    );
     const deferredStartupBackground = createHostedDeferredStartupBackgroundController({
       initialMailboxImport,
-      modelFreeRouteActions,
       systemMailboxProcessingMode,
-      workspaceSystemWork,
     });
-    await deferredStartupBackground.recoverImmediatelyIfNotDeferred();
     let systemMailboxForegroundRecheckRequested = false;
     const returnSystemMailboxProcessingModeAfterInitialImport = async () => {
       const initialSystemMailboxProgressGeneration =
@@ -4677,7 +4677,6 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         result: initialMailboxImport,
       })
     ) {
-      await deferredStartupBackground.ensureSystemWorkRecovered();
       return await returnInitialMailboxImportBeforeForeground();
     }
     hostedCodexRuntime = await prepareInvocationCodexRuntime();
@@ -7236,7 +7235,6 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           requestIdKind: "idle-wake",
         });
         deferredStartupBackground.kickControllers();
-        await deferredStartupBackground.ensureSystemWorkRecovered();
         const committedInboxMediaRetentionWakeDue = isHostedInboxMediaRetentionWakeDue({
           nowMs: Date.now(),
           workspace: committedWorkspace,
@@ -10435,13 +10433,10 @@ function hasHostedRuntimeEnvValue(
 
 function createHostedDeferredStartupBackgroundController(input: {
   initialMailboxImport: Parameters<typeof hostedMailboxImportHasForegroundConversationWork>[0];
-  modelFreeRouteActions: readonly string[];
   systemMailboxProcessingMode: boolean;
-  workspaceSystemWork: { recover(routeActions?: readonly string[]): Promise<void> };
 }) {
   const defer = !input.systemMailboxProcessingMode
     && hostedMailboxImportHasForegroundConversationWork(input.initialMailboxImport);
-  let recoveryPromise: Promise<void> | null = null;
   let kicked = false;
   let controllers: {
     clinicalEnrichmentController: { kick(): void } | null;
@@ -10450,12 +10445,6 @@ function createHostedDeferredStartupBackgroundController(input: {
     selectedSystemMailboxOwnerItem: unknown;
   } | null = null;
 
-  const ensureSystemWorkRecovered = (): Promise<void> => {
-    recoveryPromise ??= input.workspaceSystemWork.recover(
-      input.systemMailboxProcessingMode ? input.modelFreeRouteActions : undefined,
-    );
-    return recoveryPromise;
-  };
   const kickControllers = (): void => {
     if (kicked || !controllers) {
       return;
@@ -10471,16 +10460,10 @@ function createHostedDeferredStartupBackgroundController(input: {
     attachControllers(next: NonNullable<typeof controllers>): void {
       controllers = next;
     },
-    ensureSystemWorkRecovered,
     kickControllers,
     kickImmediatelyIfNotDeferred(): void {
       if (!defer) {
         kickControllers();
-      }
-    },
-    async recoverImmediatelyIfNotDeferred(): Promise<void> {
-      if (!defer) {
-        await ensureSystemWorkRecovered();
       }
     },
   };
