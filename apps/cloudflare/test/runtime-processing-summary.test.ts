@@ -38,6 +38,8 @@ describe("Postgres processing summaries", () => {
   it.each([
     ["starting_fence_preserved", undefined, "info"],
     ["starting_fence_preserved", "read_invocation", "warn"],
+    ["processing_mode_conflict", undefined, "info"],
+    ["processing_mode_conflict", "read_invocation", "warn"],
     ["command_budget_exhausted", "container_readiness", "warn"],
     ["wake_unconfirmed", undefined, "warn"],
   ] as const)("classifies %s with failed operation %s as %s", (reason, failedOperation, level) => {
