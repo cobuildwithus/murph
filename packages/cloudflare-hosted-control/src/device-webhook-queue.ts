@@ -6,14 +6,14 @@ import {
   createHostedRecipientPrivateKeyring,
   generateHostedDomainRootKey,
   openHostedSecureBox,
-  parseHostedEcdhWrappedDomainRootKey,
+  parseHostedRecipientWrappedDomainRootKey,
   parseHostedSecureBoxEnvelope,
-  parseHostedUserRecipientPrivateKeyJwk,
+  hostedRecipientPublicMaterial,
   sealHostedSecureBox,
   selectHostedRecipientPrivateKeyForDecrypt,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
-  wrapHostedDomainRootKeyWithP256Ecdh,
-  type HostedEcdhWrappedDomainRootKey,
+  unwrapHostedDomainRootKeyForRecipient,
+  wrapHostedDomainRootKeyForRecipient,
+  type HostedRecipientWrappedDomainRootKey,
   type HostedRecipientPrivateKeyring,
   type HostedSecureBoxEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -68,7 +68,7 @@ export interface DeviceWebhookQueuePayloadV1 {
 
 export interface DeviceWebhookQueueEnvelopeV1 {
   encryptedPayload: HostedSecureBoxEnvelopeV1;
-  rootKeyWrap: HostedEcdhWrappedDomainRootKey;
+  rootKeyWrap: HostedRecipientWrappedDomainRootKey;
   schema: typeof DEVICE_WEBHOOK_QUEUE_ENVELOPE_SCHEMA;
   transportId: string;
 }
@@ -147,7 +147,7 @@ export async function sealDeviceWebhookQueueEnvelope(input: {
 
   try {
     const [rootKeyWrap, encryptedPayload] = await Promise.all([
-      wrapHostedDomainRootKeyWithP256Ecdh({
+      wrapHostedDomainRootKeyForRecipient({
         encryptionContext,
         recipient: "cloudflare-automation-secret",
         recipientKeyId: requireNonEmptyString(
@@ -222,7 +222,7 @@ export async function openDeviceWebhookQueueEnvelope(input: {
   }
   let rootKey: Uint8Array;
   try {
-    rootKey = await unwrapHostedDomainRootKeyWithP256Ecdh({
+    rootKey = await unwrapHostedDomainRootKeyForRecipient({
       privateJwk: privateKey.privateJwk,
       wrap: envelope.rootKeyWrap,
     });
@@ -281,10 +281,7 @@ export function createDeviceWebhookTransportPrivateKeyringFromJson(input: {
 }): HostedRecipientPrivateKeyring {
   try {
     return createHostedRecipientPrivateKeyring({
-      activePrivateJwk: parseHostedUserRecipientPrivateKeyJwk(
-        JSON.parse(input.activePrivateJwkJson),
-        "Device webhook transport private JWK",
-      ),
+      activePrivateJwk: JSON.parse(input.activePrivateJwkJson),
       activeRecipient: "cloudflare-automation-secret",
       activeRecipientKeyId: input.activeRecipientKeyId,
       keyringJson: input.keyringJson,
@@ -319,7 +316,7 @@ export function parseDeviceWebhookQueueEnvelope(
   ) {
     throw new ContractValidationError("Device webhook queue envelope encrypted payload scope is invalid.");
   }
-  const rootKeyWrap = parseHostedEcdhWrappedDomainRootKey(
+  const rootKeyWrap = parseHostedRecipientWrappedDomainRootKey(
     record.rootKeyWrap,
     "Device webhook queue envelope rootKeyWrap",
   );
@@ -368,20 +365,12 @@ export async function reencryptDeviceWebhookQueueEnvelopeForPersistence(input: {
       cause,
     );
   }
-  const { crv, kty, x, y } = activePrivateKey.privateJwk;
   try {
     return await sealDeviceWebhookQueueEnvelope({
       env: input.env,
       preparedWebhook: payload.preparedWebhook,
       recipientKeyId: activePrivateKey.recipientKeyId,
-      recipientPublicJwk: {
-        crv,
-        ext: true,
-        key_ops: [],
-        kty,
-        x,
-        y,
-      },
+      recipientPublicJwk: hostedRecipientPublicMaterial(activePrivateKey.privateJwk),
     });
   } catch (cause) {
     throw new DeviceWebhookQueuePersistenceError(

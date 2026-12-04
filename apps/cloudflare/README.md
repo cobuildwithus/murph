@@ -382,8 +382,8 @@ Root `pnpm dev` starts the same local Cloudflare container path and uses the ima
 - Hosted R2 uses one canonical production bucket in ENAM and one isolated preview bucket for all runtime reads, writes, presigns, lifecycle rules, restores, and account deletion. Deploy preflight requires both buckets to be ENAM Standard. The retired OC region has no Worker binding or runtime role.
 - Runtime domain-root material comes from a signed web callback as ingress/runtime
   envelopes only. Cloudflare verifies the GCP KMS authority signature and unwraps
-  only its configured P-256 automation recipient; it does not receive GCP KMS
-  decrypt credentials.
+  the automation wrap with the matching ML-KEM-768 or legacy P-256 private key.
+  GCP KMS decrypt credentials stay on Web.
 
 ## Worker Contract
 

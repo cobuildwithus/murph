@@ -46,6 +46,22 @@ describe("hosted crypto standby environment preflight", () => {
     })).resolves.toEqual([]);
   });
 
+  it.each([
+    ["HOSTED_CRYPTO_TEE_RUNTIME", "tee-runtime-attested"],
+    ["HOSTED_CRYPTO_RECOVERY", "recovery-offline"],
+  ])("checks the %s standby ring before build", async (prefix, recipient) => {
+    const field = `${prefix}_PUBLIC_KEYRING_JSON`;
+    const { publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+    const entry = { publicJwk: publicKeyJwk, recipient, status: "disabled" };
+    const check = (value: string) => assertHostedCryptoStandbyEnv({ [field]: value, [`${prefix}_KEY_ID`]: "current" });
+    await expect(check(JSON.stringify({ next: entry }))).resolves.toBeUndefined();
+    for (const value of [
+      "{", JSON.stringify({ current: entry }), JSON.stringify({ next: { ...entry, publicJwk: {} } }),
+      JSON.stringify({ next: { ...entry, recipient: "cloudflare-automation-secret" } }),
+      JSON.stringify({ next: { ...entry, status: "active" } }),
+    ]) await expect(check(value)).rejects.toThrow(field);
+  });
+
   it("fails with a field-only error before a malformed Vercel ring can build", async () => {
     const errors = await listHostedCryptoStandbyEnvErrors({
       HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON:
@@ -275,6 +291,16 @@ describe("hosted crypto standby environment preflight", () => {
         { requireCompletePreload: true },
       ),
     ).resolves.toBeUndefined();
+
+    for (const [field, raw] of [
+      ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON", completeEnv.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON],
+      ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK", JSON.stringify(standbyRecipient.privateKeyJwk)],
+    ] as const) {
+      const atLimit = raw + " ".repeat(5120 - Buffer.byteLength(raw));
+      const preload = (value: string) => assertHostedCryptoStandbyEnv({ ...completeEnv, [field]: value }, { requireCompletePreload: true });
+      await expect(preload(atLimit)).resolves.toBeUndefined();
+      await expect(preload(atLimit + " ")).rejects.toThrow(`${field} exceeds the 5120-byte Worker variable limit`);
+    }
 
     const invalidAuthorityErrors =
       await listHostedCryptoStandbyEnvErrors({

@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -129,9 +130,10 @@ describe("device webhook queue transport", () => {
     expect(canQueuePreparedDeviceWebhook(malformed as PreparedDeviceSyncWebhookV1)).toBe(false);
   });
 
-  it("decrypts an old envelope through a decrypt-only rotation key", async () => {
+  it("reseals legacy ingress with ML-KEM and opens persisted messages across a writer rollback", async () => {
     const oldKeys = await createRecipientKeys();
-    const activeKeys = await createRecipientKeys();
+    const pair = generateKeyPairSync("ml-kem-768");
+    const activeKeys = { privateJwk: pair.privateKey.export({ format: "jwk" }) };
     const envelope = await sealDeviceWebhookQueueEnvelope({
       env: "test",
       preparedWebhook: createPreparedWebhook(),
@@ -164,6 +166,7 @@ describe("device webhook queue transport", () => {
       envelope,
       privateKeyring,
     });
+    expect(persisted.rootKeyWrap.kind).toBe("ml-kem-768-hkdf-sha256-aes-256-gcm");
     expect(persisted.transportId).not.toBe(envelope.transportId);
     await expect(openDeviceWebhookQueueEnvelope({
       env: "test",
@@ -175,6 +178,17 @@ describe("device webhook queue transport", () => {
     })).resolves.toMatchObject({
       preparedWebhook: { provider: "whoop" },
     });
+
+    const rollbackReader = createDeviceWebhookTransportPrivateKeyring({
+      activePrivateJwk: oldKeys.privateJwk,
+      activeRecipientKeyId: "automation:old",
+      keyringJson: JSON.stringify({
+        "automation:active": { privateJwk: activeKeys.privateJwk, recipient: "cloudflare-automation-secret", status: "decrypt_only" },
+      }),
+    });
+    await expect(openDeviceWebhookQueueEnvelope({
+      env: "test", envelope: parseDeviceWebhookQueueEnvelope(JSON.parse(JSON.stringify(persisted))), privateKeyring: rollbackReader,
+    })).resolves.toMatchObject({ preparedWebhook: createPreparedWebhook() });
   });
 
   it("classifies an unusable active persistence key before Queue storage", async () => {

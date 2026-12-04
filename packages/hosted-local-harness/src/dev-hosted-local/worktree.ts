@@ -23,7 +23,7 @@ import {
   repoRoot,
 } from "./constants.ts";
 import { resolveHostedLocalDevConfig } from "./config.ts";
-import { parsePrivateCallbackSigningJwk, parsePrivateEcP256Jwk } from "./crypto.ts";
+import { automationPublicJwkFromPrivateJson, parsePrivateCallbackSigningJwk, parsePrivateEcP256Jwk } from "./crypto.ts";
 import {
   buildHostedRunnerLocalBuildId,
   isHostedLocalTruthyEnvValue,
@@ -611,7 +611,7 @@ function assertHostedLocalWorktreeCryptoStateContents(contents: string): void {
       if (name === "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK") {
         createPrivateKey({ format: "jwk", key: parsePrivateCallbackSigningJwk(parsed[name], name) });
       } else {
-        parsePrivateEcP256Jwk(parsed[name], name);
+        automationPublicJwkFromPrivateJson(parsed[name]);
       }
     } catch {
       throw new Error(`has invalid ${name}`);

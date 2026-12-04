@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
 
@@ -16,6 +17,7 @@ import {
   parseSerializedHostedSecureBoxEnvelope,
   sealHostedSecureBox,
   serializeHostedSecureBoxEnvelope,
+  unwrapHostedDomainRootKeyForRecipient,
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -96,7 +98,7 @@ afterEach(() => {
 
 test("web runtime crypto context reads already-provisioned signed ingress and runtime envelopes", async () => {
   const signer = await generateP256SigningKeyPair();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
+  const cloudflareRecipient = generateKeyPairSync("ml-kem-768");
   const standbySigner = await generateP256SigningKeyPair();
   const standbyCloudflareRecipient = await generateP256EcdhKeyPair();
   const encryptCalls: GcpKmsEncryptInput[] = [];
@@ -120,7 +122,7 @@ test("web runtime crypto context reads already-provisioned signed ingress and ru
         status: "disabled",
       },
     }),
-    cloudflarePublicJwk: cloudflareRecipient.publicJwk,
+    cloudflarePublicJwk: cloudflareRecipient.publicKey.export({ format: "jwk" }),
     signerPublicKeyPem: signer.publicKeyPem,
   });
 
@@ -202,12 +204,7 @@ test("web runtime crypto context reads already-provisioned signed ingress and ru
       recipient: "web-ingress-kms",
     }),
   );
-  assert.ok(
-    findHostedDomainRootWrap({
-      envelope: context.envelopes.ingress,
-      recipient: "cloudflare-automation-secret",
-    }),
-  );
+
   assert.equal(
     findHostedDomainRootWrap({
       envelope: context.envelopes.runtime,
@@ -229,12 +226,11 @@ test("web runtime crypto context reads already-provisioned signed ingress and ru
     }),
     null,
   );
-  assert.ok(
-    findHostedDomainRootWrap({
-      envelope: context.envelopes.runtime,
-      recipient: "cloudflare-automation-secret",
-    }),
-  );
+  for (const envelope of Object.values(context.envelopes)) {
+    assert.equal(envelope.generation, 1);
+    const wrap = findHostedDomainRootWrap({ envelope, recipient: "cloudflare-automation-secret" });
+    assert.equal(wrap?.kind, "ml-kem-768-hkdf-sha256-aes-256-gcm");
+  }
 
   assert.equal(encryptCalls.length, 1);
   assert.equal(encryptCalls[0]?.keyName, WEB_WRAP_KEY_NAME);
@@ -1983,6 +1979,117 @@ test("authority migration verifies legacy roots, re-signs by CAS and audits only
   await expect(resignHostedDomainRootEnvelopesBatch({ afterId: row.id, prisma })).resolves.toEqual({
     resigned: 0, conflicts: 0, nextCursor: null,
   });
+});
+
+test.each(["ingress", "runtime"] as const)("rotates the active %s root and keeps its prior generation decryptable", async (domain) => {
+  const { provisionActiveHostedDomainRootEnvelopeForUserOnly, rotateHostedDomainRootsToActiveRecipientBatch, unwrapHostedDomainRootForWebByRootKeyId } =
+    await import("../src/lib/hosted-crypto/domain-root-store");
+  const signer = await generateP256SigningKeyPair();
+  const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const active = generateKeyPairSync("ml-kem-768");
+  const tee = generateKeyPairSync("ml-kem-768");
+  const recovery = generateKeyPairSync("ml-kem-768");
+  const encryptCalls: GcpKmsEncryptInput[] = [];
+  const signCalls: GcpKmsAsymmetricSignInput[] = [];
+  gcpKmsMock.client = createLocalKmsClient({ encryptCalls, signCalls, signer: signer.privateKey });
+  const decrypt = vi.spyOn(gcpKmsMock.client, "decrypt");
+  const tx = createCapturingTransaction();
+  const userId = "member-recipient-test";
+  stubHostedCryptoEnv({ cloudflarePublicJwk: legacy.publicKey.export({ format: "jwk" }), signerPublicKeyPem: signer.publicKeyPem });
+  const old = await provisionActiveHostedDomainRootEnvelopeForUserOnly({
+    domain, prisma: tx.prisma, reason: "recipient rotation test", userId,
+  });
+  const oldWrap = findHostedDomainRootWrap({ envelope: old, recipient: "cloudflare-automation-secret" });
+  assert.ok(oldWrap?.kind === "p256-ecdh-aesgcm");
+  const row = {
+    id: "batch-02", userId, domain, rootKeyId: old.rootKeyId,
+    status: "active", updatedAt: old.updatedAt, signedEnvelopeJson: old,
+  };
+  const query = vi.spyOn(tx.prisma, "$queryRaw").mockResolvedValue([row]);
+  const write = vi.spyOn(tx.prisma, "$executeRaw").mockResolvedValue(1);
+  const transaction = vi.fn(async <T>(fn: (client: Prisma.TransactionClient) => Promise<T>) => {
+    const before = [encryptCalls.length, signCalls.length, decrypt.mock.calls.length];
+    try { return await fn(tx.prisma); } finally {
+      expect([encryptCalls.length, signCalls.length, decrypt.mock.calls.length]).toEqual(before);
+    }
+  });
+  const prisma = Object.assign(tx.prisma, { $transaction: transaction });
+  const batch = () => rotateHostedDomainRootsToActiveRecipientBatch({ afterId: "batch-01", limit: 1, prisma });
+  await expect(batch()).rejects.toThrow(/active ML-KEM-768/);
+  expect(query).not.toHaveBeenCalled();
+  stubHostedCryptoEnv({ cloudflarePublicJwk: active.publicKey.export({ format: "jwk" }), signerPublicKeyPem: signer.publicKeyPem });
+  vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID", "automation-v2");
+  vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_KEY_ID", "tee-v2");
+  vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_POLICY_ID", "attestation-v2");
+  vi.stubEnv("HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK", JSON.stringify(tee.publicKey.export({ format: "jwk" })));
+  vi.stubEnv("HOSTED_CRYPTO_RECOVERY_KEY_ID", "recovery-v2");
+  vi.stubEnv("HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK", JSON.stringify(recovery.publicKey.export({ format: "jwk" })));
+  await expect(batch()).resolves.toEqual({ conflicts: 0, rotated: 1, nextCursor: row.id });
+  const [template, ...params] = query.mock.calls[0]!;
+  assert.ok(!("sql" in template));
+  const selection = Prisma.sql(template, ...params);
+  expect(selection.text.replace(/\s+/gu, " ")).toContain("WHERE status = 'active' AND domain IN ('ingress', 'runtime') AND id > $1 ORDER BY id ASC LIMIT $2");
+  expect(selection.values).toEqual(["batch-01", 1]);
+  expect(String(query.mock.calls[1]![0])).toMatch(/SELECT id FROM hosted_member WHERE id = .* FOR KEY SHARE/);
+  expect(query.mock.calls[1]!.slice(1)).toEqual([userId]);
+  expect(query.mock.invocationCallOrder[1]).toBeLessThan(write.mock.invocationCallOrder[0]!);
+  const [lock, demote, insert, audit] = write.mock.calls;
+  expect(String(lock![0])).toContain("pg_advisory_xact_lock");
+  expect(String(demote![0])).toContain("SET status = 'decrypt_only'");
+  expect(demote!.slice(1)).toEqual([row.id, userId, domain, old.rootKeyId, row.updatedAt, JSON.stringify(old)]);
+  expect(String(insert![0])).toContain("'active'::hosted_crypto_envelope_status");
+  expect(insert!.at(-1)).toBe(old.rootKeyId);
+  const fresh = parseHostedDomainRootKeyEnvelope(JSON.parse(String(insert![5])));
+  expect(fresh.generation).toBe(old.generation + 1);
+  expect(fresh.rootKeyId).not.toBe(old.rootKeyId);
+  expect(String(audit![0])).toContain("INSERT INTO hosted_user_crypto_audit");
+  expect(audit).toContain(fresh.rootKeyId);
+  await expect(verifyHostedDomainRootEnvelopeSignatureWithPublicKey({ envelope: fresh, publicKeyPem: signer.publicKeyPem })).resolves.toBe(true);
+  const oldBytes = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: legacy.privateKey.export({ format: "jwk" }), wrap: oldWrap });
+  const freshKeys = [];
+  for (const [recipient, pair] of [
+    ["cloudflare-automation-secret", active], ["tee-runtime-attested", tee], ["recovery-offline", recovery],
+  ] as const) {
+    const wrap = findHostedDomainRootWrap({ envelope: fresh, recipient });
+    assert.ok(wrap?.kind === "ml-kem-768-hkdf-sha256-aes-256-gcm");
+    const key = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: pair.privateKey.export({ format: "jwk" }), wrap });
+    expect(key).toHaveLength(32);
+    expect(key).not.toEqual(oldBytes);
+    freshKeys.push(key);
+  }
+  expect(freshKeys[0]).toEqual(freshKeys[1]);
+  expect(freshKeys[0]).toEqual(freshKeys[2]);
+  expect(encryptCalls).toHaveLength(domain === "ingress" ? 2 : 0);
+  expect(signCalls).toHaveLength(2);
+  if (domain === "ingress") {
+    for (const [envelope, expected] of [[old, oldBytes], [fresh, freshKeys[0]]] as const) {
+      query.mockResolvedValueOnce([{
+        ...row, rootKeyId: envelope.rootKeyId, signedEnvelopeJson: envelope,
+        status: envelope === old ? "decrypt_only" : "active",
+      }]);
+      const opened = await unwrapHostedDomainRootForWebByRootKeyId({ domain, prisma, rootKeyId: envelope.rootKeyId, userId });
+      expect(opened.rootKey).toEqual(expected);
+    }
+  }
+  write.mockClear().mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+  await expect(batch()).resolves.toEqual({ conflicts: 1, rotated: 0, nextCursor: row.id });
+  expect(write).toHaveBeenCalledTimes(2);
+  query.mockResolvedValue([{ ...row, rootKeyId: fresh.rootKeyId, signedEnvelopeJson: fresh }]);
+  await expect(batch()).resolves.toEqual({ conflicts: 0, rotated: 0, nextCursor: row.id });
+  expect(transaction).toHaveBeenCalledTimes(2);
+  vi.stubEnv("HOSTED_CRYPTO_ENV", "wrong-environment");
+  const signCount = signCalls.length;
+  // Check both an already-active wrap and a legacy wrap awaiting rotation.
+  await expect(batch()).rejects.toThrow(/encryption context mismatch/);
+  query.mockResolvedValueOnce([row]);
+  await expect(batch()).rejects.toThrow(/encryption context mismatch/);
+  expect(signCalls).toHaveLength(signCount);
+  expect(transaction).toHaveBeenCalledTimes(2);
+  vi.stubEnv("HOSTED_CRYPTO_ENV", "test");
+  vi.stubEnv("HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID", "automation-v3");
+  await expect(batch()).resolves.toMatchObject({ rotated: 1 });
+  query.mockResolvedValue([]);
+  await expect(batch()).resolves.toEqual({ conflicts: 0, rotated: 0, nextCursor: null });
 });
 
 test("historical authority verify-key omissions stay retryable across request scopes", async () => {

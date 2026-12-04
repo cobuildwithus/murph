@@ -29,7 +29,7 @@ import type { DeviceSyncRegistry } from "@murphai/device-syncd/types";
 import {
   buildHostedSecureBoxAad,
   sealHostedSecureBox,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
+  unwrapHostedDomainRootKeyForRecipient,
 } from "@murphai/runtime-state";
 import { describe, expect, it, vi } from "vitest";
 
@@ -439,7 +439,7 @@ async function openRetainedQueueEntry(preparedWebhook: PreparedDeviceSyncWebhook
   // Today's writer projects away the legacy field before sealing. Seal its V1
   // plaintext directly to model ciphertext that was already on the queue.
   const { domain, lane, rootKeyId, scope } = envelope.encryptedPayload;
-  const rootKey = await unwrapHostedDomainRootKeyWithP256Ecdh({ privateJwk: keys.privateKey, wrap: envelope.rootKeyWrap });
+  const rootKey = await unwrapHostedDomainRootKeyForRecipient({ privateJwk: keys.privateKey, wrap: envelope.rootKeyWrap });
   const valueHash = createHash("sha256").update(preparedWebhook.externalAccountId).digest("hex");
   const legacyDiagnostic = {
     candidates: [{ kind: "external_account_id", path: "$.user_id", selected: true, valueHash }],

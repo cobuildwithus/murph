@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import {
   HOSTED_RUNTIME_PRIVATE_MEDIA_DELIVERY_ORIGIN,
 } from "@murphai/hosted-execution/runtime-control";
@@ -326,6 +327,22 @@ describe("deploy preflight helpers", () => {
       expect(() => preflight(atLimit + " ")).toThrow(`${name} exceeds the 5120-byte Worker variable limit`);
     },
   );
+
+  it.each([
+    "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK",
+    "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON",
+  ])("counts the full UTF-8 binding including whitespace for %s", name => {
+    const privateJwk = generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" });
+    const raw = name.endsWith("_JWK")
+      ? JSON.stringify({ ...privateJwk, kid: "clé" })
+      : JSON.stringify({ clé: { privateJwk, recipient: "cloudflare-automation-secret", status: "decrypt_only" } });
+    const atLimit = raw + " ".repeat(5120 - Buffer.byteLength(raw));
+    const check = (value: string) => assertHostedDeployEnvironment(
+      createRequiredWorkerDeployEnv({ [name]: value }), { deployWorker: true },
+    );
+    expect(() => check(atLimit)).not.toThrow();
+    expect(() => check(atLimit + " ")).toThrow(`${name} exceeds the 5120-byte Worker variable limit`);
+  });
 
   it("accepts non-active hosted crypto standby keyrings", () => {
     expect(() => assertHostedDeployEnvironment(

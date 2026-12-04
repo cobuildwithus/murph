@@ -2159,7 +2159,7 @@ renders, syncs, deploys, and proves the live Worker bindings.
 
 For a non-active preload, create a new non-exportable version on the existing
 GCP KMS asymmetric signing key and add its public key as `verify_only` on both
-Web and Worker. Generate the P-256 Cloudflare recipient keypair with an
+Web and Worker. Generate the ML-KEM-768 Cloudflare recipient keypair with an
 operating-system cryptographic random source, retain the private JWK only in an
 approved local secret store during transfer, add its public entry to Web as
 `disabled`, and add its private entry to Cloudflare as `decrypt_only`. Keep all
@@ -2167,6 +2167,14 @@ required single-key variables unchanged, deploy Web first, then deploy
 Cloudflare, and confirm production envelope key-reference aggregates are
 unchanged. Provider inspection and logs must show names, scopes, statuses, and
 counts only—not keyring JSON, PEM bodies, JWKs, or production rows.
+
+Before activating ML-KEM-768 on either writer, deploy Web and the Cloudflare
+Worker with both P-256 and ML-KEM-768 readers and complete the key preload.
+Web creates domain roots and seals device-webhook messages. The Worker can
+reseal those messages for the queue. Retain dual-reader rollback builds for
+both services and the corresponding decryption keys while ML-KEM domain roots
+remain readable or ML-KEM device-webhook messages in the queue or DLQ remain
+readable or eligible for redrive.
 
 Web build and Worker deploy preflight must use the same runtime-state standby
 acceptance contract before either provider can promote code. It rejects
@@ -2188,8 +2196,8 @@ IDs and the operator-only
 `hosted-crypto:env-check` script with `--require-complete-preload`; complete
 mode requires the intended `verify_only` / `disabled` / `decrypt_only` entries
 to survive under distinct proposed IDs, imports the exact proposed authority
-PEM as a P-256 ECDSA verification key, and wraps then unwraps an ephemeral
-challenge through the exact proposed Cloudflare public/private JWKs. The two
+PEM as its declared authority algorithm, and wraps then unwraps an ephemeral
+challenge through each matched Cloudflare recipient keypair. The two
 proposed ID inputs are non-secret one-shot validation metadata; do not add them
 to a provider runtime.
 Validation errors identify only the configuration field. Do not put values in

@@ -859,6 +859,9 @@ importers:
       '@murphai/operator-config':
         specifier: workspace:*
         version: link:../operator-config
+      '@murphai/runtime-state':
+        specifier: workspace:*
+        version: link:../runtime-state
 
   packages/importers:
     dependencies:

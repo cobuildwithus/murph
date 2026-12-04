@@ -89,7 +89,7 @@ describe("hosted bundle reads", () => {
 describe("deleteLegacyHostedBundle", () => {
   const bundleKey = Uint8Array.from({ length: 32 }, () => 7);
 
-  it("deletes retired legacy bundles and their artifacts without affecting another bundle", async () => {
+  it("resolves a demoted root to delete its retired bundle and artifacts while preserving another bundle", async () => {
     const bucket = new MemoryEncryptedR2Bucket();
     const artifactStore = createHostedArtifactStore({
       bucket,
@@ -121,15 +121,17 @@ describe("deleteLegacyHostedBundle", () => {
       previousArtifactSha,
     );
 
+    const resolveKeyById = vi.fn(async (id: string) => id === "v1" ? bundleKey : null);
     await deleteLegacyHostedBundle({
       bucket,
-      key: bundleKey,
-      keyId: "v1",
-      keysById: { v1: bundleKey },
+      key: new Uint8Array(32).fill(8),
+      keyId: "v2",
+      resolveKeyById,
       ref: previousBundleRef,
       userId: "member_123",
     });
 
+    expect(resolveKeyById).toHaveBeenCalledWith("v1");
     expect(bucket.deleted).toEqual(expect.arrayContaining([
       previousArtifactKey,
       previousBundleRef.key,

@@ -16,7 +16,7 @@ import {
   serializeAdditionalAuthenticatedData,
   selectHostedAuthorityVerifyPublicKeyPem,
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedCryptoDomain,
   type HostedCryptoKmsRecipientKind,
   type HostedCryptoRecipientKind,
@@ -24,7 +24,7 @@ import {
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
   type HostedDomainRootKeyWrap,
-  type HostedEcdhWrappedDomainRootKey,
+  type HostedRecipientWrappedDomainRootKey,
   type HostedGcpKmsWrappedDomainRootKey,
 } from "@murphai/runtime-state";
 
@@ -1061,9 +1061,17 @@ async function provisionActiveHostedDomainRootEnvelopeForUserOnlyTx(input: {
       domain: input.domain,
     });
   }
-  const created = input.candidate;
+  return insertActiveDomainRootTx(input.tx, input.candidate, input.reason, null);
+}
+
+async function insertActiveDomainRootTx(
+  tx: HostedCryptoTx,
+  created: HostedDomainRootKeyEnvelopeV1,
+  reason: string,
+  rotatedFrom: string | null,
+): Promise<HostedDomainRootKeyEnvelopeV1> {
   const id = crypto.randomUUID();
-  await input.tx.$executeRaw`
+  await tx.$executeRaw`
     INSERT INTO hosted_user_crypto_envelope (
       id,
       user_id,
@@ -1072,36 +1080,40 @@ async function provisionActiveHostedDomainRootEnvelopeForUserOnlyTx(input: {
       status,
       signed_envelope_json,
       activated_at,
-      updated_at
+      updated_at,
+      rotated_from_root_key_id
     ) VALUES (
       ${id},
-      ${input.userId},
-      ${input.domain}::hosted_crypto_domain,
+      ${created.userId},
+      ${created.domain}::hosted_crypto_domain,
       ${created.rootKeyId},
       'active'::hosted_crypto_envelope_status,
       ${JSON.stringify(created)}::jsonb,
       NOW(),
-      NOW()
+      NOW(),
+      ${rotatedFrom}
     )
   `;
   await recordHostedCryptoAuditTx({
-    action: "domain-root.provisioned",
+    action: rotatedFrom ? "domain-root.rotated" : "domain-root.provisioned",
     actor: "web",
-    domain: input.domain,
-    reason: input.reason,
+    domain: created.domain,
+    reason,
     recipientKinds: created.wraps.map((wrap) => wrap.recipient),
     rootKeyId: created.rootKeyId,
-    tx: input.tx,
-    userId: input.userId,
+    tx,
+    userId: created.userId,
   });
   return created;
 }
 
 async function createSignedHostedDomainRootEnvelope(input: {
+  config?: HostedWebCryptoConfig;
+  generation?: number;
   domain: HostedCryptoDomain;
   userId: string;
 }): Promise<HostedDomainRootKeyEnvelopeV1> {
-  const config = getHostedWebCryptoConfig();
+  const config = input.config ?? getHostedWebCryptoConfig();
   const rootKey = generateHostedDomainRootKey();
 
   try {
@@ -1137,8 +1149,9 @@ async function createSignedHostedDomainRootEnvelope(input: {
     if (input.domain === "ingress" || input.domain === "runtime") {
       const cloudflareAutomation = selectActiveHostedCloudflareAutomationRecipient(config);
       wraps.push(
-        await createEcdhWrap({
+        await createRecipientWrap({
           domain: input.domain,
+          env: config.env,
           publicJwk: cloudflareAutomation.publicJwk,
           recipient: "cloudflare-automation-secret",
           recipientKeyId: cloudflareAutomation.recipientKeyId,
@@ -1156,8 +1169,9 @@ async function createSignedHostedDomainRootEnvelope(input: {
       config.teeRuntimeAttestedPolicyId
     ) {
       wraps.push(
-        await createEcdhWrap({
+        await createRecipientWrap({
           domain: input.domain,
+          env: config.env,
           publicJwk: config.teeRuntimePublicJwk,
           recipient: "tee-runtime-attested",
           recipientKeyId: config.teeRuntimeRecipientKeyId,
@@ -1171,8 +1185,9 @@ async function createSignedHostedDomainRootEnvelope(input: {
 
     if (config.recoveryPublicJwk && config.recoveryRecipientKeyId) {
       wraps.push(
-        await createEcdhWrap({
+        await createRecipientWrap({
           domain: input.domain,
+          env: config.env,
           publicJwk: config.recoveryPublicJwk,
           recipient: "recovery-offline",
           recipientKeyId: config.recoveryRecipientKeyId,
@@ -1186,7 +1201,7 @@ async function createSignedHostedDomainRootEnvelope(input: {
     const body: HostedDomainRootKeyEnvelopeBodyV1 = {
       createdAt: nowIso,
       domain: input.domain,
-      generation: 1,
+      generation: input.generation ?? 1,
       rootKeyId,
       schema: "murph.hosted-domain-root-key-envelope.v1",
       updatedAt: nowIso,
@@ -1297,8 +1312,72 @@ export async function resignHostedDomainRootEnvelopesBatch(input: {
   };
 }
 
-async function createEcdhWrap(input: {
+/** Scan active rows by id. Start a new sweep to retry CAS conflicts. */
+export async function rotateHostedDomainRootsToActiveRecipientBatch(input: {
+  afterId?: string | null;
+  limit?: number;
+  prisma?: HostedCryptoBatchClient;
+} = {}): Promise<{ rotated: number; conflicts: number; nextCursor: string | null }> {
+  const limit = input.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new RangeError("Hosted recipient rotation batch limit must be between 1 and 100.");
+  }
+  const prisma: HostedCryptoBatchClient = input.prisma ?? getPrisma();
+  const config = getHostedWebCryptoConfig();
+  const active = selectActiveHostedCloudflareAutomationRecipient(config);
+  if (active.publicJwk.kty !== "AKP") {
+    throw new Error("Hosted recipient rotation requires an active ML-KEM-768 automation key.");
+  }
+  const rows = await prisma.$queryRaw<HostedUserCryptoEnvelopeRow[]>`
+    SELECT id, user_id AS "userId", domain, root_key_id AS "rootKeyId", status,
+           signed_envelope_json AS "signedEnvelopeJson",
+           to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS.US') AS "updatedAt"
+    FROM hosted_user_crypto_envelope
+    WHERE status = 'active' AND domain IN ('ingress', 'runtime')
+      ${input.afterId == null ? Prisma.empty : Prisma.sql`AND id > ${input.afterId}`}
+    ORDER BY id ASC
+    LIMIT ${limit}
+  `;
+  let rotated = 0;
+  let conflicts = 0;
+  for (const row of rows) {
+    const prior = await parseAssertAndVerifyEnvelope(row, row, config);
+    const wrap = findHostedDomainRootWrap({ envelope: prior, recipient: "cloudflare-automation-secret" });
+    if (wrap?.recipient !== "cloudflare-automation-secret") throw new Error("Missing automation recipient wrap.");
+    const expectedContext = buildHostedDomainRootWrapContext({
+      domain: prior.domain, env: config.env, recipient: wrap.recipient, rootKeyId: prior.rootKeyId, userId: prior.userId,
+    });
+    if (serializeAdditionalAuthenticatedData(wrap.encryptionContext) !== serializeAdditionalAuthenticatedData(expectedContext)) {
+      throw new Error("Hosted automation recipient encryption context mismatch.");
+    }
+    if (wrap.kind === "ml-kem-768-hkdf-sha256-aes-256-gcm" && wrap.recipientKeyId === active.recipientKeyId) continue;
+    const generation = prior.generation + 1;
+    if (!Number.isSafeInteger(generation)) throw new Error("Invalid successor root generation.");
+    const fresh = await createSignedHostedDomainRootEnvelope({ config, domain: row.domain, generation, userId: row.userId });
+    const committed = await prisma.$transaction(async (tx) => {
+      // Match member-first ingress writers before the successor insert needs its FK lock.
+      await tx.$queryRaw`SELECT id FROM hosted_member WHERE id = ${row.userId} FOR KEY SHARE`;
+      await acquireHostedDomainRootAuthorityLockTx({ domain: row.domain, tx, userId: row.userId });
+      const count = await tx.$executeRaw`
+        UPDATE hosted_user_crypto_envelope
+        SET status = 'decrypt_only', decrypt_only_at = NOW(), updated_at = NOW()
+        WHERE id = ${row.id} AND user_id = ${row.userId} AND domain = ${row.domain}::hosted_crypto_domain
+          AND status = 'active' AND root_key_id = ${prior.rootKeyId} AND updated_at = ${row.updatedAt}::timestamp
+          AND signed_envelope_json = ${JSON.stringify(row.signedEnvelopeJson)}::jsonb
+      `;
+      if (count !== 1) return false;
+      await insertActiveDomainRootTx(tx, fresh, "automation recipient rotation", prior.rootKeyId);
+      return true;
+    });
+    if (committed) rotated++;
+    else conflicts++;
+  }
+  return { conflicts, nextCursor: rows.at(-1)?.id ?? null, rotated };
+}
+
+async function createRecipientWrap(input: {
   domain: HostedCryptoDomain;
+  env: string;
   publicJwk: JsonWebKey;
   recipient: "cloudflare-automation-secret" | "tee-runtime-attested" | "recovery-offline";
   recipientKeyId: string;
@@ -1306,16 +1385,15 @@ async function createEcdhWrap(input: {
   rootKeyId: string;
   teePolicyId?: string | null;
   userId: string;
-}): Promise<HostedEcdhWrappedDomainRootKey> {
-  const config = getHostedWebCryptoConfig();
+}): Promise<HostedRecipientWrappedDomainRootKey> {
   const encryptionContext = buildHostedDomainRootWrapContext({
     domain: input.domain,
-    env: config.env,
+    env: input.env,
     recipient: input.recipient,
     rootKeyId: input.rootKeyId,
     userId: input.userId,
   });
-  return wrapHostedDomainRootKeyWithP256Ecdh({
+  return wrapHostedDomainRootKeyForRecipient({
     encryptionContext,
     recipient: input.recipient,
     recipientKeyId: input.recipientKeyId,

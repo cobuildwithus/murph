@@ -3,14 +3,14 @@ import {
   buildHostedDomainRootWrapContext,
   generateHostedDomainRootKey,
   type HostedCryptoEcdhRecipientKind,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  unwrapHostedDomainRootKeyForRecipient,
+  wrapHostedDomainRootKeyForRecipient,
 } from "./hosted-domain-crypto.ts";
 import {
-  parseHostedUserRecipientPrivateKeyJwk,
-  parseHostedUserRecipientPublicKeyJwk,
-  type HostedUserRecipientPrivateKeyJwk,
-  type HostedUserRecipientPublicKeyJwk,
+  parseHostedRecipientPrivateJwk,
+  parseHostedRecipientPublicJwk,
+  type HostedRecipientPrivateJwk,
+  type HostedRecipientPublicJwk,
 } from "./hosted-ecdh-jwk.ts";
 
 export type HostedAuthorityVerifyKeyStatus =
@@ -30,7 +30,7 @@ export interface HostedAuthorityVerifyKeyringEntry {
 }
 
 export interface HostedRecipientPublicKeyringEntry {
-  publicJwk: HostedUserRecipientPublicKeyJwk;
+  publicJwk: HostedRecipientPublicJwk;
   recipient: HostedCryptoEcdhRecipientKind;
   recipientKeyId: string;
   status: HostedRecipientPublicKeyStatus;
@@ -38,7 +38,7 @@ export interface HostedRecipientPublicKeyringEntry {
 }
 
 export interface HostedRecipientPrivateKeyringEntry {
-  privateJwk: HostedUserRecipientPrivateKeyJwk;
+  privateJwk: HostedRecipientPrivateJwk;
   recipient: HostedCryptoEcdhRecipientKind;
   recipientKeyId: string;
   status: HostedRecipientPrivateKeyStatus;
@@ -66,7 +66,19 @@ export const HOSTED_CRYPTO_COMPLETE_STANDBY_PRELOAD_ERROR =
 export const HOSTED_CRYPTO_COMPLETE_STANDBY_IDENTIFIERS_ERROR =
   "Hosted crypto complete standby preload requires active and proposed authority and Cloudflare key identifiers.";
 export const HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR =
-  "Hosted crypto Cloudflare public and private standby keyrings must contain matching P-256 keypairs.";
+  "Hosted crypto Cloudflare public and private standby keyrings must contain matching recipient keypairs.";
+
+interface HostedCryptoStandbyKeyringInput {
+  activeAuthorityKeyVersionName?: string | null;
+  activeCloudflareRecipientKeyId?: string | null;
+  authorityVerifyKeyringJson?: string | null;
+  authorityVerifyKeyringJson2?: string | null;
+  cloudflarePrivateJwkJson?: string | null;
+  cloudflarePrivateKeyringJson?: string | null;
+  cloudflarePublicKeyringJson?: string | null;
+  proposedAuthorityKeyVersionName?: string | null;
+  proposedCloudflareRecipientKeyId?: string | null;
+}
 
 /**
  * Shared deploy-time acceptance contract for optional hosted crypto keyrings.
@@ -74,23 +86,17 @@ export const HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR =
  * active values remain owned by each runtime's existing single-key variables.
  * All thrown messages are field-only and safe to surface from provider gates.
  */
-export function assertHostedCryptoStandbyKeyringJsons(input: {
-  activeAuthorityKeyVersionName?: string | null;
-  activeCloudflareRecipientKeyId?: string | null;
-  authorityVerifyKeyringJson?: string | null;
-  authorityVerifyKeyringJson2?: string | null;
-  cloudflarePrivateKeyringJson?: string | null;
-  cloudflarePublicKeyringJson?: string | null;
-  proposedAuthorityKeyVersionName?: string | null;
-  proposedCloudflareRecipientKeyId?: string | null;
-  requireCompletePreload?: boolean;
-}): void {
+export function assertHostedCryptoStandbyKeyringJsons(
+  input: HostedCryptoStandbyKeyringInput & { requireCompletePreload?: boolean },
+): void {
+  assertWorkerBindingSize(input.cloudflarePrivateJwkJson, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
+  assertWorkerBindingSize(input.cloudflarePrivateKeyringJson, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON");
   const authorityEntries = readHostedAuthorityStandbyEntries(
     input.authorityVerifyKeyringJson,
     input.authorityVerifyKeyringJson2,
   );
-  const publicEntries = readHostedCloudflarePublicStandbyEntries(
-    input.cloudflarePublicKeyringJson,
+  const publicEntries = readHostedRecipientPublicStandbyEntries(
+    "cloudflare-automation-secret", input.cloudflarePublicKeyringJson, input.activeCloudflareRecipientKeyId,
   );
   const privateEntries = readHostedCloudflarePrivateStandbyEntries(
     input.cloudflarePrivateKeyringJson,
@@ -112,14 +118,6 @@ export function assertHostedCryptoStandbyKeyringJsons(input: {
   }
   if (
     activeCloudflareRecipientKeyId
-    && publicEntries.some(
-      (entry) => entry.recipientKeyId === activeCloudflareRecipientKeyId,
-    )
-  ) {
-    throw new TypeError(HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR);
-  }
-  if (
-    activeCloudflareRecipientKeyId
     && privateEntries.some(
       (entry) => entry.recipientKeyId === activeCloudflareRecipientKeyId,
     )
@@ -128,6 +126,7 @@ export function assertHostedCryptoStandbyKeyringJsons(input: {
   }
 
   if (!input.requireCompletePreload) {
+    assertMatchingStandbyRecipients(publicEntries, privateEntries, false);
     return;
   }
   if (
@@ -181,31 +180,44 @@ export function assertHostedCryptoStandbyKeyringJsons(input: {
     throw new TypeError(HOSTED_CLOUDFLARE_PRIVATE_STANDBY_KEYRING_ERROR);
   }
 
-  if (
-    publicEntries.length !== privateEntries.length
-    || publicEntries.some((publicEntry) => {
-      const privateEntry = privateEntriesById.get(publicEntry.recipientKeyId);
-      return !privateEntry
-        || privateEntry.privateJwk.crv !== publicEntry.publicJwk.crv
-        || privateEntry.privateJwk.kty !== publicEntry.publicJwk.kty
-        || privateEntry.privateJwk.x !== publicEntry.publicJwk.x
-        || privateEntry.privateJwk.y !== publicEntry.publicJwk.y;
-    })
-  ) {
-    throw new TypeError(HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR);
+  assertMatchingStandbyRecipients(publicEntries, privateEntries, true);
+}
+
+function assertWorkerBindingSize(value: string | null | undefined, name: string): void {
+  if (new TextEncoder().encode(value ?? "").byteLength > 5120) {
+    throw new TypeError(`${name} exceeds the 5120-byte Worker variable limit.`);
   }
 }
 
-export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: {
-  activeAuthorityKeyVersionName?: string | null;
-  activeCloudflareRecipientKeyId?: string | null;
-  authorityVerifyKeyringJson?: string | null;
-  authorityVerifyKeyringJson2?: string | null;
-  cloudflarePrivateKeyringJson?: string | null;
-  cloudflarePublicKeyringJson?: string | null;
-  proposedAuthorityKeyVersionName?: string | null;
-  proposedCloudflareRecipientKeyId?: string | null;
-}): Promise<void> {
+function assertMatchingStandbyRecipients(
+  publicEntries: HostedRecipientPublicKeyringEntry[],
+  privateEntries: HostedRecipientPrivateKeyringEntry[],
+  complete: boolean,
+): void {
+  const privateById = new Map(privateEntries.map((entry) => [entry.recipientKeyId, entry.privateJwk]));
+  if (complete && privateById.size !== publicEntries.length) {
+    throw new TypeError(HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR);
+  }
+  for (const entry of publicEntries) {
+    const privateKey = privateById.get(entry.recipientKeyId);
+    if (privateKey ? !sameRecipientPublicMaterial(entry.publicJwk, privateKey) : complete) {
+      throw new TypeError(HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR);
+    }
+  }
+}
+
+function sameRecipientPublicMaterial(left: HostedRecipientPublicJwk, right: HostedRecipientPublicJwk): boolean {
+  if (left.kty === "AKP") {
+    return right.kty === "AKP" && left.alg === right.alg && left.pub === right.pub;
+  }
+  return right.kty === "EC" && left.crv === right.crv && left.x === right.x && left.y === right.y;
+}
+
+function sameRecipientPrivateMaterial(left: HostedRecipientPrivateJwk, right: HostedRecipientPrivateJwk): boolean {
+  return left.kty === "AKP" ? right.kty === "AKP" && left.priv === right.priv : right.kty === "EC" && left.d === right.d;
+}
+
+export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: HostedCryptoStandbyKeyringInput): Promise<void> {
   assertHostedCryptoStandbyKeyringJsons({
     ...input,
     requireCompletePreload: true,
@@ -214,12 +226,6 @@ export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: {
   const proposedAuthorityKeyVersionName = normalizeOptionalString(
     input.proposedAuthorityKeyVersionName,
   );
-  const proposedCloudflareRecipientKeyId = normalizeOptionalString(
-    input.proposedCloudflareRecipientKeyId,
-  );
-  if (!proposedAuthorityKeyVersionName || !proposedCloudflareRecipientKeyId) {
-    throw new TypeError(HOSTED_CRYPTO_COMPLETE_STANDBY_IDENTIFIERS_ERROR);
-  }
   const authorityEntry = readHostedAuthorityStandbyEntries(
     input.authorityVerifyKeyringJson,
     input.authorityVerifyKeyringJson2,
@@ -229,26 +235,30 @@ export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: {
   if (!authorityEntry) {
     throw new TypeError(HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR);
   }
-  const publicEntry = readHostedCloudflarePublicStandbyEntries(
-    input.cloudflarePublicKeyringJson,
-  ).find((entry) => entry.recipientKeyId === proposedCloudflareRecipientKeyId);
-  const privateEntry = readHostedCloudflarePrivateStandbyEntries(
-    input.cloudflarePrivateKeyringJson,
-  ).find((entry) => entry.recipientKeyId === proposedCloudflareRecipientKeyId);
-  if (!publicEntry || !privateEntry) {
-    throw new TypeError(HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR);
-  }
-
   try {
     await assertHostedAuthorityVerifyPublicKeyPem(authorityEntry.publicKeyPem);
   } catch {
     throw new TypeError(HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR);
   }
 
+  const publicEntries = readHostedRecipientPublicStandbyEntries("cloudflare-automation-secret", input.cloudflarePublicKeyringJson);
+  const privateEntries = new Map(readHostedCloudflarePrivateStandbyEntries(input.cloudflarePrivateKeyringJson)
+    .map((entry) => [entry.recipientKeyId, entry]));
+  for (const entry of publicEntries) {
+    const matched = privateEntries.get(entry.recipientKeyId);
+    if (!matched) throw new TypeError(HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR);
+    await challengeHostedRecipientKeypair(entry, matched);
+  }
+}
+
+async function challengeHostedRecipientKeypair(
+  publicEntry: HostedRecipientPublicKeyringEntry,
+  privateEntry: HostedRecipientPrivateKeyringEntry,
+): Promise<void> {
   const challenge = generateHostedDomainRootKey();
   let unwrapped: Uint8Array | null = null;
   try {
-    const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+    const wrap = await wrapHostedDomainRootKeyForRecipient({
       encryptionContext: buildHostedDomainRootWrapContext({
         domain: "runtime",
         env: "standby-preload",
@@ -262,7 +272,7 @@ export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: {
       rootKey: challenge,
       teePolicyId: publicEntry.teePolicyId,
     });
-    unwrapped = await unwrapHostedDomainRootKeyWithP256Ecdh({
+    unwrapped = await unwrapHostedDomainRootKeyForRecipient({
       privateJwk: privateEntry.privateJwk,
       wrap,
     });
@@ -331,7 +341,7 @@ export function selectHostedAuthorityVerifyPublicKeyPem(input: {
 }
 
 export function createHostedRecipientPublicKeyring(input: {
-  activePublicJwk: JsonWebKey;
+  activePublicJwk: JsonWebKey | HostedRecipientPublicJwk;
   activeRecipient: HostedCryptoEcdhRecipientKind;
   activeRecipientKeyId: string;
   keyringJson?: string | null;
@@ -348,11 +358,14 @@ export function createHostedRecipientPublicKeyring(input: {
     "Hosted recipient active key id",
   );
   const teePolicyId = normalizeOptionalString(input.teePolicyId);
+  const publicJwk = parseHostedRecipientPublicJwk(input.activePublicJwk, "Hosted recipient active public JWK");
+  const existing = keyring.get(activeRecipientKeyId);
+  if (existing && (existing.recipient !== input.activeRecipient
+    || !sameRecipientPublicMaterial(existing.publicJwk, publicJwk))) {
+    throw new TypeError("Hosted recipient keyring conflicts with the configured active key.");
+  }
   keyring.set(activeRecipientKeyId, {
-    publicJwk: parseHostedUserRecipientPublicKeyJwk(
-      input.activePublicJwk,
-      "Hosted recipient active public JWK",
-    ),
+    publicJwk,
     recipient: input.activeRecipient,
     recipientKeyId: activeRecipientKeyId,
     status: "active",
@@ -364,7 +377,7 @@ export function createHostedRecipientPublicKeyring(input: {
 }
 
 export function createHostedRecipientPrivateKeyring(input: {
-  activePrivateJwk: JsonWebKey;
+  activePrivateJwk: JsonWebKey | HostedRecipientPrivateJwk;
   activeRecipient: HostedCryptoEcdhRecipientKind;
   activeRecipientKeyId: string;
   keyringJson?: string | null;
@@ -381,11 +394,15 @@ export function createHostedRecipientPrivateKeyring(input: {
     "Hosted recipient active private key id",
   );
   const teePolicyId = normalizeOptionalString(input.teePolicyId);
+  const privateJwk = parseHostedRecipientPrivateJwk(input.activePrivateJwk, "Hosted recipient active private JWK");
+  const existing = keyring.get(activeRecipientKeyId);
+  if (existing && (existing.recipient !== input.activeRecipient
+    || !sameRecipientPublicMaterial(existing.privateJwk, privateJwk)
+    || !sameRecipientPrivateMaterial(existing.privateJwk, privateJwk))) {
+    throw new TypeError("Hosted recipient keyring conflicts with the configured active key.");
+  }
   keyring.set(activeRecipientKeyId, {
-    privateJwk: parseHostedUserRecipientPrivateKeyJwk(
-      input.activePrivateJwk,
-      "Hosted recipient active private JWK",
-    ),
+    privateJwk,
     recipient: input.activeRecipient,
     recipientKeyId: activeRecipientKeyId,
     status: "active",
@@ -464,67 +481,28 @@ function readHostedAuthorityStandbyEntries(
   }
 }
 
-function readHostedCloudflarePublicStandbyEntries(
+const publicStandbyKeyringErrors = {
+  "cloudflare-automation-secret": HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR,
+  "recovery-offline": "HOSTED_CRYPTO_RECOVERY_PUBLIC_KEYRING_JSON must be a valid disabled recovery standby keyring.",
+  "tee-runtime-attested": "HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_KEYRING_JSON must be a valid disabled TEE runtime standby keyring.",
+};
+
+export function readHostedRecipientPublicStandbyEntries(
+  recipient: HostedCryptoEcdhRecipientKind,
   value: string | null | undefined,
+  activeKeyId?: string | null,
 ): HostedRecipientPublicKeyringEntry[] {
+  const errorMessage = publicStandbyKeyringErrors[recipient];
   try {
     const entries = parseHostedRecipientPublicKeyringJson(value);
-    const rawKeyring = parseOptionalJsonRecord(
-      value,
-      "Hosted recipient public keyring JSON",
-    );
-    const containsUnsafeRawMaterial = rawKeyring
-      ? Object.entries(rawKeyring).some(([rawRecipientKeyId, rawEntry]) => {
-          const entry = requireRecord(
-            rawEntry,
-            "Hosted recipient public standby entry",
-          );
-          const publicJwk = requireRecord(
-            entry.publicJwk,
-            "Hosted recipient public standby JWK",
-          );
-          const normalizedRecipientKeyId = requireNonEmptyString(
-            rawRecipientKeyId,
-            "Hosted recipient public standby key id",
-          );
-          const declaredRecipientKeyId = normalizeOptionalString(
-            entry.recipientKeyId,
-          );
-          return !hasOnlyKeys(entry, [
-            "publicJwk",
-            "recipient",
-            "recipientKeyId",
-            "status",
-            "teePolicyId",
-          ])
-            || !hasOnlyKeys(publicJwk, [
-              "crv",
-              "ext",
-              "key_ops",
-              "kty",
-              "x",
-              "y",
-            ])
-            || (
-              entry.recipientKeyId !== undefined
-              && declaredRecipientKeyId !== normalizedRecipientKeyId
-            );
-        })
-      : false;
-    if (
-      containsUnsafeRawMaterial
-      || hasDuplicateStrings(entries.map((entry) => entry.recipientKeyId))
-      || entries.some(
-        (entry) =>
-          entry.recipient !== "cloudflare-automation-secret"
-          || entry.status === "active",
-      )
-    ) {
-      throw new TypeError(HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR);
+    const activeId = normalizeOptionalString(activeKeyId);
+    if (hasDuplicateStrings(entries.map(entry => entry.recipientKeyId))
+      || entries.some(entry => entry.recipient !== recipient || entry.status !== "disabled" || entry.recipientKeyId === activeId)) {
+      throw new TypeError(errorMessage);
     }
     return entries;
   } catch {
-    throw new TypeError(HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR);
+    throw new TypeError(errorMessage);
   }
 }
 
@@ -614,20 +592,26 @@ function parseHostedRecipientPublicKeyringJson(
       rawEntry,
       `Hosted recipient public keyring ${recipientKeyId}`,
     );
+    const publicJwk = requireRecord(record.publicJwk, "Hosted recipient public keyring JWK");
+    const allowedJwkFields = publicJwk.kty === "AKP"
+      ? ["alg", "ext", "key_ops", "kty", "pub", "use"]
+      : ["crv", "ext", "key_ops", "kty", "x", "y", "use"];
+    if (!hasOnlyKeys(record, ["publicJwk", "recipient", "recipientKeyId", "status", "teePolicyId"])
+      || !hasOnlyKeys(publicJwk, allowedJwkFields)) {
+      throw new TypeError("Hosted recipient public keyring contains an unexpected field.");
+    }
+    const id = requireNonEmptyString(recipientKeyId, "Hosted recipient public key id");
+    if (record.recipientKeyId !== undefined && normalizeOptionalString(record.recipientKeyId) !== id) {
+      throw new TypeError("Hosted recipient public keyring entry does not match its key id.");
+    }
     const teePolicyId = normalizeOptionalString(record.teePolicyId);
     return {
-      publicJwk: parseHostedUserRecipientPublicKeyJwk(
-        record.publicJwk,
-        `Hosted recipient public keyring ${recipientKeyId}.publicJwk`,
-      ),
+      publicJwk: parseHostedRecipientPublicJwk(publicJwk, "Hosted recipient public keyring JWK"),
       recipient: requireHostedCryptoEcdhRecipientKind(
         record.recipient,
         `Hosted recipient public keyring ${recipientKeyId}.recipient`,
       ),
-      recipientKeyId: requireNonEmptyString(
-        recipientKeyId,
-        "Hosted recipient public key id",
-      ),
+      recipientKeyId: id,
       status: requireRecipientPublicKeyStatus(
         record.status,
         `Hosted recipient public keyring ${recipientKeyId}.status`,
@@ -655,7 +639,7 @@ function parseHostedRecipientPrivateKeyringJson(
     );
     const teePolicyId = normalizeOptionalString(record.teePolicyId);
     return {
-      privateJwk: parseHostedUserRecipientPrivateKeyJwk(
+      privateJwk: parseHostedRecipientPrivateJwk(
         record.privateJwk,
         `Hosted recipient private keyring ${recipientKeyId}.privateJwk`,
       ),

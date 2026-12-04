@@ -164,7 +164,7 @@ accepts and discards the optional identity diagnostic on older events, counting
 it toward the 64 KiB prepared-event limit. The raw signature headers and body
 are not queued. Web seals only that prepared
 event under a one-message ingress root wrapped to the existing Cloudflare
-automation P-256 recipient, then calls the OIDC-authenticated Cloudflare enqueue
+automation recipient (ML-KEM-768 or legacy P-256), then calls the OIDC-authenticated Cloudflare enqueue
 route. Provider success is returned only after `Queue.send` confirms durable
 acceptance. A failed or ambiguous enqueue never falls through to synchronous
 admission; provider redelivery converges through the existing provider-scoped

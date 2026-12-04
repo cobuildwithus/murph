@@ -1,8 +1,9 @@
-import { generateKeyPairSync } from "node:crypto";
+import { hostedRecipientPublicMaterial, parseHostedRecipientPrivateJwk } from "@murphai/runtime-state";
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 
 export { parsePrivateCallbackSigningJwk, toPublicCallbackSigningJwk } from "@murphai/hosted-execution/auth";
 
-export interface EcP256JwkPairJson {
+export interface JwkPairJson {
   privateJwkJson: string;
   publicJwkJson: string;
 }
@@ -13,7 +14,7 @@ export interface LocalAuthoritySigningKey {
   publicKeyPem: string;
 }
 
-export function createEcP256JwkPairJson(): EcP256JwkPairJson {
+export function createEcP256JwkPairJson(): JwkPairJson {
   const pair = generateKeyPairSync("ec", {
     namedCurve: "prime256v1",
     privateKeyEncoding: { format: "jwk" },
@@ -24,6 +25,25 @@ export function createEcP256JwkPairJson(): EcP256JwkPairJson {
     privateJwkJson: JSON.stringify(pair.privateKey),
     publicJwkJson: JSON.stringify(pair.publicKey),
   };
+}
+
+export function createMlKem768JwkPair(): JwkPairJson {
+  const { privateKey, publicKey } = generateKeyPairSync("ml-kem-768");
+  return {
+    privateJwkJson: JSON.stringify(privateKey.export({ format: "jwk" })),
+    publicJwkJson: JSON.stringify(publicKey.export({ format: "jwk" })),
+  };
+}
+
+export function automationPublicJwkFromPrivateJson(value: string) {
+  const key = parseHostedRecipientPrivateJwk(JSON.parse(value), "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
+  if (key.kty === "AKP") {
+    const privateKey = createPrivateKey({ format: "raw-seed", asymmetricKeyType: "ml-kem-768", key: Buffer.from(key.priv, "base64url") });
+    if (createPublicKey(privateKey).export({ format: "raw-public" }).toString("base64url") !== key.pub) {
+      throw new Error("Hosted automation public key does not match its private seed.");
+    }
+  }
+  return hostedRecipientPublicMaterial(key);
 }
 
 export function createLocalAuthoritySigningKey(): LocalAuthoritySigningKey {
@@ -69,14 +89,5 @@ export function parsePrivateEcP256Jwk(
     kty: record.kty,
     x: record.x,
     y: record.y,
-  };
-}
-
-export function toPublicEcP256Jwk(privateJwk: Record<string, string>): Record<string, string> {
-  return {
-    crv: privateJwk.crv,
-    kty: privateJwk.kty,
-    x: privateJwk.x,
-    y: privateJwk.y,
   };
 }

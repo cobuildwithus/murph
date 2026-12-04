@@ -735,6 +735,28 @@ describe("hosted-local worktree config", () => {
     expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
   });
 
+  it("reuses a worktree database with a persisted ML-KEM automation key", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "kem-state" });
+    const pair = generateKeyPairSync("ml-kem-768");
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify(pair.privateKey.export({ format: "jwk" })),
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(pair.publicKey.export({ format: "jwk" })),
+    }));
+    await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({ created: false });
+  });
+
+  it("rejects an ML-KEM automation JWK whose declared public key belongs to a different seed", async () => {
+    const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "kem-state" });
+    const privateJwk = generateKeyPairSync("ml-kem-768").privateKey.export({ format: "jwk" });
+    const publicJwk = generateKeyPairSync("ml-kem-768").publicKey.export({ format: "jwk" });
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify({ ...privateJwk, ...publicJwk }),
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(publicJwk),
+    }));
+    await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow("has invalid HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
+    expect(worktreeMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
   it("admits persisted ML-DSA-65 authority state for an existing worktree database", async () => {
     const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "pqc-state" });
     const pair = generateKeyPairSync("ml-dsa-65");

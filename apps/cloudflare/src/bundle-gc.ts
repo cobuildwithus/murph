@@ -16,6 +16,7 @@ export async function deleteLegacyHostedBundle(input: {
   key: Uint8Array;
   keyId: string;
   keysById?: Readonly<Record<string, Uint8Array>>;
+  resolveKeyById?: (keyId: string) => Promise<Uint8Array | null>;
   ref: HostedExecutionBundleRef;
   userId: string;
 }): Promise<void> {

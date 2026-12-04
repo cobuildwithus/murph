@@ -2894,6 +2894,7 @@ async function deleteReplacedLegacyWorkspaceSnapshotBundles(input: {
     key: cryptoContext.rootKey,
     keyId: cryptoContext.rootKeyId,
     keysById: cryptoContext.keysById,
+    resolveKeyById: cryptoContext.resolveKeyById,
     ref,
     userId: input.userId,
   })));
