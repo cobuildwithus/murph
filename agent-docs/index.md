@@ -9,7 +9,6 @@ table, for the contract. Completed plans live in git history, not here.
 | --- | --- | --- |
 | `README.md` | Repo overview, install, runtime tiers and verification entrypoints. | 2026-05-02 |
 | `ARCHITECTURE.md` | Runtime owners, boundaries and data flow for every app, service and package. | 2026-12-01 |
-| `agent-docs/ARCHITECTURE_GUIDANCE.md` | Architecture planning guidance. | 2026-08-24 |
 | `PRODUCT.md` | Strategic design context: users, brand, anti-references, principles. | 2026-04-24 |
 | `DESIGN.md` | Visual design system. | 2026-12-04 |
 | `docs/architecture.md` | Concise architecture summary and package-boundary baseline. | 2026-05-13 |

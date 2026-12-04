@@ -11,9 +11,9 @@ export const docByteBudgets = {
   "agent-docs/references/hosted-runtime-protocol.md": 366_500,
   "agent-docs/references/testing-ci-map.md": 186_300,
   "docs/hosted-runtime-log-database.md": 222_000,
-  // About 10% above the pruned sizes; AGENTS.md stays within 4 KiB. Lower a
-  // ceiling when its doc shrinks; raise one only with a reason in the PR.
-  "AGENTS.md": 4_096,
+  // About 10% above the pruned sizes; AGENTS.md stays within 3 KiB after
+  // removing the mandatory pre-read table (verified via blinded A/B/C ablation).
+  "AGENTS.md": 3_072,
   "DESIGN.md": 47_300,
   "apps/web/README.md": 206_100,
   "agent-docs/index.md": 19_300,
