@@ -22,6 +22,7 @@ import {
 } from "./hosted-runtime-workspace-entrypoint.harness.ts";
 
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
 import {
   mkdtemp,
 } from "node:fs/promises";
@@ -51,6 +52,7 @@ import {
   readHostedProviderCleanupCheckpoint,
   recordHostedProviderCleanupBeforeCommit,
 } from "../src/hosted-runtime/provider-cleanup.ts";
+import { resolveWorkspaceScratchRoot } from "../src/hosted-runtime/workspace-paths.ts";
 
 describe("hosted workspace runtime entrypoint", () => {test("keeps one projection owned while a conversation reaches the provider", async () => {
     const vaultRoot = await mkdtemp(
@@ -65,6 +67,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
     const offerRelease = createDeferred<void>();
     const conversationAssistantStarted = createDeferred<void>();
     const secondConversationAssistantStarted = createDeferred<void>();
+    const secondConversationRelease = createDeferred<void>();
     const mailboxItems: HostedMailboxItem[] = [
       createMailboxItem({
         dedupeKey:
@@ -236,6 +239,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
               conversationAssistantStarted.resolve();
             } else if (processedConversationInputs === 2) {
               secondConversationAssistantStarted.resolve();
+              await secondConversationRelease.promise;
             }
             const afterDurableCheckpoint = Object.assign(
               async (context?: {
@@ -384,13 +388,36 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
         occurredAt: "2026-04-27T00:00:08.000Z",
       }));
       runtimeWakeSignal.notify();
-      offerRelease.resolve();
 
       await withRealTimeout(
         secondConversationAssistantStarted.promise,
         10_000,
         () => events.join(","),
       );
+      offerRelease.resolve();
+      const scratchRoot = resolveWorkspaceScratchRoot(vaultRoot);
+      await withRealTimeout(
+        waitUntil(() => {
+          assert.equal(projectionDeliveryCalls, 3);
+          assert.equal(activeProjectionDeliveries, 0);
+          let scratchEntries: string[] = [];
+          try {
+            scratchEntries = readdirSync(scratchRoot);
+          } catch {
+            scratchEntries = [];
+          }
+          assert.equal(
+            scratchEntries.some((entry) => entry.startsWith("vault-share-")),
+            false,
+          );
+        }),
+        10_000,
+        () => events.join(","),
+      );
+      // Let projection #1's .then(settled) callback clear pendingOwnedVaultShareProjection
+      // before conversation #2 finishes its turn and checkpoints.
+      await new Promise((resolve) => setImmediate(resolve));
+      secondConversationRelease.resolve();
 
       const result = await withRealTimeout(resultPromise, 15_000, () => events.join(","));
       assert.ok(events.includes("vault-share.deliver:done"), events.join(","));
@@ -416,6 +443,7 @@ describe("hosted workspace runtime entrypoint", () => {test("keeps one projectio
       assert.ok(checkpointRequests.length >= 1);
     } finally {
       offerRelease.resolve();
+      secondConversationRelease.resolve();
       runtimeAbortController.abort();
       await resultPromise?.catch(() => undefined);
       mocks.summarizeWearableSleepRuntime.mockClear();
