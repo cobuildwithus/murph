@@ -12389,7 +12389,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
       expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
         expect.objectContaining({
           chatId,
-          message: expect.stringContaining("https://withmurph.ai/settings#subscription"),
+          message: expect.stringContaining("https://www.withmurph.ai/settings#subscription"),
           replyToMessageId: "msg_123",
         }),
       );
@@ -12453,7 +12453,7 @@ describe("handleHostedOnboardingLinqWebhook", () => {
     expect(mocks.sendHostedLinqChatMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         chatId: "chat_other_paused",
-        message: expect.stringContaining("https://withmurph.ai/settings#subscription"),
+        message: expect.stringContaining("https://www.withmurph.ai/settings#subscription"),
         replyToMessageId: "msg_123",
       }),
     );

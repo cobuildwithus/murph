@@ -2735,7 +2735,7 @@ describe("resolveHostedAiUsageGate", () => {
       throw new Error("Expected exhausted Max usage to return a user notice");
     }
     expect(decision.userNotice.message).toContain(
-      "https://withmurph.ai/settings?usageRecovery=true#subscription",
+      "https://www.withmurph.ai/settings?usageRecovery=true#subscription",
     );
     expect(decision.userNotice.message).not.toMatch(/Pulse|Edge|addUsage=true/iu);
   });
@@ -2996,7 +2996,7 @@ describe("resolveHostedAiUsageGate", () => {
       userNotice: {
         code: "starter_usage_limit_reached",
         message: expect.stringContaining(
-          "https://withmurph.ai/settings?usageRecovery=true#subscription",
+          "https://www.withmurph.ai/settings?usageRecovery=true#subscription",
         ),
       },
     });

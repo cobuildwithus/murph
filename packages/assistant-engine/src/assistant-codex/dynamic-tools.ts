@@ -4432,7 +4432,7 @@ async function executeIMessageContactTool(input: {
     if (result.status === 'identity_required') {
       return toolTextResult(
         true,
-        'No Murph iMessage number was assigned because this account does not have a verified phone number that can identify the same member in iMessage. Tell the member to connect and verify their iMessage phone number at https://withmurph.ai/settings, then ask again here. They can continue using Telegram. Never guess or invent a number.',
+        'No Murph iMessage number was assigned because this account does not have a verified phone number that can identify the same member in iMessage. Tell the member to connect and verify their iMessage phone number at https://www.withmurph.ai/settings, then ask again here. They can continue using Telegram. Never guess or invent a number.',
       )
     }
     if (result.status === 'unavailable') {

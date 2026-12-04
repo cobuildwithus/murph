@@ -115,7 +115,7 @@ const USAGE_RECOVERY_MESSAGE_TEMPLATES = [
 {settingsUrl}`,
   `The available AI usage is fully used, and Murph is paused. Review Settings for next steps:
 {settingsUrl}`,
-  `Murph has reached the current AI usage limit and is paused. See the available options in Settings:
+  `Murph has reached the current AI usage limit and is paused. See your options in Settings:
 {settingsUrl}`,
   `No AI usage is available right now, so Murph is paused. Continue in Settings:
 {settingsUrl}`,
@@ -139,7 +139,7 @@ const USAGE_RECOVERY_MESSAGE_TEMPLATES = [
 {settingsUrl}`,
   `The available AI usage is at its limit, so Murph is paused. Review your options in Settings:
 {settingsUrl}`,
-  `Murph has paused because the available AI usage ran out. See the available next steps in Settings:
+  `Murph has paused because the available AI usage ran out. See next steps in Settings:
 {settingsUrl}`,
   `All current AI usage has been used, so Murph is paused. Open Settings to continue:
 {settingsUrl}`,

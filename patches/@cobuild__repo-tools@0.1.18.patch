@@ -2,7 +2,7 @@ diff --git a/src/check-agent-docs-drift.sh b/src/check-agent-docs-drift.sh
 index 392445fd95466142281c684e77fb97064759b2c8..2b02c84f16749ad9abb18b4409daec7cb2b6a540 100755
 --- a/src/check-agent-docs-drift.sh
 +++ b/src/check-agent-docs-drift.sh
-@@ -73,162 +73,10 @@ has_change() {
+@@ -73,162 +73,5 @@ has_change() {
    grep -Eq "$pattern" <<< "$changed_files"
  }
 
@@ -153,11 +153,9 @@ index 392445fd95466142281c684e77fb97064759b2c8..2b02c84f16749ad9abb18b4409daec7c
 -fi
 -
 -if [[ -n "$docs_changed_requiring_index" ]] && (( index_changed == 0 )); then
-+docs_changed_requiring_index="$(echo "$changed_files" | grep '^agent-docs/' | grep -Ev '^agent-docs/(generated/|exec-plans/(active|completed)/)' || true)"
-+if [[ -n "$docs_changed_requiring_index" ]] && ! has_change '^agent-docs/index\.md$'; then
-   echo "::error::agent-docs changed (outside generated artifacts) without updating agent-docs/index.md."
-   exit 1
- fi
+-  echo "::error::agent-docs changed (outside generated artifacts) without updating agent-docs/index.md."
+-  exit 1
+-fi
 
 -changed_count="$(printf '%s\n' "$changed_files" | awk -v exclude="$changed_count_exclude_pattern" 'NF && $0 !~ exclude { count++ } END { print count + 0 }')"
 -if (( changed_count >= large_change_threshold && plan_changed == 0 )); then

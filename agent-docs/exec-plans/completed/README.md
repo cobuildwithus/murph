@@ -1,10 +1,6 @@
-# Completed Plan Snapshots
+# Completed Plans
 
-Files in this directory are immutable, non-operative historical snapshots.
-They record what was believed when a task closed and may contain assumptions
-superseded by later review or implementation.
-
-Do not use a completed plan as current implementation, deployment, rollback,
-or incident-response guidance. Follow the live owner documents indexed in
-`agent-docs/index.md`; when a snapshot conflicts with a live owner document,
-the live owner document prevails and the snapshot remains unchanged.
+Completed plans live in git history and their GitHub PRs, not in this tree.
+Find one with `git log --all -- 'agent-docs/exec-plans/completed/<name>.md'`.
+A closed plan is a snapshot, never current guidance; live owner docs in `agent-docs/index.md` win.
+`scripts/finish-task` still moves each closed plan here, so prune this folder when it grows again.

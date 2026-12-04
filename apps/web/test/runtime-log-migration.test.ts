@@ -15,6 +15,37 @@ import {
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+type PrivacyClass =
+  | "opaque_id"
+  | "subject_digest"
+  | "bounded_code"
+  | "timing"
+  | "sequence"
+  | "redacted_metadata";
+
+const runtimeLogPrivacy: Record<string, Record<string, PrivacyClass>> = {
+  HostedRuntimeLog: {
+    id: "opaque_id",
+    subjectKey: "subject_digest",
+    at: "timing",
+    level: "bounded_code",
+    component: "bounded_code",
+    phase: "bounded_code",
+    eventCode: "bounded_code",
+    attemptId: "opaque_id",
+    leaseGeneration: "sequence",
+    workspaceVersion: "sequence",
+    checkpointVersion: "sequence",
+    mailboxLane: "bounded_code",
+    mailboxSeqStart: "sequence",
+    mailboxSeqEnd: "sequence",
+    outboxIntentRef: "opaque_id",
+    errorCode: "bounded_code",
+    redactedJson: "redacted_metadata",
+    createdAt: "timing",
+  },
+};
+
 describe("hosted runtime log database migration", () => {
   it("requires the pooled runtime endpoint for production", () => {
     expect(() => resolveHostedRuntimeLogMigrationDatabaseUrl({
@@ -212,6 +243,21 @@ describe("hosted runtime log database migration", () => {
       false,
       { systemIdentifier: "" },
     ]))).rejects.toThrow(/cluster identity probe returned an invalid/u);
+  });
+
+  it("classifies every persisted scalar on every runtime-log model", async () => {
+    const schema = await readFile(path.join(appRoot, "prisma/runtime-logs/schema.prisma"), "utf8");
+    const models = [...schema.matchAll(/^[ \t]*model\s+(\w+)\s*\{([\s\S]*?)^\s*\}/gmu)];
+    const modelNames = new Set(models.map(([, name]) => name));
+
+    expect(Object.keys(runtimeLogPrivacy).sort()).toEqual([...modelNames].sort());
+    for (const [, name, body] of models) {
+      // Prisma relation fields refer to models. Foreign keys and enums are persisted scalars.
+      const fields = [...body.matchAll(/^\s*(\w+)\s+(\w+)/gmu)]
+        .filter(([, , type]) => !modelNames.has(type))
+        .map(([, field]) => field);
+      expect(Object.keys(runtimeLogPrivacy[name]).sort(), name).toEqual(fields.sort());
+    }
   });
 
   it("keeps the diagnostic schema isolated and free of raw member ids", async () => {

@@ -30,16 +30,14 @@ another database.
 
 ## Data model
 
-The isolated schema is intentionally small:
-
-- `hosted_runtime_log` owns bounded redacted diagnostic rows keyed by a
-  namespace-scoped SHA-256 digest of the random hosted member id.
-- Transaction-scoped advisory locks are derived from that digest; there is no
-  permanent subject or deletion-tombstone table.
-
-The isolated database does not store the raw hosted member id and has no
-cross-database foreign key. Attempt ids and other existing redacted operational
-correlation fields retain their current contract and limits.
+The subject key is a namespace-scoped SHA-256 digest of a random hosted
+member ID. It supplies the advisory lock identity without a subject table,
+deletion tombstone, raw member ID, or cross-database foreign key.
+The [Prisma schema](../apps/web/prisma/runtime-logs/schema.prisma) defines
+the stored columns. Changes require an explicit
+[privacy classification](../apps/web/test/runtime-log-migration.test.ts).
+The [runtime-log parser](../packages/hosted-execution/src/parsers/runtime-log.ts)
+validates event payloads before storage.
 
 ### Telegram text acceptance timing
 
@@ -104,18 +102,11 @@ built notification's claim commits, through Next.js `after()`, so neither the
 email send nor the cron response waits for it. Retries that reuse the persisted
 message write nothing, so a later sample is never bound to an earlier incident.
 
-Each entry is scoped to its runtime's subject key and uses existing columns:
-`at` equals the email's `Checked` admission time, `mailbox_lane` and
-`mailbox_seq_start`/`mailbox_seq_end` hold the sampled head's lane sequence,
-level is `warn` (14-day retention), and phase is the Web-origin `invoke`.
-`redactedJson` contains only `alertIncidentId` (the incident's existing opaque
-UUID), `healthCheckedAt` (the actual sampling instant, which precedes `at`),
-`sampleCount`, `sampleOverflowCount` and `scanTruncated`. At most 20 of the
-oldest stalled lanes are written, grouped per subject. Writes are sequential;
-no new write starts after a 10-second budget. That budget is not an end-to-end
-timeout: each started write keeps the store's existing connection and statement
-bounds across its lock, active-member check, insert and commit. If `after()`
-cannot schedule the task, the observation is dropped.
+Use the Web warning's 14-day retention window. The row time is the alert's
+admission time and its lane sequence identifies the sampled head. The sample time precedes admission. Web writes at most 20 of
+the oldest stalled lanes sequentially. After ten seconds it starts no more
+writes. Each started write retains the existing connection, lock and statement
+bounds. If scheduling fails, Web drops the observation.
 
 Locate an alert's entries by event code and its exact `Checked` timestamp, then
 group by `alertIncidentId`. Fewer entries than `sampleCount`, a positive
@@ -182,8 +173,8 @@ pass outcome, a later attempt count of one, and queue-set fingerprints cannot
 answer that: cold handoff restarts the local attempt counter, and a set
 fingerprint does not show which member completed.
 
-`device-sync.job_failed` now carries the same typed `attemptId`,
-`leaseGeneration`, and `workspaceVersion` columns as the pass markers, plus:
+Use the attempt, generation and workspace version to correlate failure rows
+with their pass. Two fields describe lineage:
 
 - `failureJobLineage`: digests of every row whose failure transition committed
   in that attempt (each row of a failed batch).
@@ -436,35 +427,12 @@ the typed columns. A new fence with an older reply lacking optional metadata
 must not inherit the prior fence's observations. This summary is not a history
 of every target visited during convergence.
 
-Finite `runtimeProcessingStage` values are `consent_queue`, `state_bind`,
-`state_read`, `admission`, `active_wake`, `liveness`, and `fresh_start`.
-`runtimeProcessingOutcome` preserves the public result kind or `threw`;
-`runtimeProcessingAction` is present only for accepted results.
-`activeWakeRpcDispatchedAtEpochMs` marks invocation of the child RPC by the
-caller, not child receipt. `activeWakeRpcOutcome` is `returned`, `caller_timeout`,
-or `rpc_error`. `returned` is not acceptance: it can include a child-reported
-timeout. `caller_timeout` uses the existing command-budget timeout classifier;
-an already-expired budget can prevent dispatch altogether. These fields do not
-cancel the child, suppress late accepted work, or reinterpret the final result.
-`runtimeProcessingRetryAtEpochMs` preserves the actual returned retry time; it
-does not show when the external scheduler will next run.
-`runtimeProcessingRetryReason` preserves the existing retry taxonomy, with
-`admission_denied` for authoritative denial. `runtimeLivenessOutcome` and its
-optional finite reason distinguish exact-active, inactive, mismatch, and
-indeterminate observations. A local exact-active pointer is not a fresh TCP
-health check. No exception text is added by this event.
-
-`wakeStage` is one of `admission`, `dispatch`, `drain`, `acknowledgement`,
-`legacy_health`, or `exiting_owner`. It and the transport timestamps are
-optional across revisions, closed-picked RPC metadata, not control inputs.
-Updated RunnerContainer responses always include observations; no request flag
-is needed. The authoritative ensure-processing response JSON is unchanged.
-The existing TCP handler adds numeric receipt and acceptance timing headers, which are relayed
-without logging any arbitrary headers. Receipt precedes request-body parsing;
-acceptance follows the wake decision. `wakePending=true` means the entrypoint
-retained a wake before callback readiness, **not** that the runtime consumer
-was notified. `wakeAccepted=true` describes headers; a later drain failure can
-still produce `retry_later`. The final outcome must always be read with it.
+Read the final processing outcome alongside the wake evidence. A caller
+timeout can occur before dispatch. A returned RPC can report a child timeout.
+An exact-active local pointer does not establish fresh TCP health. The retry
+time is the time returned to the scheduler. A retained pending wake can
+precede consumer notification, and an accepted response header can precede a
+body-drain failure. Transport observations are optional across revisions.
 
 Use the existing foreground latency milestones (`runtimeWakeNotifiedAtEpochMs`,
 `foregroundWaitResolvedAtEpochMs`, and import/delivery phases) for work after
@@ -1165,44 +1133,11 @@ callbacks. The unscoped read-only reader used by detached asks is not instrument
 is queued through the existing nonblocking info buffer after the read settles;
 it is never awaited, and an observer throw or rejection cannot change the read.
 
-`redacted_json` holds `type = 'hosted_group_shared_read_timing'`,
-`schema = 'murph.hosted-group-shared-read-timing.v1'`, a fixed `detailLabel`,
-and only:
-
-- `groupSharedReadLane`: `interactive` or `scheduled`
-- `groupSharedReadFreshnessRequested`: the caller supplied freshness
-  requirements for the initial Web read. It does not prove that a request was
-  sent or accepted (a pre-aborted read makes zero Web calls) or that a refresh
-  completed.
-- `groupSharedReadWaitBudgetMs`: the configured deadline for the existing
-  sleep-and-reread loop (15,000 interactive, 300,000 scheduled, 0 read-only).
-  It bounds when another poll may start; it is not a callback timeout, so total
-  time can exceed it.
-- `groupSharedReadElapsedMs`: monotonic total from acceptance to settlement
-- `groupSharedReadCallbackCount`, `groupSharedReadCallbackElapsedMs`,
-  `groupSharedReadCallbackMaxElapsedMs`: Web callback attempts (including an
-  older-producer fallback) and their cumulative and longest wall time
-- `groupSharedReadPollCount`, `groupSharedReadPollElapsedMs`: intentional
-  freshness waits between rereads and their wall time, including timer
-  scheduling and abort latency (a canceled wait counts its partial time)
-- `groupSharedReadOutcome`: `ok`, `none`, `unavailable`, `error`, or
-  `canceled`. `ok`, `none` (Web found no shared data), and `unavailable` are
-  the returned result's own `status`; `unavailable` includes runtime-built
-  unavailable results such as an invalid response or failed fallback.
-- `groupSharedReadDecision`: the terminal reason. `not_ok` through `deadline`
-  follow the polling loop's original short-circuit order:
-  - `no_freshness`: no requirements were supplied
-  - `not_ok`: the current result was not `ok`
-  - `not_needed`: Web reported `refreshStatus = 'not_needed'`
-  - `refresh_unavailable`: Web reported `unavailable` or omitted freshness
-  - `satisfied`: the existing wearable-recovery predicate is false. That is
-    narrower than every requested or historical date being populated.
-  - `deadline`: the polling deadline passed while recovery was still needed
-  - `invalid`: Web returned a non-`read_shared` response
-  - `fallback`: the initial or a poll callback threw and an ordinary reread
-    succeeded
-  - `error`: the request and any fallback failed
-  - `canceled`: the operation signal aborted
+Group shared-read timing counts callback attempts, including fallbacks, and
+intentional waits, including canceled waits. The poll budget limits the start
+of another poll. A callback can outlast it. Supplying freshness requirements
+does not prove a request or refresh completed. A satisfied wearable-recovery
+predicate can still leave historical dates incomplete.
 
 There are no dates, scope keys, health cardinalities, member or participant
 identifiers, values, arguments, results, or exception text. `canceled` means the
@@ -1249,29 +1184,12 @@ The route query's existing `assistant.automation_detail` row (`type =
 'assistant.input_candidates.listed'`) carries that same call's exact-lookup
 observation. It adds no new row and does not count against the input-query cap.
 
-- `exactLookupCalled`: whether the exact lookup ran.
-  - `false` with `exactLookupRequestedCount = 0` means no notified inputs were
-    pending.
-  - `false` with a positive count means the source has no exact lookup.
-- `exactLookupRequestedCount`: the notified inputs not already known to the call.
-- `exactLookupReturnedCount`: how many came back, or null when the lookup did not
-  run.
-- `exactLookupExclusionSummary`: `reason:count` pairs naming the existing lookup
-  step that left each requested input out, or `none`.
-  - Reasons: `missing_event`, `no_cursor`, `anchor_unavailable`,
-    `at_or_before_cursor`, `not_grouped_with_anchor`, `projection_pending`,
-    `not_replyable`, `replyability_not_evaluated`, `not_batch_successor`,
-    `after_earlier_exclusion`, `known_input`, `source_mismatch`, `over_limit`.
-  - Within the successor walk, only the first failing check is named, in the
-    existing check order.
-  - `replyability_not_evaluated`: a requested input was missing, so the batch's
-    replyable filter never ran. It is not a replyability rejection.
-  - `not_grouped_with_anchor` covers every grouping exclusion. It does not tell
-    an affirmative reaction from a route, session or conversation mismatch.
-  - Null means the source did not report reasons, not that nothing was excluded.
-  - `invalid` means the reported reasons were not usable: an undeclared code, a
-    count that is not a non-negative safe integer, or a total above the
-    requested count. Only declared codes are ever emitted.
+A skipped lookup with pending inputs means the source lacks exact lookup.
+With zero pending inputs, there was nothing to look up. A missing requested
+input prevents batch replyability evaluation. A grouping exclusion alone
+cannot distinguish a reaction from a route, session or conversation mismatch.
+Read null exclusion reasons as unreported and invalid reasons as unusable.
+The successor walk reports the first failing check for each input.
 
 Missing fields mean the row carried no admission observation: a pass-start
 listing, an admission that ended before the route query, or one whose route

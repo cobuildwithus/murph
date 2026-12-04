@@ -360,9 +360,13 @@ set -euo pipefail
 sandbox="$(mktemp -d)"
 trap 'rm -rf -- "$sandbox"' EXIT
 event_log="$sandbox/events"
+cd "$sandbox"
+mkdir scripts
+touch scripts/check-agent-docs-hygiene.mjs
 
 verify_log() { return 0; }
 bash() { return 0; }
+node() { [[ "$1" == "scripts/check-agent-docs-hygiene.mjs" ]]; }
 run_timed_step() {
   local label="$1"
   shift
@@ -397,7 +401,8 @@ cat "$event_log"
 
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(
-      "Doc gardening\n" +
+      "Agent docs hygiene\n" +
+        "Doc gardening\n" +
         "Package coverage suite\n" +
         "App verification\n" +
         "Fixture smoke coverage\n",
