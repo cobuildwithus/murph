@@ -210,6 +210,19 @@ export function recentSleepNights(data: MemberEvidence, at: string) {
   return last && distance(at, last) <= model.daily.fresh ? count : 0;
 }
 
+export const knownSensors = ["apple", "garmin", "whoop", "fitbit", "oura", "research_hip"];
+
+export function sleepLog(hours: number) {
+  const d = model.daily;
+  const logs = d.sleep_hr.map(x => Math.log(x));
+  return d.sleep_quality * (interp(hours, d.sleep_hours, logs) - interp(d.sleep_center_hours, d.sleep_hours, logs));
+}
+
+export function onsetLog(deviation: number) {
+  const d = model.daily;
+  return d.timing_quality * Math.log(d.onset_hr_hour) * (Math.min(3, deviation) - d.onset_ref_hours);
+}
+
 function wearableFactor(key: Stream, value: number, source: string, age: number, sex: Sex, legacy: boolean) {
   const d = model.daily,
     mult = model.policy.years_per_published_log_unit * scale(age);
@@ -228,7 +241,7 @@ function wearableFactor(key: Stream, value: number, source: string, age: number,
       rec.years = Math.min(0, rec.years);
       rec.reference = UNKNOWN_STEP_WEAR_REFERENCE;
     }
-    if (!["apple", "garmin", "whoop", "fitbit", "oura", "research_hip"].includes(vendor)) {
+    if (!knownSensors.includes(vendor)) {
       rec.years *= d.unknown_watch_quality;
       rec.quality *= d.unknown_watch_quality;
     }
@@ -239,18 +252,15 @@ function wearableFactor(key: Stream, value: number, source: string, age: number,
     }
     return rec;
   }
-  if (key === "sleep") {
-    const logs = d.sleep_hr.map((x) => Math.log(x));
-    const risk = interp(value, d.sleep_hours, logs) - interp(d.sleep_center_hours, d.sleep_hours, logs);
-    return factor(key, value, "h/night", 7.5, mult * d.sleep_quality * risk, d.sleep_quality);
-  }
+  if (key === "sleep")
+    return factor(key, value, "h/night", 7.5, mult * sleepLog(value), d.sleep_quality);
   if (key === "onset_sd")
     return factor(
       key,
       value,
       "h SD",
       0.75,
-      mult * d.timing_quality * Math.log(d.onset_hr_hour) * (Math.min(3, value) - d.onset_ref_hours),
+      mult * onsetLog(value),
       d.timing_quality,
     );
   if (key === "hrv") return factor(key, value, "ms RMSSD", null, 0, 0, "C, overnight measurement only");

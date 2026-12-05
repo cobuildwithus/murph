@@ -112,7 +112,8 @@ def main(study):
                  completion=age.COMPLETION, display=age.FACTOR_TEXT, extra_ranks=age.EXTRA_RANKS,
                  background={k: BACKGROUND[k] for k in ("accident_fraction","young_panel","historical")},
                  calibration=age.CAL, reference=age.TABLE)
-    model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CENTER,
+    model.update(conditioning_cap=age.doses.CAT["overlap"]["absolute_log_caps"]["conditioning"]["max_abs_log"],
+                 display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CENTER,
                  dose_curves={k: v["curve"] for k,v in age.doses.CAT["factors"].items()
                              if k in ("bmi","hba1c","hs_crp","steps","mvpa_device","egfr","fasting_glucose")},
                  landmark=age.projection.FIT, bootstrap=age.projection.BOOT, projection=age.projection.POL,

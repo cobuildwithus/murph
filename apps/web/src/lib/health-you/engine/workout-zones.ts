@@ -1,4 +1,5 @@
 import {
+  activityQuality,
   between,
   distance,
   dose,
@@ -66,24 +67,19 @@ function zoneMinutes(r: Observation, binsRaw: unknown[], edges: unknown[]) {
 
 function intensity(r: Observation, data: MemberEvidence, at: string) {
   const provider = (isObject(r.devices) ? r.devices.zone_min : null) || r.source || r.provider;
+  if (!eligible(r, at) || r.off_body || r.partial || r.pain_or_stop || r.type === "sauna" || isStrengthSession(r.type))
+    return null;
+  return measuredZones(r, provider, zoneBoundaries(r, data, provider));
+}
+
+export function measuredZones(r: Observation, provider: unknown, edges: unknown) {
   const count =
     provider === "whoop"
       ? 6
       : provider === "apple" || provider === "apple_watch" || provider === "garmin"
         ? 5
         : 0;
-  if (
-    !count ||
-    !Array.isArray(r.zone_min) ||
-    r.zone_min.length !== count ||
-    !eligible(r, at) ||
-    r.off_body ||
-    r.partial ||
-    r.pain_or_stop ||
-    r.type === "sauna" || isStrengthSession(r.type)
-  )
-    return null;
-  const edges = zoneBoundaries(r, data, provider);
+  if (!count || !Array.isArray(r.zone_min) || r.zone_min.length !== count) return null;
   if (!Array.isArray(edges) || edges.length !== count) return null;
   const minutes = zoneMinutes(r, r.zone_min, edges);
   return minutes && { ...minutes, method: JSON.stringify([provider, r.type, edges.map(number)]) };
@@ -134,7 +130,7 @@ const zoneGrade = "C, workout HR reserve to hip activity bridge",
   zoneSource = "https://doi.org/10.1136/bmj.l4570";
 
 function zoneLog(minutes: number, overlap: number) {
-  return 0.58 * (dose("mvpa_device", minutes) - dose("mvpa_device", overlap));
+  return activityQuality * (dose("mvpa_device", minutes) - dose("mvpa_device", overlap));
 }
 
 /** A kept dose of zone minutes, at its steady level, for a member with no zone sessions to count yet. */
