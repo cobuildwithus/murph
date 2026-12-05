@@ -27,6 +27,7 @@ export type HostedBlindIndexKind =
   | "external-thread"
   | "external-thread-identity"
   | "group-disclosure-permission"
+  | "health-time"
   | "health-idea"
   | "profile-factor"
   | "game-audience"
@@ -93,6 +94,11 @@ export function createHostedPhoneLookupKey(value: string | null | undefined): st
 export function profileFactorLookupKeys(memberId: string, factor: string) {
   const value = JSON.stringify([memberId, factor]);
   return { current: createHostedLookupKey("profile-factor", value)!, candidates: createHostedLookupKeyReadCandidates("profile-factor", value) };
+}
+
+export function healthTimeLookupKeys(memberId: string, stableClassId: string, day: string) {
+  const value = JSON.stringify([memberId, stableClassId, day]);
+  return { current: createHostedLookupKey("health-time", value)!, candidates: createHostedLookupKeyReadCandidates("health-time", value) };
 }
 
 /** One member's Health page idea, so stored commitments and snoozes don't name it. */

@@ -198,9 +198,11 @@ test("includes retained profile choices and paged outgoing cheers in the approve
   runtimeMocks.decryptHostedStoragePayload.mockImplementation(async ({ envelope }) => fixture.plaintextByCiphertext.get(envelope.ciphertext));
   const healthProfile = { workingOn: [{ factor: "steps", since: "2033-02-10" }], pins: [], cover: null };
   const cheers = [{ ownerId: "fixture-a", factor: "steps" }, { ownerId: "fixture-b", factor: "bedtime" }];
-  const records = [{ healthProfile }, ...cheers.map(cheer => ({ workingOnCheers: [cheer] }))];
+  const healthWeeklyGoals = { goals: [], putOff: [], texts: "off" };
+  const receipts = [{ day: "2025-03-10", reference: [0, 10, 12] }, { day: "2025-03-11", reference: [0, 33, 57] }];
+  const records = [{ healthProfile }, { healthWeeklyGoals }, ...receipts.map(receipt => ({ healthTimeEntries: [receipt] })), ...cheers.map(cheer => ({ workingOnCheers: [cheer] }))];
   const result = await loadBrowserVaultExport({ authorization: createAuthorization(), fetchImpl: createExportFetch(fixture.session, records) });
-  expect(JSON.parse(await result.blob.text())).toMatchObject({ healthProfile, workingOnCheers: cheers });
+  expect(JSON.parse(await result.blob.text())).toMatchObject({ healthProfile, healthWeeklyGoals, healthTimeEntries: receipts, workingOnCheers: cheers });
 });
 
 test.each([

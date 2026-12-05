@@ -831,6 +831,7 @@ model HostedMember {
   progressSharePhotos            GameProgressSharePhoto[]
   healthProfilePins              HealthProfilePin[]
   healthWorkingOn                HealthWorkingOn[]
+  healthTimeEntries              HealthTimeEntry[]
   healthCommitments              HealthCommitment[]
   healthIdeaSnoozes              HealthIdeaSnooze[]
   healthCommitmentReminder       HealthCommitmentReminder?
@@ -3563,6 +3564,19 @@ model HealthYouCache {
 /// A null due time retires the member's one-time age notice.
 /// A weekly goal the member started from a Health page idea. The idea, goal and
 /// priced weeks are sealed; the idea's keyed lookup holds one active row per idea.
+model HealthTimeEntry {
+  memberId         String       @map("member_id")
+  lookup           String
+  day              DateTime     @db.Date
+  createdAt        DateTime     @default(now()) @db.Timestamptz(3) @map("created_at")
+  receiptEncrypted String       @map("receipt_encrypted")
+  member           HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  @@id([memberId, lookup])
+  @@index([memberId, day])
+  @@map("health_time_entry")
+}
+
 model HealthCommitment {
   id            String       @id @default(cuid())
   memberId      String       @map("member_id")
