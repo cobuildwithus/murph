@@ -322,10 +322,12 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     const prices = (amount: number) => ({ standard: triple(amount), personal: triple(98765), reference: triple(54321),
       catalogVersion: "sample", modelVersion: "sample" });
     const occurrence = (amount: number, key: string): TimeProposal => ({
-      ...prices(amount), kind: "occurrence", instant: new Date("2026-11-16T07:00Z"), zones: {},
+      ...prices(amount), kind: "occurrence", day: "2026-11-16", settlement: { version: 1, state: {} },
       class: key, dose: 1, unit: "sample", sourceKind: "sample", sourceId: randomUUID(),
     });
-    const seal = (weekStart: string, amount: number): TimeProposal => ({ ...prices(amount), kind: "week_seal", weekStart });
+    const seal = (weekStart: string, amount: number): TimeProposal => ({
+      ...prices(amount), kind: "week_seal", weekStart, settlement: { version: 1, state: {} },
+    });
     await db.$transaction(await prepareTimeEntries(viewer, 0, [
       pin("2026-10-19"), seal("2026-10-19", 7200), pin("2026-11-16"), occurrence(12047, "first"),
     ]));
