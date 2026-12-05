@@ -1,6 +1,7 @@
 ---
 title: 'Root TypeScript 7 package has no JavaScript API for repo tools that resolve modules'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5664'
 ---
 
 ## Expected Behavior

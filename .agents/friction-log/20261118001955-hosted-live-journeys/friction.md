@@ -1,6 +1,7 @@
 ---
 title: 'Hosted live journeys can silently lose deferred tools with an unlisted model'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5652'
 ---
 
 ## Expected Behavior

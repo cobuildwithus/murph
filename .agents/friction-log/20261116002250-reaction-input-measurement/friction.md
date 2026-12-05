@@ -1,6 +1,7 @@
 ---
 title: 'Reaction input measurement stops before reporting captured request sizes'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5645'
 ---
 
 ## Expected Behavior
