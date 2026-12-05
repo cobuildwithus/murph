@@ -7,8 +7,8 @@
     "priority": 3,
     "title": "More results show where healthy is",
     "summary": "On Health, more blood results and body measures now have a bar that shows where healthy is, such as ApoB, sodium, potassium, platelets and waist.",
-    "details": "On these bars the healthy part is where a result adds less than a tenth of a year to your age estimate, and the far part is where it adds a year or more. Murph also compares a cardio fitness reading only with an earlier one from the same lab test or watch.",
+    "details": "On these bars the healthy part is where a result adds no time to your age estimate, to the nearest tenth of a year, and the far part is where it adds a year or more. Murph also compares a cardio fitness reading only with an earlier one from the same lab test or watch.",
     "relevanceTags": ["health", "biological-age"],
-    "sourcePullRequests": [5680]
+    "sourcePullRequests": [5680, 5687]
   }
 }
