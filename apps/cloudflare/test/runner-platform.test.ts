@@ -10251,6 +10251,78 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     );
   });
 
+  it("gzips large replica writes and falls back cleanly to plain JSON if an older worker rejects gzip with 400", async () => {
+    const sourceBundleHash = "e".repeat(64);
+    const largeReplica = {
+      generatedAt: "2026-04-26T00:00:00.000Z",
+      schema: "murph.browser-vault-replica",
+      source: {
+        dataVersion: "runner-platform-gzip-test",
+        sourceBundleHash,
+      },
+      padding: "compressible-replica-row-".repeat(4_000),
+    };
+    const serializedReplicaJson = JSON.stringify(largeReplica);
+    const replicaRef = createBrowserVaultReplicaRef(sourceBundleHash);
+    const { readMaybeGzipJsonObject } = await import("../src/json.ts");
+    const observedEncodings: (string | null)[] = [];
+    let failFirstWith400: string | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      observedEncodings.push(req.headers.get("content-encoding"));
+      if (failFirstWith400) {
+        const error = failFirstWith400;
+        failFirstWith400 = null;
+        return new Response(JSON.stringify({ error }), {
+          headers: { "content-type": "application/json; charset=utf-8" },
+          status: 400,
+        });
+      }
+      const parsed = await readMaybeGzipJsonObject(req, { limitBytes: 2 * 1024 * 1024 });
+      expect(parsed).toEqual({ replica: largeReplica, replacedReplicaRef: null });
+      return new Response(JSON.stringify({ replicaRef }), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      });
+    });
+    const platform = buildTestHostedExecutionRuntimePlatform({
+      boundUserId: "member_123",
+      fetchImpl: fetchMock as typeof fetch,
+      workspaceCheckpointBridge: {
+        readCurrentLease: () => ({
+          attemptId: "attempt_1",
+          leaseGeneration: "9",
+          userId: "member_123",
+          workspaceVersion: "5",
+        }),
+      },
+    });
+
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: largeReplica,
+      serializedReplicaJson,
+    })).resolves.toEqual(replicaRef);
+    expect(observedEncodings).toEqual(["gzip"]);
+
+    // Verify split-version rolling-deploy fallback when an older Worker returns HTTP 400 on gzip.
+    observedEncodings.length = 0;
+    failFirstWith400 = "Request body is not valid JSON.";
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: largeReplica,
+      serializedReplicaJson,
+    })).resolves.toEqual(replicaRef);
+    expect(observedEncodings).toEqual(["gzip", null]);
+
+    // Verify real schema-validation 400s do not re-upload uncompressed JSON.
+    observedEncodings.length = 0;
+    failFirstWith400 = "Browser vault replica dataVersion must be a non-empty string.";
+    await expect(platform.browserVaultReplicaPort!.write({
+      replica: largeReplica,
+      serializedReplicaJson,
+    })).rejects.toThrow(/Browser vault replica dataVersion/u);
+    expect(observedEncodings).toEqual(["gzip"]);
+  });
+
   it("exposes callback-only browser-vault writes without legacy provider delivery effects", async () => {
     const sourceBundleHash = "c".repeat(64);
     const replica = {

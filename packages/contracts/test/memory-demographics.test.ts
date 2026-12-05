@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  createEmptyMemoryDocument, createMemoryRecordId, forgetMemoryRecord,
-  resolveMemoryDemographics, setMemoryDemographics, upsertMemoryRecord,
-  validateMemoryDemographicsPatch, type MemoryDocument,
+  createEmptyMemoryDocument, createMemoryRecordId, forgetMemoryRecord, memoryDemographicsSchema,
+  projectMemoryDemographicsPatch, resolveMemoryDemographics, setMemoryDemographics,
+  upsertMemoryRecord, validateMemoryDemographicsPatch, type MemoryDocument,
 } from "../src/memory.ts";
 import { companionDemographicsRequestSchema, parseMemberActionRequestV1, parseMemberActionOutcomeV1 } from "../src/member-action.ts";
 
@@ -119,5 +119,77 @@ describe("canonical memory demographics", () => {
     }).action.kind).toBe("demographics.set");
     expect(parseMemberActionOutcomeV1({ actionId, completedAt: requestedAt, schemaVersion: 1,
       status: "rejected", reason: "demographics_unresolved" }).status).toBe("rejected");
+  });
+  it("keeps resolveMemoryDemographics consumer-first while accepting optional birthYearSource in the schema", async () => {
+    const resolved = await resolve("Date of birth: 1986-07-12", "Biological sex: female");
+    expect(Object.hasOwn(resolved, "birthYearSource")).toBe(false);
+    expect(memoryDemographicsSchema.parse(resolved)).toEqual(resolved);
+    expect(memoryDemographicsSchema.parse({ ...resolved, birthYearSource: "dob" })).toEqual({
+      ...resolved,
+      birthYearSource: "dob",
+    });
+  });
+  it("projects pending demographics patches identically to canonical setMemoryDemographics across DOB, year, and age states", async () => {
+    const requestedAt = now.toISOString();
+    const bases: Array<{ doc: ReturnType<typeof document>; birthYearSource: "dob" | "year" | "age" | null }> = [
+      { doc: document(), birthYearSource: null },
+      { doc: document("Date of birth: 1986-07-12"), birthYearSource: "dob" },
+      { doc: document("Birth year: 1986"), birthYearSource: "year" },
+      { doc: document("Age: 40 (as of 2026-11-04)"), birthYearSource: "age" },
+      { doc: document("Date of birth: 1986-07-12", "Biological sex: female"), birthYearSource: "dob" },
+      { doc: document("Birth year: 1986", "Biological sex: male"), birthYearSource: "year" },
+    ];
+    const patches = [
+      { biologicalSex: "female" as const },
+      { biologicalSex: null },
+      { birthYear: 1986 },
+      { birthYear: 1985 },
+      { birthYear: 1985, biologicalSex: "female" as const },
+      { birthYear: null },
+      { age: 40 },
+      { age: 39 },
+      { age: 35, biologicalSex: "male" as const },
+      { age: null },
+    ];
+    for (const { doc: baseDoc, birthYearSource } of bases) {
+      const base = { ...(await resolveMemoryDemographics(baseDoc)), birthYearSource };
+      for (const patch of patches) {
+        const appliedDoc = setMemoryDemographics(baseDoc, { ...patch, asOf: requestedAt.slice(0, 10), now });
+        const applied = await resolveMemoryDemographics(appliedDoc);
+        // Mirrors packages/core/src/memory.ts: unresolved patches are rejected and leave memory unchanged.
+        const expected = applied.status === "unresolved" ? base : applied;
+        const projected = projectMemoryDemographicsPatch(base, [{ patch, requestedAt }]);
+        expect(projected.demographics).toMatchObject({
+          birthYear: expected.birthYear,
+          birthYearPrecision: expected.birthYearPrecision,
+          biologicalSex: expected.biologicalSex,
+          status: expected.status,
+        });
+        expect(projected.changed).toBe(
+          expected.birthYear !== base.birthYear
+          || expected.birthYearPrecision !== base.birthYearPrecision
+          || expected.biologicalSex !== base.biologicalSex,
+        );
+      }
+    }
+  });
+  it("stays conservative on legacy projections without birthYearSource until settled", () => {
+    const legacyExact = {
+      birthYear: 1986,
+      birthYearPrecision: "exact" as const,
+      biologicalSex: null,
+      status: "resolved" as const,
+    };
+    const requestedAt = now.toISOString();
+    expect(projectMemoryDemographicsPatch(legacyExact, [
+      { patch: { birthYear: 1986 }, requestedAt },
+      { patch: { birthYear: 1990, biologicalSex: "female" }, requestedAt },
+    ])).toEqual({ demographics: legacyExact, changed: false });
+    expect(projectMemoryDemographicsPatch(legacyExact, [
+      { patch: { birthYear: 1990, biologicalSex: "female" }, requestedAt, settled: true },
+    ])).toEqual({
+      demographics: { birthYear: 1990, birthYearPrecision: "exact", biologicalSex: "female", status: "resolved" },
+      changed: true,
+    });
   });
 });

@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   hostedMemberFindUnique: vi.fn(),
   projectHostedAiUsageLimitNoticeForDelivery: vi.fn(),
   readHostedMailboxConsumedSeqByLane: vi.fn(),
+  readHostedMailboxFirstLiveMemberActionAfterSeq: vi.fn(),
   readHostedMailboxFirstLiveSystemItemAfterSeq: vi.fn(),
   readHostedMailboxLatestPendingConversationItem: vi.fn(),
   readHostedMailboxMaxSeqByLane: vi.fn(),
@@ -67,6 +68,8 @@ vi.mock("@/src/lib/hosted-mailbox/store", () => ({
   hasHostedMailboxAutomationEngagementSince:
     mocks.hasHostedMailboxAutomationEngagementSince,
   readHostedMailboxConsumedSeqByLane: mocks.readHostedMailboxConsumedSeqByLane,
+  readHostedMailboxFirstLiveMemberActionAfterSeq:
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq,
   readHostedMailboxFirstLiveSystemItemAfterSeq:
     mocks.readHostedMailboxFirstLiveSystemItemAfterSeq,
   readHostedMailboxLatestPendingConversationItem:
@@ -177,6 +180,7 @@ describe("hosted orchestration reconciliation facts", () => {
         lane: "conversation",
       },
     ]);
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq.mockResolvedValue(null);
     mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockResolvedValue(null);
     mocks.readHostedMailboxLatestPendingConversationItem.mockResolvedValue(null);
     mocks.readHostedMailboxPayload.mockResolvedValue(null);
@@ -963,6 +967,95 @@ describe("hosted orchestration reconciliation facts", () => {
     expect(mocks.readHostedMailboxFirstLiveSystemItemAfterSeq).toHaveBeenCalledWith(
       expect.objectContaining({ afterSeq: "0" }),
     );
+  });
+
+  it("prioritizes an unimported member action ahead of a due model-free wake or device-sync head when AI is allowed", async () => {
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      nextWakeAt: FIXED_NOW,
+      nextWakeReason: "device_sync_reconcile",
+      nextDefaultProcessingWakeAt: null,
+      nextDefaultProcessingWakeReason: null,
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "4",
+        hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: FIXED_NOW,
+        hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    }));
+    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
+      { lane: "conversation", maxSeq: "0" },
+      { lane: "system", maxSeq: "6" },
+    ]);
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq.mockResolvedValue({ laneSeq: "6" });
+    mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockResolvedValue({
+      dedupeKey: "device-sync.wake:synthetic",
+      kind: "device-sync.wake",
+      laneSeq: "5",
+    });
+
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
+    const allowed = await readReconciliationFacts();
+    expect(allowed.facts.workspace?.systemMailboxFrontier).toBe("default_owned");
+    expect(mocks.readHostedMailboxFirstLiveMemberActionAfterSeq).toHaveBeenCalledWith({
+      afterSeq: "5",
+      at: new Date(FIXED_NOW),
+      prisma: expect.objectContaining({ kind: "prisma" }),
+      userId: MEMBER_ID,
+    });
+
+    // When AI is blocked by a confirmed usage denial, member actions stay on the model-free lane.
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      nextWakeAt: FIXED_NOW,
+      nextWakeReason: "assistant",
+      nextDefaultProcessingWakeAt: FIXED_NOW,
+      nextDefaultProcessingWakeReason: "assistant",
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "4",
+        hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: FIXED_NOW,
+        hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    }));
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({
+      decision: buildUsageLimitExceededGateDecision(),
+      status: "denied",
+    });
+    const denied = await readReconciliationFacts();
+    expect(denied.facts.workspace?.systemMailboxFrontier).toBe("model_free");
+  });
+
+  it("does not re-advertise an already-imported member action behind a retrying model-free head", async () => {
+    const retryAt = "2026-05-20T12:05:00.000Z";
+    mocks.readHostedWorkspace.mockResolvedValue(buildWorkspaceRecord({
+      nextWakeAt: retryAt,
+      nextWakeReason: "device_sync_reconcile",
+      nextDefaultProcessingWakeAt: null,
+      nextDefaultProcessingWakeReason: null,
+      systemMailboxProgressGeneration: "7",
+      redactedStatusJson: {
+        hostedMailboxSystemHandledThroughSeq: "3",
+        hostedMailboxSystemImportedSeq: "5",
+        hostedMailboxSystemModelFreeWakeAt: retryAt,
+        hostedMailboxSystemModelFreeWakeVersion: "4",
+      },
+    }));
+    mocks.readHostedMailboxMaxSeqByLane.mockResolvedValue([
+      { lane: "conversation", maxSeq: "0" },
+      { lane: "system", maxSeq: "5" },
+    ]);
+    mocks.readHostedMailboxFirstLiveMemberActionAfterSeq.mockResolvedValue({ laneSeq: "5" });
+    mocks.readHostedMailboxFirstLiveSystemItemAfterSeq.mockImplementation(async (input) =>
+      input.modelFreeOnly
+        ? null
+        : { dedupeKey: "device-sync.wake:synthetic", kind: "device-sync.wake", laneSeq: "4" },
+    );
+    mocks.resolveHostedRuntimeAiUsageGate.mockResolvedValue({ status: "allowed" });
+
+    const { facts } = await readReconciliationFacts();
+    expect(facts.workspace?.systemMailboxFrontier).toBeNull();
+    expect(mocks.readHostedMailboxFirstLiveMemberActionAfterSeq).not.toHaveBeenCalled();
   });
 
   it("authorizes fresh conversation work even while system import is pending", async () => {

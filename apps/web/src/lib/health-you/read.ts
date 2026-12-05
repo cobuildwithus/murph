@@ -1,10 +1,10 @@
 import "server-only";
 import {
-  applyAcceptedDemographics,
   readAcceptedYouAdmissions,
   type AcceptedDemographicsPatch,
   type AcceptedYouAdmissions,
 } from "./accepted-answers";
+import { overlayPendingDemographics } from "../member-actions/pending";
 import { questionsForClient } from "./questions";
 import { scheduleBrowserVaultRefresh } from "../browser-vault/session-handler";
 import { after } from "next/server";
@@ -53,6 +53,7 @@ const cacheSchema = z.object({
     demographics: z.object({
       birthYear: z.number().int().nullable(),
       birthYearPrecision: z.enum(["exact", "approximate"]).nullable(),
+      birthYearSource: z.enum(["dob", "year", "age"]).nullable().optional(),
       biologicalSex: z.enum(["female", "male"]).nullable(),
       status: z.enum(["resolved", "unresolved"]),
     }).optional(),
@@ -188,13 +189,16 @@ async function readObservedCache(ctx: ReadContext, enroll: boolean) {
   return snapshot;
 }
 
-async function dependencies({ member: { id: userId }, clock, timing }: ReadContext) {
+async function dependencies({ member: { id: userId }, clock, timing }: ReadContext, allowStale = false) {
   const workspace = await timing.measure("workspace", () => readHostedBrowserVaultReplicaState({ userId }));
   const ref = parseHostedBrowserVaultReplicaRef(workspace?.browserVaultReplicaRef ?? null, "Private health view");
-  const fresh = assessBrowserVaultReplicaFreshness({ now: clock.toISOString(), replicaRef: ref }).freshness === "fresh";
-  if (!ref || !fresh) return null;
+  if (!ref) return null;
+  const freshness = assessBrowserVaultReplicaFreshness({ now: clock.toISOString(), replicaRef: ref });
+  const fresh = freshness.freshness === "fresh";
+  // Keep >24h replicas readable for owner pending-action previews while still refreshing.
+  if (!fresh && (!allowStale || freshness.reason !== "max_age_exceeded")) return null;
   const proofs = await timing.measure("gameProofs", () => gameProofs(getPrisma(), userId, clock));
-  return { workspace, ref, proofs };
+  return { workspace, ref, proofs, fresh };
 }
 
 type Snapshot = Awaited<ReturnType<typeof readObservedCache>>;
@@ -212,12 +216,14 @@ async function readInputs(
   { workspace, ref, proofs }: Dependencies,
   accepted: readonly AcceptedAnswer[] = [],
   acceptedDemographics: readonly AcceptedDemographicsPatch[] = [],
+  allowStale = false,
 ) {
   const inputs = await timing.measure("inputs", () =>
     readYouInputs(member.id, signal, clock, member.createdAt, workspace, {
       timing,
       accepted,
       ...(acceptedDemographics.length ? { acceptedDemographics } : {}),
+      ...(allowStale ? { allowStale: true } : {}),
     }));
   if (inputs.sourceRevision !== ref.dataVersion) throw unavailable();
   inputs.evidence.habits = await timing.measure("habitEvidence", () =>
@@ -287,17 +293,17 @@ function filterAdmissionsForView(
   kind: ReadKind,
   samePublication: boolean,
   published: Cache["publication"],
-  clock: Date,
 ): AcceptedYouAdmissions {
   const answers = kind === "you" || kind === "lifestyle" ? raw.answers : [];
   const cachedDemo = samePublication ? published?.demographics : undefined;
   const alreadyMatches = Boolean(
-    cachedDemo && raw.demographics.length > 0 && !applyAcceptedDemographics(cachedDemo, raw.demographics, clock).changed,
+    cachedDemo && raw.demographics.length > 0 && !overlayPendingDemographics(cachedDemo, raw.demographics).changed,
   );
   return {
     answers,
     demographics: alreadyMatches ? [] : raw.demographics,
     hasSettledDemographics: !samePublication && raw.hasSettledDemographics,
+    ...(raw.maxPendingSeq === undefined ? {} : { maxPendingSeq: raw.maxPendingSeq }),
   };
 }
 
@@ -320,8 +326,8 @@ async function acceptedAdmissions(
   const ids = published?.answerIds ?? [];
   try {
     const raw = await timing.measure("quizAnswers", () =>
-      readAcceptedYouAdmissions(member.id, since, clock, ids, ref.generatedAt));
-    return filterAdmissionsForView(raw, kind, samePublication, published, clock);
+      readAcceptedYouAdmissions(member.id, since, clock, ids, ref.generatedAt, ref.memberActionsThrough));
+    return filterAdmissionsForView(raw, kind, samePublication, published);
   } catch (error) {
     signal.throwIfAborted();
     if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
@@ -330,14 +336,60 @@ async function acceptedAdmissions(
   }
 }
 
-/**
- * Score accepted actions before the runtime publishes them. The preview is
- * never published. Quiz-only previews keep Health's headline, week and daily
- * card on published evidence and update Lifestyle alone; pending demographics
- * recompute the full request-local view so unlocking sex/birth year takes effect
- * immediately across Health and detail views.
- */
-async function previewAccepted(
+const PREVIEW_CACHE_TTL_MS = 30_000;
+const MAX_PREVIEW_CACHE_ENTRIES = 64;
+const pendingPreview = new Map<string, Promise<ViewResult | null>>();
+const previewCache = new Map<string, { expiresAtMs: number; result: ViewResult }>();
+
+function previewCacheKey(
+  ctx: ReadContext,
+  source: Dependencies,
+  admissions: AcceptedYouAdmissions,
+  kind: ReadKind,
+  cachedTimeZone: string | undefined,
+): string | null {
+  if (!ctx.sessionId) return null;
+  const zone = cachedTimeZone ?? "UTC";
+  const scope = admissions.demographics.length > 0 ? "full" : kind;
+  return JSON.stringify([
+    ctx.member.id,
+    ctx.sessionId,
+    source.ref.dataVersion,
+    source.ref.generatedAt,
+    source.ref.objectKey,
+    source.proofs.revision,
+    source.fresh ? "fresh" : "stale",
+    toLocalDayKey(ctx.clock, zone),
+    scope,
+    admissions.maxPendingSeq ?? "",
+    admissions.answers.map((a) => a.id),
+    admissions.demographics.map((d) => [d.id, d.applied]),
+  ]);
+}
+
+function readPreviewCache(key: string, nowMs: number): ViewResult | null {
+  const hit = previewCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAtMs <= nowMs) {
+    previewCache.delete(key);
+    return null;
+  }
+  previewCache.delete(key);
+  previewCache.set(key, hit);
+  return hit.result;
+}
+
+function rememberPreviewCache(key: string, result: ViewResult, nowMs: number): void {
+  if (result.revision !== null) return;
+  previewCache.delete(key);
+  previewCache.set(key, { expiresAtMs: nowMs + PREVIEW_CACHE_TTL_MS, result });
+  if (previewCache.size > MAX_PREVIEW_CACHE_ENTRIES) {
+    const oldest = previewCache.keys().next().value;
+    if (oldest !== undefined) previewCache.delete(oldest);
+  }
+}
+
+async function previewAcceptedOnce(
   ctx: ReadContext,
   snapshot: Snapshot,
   source: Dependencies,
@@ -345,49 +397,102 @@ async function previewAccepted(
   kind: ReadKind,
   markerKey?: string,
 ): Promise<ViewResult> {
-  const { member, clock, signal, timing } = ctx, { cached, observed } = snapshot;
-  const matching = cached && observed && observed.dependency === dependencyKey(
-    member.id, source.ref, cached.timeZone, toLocalDayKey(clock, cached.timeZone), source.proofs.revision,
-  ) ? { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, stale: null } : null;
   const fallback = () => {
-    const saved = savedView(ctx, snapshot, source, kind, markerKey);
+    const saved = savedView(ctx, snapshot, source.fresh ? source : null, kind, markerKey);
     if (saved) return saved;
     throw unavailable();
   };
-  if (!(await consumeCompute(member.id, timing)).allowed) return fallback();
-  const inputs = await readInputs(ctx, source, admissions.answers, admissions.demographics).catch(error => {
+  const key = previewCacheKey(ctx, source, admissions, kind, snapshot.cached?.timeZone);
+  if (!key) {
+    return (await buildPreviewResult(ctx, snapshot, source, admissions, kind)) ?? fallback();
+  }
+  const nowMs = ctx.clock.getTime();
+  const cached = readPreviewCache(key, nowMs);
+  if (cached) {
+    ctx.timing.cache = "preview";
+    return cached;
+  }
+  let work = pendingPreview.get(key);
+  if (work) {
+    ctx.timing.cache = "joined";
+  } else {
+    work = runWithFreshHostedDomainRootUnwrapCache(() =>
+      buildPreviewResult({ ...ctx, signal: AbortSignal.timeout(12000) }, snapshot, source, admissions, kind),
+    )
+      .then((result) => {
+        if (result) rememberPreviewCache(key, result, ctx.clock.getTime());
+        return result;
+      })
+      .finally(() => pendingPreview.delete(key));
+    pendingPreview.set(key, work);
+  }
+  const built = await ctx.timing.measure("computeWait", () => waitForAbortableSettlement(work, ctx.signal));
+  return built ?? fallback();
+}
+
+async function buildDemographicsPreview(
+  ctx: ReadContext,
+  inputs: Inputs,
+  cachedViews: Cache["views"] | undefined,
+  staleNote: ViewResult["stale"],
+): Promise<ViewResult> {
+  const base = buildViews(
+    inputs.hasPendingAnswers && inputs.publishedInputs ? inputs.publishedInputs(inputs.evidence.habits) : inputs,
+    cachedViews,
+  );
+  await ctx.timing.measure("shownWeeks", () => withShownWeeks(ctx.member.id, base, inputs.asOf, ctx.signal));
+  if (!inputs.hasPendingAnswers) {
+    return { views: base, timeZone: inputs.timeZone, revision: null, stale: staleNote };
+  }
+  const preview = buildCurrentViews(inputs, cachedViews, "lifestyle");
+  return {
+    views: { ...base, lifestyle: preview.lifestyle, you: { ...base.you, lifestyle: preview.you.lifestyle } },
+    timeZone: inputs.timeZone,
+    revision: null,
+    stale: staleNote,
+  };
+}
+
+/**
+ * Score accepted actions before the runtime publishes them. The preview is
+ * never published. Returns null when rate-limited or inputs cannot be built so
+ * each caller falls back with its own `kind`/`markerKey`.
+ */
+async function buildPreviewResult(
+  ctx: ReadContext,
+  snapshot: Snapshot,
+  source: Dependencies,
+  admissions: AcceptedYouAdmissions,
+  kind: ReadKind,
+): Promise<ViewResult | null> {
+  const { member, clock, signal, timing } = ctx, { cached, observed } = snapshot;
+  const freshSource = source.fresh ? source : null;
+  const staleNote = source.fresh
+    ? null
+    : { since: source.ref.generatedAt, text: "Showing your last available measurements." };
+  const matching = freshSource && cached && observed && observed.dependency === dependencyKey(
+    member.id, source.ref, cached.timeZone, toLocalDayKey(clock, cached.timeZone), source.proofs.revision,
+  ) ? { views: cached.views, timeZone: cached.timeZone, revision: observed.revision, stale: null } : null;
+  if (!(await consumeCompute(member.id, timing)).allowed) return null;
+  const inputs = await readInputs(ctx, source, admissions.answers, admissions.demographics, !source.fresh).catch(error => {
     signal.throwIfAborted();
     if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
     return null;
   });
-  if (!inputs) return fallback();
-  // Every accepted action is already reflected in the replica: publish it as usual.
-  if (!inputs.publishedInputs) return rebuild(ctx, snapshot, source, inputs);
+  if (!inputs) return null;
+  // Every accepted action is already reflected in the replica: publish when fresh, else fall back cleanly.
+  if (!inputs.publishedInputs) return freshSource ? rebuild(ctx, snapshot, freshSource, inputs) : null;
   timing.cache = "preview";
   if (inputs.hasPendingDemographics) {
-    const base = buildViews(
-      inputs.hasPendingAnswers ? inputs.publishedInputs(inputs.evidence.habits) : inputs,
-      cached?.views,
-    );
-    if (!inputs.hasPendingAnswers || (kind !== "you" && kind !== "lifestyle")) {
-      return { views: base, timeZone: inputs.timeZone, revision: null, stale: null };
-    }
-    const preview = buildCurrentViews(inputs, cached?.views, "lifestyle");
-    if (kind === "lifestyle") return { views: preview, timeZone: inputs.timeZone, revision: null, stale: null };
-    return {
-      views: { ...base, you: { ...base.you, lifestyle: preview.you.lifestyle } },
-      timeZone: inputs.timeZone,
-      revision: null,
-      stale: null,
-    };
+    return buildDemographicsPreview(ctx, inputs, cached?.views, staleNote);
   }
   // Only Lifestyle uses the pending answers. Its lines need signed years alone.
   const preview = buildCurrentViews(inputs, cached?.views, "lifestyle");
-  if (kind !== "you") return { views: preview, timeZone: inputs.timeZone, revision: null, stale: null };
+  if (kind !== "you") return { views: preview, timeZone: inputs.timeZone, revision: null, stale: staleNote };
   // Installed clients' headline, weekly summary and daily card use published evidence.
   const canonical = matching?.views ?? buildCurrentViews(inputs.publishedInputs(inputs.evidence.habits), cached?.views);
   const views = { ...canonical, you: { ...canonical.you, lifestyle: preview.you.lifestyle } };
-  return { views, timeZone: inputs.timeZone, revision: null, stale: null };
+  return { views, timeZone: inputs.timeZone, revision: null, stale: staleNote };
 }
 
 // Only pending work is shared. The publication transaction arbitrates across Web instances.
@@ -475,35 +580,39 @@ function savedView(
 async function computed(ctx: ReadContext, ownerKind?: ReadKind, markerKey?: string): Promise<ViewResult> {
   const [snapshot, source] = await settleHealthReads([
     readObservedCache(ctx, ownerKind === "you"),
-    dependencies(ctx).catch(error => {
+    dependencies(ctx, Boolean(ownerKind)).catch(error => {
       if (!ownerKind) throw error;
       preserveDenial(error);
       return undefined;
     }),
   ]);
-  if (source === null && ownerKind) scheduleBrowserVaultRefresh(ctx.member.id);
-  // Newer accepted quiz answers and demographics edits come before the saved view.
+  const freshSource = source === undefined ? undefined : source?.fresh ? source : null;
+  if (freshSource === null && ownerKind) scheduleBrowserVaultRefresh(ctx.member.id);
+  // Newer accepted quiz answers and demographics edits come before the saved view,
+  // including for returning owners whose last published replica is >24h old.
   const admissions = await acceptedAdmissions(ctx, ownerKind, snapshot.cached, source);
   const hasPreviewAdmissions = admissions.answers.length > 0 || admissions.demographics.length > 0;
-  const saved = hasPreviewAdmissions || admissions.hasSettledDemographics
+  const saved = hasPreviewAdmissions || (admissions.hasSettledDemographics && freshSource)
     ? null
-    : savedView(ctx, snapshot, source, ownerKind, markerKey);
+    : savedView(ctx, snapshot, freshSource, ownerKind, markerKey);
   if (saved) return saved;
-  if (!source) {
+  if (hasPreviewAdmissions && ownerKind && source) {
+    return previewAcceptedOnce(ctx, snapshot, source, admissions, ownerKind, markerKey);
+  }
+  if (!freshSource) {
     ctx.timing.cache = "miss";
     throw unavailable();
   }
-  if (hasPreviewAdmissions && ownerKind) return previewAccepted(ctx, snapshot, source, admissions, ownerKind, markerKey);
   if (admissions.hasSettledDemographics && ownerKind) {
-    return rebuildOnce(ctx, snapshot, source).catch(error => {
+    return rebuildOnce(ctx, snapshot, freshSource).catch(error => {
       preserveDenial(error);
       ctx.signal.throwIfAborted();
-      const fallback = savedView(ctx, snapshot, source, ownerKind, markerKey);
+      const fallback = savedView(ctx, snapshot, freshSource, ownerKind, markerKey);
       if (fallback) return fallback;
       throw error;
     });
   }
-  return rebuildOnce(ctx, snapshot, source);
+  return rebuildOnce(ctx, snapshot, freshSource);
 }
 
 async function readOwnerProfile(memberId: string, signal: AbortSignal, timing: YouReadTiming) {

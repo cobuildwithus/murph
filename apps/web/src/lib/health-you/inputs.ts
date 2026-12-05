@@ -33,7 +33,8 @@ import {
 import { markerSystem, youLabel } from "./labels";
 import { localBedtime } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
-import { applyAcceptedDemographics, type AcceptedDemographicsPatch, type ProjectedDemographics } from "./accepted-answers";
+import { overlayPendingDemographics } from "../member-actions/pending";
+import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
 import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 
@@ -49,6 +50,19 @@ const labAliases: Record<string, string> = {
   "total-bilirubin": "bilirubin_total",
 };
 const labs: Record<string, string[]> = model.labs;
+
+function readPublishedDemographics(
+  demographics: NonNullable<BrowserVaultCoreCapableQueryClient["replica"]["demographics"]>,
+): ProjectedDemographics {
+  return {
+    birthYear: demographics.birthYear,
+    birthYearPrecision: demographics.birthYearPrecision,
+    ...(demographics.birthYearSource === undefined ? {} : { birthYearSource: demographics.birthYearSource }),
+    biologicalSex: demographics.biologicalSex,
+    status: demographics.status,
+  };
+}
+
 export function projectYouInputs(
   client: BrowserVaultCoreCapableQueryClient,
   clock: Date,
@@ -67,16 +81,10 @@ export function projectYouInputs(
     timeZone = client.replica.meals.timeZone,
     asOf = toLocalDayKey(clock, timeZone);
   const from = offset(asOf, -364);
-  const publishedDemographics: ProjectedDemographics = {
-    birthYear: client.replica.demographics.birthYear,
-    birthYearPrecision: client.replica.demographics.birthYearPrecision,
-    biologicalSex: client.replica.demographics.biologicalSex,
-    status: client.replica.demographics.status,
-  };
-  const { demographics: demo, changed: hasPendingDemographics } = applyAcceptedDemographics(
+  const publishedDemographics = readPublishedDemographics(client.replica.demographics);
+  const { demographics: demo, changed: hasPendingDemographics } = overlayPendingDemographics(
     publishedDemographics,
     acceptedDemographics,
-    clock,
   );
   const metrics: Observation[] = [],
     labRows: Observation[] = [];

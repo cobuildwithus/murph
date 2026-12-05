@@ -530,11 +530,12 @@ mailbox admission. This does not confirm the canonical write. Changed payload or
 timestamp under the same ID returns 409 `MEMBER_ACTION_ID_CONFLICT`; invalid
 fields return 400 `DEMOGRAPHICS_INVALID_REQUEST` (oversize is 413).
 
-Admission requires both the saved reference and decoded core to have generation
-18 or newer with demographics, otherwise retryable 503
-`DEMOGRAPHICS_PROJECTION_UNAVAILABLE`. It rechecks native auth, product access and
-current consent under the existing admission lock. Messages setup is unnecessary;
-Messages extension credentials do not gain demographic write authority.
+Admission requires the saved replica reference to have generation 18 or newer
+(without downloading or decrypting the `core` shard on save), otherwise
+retryable 503 `DEMOGRAPHICS_PROJECTION_UNAVAILABLE`. It rechecks native auth,
+product access and current consent under the existing admission lock. Messages
+setup is unnecessary; Messages extension credentials do not gain demographic
+write authority.
 
 `GET /api/device-sync/companion/member-actions/<actionId>` uses the same native
 bearer/current-consent boundary and no query parameters. It reads only the

@@ -232,6 +232,51 @@ export function resolveHostedSystemMailboxHandledThroughSeq(input: {
   return resolveHostedSystemMailboxProgress(input).handledThroughSeq;
 }
 
+/**
+ * Derives the highest system-mailbox `laneSeq` whose `member.action.requested`
+ * mutations are guaranteed reflected in the vault read that follows.
+ * Recording items already mutated the vault; non-member-action wakes (such as
+ * `device-sync.wake`) do not hold back the member-action watermark.
+ */
+export async function readHostedSystemMailboxMemberActionsThrough(
+  vaultRoot: string,
+): Promise<string | undefined> {
+  try {
+    const [importState, systemState] = await Promise.all([
+      readHostedMailboxImportState({ vaultRoot }),
+      readHostedSystemMailboxState(vaultRoot),
+    ]);
+    const importedSystemSeq = BigInt(importState.watermarks.system);
+    let earliestUnappliedSeq: bigint | null = null;
+    for (const item of systemState.pending) {
+      if (item.wake.kind !== "member.action.requested") {
+        continue;
+      }
+      if (
+        item.status === "recording"
+        && item.postCheckpointRecord?.kind === "member-action.outcome-recorded"
+      ) {
+        continue;
+      }
+      if (item.mailboxLaneSeq === null) {
+        return "0";
+      }
+      const seq = BigInt(item.mailboxLaneSeq);
+      if (earliestUnappliedSeq === null || seq < earliestUnappliedSeq) {
+        earliestUnappliedSeq = seq;
+      }
+    }
+    const through = earliestUnappliedSeq === null
+      ? importedSystemSeq
+      : earliestUnappliedSeq - 1n < importedSystemSeq
+        ? earliestUnappliedSeq - 1n
+        : importedSystemSeq;
+    return (through < 0n ? 0n : through).toString();
+  } catch {
+    return undefined;
+  }
+}
+
 export function resolveHostedSystemMailboxProgress(input: {
   importedSeq: string;
   now?: string;

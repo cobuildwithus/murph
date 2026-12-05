@@ -1,5 +1,6 @@
 import { DETAILED_WORKOUT_TYPES } from "./activity-session-types.ts";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { requireNonNegativeDecimalSeq } from "@murphai/contracts/browser-vault";
 import type { CanonicalRecordClass } from "../canonical-entities.ts";
 import type { OverviewWeeklySampleSummary } from "../overview.ts";
 import type { TimelineEntry } from "../timeline.ts";
@@ -118,6 +119,14 @@ export function parseBrowserVaultReplica(value: unknown, label = "Browser vault 
     ...(record.generation === undefined
       ? {}
       : { generation: requirePositiveSafeInteger(record.generation, `${label}.generation`) }),
+    ...(record.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            record.memberActionsThrough,
+            `${label}.memberActionsThrough`,
+          ),
+        }),
     hasLabBiomarkers: record.hasLabBiomarkers === undefined
       ? metricRows.some((row) =>
           row.sourceKind === "test-result"
@@ -498,6 +507,14 @@ function parseShardIdentity(
     ...(record.generation === undefined
       ? {}
       : { generation: requirePositiveSafeInteger(record.generation, `${label}.generation`) }),
+    ...(record.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            record.memberActionsThrough,
+            `${label}.memberActionsThrough`,
+          ),
+        }),
     replicaSchema: BROWSER_VAULT_REPLICA_SCHEMA,
     sourceBundleHash: requireString(record.sourceBundleHash, `${label}.sourceBundleHash`),
   };

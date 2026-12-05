@@ -21,6 +21,11 @@ import { browserVaultReplicaRefsMatch } from "../browser-vault/ref";
 import { cachedProgressSeries, rememberProgressSeries } from "./progress-series-cache";
 import { lastSettledStepDay } from "../settled-step-day";
 import { describeCompanionProjectionFailure } from "./companion-projection-failure";
+import {
+  overlayPendingDemographics,
+  overlayPendingMeasurements,
+  readPendingMemberActionsBestEffort,
+} from "../member-actions/pending";
 
 export const COMPANION_HEALTH_METRICS = {
   restingHeartRate: { key: "resting-heart-rate", unit: "bpm", precision: 0 },
@@ -109,11 +114,64 @@ async function readHealthSeries(
     }
   }
   const snapshot = await loadSavedNumbers(memberId, signal, metrics, replicaState);
+  if (!snapshot) {
+    await current();
+    return null;
+  }
+  const includeBody = requestedMetrics === undefined;
+  const result = projectHealthSeries(snapshot, metrics, includeBody);
+  if (progress) {
+    await current();
+    if (ref && browserVaultReplicaRefsMatch(ref, snapshot.replicaRef)) rememberProgressSeries(memberId, ref, metrics, result);
+    return result;
+  }
+  const overlaid = await applyPendingHealthSeriesOverlay(memberId, snapshot, result, includeBody, signal);
   await current();
-  if (!snapshot) return null;
-  const result = projectHealthSeries(snapshot, metrics, requestedMetrics === undefined);
-  if (ref && browserVaultReplicaRefsMatch(ref, snapshot.replicaRef)) rememberProgressSeries(memberId, ref, metrics, result);
-  return result;
+  return overlaid;
+}
+
+async function applyPendingHealthSeriesOverlay(
+  memberId: string,
+  snapshot: NonNullable<Awaited<ReturnType<typeof loadSavedNumbers>>>,
+  result: CompanionHealthSeries,
+  includeBody: boolean,
+  signal: AbortSignal,
+): Promise<CompanionHealthSeries> {
+  const pending = await readPendingMemberActionsBestEffort(
+    memberId,
+    {
+      memberActionsThrough: snapshot.client.replica.memberActionsThrough ?? snapshot.replicaRef?.memberActionsThrough,
+      replicaGeneratedAt: snapshot.client.replica.generatedAt,
+    },
+    new Date(),
+    signal,
+  );
+  let next = overlayPendingMeasurements(result, pending.measurements, includeBody);
+  const projected = snapshot.client.replica.demographics;
+  if (projected && pending.demographics.length > 0) {
+    const overlaid = overlayPendingDemographics(
+      {
+        birthYear: projected.birthYear,
+        birthYearPrecision: projected.birthYearPrecision,
+        ...(projected.birthYearSource === undefined ? {} : { birthYearSource: projected.birthYearSource }),
+        biologicalSex: projected.biologicalSex,
+        status: projected.status,
+      },
+      pending.demographics,
+    );
+    if (overlaid.changed) {
+      next = {
+        ...next,
+        demographics: {
+          birthYear: overlaid.demographics.birthYear,
+          birthYearPrecision: overlaid.demographics.birthYearPrecision,
+          biologicalSex: overlaid.demographics.biologicalSex,
+          status: overlaid.demographics.status,
+        },
+      };
+    }
+  }
+  return next;
 }
 
 function projectHealthSeries(

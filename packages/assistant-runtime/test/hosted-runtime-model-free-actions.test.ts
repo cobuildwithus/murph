@@ -790,7 +790,7 @@ test.each([false, true])("default mode flushes batched demographics actions imme
   const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
   const actionIds = [randomUUID(), randomUUID()] as const;
   const received: string[] = [];
-  const startedAtRealMs = Date.now();
+  const startedAtRealMs = performance.now();
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(TEST_NOW));
   try {
@@ -889,7 +889,7 @@ test.each([false, true])("default mode flushes batched demographics actions imme
       }),
     });
     // Immediate checkpointStartByMs skips the 60s dirty window and runs ahead of vault-share projection.
-    expect(Date.now() - startedAtRealMs).toBeLessThan(30_000);
+    expect(performance.now() - startedAtRealMs).toBeLessThan(30_000);
     expect(fetchDirtyStates).not.toHaveBeenCalled();
     expect(new Set(received)).toEqual(new Set(actionIds));
     expect(await readMemoryDemographics(vaultRoot)).toMatchObject({

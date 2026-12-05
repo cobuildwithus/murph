@@ -11,7 +11,7 @@ import { NextRequestAdapter } from "next/dist/server/web/spec-extension/adapters
 import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 
 vi.mock("server-only", () => ({}));
-const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), authority: vi.fn(), workspace: vi.fn(), control: vi.fn(), decode: vi.fn(), submit: vi.fn(), uploadLinks: vi.fn(), thumbnails: vi.fn() }));
+const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), authority: vi.fn(), workspace: vi.fn(), control: vi.fn(), decode: vi.fn(), submit: vi.fn(), uploadLinks: vi.fn(), thumbnails: vi.fn(), pending: vi.fn() }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ $queryRaw: mocks.uploadLinks }) }));
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: mocks.auth }));
 vi.mock("@/src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentTx: mocks.current }));
@@ -19,6 +19,10 @@ vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAu
 vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedWorkspace: mocks.workspace }));
 vi.mock("@/src/lib/hosted-execution/control", () => ({ readHostedExecutionControlClientIfConfigured: () => ({ createBrowserVaultSession: mocks.control, mealThumbnailDeliveries: mocks.thumbnails }) }));
 vi.mock("@/src/lib/member-actions/submit", () => ({ submitMemberAction: mocks.submit }));
+vi.mock("@/src/lib/member-actions/pending", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/src/lib/member-actions/pending")>()),
+  readPendingMemberActionsBestEffort: mocks.pending,
+}));
 vi.mock("@/src/lib/browser-vault/loader", () => ({ parseBrowserVaultSessionResponse: (value: unknown) => value, decodeReadyBrowserVaultSession: mocks.decode }));
 import { GET } from "../app/api/device-sync/companion/meals/route";
 import { GET as detail, DELETE } from "../app/api/device-sync/companion/meals/[mealId]/route";
@@ -43,6 +47,10 @@ beforeEach(() => {
   mocks.control.mockResolvedValue({ state: "ready" });
   mocks.decode.mockResolvedValue({ client: { replica: { displayName: "Avery", generation: 17, generatedAt: savedAt, meals: projection, entities: [], privateNotes: ["must not leave reader"] } } });
   mocks.submit.mockResolvedValue({ accepted: true, actionId: "2f1c1fdc-c7b0-4d90-b902-8e6295959243" });
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "0", quizAnswers: [], demographics: [], measurements: [],
+    deletedMealIds: [], foodWeeks: [], combines: [], hasSettledDemographics: false,
+  });
 });
 
 it("pages whole days using vault timezone, saved timestamp, and native identity", async () => {
@@ -67,6 +75,35 @@ it.each(["?limit=0", "?limit=32", "?limit=1.5", "?limit=1&limit=2", "?memberId=s
 
 it("returns only the one member-owned meal without images or provenance", async () => {
   expect(await (await detail(request(), context())).json()).toEqual({ timeZone: "Asia/Tokyo", savedAt, meal: { ...meal, photo: null } });
+});
+
+it("overlays pending meal deletions immediately across list, day totals, and detail", async () => {
+  const secondMeal = { ...meal, id: "meal_second", calories: 300, proteinGrams: 25 };
+  const combinedDay = {
+    date: "2026-11-01", calories: 800, proteinGrams: 25, carbsGrams: null, fatGrams: null,
+    mealCount: 2, calorieMealCount: 2, meals: [meal, secondMeal],
+  };
+  mocks.decode.mockResolvedValueOnce({
+    client: { replica: { generation: 17, generatedAt: savedAt, memberActionsThrough: "9", meals: { schemaVersion: 1, timeZone: "Asia/Tokyo", days: [combinedDay] }, entities: [] } },
+  }).mockResolvedValueOnce({
+    client: { replica: { generation: 17, generatedAt: savedAt, memberActionsThrough: "9", meals: { schemaVersion: 1, timeZone: "Asia/Tokyo", days: [combinedDay] }, entities: [] } },
+  });
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "10", quizAnswers: [], demographics: [], measurements: [],
+    deletedMealIds: [meal.id], foodWeeks: [], combines: [], hasSettledDemographics: false,
+  });
+  const listRes = await GET(request());
+  expect(listRes.status).toBe(200);
+  expect(await listRes.json()).toEqual({
+    timeZone: "Asia/Tokyo",
+    savedAt,
+    days: [{
+      date: "2026-11-01", calories: 300, proteinGrams: 25, carbsGrams: null, fatGrams: null,
+      mealCount: 1, calorieMealCount: 1, meals: [{ ...secondMeal, photo: null }],
+    }],
+    nextCursor: null,
+  });
+  expect((await detail(request(), context(meal.id))).status).toBe(404);
 });
 
 it.each([undefined, null, 0, 6.5])("serves legacy and fiber core replicas through both route presenters: %s", async fiberGrams => {

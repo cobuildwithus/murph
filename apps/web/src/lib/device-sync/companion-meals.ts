@@ -18,6 +18,10 @@ import { getPrisma } from "../prisma";
 import { readRawBodyBuffer } from "../http";
 import { recoverCompanionMealUploadIds } from "./companion-meal-upload-links";
 import { describeCompanionProjectionFailure } from "./companion-projection-failure";
+import {
+  overlayPendingMealDeletions,
+  readPendingMemberActionsBestEffort,
+} from "../member-actions/pending";
 
 export function mealApiError(code: string, httpStatus: number, message: string) {
   return hostedOnboardingError({ code, httpStatus, message, retryable: httpStatus === 503 });
@@ -36,14 +40,30 @@ export async function readCompanionMeals(request: Request) {
   const auth = await requireActiveHostedMemberAuthFromBearerToken(request, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
   const snapshot = await loadSavedMeals(auth.member.id, request.signal);
+  const pending = await readPendingMemberActionsBestEffort(
+    auth.member.id,
+    {
+      memberActionsThrough: snapshot.memberActionsThrough,
+      replicaGeneratedAt: snapshot.savedAt,
+    },
+    new Date(),
+    request.signal,
+  );
   // External ciphertext loading cannot preserve access after consent/session loss.
   await assertHostedNativeMemberAuthCurrentTx(auth, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
-  return { auth, prisma, ...snapshot };
+  return {
+    auth,
+    prisma,
+    savedAt: snapshot.savedAt,
+    entities: snapshot.entities,
+    projection: overlayPendingMealDeletions(snapshot.projection, pending.deletedMealIds),
+  };
 }
 
 async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
   savedAt: string;
+  memberActionsThrough?: string;
   projection: CompanionMealsProjection;
   entities: Array<{ family: string; kind: string; attributes: Record<string, unknown> }>;
 }> {
@@ -70,7 +90,13 @@ async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
     const loaded = await decodeReadyBrowserVaultSession({ session, privateKeyJwk: keys.privateKeyJwk, expectedMemberId: memberId, signal });
     const replica = loaded.client.replica;
     if (!replica.meals || (replica.generation ?? 0) < 17) throw projectionUnavailable("replica_meals_missing");
-    return { savedAt: replica.generatedAt, projection: replica.meals, entities: replica.entities };
+    const memberActionsThrough = replica.memberActionsThrough ?? replicaRef.memberActionsThrough;
+    return {
+      savedAt: replica.generatedAt,
+      ...(memberActionsThrough === undefined ? {} : { memberActionsThrough }),
+      projection: replica.meals,
+      entities: replica.entities,
+    };
   } catch (error) {
     // Keep this read's own stage; every other failure stays a retryable 503.
     if (isHostedOnboardingError(error) && error.code === "MEALS_PROJECTION_UNAVAILABLE") throw error;

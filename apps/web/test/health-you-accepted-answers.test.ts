@@ -1,10 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { beforeEach, expect, it, vi } from "vitest";
-import {
-  applyAcceptedDemographics,
-  readAcceptedQuizAnswers,
-  readAcceptedYouAdmissions,
-} from "../src/lib/health-you/accepted-answers";
+import { readAcceptedYouAdmissions } from "../src/lib/health-you/accepted-answers";
+import { overlayPendingDemographics } from "../src/lib/member-actions/pending";
 
 const mocks = vi.hoisted(() => ({ query: vi.fn(), decode: vi.fn() }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ $queryRaw: mocks.query }) }));
@@ -80,8 +77,8 @@ it("opens accepted and successful receipts together, and excludes rejected or mi
 
   mocks.query.mockResolvedValue([...pending.rows, ...applied.rows.reverse(), ...unchanged.rows, ...rejected.rows,
     mismatched.rows[0], ...receipt("pending", "another-synthetic-owner").rows]);
-  const result = await readAcceptedQuizAnswers(member, stamp, now, []);
-  expect(result).toEqual([pending.choice, applied.choice, unchanged.choice]);
+  const result = await readAcceptedYouAdmissions(member, stamp, now, []);
+  expect(result.answers).toEqual([pending.choice, applied.choice, unchanged.choice]);
   expect(mocks.decode).toHaveBeenCalledOnce();
 });
 
@@ -117,6 +114,7 @@ it("opens quiz answers and lane-ordered demographics edits together, separating 
     answers: [quiz.choice],
     demographics: [firstDemo.patch, secondDemo.patch],
     hasSettledDemographics: true,
+    maxPendingSeq: "12",
   });
   expect(mocks.decode).toHaveBeenCalledOnce();
 });
@@ -128,51 +126,49 @@ it("overlays accepted demographics edits conservatively against exact birth year
     biologicalSex: null,
     status: "resolved" as const,
   };
-  expect(applyAcceptedDemographics(resolved, [
-    { id: "1", requestedAt: stamp, applied: false, patch: { biologicalSex: "female" } },
-  ], now)).toEqual({
+  expect(overlayPendingDemographics(resolved, [
+    { requestedAt: stamp, applied: false, patch: { biologicalSex: "female" } },
+  ])).toEqual({
     demographics: { ...resolved, biologicalSex: "female" },
     changed: true,
   });
 
   // A pending conflicting birth year against an existing exact year could conflict with a saved full DOB.
-  expect(applyAcceptedDemographics(resolved, [
-    { id: "2", requestedAt: stamp, applied: false, patch: { birthYear: 1990, biologicalSex: "female" } },
-  ], now)).toEqual({
+  expect(overlayPendingDemographics(resolved, [
+    { requestedAt: stamp, applied: false, patch: { birthYear: 1990, biologicalSex: "female" } },
+  ])).toEqual({
     demographics: resolved,
     changed: false,
   });
 
   // Once the runtime confirms the action applied, the new birth year and sex preview until the replica catches up.
-  expect(applyAcceptedDemographics(resolved, [
-    { id: "2", requestedAt: stamp, applied: true, patch: { birthYear: 1990, biologicalSex: "female" } },
-  ], now)).toEqual({
+  expect(overlayPendingDemographics(resolved, [
+    { requestedAt: stamp, applied: true, patch: { birthYear: 1990, biologicalSex: "female" } },
+  ])).toEqual({
     demographics: { birthYear: 1990, birthYearPrecision: "exact", biologicalSex: "female", status: "resolved" },
     changed: true,
   });
 
   // Clearing birth year then setting a new year composes sequentially in mailbox order.
-  expect(applyAcceptedDemographics(resolved, [
-    { id: "3", requestedAt: stamp, applied: false, patch: { birthYear: null } },
-    { id: "4", requestedAt: stamp, applied: false, patch: { birthYear: 1988, biologicalSex: "male" } },
-  ], now)).toEqual({
+  expect(overlayPendingDemographics(resolved, [
+    { requestedAt: stamp, applied: false, patch: { birthYear: null } },
+    { requestedAt: stamp, applied: false, patch: { birthYear: 1988, biologicalSex: "male" } },
+  ])).toEqual({
     demographics: { birthYear: 1988, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved" },
     changed: true,
   });
 
   // Approximate birth years can always be refined with an exact year, and unresolved memory stays conservative.
-  expect(applyAcceptedDemographics(
+  expect(overlayPendingDemographics(
     { birthYear: 1992, birthYearPrecision: "approximate", biologicalSex: "female", status: "resolved" },
-    [{ id: "5", requestedAt: stamp, applied: false, patch: { birthYear: 1991 } }],
-    now,
+    [{ requestedAt: stamp, applied: false, patch: { birthYear: 1991 } }],
   )).toEqual({
     demographics: { birthYear: 1991, birthYearPrecision: "exact", biologicalSex: "female", status: "resolved" },
     changed: true,
   });
-  expect(applyAcceptedDemographics(
+  expect(overlayPendingDemographics(
     { birthYear: null, birthYearPrecision: null, biologicalSex: null, status: "unresolved" },
-    [{ id: "6", requestedAt: stamp, applied: false, patch: { biologicalSex: "female" } }],
-    now,
+    [{ requestedAt: stamp, applied: false, patch: { biologicalSex: "female" } }],
   )).toEqual({
     demographics: { birthYear: null, birthYearPrecision: null, biologicalSex: null, status: "unresolved" },
     changed: false,
@@ -182,7 +178,7 @@ it("overlays accepted demographics edits conservatively against exact birth year
 it("serves the publication without opening an empty set or a truncated backlog", async () => {
   for (const rows of [[], Array.from({ length: 129 }, () => receipt("pending").rows[0])]) {
     mocks.query.mockResolvedValue(rows);
-    expect(await readAcceptedQuizAnswers(member, stamp, now, [])).toEqual([]);
+    expect((await readAcceptedYouAdmissions(member, stamp, now, [])).answers).toEqual([]);
   }
   expect(mocks.decode).not.toHaveBeenCalled();
 });
