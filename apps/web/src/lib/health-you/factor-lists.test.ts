@@ -418,8 +418,58 @@ it("compares a wearable reading across a backfill or a gap in wear, and not acro
   expect(fresh.find(f => f.key === "bmi")!.bar!.from).toBeCloseTo((27 - 15) / 25);
   // Four days back on the wrist after a gap are too few to say today's number moved.
   const resumed = row("steps", [...steps(-200, -30, 7200), ...steps(-3, 0, 8400)]);
-  expect(resumed).toMatchObject({ value: "8,400", change: null });
+  expect(resumed.value).toBe("8,400");
+  expect(resumed).not.toHaveProperty("change");
   expect(resumed.bar).not.toHaveProperty("from");
+  // Twelve days off do not restart the stream, so its day count stays long. Today's number still rests on
+  // three days. A full week back on the wrist reads the move.
+  const sparse = row("steps", [...steps(-200, -14, 7200), ...steps(-2, 0, 8400)]);
+  expect(sparse.value).toBe("8,400");
+  expect(sparse).not.toHaveProperty("change");
+  expect(sparse.bar).not.toHaveProperty("from");
+  expect(row("steps", [...steps(-200, -14, 7200), ...steps(-6, 0, 8400)]).change).toMatchObject({ from: "7,200", direction: "up" });
+});
+
+it("reads the oldest reading that compares with today's, past another watch, a pause, or an answer sessions outranked", () => {
+  const joined = offset(date, -200), cap = offset(date, -35);
+  const factor = (evidence: MemberEvidence, key: string, ageHistoryFrom?: string) =>
+    buildViews({ ...input(evidence), ageHistoryFrom }).you.factors.find(f => f.key === key)!;
+  const steps = (from: number, to: number, value: number, provider: string) => Array.from({ length: to - from + 1 }, (_, i) =>
+    ({ date: offset(date, from + i), key: "steps", method: "device", provider, unit: "steps", value }));
+  // A new watch 15 weeks ago. The six-month reading is the old watch's, so the row reads the new watch's
+  // first full week, whether or not sessions cut the chart short.
+  const watches = adapt({ profile, joined, checkins: [{ date, smoking: "never" }],
+    metrics: [...steps(-200, -106, 6000, "garmin"), ...steps(-105, -50, 7200, "apple"), ...steps(-49, 0, 8400, "apple")] });
+  for (const from of [undefined, cap]) {
+    const row = factor(watches, "steps", from);
+    expect(row.change).toEqual({ from: "7,200", direction: "up", better: true });
+    expect(row.bar!.from).toBeCloseTo(7200 / 12000);
+  }
+
+  // A delivery 250 days back pauses the weeks up to ten weeks ago, and the draw inside them is not read.
+  const albumin = (days: number, value: number) => ({ date: offset(date, days), marker: "albumin", value, unit: "g/dL" });
+  const paused = { profile: { ...profile, age: 34, delivery_date: offset(date, -250) }, joined, checkins: [{ date, smoking: "never" }],
+    labs: [albumin(-150, 4.9), albumin(-66, 4.4), albumin(-20, 3.9)] };
+  for (const from of [undefined, cap])
+    expect(factor(paused, "albumin", from).change).toEqual({ from: "4.4", direction: "down", better: false });
+
+  // Logged training alone starts the chart 22 weeks back. Weeks 23 to 26 are still read, as rows alone.
+  const lifts = Array.from({ length: 29 }, (_, i) => ({ date: offset(date, -7 * i - 2), id: "lift" + i, minutes: 40, type: "strength_training" }));
+  const trained = { profile: { ...profile, age: 55 }, joined, checkins: [{ date, smoking: "never" }], workouts: lifts,
+    labs: [albumin(-200, 4.9), albumin(-170, 4.4), albumin(-30, 3.9)] };
+  expect(factor(trained, "albumin", offset(date, -156)).change).toEqual({ from: "4.9", direction: "down", better: false });
+
+  // Today's answer outranks one logged lift a week, so the row is the same with and without sessions. In
+  // the older weeks the answer was "never" while those lifts were logged, and the lifts were the row then.
+  const answers = [{ date: offset(date, -150), method_verified: true, lifting: "never", smoking: "never" },
+    { date: offset(date, -20), method_verified: true, lifting: "3+/week", smoking: "never" }];
+  const lifter = { profile, joined, checkins: answers, workouts: lifts };
+  expect(factor(lifter, "lifts", cap)).toMatchObject({ value: "3 or more times a week" });
+  expect(factor(lifter, "lifts", cap)).toEqual(factor(lifter, "lifts"));
+  expect(factor(lifter, "lifts", cap)).not.toHaveProperty("change");
+  expect(factor(lifter, "lifts", cap).bar).not.toHaveProperty("from");
+  // With no sessions logged, the same answers do read against the earlier one.
+  expect(factor({ ...lifter, workouts: [] }, "lifts").change).toMatchObject({ from: "never", direction: null });
 });
 
 it("lets a row read back six months when workout sessions start the age chart five weeks back", () => {

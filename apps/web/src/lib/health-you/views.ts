@@ -11,6 +11,7 @@ import { finishFactors } from "./engine/report";
 import { commitmentFacts } from "./commitments/facts";
 import { ageAt, MODEL_VERSION, pauseReason, score, snapshot, targetHeadline, type DateReadings } from "./engine";
 import { derivedFrom } from "./engine/clinical-markers";
+import { WEARABLE_FRESH_DAYS } from "./engine/daily";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
 
@@ -425,22 +426,25 @@ type Week = Pick<Score, "rows"> | null;
  * Rows for the weeks before the chart's first one, newest first, back to six months. The chart starts
  * where workout sessions are whole, which can be five weeks back. A lab, a body measure, an answer or a
  * watch stream is right on any date, so these weeks are read without sessions. A row that sessions shape
- * today is left out of them: its earlier value stays inside the chart's weeks.
+ * today is left out of them: its earlier value stays inside the chart's weeks. So is a row in a week whose
+ * sessions, as far as they are still held, make that row on their own: an answer read there may have been
+ * outranked by them at the time.
  */
 function olderRows(input: YouInputs, current: Score, charted: number): Week[] {
   const dates: string[] = [];
   for (let i = charted + 1; i <= BEFORE_WEEKS && offset(input.asOf, -7 * i) >= input.historyFrom; i++)
     dates.push(offset(input.asOf, -7 * i));
   if (!dates.length) return [];
+  const { profile, joined, workouts } = input.evidence;
   const evidence = { ...input.evidence, workouts: [] };
-  const read = (date: string) => pauseReason(evidence, date, date) ? null
-    : snapshot(evidence, date, ageAt(evidence, date, date).age, current.sex);
+  const read = (date: string, from: YouInputs["evidence"] = evidence) => pauseReason(evidence, date, date) ? null
+    : snapshot(from, date, ageAt(evidence, date, date).age, current.sex);
   const reading = (row?: Contribution) => row && JSON.stringify([row.value, row.unit, row.source, row.reference, row.series]);
   const today = read(input.asOf);
   const own = Object.keys(current.rows).filter(k => reading(current.rows[k]) === reading(today?.[k]));
   return dates.map(date => {
-    const rows = read(date);
-    return rows && { rows: Object.fromEntries(own.flatMap(k => rows[k] ? [[k, rows[k]]] : [])) };
+    const rows = read(date), sessions = read(date, { profile, joined, workouts }) ?? {};
+    return rows && { rows: Object.fromEntries(own.flatMap(k => rows[k] && !sessions[k] ? [[k, rows[k]]] : [])) };
   });
 }
 
@@ -457,9 +461,16 @@ function stream(series?: string) {
   return series?.startsWith("[") ? JSON.stringify(JSON.parse(series).slice(0, -1)) : series;
 }
 
-/** A wearable row can rest on three days. A move is read only once its stream holds a full week of them. */
+/**
+ * A wearable row's value is read from the days its stream holds among the last nine up to its latest day,
+ * and three are enough for a row. A move is read only when they are a full week. The engine cuts the row's
+ * confidence by the share of a week those days make and by the age of the latest one, so a row at full
+ * confidence for its age holds a week.
+ */
 function settled(row: Contribution) {
-  return (row.wear_observations ?? Infinity) >= model.daily.full_dates;
+  if (row.wear_confidence === undefined) return true;
+  const aged = 1 - (row.wear_age_days ?? 0) / WEARABLE_FRESH_DAYS;
+  return aged > 0 && row.wear_confidence >= aged;
 }
 
 /** An earlier reading of today's measurement (unit, source, reference and stream) whose wording is known. */
@@ -492,11 +503,14 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   };
 }
 
-/** The oldest reading in range. A watch stream's first week can rest on three days, so its first full week is read. */
-function earlierReading(k: string, weeks: Week[]) {
+/**
+ * The oldest reading in range that compares with today's. A reading from another device, method, unit or
+ * reference is passed over, and so is a watch week that holds under a week of days.
+ */
+function earlierReading(k: string, now: Contribution, weeks: Week[]) {
   for (let i = Math.min(BEFORE_WEEKS, weeks.length); i >= BEFORE_MIN_WEEKS; i--) {
     const row = weeks[i - 1]?.rows[k];
-    if (row && settled(row)) return row;
+    if (row && comparable(k, now, row)) return row;
   }
 }
 
@@ -553,12 +567,12 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   if (!bar) return fields;
-  const before = earlierReading(k, weeks);
+  const before = earlierReading(k, now, weeks);
   if (before) {
     const past = scale?.read(before);
     fields.change = factorChange(k, now, before, movedCloser(point, past));
     // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
-    if (past && past.at !== bar.you && comparable(k, now, before)) bar.from = past.at;
+    if (past && past.at !== bar.you) bar.from = past.at;
   }
   return fields;
 }
