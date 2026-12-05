@@ -6,8 +6,8 @@
     "kind": "improvement",
     "priority": 3,
     "title": "A result reads the same from day to day",
-    "summary": "On Health, a result that hasn't changed now stays Healthy or Needs work, with the same time beside it, every day, and keeps its bar. Before, a result near the edge could switch between the two as your age moved.",
-    "details": "The time beside a result is what it adds to your age estimate, to the nearest tenth of a year, so it can be a tenth apart from how far the age shown would move. Insulin resistance now has a bar, and a number of 100 or more on a bar is written as a whole number.",
+    "summary": "On Health, a result that hasn't changed now stays Healthy or Needs work, with the same time beside it, every day. Before, a result near the edge could switch between the two as your age moved.",
+    "details": "The time beside a result is what you could get back by bringing it into its healthy range, to the nearest tenth of a year, so it can be a tenth apart from how far your age would move. Insulin resistance now has a bar, and a number of 100 or more on a bar is a whole number inside the healthy range.",
     "relevanceTags": ["health", "biological-age"],
     "sourcePullRequests": [5687]
   }
