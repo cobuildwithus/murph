@@ -60,6 +60,13 @@ describe("research scorer parity", () => {
     expect(read([corrected, former, quit])).toEqual(read([former, quit]));
   });
 
+  it("preserves the unrounded released onset contribution", () => {
+    const row = cases.find(r => r.case === "calendar-apple-62")!;
+    expect(fromRaw(row.member, row.as_of, row.history).factors).toMatchObject({
+      onset_sd: { current_years: -0.7384679200004958 },
+    });
+  });
+
   it("contains the entire synthetic release", () => expect(new Set(cases.map((r) => r.case)).size).toBe(2444));
   for (const row of cases)
     it(row.case, () => {

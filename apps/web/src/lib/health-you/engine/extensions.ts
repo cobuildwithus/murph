@@ -445,7 +445,7 @@ function limitOverlap(result: Rows, core: Rows, multiplier: number, legacy: bool
     const cap = caps[family],
       remaining = Math.max(
         0,
-        (family === "conditioning" && !legacy ? 0.9 : cap.max_abs_log) -
+        (family === "conditioning" && !legacy ? model.conditioning_cap : cap.max_abs_log) -
           retained[family].reduce((s, k) => s + Math.abs(core[k]?.years ?? 0) / multiplier, 0),
       );
     const used = cap.factors.reduce((s, k) => s + Math.abs(result[k]?.years ?? 0), 0);
