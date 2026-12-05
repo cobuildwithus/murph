@@ -24,24 +24,18 @@ function plannedSteps(m: Pin, day: string, dose: number): Dose | null {
   return Number.isInteger(dose) && bounded(dose, 1, model.policy.protocol.max_steps) ? { slot: "steps", day, dose } : null;
 }
 
-function plannedEffort(pin: PacedPin, plan: Plan): Dose | null {
-  const capable = pin.version === "time-5" ? combined(pin) :
-    pin.lane === "steps_zones" && Boolean(pin.zone_provider && pin.step_provider && pin.step_provider !== "research_hip");
-  return pricedPlan(pin,plan,capable,plan.planned_zones);
-}
-
 function plannedPace(pin: PacedPin | undefined, plan: Plan): Dose | null {
   const scenario = plan.planned_run;
   if (pin?.version !== "time-5" || !combined(pin) || plan.kind !== "running" || !validSessionMinutes(plan.dose) ||
       "planned_zones" in plan || !isObject(scenario) || !pin.workout_providers?.includes(String(scenario.provider))) return null;
   const estimate = absoluteRun({ ...plan, moving_s: scenario.moving_s, distance_m: scenario.distance_m, segments: scenario.segments });
-  return pricedPlan(pin,plan,true,estimate ? [estimate.mod,estimate.vig] : null);
+  return pricedPlan(pin,plan,estimate ? [estimate.mod,estimate.vig] : null);
 }
 
-function pricedPlan(pin: PacedPin,plan: Plan,capable: boolean,pair: unknown): Dose | null {
+function pricedPlan(pin: PacedPin,plan: Plan,pair: unknown): Dose | null {
   const full = pin.lane === "zones";
   const zero: Dose = { slot: "zone", day: plan.day, dose: 0 };
-  if (!pin.zones_ok || !(full || capable) || pair === null) return zero;
+  if (!pin.zones_ok || !(full || combined(pin)) || pair === null) return zero;
   if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => bounded(v,0,plan.dose)) || pair[0]+pair[1] > plan.dose+1e-6) return null;
   const [mod,vig] = pair;
   return { ...zero, dose: full || vig ? mod+2*vig : 0, overlap: full || !vig ? 0 : mod+vig };
@@ -107,7 +101,7 @@ export class Week {
     const date = localDate(a.day), received = localDate(a.received);
     if (this.seen.has(a.id)) return "duplicate";
     if (!bounded(distance(date, this.pin.week), 0, 6) || !bounded(distance(received, date), 0, 2)) return "outside_window";
-    const qualified = qualify(this.pin, a, this.effort);
+    const qualified = qualify(this.pin, a);
     if (typeof qualified === "string") return qualified;
     const { slot } = qualified;
     if (["sleep", "fibre", "onset_week", "sri_week"].includes(slot) && this.state.days[slot].has(date)) return "date_settled";
@@ -186,7 +180,7 @@ export class Week {
   private planSession(plan: Plan): Dose | "step_card" | null {
     const m = this.pin, { kind, dose } = plan;
     if (this.effort && ambulatory(kind) && m.lane !== "sessions" && (kind === "running" || "planned_zones" in plan))
-      return plannedEffort(this.effort,plan);
+      return pricedPlan(this.effort,plan,plan.planned_zones);
     if ((m.lane === "steps" || m.lane === "steps_zones") && lookup(catalog.preview_steps_per_minute, kind))
       return "step_card";
     if (m.lane !== "sessions" && m.lane !== "steps") return null;

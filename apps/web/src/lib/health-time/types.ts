@@ -38,10 +38,8 @@ export interface Pin {
 
 export type PacedSlot = "lift" | "sauna";
 export interface PacedPin extends Omit<Pin, "version"> {
-  version: "time-3" | "time-4" | "time-5";
+  version: "time-3" | "time-5";
   workout_providers?: string[];
-  zone_provider?: "apple" | "garmin" | "whoop" | null;
-  zone_instrument?: string | null;
   sleep_stream?: string | null;
   step_stream?: string | null;
   schedule?: Partial<Record<PacedSlot, number>>;

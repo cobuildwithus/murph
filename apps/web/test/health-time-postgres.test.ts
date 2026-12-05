@@ -65,11 +65,11 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.unstubAllEnvs();
   });
 
-  it.each(["time-3","time-4","time-5"] as const)("restores a saved %s pin and its paid seconds", async version => {
+  it.each(["time-3","time-5"] as const)("restores a saved %s pin and its paid seconds", async version => {
     const auth = await member(), id = auth.member.id;
     const pin = { week: monday, version, zone: "UTC", sex: "2" as const, age: 48, eligible: true,
       movement_ok: true, zones_ok: true, food_ok: false, lane: "steps_zones" as const, step_provider: "apple",
-      zone_provider: "apple" as const, sleep_provider: null, step_wear: "unknown" as const, reserve: {}, history: {},
+      sleep_provider: null, step_wear: "unknown" as const, reserve: {}, history: {},
       gap: 0, coverage: 0, panel: 0 };
     const original = new PacedWeek(pin);
     const action = { kind: "steps_day", dose: 8150, id: "steps_day/" + today, day: today, received: today,

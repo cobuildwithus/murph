@@ -7,7 +7,7 @@ import type { openTimeReceipts } from "./receipt";
 import { catalog, classes, type Action, type PacedPin } from "./types";
 
 export type OpenedRow = Awaited<ReturnType<typeof openTimeReceipts>>[number];
-export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder" | "workout" | "watch"; revision: string };
+export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder" | "workout"; revision: string };
 export const isStrength = (kind: string) => ["lift", "bodyweight"].includes(classes.get(kind)?.rule ?? "");
 export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session" : kind;
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
@@ -18,7 +18,7 @@ const factSchema = z.object({ slot, dose: z.number(), day: z.iso.date(), id: z.s
   provider: z.string().optional(), copy_id: z.string().optional(), copy_ids: z.array(z.string()).optional(),
   interval: z.tuple([z.number(), z.number()]).optional(), schedule_days: z.number().optional() });
 const pinSchema = z.object({
-  version: z.enum(["time-3", "time-4", "time-5"]), workout_providers: z.array(z.string()).optional(), zone_provider: z.enum(["apple","garmin","whoop"]).nullish(), zone_instrument: z.string().nullish(), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
+  version: z.enum(["time-3", "time-5"]), workout_providers: z.array(z.string()).optional(), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
   eligible: z.boolean(), movement_ok: z.boolean(), food_ok: z.boolean(), zones_ok: z.boolean(),
   gap: z.number(), coverage: z.number(), panel: z.number(), reserve: z.record(z.string(), z.number()),
   history: z.record(z.string(), z.number()), lane: z.enum(["sessions", "steps", "zones", "steps_zones", "full_day"]),
@@ -42,8 +42,7 @@ export function replayWeek(pin: PacedPin, rows: readonly OpenedRow[]) {
     }
     if (row.settlement.version !== 3) throw Error("Unsupported stored time fact.");
     const fact = factSchema.parse(row.settlement.state.fact);
-    const timed = pin.version === "time-4" && fact.interval && ["watch", "recorder"].includes(row.sourceKind);
-    const expected = pin.version === "time-5" && fact.method ? row.sourceId : timed ? row.sourceKind + "/" + row.sourceId : occurrenceId(row.class, row.day);
+    const expected = pin.version === "time-5" && fact.method ? row.sourceId : occurrenceId(row.class, row.day);
     if (fact.day !== row.day || fact.id !== expected) throw Error("Time fact identity mismatch.");
     week.admitFact(fact);
   }
@@ -64,12 +63,6 @@ export function storedPin(rows: readonly OpenedRow[]) {
 export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
   const admitted: { fact?: Time3Fact } = {};
   const receipt = week.apply(action, qualified => {
-    if (week.version === "time-4" && (sourceKind === "watch" || sourceKind === "recorder")) {
-      if (typeof action.start_s !== "number" || typeof action.end_s !== "number" || !(action.start_s < action.end_s))
-        return "unresolved_interval";
-      qualified.interval = [action.start_s, action.end_s];
-      if (week.overlaps(qualified.interval)) return "unresolved_interval";
-    }
     admitted.fact = qualified;
     return null;
   });

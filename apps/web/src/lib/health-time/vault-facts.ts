@@ -142,7 +142,7 @@ export function vaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movemen
     if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week, 6) || !movement.has(row.date)) return [];
     const candidate = wearableWorkout(row, row.date, observed.toISOString(), input.sourceRevision, received);
     if (pin.version === "time-5" && candidate && ["walking","running","hiking"].includes(candidate.action.kind)) return [];
-    if (candidate && pin.version !== "time-3") {
+    if (candidate && pin.version === "time-5") {
       candidate.action = { ...candidate.action, zones_allowed_on_day: zoneClearance(input,row.date) };
       // Slim ambulatory projections do not identify the recording instrument.
       if (["walking", "running", "hiking"].includes(candidate.action.kind) && pin.lane === "steps_zones") return [];

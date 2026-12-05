@@ -87,7 +87,7 @@ export class PacedWeek {
     return { other_steps: structuredClone(this.dailySteps.get(day) ?? zero()), runs };
   }
   private readonly member: Week;
-  overlaps([start, end]: [number, number]) {
+  private overlaps([start, end]: [number, number]) {
     return this.intervals.some(([s, e]) => s < end && start < e);
   }
   rememberInterval(interval: [number, number], copies: string[] = []) {
@@ -102,13 +102,12 @@ export class PacedWeek {
 
   constructor(pin: PacedPin) {
     this.version = pin.version;
-    if (!["time-3","time-4","time-5"].includes(pin.version)) throw new Error("Expected a time-3 pin");
+    if (pin.version !== "time-3" && pin.version !== "time-5") throw new Error("Unsupported paced week version");
     if (pin.schedule !== undefined && (!isObject(pin.schedule) || !Object.keys(pin.schedule).every(paced)))
       throw new Error("Invalid frequency schedule");
     const snapshot: Pin = { ...pin, version: "time-2" };
-    const effort = pin.version !== "time-3" ? structuredClone(pin) : undefined;
+    const effort = pin.version === "time-5" ? structuredClone(pin) : undefined;
     if (pin.version === "time-5" && pin.workout_providers?.some(p => ![...wearables,"app_recorder"].includes(p))) throw Error("Unsupported workout provider");
-    if (effort?.zone_provider != null && !["apple", "garmin", "whoop"].includes(effort.zone_provider)) throw Error("Unsupported zone provider");
     this.member = new Week(snapshot, effort);
     this.standard = new Week({ ...snapshot, age: 48, sex: "2", gap: 0, coverage: 0, panel: 0, reserve: {} }, effort);
     this.monday = pin.week;
@@ -150,7 +149,7 @@ export class PacedWeek {
     }
     if (fact.run) this.runs.set(fact.id, { day: fact.day, workout: structuredClone(credit),
       ...(fact.method && { method: fact.method, provider: fact.provider, mv: fact.mv }) });
-    if (this.version !== "time-3" && fact.slot === "steps") {
+    if (this.version === "time-5" && fact.slot === "steps") {
       const total = this.dailySteps.get(fact.day) ?? zero();
       for (const mode of modes) {
         total[mode][1] += credit[mode][1];
@@ -163,7 +162,7 @@ export class PacedWeek {
 
   estimate(plan: Plan): Time3Amounts | null {
     if (this.closed || !supportedCatalog(plan)) return null;
-    if (this.member.hasSeen(plan.id)) return this.version !== "time-3" && plan.kind === "running" ? null : zero();
+    if (this.member.hasSeen(plan.id)) return this.version === "time-5" && plan.kind === "running" ? null : zero();
     let dose: Dose | null;
     if (classes.get(plan.kind)?.rule === "sauna") {
       if (typeof plan.id !== "string" || typeof plan.received !== "string") return null;

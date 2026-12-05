@@ -52,9 +52,10 @@ it("preserves both private funded targets at every admission in the time-2 corpu
 
 type RunLine = NonNullable<ReturnType<PacedWeek["line"]>>;
 type DayLines = ReturnType<PacedWeek["activityDay"]>;
-type V4Read = { op: "line"; id: string } | { op: "activity_day"; day: string };
-describe.each(["time-4","time-5"] as const)("%s research parity with daily step receipts", version => {
-  const cases = fixtures<{ id: string; member: Omit<Time3Pin, "version">; actions: (Input | V4Read)[];
+type WorkoutRead = { op: "line"; id: string } | { op: "activity_day"; day: string };
+describe("time-5 research parity with daily step receipts", () => {
+  const version = "time-5";
+  const cases = fixtures<{ id: string; member: Omit<Time3Pin, "version">; actions: (Input | WorkoutRead)[];
     expected: { line?: RunLine | null; activity_day?: DayLines; credit?: ReturnType<PacedWeek["apply"]>["credit"]; balance?: ReturnType<PacedWeek["apply"]>["balance"] }[] }>(version + "/cases");
   it.each(cases)("$id", ({ member, actions, expected }) => {
     const week = openWeek({ ...member, version });
@@ -79,7 +80,7 @@ describe.each(["time-4","time-5"] as const)("%s research parity with daily step 
       } else if (a.op === "seal") expect(week.seal(a.as_of)).toStrictEqual(want);
       else if (a.op === "estimate") {
         if (!a.bracket_expected) expect({ estimate: week.estimate(a) }).toStrictEqual(want);
-        else if (version === "time-5") {
+        else {
           // The fixture quotes a run and a conditional step endpoint at this exact state.
           expect(week.estimate(a)).toStrictEqual(expected[i+1].credit);
           const preview = openWeek({ ...member, version });

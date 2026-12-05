@@ -3,18 +3,18 @@ import { lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { knownSensors, onsetLog } from "../health-you/engine/observations";
 import { measuredZones, zoneMinuteTolerance } from "../health-you/engine/workout-zones";
 import { recorderMinutes, sriLogBenefit, timingDose } from "./proofs";
-import { bounded, catalog, classes, supportedCatalog, type Pin, type Action, type Dose, type Slot, type Fact, type PacedPin } from "./types";
+import { bounded, catalog, classes, supportedCatalog, type Pin, type Action, type Dose, type Slot } from "./types";
 
 export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_identity" | "timing_proof" |
   "other_owner" | "exposure_mismatch" | "photo_proof" | "route_proof" | "movement_gate" | "zones_missing" |
   "proof_or_dose" | "population" | "zone_gate" | "duplicate" | "outside_window" | "date_settled" |
   "wear_missing" | "photo_identity" | "workout_proof" | "unresolved_interval";
 
-type Qualified = Rejection | Pick<Fact, "slot" | "dose" | "overlap" | "run">;
+type Qualified = Rejection | Pick<Dose, "slot" | "dose">;
 const stepsOwn = (m: Pin) => m.lane === "steps" || m.lane === "steps_zones";
 const zonesOwn = (m: Pin) => m.lane === "zones" || m.lane === "steps_zones";
 
-export function qualify(m: Pin, a: Action, effort?: PacedPin): Qualified {
+export function qualify(m: Pin, a: Action): Qualified {
   const rule = classes.get(a.kind)?.rule;
   if (!supportedCatalog(a) || !rule || rule === "none") return "unpriced";
   if (!m.eligible || a.eligible_on_day !== true) return "profile";
@@ -25,21 +25,7 @@ export function qualify(m: Pin, a: Action, effort?: PacedPin): Qualified {
     return dose === null ? "timing_proof" : { slot: a.kind, dose };
   }
   if (rule === "sleep" && m.timing_owner === "sri_week") return "other_owner";
-  const result = ruleDose(m, a, rule);
-  return effort ? qualifyV4(m, a, effort, result) : result;
-}
-
-function qualifyV4(m: Pin, a: Action, effort: PacedPin, result: Qualified): Qualified {
-  if (!["running", "walking", "hiking"].includes(a.kind)) return result;
-  if (typeof result !== "string") return a.kind === "running" ? { ...result, run: true } : result;
-  if (!["other_owner", "zones_missing", "zone_gate"].includes(result)) return result;
-  if (m.lane === "steps_zones" && m.zones_ok && m.step_provider && m.step_provider !== "research_hip" &&
-    a.proof === "device" && effort.zone_provider && a.provider === effort.zone_provider) {
-    const pair = actionZones(a);
-    if (pair && pair.vig > 0) return { slot: "zone", dose: pair.mod + 2 * pair.vig, overlap: pair.mod + pair.vig,
-      ...(a.kind === "running" && { run: true }) };
-  }
-  return a.kind === "running" ? { slot: "zone", dose: 0, run: true } : result;
+  return ruleDose(m, a, rule);
 }
 
 /** The checks keep the reference order: the first one that fails names the reason. */
