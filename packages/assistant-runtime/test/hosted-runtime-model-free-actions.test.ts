@@ -27,7 +27,7 @@ import {
   updateHostedSystemMailboxState,
 } from "../src/hosted-runtime/system-mailbox-state.ts";
 import {
-  TEST_NOW, TEST_USER_ID, createMailboxItem, createMailboxPort, createPlatform,
+  TEST_NOW, TEST_USER_ID, createEmptyDeviceSyncPort, createMailboxItem, createMailboxPort, createPlatform,
   createBrowserVaultReplicaRef, createResolvedRuntimeControlSystemMailboxItem, createVaultSnapshotBundle, createWorkspacePort,
   createWorkspaceRuntimeJobInput, createWorkspaceState, ensureHostedBootstrapMetadataForSystemMailboxTest,
   mocks, removeTempRoot, runHostedWorkspaceRuntimeJobInProcess, writeMailboxImportStateFile,
@@ -858,7 +858,7 @@ test.each([false, true])("default mode flushes batched demographics actions imme
           },
         },
         deviceSyncPort: {
-          async ackDirtyStates() { throw new Error("Device sync should stay behind member actions"); },
+          ...createEmptyDeviceSyncPort(),
           async createConnectLink() { throw new Error("Unexpected connect link"); },
           fetchDirtyStates,
           async fetchSnapshot() { throw new Error("Device sync should stay behind member actions"); },
