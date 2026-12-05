@@ -176,7 +176,7 @@ function keepLatestTask(tasks: FriendGameSeries["tasks"], memberId: string, meas
 }
 
 export function friendMeasure(id: string): FriendMeasure {
-  if (id === "time") return { id, label: "Time", icon: "heart", noun: "time", format: "duration" };
+  if (id === "time") return { id, label: "Time", icon: "time", noun: "time", format: "duration" };
   if (id === "steps" || id === "sleep") return { id, label: id === "steps" ? "Steps" : "Sleep", icon: id,
     noun: id, format: id === "steps" ? "count" : "duration" };
   const [name, unit] = id.split(".");
