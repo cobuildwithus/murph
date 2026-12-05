@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
+import { readFriendTimeDays } from "../src/lib/health-time/friends";
+import * as receipts from "../src/lib/health-time/receipt";
+import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
 import { hostedAuthAdapter } from "../src/lib/better-auth/adapter";
 import { readHostedAuthSession } from "../src/lib/better-auth/session";
@@ -9,7 +13,7 @@ import { lockGamePair } from "../src/lib/game/blocks";
 import { friendsSchema } from "../src/lib/game/progress/contract";
 import { openProgress, progressLookup, sealProgress } from "../src/lib/game/progress/crypto";
 import { friendCohortIds } from "../src/lib/game/progress/friend-cohort";
-import { readFriendGameSeries } from "../src/lib/game/progress/friend-games";
+import * as friendGames from "../src/lib/game/progress/friend-games";
 import { readAwards, settleAwards } from "../src/lib/game/progress/awards";
 import { removeRetiredProgressAwards } from "../scripts/migrations/remove-retired-progress-awards";
 import * as inference from "../src/lib/game/progress/infer";
@@ -75,8 +79,9 @@ async function fixture(task: string) {
   const { session } = await readHostedAuthSession({ baseURL: "https://example.test", secret: "synthetic-session-proof-secret-for-tests",
     prisma: db, credential: token, transport: "native" });
   expect(session).not.toBeNull();
-  mocks.auth.mockResolvedValue({ kind: "better-auth", ...session!, credential: token });
-  return { ava, leo, shared, sessionId: session!.sessionId };
+  const auth = { kind: "better-auth", ...session!, credential: token } as const;
+  mocks.auth.mockResolvedValue(auth);
+  return { ava, leo, shared, auth, sessionId: session!.sessionId };
 }
 
 function provider(proposed: inference.InferredMeasure) {
@@ -95,6 +100,8 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 afterAll(async () => {
   if (!enabled) return;
+  await db.hostedGroup.deleteMany({ where: { ownerMemberId: { in: members } } });
+  await db.hostedThreadContainer.deleteMany({ where: { ownerMemberId: { in: members } } });
   await db.game.deleteMany({ where: { id: { in: games } } });
   await db.hostedMember.deleteMany({ where: { id: { in: members } } });
 });
@@ -160,7 +167,7 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
         SELECT gen_random_uuid()::text, game_id, member_id, day, 1, 'photo', day_one + day
         FROM game_player CROSS JOIN generate_series(0, 334) AS day WHERE game_id = ${id}`;
     }
-    const result = await readFriendGameSeries(ids, undefined, { viewer: ids[0], period: { from: "2026-11-08", to: "2026-11-14" } });
+    const result = await friendGames.readFriendGameSeries(ids, undefined, { viewer: ids[0], period: { from: "2026-11-08", to: "2026-11-14" } });
     expect(result.amounts.get(ids[0])).toHaveLength(6 * 335);
     for (const peer of ids.slice(1)) {
       const amounts = result.amounts.get(peer)!;
@@ -287,5 +294,112 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
     await expect(mocks.after.mock.calls[0][0]()).rejects.toMatchObject({ code: loss === "session" ? "UNAUTHENTICATED" : "PROGRESS_FRIENDS_CHANGED" });
     expect(await db.gameProgressTaskMeasure.count({ where: { memberId: { in: [ava, leo] } } })).toBe(0);
     expect(await readAwards(ava)).toEqual([]);
+  });
+});
+
+describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
+  async function pair() {
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
+    for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv(`MURPH_HEALTH_${flag}_MEMBER_IDS`, "*");
+    const { ava: viewer, leo: peer, shared, auth } = await fixture("Fixture drill");
+    const people = [viewer, peer], room = randomUUID();
+    for (const memberId of people) {
+      for (const scope of ["launch.legal", "launch.health-data"] as const) {
+        await recordHostedLaunchRequiredConsent({ memberId, scope, prisma: db });
+      }
+    }
+    await db.hostedMember.create({ data: { id: room } });
+    members.push(room);
+    await db.hostedThreadContainer.create({ data: { memberId: room, ownerMemberId: viewer,
+      participants: { create: people.map(participantMemberId => ({ participantMemberId,
+        handleLookupKey: randomUUID(), firstSeenAt: dayOne, lastSeenAt: dayOne })) } } });
+    await db.hostedGroup.create({ data: { id: randomUUID(), ownerMemberId: viewer, runtimeMemberId: room,
+      members: { create: people.map(memberId => ({ id: randomUUID(), memberId })) } } });
+    await db.game.update({ where: { id: shared }, data: { chatContainerMemberId: room } });
+
+    const pin = (weekStart: string): TimeProposal => ({ kind: "week_pin", version: 1, state: {}, weekStart });
+    const triple = (value: number): [0, number, number] => [0, value, value];
+    const prices = (amount: number) => ({ standard: triple(amount), personal: triple(98765), reference: triple(54321),
+      catalogVersion: "sample", modelVersion: "sample" });
+    const occurrence = (amount: number, key: string): TimeProposal => ({
+      ...prices(amount), kind: "occurrence", instant: new Date("2026-11-16T07:00Z"), zones: {},
+      class: key, dose: 1, unit: "sample", sourceKind: "sample", sourceId: randomUUID(),
+    });
+    const seal = (weekStart: string, amount: number): TimeProposal => ({ ...prices(amount), kind: "week_seal", weekStart });
+    await db.$transaction(await prepareTimeEntries(viewer, 0, [
+      pin("2026-10-19"), seal("2026-10-19", 7200), pin("2026-11-16"), occurrence(12047, "first"),
+    ]));
+    await db.$transaction(await prepareTimeEntries(peer, 0, [
+      pin("2026-11-09"), pin("2026-11-16"), occurrence(11700, "first"), occurrence(347, "second"), seal("2026-11-09", 2700),
+    ]));
+    const daily = (ids: string[]) => readFriendTimeDays(auth, ids, { to: "2026-11-16" }, new AbortController().signal);
+    return { viewer, peer, shared, room, daily };
+  }
+
+  const board = async (query: string) => {
+    const response = await GET(new Request(`https://example.test/api/game/v1/progress/friends?measure=time&${query}`));
+    expect(response.status).toBe(200);
+    return friendsSchema.parse(await response.json());
+  };
+
+  it("opens only standard daily sums for a pair without grants and ranks each calendar window", async () => {
+    const { viewer, peer, daily } = await pair();
+    const gamesRead = vi.spyOn(friendGames, "readFriendGameSeries");
+    const stranger = await member("Outside");
+    expect(await daily([peer, stranger])).toEqual(new Map([
+      [peer, [{ date: "2026-11-15", amount: 2700 }, { date: "2026-11-16", amount: 12047 }]], [stranger, null],
+    ]));
+    const week = await board("range=week&warm=exercises");
+    expect(week.rows.map(row => [row.memberId, row.rank, row.total])).toEqual([viewer, peer].map(id =>
+      [id, 1, { value: 12047, text: "3h 20m", unit: "seconds" }]));
+    expect(week.shareAsk).toBe(false);
+    expect(week.warmBoards).toBeUndefined();
+    expect(week.challenge).toBeNull();
+    expect(week.chart).toEqual([viewer, peer].map(memberId => ({ memberId, points: [["2026-11-16", 12047]] })));
+    const month = await board(`range=month&with=${peer}`);
+    expect(month.rows.map(row => [row.memberId, row.rank, row.total?.value])).toEqual([[peer, 1, 14747], [viewer, 2, 12047]]);
+    const all = await board("range=all");
+    expect(all.rows.map(row => [row.memberId, row.rank, row.total?.value])).toEqual([[viewer, 1, 19247], [peer, 2, 14747]]);
+    const prior = await board("range=week&back=1");
+    expect(prior.rows.find(row => !row.me)?.total).toEqual({ value: 2700, unit: "seconds", text: "45m" });
+    expect(prior.rows.find(row => row.me)).toMatchObject({ private: false, rank: null, total: null });
+    expect(gamesRead).not.toHaveBeenCalled();
+    expect(mocks.after).not.toHaveBeenCalled();
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
+    expect(await daily([peer])).toEqual(new Map([[peer, null]]));
+    expect((await board("range=week")).rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
+  });
+
+  it.each(["consent", "block", "departure", "room", "flag"])("withholds a peer who loses %s during the read", async loss => {
+    const { viewer, peer, shared, room, daily } = await pair();
+    const open = receipts.openTimeReceipts;
+    const spy = vi.spyOn(receipts, "openTimeReceipts").mockImplementationOnce(async (...args) => {
+      const result = await open(...args);
+      if (loss === "consent") await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
+      if (loss === "block") await db.gameBlock.create({ data: { blockerMemberId: peer, blockedMemberId: viewer } });
+      if (loss === "departure") await db.gamePlayer.update({ where: { gameId_memberId: { gameId: shared, memberId: peer } }, data: { leftAt: new Date() } });
+      if (loss === "room") await db.hostedThreadContainerParticipant.update({
+        where: { containerMemberId_participantMemberId: { containerMemberId: room, participantMemberId: peer } }, data: { removedAt: new Date() },
+      });
+      if (loss === "flag") vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
+      return result;
+    });
+    expect(await daily([peer])).toEqual(new Map([[peer, null]]));
+    expect(spy).toHaveBeenCalledOnce();
+    expect(await daily([peer])).toEqual(new Map([[peer, null]]));
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
+  it("fails the board on an unreadable counted receipt and rechecks the viewer after opening", async () => {
+    const { viewer, peer, daily } = await pair();
+    await db.healthTimeEntry.updateMany({ where: { memberId: peer, kind: "week_seal" }, data: { receiptEncrypted: "invalid" } });
+    await expect(daily([peer])).rejects.toThrow();
+    const open = receipts.openTimeReceipts;
+    vi.spyOn(receipts, "openTimeReceipts").mockImplementationOnce(async (...args) => {
+      const rows = await open(...args);
+      await revokeHostedConsentScope({ memberId: viewer, scope: "launch.health-data", prisma: db });
+      return rows;
+    });
+    await expect(daily([viewer])).rejects.toMatchObject({ code: "HOSTED_CONSENT_REQUIRED" });
   });
 });

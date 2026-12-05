@@ -6671,8 +6671,15 @@ Health pills, Everyone and individual drawers use their own reads. Missing
 boards use the ordinary single-pill route. Before opening a friend's health
 board the initial room lookup checks for an incoming grant for the metric.
 The board owner still checks the exact grantor, membership and generation.
-An unscoped health board starts the viewer's replica alongside cohort discovery
-and checks vault authority again before returning the board.
+An unscoped Steps or Sleep board starts the viewer's replica alongside cohort
+discovery and checks vault authority again before returning the board.
+
+Time reads daily sums of standard ledger seconds for the viewer and current
+pair-room friends. The reader checks the viewer’s session and health authority,
+each owner’s Time access and consent, and the current unblocked pair before and
+after loading receipts. Time needs no pair-board grant. Private and empty
+series are unranked. Time boards offer the fixed pills and skip exercise
+history, inference, prewarming and awards.
 Unresolved inference excludes only those check-ins from displayed totals.
 Current friends still appear, and known own exercise pills remain available
 while classifications are pending. Pass-award settlement waits for all pending

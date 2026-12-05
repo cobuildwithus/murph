@@ -21,7 +21,7 @@ export interface FriendRoom {
 }
 
 /** Rooms remain the sole health-sharing owner; a group-game acquaintance gains no grant. */
-export async function readFriendRooms(memberId: string, friendIds: readonly string[], incomingMetric?: "steps" | "sleep"): Promise<FriendRoom[]> {
+export async function readFriendRooms(memberId: string, friendIds: readonly string[], incomingMetric?: "steps" | "sleep" | "time"): Promise<FriendRoom[]> {
   const db = getPrisma();
   if (!friendIds.length) return [];
   const games = await db.game.findMany({ where: { maxPlayers: 2, status: { in: ["live", "settled"] },
@@ -39,11 +39,14 @@ export async function readFriendRooms(memberId: string, friendIds: readonly stri
   }
   const roomIds = [...current.values()].flatMap(game => game.chatContainerMemberId ?? []);
   if (!roomIds.length) return [];
-  // A room with no incoming grant for this pill cannot contribute a board. The board owner
-  // still validates the exact pair, grant generation and live access around every private read.
-  const incoming = incomingMetric && { vaultSharesReceived: { some: {
+  // Time uses the current pair alone. Steps and Sleep also need an incoming grant,
+  // which the board owner rechecks around its private projection read.
+  const incomingScope = incomingMetric && {
+    steps: HOSTED_GROUP_BOARD_SCOPES[2], sleep: HOSTED_GROUP_BOARD_SCOPES[1], time: undefined,
+  }[incomingMetric];
+  const incoming = incomingScope && { vaultSharesReceived: { some: {
     grantorMemberId: { in: [...friendIds] }, status: "granted",
-    projectionScopeKey: buildHostedVaultShareProjectionScopeKey(HOSTED_GROUP_BOARD_SCOPES[incomingMetric === "steps" ? 2 : 1]),
+    projectionScopeKey: buildHostedVaultShareProjectionScopeKey(incomingScope),
   } } };
   const [groups, containers, shares] = await Promise.all([
     db.hostedGroup.findMany({ where: { runtimeMemberId: { in: roomIds }, ...(incoming && { runtimeMember: incoming }) },

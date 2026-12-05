@@ -414,3 +414,21 @@ it("rechecks the viewer's health consent after a concurrent board read", async (
   expect(response.status).toBe(403);
   expect(await response.json()).not.toHaveProperty("chart");
 });
+
+it("gates the Time pill and direct read, and refuses it on Everyone", async () => {
+  try {
+    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
+    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "*");
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "");
+    expect((await GET(request("measure=time"))).status).toBe(404);
+    expect(mocks.cohort).not.toHaveBeenCalled();
+    expect(friendsSchema.parse(await (await GET(request())).json()).pills.map(p => p.id)).not.toContain("time");
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "*");
+    const board = friendsSchema.parse(await (await GET(request("measure=pushups.reps&range=week&warm=exercises"))).json());
+    expect(board.pills).toContainEqual({ id: "time", label: "Time", icon: "heart", everyone: false });
+    expect((board.warmBoards ?? []).map(b => b.pill)).not.toContain("time");
+    expect((await GET(request("measure=time&scope=everyone"))).status).toBe(404);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

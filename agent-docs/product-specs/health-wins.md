@@ -507,6 +507,8 @@ The private You endpoints also require `MURPH_HEALTH_YOU_MEMBER_IDS`. An empty l
 
 Time additionally requires `MURPH_HEALTH_TIME_MEMBER_IDS`. It accepts the same member list or `*`, defaults off, and returns 404 outside the intersection with You. Health consent and current member authority are checked before and after the read. Each class can earn once per member per local day in the published vault zone, falling back to the game profile zone. A Monday pin fixes the week’s pricing state before its first occurrence. The ledger retains zero-second occurrences. A single seal can pay the remaining standard seconds on the week’s Sunday even when admitted later. Undo and correction preserve past receipts. The ledger currently has no earning sources.
 
+Friends Rankings and a friend’s Numbers tab use daily sums of standard seconds. A current pair room is required, and both people need Time and current health consent. This measure requires no steps or sleep sharing grant. Withheld rows have no total or rank. Everyone cannot rank Time.
+
 The feed uses `MURPH_HEALTH_FEED_MEMBER_IDS`. Timed recording also requires membership in
 `MURPH_HEALTH_RECORD_MEMBER_IDS`. Route recording additionally requires
 `MURPH_HEALTH_ROUTE_MEMBER_IDS`. Deploy route-capable Web and the companion's

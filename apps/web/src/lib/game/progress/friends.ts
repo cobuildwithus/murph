@@ -53,7 +53,13 @@ export function friendsView(input: {
 }): Friends {
   const { measure, query, today } = input;
   const health = measure.id === "steps" || measure.id === "sleep";
-  const { ranked, unranked, from, to } = orderFriends(input.people, measure.id, query, today);
+  // Time's reader already clips daily totals to this period. Keep empty and withheld
+  // people for display, outside the exercise reducer which would rank an empty series as zero.
+  const emptyTime = measure.id === "time" ? input.people.filter(person => !person.daily?.length
+    && (!query.with || person.me || person.memberId === query.with)) : [];
+  const observed = measure.id === "time" ? input.people.filter(person => person.daily?.length) : input.people;
+  const { ranked, unranked, from, to } = orderFriends(observed, measure.id, query, today);
+  for (const person of emptyTime) unranked.push({ person, total: 0, points: [], ranked: false });
   const rows: Friends["rows"] = [...ranked, ...unranked].map(({ person, total, ranked: hasTotal }) => {
     const identity = { memberId: person.memberId, firstName: person.firstName, avatarUrl: person.avatarUrl,
       me: person.me, invited: false, joinedOn: person.joinedOn };

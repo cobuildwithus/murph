@@ -14,7 +14,7 @@ import type { FriendSeries } from "./friends";
 type Db = Pick<Prisma.TransactionClient, "$queryRaw" | "gamePlayer">;
 type Profile = Pick<GameProfile, "memberId" | "firstNameEncrypted" | "photoKey" | "createdAt" | "timeZone">;
 
-function visiblePartners(memberId: string) {
+export function visiblePartners(memberId: string) {
   return Prisma.sql`SELECT m.id FROM hosted_member m
     WHERE m.suspended_at IS NULL AND m.id <> ${memberId} AND m.id IN (${gamePartnersSql(memberId)})
       AND NOT EXISTS (SELECT 1 FROM game_block b WHERE b.blocker_member_id = ${memberId} AND b.blocked_member_id = m.id)
