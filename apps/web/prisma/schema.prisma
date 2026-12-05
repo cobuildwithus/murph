@@ -3461,6 +3461,18 @@ model HealthActivityKindDecision {
   @@map("health_activity_kind_decision")
 }
 
+/// Shared, text-free decisions. The lookup embeds the digest key version.
+model HealthTimeTaskDecision {
+  catalogVersion String @map("catalog_version")
+  lookup         String
+  class          String
+  dose           Float?
+  unit           String
+
+  @@id([catalogVersion, lookup])
+  @@map("health_time_task_decision")
+}
+
 model HealthProfilePin {
   memberId      String @map("member_id")
   position      Int
