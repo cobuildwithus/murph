@@ -154,7 +154,6 @@ pnpm --dir apps/cloudflare verify
 - treat `127.0.0.1:5432/murph_device_sync` as the canonical local hosted debugging database for local Docker runs, including hosted runtime logs and AI usage rows
 - install or check the Temporal CLI with `pnpm temporal:cli:setup` or `pnpm temporal:cli:check`; `pnpm dev` and hosted-local E2E manage the local Temporal dev server and worker automatically. The managed dev server exposes the Temporal Web UI at `http://127.0.0.1:8233` by default, or at `MURPH_DEV_TEMPORAL_PORT + 1000` when the Temporal frontend port is overridden. Hosted-local E2E defaults to headless Temporal because those tests do not use the dashboard; for interactive `pnpm dev`, set `TEMPORAL_DEV_HEADLESS=1` only when you intentionally want no dashboard.
 - optional: set `MURPH_DEV_DATABASE_URL` or shell `DATABASE_URL` for a different local database; set `MURPH_DEV_USE_VERCEL_DATABASE_URL=1` only when you intentionally want the pulled Vercel development database
-- keep the linked Vercel development env populated with the real hosted signup secrets you need locally, such as Privy credentials
 - optional: put local-only Stripe test checkout values in `.tmp/.env.hosted-local-stripe`; root `pnpm dev` loads that file after the Vercel env pull and before shell env overrides, so local `sk_test_...` and `price_...` values can override shared Development env without being committed
 - optional: install the [Stripe CLI](https://docs.stripe.com/stripe-cli) (`brew install stripe/stripe-cli/stripe`) and run `stripe login` once. `pnpm dev` then auto-launches `stripe listen` for hosted onboarding webhooks and captures the per-developer `whsec_...` signing secret from the listener's startup output into the web child's env. Set `MURPH_DEV_SKIP_STRIPE_LISTEN=1` to opt out; see `apps/web/README.md` for the full contract.
 - optional: for live local Linq webhook delivery, keep `LINQ_API_TOKEN` and `LINQ_WEBHOOK_SECRET` in local env and either set `MURPH_DEV_LINQ_WEBHOOK_PUBLIC_URL` to an HTTPS tunnel origin/webhook URL or keep a repo-local `cloudflared` config at `.tmp/cloudflared-linq-webhook.yml`. When those are present, `pnpm dev` starts `cloudflared tunnel --config ... run dev`, sets hosted onboarding public links to the tunnel origin, and registers `message.received` against `/api/hosted-onboarding/linq/webhook`. Successful registrations are cached under `.tmp/` to avoid duplicate creates on repeated starts; remove that cache to force a fresh registration. Set `MURPH_DEV_LINQ_WEBHOOK_TUNNEL=0` to disable this path or `MURPH_DEV_SKIP_LINQ_WEBHOOK_REGISTER=1` to skip Linq API registration.
@@ -210,7 +209,7 @@ brew install caddy nss
 sudo caddy trust
 ```
 
-Then `pnpm dev` runs as usual and the browser-facing URL becomes `https://local.withmurph.ai:3443`. Add that origin to the Privy dashboard allowlist and set the Telegram bot's `/setdomain` to `local.withmurph.ai` (Telegram ignores the port). Internal harness callers keep using `http://127.0.0.1:3000`. Set `MURPH_DEV_SKIP_TLS_PROXY=1` to opt out.
+Then `pnpm dev` runs as usual and the browser-facing URL becomes `https://local.withmurph.ai:3443`. For Telegram, set the bot's `/setdomain` to `local.withmurph.ai` (Telegram ignores the port). Internal harness callers keep using `http://127.0.0.1:3000`. Set `MURPH_DEV_SKIP_TLS_PROXY=1` to opt out.
 
 ## License
 
