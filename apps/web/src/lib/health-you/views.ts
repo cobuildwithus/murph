@@ -179,11 +179,13 @@ function displayUnit(unit: string) {
 const fmt = (v: number, decimals = 1) => v.toLocaleString("en-US", { maximumFractionDigits: decimals });
 /** A number on a bar is read small, so thousands are cut to one decimal: "6.9k", "10.5k", "11k". */
 function short(v: number, decimals = 1) {
-  if (Math.abs(Number(v.toFixed(decimals))) < 1000) return fmt(v, decimals);
-  return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  const whole = fmt(v, decimals);
+  return Math.abs(Number(whole.replaceAll(",", ""))) < 1000 ? whole : fmt(v / 1000) + "k";
 }
-/** One more decimal than the row writes, to tell apart two values that round to the same text. */
-const finer = (v: number, decimals = 1) => fmt(v, decimals + 1);
+/** More decimals than the row writes, to tell apart two values that round to the same text. */
+const finer = (more: number) => (v: number, decimals = 1) => fmt(v, decimals + more);
+/** Two values that still read alike with this many more decimals are one place on any bar. */
+const FINEST = 3;
 function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
@@ -548,7 +550,7 @@ function firstAnswer(k: string, value: Contribution["value"]) {
  * A value as its bar writes it. The row's own value and unit stay whole. Bar text is read small, so it is
  * short: thousands are cut, a percent carries its sign, a whole hour drops its minutes, and a joint answer
  * is its first question's. With `fmt` the number and the answer are written as the row writes them, and
- * with `finer` the number has one more decimal.
+ * with `finer` the number has more decimals.
  */
 function barText(k: string, row: Contribution, saved?: SavedChoice, write = short) {
   const shown = displayValue(k, row, saved, write);
@@ -559,27 +561,36 @@ function barText(k: string, row: Contribution, saved?: SavedChoice, write = shor
 /**
  * The texts of one row's bar. The same text never stands at two places for two values:
  * - a number cut to the text of a label it does not equal is written whole ("10,960" beside "11k");
- * - two numbers that round to one text are told apart by one more decimal ("4.2" beside "4.23");
+ * - two numbers that round to one text are both written with as many more decimals as tell them apart
+ *   ("4.23" beside "4.21", "4.214" beside "4.21"), so the two texts also read in the order they sit;
  * - a joint answer on any step but the first that carries its first answer is written whole ("Every day,
  *   living alone"), so a member on a near step is never shown the healthy step's words.
  */
 function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) {
-  const own = barText(k, now, saved), whole = barText(k, now, saved, fmt), exact = barText(k, now, saved, finer);
-  // Each label's text, with the value behind it written to one more decimal.
-  const labels = new Map<string, string>();
+  const own = barText(k, now, saved), whole = barText(k, now, saved, fmt);
+  // What a label asked of the member's own text: more decimals, or the whole number.
+  let decimals = 0, cut = false;
   return {
     label(value: Contribution["value"]) {
-      const edge = { ...now, value, quit: undefined }, fine = barText(k, edge, undefined, finer);
-      let text = barText(k, edge);
-      if (text === own && text === barText(k, edge, undefined, fmt) && fine !== exact) text = fine;
-      labels.set(text, fine);
+      const edge = { ...now, value, quit: undefined }, text = barText(k, edge);
+      if (text !== own || value === now.value || typeof value !== "number") return text;
+      if (text !== barText(k, edge, undefined, fmt)) {
+        cut = true;
+        return text;
+      }
+      for (let more = 1; more <= FINEST; more++) {
+        const fine = barText(k, edge, undefined, finer(more));
+        if (fine === barText(k, now, saved, finer(more))) continue;
+        decimals = Math.max(decimals, more);
+        return fine;
+      }
       return text;
     },
     you(scale: FactorScale) {
       const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
       const joint = firstAnswer(k, now.value);
-      const borrowed = joint ? joint.steps.some(code => at(code) < at(now.value)) : (labels.get(own) ?? exact) !== exact;
-      return !borrowed ? own : own === whole ? exact : whole;
+      if (joint) return joint.steps.some(code => at(code) < at(now.value)) ? whole : own;
+      return decimals ? barText(k, now, saved, finer(decimals)) : cut ? whole : own;
     },
   };
 }

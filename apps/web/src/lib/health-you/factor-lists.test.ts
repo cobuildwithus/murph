@@ -588,15 +588,37 @@ it("writes the member's value whole when its short text would read as a label fo
   expect(wrist(10_960)).toMatchObject({ value: "10,960", list: "needsWork", bar: { youText: "10,960", labels: [{ text: "11k" }] } });
   expect(wrist(11_000)).toMatchObject({ value: "11,000", list: "healthy", bar: { youText: "11k", labels: [{ text: "11k" }] } });
   expect(wrist(11_600).bar!.youText).toBe("11.6k");
+  // A half rounds up as a decimal, so the cut text is the nearest tenth of a thousand.
+  expect(wrist(8_850).bar!.youText).toBe("8.9k");
+  expect(wrist(9_950).bar!.youText).toBe("10k");
+  expect(wrist(10_950)).toMatchObject({ list: "needsWork", bar: { youText: "10,950", labels: [{ text: "11k" }] } });
 });
 
-it("tells two values that round to one text apart by one more decimal", () => {
+it("tells two values that round to one text apart by the decimals it takes, on the label and under the dot", () => {
+  const albumin = (value: number, age = 44, sex = "female", body?: MemberEvidence["body"]) => buildCurrentViews(input({
+    profile: { age, sex }, checkins: [{ date, smoking: "never" }], body, labs: [{ date, marker: "albumin", value, unit: "g/dL" }],
+  })).you.factors.find(f => f.key === "albumin")!;
   // At 44 a woman's albumin reference is a little over 4.2, and both write "4.2" at one decimal.
-  const albumin = (value: number) => buildCurrentViews(input({ profile: { ...profile, age: 44 }, checkins: [{ date, smoking: "never" }],
-    labs: [{ date, marker: "albumin", value, unit: "g/dL" }] })).you.factors.find(f => f.key === "albumin")!;
   const under = albumin(4.2);
   expect(under).toMatchObject({ value: "4.2", list: "needsWork", bar: { youText: "4.2", labels: [{ text: "4.21" }] } });
   expect(under.bar!.you).toBeLessThan(under.bar!.labels[0].at);
+  // A finer value past the reference is written as finely as the label, so it reads above it where it sits.
+  const over = albumin(4.23);
+  expect(over).toMatchObject({ value: "4.2", list: "healthy", bar: { youText: "4.23", labels: [{ text: "4.21" }] } });
+  expect(over.bar!.you).toBeGreaterThan(over.bar!.labels[0].at);
+  // One more decimal is not always enough.
+  const close = albumin(4.214);
+  expect(close).toMatchObject({ value: "4.2", list: "healthy", bar: { youText: "4.214" } });
+  expect(Number(close.bar!.labels[0].text)).toBeLessThan(4.214);
+  expect(close.bar!.you).toBeGreaterThan(close.bar!.labels[0].at);
+  // Two values that still read alike three decimals on are one place, and share the row's text.
+  const on = albumin(4.21004);
+  expect(on).toMatchObject({ value: "4.2", list: "healthy", bar: { youText: "4.2", labels: [{ text: "4.2" }] } });
+  expect(Math.abs(on.bar!.you - on.bar!.labels[0].at)).toBeLessThan(1e-4);
+  // At 37 a man's reference is a little under 4.5, and a value just under it rounds up to the same text.
+  const short = albumin(4.46, 37, "male", [{ date, bmi: 23 }]);
+  expect(short).toMatchObject({ value: "4.5", list: "needsWork", bar: { youText: "4.46", labels: [{ text: "4.48" }] } });
+  expect(short.bar!.you).toBeLessThan(short.bar!.labels[0].at);
   // A value that reads differently leaves the label at the row's own decimals.
   expect(albumin(4.3)).toMatchObject({ list: "healthy", bar: { youText: "4.3", labels: [{ text: "4.2" }] } });
   // The member's own number gets the decimal when the label is the round one.
@@ -605,6 +627,33 @@ it("tells two values that round to one text apart by one more decimal", () => {
   expect(bmi(25.04)).toMatchObject({ value: "25", list: "needsWork", bar: { youText: "25.04", labels: [{ text: "20" }, { text: "25" }] } });
   expect(bmi(24.96)).toMatchObject({ value: "25", list: "healthy", bar: { youText: "24.96" } });
   expect(bmi(25)).toMatchObject({ value: "25", list: "healthy", bar: { youText: "25", labels: [{ text: "20" }, { text: "25" }] } });
+});
+
+it("reads the number under the dot and each label in the order they sit, for a lab value planted beside every edge", () => {
+  const number = (text: string) => Number(text.replace(/[,%]/g, ""));
+  let bars = 0;
+  for (const [marker, [key, unit]] of Object.entries(model.labs)) {
+    const range = lookup(model.targets, key)?.bar;
+    if (!range) continue;
+    for (const sex of ["male", "female"]) for (const age of [37, 44, 62]) {
+      const row = (value: number) => buildCurrentViews(input({ profile: { age, sex }, checkins: [{ date, smoking: "never" }],
+        labs: [{ date, marker, value, unit }] })).you.factors.find(f => f.group === "blood" && f.bar && !f.bar.stepped);
+      const edges = row((range[0] + range[1]) / 2)?.bar!.labels.map(label => range[0] + label.at * (range[1] - range[0])) ?? [];
+      // Finer than the row writes, on each side of the edge: within the same text, the next text, and well clear.
+      for (const edge of edges) for (const step of [-0.3, -0.031, -0.011, -0.004, 0.004, 0.011, 0.031, 0.3]) {
+        const bar = row(Number((edge + step).toFixed(3)))?.bar;
+        if (!bar || bar.you === 0 || bar.you === 1) continue;
+        bars++;
+        for (const label of bar.labels) {
+          const place = [key, sex, age, edge + step, bar.youText, label.text].join(" ");
+          if (Math.abs(label.at - bar.you) > 1e-3) expect(bar.youText, place).not.toBe(label.text);
+          if (Math.abs(label.at - bar.you) > 1e-9)
+            expect(Math.sign(number(bar.youText!) - number(label.text)), place).toBe(Math.sign(bar.you - label.at));
+        }
+      }
+    }
+  }
+  expect(bars).toBeGreaterThan(300);
 });
 
 it("puts a reading on the better side of its reference in Healthy and draws a bar only when the dot agrees", () => {
