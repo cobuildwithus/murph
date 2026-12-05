@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-05",
+  "order": 500,
+  "item": {
+    "id": "earn-time-for-healthy-habits",
+    "kind": "feature",
+    "priority": 5,
+    "title": "Earn time for healthy habits",
+    "summary": "Health now shows the time you've earned: the age model's estimate of the healthy time your runs, walks, rides, hikes, strength days, good step days and sleep are worth, with a running total and your latest entries.",
+    "details": "Each kind of habit counts once a day, and every amount uses one standard price for everyone. Workouts can count from your watch or a recording in the app, and a strength day can also come from your photo on a strength challenge. Friends you play games with can compare weekly and monthly totals in Rankings when you both have health data consent on; they see totals, not what earned them. Update to the latest app to see your total.",
+    "relevanceTags": ["health", "games", "progress"],
+    "sourcePullRequests": [5670, 5681, 5683, 5686]
+  }
+}
