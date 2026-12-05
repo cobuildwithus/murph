@@ -1,4 +1,4 @@
-import { barAgrees, factorList, factorScale, type FactorScale } from "./factor-targets";
+import { barAgrees, factorList, factorScale, severityAgrees, type FactorScale, type Priced } from "./factor-targets";
 import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
@@ -477,10 +477,11 @@ function settled(row: Contribution) {
   return aged > 0 && row.wear_confidence >= aged;
 }
 
-/** An earlier reading of today's measurement (unit, source, reference and stream) whose wording is known. */
+/** An earlier reading of today's measurement (unit, source, reference, stream and instrument) whose wording is known. */
 function comparable(k: string, now: Contribution, before: Contribution) {
   return now.unit === before.unit && now.source === before.source && now.reference === before.reference
-    && stream(now.series) === stream(before.series) && settled(now) && settled(before) && !ambiguousAnswer(k, before.value);
+    && stream(now.series) === stream(before.series) && now.instrument === before.instrument
+    && settled(now) && settled(before) && !ambiguousAnswer(k, before.value);
 }
 
 /**
@@ -489,7 +490,7 @@ function comparable(k: string, now: Contribution, before: Contribution) {
  * tenth, the measurement differs (unit, source, reference or stream), a wearable stream holds under a week
  * of days, or the earlier wording is unknown.
  */
-export function factorChange(k: string, now: Contribution, before: Contribution | undefined, better: boolean | null = null): Factor["change"] {
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
   if (!before || !comparable(k, now, before)) return null;
   const was = displayValue(k, before).value;
   if (was === displayValue(k, now).value) return null;
@@ -503,7 +504,8 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
     direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
-    better,
+    // Whether the move was for the better is read off the row's scale, by `listFields`.
+    better: null,
   };
 }
 
@@ -531,6 +533,18 @@ function gainAtTarget(input: YouInputs, current: Score, key: string, value: Cont
 /** Closer to healthy is better. A move inside healthy is neither. */
 function movedCloser(now?: { distance: number } | null, past?: { distance: number } | null) {
   return now && past && now.distance !== past.distance ? now.distance < past.distance : null;
+}
+
+/**
+ * Whether a move was for the better on a bar drawn from what the engine charges, for a target that names no
+ * better side. The engine is asked: a move is for the better when the age shown today would be older with the
+ * earlier value, and neither when it would be the same.
+ */
+function pricedMove(k: string, input: YouInputs, current: Score, before: Contribution, kept: DateReadings) {
+  const then = targetHeadline(input.evidence, input.asOf, current.age, current.sex,
+    { key: k, value: before.value, unit: current.rows[k].unit }, kept);
+  const older = then && !then.outside ? then.tenths - Math.round(current.value * 10) : 0;
+  return older === 0 ? null : older > 0;
 }
 
 /**
@@ -606,19 +620,48 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
   // With no age to compare, the row's own years stand in.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
-  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list)
-    ? { ...scale.bar, you: point.at, youText: texts.you(scale) } : null;
+  const bar = drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
+    priced => ownLines(k, input, current, priced, Number(point!.nearest), kept));
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
-  if (!bar) return fields;
-  const before = earlierReading(k, now, weeks);
-  if (before) {
-    const past = scale?.read(before);
-    fields.change = factorChange(k, now, before, movedCloser(point, past));
-    // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
-    if (past && past.at !== bar.you) bar.from = past.at;
-  }
+  const before = bar && earlierReading(k, now, weeks);
+  if (!bar || !scale || !before) return fields;
+  const past = scale.read(before), change = factorChange(k, now, before);
+  fields.change = change && { ...change,
+    better: scale.priced?.unsided ? pricedMove(k, input, current, before, kept) : movedCloser(point, past) };
+  // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
+  if (past && past.at !== bar.you) bar.from = past.at;
   return fields;
+}
+
+/**
+ * The bar is sent only when its dot says what the row's list says. A bar drawn from what the engine charges
+ * a lone reading is sent only when its dot also says how much the row costs and its lines are this member's.
+ */
+function drawnBar(scale: FactorScale | null, at: number | undefined, list: "healthy" | "needsWork", years: number,
+  texts: ReturnType<typeof barTexts>, own: (priced: Priced) => boolean): Factor["bar"] {
+  if (!scale?.bar || at === undefined || !barAgrees(scale.bar, at, list)) return null;
+  const { priced } = scale;
+  if (priced && ((list === "needsWork" && !severityAgrees(scale.bar, at, years)) || !own(priced))) return null;
+  return { ...scale.bar, you: at, youText: texts.you(scale) };
+}
+
+/**
+ * What else a member holds can cap a reading's cost or take it away: a waist beside a body mass index costs
+ * nothing. So each line of a lone reading's bar is asked of the member's own evidence, and the lines are
+ * theirs only when their cost crosses every one where the bar draws it: within fifteen percent of the line on
+ * a slope, and from under it to over it across a step.
+ */
+function ownLines(k: string, input: YouInputs, current: Score, { lines, stepped }: Priced, reference: number, kept: DateReadings) {
+  const row = current.rows[k];
+  const headline = (value: number) => targetHeadline(input.evidence, input.asOf, current.age, current.sex,
+    value === row.value ? undefined : { key: k, value, unit: row.unit }, kept)?.value ?? NaN;
+  const base = headline(reference), cost = (value: number) => headline(value) - base;
+  return lines.every(({ value, years, away }) => {
+    const step = away * 1e-6 * Math.max(1, Math.abs(value));
+    return stepped ? cost(value - step) < years && cost(value + step) >= years
+      : Math.abs(cost(value) - years) <= 0.15 * years + 0.005;
+  });
 }
 
 function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], state: YouView["state"] | "lifestyle") {
