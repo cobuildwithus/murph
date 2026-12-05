@@ -47,6 +47,7 @@ function peakOxygen(data: MemberEvidence, at: string, inputs: Record<string, unk
   if (peak !== null) {
     inputs.vo2_peak = peak / 3.5;
     inputs.vo2_method = cpet.length ? "cpet" : "watch";
+    inputs.vo2_instrument = cpet.length ? "lab_cpet" : String(vendor);
   }
 }
 function floorAndBalance(
@@ -286,6 +287,7 @@ function addStepCapacity(
     if (value !== null) {
       inputs.vo2_peak = value / model.policy.protocol.met_oxygen;
       inputs.vo2_method = "step";
+      inputs.vo2_instrument = "step";
     }
   }
 }
@@ -302,6 +304,8 @@ function centerPublishedLipids(result: Rows, age: number, sex: Sex) {
 
 function describeCapacity(result: Rows, inputs: Record<string, unknown>, age: number, sex: Sex) {
   const vo = result.vo2_peak;
+  // Which test or watch gave the number. It scores nothing.
+  if (vo && inputs.vo2_instrument) vo.instrument = String(inputs.vo2_instrument);
   if (vo && inputs.vo2_method === "step")
     Object.assign(vo, {
       grade: "C, checked recovery-pulse estimate",

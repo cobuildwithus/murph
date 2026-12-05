@@ -477,10 +477,11 @@ function settled(row: Contribution) {
   return aged > 0 && row.wear_confidence >= aged;
 }
 
-/** An earlier reading of today's measurement (unit, source, reference and stream) whose wording is known. */
+/** An earlier reading of today's measurement (unit, source, reference, stream and instrument) whose wording is known. */
 function comparable(k: string, now: Contribution, before: Contribution) {
   return now.unit === before.unit && now.source === before.source && now.reference === before.reference
-    && stream(now.series) === stream(before.series) && settled(now) && settled(before) && !ambiguousAnswer(k, before.value);
+    && stream(now.series) === stream(before.series) && now.instrument === before.instrument
+    && settled(now) && settled(before) && !ambiguousAnswer(k, before.value);
 }
 
 /**

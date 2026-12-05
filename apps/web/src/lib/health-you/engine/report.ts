@@ -207,6 +207,7 @@ export function finishFactors(rows: Rows, parts: Record<string, number>, age: nu
       const {
         grade,
         series: _series,
+        instrument: _instrument,
         level: _level,
         confidence: _confidence,
         session_pace: _sp,

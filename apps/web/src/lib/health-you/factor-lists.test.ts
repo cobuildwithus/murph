@@ -881,6 +881,36 @@ it("leaves a bar its target draws exactly as it was, with a reference at the sta
   }
 });
 
+it("compares a cardio fitness reading only with one from the same lab test or watch", () => {
+  const watch = (source: string, from: number, to: number, value: number) => Array.from({ length: from - to + 1 }, (_, i) =>
+    ({ date: offset(date, -from + i), method: "device_estimate", source, value }));
+  const lab = (back: number, value: number) => ({ date: offset(date, -back), method: "lab_cpet", value });
+  const member = (vo2: Observation[], preferred_source?: string): MemberEvidence => ({ profile: { ...profile, preferred_source },
+    joined: offset(date, -200), checkins: [{ date, smoking: "never" }], vo2 });
+  const fitness = (vo2: Observation[], preferred_source?: string) =>
+    buildViews(input(member(vo2, preferred_source))).you.factors.find(f => f.label === "Cardio fitness")!;
+  // The same instrument on both dates reads as a move.
+  expect(fitness([lab(182, 44), lab(3, 37)])).toMatchObject({ value: "37", change: { from: "44", direction: "down" } });
+  expect(fitness([...watch("garmin", 190, 60, 44), ...watch("garmin", 59, 0, 37)]).change).toMatchObject({ from: "44", direction: "down" });
+  // A lab test six months back and a watch's estimate today are two instruments.
+  const estimated = fitness([lab(182, 44), ...watch("garmin", 30, 0, 37)]);
+  expect(estimated).toMatchObject({ value: "37" });
+  expect(estimated).not.toHaveProperty("change");
+  expect(estimated.bar).not.toHaveProperty("from");
+  // So are two watches. The first by name is read today, and the older one alone before it.
+  const both = [...watch("garmin", 190, 0, 44), ...watch("apple", 12, 0, 37)];
+  const switched = fitness(both);
+  expect(switched).toMatchObject({ value: "37" });
+  expect(switched).not.toHaveProperty("change");
+  expect(switched.bar).not.toHaveProperty("from");
+  // The watch the member prefers is read on both dates.
+  expect(fitness(both, "garmin")).toMatchObject({ value: "44", change: null });
+  // The row says which instrument it is, and the name scores nothing.
+  const row = (evidence: MemberEvidence) => snapshot(evidence, date, profile.age, "2").vo2_peak;
+  expect([row(member([lab(3, 37)])), row(member(both)), row(member(both, "garmin"))].map(r => r.instrument)).toEqual(["lab_cpet", "apple", "garmin"]);
+  expect(row(member(both)).years).toBe(row(member(watch("apple", 12, 0, 37))).years);
+});
+
 interface ReferenceHistory {
   case: string;
   member: Observation;
