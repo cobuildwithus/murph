@@ -1,4 +1,4 @@
-import { barAgrees, factorList, factorScale } from "./factor-targets";
+import { barAgrees, factorList, factorScale, type FactorScale } from "./factor-targets";
 import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
@@ -177,12 +177,13 @@ function displayUnit(unit: string) {
   return lookup(units, unit) ?? unit;
 }
 const fmt = (v: number, decimals = 1) => v.toLocaleString("en-US", { maximumFractionDigits: decimals });
-/** A number on a bar is read small, so thousands are cut: "11k", and under ten thousand "6.9k" or "8k". */
+/** A number on a bar is read small, so thousands are cut to one decimal: "6.9k", "10.5k", "11k". */
 function short(v: number, decimals = 1) {
   if (Math.abs(Number(v.toFixed(decimals))) < 1000) return fmt(v, decimals);
-  const k = v / 1000;
-  return (Math.abs(k) < 10 ? k.toFixed(1).replace(/\.0$/, "") : String(Math.round(k))) + "k";
+  return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
 }
+/** One more decimal than the row writes, to tell apart two values that round to the same text. */
+const finer = (v: number, decimals = 1) => fmt(v, decimals + 1);
 function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
@@ -465,7 +466,8 @@ function stream(series?: string) {
  * A wearable row's value is read from the days its stream holds among the last nine up to its latest day,
  * and three are enough for a row. A move is read only when they are a full week. The engine cuts the row's
  * confidence by the share of a week those days make and by the age of the latest one, so a row at full
- * confidence for its age holds a week.
+ * confidence for its age holds a week. On its last day before going stale a row has no confidence left to
+ * read, and waits.
  */
 function settled(row: Contribution) {
   if (row.wear_confidence === undefined) return true;
@@ -531,39 +533,70 @@ function movedCloser(now?: { distance: number } | null, past?: { distance: numbe
 
 /**
  * The first question's answer in a joint answer, in that question's own words: "Every day" for daily visits,
- * living alone. The bar moves by the first question alone, and the model's derivation names it.
+ * living alone. The bar moves by the first question alone, and the model's derivation names it. `steps` are
+ * the joint answers that share it, each a step of the bar.
  */
 function firstAnswer(k: string, value: Contribution["value"]) {
-  const joint = lookup(model.evidence.derivations, k);
-  const [answer, rest] = Object.entries(joint?.codes ?? {}).find(([, code]) => code === value)?.[0].split("|") ?? [];
+  const joint = lookup(model.evidence.derivations, k), codes = Object.entries(joint?.codes ?? {});
+  const [answer, rest] = codes.find(([, code]) => code === value)?.[0].split("|") ?? [];
   if (!joint || rest === undefined) return undefined;
-  return Object.entries(habitSpec(joint.inputs[0])?.options ?? {}).find(([, code]) => code === answer)?.[0];
+  return { text: Object.entries(habitSpec(joint.inputs[0])?.options ?? {}).find(([, code]) => code === answer)?.[0],
+    steps: codes.filter(([answers]) => answers.split("|")[0] === answer).map(([, code]) => code) };
 }
 
 /**
  * A value as its bar writes it. The row's own value and unit stay whole. Bar text is read small, so it is
  * short: thousands are cut, a percent carries its sign, a whole hour drops its minutes, and a joint answer
- * is its first question's.
+ * is its first question's. With `fmt` the number and the answer are written as the row writes them, and
+ * with `finer` the number has one more decimal.
  */
-function barText(k: string, row: Contribution, saved?: SavedChoice) {
-  const shown = displayValue(k, row, saved, short);
+function barText(k: string, row: Contribution, saved?: SavedChoice, write = short) {
+  const shown = displayValue(k, row, saved, write);
   if (shown.unit === "%") return shown.value + "%";
-  return firstAnswer(k, row.value) ?? shown.value.replace(/h 0m$/, "h");
+  return (write === short ? firstAnswer(k, row.value)?.text : undefined) ?? shown.value.replace(/h 0m$/, "h");
+}
+
+/**
+ * The texts of one row's bar. The same text never stands at two places for two values:
+ * - a number cut to the text of a label it does not equal is written whole ("10,960" beside "11k");
+ * - two numbers that round to one text are told apart by one more decimal ("4.2" beside "4.23");
+ * - a joint answer on any step but the first that carries its first answer is written whole ("Every day,
+ *   living alone"), so a member on a near step is never shown the healthy step's words.
+ */
+function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) {
+  const own = barText(k, now, saved), whole = barText(k, now, saved, fmt), exact = barText(k, now, saved, finer);
+  // Each label's text, with the value behind it written to one more decimal.
+  const labels = new Map<string, string>();
+  return {
+    label(value: Contribution["value"]) {
+      const edge = { ...now, value, quit: undefined }, fine = barText(k, edge, undefined, finer);
+      let text = barText(k, edge);
+      if (text === own && text === barText(k, edge, undefined, fmt) && fine !== exact) text = fine;
+      labels.set(text, fine);
+      return text;
+    },
+    you(scale: FactorScale) {
+      const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
+      const joint = firstAnswer(k, now.value);
+      const borrowed = joint ? joint.steps.some(code => at(code) < at(now.value)) : (labels.get(own) ?? exact) !== exact;
+      return !borrowed ? own : own === whole ? exact : whole;
+    },
+  };
 }
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
 function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: Week[], showAge: boolean,
   kept: DateReadings) {
   const now = current.rows[k];
-  const scale = factorScale(k, now, current.age, current.sex, value => barText(k, { ...now, value, quit: undefined }));
-  const saved = input.answers?.get(k);
+  const saved = input.answers?.get(k), texts = barTexts(k, now, saved);
+  const scale = factorScale(k, now, current.age, current.sex, texts.label);
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
   // With no age to compare, the row's own years stand in.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
   const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list)
-    ? { ...scale.bar, you: point.at, youText: barText(k, now, saved) } : null;
+    ? { ...scale.bar, you: point.at, youText: texts.you(scale) } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   if (!bar) return fields;

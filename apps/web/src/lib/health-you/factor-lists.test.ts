@@ -475,11 +475,19 @@ it("leaves a joint answer unpriced when no healthy choice keeps the member's hou
   expect(visits("quarterly_shared").gain).toBe(0.3);
   expect(now.age!.value - 0.3).toBeCloseTo(target.age!.value, 10);
   expect(visits("weekly_shared")).toMatchObject({ list: "healthy", gain: null });
-  // The bar moves by the visits question alone, so its text is that question's answer. The row keeps both halves.
-  const alone = visits("weekly_alone");
+  // The bar moves by the visits question alone, so its end labels are that question's answers. Two steps
+  // carry each answer. Under the dot only the first is written that way: the second writes the whole
+  // answer, so a member on a near step never reads the healthy step's words.
+  const shared = visits("weekly_shared"), alone = visits("weekly_alone");
+  expect(shared.bar).toMatchObject({ stepped: true, youText: "Once a week", labels: [{ text: "Every day" }, { text: "Never" }] });
   expect(alone.value).toBe("Once a week, living alone");
-  expect(alone.bar).toMatchObject({ stepped: true, youText: "Once a week", labels: [{ text: "Every day" }, { text: "Never" }] });
+  expect(alone.bar).toMatchObject({ youText: "Once a week, living alone", labels: [{ text: "Every day" }, { text: "Never" }] });
+  expect(alone.bar!.you).toBeGreaterThan(shared.bar!.you);
+  expect(visits("daily_shared")).toMatchObject({ list: "healthy", bar: { youText: "Every day" } });
+  expect(visits("daily_alone")).toMatchObject({ list: "needsWork", bar: { youText: "Every day, living alone" } });
   expect(visits("several_shared").bar!.youText).toBe("2 to 4 times a week");
+  expect(visits("never_shared").bar!.youText).toBe("Never");
+  expect(visits("never_alone").bar!.youText).toBe("Never, living alone");
 });
 
 it("prices a creatinine result with the filtration worked out from it and shows those years once", () => {
@@ -559,12 +567,44 @@ it("judges photo-credited step days on the scale that scores them", () => {
   expect(plateau).toMatchObject({ value: "10,000", bar: { youText: "10k", labels: [{ text: "10k" }] } });
   expect(above).toMatchObject({ value: "11,000", bar: { youText: "11k" } });
   expect(steps(59, 7_000)).toMatchObject({ list: "needsWork", gain: 0.3, bar: { youText: "7k" } });
-  // Honest rounding: one decimal under ten thousand, none from there.
-  expect([steps(59, 6_949).bar!.youText, steps(59, 9_949).bar!.youText, steps(59, 9_960).bar!.youText, steps(59, 10_499).bar!.youText])
-    .toEqual(["6.9k", "9.9k", "10k", "10k"]);
+  // One decimal at every size, with a trailing zero dropped.
+  expect([6_949, 9_949, 10_499, 11_600].map(goal => steps(59, goal).bar!.youText)).toEqual(["6.9k", "9.9k", "10.5k", "11.6k"]);
+  // 9,960 would be cut to "10k", the plateau's label, without being 10,000. It is written whole.
+  expect(steps(59, 9_960)).toMatchObject({ list: "needsWork", bar: { youText: "9,960", labels: [{ text: "10k" }] } });
   const edge = steps(60, 8_000);
   expect(edge).toMatchObject({ list: "healthy", gain: null });
   expect(edge.bar!.labels.map(l => l.text)).toEqual(["8k"]);
+});
+
+it("writes the member's value whole when its short text would read as a label for another value", () => {
+  const wrist = (value: number) => {
+    const metrics = Array.from({ length: 30 }, (_, i) => ({ date: offset(date, -i), key: "steps", method: "device",
+      provider: "garmin", unit: "steps", value }));
+    return buildCurrentViews(input(adapt({ profile, joined: offset(date, -40), metrics, checkins: [{ date, smoking: "never" }] })))
+      .you.factors.find(f => f.key === "steps")!;
+  };
+  // At 54 a wrist's plateau is 11,000 steps, and the bar labels it "11k".
+  expect(wrist(10_500)).toMatchObject({ value: "10,500", list: "needsWork", bar: { youText: "10.5k", labels: [{ text: "11k" }] } });
+  expect(wrist(10_960)).toMatchObject({ value: "10,960", list: "needsWork", bar: { youText: "10,960", labels: [{ text: "11k" }] } });
+  expect(wrist(11_000)).toMatchObject({ value: "11,000", list: "healthy", bar: { youText: "11k", labels: [{ text: "11k" }] } });
+  expect(wrist(11_600).bar!.youText).toBe("11.6k");
+});
+
+it("tells two values that round to one text apart by one more decimal", () => {
+  // At 44 a woman's albumin reference is a little over 4.2, and both write "4.2" at one decimal.
+  const albumin = (value: number) => buildCurrentViews(input({ profile: { ...profile, age: 44 }, checkins: [{ date, smoking: "never" }],
+    labs: [{ date, marker: "albumin", value, unit: "g/dL" }] })).you.factors.find(f => f.key === "albumin")!;
+  const under = albumin(4.2);
+  expect(under).toMatchObject({ value: "4.2", list: "needsWork", bar: { youText: "4.2", labels: [{ text: "4.21" }] } });
+  expect(under.bar!.you).toBeLessThan(under.bar!.labels[0].at);
+  // A value that reads differently leaves the label at the row's own decimals.
+  expect(albumin(4.3)).toMatchObject({ list: "healthy", bar: { youText: "4.3", labels: [{ text: "4.2" }] } });
+  // The member's own number gets the decimal when the label is the round one.
+  const bmi = (value: number) => buildCurrentViews(input({ profile, body: [{ date, bmi: value }], checkins: [{ date, smoking: "never" }] }))
+    .you.factors.find(f => f.key === "bmi")!;
+  expect(bmi(25.04)).toMatchObject({ value: "25", list: "needsWork", bar: { youText: "25.04", labels: [{ text: "20" }, { text: "25" }] } });
+  expect(bmi(24.96)).toMatchObject({ value: "25", list: "healthy", bar: { youText: "24.96" } });
+  expect(bmi(25)).toMatchObject({ value: "25", list: "healthy", bar: { youText: "25", labels: [{ text: "20" }, { text: "25" }] } });
 });
 
 it("puts a reading on the better side of its reference in Healthy and draws a bar only when the dot agrees", () => {
@@ -665,9 +705,11 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
     if (!row.bar) continue;
     const { you, youText, from, labels, zones } = row.bar;
     expect(zones.some((z, i) => z.tone === "healthy" && z.to - (zones[i - 1]?.to ?? 0) >= 0.04)).toBe(true);
-    // Every bar says the member's value in its own short text.
+    // Every bar says the member's value in its own text: short, or whole as the row writes it.
     expect(youText?.length, key).toBeGreaterThan(0);
-    expect(youText, key).not.toMatch(/\d,\d{3}/);
+    if (/\d,\d{3}/.test(youText!)) expect(youText, key).toBe(row.value);
+    // A number under the dot reads the same as a label only when the dot sits on that label.
+    if (!row.bar.stepped) for (const label of labels) if (label.text === youText) expect(Math.abs(label.at - you), key).toBeLessThan(1e-3);
     labels.slice(1).forEach((label, i) => expect(label.at - labels[i].at).toBeGreaterThanOrEqual(0.12 - Number.EPSILON));
     for (const n of [you, ...(from === undefined ? [] : [from]), ...labels.map(l => l.at)]) {
       expect(n).toBeGreaterThanOrEqual(0);
