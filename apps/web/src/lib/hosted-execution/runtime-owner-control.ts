@@ -139,22 +139,28 @@ async function readClaimStartInputsBestEffort(input: {
         .catch(() => undefined)
     : Promise.resolve(undefined);
 
+  let workspaceResult: Awaited<typeof workspacePromise> | undefined;
+  let runtimeCryptoContext: Awaited<typeof cryptoPromise>;
+  const trackedWorkspacePromise = workspacePromise.then((value) => {
+    workspaceResult = value;
+  });
+  const trackedCryptoPromise = cryptoPromise.then((value) => {
+    runtimeCryptoContext = value;
+  });
+
   // Never let slow optional enrichment delay or time out a committed claim.
+  // If workspaceRead already finished when the deadline fires, keep it even if
+  // runtimeCryptoContext is still pending.
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = Symbol("claim_enrichment_timeout");
-  const raced = await Promise.race([
-    Promise.all([workspacePromise, cryptoPromise]),
-    new Promise<typeof timedOut>((resolve) => {
-      timer = setTimeout(() => resolve(timedOut), HOSTED_RUNTIME_CLAIM_ENRICHMENT_TIMEOUT_MS);
+  await Promise.race([
+    Promise.all([trackedWorkspacePromise, trackedCryptoPromise]),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, HOSTED_RUNTIME_CLAIM_ENRICHMENT_TIMEOUT_MS);
     }),
   ]);
   if (timer !== undefined) clearTimeout(timer);
-  if (raced === timedOut) {
-    return {};
-  }
 
-  const [workspaceResult, runtimeCryptoContext] = raced;
-  const workspaceProvisioned = workspaceResult?.workspace !== null && workspaceResult !== null;
+  const workspaceProvisioned = workspaceResult?.workspace !== null && workspaceResult !== undefined && workspaceResult !== null;
   const candidateWorkspace = workspaceResult?.workspaceRead;
   const candidateCrypto = workspaceProvisioned ? runtimeCryptoContext : undefined;
   const workspaceBytes = candidateWorkspace ? measureSerializedUtf8Bytes(candidateWorkspace) : null;

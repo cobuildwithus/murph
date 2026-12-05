@@ -36,6 +36,7 @@ import {
 } from "@murphai/hosted-execution/assistant-identifiers";
 import {
   createAssistantInputAttachmentEvidenceFromInboxCapture,
+  isAssistantHostedImageCompletionEvent,
   recordHostedMailboxAssistantInputItem,
   readAssistantInputEvent,
   updateAssistantInputAttachmentEvidence,
@@ -527,7 +528,10 @@ async function stageHostedConversationMailboxItem(
     });
   }
 
-  const linqDeliveryContext = buildHostedAssistantLinqDeliveryContextFromWake(decoded.wake);
+  const linqDeliveryContext = buildHostedAssistantLinqDeliveryContextFromWake(
+    decoded.wake,
+    { mailboxItemId: input.item.item.id },
+  );
   const emailDeliveryContext = buildHostedAssistantEmailDeliveryContextFromWake(decoded.wake);
   const importedOutcome = {
     ...(foregroundAssistantInputId ? { assistantInputId: foregroundAssistantInputId } : {}),
@@ -1418,6 +1422,7 @@ async function stageHostedConversationAssistantInputEvent(input: {
     });
     if (input.item.durablyConsumed !== true) {
       await enqueueHostedPendingAssistantInputId({
+        hasImageCompletionCandidate: isAssistantHostedImageCompletionEvent(event),
         inputId: event.inputId,
         vaultRoot: input.vaultRoot,
       });
@@ -1462,6 +1467,7 @@ async function stageHostedConversationAssistantInputEvent(input: {
         return;
       }
       await enqueueHostedPendingAssistantInputId({
+        hasImageCompletionCandidate: isAssistantHostedImageCompletionEvent(event),
         inputId: event.inputId,
         vaultRoot: input.vaultRoot,
       });

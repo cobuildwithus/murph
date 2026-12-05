@@ -25,6 +25,7 @@ import {
   removeTempRoot,
   requireEventIndex,
   sha256Hex,
+  stagePendingLinqAssistantInputForMailboxItem,
   withRealTimeout,
 } from "./hosted-runtime-workspace-entrypoint.harness.ts";
 
@@ -48,6 +49,7 @@ import {
   HostedCanonicalWriteOutcomeUnknownError,
   HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
   initializeVault,
+  persistHostedRuntimeStateAtCanonicalBoundary,
   readJsonlRecords,
   runCanonicalWrite,
   showAutomation,
@@ -91,6 +93,12 @@ import {
 import {
   readHostedMailboxImportState,
 } from "../src/hosted-runtime/mailbox-state.ts";
+import {
+  compactHostedPendingAssistantInputIds,
+} from "../src/hosted-runtime/pending-input-index.ts";
+import type {
+  RuntimeWakeSignal,
+} from "../src/hosted-runtime/runtime-wake.ts";
 import {
   HostedRuntimeArtifactReadError,
   type HostedRuntimePlatform,
@@ -1876,7 +1884,10 @@ describe("hosted workspace runtime entrypoint", () => {test("runs assistant outb
           workspaceSnapshotPort: initialPlatform.workspaceSnapshotPort,
         },
         async runAssistantPhase(input) {
-          assert.equal(append, true);
+          await persistHostedRuntimeStateAtCanonicalBoundary();
+          if (!append) {
+            return { progressed: false };
+          }
           await runCanonicalWrite({
             vaultRoot: input.restored.vaultRoot,
             operationType: "hosted_canonical_write_test",
@@ -3038,6 +3049,399 @@ describe("hosted workspace runtime entrypoint", () => {test("runs assistant outb
       assert.equal(outcome, abortReason);
       assert.equal(checkpointRequests.length, 0);
     } finally {
+      await removeTempRoot(vaultRoot);
+    }
+  });
+
+  test.each(["before_reply", "after_reply_canonical_write"] as const)(
+    "skips pre-provider mailbox checkpoint on a warm plain-text turn after a canonical write and recovers cleanly on crash (%s)",
+    async (crashPoint) => {
+      const warmVaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
+      const restoredVaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
+      const events: string[] = [];
+      const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+      const restoredCheckpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+      const artifactBytesByHash = new Map<string, Uint8Array>();
+      const baseSnapshotRef = createWorkspaceSnapshotV2Ref("snapshot-warm-plain-text-base");
+      const mailboxItems: HostedMailboxItem[] = [];
+      const conversationItem = createMailboxItem({
+        id: `mailbox_item_warm_plain_text_${crashPoint}`,
+        lane: "conversation",
+        laneSeq: "1",
+      });
+      const abortController = new AbortController();
+      const abortReason = new Error(`Synthetic warm plain-text crash (${crashPoint}).`);
+      const innerWakeSignal = createCoalescingRuntimeWakeSignal();
+      let turn1Completed = false;
+      let turn2WakeScheduled = false;
+      let assistantPhaseCalls = 0;
+      let checkpointCountBeforeTurn2Assistant = -1;
+      let latestWorkspace = createWorkspaceState({
+        snapshotRef: baseSnapshotRef,
+        version: "0",
+      });
+      const runtimeWakeSignal: RuntimeWakeSignal = {
+        consumePending: () => innerWakeSignal.consumePending(),
+        notify: (input) => innerWakeSignal.notify(input),
+        wait(signal) {
+          if (turn1Completed && !turn2WakeScheduled) {
+            turn2WakeScheduled = true;
+            mailboxItems.push(conversationItem);
+            innerWakeSignal.notify();
+          }
+          return innerWakeSignal.wait(signal);
+        },
+      };
+      const restoreBaseSnapshot = async (durableRoot: string) => {
+        await initializeVault({ createdAt: TEST_NOW, vaultRoot: durableRoot });
+        await compactHostedPendingAssistantInputIds({ vaultRoot: durableRoot });
+      };
+      const workspaceSnapshotPort = {
+        async abortSnapshotSession() {
+          throw new Error("Warm plain-text crash test should not abort snapshots.");
+        },
+        async completeSnapshotSession() {
+          throw new Error("Warm plain-text crash test should not complete snapshots.");
+        },
+        async putSnapshotObjectDirect() {
+          throw new Error("Warm plain-text crash test should not upload snapshots.");
+        },
+        async restoreWorkspaceSnapshot(input: { durableRoot: string }) {
+          await restoreBaseSnapshot(input.durableRoot);
+        },
+        async startSnapshotSession() {
+          throw new Error("Warm plain-text crash test should not start snapshots.");
+        },
+      };
+
+      try {
+        await expect(
+          runHostedWorkspaceRuntimeJobInProcess(
+            createWorkspaceRuntimeJobInput({
+              request: {
+                runnerIdleTtlMs: 120_000,
+                workspaceVersion: latestWorkspace.version,
+              },
+            }),
+            {
+              async createCheckpointSnapshot() {
+                throw new Error("Warm plain-text crash test must abort before idle snapshotting.");
+              },
+              async importItem(item) {
+                events.push(`import:${item.item.lane}:${item.item.laneSeq}`);
+                await stagePendingLinqAssistantInputForMailboxItem({
+                  item: item.item,
+                  vaultRoot: warmVaultRoot,
+                });
+                return { status: "imported" };
+              },
+              platform: createPlatform({
+                artifactBytesByHash,
+                events,
+                mailboxPort: createMailboxPort({
+                  events,
+                  items: mailboxItems,
+                }),
+                workspacePort: createWorkspacePort({
+                  checkpointRequests,
+                  checkpointWorkspace(request) {
+                    latestWorkspace = createWorkspaceState({
+                      inboxMediaRetentionWakeAt: request.inboxMediaRetentionWakeAt ?? null,
+                      nextWakeAt: request.nextWakeAt ?? null,
+                      nextWakeReason: request.nextWakeReason ?? null,
+                      redactedStatus: request.redactedStatus ?? null,
+                      snapshotRef: request.snapshotRef,
+                      version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                    });
+                    if (
+                      crashPoint === "after_reply_canonical_write"
+                      && checkpointRequests.length === 2
+                      && !abortController.signal.aborted
+                    ) {
+                      abortController.abort(abortReason);
+                    }
+                    return latestWorkspace;
+                  },
+                  events,
+                  workspace: latestWorkspace,
+                }),
+                workspaceSnapshotPort,
+              }),
+              runtimeWakeSignal,
+              signal: abortController.signal,
+              async runAssistantPhase(input) {
+                assistantPhaseCalls += 1;
+                if (assistantPhaseCalls === 1) {
+                  events.push("assistant:turn1");
+                  await runCanonicalWrite({
+                    vaultRoot: input.restored.vaultRoot,
+                    operationType: "hosted_canonical_write_test",
+                    summary: "Turn 1 canonical write leaving active receipt head.",
+                    occurredAt: TEST_NOW,
+                    mutate: async ({ batch }) => {
+                      await batch.stageTextWrite(
+                        "bank/conditions/warm-turn-1.md",
+                        "turn 1 durable health context\n",
+                      );
+                    },
+                  });
+                  turn1Completed = true;
+                  return { progressed: false };
+                }
+
+                events.push("assistant:turn2");
+                checkpointCountBeforeTurn2Assistant = checkpointRequests.length;
+                if (crashPoint === "before_reply") {
+                  abortController.abort(abortReason);
+                  throw abortReason;
+                }
+                await runCanonicalWrite({
+                  vaultRoot: input.restored.vaultRoot,
+                  operationType: "hosted_canonical_write_test",
+                  summary: "Turn 2 canonical write carrying imported mailbox progress.",
+                  occurredAt: TEST_NOW,
+                  mutate: async ({ batch }) => {
+                    await batch.stageTextWrite(
+                      "journal/2026-04-27.md",
+                      "turn 2 durable journal note\n",
+                    );
+                  },
+                });
+                return { progressed: false };
+              },
+              vaultRoot: warmVaultRoot,
+            },
+          ),
+        ).rejects.toBe(abortReason);
+
+        assert.equal(assistantPhaseCalls, 2);
+        assert.equal(checkpointCountBeforeTurn2Assistant, 1);
+        assert.ok(
+          requireEventIndex(events, "import:conversation:1")
+            < requireEventIndex(events, "assistant:turn2"),
+        );
+
+        if (crashPoint === "before_reply") {
+          assert.deepEqual(checkpointRequests.map((request) => request.reason), [
+            "canonical_runtime_commit",
+          ]);
+          assert.equal(
+            latestWorkspace.redactedStatus?.hostedMailboxConversationImportedSeq,
+            undefined,
+          );
+          assert.equal(
+            typeof latestWorkspace.redactedStatus?.hostedCanonicalWriteReceiptLogSha256,
+            "string",
+          );
+        } else {
+          assert.deepEqual(checkpointRequests.map((request) => request.reason), [
+            "canonical_runtime_commit",
+            "canonical_runtime_commit",
+          ]);
+          assert.equal(
+            checkpointRequests[1]?.redactedStatus?.hostedMailboxConversationImportedSeq,
+            "1",
+          );
+          assert.equal(
+            typeof checkpointRequests[1]?.nextDefaultProcessingWakeAt,
+            "string",
+          );
+          assert.equal(
+            checkpointRequests[1]?.nextDefaultProcessingWakeReason,
+            "assistant",
+          );
+        }
+
+        const restoredImportedSeqs: string[] = [];
+        await runHostedWorkspaceRuntimeJobInProcess(
+          createWorkspaceRuntimeJobInput({
+            request: {
+              workspaceVersion: latestWorkspace.version,
+            },
+          }),
+          {
+            async createCheckpointSnapshot(snapshotInput) {
+              assert.equal(snapshotInput.reason, "idle_shutdown");
+              const snapshot = await createVaultSnapshotBundle({ vaultRoot: restoredVaultRoot });
+              artifactBytesByHash.set(snapshot.hash, snapshot.bytes);
+              return { snapshotRef: snapshot.snapshotRef };
+            },
+            async importItem(item) {
+              restoredImportedSeqs.push(item.item.laneSeq);
+              await stagePendingLinqAssistantInputForMailboxItem({
+                item: item.item,
+                vaultRoot: restoredVaultRoot,
+              });
+              return { status: "imported" };
+            },
+            platform: createPlatform({
+              artifactBytesByHash,
+              events,
+              mailboxPort: createMailboxPort({
+                events,
+                items: [conversationItem],
+              }),
+              workspacePort: createWorkspacePort({
+                checkpointRequests: restoredCheckpointRequests,
+                events,
+                workspace: latestWorkspace,
+              }),
+              workspaceSnapshotPort,
+            }),
+            async runAssistantPhase() {
+              return { progressed: false };
+            },
+            vaultRoot: restoredVaultRoot,
+          },
+        );
+
+        assert.equal(
+          await readFile(
+            path.join(restoredVaultRoot, "bank", "conditions", "warm-turn-1.md"),
+            "utf8",
+          ),
+          "turn 1 durable health context\n",
+        );
+        assert.deepEqual(restoredImportedSeqs, ["1"]);
+        if (crashPoint === "after_reply_canonical_write") {
+          assert.equal(
+            await readFile(
+              path.join(restoredVaultRoot, "journal", "2026-04-27.md"),
+              "utf8",
+            ),
+            "turn 2 durable journal note\n",
+          );
+        }
+      } finally {
+        await removeTempRoot(warmVaultRoot);
+        await removeTempRoot(restoredVaultRoot);
+      }
+    },
+  );
+
+  test("reads mailbox watermarks before wakes so a concurrent status publication cannot publish an advanced watermark with a stale empty wake", async () => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-entrypoint-"));
+    const events: string[] = [];
+    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+    const artifactBytesByHash = new Map<string, Uint8Array>();
+    const baseSnapshotRef = createWorkspaceSnapshotV2Ref("snapshot-torn-read-base");
+    const mailboxItems: HostedMailboxItem[] = [];
+    const conversationItem = createMailboxItem({
+      id: "mailbox_item_concurrent_status_torn_read",
+      lane: "conversation",
+      laneSeq: "1",
+    });
+    const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
+    const actualInspect = mocks.actualInspectHostedPendingAssistantInputWakeCandidate;
+    assert.ok(actualInspect);
+
+    try {
+      await runHostedWorkspaceRuntimeJobInProcess(
+        createWorkspaceRuntimeJobInput({
+          request: {
+            workspaceVersion: "0",
+          },
+        }),
+        {
+          async createCheckpointSnapshot(snapshotInput) {
+            const snapshot = await createVaultSnapshotBundle({ vaultRoot });
+            artifactBytesByHash.set(snapshot.hash, snapshot.bytes);
+            events.push(`snapshot:${snapshotInput.reason}`);
+            return { snapshotRef: snapshot.snapshotRef };
+          },
+          async importItem(item) {
+            events.push(`import:${item.item.lane}:${item.item.laneSeq}`);
+            await stagePendingLinqAssistantInputForMailboxItem({
+              item: item.item,
+              vaultRoot,
+            });
+            return { status: "imported" };
+          },
+          platform: createPlatform({
+            artifactBytesByHash,
+            events,
+            mailboxPort: createMailboxPort({
+              events,
+              items: mailboxItems,
+            }),
+            workspacePort: createWorkspacePort({
+              checkpointRequests,
+              events,
+              workspace: createWorkspaceState({
+                snapshotRef: baseSnapshotRef,
+                version: "0",
+              }),
+            }),
+            workspaceSnapshotPort: {
+              async abortSnapshotSession() {
+                throw new Error("Torn-read test should not abort snapshots.");
+              },
+              async completeSnapshotSession() {
+                throw new Error("Torn-read test should not complete snapshots.");
+              },
+              async putSnapshotObjectDirect() {
+                throw new Error("Torn-read test should not upload snapshots.");
+              },
+              async restoreWorkspaceSnapshot(input) {
+                await initializeVault({ createdAt: TEST_NOW, vaultRoot: input.durableRoot });
+                await compactHostedPendingAssistantInputIds({ vaultRoot: input.durableRoot });
+              },
+              async startSnapshotSession() {
+                throw new Error("Torn-read test should not start snapshots.");
+              },
+            },
+          }),
+          runtimeWakeSignal,
+          async runAssistantPhase(input) {
+            mocks.inspectHostedPendingAssistantInputWakeCandidate.mockImplementationOnce(
+              async (inspectInput) => {
+                const staleResult = await actualInspect(inspectInput);
+                assert.deepEqual(staleResult, {
+                  hasCandidate: false,
+                  indexComplete: true,
+                });
+                mailboxItems.push(conversationItem);
+                runtimeWakeSignal.notify();
+                await vi.waitFor(async () => {
+                  const state = await readHostedMailboxImportState({
+                    vaultRoot: input.restored.vaultRoot,
+                  });
+                  assert.equal(state.watermarks.conversation, "1");
+                }, { timeout: 5_000 });
+                return staleResult;
+              },
+            );
+            await persistHostedRuntimeStateAtCanonicalBoundary();
+            await persistHostedRuntimeStateAtCanonicalBoundary();
+            return { progressed: false };
+          },
+          vaultRoot,
+        },
+      );
+
+      const canonicalCommits = checkpointRequests.filter(
+        (request) => request.reason === "canonical_runtime_commit",
+      );
+      assert.equal(canonicalCommits.length, 2);
+      // First status publication read mailbox watermarks before wakes: even
+      // though the concurrent plain-text import reached seq 1 before wake
+      // inspection returned its stale empty result, Web still sees seq 0
+      // (positive lag) instead of seq 1 paired with a null wake.
+      assert.equal(
+        canonicalCommits[0]?.redactedStatus?.hostedMailboxConversationImportedSeq,
+        undefined,
+      );
+      assert.equal(canonicalCommits[0]?.nextDefaultProcessingWakeAt, null);
+      // Second status publication reads the advanced seq 1 watermark and the
+      // due assistant wake coherently.
+      assert.equal(
+        canonicalCommits[1]?.redactedStatus?.hostedMailboxConversationImportedSeq,
+        "1",
+      );
+      assert.equal(typeof canonicalCommits[1]?.nextDefaultProcessingWakeAt, "string");
+      assert.equal(canonicalCommits[1]?.nextDefaultProcessingWakeReason, "assistant");
+    } finally {
+      mocks.inspectHostedPendingAssistantInputWakeCandidate.mockImplementation(actualInspect);
       await removeTempRoot(vaultRoot);
     }
   });

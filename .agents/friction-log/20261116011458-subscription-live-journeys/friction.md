@@ -1,6 +1,7 @@
 ---
 title: 'Subscription live journeys mount the developer''s own Codex MCP servers and app connectors'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5646'
 ---
 
 ## Expected Behavior

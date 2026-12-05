@@ -9,6 +9,7 @@ import {
   getAssistantSession,
   listAssistantSessions,
   listAssistantTranscriptEntries,
+  listAssistantTranscriptTailEntries,
   resolveAssistantSession,
   restoreAssistantSessionSnapshot,
   saveAssistantSession,
@@ -120,6 +121,7 @@ export interface AssistantRuntimeStateService {
   transcripts: {
     append: (sessionId: string, entries: readonly AssistantTranscriptEntryInput[]) => Promise<AssistantTranscriptEntry[]>
     list: (sessionId: string) => Promise<AssistantTranscriptEntry[]>
+    listTail: (sessionId: string, options: { maxBytes: number }) => Promise<AssistantTranscriptEntry[]>
   }
   turns: {
     acceptedInputs: {
@@ -174,6 +176,7 @@ export function createAssistantRuntimeStateService(vault: string): AssistantRunt
     transcripts: {
       append: (sessionId, entries) => appendAssistantTranscriptEntries(vault, sessionId, entries),
       list: (sessionId) => listAssistantTranscriptEntries(vault, sessionId),
+      listTail: (sessionId, options) => listAssistantTranscriptTailEntries(vault, sessionId, options),
     },
     turns: {
       acceptedInputs: {

@@ -1285,6 +1285,7 @@ async function resolveHostedRuntimeStatusCheckpointWakes(input: {
   requestedNextWakeReason: string | null;
   requestedNextWakeAutonomous: boolean;
   runtimeEnv: Readonly<Record<string, string>>;
+  systemMailboxState?: HostedSystemMailboxState;
   vaultRoot: string;
 }) {
   const systemMailboxWakes = await resolveHostedSystemMailboxWakeCandidates({
@@ -1293,6 +1294,7 @@ async function resolveHostedRuntimeStatusCheckpointWakes(input: {
       ? { allowedRouteActions: ["run-assistant-ask"] as const }
       : {}),
     now: () => input.checkpointNow,
+    ...(input.systemMailboxState ? { state: input.systemMailboxState } : {}),
     vaultRoot: input.vaultRoot,
   });
   const defaultProcessingWake =
@@ -2299,6 +2301,15 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           checkpointNowMs,
         );
         const wakesStartedAt = performance.now();
+        // Read watermarks before wakes (inverse of importer write order: pending
+        // input / system queue first, watermarks second) so a concurrent status
+        // publisher cannot publish an advanced watermark with a stale empty wake.
+        const mailboxState = await readHostedMailboxImportState({
+          vaultRoot: restored.vaultRoot,
+        });
+        const systemMailboxState = await readHostedSystemMailboxState(
+          restored.vaultRoot,
+        );
         const {
           checkpointProcessingWake,
           defaultProcessingWake,
@@ -2319,6 +2330,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               servicedDueWakeKeys,
             }),
           runtimeEnv: invocationRuntimeEnv,
+          systemMailboxState,
           vaultRoot: restored.vaultRoot,
         });
         const resolveWakesMs = Math.round(performance.now() - wakesStartedAt);
@@ -2329,6 +2341,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         const progressStatusStartedAt = performance.now();
         const redactedStatus = await withHostedMailboxProgressStatus({
           assistantExecutionBlocked,
+          mailboxState,
+          systemMailboxState,
           workspaceVersion: (BigInt(expectedWorkspaceVersion) + 1n).toString(),
           redactedStatus: {
             ...checkpointRequestBuilder.readRedactedStatus(),
@@ -3195,6 +3209,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     await workspaceSystemWork.recover(
       systemMailboxProcessingMode ? modelFreeRouteActions : undefined,
     );
+    const deferredStartupBackground = createHostedDeferredStartupBackgroundController({
+      initialMailboxImport,
+      systemMailboxProcessingMode,
+    });
     let systemMailboxForegroundRecheckRequested = false;
     const returnSystemMailboxProcessingModeAfterInitialImport = async () => {
       const initialSystemMailboxProgressGeneration =
@@ -4838,7 +4856,17 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                 options.runAssistantPhase ?? runHostedWorkspaceAssistantPhase
               )({
                 ...phaseInput,
-                onProviderRequestStarted: closeDeviceImportAdmission,
+                onProviderRequestStarted: () => {
+                  closeDeviceImportAdmission();
+                  deferredStartupBackground.kickControllers();
+                },
+                ...buildInitialAssistantBootstrapPhaseOptions({
+                  confirmedAssistantTargetEnv,
+                  initialAssistantBootstrap,
+                  invocationAssistantTarget,
+                  passOrdinal,
+                  systemMailboxForegroundWakePrefetch,
+                }),
                 ...(providerStartAtAssistantPhaseCallback
                   ? {
                       providerStartCriticalPath:
@@ -5207,7 +5235,12 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         clinicalEnrichmentController?.closeAndRequeue(),
       ]);
     };
-    clinicalEnrichmentController.kick();
+    deferredStartupBackground.attachControllers({
+      clinicalEnrichmentController,
+      detachedAssistantAskController,
+      ordinaryConsentedAssistantAskSelected,
+      selectedSystemMailboxOwnerItem,
+    });
     if (
       ordinaryConsentedAssistantAskSelected
       && selectedSystemMailboxOwnerItem !== null
@@ -5229,10 +5262,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         void completion.then(releaseExactCompletion, releaseExactCompletion);
         return completion;
       };
-    } else {
-      // Approved continuations retain their foreground-priority drain behavior.
-      detachedAssistantAskController.kick();
     }
+    deferredStartupBackground.kickImmediatelyIfNotDeferred();
     const runDurableCheckpointEffectsBestEffort = async (effectOptions: {
       vaultShareProjectionResult?: HostedVaultShareProjectionOfferResult;
       withholdVaultShareDependentEffects?: boolean;
@@ -7218,6 +7249,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             : {}),
           requestIdKind: "idle-wake",
         });
+        deferredStartupBackground.kickControllers();
         const committedInboxMediaRetentionWakeDue = isHostedInboxMediaRetentionWakeDue({
           nowMs: Date.now(),
           workspace: committedWorkspace,
@@ -10430,6 +10462,71 @@ function hasHostedRuntimeEnvValue(
   key: string,
 ): boolean {
   return typeof env[key] === "string" && env[key].trim().length > 0;
+}
+
+function createHostedDeferredStartupBackgroundController(input: {
+  initialMailboxImport: Parameters<typeof hostedMailboxImportHasForegroundConversationWork>[0];
+  systemMailboxProcessingMode: boolean;
+}) {
+  const defer = !input.systemMailboxProcessingMode
+    && hostedMailboxImportHasForegroundConversationWork(input.initialMailboxImport);
+  let kicked = false;
+  let controllers: {
+    clinicalEnrichmentController: { kick(): void } | null;
+    detachedAssistantAskController: { kick(): void } | null;
+    ordinaryConsentedAssistantAskSelected: boolean;
+    selectedSystemMailboxOwnerItem: unknown;
+  } | null = null;
+
+  const kickControllers = (): void => {
+    if (kicked || !controllers) {
+      return;
+    }
+    kicked = true;
+    controllers.clinicalEnrichmentController?.kick();
+    if (!(controllers.ordinaryConsentedAssistantAskSelected && controllers.selectedSystemMailboxOwnerItem !== null)) {
+      // Approved continuations retain their foreground-priority drain behavior.
+      controllers.detachedAssistantAskController?.kick();
+    }
+  };
+  return {
+    attachControllers(next: NonNullable<typeof controllers>): void {
+      controllers = next;
+    },
+    kickControllers,
+    kickImmediatelyIfNotDeferred(): void {
+      if (!defer) {
+        kickControllers();
+      }
+    },
+  };
+}
+
+function buildInitialAssistantBootstrapPhaseOptions(input: {
+  confirmedAssistantTargetEnv: unknown;
+  initialAssistantBootstrap: import("@murphai/operator-config/hosted-assistant-config").HostedAssistantBootstrapResult | null;
+  invocationAssistantTarget: import("@murphai/operator-config/assistant-backend").AssistantModelTarget | null;
+  passOrdinal: number;
+  systemMailboxForegroundWakePrefetch: unknown;
+}): {
+  initialAssistantBootstrap?: import("@murphai/operator-config/hosted-assistant-config").HostedAssistantBootstrapResult;
+  initialAssistantDefaultTarget?: import("@murphai/operator-config/assistant-backend").AssistantModelTarget;
+} {
+  if (
+    input.passOrdinal !== 1
+    || Boolean(input.confirmedAssistantTargetEnv)
+    || Boolean(input.systemMailboxForegroundWakePrefetch)
+  ) {
+    return {};
+  }
+  return {
+    ...(input.initialAssistantBootstrap
+      ? { initialAssistantBootstrap: input.initialAssistantBootstrap }
+      : {}),
+    ...(input.invocationAssistantTarget
+      ? { initialAssistantDefaultTarget: input.invocationAssistantTarget }
+      : {}),
+  };
 }
 
 // Read-only protected checkpoint diagnostics reuse the pending-index schema owner.

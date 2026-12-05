@@ -148,6 +148,7 @@ export async function prepareHostedAssistantAutomationForWake(
     managedAutoReplyChannels?: readonly HostedAssistantRuntimeManagedAutoReplyChannel[];
   },
   options: {
+    assistantBootstrap?: HostedAssistantBootstrapResult | null;
     operatorHomeRoot?: string | null;
   } = {},
 ): Promise<HostedAssistantRuntimeReadinessState> {
@@ -157,6 +158,7 @@ export async function prepareHostedAssistantAutomationForWake(
     runtimeEnv,
     resolvedConfig,
     {
+      assistantBootstrap: options.assistantBootstrap ?? null,
       enableAssistantChannelReconciliation: false,
       operatorHomeRoot: options.operatorHomeRoot ?? null,
     },
@@ -480,7 +482,9 @@ export async function readHostedAssistantExecutionDefaultTarget(input: {
 export async function hydrateHostedExecutionDefaultTarget(
   executionContext: AssistantExecutionContext,
   input: {
+    assistantBootstrap?: HostedAssistantBootstrapResult | null;
     homeDirectory?: string;
+    precomputedDefaultTarget?: AssistantModelTarget | null;
     runtimeEnv?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<AssistantExecutionContext> {
@@ -488,10 +492,13 @@ export async function hydrateHostedExecutionDefaultTarget(
     return executionContext;
   }
 
-  const defaultTarget = await readHostedAssistantExecutionDefaultTarget({
-    homeDirectory: input.homeDirectory,
-    runtimeEnv: input.runtimeEnv,
-  });
+  const defaultTarget =
+    input.precomputedDefaultTarget
+    ?? await readHostedAssistantExecutionDefaultTarget({
+      assistantBootstrap: input.assistantBootstrap,
+      homeDirectory: input.homeDirectory,
+      runtimeEnv: input.runtimeEnv,
+    });
   if (!defaultTarget) {
     return executionContext;
   }

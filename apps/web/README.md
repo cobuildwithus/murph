@@ -1015,33 +1015,37 @@ Hosted managed crypto:
   `HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2` for additional `verify_only` or
   `disabled` authority public keys. Split standby keys across these variables to
   fit the Worker’s per-variable limit. Each key version belongs in one ring.
-  Deploy dual verification and the database constraint before activating an
-  ML-DSA-65 signer. Retain the previous P-256 key for verification while
-  `resignHostedDomainRootEnvelopesBatch` advances by ID. Start another sweep
-  after reaching the end to pick up concurrent writes. Once any domain-root
-  envelope has an ML-DSA-65 signature, both Web and Cloudflare readers must
-  continue accepting P-256 and ML-DSA-65. Before rolling either reader back
-  to P-256-only verification, re-sign every ML-DSA-65 envelope with P-256 and
-  verify that all stored envelopes have valid P-256 signatures.
-- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK` accepts an ML-KEM-768 AKP
-  or legacy P-256 public key. Deploy Web and the Cloudflare Worker with support
-  for both algorithms and preload the corresponding keys before switching
-  either writer. Web writes domain roots and device-webhook messages. The
-  Worker also reseals device-webhook messages. Keep dual-reader rollback
-  builds for both services while any ML-KEM domain root remains readable or
-  any ML-KEM device-webhook message in the queue or DLQ can be read or
-  redriven. Retain the previous private key as
-  `decrypt_only` on the Worker for historical reads. Run
+  Every authority key must be an ML-DSA-65 SPKI public key. Web signs raw
+  envelope bytes using the active GCP KMS ML-DSA-65 key version. The database
+  requires this authority algorithm for active and decrypt-only envelopes.
+  Complete the [production cutover](../../agent-docs/SECURITY.md#hosted-crypto-cutover)
+  before merging or deploying the strict readers. If `VALIDATE CONSTRAINT`
+  fails, Prisma records the failed migration and blocks subsequent deploys.
+  The committed `NOT VALID` constraint still applies to new writes. On the
+  dual-accept release, re-sign all remaining readable non-ML-DSA-65 envelopes, run
+  `prisma migrate resolve --rolled-back 20261204000000_hosted_domain_root_authority_ml_dsa_65_only`,
+  then redeploy.
+- `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK` requires an ML-KEM-768 AKP
+  public key. During subsequent ML-KEM key rotations, retain the prior key as
+  `decrypt_only` on the Worker for historical reads. Activate ML-KEM-768
+  for automation and every configured TEE and recovery recipient before running
   `rotateHostedDomainRootsToActiveRecipientBatch` with its returned cursor
   until the cursor is null, then repeat the sweep to pick up conflicts. Each
   replacement ingress or runtime root uses fresh key material and records the
-  previous generation as `decrypt_only`.
+  previous generation as `decrypt_only`. Check every recipient wrap on
+  `active` and `decrypt_only` roots in control, device, ingress and runtime.
+  Before hard-cut, rewrap each remaining classical root or migrate its data
+  and retire it. Repeat the check until no readable classical recipient wraps remain.
+  Deploy Web with the explicit Settings export flag and drain older instances
+  before deploying the strict Worker. To roll back, restore a PQ-configured
+  dual-accept Worker before reverting Web below the export-flag release.
+  Otherwise legitimate Settings v1 browser exports return HTTP 400.
 - `HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_KEYRING_JSON` for additional
   `disabled` Cloudflare automation public keys during standby preload
 - The production build runs `hosted-crypto:env-check` before Next.js. It parses
-  every configured standby ring through the shared runtime-state acceptance
-  contract, rejects active entries, private material in the public ring, and
-  any private keyring configured in Web runtime, and reports field-only errors
+  configured active keys and standby rings through the shared runtime-state
+  contract, rejects active entries in standby rings, private material in the public ring, and
+  any automation private key or private keyring configured in Web runtime, and reports field-only errors
   without echoing key material. Public-ring entries and JWKs use closed schemas,
   so a sibling `privateJwk` or another ignored field cannot ride into Vercel;
   a duplicate-aware scan runs before `JSON.parse`, and every ring also rejects
@@ -1302,14 +1306,9 @@ Callback auth contract:
 - `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID` selects the active callback key id and
   defaults to `v1`
 - `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON` is the optional
-  `{ keyId: publicJwk }` verification keyring for staged rotation. Preload the
-  P-256 public key under `v1` and the ML-DSA-65 public key under `v2` on
-  both Web and Cloudflare. Once both verifiers accept both IDs, switch Web's
-  `HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK` and `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID`
-  together. Switch `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK` and
-  `HOSTED_WEB_CALLBACK_SIGNING_KEY_ID` together on each signer. Retain `v1`
-  on both verifiers until Cloudflare, Temporal, and smoke tooling have switched
-  and the last `v1` callbacks have expired.
+  `{ keyId: publicJwk }` verification keyring for staged ML-DSA-65 rotation. Preload the
+  next public key on both verifiers before switching each signer and its key ID.
+  Keep the previous ML-DSA-65 public key until outstanding callbacks expire.
 - `apps/cloudflare` signs those callbacks with
   `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK`
 - `HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK` stays in the Cloudflare worker
@@ -1427,6 +1426,24 @@ The runtime permits replay only for provider-idempotent sends; non-idempotent
 voice and reaction effects remain confirmation-pending without provider re-entry.
 Runtime support for the legacy `HOSTED_LINQ_PROVIDER_DISPATCH_ALREADY_STARTED`
 409 remains for Web rollback compatibility.
+
+The callback runs inside a request-scoped hosted domain-root unwrap cache and
+prewarms the member's `"ingress"` domain root before opening the chat-locked
+engagement transaction so KMS unwraps happen outside Postgres locks. When
+`answeredMailboxItemIds` are supplied, direct inbound proof resolves those exact
+member-scoped live mailbox rows and encrypted sidecar payloads first, falling
+back to the bounded 100-row recent scan only on miss. Direct turn-commit
+authority checks (`authorityCheckOnly: true` with `turnCommitProbe: true` and
+omitted `deliveryPurpose`) skip send-only policy pre-reads (group-move,
+game/recap, line health, Ask completion, proactivity pause, and dispatch claim)
+and `hostedLinqLine` lookups; when no `hosted_linq_delivery` instant-first-turn
+row exists for the chat, the probe proves exact inbound and route ownership
+lock-free outside a transaction, while chats with any instant-first-turn row
+still enter the chat-locked transaction for first-turn disposition and stale-
+reservation CAS. Advisory typing coverage checks (`deliveryPurpose: "typing"`)
+likewise omit `hostedLinqLine` lookups and overlap the read-only burst tapback
+check with route verification. Older Web versions ignore `turnCommitProbe`, and
+older runtimes omit it, so Web and runtime roll out safely in either order.
 
 Member-route `HOSTED_LINQ_EGRESS_ROUTE_AUTHORITY_MISMATCH` warnings include the
 private `linqRouteAuthorityMismatchReason` from the existing rejection site:

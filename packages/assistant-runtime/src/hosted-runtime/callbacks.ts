@@ -6550,6 +6550,7 @@ async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input
   signal: AbortSignal | null;
   target: string;
   targetKind: string | null;
+  turnCommitProbe?: boolean | null;
 }): Promise<HostedRuntimeLinqRecentInboundEngagementResult> {
   const assertRecentInbound = input.effectsPort?.assertLinqRecentInboundEngagement;
   if (!assertRecentInbound) {
@@ -6589,6 +6590,7 @@ async function assertHostedAssistantLinqRecentInboundEngagementForDelivery(input
       replyToMessageId: input.replyToMessageId,
       target: input.target,
       targetKind,
+      ...(input.turnCommitProbe === true ? { turnCommitProbe: true } : {}),
     }, {
       signal: input.signal,
     });
@@ -6633,7 +6635,12 @@ export async function assertHostedAssistantLinqTurnCommitAuthority(input: {
   linqDeliveryContexts: readonly HostedAssistantLinqDeliveryContext[];
   signal: AbortSignal | null;
 }): Promise<void> {
-  const checked = new Set<string>();
+  const probes = new Map<string, {
+    answeredMailboxItemIds: string[];
+    context: HostedAssistantLinqDeliveryContext;
+    replyToMessageId: string;
+    target: string;
+  }>();
   for (const context of input.linqDeliveryContexts) {
     const target = context.target?.trim() ?? "";
     const replyToMessageId = context.replyToMessageId?.trim() ?? "";
@@ -6646,26 +6653,44 @@ export async function assertHostedAssistantLinqTurnCommitAuthority(input: {
       continue;
     }
     const key = JSON.stringify([target, replyToMessageId]);
-    if (checked.has(key)) {
+    const mailboxItemId = context.mailboxItemId?.trim() ?? "";
+    const existing = probes.get(key);
+    if (existing) {
+      if (mailboxItemId && !existing.answeredMailboxItemIds.includes(mailboxItemId)) {
+        existing.answeredMailboxItemIds.push(mailboxItemId);
+      }
       continue;
     }
-    checked.add(key);
-    await assertHostedAssistantLinqRecentInboundEngagementForDelivery({
-      authorityCheckOnly: true,
-      directRecipientPhoneNumber:
-        normalizeHostedLinqDirectRecipient(context.directRecipientPhoneNumber),
-      effectsPort: input.effectsPort,
-      fromPhoneNumber:
-        normalizeHostedLinqDirectRecipient(context.fromPhoneNumber),
-      homeRouteFallbackAllowed: false,
-      idempotencyKey: null,
-      intentId: null,
+    probes.set(key, {
+      answeredMailboxItemIds: mailboxItemId ? [mailboxItemId] : [],
+      context,
       replyToMessageId,
-      signal: input.signal,
       target,
-      targetKind: "thread",
     });
   }
+  if (probes.size === 0) {
+    return;
+  }
+  await Promise.all(
+    Array.from(probes.values(), ({ answeredMailboxItemIds, context, replyToMessageId, target }) =>
+      assertHostedAssistantLinqRecentInboundEngagementForDelivery({
+        ...(answeredMailboxItemIds.length > 0 ? { answeredMailboxItemIds } : {}),
+        authorityCheckOnly: true,
+        directRecipientPhoneNumber:
+          normalizeHostedLinqDirectRecipient(context.directRecipientPhoneNumber),
+        effectsPort: input.effectsPort,
+        fromPhoneNumber:
+          normalizeHostedLinqDirectRecipient(context.fromPhoneNumber),
+        homeRouteFallbackAllowed: false,
+        idempotencyKey: null,
+        intentId: null,
+        replyToMessageId,
+        signal: input.signal,
+        target,
+        targetKind: "thread",
+        turnCommitProbe: true,
+      })),
+  );
 }
 
 function isHostedLinqProviderDispatchAlreadyStartedError(error: unknown): boolean {

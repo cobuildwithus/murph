@@ -12,6 +12,11 @@ import {
 import { murphVitestNoTimeouts } from "../../config/vitest-timeouts.js";
 import { murphVitestTempGlobalSetup } from "../../config/vitest-temp-lifecycle.js";
 
+import {
+  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
+  TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
+} from "./test/hosted-execution-fixtures.ts";
 import { cloudflareVitestAliases } from "./vitest.shared.js";
 import { checkVector, makeVector, type PqcVector } from "./test/workers/pqc-interop.js";
 
@@ -22,6 +27,11 @@ export default defineProject({
     cloudflareTest({
       main: "./apps/cloudflare/test/workers/worker-entry.ts",
       miniflare: {
+        bindings: {
+          HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+          HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
+          HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
+        },
         serviceBindings: {
           // Function bindings execute in the Node host, outside the workerd isolate.
           NODE_VAULT_PEER: async (request) => {

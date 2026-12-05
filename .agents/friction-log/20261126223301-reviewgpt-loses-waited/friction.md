@@ -1,6 +1,7 @@
 ---
 title: 'ReviewGPT loses waited capture when it misses a submitted attachment'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5658'
 ---
 
 ## Expected Behavior

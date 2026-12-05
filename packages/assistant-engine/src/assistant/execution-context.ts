@@ -628,6 +628,8 @@ export interface AssistantHostedExecutionContext {
     acceptedInputs: readonly AssistantAcceptedTurnInputItemInput[]
     turnId: string
   }): Promise<void>
+  /** Tracked best-effort post-commit hook so optional diagnostics never delay reply delivery. */
+  scheduleBestEffortDiagnostic?(task: Promise<void>): void
   automationTool?: AssistantHostedAutomationTool | null
   createAutomationTool?(route: AssistantCurrentDeliveryRoute): AssistantHostedAutomationTool | null
   createScheduledGroupTools?(input: {
@@ -842,6 +844,12 @@ export function normalizeAssistantExecutionContext(
         ? {
             assertTurnCommitAuthority:
               hosted.assertTurnCommitAuthority.bind(hosted),
+          }
+        : {}),
+      ...(typeof hosted.scheduleBestEffortDiagnostic === 'function'
+        ? {
+            scheduleBestEffortDiagnostic:
+              hosted.scheduleBestEffortDiagnostic.bind(hosted),
           }
         : {}),
       ...optionalHostedField('automationTool', automationTool),

@@ -751,7 +751,7 @@ function seedPreparedTelegramRoot(input: {
   const timestamp = "2026-08-12T00:00:00.000Z";
   const envelope: HostedDomainRootKeyEnvelopeV1 = {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: "GCP-KMS-ML-DSA-65",
       keyVersionName: "test-authority-key",
       signature: "test-signature",
       signedAt: timestamp,

@@ -302,7 +302,9 @@ async function prepareHostedLinqTyping(
     start: () => startHostedLinqTypingForTarget(input, claim),
     onStoppedBeforeStart: () => releaseHostedLinqTypingTarget(claim, { completedMaxSession: false }),
     readAckCoverage: async (signal: AbortSignal) => {
+      const mailboxItemId = context.mailboxItemId?.trim() ?? "";
       const result = await read({
+        ...(mailboxItemId ? { answeredMailboxItemIds: [mailboxItemId] } : {}),
         authorityCheckOnly: true,
         deliveryPurpose: "typing",
         directRecipientPhoneNumber: context.directRecipientPhoneNumber,

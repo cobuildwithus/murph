@@ -235,13 +235,11 @@ describe.skipIf(!runPostgresConcurrencyProof)(
     it.each(["foreign-key insert", "member writer", "route writer", "runtime callback"] as const)(
       "prepared direct admission remains safe with a held %s",
       async (lockHolder) => {
-        const authorityKey = generateKeyPairSync("ec", {
-          namedCurve: "prime256v1",
-          privateKeyEncoding: { format: "jwk" },
+        const authorityKey = generateKeyPairSync("ml-dsa-65", {
+          privateKeyEncoding: { format: "pem", type: "pkcs8" },
           publicKeyEncoding: { format: "pem", type: "spki" },
         });
-        const automationKey = generateKeyPairSync("ec", {
-          namedCurve: "prime256v1",
+        const automationKey = generateKeyPairSync("ml-kem-768", {
           privateKeyEncoding: { format: "jwk" },
           publicKeyEncoding: { format: "jwk" },
         });
@@ -261,8 +259,8 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
           HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
             "projects/murph-test/locations/global/keyRings/test/cryptoKeys/web-wrap",
-          HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-            JSON.stringify(authorityKey.privateKey),
+          HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+            authorityKey.privateKey,
           HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
         })) {
           vi.stubEnv(key, value);

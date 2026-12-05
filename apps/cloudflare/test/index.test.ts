@@ -6,8 +6,6 @@ import * as runtimeUserControl from "../src/runtime-user-control.ts";
 import * as runtimeProcessing from "../src/runtime-processing.ts";
 import { createLegacyHostedBundleFixtureStore } from "./legacy-bundle-fixtures.js";
 import { HOSTED_RUNTIME_OWNER_PATH, type HostedRuntimeOwnerResponse } from "@murphai/hosted-execution/runtime-owner";
-import { RUNTIME_ROOT_REWRAP_PATH } from "@murphai/cloudflare-hosted-control/runtime-root-rewrap";
-import { assertRuntimeRewrapRoundTrip, runtimeRewrapFixture } from "./helpers/runtime-root-rewrap.ts";
 import { createHash, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -438,7 +436,10 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
         },
       });
       expect(JSON.stringify(payload)).not.toContain("slot-one");
-      expect(getByName).toHaveBeenCalledWith("standby-coordinator--v-version-123--r-global");
+      expect(getByName).toHaveBeenCalledWith(
+        "standby-coordinator--v-version-123--r-global",
+        { locationHint: HOSTED_STANDBY_LOCATION_HINT },
+      );
       expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
       expect(claimReadyStandby).not.toHaveBeenCalled();
     } finally {
@@ -543,29 +544,6 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     expect(activeGetByName).not.toHaveBeenCalled();
     expect(claimReadyStandby).not.toHaveBeenCalled();
     expect(bindStandbySlot).not.toHaveBeenCalled();
-  });
-
-  it("admits a bounded runtime root rewrap only by Vercel OIDC POST", async () => {
-    const fixture = await runtimeRewrapFixture();
-    const { capability, envelope, environment } = fixture;
-    const env = createWorkerEnv(undefined, {
-      ...environment.hostedCrypto,
-      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: environment.webCallbackSigning.keyId,
-      HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: environment.webCallbackSigning.privateKeyJwkJson,
-    });
-    const url = new URL(RUNTIME_ROOT_REWRAP_PATH, "https://runner.example.test");
-    const post = (body: string) => new Request(url, { method: "POST", body });
-    const body = JSON.stringify({ capability, envelope });
-    const wrongMethod = await worker.fetch(new Request(url), env);
-    expect(wrongMethod.status).toBe(405);
-    expect(wrongMethod.headers.get("cache-control")).toBe("no-store");
-    const unauthorized = await worker.fetch(post(body), env);
-    expect(unauthorized.status).toBe(401);
-    expect(unauthorized.headers.get("cache-control")).toBe("no-store");
-    expect((await worker.fetch(await signControlRequest(post(" ".repeat(16 * 1024 + 1))), env)).status).toBe(413);
-    const response = await worker.fetch(await signControlRequest(post(body)), env);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    await assertRuntimeRewrapRoundTrip(fixture, response);
   });
 
   it.each(["active", "secondary"])("echoes the authenticated %s Temporal admission key without caching", async slot => {
@@ -2079,8 +2057,12 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
       env,
     );
     expect(response.status).toBe(200);
-    expect(bank === "next" ? nextGetByName : exactGetByName)
-      .toHaveBeenCalledWith(selectedName ?? "member_123");
+    if (bank === "legacy") {
+      expect(exactGetByName).toHaveBeenCalledWith("member_123");
+    } else {
+      expect(bank === "next" ? nextGetByName : exactGetByName)
+        .toHaveBeenCalledWith(selectedName, { locationHint: HOSTED_STANDBY_LOCATION_HINT });
+    }
     expect(bank === "next" ? exactGetByName : nextGetByName).not.toHaveBeenCalled();
     expect(expireActivityForTest).toHaveBeenCalledWith({ userId: "member_123" });
   });
@@ -2943,16 +2925,27 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     ]);
   });
 
-  it("serves P-256 requests from the previous Web build during Worker-first rollout", async () => {
+  it("requires ML-KEM for server reads and accepts P-256 only for an explicitly scoped Settings export", async () => {
     const env = createWorkerEnv();
     const member = "member_123";
     const root = await resolveHostedUserCryptoContextForTest(env, member);
     const replicaRef = await createStoredBrowserVaultReplicaRefForTest(env, member, root);
     const { publicKeyJwk } = await generateHostedUserRecipientKeyPair();
+    for (const fallback of [undefined, false, "true"]) {
+      expect(() => parseBrowserVaultSessionRequest({ browserPublicKeyJwk: publicKeyJwk, replicaRef, settingsExportP256Fallback: fallback })).toThrow(/ML-KEM/);
+    }
+    for (const selection of [{}, { sessionPurpose: "export" }, { settingsExportP256Fallback: true, requestedShards: ["core"] }]) {
+      const response = await worker.fetch(await signControlRequest(new Request(
+        "https://runner.example.test/internal/users/member_123/browser-vault/session", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ browserPublicKeyJwk: publicKeyJwk, replicaRef, ...selection }),
+        },
+      )), env);
+      expect(response.status).toBe(400);
+    }
     for (const [selection, expectedPayload] of [
-      [{}, "encryptedReplica"],
-      [{ requestedShards: ["core"] }, "shards.core"],
-      [{ sessionPurpose: "export" }, "metricBuckets.1f"],
+      [{ settingsExportP256Fallback: true }, "encryptedReplica"],
+      [{ settingsExportP256Fallback: true, sessionPurpose: "export" }, "metricBuckets.1f"],
     ] as const) {
       const res = await worker.fetch(await signControlRequest(new Request(
         "https://runner.example.test/internal/users/member_123/browser-vault/session", {

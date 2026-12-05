@@ -191,6 +191,7 @@ type HostedWorkspaceEntrypointMockName =
   | "executeOperatorDiagnostic"
   | "executeReadOnlyAssistantAsk"
   | "hasCompleteAssistantAutoReplyDeliveryTerminalEvidence"
+  | "inspectHostedPendingAssistantInputWakeCandidate"
   | "maintainAssistantAutoReplyRouteState"
   | "prepareHostedAssistantDeliveryEffectsForDispatch"
   | "prepareHostedCodexAssistantProcess"
@@ -213,6 +214,9 @@ type HostedWorkspaceEntrypointMocks = {
   actualHasCompleteAssistantAutoReplyDeliveryTerminalEvidence:
     | HasCompleteAssistantAutoReplyDeliveryTerminalEvidence
     | null;
+  actualInspectHostedPendingAssistantInputWakeCandidate:
+    | ((input: { vaultRoot: string }) => Promise<{ hasCandidate: boolean; indexComplete: boolean }>)
+    | null;
   actualPrepareHostedAssistantDeliveryEffectsForDispatch:
     | PrepareHostedAssistantDeliveryEffectsForDispatch
     | null;
@@ -234,6 +238,9 @@ const mocks: HostedWorkspaceEntrypointMocks = vi.hoisted(() => ({
   }) => Promise<string[]>),
   actualHasCompleteAssistantAutoReplyDeliveryTerminalEvidence:
     null as HasCompleteAssistantAutoReplyDeliveryTerminalEvidence | null,
+  actualInspectHostedPendingAssistantInputWakeCandidate: null as null | ((input: {
+    vaultRoot: string;
+  }) => Promise<{ hasCandidate: boolean; indexComplete: boolean }>),
   actualRefreshHostedBrowserVaultReplicaFromRuntime:
     null as RefreshHostedBrowserVaultReplicaFromRuntime | null,
   actualPrepareHostedAssistantDeliveryEffectsForDispatch:
@@ -249,6 +256,7 @@ const mocks: HostedWorkspaceEntrypointMocks = vi.hoisted(() => ({
   executeReadOnlyAssistantAsk: vi.fn(),
   hasCompleteAssistantAutoReplyDeliveryTerminalEvidence:
     vi.fn<HasCompleteAssistantAutoReplyDeliveryTerminalEvidence>(),
+  inspectHostedPendingAssistantInputWakeCandidate: vi.fn(),
   maintainAssistantAutoReplyRouteState: vi.fn(async () => ({
     changed: false,
     trusted: true,
@@ -302,12 +310,18 @@ vi.mock("../src/hosted-runtime/pending-input-index.ts", async (importOriginal) =
   >();
   mocks.actualEnqueueHostedPendingAssistantInputId =
     actual.enqueueHostedPendingAssistantInputId;
+  mocks.actualInspectHostedPendingAssistantInputWakeCandidate =
+    actual.inspectHostedPendingAssistantInputWakeCandidate;
 
   return {
     ...actual,
     enqueueHostedPendingAssistantInputId:
       mocks.enqueueHostedPendingAssistantInputId.mockImplementation(
         actual.enqueueHostedPendingAssistantInputId,
+      ),
+    inspectHostedPendingAssistantInputWakeCandidate:
+      mocks.inspectHostedPendingAssistantInputWakeCandidate.mockImplementation(
+        actual.inspectHostedPendingAssistantInputWakeCandidate,
       ),
   };
 });

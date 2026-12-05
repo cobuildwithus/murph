@@ -9,6 +9,7 @@ import type { HostedGroupBoardProjection } from "../hosted-groups/group-store";
 import type { PairBoard } from "../game/board-numbers";
 import { assertGameMemberAuthCurrentTx } from "../game/http/auth";
 import { gameNotFound, invalidGameRequest } from "../game/http/errors";
+import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { profileFactorLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { readWorkingSelections } from "./storage";
 import { withInputAuthority } from "../health-wins/input-authority";
@@ -47,12 +48,28 @@ function projectWorkingReadings(client: BrowserVaultCoreCapableQueryClient, sele
   return readings;
 }
 
+function profileMeasurementsUnavailable() {
+  return hostedOnboardingError({
+    code: "HEALTH_PROFILE_UNAVAILABLE",
+    httpStatus: 503,
+    retryable: true,
+    message: "Profile measurements temporarily unavailable.",
+  });
+}
+
 async function ownReadings(memberId: string, timeZone: string, selected: readonly Factor[], signal: AbortSignal, checkAuthority: () => Promise<void>, clock = new Date()) {
   return withInputAuthority(checkAuthority, async () => {
     const metrics = selected.flatMap(f => factorInfo[f].metric ?? []);
-    const replica = await loadPublishedCompanionMetricReplica({ memberId, signal, metricKeys: metrics.map(m => WIN_METRIC_KEYS[m]),
-      requestedShards: ["core", "metricsIndex"], timeoutMs: 6000 });
-    if (replica.state === "not_ready") throw Error("Profile measurements temporarily unavailable.");
+    let replica: Awaited<ReturnType<typeof loadPublishedCompanionMetricReplica>>;
+    try {
+      replica = await loadPublishedCompanionMetricReplica({ memberId, signal, metricKeys: metrics.map(m => WIN_METRIC_KEYS[m]),
+        requestedShards: ["core", "metricsIndex"], timeoutMs: 6000 });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (isHostedOnboardingError(error) && error.httpStatus < 500) throw error;
+      throw profileMeasurementsUnavailable();
+    }
+    if (replica.state === "not_ready") throw profileMeasurementsUnavailable();
     return replica.state === "ready"
       ? projectWorkingReadings(replica.client, selected, toLocalDayKey(clock, timeZone), lastSettledStepDay(clock, timeZone))
       : new Map<Factor, Reading>();

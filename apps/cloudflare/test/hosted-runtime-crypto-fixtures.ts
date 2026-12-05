@@ -11,7 +11,7 @@ import {
 } from "@murphai/runtime-state";
 
 import {
-  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
+  TEST_AUTHORITY_PRIVATE_JWK,
   TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
   TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
@@ -100,12 +100,12 @@ async function createSignedTestWorkerEnvelope(input: {
     wraps: [wrap],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
-    alg: "GCP-KMS-EC-P256-SHA256",
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -117,10 +117,10 @@ async function importTestAuthoritySigningPrivateKey(): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "jwk",
     {
-      ...TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
+      ...TEST_AUTHORITY_PRIVATE_JWK,
       key_ops: ["sign"],
     },
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     false,
     ["sign"],
   );

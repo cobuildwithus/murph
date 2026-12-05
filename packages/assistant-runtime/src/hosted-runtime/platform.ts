@@ -424,6 +424,8 @@ export interface HostedRuntimeLinqRecentInboundEngagementRequest {
   replyToMessageId?: string | null;
   target: string | null;
   targetKind?: HostedRuntimeProviderTargetKind | null;
+  /** Explicit direct-iMessage turn-commit probe; preserves first-turn fence without send-only policy. */
+  turnCommitProbe?: boolean | null;
 }
 
 export interface HostedRuntimeLinqRecentInboundEngagementResult {

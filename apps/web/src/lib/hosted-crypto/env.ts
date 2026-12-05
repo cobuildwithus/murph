@@ -3,7 +3,7 @@ import {
   createHostedRecipientPublicKeyring,
   parseHostedRecipientPublicJwk,
   selectActiveHostedRecipientPublicKey,
-  type HostedCryptoEcdhRecipientKind,
+  type HostedCryptoKemRecipientKind,
   type HostedRecipientPublicJwk,
   type HostedAuthorityVerifyKeyring,
   type HostedRecipientPublicKeyring,
@@ -171,7 +171,7 @@ function readOptionalTeeRuntimeRecipient(source: NodeJS.ProcessEnv): {
 
 function readOptionalRecipientKeyPair(
   source: NodeJS.ProcessEnv,
-  keys: { keyIdEnv: string; keyringEnv: string; publicJwkEnv: string; recipient: HostedCryptoEcdhRecipientKind },
+  keys: { keyIdEnv: string; keyringEnv: string; publicJwkEnv: string; recipient: HostedCryptoKemRecipientKind },
 ): { keyId: string | null; publicJwk: HostedRecipientPublicJwk | null } {
   const publicJwk = readOptionalJsonWebKey(source, keys.publicJwkEnv);
   const keyId = readOptionalEnv(source, keys.keyIdEnv);

@@ -42,7 +42,7 @@ beforeEach(async () => {
   const root = async ({ userId, domain }: { userId: string; domain: HostedCryptoDomain }) => {
     const envelope: HostedDomainRootKeyEnvelopeV1 = { userId, domain, rootKeyId: 'synthetic-root', generation: 1,
       schema: HOSTED_DOMAIN_ROOT_KEY_ENVELOPE_SCHEMA, createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z', wraps: [],
-      authoritySignature: { alg: 'GCP-KMS-EC-P256-SHA256', keyVersionName: 'synthetic-key', signedAt: '2026-11-01T00:00:00Z', signature: 'synthetic' } };
+      authoritySignature: { alg: 'GCP-KMS-ML-DSA-65', keyVersionName: 'synthetic-key', signedAt: '2026-11-01T00:00:00Z', signature: 'synthetic' } };
     return { envelope, rootKey: Buffer.alloc(32, 17) };
   };
   vi.spyOn(roots, 'unwrapHostedDomainRootForWeb').mockImplementation(root);

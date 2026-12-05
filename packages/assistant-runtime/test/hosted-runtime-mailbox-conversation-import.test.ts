@@ -354,6 +354,7 @@ describe("hosted mailbox conversation import adapter", () => {
     assert.deepEqual(outcome.linqDeliveryContext, {
       directRecipientPhoneNumber: "redacted-contact-sentinel",
       fromPhoneNumber: null,
+      mailboxItemId: "mailbox_item_conversation_001",
       replyToMessageId: "msg_synthetic_projection_failure",
       routeAuthority: null,
       service: null,
@@ -1897,6 +1898,7 @@ describe("hosted mailbox conversation import adapter", () => {
         linqDeliveryContext: {
           directRecipientPhoneNumber: "redacted-contact-sentinel",
           fromPhoneNumber: null,
+          mailboxItemId: "mailbox_item_conversation_001",
           replyToMessageId: "msg_notify_failure",
           routeAuthority: null,
           service: null,

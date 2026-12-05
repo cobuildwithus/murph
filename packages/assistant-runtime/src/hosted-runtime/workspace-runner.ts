@@ -317,6 +317,7 @@ export interface HostedWorkspaceRunnerAssistantPhaseInput {
     providerRequestAcceptedInputIds?: readonly string[],
   ) => Promise<void>) | null;
   shouldYieldBackgroundMaintenance?: (() => boolean) | null;
+  trackLocalWorkspaceMutationCompletion?: ((completion: Promise<void> | null) => void) | null;
   workspace: HostedWorkspaceState | null;
 }
 
@@ -809,6 +810,8 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
     recordRedactedStatus: mergeRuntimeRedactedStatus,
   });
   const hostedCanonicalWritePort = createAssistantCanonicalWritePort();
+  let recordedMailboxCanonicalWriteReceipts = 0;
+  let publishedMailboxCanonicalWriteReceipts = 0;
   const hostedCanonicalMailboxWritePort = createHostedWorkspaceCanonicalWritePort({
     checkpointRequestBuilder: checkpointRequestSession,
     deferInboxAttachmentPersistence: true,
@@ -817,13 +820,20 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
     onAssistantContextSnapshotDirty: () => {
       assistantContextSnapshotDirty = true;
     },
+    onDeferredCanonicalWriteRecorded: () => {
+      recordedMailboxCanonicalWriteReceipts += 1;
+    },
     readPreviousRedactedStatus: readCurrentRedactedStatus,
     recordRedactedStatus: mergeRuntimeRedactedStatus,
   });
   const checkpointCanonicalMailboxImportProgress = async (
     result: HostedMailboxImportCheckpointResult,
   ): Promise<void> => {
-    if (!isDeferredHostedMailboxImportDirty(result)) {
+    if (
+      !isDeferredHostedMailboxImportDirty(result)
+      || recordedMailboxCanonicalWriteReceipts
+        <= publishedMailboxCanonicalWriteReceipts
+    ) {
       return;
     }
     const persistQueuedAt = performance.now();
@@ -833,10 +843,22 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
         message: "Hosted mailbox persist wait timing.",
         details: { persistWaitMs: Math.round(performance.now() - persistQueuedAt) },
       });
+      const targetRecordedMailboxCanonicalWriteReceipts =
+        recordedMailboxCanonicalWriteReceipts;
+      if (
+        targetRecordedMailboxCanonicalWriteReceipts
+          <= publishedMailboxCanonicalWriteReceipts
+      ) {
+        return;
+      }
       const pendingReceiptLog = readHostedCanonicalWriteReceiptLogStatusFingerprint(
         readCurrentRedactedStatus(),
       );
       if (!pendingReceiptLog) {
+        publishedMailboxCanonicalWriteReceipts = Math.max(
+          publishedMailboxCanonicalWriteReceipts,
+          targetRecordedMailboxCanonicalWriteReceipts,
+        );
         return;
       }
       if (!input.checkpointRuntimeRedactedStatus) {
@@ -893,6 +915,10 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       }
       checkpointRequestSession.recordStatusCheckpoint(checkpoint);
       mergeRuntimeRedactedStatus(mailboxStatus);
+      publishedMailboxCanonicalWriteReceipts = Math.max(
+        publishedMailboxCanonicalWriteReceipts,
+        targetRecordedMailboxCanonicalWriteReceipts,
+      );
     };
     if (input.withCanonicalWritePersistence) {
       await input.withCanonicalWritePersistence(persist);
@@ -1298,6 +1324,7 @@ export async function runHostedWorkspaceUntilIdleOrBudget(
       return Promise.resolve();
     },
     shouldYieldBackgroundMaintenance,
+    trackLocalWorkspaceMutationCompletion: input.trackLocalWorkspaceMutationCompletion,
     workspace: input.workspace,
   };
   let mailboxPostCheckpointEffectsFinished: Promise<void> | null = null;
@@ -3013,6 +3040,7 @@ function createHostedWorkspaceCanonicalWritePort(input: {
   generatedImageRetentionWakeAt?: string | null;
   input: HostedWorkspaceRunnerInput;
   onCanonicalWritePersisted?: (receipt: HostedCanonicalWriteReceipt) => void;
+  onDeferredCanonicalWriteRecorded?: (() => void) | null;
   onAssistantAutomationScheduleChanged?: (() => void) | null;
   onAssistantContextSnapshotDirty?: (() => void) | null;
   readPreviousRedactedStatus: () => HostedRuntimeRedactedJson | null;
@@ -3021,6 +3049,8 @@ function createHostedWorkspaceCanonicalWritePort(input: {
   flushDeferredRuntimeStatusCheckpoint(): Promise<void>;
 } {
   const onCanonicalWritePersisted = input.onCanonicalWritePersisted ?? (() => {});
+  const onDeferredCanonicalWriteRecorded =
+    input.onDeferredCanonicalWriteRecorded ?? (() => {});
   const readCurrentStatus = (): HostedRuntimeRedactedJson | null =>
     mergeHostedRuntimeRedactedStatusValues(
       input.readPreviousRedactedStatus(),
@@ -3189,10 +3219,12 @@ function createHostedWorkspaceCanonicalWritePort(input: {
               ),
               true,
             );
+            recordCurrentStatus(receiptLogStatus);
           } else {
             coalescer?.recordDeferredWrite(deferredWrite);
+            recordCurrentStatus(receiptLogStatus);
+            onDeferredCanonicalWriteRecorded();
           }
-          recordCurrentStatus(receiptLogStatus);
           input.checkpointRequestBuilder.markRuntimeStateDirty();
           input.input.onCanonicalWriteReceiptLogUpdated?.(
             receiptLogUpdate.entryCount,

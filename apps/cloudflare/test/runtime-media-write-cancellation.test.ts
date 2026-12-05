@@ -1,16 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, test, vi } from "vitest";
-import type { HostedExecutionStructuredLogInput } from "@murphai/hosted-execution";
 import { createCloudflareMediaStore } from "../src/runtime-platform/media-store.ts";
 import type { HostedRuntimeBridgeCheckpointLease } from "@murphai/assistant-runtime/hosted-checkpoint-bridge";
-
-const logMocks = vi.hoisted(() => ({
-  emitHostedExecutionStructuredLog: vi.fn<(input: HostedExecutionStructuredLogInput) => void>(),
-}));
-vi.mock("@murphai/hosted-execution", async (importOriginal) => ({
-  ...await importOriginal<typeof import("@murphai/hosted-execution")>(),
-  emitHostedExecutionStructuredLog: logMocks.emitHostedExecutionStructuredLog,
-}));
 
 const bytes = new Uint8Array([1, 2, 3]);
 const descriptor = { bytes, byteSize: bytes.length, mediaKind: "image" as const,
@@ -82,42 +73,54 @@ test.each(["record", "put", "delete"] as const)("already canceled %s makes no re
 });
 
 test("caller-aborted media PUT logs at info instead of warn, while transport failure logs at warn", async () => {
-  logMocks.emitHostedExecutionStructuredLog.mockClear();
-  const cancel = new AbortController();
-  const abortingFetch = vi.fn<typeof fetch>(async (_input, init) => new Promise<Response>((_resolve, reject) => {
-    const abortError = new DOMException("This operation was aborted", "AbortError");
-    if (init?.signal?.aborted) {
-      reject(abortError);
-      return;
-    }
-    init?.signal?.addEventListener("abort", () => reject(abortError), { once: true });
-  }));
-  const store = createCloudflareMediaStore({ fetchImpl: abortingFetch, timeoutMs: 60_000 });
-  const pending = store.put(descriptor, { signal: cancel.signal });
-  await turn();
-  cancel.abort();
-  await expect(pending).rejects.toThrow();
-  await turn();
+  const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const cancel = new AbortController();
+    const reached = deferred<void>();
+    const abortingFetch = vi.fn<typeof fetch>(async (_input, init) => new Promise<Response>((_resolve, reject) => {
+      reached.resolve();
+      const abortError = new DOMException("This operation was aborted", "AbortError");
+      if (init?.signal?.aborted) {
+        reject(abortError);
+        return;
+      }
+      init?.signal?.addEventListener("abort", () => reject(abortError), { once: true });
+    }));
+    const store = createCloudflareMediaStore({ fetchImpl: abortingFetch, timeoutMs: 60_000 });
+    const pending = store.put(descriptor, { signal: cancel.signal });
+    await reached.promise;
+    cancel.abort();
+    await expect(pending).rejects.toThrow();
+    await vi.waitFor(() => {
+      const infoRecords = infoSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(infoRecords).toContainEqual(expect.objectContaining({
+        component: "hosted.runtime.media-store",
+        level: "info",
+        message: "Hosted runtime media upload cancelled by caller.",
+      }));
+    });
+    const warnRecordsAfterAbort = warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(warnRecordsAfterAbort).not.toContainEqual(expect.objectContaining({
+      level: "warn",
+      message: "Hosted runtime media upload failed before response.",
+    }));
 
-  expect(logMocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(expect.objectContaining({
-    component: "hosted.runtime.media-store",
-    level: "info",
-    message: "Hosted runtime media upload cancelled by caller.",
-  }));
-  expect(logMocks.emitHostedExecutionStructuredLog).not.toHaveBeenCalledWith(expect.objectContaining({
-    level: "warn",
-    message: "Hosted runtime media upload failed before response.",
-  }));
-
-  logMocks.emitHostedExecutionStructuredLog.mockClear();
-  const failingStore = createCloudflareMediaStore({
-    fetchImpl: vi.fn<typeof fetch>(async () => { throw new TypeError("fetch failed"); }),
-    timeoutMs: 60_000,
-  });
-  await expect(failingStore.put(descriptor)).rejects.toThrow();
-  expect(logMocks.emitHostedExecutionStructuredLog).toHaveBeenCalledWith(expect.objectContaining({
-    component: "hosted.runtime.media-store",
-    level: "warn",
-    message: "Hosted runtime media upload failed before response.",
-  }));
+    infoSpy.mockClear();
+    warnSpy.mockClear();
+    const failingStore = createCloudflareMediaStore({
+      fetchImpl: vi.fn<typeof fetch>(async () => { throw new TypeError("fetch failed"); }),
+      timeoutMs: 60_000,
+    });
+    await expect(failingStore.put(descriptor)).rejects.toThrow();
+    const warnRecordsAfterFailure = warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(warnRecordsAfterFailure).toContainEqual(expect.objectContaining({
+      component: "hosted.runtime.media-store",
+      level: "warn",
+      message: "Hosted runtime media upload failed before response.",
+    }));
+  } finally {
+    infoSpy.mockRestore();
+    warnSpy.mockRestore();
+  }
 });

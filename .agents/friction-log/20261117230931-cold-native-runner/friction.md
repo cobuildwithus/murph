@@ -1,6 +1,7 @@
 ---
 title: 'Cold native runner builds exhaust the Web and recap smoke job budgets'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5651'
 ---
 
 ## Expected Behavior

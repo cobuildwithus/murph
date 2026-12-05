@@ -12,8 +12,8 @@ import {
   verifyHostedWebCallbackSignatureHeaders,
 } from "../../src/web-callback-auth.ts";
 
-export async function checkCallbackRoundTrip(alg: "ML-DSA-65" | "ES256") {
-  const algorithm = alg === "ES256" ? { name: "ECDSA", namedCurve: "P-256" } : alg;
+export async function checkCallbackRoundTrip() {
+  const algorithm = "ML-DSA-65";
   const pair = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]);
   if (!("privateKey" in pair)) throw new Error("Expected a signing key pair");
   const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
@@ -28,7 +28,7 @@ export async function checkCallbackRoundTrip(alg: "ML-DSA-65" | "ES256") {
     return verifyHostedWebCallbackSignatureHeaders({ ...input, payload, now: () => new Date(now), request });
   }
 
-  const length = alg === "ES256" ? 64 : 3309;
+  const length = 3309;
   assert.equal(Buffer.from(headers[HOSTED_EXECUTION_SIGNATURE_HEADER], "base64url").byteLength, length);
   assert.equal(await verify({}, "changed"), false);
   assert.equal(await verify({ [HOSTED_EXECUTION_NONCE_HEADER]: crypto.randomUUID() }), false);

@@ -123,3 +123,21 @@ it('late provider acceptance cannot clear a successor chat claim', async () => {
   await successor?.stop();
   expect(f.visible()).toBe(false);
 });
+
+it('forwards mailboxItemId as answeredMailboxItemIds during typing preflight', async () => {
+  vi.useFakeTimers();
+  const f = fixture(false);
+  f.context.mailboxItemId = 'mailbox_typing_exact_1';
+  f.prepare();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(f.read).toHaveBeenCalledWith(
+    expect.objectContaining({
+      answeredMailboxItemIds: ['mailbox_typing_exact_1'],
+      authorityCheckOnly: true,
+      deliveryPurpose: 'typing',
+      target: f.context.target,
+    }),
+    expect.anything(),
+  );
+  await cancelHostedLinqInputTyping({ runtimeAttemptId: f.context.target });
+});

@@ -34,7 +34,8 @@ describe("readHostedExecutionEnvironment", () => {
     expect(environment.vercelOidcValidation.teamSlug).toBe("murph-team");
     expect(environment.hostedWebBaseUrl).toBe("https://web.example.test");
     expect(environment.webCallbackSigning.keyId).toBe("v1");
-    expect(environment.webCallbackSigning.privateKeyJwkJson).toContain("\"kty\":\"EC\"");
+    expect(environment.webCallbackSigning.privateKeyJwkJson).toContain("\"kty\":\"AKP\"");
+    expect(environment.webCallbackSigning.privateKeyJwkJson).toContain("\"alg\":\"ML-DSA-65\"");
   });
 
   it("normalizes a scheme-less hosted web base url in worker env", () => {

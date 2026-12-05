@@ -64,7 +64,7 @@ function buildPreparedDomainRootCandidate(input: {
   const now = "2026-08-13T00:00:00.000Z";
   return {
     authoritySignature: {
-      alg: "GCP-KMS-EC-P256-SHA256",
+      alg: "GCP-KMS-ML-DSA-65",
       keyVersionName: "test-authority-key-version",
       signature: "test-authority-signature",
       signedAt: now,

@@ -46,6 +46,7 @@ import {
   getAssistantCronStatus,
   isCanonicalOnboardingFirstPersonalReadAutomationSaveRequest,
   readAssistantOnboardingState,
+  readHostedMailboxAssistantInputItemDetails,
   recordHostedMailboxAssistantInputItem,
   readAssistantInputEvent,
   readAssistantOutboxIntent,
@@ -374,6 +375,8 @@ const HOSTED_MEMBER_PREFERENCE_PRE_PLANNING_MAX_ITEMS = 10;
 export interface HostedWorkspaceRuntimeAssistantPhaseInput
   extends HostedWorkspaceRunnerAssistantPhaseInput {
   foregroundCausalOnly?: boolean;
+  initialAssistantBootstrap?: import("@murphai/operator-config/hosted-assistant-config").HostedAssistantBootstrapResult | null;
+  initialAssistantDefaultTarget?: import("@murphai/operator-config/assistant-backend").AssistantModelTarget | null;
   deviceSyncMessagingReturnTarget?: HostedRuntimeDeviceSyncMessagingReturnTarget | null;
   request: HostedAssistantWorkspaceRuntimeJobInput["request"];
   restored: HostedRestoredExecutionContext;
@@ -416,12 +419,25 @@ async function resolveHostedAssistantInputIdsTurnCommitLinqContexts(input: {
   memberId: string;
   vaultRoot: string;
 }): Promise<HostedAssistantLinqDeliveryContext[]> {
-  const contexts: HostedAssistantLinqDeliveryContext[] = [];
-  for (const inputId of input.inputIds) {
-    const event = await readAssistantInputEvent({
-      inputId,
+  if (input.inputIds.length === 0) {
+    return [];
+  }
+  const [events, mailboxItemDetails] = await Promise.all([
+    Promise.all(input.inputIds.map((inputId) =>
+      readAssistantInputEvent({
+        inputId,
+        vault: input.vaultRoot,
+      })
+    )),
+    readHostedMailboxAssistantInputItemDetails({
+      inputIds: input.inputIds,
       vault: input.vaultRoot,
-    });
+    }).catch(() => new Map<string, { mailboxItemId: string }>()),
+  ]);
+  const contexts: HostedAssistantLinqDeliveryContext[] = [];
+  for (let index = 0; index < input.inputIds.length; index += 1) {
+    const inputId = input.inputIds[index]!;
+    const event = events[index];
     if (!event) {
       throw new AssistantActiveTurnInputUnavailableError(
         "Accepted assistant input authority is temporarily unavailable.",
@@ -435,6 +451,7 @@ async function resolveHostedAssistantInputIdsTurnCommitLinqContexts(input: {
     }
     const context = readHostedAssistantInputLinqDeliveryContext({
       event,
+      mailboxItemId: mailboxItemDetails.get(inputId)?.mailboxItemId ?? null,
       memberId: input.memberId,
     });
     if (!context) {
@@ -680,6 +697,7 @@ function readHostedAssistantInputTelegramGroupSenderHandle(
 
 function readHostedAssistantInputLinqDeliveryContext(input: {
   event: AssistantInputEventRecord | null;
+  mailboxItemId?: string | null;
   memberId: string;
 }): HostedAssistantLinqDeliveryContext | null {
   const event = input.event;
@@ -710,10 +728,12 @@ function readHostedAssistantInputLinqDeliveryContext(input: {
   if (!threadId) {
     return null;
   }
+  const mailboxItemId = normalizeAssistantRouteString(input.mailboxItemId);
   return {
     directRecipientPhoneNumber:
       normalizeAssistantRouteString(sourceMetadata.senderHandle),
     fromPhoneNumber: null,
+    ...(mailboxItemId ? { mailboxItemId } : {}),
     replyToMessageId: normalizeAssistantRouteString(replyTarget.messageId),
     // Only a group thread carries external thread-route authority. Leaving it
     // null for a direct conversation keeps the group resolvers structurally
@@ -1855,6 +1875,9 @@ export async function runHostedWorkspaceAssistantPhase(
             signal: channelAbortController.signal,
           });
         },
+        ...buildHostedBestEffortDiagnosticScheduler(
+          input.trackLocalWorkspaceMutationCompletion,
+        ),
         assistantConfigurationTool:
           input.runtime.platform.assistantConfigurationToolPort ?? null,
         customConnections: input.runtime.platform.customConnections,
@@ -2040,10 +2063,7 @@ export async function runHostedWorkspaceAssistantPhase(
         userEnvKeys: Object.keys(input.runtime.userEnv),
       },
     },
-    {
-      homeDirectory: input.restored.operatorHomeRoot,
-      runtimeEnv: input.runtimeEnv,
-    },
+    buildHostedExecutionDefaultTargetOptions(input),
   );
   const executionTargetHydrateMs = elapsedSince(executionTargetHydrateStartedAt);
   const automationOperationScope = createHostedAssistantAutomationOperationScope(input);
@@ -2242,9 +2262,7 @@ export async function runHostedWorkspaceAssistantPhase(
         wake,
         buildHostedAssistantAutomationBootstrapEnv(input),
         input.runtime.resolvedConfig,
-        {
-          operatorHomeRoot: input.restored.operatorHomeRoot,
-        },
+        buildHostedAutomationBootstrapOptions(input),
       );
       if (!assistantAutomationScheduleTrackingStarted) {
         input.clearAssistantAutomationScheduleChanged?.();
@@ -2474,12 +2492,12 @@ export async function runHostedWorkspaceAssistantPhase(
     });
     preForegroundTiming.turnTimingDeviceWakeProjectionMs =
       performance.now() - deviceWakeProjectionStartedAt;
-    const systemMailboxWakeStartedAt = performance.now();
+    const systemMailboxWakeProjectionStartedAt = performance.now();
     const systemMailboxWake = await resolveHostedSystemMailboxNextWakeCandidate({
       vaultRoot: input.restored.vaultRoot,
     });
     preForegroundTiming.turnTimingSystemMailboxWakeProjectionMs =
-      performance.now() - systemMailboxWakeStartedAt;
+      performance.now() - systemMailboxWakeProjectionStartedAt;
     const systemMailboxWakeAt = systemMailboxWake.at;
     const initialProviderCleanupCheckpoint =
       deferredPendingSystemMailboxMaintenance?.initialProviderCleanupCheckpoint
@@ -2500,8 +2518,6 @@ export async function runHostedWorkspaceAssistantPhase(
     });
     preForegroundTiming.turnTimingProviderCleanupPlanningMs =
       performance.now() - providerCleanupPlanningStartedAt;
-    const providerCleanupOwnedByPostCheckpointDelivery =
-      hasPostCheckpointAssistantDelivery(continuingSystemMailboxResult);
     const currentLinqDeliveryContexts = resolveHostedCurrentLinqDeliveryContexts(
       input,
       initialLinqDeliveryContexts,
@@ -2581,6 +2597,8 @@ export async function runHostedWorkspaceAssistantPhase(
       }
       return result;
     }
+    const providerCleanupOwnedByPostCheckpointDelivery =
+      hasPostCheckpointAssistantDelivery(continuingSystemMailboxResult);
     const assistantCronWakeAfterPass =
       shouldResolveHostedAssistantCronWakeAfterAssistantPass({
         assistantMetrics,
@@ -9496,4 +9514,46 @@ function buildHostedWorkspaceAssistantPhaseRedactedStatus(input: {
 
 function elapsedSince(startedAt: number): number {
   return Math.max(0, Date.now() - startedAt);
+}
+
+function buildHostedBestEffortDiagnosticScheduler(
+  trackLocalWorkspaceMutationCompletion:
+    | ((completion: Promise<void> | null) => void)
+    | null
+    | undefined,
+): { scheduleBestEffortDiagnostic?: (task: Promise<void>) => void } {
+  if (!trackLocalWorkspaceMutationCompletion) {
+    return {};
+  }
+  return {
+    scheduleBestEffortDiagnostic: (task: Promise<void>) => {
+      trackLocalWorkspaceMutationCompletion(task);
+    },
+  };
+}
+
+function buildHostedExecutionDefaultTargetOptions(
+  input: HostedWorkspaceRuntimeAssistantPhaseInput,
+) {
+  return {
+    ...(input.initialAssistantBootstrap
+      ? { assistantBootstrap: input.initialAssistantBootstrap }
+      : {}),
+    homeDirectory: input.restored.operatorHomeRoot,
+    ...(input.initialAssistantDefaultTarget
+      ? { precomputedDefaultTarget: input.initialAssistantDefaultTarget }
+      : {}),
+    runtimeEnv: input.runtimeEnv,
+  };
+}
+
+function buildHostedAutomationBootstrapOptions(
+  input: HostedWorkspaceRuntimeAssistantPhaseInput,
+) {
+  return {
+    ...(input.initialAssistantBootstrap
+      ? { assistantBootstrap: input.initialAssistantBootstrap }
+      : {}),
+    operatorHomeRoot: input.restored.operatorHomeRoot,
+  };
 }

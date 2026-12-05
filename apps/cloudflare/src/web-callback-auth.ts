@@ -72,7 +72,7 @@ export async function verifyHostedWebCallbackSignatureHeaders(input: {
   const currentKey = parseCallbackVerificationKey(publicJwk, "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK");
   const key = readCallbackVerificationKeyring(keyId, currentKey, publicKeyringJson).get(headers.keyId);
   if (!key) return false;
-  const signature = decodeCallbackSignature(headers.signature, key.alg);
+  const signature = decodeCallbackSignature(headers.signature);
   if (!signature) return false;
   const verified = await verifyCallbackSignature(
     key,

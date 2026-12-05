@@ -10,16 +10,20 @@ type EnvSource = Readonly<Record<string, string | undefined>>;
 
 export const HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR =
   "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON must not be configured in the Web runtime.";
+export const HOSTED_CLOUDFLARE_PRIVATE_KEY_WEB_RUNTIME_ERROR =
+  "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK must not be configured in the Web runtime.";
 
 export async function listHostedCryptoStandbyEnvErrors(
   source: EnvSource = process.env,
   input: { requireCompletePreload?: boolean } = {},
 ): Promise<string[]> {
-  if (
-    !input.requireCompletePreload
-    && source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON?.trim()
-  ) {
-    return [HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR];
+  if (!input.requireCompletePreload) {
+    if (source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON?.trim()) {
+      return [HOSTED_CLOUDFLARE_PRIVATE_WEB_RUNTIME_ERROR];
+    }
+    if (source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK?.trim()) {
+      return [HOSTED_CLOUDFLARE_PRIVATE_KEY_WEB_RUNTIME_ERROR];
+    }
   }
 
   try {
@@ -34,11 +38,16 @@ export async function listHostedCryptoStandbyEnvErrors(
         source.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION,
       activeCloudflareRecipientKeyId:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+      authoritySignPublicKeyPem: source.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
+      gcpAuthoritySignPublicKeyPem: source.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
       authorityVerifyKeyringJson:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
       authorityVerifyKeyringJson2:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2,
       cloudflarePrivateJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK,
+      cloudflarePublicJwkJson: source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK,
+      teeRuntimePublicJwkJson: source.HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK,
+      recoveryPublicJwkJson: source.HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK,
       cloudflarePrivateKeyringJson:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON,
       cloudflarePublicKeyringJson:

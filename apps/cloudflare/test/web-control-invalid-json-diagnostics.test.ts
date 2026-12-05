@@ -3,6 +3,8 @@ import {
   buildHostedExecutionStructuredLogRecord,
   type HostedExecutionStructuredLogInput,
 } from "@murphai/hosted-execution";
+import { createCloudflareEffectsPort } from "../src/runtime-platform/effects-port.ts";
+import { createHostedWebWorkspacePort } from "../src/runtime-platform/workspace-port.ts";
 import {
   fetchHostedWebControlPlaneJson,
   HOSTED_RUNNER_WEB_CONTROL_ROUTES,
@@ -226,5 +228,92 @@ describe("truncated HTTP 200 JSON replay for opt-in replay-safe reads", () => {
       },
     })).rejects.toThrow("Hosted device-sync pending dirty state returned invalid JSON.");
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays pure-read workspace and effects control-plane calls once on truncated 200 JSON or HTTP 502", async () => {
+    const transport = {
+      mode: "direct" as const,
+      callbackSigning: { keyId: "v1", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON },
+      webControlBaseUrl: "https://web.example.test",
+      workspaceCheckpointBridge: null,
+    };
+
+    let workspaceAttempt = 0;
+    const workspaceFetch = vi.fn<typeof fetch>(async () => {
+      workspaceAttempt += 1;
+      if (workspaceAttempt === 1) {
+        return new Response("{\"workspace\":{\"version\":\"1\"", {
+          headers: { "content-type": "application/json; charset=utf-8" },
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({
+        fetchedAt: "2026-12-04T00:00:00.000Z",
+        workspace: {
+          createdAt: "2026-12-04T00:00:00.000Z",
+          mailboxWatermark: null,
+          nextWakeAt: null,
+          nextWakeReason: null,
+          redactedStatus: null,
+          snapshotRef: null,
+          updatedAt: "2026-12-04T00:00:00.000Z",
+          userId: "member_read_replay",
+          version: "1",
+        },
+      }), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      });
+    });
+    const workspacePort = createHostedWebWorkspacePort({
+      boundUserId: "member_read_replay",
+      fetchImpl: workspaceFetch,
+      timeoutMs: 10_000,
+      transport,
+      workspaceCheckpointBridge: null,
+    });
+    await expect(workspacePort.read()).resolves.toMatchObject({ workspace: { version: "1" } });
+    expect(workspaceFetch).toHaveBeenCalledTimes(2);
+
+    let effectsAttempt = 0;
+    const effectsFetch = vi.fn<typeof fetch>(async () => {
+      effectsAttempt += 1;
+      if (effectsAttempt === 1) {
+        return new Response("upstream bad gateway", { status: 502 });
+      }
+      if (effectsAttempt === 2) {
+        return new Response(JSON.stringify({ deliveryTarget: "member@example.test" }), {
+          headers: { "content-type": "application/json; charset=utf-8" },
+          status: 200,
+        });
+      }
+      if (effectsAttempt === 3) {
+        return new Response("{\"route\":null", {
+          headers: { "content-type": "application/json; charset=utf-8" },
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ route: null }), {
+        headers: { "content-type": "application/json; charset=utf-8" },
+        status: 200,
+      });
+    });
+    const effectsPort = createCloudflareEffectsPort({
+      boundUserId: "member_read_replay",
+      fetchImpl: effectsFetch,
+      timeoutMs: 10_000,
+      webControlTransport: transport,
+      workspaceCheckpointBridge: {
+        readCurrentLease: async () => ({
+          attemptId: "attempt_read_replay",
+          leaseGeneration: "1",
+          userId: "member_read_replay",
+          workspaceVersion: "1",
+        }),
+      },
+    });
+    await expect(effectsPort.resolveCurrentVerifiedEmailRecipient!()).resolves.toBe("member@example.test");
+    await expect(effectsPort.resolveMemberNotificationRoute!()).resolves.toBeNull();
+    expect(effectsFetch).toHaveBeenCalledTimes(4);
   });
 });

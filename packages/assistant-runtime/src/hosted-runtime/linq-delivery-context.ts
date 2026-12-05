@@ -6,6 +6,7 @@ import type {
 export interface HostedAssistantLinqDeliveryContext {
   directRecipientPhoneNumber: string | null;
   fromPhoneNumber: string | null;
+  mailboxItemId?: string | null;
   replyToMessageId: string | null;
   routeAuthority: HostedExecutionLinqExternalThreadRouteAuthority | null;
   service: string | null;
@@ -15,6 +16,7 @@ export interface HostedAssistantLinqDeliveryContext {
 
 export function buildHostedAssistantLinqDeliveryContextFromWake(
   wake: HostedRuntimeEvent,
+  options?: { mailboxItemId?: string | null },
 ): HostedAssistantLinqDeliveryContext | null {
   if (
     wake.kind !== "conversation.message"
@@ -27,10 +29,12 @@ export function buildHostedAssistantLinqDeliveryContextFromWake(
     wake.message.linqMessage.messageId,
   );
   const target = normalizeHostedLinqDeliveryContextText(wake.message.linqMessage.chatId);
+  const mailboxItemId = normalizeHostedLinqDeliveryContextText(options?.mailboxItemId);
 
   return {
     directRecipientPhoneNumber: normalizeHostedLinqDeliveryContextText(wake.message.linqMessage.from),
     fromPhoneNumber: null,
+    ...(mailboxItemId ? { mailboxItemId } : {}),
     replyToMessageId,
     routeAuthority: wake.message.routeAuthority ?? null,
     service: normalizeHostedLinqDeliveryContextText(wake.message.linqMessage.service),

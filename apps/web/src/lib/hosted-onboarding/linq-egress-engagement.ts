@@ -288,6 +288,7 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
   memberId: string;
   prisma: HostedLinqEngagementClient;
   replyToMessageId?: string | null;
+  resolveFromPhoneNumber?: boolean;
   target: string | null;
   targetKind?: string | null;
 }): Promise<HostedLinqRuntimeEgressAssertionResult> {
@@ -388,29 +389,11 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
     target: input.target,
   });
   if (persistedDirectInbound) {
-    const linePhoneNumberLookupKey =
-      persistedDirectInbound.accountLookupKey
-      ?? (await readHostedLinqChatHealth({
-        chatId: persistedDirectInbound.target,
-        prisma: input.prisma,
-      }))?.phoneNumberLookupKey
-      ?? null;
-    return {
-      ...(linePhoneNumberLookupKey ? { linePhoneNumberLookupKey } : {}),
-      resolvedRoute: {
-        conversationThreadId: null,
-        directRecipientPhoneNumber:
-          normalizePhoneNumber(persistedDirectInbound.directRecipient),
-        fromPhoneNumber: await readHostedLinqLinePhoneNumberByLookupKey({
-          phoneNumberLookupKey: linePhoneNumberLookupKey,
-          prisma: input.prisma,
-        }),
-        target: persistedDirectInbound.target,
-        targetKind: "thread",
-        threadIsDirect: true,
-      },
-      sourceEventId: persistedDirectInbound.sourceEventId,
-    };
+    return await buildPersistedDirectInboundAssertionResult({
+      persistedDirectInbound,
+      prisma: input.prisma,
+      resolveFromPhoneNumber: input.resolveFromPhoneNumber !== false,
+    });
   }
 
   return await assertHostedMemberLinqRouteMatchesEgressTarget({
@@ -426,6 +409,54 @@ export async function assertHostedLinqRecentInboundEngagementForRuntime(input: {
     homeRouteFallbackAllowed:
       input.homeRouteFallbackAllowed === true && input.authorityCheckOnly === true,
   });
+}
+
+async function buildPersistedDirectInboundAssertionResult(input: {
+  persistedDirectInbound: MatchingPersistedHostedLinqDirectInbound;
+  prisma: HostedLinqEngagementClient;
+  resolveFromPhoneNumber: boolean;
+}): Promise<HostedLinqRuntimeEgressAssertionResult> {
+  const { persistedDirectInbound } = input;
+  if (!input.resolveFromPhoneNumber) {
+    return {
+      ...(persistedDirectInbound.accountLookupKey
+        ? { linePhoneNumberLookupKey: persistedDirectInbound.accountLookupKey }
+        : {}),
+      resolvedRoute: {
+        conversationThreadId: null,
+        directRecipientPhoneNumber:
+          normalizePhoneNumber(persistedDirectInbound.directRecipient),
+        fromPhoneNumber: null,
+        target: persistedDirectInbound.target,
+        targetKind: "thread",
+        threadIsDirect: true,
+      },
+      sourceEventId: persistedDirectInbound.sourceEventId,
+    };
+  }
+  const linePhoneNumberLookupKey =
+    persistedDirectInbound.accountLookupKey
+    ?? (await readHostedLinqChatHealth({
+      chatId: persistedDirectInbound.target,
+      prisma: input.prisma,
+    }))?.phoneNumberLookupKey
+    ?? null;
+  return {
+    ...(linePhoneNumberLookupKey ? { linePhoneNumberLookupKey } : {}),
+    resolvedRoute: {
+      conversationThreadId: null,
+      directRecipientPhoneNumber:
+        normalizePhoneNumber(persistedDirectInbound.directRecipient),
+      fromPhoneNumber: await readHostedLinqLinePhoneNumberByLookupKey({
+        phoneNumberLookupKey: linePhoneNumberLookupKey,
+        prisma: input.prisma,
+      }),
+      target: persistedDirectInbound.target,
+      targetKind: "thread",
+      threadIsDirect: true,
+    },
+    sourceEventId: persistedDirectInbound.sourceEventId,
+  };
 }
 
 interface MatchingPersistedHostedLinqDirectInbound {
@@ -451,36 +482,64 @@ async function readMatchingPersistedHostedLinqInbound(input: {
 
   return runWithHostedDomainRootUnwrapCache(async () => {
     const availableAt = new Date();
-    const candidates = await readHostedLinqDirectInboundCandidates({
-      answeredMailboxItemIds: input.answeredMailboxItemIds,
-      availableAt,
-      memberId: input.memberId,
-      prisma: input.prisma,
-    });
-    const payloadsByMailboxItemId = await readHostedLinqDirectInboundPayloads({
-      availableAt,
-      candidates,
-      memberId: input.memberId,
-      prisma: input.prisma,
-    });
-
-    for (const item of candidates) {
-      const matched = await readMatchingPersistedHostedLinqInboundMailboxItem({
-        item,
+    const answeredMailboxItemIds = input.answeredMailboxItemIds.filter(
+      (mailboxItemId) => mailboxItemId.length > 0,
+    );
+    const checkedMailboxItemIds = new Set<string>();
+    const matchCandidates = async (
+      candidates: readonly HostedLinqDirectInboundMailboxItem[],
+    ): Promise<MatchingPersistedHostedLinqDirectInbound | null> => {
+      if (candidates.length === 0) {
+        return null;
+      }
+      const payloadsByMailboxItemId = await readHostedLinqDirectInboundPayloads({
+        availableAt,
+        candidates,
         memberId: input.memberId,
-        payloadCiphertext:
-          payloadsByMailboxItemId.get(item.id)?.payloadCiphertext ?? null,
         prisma: input.prisma,
-        replyToMessageId: requestReplyToMessageId,
-        target,
-        threadIsDirect: input.threadIsDirect ?? true,
       });
-      if (matched) {
-        return matched;
+
+      for (const item of candidates) {
+        const matched = await readMatchingPersistedHostedLinqInboundMailboxItem({
+          item,
+          memberId: input.memberId,
+          payloadCiphertext:
+            payloadsByMailboxItemId.get(item.id)?.payloadCiphertext ?? null,
+          prisma: input.prisma,
+          replyToMessageId: requestReplyToMessageId,
+          target,
+          threadIsDirect: input.threadIsDirect ?? true,
+        });
+        if (matched) {
+          return matched;
+        }
+      }
+      return null;
+    };
+
+    if (answeredMailboxItemIds.length > 0) {
+      const answeredCandidates = await readHostedLinqDirectInboundAnsweredCandidates({
+        answeredMailboxItemIds,
+        availableAt,
+        memberId: input.memberId,
+        prisma: input.prisma,
+      });
+      for (const item of answeredCandidates) {
+        checkedMailboxItemIds.add(item.id);
+      }
+      const matchedAnswered = await matchCandidates(answeredCandidates);
+      if (matchedAnswered) {
+        return matchedAnswered;
       }
     }
 
-    return null;
+    const recentCandidates = await readHostedLinqDirectInboundRecentCandidates({
+      availableAt,
+      excludeMailboxItemIds: checkedMailboxItemIds,
+      memberId: input.memberId,
+      prisma: input.prisma,
+    });
+    return matchCandidates(recentCandidates);
   });
 }
 
@@ -612,24 +671,51 @@ async function readPersistedHostedLinqInboundMailboxItem(input: {
   return wake;
 }
 
-async function readHostedLinqDirectInboundCandidates(input: {
+async function readHostedLinqDirectInboundAnsweredCandidates(input: {
   answeredMailboxItemIds: readonly string[];
   availableAt: Date;
   memberId: string;
   prisma: HostedLinqEngagementClient;
 }): Promise<HostedLinqDirectInboundMailboxItem[]> {
-  const answeredMailboxItemIds = input.answeredMailboxItemIds.filter(
+  const uniqueIds = [...new Set(input.answeredMailboxItemIds.filter(
     (mailboxItemId) => mailboxItemId.length > 0,
-  );
-  const answeredRows = answeredMailboxItemIds.length > 0
-    ? await input.prisma.hostedMailboxItem.findMany({
-        select: HOSTED_LINQ_DIRECT_INBOUND_MAILBOX_ITEM_SELECT,
-        where: {
-          id: { in: [...new Set(answeredMailboxItemIds)] },
-          ...buildHostedMailboxLiveItemWhere(input.availableAt),
-        },
-      })
-    : [];
+  ))];
+  if (uniqueIds.length === 0) {
+    return [];
+  }
+  const answeredRows = await input.prisma.hostedMailboxItem.findMany({
+    select: HOSTED_LINQ_DIRECT_INBOUND_MAILBOX_ITEM_SELECT,
+    where: {
+      id: { in: uniqueIds },
+      kind: "conversation.message",
+      lane: "conversation",
+      userId: input.memberId,
+      ...buildHostedMailboxLiveItemWhere(input.availableAt),
+    },
+  });
+  const answeredRowsById = new Map(answeredRows.map((item) => [item.id, item]));
+  const candidates: HostedLinqDirectInboundMailboxItem[] = [];
+  const emitted = new Set<string>();
+  for (let index = input.answeredMailboxItemIds.length - 1; index >= 0; index -= 1) {
+    const mailboxItemId = input.answeredMailboxItemIds[index];
+    if (!mailboxItemId || emitted.has(mailboxItemId)) {
+      continue;
+    }
+    const item = answeredRowsById.get(mailboxItemId) ?? null;
+    if (item) {
+      emitted.add(mailboxItemId);
+      candidates.push(item);
+    }
+  }
+  return candidates;
+}
+
+async function readHostedLinqDirectInboundRecentCandidates(input: {
+  availableAt: Date;
+  excludeMailboxItemIds?: ReadonlySet<string>;
+  memberId: string;
+  prisma: HostedLinqEngagementClient;
+}): Promise<HostedLinqDirectInboundMailboxItem[]> {
   const recentRows = await input.prisma.hostedMailboxItem.findMany({
     orderBy: { laneSeq: "desc" },
     select: HOSTED_LINQ_DIRECT_INBOUND_MAILBOX_ITEM_SELECT,
@@ -641,24 +727,27 @@ async function readHostedLinqDirectInboundCandidates(input: {
       userId: input.memberId,
     },
   });
-
-  const answeredRowsById = new Map(answeredRows.map((item) => [item.id, item]));
-  const candidates: HostedLinqDirectInboundMailboxItem[] = [];
-  for (let index = input.answeredMailboxItemIds.length - 1; index >= 0; index -= 1) {
-    const mailboxItemId = input.answeredMailboxItemIds[index];
-    const item = mailboxItemId ? answeredRowsById.get(mailboxItemId) : null;
-    if (item) {
-      candidates.push(item);
-    }
+  if (!input.excludeMailboxItemIds || input.excludeMailboxItemIds.size === 0) {
+    return recentRows;
   }
+  return recentRows.filter((item) => !input.excludeMailboxItemIds!.has(item.id));
+}
 
-  const answeredMailboxItemIdSet = new Set(input.answeredMailboxItemIds);
-  for (const item of recentRows) {
-    if (!answeredMailboxItemIdSet.has(item.id)) {
-      candidates.push(item);
-    }
-  }
-  return candidates;
+async function readHostedLinqDirectInboundCandidates(input: {
+  answeredMailboxItemIds: readonly string[];
+  availableAt: Date;
+  memberId: string;
+  prisma: HostedLinqEngagementClient;
+}): Promise<HostedLinqDirectInboundMailboxItem[]> {
+  const answeredCandidates = await readHostedLinqDirectInboundAnsweredCandidates(input);
+  const excludeMailboxItemIds = new Set(answeredCandidates.map((item) => item.id));
+  const recentCandidates = await readHostedLinqDirectInboundRecentCandidates({
+    availableAt: input.availableAt,
+    excludeMailboxItemIds,
+    memberId: input.memberId,
+    prisma: input.prisma,
+  });
+  return [...answeredCandidates, ...recentCandidates];
 }
 
 async function readHostedLinqDirectInboundPayloads(input: {

@@ -2,7 +2,8 @@ import {
   assertHostedAuthorityVerifyPublicKeyPem,
   buildHostedDomainRootWrapContext,
   generateHostedDomainRootKey,
-  type HostedCryptoEcdhRecipientKind,
+  detectHostedAuthorityVerifyPublicKeyAlgorithm,
+  type HostedCryptoKemRecipientKind,
   unwrapHostedDomainRootKeyForRecipient,
   wrapHostedDomainRootKeyForRecipient,
 } from "./hosted-domain-crypto.ts";
@@ -31,7 +32,7 @@ export interface HostedAuthorityVerifyKeyringEntry {
 
 export interface HostedRecipientPublicKeyringEntry {
   publicJwk: HostedRecipientPublicJwk;
-  recipient: HostedCryptoEcdhRecipientKind;
+  recipient: HostedCryptoKemRecipientKind;
   recipientKeyId: string;
   status: HostedRecipientPublicKeyStatus;
   teePolicyId?: string;
@@ -39,7 +40,7 @@ export interface HostedRecipientPublicKeyringEntry {
 
 export interface HostedRecipientPrivateKeyringEntry {
   privateJwk: HostedRecipientPrivateJwk;
-  recipient: HostedCryptoEcdhRecipientKind;
+  recipient: HostedCryptoKemRecipientKind;
   recipientKeyId: string;
   status: HostedRecipientPrivateKeyStatus;
   teePolicyId?: string;
@@ -71,26 +72,33 @@ export const HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR =
 interface HostedCryptoStandbyKeyringInput {
   activeAuthorityKeyVersionName?: string | null;
   activeCloudflareRecipientKeyId?: string | null;
+  authoritySignPublicKeyPem?: string | null;
+  gcpAuthoritySignPublicKeyPem?: string | null;
   authorityVerifyKeyringJson?: string | null;
   authorityVerifyKeyringJson2?: string | null;
   cloudflarePrivateJwkJson?: string | null;
   cloudflarePrivateKeyringJson?: string | null;
+  cloudflarePublicJwkJson?: string | null;
   cloudflarePublicKeyringJson?: string | null;
+  recoveryPublicJwkJson?: string | null;
+  teeRuntimePublicJwkJson?: string | null;
   proposedAuthorityKeyVersionName?: string | null;
   proposedCloudflareRecipientKeyId?: string | null;
 }
 
 /**
- * Shared deploy-time acceptance contract for optional hosted crypto keyrings.
- * It intentionally validates only non-active compatibility entries; required
- * active values remain owned by each runtime's existing single-key variables.
+ * Shared deploy-time acceptance contract for configured active keys and standby rings.
+ * Each runtime owns the presence requirements for its single-key bindings.
  * All thrown messages are field-only and safe to surface from provider gates.
  */
 export function assertHostedCryptoStandbyKeyringJsons(
   input: HostedCryptoStandbyKeyringInput & { requireCompletePreload?: boolean },
 ): void {
+  assertWorkerBindingSize(input.authorityVerifyKeyringJson, "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON");
+  assertWorkerBindingSize(input.authorityVerifyKeyringJson2, "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2");
   assertWorkerBindingSize(input.cloudflarePrivateJwkJson, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK");
   assertWorkerBindingSize(input.cloudflarePrivateKeyringJson, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON");
+  assertConfiguredActiveKeys(input);
   const authorityEntries = readHostedAuthorityStandbyEntries(
     input.authorityVerifyKeyringJson,
     input.authorityVerifyKeyringJson2,
@@ -183,9 +191,29 @@ export function assertHostedCryptoStandbyKeyringJsons(
   assertMatchingStandbyRecipients(publicEntries, privateEntries, true);
 }
 
-function assertWorkerBindingSize(value: string | null | undefined, name: string): void {
+export function assertWorkerBindingSize(value: string | null | undefined, name: string): void {
   if (new TextEncoder().encode(value ?? "").byteLength > 5120) {
     throw new TypeError(`${name} exceeds the 5120-byte Worker variable limit.`);
+  }
+}
+
+function assertConfiguredActiveKeys(input: HostedCryptoStandbyKeyringInput): void {
+  const publicJwk = (raw: string) => parseHostedRecipientPublicJwk(JSON.parse(raw));
+  const privateJwk = (raw: string) => parseHostedRecipientPrivateJwk(JSON.parse(raw));
+  for (const [name, value, parse] of [
+    ["HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM", input.authoritySignPublicKeyPem, normalizePem],
+    ["HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM", input.gcpAuthoritySignPublicKeyPem, normalizePem],
+    ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK", input.cloudflarePublicJwkJson, publicJwk],
+    ["HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK", input.teeRuntimePublicJwkJson, publicJwk],
+    ["HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK", input.recoveryPublicJwkJson, publicJwk],
+    ["HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK", input.cloudflarePrivateJwkJson, privateJwk],
+  ] as const) {
+    if (!value) continue;
+    try {
+      parse(value, name);
+    } catch {
+      throw new TypeError(`${name} must contain a valid post-quantum key.`);
+    }
   }
 }
 
@@ -207,14 +235,11 @@ function assertMatchingStandbyRecipients(
 }
 
 function sameRecipientPublicMaterial(left: HostedRecipientPublicJwk, right: HostedRecipientPublicJwk): boolean {
-  if (left.kty === "AKP") {
-    return right.kty === "AKP" && left.alg === right.alg && left.pub === right.pub;
-  }
-  return right.kty === "EC" && left.crv === right.crv && left.x === right.x && left.y === right.y;
+  return left.pub === right.pub;
 }
 
 function sameRecipientPrivateMaterial(left: HostedRecipientPrivateJwk, right: HostedRecipientPrivateJwk): boolean {
-  return left.kty === "AKP" ? right.kty === "AKP" && left.priv === right.priv : right.kty === "EC" && left.d === right.d;
+  return left.priv === right.priv;
 }
 
 export async function assertHostedCryptoCompleteStandbyKeyringJsons(input: HostedCryptoStandbyKeyringInput): Promise<void> {
@@ -342,7 +367,7 @@ export function selectHostedAuthorityVerifyPublicKeyPem(input: {
 
 export function createHostedRecipientPublicKeyring(input: {
   activePublicJwk: JsonWebKey | HostedRecipientPublicJwk;
-  activeRecipient: HostedCryptoEcdhRecipientKind;
+  activeRecipient: HostedCryptoKemRecipientKind;
   activeRecipientKeyId: string;
   keyringJson?: string | null;
   teePolicyId?: string | null;
@@ -378,7 +403,7 @@ export function createHostedRecipientPublicKeyring(input: {
 
 export function createHostedRecipientPrivateKeyring(input: {
   activePrivateJwk: JsonWebKey | HostedRecipientPrivateJwk;
-  activeRecipient: HostedCryptoEcdhRecipientKind;
+  activeRecipient: HostedCryptoKemRecipientKind;
   activeRecipientKeyId: string;
   keyringJson?: string | null;
   teePolicyId?: string | null;
@@ -415,7 +440,7 @@ export function createHostedRecipientPrivateKeyring(input: {
 
 export function selectActiveHostedRecipientPublicKey(input: {
   keyring: HostedRecipientPublicKeyring;
-  recipient: HostedCryptoEcdhRecipientKind;
+  recipient: HostedCryptoKemRecipientKind;
 }): HostedRecipientPublicKeyringEntry {
   const activeEntries = Object.values(input.keyring).filter(
     (entry) => entry.recipient === input.recipient && entry.status === "active",
@@ -432,7 +457,7 @@ export function selectActiveHostedRecipientPublicKey(input: {
 
 export function selectHostedRecipientPrivateKeyForDecrypt(input: {
   keyring: HostedRecipientPrivateKeyring;
-  recipient: HostedCryptoEcdhRecipientKind;
+  recipient: HostedCryptoKemRecipientKind;
   recipientKeyId: string;
 }): HostedRecipientPrivateKeyringEntry {
   const recipientKeyId = requireNonEmptyString(
@@ -488,7 +513,7 @@ const publicStandbyKeyringErrors = {
 };
 
 export function readHostedRecipientPublicStandbyEntries(
-  recipient: HostedCryptoEcdhRecipientKind,
+  recipient: HostedCryptoKemRecipientKind,
   value: string | null | undefined,
   activeKeyId?: string | null,
 ): HostedRecipientPublicKeyringEntry[] {
@@ -593,9 +618,7 @@ function parseHostedRecipientPublicKeyringJson(
       `Hosted recipient public keyring ${recipientKeyId}`,
     );
     const publicJwk = requireRecord(record.publicJwk, "Hosted recipient public keyring JWK");
-    const allowedJwkFields = publicJwk.kty === "AKP"
-      ? ["alg", "ext", "key_ops", "kty", "pub", "use"]
-      : ["crv", "ext", "key_ops", "kty", "x", "y", "use"];
+    const allowedJwkFields = ["alg", "ext", "key_ops", "kty", "pub", "use"];
     if (!hasOnlyKeys(record, ["publicJwk", "recipient", "recipientKeyId", "status", "teePolicyId"])
       || !hasOnlyKeys(publicJwk, allowedJwkFields)) {
       throw new TypeError("Hosted recipient public keyring contains an unexpected field.");
@@ -607,7 +630,7 @@ function parseHostedRecipientPublicKeyringJson(
     const teePolicyId = normalizeOptionalString(record.teePolicyId);
     return {
       publicJwk: parseHostedRecipientPublicJwk(publicJwk, "Hosted recipient public keyring JWK"),
-      recipient: requireHostedCryptoEcdhRecipientKind(
+      recipient: requireHostedCryptoKemRecipientKind(
         record.recipient,
         `Hosted recipient public keyring ${recipientKeyId}.recipient`,
       ),
@@ -643,7 +666,7 @@ function parseHostedRecipientPrivateKeyringJson(
         record.privateJwk,
         `Hosted recipient private keyring ${recipientKeyId}.privateJwk`,
       ),
-      recipient: requireHostedCryptoEcdhRecipientKind(
+      recipient: requireHostedCryptoKemRecipientKind(
         record.recipient,
         `Hosted recipient private keyring ${recipientKeyId}.recipient`,
       ),
@@ -845,9 +868,9 @@ function assertAtMostOneActiveRecipientPrivateKeyPerRecipient(
 }
 
 function assertAtMostOneActiveRecipientKey(
-  entries: Array<{ recipient: HostedCryptoEcdhRecipientKind; status: string }>,
+  entries: Array<{ recipient: HostedCryptoKemRecipientKind; status: string }>,
 ): void {
-  const activeByRecipient = new Map<HostedCryptoEcdhRecipientKind, number>();
+  const activeByRecipient = new Map<HostedCryptoKemRecipientKind, number>();
 
   for (const entry of entries) {
     if (entry.status !== "active") {
@@ -898,10 +921,10 @@ function requireRecipientPrivateKeyStatus(
   throw new TypeError(`${label} must be active, decrypt_only, or disabled.`);
 }
 
-function requireHostedCryptoEcdhRecipientKind(
+function requireHostedCryptoKemRecipientKind(
   value: unknown,
   label: string,
-): HostedCryptoEcdhRecipientKind {
+): HostedCryptoKemRecipientKind {
   if (
     value === "cloudflare-automation-secret"
     || value === "tee-runtime-attested"
@@ -909,11 +932,13 @@ function requireHostedCryptoEcdhRecipientKind(
   ) {
     return value;
   }
-  throw new TypeError(`${label} must be a hosted ECDH recipient kind.`);
+  throw new TypeError(`${label} must be a hosted ML-KEM recipient kind.`);
 }
 
 function normalizePem(value: unknown, label: string): string {
-  return requireNonEmptyString(typeof value === "string" ? value.replace(/\\n/g, "\n") : value, label);
+  const pem = requireNonEmptyString(typeof value === "string" ? value.replace(/\\n/g, "\n") : value, label);
+  detectHostedAuthorityVerifyPublicKeyAlgorithm(pem);
+  return pem;
 }
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {

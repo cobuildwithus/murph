@@ -1,6 +1,7 @@
 ---
 title: 'Private You golden generator needs two workspace builds on a fresh checkout'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5663'
 ---
 
 ## Expected Behavior

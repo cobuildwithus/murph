@@ -1,6 +1,7 @@
 ---
 title: 'Review snapshot preflight misses an incompatible companion packager'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5662'
 ---
 
 ## Expected Behavior

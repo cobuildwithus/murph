@@ -1257,7 +1257,8 @@ function configureRecoveryUpload() {
 
 async function useRealWebAdmission(shape: string | ((check: number) => string), onCheck?: () => void) {
   const { assertHostedWebProtocolAdmission } = await vi.importActual<typeof import("../scripts/deploy-web-protocol.ts")>("../scripts/deploy-web-protocol.ts");
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
   const signingKey = JSON.stringify(await crypto.subtle.exportKey("jwk", keys.privateKey));
   let checks = 0;
   webProtocolMocks.admit.mockImplementation(env => {

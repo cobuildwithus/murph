@@ -62,7 +62,10 @@ export async function readAssistantPendingFollowUps(input: {
   vault: string
   session: Pick<AssistantSession, 'binding'>
 }): Promise<AutomationQueryRecord[]> {
-  const records = await listAutomations(input.vault, { status: ['active', 'paused'] }).catch(() => [])
+  const records = await listAutomations(input.vault, {
+    followUpsOnly: true,
+    status: ['active', 'paused'],
+  }).catch(() => [])
   return records.filter((record) => record.followUpSourceIntentId
     && record.activeUntil && Date.parse(record.activeUntil) > Date.now()
     && assistantFollowUpMatchesSession(record, input.session)).slice(0, 2)

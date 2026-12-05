@@ -29,7 +29,12 @@ import {
   type AutomationSupportKind,
 } from "@murphai/contracts";
 
-import { readMarkdownDocument, readOptionalMarkdownDocumentOutcome, walkRelativeFiles } from "./health/loaders.ts";
+import {
+  readMarkdownDocument,
+  readMarkdownDocumentIfContains,
+  readOptionalMarkdownDocumentOutcome,
+  walkRelativeFiles,
+} from "./health/loaders.ts";
 import {
   applyLimit,
   compareNullableStrings,
@@ -87,6 +92,8 @@ export interface AutomationListOptions {
   /** Omit exact immutable identities before counting or paginating. */
   excludeAutomationIds?: readonly string[];
   exactTag?: string;
+  /** Narrow reads to optional follow-up automations before full frontmatter parsing. */
+  followUpsOnly?: boolean;
   status?: string | string[];
   text?: string;
   limit?: number;
@@ -576,7 +583,20 @@ async function loadAutomationRecords(
       relativePaths
         .slice(offset, offset + AUTOMATION_DOCUMENT_READ_CONCURRENCY)
         .map(async (relativePath) => {
-          const document = await readMarkdownDocument(vaultRoot, relativePath);
+          const document = options.followUpsOnly === true
+            ? await readMarkdownDocumentIfContains(
+                vaultRoot,
+                relativePath,
+                "followUpSourceIntentId",
+              )
+            : await readMarkdownDocument(vaultRoot, relativePath);
+          if (!document) return null;
+          if (
+            options.followUpsOnly === true
+            && typeof document.attributes.followUpSourceIntentId !== "string"
+          ) {
+            return null;
+          }
           if (!matchesAutomationStatus(normalizeAutomationStatus(document.attributes.status), options.status)) return null;
           return parseAutomationRecord(document);
         }),

@@ -374,3 +374,85 @@ test.each(['setup failure', 'terminal no-reply'] as const)('direct %s before tur
   expect(mocks.executeCodexTurnWithRecovery).toHaveBeenCalledOnce()
   expect(startTyping).not.toHaveBeenCalled()
 })
+
+test('does not block turn completion on slow typing teardown when delivery supersedes typing', async () => {
+  const plan = createSharedPlan()
+  plan.conversationPolicy.audience.channel = 'linq'
+  plan.conversationPolicy.audience.threadId = 'synthetic-direct-fast'
+  plan.conversationPolicy.audience.threadIsDirect = true
+  const session = createAssistantSession({
+    binding: {
+      actorId: null,
+      channel: 'linq',
+      conversationKey: null,
+      identityId: null,
+      delivery: { kind: 'thread', target: 'synthetic-direct-fast' },
+      threadId: 'synthetic-direct-fast',
+      threadIsDirect: true,
+    },
+  })
+  const { mocks, sendAssistantMessageLocal } = await loadLocalServiceModule({ plan, session })
+  const adapters = await vi.importActual<typeof import('../src/assistant/channel-adapters.ts')>(
+    '../src/assistant/channel-adapters.ts',
+  )
+  mocks.getAssistantChannelAdapter.mockImplementation(adapters.getAssistantChannelAdapter)
+  const stopGate = createDeferred<void>()
+  const stop = vi.fn(async () => {
+    await stopGate.promise
+  })
+  const startLinqTyping = vi.fn(async () => ({ stop }))
+  mocks.executeCodexTurnWithRecovery.mockImplementationOnce(async (providerInput) => {
+    await providerInput.onProviderRequestStarted?.({
+      providerRequestOrdinal: 0,
+      startedAt: new Date().toISOString(),
+    })
+    return {
+      kind: 'succeeded',
+      providerTurn: {
+        codexContinuation: { kind: 'explicit-structured-history' },
+        codexThreadId: 'synthetic-thread',
+        onboardingGuidanceInjected: false,
+        response: 'Synthetic delivered reply.',
+        responseDeliveryContextOrdinal: 0,
+        responseMedia: [],
+        route: { routeFingerprint: 'synthetic-route' },
+        session,
+        transcriptResponse: 'Synthetic delivered reply.',
+      },
+    }
+  })
+  mocks.dispatchAssistantReply.mockResolvedValueOnce({
+    delivery: null,
+    error: null,
+    intentId: 'outbox_queued_fast',
+    kind: 'queued',
+    media: [],
+    session,
+  })
+
+  const scheduled: Promise<void>[] = []
+  const result = await sendAssistantMessageLocal({
+    channel: 'linq',
+    deliverResponse: true,
+    executionContext: {
+      hosted: {
+        channelTypingDependencies: { startLinqTyping },
+        memberId: 'synthetic-member',
+        scheduleBestEffortDiagnostic: (task) => {
+          scheduled.push(task)
+        },
+        userEnvKeys: [],
+      },
+    },
+    prompt: 'Synthetic input',
+    vault: '/vaults/test',
+  })
+
+  expect(result.response).toBe('Synthetic delivered reply.')
+  expect(startLinqTyping).toHaveBeenCalledOnce()
+  expect(stop).toHaveBeenCalledOnce()
+  expect(stop).toHaveBeenCalledWith({ providerStop: false })
+  expect(scheduled.length).toBeGreaterThanOrEqual(1)
+  stopGate.resolve()
+  await Promise.all(scheduled)
+})

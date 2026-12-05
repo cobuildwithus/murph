@@ -18,7 +18,7 @@ import { createSyntheticBrowserVaultReplica } from "./fixtures/browser-vault-rep
 import { MemoryEncryptedR2Bucket } from "./test-helpers.ts";
 import { recoveryKeyEnv, recoveryRecipient } from "./fixtures/checkpoint-recovery-key.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
-import { TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
+import { TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM } from "./hosted-execution-fixtures.ts";
 
 const builder = vi.hoisted(() => vi.fn());
@@ -26,10 +26,10 @@ vi.mock("../scripts/checkpoint-recovery-snapshot.ts", () => ({ withPartialRecove
 const scratch: string[] = [];
 afterEach(async () => { for (const directory of scratch.splice(0)) await rm(directory, { recursive: true, force: true }); });
 
-async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "P-256") {
+async function fixture(mode: "prepare-partial" | "recover-partial", rows = 4, keyMode: RecoveryRecipient = "ML-KEM-768") {
   const userId = "synthetic-recovery-member";
   const rootKeyId = "udrk:runtime:test-root";
-  const privateJwk = JSON.stringify(TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK);
+  const privateJwk = TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON;
   const recipient = recoveryRecipientFixture(keyMode);
   const context = await createTestHostedRuntimeCryptoContext(userId, recipient.rootRecipient);
   const bucket = new MemoryEncryptedR2Bucket();
