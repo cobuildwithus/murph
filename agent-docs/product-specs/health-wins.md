@@ -507,6 +507,10 @@ The private You endpoints also require `MURPH_HEALTH_YOU_MEMBER_IDS`. An empty l
 
 Time additionally requires `MURPH_HEALTH_TIME_MEMBER_IDS`. It accepts the same member list or `*`, defaults off, and returns 404 outside the intersection with You. Health consent and current member authority are checked before and after the read. Each class can earn once per member on the local date stored by its source. A later zone change preserves that date on replay. A Monday pin fixes the week’s pricing state before its first occurrence. The ledger retains zero-second occurrences. A single seal can pay the remaining standard seconds on the week’s Sunday even when admitted later. Undo and correction preserve past receipts. The ledger currently has no earning sources.
 
+`POST /api/game/v1/health/time/classify` takes `{ text }` (up to 200 UTF-16 units) behind the same Time and health-processing gates. It returns `{ catalogVersion, class, dose, unit }` or `{ decided: false }`. The dose can be null when the action alone is clear. Reps and hold lengths never set a bodyweight dose. An explicit zero-price class keeps its identity. The preview carries no amount.
+
+Exact whole titles and shared cached decisions spend no budget. A miss can spend one of 30 member attempts per day on a three-second Decisions call. An uncertain answer, exhausted budget or provider failure leaves the task undecided and uncached. Typed words are neither logged nor saved. Settlement preparation uses the same resolver on the seat's accepted task for the credited day, including inherited group defaults.
+
 The feed uses `MURPH_HEALTH_FEED_MEMBER_IDS`. Timed recording also requires membership in
 `MURPH_HEALTH_RECORD_MEMBER_IDS`. Route recording additionally requires
 `MURPH_HEALTH_ROUTE_MEMBER_IDS`. Deploy route-capable Web and the companion's

@@ -2165,6 +2165,13 @@ describe("hosted Prisma baseline migration", () => {
     expect(sql).toContain('REFERENCES "hosted_member"("id") ON DELETE CASCADE');
   });
 
+  it("keeps the shared challenge decision cache free of member identity and task words", () => {
+    const schema = readFileSync(new URL("../prisma/schema.prisma", import.meta.url), "utf8");
+    expect(readPrismaScalarFieldSpecs(schema, "HealthTimeTaskDecision").sort()).toEqual([
+      'catalogVersion String @map("catalog_version")', "class String", "dose Float?", "lookup String", "unit String",
+    ]);
+  });
+
   it("keeps hosted-member models on the reviewed owner-table set", () => {
     const schema = readFileSync(
       new URL("../prisma/schema.prisma", import.meta.url),
