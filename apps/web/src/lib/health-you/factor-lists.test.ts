@@ -428,6 +428,9 @@ it("compares a wearable reading across a backfill or a gap in wear, and not acro
   expect(sparse).not.toHaveProperty("change");
   expect(sparse.bar).not.toHaveProperty("from");
   expect(row("steps", [...steps(-200, -14, 7200), ...steps(-6, 0, 8400)]).change).toMatchObject({ from: "7,200", direction: "up" });
+  // A latest day three days old does not change the count: a full week reads the move and six days do not.
+  expect(row("steps", [...steps(-200, -100, 7200), ...steps(-99, -3, 8400)]).change).toMatchObject({ from: "7,200", direction: "up" });
+  expect(row("steps", [...steps(-200, -20, 7200), ...steps(-8, -3, 8400)])).not.toHaveProperty("change");
 });
 
 it("reads the oldest reading that compares with today's, past another watch, a pause, or an answer sessions outranked", () => {
