@@ -95,6 +95,10 @@ The image GET and inline delivery both require a visible post with its route car
 Web rechecks visibility after signing and serves the result with `private, no-store`. Removing the map or deleting the post retires the attachment in the same update.
 Legacy paintings in `health_post.painting_encrypted` use the authenticated image GET.
 
+## Accepted challenge tasks and Time
+
+Credited-day lookup reads accepted game words from their existing sealed terms, resolves exact titles and consults the pinned catalogue's shared cache. Only the full resolver for publication reconciliation can send normalized words for a single decision on a miss. The request disables SDK logging and prompt caching. Web stores the catalogue revision, policy-scoped keyed lookup, class, optional dose and unit. Task text and member identifiers stay out of the cache.
+
 ## Typed-word game ideas
 
 `POST /api/game/v1/ideas` is an optional authenticated native game action.

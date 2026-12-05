@@ -1,9 +1,11 @@
+import { earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import * as healthCrypto from "../src/lib/health-wins/crypto";
 import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
+import { commitTimeBatch } from "../src/lib/health-time/reconcile";
 import { readTime, readTimeWeek } from "../src/lib/health-time/read";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
@@ -14,12 +16,12 @@ if (enabled && !/^postgres(?:ql)?:\/\/[^/]*@(?:localhost|127\.0\.0\.1):\d+\/murp
 }
 const members: string[] = [];
 const today = "2025-03-13";
-async function member(): Promise<HostedNativeMemberAuth> {
+async function member(lifetimeDays = 1): Promise<HostedNativeMemberAuth> {
   const id = randomUUID(), prisma = getPrisma();
   const member = await prisma.hostedMember.create({ data: { id, billingStatus: "active" } });
   members.push(id);
   for (const scope of ["launch.legal", "launch.health-data"] as const) await recordHostedLaunchRequiredConsent({ memberId: id, scope, prisma });
-  const credential = randomUUID(), now = new Date(), expiresAt = new Date(now.getTime() + 86_400_000);
+  const credential = randomUUID(), now = new Date(), expiresAt = new Date(now.getTime() + lifetimeDays * 86_400_000);
   const row = await prisma.hostedAuthRecord.create({ data: {
     model: "session", id: randomUUID(), memberId: id, createdAt: now, updatedAt: now, expiresAt, payloadEncrypted: "fixture-session",
   } });
@@ -62,6 +64,28 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.unstubAllEnvs();
   });
 
+  it("reconciles dated game, vault and recording evidence across two weeks", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await earningScenario(await member(21)); } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it.each([false,true])("pays a quoted recording on private save or direct publish (direct=%s)", async direct => {
+    await freshRecorderScenario(await member(),direct);
+  });
+
+  it("prices and pays the frozen game date across zones, departures and the Monday grace window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await gameCalendarScenario(await member(21)); } finally { vi.useRealTimers(); }
+  },30000);
+
+  it.each([false,true])("applies launch evidence including recorded exercise restriction %s", async restricted => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await launchScenario(await member(21),restricted); } finally { vi.useRealTimers(); }
+  }, 60000);
+
   it("admits one competing batch and requires the loser to recompute, including for a partial replay", async () => {
     const auth = await member(), id = auth.member.id, db = getPrisma();
     const base = await readTimeWeek(id, monday);
@@ -82,6 +106,31 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     if (replay.status !== "admitted") throw Error("Expected replay");
     expect(replay.entries).toEqual(winner.entries.map(({ receipt }) => ({ inserted: false, receipt })));
     expect(replay.lastSequence).toBe(next.lastSequence + 1);
+  });
+
+  it("expires a blocked event admission in SQL while the member lock is still held", async () => {
+    const db = getPrisma(), id = (await member()).member.id;
+    const write = await prepareTimeEntries(id,0,[pin()]);
+    await db.$transaction(async holder => {
+      const [owner] = await holder.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM hosted_member WHERE id=${id} FOR UPDATE`;
+      const refused = commitTimeBatch(write,performance.now()+400).then(() => false,() => true);
+      const waiting = async () => {
+        const [row] = await db.$queryRaw<{ blocked: boolean }[]>`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+          WHERE datname=current_database() AND ${owner.pid}::integer=ANY(pg_blocking_pids(pid))) AS blocked`;
+        return row.blocked;
+      };
+      await vi.waitFor(async () => expect(await waiting()).toBe(true),{ timeout: 600, interval: 10 });
+      expect(await refused).toBe(true);
+      await vi.waitFor(async () => expect(await waiting()).toBe(false),{ timeout: 200 });
+    });
+    expect((await readTimeWeek(id,monday)).rows).toEqual([]);
+  });
+
+  it("uses the first committed pin by sequence as a floor under the member lock", async () => {
+    const id = (await member()).member.id;
+    await admit(id,0,pin("2025-03-17"));
+    expect(await admit(id,1,pin())).toEqual({ status: "retry", lastSequence: 1 });
+    expect((await readTimeWeek(id,monday)).rows).toEqual([]);
   });
 
   it("returns the winning receipt to concurrent admissions of the same key", async () => {
@@ -117,7 +166,7 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
       expect((await write(tx)).status).toBe("admitted");
       throw Error("fixture rollback");
     })).rejects.toThrow("fixture rollback");
-    expect(await readTime(auth)).toEqual({ balance: 0, week: 0, today: 0, entries: [] });
+    expect(await readTime(auth)).toEqual({ balance: 0, week: 0, today: 0, since: null, entries: [], groups: [], cards: [], ideas: {} });
     const first = await db.$transaction(write), second = await admit(other, 0, ...proposals);
     if (first.status !== "admitted" || second.status !== "admitted") throw Error("Expected admissions");
     expect(first.entries.map(e => e.receipt.sequence)).toEqual([1, 2]);
@@ -149,9 +198,9 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     expect(historical.rows.map(r => r.sequence)).toEqual([1, 2, 3, 6]);
     expect(historical.rows[1]).toMatchObject({ kind: "occurrence", standard: [0, 0, 6] });
     expect(await readTime(auth, { today: sunday, from: monday, through: sunday })).toEqual({
-      balance: 13, week: 13, today: 5, entries: [
-        { class: "week_seal", kind: "week_seal", day: sunday, amount: 5 },
-        { class: "fixture-class", day: monday, amount: 8 },
+      balance: 13, week: 13, today: 5, since: monday, groups: [{ key: "other", label: "other activities", count: 2, amount: 8 }], cards: [], ideas: {}, entries: [
+        { id: 6, label: "Weekly adjustment", kind: "week_seal", day: sunday, amount: 5 },
+        { id: 3, label: "Activity", kind: "occurrence", day: monday, amount: 8 },
       ],
     });
     const current = await readTime(auth, { today: nextMonday });
@@ -244,12 +293,12 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     expect(await db.healthTimeEntry.count({ where: { memberId: id } })).toBe(2);
   });
 
-  it("opens the pricing snapshot strictly and skips sealed pin contents for balance reads", async () => {
+  it("opens the pricing snapshot strictly and skips historical pin contents for balance reads", async () => {
     const auth = await member(), id = auth.member.id, db = getPrisma();
     await admit(id, 0, pin(), fact(4));
     await db.$executeRaw`UPDATE health_time_entry SET receipt_encrypted = 'broken' WHERE member_id = ${id} AND sequence = 1`;
     await expect(readTimeWeek(id, monday)).rejects.toThrow();
-    expect((await readTime(auth, { today })).balance).toBe(4);
+    expect((await readTime(auth, { today: "2025-03-19" })).balance).toBe(4);
     await db.$executeRaw`UPDATE health_time_entry SET receipt_encrypted = 'broken' WHERE member_id = ${id} AND sequence = 2`;
     await expect(readTime(auth, { today })).rejects.toThrow();
   });
