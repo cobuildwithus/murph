@@ -91,6 +91,7 @@ export async function loadBrowserVaultExport({
       browserPublicKeyJwk: publicKeyJwk,
       includeRecordedActivities: true,
       includeHealthProfile: true,
+      includeHealthTime: true,
       ...(acceptsBucketedReplica
         ? {
             requestedMetricBuckets:
@@ -126,6 +127,8 @@ export async function loadBrowserVaultExport({
     const payload = await loadRetainedVaultPayload(header, privateKeyJwk, signal);
 
     let profilePart: BlobPart[] = [];
+    let goalsPart: BlobPart[] = [];
+    const timeParts: BlobPart[] = [];
     const cheerParts: BlobPart[] = [];
     const activityParts: BlobPart[] = [];
     const shareParts: BlobPart[] = [];
@@ -135,6 +138,14 @@ export async function loadBrowserVaultExport({
       const record = requireRecord(value, "Settings export record");
       if (record.healthProfile !== undefined) {
         profilePart = [',"healthProfile":', JSON.stringify(requireRecord(record.healthProfile, "Health profile export"))];
+        continue;
+      }
+      if (record.healthWeeklyGoals !== undefined) {
+        goalsPart = [',"healthWeeklyGoals":', JSON.stringify(requireRecord(record.healthWeeklyGoals, "Weekly goals export"))];
+        continue;
+      }
+      if (Array.isArray(record.healthTimeEntries)) {
+        appendExportRows(timeParts, record.healthTimeEntries, "Time receipt export");
         continue;
       }
       if (Array.isArray(record.workingOnCheers)) {
@@ -164,12 +175,17 @@ export async function loadBrowserVaultExport({
       throw new ContractValidationError("Settings export is missing its recorded activities.");
     }
     const blob = new Blob([
-      payload.blob.slice(0, -1), ',"progressShares":[', ...shareParts, "]", ...photoPart, ...profilePart,
-      ...(cheerParts.length ? [',"workingOnCheers":[', ...cheerParts, "]"] : []),
-      ...(activityParts.length ? [',"recordedActivities":[', ...activityParts, "]"] : []), "}",
+      payload.blob.slice(0, -1), ',"progressShares":[', ...shareParts, "]", ...photoPart, ...profilePart, ...goalsPart,
+      ...exportRowArray("healthTimeEntries", timeParts),
+      ...exportRowArray("workingOnCheers", cheerParts),
+      ...exportRowArray("recordedActivities", activityParts), "}",
     ], { type: VAULT_EXPORT_MIME_TYPE });
     return { ...payload, blob };
   } finally { await records.return(undefined); }
+}
+
+function exportRowArray(field: string, parts: BlobPart[]): BlobPart[] {
+  return parts.length ? [`,"${field}":[`, ...parts, "]"] : [];
 }
 
 function appendExportRows(parts: BlobPart[], rows: unknown[], label: string) {

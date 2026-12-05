@@ -1,10 +1,11 @@
 import "server-only";
 import { getPrisma } from "../prisma";
+import { exportTime } from "../health-time/export";
 import { exportCommitments } from "../health-you/commitments/export";
 import { openPinRows, readPinRows, readWorkingSelections, workingFactor } from "./storage";
 
 /** Settings approval covers the owner's retained choices and outgoing cheers after withdrawal. */
-export async function prepareHealthProfileExport(memberId: string, assertCurrent: () => Promise<void>) {
+export async function prepareHealthProfileExport(memberId: string, assertCurrent: () => Promise<void>, includeTime = false) {
   const db = getPrisma();
   const readMark = await db.healthNotificationRead.findUnique({ where: { memberId }, select: { through: true } });
   const pinRows = await readPinRows(memberId);
@@ -16,7 +17,8 @@ export async function prepareHealthProfileExport(memberId: string, assertCurrent
   });
   const first = await readCheers();
   const goals = await exportCommitments(memberId);
-  if (!readMark && !pinRows.length && !working.length && !first.length && (!cover || cover.coverKind === "none") && !goals) return null;
+  const time = includeTime ? await exportTime(memberId, assertCurrent) : null;
+  if (!readMark && !pinRows.length && !working.length && !first.length && (!cover || cover.coverKind === "none") && !goals && !time) return null;
   return async function* records() {
     await assertCurrent();
     const pins = await openPinRows(memberId, pinRows);
@@ -29,8 +31,11 @@ export async function prepareHealthProfileExport(memberId: string, assertCurrent
     } }) + "\n";
     if (goals) {
       await assertCurrent();
-      yield JSON.stringify({ healthWeeklyGoals: await goals() }) + "\n";
+      const healthWeeklyGoals = await goals();
+      await assertCurrent();
+      yield JSON.stringify({ healthWeeklyGoals }) + "\n";
     }
+    if (time) yield* time();
     let page = first;
     while (page.length) {
       await assertCurrent();

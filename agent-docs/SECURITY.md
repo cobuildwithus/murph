@@ -65,6 +65,10 @@ signed delivery reach the other player's app (`authorizeLockedPreviewReads`:
 the media rules minus post-to-unlock), which keeps it hidden until its own post
 is in; the media route itself stays post-to-unlock.
 
+## Time earned
+
+Time amounts and week pins are health-derived. Web seals standard, reference and personal valuations, occurrence details and versioned pricing state before taking the member lock. Owner totals use standard seconds. Reference and personal values stay private. The pricing reader opens every kind strictly within the week and rechecks processing authority before returning. The balance reader skips pins and rechecks authority before disclosure. During contact-privacy key rotation, fence old writers before enabling the new current key. Reindex and reseal each kind against the new lookup before retiring the prior key.
+
 ## Recorded Health wins
 
 Raw heart-rate samples (1 Hz) and GPS fixes stay on the phone. The recording API

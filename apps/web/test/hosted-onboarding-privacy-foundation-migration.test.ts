@@ -134,6 +134,7 @@ const HOSTED_MEMBER_SCHEMA_GUARD = {
     "healthNotificationRead HealthNotificationRead?",
     "healthWinSets HealthWinSet[]",
     "healthWinNudge HealthWinNudge?",
+    "healthTimeEntries HealthTimeEntry[]",
     "healthCommitments HealthCommitment[]",
     "healthIdeaSnoozes HealthIdeaSnooze[]",
     "healthCommitmentReminder HealthCommitmentReminder?",
