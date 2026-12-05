@@ -22,7 +22,7 @@ function harness() {
     events.push(command.operation);
     return { applied: true, cutover: "postgres", reason: null, purge: null };
   });
-  const source = { ...createHostedExecutionTestEnv(), BUNDLES: bucket, HOSTED_RUNTIME_POSTGRES_ENABLED: "true" };
+  const source = { ...createHostedExecutionTestEnv(), BUNDLES: bucket };
   return { source, upload, events, uploaded, commands, bucket };
 }
 afterEach(() => vi.restoreAllMocks());

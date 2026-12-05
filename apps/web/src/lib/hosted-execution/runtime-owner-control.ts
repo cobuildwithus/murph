@@ -10,7 +10,7 @@ import {
 } from "./runtime-owner";
 
 type CommandInput = { prisma: PrismaClient; userId: string; command: HostedRuntimeOwnerCommand };
-type CommandResult = { cutover?: HostedRuntimeOwnerResponse["cutover"]; status: HostedRuntimeOwnerResponse["status"]; owner: HostedRuntimeOwner | null;
+type CommandResult = { status: HostedRuntimeOwnerResponse["status"]; owner: HostedRuntimeOwner | null;
   blockedReason?: HostedRuntimeOwnerResponse["blockedReason"]; retryAt?: string;
   workspaceRead?: HostedRuntimeOwnerResponse["workspaceRead"];
   runtimeCryptoContext?: HostedRuntimeOwnerResponse["runtimeCryptoContext"] };
@@ -46,7 +46,7 @@ async function executeCommand(input: Omit<CommandInput, "command"> & { command: 
     case "claim": {
       const result = await claimHostedRuntime({ prisma, userId, processingMode: command.processingMode });
       if (result.status === "blocked") {
-        return { cutover: result.cutover, status: result.status, owner: null, blockedReason: result.reason,
+        return { status: result.status, owner: null, blockedReason: result.reason,
           ...(result.reason === "start_budget" ? { retryAt: result.retryAt } : {}) };
       }
       if (result.status === "claimed" && (command.includeWorkspace === true || command.includeRuntimeCryptoContext === true)) {
@@ -56,9 +56,9 @@ async function executeCommand(input: Omit<CommandInput, "command"> & { command: 
           prisma,
           userId,
         });
-        return { cutover: result.cutover, status: result.status, owner: result.owner, ...bundled };
+        return { status: result.status, owner: result.owner, ...bundled };
       }
-      return { cutover: result.cutover, status: result.status, owner: result.owner };
+      return { status: result.status, owner: result.owner };
     }
     case "target_retired":
       return mutated(await recordHostedRuntimeTargetRetired({ ...command, prisma, userId }));
@@ -72,9 +72,9 @@ async function executeIdentityCommand(input: Omit<CommandInput, "command"> & { c
   const identity = { userId, attemptId: command.attemptId, generation: command.generation };
   switch (command.operation) {
     case "select_target":
-      return { cutover: "postgres", status: "updated", owner: await selectHostedRuntimeTarget({ prisma, identity, runnerContainerName: command.runnerContainerName }) };
+      return { status: "updated", owner: await selectHostedRuntimeTarget({ prisma, identity, runnerContainerName: command.runnerContainerName }) };
     case "prepare_launch":
-      return { cutover: "postgres", status: "updated", owner: await prepareHostedRuntimeLaunch({ ...command, prisma, identity }) };
+      return { status: "updated", owner: await prepareHostedRuntimeLaunch({ ...command, prisma, identity }) };
     case "accepted":
       return mutated(await recordHostedRuntimeAccepted({ prisma, identity }));
     case "record_failure":

@@ -38,7 +38,7 @@ function harness() {
     finishRuntimeUsageSettlement: vi.fn((input: Parameters<RunnerContainer["finishRuntimeUsageSettlement"]>[0]) => create().finishRuntimeUsageSettlement(input)),
     readProviderAuthority: vi.fn(() => create().readProviderAuthority()),
   };
-  const env = { ...createHostedExecutionTestEnv(), HOSTED_RUNTIME_POSTGRES_ENABLED: "true", BUNDLES: new MemoryEncryptedR2Bucket(), RUNNER_CONTAINER: { getByName: () => container, get: () => container, idFromString: (id: string) => id }, USER_RUNNER: { getByName() { throw new Error("Unexpected UserRunner activation"); } } };
+  const env = { ...createHostedExecutionTestEnv(), BUNDLES: new MemoryEncryptedR2Bucket(), RUNNER_CONTAINER: { getByName: () => container, get: () => container, idFromString: (id: string) => id }, USER_RUNNER: { getByName() { throw new Error("Unexpected UserRunner activation"); } } };
   vi.mocked(commandHostedRuntimeOwner).mockResolvedValue({ cutover: "postgres", status: "authorized", owner });
   const request = (body: unknown = { usage: { usageId: "synthetic-report" } }) => new Request(`${CLOUDFLARE_HOSTED_RUNTIME_BASE_URLS.webControlPlane}${HOSTED_RUNNER_WEB_CONTROL_ROUTES.usageRecording.path}`, { method: "POST", headers: {
     "content-type": "application/json", "x-hosted-runtime-attempt-id": identity.attemptId, "x-hosted-runtime-lease-generation": identity.generation, "x-hosted-runtime-workspace-version": "0",

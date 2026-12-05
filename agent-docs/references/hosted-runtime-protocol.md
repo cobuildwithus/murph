@@ -414,10 +414,7 @@ Package-owned hosted checkpoint bridges must validate the current lease's
 `attemptId`, `leaseGeneration`, `userId`, and `workspaceVersion` against the
 checkpoint request before snapshot creation, direct snapshot upload, and web
 checkpoint publication.
-Legacy active-invocation heartbeat and container-stopped methods are inert
-compatibility shims, not lifecycle policy, and must be deleted after
-2026-05-25. Live lifecycle control is the runtime write fence plus explicit
-execution cleanup.
+The runtime write fence and explicit execution cleanup control the invocation lifecycle.
 
 ### Vault-Share Direct Read and Cutover
 
@@ -1985,10 +1982,10 @@ version must retry instead of overwriting that wake. The existing hourly cron
 signals five due snapshots per successful run; each wake scrubs receipt-backed
 captures, parser output, projections, inputs, and stamped transcripts while leaving the
 unstamped legacy pair intact. Operators must preflight aggregate queue capacity
-and may not declare phase one complete until no due snapshot remains. After 14
-complete days and phase-one drain completion, a separate phase-two migration
-may re-arm persisted snapshots again and the runtime may retire every remaining
-unstamped user entry. Until both gates pass, fail-closed legacy scrubbing is
+and confirm that no due snapshot remains. Phase two requires both a drained
+queue and 30 complete days since verified runner convergence. A separate
+migration may then re-arm persisted snapshots and the runtime may retire
+every remaining unstamped user entry. Until both gates pass, fail-closed legacy scrubbing is
 forbidden because it can erase recent paired conversation history
 irreversibly.
 

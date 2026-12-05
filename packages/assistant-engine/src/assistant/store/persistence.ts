@@ -55,9 +55,6 @@ import {
 } from '../conversation-persistence.js'
 import {
   extractAssistantSessionSecretsForPersistence,
-  mergeAssistantSessionSecrets,
-  readAssistantSessionSecrets,
-  resolveAssistantSessionSecretsPath,
   stageAssistantSessionSecretsForPersistence,
 } from '../state-secrets.js'
 import { quarantineAssistantStateFile } from '../quarantine.js'
@@ -162,7 +159,7 @@ export async function readAssistantSession(input: {
     })
   }
 
-  return mergeAssistantSessionSecrets(persistedSession, null)
+  return persistedSession
 }
 
 export async function writeAssistantSession(
