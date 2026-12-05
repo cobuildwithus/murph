@@ -279,6 +279,43 @@ it("leaves the earlier position off the bar when the earlier reading is another 
   expect(asked("most").bar!.from).toBeCloseTo(2.5 / 3);
 });
 
+it("compares a wearable reading across a backfill or a gap in wear, and not across watches or from under a week of days", () => {
+  const joined = offset(date, -200);
+  const days = (key: string, unit: string, from: number, to: number, value: number, extra: Observation = {}) =>
+    Array.from({ length: to - from + 1 }, (_, i) => ({ date: offset(date, from + i), key, method: "device", provider: "garmin",
+      unit, value, ...extra }));
+  const steps = (from: number, to: number, value: number, extra?: Observation) => days("steps", "steps", from, to, value, extra);
+  const row = (key: string, metrics: Observation[]) =>
+    buildViews(input(adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] }))).you.factors.find(f => f.key === key)!;
+  // The watch was connected 120 days ago. A history pull 20 days ago filled in the 80 days before that, so
+  // the week Murph scored 16 weeks back saw a stream that started later than the one it sees today.
+  const pulled = { reported_at: offset(date, -20) };
+  const backfilled = row("steps", [...steps(-200, -121, 7200, pulled), ...steps(-120, -100, 7200), ...steps(-99, 0, 8400)]);
+  expect(backfilled).toMatchObject({ value: "8,400", change: { from: "7,200", direction: "up", better: true } });
+  expect(backfilled.bar!.from).toBeCloseTo(7200 / 12000);
+
+  // Three weeks off the wrist restart the stream on the same watch.
+  const sleep = row("sleepTime", [...days("total-sleep-minutes", "min", -200, -70, 390), ...days("total-sleep-minutes", "min", -49, 0, 440)]);
+  expect(sleep).toMatchObject({ value: "7h 20m", change: { from: "6h 30m", direction: "up", better: true } });
+  expect(sleep.bar!.from).toBeLessThan(sleep.bar!.you);
+  const pulse = row("restingHeartRate", [...days("resting-heart-rate", "bpm", -200, -70, 66), ...days("resting-heart-rate", "bpm", -49, 0, 58)]);
+  expect(pulse).toMatchObject({ value: "58", change: { from: "66", direction: "down" } });
+  expect(pulse.bar!.from).toBeGreaterThan(pulse.bar!.you);
+
+  // Another watch counts differently, however far the number moved.
+  const switched = row("steps", [...steps(-200, -100, 7200), ...steps(-99, 0, 8400, { provider: "apple" })]);
+  expect(switched).toMatchObject({ value: "8,400", change: null });
+  expect(switched.bar).not.toHaveProperty("from");
+
+  // Under a week of days is too little to measure a move from: five days in the earlier week, then four today.
+  const early = row("steps", [...steps(-200, -117, 7200, pulled), ...steps(-116, -100, 7200), ...steps(-99, 0, 8400)]);
+  expect(early).toMatchObject({ value: "8,400", change: null });
+  expect(early.bar).not.toHaveProperty("from");
+  const resumed = row("steps", [...steps(-200, -30, 7200), ...steps(-3, 0, 8400)]);
+  expect(resumed).toMatchObject({ value: "8,400", change: null });
+  expect(resumed.bar).not.toHaveProperty("from");
+});
+
 it("resolves the step plateau on the birthday and writes sleep, step and blood labels in display units", () => {
   const scale = (key: string, unit: string, value: number, age: number) => {
     const row = { unit, value } as Contribution;

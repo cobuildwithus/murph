@@ -417,16 +417,30 @@ function ambiguousAnswer(k: string, code: Contribution["value"]) {
   return typeof code !== "number" && Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
 }
 
-/** An earlier reading of today's measurement (unit, source, reference and series) whose wording is known. */
+/**
+ * A row's stream without the day its level started, which the engine writes last. That day moves when a
+ * provider fills in older days or wear resumes after a gap, and the device and method are still the same.
+ */
+function stream(series?: string) {
+  return series?.startsWith("[") ? JSON.stringify(JSON.parse(series).slice(0, -1)) : series;
+}
+
+/** A wearable row can rest on three days. A move is read only once its stream holds a full week of them. */
+function settled(row: Contribution) {
+  return (row.wear_observations ?? Infinity) >= model.daily.full_dates;
+}
+
+/** An earlier reading of today's measurement (unit, source, reference and stream) whose wording is known. */
 function comparable(k: string, now: Contribution, before: Contribution) {
   return now.unit === before.unit && now.source === before.source && now.reference === before.reference
-    && now.series === before.series && !ambiguousAnswer(k, before.value);
+    && stream(now.series) === stream(before.series) && settled(now) && settled(before) && !ambiguousAnswer(k, before.value);
 }
 
 /**
  * "down from 142": the row's value six months back, or in the oldest chart week at least four weeks back,
  * and whether it went up or down. Nothing when the number moved under a
- * tenth, the measurement differs (unit, source, reference or series), or the earlier wording is unknown.
+ * tenth, the measurement differs (unit, source, reference or stream), a wearable stream holds under a week
+ * of days, or the earlier wording is unknown.
  */
 export function factorChange(k: string, now: Contribution, before: Contribution | undefined, better: boolean | null = null): Factor["change"] {
   if (!before || !comparable(k, now, before)) return null;
