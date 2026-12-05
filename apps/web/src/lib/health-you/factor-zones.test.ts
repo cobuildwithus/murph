@@ -98,6 +98,36 @@ it("draws zones at an age between two stored ones that say what the engine charg
   expect(dots).toBeGreaterThan(2500);
 });
 
+it("labels a priced bar only with healthy values, and a band that costs on both sides at both edges or at its middle", () => {
+  let labels = 0, whole = 0;
+  const row = { value: 0, unit: "" } as Contribution;
+  for (const key of Object.keys(keys)) for (const sex of sexes) for (let age = 18; age <= 85; age += 0.5) {
+    const scale = factorScale(key, row, age, sex, String), bar = scale?.priced && scale.bar;
+    if (!scale || !bar) continue;
+    const edge = (away: number) => scale.priced!.lines.find(line => line.years === HEALTHY_YEARS && line.away === away)?.value;
+    const [from, to] = [edge(-1) ?? -Infinity, edge(1) ?? Infinity], name = [key, sex, age].join(" ");
+    for (const label of bar.labels) {
+      const value = Number(label.text);
+      labels++;
+      // A label names a value inside Healthy, a whole number from 100, and sits where that value does.
+      expect(value, name).toBeGreaterThanOrEqual(from);
+      expect(value, name).toBeLessThanOrEqual(to);
+      if (value >= 100) {
+        whole++;
+        expect(Number.isInteger(value), name).toBe(true);
+      }
+      expect(label.at, name).toBeCloseTo(scale.read({ ...row, value })!.at, 12);
+    }
+    // A band that costs on both sides is never labelled at one edge alone.
+    if (Number.isFinite(from) && Number.isFinite(to)) {
+      expect(bar.labels.length, name).toBeGreaterThan(0);
+      if (bar.labels.length === 1) expect(Math.abs(Number(bar.labels[0].text) - (from + to) / 2), name).toBeLessThanOrEqual(0.5);
+    }
+  }
+  expect(labels).toBeGreaterThan(5000);
+  expect(whole).toBeGreaterThan(1000);
+});
+
 it("reads an edge midway between two stored ages off a straight line that stays close to the engine's own", () => {
   let lines = 0;
   for (const [key, zone] of Object.entries(keys)) for (const sex of sexes) zones.ages.forEach((age, i) => {

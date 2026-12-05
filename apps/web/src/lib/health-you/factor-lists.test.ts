@@ -714,10 +714,11 @@ it("draws a single value's bar from what the engine charges when its target draw
   expect(reference).toBeLessThan(101.32);
   expect(factorScale("apob", result, 55, "1", String)!.priced).toEqual({ stepped: false,
     lines: [{ value: 101.32, years: 0.05, away: 1 }, { value: 143.12, years: 0.95, away: 1 }] });
-  // An edge that would read 100 is written whole too: at 35 and a half a man's ApoB edge is 99.95.
+  // An edge that would read 100 is written whole too, as the last whole number before it: at 35 and a half a man's
+  // ApoB edge is 99.95, and 100 would name a value past it.
   const younger = buildCurrentViews(input({ profile: { age: 35, sex: "male", age_as_of: offset(date, -175) },
     checkins: [{ date, smoking: "never" }], labs: [{ date, marker: "apob", value: 80, unit: "mg/dL" }] })).you.factors.find(f => f.key === "apob")!;
-  expect(younger.bar!.labels).toEqual([{ at: (100 - 40) / 120, text: "100" }]);
+  expect(younger.bar!.labels).toEqual([{ at: (99 - 40) / 120, text: "99" }]);
   expect(younger.bar!.zones[0].to).toBeLessThan(0.5);
   // A whole label keeps the same-text rules: a value that would also read "101" is written finer, in order.
   for (const [value, text] of [[100.96, "100.96"], [101.04, "101.04"]] as const) {
@@ -747,11 +748,24 @@ it("draws insulin resistance from what the engine charges, worked out from a fas
 
 it("labels a band that costs on both sides at its two edges, or once at its middle when they would crowd", () => {
   const potassium = (value: number) => rowOf("potassium", oneLab("potassium", "mmol/L", value));
-  // Platelets are healthy from a little over 236 to a little under 264 at 55: each edge is labelled with its whole number.
+  // A woman of 55 has healthy platelets from a little over 218 to a little under 282: each edge is labelled with the
+  // whole number just inside it, so neither names a value that is not healthy.
+  const woman = rowOf("platelets", oneLab("platelets", "Thousand/uL", 170, "female"));
+  expect(tones(woman)).toEqual(["near", "healthy", "near"]);
+  expect(woman.bar!.labels).toEqual([{ at: (219 - 150) / 230, text: "219" }, { at: (281 - 150) / 230, text: "281" }]);
+  // A man's run from a little over 236 to a little under 264. The whole numbers just inside, 237 and 263, would sit
+  // under 0.12 of the bar apart, so the band is labelled once, at its middle.
   const count = rowOf("platelets", oneLab("platelets", "Thousand/uL", 170));
   expect(tones(count)).toEqual(["near", "healthy", "near"]);
-  expect(count.bar!.labels).toEqual([{ at: (236 - 150) / 230, text: "236" }, { at: (264 - 150) / 230, text: "264" }]);
+  expect(count.bar!.labels).toEqual([{ at: (250 - 150) / 230, text: "250" }]);
   expect(count).toMatchObject({ list: "needsWork", gain: 0.5 });
+  // A man of 45 has healthy chloride from 100.55 to 103.45: its edges are 0.12 of the bar apart, but 101 and 103 are
+  // not, so it is labelled once at its middle rather than at one edge alone.
+  const chloride = rowOf("chloride", oneLab("chloride", "mmol/L", 102, "male", undefined, 45));
+  const band = chloride.bar!.zones.findIndex(zone => zone.tone === "healthy");
+  const [opens, closes] = [chloride.bar!.zones[band - 1].to, chloride.bar!.zones[band].to];
+  expect(closes - opens).toBeGreaterThan(0.12);
+  expect(chloride.bar!.labels).toEqual([{ at: expect.closeTo((opens + closes) / 2, 9), text: "102" }]);
   // Potassium's band is under 0.12 of its bar, so it is labelled once, at its middle.
   const steady = potassium(4.2);
   expect(tones(steady)).toEqual(["off", "near", "healthy", "near", "off"]);
@@ -886,7 +900,7 @@ it("sends a bar drawn from what the engine charges only when its dot also says h
 it("sends a lone reading's bar only when its lines are also the member's own", () => {
   const waist = (body: MemberEvidence["body"]) => rowOf("waist", { profile: { age: 55, sex: "male" },
     checkins: [{ date, smoking: "never" }], body });
-  expect(waist([{ date, waist_cm: 90 }])).toMatchObject({ list: "healthy", bar: { labels: [{ text: "105" }] } });
+  expect(waist([{ date, waist_cm: 90 }])).toMatchObject({ list: "healthy", bar: { labels: [{ text: "104" }] } });
   // Beside a body mass index a waist costs nothing at any size, so no line of the lone reading's bar is this member's.
   expect(waist([{ date, bmi: 24, waist_cm: 90 }])).toMatchObject({ list: "healthy", gain: null, bar: null });
   expect(waist([{ date, bmi: 24, waist_cm: 125 }])).toMatchObject({ list: "healthy", gain: null, bar: null });

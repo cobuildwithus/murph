@@ -262,12 +262,13 @@ function pricedBar(edges: Edges, [start, end]: number[], at: (value: number) => 
     left = right;
     return { to: at(right), tone: mid >= from && mid <= to ? "healthy" : mid >= offBelow && mid <= offAbove ? "near" : "off" };
   });
-  // A band with room for two labels reads as a range. A narrower one is marked once, at its middle.
-  const marks = [from, to].filter(Number.isFinite);
-  const middle = marks.length === 2 && at(to) - at(from) < 0.12 ? [(from + to) / 2] : marks;
-  // From 100 a decimal means nothing to a member, so a label that would read 100 or more is the whole number, where
-  // that number sits.
-  return { stepped: false, zones, labels: barLabels(middle.map(v => Math.round(v * 10) >= 1000 ? Math.round(v) : v), at, labelFor) };
+  // From 100 a decimal means nothing to a member, so a label that would read 100 or more is a whole number inside
+  // the healthy band, where that number sits.
+  const whole = (v: number, round: (v: number) => number) => Math.round(v * 10) >= 1000 ? round(v) : v;
+  const marks = [whole(from, Math.ceil), whole(to, Math.floor)].filter(Number.isFinite);
+  // A band with room for two labels where they sit reads as a range. A narrower one is marked once, at its middle.
+  const labels = marks.length === 2 && at(marks[1]) - at(marks[0]) < 0.12 ? [whole((from + to) / 2, Math.round)] : marks;
+  return { stepped: false, zones, labels: barLabels(labels, at, labelFor) };
 }
 
 function pointBand(point: number, start: number, end: number, direction: Target["better_region"]) {
