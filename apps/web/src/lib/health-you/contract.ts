@@ -12,7 +12,7 @@ const target = z.object({
   text: s,
   track: maybe(z.object({ min: n, max: n, you: n, zoneLow: maybe(n), zoneHigh: maybe(n) })),
 });
-/** The row's value in Murph's weekly score six months back, or the oldest chart week at least four weeks back. */
+/** The row's value in Murph's weekly reading six months back, or the oldest week at least four weeks back. */
 /** Sent only on a row with a bar. A number needs a move of a tenth or more: a smaller drift shows as the bar's `from` alone. */
 /** No direction for a yes or no answer: "from no". */
 /** A change is better when it moves closer to the target. Two healthy values, or an earlier value the scale cannot place, give null. */

@@ -322,6 +322,36 @@ it("compares a wearable reading across a backfill or a gap in wear, and not acro
   expect(resumed.bar).not.toHaveProperty("from");
 });
 
+it("lets a row read back six months when workout sessions start the age chart five weeks back", () => {
+  const joined = offset(date, -200), weekday = (d: number) => ((d % 7) + 7) % 7;
+  const days = Array.from({ length: 201 }, (_, i) => i - 200);
+  // Two half-hour runs a week, then four 45-minute runs from 60 days ago. One lift a week, then three from 30 days ago.
+  const runs = days.filter(d => d > -60 ? weekday(d) % 2 === 0 : [1, 4].includes(weekday(d)))
+    .map(d => ({ date: offset(date, d), id: "run" + d, minutes: d > -60 ? 45 : 30, type: "running" }));
+  const lifts = days.filter(d => d > -30 ? [1, 3, 5].includes(weekday(d)) : weekday(d) === 3)
+    .map(d => ({ date: offset(date, d), id: "lift" + d, minutes: 40, type: "strength_training" }));
+  // Photo-verified strength days from long ago give the older weeks a lifting row that no session shaped.
+  const habits = days.filter(d => d <= -150)
+    .map(d => ({ date: offset(date, d), type: "strength_training", done: weekday(d) < 2, verified_by: "photo" }));
+  const evidence = { profile: { ...profile, age: 55 }, joined, checkins: [{ date, smoking: "never" }], workouts: [...runs, ...lifts], habits,
+    labs: [{ date: offset(date, -150), marker: "albumin", value: 4.9, unit: "g/dL" },
+      { date: offset(date, -70), marker: "albumin", value: 3.9, unit: "g/dL" }] };
+  const rows = (ageHistoryFrom?: string) => {
+    const factors = buildViews({ ...input(evidence), ageHistoryFrom }).you.factors;
+    return (key: string) => factors.find(f => f.key === key)!;
+  };
+  const cut = rows(offset(date, -35)), whole = rows();
+  // The draw ten weeks ago still reads against the draw before it, 21 weeks back.
+  expect(cut("albumin").change).toEqual({ from: "4.9", direction: "down", better: false });
+  // Sessions shape these rows, so they read no further back than the chart's first week.
+  expect(cut("aerobic")).toMatchObject({ value: "180", change: null });
+  expect(cut("aerobic").bar!.from).toBeCloseTo(176.25 / 450);
+  expect(cut("lifts").change).toMatchObject({ from: "1", direction: "up" });
+  // A chart that runs the whole way reads every row from its own weeks, as before.
+  expect(whole("aerobic").change).toEqual({ from: "60", direction: "up", better: true });
+  expect(whole("albumin")).toEqual(cut("albumin"));
+});
+
 it("resolves the step plateau on the birthday and writes sleep, step and blood labels in display units", () => {
   const scale = (key: string, unit: string, value: number, age: number) => {
     const row = { unit, value } as Contribution;
