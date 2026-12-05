@@ -9,7 +9,6 @@ import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import { hostedAuthRateLimitStorage } from "../../better-auth/rate-limit";
 import { submitCompanionMemberAction } from "../../device-sync/companion-member-actions";
 import { loadPublishedCompanionMetricReplica } from "../../device-sync/companion-numbers";
-import { assertHealthYouEnabled } from "../../health-wins/flag";
 import { withHealthRoute } from "../../health-wins/http";
 import { assertPrivateHealthAuthority, withInputAuthority } from "../../health-wins/input-authority";
 import { hostedOnboardingError, isHostedOnboardingError } from "../../hosted-onboarding/errors";
@@ -38,7 +37,6 @@ function error(httpStatus: number, message: string) {
 type Handler = (request: Request, auth: HostedNativeMemberAuth) => Promise<unknown>;
 export function checkInRoute(handler: Handler) {
   return withHealthRoute(async (request, auth) => {
-    assertHealthYouEnabled(auth.member.id);
     if (new URL(request.url).searchParams.size) throw error(400, "Unexpected check-in parameters.");
     const budget = await hostedAuthRateLimitStorage(getPrisma()).consume(`health-check-in:member:${auth.member.id}`, { max: 60, window: 60 });
     if (!budget.allowed) throw error(429, "Please wait a minute and try again.");

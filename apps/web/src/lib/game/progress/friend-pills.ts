@@ -1,4 +1,4 @@
-import { isHealthTimeEnabled } from "../../health-wins/flag";
+import { isHealthEnabled } from "../../health-wins/flag";
 import type { Friends } from "./contract";
 import { friendMeasure, type FriendGameSeries } from "./friend-games";
 import { isEveryoneMeasure } from "./friends";
@@ -10,8 +10,8 @@ export function friendExerciseIds(games: FriendGameSeries, memberId: string, ids
   return [...mine].filter(id => ids.length === 1 || shared.has(id) || games.pending.length > 0);
 }
 
-function fixedFriendPills(memberId: string) {
-  return ["steps", "sleep", ...(isHealthTimeEnabled(memberId) ? ["time"] : [])].map(id => {
+function fixedFriendPills() {
+  return ["steps", "sleep", ...(isHealthEnabled() ? ["time"] : [])].map(id => {
     const { label, icon } = friendMeasure(id);
     return { id, label, icon, everyone: false };
   });
@@ -24,7 +24,7 @@ export function friendPills(games: FriendGameSeries, memberId: string, ids: stri
   const exercises = games.windowed ? [...mine] : friendExerciseIds(games, memberId, ids);
   if (!requireSelected && !exercises.includes(selected)) exercises.push(selected);
   return [...exercises.map(id => games.measures.get(id) ?? friendMeasure(id)),
-    ...fixedFriendPills(memberId)]
+    ...fixedFriendPills()]
     .map(({ id, label, icon }) => ({ id, label, icon, everyone: isEveryoneMeasure(id) }));
 }
 

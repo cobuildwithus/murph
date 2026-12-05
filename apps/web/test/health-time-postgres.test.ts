@@ -55,7 +55,6 @@ const rotate = () => {
 describe.skipIf(!enabled)("Time ledger on Postgres", () => {
   beforeEach(() => {
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv(`MURPH_HEALTH_${flag}_MEMBER_IDS`, "*");
     vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", `v1:${Buffer.alloc(32, 1).toString("base64url")}`);
     vi.stubEnv("HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION", "v1");
   });
@@ -281,7 +280,7 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     const auth = await member(), id = auth.member.id, db = getPrisma();
     await admit(id, 0, pin(), fact(3));
     const write = await prepareTimeEntries(id, 2, [seal(2)]);
-    if (denial === "flag") vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "");
+    if (denial === "flag") vi.stubEnv("MURPH_GAME_ENABLED", "false");
     else await revokeHostedConsentScope({ memberId: id, scope: "launch.health-data", prisma: db });
     const open = vi.spyOn(healthCrypto, "openHealthTexts"), encrypt = vi.spyOn(healthCrypto, "sealHealthTexts");
     const error = { httpStatus: denial === "flag" ? 404 : 403 };

@@ -17,7 +17,7 @@ import { getPrisma } from "../prisma";
 import { MURPH_PUBLIC_SITE_URL } from "../site-metadata";
 import { readHealthWinIdentities, type HealthWinObservations } from "./achievement";
 import { readHealthWinDetection } from "./detection";
-import { healthWinTextMemberIds, isHealthFeedEnabled } from "./flag";
+import { isHealthEnabled } from "./flag";
 import { assertHealthWinTextAuthority } from "./nudge-authority";
 import { healthWinTextKeys, healthWinTextWindow } from "./nudge-delivery";
 import { isHealthWinTextPaused } from "./nudge-pause";
@@ -118,7 +118,7 @@ async function evaluate(prisma: PrismaClient, claim: Claim, signal: AbortSignal,
 }
 
 function dueClaim(memberId: string, timeZone: string | undefined, lastEvaluatedDay: string | null): Claim | null {
-  if (!timeZone || !isHealthFeedEnabled(memberId)) return null;
+  if (!timeZone) return null;
   const startedAt = new Date();
   const window = healthWinTextWindow(startedAt, timeZone);
   if (!window || (lastEvaluatedDay && lastEvaluatedDay >= window.day)) return null;
@@ -129,16 +129,14 @@ function dueClaim(memberId: string, timeZone: string | undefined, lastEvaluatedD
 export async function drainHealthWinTexts(input: { prisma?: PrismaClient; signal?: AbortSignal } = {}) {
   const counts = { claimed: 0, queued: 0, suppressed: 0, incomplete: 0, ineligible: 0, unavailable: 0, errors: 0 };
   const computeTimes: number[] = [];
-  const members = healthWinTextMemberIds();
   const budget = AbortSignal.timeout(SWEEP_BUDGET_MS);
   const signal = input.signal ? AbortSignal.any([budget, input.signal]) : budget;
-  const canClaim = () => !signal.aborted && counts.claimed < MAX_CLAIMS;
+  const canClaim = () => isHealthEnabled() && !signal.aborted && counts.claimed < MAX_CLAIMS;
   let after: string | undefined;
-  for (let i = 0; canClaim() && (members === "everyone" || i < members.length); i += MAX_CLAIMS) {
+  while (canClaim()) {
     const prisma = input.prisma ?? getPrisma();
-    const memberFilter = members === "everyone" ? { gt: after } : { in: members.slice(i, i + MAX_CLAIMS) };
     const enrolled = await prisma.healthWinNudge.findMany({
-      where: { memberId: memberFilter }, orderBy: { memberId: "asc" }, take: MAX_CLAIMS,
+      where: { memberId: { gt: after } }, orderBy: { memberId: "asc" }, take: MAX_CLAIMS,
       select: { memberId: true, lastEvaluatedDay: true, member: { select: { gameProfile: { select: { timeZone: true } } } } },
     });
     for (const { memberId, member, lastEvaluatedDay } of enrolled) {
@@ -155,10 +153,8 @@ export async function drainHealthWinTexts(input: { prisma?: PrismaClient; signal
         else counts.errors++;
       }
     }
-    if (members === "everyone") {
-      if (enrolled.length < MAX_CLAIMS) break;
-      after = enrolled[enrolled.length - 1]!.memberId;
-    }
+    if (enrolled.length < MAX_CLAIMS) break;
+    after = enrolled[enrolled.length - 1]!.memberId;
   }
   computeTimes.sort((a, b) => a - b);
   const percentile = (p: number) => computeTimes[Math.ceil(computeTimes.length * p) - 1] ?? null;

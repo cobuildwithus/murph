@@ -7,7 +7,7 @@ import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import type { ClientUnits } from "../../companion/client-info";
 import { assertBrowserVaultMemberAuthority } from "../../browser-vault/authority";
 import { prepareFriendTimeDays } from "../../health-time/friends";
-import { assertHealthTimeEnabled } from "../../health-wins/flag";
+import { assertHealthEnabled } from "../../health-wins/flag";
 import { getPrisma } from "../../prisma";
 import { hostedOnboardingError, isHostedOnboardingError } from "../../hosted-onboarding/errors";
 import { readProgressHealthSeries, type CompanionHealthSeries } from "../../device-sync/companion-numbers";
@@ -29,7 +29,7 @@ export async function readProgressFriends(auth: HostedNativeMemberAuth, query: F
   try {
     const db = getPrisma(), memberId = auth.member.id;
     const metric = query.measure;
-    if (metric === "time") assertHealthTimeEnabled(memberId);
+    if (metric === "time") assertHealthEnabled();
     const health = metric === "steps" || metric === "sleep";
     const contextRead = timing.measure("cohort", () => readFriendCohort(memberId, health ? undefined : query.with)).then(cohort => {
       const ids = cohort.people.map(person => person.memberId);

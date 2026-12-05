@@ -7,7 +7,7 @@ import { deliverGamePush, readGamePushRoutes } from "../game/push-delivery";
 import { getPrisma } from "../prisma";
 import { sha256Hex } from "../primitives";
 import { findVisibleHealthComment, findVisibleHealthPost } from "./audience";
-import { isHealthFeedEnabled } from "./flag";
+import { isHealthEnabled } from "./flag";
 
 export const CHEER_WINDOW_MS = 60 * 60_000;
 
@@ -37,13 +37,12 @@ const alerts = {
 
 /** Snapshot each intended member's enrollment in the transaction that won the claim. */
 export async function prepareHealthNotifications(tx: Prisma.TransactionClient, claim: Claim, targets: Target[]): Promise<Notification[]> {
-  const eligible = targets.filter(target => isHealthFeedEnabled(target.memberId));
-  if (!eligible.length) return [];
-  const routes = await readGamePushRoutes(tx, eligible.map(target => target.memberId));
+  if (!isHealthEnabled() || !targets.length) return [];
+  const routes = await readGamePushRoutes(tx, targets.map(target => target.memberId));
   const { subject } = claim;
   const key = subject.kind === "comment" ? subject.commentId : claim.claimedAt.toISOString();
   return routes.flatMap(route => {
-    const target = eligible.find(target => target.memberId === route.userId);
+    const target = targets.find(target => target.memberId === route.userId);
     if (!target || !route.gameSessionId) return [];
     const address = companionPushRouteRegistrationSchema.pick({ environment: true, token: true, topic: true })
       .safeParse({ environment: route.environment, token: route.token, topic: route.topic });
@@ -61,7 +60,7 @@ export async function prepareHealthNotifications(tx: Prisma.TransactionClient, c
 export async function deliverHealthNotification(notification: Notification): Promise<void> {
   const { actor, postId, memberId, claimedAt, subject } = notification;
   await deliverGamePush(notification, async () => {
-    if (!isHealthFeedEnabled(memberId) || !isHealthFeedEnabled(actor)) return false;
+    if (!isHealthEnabled()) return false;
     const db = getPrisma();
     const post = await findVisibleHealthPost(db, actor, postId);
     if (!post) return false;

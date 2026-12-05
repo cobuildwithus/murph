@@ -19,7 +19,7 @@ import { readHealthWinIdentities } from "./achievement";
 import { openHealthTexts, sealHealthTexts } from "./crypto";
 import { rankHealthCards } from "./decisions";
 import { readHealthWinDetection } from "./detection";
-import { isHealthWinTextEnabled } from "./flag";
+import { isHealthEnabled } from "./flag";
 import { recordHealthWinPresentationTx } from "./nudge-state";
 import { postedCardKeys } from "./posted-card-keys";
 
@@ -77,7 +77,7 @@ async function present(auth: HostedNativeMemberAuth, row: HealthWinSet, { signal
   signal.throwIfAborted();
   const cached = await openSet(row, signal);
   const memberId = auth.member.id;
-  const textEnabled = isHealthWinTextEnabled(memberId);
+  const textEnabled = isHealthEnabled();
   const eligible = cached.flatMap(({ id, achievement }) => achievement ? [{ id, achievement }] : []);
   const observations = textEnabled
     ? readHealthWinIdentities(memberId, eligible.map(({ achievement }) => achievement), row.day)
@@ -164,7 +164,7 @@ export async function readHealthWins(auth: HostedNativeMemberAuth, options: WinR
     if (!selected.length && !source.milestones.length && !source.complete && observed) return present(auth, observed, options);
     await checkAuthority();
     const ranked = await rankHealthCards(selected, options.signal);
-    const nudge = isHealthWinTextEnabled(memberId) ? { achievements, complete: source.complete } : undefined;
+    const nudge = isHealthEnabled() ? { achievements, complete: source.complete } : undefined;
     const milestones = source.milestones;
     const readyAt = await priorOfferTimes(observed, options.signal);
     const cards = [...ranked, ...milestones];

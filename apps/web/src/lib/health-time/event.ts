@@ -1,12 +1,12 @@
 import "server-only";
-import { isHealthTimeEnabled } from "../health-wins/flag";
+import { isHealthEnabled } from "../health-wins/flag";
 import { runWithHostedDomainRootProviderCallsDisabled } from "../hosted-crypto/domain-root-unwrap-cache";
 
 export type TimeEvent = { kind: "photo"; gameId: string; entryId: string } | { kind: "recording"; recordingId: string };
 
 /** Cold roots and work beyond this request's budget are handled by publication. */
 export async function reconcileTimeAfterEvent(member: string, source: TimeEvent, clock = new Date()) {
-  if (!isHealthTimeEnabled(member)) return;
+  if (!isHealthEnabled()) return;
   const controller = new AbortController();
   const expires = performance.now() + 650;
   let timer: ReturnType<typeof setTimeout>;

@@ -11,7 +11,7 @@ import { findVisibleHealthPost } from "./audience";
 import { postedRouteMap } from "./card-options";
 import { openHealthPostCards } from "./crypto";
 import type { RouteFrame } from "./engine/route-frame";
-import { healthRecordCapability } from "./flag";
+import { isHealthEnabled } from "./flag";
 
 /**
  * A run post's painting: the satellite picture of the card's frame with the
@@ -90,7 +90,7 @@ export async function paintRunPost(memberId: string, postId: string, route: Rout
   // The insert committed the route card at version 1.
   let version = 1;
   const current = async () => {
-    if (process.env.MURPH_HEALTH_PAINTED_RUNS !== "true" || !healthRecordCapability(memberId)?.route) return false;
+    if (process.env.MURPH_HEALTH_PAINTED_RUNS !== "true" || !isHealthEnabled()) return false;
     const post = await findVisibleHealthPost(db, memberId, postId);
     if (post?.authorMemberId !== memberId) return false;
     if (post.version === version) return true;

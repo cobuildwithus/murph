@@ -61,9 +61,9 @@ async function ask(name: string, apiKey: string, requestSignal: AbortSignal) {
   }
 }
 
-/** Classify an admitted name. Cache the provider's answer before applying member capabilities. */
-export async function decideHealthActivityKind({ name, memberId, routeEnabled, signal }: {
-  name: string; memberId: string; routeEnabled: boolean; signal: AbortSignal;
+/** Classify an admitted name. Cache the recorder and timer decision across members. */
+export async function decideHealthActivityKind({ name, memberId, signal }: {
+  name: string; memberId: string; signal: AbortSignal;
 }) {
   const fallback = { name, kind: "other" as const, timer: false, decided: false };
   const apiKey = process.env.OPENAI_API_KEY;
@@ -86,6 +86,6 @@ export async function decideHealthActivityKind({ name, memberId, routeEnabled, s
   }
   if (!stored || signal.aborted) return fallback;
   const closest = kindSchema.parse(stored.kind);
-  const kind: RecordedActivityKind = isRouteKind(closest) && !(routeEnabled && stored.route) ? "other" : closest;
+  const kind: RecordedActivityKind = isRouteKind(closest) && !stored.route ? "other" : closest;
   return { name, kind, timer: stored.timer || kind === "sauna" || kind === "cold_plunge", decided: true };
 }

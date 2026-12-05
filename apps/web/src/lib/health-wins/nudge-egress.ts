@@ -6,7 +6,7 @@ import type { Prisma } from "@prisma/client";
 import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { isHostedLinqIMessageService } from "../hosted-onboarding/webhook-provider-linq-shared";
 import { readHealthWinIdentities } from "./achievement";
-import { isHealthWinTextEnabled } from "./flag";
+import { isHealthEnabled } from "./flag";
 import { assertHealthWinTextAuthority } from "./nudge-authority";
 import { HEALTH_WIN_TEXT_MAILBOX_PREFIX, healthWinTextWindow, parseHealthWinTextKey } from "./nudge-delivery";
 import { isHealthWinClaimCurrentTx } from "./nudge-state";
@@ -22,7 +22,7 @@ export function healthWinTextEgressKey(value: string | null, memberId: string,
   if (value?.startsWith(HEALTH_WIN_TEXT_MAILBOX_PREFIX)) throw staleWinText();
   if (!value?.startsWith(HOSTED_HEALTH_WIN_NOTIFICATION_KEY_PREFIX)) return null;
   const key = parseHealthWinTextKey(value);
-  if (!key || key.memberId !== memberId || !isHealthWinTextEnabled(memberId)) throw staleWinText();
+  if (!key || key.memberId !== memberId || !isHealthEnabled()) throw staleWinText();
   if (context && (context.answeredMailboxItemIds.length || context.replyToMessageId || context.deliveryPurpose)) throw staleWinText();
   return key;
 }

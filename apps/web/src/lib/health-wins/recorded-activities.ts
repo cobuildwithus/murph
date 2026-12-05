@@ -15,7 +15,7 @@ import { sealHealthTexts } from "./crypto";
 import { activitySummaryTarget, openRecordedActivitySummaries } from "./recorded-summary";
 import { buildRecordedCards, recordedActivitySummary, validateRecordedActivity } from "./engine/recorded";
 import type { RecordedActivity, RecordedActivitySummary } from "./engine/types";
-import { assertHealthRecordEnabled } from "./flag";
+import { assertHealthEnabled } from "./flag";
 import { recordedCandidateActivityId } from "./request";
 
 type Tx = Prisma.TransactionClient;
@@ -74,8 +74,7 @@ export async function readRecordedCandidatePostId(auth: HostedNativeMemberAuth, 
   const id = recordedCandidateActivityId(candidateId);
   if (!id) throw gameNotFound();
   const db = getPrisma(), memberId = auth.member.id;
-  const route = candidateId.endsWith(":activity_route") || candidateId.endsWith(":activity_splits");
-  assertHealthRecordEnabled(memberId, route ? "route" : "timed");
+  assertHealthEnabled();
   await readAuthority(auth, db);
   const row = await db.healthActivity.findFirst({
     where: { id, memberId, deletedAt: null, post: { authorMemberId: memberId, deletedAt: null } },

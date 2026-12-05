@@ -79,7 +79,6 @@ async function person(firstName = "Finch") {
     await recordHostedLaunchRequiredConsent({ memberId: id, scope, prisma: db });
   }
   const { token, sessionId } = await issueHostedAppSession({ memberId: id });
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", members.join(","));
   return { id, sessionId, request(path: string, method = "GET", body?: object) {
     return new Request(`https://example.test/api/game/v1/health/${path}`, {
       method, headers: { authorization: `Bearer ${serializeHostedNativeSessionToken(token)}`, "content-type": "application/json" },
@@ -233,7 +232,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       cards: [{ candidateId: key, option: "original", specRevision: picker.candidates[0].specRevision }] }));
     expect(publish.status).toBe(200);
     expect((await (await notifications(owner.request("notifications"))).json()).highlights).toEqual([]);
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", owner.id);
     const offered = await (await pinCandidates(owner.request("me/pin-candidates"))).json();
     expect(offered.candidates).toContainEqual(expect.objectContaining({ key, revision: picker.setRevision, filter: "milestones" }));
     const result = await pin(owner.request("me/pins", "PUT", { picks: [{ key, revision: picker.setRevision }] }));
@@ -243,7 +241,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("shows only dated working cheers, visible replies, open tickets, current joins and actionable invites", async () => {
     const owner = await person("Balsa"), peer = await person("Reedgrass");
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", owner.id);
     const gameId = await pair(owner, peer);
     await sealPrize(gameId, owner, [{ key: "synthetic-stake", item: "cook dinner" }]);
     const ticket = await db.gameTicket.create({ data: { id: randomUUID(), stakeKey: "synthetic-stake",
@@ -279,8 +276,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     ]) });
     await db.gameTicket.update({ where: { id: ticket.id }, data: { status: "redeemed" } });
     await db.game.update({ where: { id: inviteId }, data: { inviteExpiresAt: new Date(0) } });
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
-    expect(await list()).toMatchObject({ unread: 2 });
+    expect(await list()).toMatchObject({ unread: 3 });
   });
 
   it("names each open ticket's prize in its row and keeps the plain words without one", async () => {
@@ -378,7 +374,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("reads one viewer measure privately, leaving the viewer's suggestions and the post's interactions intact", async () => {
     const author = await person(), viewer = await person();
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", viewer.id);
     await pair(author, viewer);
     const shared = await frozenLabPost(author);
     const input = insulinReading(8.1, new Date().toISOString().slice(0, 10));
@@ -615,7 +610,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await (await read()).json()).toEqual({ people: [
       { memberId: oldest.id, firstName: null, avatarUrl: null }, unnamed,
     ] });
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", other.id);
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     expect((await read()).status).toBe(404);
   });
 
@@ -652,7 +647,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("identifies refused activity names on writes and preserves a committed post's receipt", async () => {
     const author = await person();
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
     const id = randomUUID(), path = `activities/${id}`;
     const summary = { id, kind: "other", startedAt: "2037-10-02T11:20:00Z", movingSec: 214, elapsedSec: 230 };
     const save = (activity: object) => saveActivity(author.request(path, "PUT", { activity }), context(id));
@@ -685,11 +679,9 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     const author = await person(), partner = await person();
     await pair(author, partner);
     vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "false");
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", [author.id, partner.id].join(","));
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
     const readFeed = async (viewer: Person) => (await feed(viewer.request("feed"))).json();
     expect((await readFeed(author)).record).toEqual({ timed: true, route: true, named: true });
-    expect((await readFeed(partner)).record).toEqual({ timed: true, route: false, named: true });
+    expect((await readFeed(partner)).record).toEqual({ timed: true, route: true, named: true });
 
     const paths = [encodePolyline([[-141.2, -32.4], [-141.199, -32.4]])];
     const activity = {
@@ -712,8 +704,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect((await stale.json()).error.code).toBe("HEALTH_ACTIVITY_CARD_CHANGED");
     const receipt = await publish();
     expect(receipt.status).toBe(200);
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
-    expect((await previewActivity(author.request("activities/cards", "POST", { activity }))).status).toBe(404);
     expect(await (await publish()).json()).toEqual(await receipt.json());
     const shared = await readPost(partner, id);
     expect(shared.status).toBe(200);
@@ -738,8 +728,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
     const author = await person();
     vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "false");
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
     const activity = {
       id: randomUUID(), kind: "ride", name: "Harbor loop", startedAt: "2034-05-20T07:10:00Z", movingSec: 480,
       elapsedSec: 500, route: { distanceM: 2000, climbM: 12, splits: [{ distanceM: 1000, seconds: 230 }, { distanceM: 1000, seconds: 250 }],
@@ -757,9 +745,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     }));
     expect(receipt.status).toBe(200);
     expect(await db.healthActivity.count({ where: { id: activity.id, postId: id } })).toBe(1);
-
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
-    expect((await previewActivity(author.request("activities/cards", "POST", { activity }))).status).toBe(404);
   });
 
   async function postRun(author: Person, { paths = [encodePolyline([[-132, -41], [-131.999, -41]])], option = "hide_numbers" } = {}) {
@@ -811,9 +796,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   // Byte seals have no string test codec. This stand-in keeps the post binding visible.
   const fakeSeal = async ({ memberId, postId, value }: { memberId: string; postId: string; value: Uint8Array }) =>
     `${memberId}:${postId}:${Buffer.from(value).toString("base64")}`;
-  function enablePainting(author: Person) {
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", author.id);
+  function enablePainting() {
     vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "true");
     vi.spyOn(crypto, "openHealthPainting").mockImplementation(async ({ memberId, postId, value }) => {
       const [owner, post, bytes] = value.split(":");
@@ -826,7 +809,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     "rechecks post and consent after the route post commits: %s", async change => {
       const author = await person(), partner = await person(), stranger = await person();
       await pair(author, partner);
-      enablePainting(author);
+      enablePainting();
       const providers = stubPainters({ onMapbox: change === "withdrawn during the satellite request"
         ? () => revokeHostedConsentScope({ memberId: author.id, scope: "launch.health-data", prisma: db }).then(() => undefined) : undefined });
       const run = await postRun(author);
@@ -882,7 +865,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   it("inlines requested photo and painting deliveries on the feed, profile and detail reads", async () => {
     const owner = await person(), peer = await person(), stranger = await person();
     await pair(owner, peer);
-    enablePainting(owner);
+    enablePainting();
     const run = await postRun(owner);
     const path = `posts/${run.id}`;
     const detail = (who: Person, query: string) => readPost(who, run.id, query);
@@ -944,7 +927,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   it("rechecks painting identity and viewer consent after signing independently of the post version", async () => {
     const owner = await person(), peer = await person();
     await pair(owner, peer);
-    enablePainting(owner);
+    enablePainting();
     const run = await postRun(owner);
     const photo = await attachImage(owner.id, run.id, "photo");
     const original = await attachImage(owner.id, run.id, "painting");
@@ -1028,7 +1011,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   it("clears a painting with its route card or its post, and never stores one after either", async () => {
     const author = await person(), partner = await person();
     await pair(author, partner);
-    enablePainting(author);
+    enablePainting();
     stubPainters();
     const paint = async (between?: (id: string, mapId: string) => Promise<unknown>) => {
       deferred.length = 0;
@@ -1099,7 +1082,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("replays an interrupted painting reservation and retires a failed stage without consuming a photo draft", async () => {
     const author = await person();
-    enablePainting(author);
+    enablePainting();
     stubPainters();
     const run = await postRun(author);
     const abandoned = "x/" + randomUUID();
@@ -1129,7 +1112,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("resumes photo migration after stage, election and old-object purge, and clears an inline painting atomically", async () => {
     const author = await person();
-    enablePainting(author);
+    enablePainting();
     const run = await postRun(author);
     deferred.length = 0;
     const legacy = await fakeSeal({ memberId: author.id, postId: run.id, value: Uint8Array.of(9, 7) });
@@ -1201,7 +1184,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("paints a member's unpainted run posts from Ops, as each would have been when posted", async () => {
     const author = await person(), other = await person();
-    enablePainting(author);
+    enablePainting();
     const providers = stubPainters();
     const posted = async () => { const run = await postRun(author); deferred.length = 0; return run; };
     // Posted before paintings were per post: none was made.
@@ -1232,7 +1215,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
 
   it("paints the first five recorded posts of a UTC day, retries once, and never retries a refusal", async () => {
     const author = await person();
-    enablePainting(author);
+    enablePainting();
     const busy = () => Response.json({ error: { message: "busy", type: "server_error" } }, { status: 500 });
     const refused = () => Response.json({ error: { message: "no", type: "image_generation_user_error", code: "moderation_blocked" } }, { status: 400 });
     const providers = stubPainters({ edits: [busy, () => undefined, refused] });
@@ -1252,7 +1235,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
   it("shows a frozen recorded chart to existing game partners and closes it after consent withdrawal", async () => {
     const author = await person(), partner = await person(), stranger = await person();
     await pair(author, partner);
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", author.id);
     const activity = {
       id: randomUUID(), kind: "cold_plunge", startedAt: "2031-06-12T15:34:00Z",
       elapsedSec: 189, movingSec: 163, heartRate: { lowBpm: 83, avgBpm: 94, peakBpm: 109, perMinute: [90, 95, null, 97] },
@@ -1299,7 +1281,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     await db.gameBlock.create({ data: { blockerMemberId: partner.id, blockedMemberId: author.id } });
     expect((await readPost(partner, own)).status).toBe(404);
     expect((await readPost(author, other)).status).toBe(404);
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", partner.id);
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     expect((await feed(author.request("feed"))).status).toBe(404);
   });
 
@@ -1722,20 +1704,6 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(await commentIds(reader, postId)).toEqual([id]);
     await db.gamePlayer.updateMany({ where: { gameId: sharedGame, memberId: commenter.id }, data: { leftAt: new Date() } });
     expect(await commentIds(reader, postId)).toEqual([]);
-  });
-
-  it("excludes posts, profiles and comments from authors removed from the rollout", async () => {
-    const author = await person(), reader = await person();
-    await pair(author, reader);
-    const authorPost = await share(author), readerPost = await share(reader), id = randomUUID();
-    const response = await comment(author.request(`posts/${readerPost}/comments`, "POST", { id, body: "Nicely done." }), context(readerPost));
-    expect(response.status).toBe(200);
-    expect(await commentIds(reader, readerPost)).toEqual([id]);
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", reader.id);
-    expect(await (await feed(reader.request("feed"))).json()).toMatchObject({ posts: [{ id: readerPost }] });
-    expect((await readPost(reader, authorPost)).status).toBe(404);
-    expect((await profile(reader.request(`people/${author.id}/profile`), memberContext(author.id))).status).toBe(404);
-    expect(await commentIds(reader, readerPost)).toEqual([]);
   });
 
   it("requires the viewer's current health consent to add or remove a cheer", async () => {

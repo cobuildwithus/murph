@@ -3,17 +3,16 @@ import { Prisma } from "@prisma/client";
 import { gamePartnersSql } from "../game/partners";
 import { activeHostedPersonAccessSql } from "../hosted-onboarding/member-access-projections";
 import { hostedLaunchConsentGrantedSql } from "../legal/consent";
-import { healthFeedAuthors } from "./flag";
+import { isHealthEnabled } from "./flag";
 
 type Db = Pick<Prisma.TransactionClient, "$queryRaw">;
 
 type PostAccess = "content" | "includeOwnerReceipt";
 
 export function healthMemberAccessSql(memberId: Prisma.Sql, receiptOwner?: string) {
-  const authors = healthFeedAuthors();
+  if (!isHealthEnabled()) return Prisma.sql`FALSE`;
   // Keep PostgreSQL checking this author by ID instead of joining the whole eligible population.
   return Prisma.sql`EXISTS (SELECT 1 FROM hosted_member author WHERE author.id = ${memberId}
-    ${authors === "everyone" ? Prisma.empty : Prisma.sql`AND author.id = ANY(${authors}::text[])`}
     AND ${activeHostedPersonAccessSql(Prisma.sql`author`)}
     AND (${receiptOwner === undefined ? Prisma.empty : Prisma.sql`author.id = ${receiptOwner} OR`}
       ${hostedLaunchConsentGrantedSql(Prisma.sql`author.id`)}) OFFSET 0)`;

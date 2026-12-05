@@ -28,7 +28,6 @@ describe.skipIf(!enabled)("Health feed native authentication with encrypted reco
     vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://fixture.example.test");
     vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", Buffer.alloc(32, 57).toString("base64url"));
     vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 58).toString("base64url"));
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
     setHostedSecureBoxStringTestCodecForTests(null);
     // Keep the test provider instance stable so every real unwrap is counted.
     const config = cryptoConfig.getHostedWebCryptoConfig();
