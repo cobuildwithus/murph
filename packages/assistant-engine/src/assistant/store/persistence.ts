@@ -53,10 +53,6 @@ import { serializeAssistantProviderSessionOptions } from '@murphai/operator-conf
 import {
   serializeAssistantConversationForPersistence,
 } from '../conversation-persistence.js'
-import {
-  extractAssistantSessionSecretsForPersistence,
-  stageAssistantSessionSecretsForPersistence,
-} from '../state-secrets.js'
 import { quarantineAssistantStateFile } from '../quarantine.js'
 import { appendAssistantRuntimeEventAtPaths } from '../runtime-events.js'
 import { resolveAssistantOpaqueStateFilePath } from '../state-ids.js'
@@ -168,25 +164,11 @@ export async function writeAssistantSession(
 ): Promise<void> {
   const sessionPath = resolveAssistantSessionPath(paths, session.sessionId)
   const normalized = normalizeAssistantConversationSnapshot(session)
-  const {
-    persisted: redactedSession,
-    secrets,
-  } = extractAssistantSessionSecretsForPersistence(normalized)
-  const persisted = assistantPersistedSessionSchema.parse(
-    normalizeAssistantSessionForWrite(redactedSession),
-  )
-  const stagedSecrets = await stageAssistantSessionSecretsForPersistence({
-    paths,
-    secrets,
-    sessionId: normalized.sessionId,
-  })
-  try {
-    await writeJsonFileAtomic(sessionPath, persisted)
-    await stagedSecrets.commit()
-  } catch (error) {
-    await stagedSecrets.abort().catch(() => undefined)
-    throw error
-  }
+  const persisted = serializeAssistantConversationForPersistence(normalized)
+  const secretsPath = resolveAssistantSessionSecretsPath(paths, normalized.sessionId)
+  await ensureAssistantStateDirectory(path.dirname(secretsPath))
+  await writeJsonFileAtomic(sessionPath, persisted)
+  await rm(secretsPath, { force: true })
   await appendAssistantRuntimeEventAtPaths(paths, {
     at: normalized.updatedAt,
     component: 'state',
@@ -285,6 +267,18 @@ export function resolveAssistantSessionPath(
 ): string {
   return resolveAssistantOpaqueStateFilePath({
     directory: paths.sessionsDirectory,
+    extension: '.json',
+    kind: 'session',
+    value: sessionId,
+  })
+}
+
+export function resolveAssistantSessionSecretsPath(
+  paths: AssistantStatePaths,
+  sessionId: string,
+): string {
+  return resolveAssistantOpaqueStateFilePath({
+    directory: paths.sessionSecretsDirectory,
     extension: '.json',
     kind: 'session',
     value: sessionId,
