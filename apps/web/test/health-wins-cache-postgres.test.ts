@@ -53,11 +53,6 @@ async function fixture(sessionDays = 1): Promise<HostedNativeMemberAuth> {
     proof: { row, expiresAt, credentialDigest: createHash("sha256").update(credential).digest() } };
 }
 
-function enableWinTexts(...members: string[]) {
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", members.join(","));
-  vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", members.join(","));
-}
-
 function sessionInputs(today: string, total = 20, complete = true) {
   const result = data(today, total, complete);
   result.input.sessions = ["01", "02", "03"].map(day =>
@@ -133,11 +128,10 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     });
   });
 
-  it("keeps an offered Diet card available to publish when Diet generation is turned off", async () => {
+  it("keeps an offered Diet card available to publish from the cached set", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2035-06-08T12:00:00Z"));
     const auth = await fixture();
-    vi.stubEnv("MURPH_HEALTH_DIET_MEMBER_IDS", auth.member.id);
     const meals = Array.from({ length: 26 }, (_, i) => ({
       date: `2035-05-${String(i + 1).padStart(2, "0")}`, proteinG: 74, fiberG: null,
     }));
@@ -147,7 +141,6 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     const offered = await readHealthWins(auth, { signal });
     const tally = offered.candidates.find(card => card.kind === "month_total");
     expect(tally).toBeDefined();
-    vi.stubEnv("MURPH_HEALTH_DIET_MEMBER_IDS", "");
     expect(await readHealthWins(auth, { signal })).toEqual(offered);
     const id = randomUUID();
     expect(await createHealthPost(auth, { id, setRevision: offered.setRevision,
@@ -190,11 +183,11 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     onTestFinished(async () => { await db.hostedAuthRecord.deleteMany({ where: { model: "verification", id: throttleId } }); });
     const read = (refresh = false) => readHealthWins(auth, { signal, refresh });
     source.mockImplementation((_memberId, _check, today: string) => sessionInputs(today));
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     const legacy = await read();
     expect(await db.healthWinNudge.findUnique({ where })).toBeNull();
 
-    enableWinTexts(memberId);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
     expect(await read()).toEqual(legacy);
     expect(await db.healthWinNudge.findUniqueOrThrow({ where })).toMatchObject({ baselineAt: null, lastPresentedAt: expect.any(Date) });
     source.mockImplementationOnce((_memberId, _check, today: string) => sessionInputs(today, 22, false));
@@ -230,7 +223,6 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     expect(baseline.seenKeys).toHaveLength(1);
     expect(baseline.seenKeys).not.toContain(card.winRef);
     const peer = await fixture();
-    enableWinTexts(memberId, peer.member.id);
     const peerCard = (await readHealthWins(peer, { signal })).candidates.find(candidate => candidate.kind === "sessions")!;
     expect(peerCard.winRef).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     expect(peerCard.winRef).not.toBe(card.winRef);
@@ -248,7 +240,6 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2032-04-14T10:17:00Z"));
     const auth = await fixture(3), memberId = auth.member.id;
-    enableWinTexts(memberId);
     source.mockImplementation((_memberId, _check, today: string) => sessionInputs(today));
     const held = await readHealthWins(auth, { signal });
     const selection = held.candidates.find(candidate => candidate.kind === "sessions")!;
@@ -356,7 +347,10 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", "");
     onTestFinished(() => { vi.unstubAllEnvs(); });
     expect(await readHealthWins(auth, { signal })).toEqual(first);
-    expect(warn).toHaveBeenCalledExactlyOnceWith("Health win card keys unavailable.", { errorClass: "TypeError" });
+    expect(warn.mock.calls).toEqual([
+      ["Health win achievement keys unavailable.", { errorClass: "TypeError" }],
+      ["Health win card keys unavailable.", { errorClass: "TypeError" }],
+    ]);
   });
 
   it("admits one explicit recomputation every 60 seconds per member, including concurrent refreshes", async ({ onTestFinished }) => {
@@ -448,7 +442,6 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2034-07-24T12:00:00Z"));
     const auth = await fixture(7);
-    enableWinTexts(auth.member.id);
     source.mockImplementation(async (_memberId, _checkAuthority, today: string) => distanceHistory(today));
     const metric = await readHealthWins(auth, { signal, units: "metric" });
     const us = await readHealthWins(auth, { signal, units: "us" });
@@ -612,16 +605,19 @@ describe.skipIf(!enabled)("member-local health win sets", () => {
     expect(await db.healthWinSet.count({ where: { memberId } })).toBe(0);
   });
 
-  it("serves a warm set while the member and session rows are locked, then rejects a revoked session", async () => {
+  it("previews a cached card while the member and session are locked and denies a revoked session", async () => {
     const auth = await fixture(), memberId = auth.member.id;
     source.mockImplementation(async (_memberId, _checkAuthority, today: string) => data(today));
     const warm = await readHealthWins(auth, { signal });
+    const candidateId = warm.candidates[0].id;
+    const preview = () => changeHealthWin(auth, { setRevision: warm.setRevision, candidateId, option: "original" });
     await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM hosted_member WHERE id = ${memberId} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM hosted_auth_record WHERE model = 'session' AND id = ${auth.sessionId} FOR UPDATE`;
-      expect(await readHealthWins(auth, { signal })).toEqual(warm);
+      expect((await preview()).card.id).toBe(candidateId);
     });
     await db.hostedAuthRecord.delete({ where: { model_id: { model: "session", id: auth.sessionId } } });
+    await expect(preview()).rejects.toMatchObject({ httpStatus: 401 });
     await expect(readHealthWins(auth, { signal })).rejects.toMatchObject({ httpStatus: 401 });
   });
 

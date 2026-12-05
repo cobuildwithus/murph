@@ -39,7 +39,6 @@ vi.mock("@/src/lib/game/progress/media-store", () => ({
   purgeProgressMedia: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("next/server", async original => ({ ...await original<object>(), after: (task: () => Promise<void>) => state.queued.push(task) }));
-vi.mock("@/src/lib/health-wins/flag", async original => ({ ...await original<object>(), isHealthFeedEnabled: () => true }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({
   assertBrowserVaultMemberAuthority: async () => { if (!state.consent) throw new Error("Synthetic consent withdrawal"); },
 }));
@@ -104,8 +103,6 @@ async function payoffFixture() {
   const owner = await member(), debtor = await member();
   const memberId = owner.member.id, debtorId = debtor.member.id;
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-  vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", memberId);
   const { gameId, ticketId, result } = await seedHealthPayoff({ winnerId: memberId, debtorId });
   const { cards } = await readHealthPayoffs(owner);
   expect(cards).toHaveLength(1);
@@ -135,7 +132,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
   ] as const)("publishes the hidden $analyte preview with opaque IDs in the complete post response", async draw => {
     const owner = await member(), memberId = owner.member.id, db = getPrisma();
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
     const firstNameEncrypted = await sealGameText({ memberId, table: "game_profile", rowId: memberId, field: "first_name" }, "Spruce");
     await db.gameProfile.create({ data: { memberId, timeZone: "UTC", firstNameEncrypted: firstNameEncrypted! } });
     for (const scope of ["launch.legal", "launch.health-data"] as const) {
@@ -234,11 +230,11 @@ describe.skipIf(!enabled)("health write transactions", () => {
     }
     expect(await patchHealthPost(owner, post.id, { expectedVersion: 1, caption: "Course complete." })).toEqual({ id: post.id, version: 2 });
     expect((await db.healthPost.findUniqueOrThrow({ where: { id: post.id } })).cardsEncrypted).toEqual(post.cardsEncrypted);
-    vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     state.keysAvailable = false;
     expect(await createHealthPost(owner, input)).toEqual({ id: post.id, version: 2 });
     state.keysAvailable = true;
-    vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", memberId);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
     await deleteHealthPost(owner, post.id);
     expect(await db.healthPost.findUniqueOrThrow({ where: { id: post.id } })).toMatchObject({ gameId, deletedAt: expect.any(Date) });
     const next = { ...input, id: randomUUID(), attachmentId: randomUUID() };
@@ -286,9 +282,9 @@ describe.skipIf(!enabled)("health write transactions", () => {
   it("rejects a stale digest, disabled writer, invalid proof and payoff selection on an ordinary post", async () => {
     const { owner, memberId, ticketId, gameId, input } = await payoffFixture(), db = getPrisma();
     const pick = input.cards[0]!;
-    vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     await expect(createHealthPost(owner, input)).rejects.toMatchObject({ httpStatus: 404 });
-    vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", memberId);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
     await expect(createHealthPost(owner, { ...input, cards: [{ ...pick, specRevision: "a".repeat(64) }] }))
       .rejects.toMatchObject({ httpStatus: 409, code: "HEALTH_PAYOFF_CHANGED" });
     await expect(createHealthPost(owner, { ...input, attachmentId: undefined })).rejects.toMatchObject({ httpStatus: 400 });
@@ -352,7 +348,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
     const owner = await member(), db = getPrisma(), memberId = owner.member.id;
     await db.gameProfile.create({ data: { memberId, timeZone: "UTC", firstNameEncrypted: "fixture-name" } });
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
     const activity = { kind: "lift", id: randomUUID(), startedAt: "2031-03-16T07:12:00.000Z", elapsedSec: 420, movingSec: 406 } as const;
     const { candidates: [candidate] } = buildRecordedCards(activity, { day: "2031-03-16", hour: 7, units: "metric" });
     const hidden = candidate!.variants.find(item => item.option === "hide_numbers")!;
@@ -363,9 +358,9 @@ describe.skipIf(!enabled)("health write transactions", () => {
     const winCards = ["fixture-walk", "fixture-rest"].map(id => ({ id, specRevision: randomUUID(), spec: { title: id } }));
     state.resolve.mockResolvedValue({ day: "2031-03-16", cards: winCards });
 
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     await expect(createHealthPost(owner, input)).rejects.toMatchObject({ httpStatus: 404 });
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", memberId);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
     const changed = { ...pick, specRevision: "e".repeat(64) };
     await expect(createHealthPost(owner, { ...input, cards: [changed] })).rejects.toMatchObject({
       httpStatus: 409, code: "HEALTH_ACTIVITY_CARD_CHANGED",
@@ -388,10 +383,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
     expect(await createHealthPost(owner, { ...input, cards: [changed] })).toEqual({ id: input.id, version: 1 });
     expect(state.resolve).not.toHaveBeenCalled();
     state.keysAvailable = true;
-    // A committed post keeps its receipt even after the member leaves the recording allowlist.
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", "");
-    expect(await createHealthPost(owner, input, "metric")).toEqual({ id: input.id, version: 1 });
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", memberId);
 
     async function storedCards() {
       const row = await db.healthPost.findUniqueOrThrow({ where: { id: input.id } });
@@ -419,9 +410,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
     const owner = await member(), db = getPrisma(), memberId = owner.member.id;
     await db.gameProfile.create({ data: { memberId, timeZone: "UTC", firstNameEncrypted: "fixture-name" } });
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", memberId);
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", memberId);
     vi.stubEnv("MURPH_HEALTH_PAINTED_RUNS", "true");
     const summary = {
       id: randomUUID(), kind: "run" as const, startedAt: "2036-01-15T17:30:00.000Z", elapsedSec: 660, movingSec: 635,
@@ -443,9 +431,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
     expect(await openRecordedActivitySummaries([saved])).toEqual([
       { ...summary, route: { distanceM: 2000, climbM: 11, splitSec: [310, 325] } },
     ]);
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
-    await expect(createHealthPost(owner, body, "metric")).rejects.toMatchObject({ httpStatus: 404 });
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", memberId);
     const stalePick = { ...hideMap, specRevision: map.specRevision };
     await expect(createHealthPost(owner, { ...body, cards: [stalePick, showSplits] }, "metric"))
       .rejects.toMatchObject({ httpStatus: 409, code: "HEALTH_ACTIVITY_CARD_CHANGED" });
@@ -461,7 +446,7 @@ describe.skipIf(!enabled)("health write transactions", () => {
     expect(card).not.toContain("paths");
     expect(await db.healthActivity.findUniqueOrThrow({ where: { id: activity.id } }))
       .toMatchObject({ summaryEncrypted: saved.summaryEncrypted, postId: id });
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     expect(await createHealthPost(owner, { ...body, cards: [stalePick] }, "us")).toEqual({ id, version: 1 });
   });
 
@@ -536,7 +521,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
     const poster = await member(), recipient = await member();
     const players = [poster.member.id, recipient.member.id];
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", players.join(","));
     await getPrisma().gameProfile.createMany({ data: players.map(memberId => ({
       memberId, timeZone: "UTC", firstNameEncrypted: "fixture-name",
     })) });
@@ -628,8 +612,6 @@ describe.skipIf(!enabled)("health write transactions", () => {
     expect((await db.healthActivity.findUniqueOrThrow({ where: receipt })).summaryEncrypted).toBe(row.summaryEncrypted);
 
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", owner.member.id);
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", owner.member.id);
     const post = { id: randomUUID(), caption: "Fixture entry", activity };
     await expect(createHealthPost(owner, { ...post, activity: { ...activity, elapsedSec: 177 } })).rejects.toMatchObject({ httpStatus: 409 });
     await expect(createHealthPost(owner, { ...post, activity: { ...activity, name: "Band circuit" } })).rejects.toMatchObject({

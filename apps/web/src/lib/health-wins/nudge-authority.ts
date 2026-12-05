@@ -3,13 +3,13 @@ import "server-only";
 import type { Prisma } from "@prisma/client";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
-import { isHealthWinTextEnabled } from "./flag";
+import { isHealthEnabled } from "./flag";
 
 export async function assertHealthWinTextAuthority(input: {
   memberId: string;
   prisma: Prisma.TransactionClient;
 }): Promise<void> {
-  if (isHealthWinTextEnabled(input.memberId)) {
+  if (isHealthEnabled()) {
     const member = await input.prisma.hostedMember.findUnique({
       where: { id: input.memberId }, select: { runtimeDormantAt: true },
     });

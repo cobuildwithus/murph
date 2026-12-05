@@ -13,7 +13,7 @@ import {
   type CachedHealthCandidate, type HealthCardSelection, previewRecordedCandidate, resolveRecordedSelection, specDigest,
 } from "./card-options";
 import { buildGameResultCard } from "./engine/game-result";
-import { isHealthPayoffEnabled } from "./flag";
+import { assertHealthEnabled, isHealthEnabled } from "./flag";
 
 type Db = Pick<Prisma.TransactionClient, "$queryRaw">;
 type Row = {
@@ -100,13 +100,13 @@ async function payoffCandidates(rows: Row[], signal?: AbortSignal) {
 
 async function readPayoffCandidates(auth: HostedNativeMemberAuth, signal?: AbortSignal, gameId?: string) {
   const memberId = auth.member.id, db = getPrisma();
-  if (!isHealthPayoffEnabled(memberId)) return [];
+  if (!isHealthEnabled()) return [];
   await assertBrowserVaultMemberAuthority({ memberId, prisma: db });
   const candidates = await payoffCandidates(await payoffRows(db, memberId, gameId, true), signal);
   return db.$transaction(async tx => {
     await assertGameMemberAuthCurrentForRead(auth, tx);
     await assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
-    if (!isHealthPayoffEnabled(memberId) || !candidates.length) return [];
+    if (!isHealthEnabled() || !candidates.length) return [];
     const current = new Set((await payoffRows(tx, memberId, gameId, true)).map(payoffBasis));
     return candidates.flatMap(({ candidate, row }) => current.has(payoffBasis(row)) ? [candidate] : []);
   });
@@ -132,7 +132,7 @@ function payoffBasis(row: Row) {
 }
 
 export async function preparePayoffSelection(memberId: string, pick: HealthCardSelection) {
-  if (!isHealthPayoffEnabled(memberId)) throw gameNotFound();
+  assertHealthEnabled();
   const rows = await payoffRows(getPrisma(), memberId, pick.candidateId.slice("game:".length));
   const [prepared] = await payoffCandidates(rows);
   if (!prepared) throw gameNotFound();
@@ -144,7 +144,7 @@ export async function preparePayoffSelection(memberId: string, pick: HealthCardS
 
 /** The caller holds the pair and game locks, in that order, through post publication and redemption. */
 export async function assertPayoffCurrentTx(tx: Db, memberId: string, prepared: Awaited<ReturnType<typeof preparePayoffSelection>>) {
-  if (!isHealthPayoffEnabled(memberId)) throw gameNotFound();
+  assertHealthEnabled();
   const [row] = await payoffRows(tx, memberId, prepared.gameId);
   if (!row || !payoffScores(row)) throw gameNotFound();
   if (payoffBasis(row) !== prepared.basis) throw payoffChanged();

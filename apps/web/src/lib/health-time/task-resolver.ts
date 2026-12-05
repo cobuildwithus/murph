@@ -1,7 +1,7 @@
 import "server-only";
 import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
 import { effectiveTermWords, termsForDay, type StoredTerms, type TermWords } from "../game/rules";
-import { isHealthTimeEnabled } from "../health-wins/flag";
+import { isHealthEnabled } from "../health-wins/flag";
 import { healthTimeTaskLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { getPrisma } from "../prisma";
 import { askTaskDecision, catalogVersion, exactTask, interpretTaskDecision, type TaskResolution } from "./task-decision";
@@ -30,7 +30,7 @@ async function warmTask(text: string, lookup: string, memberId: string, signal: 
 /** Undefined leaves settlement pending. Null is a definitive abstention. */
 export async function lookupTimeTask(text: string, memberId: string, revision: string, signal: AbortSignal,
   mode: "cache-only" | "publication"): Promise<TaskResolution | null | undefined> {
-  if (signal.aborted || !isHealthTimeEnabled(memberId)) return undefined;
+  if (signal.aborted || !isHealthEnabled()) return undefined;
   const exact = exactTask(text, revision);
   if (exact) return exact;
   const keys = healthTimeTaskLookupKeys(text);

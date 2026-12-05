@@ -244,6 +244,9 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
     // Publication alone can open or seal a week.
     const currentWeek = offset(monday, 35);
     expect((await readTimeWeek(id, currentWeek)).rows).toEqual([]);
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
+    expect(await reconcileTime(id, returnVisit)).toEqual([]);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
     const catchUp = await reconcileTime(id, returnVisit);
     const closed = catchUp.filter(r => r.kind === "week_seal");
     expect(closed.length).toBeGreaterThanOrEqual(1);
@@ -253,9 +256,6 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
     await reconcileTime(id, returnVisit);
     expect(await reconcileTime(id, returnVisit)).toEqual([]);
     const count = await db.healthTimeEntry.count({ where: { memberId: id } });
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS","");
-    expect(await reconcileTime(id,returnVisit)).toEqual([]);
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS","*");
     await revokeHostedConsentScope({ memberId: id, scope: "launch.health-data", prisma: db });
     await timeEvent.reconcileTimeAfterEvent(id,{ kind: "photo", gameId: game.id, entryId: randomUUID() });
     await expect(reconcileTime(id,returnVisit)).rejects.toMatchObject({ httpStatus: 403 });
@@ -307,7 +307,10 @@ export async function launchScenario(auth: HostedNativeMemberAuth, restricted: b
     const runBefore = await readTime(auth);
     const duplicate = await recorded(member,"run",monday,4750);
     await saveRecordedActivity(auth,duplicate);
-    expect((await readTime(auth)).balance).toBe(runBefore.balance);
+    expect(runBefore.pendingRuns ?? []).toHaveLength(restricted ? 0 : 1);
+    const runAfter = await readTime(auth);
+    expect(runAfter.entries.filter(entry => entry.run)).toHaveLength(restricted ? 0 : 1);
+    expect(runAfter.balance - runBefore.balance).toBe(restricted ? 0 : 2494);
 
     const tue = offset(monday,1);
     vi.setSystemTime(noon(tue));
@@ -399,7 +402,6 @@ export async function freshRecorderScenario(auth: HostedNativeMemberAuth, direct
     });
     try {
       if (direct) {
-        for (const flag of ["RECORD","ROUTE"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS",member);
         await createHealthPost(auth,{ id: randomUUID(), activity, caption: "Circuit beside the reservoir" });
       } else await saveRecordedActivity(auth,activity);
       expect(swap).toHaveBeenCalledTimes(2);
@@ -473,7 +475,6 @@ export async function gameCalendarScenario(auth: HostedNativeMemberAuth) {
 export async function typedRunScenario(auth: HostedNativeMemberAuth) {
   const member = auth.member.id, db = getPrisma(), week = offset(monday,7);
   vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
-  for (const flag of ["RECORD","ROUTE"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS",member);
   const connection = await db.deviceConnection.create({ data: { id: randomUUID(), userId: member, provider: "junction",
     providerAccountBlindIndex: randomUUID(), connectedAt: noon(monday), sources: { create: { id: randomUUID(),
       sourceProviderSlug: "whoop", sourceInstanceKey: "fixture-strap", firstSeenAt: noon(monday), lastSeenAt: noon(week) } } } });

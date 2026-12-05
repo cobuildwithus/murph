@@ -59,6 +59,8 @@ export interface Contribution {
   level?: number;
   confidence?: number;
   series?: string;
+  /** The lab test, watch or step test behind a cardio fitness reading, so two readings can be told apart. */
+  instrument?: string;
   lifting_category?: string;
   session_pace?: number;
   weekly_pace?: number;

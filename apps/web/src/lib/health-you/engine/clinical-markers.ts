@@ -1,6 +1,7 @@
 import { collectedAfter, labDraw, latestDraw, sameLabSample, type LabDraw } from "./lab-draws";
 import {
   between,
+  coef,
   dated,
   distance,
   effectiveAnswer,
@@ -160,6 +161,22 @@ function bodyRatios(data: MemberEvidence, at: string, swap?: FactorSwap) {
 }
 /** A value Murph works out from another reading, and the row that reading has. */
 export const derivedFrom: Record<string, string> = { egfr: "creatinine", homa_ir: "fasting_glucose", whtr: "waist" };
+
+/** Published dose curves, by the factor each prices: a curve named for a lab (hba1c, hs_crp) prices its factor. */
+const dosed = new Set(Object.keys(model.dose_curves).map((name) => lookup(model.labs, name)?.[0] ?? name));
+
+/**
+ * Lab readings the age never prices: no coefficient, landmark weight or published dose gives them weight, and
+ * nothing is worked out from them, so their rows always carry zero years. A candidate among them still counts as
+ * a companion lab in `centerPanel`, so its presence, never its value, can change how a lone blood pressure or RDW
+ * is compared.
+ */
+export const unpricedLabs: ReadonlySet<string> = new Set(
+  [...Object.values(model.labs).map(([key]) => key),
+    ...Object.entries(model.candidates).flatMap(([key, c]) => (c.group === "body" ? [] : [key]))]
+    .filter((key) => !coef[key] && !lookup(model.clinical_fit.coefficients, key) && !lookup(model.landmark.beta, key)
+      && !dosed.has(key) && !Object.values(derivedFrom).includes(key)),
+);
 
 /** Sets the filtration rate from a creatinine newer than any reported rate. Returns the creatinine-only year. */
 function estimateFiltration(values: Record<string, number>, draws: ReturnType<typeof latestLabValues>["draws"], age: number,

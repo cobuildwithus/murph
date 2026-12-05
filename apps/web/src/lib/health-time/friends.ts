@@ -6,7 +6,7 @@ import { assertGameMemberAuthCurrentForRead } from "../game/http/auth";
 import { friendCohortIds } from "../game/progress/friend-cohort";
 import { readFriendRooms } from "../game/progress/friend-sharing";
 import { healthMemberAccessSql } from "../health-wins/audience";
-import { assertHealthTimeEnabled, isHealthTimeEnabled } from "../health-wins/flag";
+import { assertHealthEnabled } from "../health-wins/flag";
 import { dbDate } from "../health-you/commitments/sealed";
 import { getPrisma } from "../prisma";
 import { openTimeReceipts } from "./receipt";
@@ -26,8 +26,8 @@ async function timeAudience(auth: HostedNativeMemberAuth, requested: readonly st
         AND ${healthMemberAccessSql(Prisma.sql`m.id`)}`;
     return { cohort, owners };
   }, { isolationLevel: "RepeatableRead" });
-  assertHealthTimeEnabled(viewer);
-  return { cohort, allowed: owners.map(row => row.id).filter(id => isHealthTimeEnabled(id)) };
+  assertHealthEnabled();
+  return { cohort, allowed: owners.map(row => row.id) };
 }
 
 type Days = { date: string; amount: number }[];

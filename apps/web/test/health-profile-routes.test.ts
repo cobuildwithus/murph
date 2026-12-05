@@ -29,13 +29,11 @@ const request = (body?: unknown) => new Request("https://example.invalid/profile
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", auth.member.id);
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 it("gates every read and write before parsing, including retraction", async () => {
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
+  vi.stubEnv("MURPH_GAME_ENABLED", "false");
   const req = request({ broken: true });
   for (const response of [await candidates(req), await options(req), await pins(req), await working(req), await cheer(req, ctx), await remove(req, ctx)]) {
     expect(response.status).toBe(404);

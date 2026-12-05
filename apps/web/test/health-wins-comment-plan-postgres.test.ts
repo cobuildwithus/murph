@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { healthCommentPageSql } from "../src/lib/health-wins/read";
 import { buildCurrentHostedConsentDocumentVersions } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
@@ -56,24 +56,18 @@ function authorRowsVisited(node: PlanNode): number {
 }
 
 describe.skipIf(!enabled)("comment page eligibility plan", () => {
-  afterEach(() => vi.unstubAllEnvs());
-
-  it("checks only candidate authors after skipping newer poster-only comments under either rollout", async () => {
+  it("checks only candidate authors after skipping newer poster-only comments", async () => {
     const postId = randomUUID();
     await getPrisma().$transaction(async tx => {
       await seedCommentPage(tx, postId);
-      for (const rollout of [[viewer, poster].join(","), "*"]) {
-        vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", rollout);
-        const query = healthCommentPageSql(viewer, postId, poster);
-        const [result] = await tx.$queryRaw<Array<{ "QUERY PLAN": [{ Plan: PlanNode }] }>>`
-          EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) ${query}`;
-        const plan = result["QUERY PLAN"][0].Plan;
-        expect(plan["Actual Rows"]).toBe(publicComments);
-        const work = authorRowsVisited(plan);
-        expect(work).toBeGreaterThan(0);
-        expect(work).toBeLessThanOrEqual(publicComments);
-      }
       const query = healthCommentPageSql(viewer, postId, poster);
+      const [result] = await tx.$queryRaw<Array<{ "QUERY PLAN": [{ Plan: PlanNode }] }>>`
+        EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) ${query}`;
+      const plan = result["QUERY PLAN"][0].Plan;
+      expect(plan["Actual Rows"]).toBe(publicComments);
+      const work = authorRowsVisited(plan);
+      expect(work).toBeGreaterThan(0);
+      expect(work).toBeLessThanOrEqual(publicComments);
       // This author qualifies through a group. Lapsed personal billing independently restores eligibility.
       await tx.$executeRaw`UPDATE hosted_account_group SET suspended_at = now() WHERE id = 'plan-group-1'`;
       expect(await tx.$queryRaw(query)).toHaveLength(0);

@@ -1,7 +1,7 @@
 import "server-only";
 import { toLocalDayKey } from "@murphai/contracts";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
-import { isHealthTimeEnabled } from "../health-wins/flag";
+import { isHealthEnabled } from "../health-wins/flag";
 import { withInputAuthority } from "../health-wins/input-authority";
 import { mondayOf } from "../health-you/commitments/catalog";
 import { offset } from "../health-you/engine/model";
@@ -188,7 +188,7 @@ function publicationContext({ inputs, revision, time }: Publication, clock: Date
 }
 
 export async function reconcileTime(member: string, published?: Publication, clock = new Date(), signal = AbortSignal.timeout(12000), event?: EventRequest) {
-  if (!isHealthTimeEnabled(member)) return [];
+  if (!isHealthEnabled()) return [];
   const db = getPrisma();
   return withInputAuthority(() => assertBrowserVaultMemberAuthority({ memberId: member, prisma: db }), async () => {
     const input = published?.inputs;

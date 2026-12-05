@@ -65,8 +65,6 @@ async function winSet(owner: string, day: string, empty = false) {
 
 describe.skipIf(!enabled)("Health profile publication", () => {
   beforeEach(() => {
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "*");
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
   });
   afterEach(async () => {
@@ -92,11 +90,7 @@ describe.skipIf(!enabled)("Health profile publication", () => {
       await expect(serveGameMedia({ memberId: peer.member.id, key, delivery })).rejects.toMatchObject({ httpStatus: 404 });
     }
     await getPrisma().hostedMember.update({ where: { id: peer.member.id }, data: { billingStatus: "active" } });
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", owner);
-    expect(await authorizeMediaRead(peer.member.id, key)).toBe(false);
-    await expect(save(peer.member.id, { cover: null })).rejects.toMatchObject({ httpStatus: 404 });
     await save(owner, { coverArt: "ink" });
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "*");
     expect(await authorizeMediaRead(peer.member.id, key)).toBe(false);
     expect((await readExtendedProfile(peer, owner, signal)).extras.cover).toEqual({ kind: "art", key: "ink" });
     await save(owner, { cover: null });

@@ -145,11 +145,11 @@ function putAnswer(r: BrowserVaultReplica, key: string, value: string | number, 
     },
   });
 }
-function read(r: BrowserVaultReplica, at = clock, timeEnabled = false) {
+function read(r: BrowserVaultReplica, at = clock) {
   return projectYouInputs(
     createBrowserVaultQueryClient(structuredClone(r)),
     at,
-    new Date("2030-01-01T00:00:00Z"), [], [], timeEnabled,
+    new Date("2030-01-01T00:00:00Z"),
   );
 }
 describe("game lifting titles", () => {
@@ -863,14 +863,13 @@ describe("canonical check-in and sleep timing projections", () => {
     r.entities = [{ id: "session-synthetic", family: "event", kind: "sleep_session", date: today, occurredAt: startAt,
       attributes: {}, recordClass: "ledger",
       bodyPreview: null, experimentSlug: null, links: [], lookupIds: [], status: null, stream: null, tags: [], title: null }];
-    const enabled = () => read(r, clock, true).evidence;
-    expect(enabled().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day" }));
-    expect(enabled().sleep_sessions).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: sleep.id }));
-    expect(read(r).evidence.daily?.some(row => row.timeSummary)).toBe(false);
+    const evidence = () => read(r).evidence;
+    expect(evidence().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day" }));
+    expect(evidence().sleep_sessions).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: sleep.id }));
     sleep.context.contributingRecordIds = ["other-session"];
     steps.context.sourceKind = "activity_session";
-    expect(enabled().daily?.some(row => row.timeSummary)).toBe(false);
-    expect(enabled().sleep_sessions?.some(row => row.timeSummary)).toBe(false);
+    expect(evidence().daily?.some(row => row.timeSummary)).toBe(false);
+    expect(evidence().sleep_sessions?.some(row => row.timeSummary)).toBe(false);
   });
   it("keeps wear unknown when step metadata claims a duration without a measured source", () => {
     const r = replica();
@@ -1257,15 +1256,21 @@ describe("private age views", () => {
     expect(movement).toBeLessThan(0.05);
     expect(buildViews(input).week).toMatchObject({ helped: [], cost: [] });
   });
-  it("hides a marker's zero-year contribution and omits interpretation-only advice", () => {
+  it("keeps a marker the age never prices on the blood page alone, with no years or advice", () => {
     const input = read(addPulse(replica()));
     input.evidence.labs = [{ date: today, marker: "b12", value: 480, unit: "pg/mL" }];
     input.markers = [{ date: today, key: "b12", modelKey: "b12", label: "Vitamin B12",
-      value: 480, unit: "pg/mL", flag: null, system: "Other markers" }];
+      value: 480, unit: "pg/mL", flag: "normal", range: { low: 200, high: 900 }, system: "Other markers" }];
     const views = buildViews(input);
-    expect(views.you.factors.find(f => f.key === "b12")?.years).toBe(0);
-    expect(views.markers.b12.years).toBeNull();
+    expect(score(input.evidence, today)?.rows.b12?.years).toBe(0);
+    expect(views.you.factors.map(f => f.key)).not.toContain("b12");
+    expect(views.blood.factors.map(f => f.key)).not.toContain("b12");
+    expect(views.markers.b12).toMatchObject({ value: 480, flag: "normal", labRange: { low: 200, high: 900, unit: "pg/mL" },
+      years: null });
+    expect(views.markers.b12.target).toBeUndefined();
     expect(views.markers.b12.whatLowersIt).toBeUndefined();
+    expect(views.blood.all.systems.flatMap(s => s.markers).map(m => m.key)).toContain("b12");
+    expect(views.blood.unchanged.map(m => m.key)).toContain("b12");
   });
   it("marks each kind once a week and only the first qualifying blood pressure series", () => {
     const input = read(addPulse(replica()));
@@ -1556,7 +1561,7 @@ it("carries a confirmed dated exercise restriction to the Time adapter", () => {
   const base = r.entities[0];
   r.entities = [{ ...base, family: "condition", kind: "condition", id: "fixture-mobility",
     status: "active", title: "Exercise restriction", attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
-  const input = read(r,clock,true);
+  const input = read(r);
   expect(input.timeRestrictionFrom).toBe(today);
   expect(movementDays(input)).not.toContain(today);
   expect(movementDays(input)).toContain(offset(today,-1));
@@ -1567,7 +1572,7 @@ it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into 
   putAnswer(r,"usual_pace","steady",today);
   r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "pulse-gate",
     status: "active", title, attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
-  const input = read(r,clock,true), prior = offset(today,-1);
+  const input = read(r,clock), prior = offset(today,-1);
   expect(input.timePulseRestrictionFrom).toBe(today);
   expect(movementDays(input)).toContain(today);
   expect(zoneDays(input,[prior,today])).toEqual([prior]);
@@ -1583,7 +1588,7 @@ it("prices only attributable original wearable sessions from the published proje
   ];
   r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
   r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25 }, { date: day, provider: "manual", minutes: 20 }];
-  const input = read(r,clock,true);
+  const input = read(r);
   const pin = buildPin(input, day)!;
   const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
   const workouts = facts.filter(r => ["running","walking","strength_session","cycling"].includes(r.action.kind));
@@ -1601,7 +1606,7 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
     status: "resolved",
     revision: "d".repeat(64),
   };
-  const before = read(r, clock, true);
+  const before = read(r);
   expect(buildPin(before, today)).toBeNull();
   const paused = buildViews(before);
   expect(paused.you.state).toBe("paused");
@@ -1613,7 +1618,6 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
     new Date("2030-01-01T00:00:00Z"),
     [],
     [{ id: randomUUID(), requestedAt: clock.toISOString(), applied: false, patch: { biologicalSex: "female" } }],
-    true,
   );
   expect(projected.hasPendingDemographics).toBe(true);
   expect(projected.publishedDemographics).toEqual({
@@ -1628,7 +1632,7 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
   expect(unlocked.age?.real).toBeGreaterThan(40);
   expect(projected.timeObservedAt).toBe(r.generatedAt);
   r.demographics.biologicalSex = "female";
-  const published = read(r, clock, true);
+  const published = read(r);
   expect(published.hasPendingDemographics).toBe(false);
   const pin = buildPin(published, today);
   expect(pin).toMatchObject({ sex: "2", eligible: true });

@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-05",
+  "order": 100,
+  "item": {
+    "id": "age-factors-only-results-that-count",
+    "kind": "improvement",
+    "priority": 3,
+    "title": "Age factors list only results that can change your age",
+    "summary": "On Health, blood results that never change your age, such as iron stores, vitamin B12, folate, triglycerides and the liver enzyme ALT, no longer appear in your age factors as Healthy with zero years.",
+    "details": "They still show on your blood page with their value, the lab's flag and its range.",
+    "relevanceTags": ["health", "biological-age"],
+    "sourcePullRequests": [5684]
+  }
+}

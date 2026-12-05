@@ -11,7 +11,7 @@ import { lastSettledStepDay } from "../settled-step-day";
 import { isMetric } from "./engine/metrics";
 import type { HealthWinsInput, Measure, Metric } from "./engine/types";
 import { readHealthWinExperiments } from "./experiment-inputs";
-import { isHealthDietEnabled } from "./flag";
+import { isHealthEnabled } from "./flag";
 import { readHealthWinGameInputs } from "./game-inputs";
 import { readHealthWinAnalyte, readHealthWinLabs } from "./lab-inputs";
 import { readHealthWinMeals } from "./meal-inputs";
@@ -89,7 +89,7 @@ export async function readHealthWinInputs(memberId: string, checkAuthority: () =
     if (saved?.state === "not_ready") source.missing.add("replica");
     const client = saved?.state === "ready" ? saved.client : null;
     const clock = new Date();
-    const dietEnabled = isHealthDietEnabled(memberId);
+    const dietEnabled = isHealthEnabled();
     const vault = client ? await readReplicaInputs(client, today, clock, source, dietEnabled)
       : { inputs: { member: memberInputs(today) }, stepsThrough: null };
     // Older readable replicas can reuse Progress's matching run cache. A failed or missing replica cannot.

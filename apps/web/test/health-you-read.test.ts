@@ -139,11 +139,11 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 describe("private view authority and dependency lifecycle", () => {
-  function warm() {
+  function warm(dependency = dependencyKey(memberId, ref, "UTC", asOf)) {
     mocks.cache.mockResolvedValue({
       memberId,
       revision: "fixture",
-      dependency: dependencyKey(memberId, ref, "UTC", asOf),
+      dependency,
       viewsEncrypted: "sealed",
     });
     mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views: buildViews(snapshot) })]);
@@ -159,8 +159,6 @@ describe("private view authority and dependency lifecycle", () => {
   }
   it("requires a current private cache, You access and two consecutive weekly estimates for an age notification", async () => {
     warm();
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
     try {
       const views = buildViews(snapshot);
       function history(date: string, age: number) {
@@ -182,7 +180,7 @@ describe("private view authority and dependency lifecycle", () => {
       mocks.pointer.mockResolvedValue([]);
       expect(await cachedAgeChange(memberId, signal)).toBeNull();
       mocks.cache.mockClear();
-      vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
+      vi.stubEnv("MURPH_GAME_ENABLED", "false");
       expect(await cachedAgeChange(memberId, signal)).toBeNull();
       expect(mocks.cache).not.toHaveBeenCalled();
     } finally {
@@ -190,41 +188,35 @@ describe("private view authority and dependency lifecycle", () => {
     }
   });
   it("skips a weekly change across model versions and dates a same-model notice to Monday", async () => {
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
-    try {
-      const publish = (date: string, reconstructed = false) => {
-        const time = new Date(date + "T12:00:00Z");
-        vi.setSystemTime(time);
-        const pointer = { ...ref, generatedAt: time.toISOString() };
-        const dependency = dependencyKey(memberId, pointer, "UTC", date);
-        mocks.cache.mockResolvedValue({ memberId, revision: "fixture", viewsEncrypted: "sealed", dependency });
-        mocks.pointer.mockResolvedValue([{ ref: pointer, dependency }]);
-        const views = buildViews({ ...snapshot, asOf: date });
-        views.age!.history = [
-          { date: "2031-04-06", age: 48.2, real: 46, ...(reconstructed && { reconstructed: true }) },
-          { date, age: 47.9, real: 46 },
-        ];
-        mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views })]);
-      };
-      publish(asOf);
-      mocks.priorWeek.mockResolvedValue({ modelVersion: "r24.0" });
-      expect(await cachedAgeChange(memberId, signal)).toBeNull();
-      expect(mocks.priorWeek).toHaveBeenCalledWith({
-        where: { memberId_weekStart: { memberId, weekStart: "2031-03-31" } }, select: { modelVersion: true },
-      });
-      mocks.priorWeek.mockResolvedValue({ modelVersion: MODEL_VERSION });
-      const notice = { date: "2031-04-07", tenths: -3, timeZone: "UTC" };
-      expect(await cachedAgeChange(memberId, signal)).toEqual(notice);
-      publish("2031-04-13");
-      expect(await cachedAgeChange(memberId, signal)).toEqual(notice);
-      mocks.priorWeek.mockResolvedValue(null);
-      expect(await cachedAgeChange(memberId, signal)).toBeNull();
-      publish("2031-04-13", true);
-      expect(await cachedAgeChange(memberId, signal)).toEqual(notice);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    const publish = (date: string, reconstructed = false) => {
+      const time = new Date(date + "T12:00:00Z");
+      vi.setSystemTime(time);
+      const pointer = { ...ref, generatedAt: time.toISOString() };
+      const dependency = dependencyKey(memberId, pointer, "UTC", date);
+      mocks.cache.mockResolvedValue({ memberId, revision: "fixture", viewsEncrypted: "sealed", dependency });
+      mocks.pointer.mockResolvedValue([{ ref: pointer, dependency }]);
+      const views = buildViews({ ...snapshot, asOf: date });
+      views.age!.history = [
+        { date: "2031-04-06", age: 48.2, real: 46, ...(reconstructed && { reconstructed: true }) },
+        { date, age: 47.9, real: 46 },
+      ];
+      mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views })]);
+    };
+    publish(asOf);
+    mocks.priorWeek.mockResolvedValue({ modelVersion: "r24.0" });
+    expect(await cachedAgeChange(memberId, signal)).toBeNull();
+    expect(mocks.priorWeek).toHaveBeenCalledWith({
+      where: { memberId_weekStart: { memberId, weekStart: "2031-03-31" } }, select: { modelVersion: true },
+    });
+    mocks.priorWeek.mockResolvedValue({ modelVersion: MODEL_VERSION });
+    const notice = { date: "2031-04-07", tenths: -3, timeZone: "UTC" };
+    expect(await cachedAgeChange(memberId, signal)).toEqual(notice);
+    publish("2031-04-13");
+    expect(await cachedAgeChange(memberId, signal)).toEqual(notice);
+    mocks.priorWeek.mockResolvedValue(null);
+    expect(await cachedAgeChange(memberId, signal)).toBeNull();
+    publish("2031-04-13", true);
+    expect(await cachedAgeChange(memberId, signal)).toEqual(notice);
   });
   it("rechecks both authorities after returning cached detail and reads live rows only on the main view", async () => {
     warm();
@@ -248,22 +240,20 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
   it("hands the winning revision and its inputs to Time after publication", async () => {
-    warm(); // A cache produced while Time was disabled must miss on enablement.
-    for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS", memberId);
-    try {
-      const inputs = { ...snapshot, timeObservedAt: ref.generatedAt };
-      mocks.inputs.mockResolvedValue(inputs);
-      mocks.publish.mockResolvedValue(["sealed"]);
-      await readPrivateYou(auth, "age", signal);
-      expect(mocks.earn).not.toHaveBeenCalled();
-      expect(mocks.after).toHaveBeenCalledOnce();
-      await finishRefresh();
-      const revision = mocks.publish.mock.lastCall![0][0].rowId;
-      expect(mocks.after).toHaveBeenCalledTimes(2);
-      await mocks.after.mock.lastCall![0]();
-      expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision, time: { eligible: true, dates: [asOf], workouts: [] } }, expect.any(Date), expect.any(AbortSignal));
-      expect(mocks.consume).toHaveBeenCalledOnce();
-    } finally { vi.unstubAllEnvs(); }
+    // Older publications lacked the Time projection in their dependency key.
+    warm(dependencyKey(memberId, ref, "UTC", asOf).replace('"time-projection-2",', ""));
+    const inputs = { ...snapshot, timeObservedAt: ref.generatedAt };
+    mocks.inputs.mockResolvedValue(inputs);
+    mocks.publish.mockResolvedValue(["sealed"]);
+    await readPrivateYou(auth, "age", signal);
+    expect(mocks.earn).not.toHaveBeenCalled();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    await finishRefresh();
+    const revision = mocks.publish.mock.lastCall![0][0].rowId;
+    expect(mocks.after).toHaveBeenCalledTimes(2);
+    await mocks.after.mock.lastCall![0]();
+    expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision, time: { eligible: true, dates: [asOf], workouts: [] } }, expect.any(Date), expect.any(AbortSignal));
+    expect(mocks.consume).toHaveBeenCalledOnce();
   });
   it("defers the missing vault refresh until after the private You response", async () => {
     const { scheduleBrowserVaultRefresh } = await vi.importActual<typeof import("../src/lib/browser-vault/session-handler")>(
@@ -395,7 +385,10 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.inputs.mockResolvedValue({ ...snapshot, sourceRevision: next.dataVersion });
     mocks.publish.mockResolvedValue(["sealed"]);
     await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46, stale: null });
-    expect(mocks.after).not.toHaveBeenCalled();
+    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    await mocks.after.mock.lastCall![0]();
+    expect(mocks.earn).toHaveBeenCalledOnce();
   });
   it("keeps a genuine miss unavailable and releases a failed compute for a later retry", async () => {
     mocks.inputs.mockRejectedValueOnce(new Error("Unavailable"));
@@ -591,9 +584,7 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.after).toHaveBeenCalled();
   });
-  it("immediately unlocks paused Health and Age views for an accepted demographics edit without publishing or saving a week", async ({ onTestFinished }) => {
-    onTestFinished(() => { vi.unstubAllEnvs(); });
-    for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS", memberId);
+  it("immediately unlocks paused Health and Age views for an accepted demographics edit without publishing or saving a week", async () => {
     const pausedSnapshot = {
       ...snapshot,
       evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf } },
@@ -763,7 +754,7 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.consume).not.toHaveBeenCalled();
   });
-  it.each([false, true])("rebuilds a settled demographics edit from the newer replica (Time enabled=%s)", async (timeEnabled) => {
+  it("rebuilds a settled demographics edit from the newer replica and reconciles Time", async () => {
     const pausedSnapshot = {
       ...snapshot,
       evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf } },
@@ -785,17 +776,11 @@ describe("private view authority and dependency lifecycle", () => {
       publishedDemographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved" } };
     mocks.inputs.mockResolvedValue(inputs);
     mocks.publish.mockResolvedValue(["replacement"]);
-    try {
-      for (const flag of ["FEED", "YOU"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS", memberId);
-      vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", timeEnabled ? memberId : "");
-      await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", age: { real: 46 } });
-      expect(mocks.publish).toHaveBeenCalledOnce();
-      expect(mocks.after).toHaveBeenCalledTimes(timeEnabled ? 1 : 0);
-      if (timeEnabled) {
-        await mocks.after.mock.lastCall![0]();
-        expect(mocks.earn).toHaveBeenCalledWith(memberId, expect.objectContaining({ inputs }), expect.any(Date), expect.any(AbortSignal));
-      }
-    } finally { vi.unstubAllEnvs(); }
+    await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", age: { real: 46 } });
+    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    await mocks.after.mock.lastCall![0]();
+    expect(mocks.earn).toHaveBeenCalledWith(memberId, expect.objectContaining({ inputs }), expect.any(Date), expect.any(AbortSignal));
   });
   it("never confirms a detail missing while the replica can't be checked", async () => {
     warm();

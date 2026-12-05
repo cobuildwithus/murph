@@ -6,11 +6,11 @@ import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root
 import { describeKnownLoggedErrorType, InvalidJsonBodyError } from "../http";
 import { isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { withJsonError } from "../hosted-onboarding/http";
-import { assertHealthFeedEnabled } from "./flag";
+import { assertHealthEnabled } from "./flag";
 
 export async function requireHealthFeedAuth(request: Request) {
   const auth = await requireGameMemberAuth(request);
-  assertHealthFeedEnabled(auth.member.id);
+  assertHealthEnabled();
   return auth;
 }
 

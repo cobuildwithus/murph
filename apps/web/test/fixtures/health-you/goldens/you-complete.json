@@ -300,11 +300,36 @@
       "value": "8",
       "unit": "µmol/L",
       "target": null,
+      "change": null,
       "years": 0.4,
       "yearsText": "+0.4",
       "list": "needsWork",
       "gain": 0.5,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.04000000100000001,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.10409765187900868,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.06312807585421273,
+        "youText": "8",
+        "labels": [
+          {
+            "at": 0.04000000100000001,
+            "text": "7.5"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "This is a substance formed as the body processes an amino acid.",
       "rank": null,
@@ -367,11 +392,36 @@
       "value": "79",
       "unit": "mg/dL",
       "target": null,
+      "change": null,
       "years": -0.3,
       "yearsText": "−0.3",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.5082085509399007,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.887661695654257,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.325,
+        "youText": "79",
+        "labels": [
+          {
+            "at": 0.5082085509399007,
+            "text": "101"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "ApoB counts particles that carry cholesterol and can form plaque inside arteries.",
       "rank": null,
@@ -714,26 +764,6 @@
       "state": "counted"
     },
     {
-      "key": "b12",
-      "label": "Vitamin B12",
-      "icon": "b12",
-      "group": "blood",
-      "value": "480",
-      "unit": "pg/mL",
-      "target": null,
-      "years": 0,
-      "yearsText": "+0.0",
-      "list": "healthy",
-      "gain": null,
-      "bar": null,
-      "featured": false,
-      "whatItIs": "Vitamin B12 measured in blood.",
-      "rank": null,
-      "grade": null,
-      "detail": "blood",
-      "state": "counted"
-    },
-    {
       "key": "bloodSugar",
       "label": "Blood sugar (A1c)",
       "icon": "bloodSugar",
@@ -808,11 +838,36 @@
       "value": "110",
       "unit": "mL/min/1.73 m²",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.3613368038586236,
+            "tone": "off"
+          },
+          {
+            "to": 0.6861346211383151,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.8888888888888888,
+        "youText": "110",
+        "labels": [
+          {
+            "at": 0.6861346211383151,
+            "text": "91.8"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "An estimate of how quickly the kidneys filter blood.",
       "rank": null,
@@ -877,27 +932,6 @@
       "state": "counted"
     },
     {
-      "key": "ferritin",
-      "label": "Iron stores",
-      "icon": "ferritin",
-      "group": "blood",
-      "value": "95",
-      "unit": "ng/mL",
-      "target": null,
-      "years": 0,
-      "yearsText": "+0.0",
-      "list": "healthy",
-      "gain": null,
-      "bar": null,
-      "featured": false,
-      "whatItIs": "This protein stores iron and can rise during illness.",
-      "rank": null,
-      "grade": null,
-      "detail": "marker",
-      "markerKey": "ferritin",
-      "state": "counted"
-    },
-    {
       "key": "hrv",
       "label": "Overnight heart rate variability",
       "icon": "hrv",
@@ -925,11 +959,32 @@
       "value": "0.6",
       "unit": "mg/L",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.29292929292929293,
+            "tone": "healthy"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.050505050505050504,
+        "youText": "0.6",
+        "labels": [
+          {
+            "at": 0.29292929292929293,
+            "text": "3"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This protein rises with inflammation, including during short illnesses.",
       "rank": null,
@@ -966,11 +1021,32 @@
       "value": "95",
       "unit": "µg/dL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.23441569094505704,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "healthy"
+          }
+        ],
+        "you": 0.5238095238095238,
+        "youText": "95",
+        "labels": [
+          {
+            "at": 0.23441569094505704,
+            "text": "64.6"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "Iron circulating in the blood.",
       "rank": null,
@@ -987,11 +1063,36 @@
       "value": "88",
       "unit": "fL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.04000000099999966,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.13316049471277913,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0,
+        "youText": "88",
+        "labels": [
+          {
+            "at": 0.04000000099999966,
+            "text": "91.2"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This measures the average size of a red blood cell.",
       "rank": null,

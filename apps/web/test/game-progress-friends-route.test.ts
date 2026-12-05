@@ -356,7 +356,7 @@ it("adds scope and membership to the unchanged Friends projection", async () => 
   expect(body.scope).toBe("friends");
   expect(body.everyoneJoined).toBe(true);
   expect(body.pills.map(pill => [pill.id, pill.everyone])).toEqual([
-    ["pushups.reps", true], ["steps", false], ["sleep", false],
+    ["pushups.reps", true], ["steps", false], ["sleep", false], ["time", false],
   ]);
 });
 
@@ -417,13 +417,10 @@ it("rechecks the viewer's health consent after a concurrent board read", async (
 
 it("gates the Time pill and direct read, and refuses it on Everyone", async () => {
   try {
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "*");
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     expect((await GET(request("measure=time"))).status).toBe(404);
     expect(mocks.cohort).not.toHaveBeenCalled();
-    expect(friendsSchema.parse(await (await GET(request())).json()).pills.map(p => p.id)).not.toContain("time");
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "*");
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
     const board = friendsSchema.parse(await (await GET(request("measure=pushups.reps&range=week&warm=exercises"))).json());
     expect(board.pills).toContainEqual({ id: "time", label: "Time", icon: "time", everyone: false });
     expect((board.warmBoards ?? []).map(b => b.pill)).not.toContain("time");

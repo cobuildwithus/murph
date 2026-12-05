@@ -3,7 +3,6 @@ import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import { getPrisma } from "../prisma";
 import { clientUnits } from "../companion/client-info";
-import { assertHealthYouEnabled } from "../health-wins/flag";
 import { withHealthRoute } from "../health-wins/http";
 import { healthMemberId, readHealthBody } from "../health-wins/request";
 import { invalidGameRequest } from "../game/http/errors";
@@ -16,7 +15,6 @@ import { setWorking, setWorkingCheer, workingOptions } from "./working-on";
 
 function route<Args extends unknown[]>(handler: (request: Request, auth: ProfileAuth, ...args: Args) => Promise<unknown>) {
   return withHealthRoute<Args>(async (request, auth, ...args) => {
-    assertHealthYouEnabled(auth.member.id);
     const budget = await hostedAuthRateLimitStorage(getPrisma()).consume(`health-profile:member:${auth.member.id}`, { max: 60, window: 60 });
     if (!budget.allowed) throw hostedOnboardingError({ code: "AUTH_RATE_LIMITED", httpStatus: 429, retryable: true,
       message: "Wait a minute before editing your profile again." });

@@ -2,7 +2,7 @@ import "server-only";
 import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
-import { assertHealthTimeEnabled } from "../health-wins/flag";
+import { assertHealthEnabled } from "../health-wins/flag";
 import { assertPrivateHealthAuthority, withInputAuthority } from "../health-wins/input-authority";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
 import { mondayOf } from "../health-you/commitments/catalog";
@@ -27,7 +27,7 @@ type TimeRange = { today?: string; from?: string; through?: string };
 export async function readTime(auth: HostedNativeMemberAuth, range: TimeRange = {}, signal = new AbortController().signal) {
   const memberId = auth.member.id;
   return withInputAuthority(async () => {
-    assertHealthTimeEnabled(memberId);
+    assertHealthEnabled();
     await assertPrivateHealthAuthority(auth);
   }, () => readBalance(memberId, range, signal));
 }
@@ -73,7 +73,7 @@ export async function readTimeWeek(memberId: string, weekStart: string, signal?:
   weekStartSchema.parse(weekStart);
   const db = getPrisma();
   return withInputAuthority(async () => {
-    assertHealthTimeEnabled(memberId);
+    assertHealthEnabled();
     await assertBrowserVaultMemberAuthority({ memberId, prisma: db });
   }, async () => {
     const [latest, rows] = await db.$transaction([

@@ -52,8 +52,6 @@ function recordedSessions(types: SessionType[]) {
 
 async function seedMember() {
   localRosterCrypto();
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-  vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "*");
   vi.stubEnv("MURPH_HEALTH_WINS_RANKING", "false");
   vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", Buffer.alloc(32, 29).toString("base64url"));
   vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 71).toString("base64url"));
@@ -97,7 +95,6 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
     const enrolledAt = new Date("2032-06-01T12:00:00Z");
     vi.setSystemTime(enrolledAt);
     await seedMember();
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
     await db.healthAgeNotice.create({ data: { memberId, enrolledAt, nextCheckAt: enrolledAt } });
     const sweep = () => drainAgeTexts(readOptions.signal);
     const nextCheck = async () => (await db.healthAgeNotice.findUniqueOrThrow({ where: { memberId } })).nextCheckAt;
@@ -125,7 +122,6 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2032-08-10T23:45:00Z"));
     const auth = await seedMember();
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", memberId);
     // The profile name in this fixture predates private-field sealing.
     await db.gameProfile.delete({ where: { memberId } });
     const sweep = () => drainAgeTexts(new AbortController().signal);
@@ -227,9 +223,9 @@ describe.skipIf(!enabled)("health win text delivery through PostgreSQL", () => {
     await check(keys.base);
     await check(fallback);
     await expect(check(fallback, new Date("2032-07-11T13:30:00Z"))).rejects.toMatchObject({ httpStatus: 409 });
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     await expect(check(fallback)).rejects.toMatchObject({ httpStatus: 409 });
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", memberId);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
 
     vi.setSystemTime(new Date("2032-07-11T11:04:00Z"));
     const presented = await readHealthWins(auth, readOptions);

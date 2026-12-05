@@ -21,8 +21,7 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
     include(c.provider,c.connectedAt);
     for (const s of c.sources) include(s.sourceProviderSlug,s.firstSeenAt);
   }
-  if (healthRecordCapability(member)?.route || await db.healthActivity.findFirst({ where: { memberId: member, day: { lt: week }, deletedAt: null },
-    select: { id: true } })) providers.add("app_recorder");
+  if (healthRecordCapability()?.route) providers.add("app_recorder");
   return [...providers].sort();
 }
 

@@ -423,23 +423,10 @@ describe("weekly game routes", () => {
 
   describe("App Review Home refresh", () => {
     const initial = { canStartGames: true, games: [], me: { memberId: LEO }, wallet: { held: [], owed: [], redeemed: [] } };
-    it("advertises health_feed only to the allowlisted Home member", async () => {
+    it("advertises the feed and all recording capabilities on Home", async () => {
       mocks.readHome.mockResolvedValue(initial);
       const read = async () => (await routes.home.GET(new Request(`${BASE}/home`))).json();
-      vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "synthetic-other");
-      vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", initial.me.memberId);
-      vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
-      const disabled = await read();
-      expect(disabled).not.toHaveProperty("flags");
-      expect(disabled).not.toHaveProperty("record");
-      vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", `synthetic-other, ${initial.me.memberId}`);
-      expect(await read()).toMatchObject({ flags: { health_feed: true }, record: { timed: true, route: false, named: true } });
-      vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", initial.me.memberId);
-      expect((await read()).record).toEqual({ timed: true, route: true, named: true });
-      vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", "synthetic-other");
-      const feedOnly = await read();
-      expect(feedOnly.flags.health_feed).toBe(true);
-      expect(feedOnly).not.toHaveProperty("record");
+      expect(await read()).toMatchObject({ flags: { health_feed: true }, record: { timed: true, route: true, named: true } });
     });
     it("reads Home inside the request's root unwrap cache", async () => {
       mocks.readHome.mockImplementationOnce(() => {
@@ -694,7 +681,10 @@ describe("weekly game routes", () => {
       expect(mocks.readHome).toHaveBeenCalledWith(LEO, false, expect.objectContaining({ member: { id: LEO } }), null);
       expect(mocks.readHistory).toHaveBeenCalledWith(LEO, false);
       expect(mocks.readGame).toHaveBeenCalledWith(GAME_ID, LEO, false);
-      expect(await home.json()).toEqual({ games: [VIEW], me: { memberId: LEO }, ok: true, wallet: { held: [], owed: [], redeemed: [] } });
+      expect(await home.json()).toEqual({
+        games: [VIEW], me: { memberId: LEO }, ok: true, wallet: { held: [], owed: [], redeemed: [] },
+        flags: { health_feed: true }, record: { timed: true, route: true, named: true },
+      });
       expect(await history.json()).toEqual({ ok: true, people: [] });
       expect(await game.json()).toEqual({ game: VIEW, ok: true });
     });

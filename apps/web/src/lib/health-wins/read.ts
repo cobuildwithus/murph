@@ -14,7 +14,6 @@ import { hostedLaunchConsentGrantedSql } from "../legal/consent";
 import { signedPrivateImage, type PrivateImageDelivery, type PrivateImageVariant } from "../private-images";
 import { getPrisma } from "../prisma";
 import { eligibleHealthAuthorsSql, findVisibleHealthPost, healthMemberAccessSql, healthPostAudienceSql, visibleHealthCommentOnPostSql, visibleHealthCommentSql, visibleHealthPersonSql, visibleHealthPostSql } from "./audience";
-import { isHealthYouEnabled } from "./flag";
 import { prepareExtendedProfile } from "../health-profile/profile";
 import { openHealthPainting, openHealthPostCards, openHealthPostPageTexts, openHealthTexts } from "./crypto";
 import { isPostedRouteMap, postedRouteMap, type FrozenHealthCard } from "./card-options";
@@ -467,8 +466,8 @@ export async function readHealthProfile(auth: Auth, memberId: string, query: Hea
   const [opened, prepared] = await settleHealthReads([names([identity]), preparePosts(db, viewer, {
     author: memberId, cursor: position, signed: query.delivery === "signed",
   })]);
-  const [allowed] = isHealthYouEnabled(viewer) ? await db.$queryRaw<{ allowed: boolean }[]>`
-    SELECT (${visibleHealthPersonSql(viewer, Prisma.sql`${memberId}::text`)}) AS allowed` : [];
+  const [allowed] = await db.$queryRaw<{ allowed: boolean }[]>`
+    SELECT (${visibleHealthPersonSql(viewer, Prisma.sql`${memberId}::text`)}) AS allowed`;
   const finishProfile = allowed?.allowed ? await prepareExtendedProfile(auth, memberId, signal) : null;
   const fallback = finishProfile ? null : await profileNumbers(viewer, memberId);
   const [page, extended] = await db.$transaction(async tx => {

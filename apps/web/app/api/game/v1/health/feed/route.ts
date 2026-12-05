@@ -15,7 +15,7 @@ export const maxDuration = 120;
 
 const read = withHealthRoute(async (request, auth) => {
   const page = await readHealthFeed(auth, readHealthPostPageQuery(request));
-  return jsonOk({ ...page, record: healthRecordCapability(auth.member.id) });
+  return jsonOk({ ...page, record: healthRecordCapability() });
 });
 
 export async function GET(request: Request) {

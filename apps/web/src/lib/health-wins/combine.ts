@@ -8,7 +8,7 @@ import {
   prepareRecordedCandidate, previewRecordedCandidate, resolveRecordedSelection, type FrozenHealthCard, type HealthCardSelection,
 } from "./card-options";
 import { buildCombineCards } from "./engine/combine";
-import { assertHealthYouEnabled } from "./flag";
+import { assertHealthEnabled } from "./flag";
 
 const parts = new Set(["shape", "strength", "movement"]);
 
@@ -20,7 +20,7 @@ export function combineSessionId(candidateId: string) {
 }
 
 async function combineCandidates(auth: HostedNativeMemberAuth, sessionId: string, signal: AbortSignal) {
-  assertHealthYouEnabled(auth.member.id);
+  assertHealthEnabled();
   const share = await readCombineShare(auth, sessionId, signal);
   return share && buildCombineCards(share.session, share.today).map(card => prepareRecordedCandidate(card, "Did the Murph Combine"));
 }

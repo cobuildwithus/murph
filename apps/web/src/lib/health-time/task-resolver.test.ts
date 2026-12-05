@@ -27,7 +27,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   stored.length = 0;
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv(`MURPH_HEALTH_${flag}_MEMBER_IDS`, "*");
   vi.stubEnv("OPENAI_API_KEY", "fixture-eval");
   vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", keys[0]);
   vi.stubEnv("HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION", "v1");
