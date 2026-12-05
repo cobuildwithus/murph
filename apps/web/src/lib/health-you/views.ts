@@ -490,7 +490,7 @@ function comparable(k: string, now: Contribution, before: Contribution) {
  * tenth, the measurement differs (unit, source, reference or stream), a wearable stream holds under a week
  * of days, or the earlier wording is unknown.
  */
-export function factorChange(k: string, now: Contribution, before: Contribution | undefined, better: boolean | null = null): Factor["change"] {
+export function factorChange(k: string, now: Contribution, before: Contribution | undefined): Factor["change"] {
   if (!before || !comparable(k, now, before)) return null;
   const was = displayValue(k, before).value;
   if (was === displayValue(k, now).value) return null;
@@ -504,7 +504,8 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
     direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
-    better,
+    // Whether the move was for the better is read off the row's scale, by `listFields`.
+    better: null,
   };
 }
 
