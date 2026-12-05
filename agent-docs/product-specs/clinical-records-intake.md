@@ -1149,16 +1149,19 @@ Provider search warnings still produce partial outcomes with the current run
 ID, fetched-page counts and frozen slices. The first new-runner publication
 establishes a reusable baseline for existing vaults.
 
-During pagination the runner keeps a recoverable v4 checkpoint at the first
-verified page and stages additional verified pages privately until the slice
-ends. If a later page needs import, it publishes the fresh prefix in order
-through the existing writer. Completed repeats advance past the slice while
-keeping the last physical batch as the predecessor. Both runners can resume a
-v4 checkpoint through normal import. After a third page may have been fetched
-speculatively, the recovery checkpoint records a pagination warning. A provider
-can issue different continuation URLs on replay, so either runner reports the
-resumed traversal as partial. Uninterrupted completion clears the warning.
-Old runners can publish another copy.
+During pagination the runner saves the accepted cursor, page bytes and document
+progress in the workspace. A foreground yield, retry or restart continues with
+the next outstanding request. A verified slice advances coverage and preserves
+the last physical batch as the predecessor. A changed successor publishes the
+saved prefix in order, using the live run's authorization. If credentials
+expire during a document request, the runner returns the counts with
+`authorization-required`. A redelivered current run returns its saved outcome
+even if later evidence would change a fresh comparison.
+
+An older runner can resume from the ordinary v4 checkpoint at the first
+pending page and may publish another copy. If the live cursor is unavailable
+after multiple speculative pages, the checkpoint carries a pagination warning
+because the provider may replace URLs Web already counted.
 Original pages, attachments, terminal jobs, change receipts and witnesses remain
 at their published paths. A correction can cost a complete affected slice.
 Repeated unchanged facts use existing canonical idempotency; newer comparable

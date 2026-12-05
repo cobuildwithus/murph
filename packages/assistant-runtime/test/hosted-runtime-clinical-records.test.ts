@@ -53,7 +53,7 @@ beforeEach(async () => { vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cl
 afterEach(async () => { vi.useRealTimers(); await rm(vaultRoot, { force: true, recursive: true }); });
 
 describe("hosted clinical records maintenance", () => {
-  it.each([true, false])("resumes a paginated slice after a runner change (new writer first=%s)", async newWriterFirst => {
+  it.each([true, false])("resumes a pending v4 page or a physical eager continuation (baseline indexed=%s)", async indexed => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const nextUrl = "https://ehr.example.test/fhir/Observation?page=two";
     let descriptor = RUN;
@@ -69,25 +69,24 @@ describe("hosted clinical records maintenance", () => {
         return { status: "page", body: bundle([lab("second")]), pageUrlHash: hash(nextUrl), nextCursor: null };
       },
     });
-    await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: WAKE });
+    const eager: ImportSnapshot = snapshot => importClinicalFhirSnapshot(snapshot);
+    await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: WAKE, importSnapshot: indexed ? undefined : eager });
     descriptor = { ...RUN, generation: 2, runId: "resume-check", retrievalJobId: "resume-check", fetchedAt: "2026-08-09T12:00:00.000Z" };
     const wake = { ...WAKE, runId: descriptor.runId, generation: descriptor.generation };
-    const eager: ImportSnapshot = snapshot => importClinicalFhirSnapshot(snapshot);
     interrupt = new AbortController();
     const yielded = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake,
-      signal: interrupt.signal, importSnapshot: newWriterFirst ? undefined : eager });
+      signal: interrupt.signal });
     expect(yielded.status).toBe("yielded");
     const saved = await readClinicalFhirRetrievalCheckpointForRun({ identity: wake, vaultRoot });
-    expect(saved?.checkpoint).toMatchObject({ batchIndex: newWriterFirst ? 0 : 1, cursor: "next" });
-    expect(saved?.checkpoint.pages.length).toBe(newWriterFirst ? 1 : 0);
+    expect(saved?.checkpoint).toMatchObject({ batchIndex: indexed ? 0 : 1, cursor: "next" });
+    expect(saved?.checkpoint.pages.length).toBe(indexed ? 1 : 0);
     interrupt = undefined;
-    const resumed = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake,
-      importSnapshot: newWriterFirst ? eager : undefined });
+    const resumed = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake });
     expect(resumed).toMatchObject({ status: "completed", counts: { skippedExistingCount: 2, fetchedPageCount: 2 } });
     expect(await readClinicalFhirRetrievalCheckpointForRun({ identity: wake, vaultRoot })).toBeNull();
   });
 
-  it("recovers a longer interrupted search when the provider replaces a previously fetched continuation URL", async () => {
+  it.each([true, false])("resumes a rotated continuation with the durable prefix available=%s", async available => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     let descriptor = RUN;
     let attempt = 1;
@@ -113,10 +112,195 @@ describe("hosted clinical records maintenance", () => {
     expect((await runHostedClinicalRecordsSyncWakeLane({ vaultRoot, clinicalRecordsPort: port, wake, signal: interrupt.signal })).status).toBe("yielded");
     interrupt = undefined;
     attempt++;
+    if (!available) await rm(path.join(vaultRoot, ".runtime/operations/clinical-records/retrieval-resume", hash(RUN.connectionId), "prefix"), { recursive: true });
     const resumed = await runHostedClinicalRecordsSyncWakeLane({ vaultRoot, clinicalRecordsPort: port, wake });
-    expect(countedUrls.size).toBe(5);
-    expect(resumed).toMatchObject({ status: "partial", counts: { fetchedPageCount: 4, skippedExistingCount: 4 },
-      outcome: { errorCode: "pagination-replayed", retrievalSlices: [{ queryScopeId: "observation", sliceId: "whole" }] } });
+    expect(countedUrls.size).toBe(available ? 4 : 5);
+    expect(resumed).toMatchObject({ status: available ? "completed" : "partial", counts: { fetchedPageCount: 4, skippedExistingCount: 4, rawFileCount: 0 },
+      outcome: { ...(available ? {} : { errorCode: "pagination-replayed" }), retrievalSlices: [{ queryScopeId: "observation", sliceId: "whole" }] } });
+  });
+
+  it.each(["foreground", "abort", "retry", "crash", "reauth", "reauth-on-resume", "reauth-after-last-document", "revoked"] as const)(
+    "keeps accepted documents and live authority during a lookahead %s", async interruption => {
+      await initializeVault({ vaultRoot, timezone: "UTC" });
+      const url = (i: number) => `https://ehr.example.test/fhir/DocumentReference?page=${i}`;
+      let day = 1;
+      let paused = false;
+      let reauth = false;
+      let revoked = false;
+      let interrupt = true;
+      const controller = new AbortController();
+      const descriptor = () => ({ ...documentRun(), generation: day, runId: `document-pass-${day}`,
+        retrievalJobId: `document-pass-${day}`, fetchedAt: `2026-10-0${day}T12:00:00.000Z` });
+      const tickets: string[] = [];
+      const pages: number[] = [];
+      const port = createPort({
+        readRun: async () => revoked ? { status: "unavailable", retryable: false, errorCode: "connection-inactive" }
+          : reauth ? { status: "unavailable", retryable: false, errorCode: "authorization-required" } : { status: "ready", run: descriptor() },
+        fetchPage: async request => {
+          const n = Number(request.cursor ?? 0);
+          const id = `document-${n}`;
+          const body = bundle([{ resourceType: "DocumentReference", id, status: "current", meta: { lastUpdated: RUN.fetchedAt },
+            subject: { reference: "Patient/patient-1" }, date: RUN.fetchedAt,
+            content: [{ attachment: { contentType: "text/plain", url: "Binary/" + id } }] }], n < 3 ? url(n + 1) : undefined);
+          pages.push(n);
+          return { status: "page", body, nextCursor: n < 3 ? String(n + 1) : null, ...(n ? { pageUrlHash: hash(url(n)) } : {}),
+            documents: [{ parentPageSha256: hash(body), resourceType: "DocumentReference", resourceId: id, attachmentIndex: 0, ticket: id }] };
+        },
+        fetchDocument: async ({ ticket }) => {
+          if (day === 2 && interrupt && ticket === (interruption === "reauth-after-last-document" ? "document-3" : "document-2")) {
+            if (interruption === "retry" || interruption === "reauth-on-resume") return { status: "unavailable", retryable: true, errorCode: "temporarily-unavailable" };
+            if (interruption === "crash") throw new Error("Injected transport interruption");
+            if (interruption === "reauth") {
+              reauth = true;
+              return { status: "unavailable", retryable: false, errorCode: "authorization-required" };
+            }
+            if (interruption === "foreground" || interruption === "reauth-after-last-document" || interruption === "revoked") paused = true;
+            else controller.abort();
+          }
+          tickets.push(ticket);
+          return documentResponse("Synthetic document " + ticket);
+        },
+      });
+      const writer = vi.fn(importClinicalFhirSnapshot);
+      const sync = (signal?: AbortSignal) => runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, importSnapshot: writer,
+        wake: { ...WAKE, runId: descriptor().runId, generation: day }, signal, shouldYieldClinicalRecords: () => paused });
+      expect((await sync()).status).toBe("completed");
+      await drainClinicalEnrichment();
+      day++;
+      tickets.length = pages.length = 0;
+      writer.mockClear();
+      let result;
+      if (interruption === "reauth") result = await sync();
+      else {
+        const first = sync(controller.signal);
+        if (["foreground", "abort", "reauth-after-last-document", "revoked"].includes(interruption)) expect((await first).status).toBe("yielded");
+        else await expect(first).rejects.toThrow();
+        interrupt = paused = false;
+        reauth = interruption === "reauth-on-resume" || interruption === "reauth-after-last-document";
+        revoked = interruption === "revoked";
+        result = await sync();
+      }
+      if (revoked) {
+        expect(result).toMatchObject({ status: "unavailable", outcome: null });
+        const root = path.join(vaultRoot, ".runtime/operations/clinical-records/retrieval-resume", hash(RUN.connectionId));
+        expect(await readdir(root)).toEqual(["outcome.json"]);
+        expect(writer).not.toHaveBeenCalled();
+      } else if (interruption === "reauth-after-last-document") {
+        expect(result).toMatchObject({ status: "partial", outcome: { errorCode: "authorization-required" }, counts: { rawFileCount: 0, fetchedPageCount: 4 } });
+        expect(await sync()).toEqual(result);
+        expect(tickets).toEqual(["document-0", "document-1", "document-2", "document-3"]);
+        expect(writer).not.toHaveBeenCalled();
+      } else if (reauth) {
+        expect(result).toMatchObject({ status: "partial", outcome: { errorCode: "authorization-required" }, counts: { fetchedPageCount: 3 } });
+        expect(pages).toEqual([0, 1, 2]);
+        expect(tickets).toEqual(["document-0", "document-1"]);
+        expect(await sync()).toEqual(result);
+        expect(writer).toHaveBeenCalledTimes(3);
+      } else {
+        expect(result).toMatchObject({ status: "completed", counts: { rawFileCount: 0, fetchedPageCount: 4 } });
+        expect(pages).toEqual([0, 1, 2, 3]);
+        expect(tickets).toEqual(pages.map(n => `document-${n}`));
+        expect(writer).not.toHaveBeenCalled();
+      }
+    });
+
+  it("preserves the physical chain across changed and unchanged multi-page slices", async () => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const slices: HostedClinicalRecordsRunDescriptor["retrievalSlices"] = ["a", "b", "c"].map(id => ({ queryScopeId: id, sliceId: "whole", coverage: "whole-family" as const, queryFingerprint: hash(id), resourceType: "Observation" }));
+    const url = (slice: string, page: number) => `https://ehr.example.test/fhir/Observation?q=${slice}&page=${page}`;
+    let day = 1;
+    const runFor = (d: number) => ({ ...RUN, retrievalSlices: slices, runId: `chain-${d}`, retrievalJobId: `chain-${d}`, generation: d, fetchedAt: `2026-09-0${d}T12:00:00.000Z` });
+    const port = createPort({ readRun: async () => ({ status: "ready", run: runFor(day) }), fetchPage: async request => {
+      const slice = request.queryScopeId;
+      const page = request.cursor ? Number(request.cursor) : 0;
+      const pages = slice === "b" ? 3 : 1;
+      const next = page < pages - 1 ? String(page + 1) : null;
+      // a and c change every day; b changes its last page on day 3 only.
+      const resource = lab(`${slice}-${page}`);
+      if (slice !== "b" || (day === 3 && page === 2)) {
+        resource.valueQuantity.value = day;
+        resource.meta.lastUpdated = runFor(day).fetchedAt;
+      }
+      return { status: "page", body: bundle([resource], next ? url(slice, page + 1) : undefined), nextCursor: next,
+        ...(page ? { pageUrlHash: hash(url(slice, page)) } : {}) };
+    } });
+    for (day = 1; day <= 3; day++) {
+      const result = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: { ...WAKE, runId: `chain-${day}`, generation: day } });
+      await drainClinicalEnrichment();
+      const dirs = (await readdir(path.join(vaultRoot, "raw/clinical/fhir", RUN.connectionId))).sort().filter(d => d.startsWith(`chain-${day}-`));
+      const manifests = await Promise.all(dirs.map(async d => {
+        const m = JSON.parse(await readFile(path.join(vaultRoot, "raw/clinical/fhir", RUN.connectionId, d, "manifest.json"), "utf8"));
+        return { d, slice: m.retrievalSlices[0].queryScopeId, index: m.batch.index, previous: m.batch.previous?.manifestPath?.split("/")[4] ?? null };
+      }));
+      expect(manifests.map(m => m.slice)).toEqual(day === 2 ? ["a", "c"] : ["a", "b", "b", "b", "c"]);
+      for (const [index, m] of manifests.entries()) {
+        expect(m.index).toBe(index);
+        expect(m.previous).toBe(index ? manifests[index - 1]!.d : null);
+      }
+      expect(result.status).toBe("completed");
+    }
+  });
+
+  it("resumes materializing a changed suffix after its first predecessor committed", async () => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    let day = 1;
+    let interrupt = false;
+    const url = (n: number) => `https://ehr.example.test/fhir/Observation?cursor=${n}`;
+    const descriptor = () => ({ ...RUN, generation: day, runId: `commit-replay-${day}`, retrievalJobId: `commit-replay-${day}`,
+      fetchedAt: `2026-11-0${day}T12:00:00.000Z` });
+    const port = createPort({ readRun: async () => ({ status: "ready", run: descriptor() }), fetchPage: async request => {
+      const n = Number(request.cursor ?? 0);
+      const resource = lab(`result-${n}`);
+      if (n === 2) { resource.valueQuantity.value += day; resource.meta.lastUpdated = descriptor().fetchedAt; }
+      return { status: "page", body: bundle([resource], n < 2 ? url(n + 1) : undefined), nextCursor: n < 2 ? String(n + 1) : null,
+        ...(n ? { pageUrlHash: hash(url(n)) } : {}) };
+    } });
+    const writer: ImportSnapshot = async (snapshot, index) => {
+      const result = await importClinicalFhirSnapshot(snapshot, index);
+      if (interrupt && index === 0) throw new Error("Interrupted after predecessor publication");
+      return result;
+    };
+    const sync = () => runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, importSnapshot: writer,
+      wake: { ...WAKE, runId: descriptor().runId, generation: day } });
+    await sync();
+    day++;
+    interrupt = true;
+    await expect(sync()).rejects.toThrow("Interrupted after predecessor publication");
+    interrupt = false;
+    port.fetchPage.mockClear();
+    expect(await sync()).toMatchObject({ status: "completed", counts: { rawFileCount: 6, supersededCount: 1, skippedExistingCount: 2, fetchedPageCount: 3 } });
+    expect(port.fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("redelivers a mixed run without reopening a slot now occupied by a later slice", async () => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const slices = createQueryRun(["stable", "corrected"]).retrievalSlices;
+    let day = 1;
+    const descriptor = () => ({ ...RUN, retrievalSlices: slices, generation: day, runId: `mixed-redelivery-${day}`,
+      retrievalJobId: `mixed-redelivery-${day}`, fetchedAt: `2026-11-0${day}T12:00:00.000Z` });
+    const port = createPort({ readRun: async () => ({ status: "ready", run: descriptor() }), fetchPage: async request => {
+      const resource = lab(request.queryScopeId);
+      if (request.queryScopeId === "corrected") {
+        resource.meta.lastUpdated = descriptor().fetchedAt;
+        resource.valueQuantity.value += day;
+      }
+      return { status: "page", body: bundle([resource]), nextCursor: null };
+    } });
+    const sync = () => runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot,
+      wake: { ...WAKE, runId: descriptor().runId, generation: day } });
+    await sync();
+    day++;
+    const mixed = await sync();
+    expect(mixed).toMatchObject({ status: "completed", counts: { rawFileCount: 2, supersededCount: 1 } });
+    const manifestPath = path.join(vaultRoot, "raw/clinical/fhir", RUN.connectionId, "mixed-redelivery-2-batch-0", "manifest.json");
+    const bytes = await readFile(manifestPath, "utf8");
+    expect(JSON.parse(bytes).retrievalSlices[0].queryScopeId).toBe("corrected");
+    // Loss of the proof would force ordinary publication if redelivery reconsidered the first slice.
+    await rm(path.join(vaultRoot, ".runtime/operations/clinical-records/repeat-evidence"), { recursive: true });
+    port.fetchPage.mockClear();
+    expect(await sync()).toEqual(mixed);
+    expect(port.fetchPage).not.toHaveBeenCalled();
+    expect(await readFile(manifestPath, "utf8")).toBe(bytes);
   });
 
   it("publishes an unchanged document while its earlier enrichment is outstanding", async () => {
@@ -541,6 +725,27 @@ describe("hosted clinical records maintenance", () => {
     expect(result).toMatchObject({ status: "partial", counts: { createdCount: 1 }, outcome: { errorCode: code } });
   });
 
+  it.each(["cursor_cycle", "page_size_exceeded", "family_unavailable"])("retains an unpublished prefix across %s", async code => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    let day = 1;
+    const url = (n: number) => `https://ehr.example.test/fhir/Observation?page=${n}`;
+    const descriptor = () => ({ ...RUN, runId: `partial-lookahead-${day}`, retrievalJobId: `partial-lookahead-${day}`,
+      fetchedAt: `2026-11-0${day}T12:00:00.000Z` });
+    const port = createPort({ readRun: async () => ({ status: "ready", run: descriptor() }), fetchPage: async request => {
+      const n = Number(request.cursor ?? 0);
+      if (day === 2 && n === 2) {
+        if (code === "family_unavailable") return { status: "unavailable", errorCode: code, retryable: false };
+        if (code === "page_size_exceeded") return { status: "page", body: "漢".repeat(Math.floor(CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES / 3) + 1), nextCursor: null };
+      }
+      return { status: "page", body: bundle([lab(`row-${n}`)], n < 2 ? url(n + 1) : undefined),
+        nextCursor: n < 2 ? String(day === 2 && code === "cursor_cycle" ? 1 : n + 1) : null, ...(n ? { pageUrlHash: hash(url(n)) } : {}) };
+    } });
+    const sync = () => runHostedClinicalRecordsSyncWakeLane({ vaultRoot, clinicalRecordsPort: port, wake: { ...WAKE, runId: descriptor().runId } });
+    expect((await sync()).status).toBe("completed");
+    day++;
+    expect(await sync()).toMatchObject({ status: "partial", outcome: { errorCode: code }, counts: { rawFileCount: 0, skippedExistingCount: 2 } });
+  });
+
   it("elides a multi-page search beyond checkpoint byte and resource limits", async () => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const entry = { search: { mode: "outcome" }, resource: { resourceType: "OperationOutcome",
@@ -550,14 +755,21 @@ describe("hosted clinical records maintenance", () => {
       const runId = `large-repeat-${sync}`;
       const descriptor = { ...RUN, runId, retrievalJobId: runId, fetchedAt: `2026-10-0${sync}T12:00:00.000Z` };
       let totalBytes = 0;
+      let interrupt = sync === 2;
       const port = createPort({ readRun: async () => ({ status: "ready", run: descriptor }), fetchPage: async request => {
         const page = Number(request.cursor ?? "0");
+        if (page === 4 && interrupt) return { status: "unavailable", retryable: true, errorCode: "temporarily-unavailable" };
         const nextCursor = page < 8 ? String(page + 1) : null;
         const body = JSON.stringify({ resourceType: "Bundle", type: "searchset", id: `s${sync}-p${page}`,
           link: nextCursor ? [{ relation: "next", url: url(page + 1) }] : [], entry: Array.from({ length: 600 }, () => entry) });
         totalBytes += Buffer.byteLength(body);
         return { status: "page", body, nextCursor, ...(page ? { pageUrlHash: hash(url(page)) } : {}) };
       } });
+      if (interrupt) {
+        await expect(runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: { ...WAKE, runId } }))
+          .rejects.toMatchObject({ code: "CLINICAL_RECORDS_PAGE_RETRYABLE" });
+        interrupt = false;
+      }
       const result = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: { ...WAKE, runId } });
       expect(result).toMatchObject({ status: "completed", counts: { fetchedPageCount: 9, rawFileCount: sync === 1 ? 18 : 0 } });
       expect(totalBytes).toBeGreaterThan(32 * 1024 * 1024);

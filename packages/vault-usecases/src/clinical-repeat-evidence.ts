@@ -46,7 +46,7 @@ export async function rememberClinicalPage(input: ClinicalFhirSnapshotImportInpu
 }
 
 function authority(manifest: Manifest) {
-  return [manifest.sourceSystem, manifest.patientIdHash, manifest.connectionId, manifest.fhirBaseUrlHash, manifest.providerDirectoryEntryId,
+  return [manifest.providerDirectoryEntryId,
     manifest.requestedScopes, manifest.grantedScopes, manifest.retrievalSlices, manifest.completedRetrievalSlices, manifest.retrievalProtocol, manifest.errors,
     Boolean(manifest.batch?.continuesWith)];
 }

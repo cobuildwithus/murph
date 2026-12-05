@@ -143,8 +143,14 @@ landing; record the chosen posture here so the decision is reviewable.
   ordinary immutable publication. A correction can publish the entire affected
   slice, including its verbatim pagination prefix. Historic evidence and receipts
   remain available to audit, exports and Apple overlap verification. Storage can
-  grow with real changes and conservative fallbacks. Temporary prefix files
-  under `.runtime/tmp/` are excluded from hosted snapshots.
+  grow with real changes and conservative fallbacks.
+  Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
+  replaces one terminal outcome so a redelivered run returns its original counts.
+  During lookahead, encrypted workspace snapshots also carry one progress file
+  and one payload per verified predecessor in the active slice. Progress records
+  each accepted page and document. A changed suffix can replay those exact bytes.
+  The runner removes the staged files after saving the ordinary v4 cursor or
+  terminal outcome. Only the latest outcome survives between syncs.
 
 - `.runtime/operations/assistant/state/hosted-mailbox-inputs.sqlite` is the
   durable hosted mailbox metadata owner: actual acknowledgement IDs and private

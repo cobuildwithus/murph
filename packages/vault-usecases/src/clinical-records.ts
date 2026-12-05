@@ -450,22 +450,22 @@ export async function writeClinicalFhirRetrievalCheckpoint(input: {
   identity: ClinicalFhirRetrievalCheckpointIdentity;
   vaultRoot: string;
 }): Promise<void> {
-  const identity = clinicalFhirRetrievalCheckpointIdentitySchema.parse(
-    input.identity,
-  );
-  const checkpointRecord = {
-    ...input.checkpoint,
-    identity,
-    identityHash: hashClinicalFhirRetrievalCheckpointIdentity(identity),
-  };
-  const parsed = clinicalFhirRetrievalCheckpointSchema.parse({ ...checkpointRecord, schema: CLINICAL_RETRIEVAL_CHECKPOINT_SCHEMA });
-  assertClinicalFhirRetrievalCheckpointConsistent(parsed);
+  const parsed = encodeClinicalFhirRetrievalCheckpoint(input.checkpoint, input.identity);
   const directory = resolveRuntimePaths(input.vaultRoot).clinicalRecordsRuntimeRoot;
   await mkdir(directory, { mode: 0o700, recursive: true });
   await chmod(directory, 0o700);
   await writeJsonFileAtomic(resolveClinicalFhirRetrievalCheckpointPath(input), parsed, {
     mode: 0o600,
   });
+}
+
+export function encodeClinicalFhirRetrievalCheckpoint(checkpoint: unknown, identity: ClinicalFhirRetrievalCheckpointIdentity) {
+  const parsed = clinicalFhirRetrievalCheckpointSchema.parse({
+    ...(typeof checkpoint === "object" && checkpoint), identity, identityHash: hashClinicalFhirRetrievalCheckpointIdentity(identity),
+    schema: CLINICAL_RETRIEVAL_CHECKPOINT_SCHEMA,
+  });
+  assertClinicalFhirRetrievalCheckpointConsistent(parsed);
+  return parsed;
 }
 
 export async function clearClinicalFhirRetrievalCheckpoint(input: {
@@ -773,7 +773,7 @@ function resolveClinicalFhirRetrievalCheckpointPath(input: {
   );
 }
 
-function hashClinicalFhirRetrievalCheckpointIdentity(
+export function hashClinicalFhirRetrievalCheckpointIdentity(
   identity: ClinicalFhirRetrievalCheckpointIdentity,
 ): string {
   const normalized = {
