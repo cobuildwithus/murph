@@ -33,6 +33,7 @@ import {
 } from "../hosted-mailbox/ai-usage-gate";
 import {
   decodeHostedMailboxStoredPayload,
+  readHostedMailboxFirstLiveMemberActionAfterSeq,
   readHostedMailboxFirstLiveSystemItemAfterSeq,
   readHostedMailboxLatestPendingConversationItem,
   readHostedMailboxMaxSeqByLane,
@@ -769,11 +770,30 @@ async function readHostedRuntimeSystemMailboxFrontier(input: {
   prisma: PrismaClient;
   userId: string;
 }): Promise<HostedRuntimeSystemMailboxFrontierClass | null> {
-  // Local continuations can outlive the Web handled prefix entirely.
-  if (isHostedRuntimeWakeDue(input.modelFreeWakeAt ?? null, input.at)) return "model_free";
   const systemLane = input.mailboxLag.find(({ lane }) => lane === "system");
   const systemMaxSeq = systemLane?.maxSeq ?? "0";
   const importedSeq = systemLane?.importedSeq ?? "0";
+  const legacyCheckpoint = input.modelFreeWakeAt === undefined;
+  const unimportedAfterSeq = !legacyCheckpoint && BigInt(importedSeq) > BigInt(input.handledThroughSeq)
+    ? importedSeq
+    : input.handledThroughSeq;
+
+  // Interactive member actions take priority over background model-free wakes
+  // when AI execution is allowed so Web wakes `default` directly on Run #1.
+  if (!input.assistantExecutionBlocked && BigInt(systemMaxSeq) > BigInt(unimportedAfterSeq)) {
+    const memberAction = await readHostedMailboxFirstLiveMemberActionAfterSeq({
+      afterSeq: unimportedAfterSeq,
+      at: input.at,
+      prisma: input.prisma,
+      userId: input.userId,
+    });
+    if (memberAction) {
+      return "default_owned";
+    }
+  }
+
+  // Local continuations can outlive the Web handled prefix entirely.
+  if (isHostedRuntimeWakeDue(input.modelFreeWakeAt ?? null, input.at)) return "model_free";
   if (BigInt(systemMaxSeq) <= BigInt(input.handledThroughSeq)) {
     return null;
   }
@@ -789,14 +809,11 @@ async function readHostedRuntimeSystemMailboxFrontier(input: {
   }
 
   const executionClass = classifyHostedFirstLiveSystemItemOwnership({ ...frontier, assistantExecutionBlocked: input.assistantExecutionBlocked });
-  const legacyCheckpoint = input.modelFreeWakeAt === undefined;
   if (legacyCheckpoint && executionClass === "model_free") return executionClass;
   // Only the runtime knows whether an imported independent row is still pending.
   // Old checkpoints retain the exact handled-prefix lookup until they publish it.
   const independent = await readHostedMailboxFirstLiveSystemItemAfterSeq({
-    afterSeq: !legacyCheckpoint && BigInt(importedSeq) > BigInt(input.handledThroughSeq)
-      ? importedSeq
-      : input.handledThroughSeq,
+    afterSeq: unimportedAfterSeq,
     at: input.at,
     modelFreeOnly: true,
     assistantExecutionBlocked: input.assistantExecutionBlocked,

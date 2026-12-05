@@ -6,7 +6,7 @@ vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({}) }));
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: mocks.auth }));
 vi.mock("@/src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentTx: mocks.current }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
-vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedWorkspace: mocks.workspace }));
+vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.workspace }));
 vi.mock("@/src/lib/hosted-execution/control", () => ({ readHostedExecutionControlClientIfConfigured: () => ({ createBrowserVaultSession: mocks.control }) }));
 vi.mock("@/src/lib/member-actions/submit", () => ({ submitMemberAction: mocks.submit }));
 vi.mock("@/src/lib/member-actions/outcome", () => ({ readMemberActionStatus: mocks.status }));
@@ -48,7 +48,8 @@ it("retains the original envelope when an acceptance response is lost and the re
   expect(mocks.submit.mock.calls[0]![0].request).toEqual(mocks.submit.mock.calls[1]![0].request);
   expect(mocks.submit.mock.calls[0]![0].request).toEqual({ actionId, requestedAt, schemaVersion: 1, action: { kind: "demographics.set", version: 1, patch: { age: 39, biologicalSex: "female" } } });
   expect(mocks.current).toHaveBeenLastCalledWith({ member: { id: "member_native" } }, { transaction: true });
-  expect(mocks.control).toHaveBeenCalledWith(expect.objectContaining({ userId: "member_native", requestedShards: ["core"] }));
+  expect(mocks.control).not.toHaveBeenCalled();
+  expect(mocks.decode).not.toHaveBeenCalled();
 });
 
 it("rejects action-ID collisions instead of reporting acceptance", async () => {
@@ -75,16 +76,11 @@ it("accepts explicit clearing, bounds streamed bodies, and requires no Messages 
   expect(mocks.auth).toHaveBeenCalled();
 });
 
-it.each([null, { ...ref, generation: 17 }])("requires gen-18 reference before fetching or admitting", async replicaRef => {
+it.each([null, { ...ref, generation: 17 }])("requires gen-18 reference before admitting without decoding core", async replicaRef => {
   mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: replicaRef });
   expect((await PUT(request())).status).toBe(503);
   expect(mocks.control).not.toHaveBeenCalled();
-  expect(mocks.submit).not.toHaveBeenCalled();
-});
-
-it.each([{ generation: 17, demographics: {} }, { generation: 18 }])("also requires a decoded compatible projection", async replica => {
-  mocks.decode.mockResolvedValue({ client: { replica } });
-  expect((await PUT(request())).status).toBe(503);
+  expect(mocks.decode).not.toHaveBeenCalled();
   expect(mocks.submit).not.toHaveBeenCalled();
 });
 

@@ -55,27 +55,48 @@ export function createCloudflareBrowserVaultReplicaPort(input: {
       signal?: AbortSignal | null;
     }) {
       const replicaJson = writeInput.serializedReplicaJson ?? JSON.stringify(writeInput.replica);
-      const payload = await fetchHostedJson({
-        // Same bytes as JSON.stringify({ replica, replacedReplicaRef }), but the
-        // replica JSON is encoded straight into the body instead of re-stringified.
-        jsonBody: new Blob([
-          '{"replica":',
-          replicaJson,
-          `,"replacedReplicaRef":${JSON.stringify(writeInput.replacedReplicaRef ?? null)}}`,
-        ]),
+      // Same bytes as JSON.stringify({ replica, replacedReplicaRef }), but the
+      // replica JSON is encoded straight into the body instead of re-stringified.
+      const rawBody = new Blob([
+        '{"replica":',
+        replicaJson,
+        `,"replacedReplicaRef":${JSON.stringify(writeInput.replacedReplicaRef ?? null)}}`,
+      ]);
+      const baseHeaders = await createHostedBrowserVaultReplicaWriteHeaders({
+        workspaceCheckpointBridge: input.workspaceCheckpointBridge,
+      });
+      const url = new URL(
+        "/replicas",
+        `${CLOUDFLARE_HOSTED_RUNTIME_BASE_URLS.browserVaultReplicaStore}/`,
+      );
+      const send = (jsonBody: Blob, headers: Headers) => fetchHostedJson({
+        jsonBody,
         description: "Hosted browser-vault replica write",
         fetchImpl: input.fetchImpl,
-        headers: await createHostedBrowserVaultReplicaWriteHeaders({
-          workspaceCheckpointBridge: input.workspaceCheckpointBridge,
-        }),
+        headers,
         method: "POST",
         signal: writeInput.signal ?? null,
         timeoutMs: input.timeoutMs,
-        url: new URL(
-          "/replicas",
-          `${CLOUDFLARE_HOSTED_RUNTIME_BASE_URLS.browserVaultReplicaStore}/`,
-        ),
+        url,
       });
+      const compressedBody = await maybeGzipReplicaWriteBody(rawBody);
+      let payload: unknown;
+      if (compressedBody) {
+        const gzipHeaders = new Headers(baseHeaders);
+        gzipHeaders.set("content-encoding", "gzip");
+        try {
+          payload = await send(compressedBody, gzipHeaders);
+        } catch (error) {
+          if (!isBadRequestError(error)) {
+            throw error;
+          }
+          // An older Worker answers a gzip body with a generic 400, which can't be
+          // told apart from a schema rejection: resend once as plain JSON.
+          payload = await send(rawBody, baseHeaders);
+        }
+      } else {
+        payload = await send(rawBody, baseHeaders);
+      }
       const replicaRef = parseHostedBrowserVaultReplicaRef(
         readRequiredField(payload, "replicaRef"),
         "Hosted browser-vault replica write response.replicaRef",
@@ -90,6 +111,22 @@ export function createCloudflareBrowserVaultReplicaPort(input: {
       return replicaRef;
     },
   };
+}
+
+const REPLICA_WRITE_GZIP_THRESHOLD_BYTES = 64 * 1024;
+
+async function maybeGzipReplicaWriteBody(rawBody: Blob): Promise<Blob | null> {
+  if (rawBody.size < REPLICA_WRITE_GZIP_THRESHOLD_BYTES || typeof CompressionStream !== "function") {
+    return null;
+  }
+  const compressed = await new Response(
+    rawBody.stream().pipeThrough(new CompressionStream("gzip")),
+  ).blob();
+  return compressed.size < rawBody.size ? compressed : null;
+}
+
+function isBadRequestError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "status" in error && error.status === 400;
 }
 
 export async function createHostedBrowserVaultReplicaWriteHeaders(input: {

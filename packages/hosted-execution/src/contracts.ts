@@ -1150,6 +1150,8 @@ export interface HostedBrowserVaultReplicaRef {
   /** Absent only on legacy refs produced before generation-aware freshness. */
   generation?: number;
   keyId: string;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   objectKey: string;
   replicaSchema: typeof BROWSER_VAULT_REPLICA_SCHEMA;
   runtimeRootKeyId: string;

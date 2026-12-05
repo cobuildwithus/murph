@@ -17,30 +17,6 @@ import {
 } from "@murphai/contracts";
 
 import { isVaultError, readMemoryDemographics } from "@murphai/core";
-import { readProjectableProfileName } from "./vault-share-projection.ts";
-
-async function readReplicaDisplayName(vaultRoot: string): Promise<string | undefined> {
-  try {
-    const records = await readProjectableProfileName(vaultRoot);
-    const data = records[0]?.data;
-    return data && "displayName" in data ? memoryDisplayNameSchema.safeParse(data.displayName).data : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Memory that can't be read projects as unknown (no field), so one bad memory
- * file never stops the numbers, meals and labs the replica also carries.
- */
-async function readReplicaDemographics(vaultRoot: string): Promise<MemoryDemographics | null> {
-  try {
-    return await readMemoryDemographics(vaultRoot);
-  } catch {
-    return null;
-  }
-}
-
 import type {
   CanonicalEntity,
   CanonicalQuerySourceHash,
@@ -65,6 +41,8 @@ import {
   readHostedBrowserVaultReplicaOversize,
   writeHostedBrowserVaultReplicaOversize,
 } from "./browser-vault-replica-oversize.ts";
+import { readHostedSystemMailboxMemberActionsThrough } from "./system-mailbox-state.ts";
+import { readProjectableProfileName } from "./vault-share-projection.ts";
 import type {
   HostedRuntimePlatform,
 } from "./platform.ts";
@@ -75,6 +53,28 @@ import {
   restoreHostedWorkspaceRuntimeJobWorkspace,
   type HostedWorkspaceRuntimeRestoreMode,
 } from "./workspace-restore.ts";
+
+async function readReplicaDisplayName(vaultRoot: string): Promise<string | undefined> {
+  try {
+    const records = await readProjectableProfileName(vaultRoot);
+    const data = records[0]?.data;
+    return data && "displayName" in data ? memoryDisplayNameSchema.safeParse(data.displayName).data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Memory that can't be read projects as unknown (no field), so one bad memory
+ * file never stops the numbers, meals and labs the replica also carries.
+ */
+async function readReplicaDemographics(vaultRoot: string): Promise<MemoryDemographics | null> {
+  try {
+    return await readMemoryDemographics(vaultRoot);
+  } catch {
+    return null;
+  }
+}
 
 export interface HostedBrowserVaultReplicaContentSummary {
   entities: number;
@@ -211,6 +211,10 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
   } = await import("@murphai/query/browser-replica-server");
   input.onRefreshStep?.("replica_construction_source_read");
   input.signal?.throwIfAborted();
+  // Read before loading vault files so the watermark never overclaims mutations
+  // that land after the source read begins.
+  const memberActionsThrough = await readHostedSystemMailboxMemberActionsThrough(input.vaultRoot);
+  input.signal?.throwIfAborted();
   const { metricPoints, vault } =
     await readBrowserVaultReplicaSource(input.vaultRoot, {
       onSourceStep: input.onSourceStep,
@@ -231,6 +235,7 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
     displayName: await readReplicaDisplayName(input.vaultRoot),
     experimentOutcomes: outcomeProjection.outcomes,
     generatedAt: input.generatedAt,
+    ...(memberActionsThrough === undefined ? {} : { memberActionsThrough }),
     metricPoints,
     signal: input.signal,
     sourceBundleHash: input.sourceStateHash,

@@ -2,11 +2,13 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   BROWSER_VAULT_REPLICA_SCHEMA,
   type BrowserVaultCoreReplica,
+  type BrowserVaultEntity,
   type BrowserVaultLabsReplica,
   type BrowserVaultMetricsIndexReplica,
   type BrowserVaultMetricsReplica,
   type BrowserVaultMetricRow,
   type BrowserVaultReplica,
+  type BrowserVaultSearchRow,
 } from "./shared.ts";
 import {
   BROWSER_VAULT_METRIC_BUCKET_IDS,
@@ -30,6 +32,8 @@ export interface BrowserVaultReplicaShardIdentity {
   generatedAt: string;
   /** Absent only when a legacy monolith is split for compatibility. */
   generation?: number;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   replicaSchema: typeof BROWSER_VAULT_REPLICA_SCHEMA;
   sourceBundleHash: string;
 }
@@ -209,13 +213,34 @@ export async function splitBrowserVaultReplica(
 
 export function assembleBrowserVaultReplicaShards(shards: BrowserVaultReplicaShardSet): BrowserVaultReplica {
   requireSchema(shards.schema, BROWSER_VAULT_REPLICA_SHARD_SET_SCHEMA, "Browser vault replica shard set.schema");
-  const metricsReplica = assembleBrowserVaultMetricsReplica(shards.core, shards.metrics, shards.metricBuckets);
+  const metricsFields = assembleBrowserVaultMetricsReplicaFields(shards.core, shards.metrics, shards.metricBuckets);
   requireSchema(shards.labs.schema, BROWSER_VAULT_LABS_SHARD_SCHEMA, "Browser vault labs shard.schema");
   requireMatchingIdentity(shards.core.identity, shards.labs.identity, "labs");
-  return { ...metricsReplica, labResultRows: shards.labs.labResultRows };
+  return attachLazySearchRows({ ...metricsFields, labResultRows: shards.labs.labResultRows }, shards.core.entities);
 }
 
 export function assembleBrowserVaultCoreReplica(core: BrowserVaultCoreShard): BrowserVaultCoreReplica {
+  return attachLazySearchRows(assembleBrowserVaultCoreReplicaFields(core), core.entities);
+}
+
+export function assembleBrowserVaultMetricsIndexReplica(
+  core: BrowserVaultCoreShard,
+  metrics: BrowserVaultMetricsShard,
+): BrowserVaultMetricsIndexReplica {
+  return attachLazySearchRows(assembleBrowserVaultMetricsIndexReplicaFields(core, metrics), core.entities);
+}
+
+export function assembleBrowserVaultMetricsReplica(
+  core: BrowserVaultCoreShard,
+  metrics: BrowserVaultMetricsShard,
+  metricBuckets: BrowserVaultMetricBucketShards,
+): BrowserVaultMetricsReplica {
+  return attachLazySearchRows(assembleBrowserVaultMetricsReplicaFields(core, metrics, metricBuckets), core.entities);
+}
+
+function assembleBrowserVaultCoreReplicaFields(
+  core: BrowserVaultCoreShard,
+): Omit<BrowserVaultCoreReplica, "searchRows"> {
   requireSchema(core.schema, BROWSER_VAULT_CORE_SHARD_SCHEMA, "Browser vault core shard.schema");
   requireReplicaIdentity(core.identity, "Browser vault core shard.identity");
   const identity = core.identity;
@@ -224,6 +249,7 @@ export function assembleBrowserVaultCoreReplica(core: BrowserVaultCoreShard): Br
     entities: core.entities,
     generatedAt: identity.generatedAt,
     ...(identity.generation === undefined ? {} : { generation: identity.generation }),
+    ...(identity.memberActionsThrough === undefined ? {} : { memberActionsThrough: identity.memberActionsThrough }),
     hasLabBiomarkers: core.hasLabBiomarkers,
     ...(core.journal === undefined ? {} : { journal: core.journal }),
     ...(core.demographics === undefined ? {} : { demographics: core.demographics }),
@@ -237,21 +263,20 @@ export function assembleBrowserVaultCoreReplica(core: BrowserVaultCoreShard): Br
     ...(core.runs === undefined ? {} : { runs: core.runs }),
     policy: core.policy,
     schema: BROWSER_VAULT_REPLICA_SCHEMA,
-    searchRows: core.entities.map(projectBrowserVaultSearchRow),
     source: { dataVersion: identity.dataVersion, sourceBundleHash: identity.sourceBundleHash },
     timelineRows: core.timelineRows,
     weeklySampleSummaries: core.weeklySampleSummaries,
   };
 }
 
-export function assembleBrowserVaultMetricsIndexReplica(
+function assembleBrowserVaultMetricsIndexReplicaFields(
   core: BrowserVaultCoreShard,
   metrics: BrowserVaultMetricsShard,
-): BrowserVaultMetricsIndexReplica {
+): Omit<BrowserVaultMetricsIndexReplica, "searchRows"> {
   requireSchema(metrics.schema, BROWSER_VAULT_METRICS_SHARD_SCHEMA, "Browser vault metrics index shard.schema");
   requireMatchingIdentity(core.identity, metrics.identity, "metrics index");
   return {
-    ...assembleBrowserVaultCoreReplica(core),
+    ...assembleBrowserVaultCoreReplicaFields(core),
     experimentOutcomes: metrics.experimentOutcomes,
     metricGoalProgressRows: metrics.metricGoalProgressRows,
     metricSelectionRows: metrics.metricSelectionRows,
@@ -259,12 +284,12 @@ export function assembleBrowserVaultMetricsIndexReplica(
   };
 }
 
-export function assembleBrowserVaultMetricsReplica(
+function assembleBrowserVaultMetricsReplicaFields(
   core: BrowserVaultCoreShard,
   metrics: BrowserVaultMetricsShard,
   metricBuckets: BrowserVaultMetricBucketShards,
-): BrowserVaultMetricsReplica {
-  const indexReplica = assembleBrowserVaultMetricsIndexReplica(core, metrics);
+): Omit<BrowserVaultMetricsReplica, "searchRows"> {
+  const indexFields = assembleBrowserVaultMetricsIndexReplicaFields(core, metrics);
   const rowsByMetricKey = new Map<string, BrowserVaultMetricRow[]>();
   for (const bucketId of BROWSER_VAULT_METRIC_BUCKET_IDS) {
     const bucket = metricBuckets[bucketId];
@@ -292,7 +317,30 @@ export function assembleBrowserVaultMetricsReplica(
   if (rowsByMetricKey.size > 0 || metricRows.length !== metrics.metricRowCount) {
     throw new ContractValidationError("Browser vault metric buckets do not match the metrics index directory.");
   }
-  return { ...indexReplica, metricRows };
+  return { ...indexFields, metricRows };
+}
+
+function attachLazySearchRows<T extends object>(
+  replica: T,
+  entities: readonly BrowserVaultEntity[],
+): T & { searchRows: BrowserVaultSearchRow[] } {
+  let cached: BrowserVaultSearchRow[] | undefined;
+  Object.defineProperty(replica, "searchRows", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (cached === undefined) {
+        cached = entities.map((entity) => {
+          const row = projectBrowserVaultSearchRow(entity);
+          Object.freeze(row.tags);
+          return Object.freeze(row);
+        });
+        Object.freeze(cached);
+      }
+      return cached;
+    },
+  });
+  return replica as T & { searchRows: BrowserVaultSearchRow[] };
 }
 
 export function assembleBrowserVaultLoadedMetricRows(
@@ -336,7 +384,7 @@ export function markBrowserVaultMetricBucketShardVerified(
 export function assembleBrowserVaultLabsReplica(core: BrowserVaultCoreShard, labs: BrowserVaultLabsShard): BrowserVaultLabsReplica {
   requireSchema(labs.schema, BROWSER_VAULT_LABS_SHARD_SCHEMA, "Browser vault labs shard.schema");
   requireMatchingIdentity(core.identity, labs.identity, "labs");
-  return { ...assembleBrowserVaultCoreReplica(core), labResultRows: labs.labResultRows };
+  return attachLazySearchRows({ ...assembleBrowserVaultCoreReplicaFields(core), labResultRows: labs.labResultRows }, core.entities);
 }
 
 export function hasAllBrowserVaultMetricBuckets(
@@ -350,6 +398,7 @@ function createShardIdentity(replica: BrowserVaultReplica): BrowserVaultReplicaS
     dataVersion: replica.source.dataVersion,
     generatedAt: replica.generatedAt,
     ...(replica.generation === undefined ? {} : { generation: replica.generation }),
+    ...(replica.memberActionsThrough === undefined ? {} : { memberActionsThrough: replica.memberActionsThrough }),
     replicaSchema: BROWSER_VAULT_REPLICA_SCHEMA,
     sourceBundleHash: replica.source.sourceBundleHash,
   };
@@ -398,6 +447,7 @@ function requireMatchingIdentity(
     actual.dataVersion !== expected.dataVersion
     || actual.generatedAt !== expected.generatedAt
     || actual.generation !== expected.generation
+    || actual.memberActionsThrough !== expected.memberActionsThrough
     || actual.sourceBundleHash !== expected.sourceBundleHash
   ) throw new ContractValidationError(`Browser vault ${shardName} shard identity must match the core shard identity.`);
 }

@@ -3122,7 +3122,6 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
     it("wakes the Postgres-owned runtime through the native adapter without activating UserRunner", async () => {
       const wake = vi.fn(async () => ({ kind: "accepted" as const, action: "woken" as const }));
       const env = createWorkerEnv(createUserRunnerStub(), {
-        HOSTED_RUNTIME_POSTGRES_ENABLED: "true",
         RUNNER_CONTAINER: { getByName: () => ({ destroyInstance: vi.fn(), invoke: vi.fn(), smokeHealth: vi.fn(), ensureProcessing: wake }) },
         USER_RUNNER: { getByName() { throw new Error("Unexpected legacy coordinator activation"); } },
       });

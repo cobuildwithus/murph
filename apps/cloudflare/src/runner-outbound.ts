@@ -83,7 +83,7 @@ import {
   CLOUDFLARE_HOSTED_RUNTIME_COMPLETION_PATH,
   CLOUDFLARE_HOSTED_RUNTIME_HOSTS,
 } from "./internal-hosts.ts";
-import { json, jsonError, methodNotAllowed, notFound, readJsonObject, unauthorized } from "./json.ts";
+import { json, jsonError, methodNotAllowed, notFound, readJsonObject, readMaybeGzipJsonObject, unauthorized } from "./json.ts";
 import {
   HOSTED_RUNTIME_ARTIFACT_UPLOAD_DEADLINE_HEADER,
   readHostedRuntimeArtifactFetchTelemetry,
@@ -3269,7 +3269,7 @@ async function handleRunnerBrowserVaultReplicaWriteRequest(input: {
   const writeAuthority = readRunnerRuntimeWriteFenceHeaders(input.request);
   if (!writeAuthority) return unauthorized();
 
-  const body = await readJsonObject(input.request, {
+  const body = await readMaybeGzipJsonObject(input.request, {
     limitBytes: HOSTED_BROWSER_VAULT_REPLICA_MAX_BYTES + 1024 * 1024,
   });
   if (!Object.hasOwn(body, "replica")) {

@@ -10,7 +10,7 @@ legacy namespace selection, discovery, materialization or import is executable.
 
 The production migration and authorized UserRunner namespace deletion completed
 on 2026-09-17; its immutable execution record is
-[the completed cutover plan](../exec-plans/completed/2026-09-15-rolling-runtime-cutover.md).
+[the completed cutover plan](https://github.com/cobuildwithus/murph/blob/43ec85db6452b2ff46cc0f6c3815d577537341fd/agent-docs/exec-plans/completed/2026-09-15-rolling-runtime-cutover.md).
 The owner confirmed terminal fleet and import state on 2026-11-02. Keep ordered
 Wrangler class migrations, including the original creation and `v10` deletion.
 This removal does not delete another environment's namespace or storage.
