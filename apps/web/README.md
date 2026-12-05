@@ -2057,7 +2057,9 @@ PR #3185 provided the temporary hosted deletion capability that preceded
 encrypted-only readers. Its bounded selector required a final table-wide check
 for remaining plaintext and missing or empty brief ciphertext. The execution
 owner uses the reviewed hosted path and records only aggregate outcomes and
-deployment and drain evidence.
+deployment and drain evidence. There is no approved local execution path
+against production. Verify ciphertext readiness before approving the merge
+and deploy of an encrypted-only reader in each environment.
 
 The validated predeploy migration
 `20260910210000_require_hosted_phone_call_encrypted_private_content`
