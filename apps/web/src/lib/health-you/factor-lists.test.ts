@@ -4,7 +4,7 @@ import { youViewSchema, type Factor } from "./contract";
 import { derivedFrom } from "./engine/clinical-markers";
 import { adapt } from "./engine/feeds";
 import { ageAt, snapshot, targetHeadline } from "./engine";
-import { barAgrees, factorList, factorScale } from "./factor-targets";
+import { barAgrees, factorList, factorScale, severityAgrees } from "./factor-targets";
 import { youLabel } from "./labels";
 import { lookup, model, offset, sumYears, type Contribution, type MemberEvidence, type Observation } from "./engine/model";
 import { buildCurrentViews, buildViews, publicFactorKey } from "./views";
@@ -34,7 +34,9 @@ it("keeps a favorable blood panel healthy and prices high ApoB against the actua
   const reference = model.clinical_ranks.apob["2"][3][2];
   const gain = Math.round((high.age!.value - labPanel(reference).age!.value) * 10) / 10;
   expect(gain).toBeGreaterThanOrEqual(0.1);
-  expect(high.factors.find(f => f.key === "apob")).toMatchObject({ list: "needsWork", gain, bar: null });
+  // Its target draws no bar, so the bar comes from what the engine charges.
+  expect(high.factors.find(f => f.key === "apob")).toMatchObject({ list: "needsWork", gain,
+    bar: { zones: [{ tone: "healthy" }, { tone: "near" }, { tone: "off" }] } });
 });
 
 it("prices both sides of the U-shaped sodium curve without drawing a direction", () => {
@@ -103,7 +105,7 @@ it("draws declared better sides, end caps, and spaced labels with priority for t
   expect(bar("sleep_regularity")?.zones.at(-1)?.tone).toBe("healthy");
   expect(bar("sleep_regularity")?.zones.at(-2)?.to).toBeCloseTo(0.94);
   expect(bar("vegetables")).toBeNull();
-  expect(bar("homocysteine")).toBeNull();
+  expect(bar("b12")).toBeNull();
   const pulseBar = (target: number) =>
     factorScale("pulse", { unit: "bpm asleep", target } as Contribution, 55, "2", String)!.bar;
   expect(pulseBar(57.19)).toBeNull();
@@ -526,13 +528,13 @@ it("says how a row moved only when it has a bar to read the move against", () =>
   const earlier = "2031-10-13";
   const you = buildViews(input({ profile: { ...profile, age: 55 }, joined: earlier, checkins: [{ date, smoking: "never" }],
     labs: [
-      { date: earlier, marker: "apob", value: 150, unit: "mg/dL" }, { date, marker: "apob", value: 110, unit: "mg/dL" },
+      { date: earlier, marker: "urine_acr", value: 80, unit: "mg/g" }, { date, marker: "urine_acr", value: 40, unit: "mg/g" },
       { date: earlier, marker: "albumin", value: 4.9, unit: "g/dL" }, { date, marker: "albumin", value: 3.9, unit: "g/dL" },
     ] })).you;
   const row = (key: string) => you.factors.find(f => f.key === key)!;
-  // ApoB moved by more than a tenth, but its reference draws no bar.
-  expect(row("apob")).toMatchObject({ value: "110", list: "needsWork", bar: null });
-  expect(row("apob")).not.toHaveProperty("change");
+  // The urine albumin ratio halved, but nothing draws it a bar.
+  expect(row("acr")).toMatchObject({ value: "40", list: "needsWork", bar: null });
+  expect(row("acr")).not.toHaveProperty("change");
   const albumin = row("albumin");
   expect(albumin.change).toEqual({ from: "4.9", direction: "down", better: false });
   expect(albumin.bar!.from).toBeGreaterThan(albumin.bar!.you);
@@ -636,9 +638,13 @@ it("reads the number under the dot and each label in the order they sit, for a l
     const range = lookup(model.targets, key)?.bar;
     if (!range) continue;
     for (const sex of ["male", "female"]) for (const age of [37, 44, 62]) {
-      const row = (value: number) => buildCurrentViews(input({ profile: { age, sex }, checkins: [{ date, smoking: "never" }],
-        labs: [{ date, marker, value, unit }] })).you.factors.find(f => f.group === "blood" && f.bar && !f.bar.stepped);
-      const edges = row((range[0] + range[1]) / 2)?.bar!.labels.map(label => range[0] + label.at * (range[1] - range[0])) ?? [];
+      const evidence = (value: number) => ({ profile: { age, sex }, checkins: [{ date, smoking: "never" }],
+        labs: [{ date, marker, value, unit }] });
+      const row = (value: number) => buildCurrentViews(input(evidence(value))).you.factors
+        .find(f => f.group === "blood" && f.bar && !f.bar.stepped);
+      // The scale's own labels, written in full: a bar drawn from what the engine charges can be on a grown range.
+      const code = sex === "male" ? "1" : "2", measured = snapshot(evidence((range[0] + range[1]) / 2), date, age, code)[key];
+      const edges = measured ? factorScale(key, measured, age, code, String)?.bar?.labels.map(label => Number(label.text)) ?? [] : [];
       // Finer than the row writes, on each side of the edge: within the same text, the next text, and well clear.
       for (const edge of edges) for (const step of [-0.3, -0.031, -0.011, -0.004, 0.004, 0.011, 0.031, 0.3]) {
         const bar = row(Number((edge + step).toFixed(3)))?.bar;
@@ -669,6 +675,250 @@ it("puts a reading on the better side of its reference in Healthy and draws a ba
   const zones = [{ to: 0.4, tone: "healthy" as const }, { to: 1, tone: "off" as const }];
   expect([barAgrees({ zones }, 0.4, "healthy"), barAgrees({ zones }, 0.4, "needsWork"), barAgrees({ zones }, 0.41, "healthy")])
     .toEqual([true, true, false]);
+});
+
+/** A member who holds one blood result, and an earlier one when `before` is given. */
+function oneLab(marker: string, unit: string, value: number, sex = "male", before?: number, age = 55): MemberEvidence {
+  const earlier = "2031-10-13";
+  return { profile: { age, sex }, joined: earlier, checkins: [{ date, smoking: "never" }],
+    labs: [...(before === undefined ? [] : [{ date: earlier, marker, value: before, unit }]), { date, marker, value, unit }] };
+}
+function rowOf(key: string, evidence: MemberEvidence, history = false) {
+  return (history ? buildViews(input(evidence)) : buildCurrentViews(input(evidence))).you.factors.find(f => f.key === key)!;
+}
+const tones = (row: Factor) => row.bar?.zones.map(zone => zone.tone);
+
+it("draws a single value's bar from what the engine charges when its target draws none", () => {
+  // ApoB names no better side. At 55 a lone result costs under a tenth of a year up to 103.6 and a year from 145.4.
+  const [low, over, far] = [80, 110, 150].map(value => rowOf("apob", oneLab("apob", "mg/dL", value)));
+  for (const row of [low, over, far]) {
+    expect(tones(row)).toEqual(["healthy", "near", "off"]);
+    expect(row.bar!.labels).toEqual([{ at: row.bar!.zones[0].to, text: "103.6" }]);
+  }
+  const [healthy, near] = low.bar!.zones.map(zone => zone.to);
+  expect([healthy, near]).toEqual([(103.64 - 40) / 120, (145.44 - 40) / 120]);
+  expect(low).toMatchObject({ list: "healthy", gain: null, bar: { you: 40 / 120, youText: "80" } });
+  expect(over).toMatchObject({ list: "needsWork", gain: 0.2, bar: { you: 70 / 120 } });
+  expect(far.gain).toBeGreaterThanOrEqual(1);
+  expect(far.bar!.you).toBeGreaterThan(near);
+  // The gain is priced against the reference, which sits inside Healthy and is not printed.
+  const result = { value: 150, unit: "mg/dL" } as Contribution;
+  const reference = factorScale("apob", result, 55, "1", String)!.read(result)!.nearest as number;
+  expect(reference).toBeLessThan(103.6);
+  expect(factorScale("apob", result, 55, "1", String)!.priced).toEqual({ stepped: false,
+    lines: [{ value: 103.64, years: 0.1, away: 1 }, { value: 145.44, years: 1, away: 1 }] });
+  // A marker scored in steps goes from Healthy straight to a year.
+  const crp = rowOf("inflammation", oneLab("hs_crp", "mg/L", 5));
+  expect(tones(crp)).toEqual(["healthy", "off"]);
+  expect(crp.gain).toBeGreaterThanOrEqual(1);
+  expect(crp.bar).toMatchObject({ labels: [{ at: crp.bar!.zones[0].to, text: "3" }] });
+  expect(rowOf("inflammation", oneLab("hs_crp", "mg/L", 1))).toMatchObject({ list: "healthy", bar: { youText: "1" } });
+});
+
+it("labels a band that costs on both sides at its two edges, or once at its middle when they would crowd", () => {
+  const potassium = (value: number) => rowOf("potassium", oneLab("potassium", "mmol/L", value));
+  const steady = potassium(4.2);
+  expect(tones(steady)).toEqual(["off", "near", "healthy", "near", "off"]);
+  expect(steady.bar!.labels).toEqual([{ at: steady.bar!.zones[1].to, text: "4" }, { at: steady.bar!.zones[2].to, text: "4.4" }]);
+  expect(steady).toMatchObject({ list: "healthy", gain: null });
+  expect(potassium(3.6)).toMatchObject({ list: "needsWork", gain: 0.5 });
+  expect(potassium(5.3).gain).toBeGreaterThanOrEqual(1);
+  // Sodium's band is under 0.12 of its bar, so it carries one number: the value the model scores best.
+  const sodium = (value: number, sex = "male") => rowOf("sodium", oneLab("sodium", "mmol/L", value, sex));
+  const best = sodium(140);
+  expect(tones(best)).toEqual(["off", "near", "healthy", "near", "off"]);
+  const [, from, to] = best.bar!.zones.map(zone => zone.to);
+  expect(to - from).toBeLessThan(0.12);
+  expect(best.bar!.labels).toHaveLength(1);
+  expect(best.bar!.labels[0].text).toBe("140");
+  expect(best.bar!.labels[0].at).toBeCloseTo((from + to) / 2, 12);
+  expect(best).toMatchObject({ list: "healthy", bar: { youText: "140" } });
+  expect(best.bar!.you).toBeCloseTo(best.bar!.labels[0].at, 9);
+  expect(sodium(137.5)).toMatchObject({ list: "needsWork", gain: 0.8 });
+  const low = sodium(129);
+  expect(low.gain).toBeGreaterThanOrEqual(1);
+  expect(low.bar!.you).toBeLessThan(low.bar!.zones[0].to);
+  // A count the engine never charges a year for has no off zone.
+  const platelets = rowOf("platelets", oneLab("platelets", "Thousand/uL", 170));
+  expect(tones(platelets)).toEqual(["near", "healthy", "near"]);
+  expect(platelets.bar!.labels.map(label => label.text)).toEqual(["229.4", "270.7"]);
+  expect(platelets).toMatchObject({ list: "needsWork", gain: 0.5 });
+});
+
+it("draws no bar where the engine charges nothing or the bar could not show it", () => {
+  // Urea and ferritin cost nothing on either side.
+  expect(rowOf("bun", oneLab("bun", "mg/dL", 30))).toMatchObject({ list: "healthy", bar: null });
+  expect(rowOf("ferritin", oneLab("ferritin", "ng/mL", 200))).toMatchObject({ list: "healthy", bar: null });
+  // A urine albumin ratio is healthy under half a percent of its scale, which cannot grow past zero.
+  const ratio = rowOf("acr", oneLab("urine_acr", "mg/g", 40));
+  expect(ratio).toMatchObject({ list: "needsWork", bar: null });
+  expect(ratio.gain).toBeGreaterThanOrEqual(1);
+  // A woman's healthy sodium band at 55 is under four percent of the bar.
+  expect(rowOf("sodium", oneLab("sodium", "mmol/L", 133, "female"))).toMatchObject({ list: "needsWork", bar: null });
+});
+
+it("grows a bar drawn from what the engine charges until each end zone has four percent of it", () => {
+  // A woman's homocysteine is healthy to 7.7 at 55, three percent into a scale that starts at 7.
+  const homocysteine = (value: number) => rowOf("homocysteine", oneLab("homocysteine", "umol/L", value, "female"));
+  const high = homocysteine(13);
+  expect(tones(high)).toEqual(["healthy", "near", "off"]);
+  expect(high.bar!.zones[0].to).toBeGreaterThanOrEqual(0.04);
+  expect(high.bar!.zones[0].to).toBeCloseTo(0.04, 6);
+  expect(high.bar!.labels).toEqual([{ at: high.bar!.zones[0].to, text: "7.7" }]);
+  expect(high.gain).toBeGreaterThanOrEqual(1);
+  expect(high.bar!.you).toBeGreaterThan(high.bar!.zones[1].to);
+  expect(homocysteine(9)).toMatchObject({ list: "needsWork", gain: 0.9 });
+  expect(homocysteine(6)).toMatchObject({ list: "healthy", bar: { you: 0, youText: "6" } });
+  expect(rowOf("homocysteine", oneLab("homocysteine", "umol/L", 9, "female", 13), true).change)
+    .toEqual({ from: "13", direction: "down", better: true });
+  // Lp(a) costs a year from the last value on its scale, so the scale grows to show where that starts.
+  const lpa = (value: number) => rowOf("lpa", oneLab("lpa", "mg/dL", value));
+  const top = lpa(90);
+  expect(tones(top)).toEqual(["near", "healthy", "near", "off"]);
+  expect(top.bar!.zones[2].to).toBeCloseTo(0.96, 6);
+  expect(top.bar!.labels.map(label => label.text)).toEqual(["11.4", "35"]);
+  expect(top.gain).toBeGreaterThanOrEqual(1);
+  expect(top.bar!.you).toBe(1);
+  expect(lpa(68)).toMatchObject({ list: "needsWork", gain: 0.9 });
+  expect(lpa(20)).toMatchObject({ list: "healthy", gain: null });
+});
+
+it("asks the engine which way a move went on a bar drawn from what the engine charges", () => {
+  const moved = (marker: string, unit: string, key: string, before: number, now: number, sex = "male", age = 55) =>
+    rowOf(key, oneLab(marker, unit, now, sex, before, age), true);
+  // A lipid rising through its reference, and coming back down.
+  expect(moved("apob", "mg/dL", "apob", 60, 110).change).toEqual({ from: "60", direction: "up", better: false });
+  expect(moved("apob", "mg/dL", "apob", 150, 110).change).toEqual({ from: "150", direction: "down", better: true });
+  // Inside the healthy part the engine still tells two values apart: at 90 the age shown is four tenths older than at 70.
+  expect(moved("apob", "mg/dL", "apob", 70, 90)).toMatchObject({ list: "healthy", change: { from: "70", direction: "up", better: false } });
+  // A move that leaves the age shown where it was is neither.
+  expect(moved("platelets", "Thousand/uL", "platelets", 235, 265).change).toEqual({ from: "235", direction: "up", better: null });
+  expect(moved("creatinine", "mg/dL", "creatinine", 0.75, 1.1).change).toMatchObject({ direction: "up", better: false });
+  const waist = (before: number, now: number) => rowOf("waist", { profile: { age: 55, sex: "male" }, joined: "2031-10-13",
+    checkins: [{ date, smoking: "never" }],
+    body: [{ date: "2031-10-13", height_cm: 178, waist_cm: before }, { date, height_cm: 178, waist_cm: now }] }, true);
+  expect(waist(82, 108).change).toEqual({ from: "82", direction: "up", better: false });
+  expect(waist(108, 82).change).toEqual({ from: "108", direction: "down", better: true });
+  // Across its best value: 146 costs less than 125 did, though it sits further from the reference than 137 would.
+  expect(moved("sodium", "mmol/L", "sodium", 125, 146).change).toEqual({ from: "125", direction: "up", better: true });
+  expect(moved("sodium", "mmol/L", "sodium", 146, 125).change).toEqual({ from: "146", direction: "down", better: false });
+  expect(moved("potassium", "mmol/L", "potassium", 3.4, 4.6).change).toEqual({ from: "3.4", direction: "up", better: true });
+  // A named side does not say which way either: the healthy zone is the engine's and runs past it. Red cell size
+  // from 80 to 91 ends further from the target's side and leaves the age shown where it was.
+  expect(moved("mcv", "fL", "mcv", 80, 91)).toMatchObject({ list: "healthy", change: { from: "80", direction: "up", better: null } });
+  expect(moved("hemoglobin", "g/dL", "hemoglobin", 16.6, 14.1).change).toEqual({ from: "16.6", direction: "down", better: null });
+  // A woman's AST at 62 is on its named side at 14 and at 22.5, and the engine charges three tenths more at 22.5.
+  expect(moved("ast", "U/L", "ast", 14, 22.5, "female", 62))
+    .toMatchObject({ list: "healthy", change: { from: "14", direction: "up", better: false } });
+  expect(moved("ast", "U/L", "ast", 22.5, 14, "female", 62).change).toEqual({ from: "22.5", direction: "down", better: true });
+  // Only the direction is shown, so an earlier age past the range the model can show still counts.
+  expect(moved("apob", "mg/dL", "apob", 250, 80, "male", 79))
+    .toMatchObject({ list: "healthy", change: { from: "250", direction: "down", better: true } });
+
+  // Every such move against the two ages a member would have been shown.
+  const age = (marker: string, unit: string, value: number) => buildCurrentViews(input(oneLab(marker, unit, value))).you.age!.value;
+  let checked = 0;
+  for (const [marker, unit, key, values] of [["apob", "mg/dL", "apob", [50, 80, 120, 135, 150]],
+    ["sodium", "mmol/L", "sodium", [125, 133, 140, 147]], ["potassium", "mmol/L", "potassium", [3.2, 4.2, 5.4]],
+    ["platelets", "Thousand/uL", "platelets", [160, 235, 265, 350]], ["mcv", "fL", "mcv", [80, 91, 100]],
+    ["hemoglobin", "g/dL", "hemoglobin", [12, 14.1, 16.6]]] as const) {
+    for (const before of values) for (const now of values) {
+      const row = before === now ? undefined : moved(marker, unit, key, before, now);
+      if (!row?.bar || !row.change) continue;
+      const [was, is] = [age(marker, unit, before), age(marker, unit, now)];
+      expect(row.change.better, [key, before, now].join(" ")).toBe(was === is ? null : is < was);
+      checked++;
+    }
+  }
+  expect(checked).toBeGreaterThan(30);
+});
+
+it("sends a bar drawn from what the engine charges only when its dot also says how much the row costs", () => {
+  const zones = [{ to: 0.5, tone: "healthy" as const }, { to: 0.8, tone: "near" as const }, { to: 1, tone: "off" as const }];
+  // Near means under a year, off a year or more, and a dot on the line between them reads as either.
+  expect([severityAgrees({ zones }, 0.6, 0.4), severityAgrees({ zones }, 0.6, 1.2)]).toEqual([true, false]);
+  expect([severityAgrees({ zones }, 0.9, 1.2), severityAgrees({ zones }, 0.9, 0.4)]).toEqual([true, false]);
+  expect([severityAgrees({ zones }, 0.8, 0.4), severityAgrees({ zones }, 0.8, 1.2)]).toEqual([true, true]);
+  // The age shown is rounded, so a result just under the one-year line already reads as a year. Its dot would sit
+  // in near beside a gain of a year, so the bar is left out until the dot is past the line.
+  const apob = (value: number) => rowOf("apob", oneLab("apob", "mg/dL", value));
+  expect(apob(143)).toMatchObject({ gain: 0.9, bar: { zones: [{ tone: "healthy" }, { tone: "near" }, { tone: "off" }] } });
+  expect(apob(144.5)).toMatchObject({ list: "needsWork", gain: 1, bar: null });
+  expect(apob(146)).toMatchObject({ gain: 1, bar: { zones: [{ tone: "healthy" }, { tone: "near" }, { tone: "off" }] } });
+  // The same at the tenth-of-a-year line, where the list is the one that disagrees with the dot.
+  expect(apob(103.5)).toMatchObject({ list: "needsWork", gain: 0.1, bar: null });
+});
+
+it("sends a lone reading's bar only when its lines are also the member's own", () => {
+  const waist = (body: MemberEvidence["body"]) => rowOf("waist", { profile: { age: 55, sex: "male" },
+    checkins: [{ date, smoking: "never" }], body });
+  expect(waist([{ date, waist_cm: 90 }])).toMatchObject({ list: "healthy", bar: { labels: [{ text: "105.4" }] } });
+  // Beside a body mass index a waist costs nothing at any size, so no line of the lone reading's bar is this member's.
+  expect(waist([{ date, bmi: 24, waist_cm: 90 }])).toMatchObject({ list: "healthy", gain: null, bar: null });
+  expect(waist([{ date, bmi: 24, waist_cm: 125 }])).toMatchObject({ list: "healthy", gain: null, bar: null });
+  // A creatinine beside a reported filtration is not priced either. The filtration keeps its own bar.
+  const kidney = (labs: MemberEvidence["labs"]) => buildCurrentViews(input({ profile: { age: 55, sex: "male" },
+    checkins: [{ date, smoking: "never" }], labs })).you.factors;
+  const creatinine = { date, marker: "creatinine", value: 0.9, unit: "mg/dL" };
+  expect(kidney([creatinine]).find(f => f.key === "creatinine")!.bar).toMatchObject({ labels: [{ text: "1" }] });
+  const reported = kidney([creatinine, { date, marker: "egfr", value: 96, unit: "mL/min/1.73m2" }]);
+  expect(reported.find(f => f.key === "creatinine")).toMatchObject({ list: "healthy", bar: null });
+  expect(reported.find(f => f.key === "egfr")!.bar).toMatchObject({
+    zones: [{ tone: "off" }, { tone: "near" }, { tone: "healthy" }], labels: [{ text: "92" }] });
+});
+
+it("leaves a bar its target draws exactly as it was, with a reference at the start of the scale or anywhere on it", () => {
+  const drawn = (key: string, sex: "1" | "2", age: number) => factorScale(key, { value: 1, unit: "" } as Contribution, age, sex, String)!;
+  const kept: [string, "1" | "2", number, NonNullable<Factor["bar"]>["zones"], NonNullable<Factor["bar"]>["labels"]][] = [
+    // An undirected single value on the first value of its scale: six percent of Healthy, then the target's ticks.
+    ["bilirubin_total", "2", 55, [{ to: 0.06000000000000001, tone: "healthy" }, { to: 0.5000000000000001, tone: "near" }, { to: 1, tone: "off" }],
+      [{ at: 0, text: "0.6" }]],
+    ["bun", "2", 30, [{ to: 0.060000000000000026, tone: "healthy" }, { to: 0.5, tone: "near" }, { to: 1, tone: "off" }], [{ at: 0, text: "10" }]],
+    ["alt", "1", 22, [{ to: 0.05999999999999999, tone: "healthy" }, { to: 0.5, tone: "near" }, { to: 1, tone: "off" }], [{ at: 0, text: "25" }]],
+    // A declared better side, and a range.
+    ["albumin", "2", 55, [{ to: 0.5, tone: "off" }, { to: 0.7000000000000002, tone: "near" }, { to: 1, tone: "healthy" }],
+      [{ at: 0.7000000000000002, text: "4.2" }]],
+    ["homocysteine", "1", 55, [{ to: 0.08826086956521736, tone: "healthy" }, { to: 0.5, tone: "near" }, { to: 1, tone: "off" }],
+      [{ at: 0.08826086956521736, text: "9.03" }]],
+    ["bmi", "2", 55, [{ to: 0.2, tone: "near" }, { to: 0.4, tone: "healthy" }, { to: 0.6, tone: "near" }, { to: 1, tone: "off" }],
+      [{ at: 0.2, text: "20" }, { at: 0.4, text: "25" }]],
+  ];
+  for (const [key, sex, age, zones, labels] of kept) {
+    const scale = drawn(key, sex, age);
+    expect(scale.bar, key).toEqual({ stepped: false, zones, labels });
+    // The engine was asked about several of these too. Its answer is not used where the target draws.
+    expect(scale, key).not.toHaveProperty("priced");
+  }
+});
+
+it("compares a cardio fitness reading only with one from the same lab test or watch", () => {
+  const watch = (source: string, from: number, to: number, value: number) => Array.from({ length: from - to + 1 }, (_, i) =>
+    ({ date: offset(date, -from + i), method: "device_estimate", source, value }));
+  const lab = (back: number, value: number) => ({ date: offset(date, -back), method: "lab_cpet", value });
+  const member = (vo2: Observation[], preferred_source?: string): MemberEvidence => ({ profile: { ...profile, preferred_source },
+    joined: offset(date, -200), checkins: [{ date, smoking: "never" }], vo2 });
+  const fitness = (vo2: Observation[], preferred_source?: string) =>
+    buildViews(input(member(vo2, preferred_source))).you.factors.find(f => f.label === "Cardio fitness")!;
+  // The same instrument on both dates reads as a move.
+  expect(fitness([lab(182, 44), lab(3, 37)])).toMatchObject({ value: "37", change: { from: "44", direction: "down" } });
+  expect(fitness([...watch("garmin", 190, 60, 44), ...watch("garmin", 59, 0, 37)]).change).toMatchObject({ from: "44", direction: "down" });
+  // A lab test six months back and a watch's estimate today are two instruments.
+  const estimated = fitness([lab(182, 44), ...watch("garmin", 30, 0, 37)]);
+  expect(estimated).toMatchObject({ value: "37" });
+  expect(estimated).not.toHaveProperty("change");
+  expect(estimated.bar).not.toHaveProperty("from");
+  // So are two watches. The first by name is read today, and the older one alone before it.
+  const both = [...watch("garmin", 190, 0, 44), ...watch("apple", 12, 0, 37)];
+  const switched = fitness(both);
+  expect(switched).toMatchObject({ value: "37" });
+  expect(switched).not.toHaveProperty("change");
+  expect(switched.bar).not.toHaveProperty("from");
+  // The watch the member prefers is read on both dates.
+  expect(fitness(both, "garmin")).toMatchObject({ value: "44", change: null });
+  // The row says which instrument it is, and the name scores nothing.
+  const row = (evidence: MemberEvidence) => snapshot(evidence, date, profile.age, "2").vo2_peak;
+  expect([row(member([lab(3, 37)])), row(member(both)), row(member(both, "garmin"))].map(r => r.instrument)).toEqual(["lab_cpet", "apple", "garmin"]);
+  expect(row(member(both)).years).toBe(row(member(watch("apple", 12, 0, 37))).years);
 });
 
 interface ReferenceHistory {
@@ -732,6 +982,19 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
     else if (position?.inRange === null && view.state === "ready" && !Object.entries(derivedFrom).flat().includes(key))
       expect(row.list, key).toBe(row.gain === null ? "healthy" : "needsWork");
     if (row.bar) expect(barAgrees(row.bar, row.bar.you, row.list!), key).toBe(true);
+    // A bar drawn from what the engine charges: its dot is in the off zone when the row's own gain is a year, and only then.
+    if (row.bar && scale?.priced && typeof row.gain === "number") expect(severityAgrees(row.bar, row.bar.you, row.gain), key).toBe(true);
+    // And every line it draws is where this member's own cost crosses it, with everything else they hold.
+    if (row.bar && scale?.priced) {
+      const headline = (value: number) => targetHeadline(evidence, sample.as_of, age, sex,
+        value === measuredRow.value ? undefined : { key, value, unit: measuredRow.unit })!.value;
+      const base = headline(Number(position!.nearest));
+      for (const { value, years, away } of scale.priced.lines) {
+        const step = away * 1e-6 * Math.max(1, Math.abs(value));
+        if (scale.priced.stepped) expect([headline(value - step) - base < years, headline(value + step) - base >= years], key).toEqual([true, true]);
+        else expect(Math.abs(headline(value) - base - years), key).toBeLessThanOrEqual(0.15 * years + 0.005);
+      }
+    }
     if ("choices" in target && target.role !== "history") {
       expect(row.bar?.stepped, key).toBe(true);
       expect(row.bar?.zones, key).toHaveLength(target.choices.length);
