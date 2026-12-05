@@ -9,7 +9,7 @@ import type { Bundle, Factor, Person, YouView } from "./contract";
 import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { commitmentFacts } from "./commitments/facts";
-import { MODEL_VERSION, pauseReason, score, targetHeadline, type DateReadings } from "./engine";
+import { ageAt, MODEL_VERSION, pauseReason, score, snapshot, targetHeadline, type DateReadings } from "./engine";
 import { derivedFrom } from "./engine/clinical-markers";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
@@ -392,14 +392,14 @@ export function withheld(input: YouInputs, at: string, current: Score | null) {
     return { have: 1, need: 2, text: "Add one more type of measurement, such as a lab result." };
   return null;
 }
-/** A row compares with Murph's own reading this many weeks back: the age chart's weekly scores. */
+/** A row compares with Murph's own reading this many weeks back. */
 const BEFORE_WEEKS = 26;
 /** Never closer than four weeks: a shorter span is noise. */
 const BEFORE_MIN_WEEKS = 4;
 
 /**
  * The age chart's weekly scores before today, newest first: from its first complete week, and only when
- * it draws. A row's earlier value reads these, so it costs no scoring of its own.
+ * it draws. A row's earlier value reads these first.
  */
 function chartWeeks(input: YouInputs) {
   const weeks: (Score | null)[] = [];
@@ -412,19 +412,64 @@ function chartWeeks(input: YouInputs) {
   return weeks;
 }
 
+/** One week's rows: all a row's earlier value reads. */
+type Week = Pick<Score, "rows"> | null;
+
+/**
+ * Rows for the weeks before the chart's first one, newest first, back to six months. The chart starts
+ * where workout sessions are whole, which can be five weeks back. A lab, a body measure, an answer or a
+ * watch stream is right on any date, so these weeks are read without sessions. A row that sessions shape
+ * today is left out of them: its earlier value stays inside the chart's weeks.
+ */
+function olderRows(input: YouInputs, current: Score, charted: number): Week[] {
+  const dates: string[] = [];
+  for (let i = charted + 1; i <= BEFORE_WEEKS && offset(input.asOf, -7 * i) >= input.historyFrom; i++)
+    dates.push(offset(input.asOf, -7 * i));
+  if (!dates.length) return [];
+  const evidence = { ...input.evidence, workouts: [] };
+  const read = (date: string) => pauseReason(evidence, date, date) ? null
+    : snapshot(evidence, date, ageAt(evidence, date, date).age, current.sex);
+  const reading = (row?: Contribution) => row && JSON.stringify([row.value, row.unit, row.source, row.reference, row.series]);
+  const today = read(input.asOf);
+  const own = Object.keys(current.rows).filter(k => reading(current.rows[k]) === reading(today?.[k]));
+  return dates.map(date => {
+    const rows = read(date);
+    return rows && { rows: Object.fromEntries(own.flatMap(k => rows[k] ? [[k, rows[k]]] : [])) };
+  });
+}
+
 /** Several of today's wordings share this answer's code ("Rarely or never" and "Sometimes"). */
 function ambiguousAnswer(k: string, code: Contribution["value"]) {
-  return Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
+  return typeof code !== "number" && Object.values(habitSpec(k)?.options ?? {}).filter((c) => c === code).length > 1;
 }
 
 /**
- * "down from 142": the row's value six months back, or in the oldest chart week at least four weeks back,
+ * A row's stream without the day its level started, which the engine writes last. That day moves when a
+ * provider fills in older days or wear resumes after a gap, and the device and method are still the same.
+ */
+function stream(series?: string) {
+  return series?.startsWith("[") ? JSON.stringify(JSON.parse(series).slice(0, -1)) : series;
+}
+
+/** A wearable row can rest on three days. A move is read only once its stream holds a full week of them. */
+function settled(row: Contribution) {
+  return (row.wear_observations ?? Infinity) >= model.daily.full_dates;
+}
+
+/** An earlier reading of today's measurement (unit, source, reference and stream) whose wording is known. */
+function comparable(k: string, now: Contribution, before: Contribution) {
+  return now.unit === before.unit && now.source === before.source && now.reference === before.reference
+    && stream(now.series) === stream(before.series) && settled(now) && settled(before) && !ambiguousAnswer(k, before.value);
+}
+
+/**
+ * "down from 142": the row's value six months back, or in the oldest week at least four weeks back,
  * and whether it went up or down. Nothing when the number moved under a
- * tenth, the measurement differs (unit, source, reference or series), or the earlier wording is unknown.
+ * tenth, the measurement differs (unit, source, reference or stream), a wearable stream holds under a week
+ * of days, or the earlier wording is unknown.
  */
 export function factorChange(k: string, now: Contribution, before: Contribution | undefined, better: boolean | null = null): Factor["change"] {
-  if (!before || now.unit !== before.unit || now.source !== before.source || now.reference !== before.reference
-    || now.series !== before.series) return null;
+  if (!before || !comparable(k, now, before)) return null;
   const was = displayValue(k, before).value;
   if (was === displayValue(k, now).value) return null;
   // An answer (a habit, smoking, a diagnosis) reads "from never"; only a measured number goes up or down.
@@ -433,7 +478,7 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   if (numeric) {
     const rise = Number(now.value) - Number(before.value);
     if (Math.abs(rise) < 0.1 * Math.abs(Number(before.value)) - 1e-9) return null;
-  } else if (typeof before.value !== "number" && ambiguousAnswer(k, before.value)) return null;
+  }
   return {
     from: numeric ? was : was.charAt(0).toLowerCase() + was.slice(1),
     direction: numeric ? (Number(now.value) > Number(before.value) ? "up" : "down") : null,
@@ -441,10 +486,11 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   };
 }
 
-function earlierReading(k: string, weeks: (Score | null)[]) {
+/** The oldest reading in range. A watch stream's first week can rest on three days, so its first full week is read. */
+function earlierReading(k: string, weeks: Week[]) {
   for (let i = Math.min(BEFORE_WEEKS, weeks.length); i >= BEFORE_MIN_WEEKS; i--) {
     const row = weeks[i - 1]?.rows[k];
-    if (row) return row;
+    if (row && settled(row)) return row;
   }
 }
 
@@ -471,7 +517,7 @@ function edgeLabel(k: string, row: Contribution, value: Contribution["value"]) {
 }
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
-function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: (Score | null)[], showAge: boolean,
+function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: Week[], showAge: boolean,
   kept: DateReadings) {
   const now = current.rows[k];
   const scale = factorScale(k, now, current.age, current.sex, value => edgeLabel(k, now, value));
@@ -481,19 +527,21 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
   // With no age to compare, the row's own years stand in.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
-  const bar = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
+  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
-  const before = bar && earlierReading(k, weeks);
+  if (!bar) return fields;
+  const before = earlierReading(k, weeks);
   if (before) {
     const past = scale?.read(before);
     fields.change = factorChange(k, now, before, movedCloser(point, past));
-    if (fields.change && past && fields.bar) fields.bar.from = past.at;
+    // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
+    if (past && past.at !== bar.you && comparable(k, now, before)) bar.from = past.at;
   }
   return fields;
 }
 
-function viewFactors(input: YouInputs, current: Score | null, weeks: (Score | null)[], state: YouView["state"] | "lifestyle") {
+function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], state: YouView["state"] | "lifestyle") {
   if (!current) return [];
   const measured = finishFactors(current.rows, current.parts, current.age, current.sex);
   // Every row's comparison is against the same member and date.
@@ -577,8 +625,10 @@ function currentHealth(input: YouInputs, previous: Bundle | undefined, mode: "hi
   const rows = current?.rows ?? {};
   const pause = current ? null : pauseReason(evidence, asOf, asOf);
   Object.assign(you, headlineState(input, current, pause));
-  const pasts = mode === "history" && current && you.state === "ready" ? chartWeeks(input) : [];
-  const factors = viewFactors(input, current, pasts, mode === "lifestyle" ? mode : you.state);
+  const charted = mode === "history" && current && you.state === "ready";
+  const pasts = charted ? chartWeeks(input) : [];
+  const weeks = charted ? [...pasts, ...olderRows(input, current, pasts.length)] : pasts;
+  const factors = viewFactors(input, current, weeks, mode === "lifestyle" ? mode : you.state);
   you.factors = factors;
   if (current || pause === "age")
     you.notCounted = offerings(input, rows, you.state, current?.age);
