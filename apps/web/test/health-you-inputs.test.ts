@@ -1257,15 +1257,21 @@ describe("private age views", () => {
     expect(movement).toBeLessThan(0.05);
     expect(buildViews(input).week).toMatchObject({ helped: [], cost: [] });
   });
-  it("hides a marker's zero-year contribution and omits interpretation-only advice", () => {
+  it("keeps a marker the age never prices on the blood page alone, with no years or advice", () => {
     const input = read(addPulse(replica()));
     input.evidence.labs = [{ date: today, marker: "b12", value: 480, unit: "pg/mL" }];
     input.markers = [{ date: today, key: "b12", modelKey: "b12", label: "Vitamin B12",
-      value: 480, unit: "pg/mL", flag: null, system: "Other markers" }];
+      value: 480, unit: "pg/mL", flag: "normal", range: { low: 200, high: 900 }, system: "Other markers" }];
     const views = buildViews(input);
-    expect(views.you.factors.find(f => f.key === "b12")?.years).toBe(0);
-    expect(views.markers.b12.years).toBeNull();
+    expect(score(input.evidence, today)?.rows.b12?.years).toBe(0);
+    expect(views.you.factors.map(f => f.key)).not.toContain("b12");
+    expect(views.blood.factors.map(f => f.key)).not.toContain("b12");
+    expect(views.markers.b12).toMatchObject({ value: 480, flag: "normal", labRange: { low: 200, high: 900, unit: "pg/mL" },
+      years: null });
+    expect(views.markers.b12.target).toBeUndefined();
     expect(views.markers.b12.whatLowersIt).toBeUndefined();
+    expect(views.blood.all.systems.flatMap(s => s.markers).map(m => m.key)).toContain("b12");
+    expect(views.blood.unchanged.map(m => m.key)).toContain("b12");
   });
   it("marks each kind once a week and only the first qualifying blood pressure series", () => {
     const input = read(addPulse(replica()));
