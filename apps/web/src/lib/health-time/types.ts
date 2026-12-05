@@ -13,6 +13,8 @@ export type Triple = [low: number, estimate: number, high: number];
 export type Amounts = Record<Mode, Triple>;
 export type Days = Record<Slot, Map<string, number>>;
 export interface Pin {
+  /** Historical time-2 snapshots predate the explicit version field. */
+  version?: "time-2";
   week: string;
   zone?: string;
   age: number;
@@ -35,6 +37,16 @@ export interface Pin {
   setting?: "conservative" | "default" | "generous";
 }
 
+export type PacedSlot = "lift" | "sauna";
+export interface Time3Pin extends Omit<Pin, "version"> {
+  version: "time-3";
+  schedule?: Partial<Record<PacedSlot, number>>;
+  /** Opaque references to authenticated schedule or frequency evidence, retained by the pin opener. */
+  schedule_provenance?: Partial<Record<PacedSlot, { source: "game" | "verified_history"; evidenceKey: string }>>;
+}
+export type WeekPin = Pin | Time3Pin;
+export type Time3Amounts = Amounts & { standard: Triple };
+
 // Evidence values are checked at the proof boundary. A malformed attestation earns zero.
 export interface Plan extends Observation {
   kind: string;
@@ -52,6 +64,8 @@ export interface Fact {
   day: string;
   id: string;
 }
+export type Dose = Pick<Fact, "slot" | "day" | "dose">;
+
 export function bounded(value: unknown, lo: number, hi: number): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= lo && value <= hi;
 }
@@ -64,7 +78,7 @@ function validBudget(value: unknown, keys: string[]) {
 }
 export function validatePin(m: Pin) {
   const protocol = model.policy.protocol;
-  if (new Date(localDate(m.week)).getUTCDay() !== 1 ||
+  if ((m.version !== undefined && m.version !== "time-2") || new Date(localDate(m.week)).getUTCDay() !== 1 ||
     ![m.eligible, m.movement_ok, m.food_ok, m.zones_ok].every(v => typeof v === "boolean") ||
     !bounded(m.age, protocol.min_age, protocol.max_age + 1) || m.age >= protocol.max_age + 1 ||
     !["1", "2"].includes(m.sex) || !["sessions", "steps", "zones", "steps_zones", "full_day"].includes(m.lane) ||

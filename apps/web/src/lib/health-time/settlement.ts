@@ -1,10 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
-import { bounded, type Action, type Fact, type Pin } from "./types";
-import { Week, type Receipt } from "./week";
+import { bounded, type Action, type Fact, type WeekPin } from "./types";
+import type { Week, Receipt } from "./week";
+import { openWeek, PacedWeek, type Time3Receipt, type SealReceipt } from "./paced-week";
 import { isObject } from "../health-you/engine/model";
 
-export type SettlementPin = Pin & { zone: string };
-export type Operation = ["post", week: string, action: Action] | ["withdraw", week: string, key: string];
+export type SettlementPin = WeekPin & { zone: string };
+export type Operation = ["post", week: string, action: Action] | ["withdraw", week: string, key: string]
+  | ["seal", week: string, asOfLocalDate: string];
 type Interval = [start: number, end: number];
 
 function timedInterval(action: Action, fact: Fact, zone: Intl.DateTimeFormat): Interval | null {
@@ -20,16 +22,17 @@ function timedInterval(action: Action, fact: Fact, zone: Intl.DateTimeFormat): I
 
 /** Fold one member's ordered operations across all supplied pins, including zero-credit facts. */
 export function settle(pins: readonly SettlementPin[], operations: readonly Operation[]) {
-  const weeks = new Map<string, { pin: SettlementPin; week: Week; zone: Intl.DateTimeFormat }>();
-  for (const pin of pins) {
+  const weeks = new Map<string, { pin: SettlementPin; week: Week | PacedWeek; zone: Intl.DateTimeFormat }>();
+  for (const input of pins) {
+    const pin = input.version === undefined ? { ...input, version: "time-2" as const } : input;
     const old = weeks.get(pin.week);
     if (old && !isDeepStrictEqual(old.pin, pin)) throw new Error("Conflicting week pin");
     if (typeof pin.zone !== "string" || !pin.zone) throw new Error("Missing pinned zone");
-    if (!old) weeks.set(pin.week, { pin, week: new Week(pin),
+    if (!old) weeks.set(pin.week, { pin, week: openWeek(pin),
       zone: new Intl.DateTimeFormat("en-CA", { timeZone: pin.zone, year: "numeric", month: "2-digit", day: "2-digit" }) });
   }
   const final = new Set<string>(), photos = new Set<string>(), intervals: Interval[] = [];
-  return operations.map((op): Receipt | "withdrawn" | "already_final" => {
+  return operations.map((op): Receipt | Time3Receipt | SealReceipt | "withdrawn" | "already_final" => {
     if (op[0] === "withdraw") {
       const key = op[2];
       if (typeof key !== "string" || !key) throw new Error("Missing canonical identity");
@@ -37,9 +40,13 @@ export function settle(pins: readonly SettlementPin[], operations: readonly Oper
       final.add(key);
       return "withdrawn";
     }
-    const [, weekDate, action] = op;
-    const entry = weeks.get(weekDate);
+    const entry = weeks.get(op[1]);
     if (!entry) throw new Error("Missing supported week pin");
+    if (op[0] === "seal") {
+      if (!(entry.week instanceof PacedWeek)) throw new Error("Seal requires a time-3 pin");
+      return entry.week.seal(op[2]);
+    }
+    const action = op[2];
     if (final.has(action.id)) return entry.week.rejection("duplicate");
     let interval: Interval | null = null;
     const receipt = entry.week.apply(action, fact => {

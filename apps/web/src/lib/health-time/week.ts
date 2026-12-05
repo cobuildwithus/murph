@@ -2,7 +2,7 @@ import { distance, lookup, model } from "../health-you/engine/model";
 import { familyYears, pricingProfile } from "./pricing";
 import { qualify, type Rejection } from "./qualification";
 import { bounded, catalog, classes, localDate, validatePin, type Action, type Amounts, type Days,
-  type Fact, type Family, type Mode, type Pin, type Plan, type Slot } from "./types";
+  type Dose, type Fact, type Family, type Mode, type Pin, type Plan, type Slot } from "./types";
 
 const modes = ["personal", "reference"] as const;
 const families: Family[] = ["motion", "sleep", "food"];
@@ -54,7 +54,13 @@ export class Week {
     return { reason, credit: emptyAmounts(), balance: this.balance };
   }
 
-  private assess(a: Action): Rejection | Fact {
+  /** Distinct dates before and after this dose, including an additional proof on an existing date. */
+  dateCounts({ slot, day }: Dose) {
+    const dates = this.state.days[slot];
+    return { before: dates.size, after: dates.size + Number(!dates.has(day)) };
+  }
+
+  assess(a: Action): Rejection | Fact {
     const date = localDate(a.day), received = localDate(a.received);
     if (typeof a.id !== "string" || !a.id) throw new Error("Missing canonical identity");
     if (this.seen.has(a.id)) return "duplicate";
@@ -87,14 +93,25 @@ export class Week {
     if (typeof fact === "string") return this.rejection(fact);
     const rejected = checkFact?.(fact);
     if (rejected) return this.rejection(rejected);
-    const before = this.balance;
-    this.fund(this.state, fact.slot, fact.day, fact.dose);
-    this.seen.add(fact.id);
-    const credit = difference(this.state.balance, before);
+    const credit = this.admitFact(fact);
     return { reason: modes.some(k => credit[k][2] > 0) ? "ok" : "no_increment", credit, balance: this.balance };
   }
 
-  estimate(plan: Plan): Amounts | null {
+  /** Apply an already qualified fact to this valuation, including zero-increment admissions. */
+  admitFact(fact: Fact): Amounts {
+    const before = this.balance;
+    this.fund(this.state, fact.slot, fact.day, fact.dose);
+    this.seen.add(fact.id);
+    return difference(this.state.balance, before);
+  }
+
+  previewFact({ slot, day, dose }: Dose): Amounts {
+    const scratch = structuredClone(this.state);
+    this.fund(scratch, slot, day, dose);
+    return difference(scratch.balance, this.state.balance);
+  }
+
+  planDose(plan: Plan): Dose | "step_card" | null {
     const m = this.pin, { kind, dose } = plan;
     const date = localDate(plan.day);
     if (!m.eligible || !m.movement_ok || plan.eligible_on_day !== true || !bounded(distance(date, m.week), 0, 6)) return null;
@@ -106,14 +123,18 @@ export class Week {
       value = 1;
     } else if (lookup(catalog.recorder_kmh, kind) && bounded(dose, 1, 480)) {
       if ((m.lane === "steps" || m.lane === "steps_zones") && lookup(catalog.preview_steps_per_minute, kind))
-        return this.stepCard(kind, dose, date, plan.pre_count, plan.cadences);
+        return "step_card";
       if (m.lane !== "sessions" && m.lane !== "steps") return null;
       slot = "aerobic";
       value = lookup(model.daily.workout_proxy, kind)! * dose;
     } else return null;
-    const scratch = structuredClone(this.state);
-    this.fund(scratch, slot, date, value);
-    return difference(scratch.balance, this.state.balance);
+    return { slot, day: date, dose: value };
+  }
+
+  estimate(plan: Plan): Amounts | null {
+    const dose = this.planDose(plan);
+    if (dose === "step_card") return this.stepCard(plan.kind, plan.dose, plan.day, plan.pre_count, plan.cadences);
+    return dose && this.previewFact(dose);
   }
 
   stepCard(kind: string, minutes: number, date: string, preCount: unknown, cadences?: unknown): Amounts | null {
