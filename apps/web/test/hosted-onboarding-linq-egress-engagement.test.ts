@@ -3105,8 +3105,6 @@ describe("hosted Linq egress authority", () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(at);
       vi.stubEnv("MURPH_GAME_ENABLED", "true");
-      vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-      vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", memberId);
       const authority = vi.spyOn(winAuthority, "assertBrowserVaultMemberAuthority").mockResolvedValue(undefined);
       onTestFinished(() => { vi.useRealTimers(); vi.unstubAllEnvs(); authority.mockRestore(); });
       const prisma = createPrismaStub({ homeChatId: "chat-home" });
@@ -3135,7 +3133,7 @@ describe("hosted Linq egress authority", () => {
       const { prisma, authority, startedAt } = prepare();
       let service: string | null = "iMessage";
       switch (change) {
-        case "flag removed": vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", ""); break;
+        case "flag removed": vi.stubEnv("MURPH_GAME_ENABLED", "false"); break;
         case "consent withdrawn": authority.mockRejectedValue(hostedOnboardingError({ code: "CONSENT_REQUIRED", message: "Consent required.", httpStatus: 403 })); break;
         case "dormant": prisma.hostedMember.findUnique.mockResolvedValue({ runtimeDormantAt: at }); break;
         case "window ended": vi.setSystemTime(new Date(`${day}T13:30:00Z`)); break;

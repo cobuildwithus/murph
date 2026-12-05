@@ -302,7 +302,6 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
 describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
   async function pair({ emptyPeer = false } = {}) {
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv(`MURPH_HEALTH_${flag}_MEMBER_IDS`, "*");
     const { ava: viewer, leo: peer, shared, auth } = await fixture("Fixture drill");
     const people = [viewer, peer], room = randomUUID();
     for (const memberId of people) {
@@ -371,12 +370,9 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     expect(prior.rows.find(row => !row.me)?.total).toEqual({ value: 2700, unit: "seconds", text: "45m" });
     expect(prior.rows.find(row => row.me)).toMatchObject({ private: false, rank: null, total: null });
     expect(mocks.after).not.toHaveBeenCalled();
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
-    expect(await daily([peer])).toEqual(new Map([[peer, null]]));
-    expect((await board("range=week")).rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
   });
 
-  it.each(["consent", "block", "departure", "room", "flag", "session", "viewer consent", "viewer flag"])(
+  it.each(["consent", "block", "departure", "room", "games disabled", "session", "viewer consent"])(
     "checks %s at disclosure after the ledger helper returns", async loss => {
       const { viewer, peer, shared, room, sessionId } = await pair();
       const read = friendTime.prepareFriendTimeDays;
@@ -392,13 +388,13 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
         if (loss === "room") await db.hostedThreadContainerParticipant.update({
           where: { containerMemberId_participantMemberId: { containerMemberId: room, participantMemberId: peer } }, data: { removedAt: new Date() },
         });
-        if (loss === "flag" || loss === "viewer flag") vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", loss === "flag" ? viewer : peer);
+        if (loss === "games disabled") vi.stubEnv("MURPH_GAME_ENABLED", "false");
         if (loss === "session") await db.hostedAuthRecord.delete({ where: { model_id: { model: "session", id: sessionId } } });
         return result;
       });
       const response = await GET(new Request(`https://example.test/api/game/v1/progress/friends?measure=time&range=week&with=${peer}`));
       expect(loaded).toHaveBeenCalledOnce();
-      if (["room", "consent", "flag"].includes(loss)) {
+      if (["room", "consent"].includes(loss)) {
         expect(response.status).toBe(200);
         const result = friendsSchema.parse(await response.json());
         expect(result.rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
@@ -408,15 +404,11 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
       }
     });
 
-  it("returns identical complete Rankings and Numbers responses for empty, disabled and withdrawn peers", async () => {
+  it("returns identical complete Rankings and Numbers responses for empty and withdrawn peers", async () => {
     const { viewer, peer, daily } = await pair({ emptyPeer: true });
     expect((await daily([peer])).get(peer)).toEqual([]);
     const both = () => Promise.all(["", `&with=${peer}`].map(withPeer => rawBoard("range=week" + withPeer)));
     const empty = await both();
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
-    expect(await both()).toEqual(empty);
-    expect((await daily([peer])).get(peer)).toBeNull();
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "*");
     await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
     expect(await both()).toEqual(empty);
     for (const body of empty) {
@@ -426,8 +418,8 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     }
   });
 
-  it("checks the same room queries for an empty, disabled or withdrawn peer", async () => {
-    const { viewer, peer } = await pair({ emptyPeer: true });
+  it("checks the same room queries for an empty or withdrawn peer", async () => {
+    const { peer } = await pair({ emptyPeer: true });
     const counts = async () => {
       const ops: PrismaOperationTiming[] = [];
       await runWithPrismaOperationTimings(ops, () => board(`range=week&with=${peer}`));
@@ -436,9 +428,6 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     };
     const empty = await counts();
     expect(empty.every(n => n >= 2)).toBe(true);
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
-    expect(await counts()).toEqual(empty);
-    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "*");
     await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
     expect(await counts()).toEqual(empty);
   });

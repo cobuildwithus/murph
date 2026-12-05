@@ -16,7 +16,7 @@ import { findVisibleHealthPost, visibleHealthCommentOnPostSql } from "./audience
 import { type CachedHealthCandidate, type FrozenHealthCard, type HealthCardSelection, postedRouteMap, resolveRecordedSelection } from "./card-options";
 import { openHealthPostCards, sealHealthTexts } from "./crypto";
 import type { RecordedActivity } from "./engine/types";
-import { assertHealthRecordEnabled } from "./flag";
+import { assertHealthEnabled } from "./flag";
 import { publishHealthAttachmentTx, purgeRetiredHealthAttachments, retireHealthPostAttachmentTx } from "./media";
 import { CHEER_WINDOW_MS, commentNotificationTargets, prepareHealthNotifications, sendHealthNotificationsAfterCommit } from "./notifications";
 import { assertPayoffCurrentTx, preparePayoffSelection } from "./payoff";
@@ -152,7 +152,7 @@ export async function createHealthPost(
   }
   // After the replay branch, so a committed post still returns its receipt if the flag is turned off.
   if (input.activity) {
-    assertHealthRecordEnabled(memberId, input.activity.route ? "route" : "timed");
+    assertHealthEnabled();
     if (input.activity.name !== undefined) admitActivityName(input.activity.name, "recording");
   }
   await assertBrowserVaultMemberAuthority({ memberId, prisma: db });

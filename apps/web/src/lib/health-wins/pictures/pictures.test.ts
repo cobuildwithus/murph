@@ -1,5 +1,5 @@
 import { createElement } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { GET as postPicture } from "@/app/api/game/v1/health/posts/[id]/cards/[cardId]/picture/route";
 import { GET as winPicture } from "@/app/api/game/v1/health/wins/[id]/picture/route";
 import { gameNotFound } from "../../game/http/errors";
@@ -52,12 +52,10 @@ function getWin(id: string) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", auth.member.id);
   service.draw.mockReturnValue({
     element: createElement("div", { style: { display: "flex", fontFamily: "Fraunces" } }, "8"), width: 24, height: 24,
   });
 });
-afterEach(() => vi.unstubAllEnvs());
 
 it("projects encoded paths onto picture specs and preserves native specs and revisions", () => {
   const revision = specDigest(fixture);
@@ -145,7 +143,6 @@ it("resolves payoff, See yours and Combine pictures from their own previews", as
 it("resolves a recording only through the member's retained post card", async () => {
   const id = "b4361189-bb95-4b90-9e37-dce1ab38f056";
   const pick = `activity:${id}:activity_time`;
-  vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", auth.member.id);
   service.activity.mockResolvedValueOnce(null).mockResolvedValueOnce({ postId });
   expect((await getWin(pick)).status).toBe(404);
   expect(service.frozen).not.toHaveBeenCalled();

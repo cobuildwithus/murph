@@ -26,7 +26,7 @@ import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboar
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { openHealthTexts, sealHealthTexts } from "../health-wins/crypto";
 import { settleHealthReads, withInputAuthority } from "../health-wins/input-authority";
-import { isHealthYouEnabled } from "../health-wins/flag";
+import { isHealthEnabled } from "../health-wins/flag";
 import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settlement";
 import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { YouReadTiming, type ReadKind } from "./read-timing";
@@ -723,7 +723,7 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal) 
 
 /** The member's current published view, rebuilt if it's behind; null when it can't be shown now. */
 async function readCurrentViews(memberId: string, signal: AbortSignal) {
-  if (!isHealthYouEnabled(memberId)) return null;
+  if (!isHealthEnabled()) return null;
   const db = getPrisma();
   const check = (tx: Prisma.TransactionClient) => assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
   try {
@@ -758,7 +758,7 @@ export async function readCurrentCommitmentFacts(memberId: string, signal: Abort
 
 /** Read only the owner's existing estimate. A cache miss never starts a model run here. */
 export async function cachedAgeChange(memberId: string, signal: AbortSignal) {
-  if (!isHealthYouEnabled(memberId)) return null;
+  if (!isHealthEnabled()) return null;
   const db = getPrisma();
   const row = await db.healthYouCache.findUnique({ where: { memberId } });
   if (!row) return null;

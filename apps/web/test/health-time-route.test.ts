@@ -21,15 +21,12 @@ beforeEach(() => {
   requireAuth.mockResolvedValue({ member: { id: memberId } });
   consume.mockResolvedValue({ allowed: true });
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "*");
-  vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", `another, ${memberId} `);
 });
 afterEach(() => vi.unstubAllEnvs());
 
-it.each(["MURPH_HEALTH_FEED_MEMBER_IDS", "MURPH_HEALTH_YOU_MEMBER_IDS", "MURPH_HEALTH_TIME_MEMBER_IDS"])(
-  "returns private 404 before rate limiting or loading when %s excludes the caller", async flag => {
-    vi.stubEnv(flag, "");
+it(
+  "returns private 404 before rate limiting or loading when games are disabled", async () => {
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     const response = await GET(req);
     expect(response.status).toBe(404);
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");

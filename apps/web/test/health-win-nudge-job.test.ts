@@ -43,8 +43,6 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(now);
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-  vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", memberId);
   const tx = {
     $queryRaw: vi.fn(),
     healthWinNudge: { findMany: m.enrollments }, gameProfile: { findUnique: m.profile },
@@ -72,19 +70,18 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describe("health win text sweep", () => {
-  it("makes no database reads when the win text list is empty", async () => {
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "");
+  it("makes no database reads when games are disabled", async () => {
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     expect(await drainHealthWinTexts()).toMatchObject({ claimed: 0 });
     expect(m.prisma).not.toHaveBeenCalled();
   });
 
   it("requires cron authorization before sweeping enrollments", async () => {
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "*");
     vi.stubEnv("CRON_SECRET", "synthetic-cron-credential");
     const request = new Request("https://example.test/api/internal/health/win-texts/cron");
     expect((await GET(request)).status).toBe(401);
     expect(m.prisma).not.toHaveBeenCalled();
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     request.headers.set("authorization", "Bearer synthetic-cron-credential");
     expect(await (await GET(request)).json()).toMatchObject({ claimed: 0, queued: 0 });
   });
@@ -160,23 +157,19 @@ describe("health win text sweep", () => {
 
   it("caps claims and candidate enumeration per invocation", async () => {
     const ids = Array.from({ length: 31 }, (_, i) => `pilot-${i}`);
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", ids.join(","));
     m.enrollments.mockResolvedValue(ids.slice(0, 25).map(id => ({ ...enrolled, memberId: id })));
     m.inbound.mockResolvedValue(false);
     expect(await drainHealthWinTexts()).toMatchObject({ claimed: 25, ineligible: 25 });
     expect(m.enrollments).toHaveBeenCalledOnce();
-    expect(m.enrollments.mock.calls[0]![0].where.memberId.in).toHaveLength(25);
+    expect(m.enrollments.mock.calls[0]![0].take).toBe(25);
   });
 
-  it("pages past evaluated members and claims only feed members due on their local day", async () => {
+  it("pages past evaluated members and claims only enrollments due on their local day", async () => {
     vi.setSystemTime(new Date("2030-04-18T23:30:00Z"));
     const member = { gameProfile: { timeZone: "Pacific/Auckland" } };
     const evaluated = enrollmentPage().map(row => ({ ...row, member, lastEvaluatedDay: "2030-04-19" }));
     const due = { ...enrolled, memberId: "sweep-26", member, lastEvaluatedDay: "2030-04-18" };
-    const disabled = { ...due, memberId: "sweep-25" };
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "*");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", [...evaluated, due].map(row => row.memberId).join(","));
-    m.enrollments.mockResolvedValue([]).mockResolvedValueOnce(evaluated).mockResolvedValueOnce([disabled, due]);
+    m.enrollments.mockResolvedValue([]).mockResolvedValueOnce(evaluated).mockResolvedValueOnce([due]);
     m.inbound.mockResolvedValue(false);
 
     expect(await drainHealthWinTexts()).toMatchObject({ claimed: 1, ineligible: 1 });
@@ -193,8 +186,7 @@ describe("health win text sweep", () => {
     expect(m.enrollments).toHaveBeenCalledTimes(2);
   });
 
-  it("caps wildcard claims across pages when another sweep wins a claim", async () => {
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "*");
+  it("caps claims across pages when another sweep wins a claim", async () => {
     m.enrollments.mockResolvedValue([]).mockResolvedValueOnce(enrollmentPage()).mockResolvedValueOnce(enrollmentPage(25));
     m.claim.mockResolvedValueOnce(false);
     m.inbound.mockResolvedValue(false);
@@ -205,10 +197,9 @@ describe("health win text sweep", () => {
     expect(m.enrollments).toHaveBeenCalledTimes(2);
   });
 
-  it("stops wildcard claims and page reads when the sweep budget expires", async () => {
+  it("stops claims and page reads when the sweep budget expires", async () => {
     const deadline = new AbortController();
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
-    vi.stubEnv("MURPH_HEALTH_WIN_TEXT_MEMBER_IDS", "*");
     m.enrollments.mockResolvedValue([]).mockResolvedValueOnce(enrollmentPage());
     m.inbound.mockImplementationOnce(async () => { deadline.abort(); return false; });
 

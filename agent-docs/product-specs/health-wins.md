@@ -83,8 +83,7 @@ post and photo to the author.
 ## Texting a new win
 
 A feed member can receive at most one iMessage about a new win per local day
-after opening the composer while win texts are enabled for them. The first
-complete set with an eligible achievement establishes a silent baseline. Murph
+after opening the composer. The first complete set with an eligible achievement establishes a silent baseline. Murph
 remembers achievements the member has seen in the composer, including on partial
 and cached reads. On later days it picks the highest-ranked fresh, unseen
 achievement in the engine's deterministic order. It consumes the other observed
@@ -113,7 +112,7 @@ to Murph or posts a win, or the oldest text ages out.
 
 ## Recording an activity
 
-Members with timed recording enabled can save a session privately or share selected cards
+Members can save a session privately or share selected cards
 with the usual post audience. Saving retains the summary for the member's Settings export,
 including after health-consent withdrawal. The member can publish from the phone's retained
 draft. Saving or posting a recording does not count as a game check-in.
@@ -127,7 +126,7 @@ previous activity's name. **Hide my numbers** removes the duration and
 measurements and uses a fixed, kind-specific session label. The post uses
 the selected version even if later recordings change.
 
-With route recording enabled, a run, walk, ride or hike can also show a map and a split
+A recorded run, walk, ride or hike can also show a map and a split
 table. The map shows only the paths the phone prepared for sharing. Distance,
 pace and speed use moving time and moving distance, including parts hidden on the map.
 A run or walk shows its pace, a ride its speed, and a hike its distance, time and climb alone.
@@ -141,7 +140,7 @@ people’s posts and comments from each other. This choice applies only within
 Health wins. A game block also takes effect here, in either direction.
 Settings lists the people the member has hidden, newest first, so they can undo a hide.
 
-Members on `MURPH_HEALTH_YOU_MEMBER_IDS` can decorate their profile with a finished photo upload or leaf, cream, ink or gold artwork. The allowlist accepts member IDs or `*` and requires feed access. An empty list preserves the existing profile.
+Members can decorate their profile with a finished photo upload or leaf, cream, ink or gold artwork.
 
 `GET me/pin-candidates` offers ordered card choices with a revision, filter and the current pinned keys. `PUT me/pins` accepts up to three ordered `{key, revision, option?}` picks. A milestone keeps the chosen display and its local selection date even after its suggestion disappears. A live streak publishes the task, count and week marks. Biological age requires an available engine and an explicit pin.
 
@@ -164,8 +163,7 @@ Withdrawing a comment preserves its replies and their individual audiences.
 Hides and blocks apply to the comment
 writer as well as the poster. A partner’s comment disappears for all readers
 if the writer and poster stop sharing a game, or either blocks or hides the other.
-Only authors on the rollout allowlist can share posts and comments. The feed
-shows neither interaction counts nor automatic comments from Murph.
+The feed shows neither interaction counts nor automatic comments from Murph.
 
 A comment can notify the poster. A reply also notifies its parent's author.
 When both are the same person, they receive one reply alert. Writers receive
@@ -238,25 +236,25 @@ created.
 ## Companion API
 
 All paths below are relative to `/api/game/v1/health` and require member
-authentication. The client reads the optional `flags.health_feed` from game
+authentication. Health features, including Time, are available wherever games
+are enabled by `MURPH_GAME_ENABLED`. The client reads the optional `flags.health_feed` from game
 Home and shows the feed only when it is true. A disabled route returns 404.
 Feed and profile pages omit a post if its stored caption or cards cannot be read.
 Pagination continues from the last scanned row. A shared key-service outage
 remains retryable, and direct reads still surface an unreadable post as unavailable.
 
 Responses use `private, no-store`. Game Home and the Health wins feed add a top-level
-`record: {timed: true, route: boolean, named: true}` for members on both the feed and recording allowlists.
-Only members also on the route allowlist receive `route: true`.
+`record: {timed: true, route: true, named: true}`.
 A missing `record` keeps the recorder hidden. The client offers activity-name
 search only when `record.named` is true. The recording endpoints return 404
-when recording is disabled.
+when games are disabled.
 
 | Route | Request and result |
 | --- | --- |
 | `GET time` | Returns the owner’s lifetime `balance`, Monday-to-today `week`, and `today` in standard estimate seconds. Up to 20 positive payments appear newest admission first, with `class`, `day` and `amount`. Weekly adjustments use `class: "week_seal"` and `kind: "week_seal"`. An empty ledger returns zero totals and an empty list. The budget is 60 reads per member per minute. |
 | `GET wins` | Returns `{day, setRevision, candidates}`. Ordinary reads reuse today's set for an hour. `?refresh=1` recomputes immediately, once per minute per member. Additional refreshes during that minute return the stored set. A timeout can return a previous day's set. Use the returned day and revision together. |
-| `GET combine/sessions/{id}/cards` | Returns `{cards}` for one of the signed-in member's Combine sessions, by its action ID. Each card has the flat spec with its `picture`, `candidateId`, `specRevision` and `change_options`, and each option carries its own revision and spec. A member outside the You allowlist, or a session that isn't theirs or can't be found, returns 404. A malformed ID returns 400. An unavailable replica returns 503. |
-| `GET payoffs` | Returns `{cards}` with up to 24 eligible original-only game previews, newest settlement first. A feed member outside the payoff allowlist receives an empty list. Each preview includes its `candidateId` and `specRevision`. |
+| `GET combine/sessions/{id}/cards` | Returns `{cards}` for one of the signed-in member's Combine sessions, by its action ID. Each card has the flat spec with its `picture`, `candidateId`, `specRevision` and `change_options`, and each option carries its own revision and spec. A missing session or one owned by another member returns 404. A malformed ID returns 400. An unavailable replica returns 503. |
+| `GET payoffs` | Returns `{cards}` with up to 24 eligible original-only game previews, newest settlement first. Each preview includes its `candidateId` and `specRevision`. |
 | `POST wins/{candidateId}/change` | Send `{setRevision, option}` using an ID from the candidate's `change_options`. Returns `{card}` for preview. |
 | `GET wins/{candidateId}/picture` | Returns the signed-in member's candidate as a PNG when it has a renderer. An unknown candidate or a chart without a renderer returns 404. |
 | `PUT photos/{id}` | Upload a JPEG up to 2 MiB and 2048 pixels per side under a client-generated UUID. Each member can have 20 unpublished uploads. A new upload over the limit returns 409. Use the returned `attachmentId` at publication. `DELETE` discards an unpublished upload. `GET` returns a signed link for an authorized published photo, or JPEG bytes for a legacy photo. Photos and paintings accept `?delivery=signed&variant=photo\|avatar` and default to `photo`. |
@@ -310,8 +308,7 @@ With `MURPH_HEALTH_ACTIVITY_DECISIONS=true` and an OpenAI API key configured,
 Web reuses a shared classification or asks Decisions once with a three-second
 deadline. The cleaned name is the only member-supplied information the
 provider receives. Each member can make 30 cache-miss attempts per 24 hours.
-A run, walk, ride or hike requires both a route score of at least 0.5 and current route
-access. Otherwise that selection becomes `other`. Shared classifications are keyed
+A run, walk, ride or hike requires a route score of at least 0.5. Otherwise that selection becomes `other`. Shared classifications are keyed
 by version `v2`, which added `ride` and `hike` (the cache table's kind check
 allows both); `v1` answers are no longer read. A timer score of at least
 0.5 enables the countdown, as do the `sauna` and `cold_plunge` kinds. The
@@ -466,23 +463,17 @@ New post and pin candidates use `milestone:<award lookup>` for personal Prizes c
 
 ## Rollout
 
-Deploy See yours on the existing feed allowlist before releasing a client
-that requests it. The client offers See yours only on another member’s
+The client offers See yours only on another member’s
 published card with a `measure`. Detector v6 adds that field to eligible
 cards when a daily set regenerates. Previously published cards keep their
 frozen specs.
 
-`MURPH_HEALTH_DIET_MEMBER_IDS` controls suggestion generation. Existing
-offers remain usable until their cached set is replaced. A client that lacks
-the tally chart can still show its update prompt. `MURPH_HEALTH_PAYOFF_MEMBER_IDS`
-controls payoff eligibility and publication for feed members. Apply the
-`health_post.game_id` migration and deploy the scoped readers with the writer
-disabled. Wait for every older reader to drain before enabling payoffs. Keep
-the scoped readers on every rollback once any payoff has been posted.
+Existing Diet offers remain usable until their cached set is replaced. A client that lacks
+the tally chart can still show its update prompt.
 
-Private You check-ins require both the feed and `MURPH_HEALTH_YOU_MEMBER_IDS`.
-The allowlists accept member IDs or `*`. Blood pressure, food week, Combine and
-one-off answers submit one replayable member action per check-in. Acceptance
+Apply the `health_post.game_id` migration and deploy game-scoped readers before publishing payoff posts. Keep those readers on rollback.
+
+Blood pressure, food week, Combine and one-off answers submit one replayable member action per check-in. Acceptance
 precedes publication. The next private read after replica publication checks the new input revision.
 The private view offers at most one new question per local day. It prioritizes unanswered
 model factors and offers a quit date to a former smoker. Date and number questions carry
@@ -491,8 +482,6 @@ The Lifestyle detail lists all eligible quiz questions and their current answers
 The view ranks up to four missing measurement actions by their potential contribution. Lab gaps share one blood work action.
 Food week questions publish `min`, `max` and, for dependent answers, the parent key in `maxFrom`. A scorable Combine session can show
 its modeled effect immediately. A stopped Combine session returns 409 before submission.
-Deploy generation 21 replica builders and runtime consumers with the flag off,
-then Web, the companion client and finally the allowlist.
 
 Round four adds provider-qualified bedtime regularity, aerobic workout minutes, weekly food patterns, verified game habits and additional lab comparisons. Round five counts fibre per 1,000 logged calories when portions include both nutrients on at least three dates in nine. Confirmed whole days use daily fibre instead. Ordinary wearable variation has less effect on the weekly estimate, and the estimated range reflects the measurements available from the reference examination panel.
 
@@ -502,19 +491,13 @@ The private You view uses completed sleep nights and finalized draws. Blood and 
 
 A blood pressure check-in accepts an optional setting of `clinic` or `home`. A member-entered home cuff is assumed validated for this model. Clinic readings require pairs on two days. Home readings require morning and evening pairs at least six hours apart on three days and retain the round 3 bridge weight of 0.75. Each pair is one to five minutes apart. An incomplete series or unknown setting gets a `recorded` receipt with a short next step. A reading in a qualifying series gets an `accepted` receipt.
 
-The feed, recording, Diet and payoff allowlists take member IDs, or `*` for every member.
-The private You endpoints also require `MURPH_HEALTH_YOU_MEMBER_IDS`. An empty list disables them and `*` admits feed members. The endpoints return only the signed-in member’s views.
+The private You endpoints return only the signed-in member’s views.
 
-Time additionally requires `MURPH_HEALTH_TIME_MEMBER_IDS`. It accepts the same member list or `*`, defaults off, and returns 404 outside the intersection with You. Health consent and current member authority are checked before and after the read. Each class can earn once per member on the local date stored by its source. A later zone change preserves that date on replay. A Monday pin fixes the week’s pricing state before its first occurrence. The ledger retains zero-second occurrences. A single seal can pay the remaining standard seconds on the week’s Sunday even when admitted later. Undo and correction preserve past receipts. The ledger currently has no earning sources.
+Time checks health consent and current member authority before and after the read. Each class can earn once per member on the local date stored by its source. A later zone change preserves that date on replay. A Monday pin fixes the week’s pricing state before its first occurrence. The ledger retains zero-second occurrences. A single seal can pay the remaining standard seconds on the week’s Sunday even when admitted later. Undo and correction preserve past receipts. The ledger currently has no earning sources.
 
-Friends Rankings and a friend’s Numbers tab use daily sums of standard seconds. A current pair room is required, and both people need Time and current health consent. This measure requires no steps or sleep sharing grant. Friends with no earnings in the period and friends whose totals are withheld receive the same row, with no amount or rank. Everyone cannot rank Time.
+Friends Rankings and a friend’s Numbers tab use daily sums of standard seconds. A current pair room is required, and both people need current health consent. This measure requires no steps or sleep sharing grant. Friends with no earnings in the period and friends whose totals are withheld receive the same row, with no amount or rank. Everyone cannot rank Time.
 
-The feed uses `MURPH_HEALTH_FEED_MEMBER_IDS`. Timed recording also requires membership in
-`MURPH_HEALTH_RECORD_MEMBER_IDS`. Route recording additionally requires
-`MURPH_HEALTH_ROUTE_MEMBER_IDS`. Deploy route-capable Web and the companion's
-final route privacy transform before enabling this subset. After strict request
-parsing, a new route-bearing request from a member without route recording returns 404. An already committed
-post ID replays for its author after the recording flags turn off. Deploy the private Images Worker and the signed-image client before switching Web. Keep the legacy Progress reader and purge path until all existing photo locators are cleared.
+Deploy route-capable Web and the companion’s final route privacy transform before releasing GPS recording. Deploy the private Images Worker and the signed-image client before switching Web. Keep the legacy Progress reader and purge path until all existing photo locators are cleared.
 
 The native Home design keeps the games row and adds the feed below it. The
 native composer, profile sheet, and **Try it** actions have a separate client
@@ -522,12 +505,7 @@ rollout. Deploy the activity migration and recording-capable Web before enabling
 Keep the compatible Web writer and exporter available once summaries exist. GPS recording
 and recording-based session wins have separate rollout steps.
 
-Production sets `MURPH_HEALTH_WIN_TEXT_MEMBER_IDS` to `*` so every feed member
-can enroll by opening the composer. To limit texts to selected feed members,
-list their IDs. An empty list disables enrollment, evaluation and queued
-delivery. Deploy compatible Web and runner builds and the companion's win-link
-handling before enabling texts.
-On rollback, keep the signed egress rejection for this key family until all
+Members enroll in win texts by opening the composer. On rollback, keep the signed egress rejection for this key family until all
 queued and already imported delivery work has reached a terminal state.
 
 Deploy the activity-kind cache migrations and finish rolling out Web readers
@@ -537,7 +515,7 @@ build that can write them.
 Keep compatible readers, writers and exporters available after the first
 named save. In staging, enable `MURPH_HEALTH_ACTIVITY_DECISIONS` and check
 the route and timer thresholds with synthetic names. The switch controls
-classification only. Timed-recording members can use names with it off.
+classification only. Members can use activity names with it off.
 
 The server storage, authorization and deletion contract is in
 [Health wins architecture](../../ARCHITECTURE.md#health-wins).

@@ -61,9 +61,6 @@ function request(path: string, method = "GET", body?: unknown) {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", auth.member.id);
-  vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", "");
-  vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", "");
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -87,14 +84,13 @@ it("answers Vercel's cron by warming the feed, and anyone else as a member", asy
   expect(service.warmFeed).toHaveBeenCalledOnce();
 });
 
-describe("per-member route gate", () => {
+describe("health route gate", () => {
   it("rejects an invalid read timestamp before saving a mark", async () => {
     expect((await seen(request("notifications/seen", "POST", { through: "yesterday" }))).status).toBe(400);
     expect(service.mark).not.toHaveBeenCalled();
   });
   it("returns private 404s before any service or body validation on every disabled route", async () => {
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "synthetic-other");
-    vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", auth.member.id);
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     const invalid = request("posts", "POST", { unrelated: true });
     const responses = await Promise.all([
       notifications(invalid), unread(invalid), seen(invalid), feed(invalid), wins(invalid), change(invalid, postContext), post(invalid),
@@ -112,16 +108,6 @@ describe("per-member route gate", () => {
     for (const method of Object.values(service)) expect(method).not.toHaveBeenCalled();
     expect(invalid.bodyUsed).toBe(false);
   });
-  it("requires the recording allowlist even when the member can open the feed", async () => {
-    const invalid = request("activities/cards", "POST", { extra: true });
-    for (const response of [await activityKind(invalid), await previewActivity(invalid), await saveActivity(invalid, postContext)]) {
-      expect(response.status).toBe(404);
-      expect(response.headers.get("cache-control")).toBe("private, no-store");
-    }
-    expect(invalid.bodyUsed).toBe(false);
-    expect(service.previewActivity).not.toHaveBeenCalled();
-    expect(service.saveActivity).not.toHaveBeenCalled();
-  });
 });
 
 it("passes a bounded cursor and scopes decryption to the current request", async () => {
@@ -130,7 +116,7 @@ it("passes a bounded cursor and scopes decryption to the current request", async
     return { posts: [], nextCursor: null };
   });
   const response = await feed(request("feed?cursor=opaque-cursor"));
-  expect(await response.json()).toEqual({ posts: [], nextCursor: null });
+  expect(await response.json()).toEqual({ posts: [], nextCursor: null, record: { timed: true, route: true, named: true } });
   expect(response.headers.get("cache-control")).toBe("private, no-store");
   expect(getHostedDomainRootUnwrapCache()).toBeUndefined();
   expect(service.feed).toHaveBeenCalledExactlyOnceWith(auth, { cursor: "opaque-cursor" });
@@ -285,7 +271,6 @@ it("admits one digest-bound See yours pick on create and refuses it on edit", as
 });
 
 it("accepts a single payoff with its photo and digest, and rejects payoff selections on edits", async () => {
-  vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", auth.member.id);
   const pick = { candidateId: `game:${revision}`, option: "original", specRevision: "eb".repeat(32) };
   const input = { id, attachmentId: revision, cards: [pick] };
   service.create.mockResolvedValue({ id, version: 1 });
@@ -377,12 +362,11 @@ describe("timed recording requests", () => {
   const candidateId = `activity:${id}:activity_heart_rate`;
   const selection = { candidateId, option: "original", specRevision: "ae".repeat(32) };
   const selectionFromSet = { candidateId: "slot:spruce", option: "original" };
-  beforeEach(() => vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", auth.member.id));
 
   it("advertises named and timed recording on an enabled member's feed", async () => {
     service.feed.mockResolvedValue({ posts: [], nextCursor: null });
     expect(await (await feed(request("feed"))).json()).toEqual({
-      posts: [], nextCursor: null, record: { timed: true, route: false, named: true },
+      posts: [], nextCursor: null, record: { timed: true, route: true, named: true },
     });
   });
 
@@ -526,21 +510,7 @@ describe("GPS recording requests", () => {
   const activity = { ...summary, route: { ...route, paths } };
   const selection = { candidateId: `activity:${id}:activity_route`, option: "original", specRevision: "ab".repeat(32) };
 
-  beforeEach(() => vi.stubEnv("MURPH_HEALTH_RECORD_MEMBER_IDS", auth.member.id));
-
-  it("requires the route allowlist for a route preview or private route summary", async () => {
-    const preview = await previewActivity(request("activities/cards", "POST", { activity }));
-    const save = await saveActivity(request(`activities/${id}`, "PUT", { activity: { ...summary, route } }), postContext);
-    for (const response of [preview, save]) {
-      expect(response.status).toBe(404);
-      expect(response.headers.get("cache-control")).toBe("private, no-store");
-    }
-    expect(service.previewActivity).not.toHaveBeenCalled();
-    expect(service.saveActivity).not.toHaveBeenCalled();
-  });
-
   it("accepts display paths for preview and publication, and only route summaries for private saves", async () => {
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", auth.member.id);
     service.previewActivity.mockResolvedValue({ cards: [] });
     service.create.mockResolvedValue({ id, version: 1 });
     service.saveActivity.mockResolvedValue({ id });
@@ -556,7 +526,6 @@ describe("GPS recording requests", () => {
   });
 
   it("rejects unknown fields on route and split objects before preview or publication", async () => {
-    vi.stubEnv("MURPH_HEALTH_ROUTE_MEMBER_IDS", auth.member.id);
     for (const extra of [{ fixes: [] }, { points: [] }, { splits: [{ ...route.splits[0], points: [] }] }]) {
       const invalid = { ...activity, route: { ...activity.route, ...extra } };
       expect((await previewActivity(request("activities/cards", "POST", { activity: invalid }))).status).toBe(400);

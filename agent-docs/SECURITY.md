@@ -29,7 +29,7 @@ Apple push provider JWTs continue to use APNs ES256 with KMS SHA-256 digest sign
 
 ## Private You reads
 
-Native You routes require game authentication, feed and You allowlists, and current browser-vault authority before and after serving a view, including cached reads. A sealed cache binds the entire derived view set to its member and revision. Lab responses use catalog names and normalized numeric observations. Route errors omit replica contents. The public profile has a separate audience boundary. Habit evidence reads only credited, photo-backed posts from the member’s own joined games. The scorer receives the matched habit and dates. Task text, other players’ entries and media stay outside its inputs.
+Native You routes require game authentication and current browser-vault authority before and after serving a view, including cached reads. A sealed cache binds the entire derived view set to its member and revision. Lab responses use catalog names and normalized numeric observations. Route errors omit replica contents. The public profile has a separate audience boundary. Habit evidence reads only credited, photo-backed posts from the member’s own joined games. The scorer receives the matched habit and dates. Task text, other players’ entries and media stay outside its inputs.
 
 ## Private weekly game images
 
@@ -1238,8 +1238,7 @@ Existing product admission, delivery and runtime safety rules still apply.
   contact-card download uses a five-minute signed handoff whose member and
   avatar are server-derived. Never log identity tokens, signed handoffs, or the
   resulting contact-card URL.
-- Native private You check-ins under `/api/game/v1/health` require feed and You
-  rollout membership. The Web reader checks active bearer and vault authority on
+- Native private You check-ins under `/api/game/v1/health` require games to be enabled. The Web reader checks active bearer and vault authority on
   both sides of the replica read. Submission rechecks current authority under
   the member lock. Only an owner-readable generation 21 or later replica admits
   new writes. Bounded values enter the encrypted mailbox and canonical private
@@ -2394,8 +2393,8 @@ write billing state or send messages. Historical repair needs separate authority
 
 ## Native Health notifications
 
-The list, unread count and seen write use the authenticated member and Health feed allowlist. Reads check the native session and vault authority around private reads. Post and comment events inherit the feed audience, including private replies and game-scoped posts. Actor identities are batch-opened, then current social visibility is checked again. Invitations require an addressed seat. The read mark advances atomically and cannot move into the future. Age changes come from the owner’s current You cache. Friends’ private Prizes ledgers are outside the notification audience.
+The list, unread count and seen write use the authenticated member and game switch. Reads check the native session and vault authority around private reads. Post and comment events inherit the feed audience, including private replies and game-scoped posts. Actor identities are batch-opened, then current social visibility is checked again. Invitations require an addressed seat. The read mark advances atomically and cannot move into the future. Age changes come from the owner’s current You cache. Friends’ private Prizes ledgers are outside the notification audience.
 
 ## Native Health profiles
 
-The You allowlist sits inside the Health feed gate. Profile extras require current session, health consent and profile audience. Cover uploads use game media ownership checks. Milestone picks bind to the offered set and display option through commit. Live selectors disclose only the chosen public card. Friend streaks require mutual active seats except for a deliberately published streak card, which omits partner identity. Shared progress reads the existing pair-board grants and the separate sleep-times scope. Selection writes never grant access. Settings approval authorizes export of retained profile choices and the member’s outgoing cheers.
+Profile extras require current session, health consent and profile audience. Cover uploads use game media ownership checks. Milestone picks bind to the offered set and display option through commit. Live selectors disclose only the chosen public card. Friend streaks require mutual active seats except for a deliberately published streak card, which omits partner identity. Shared progress reads the existing pair-board grants and the separate sleep-times scope. Selection writes never grant access. Settings approval authorizes export of retained profile choices and the member’s outgoing cheers.

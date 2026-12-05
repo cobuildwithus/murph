@@ -43,8 +43,6 @@ describe.skipIf(!enabled)("settled pair payoff offers", () => {
     vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 94).toString("base64url"));
     vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://example.test");
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-    vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", "*");
     await getPrisma().hostedMember.createMany({ data: ids.map(id => ({ id, billingStatus: "active" })) });
     for (const memberId of ids) {
       for (const scope of ["launch.legal", "launch.health-data"] as const) {
@@ -79,13 +77,9 @@ describe.skipIf(!enabled)("settled pair payoff offers", () => {
     expect(await list()).toEqual(offered);
   });
 
-  it("returns an empty payoff list when the payoff flag is off", async () => {
+  it("hides payoffs when games are disabled", async () => {
     await seed();
-    vi.stubEnv("MURPH_HEALTH_PAYOFF_MEMBER_IDS", "");
-    const response = await GET(request());
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ cards: [] });
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     expect((await GET(request())).status).toBe(404);
   });
 

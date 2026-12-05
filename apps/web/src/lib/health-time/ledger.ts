@@ -4,7 +4,7 @@ import * as z from "@murphai/contracts/zod-runtime";
 import type { HealthTimeEntry, Prisma } from "@prisma/client";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { sealHealthTexts } from "../health-wins/crypto";
-import { assertHealthTimeEnabled } from "../health-wins/flag";
+import { assertHealthEnabled } from "../health-wins/flag";
 import { mondayOf } from "../health-you/commitments/catalog";
 import { day, dbDate } from "../health-you/commitments/sealed";
 import { healthTimeLookupKeys } from "../hosted-onboarding/contact-privacy-core";
@@ -32,7 +32,7 @@ type Prepared = Pick<HealthTimeEntry, "kind" | "lookup" | "receiptEncrypted"> & 
 };
 
 async function assertTimeWriteAuthority(memberId: string, prisma: Prisma.TransactionClient) {
-  assertHealthTimeEnabled(memberId);
+  assertHealthEnabled();
   await assertBrowserVaultMemberAuthority({ memberId, prisma });
 }
 

@@ -37,8 +37,6 @@ const pair = { id, takenAt: "2023-09-19T20:10:00-06:00", systolic: 115, diastoli
 beforeEach(() => {
   vi.resetAllMocks();
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "synthetic-only");
   mocks.load.mockResolvedValue(ready(replica));
   mocks.replicaState.mockResolvedValue({ browserVaultReplicaRef: replicaRef(21), version: "v1" });
   mocks.pending.mockResolvedValue({
@@ -50,16 +48,12 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe("private check-in routes", () => {
   it.each([food, saveFood, pressure, combine, session, answer])("gates before loading or parsing", async route => {
-    vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
     const res = await route(req({}));
     expect(res.status).toBe(404);
     expect(res.headers.get("cache-control")).toBe("private, no-store");
     expect(mocks.load).not.toHaveBeenCalled();
     expect(mocks.submit).not.toHaveBeenCalled();
-  });
-  it("requires the feed as well as the You allowlist", async () => {
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "");
-    expect((await food(req())).status).toBe(404);
   });
   it("records an unknown setting and canonicalizes equivalent instants across local midnight", async () => {
     for (const takenAt of ["2023-09-20T02:10:00Z", "2023-09-20T02:10:00+00:00", "2023-09-20T04:10:00+02:00"]) {

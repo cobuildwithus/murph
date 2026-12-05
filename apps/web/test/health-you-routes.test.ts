@@ -25,15 +25,13 @@ const routes = {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", " synthetic-owner ");
 });
 afterEach(() => vi.unstubAllEnvs());
 describe("private You routes", () => {
-  it.each(["MURPH_HEALTH_FEED_MEMBER_IDS", "MURPH_HEALTH_YOU_MEMBER_IDS"])(
-    "gates every read before service access with %s",
-    async (flag) => {
-      vi.stubEnv(flag, "other-member");
+  it(
+    "gates every read before service access when games are disabled",
+    async () => {
+      vi.stubEnv("MURPH_GAME_ENABLED", "false");
       for (const handler of Object.values(routes)) {
         const response = await handler(req);
         expect(response.status).toBe(404);

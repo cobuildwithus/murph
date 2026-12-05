@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { healthPostPageSql } from "../src/lib/health-wins/read";
 import { buildCurrentHostedConsentDocumentVersions } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
@@ -36,7 +36,6 @@ describe.skipIf(!enabled)("health post query plans", () => {
     const db = getPrisma();
     const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
     await client.connect();
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", members.join(","));
     try {
       await db.hostedMember.createMany({ data: members.map(id => ({ id, billingStatus: "active" as const })) });
       await db.gameProfile.createMany({ data: members.map(memberId => ({ memberId, timeZone: "UTC", firstNameEncrypted: "unused" })) });
@@ -94,7 +93,6 @@ describe.skipIf(!enabled)("health post query plans", () => {
       expect(detail["Actual Rows"]).toBe(1);
       expect(findIndexSeek(detail, "health_post_pkey", postId)?.["Actual Rows"]).toBe(1);
     } finally {
-      vi.unstubAllEnvs();
       await client.end();
       await db.game.deleteMany({ where: { id: { in: games } } });
       await db.hostedMember.deleteMany({ where: { id: { in: members } } });

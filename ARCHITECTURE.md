@@ -6806,8 +6806,7 @@ provider and cryptographic work stays outside committing transactions.
 ## Health wins
 
 Web owns suggestions, posts, comments, cheers, hides and photo attachments under
-`/api/game/v1/health`. The authenticated member's `health_feed` flag gates the
-routes. Disabled routes return 404. Reading private suggestions also requires
+`/api/game/v1/health`. Health routes follow the game switch (`MURPH_GAME_ENABLED`). Disabled routes return 404. Reading private suggestions also requires
 Browser Vault authority.
 
 Private You check-ins use the member-action mailbox. Paired pressures share
@@ -6822,7 +6821,7 @@ buckets carry the measurements. Check-ins create no hosted control table.
 A post is visible to its author and current game partners. Health and Progress
 share the game-owned query for joined, present seats in the same live or settled
 game. Cancellation records the event and voids the game in one transaction.
-Health applies current account eligibility, the rollout allowlist and the author's
+Health applies current account eligibility and the author's
 health consent. A game block or health-feed hide in either direction excludes
 the other member. The feed evaluates eligibility in SQL and returns up to 20
 posts, ordered by `created_at` and `id` descending. PostgreSQL seeks up to 21 rows per
@@ -6875,7 +6874,7 @@ presenting a partial lifetime total. Reading suggestions never settles an award.
 The Diet detector reads protein and fiber from the meal replica under the same
 vault authority. It keeps one sum per day and nutrient when every logged meal
 has a finite value. Meal descriptions, photos and times stay in the replica.
-The source revision includes the Diet generation flag. Generated Diet specs
+Generated Diet specs
 use the existing sealed suggestion set and frozen post envelopes.
 
 The pure engine selects up to 24 eligible cards, balancing categories for its
@@ -6910,7 +6909,7 @@ the reference format. It has no data lookup.
 
 The minute sweep reads the same inputs and deterministic detector order.
 Only the composer publishes candidate sets and creates `health_win_nudge` rows.
-With wildcard text enrollment, the sweep pages these rows by member ID and
+The sweep pages these rows by member ID and
 claims up to 25 feed members for evaluation within its four-minute budget.
 A row lock on `health_win_nudge` serializes presentations, local-day claims
 and the final diff with mailbox append. A crash consumes the claim. Web prepares encryption outside
@@ -6963,8 +6962,7 @@ post. A committed retry reads its receipt before rebuilding any card.
 
 ### Recorded activities
 
-Recording requires the intersection of the Health wins feed and timed recording
-allowlists. GPS routes also require the route-recording allowlist.
+Timed and GPS recording are available wherever games are enabled.
 Clients preview transient activity input, then submit their selected
 cards and revisions with the activity. Web hashes the canonical final card spec
 after applying the option and client units. A change requires a new preview.
@@ -7005,7 +7003,7 @@ database transactions.
 | --- | --- | --- |
 | `health_post` | `caption_encrypted`, `cards_encrypted` (one envelope per selected card, including payoff scores, profile names and stake text) | `id` is the client's replay key. `author_member_id` owns it. Nullable `game_id` scopes a payoff to its game. Only cards selected from suggestion sets enter `posted_card_keys`, as opaque keyed digests of the author's member ID and each candidate ID. `created_at`, `deleted_at` and `version` order and fence changes. `cheer_push_claimed_at` coalesces notifications. |
 | `health_activity` | `summary_encrypted` holds the activity kind, optional name, start, durations, optional timer, heart-rate summary and route summary (moving distance, climb and split seconds), sealed under the owner's `health-post` scope. | `id` is the client UUID. `member_id` owns the recording. Local `day` supports bounded session reads. `created_at` and nullable `deleted_at` track lifecycle. Nullable `post_id` binds the recording to its post. |
-| `health_activity_kind_decision` | None | Shared across members. `key` contains the prompt version, privacy key version and a purpose-specific HMAC of the NFKC-normalized, lowercased name. `kind`, `route` and `timer` hold the classifier's answer before member capability checks. `created_at` records insertion. The table excludes raw names, member references and fallback answers. |
+| `health_activity_kind_decision` | None | Shared across members. `key` contains the prompt version, privacy key version and a purpose-specific HMAC of the NFKC-normalized, lowercased name. `kind`, `route` and `timer` hold the classifier's answer. `created_at` records insertion. The table excludes raw names, member references and fallback answers. |
 | `health_post_comment` | `body_encrypted` | `id` is the client's replay key. `post_id` and `author_member_id` bind it to a target and writer. `visibility` selects everyone or poster. A poster's private answer stores its partner in `recipient_member_id`. The partner's return reply leaves it null. Recipient account deletion cascades the addressed answer. Nullable `parent_comment_id` records thread structure and clears on hard parent deletion. `created_at`, `deleted_at` and `push_claimed_at` order, tombstone and claim the comment. |
 | `health_post_cheer` | None | `post_id`, `member_id` and `created_at` identify a member's single cheer on a post and when it was recorded. |
 | `health_feed_hide` | None | `member_id`, `hidden_member_id` and `created_at` record who hid whom and when. Indexes support both directions. |

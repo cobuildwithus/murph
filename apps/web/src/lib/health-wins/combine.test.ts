@@ -28,8 +28,6 @@ const signal = new AbortController().signal;
 
 beforeEach(() => {
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "fixture-member");
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "fixture-member");
   mocks.share.mockResolvedValue({ session, today: "2031-04-12" });
 });
 afterEach(() => {
@@ -90,7 +88,7 @@ it("hides another member's or a missing session, and refuses a malformed id", as
   mocks.share.mockResolvedValueOnce(null);
   expect((await openCards(sessionId)).status).toBe(404);
   expect((await openCards("not-a-session")).status).toBe(400);
-  vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "");
+  vi.stubEnv("MURPH_GAME_ENABLED", "false");
   expect((await openCards(sessionId)).status).toBe(404);
   expect(mocks.share).toHaveBeenCalledTimes(1);
 });
