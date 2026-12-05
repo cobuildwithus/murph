@@ -10,7 +10,11 @@ export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_iden
   "proof_or_dose" | "population" | "zone_gate" | "duplicate" | "outside_window" | "date_settled" |
   "wear_missing" | "photo_identity" | "unresolved_interval";
 
-export function qualify(m: Pin, a: Action): Rejection | { slot: Slot; dose: number } {
+type Qualified = Rejection | { slot: Slot; dose: number };
+const stepsOwn = (m: Pin) => m.lane === "steps" || m.lane === "steps_zones";
+const zonesOwn = (m: Pin) => m.lane === "zones" || m.lane === "steps_zones";
+
+export function qualify(m: Pin, a: Action): Qualified {
   const rule = classes.get(a.kind)?.rule;
   if (!supportedCatalog(a) || !rule || rule === "none") return "unpriced";
   if (!m.eligible || a.eligible_on_day !== true) return "profile";
@@ -21,64 +25,95 @@ export function qualify(m: Pin, a: Action): Rejection | { slot: Slot; dose: numb
     return dose === null ? "timing_proof" : { slot: a.kind, dose };
   }
   if (rule === "sleep" && m.timing_owner === "sri_week") return "other_owner";
+  return ruleDose(m, a, rule);
+}
+
+/** The checks keep the reference order: the first one that fails names the reason. */
+function ruleDose(m: Pin, a: Action, rule: string): Qualified {
   const lifting = rule === "bodyweight" || rule === "lift";
-  if (lifting) {
-    if (a.assessment || a.strength_purpose === false) return "exposure_mismatch";
-    if ((rule === "bodyweight" || a.proof === "photo") &&
-      (a.proof !== "photo" || a.strength_purpose !== true || a.movement_visible !== true || a.unique_photo !== true))
-      return "photo_proof";
-  }
-  const stepsOwn = m.lane === "steps" || m.lane === "steps_zones";
-  const zonesOwn = m.lane === "zones" || m.lane === "steps_zones";
-  const proxy = lookup(model.daily.workout_proxy, a.kind);
-  if (a.proof === "recorder") {
-    const minutes = recorderMinutes(a);
-    if (minutes === null || proxy === undefined) return "route_proof";
-    if (!m.movement_ok) return "movement_gate";
-    if (m.lane === "full_day" || (stepsOwn && a.kind !== "cycling")) return "other_owner";
-    if (zonesOwn) return "zones_missing";
-    return { slot: "aerobic", dose: minutes * proxy };
-  }
+  const gate = lifting ? strengthGate(rule, a) : null;
+  if (gate) return gate;
+  if (a.proof === "recorder") return recordedDose(m, a);
   if (!m.movement_ok && rule !== "sleep" && rule !== "fibre") return "movement_gate";
   const device = a.proof === "device" && a.original === true && typeof a.provider === "string" && knownSensors.includes(a.provider);
-  const { dose } = a;
-  const protocol = model.policy.protocol;
-  if (rule === "fibre") {
-    return m.food_ok && a.proof === "whole_day" && bounded(dose, 0, protocol.max_meal_fibre)
-      ? { slot: "fibre", dose } : "proof_or_dose";
-  }
-  if (lifting) {
-    const photo = a.proof === "photo" && a.own_joined === true && a.credited === true && a.matched === true;
-    return dose === 1 && (photo || (device && validSessionMinutes(a.minutes))) ? { slot: "lift", dose } : "proof_or_dose";
-  }
+  if (rule === "fibre") return fibreDose(m, a);
+  if (lifting) return liftDose(a, device);
   if (!device) return "proof_or_dose";
-  if (rule === "sauna") {
-    if (dose !== 1 || a.traditional !== true || !validSessionMinutes(a.minutes)) return "proof_or_dose";
-    return saunaPopulation(m.age, m.sex) ? { slot: "sauna", dose } : "population";
-  }
-  if (rule === "sleep") {
-    const [lo, hi] = protocol.sleep_bounds;
-    return a.provider === m.sleep_provider && a.main === true && bounded(dose, lo, hi)
-      ? { slot: "sleep", dose } : "proof_or_dose";
-  }
-  if (rule === "steps") {
-    if (!stepsOwn) return "other_owner";
-    return a.provider === m.step_provider && a.provider !== "research_hip" && Number.isInteger(dose) && bounded(dose, 1, protocol.max_steps)
-      ? { slot: "steps", dose } : "proof_or_dose";
-  }
-  if (rule === "activity") {
-    if (m.lane !== "full_day") return "other_owner";
-    return a.provider === "research_hip" && a.full_wear === true && bounded(dose, 0, protocol.max_equivalent_minutes)
-      ? { slot: "activity", dose } : "proof_or_dose";
-  }
+  if (rule === "sauna") return saunaDose(m, a);
+  if (rule === "sleep") return sleepDose(m, a);
+  if (rule === "steps") return stepsDose(m, a);
+  if (rule === "activity") return activityDose(m, a);
+  return sessionDose(m, a);
+}
+
+function strengthGate(rule: string, a: Action): Rejection | null {
+  if (a.assessment || a.strength_purpose === false) return "exposure_mismatch";
+  if ((rule === "bodyweight" || a.proof === "photo") &&
+    (a.proof !== "photo" || a.strength_purpose !== true || a.movement_visible !== true || a.unique_photo !== true))
+    return "photo_proof";
+  return null;
+}
+
+function recordedDose(m: Pin, a: Action): Qualified {
+  const proxy = lookup(model.daily.workout_proxy, a.kind);
+  const minutes = recorderMinutes(a);
+  if (minutes === null || proxy === undefined) return "route_proof";
+  if (!m.movement_ok) return "movement_gate";
+  if (m.lane === "full_day" || (stepsOwn(m) && a.kind !== "cycling")) return "other_owner";
+  if (zonesOwn(m)) return "zones_missing";
+  return { slot: "aerobic", dose: minutes * proxy };
+}
+
+function fibreDose(m: Pin, a: Action): Qualified {
+  const { dose } = a;
+  return m.food_ok && a.proof === "whole_day" && bounded(dose, 0, model.policy.protocol.max_meal_fibre)
+    ? { slot: "fibre", dose } : "proof_or_dose";
+}
+
+function liftDose(a: Action, device: boolean): Qualified {
+  const { dose } = a;
+  const photo = a.proof === "photo" && a.own_joined === true && a.credited === true && a.matched === true;
+  return dose === 1 && (photo || (device && validSessionMinutes(a.minutes))) ? { slot: "lift", dose } : "proof_or_dose";
+}
+
+function saunaDose(m: Pin, a: Action): Qualified {
+  const { dose } = a;
+  if (dose !== 1 || a.traditional !== true || !validSessionMinutes(a.minutes)) return "proof_or_dose";
+  return saunaPopulation(m.age, m.sex) ? { slot: "sauna", dose } : "population";
+}
+
+function sleepDose(m: Pin, a: Action): Qualified {
+  const { dose } = a;
+  const [lo, hi] = model.policy.protocol.sleep_bounds;
+  return a.provider === m.sleep_provider && a.main === true && bounded(dose, lo, hi)
+    ? { slot: "sleep", dose } : "proof_or_dose";
+}
+
+function stepsDose(m: Pin, a: Action): Qualified {
+  const { dose } = a;
+  if (!stepsOwn(m)) return "other_owner";
+  return a.provider === m.step_provider && a.provider !== "research_hip" && Number.isInteger(dose) && bounded(dose, 1, model.policy.protocol.max_steps)
+    ? { slot: "steps", dose } : "proof_or_dose";
+}
+
+function activityDose(m: Pin, a: Action): Qualified {
+  const { dose } = a;
+  if (m.lane !== "full_day") return "other_owner";
+  return a.provider === "research_hip" && a.full_wear === true && bounded(dose, 0, model.policy.protocol.max_equivalent_minutes)
+    ? { slot: "activity", dose } : "proof_or_dose";
+}
+
+function sessionDose(m: Pin, a: Action): Qualified {
+  const { dose } = a;
   if (!validSessionMinutes(dose)) return "proof_or_dose";
-  if (m.lane === "full_day" || (stepsOwn && !model.daily.nonstep.includes(a.kind))) return "other_owner";
-  if (zonesOwn) {
+  if (m.lane === "full_day" || (stepsOwn(m) && !model.daily.nonstep.includes(a.kind))) return "other_owner";
+  if (zonesOwn(m)) {
     if (!m.zones_ok) return "zone_gate";
     const pair = measuredZones({ minutes: dose, zone_min: a.bins, type: a.kind }, a.provider,
       () => a.edges ?? (a.provider === "whoop" && a.standard === true ? model.projection.whoop_default_hrr : null));
     return pair ? { slot: "zone", dose: pair.mod + 2 * pair.vig } : "zones_missing";
   }
+  const proxy = lookup(model.daily.workout_proxy, a.kind);
   return proxy === undefined ? "zones_missing" : { slot: "aerobic", dose: proxy * dose };
 }
 

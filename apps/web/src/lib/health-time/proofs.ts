@@ -10,6 +10,14 @@ function validSessionSeconds(value: unknown): value is number {
   return typeof value === "number" && validSessionMinutes(value / 60);
 }
 
+/** One [seconds, latitude, longitude, accuracy] fix, later than every fix before it. */
+function validFix(fix: readonly number[], last: number | undefined) {
+  if (!Array.isArray(fix) || fix.length !== 4) return false;
+  const [stamp, lat, lon, accuracy] = fix;
+  return bounded(stamp, 0, 1e11) && bounded(lat, -90, 90) && bounded(lon, -180, 180) &&
+    bounded(accuracy, 0, 10000) && !(last !== undefined && stamp <= last);
+}
+
 /** Transient authenticated fixes in separate unpaused legs. Return only scalar evidence. */
 export function routeSummary(kind: string, legs: readonly (readonly (readonly number[])[])[], elapsed: number, distanceM: number) {
   if (!lookup(catalog.recorder_kmh, kind) || !Array.isArray(legs) || !legs.length) return null;
@@ -20,10 +28,8 @@ export function routeSummary(kind: string, legs: readonly (readonly (readonly nu
     if (!Array.isArray(leg) || leg.length < 2) return null;
     let previous: readonly number[] | undefined;
     for (const fix of leg) {
-      if (!Array.isArray(fix) || fix.length !== 4) return null;
+      if (!validFix(fix, last)) return null;
       const [stamp, lat, lon, accuracy] = fix;
-      if (!bounded(stamp, 0, 1e11) || !bounded(lat, -90, 90) || !bounded(lon, -180, 180) ||
-        !bounded(accuracy, 0, 10000) || (last !== undefined && stamp <= last)) return null;
       first ??= stamp;
       last = stamp;
       if (previous) {
@@ -94,13 +100,18 @@ export function timingDose(m: Pin, a: Action) {
   if (a.kind !== m.timing_owner || !m.sleep_provider || a.provider !== m.sleep_provider ||
     a.proof !== "device" || a.original !== true || a.week_sealed !== true || a.stream_verified !== true ||
     a.day !== offset(m.week, 6) || a.received <= a.day || a.dose !== 1) return null;
-  if (a.kind === "sri_week") {
-    const { paired_s: paired, matching_s: same } = a;
-    if (a.protocol !== "windred_24h" || a.stable_offset !== true ||
-      !bounded(paired, 120 * 3600, 144 * 3600) || !Number.isInteger(paired) ||
-      !bounded(same, 0, paired) || !Number.isInteger(same)) return null;
-    return sriLogBenefit(200 * same / paired - 100);
-  }
+  return a.kind === "sri_week" ? sriDose(a) : onsetDose(m, a);
+}
+
+function sriDose(a: Action) {
+  const { paired_s: paired, matching_s: same } = a;
+  if (a.protocol !== "windred_24h" || a.stable_offset !== true ||
+    !bounded(paired, 120 * 3600, 144 * 3600) || !Number.isInteger(paired) ||
+    !bounded(same, 0, paired) || !Number.isInteger(same)) return null;
+  return sriLogBenefit(200 * same / paired - 100);
+}
+
+function onsetDose(m: Pin, a: Action) {
   if (m.shift_worker !== false || !Array.isArray(a.nights) || a.nights.length > 7) return null;
   const nights = new Map<string, number>();
   for (const night of a.nights) {

@@ -29,6 +29,13 @@ export interface Receipt {
   balance: Amounts;
 }
 
+/** Valid cadence samples for a step preview. Fewer than three fall back to the catalogue cadence. */
+function cadenceSamples(cadences: unknown, fallback: number): number[] | null {
+  const values = cadences ?? [];
+  if (!Array.isArray(values) || values.length > 28 || !Array.from(values).every(v => bounded(v, 1, 300))) return null;
+  return values.length >= 3 ? values : [fallback];
+}
+
 /** One time-2 Monday week, with admissions in commit order. */
 export class Week {
   private readonly pin: Pin;
@@ -155,9 +162,8 @@ export class Week {
     if (fallback === undefined || (m.lane !== "steps" && m.lane !== "steps_zones") || !m.eligible || !m.movement_ok ||
       !m.step_provider || m.step_provider === "research_hip" || !bounded(distance(day, m.week), 0, 6) ||
       !validSessionMinutes(minutes) || !Number.isInteger(preCount) || !bounded(preCount, this.state.days.steps.get(day) ?? 0, max)) return null;
-    const values = cadences ?? [];
-    if (!Array.isArray(values) || values.length > 28 || !Array.from(values).every(v => bounded(v, 1, 300))) return null;
-    const samples: number[] = values.length >= 3 ? values : [fallback];
+    const samples = cadenceSamples(cadences, fallback);
+    if (!samples) return null;
     const base = structuredClone(this.state);
     this.fund(base, "steps", day, preCount);
     const sum = emptyAmounts();
