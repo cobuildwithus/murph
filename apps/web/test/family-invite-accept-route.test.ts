@@ -53,6 +53,7 @@ beforeEach(async () => {
   });
   mocks.readHostedMemberIdentity.mockResolvedValue({ phoneNumber: "+48600000000" });
   mocks.readHostedAccountSettingsSnapshot.mockResolvedValue({
+    referralIdentityKey: "member_mom",
     email: { address: "mom@example.com", verifiedAt: "2026-06-24T00:00:00.000Z" },
   });
   mocks.readHostedFamilyInviteAcceptanceView.mockResolvedValue(ACTIVE_PHONE_BOUND);
@@ -104,6 +105,7 @@ test("accepts an email-bound invite to an active plan", async () => {
 
 test("passes a null email when the member's email is not verified", async () => {
   mocks.readHostedAccountSettingsSnapshot.mockResolvedValueOnce({
+    referralIdentityKey: "member_mom",
     email: { address: "unverified@example.com", verifiedAt: null },
   });
 

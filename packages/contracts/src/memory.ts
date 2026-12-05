@@ -59,13 +59,32 @@ export const memoryDemographicsPatchSchema = z.object({
   }
 });
 
+export const memoryDemographicsBirthYearSourceSchema = z.enum(["dob", "year", "age"]);
+export type MemoryDemographicsBirthYearSource = z.infer<typeof memoryDemographicsBirthYearSourceSchema>;
+
 export const memoryDemographicsSchema = z.object({
   birthYear: z.number().int().nullable(),
   birthYearPrecision: z.enum(["exact", "approximate"]).nullable(),
+  birthYearSource: memoryDemographicsBirthYearSourceSchema.nullable().optional(),
   biologicalSex: z.enum(["female", "male"]).nullable(),
   status: z.enum(["resolved", "unresolved"]),
   revision: z.string().regex(/^[a-f0-9]{64}$/u),
 }).strict();
+
+export interface MemoryDemographicsProjection {
+  birthYear: number | null;
+  birthYearPrecision: "exact" | "approximate" | null;
+  birthYearSource?: MemoryDemographicsBirthYearSource | null;
+  biologicalSex: "female" | "male" | null;
+  status: "resolved" | "unresolved";
+}
+
+export interface MemoryDemographicsPatchEntry {
+  patch: MemoryDemographicsPatch;
+  requestedAt: string;
+  /** True when the runtime already validated and accepted this patch without conflict. */
+  settled?: boolean;
+}
 
 export type MemoryDemographics = z.infer<typeof memoryDemographicsSchema>;
 export type MemoryDemographicsPatch = z.infer<typeof memoryDemographicsPatchSchema>;
@@ -555,6 +574,9 @@ export async function resolveMemoryDemographics(input: MemoryDocument): Promise<
   const selected = records.map(({ id, section, text, createdAt, updatedAt }) =>
     ({ id, section, text, createdAt, updatedAt })).sort((a, b) => a.id.localeCompare(b.id));
   const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(selected)));
+  // Consumer-first rollout: `memoryDemographicsSchema` accepts optional
+  // `birthYearSource` now, while producers omit it until all deployed Web and
+  // Worker readers accept the field under strict validation.
   return {
     birthYear: birth.year,
     birthYearPrecision: birth.precision,
@@ -565,7 +587,9 @@ export async function resolveMemoryDemographics(input: MemoryDocument): Promise<
 }
 
 function resolveMemoryBirthFacts(facts: ReadonlyMap<MemoryDemographicKind, MemoryDemographic>, invalid: boolean): {
-  year: number | null; precision: "exact" | "approximate" | null; invalid: boolean;
+  year: number | null;
+  precision: "exact" | "approximate" | null;
+  invalid: boolean;
 } {
   const years = [...facts.values()].flatMap(fact => fact.kind === "dob" || fact.kind === "year" ? [fact.year] : []);
   const age = facts.get("age");
@@ -577,8 +601,108 @@ function resolveMemoryBirthFacts(facts: ReadonlyMap<MemoryDemographicKind, Memor
   if (invalid || new Set(years).size > 1 || disagreesWithAge) {
     return { year: null, precision: null, invalid: true };
   }
-  if (exact !== null) return { year: exact, precision: "exact", invalid: false };
+  if (exact !== null) {
+    return { year: exact, precision: "exact", invalid: false };
+  }
   return { year: approximate, precision: approximate === null ? null : "approximate", invalid: false };
+}
+
+interface ProjectedBirthState {
+  birthYear: number | null;
+  birthYearPrecision: "exact" | "approximate" | null;
+  birthYearSource: MemoryDemographicsBirthYearSource | null | undefined;
+}
+
+function applyProjectedBirthPatch(
+  state: ProjectedBirthState,
+  entry: MemoryDemographicsPatchEntry,
+): ProjectedBirthState | null {
+  const { patch } = entry;
+  if (patch.birthYear === undefined && patch.age === undefined) return state;
+  if (patch.birthYear === null || patch.age === null) {
+    return { birthYear: null, birthYearPrecision: null, birthYearSource: null };
+  }
+  if (patch.birthYear !== undefined) {
+    return applyProjectedBirthYearPatch(state, patch.birthYear, entry.settled === true);
+  }
+  const asOf = entry.requestedAt.slice(0, 10);
+  if (!validDemographicDate(asOf)) return null;
+  return applyProjectedAgePatch(state, Number(asOf.slice(0, 4)) - patch.age!, entry.settled === true);
+}
+
+function applyProjectedBirthYearPatch(
+  state: ProjectedBirthState,
+  birthYear: number,
+  settled: boolean,
+): ProjectedBirthState | null {
+  if (state.birthYearSource === "dob" && state.birthYear !== null) {
+    return state.birthYear === birthYear ? state : null;
+  }
+  if (state.birthYearSource === undefined && state.birthYearPrecision === "exact" && state.birthYear !== null) {
+    if (state.birthYear === birthYear) return state;
+    if (!settled) return null;
+  }
+  return { birthYear, birthYearPrecision: "exact", birthYearSource: "year" };
+}
+
+function applyProjectedAgePatch(
+  state: ProjectedBirthState,
+  approx: number,
+  settled: boolean,
+): ProjectedBirthState | null {
+  const matchesExisting = state.birthYear === approx || state.birthYear === approx - 1;
+  if (state.birthYearSource === "dob" && state.birthYear !== null) {
+    return matchesExisting ? state : null;
+  }
+  if (state.birthYearSource === undefined && state.birthYearPrecision === "exact" && state.birthYear !== null) {
+    if (matchesExisting) return state;
+    return settled ? { birthYear: approx, birthYearPrecision: "approximate", birthYearSource: "age" } : null;
+  }
+  return { birthYear: approx, birthYearPrecision: "approximate", birthYearSource: "age" };
+}
+
+/**
+ * Projects queued or settled `demographics.set` patches onto a resolved
+ * demographics snapshot using the same DOB/year/age precedence and atomic
+ * conflict rules as `setMemoryDemographics` + `resolveMemoryDemographics`.
+ */
+export function projectMemoryDemographicsPatch<T extends MemoryDemographicsProjection>(
+  base: T,
+  entries: readonly MemoryDemographicsPatchEntry[],
+): { demographics: T; changed: boolean } {
+  if (base.status !== "resolved" || entries.length === 0) {
+    return { demographics: base, changed: false };
+  }
+  let birth: ProjectedBirthState = {
+    birthYear: base.birthYear,
+    birthYearPrecision: base.birthYearPrecision,
+    birthYearSource: base.birthYearSource,
+  };
+  let biologicalSex = base.biologicalSex;
+  for (const entry of entries) {
+    const nextBirth = applyProjectedBirthPatch(birth, entry);
+    if (!nextBirth) continue;
+    birth = nextBirth;
+    if (entry.patch.biologicalSex !== undefined) {
+      biologicalSex = entry.patch.biologicalSex;
+    }
+  }
+  const changed = birth.birthYear !== base.birthYear
+    || birth.birthYearPrecision !== base.birthYearPrecision
+    || biologicalSex !== base.biologicalSex;
+  if (!changed) return { demographics: base, changed: false };
+  return {
+    demographics: {
+      ...base,
+      birthYear: birth.birthYear,
+      birthYearPrecision: birth.birthYearPrecision,
+      ...(Object.hasOwn(base, "birthYearSource")
+        ? { birthYearSource: birth.birthYearSource ?? null }
+        : {}),
+      biologicalSex,
+    },
+    changed: true,
+  };
 }
 
 /** Validates the patch at admission time without making replay depend on today's year. */

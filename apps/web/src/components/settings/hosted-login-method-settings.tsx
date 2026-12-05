@@ -29,7 +29,7 @@ export function HostedLoginMethodSettings({ account, murphPhoneNumber, openEmail
   useEffect(() => { if (openEmailLink) stripSettingsQueryParam("addEmail"); }, [openEmailLink]);
   return <>
     <HostedLoginMethodSettingsView account={account} murphPhoneNumber={murphPhoneNumber} onSelect={setSelection}
-      referralAction={<HostedSignupReferralLinkButton identityKey={account.referralIdentityKey ?? "referral-settings-preview"} />} />
+      referralAction={<HostedSignupReferralLinkButton identityKey={account.referralIdentityKey} />} />
     {selection ? <HostedLoginMethodDialog key={`${selection.method}:${selection.operation}`} {...selection} onOpenChange={(open) => { if (!open) setSelection(null); }} /> : null}
   </>;
 }

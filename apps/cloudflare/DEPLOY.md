@@ -178,16 +178,17 @@ selector, custom sizing, bootstrap and dedicated rollout are removed. The
 `runner-small--v-...` targets. Fresh preparation and binding are rejected;
 existing exact bindings still use the ordinary checkpoint and retirement owner.
 
-Migration history ends at `v9`. Normal releases use `wrangler versions upload`
+Wrangler migration `v9` added `SmallRunnerContainer`. Migration `v10` deleted
+`UserRunnerDurableObject`. Normal releases use `wrangler versions upload`
 without a namespace migration. Release staging retains the existing small
 application's exact image, resources and capacity; its zero-capacity scaffold
 entry neither provisions an absent application nor changes a live one. It is
 excluded from image admission and native rollout. The regular member budget
 and isolated smoke capacity are unchanged.
 
-Physical deletion is deferred. It is unnecessary for ordinary releases and
-permanently destroys namespace data. Before proposing a later deletion, prove
-no persisted active or pending UserRunner target references the namespace,
+Ordinary releases retain the small-runner namespace. Deleting it permanently
+destroys its data. Before proposing deletion, prove that no persisted runtime
+owner references a target in the namespace,
 no invocation or instance remains, and the last workspace checkpoint committed.
 Zero native instances alone is insufficient. A later reviewed retirement must
 use protected `wrangler deploy --containers-rollout=none`, retain regular native
@@ -658,14 +659,12 @@ open-browser window has drained and rollback artifacts below the reader floor
 are retired, a separate release may remove the legacy producer/ref/reader
 together.
 
-Browser Vault publication also participates in account-deletion draining. The
-UserRunner admits each publication under the exact runtime write fence, all 36
-object writes settle before that admission is released, and
-deletion stops the runner before inspecting the durable admission. If the
-publishing request died without releasing it, deletion establishes a 60-second
-post-stop drain before its final prefix sweep; this is longer than the Workers
-30-second post-disconnect extension window and prevents a late encrypted object
-from recreating member data after deletion completes.
+Before writing Browser Vault bytes, the Worker admits all 36 uploads through
+Web. Postgres checks the runtime write fence and records a receipt for each
+upload. The Worker releases receipts after completion or confirmed abort.
+Account deletion must reconcile outstanding uploads before its final prefix
+sweep. The 60-second post-stop drain applies only to legacy replica receipts
+without a multipart upload ID.
 
 The replica write owner encodes the complete plan before `beforeWrite` admits
 any PUT or records its top-level orphan candidate. Temporary parsed/split
@@ -2432,10 +2431,10 @@ This rollout has an irreversible transcript cutover and must use two phases:
    It repeats only the wake, attempt-marker reset, and CAS advance; it does not
    alter content or checkpoint time. Start the drain window from that recovery
    migration and keep monitoring the same due queue to zero.
-4. Keep legacy unstamped transcript entries intact for 14 complete days after
+4. Keep legacy unstamped transcript entries intact for 30 complete days after
    the convergence instant and until phase one has drained, whichever is later.
    Newly stamped entries and the other receipt-owned message carriers use their
-   exact inclusive 14-day deadlines after their initial snapshot drain.
+   exact inclusive 30-day deadlines after their initial snapshot drain.
 5. Only after both gates, ship a separate phase-two migration that
    re-arms persisted snapshots again and enables retirement of every remaining
    unstamped user transcript entry. Verify retention wake convergence,

@@ -2,7 +2,10 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { parseInput } from "@murphai/hosted-execution/request-input";
 import { listHostedBrowserVaultReplicaSiblingObjectKeys, browserVaultReplicaShardObjectKey, browserVaultReplicaMetricBucketObjectKey } from "./storage-paths.ts";
 export { listHostedBrowserVaultReplicaSiblingObjectKeys } from "./storage-paths.ts";
-import { BROWSER_VAULT_REPLICA_SCHEMA } from "@murphai/contracts/browser-vault";
+import {
+  BROWSER_VAULT_REPLICA_SCHEMA,
+  requireNonNegativeDecimalSeq,
+} from "@murphai/contracts/browser-vault";
 import {
   buildHostedStorageAad as buildRuntimeHostedStorageAad,
   decodeHostedDataKeyEnvelopeWrap,
@@ -362,6 +365,9 @@ export function createHostedBrowserVaultReplicaStore(input: {
         generatedAt: parsed.generatedAt,
         ...(parsed.generation === undefined ? {} : { generation: parsed.generation }),
         keyId: createBrowserVaultReplicaKeyId(parsed.source.dataVersion),
+        ...(parsed.memberActionsThrough === undefined
+          ? {}
+          : { memberActionsThrough: parsed.memberActionsThrough }),
         metricBuckets,
         objectKey,
         replicaSchema: BROWSER_VAULT_REPLICA_SCHEMA,
@@ -763,6 +769,7 @@ function createBrowserVaultReplicaKeyId(dataVersion: string): string {
 function parseBrowserVaultReplicaStorageInput(value: unknown): {
   generatedAt: string;
   generation?: number;
+  memberActionsThrough?: string;
   source: {
     dataVersion: string;
     sourceBundleHash: string;
@@ -782,6 +789,14 @@ function parseBrowserVaultReplicaStorageInput(value: unknown): {
     ...(record.generation === undefined
       ? {}
       : { generation: requirePositiveSafeInteger(record.generation, "Browser vault replica generation") }),
+    ...(record.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            record.memberActionsThrough,
+            "Browser vault replica memberActionsThrough",
+          ),
+        }),
     source: {
       dataVersion: requireString(source.dataVersion, "Browser vault replica dataVersion"),
       sourceBundleHash: requireString(source.sourceBundleHash, "Browser vault replica sourceBundleHash"),

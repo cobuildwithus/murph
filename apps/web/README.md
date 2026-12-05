@@ -2053,17 +2053,13 @@ invalid content. Live Retell consultation retains its 10-second deadline across
 token exchange and KMS and honors an earlier caller abort. Consultation does not
 retry provider calls.
 
-This is the reader-removal stage, following the separately reviewed deletion
-capability in PR #3185. Before this reader-removal PR can merge or deploy, the
-hosted execution owner must deploy that capability, complete the authorized
-legacy-record deletion, and verify the result. The capability's bounded
-selector does not cover every possible legacy row: final verification must
-show no remaining plaintext anywhere in the phone table and no missing or
-empty brief ciphertext. Record only aggregate outcomes and deployment/drain
-evidence, never identifiers, call content, ciphertext, or provider error bodies.
-There is no approved local execution path against production. The execution
-owner uses the reviewed hosted path; this code change does not perform the
-deletion or a deployment.
+PR #3185 provided the temporary hosted deletion capability that preceded
+encrypted-only readers. Its bounded selector required a final table-wide check
+for remaining plaintext and missing or empty brief ciphertext. The execution
+owner uses the reviewed hosted path and records only aggregate outcomes and
+deployment and drain evidence. There is no approved local execution path
+against production. Verify ciphertext readiness before approving the merge
+and deploy of an encrypted-only reader in each environment.
 
 The validated predeploy migration
 `20260910210000_require_hosted_phone_call_encrypted_private_content`
@@ -2075,27 +2071,20 @@ Any retained plaintext or missing/empty brief ciphertext fails the migration.
 It does not delete, encrypt, or rewrite call content. Presence checks do not
 replace secure-box authentication when the content is read.
 
-This stage removes the plaintext fields from the Prisma model, plaintext
-readers, the backfill script/library, and the temporary Ops deletion route and
-service. The physical JSON columns remain for older deployed code throughout
-the reader rollout. Current writes store encrypted content only. Result
-notification append retains the member-first lock and call-row existence
-check, so a late callback cannot append work for a deleted call.
+The encrypted-only release removed the Prisma plaintext fields, readers,
+backfill tooling, and temporary Ops deletion route. Result notification
+append retains the member-first lock and call-row existence check for late
+callbacks.
 
-Keep the separate column-DROP contract PR unmerged until the encrypted-only
-reader build is deployed and all older phone-capable function instances and
-deployment-pinned phone-call Workflows have drained. Prove the exact production
-deployment before and after that drain; include older start, result, and
-notification/reconciliation executions. The standard 300-second function
-interval alone cannot prove that deployment-pinned Workflows are finished.
-The automatic postdeploy contract executor's opt-in does not hold a particular
-migration: keep DROP SQL out of the reader release and hold its separate PR
-until the execution owner records the complete drain. Then use the existing
-reviewed contract-migration workflow for the later column removal.
+The [phone-call contract migration](prisma/contract-migrations/20260910220000_drop_hosted_phone_call_plaintext/migration.sql)
+drops the physical JSON columns. For each environment, verify the encrypted-only
+deployment before and after the older phone-capable functions drain. Confirm
+that deployment-pinned start, result, and notification/reconciliation Workflows
+have settled separately from the 300-second function drain. Check the contract
+migration record and schema to establish whether the drop ran there.
 
-Preserve the encrypted-only writer rollback floor during this rollout. Once
-the columns are dropped, the encrypted-only reader build becomes the schema
-compatibility floor; use a compatible deployment or forward fix.
+Keep the encrypted-only writer as the rollback floor during the reader rollout.
+Once the columns are dropped, rollback also requires an encrypted-only reader.
 
 ## Clinical outcome counts
 
@@ -2615,18 +2604,13 @@ Current hosted billing assumptions:
   does not snapshot the population, pause usage, overlap interactive
   transactions, or add a campaign, queue, scheduler, or duplicate usage read
   model.
-- Delayed legacy Stripe trial objects remain eligible only for exact bounded
-  reconciliation or cleanup. They cannot create, extend, or restore free
-  access; starter capacity and paid invoices are the current authorities.
-- The legacy provider-object drain is complete: an authenticated production
-  apply retired 69 exact candidates, then its automatic verification reported
-  zero remaining candidates and convergence. The one-time Ops control, batch
-  route and service, CLI, and checkout-time per-member cleanup owner were
-  removed. Ordinary paid Checkout no longer retrieves or cancels a legacy
-  subscription. Keep the accepted legacy Pulse Price plus delayed-event,
-  Family-conversion, and account-deletion guards through the maximum
-  delayed-event and manual-replay horizon; then remove that remaining bounded
-  compatibility together in a separate contracting change.
+- The unpaid trial drain retired 69 provider objects and its delayed-event
+  window is complete. Unbound retired unpaid trial events and unpaid trial
+  Checkout events produce an empty activation outcome. Starter capacity comes
+  from the Starter ledger. Legacy paid subscriptions still reconcile against
+  their bound identity and known policy, with paid invoices proving conversion.
+  Family reconciliation and account deletion keep their ordinary guards.
+  See [Starter usage](../../agent-docs/product-specs/starter-usage.md).
 - `/ops/email` is the operator-only member email composer. It accepts up to 100
   explicit hosted member IDs plus one plain-text subject and body. Preview
   resolves verified email first and falls back to the stored Stripe checkout

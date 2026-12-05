@@ -319,6 +319,7 @@ const EMPTY_ACCOUNT_SETTINGS = {
     number: null,
     verifiedAt: null,
   },
+  referralIdentityKey: "member_123",
   telegram: {
     telegramUserId: null,
   },
@@ -384,6 +385,7 @@ beforeEach(() => {
     credits: [],
     missions: [],
     missionsEnabled: false,
+    referralIdentityKey: "member_123",
   });
   mocks.readHostedUsageCreditPurchaseTargetForPayer.mockResolvedValue({
     beneficiaryMemberId: "member_123",
@@ -1024,6 +1026,7 @@ test("SettingsPage reads the app session and persisted account settings into the
       number: "+15550100002",
       verifiedAt: "2025-03-27T08:00:00.000Z",
     },
+    referralIdentityKey: "member_123",
     telegram: {
       telegramUserId: "456",
     },
@@ -1088,6 +1091,7 @@ test("SettingsPage reads the app session and persisted account settings into the
       },
     ],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   } as const;
   mocks.readHostedAiUsageActivity.mockResolvedValue(usageActivity);
 
@@ -2513,6 +2517,7 @@ test("SettingsPage passes a pending Murph text line to account settings", async 
       number: "+15550100002",
       verifiedAt: "2025-03-27T08:00:00.000Z",
     },
+    referralIdentityKey: "member_123",
     telegram: {
       telegramUserId: null,
     },
@@ -2568,6 +2573,7 @@ test.each([
     account: {
       email: { address: "member@example.com", verifiedAt: "2025-03-27T08:30:00.000Z" },
       phone: { number: null, verifiedAt: null },
+      referralIdentityKey: "member_123",
       telegram: { telegramUserId: null },
     },
   });
@@ -2575,6 +2581,7 @@ test.each([
     credits: [],
     missions: [],
     missionsEnabled: missions,
+    referralIdentityKey: "member_123",
   });
   mocks.resolveMurphContactOptions.mockReturnValue(route ? [route] : []);
 
@@ -2629,6 +2636,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
         number: null,
         verifiedAt: null,
       },
+      referralIdentityKey: "member_123",
       telegram: {
         telegramUserId: null,
       },
@@ -2638,6 +2646,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
     credits: [],
     missions: [],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   });
   mocks.resolveMurphContactOptions.mockImplementation((input) =>
     input?.contactChannels?.email === true
@@ -2683,6 +2692,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
     }],
     missions: [],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   });
   renderToStaticMarkup(await SettingsPage({ searchParams: Promise.resolve({}) }));
   expect(mocks.HostedAiUsageActivity).toHaveBeenCalledWith(
@@ -2710,6 +2720,7 @@ test("SettingsPage omits an empty email-only invitation but preserves activity h
       title: "Completed mission",
     }],
     missionsEnabled: true,
+    referralIdentityKey: "member_123",
   });
   renderToStaticMarkup(await SettingsPage({ searchParams: Promise.resolve({}) }));
   expect(mocks.HostedAiUsageActivity).toHaveBeenCalledWith(
@@ -3001,6 +3012,7 @@ test("SettingsPage awaits database-backed settings reads one at a time", async (
       credits: [],
       missions: [],
       missionsEnabled: false,
+      referralIdentityKey: "member_123",
     }),
   );
   mocks.readHostedPersonalUsageCreditOfferCodes.mockImplementation(
@@ -3163,6 +3175,7 @@ test("SettingsPage renders canonical Telegram ownership without reading provider
       number: null,
       verifiedAt: null,
     },
+    referralIdentityKey: "member_123",
     telegram: {
       telegramUserId: "456",
     },

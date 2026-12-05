@@ -12,10 +12,21 @@ export function isHostedClinicalEnrichmentWakeItem(item: HostedSystemMailboxPend
   return item.routeAction === "apply-clinical-enrichment";
 }
 
+export function isHostedClinicalSyncWakeItem(item: HostedSystemMailboxPendingItem): boolean {
+  return item.routeAction === "run-clinical-records-sync";
+}
+
 /** A due pointer is the durable successor this invocation would otherwise restore for. */
 export function hasDueHostedClinicalEnrichmentWake(state: HostedSystemMailboxState, nowMs: number): boolean {
   return state.pending.some((item) => isHostedClinicalEnrichmentWakeItem(item)
     && item.status === "pending" && Date.parse(item.nextAttemptAt ?? item.occurredAt) <= nowMs);
+}
+
+/** A due clinical retrieval pointer resumes in this container after a receipt-compaction or sibling checkpoint. */
+export function hasDueHostedClinicalSyncWake(state: HostedSystemMailboxState, nowMs: number): boolean {
+  return state.pending.some((item) => isHostedClinicalSyncWakeItem(item)
+    && item.status === "pending"
+    && (item.nextAttemptAt === null || Date.parse(item.nextAttemptAt) <= nowMs));
 }
 
 function enrichmentItemId(jobId: string): string {

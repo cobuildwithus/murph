@@ -116,6 +116,21 @@ it("draws declared better sides, end caps, and spaced labels with priority for t
   expect(albumin.labels.every(l => l.at === edge || Math.abs(l.at - edge) >= 0.12)).toBe(true);
 });
 
+it("writes a bar's own text short and leaves the row's value whole", () => {
+  const labs = [{ date, marker: "rdw", value: 11.8, unit: "%" }];
+  const factors = buildCurrentViews(input({ profile, body: [{ date, bmi: 21.8 }], checkins: [{ date, smoking: "never" }], labs })).you.factors;
+  const row = (key: string) => factors.find(f => f.key === key)!;
+  expect(row("rdw")).toMatchObject({ value: "11.8", unit: "%", bar: { youText: "11.8%" } });
+  expect(row("rdw").bar!.labels[0].text).toMatch(/^1\d(\.\d)?%$/);
+  expect(row("bmi")).toMatchObject({ value: "21.8", bar: { youText: "21.8", labels: [{ text: "20" }, { text: "25" }] } });
+  expect(row("smoking")).toMatchObject({ value: "Never", bar: { youText: "Never", labels: [{ text: "Never" }, { text: "Current" }] } });
+  const view = JSON.parse(readFileSync(
+    new URL("../../../test/fixtures/health-you/goldens/you-complete.json", import.meta.url), "utf8"));
+  const sleep: Factor = view.factors.find((r: Factor) => r.key === "sleepTime");
+  expect(sleep.value).toMatch(/^\dh \d+m$/);
+  expect(sleep.bar).toMatchObject({ youText: sleep.value.replace(/h 0m$/, "h"), labels: [{ text: "7h" }, { text: "9h" }] });
+});
+
 it("uses the weekly lifting threshold on every rung and re-scores the nearest weekly answer", () => {
   const views = model.catalog.lifting.curve.rows.map(({ value }) => buildCurrentViews(input({
     profile, checkins: [{ date, method_verified: true, lifting: value, smoking: "never" }],
@@ -226,9 +241,183 @@ it("uses the same earlier reading for position and direction, including two heal
   // As far under the range as it is now over it.
   expect(change(17, 28).change?.better).toBeNull();
   expect(change(20, 24).change?.better).toBeNull();
+  // Both readings sit past the end of the bar, so the dot has nowhere to point from.
   const clipped = change(44, 50);
-  expect(clipped.bar).toMatchObject({ from: 1, you: 1 });
+  expect(clipped.bar!.you).toBe(1);
+  expect(clipped.bar).not.toHaveProperty("from");
   expect(clipped.change?.better).toBe(false);
+});
+
+it("puts a comparable earlier reading on the bar however small the move and keeps the words for a tenth", () => {
+  const earlier = "2031-10-13";
+  const bmi = (before: number, now: number) => buildViews(input({ profile, joined: earlier,
+    body: [{ date: earlier, bmi: before }, { date, bmi: now }], checkins: [{ date, smoking: "never" }] }))
+    .you.factors.find(f => f.key === "bmi")!;
+  const drift = bmi(27, 28);
+  expect(drift.change).toBeNull();
+  expect(drift.bar!.you).toBeCloseTo((28 - 15) / 25);
+  expect(drift.bar!.from).toBeCloseTo((27 - 15) / 25);
+  // The same reading twice sits on the dot.
+  expect(bmi(28, 28).bar).not.toHaveProperty("from");
+  const moved = bmi(36, 28);
+  expect(moved.change).toEqual({ from: "36", direction: "down", better: true });
+  expect(moved.bar!.from).toBeCloseTo((36 - 15) / 25);
+});
+
+it("leaves the earlier position off the bar when the earlier reading is another series or its wording is unknown", () => {
+  const joined = offset(date, -200);
+  const steps = (later: string) => {
+    const metrics = Array.from({ length: 201 }, (_, i) => ({ date: offset(joined, i), key: "steps", method: "device",
+      provider: i > 100 ? later : "garmin", unit: "steps", value: i > 100 ? 7600 : 7200 }));
+    return buildViews(input(adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] })))
+      .you.factors.find(f => f.key === "steps")!;
+  };
+  const same = steps("garmin");
+  expect(same.change).toBeNull();
+  expect(same.bar!.from).toBeCloseTo(7200 / 12000);
+  // A new watch starts a new series, and its counts are not the old watch's.
+  const switched = steps("apple");
+  expect(switched).toMatchObject({ value: "7,600", change: null });
+  expect(switched.bar!.you).toBeCloseTo(7600 / 12000);
+  expect(switched.bar).not.toHaveProperty("from");
+
+  // "Rarely or never" and "Sometimes" share one code, so the earlier answer has no known place on the bar.
+  const { source, protocol, unit } = model.evidence.factors.sleep_initiation;
+  const asked = (was: string) => buildViews({ ...input({ profile, joined: "2031-10-13", checkins: [{ date, smoking: "never" }],
+    extensions: [{ key: "sleep_initiation", value: was, date: "2031-10-13", source, protocol, unit },
+      { key: "sleep_initiation", value: "infrequent", date, source, protocol, unit }] }),
+    answers: new Map([["sleep_initiation", { value: "Sometimes", expired: false }]]) })
+    .you.factors.find(f => f.key === "sleep_initiation")!;
+  const unchanged = asked("infrequent").bar;
+  expect(unchanged).toMatchObject({ stepped: true, you: 0.5 });
+  expect(unchanged).not.toHaveProperty("from");
+  expect(asked("most").bar!.from).toBeCloseTo(2.5 / 3);
+});
+
+it("compares a wearable reading across a backfill or a gap in wear, and not across watches or from under a week of days", () => {
+  const joined = offset(date, -200);
+  const days = (key: string, unit: string, from: number, to: number, value: number, extra: Observation = {}) =>
+    Array.from({ length: to - from + 1 }, (_, i) => ({ date: offset(date, from + i), key, method: "device", provider: "garmin",
+      unit, value, ...extra }));
+  const steps = (from: number, to: number, value: number, extra?: Observation) => days("steps", "steps", from, to, value, extra);
+  const row = (key: string, metrics: Observation[]) =>
+    buildViews(input(adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] }))).you.factors.find(f => f.key === key)!;
+  // The watch was connected 120 days ago. A history pull 20 days ago filled in the 80 days before that, so
+  // the week Murph scored 16 weeks back saw a stream that started later than the one it sees today.
+  const pulled = { reported_at: offset(date, -20) };
+  const backfilled = row("steps", [...steps(-200, -121, 7200, pulled), ...steps(-120, -100, 7200), ...steps(-99, 0, 8400)]);
+  expect(backfilled).toMatchObject({ value: "8,400", change: { from: "7,200", direction: "up", better: true } });
+  expect(backfilled.bar!.from).toBeCloseTo(7200 / 12000);
+
+  // Three weeks off the wrist restart the stream on the same watch.
+  const sleep = row("sleepTime", [...days("total-sleep-minutes", "min", -200, -70, 390), ...days("total-sleep-minutes", "min", -49, 0, 440)]);
+  expect(sleep).toMatchObject({ value: "7h 20m", change: { from: "6h 30m", direction: "up", better: true } });
+  expect(sleep.bar!.from).toBeLessThan(sleep.bar!.you);
+  const pulse = row("restingHeartRate", [...days("resting-heart-rate", "bpm", -200, -70, 66), ...days("resting-heart-rate", "bpm", -49, 0, 58)]);
+  expect(pulse).toMatchObject({ value: "58", change: { from: "66", direction: "down" } });
+  expect(pulse.bar!.from).toBeGreaterThan(pulse.bar!.you);
+
+  // Another watch counts differently, however far the number moved.
+  const switched = row("steps", [...steps(-200, -100, 7200), ...steps(-99, 0, 8400, { provider: "apple" })]);
+  expect(switched).toMatchObject({ value: "8,400", change: null });
+  expect(switched.bar).not.toHaveProperty("from");
+
+  // The watch's first scored week rests on five days of 5,000 steps: too few to measure a move from, so the
+  // row reads its first full week. A row with no day count still reads its oldest week.
+  const fresh = buildViews(input(adapt({ profile, joined, checkins: [{ date, smoking: "never" }],
+    metrics: [...steps(-116, -112, 5000), ...steps(-111, -100, 7200), ...steps(-99, 0, 8400)],
+    body: [{ date: offset(date, -182), bmi: 27 }, { date: offset(date, -105), bmi: 31 }, { date, bmi: 28 }] }))).you.factors;
+  const early = fresh.find(f => f.key === "steps")!;
+  expect(early).toMatchObject({ value: "8,400", change: { from: "7,200", direction: "up", better: true } });
+  expect(early.bar!.from).toBeCloseTo(7200 / 12000);
+  expect(fresh.find(f => f.key === "bmi")!.bar!.from).toBeCloseTo((27 - 15) / 25);
+  // Four days back on the wrist after a gap are too few to say today's number moved.
+  const resumed = row("steps", [...steps(-200, -30, 7200), ...steps(-3, 0, 8400)]);
+  expect(resumed.value).toBe("8,400");
+  expect(resumed).not.toHaveProperty("change");
+  expect(resumed.bar).not.toHaveProperty("from");
+  // Twelve days off do not restart the stream, so its day count stays long. Today's number still rests on
+  // three days. A full week back on the wrist reads the move.
+  const sparse = row("steps", [...steps(-200, -14, 7200), ...steps(-2, 0, 8400)]);
+  expect(sparse.value).toBe("8,400");
+  expect(sparse).not.toHaveProperty("change");
+  expect(sparse.bar).not.toHaveProperty("from");
+  expect(row("steps", [...steps(-200, -14, 7200), ...steps(-6, 0, 8400)]).change).toMatchObject({ from: "7,200", direction: "up" });
+  // A latest day three days old does not change the count: a full week reads the move and six days do not.
+  expect(row("steps", [...steps(-200, -100, 7200), ...steps(-99, -3, 8400)]).change).toMatchObject({ from: "7,200", direction: "up" });
+  expect(row("steps", [...steps(-200, -20, 7200), ...steps(-8, -3, 8400)])).not.toHaveProperty("change");
+});
+
+it("reads the oldest reading that compares with today's, past another watch, a pause, or an answer sessions outranked", () => {
+  const joined = offset(date, -200), cap = offset(date, -35);
+  const factor = (evidence: MemberEvidence, key: string, ageHistoryFrom?: string) =>
+    buildViews({ ...input(evidence), ageHistoryFrom }).you.factors.find(f => f.key === key)!;
+  const steps = (from: number, to: number, value: number, provider: string) => Array.from({ length: to - from + 1 }, (_, i) =>
+    ({ date: offset(date, from + i), key: "steps", method: "device", provider, unit: "steps", value }));
+  // A new watch 15 weeks ago. The six-month reading is the old watch's, so the row reads the new watch's
+  // first full week, whether or not sessions cut the chart short.
+  const watches = adapt({ profile, joined, checkins: [{ date, smoking: "never" }],
+    metrics: [...steps(-200, -106, 6000, "garmin"), ...steps(-105, -50, 7200, "apple"), ...steps(-49, 0, 8400, "apple")] });
+  for (const from of [undefined, cap]) {
+    const row = factor(watches, "steps", from);
+    expect(row.change).toEqual({ from: "7,200", direction: "up", better: true });
+    expect(row.bar!.from).toBeCloseTo(7200 / 12000);
+  }
+
+  // A delivery 250 days back pauses the weeks up to ten weeks ago, and the draw inside them is not read.
+  const albumin = (days: number, value: number) => ({ date: offset(date, days), marker: "albumin", value, unit: "g/dL" });
+  const paused = { profile: { ...profile, age: 34, delivery_date: offset(date, -250) }, joined, checkins: [{ date, smoking: "never" }],
+    labs: [albumin(-150, 4.9), albumin(-66, 4.4), albumin(-20, 3.9)] };
+  for (const from of [undefined, cap])
+    expect(factor(paused, "albumin", from).change).toEqual({ from: "4.4", direction: "down", better: false });
+
+  // Logged training alone starts the chart 22 weeks back. Weeks 23 to 26 are still read, as rows alone.
+  const lifts = Array.from({ length: 29 }, (_, i) => ({ date: offset(date, -7 * i - 2), id: "lift" + i, minutes: 40, type: "strength_training" }));
+  const trained = { profile: { ...profile, age: 55 }, joined, checkins: [{ date, smoking: "never" }], workouts: lifts,
+    labs: [albumin(-200, 4.9), albumin(-170, 4.4), albumin(-30, 3.9)] };
+  expect(factor(trained, "albumin", offset(date, -156)).change).toEqual({ from: "4.9", direction: "down", better: false });
+
+  // Today's answer outranks one logged lift a week, so the row is the same with and without sessions. In
+  // the older weeks the answer was "never" while those lifts were logged, and the lifts were the row then.
+  const answers = [{ date: offset(date, -150), method_verified: true, lifting: "never", smoking: "never" },
+    { date: offset(date, -20), method_verified: true, lifting: "3+/week", smoking: "never" }];
+  const lifter = { profile, joined, checkins: answers, workouts: lifts };
+  expect(factor(lifter, "lifts", cap)).toMatchObject({ value: "3 or more times a week" });
+  expect(factor(lifter, "lifts", cap)).toEqual(factor(lifter, "lifts"));
+  expect(factor(lifter, "lifts", cap)).not.toHaveProperty("change");
+  expect(factor(lifter, "lifts", cap).bar).not.toHaveProperty("from");
+  // With no sessions logged, the same answers do read against the earlier one.
+  expect(factor({ ...lifter, workouts: [] }, "lifts").change).toMatchObject({ from: "never", direction: null });
+});
+
+it("lets a row read back six months when workout sessions start the age chart five weeks back", () => {
+  const joined = offset(date, -200), weekday = (d: number) => ((d % 7) + 7) % 7;
+  const days = Array.from({ length: 201 }, (_, i) => i - 200);
+  // Two half-hour runs a week, then four 45-minute runs from 60 days ago. One lift a week, then three from 30 days ago.
+  const runs = days.filter(d => d > -60 ? weekday(d) % 2 === 0 : [1, 4].includes(weekday(d)))
+    .map(d => ({ date: offset(date, d), id: "run" + d, minutes: d > -60 ? 45 : 30, type: "running" }));
+  const lifts = days.filter(d => d > -30 ? [1, 3, 5].includes(weekday(d)) : weekday(d) === 3)
+    .map(d => ({ date: offset(date, d), id: "lift" + d, minutes: 40, type: "strength_training" }));
+  // Photo-verified strength days from long ago give the older weeks a lifting row that no session shaped.
+  const habits = days.filter(d => d <= -150)
+    .map(d => ({ date: offset(date, d), type: "strength_training", done: weekday(d) < 2, verified_by: "photo" }));
+  const evidence = { profile: { ...profile, age: 55 }, joined, checkins: [{ date, smoking: "never" }], workouts: [...runs, ...lifts], habits,
+    labs: [{ date: offset(date, -150), marker: "albumin", value: 4.9, unit: "g/dL" },
+      { date: offset(date, -70), marker: "albumin", value: 3.9, unit: "g/dL" }] };
+  const rows = (ageHistoryFrom?: string) => {
+    const factors = buildViews({ ...input(evidence), ageHistoryFrom }).you.factors;
+    return (key: string) => factors.find(f => f.key === key)!;
+  };
+  const cut = rows(offset(date, -35)), whole = rows();
+  // The draw ten weeks ago still reads against the draw before it, 21 weeks back.
+  expect(cut("albumin").change).toEqual({ from: "4.9", direction: "down", better: false });
+  // Sessions shape these rows, so they read no further back than the chart's first week.
+  expect(cut("aerobic")).toMatchObject({ value: "180", change: null });
+  expect(cut("aerobic").bar!.from).toBeCloseTo(176.25 / 450);
+  expect(cut("lifts").change).toMatchObject({ from: "1", direction: "up" });
+  // A chart that runs the whole way reads every row from its own weeks, as before.
+  expect(whole("aerobic").change).toEqual({ from: "60", direction: "up", better: true });
+  expect(whole("albumin")).toEqual(cut("albumin"));
 });
 
 it("resolves the step plateau on the birthday and writes sleep, step and blood labels in display units", () => {
@@ -244,7 +433,7 @@ it("resolves the step plateau on the birthday and writes sleep, step and blood l
   const rows: Factor[] = view.factors;
   expect(rows.find(r => r.key === "sleepTime")!.bar!.labels.map(l => l.text)).toContain("7h");
   const steps = rows.find(r => r.key === "steps")!;
-  expect(steps.bar!.labels.map(l => l.text)).toContain("11,000");
+  expect(steps.bar!.labels.map(l => l.text)).toContain("11k");
   expect(steps).toMatchObject({ list: "needsWork", years: -1.6, gain: 0.6 });
   expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toContain("5.7%");
 });
@@ -258,6 +447,15 @@ it("accepts archived You responses without any list fields", () => {
     delete row.bar;
   }
   expect(youViewSchema.safeParse(old).success).toBe(true);
+  // A view saved before bars carried the member's value in their own text.
+  const saved = JSON.parse(readFileSync(url, "utf8"));
+  const bars: NonNullable<Factor["bar"]>[] = saved.factors.flatMap((row: Factor) => row.bar ? [row.bar] : []);
+  expect(bars.length).toBeGreaterThan(0);
+  for (const bar of bars) {
+    expect(bar.youText).toEqual(expect.any(String));
+    delete bar.youText;
+  }
+  expect(youViewSchema.safeParse(saved).success).toBe(true);
 });
 
 it("imports a target for every public model factor", () => {
@@ -277,6 +475,19 @@ it("leaves a joint answer unpriced when no healthy choice keeps the member's hou
   expect(visits("quarterly_shared").gain).toBe(0.3);
   expect(now.age!.value - 0.3).toBeCloseTo(target.age!.value, 10);
   expect(visits("weekly_shared")).toMatchObject({ list: "healthy", gain: null });
+  // The bar moves by the visits question alone, so its end labels are that question's answers. Two steps
+  // carry each answer. Under the dot only the first is written that way: the second writes the whole
+  // answer, so a member on a near step never reads the healthy step's words.
+  const shared = visits("weekly_shared"), alone = visits("weekly_alone");
+  expect(shared.bar).toMatchObject({ stepped: true, youText: "Once a week", labels: [{ text: "Every day" }, { text: "Never" }] });
+  expect(alone.value).toBe("Once a week, living alone");
+  expect(alone.bar).toMatchObject({ youText: "Once a week, living alone", labels: [{ text: "Every day" }, { text: "Never" }] });
+  expect(alone.bar!.you).toBeGreaterThan(shared.bar!.you);
+  expect(visits("daily_shared")).toMatchObject({ list: "healthy", bar: { youText: "Every day" } });
+  expect(visits("daily_alone")).toMatchObject({ list: "needsWork", bar: { youText: "Every day, living alone" } });
+  expect(visits("several_shared").bar!.youText).toBe("2 to 4 times a week");
+  expect(visits("never_shared").bar!.youText).toBe("Never");
+  expect(visits("never_alone").bar!.youText).toBe("Never, living alone");
 });
 
 it("prices a creatinine result with the filtration worked out from it and shows those years once", () => {
@@ -327,7 +538,7 @@ it("says how a row moved only when it has a bar to read the move against", () =>
   expect(albumin.bar!.from).toBeGreaterThan(albumin.bar!.you);
 });
 
-it("writes steps a day as whole numbers in the row, its earlier value, its bar labels and the Fitness page", () => {
+it("writes steps a day as whole numbers in the row, its earlier value and the Fitness page, and in thousands on its bar", () => {
   const joined = offset(date, -200), earlier = offset(date, -182);
   // Eight readings in each nine-day window put the engine's median on a half step.
   const missed = [offset(date, -2), offset(earlier, -2)];
@@ -339,7 +550,7 @@ it("writes steps a day as whole numbers in the row, its earlier value, its bar l
   const steps = views.you.factors.find(f => f.key === "steps")!;
   expect(steps).toMatchObject({ value: "7,413", unit: "steps a day", change: { from: "5,211", direction: "up", better: true } });
   expect(steps.bar!.from).toBeLessThan(steps.bar!.you);
-  expect(steps.bar!.labels.map(l => l.text)).toEqual(["11,000"]);
+  expect(steps.bar).toMatchObject({ youText: "7.4k", labels: [{ text: "11k" }] });
   expect(views.fitness.hero).toMatchObject({ value: "7,413", unit: "steps a day" });
 });
 
@@ -353,11 +564,96 @@ it("judges photo-credited step days on the scale that scores them", () => {
   const plateau = steps(59, 10_000), above = steps(59, 11_000);
   expect(plateau.age).toBe(above.age);
   expect(plateau).toMatchObject({ list: "healthy", gain: null });
-  expect(plateau.bar!.labels.map(l => l.text)).toEqual(["10,000"]);
-  expect(steps(59, 7_000)).toMatchObject({ list: "needsWork", gain: 0.3 });
+  expect(plateau).toMatchObject({ value: "10,000", bar: { youText: "10k", labels: [{ text: "10k" }] } });
+  expect(above).toMatchObject({ value: "11,000", bar: { youText: "11k" } });
+  expect(steps(59, 7_000)).toMatchObject({ list: "needsWork", gain: 0.3, bar: { youText: "7k" } });
+  // One decimal at every size, with a trailing zero dropped.
+  expect([6_949, 9_949, 10_499, 11_600].map(goal => steps(59, goal).bar!.youText)).toEqual(["6.9k", "9.9k", "10.5k", "11.6k"]);
+  // 9,960 would be cut to "10k", the plateau's label, without being 10,000. It is written whole.
+  expect(steps(59, 9_960)).toMatchObject({ list: "needsWork", bar: { youText: "9,960", labels: [{ text: "10k" }] } });
   const edge = steps(60, 8_000);
   expect(edge).toMatchObject({ list: "healthy", gain: null });
-  expect(edge.bar!.labels.map(l => l.text)).toEqual(["8,000"]);
+  expect(edge.bar!.labels.map(l => l.text)).toEqual(["8k"]);
+});
+
+it("writes the member's value whole when its short text would read as a label for another value", () => {
+  const wrist = (value: number) => {
+    const metrics = Array.from({ length: 30 }, (_, i) => ({ date: offset(date, -i), key: "steps", method: "device",
+      provider: "garmin", unit: "steps", value }));
+    return buildCurrentViews(input(adapt({ profile, joined: offset(date, -40), metrics, checkins: [{ date, smoking: "never" }] })))
+      .you.factors.find(f => f.key === "steps")!;
+  };
+  // At 54 a wrist's plateau is 11,000 steps, and the bar labels it "11k".
+  expect(wrist(10_500)).toMatchObject({ value: "10,500", list: "needsWork", bar: { youText: "10.5k", labels: [{ text: "11k" }] } });
+  expect(wrist(10_960)).toMatchObject({ value: "10,960", list: "needsWork", bar: { youText: "10,960", labels: [{ text: "11k" }] } });
+  expect(wrist(11_000)).toMatchObject({ value: "11,000", list: "healthy", bar: { youText: "11k", labels: [{ text: "11k" }] } });
+  expect(wrist(11_600).bar!.youText).toBe("11.6k");
+  // A half rounds up as a decimal, so the cut text is the nearest tenth of a thousand.
+  expect(wrist(8_850).bar!.youText).toBe("8.9k");
+  expect(wrist(9_950).bar!.youText).toBe("10k");
+  expect(wrist(10_950)).toMatchObject({ list: "needsWork", bar: { youText: "10,950", labels: [{ text: "11k" }] } });
+});
+
+it("tells two values that round to one text apart by the decimals it takes, on the label and under the dot", () => {
+  const albumin = (value: number, age = 44, sex = "female", body?: MemberEvidence["body"]) => buildCurrentViews(input({
+    profile: { age, sex }, checkins: [{ date, smoking: "never" }], body, labs: [{ date, marker: "albumin", value, unit: "g/dL" }],
+  })).you.factors.find(f => f.key === "albumin")!;
+  // At 44 a woman's albumin reference is a little over 4.2, and both write "4.2" at one decimal.
+  const under = albumin(4.2);
+  expect(under).toMatchObject({ value: "4.2", list: "needsWork", bar: { youText: "4.2", labels: [{ text: "4.21" }] } });
+  expect(under.bar!.you).toBeLessThan(under.bar!.labels[0].at);
+  // A finer value past the reference is written as finely as the label, so it reads above it where it sits.
+  const over = albumin(4.23);
+  expect(over).toMatchObject({ value: "4.2", list: "healthy", bar: { youText: "4.23", labels: [{ text: "4.21" }] } });
+  expect(over.bar!.you).toBeGreaterThan(over.bar!.labels[0].at);
+  // One more decimal is not always enough.
+  const close = albumin(4.214);
+  expect(close).toMatchObject({ value: "4.2", list: "healthy", bar: { youText: "4.214" } });
+  expect(Number(close.bar!.labels[0].text)).toBeLessThan(4.214);
+  expect(close.bar!.you).toBeGreaterThan(close.bar!.labels[0].at);
+  // Two values that still read alike three decimals on are one place, and share the row's text.
+  const on = albumin(4.21004);
+  expect(on).toMatchObject({ value: "4.2", list: "healthy", bar: { youText: "4.2", labels: [{ text: "4.2" }] } });
+  expect(Math.abs(on.bar!.you - on.bar!.labels[0].at)).toBeLessThan(1e-4);
+  // At 37 a man's reference is a little under 4.5, and a value just under it rounds up to the same text.
+  const short = albumin(4.46, 37, "male", [{ date, bmi: 23 }]);
+  expect(short).toMatchObject({ value: "4.5", list: "needsWork", bar: { youText: "4.46", labels: [{ text: "4.48" }] } });
+  expect(short.bar!.you).toBeLessThan(short.bar!.labels[0].at);
+  // A value that reads differently leaves the label at the row's own decimals.
+  expect(albumin(4.3)).toMatchObject({ list: "healthy", bar: { youText: "4.3", labels: [{ text: "4.2" }] } });
+  // The member's own number gets the decimal when the label is the round one.
+  const bmi = (value: number) => buildCurrentViews(input({ profile, body: [{ date, bmi: value }], checkins: [{ date, smoking: "never" }] }))
+    .you.factors.find(f => f.key === "bmi")!;
+  expect(bmi(25.04)).toMatchObject({ value: "25", list: "needsWork", bar: { youText: "25.04", labels: [{ text: "20" }, { text: "25" }] } });
+  expect(bmi(24.96)).toMatchObject({ value: "25", list: "healthy", bar: { youText: "24.96" } });
+  expect(bmi(25)).toMatchObject({ value: "25", list: "healthy", bar: { youText: "25", labels: [{ text: "20" }, { text: "25" }] } });
+});
+
+it("reads the number under the dot and each label in the order they sit, for a lab value planted beside every edge", () => {
+  const number = (text: string) => Number(text.replace(/[,%]/g, ""));
+  let bars = 0;
+  for (const [marker, [key, unit]] of Object.entries(model.labs)) {
+    const range = lookup(model.targets, key)?.bar;
+    if (!range) continue;
+    for (const sex of ["male", "female"]) for (const age of [37, 44, 62]) {
+      const row = (value: number) => buildCurrentViews(input({ profile: { age, sex }, checkins: [{ date, smoking: "never" }],
+        labs: [{ date, marker, value, unit }] })).you.factors.find(f => f.group === "blood" && f.bar && !f.bar.stepped);
+      const edges = row((range[0] + range[1]) / 2)?.bar!.labels.map(label => range[0] + label.at * (range[1] - range[0])) ?? [];
+      // Finer than the row writes, on each side of the edge: within the same text, the next text, and well clear.
+      for (const edge of edges) for (const step of [-0.3, -0.031, -0.011, -0.004, 0.004, 0.011, 0.031, 0.3]) {
+        const bar = row(Number((edge + step).toFixed(3)))?.bar;
+        if (!bar || bar.you === 0 || bar.you === 1) continue;
+        bars++;
+        for (const label of bar.labels) {
+          const place = [key, sex, age, edge + step, bar.youText, label.text].join(" ");
+          if (Math.abs(label.at - bar.you) > 1e-3) expect(bar.youText, place).not.toBe(label.text);
+          if (Math.abs(label.at - bar.you) > 1e-9)
+            expect(Math.sign(number(bar.youText!) - number(label.text)), place).toBe(Math.sign(bar.you - label.at));
+        }
+      }
+    }
+  }
+  expect(bars).toBeGreaterThan(300);
 });
 
 it("puts a reading on the better side of its reference in Healthy and draws a bar only when the dot agrees", () => {
@@ -456,8 +752,13 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
         .toBe(Math.round(10 * (sample.expected.biological_age! - row.gain!)));
     }
     if (!row.bar) continue;
-    const { you, from, labels, zones } = row.bar;
+    const { you, youText, from, labels, zones } = row.bar;
     expect(zones.some((z, i) => z.tone === "healthy" && z.to - (zones[i - 1]?.to ?? 0) >= 0.04)).toBe(true);
+    // Every bar says the member's value in its own text: short, or whole as the row writes it.
+    expect(youText?.length, key).toBeGreaterThan(0);
+    if (/\d,\d{3}/.test(youText!)) expect(youText, key).toBe(row.value);
+    // A number under the dot reads the same as a label only when the dot sits on that label.
+    if (!row.bar.stepped) for (const label of labels) if (label.text === youText) expect(Math.abs(label.at - you), key).toBeLessThan(1e-3);
     labels.slice(1).forEach((label, i) => expect(label.at - labels[i].at).toBeGreaterThanOrEqual(0.12 - Number.EPSILON));
     for (const n of [you, ...(from === undefined ? [] : [from]), ...labels.map(l => l.at)]) {
       expect(n).toBeGreaterThanOrEqual(0);

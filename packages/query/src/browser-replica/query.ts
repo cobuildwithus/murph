@@ -165,10 +165,16 @@ export function createBrowserVaultInteractiveQueryClient(
   );
   const labsReplica = assembleBrowserVaultLabsReplica(core, labs);
   // The metrics client already deeply froze the shared core and metrics graph.
-  const replica = Object.freeze({
-    ...metricsClient.replica,
-    labResultRows: deepFreezeBrowserVaultValue(labsReplica.labResultRows),
-  });
+  // Copy descriptors rather than spreading so lazy `searchRows` stays unmaterialized.
+  const replica = Object.freeze(Object.defineProperties({}, {
+    ...Object.getOwnPropertyDescriptors(metricsClient.replica),
+    labResultRows: {
+      configurable: false,
+      enumerable: true,
+      value: deepFreezeBrowserVaultValue(labsReplica.labResultRows),
+      writable: false,
+    },
+  })) as BrowserVaultInteractiveQueryClient["replica"];
   return {
     ...metricsClient,
     capability: "core+metrics-partial+labs",
@@ -423,8 +429,10 @@ function deepFreezeBrowserVaultValue<T>(value: T, seen = new WeakSet<object>()):
   const objectValue = value as object;
   if (seen.has(objectValue)) return value;
   seen.add(objectValue);
-  for (const nestedValue of Object.values(objectValue as Record<string, unknown>)) {
-    deepFreezeBrowserVaultValue(nestedValue, seen);
+  for (const key of Object.keys(objectValue)) {
+    const descriptor = Object.getOwnPropertyDescriptor(objectValue, key);
+    if (!descriptor || descriptor.get !== undefined) continue;
+    deepFreezeBrowserVaultValue(descriptor.value, seen);
   }
   return Object.freeze(objectValue) as T;
 }

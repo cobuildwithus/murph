@@ -1525,3 +1525,36 @@ it("retains lab history for a long-tenured member with one strength session 90 d
   expect(input.ageHistoryFrom).toBe(offset(today,-156));
   expect(buildViews(input).age?.history.some(p => p.date < offset(today,-90))).toBe(true);
 });
+
+it("overlays accepted demographics edits to unlock a paused biological age before replica refresh", () => {
+  const r = addPulse(replica());
+  r.demographics = {
+    birthYear: 1990,
+    birthYearPrecision: "exact",
+    biologicalSex: null,
+    status: "resolved",
+    revision: "d".repeat(64),
+  };
+  const paused = buildViews(read(r));
+  expect(paused.you.state).toBe("paused");
+  expect(paused.you.paused?.text).toBe("Add your sex in About you to see your age");
+
+  const projected = projectYouInputs(
+    createBrowserVaultQueryClient(structuredClone(r)),
+    clock,
+    new Date("2030-01-01T00:00:00Z"),
+    [],
+    [{ id: randomUUID(), requestedAt: clock.toISOString(), applied: false, patch: { biologicalSex: "female" } }],
+  );
+  expect(projected.hasPendingDemographics).toBe(true);
+  expect(projected.publishedDemographics).toEqual({
+    birthYear: 1990,
+    birthYearPrecision: "exact",
+    biologicalSex: null,
+    status: "resolved",
+  });
+  const unlocked = buildViews(projected);
+  expect(unlocked.you.state).toBe("ready");
+  expect(unlocked.you.age).toBeDefined();
+  expect(unlocked.age?.real).toBeGreaterThan(40);
+});

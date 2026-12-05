@@ -18,6 +18,11 @@ import { getPrisma } from "../prisma";
 import { readRawBodyBuffer } from "../http";
 import { recoverCompanionMealUploadIds } from "./companion-meal-upload-links";
 import { describeCompanionProjectionFailure } from "./companion-projection-failure";
+import {
+  EMPTY_PENDING_MEMBER_ACTIONS,
+  overlayPendingMealDeletions,
+  readPendingMemberActionsBestEffort,
+} from "../member-actions/pending";
 
 export function mealApiError(code: string, httpStatus: number, message: string) {
   return hostedOnboardingError({ code, httpStatus, message, retryable: httpStatus === 503 });
@@ -31,19 +36,38 @@ function projectionUnavailable(stage: string) {
   });
 }
 
-export async function readCompanionMeals(request: Request) {
+/** Saved meals with queued removals applied; `overlayPending: false` returns them as saved. */
+export async function readCompanionMeals(request: Request, { overlayPending = true } = {}) {
   const prisma = getPrisma();
   const auth = await requireActiveHostedMemberAuthFromBearerToken(request, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
   const snapshot = await loadSavedMeals(auth.member.id, request.signal);
+  const pending = overlayPending
+    ? await readPendingMemberActionsBestEffort(
+      auth.member.id,
+      {
+        memberActionsThrough: snapshot.memberActionsThrough,
+        replicaGeneratedAt: snapshot.savedAt,
+      },
+      new Date(),
+      request.signal,
+    )
+    : EMPTY_PENDING_MEMBER_ACTIONS;
   // External ciphertext loading cannot preserve access after consent/session loss.
   await assertHostedNativeMemberAuthCurrentTx(auth, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
-  return { auth, prisma, ...snapshot };
+  return {
+    auth,
+    prisma,
+    savedAt: snapshot.savedAt,
+    entities: snapshot.entities,
+    projection: overlayPendingMealDeletions(snapshot.projection, pending.deletedMealIds),
+  };
 }
 
 async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
   savedAt: string;
+  memberActionsThrough?: string;
   projection: CompanionMealsProjection;
   entities: Array<{ family: string; kind: string; attributes: Record<string, unknown> }>;
 }> {
@@ -70,7 +94,13 @@ async function loadSavedMeals(memberId: string, signal: AbortSignal): Promise<{
     const loaded = await decodeReadyBrowserVaultSession({ session, privateKeyJwk: keys.privateKeyJwk, expectedMemberId: memberId, signal });
     const replica = loaded.client.replica;
     if (!replica.meals || (replica.generation ?? 0) < 17) throw projectionUnavailable("replica_meals_missing");
-    return { savedAt: replica.generatedAt, projection: replica.meals, entities: replica.entities };
+    const memberActionsThrough = replica.memberActionsThrough ?? replicaRef.memberActionsThrough;
+    return {
+      savedAt: replica.generatedAt,
+      ...(memberActionsThrough === undefined ? {} : { memberActionsThrough }),
+      projection: replica.meals,
+      entities: replica.entities,
+    };
   } catch (error) {
     // Keep this read's own stage; every other failure stays a retryable 503.
     if (isHostedOnboardingError(error) && error.code === "MEALS_PROJECTION_UNAVAILABLE") throw error;
@@ -107,7 +137,8 @@ export function requireProjectedMeal(projection: CompanionMealsProjection, id: s
 }
 
 export async function queueCompanionMealRemoval(request: Request, id: string) {
-  const { auth, prisma, projection } = await readCompanionMeals(request);
+  // Check the saved meals, so a retried removal finds a meal whose first removal is still queued.
+  const { auth, prisma, projection } = await readCompanionMeals(request, { overlayPending: false });
   requireProjectedMeal(projection, id);
   try {
     await readRawBodyBuffer(request, { limitBytes: 0 });

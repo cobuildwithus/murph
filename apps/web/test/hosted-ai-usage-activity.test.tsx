@@ -529,6 +529,7 @@ describe("HostedAiUsageActivity", () => {
           },
         ],
         missionsEnabled: true,
+        referralIdentityKey: "synthetic-activity-member",
       },
       missionContactOption: {
         href: "sms:+15550100001?body=mission",
@@ -596,6 +597,7 @@ describe("HostedAiUsageActivity", () => {
           mission("completed", "completed", "Completed"),
         ],
         missionsEnabled: true,
+        referralIdentityKey: "synthetic-activity-member",
       },
       missionContactOption: null,
       signupReferralUrl: "https://example.com/r/test-referral",
@@ -632,6 +634,7 @@ describe("HostedAiUsageActivity", () => {
           title: "Completed referral",
         }],
         missionsEnabled: false,
+        referralIdentityKey: "synthetic-activity-member",
       },
       missionContactOption: {
         href: "sms:+15550100001?body=referral-options",
@@ -663,6 +666,7 @@ describe("HostedAiUsageActivity", () => {
         }],
         missions: [],
         missionsEnabled: true,
+        referralIdentityKey: "synthetic-activity-member",
       },
       missionContactOption: null,
       signupReferralUrl: "https://example.com/r/test-referral",
@@ -686,6 +690,7 @@ describe("HostedAiUsageActivity", () => {
         credits: [],
         missions: [],
         missionsEnabled: true,
+        referralIdentityKey: "synthetic-activity-member",
       },
       missionContactOption: {
         href: "sms:+15550100001?body=referral-options",
