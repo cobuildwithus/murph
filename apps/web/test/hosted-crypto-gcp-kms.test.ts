@@ -347,7 +347,7 @@ describe("hosted crypto Google KMS integrity transport", () => {
     expect(responsePlaintext).toHaveLength(0);
   });
 
-  it("hashes Sign messages locally, verifies CRCs and exact version binding, and clears buffers", async () => {
+  it.each([undefined, "digest-sha256"] as const)("hashes Sign messages locally and checks the digest request for mode %s", async (mode) => {
     const message = new TextEncoder().encode("sign this envelope");
     const expectedDigest = new Uint8Array(await crypto.subtle.digest("SHA-256", message));
     const responseSignature = new Uint8Array([7, 8, 9, 10]);
@@ -369,7 +369,7 @@ describe("hosted crypto Google KMS integrity transport", () => {
 
     await expect(client.asymmetricSign({
       keyVersionName: SIGN_KEY_VERSION_NAME,
-      message,
+      message, mode,
     })).resolves.toEqual({
       keyVersionName: SIGN_KEY_VERSION_NAME,
       signature: Buffer.from(new Uint8Array([7, 8, 9, 10])).toString("base64"),
@@ -897,13 +897,13 @@ describe("hosted crypto local KMS", () => {
     expect(signature.length).toBe(3309);
     await expect(crypto.subtle.verify("ML-DSA-65", publicKey, signature, input.message)).resolves.toBe(true);
     await expect(client.asymmetricSign(input)).rejects.toThrow(/mode/);
-    const legacy = createLocalClient((await createLocalSigningKey()).privateJwkJson, 5);
-    await expect(legacy.asymmetricSign({ ...input, mode: "raw-data" })).rejects.toThrow(/mode/);
+    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    expect(() => createLocalClient(ec.privateKey.export({ format: "pem", type: "pkcs8" }).toString(), 5)).toThrow(/ML-DSA-65/);
   });
 
   it("encrypts, decrypts, signs, and MACs without Google credentials", async () => {
     const signingKey = await createLocalSigningKey();
-    const client = createLocalClient(signingKey.privateJwkJson, 7);
+    const client = createLocalClient(signingKey.privateKeyPem, 7);
     const plaintext = new TextEncoder().encode("local hosted root");
 
     const encrypted = await client.encrypt({
@@ -919,6 +919,7 @@ describe("hosted crypto local KMS", () => {
     const signed = await client.asymmetricSign({
       keyVersionName: SIGN_KEY_VERSION_NAME,
       message: new TextEncoder().encode("sign me"),
+      mode: "raw-data",
     });
     const mac = await client.macSign({
       data: new TextEncoder().encode("member seed"),
@@ -930,7 +931,7 @@ describe("hosted crypto local KMS", () => {
     expect(plaintext).toEqual(new TextEncoder().encode("local hosted root"));
     expect(mac.mac).toHaveLength(32);
     await expect(crypto.subtle.verify(
-      { hash: "SHA-256", name: "ECDSA" },
+      "ML-DSA-65",
       signingKey.publicKey,
       Buffer.from(signed.signature, "base64"),
       new TextEncoder().encode("sign me"),
@@ -939,7 +940,7 @@ describe("hosted crypto local KMS", () => {
 
   it("keeps local ciphertext and MACs bound to AAD, exact key versions, and data", async () => {
     const signingKey = await createLocalSigningKey();
-    const client = createLocalClient(signingKey.privateJwkJson, 8);
+    const client = createLocalClient(signingKey.privateKeyPem, 8);
     const encrypted = await client.encrypt({
       additionalAuthenticatedData: "expected-aad",
       keyName: KMS_KEY_NAME,
@@ -970,7 +971,7 @@ describe("hosted crypto local KMS", () => {
 
   it("rejects local KMS in every production environment", async () => {
     const signingKey = await createLocalSigningKey();
-    const baseEnv = localEnv(signingKey.privateJwkJson, 9);
+    const baseEnv = localEnv(signingKey.privateKeyPem, 9);
     const productionEnvironments: NodeJS.ProcessEnv[] = [
       { ...baseEnv, NODE_ENV: "production" },
       { ...baseEnv, VERCEL_ENV: "production" },
@@ -1071,28 +1072,29 @@ function isObjectWithProperty(value: unknown, property: PropertyKey): boolean {
 }
 
 async function createLocalSigningKey(): Promise<{
-  privateJwkJson: string;
+  privateKeyPem: string;
   publicKey: CryptoKey;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    privateJwkJson: JSON.stringify(await crypto.subtle.exportKey("jwk", keyPair.privateKey)),
+    privateKeyPem: `-----BEGIN PRIVATE KEY-----\n${Buffer.from(await crypto.subtle.exportKey("pkcs8", keyPair.privateKey)).toString("base64")}\n-----END PRIVATE KEY-----`,
     publicKey: keyPair.publicKey,
   };
 }
 
-function createLocalClient(privateJwkJson: string, wrapByte: number): HostedGcpKmsClient {
-  return createHostedGcpKmsClientFromEnv(localEnv(privateJwkJson, wrapByte));
+function createLocalClient(privateKeyPem: string, wrapByte: number): HostedGcpKmsClient {
+  return createHostedGcpKmsClientFromEnv(localEnv(privateKeyPem, wrapByte));
 }
 
-function localEnv(privateJwkJson: string, wrapByte: number): NodeJS.ProcessEnv {
+function localEnv(privateKeyPem: string, wrapByte: number): NodeJS.ProcessEnv {
   return {
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: LOCAL_KMS_API_ROOT,
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: privateJwkJson,
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: privateKeyPem,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, wrapByte).toString("base64"),
     NODE_ENV: "test",
   };

@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { ORACLE_LIFETIME_PAGE_CALLBACK_MS, ORACLE_LIFETIME_PAGE_HEADER } from "@murphai/hosted-execution/clinical-records-boundary";
 import { createPlatform as createSnapshotPlatform, createHostedWorkspaceRuntimeBridgeJobOptions, createWorkspaceReadResponse } from "./hosted-checkpoint-platform-fixture.ts";
 import { createCloudflareWorkspaceSnapshotPort } from "../src/runtime-platform/workspace-snapshot-port.ts";
@@ -45,7 +46,7 @@ import {
   sealHostedSecureBox,
   serializeHostedEmailThreadTarget,
   serializeHostedSecureBoxEnvelope,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
   type HostedDomainRootKeyEnvelopeV1,
 } from "@murphai/runtime-state";
@@ -216,6 +217,7 @@ import type {
   ResourceTestBackends,
 } from "./runtime-resource-fixture-contracts.ts";
 import {
+  TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
   TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
@@ -3541,8 +3543,8 @@ describe("handleRunnerOutboundRequest", () => {
   });
 
   it("selects ingress or runtime roots from the signed hosted crypto context", async () => {
-    const cloudflareRecipient = await generateP256EcdhKeyPair();
-    const signer = await generateP256SigningKeyPair();
+    const cloudflareRecipient = await generateKemKeyPair();
+    const signer = await generateAuthoritySigningKeyPair();
     const env = createRunnerOutboundEnv({
       HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1",
       HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: signer.publicKeyPem.replace(/\n/g, "\\n"),
@@ -12185,8 +12187,7 @@ function createRunnerOutboundEnv(
     HOSTED_R2_PRESIGN_BUCKET_NAME: "bundles-test",
     HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "r2_signing_fixture_test",
     HOSTED_WEB_BASE_URL: "https://web.example.test",
-    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK:
-      "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"xSelVJv6r6LPUS8GCNgj1T_7z5GXOrhgY1cCdzGb5ao\",\"y\":\"8HhciS1cAPKs_fPfgZnb1USdRtBX-4Nvp8XiBHuMcmY\",\"d\":\"HAPljluiFVW3g-UEmrJ9NVYTlclAhaC8N5LT0h7vitQ\",\"ext\":true,\"key_ops\":[\"sign\"]}",
+    HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
     ...overrides,
   } satisfies Omit<RunnerOutboundEnvironmentSource, "USER_RUNNER">;
 
@@ -12385,8 +12386,8 @@ async function createHostedRuntimeCryptoContextFixture(input: {
   const cryptoContextVersion = input.cryptoContextVersion ?? "ctx-v1";
   const cryptoEnv = input.cryptoEnv ?? "test";
   const fetchedAt = input.fetchedAt ?? new Date().toISOString();
-  const cloudflareRecipient = await generateP256EcdhKeyPair();
-  const signer = await generateP256SigningKeyPair();
+  const cloudflareRecipient = await generateKemKeyPair();
+  const signer = await generateAuthoritySigningKeyPair();
   const context = {
     cacheMaxAgeMs,
     cryptoContextVersion,
@@ -12466,7 +12467,7 @@ async function createSignedWorkerEnvelope(input: {
   const recipientKeyId = input.recipientKeyId ?? "cf-key-v1";
   const rootKeyId = input.rootKeyId ?? `udrk:${input.domain}:test-root`;
   const now = "2026-05-01T00:00:00.000Z";
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: input.domain,
       env: cryptoEnv,
@@ -12490,12 +12491,12 @@ async function createSignedWorkerEnvelope(input: {
     wraps: [wrap],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.signer,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   return attachHostedDomainRootEnvelopeSignature({
-    alg: "GCP-KMS-EC-P256-SHA256",
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: authoritySignKeyVersion,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -12503,30 +12504,28 @@ async function createSignedWorkerEnvelope(input: {
   });
 }
 
-async function generateP256EcdhKeyPair(): Promise<{
+async function generateKemKeyPair(): Promise<{
   privateJwk: JsonWebKey;
   publicJwk: JsonWebKey;
 }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
-    privateJwk: await crypto.subtle.exportKey("jwk", keyPair.privateKey),
-    publicJwk: await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    privateJwk: await webcrypto.subtle.exportKey("jwk", keyPair.privateKey),
+    publicJwk: await webcrypto.subtle.exportKey("jwk", keyPair.publicKey),
   };
 }
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateAuthoritySigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
     privateKey: keyPair.privateKey,
     publicKeyPem: toSpkiPem(await crypto.subtle.exportKey("spki", keyPair.publicKey)),

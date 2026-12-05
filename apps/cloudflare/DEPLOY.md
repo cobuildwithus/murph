@@ -2171,13 +2171,9 @@ Cloudflare, and confirm production envelope key-reference aggregates are
 unchanged. Provider inspection and logs must show names, scopes, statuses, and
 counts only—not keyring JSON, PEM bodies, JWKs, or production rows.
 
-Before activating ML-KEM-768 on either writer, deploy Web and the Cloudflare
-Worker with both P-256 and ML-KEM-768 readers and complete the key preload.
-Web creates domain roots and seals device-webhook messages. The Worker can
-reseal those messages for the queue. Retain dual-reader rollback builds for
-both services and the corresponding decryption keys while ML-KEM domain roots
-remain readable or ML-KEM device-webhook messages in the queue or DLQ remain
-readable or eligible for redrive.
+Before merging or deploying PR 9, activate ML-KEM-768 for Cloudflare automation and all configured attested TEE and recovery recipients on the dual-accept release. Then run fresh active-root rotation for ingress and runtime. Check every recipient wrap across control, device, ingress and runtime for both `active` and `decrypt_only` roots. Rewrap remaining classical roots or migrate their data and retire them. Repeat the check until zero classical recipient wraps remain on readable roots.
+
+Verify the callback rotation, authority re-signing, device-webhook Queue and DLQ drain, and PR #5604 Web deployment. Deploy the Settings export flag on Web and drain older Web instances before deploying the strict Worker. To roll back, restore a PQ-configured dual-accept Worker before reverting Web below the export-flag release. The strict Worker returns HTTP 400 for legitimate Settings v1 browser exports without that flag. See the [hosted crypto cutover](../../agent-docs/SECURITY.md#hosted-crypto-cutover).
 
 Web build and Worker deploy preflight must use the same runtime-state standby
 acceptance contract before either provider can promote code. It rejects

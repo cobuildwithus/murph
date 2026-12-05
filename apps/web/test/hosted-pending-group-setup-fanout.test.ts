@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 import {
@@ -187,10 +188,11 @@ async function generateTestSigningKeyPair(): Promise<{
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   const spki = new Uint8Array(
     await crypto.subtle.exportKey("spki", keyPair.publicKey),
   );
@@ -206,12 +208,9 @@ async function generateTestSigningKeyPair(): Promise<{
 }
 
 async function generateTestEcdhPublicJwk(): Promise<JsonWebKey> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
-  return crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const keyPair = await webcrypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
+  return webcrypto.subtle.exportKey("jwk", keyPair.publicKey);
 }
 
 async function createSignedTestControlEnvelope(input: {
@@ -249,12 +248,12 @@ async function createSignedTestControlEnvelope(input: {
     buildHostedDomainRootEnvelopeSigningPayload(body),
   );
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     input.privateKey,
     signingPayload,
   );
   return attachHostedDomainRootEnvelopeSignature({
-    alg: "GCP-KMS-EC-P256-SHA256",
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: HISTORICAL_AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),

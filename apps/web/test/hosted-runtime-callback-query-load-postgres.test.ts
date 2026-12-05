@@ -53,7 +53,7 @@ describe.skipIf(!enabled)("signed runtime callback SQL load", () => {
       await client.hostedUserCryptoEnvelope.create({ data: {
         id: `callback_envelope_${randomUUID()}`, userId, domain: "ingress",
         rootKeyId: "synthetic-root", signedEnvelopeJson: { authoritySignature: {
-          alg: "GCP-KMS-EC-P256-SHA256", keyVersionName: "synthetic-key",
+          alg: "GCP-KMS-ML-DSA-65", keyVersionName: "synthetic-key",
           signature: "synthetic-invalid-signature", signedAt: new Date().toISOString(),
         } },
       } });
@@ -95,7 +95,8 @@ describe.skipIf(!enabled)("signed runtime callback SQL load", () => {
     const ids = [owner, member, container];
     const group = `callback_group_${suffix}`;
     const attemptId = `callback_attempt_${suffix}`;
-    const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+    if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
     const publicJwk = await crypto.subtle.exportKey("jwk", keys.publicKey);
     vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID", "v1");
     vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK", JSON.stringify(publicJwk));
@@ -106,7 +107,7 @@ describe.skipIf(!enabled)("signed runtime callback SQL load", () => {
       const payload = JSON.stringify({ cursorMode: "imported_seq", requestId: randomUUID(), limitPerLane: 10,
         lanes: [{ lane: "conversation", importedSeq: "0" }, { lane: "system", importedSeq: "0" }] });
       const nonce = randomUUID();
-      const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey,
+      const signature = await crypto.subtle.sign("ML-DSA-65", keys.privateKey,
         encodeHostedExecutionSignedRequestPayload({ method: "POST", path: url.pathname, search: url.search,
           payload, nonce, timestamp, userId }));
       return new Request(url, { method: "POST", body: payload, headers: {

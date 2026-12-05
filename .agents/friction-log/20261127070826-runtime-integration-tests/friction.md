@@ -1,6 +1,7 @@
 ---
 title: 'Runtime integration tests use wall-clock deadlines while waiting for synthetic workspace events'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5661'
 ---
 
 ## Expected Behavior

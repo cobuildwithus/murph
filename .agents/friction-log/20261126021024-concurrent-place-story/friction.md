@@ -1,6 +1,7 @@
 ---
 title: 'Concurrent place story test releases its writer before pending reads finish'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5656'
 ---
 
 ## Expected Behavior

@@ -9,11 +9,12 @@ import {
 } from "@murphai/runtime-state";
 import { unwrapHostedWorkerRuntimeRoot } from "../../src/hosted-crypto/runtime-crypto-context.ts";
 
-it("opens signed ML-KEM and legacy standby automation envelopes in workerd", async () => {
+it("opens signed active and standby ML-KEM automation envelopes in workerd", async () => {
   const subtle = crypto.subtle as webcrypto.SubtleCrypto;
   const kem = await subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
   assert.ok("privateKey" in kem);
-  const legacy = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const standby = await subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  assert.ok("privateKey" in standby);
   const authority = await subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
   assert.ok("privateKey" in authority);
   const spki = Buffer.from(await subtle.exportKey("spki", authority.publicKey)).toString("base64");
@@ -25,10 +26,10 @@ it("opens signed ML-KEM and legacy standby automation envelopes in workerd", asy
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "active",
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify(await subtle.exportKey("jwk", kem.privateKey)),
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_KEYRING_JSON: JSON.stringify({
-      legacy: { recipient, status: "decrypt_only", privateJwk: await subtle.exportKey("jwk", legacy.privateKey) },
+      standby: { recipient, status: "decrypt_only", privateJwk: await subtle.exportKey("jwk", standby.privateKey) },
     }),
   };
-  for (const [id, pair] of [["active", kem], ["legacy", legacy]] as const) {
+  for (const [id, pair] of [["active", kem], ["standby", standby]] as const) {
     const rootKey = generateHostedDomainRootKey();
     const binding = { domain: "runtime", rootKeyId: `root-${id}`, userId: "worker-test" } as const;
     const publicJwk = await subtle.exportKey("jwk", pair.publicKey);
@@ -36,7 +37,7 @@ it("opens signed ML-KEM and legacy standby automation envelopes in workerd", asy
       encryptionContext: buildHostedDomainRootWrapContext({ ...binding, recipient, env: "test" }),
       recipient, recipientKeyId: id, recipientPublicJwk: publicJwk, rootKey,
     });
-    assert.equal(wrap.kind, id === "active" ? "ml-kem-768-hkdf-sha256-aes-256-gcm" : "p256-ecdh-aesgcm");
+    assert.equal(wrap.kind, "ml-kem-768-hkdf-sha256-aes-256-gcm");
     const now = new Date().toISOString();
     const body: HostedDomainRootKeyEnvelopeBodyV1 = {
       ...binding, createdAt: now, updatedAt: now, schema: "murph.hosted-domain-root-key-envelope.v1",

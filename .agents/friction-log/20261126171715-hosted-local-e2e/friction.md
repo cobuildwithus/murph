@@ -1,6 +1,7 @@
 ---
 title: 'Hosted-local E2E requests a Prisma reset on freshly created databases'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5657'
 ---
 
 ## Expected Behavior

@@ -15,7 +15,9 @@ import type { ClinicalCheckpointInput } from "@murphai/assistant-runtime/clinica
 export async function createClinicalRuntimeRoutePort(userId: string, authority: {
   attemptId: string; generation: string; workspaceVersion: string;
 }, setEnv: (key: string, value: string) => void): Promise<ClinicalCheckpointInput["port"]> {
-  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keys = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+  if (!("privateKey" in keys)) throw new Error("Expected a key pair.");
+  const { privateKey } = keys;
   setEnv("HOSTED_WEB_CALLBACK_SIGNING_KEY_ID", "fixture");
   setEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK", JSON.stringify(await crypto.subtle.exportKey("jwk", keys.publicKey)));
   setEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON", "{}");
@@ -26,7 +28,7 @@ export async function createClinicalRuntimeRoutePort(userId: string, authority: 
     const payload = JSON.stringify(body);
     const nonce = randomUUID();
     const timestamp = new Date().toISOString();
-    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey,
+    const signature = await crypto.subtle.sign("ML-DSA-65", privateKey,
       encodeHostedExecutionSignedRequestPayload({ method: "POST", nonce, path: url.pathname, payload, search: url.search, timestamp, userId }));
     const response = await routes[route](new Request(url, { method: "POST", body: payload, headers: {
       "content-type": "application/json",

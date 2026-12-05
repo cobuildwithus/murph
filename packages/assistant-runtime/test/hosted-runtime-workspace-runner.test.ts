@@ -82,12 +82,15 @@ import {
 } from "@murphai/hosted-execution/assistant-usage";
 import {
   applyCanonicalWriteBatch,
+  HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
   initializeVault,
   isActiveCanonicalWriteLockError,
+  readHostedCanonicalWritePort,
   readIntegrationIngestEntries,
   withIntegrationIngestMaterializer,
   buildIntegrationIngestRecord,
   readEvent,
+  type HostedCanonicalWriteReceipt,
 } from "@murphai/core";
 import { describe, expect, test, vi } from "vitest";
 import { persistCanonicalInboxCapture } from "@murphai/inboxd";
@@ -4872,21 +4875,83 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
     }
   });
 
-  test("checkpoints mailbox progress when its canonical receipt is already durable", async () => {
+  test("skips pre-provider mailbox progress checkpoint for non-canonical imports even when an earlier canonical receipt is durable", async () => {
     const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
     const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
-    const checkpointStarted = createDeferred<void>();
-    const releaseCheckpoint = createDeferred<void>();
     const events: string[] = [];
-    let running: ReturnType<typeof runHostedWorkspaceUntilIdleOrBudget> | null = null;
     const mailboxItem = createMailboxItem({
-      id: "mailbox_item_runner_durable_canonical_receipt",
+      id: "mailbox_item_runner_non_canonical_skip",
       laneSeq: "1",
     });
     const workspace = createWorkspaceState({
       redactedStatus: {
         hostedCanonicalWriteReceiptLogByteSize: 1,
         hostedCanonicalWriteReceiptLogSha256: "a".repeat(64),
+      },
+      version: "0",
+    });
+
+    try {
+      const checkpointRuntimeRedactedStatus = createRuntimeRedactedStatusCheckpoint({
+        attemptId: "attempt_synthetic_runner_non_canonical_skip",
+        checkpointRequests,
+        leaseGeneration: "1",
+      });
+      await runHostedWorkspaceUntilIdleOrBudget({
+        async checkpointRuntimeRedactedStatus(request) {
+          events.push("checkpoint:start");
+          return await checkpointRuntimeRedactedStatus(request);
+        },
+        checkpointRequestBuilder: createRunnerCheckpointBuilder({
+          attemptId: "attempt_synthetic_runner_non_canonical_skip",
+        }),
+        expectedUserId: TEST_USER_ID,
+        async importItem() {
+          events.push("mailbox:imported");
+          return { status: "imported" };
+        },
+        limitPerLane: 10,
+        platform: createPlatform({
+          mailboxPort: createMailboxPort({ items: [mailboxItem] }).mailboxPort,
+          workspacePort: createWorkspacePort({ checkpointRequests }),
+        }),
+        requestId: "request_synthetic_runner_non_canonical_skip",
+        async runAssistantPhase() {
+          events.push("assistant:admitted");
+          return { progressed: false };
+        },
+        vaultRoot,
+        workspace,
+        now: () => TEST_NOW,
+      });
+
+      assert.deepEqual(events, ["mailbox:imported", "assistant:admitted"]);
+      assert.deepEqual(checkpointRequests, []);
+    } finally {
+      await rm(vaultRoot, {
+        force: true,
+        recursive: true,
+      });
+    }
+  });
+
+  test("checkpoints mailbox progress before assistant admission when the import reuses an already-durable canonical receipt", async () => {
+    const vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-workspace-runner-"));
+    const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+    const artifactPutCalls: string[] = [];
+    const checkpointStarted = createDeferred<void>();
+    const releaseCheckpoint = createDeferred<void>();
+    const events: string[] = [];
+    let running: ReturnType<typeof runHostedWorkspaceUntilIdleOrBudget> | null = null;
+    const durableReceipt = createDurableCanonicalReceiptFixture();
+    const mailboxItem = createMailboxItem({
+      id: "mailbox_item_runner_durable_canonical_receipt",
+      laneSeq: "1",
+    });
+    const workspace = createWorkspaceState({
+      redactedStatus: {
+        hostedCanonicalWriteReceiptLogByteSize: durableReceipt.receiptLogByteSize,
+        hostedCanonicalWriteReceiptLogSha256: durableReceipt.receiptLogSha256,
       },
       version: "0",
     });
@@ -4911,11 +4976,19 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
         }),
         expectedUserId: TEST_USER_ID,
         async importItem() {
+          const writePort = readHostedCanonicalWritePort();
+          assert.ok(writePort);
+          await writePort.persistCanonicalWrite({
+            payloads: [],
+            receipt: durableReceipt.receipt,
+          });
           events.push("mailbox:imported");
           return { status: "imported" };
         },
         limitPerLane: 10,
         platform: createPlatform({
+          artifactBytesByHash: durableReceipt.artifactBytesByHash,
+          artifactPutCalls,
           mailboxPort: createMailboxPort({ items: [mailboxItem] }).mailboxPort,
           workspacePort: createWorkspacePort({ checkpointRequests }),
         }),
@@ -4951,8 +5024,9 @@ describe("runHostedWorkspaceUntilIdleOrBudget", () => {
       assert.equal(
         checkpointRequests[0]?.redactedStatus
           ?.hostedCanonicalWriteReceiptLogSha256,
-        "a".repeat(64),
+        durableReceipt.receiptLogSha256,
       );
+      assert.deepEqual(artifactPutCalls, []);
     } finally {
       releaseCheckpoint.resolve();
       await running?.catch(() => undefined);
@@ -10813,6 +10887,38 @@ async function runConversationHandledThroughScenario(input: {
   }
 }
 
+function createDurableCanonicalReceiptFixture() {
+  const receipt: HostedCanonicalWriteReceipt = {
+    actions: [],
+    committedAt: TEST_NOW,
+    createdAt: TEST_NOW,
+    occurredAt: TEST_NOW,
+    operationId: "op_synthetic_durable_receipt",
+    operationType: "hosted_canonical_write_test",
+    schema: HOSTED_CANONICAL_WRITE_RECEIPT_SCHEMA_VERSION,
+    summary: "Synthetic already-durable canonical receipt.",
+    updatedAt: TEST_NOW,
+  };
+  const receiptBytes = Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`, "utf8");
+  const receiptSha256 = createHash("sha256").update(receiptBytes).digest("hex");
+  const receiptLogBytes = Buffer.from(`${JSON.stringify({
+    entries: [{ byteSize: receiptBytes.byteLength, sha256: receiptSha256 }],
+    entryCount: 1,
+    receiptSha256s: [receiptSha256],
+    schema: "murph.hosted-canonical-write-receipt-log.v1",
+  }, null, 2)}\n`, "utf8");
+  const receiptLogSha256 = createHash("sha256").update(receiptLogBytes).digest("hex");
+  return {
+    artifactBytesByHash: new Map<string, Uint8Array>([
+      [receiptSha256, receiptBytes],
+      [receiptLogSha256, receiptLogBytes],
+    ]),
+    receipt,
+    receiptLogByteSize: receiptLogBytes.byteLength,
+    receiptLogSha256,
+  };
+}
+
 async function runForegroundCheckpointDiagnosticTest(input: {
   attemptId: string;
   checkpoint: HostedRuntimeWorkspacePort["checkpoint"];
@@ -10825,8 +10931,10 @@ async function runForegroundCheckpointDiagnosticTest(input: {
   const logRequests: HostedRuntimeLogRequest[] = [];
   const items: HostedMailboxItem[] = [];
   const artifactPutCalls: string[] = [];
+  const durableReceipt = createDurableCanonicalReceiptFixture();
   const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
   const platform = createPlatform({
+    artifactBytesByHash: durableReceipt.artifactBytesByHash,
     artifactPutCalls,
     logRequests,
     mailboxPort: createMailboxPort({ items }).mailboxPort,
@@ -10854,7 +10962,15 @@ async function runForegroundCheckpointDiagnosticTest(input: {
       }),
       checkpointRuntimeRedactedStatus,
       expectedUserId: TEST_USER_ID,
-      importItem: async () => ({ status: "imported" }),
+      importItem: async () => {
+        const writePort = readHostedCanonicalWritePort();
+        assert.ok(writePort);
+        await writePort.persistCanonicalWrite({
+          payloads: [],
+          receipt: durableReceipt.receipt,
+        });
+        return { status: "imported" };
+      },
       limitPerLane: 10,
       now: () => TEST_NOW,
       platform,
@@ -10876,10 +10992,11 @@ async function runForegroundCheckpointDiagnosticTest(input: {
       },
       vaultRoot,
       workspace: createWorkspaceState({
-        // Existing receipt authority makes the late import checkpoint its progress.
+        // Reusing an already-durable canonical receipt makes the late import
+        // checkpoint its progress without uploading duplicate artifacts.
         redactedStatus: {
-          hostedCanonicalWriteReceiptLogByteSize: 1,
-          hostedCanonicalWriteReceiptLogSha256: "a".repeat(64),
+          hostedCanonicalWriteReceiptLogByteSize: durableReceipt.receiptLogByteSize,
+          hostedCanonicalWriteReceiptLogSha256: durableReceipt.receiptLogSha256,
         },
         version: input.requestVersion,
       }),

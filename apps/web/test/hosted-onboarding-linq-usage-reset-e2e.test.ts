@@ -463,7 +463,7 @@ describe("hosted Linq usage reset e2e", () => {
     }) => {
       const envelope: HostedDomainRootKeyEnvelopeV1 = {
         authoritySignature: {
-          alg: "GCP-KMS-EC-P256-SHA256",
+          alg: "GCP-KMS-ML-DSA-65",
           keyVersionName: "test-authority-key",
           signature: "test-signature",
           signedAt: "2026-04-30T00:00:00.000Z",

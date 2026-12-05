@@ -71,34 +71,19 @@ const oidcIdentity: HostedExecutionOidcIdentity = {
   teamSlug: "murph",
 };
 
-const callbackPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const callbackPair = generateKeyPairSync("ml-dsa-65");
 const callbackPrivateJwkJson = JSON.stringify(callbackPair.privateKey.export({ format: "jwk" }));
 const callbackPublicJwk = callbackPair.publicKey.export({ format: "jwk" });
-const generatedPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const generatedPair = generateKeyPairSync("ml-kem-768");
 const generatedPrivateJwkJson = JSON.stringify(generatedPair.privateKey.export({ format: "jwk" }));
 const generatedPublicJwk = generatedPair.publicKey.export({ format: "jwk" });
 const generatedPublicJwkJson = JSON.stringify(generatedPublicJwk);
-const generatedAuthorityPrivateJwkJson = JSON.stringify({
-  crv: "P-256",
-  d: "authority-d",
-  kty: "EC",
-  x: "authority-x",
-  y: "authority-y",
-});
-const generatedAuthorityPublicPem =
-  "-----BEGIN PUBLIC KEY-----\nLOCAL_AUTHORITY_PUBLIC_KEY\n-----END PUBLIC KEY-----\n";
-const existingAuthorityPrivateJwkJson = JSON.stringify({
-  crv: "P-256",
-  d: "HAPljluiFVW3g-UEmrJ9NVYTlclAhaC8N5LT0h7vitQ",
-  kty: "EC",
-  x: "xSelVJv6r6LPUS8GCNgj1T_7z5GXOrhgY1cCdzGb5ao",
-  y: "8HhciS1cAPKs_fPfgZnb1USdRtBX-4Nvp8XiBHuMcmY",
-});
-const existingAuthorityPublicPem =
-  "-----BEGIN PUBLIC KEY-----\n"
-  + "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExSelVJv6r6LPUS8GCNgj1T/7z5GX\n"
-  + "OrhgY1cCdzGb5arweFyJLVwA8qz989+BmdvVRJ1G0Ff7g2+nxeIEe4xyZg==\n"
-  + "-----END PUBLIC KEY-----\n";
+const generatedAuthority = generateKeyPairSync("ml-dsa-65");
+const generatedAuthorityPrivatePem = generatedAuthority.privateKey.export({ format: "pem", type: "pkcs8" }).toString().trim();
+const generatedAuthorityPublicPem = generatedAuthority.publicKey.export({ format: "pem", type: "spki" }).toString();
+const existingAuthority = generateKeyPairSync("ml-dsa-65");
+const existingAuthorityPrivatePem = existingAuthority.privateKey.export({ format: "pem", type: "pkcs8" }).toString().trim();
+const existingAuthorityPublicPem = existingAuthority.publicKey.export({ format: "pem", type: "spki" }).toString();
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -191,22 +176,19 @@ describe("resolveHostedLocalStripeEnvFilePath", () => {
 });
 
 describe("mergeCloudflareLocalEnv", () => {
-  it("generates ML-DSA-65 authority keys and reloads persisted ML-DSA-65 and P-256 PEMs", () => {
+  it("generates ML-DSA-65 authority keys and rejects a persisted P-256 PEM", () => {
     const args = { config: localConfig, oidcIdentity };
     const fresh = mergeCloudflareLocalEnv({ ...args, existing: {} });
     expect(createPrivateKey(fresh.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).asymmetricKeyType).toBe("ml-dsa-65");
     expect(createPublicKey(fresh.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM).asymmetricKeyType).toBe("ml-dsa-65");
     const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const publicKeyPem = legacy.publicKey.export({ type: "spki", format: "pem" }).toString();
-    for (const existing of [fresh, {
+    expect(mergeCloudflareLocalEnv({ ...args, existing: fresh }).HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM.trim()).toBe(fresh.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM.trim());
+    expect(() => mergeCloudflareLocalEnv({ ...args, existing: {
       ...fresh,
       HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: legacy.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
       HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: publicKeyPem,
-    }]) {
-      const reloaded = mergeCloudflareLocalEnv({ ...args, existing });
-      expect(reloaded.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM.trim()).toBe(existing.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM.trim());
-      expect(reloaded.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM.trim()).toBe(existing.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM.trim());
-    }
+    } })).toThrow(/inconsistent/);
   });
 
   it("fills the local worker env contract from existing values and generated defaults", () => {
@@ -229,7 +211,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -254,8 +236,8 @@ describe("mergeCloudflareLocalEnv", () => {
     expect(merged.HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME).toBe(
       "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
     );
-    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK).toBe(
-      generatedAuthorityPrivateJwkJson,
+    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).toBe(
+      generatedAuthorityPrivatePem,
     );
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBe("generated-envelope");
     expect(merged.HOSTED_LOG_FINGERPRINT_SECRET).toBe("generated-envelope");
@@ -451,7 +433,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -469,7 +451,7 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_CRYPTO_ENV: "production",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: "projects/prod/cryptoKeyVersions/1",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM:
-          "-----BEGIN PUBLIC KEY-----\\nREMOTE\\n-----END PUBLIC KEY-----",
+          existingAuthorityPublicPem,
         HOSTED_CRYPTO_GCP_KMS_API_ROOT: "https://cloudkms.googleapis.com/v1",
         HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
           "projects/prod/locations/global/keyRings/prod/cryptoKeys/web-wrap",
@@ -483,7 +465,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -500,7 +482,8 @@ describe("mergeCloudflareLocalEnv", () => {
       "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
     );
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBe("generated-envelope");
-    expect(merged.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK).toBe(generatedPrivateJwkJson);
+    expect(JSON.parse(merged.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK)).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
+    expect(merged.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK).not.toBe(callbackPrivateJwkJson);
   });
 
   it("regenerates local hosted crypto state instead of reusing persisted test state", () => {
@@ -515,7 +498,7 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
         HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
           "projects/test/locations/global/keyRings/ring/cryptoKeys/web-wrap",
-        HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: existingAuthorityPrivateJwkJson,
+        HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: existingAuthorityPrivatePem,
         HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "test-wrap-key",
         HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackPrivateJwkJson,
       },
@@ -526,7 +509,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -541,11 +524,12 @@ describe("mergeCloudflareLocalEnv", () => {
     expect(merged.HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME).toBe(
       "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
     );
-    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK).toBe(
-      generatedAuthorityPrivateJwkJson,
+    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).toBe(
+      generatedAuthorityPrivatePem,
     );
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBe("generated-envelope");
-    expect(merged.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK).toBe(generatedPrivateJwkJson);
+    expect(JSON.parse(merged.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK)).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
+    expect(merged.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK).not.toBe(callbackPrivateJwkJson);
   });
 
   it("migrates matching persisted local authority keys from a legacy version name", () => {
@@ -563,7 +547,7 @@ describe("mergeCloudflareLocalEnv", () => {
         }),
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: legacyKeyVersionName,
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: existingAuthorityPublicPem,
-        HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: existingAuthorityPrivateJwkJson,
+        HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: existingAuthorityPrivatePem,
         HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "existing-wrap-key",
       },
       oidcIdentity,
@@ -573,7 +557,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -587,8 +571,8 @@ describe("mergeCloudflareLocalEnv", () => {
     expect(merged.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM).toBe(
       existingAuthorityPublicPem.trim(),
     );
-    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK).toBe(
-      existingAuthorityPrivateJwkJson,
+    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).toBe(
+      existingAuthorityPrivatePem,
     );
     expect(JSON.parse(merged.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON)).toEqual({
       [legacyKeyVersionName]: {
@@ -611,7 +595,7 @@ describe("mergeCloudflareLocalEnv", () => {
           HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM:
             "-----BEGIN PUBLIC KEY-----\\nSTALE_PUBLIC\\n-----END PUBLIC KEY-----",
           HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
-          HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: existingAuthorityPrivateJwkJson,
+          HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: existingAuthorityPrivatePem,
           HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "existing-wrap-key",
         },
         oidcIdentity,
@@ -621,7 +605,7 @@ describe("mergeCloudflareLocalEnv", () => {
           publicJwkJson: generatedPublicJwkJson,
         }),
         createSigningKey: () => ({
-          privateJwkJson: generatedAuthorityPrivateJwkJson,
+          privateKeyPem: generatedAuthorityPrivatePem,
           publicKeyPem: generatedAuthorityPublicPem,
         }),
       })
@@ -644,10 +628,10 @@ describe("mergeCloudflareLocalEnv", () => {
     ).toThrow("Persisted local hosted crypto authority state is incomplete");
   });
 
-  it("generates production's v1 P-256 callback key and reuses persisted keys of either kind", () => {
+  it("generates ML-DSA-65 callback keys and reloads persisted keys", () => {
     const fresh = mergeCloudflareLocalEnv({ config: localConfig, existing: {}, oidcIdentity });
     const freshJwk = JSON.parse(fresh.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK);
-    expect(freshJwk).toMatchObject({ crv: "P-256", kty: "EC" });
+    expect(freshJwk).toMatchObject({ alg: "ML-DSA-65", kty: "AKP" });
     expect(JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK)).toMatchObject({
       alg: "ML-KEM-768",
       kty: "AKP",
@@ -666,12 +650,14 @@ describe("mergeCloudflareLocalEnv", () => {
     }
   });
 
-  it("generates ML-KEM automation keys and restores both ML-KEM and legacy automation state", () => {
+  it("generates ML-KEM automation keys and rejects legacy automation state", () => {
     const fresh = mergeCloudflareLocalEnv({ config: localConfig, existing: {}, oidcIdentity });
     const automation = JSON.parse(fresh.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK);
     expect(automation).toMatchObject({ alg: "ML-KEM-768", kty: "AKP" });
     const legacy = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" });
-    for (const privateKey of [automation, legacy]) {
+    expect(() => mergeCloudflareLocalEnv({ config: localConfig, existing: { ...fresh, HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify(legacy) }, oidcIdentity })).toThrow(/HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK/);
+    {
+      const privateKey = automation;
       const privateJson = JSON.stringify(privateKey);
       const existing = { ...fresh, HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: privateJson };
       const reloaded = mergeCloudflareLocalEnv({ config: localConfig, existing, oidcIdentity });
@@ -685,7 +671,7 @@ describe("mergeCloudflareLocalEnv", () => {
   });
 
   it("rejects invalid retained keys before passing a local keyring to the Worker or Web", () => {
-    for (const invalid of [{ ...callbackPublicJwk, d: "" }, { ...callbackPublicJwk, priv: "" }, { ...callbackPublicJwk, x: "AA" }]) {
+    for (const invalid of [{ ...callbackPublicJwk, d: "" }, { ...callbackPublicJwk, priv: "" }, { ...callbackPublicJwk, pub: "AA" }]) {
       const existing = {
         HOSTED_CRYPTO_ENV: "local",
         HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "v1",
@@ -697,7 +683,21 @@ describe("mergeCloudflareLocalEnv", () => {
     }
   });
 
+  it("rejects a persisted EC callback entry even under the active key ID", () => {
+    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "jwk" });
+    expect(() => mergeCloudflareLocalEnv({
+      config: localConfig, oidcIdentity,
+      existing: {
+        HOSTED_CRYPTO_ENV: "local",
+        HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "current",
+        HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackPrivateJwkJson,
+        HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({ current: ec }),
+      },
+    })).toThrow(/ML-DSA-65/);
+  });
+
   it("repairs stale callback keyring entries for the current signing key", () => {
+    const previousCallbackPublicJwk = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" });
     const merged = mergeCloudflareLocalEnv({
       config: localConfig,
       existing: {
@@ -705,13 +705,8 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v1",
         HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackPrivateJwkJson,
         HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({
-          "callback:v0": generatedPublicJwk,
-          "callback:v1": {
-            crv: "P-256",
-            kty: "EC",
-            x: "stale-x",
-            y: "stale-y",
-          },
+          "callback:v0": previousCallbackPublicJwk,
+          "callback:v1": previousCallbackPublicJwk,
         }),
       },
       oidcIdentity,
@@ -721,13 +716,13 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
 
     expect(JSON.parse(merged.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON)).toEqual({
-      "callback:v0": generatedPublicJwk,
+      "callback:v0": previousCallbackPublicJwk,
       "callback:v1": callbackPublicJwk,
     });
   });
@@ -741,7 +736,7 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_CRYPTO_ENV: "production",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: "projects/prod/cryptoKeyVersions/1",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM:
-          "-----BEGIN PUBLIC KEY-----\\nREMOTE\\n-----END PUBLIC KEY-----",
+          existingAuthorityPublicPem,
         HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
           "projects/prod/locations/global/keyRings/prod/cryptoKeys/web-wrap",
         MURPH_DEV_USE_REMOTE_HOSTED_CRYPTO_KEYS: "1",
@@ -752,7 +747,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -762,7 +757,7 @@ describe("mergeCloudflareLocalEnv", () => {
       "projects/prod/locations/global/keyRings/prod/cryptoKeys/web-wrap",
     );
     expect(merged.HOSTED_CRYPTO_GCP_KMS_API_ROOT).toBeUndefined();
-    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK).toBeUndefined();
+    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).toBeUndefined();
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBeUndefined();
   });
 
@@ -773,7 +768,7 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_CRYPTO_ENV: "production",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: "projects/prod/cryptoKeyVersions/1",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM:
-          "-----BEGIN PUBLIC KEY-----\\nREMOTE\\n-----END PUBLIC KEY-----",
+          existingAuthorityPublicPem,
         HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
           "projects/prod/locations/global/keyRings/prod/cryptoKeys/web-wrap",
         MURPH_DEV_USE_REMOTE_HOSTED_CRYPTO_KEYS: "1",
@@ -788,7 +783,7 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
@@ -797,8 +792,8 @@ describe("mergeCloudflareLocalEnv", () => {
     expect(merged.HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME).toBe(
       "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
     );
-    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK).toBe(
-      generatedAuthorityPrivateJwkJson,
+    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).toBe(
+      generatedAuthorityPrivatePem,
     );
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBe("generated-envelope");
   });
@@ -812,7 +807,7 @@ describe("mergeCloudflareLocalEnv", () => {
         HOSTED_CRYPTO_ENV: "production",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: "projects/prod/cryptoKeyVersions/1",
         HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM:
-          "-----BEGIN PUBLIC KEY-----\\nREMOTE\\n-----END PUBLIC KEY-----",
+          existingAuthorityPublicPem,
         HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
           "projects/prod/locations/global/keyRings/prod/cryptoKeys/web-wrap",
         MURPH_DEV_USE_REMOTE_HOSTED_CRYPTO_KEYS: "yes",
@@ -823,14 +818,14 @@ describe("mergeCloudflareLocalEnv", () => {
         publicJwkJson: generatedPublicJwkJson,
       }),
       createSigningKey: () => ({
-        privateJwkJson: generatedAuthorityPrivateJwkJson,
+        privateKeyPem: generatedAuthorityPrivatePem,
         publicKeyPem: generatedAuthorityPublicPem,
       }),
     });
 
     expect(merged.HOSTED_CRYPTO_ENV).toBe("production");
     expect(merged.HOSTED_CRYPTO_GCP_KMS_API_ROOT).toBeUndefined();
-    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK).toBeUndefined();
+    expect(merged.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM).toBeUndefined();
     expect(merged.HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY).toBeUndefined();
   });
 
@@ -948,7 +943,7 @@ describe("readHostedLocalDevVarsText", () => {
         stateEnvPath,
         [
           'HOSTED_CRYPTO_ENV="local"',
-          'HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK="{\\"kty\\":\\"EC\\"}"',
+          'HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM="{\\"kty\\":\\"EC\\"}"',
           "",
         ].join("\n"),
         "utf8",
@@ -956,7 +951,7 @@ describe("readHostedLocalDevVarsText", () => {
       await symlink(workerEnvPath, devVarsPath);
 
       await expect(readHostedLocalDevVarsText(devVarsPath)).resolves.toContain(
-        "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+        "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
       );
     } finally {
       await rm(tempDir, { force: true, recursive: true });
@@ -1021,18 +1016,12 @@ describe("buildHostedLocalDevOverrides", () => {
       HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: "projects/test/cryptoKeyVersions/1",
       HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: "-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----",
       HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID: "cloudflare-automation:local",
-      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify({
-        crv: "P-256",
-        d: "cloudflare-d",
-        kty: "EC",
-        x: "cloudflare-x",
-        y: "cloudflare-y",
-      }),
+      HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: generatedPrivateJwkJson,
       HOSTED_CRYPTO_ENV: "local",
       HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
       HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
         "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
-      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: generatedAuthorityPrivateJwkJson,
+      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: generatedAuthorityPrivatePem,
       HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "local-wrap-key",
       HOSTED_APP_SESSION_HMAC_KEY: Buffer.alloc(32, 10).toString("base64url"),
       HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v1",
@@ -1056,16 +1045,11 @@ describe("buildHostedLocalDevOverrides", () => {
       HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
       HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
         "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
-      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: generatedAuthorityPrivateJwkJson,
+      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: generatedAuthorityPrivatePem,
       HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "local-wrap-key",
       VERCEL_PROJECT_PRODUCTION_URL: "localhost:3000",
     });
-    expect(JSON.parse(overrides.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK ?? "")).toEqual({
-      crv: "P-256",
-      kty: "EC",
-      x: "cloudflare-x",
-      y: "cloudflare-y",
-    });
+    expect(JSON.parse(overrides.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK ?? "")).toEqual(generatedPublicJwk);
     expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK ?? "")).toEqual(callbackPublicJwk);
     expect(JSON.parse(overrides.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON ?? "")).toEqual({
       "callback:v1": callbackPublicJwk,
@@ -1175,12 +1159,7 @@ describe("buildHostedLocalDevOverrides", () => {
       HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "callback:v1",
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: callbackPrivateJwkJson,
       HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON: JSON.stringify({
-        "callback:v1": {
-          crv: "P-256",
-          kty: "EC",
-          x: "stale-x",
-          y: "stale-y",
-        },
+        "callback:v1": generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "jwk" }),
       }),
     });
 
@@ -1581,13 +1560,13 @@ describe("buildWranglerEnvFileText", () => {
       HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
       HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
         "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
-      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: generatedAuthorityPrivateJwkJson,
+      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: generatedAuthorityPrivatePem,
       HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "local-wrap-key",
     });
 
     expect(text).not.toContain("HOSTED_CRYPTO_GCP_KMS_API_ROOT=");
     expect(text).not.toContain("HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME=");
-    expect(text).not.toContain("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK=");
+    expect(text).not.toContain("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM=");
     expect(text).not.toContain("HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY=");
   });
 

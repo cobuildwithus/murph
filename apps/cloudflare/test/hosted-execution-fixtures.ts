@@ -1,22 +1,15 @@
+import { generateKeyPairSync } from "node:crypto";
+
 export const TEST_AUTOMATION_RECIPIENT_KEY_ID = "automation:v1";
 export const TEST_RECOVERY_RECIPIENT_KEY_ID = "recovery:v1";
 export const TEST_TEE_AUTOMATION_RECIPIENT_KEY_ID = "tee-automation:v1";
-export const TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK = {
-  crv: "P-256",
-  ext: true,
-  key_ops: [] as string[],
-  kty: "EC",
-  x: "xSelVJv6r6LPUS8GCNgj1T_7z5GXOrhgY1cCdzGb5ao",
-  y: "8HhciS1cAPKs_fPfgZnb1USdRtBX-4Nvp8XiBHuMcmY",
-} as const;
-export const TEST_TEE_AUTOMATION_RECIPIENT_PUBLIC_JWK =
-  TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK;
-
-export const TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK = {
-  ...TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
-  d: "HAPljluiFVW3g-UEmrJ9NVYTlclAhaC8N5LT0h7vitQ",
-  key_ops: ["deriveBits"] as string[],
-} as const;
+const automation = generateKeyPairSync("ml-kem-768");
+const authority = generateKeyPairSync("ml-dsa-65");
+const callback = generateKeyPairSync("ml-dsa-65");
+export const TEST_AUTHORITY_PRIVATE_JWK = authority.privateKey.export({ format: "jwk" });
+export const TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK = automation.privateKey.export({ format: "jwk" });
+export const TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK = automation.publicKey.export({ format: "jwk" });
+export const TEST_TEE_AUTOMATION_RECIPIENT_PUBLIC_JWK = TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK;
 
 export const TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK_JSON = JSON.stringify(
   TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
@@ -32,19 +25,14 @@ export const TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK_JSON = JSON.stringify(
   TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
 );
 export const TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON = JSON.stringify(
-  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
+  callback.privateKey.export({ format: "jwk" }),
 );
 export const TEST_HOSTED_WEB_CALLBACK_PUBLIC_JWK_JSON = JSON.stringify(
-  TEST_AUTOMATION_RECIPIENT_PUBLIC_JWK,
+  callback.publicKey.export({ format: "jwk" }),
 );
 export const TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION =
   "projects/murph-test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/1";
-export const TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM = [
-  "-----BEGIN PUBLIC KEY-----",
-  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExSelVJv6r6LPUS8GCNgj1T/7z5GX",
-  "OrhgY1cCdzGb5arweFyJLVwA8qz989+BmdvVRJ1G0Ff7g2+nxeIEe4xyZg==",
-  "-----END PUBLIC KEY-----",
-].join("\\n");
+export const TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM = authority.publicKey.export({ format: "pem", type: "spki" }).toString();
 export const TEST_HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID =
   "cloudflare-automation:v1";
 

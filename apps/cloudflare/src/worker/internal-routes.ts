@@ -1,4 +1,3 @@
-import { runtimeRootRewrapRoute } from "./route-handlers/runtime-root-rewrap.ts";
 import { runtimeResourcePurgeRoutes } from "./route-handlers/runtime-resource-purge.ts";
 import {
   browserVaultRoutes,
@@ -32,7 +31,6 @@ export const workerInternalRoutes = [
   ...runtimeProcessingRoutes,
   ...userDataDeleteRoutes,
   ...runtimeResourcePurgeRoutes,
-  runtimeRootRewrapRoute,
   ...telegramUsageLimitNoticeRoutes,
   ...clinicalBatchRoutes,
   ...mealPhotoRoutes,

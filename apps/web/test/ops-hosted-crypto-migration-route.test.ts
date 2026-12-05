@@ -7,7 +7,7 @@ import { localCryptoEnv } from "./support/local-crypto-env";
 const origin = "https://www.withmurph.ai";
 const endpoint = origin + "/api/ops/hosted-crypto-migration";
 const mocks = vi.hoisted(() => ({
-  session: vi.fn(), query: vi.fn(), transaction: vi.fn(), resign: vi.fn(), rotate: vi.fn(), rewrap: vi.fn(), runtimeRewrap: vi.fn(),
+  session: vi.fn(), query: vi.fn(), transaction: vi.fn(), resign: vi.fn(), rotate: vi.fn(), rewrap: vi.fn(),
 }));
 vi.mock("../src/lib/hosted-onboarding/app-session", () => ({ requireActiveHostedAppSessionFromRequest: mocks.session }));
 vi.mock("../src/lib/hosted-onboarding/runtime", () => ({ getHostedOnboardingEnvironment: () => ({ publicBaseUrl: origin }) }));
@@ -16,7 +16,6 @@ vi.mock("../src/lib/hosted-crypto/domain-root-store", async (load) => ({
   ...await load<typeof import("../src/lib/hosted-crypto/domain-root-store")>(),
   resignHostedDomainRootEnvelopesBatch: mocks.resign, rotateHostedDomainRootsToActiveRecipientBatch: mocks.rotate,
   rewrapKmsReadableHostedDomainRootsToActiveRecipientsBatch: mocks.rewrap,
-  rewrapDecryptOnlyRuntimeHostedDomainRootsBatch: mocks.runtimeRewrap,
 }));
 
 const post = (body: unknown, source: string | null = origin) => POST(new Request(endpoint, {
@@ -66,7 +65,7 @@ describe("hosted crypto migration route", () => {
     const config = localCryptoEnv();
     for (const [key, value] of Object.entries(config)) vi.stubEnv(key, value);
     // A readiness read only needs the public configuration.
-    vi.stubEnv("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK", undefined);
+    vi.stubEnv("HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM", undefined);
     vi.stubEnv("HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY", undefined);
     const counts = { readableMissingRequiredWrapCount: 0, readableMalformedEnvelopeCount: 0, readableNonMlDsaAuthorityCount: 2, readableNonMlKemRecipientWrapCount: 1,
       activeStaleAutomationWrapCount: 1, decryptOnlyRuntimeLegacyWrapCount: 0 };
@@ -75,17 +74,15 @@ describe("hosted crypto migration route", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual({
-      env: "test", authority: { keyVersionName: config.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION, alg: "GCP-KMS-EC-P256-SHA256" },
-      recipients: { cloudflareAutomation: { keyId: config.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID, alg: "P-256" }, teeRuntime: null, recovery: null },
-      authorityCounts: [], recipientWrapCounts: [], readiness: { ...counts, activeConfigReady: false, readyForHardCut: false },
+      env: "test", authority: { keyVersionName: config.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION, alg: "GCP-KMS-ML-DSA-65" },
+      recipients: { cloudflareAutomation: { keyId: config.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID, alg: "ML-KEM-768" }, teeRuntime: null, recovery: null },
+      authorityCounts: [], recipientWrapCounts: [], readiness: { ...counts, activeConfigReady: true, readyForHardCut: false },
     });
   });
 
   it.each([
     ["resign-authority-batch", mocks.resign, { resigned: 1, conflicts: 0, nextCursor: "c1" }, { resigned: 1, conflicts: 0, nextAfterId: "c1" }],
     ["rotate-active-recipient-batch", mocks.rotate, { rotated: 1, conflicts: 1, nextCursor: "c2" }, { rotated: 1, conflicts: 1, nextAfterId: "c2" }],
-    ["rewrap-decrypt-only-runtime-batch", mocks.runtimeRewrap, { scanned: 1, rewrapped: 1, skipped: 0, conflicts: 0, nextAfterId: "c4" },
-      { scanned: 1, rewrapped: 1, skipped: 0, conflicts: 0, nextAfterId: "c4" }],
     ["rewrap-kms-readable-batch", mocks.rewrap, { scanned: 2, rewrapped: 1, skipped: 1, conflicts: 0, nextAfterId: "c3" },
       { scanned: 2, rewrapped: 1, skipped: 1, conflicts: 0, nextAfterId: "c3" }],
   ] as const)("dispatches %s and returns only its page", async (op, batch, result, expected) => {

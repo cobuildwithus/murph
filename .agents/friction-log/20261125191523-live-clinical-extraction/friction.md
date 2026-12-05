@@ -1,6 +1,7 @@
 ---
 title: 'Live clinical extraction journeys cannot vary reasoning effort without editing the test'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5655'
 ---
 
 ## Expected Behavior

@@ -1,6 +1,7 @@
 ---
 title: 'PostgreSQL proof runner has no documented way to run a chosen file set with its skipped-case receipt'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5660'
 ---
 
 ## Expected Behavior

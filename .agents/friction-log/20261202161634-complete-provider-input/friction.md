@@ -1,6 +1,7 @@
 ---
 title: 'Complete provider-input evidence lacks a target token counter for scripted captures'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5665'
 ---
 
 ## Expected Behavior
