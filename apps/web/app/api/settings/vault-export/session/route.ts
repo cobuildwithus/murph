@@ -128,7 +128,9 @@ export const POST = withJsonError(async (request: Request) => {
   const activityRecords = body.includeRecordedActivities === true
     ? await prepareRecordedActivityExport(auth.member.id, assertCurrent)
     : null;
-  const profileRecords = body.includeHealthProfile === true ? await prepareHealthProfileExport(auth.member.id, assertCurrent) : null;
+  const profileRecords = body.includeHealthProfile === true
+    ? await prepareHealthProfileExport(auth.member.id, assertCurrent, body.includeHealthTime === true)
+    : null;
   const session = replicaRef
     ? await fetchExportSession({ browserPublicKeyJwk, replicaRef, userId: auth.member.id }, acceptsBucketedReplica)
     : null;

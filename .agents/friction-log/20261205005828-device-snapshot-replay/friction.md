@@ -1,6 +1,7 @@
 ---
 title: 'Device snapshot replay tests intermittently disagree on checkpoint order'
 severity: 'minor'
+issue: 'cobuildwithus/murph#5677'
 ---
 
 ## Expected Behavior

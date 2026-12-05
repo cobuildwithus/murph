@@ -134,6 +134,7 @@ const HOSTED_MEMBER_SCHEMA_GUARD = {
     "healthNotificationRead HealthNotificationRead?",
     "healthWinSets HealthWinSet[]",
     "healthWinNudge HealthWinNudge?",
+    "healthTimeEntries HealthTimeEntry[]",
     "healthCommitments HealthCommitment[]",
     "healthIdeaSnoozes HealthIdeaSnooze[]",
     "healthCommitmentReminder HealthCommitmentReminder?",
@@ -2162,6 +2163,13 @@ describe("hosted Prisma baseline migration", () => {
     expect(sql).toContain('PRIMARY KEY ("member_id", "stripe_subscription_lookup_key")');
     expect(sql).toContain('"stripe_subscription_id_encrypted" TEXT NOT NULL');
     expect(sql).toContain('REFERENCES "hosted_member"("id") ON DELETE CASCADE');
+  });
+
+  it("keeps the shared challenge decision cache free of member identity and task words", () => {
+    const schema = readFileSync(new URL("../prisma/schema.prisma", import.meta.url), "utf8");
+    expect(readPrismaScalarFieldSpecs(schema, "HealthTimeTaskDecision").sort()).toEqual([
+      'catalogVersion String @map("catalog_version")', "class String", "dose Float?", "lookup String", "unit String",
+    ]);
   });
 
   it("keeps hosted-member models on the reviewed owner-table set", () => {

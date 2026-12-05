@@ -17,7 +17,7 @@ export class ProgressReadTiming {
 
   selectPill(measure: string) {
     const [name, unit] = measure.split(".");
-    if (measure === "steps" || measure === "sleep") this.pill = measure;
+    if (measure === "steps" || measure === "sleep" || measure === "time") this.pill = measure;
     else if (Object.hasOwn(EXERCISES, name) && ["reps", "seconds", "meters", "steps", "days"].includes(unit)) {
       this.pill = `${name}.${unit}`;
     } else this.pill = "exercise";

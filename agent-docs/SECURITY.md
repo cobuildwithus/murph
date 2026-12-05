@@ -65,6 +65,10 @@ signed delivery reach the other player's app (`authorizeLockedPreviewReads`:
 the media rules minus post-to-unlock), which keeps it hidden until its own post
 is in; the media route itself stays post-to-unlock.
 
+## Time earned
+
+Time amounts and week pins are health-derived. Web seals standard, reference and personal valuations, occurrence details and versioned pricing state before taking the member lock. Owner totals use standard seconds. Reference and personal values stay private. The pricing reader opens every kind strictly within the week and rechecks processing authority before returning. The balance reader skips pins and rechecks authority before disclosure. During contact-privacy key rotation, fence old writers before enabling the new current key. Reindex and reseal each kind against the new lookup before retiring the prior key.
+
 ## Recorded Health wins
 
 Raw heart-rate samples (1 Hz) and GPS fixes stay on the phone. The recording API
@@ -90,6 +94,10 @@ holds the map. The published painting attachment binds the author's private Imag
 The image GET and inline delivery both require a visible post with its route card and a viewer with active access and launch consent.
 Web rechecks visibility after signing and serves the result with `private, no-store`. Removing the map or deleting the post retires the attachment in the same update.
 Legacy paintings in `health_post.painting_encrypted` use the authenticated image GET.
+
+## Accepted challenge tasks and Time
+
+Credited-day lookup reads accepted game words from their existing sealed terms, resolves exact titles and consults the pinned catalogue's shared cache. Only the full resolver for publication reconciliation can send normalized words for a single decision on a miss. The request disables SDK logging and prompt caching. Web stores the catalogue revision, policy-scoped keyed lookup, class, optional dose and unit. Task text and member identifiers stay out of the cache.
 
 ## Typed-word game ideas
 

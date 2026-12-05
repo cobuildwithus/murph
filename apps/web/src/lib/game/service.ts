@@ -1,3 +1,4 @@
+import { reconcileTimeAfterEvent } from "../health-time/event";
 import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboarding/errors";
 import { gameAreaCode } from "./area-code";
 import { readHostedMemberIdentity, readHostedMemberVerifiedPhoneNumbers } from "../hosted-onboarding/hosted-member-identity-store";
@@ -1613,6 +1614,7 @@ async function post(context: CommandContext, command: Extract<GameCommand, { typ
     }
     return [{ payload: { attempt, dayIndex, entryId, graceUsed, kind }, type: "posted" }];
   });
+  if (kind === "photo") await reconcileTimeAfterEvent(actor, { kind: "photo", gameId, entryId });
   sendGamePostNotificationAfterResponse(notification);
   return gameId;
 }

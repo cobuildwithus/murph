@@ -85,7 +85,7 @@ function centerStandaloneWaist(result: Rows, year: number, age: number, sex: Sex
   }
 }
 
-function withDatedConditions(data: MemberEvidence, at: string) {
+export function withDatedConditions(data: MemberEvidence, at: string) {
   const conditions = dated(data, "checkins", at, model.policy.protocol.checkin_days).filter((r) =>
     Array.isArray(r.conditions),
   );

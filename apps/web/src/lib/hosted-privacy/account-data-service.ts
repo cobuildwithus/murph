@@ -183,6 +183,10 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
     note: "A hide cascades when either member leaves.",
   },
   {
+    slug: "prisma.health_time_entry", label: "Time earned", deletion: "live-delete",
+    note: "Settings exports occurrences and week seals in admission order and omits derived pricing pins. Account deletion cascades all three kinds.",
+  },
+  {
     slug: "prisma.health_commitment", label: "Health weekly goals", deletion: "live-delete",
     note: "Settings exports each goal, its start and end dates and the days marked done. Deleting the member cascades them.",
   },

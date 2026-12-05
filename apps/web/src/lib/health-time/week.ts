@@ -18,6 +18,11 @@ function difference(after: Amounts, before: Amounts) {
   return amounts;
 }
 
+function plannedSteps(m: Pin, day: string, dose: number): Dose | null {
+  if (!["steps", "steps_zones"].includes(m.lane) || !m.step_provider || m.step_provider === "research_hip") return null;
+  return Number.isInteger(dose) && bounded(dose, 1, model.policy.protocol.max_steps) ? { slot: "steps", day, dose } : null;
+}
+
 interface State {
   days: Days;
   peaks: Record<Mode, Record<Family, number>>;
@@ -134,6 +139,7 @@ export class Week {
     if (!supportedCatalog(plan) || !m.eligible || !m.movement_ok || plan.eligible_on_day !== true || !bounded(distance(date, m.week), 0, 6)) return null;
     const rule = classes.get(kind)?.rule;
     let slot: Slot, value: number;
+    if (rule === "steps") return plannedSteps(m,date,dose);
     if (rule === "lift" || rule === "bodyweight") {
       if (dose !== 1 || plan.assessment || plan.strength_purpose === false) return null;
       slot = "lift";

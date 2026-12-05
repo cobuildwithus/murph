@@ -26,6 +26,14 @@ export function isHealthYouEnabled(memberId: string, env: FlagEnv = process.env)
   return isHealthFeedEnabled(memberId, env) && lists(env.MURPH_HEALTH_YOU_MEMBER_IDS, memberId);
 }
 
+export function isHealthTimeEnabled(memberId: string, env: FlagEnv = process.env): boolean {
+  return isHealthYouEnabled(memberId, env) && lists(env.MURPH_HEALTH_TIME_MEMBER_IDS, memberId);
+}
+
+export function assertHealthTimeEnabled(memberId: string) {
+  if (!isHealthTimeEnabled(memberId)) throw gameNotFound();
+}
+
 export function assertHealthYouEnabled(memberId: string) {
   if (!isHealthYouEnabled(memberId)) throw gameNotFound();
 }
