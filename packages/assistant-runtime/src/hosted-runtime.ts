@@ -1284,6 +1284,7 @@ async function resolveHostedRuntimeStatusCheckpointWakes(input: {
   requestedNextWakeReason: string | null;
   requestedNextWakeAutonomous: boolean;
   runtimeEnv: Readonly<Record<string, string>>;
+  systemMailboxState?: HostedSystemMailboxState;
   vaultRoot: string;
 }) {
   const systemMailboxWakes = await resolveHostedSystemMailboxWakeCandidates({
@@ -1292,6 +1293,7 @@ async function resolveHostedRuntimeStatusCheckpointWakes(input: {
       ? { allowedRouteActions: ["run-assistant-ask"] as const }
       : {}),
     now: () => input.checkpointNow,
+    ...(input.systemMailboxState ? { state: input.systemMailboxState } : {}),
     vaultRoot: input.vaultRoot,
   });
   const defaultProcessingWake =
@@ -2298,6 +2300,15 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           checkpointNowMs,
         );
         const wakesStartedAt = performance.now();
+        // Read watermarks before wakes (inverse of importer write order: pending
+        // input / system queue first, watermarks second) so a concurrent status
+        // publisher cannot publish an advanced watermark with a stale empty wake.
+        const mailboxState = await readHostedMailboxImportState({
+          vaultRoot: restored.vaultRoot,
+        });
+        const systemMailboxState = await readHostedSystemMailboxState(
+          restored.vaultRoot,
+        );
         const {
           checkpointProcessingWake,
           defaultProcessingWake,
@@ -2318,6 +2329,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               servicedDueWakeKeys,
             }),
           runtimeEnv: invocationRuntimeEnv,
+          systemMailboxState,
           vaultRoot: restored.vaultRoot,
         });
         const resolveWakesMs = Math.round(performance.now() - wakesStartedAt);
@@ -2328,6 +2340,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         const progressStatusStartedAt = performance.now();
         const redactedStatus = await withHostedMailboxProgressStatus({
           assistantExecutionBlocked,
+          mailboxState,
+          systemMailboxState,
           workspaceVersion: (BigInt(expectedWorkspaceVersion) + 1n).toString(),
           redactedStatus: {
             ...checkpointRequestBuilder.readRedactedStatus(),
