@@ -20,6 +20,7 @@ test("verified Telegram connections keep their display name and destructive remo
   const markup = renderToStaticMarkup(createElement(HostedLoginMethodSettings, { account: {
     email: { address: "member@example.test", verifiedAt: "2026-09-09T12:00:00Z" },
     phone: { number: null, verifiedAt: null },
+    referralIdentityKey: "synthetic-telegram-member",
     telegram: { telegramUserId: "735001", username: "synthetic_member" },
   } }));
   expect(markup).toContain("@synthetic_member");

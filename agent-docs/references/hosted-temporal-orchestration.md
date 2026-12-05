@@ -90,11 +90,6 @@ This ADR is the target architecture for the hard cut. Existing Vercel Workflow
 nudge paths and Cloudflare semantic scheduling paths are deletion targets, not
 fallbacks, compatibility modes, or coexisting long-term surfaces.
 
-The completed implementation plan for this migration is
-`agent-docs/exec-plans/completed/TEMPORAL.md`. Use that snapshot for batch
-sequencing and subagent execution details; use this ADR for durable architecture
-ownership, state, and deletion guardrails.
-
 ## Final Architecture
 
 ```text
@@ -1086,7 +1081,6 @@ admission; a bootstrap merge is not production authorization.
 
 - `agent-docs/references/hosted-runtime-protocol.md` describes the current
   hosted mailbox/runtime protocol that the migration cuts over from.
-- `agent-docs/exec-plans/completed/TEMPORAL.md` is the completed migration
-  plan and execution snapshot for batch order and subagent prompts.
+- The [archived implementation plan](https://github.com/cobuildwithus/murph/blob/43ec85db6452b2ff46cc0f6c3815d577537341fd/agent-docs/exec-plans/completed/TEMPORAL.md) records the migration batch order and subagent prompts.
 - `ARCHITECTURE.md` remains the top-level module map and points here for the
   Temporal hard-cut target.

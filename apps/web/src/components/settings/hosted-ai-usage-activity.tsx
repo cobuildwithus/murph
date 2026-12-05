@@ -37,9 +37,7 @@ export function HostedAiUsageActivity(props: {
           </h3>
           <div className="ml-auto flex items-center gap-4">
             <HostedSignupReferralLinkButton
-              identityKey={
-                props.activity.referralIdentityKey ?? "referral-design-preview"
-              }
+              identityKey={props.activity.referralIdentityKey}
               signupUrl={props.signupReferralUrl}
             />
             {canStartMissions && props.missionContactOption ? (
