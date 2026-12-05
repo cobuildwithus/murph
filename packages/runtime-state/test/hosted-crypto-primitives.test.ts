@@ -15,7 +15,7 @@ import {
   decodeHostedDataKeyEnvelopeWrap,
   createHostedRecipientPrivateKeyring,
   createHostedRecipientPublicKeyring,
-  generateHostedUserRecipientKeyPair,
+  generateHostedUserRecipientMlKem768KeyPair,
   HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR,
   HOSTED_CLOUDFLARE_PRIVATE_STANDBY_KEYRING_ERROR,
   HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR,
@@ -25,10 +25,10 @@ import {
   parseHostedDataKeyEnvelope,
   selectHostedAuthorityVerifyPublicKeyPem,
   selectHostedRecipientPrivateKeyForDecrypt,
-  unwrapHostedDomainRootKeyWithP256Ecdh,
+  unwrapHostedDomainRootKeyForRecipient,
   unwrapHostedDataKeyWithDomainRoot,
   verifyHostedDomainRootEnvelopeSignatureWithPublicKey,
-  wrapHostedDomainRootKeyWithP256Ecdh,
+  wrapHostedDomainRootKeyForRecipient,
   type HostedDomainRootKeyEnvelopeBodyV1,
 } from "../src/index.ts";
 
@@ -117,14 +117,15 @@ test("hosted data-key envelopes fail closed on lane/domain and root mismatches",
 });
 
 test("hosted crypto keyrings select old verify and decrypt keys by id", async () => {
-  const activeRecipient = await generateHostedUserRecipientKeyPair();
-  const oldRecipient = await generateHostedUserRecipientKeyPair();
+  const activeRecipient = await generateHostedUserRecipientMlKem768KeyPair();
+  const oldRecipient = await generateHostedUserRecipientMlKem768KeyPair();
+  const oldPem = (await generateAuthoritySigningKeyPair()).publicKeyPem.trim();
   const authorityKeyring = createHostedAuthorityVerifyKeyring({
     activeKeyVersionName: "authority-v2",
-    activePublicKeyPem: "-----BEGIN PUBLIC KEY-----\\nactive\\n-----END PUBLIC KEY-----",
+    activePublicKeyPem: (await generateAuthoritySigningKeyPair()).publicKeyPem,
     keyringJson: JSON.stringify({
       "authority-v1": {
-        publicKeyPem: "-----BEGIN PUBLIC KEY-----\\nold\\n-----END PUBLIC KEY-----",
+        publicKeyPem: oldPem,
         status: "verify_only",
       },
     }),
@@ -135,7 +136,7 @@ test("hosted crypto keyrings select old verify and decrypt keys by id", async ()
       keyring: authorityKeyring,
       keyVersionName: "authority-v1",
     }),
-    "-----BEGIN PUBLIC KEY-----\nold\n-----END PUBLIC KEY-----",
+    oldPem,
   );
 
   const privateKeyring = createHostedRecipientPrivateKeyring({
@@ -170,58 +171,33 @@ test("hosted crypto keyrings select old verify and decrypt keys by id", async ()
 });
 
 test("hosted crypto standby acceptance matches complete Cloudflare keypairs", async () => {
-  const activeRecipient = await generateHostedUserRecipientKeyPair();
-  const standbyRecipient = await generateHostedUserRecipientKeyPair();
-  const activeSigner = await generateP256SigningKeyPair();
-  const standbySigner = await generateP256SigningKeyPair();
-  const authorityVerifyKeyringJson = JSON.stringify({
-    [STANDBY_AUTHORITY_KEY_VERSION]: {
-      publicKeyPem: standbySigner.publicKeyPem,
-      status: "verify_only",
-    },
-  });
-  const cloudflarePublicKeyringJson = JSON.stringify({
-    [STANDBY_CLOUDFLARE_KEY_ID]: {
-      publicJwk: standbyRecipient.publicKeyJwk,
-      recipient: "cloudflare-automation-secret",
-      recipientKeyId: STANDBY_CLOUDFLARE_KEY_ID,
-      status: "disabled",
-    },
-  });
-  const cloudflarePrivateKeyringJson = JSON.stringify({
-    [STANDBY_CLOUDFLARE_KEY_ID]: {
-      privateJwk: standbyRecipient.privateKeyJwk,
-      recipient: "cloudflare-automation-secret",
-      status: "decrypt_only",
-    },
-  });
+  const activeRecipient = await generateHostedUserRecipientMlKem768KeyPair();
+  const activeSigner = await generateAuthoritySigningKeyPair();
+  const { completeInput, standbySigner } = await createCompletePreloadFixture();
 
   await expect(assertHostedCryptoCompleteStandbyKeyringJsons({
-    activeAuthorityKeyVersionName: ACTIVE_AUTHORITY_KEY_VERSION,
-    activeCloudflareRecipientKeyId: ACTIVE_CLOUDFLARE_KEY_ID,
-    authorityVerifyKeyringJson,
-    cloudflarePrivateKeyringJson,
-    cloudflarePublicKeyringJson,
-    proposedAuthorityKeyVersionName: STANDBY_AUTHORITY_KEY_VERSION,
-    proposedCloudflareRecipientKeyId: STANDBY_CLOUDFLARE_KEY_ID,
+    ...completeInput,
+    authoritySignPublicKeyPem: activeSigner.publicKeyPem,
+    cloudflarePublicJwkJson: JSON.stringify(activeRecipient.publicKeyJwk),
+    cloudflarePrivateJwkJson: JSON.stringify(activeRecipient.privateKeyJwk),
   })).resolves.toBeUndefined();
 
   const authorityKeyring = createHostedAuthorityVerifyKeyring({
     activeKeyVersionName: ACTIVE_AUTHORITY_KEY_VERSION,
     activePublicKeyPem: activeSigner.publicKeyPem,
-    keyringJson: authorityVerifyKeyringJson,
+    keyringJson: completeInput.authorityVerifyKeyringJson,
   });
   const publicKeyring = createHostedRecipientPublicKeyring({
     activePublicJwk: activeRecipient.publicKeyJwk,
     activeRecipient: "cloudflare-automation-secret",
     activeRecipientKeyId: ACTIVE_CLOUDFLARE_KEY_ID,
-    keyringJson: cloudflarePublicKeyringJson,
+    keyringJson: completeInput.cloudflarePublicKeyringJson,
   });
   const privateKeyring = createHostedRecipientPrivateKeyring({
     activePrivateJwk: activeRecipient.privateKeyJwk,
     activeRecipient: "cloudflare-automation-secret",
     activeRecipientKeyId: ACTIVE_CLOUDFLARE_KEY_ID,
-    keyringJson: cloudflarePrivateKeyringJson,
+    keyringJson: completeInput.cloudflarePrivateKeyringJson,
   });
   const standbyAuthorityEntry = authorityKeyring[STANDBY_AUTHORITY_KEY_VERSION];
   const standbyPublicEntry = publicKeyring[STANDBY_CLOUDFLARE_KEY_ID];
@@ -236,7 +212,7 @@ test("hosted crypto standby acceptance matches complete Cloudflare keypairs", as
   assert.equal(standbyPublicEntry.status, "disabled");
   assert.equal(standbyPrivateEntry.status, "decrypt_only");
 
-  const wrap = await wrapHostedDomainRootKeyWithP256Ecdh({
+  const wrap = await wrapHostedDomainRootKeyForRecipient({
     encryptionContext: buildHostedDomainRootWrapContext({
       domain: "ingress",
       env: "test",
@@ -261,12 +237,12 @@ test("hosted crypto standby acceptance matches complete Cloudflare keypairs", as
     wraps: [wrap],
   };
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     standbySigner.privateKey,
     toArrayBuffer(buildHostedDomainRootEnvelopeSigningPayload(body)),
   );
   const envelope = attachHostedDomainRootEnvelopeSignature({
-    alg: "GCP-KMS-EC-P256-SHA256",
+    alg: "GCP-KMS-ML-DSA-65",
     body,
     keyVersionName: STANDBY_AUTHORITY_KEY_VERSION,
     signature: Buffer.from(new Uint8Array(signature)).toString("base64"),
@@ -279,7 +255,7 @@ test("hosted crypto standby acceptance matches complete Cloudflare keypairs", as
       keyring: authorityKeyring,
     }),
   })).toBe(true);
-  assert.deepEqual(await unwrapHostedDomainRootKeyWithP256Ecdh({
+  assert.deepEqual(await unwrapHostedDomainRootKeyForRecipient({
     privateJwk: selectHostedRecipientPrivateKeyForDecrypt({
       keyring: privateKeyring,
       recipient: "cloudflare-automation-secret",
@@ -288,11 +264,9 @@ test("hosted crypto standby acceptance matches complete Cloudflare keypairs", as
     wrap,
   }), ROOT_KEY);
 
-  const otherRecipient = await generateHostedUserRecipientKeyPair();
+  const otherRecipient = await generateHostedUserRecipientMlKem768KeyPair();
   expect(() => assertHostedCryptoStandbyKeyringJsons({
-    activeAuthorityKeyVersionName: ACTIVE_AUTHORITY_KEY_VERSION,
-    activeCloudflareRecipientKeyId: ACTIVE_CLOUDFLARE_KEY_ID,
-    authorityVerifyKeyringJson,
+    ...completeInput,
     cloudflarePrivateKeyringJson: JSON.stringify({
       "cloudflare-automation:v2": {
         privateJwk: otherRecipient.privateKeyJwk,
@@ -300,17 +274,13 @@ test("hosted crypto standby acceptance matches complete Cloudflare keypairs", as
         status: "decrypt_only",
       },
     }),
-    cloudflarePublicKeyringJson,
-    proposedAuthorityKeyVersionName: STANDBY_AUTHORITY_KEY_VERSION,
-    proposedCloudflareRecipientKeyId: STANDBY_CLOUDFLARE_KEY_ID,
     requireCompletePreload: true,
   })).toThrow(HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR);
 });
 
-test("complete standby acceptance rejects unusable exact key material", async () => {
-  const standbyRecipient = await generateHostedUserRecipientKeyPair();
-  const otherRecipient = await generateHostedUserRecipientKeyPair();
-  const standbySigner = await generateP256SigningKeyPair();
+async function createCompletePreloadFixture() {
+  const standbyRecipient = await generateHostedUserRecipientMlKem768KeyPair();
+  const standbySigner = await generateAuthoritySigningKeyPair();
   const authorityVerifyKeyringJson = JSON.stringify({
     [STANDBY_AUTHORITY_KEY_VERSION]: {
       publicKeyPem: standbySigner.publicKeyPem,
@@ -321,6 +291,7 @@ test("complete standby acceptance rejects unusable exact key material", async ()
     [STANDBY_CLOUDFLARE_KEY_ID]: {
       publicJwk: standbyRecipient.publicKeyJwk,
       recipient: "cloudflare-automation-secret",
+      recipientKeyId: STANDBY_CLOUDFLARE_KEY_ID,
       status: "disabled",
     },
   });
@@ -341,6 +312,44 @@ test("complete standby acceptance rejects unusable exact key material", async ()
     proposedCloudflareRecipientKeyId: STANDBY_CLOUDFLARE_KEY_ID,
   } as const;
 
+  return { completeInput, standbyRecipient, standbySigner };
+}
+
+test("complete preload rejects every configured classical active key", async () => {
+  const { completeInput } = await createCompletePreloadFixture();
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const publicJwk = JSON.stringify(ec.publicKey.export({ format: "jwk" }));
+  const pem = ec.publicKey.export({ format: "pem", type: "spki" });
+  for (const [field, value, binding] of [
+    ["cloudflarePublicJwkJson", publicJwk, "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK"],
+    ["teeRuntimePublicJwkJson", publicJwk, "HOSTED_CRYPTO_TEE_RUNTIME_PUBLIC_JWK"],
+    ["recoveryPublicJwkJson", publicJwk, "HOSTED_CRYPTO_RECOVERY_PUBLIC_JWK"],
+    ["cloudflarePrivateJwkJson", JSON.stringify(ec.privateKey.export({ format: "jwk" })), "HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK"],
+    ["authoritySignPublicKeyPem", pem, "HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM"],
+    ["gcpAuthoritySignPublicKeyPem", pem, "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM"],
+  ] as const) {
+    await expect(assertHostedCryptoCompleteStandbyKeyringJsons({ ...completeInput, [field]: value })).rejects.toThrow(binding);
+  }
+});
+
+test.each([
+  ["authorityVerifyKeyringJson", "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON"],
+  ["authorityVerifyKeyringJson2", "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"],
+] as const)("complete preload counts UTF-8 bytes in %s", async (field, binding) => {
+  const { completeInput } = await createCompletePreloadFixture();
+  const version = "autorité";
+  const ring = completeInput.authorityVerifyKeyringJson.replace(STANDBY_AUTHORITY_KEY_VERSION, version);
+  const atLimit = ring + " ".repeat(5120 - Buffer.byteLength(ring));
+  const preload = (value: string) => assertHostedCryptoCompleteStandbyKeyringJsons({
+    ...completeInput, authorityVerifyKeyringJson: undefined, proposedAuthorityKeyVersionName: version, [field]: value,
+  });
+  await expect(preload(atLimit)).resolves.toBeUndefined();
+  await expect(preload(atLimit + " ")).rejects.toThrow(`${binding} exceeds the 5120-byte Worker variable limit`);
+});
+
+test("complete standby acceptance rejects unusable exact key material", async () => {
+  const { completeInput, standbyRecipient } = await createCompletePreloadFixture();
+  const otherRecipient = await generateHostedUserRecipientMlKem768KeyPair();
   const unusableInputs = [
     {
       expectedError: HOSTED_AUTHORITY_STANDBY_KEYRING_ERROR,
@@ -356,7 +365,7 @@ test("complete standby acceptance rejects unusable exact key material", async ()
       },
     },
     {
-      expectedError: HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR,
+      expectedError: HOSTED_CLOUDFLARE_PRIVATE_STANDBY_KEYRING_ERROR,
       input: {
         ...completeInput,
         cloudflarePrivateKeyringJson: JSON.stringify({
@@ -379,7 +388,7 @@ test("complete standby acceptance rejects unusable exact key material", async ()
           [STANDBY_CLOUDFLARE_KEY_ID]: {
             privateJwk: {
               ...standbyRecipient.privateKeyJwk,
-              d: otherRecipient.privateKeyJwk.d,
+              priv: otherRecipient.privateKeyJwk.priv,
             },
             recipient: "cloudflare-automation-secret",
             status: "decrypt_only",
@@ -388,7 +397,7 @@ test("complete standby acceptance rejects unusable exact key material", async ()
       },
     },
     {
-      expectedError: HOSTED_CLOUDFLARE_STANDBY_KEYPAIR_MISMATCH_ERROR,
+      expectedError: HOSTED_CLOUDFLARE_PUBLIC_STANDBY_KEYRING_ERROR,
       input: {
         ...completeInput,
         cloudflarePrivateKeyringJson: JSON.stringify({
@@ -477,7 +486,7 @@ test.each([
 });
 
 test("complete standby acceptance requires intended usable statuses and identifiers", async () => {
-  const standbyRecipient = await generateHostedUserRecipientKeyPair();
+  const standbyRecipient = await generateHostedUserRecipientMlKem768KeyPair();
   const cloudflarePublicKeyringJson = JSON.stringify({
     [STANDBY_CLOUDFLARE_KEY_ID]: {
       publicJwk: standbyRecipient.publicKeyJwk,
@@ -492,10 +501,11 @@ test("complete standby acceptance requires intended usable statuses and identifi
       status: "decrypt_only",
     },
   });
+  const standbyPem = (await generateAuthoritySigningKeyPair()).publicKeyPem;
   const validAuthorityJson = JSON.stringify({
     [STANDBY_AUTHORITY_KEY_VERSION]: {
       publicKeyPem:
-        "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+        standbyPem,
       status: "verify_only",
     },
   });
@@ -519,7 +529,7 @@ test("complete standby acceptance requires intended usable statuses and identifi
     authorityVerifyKeyringJson: JSON.stringify({
       [STANDBY_AUTHORITY_KEY_VERSION]: {
         publicKeyPem:
-          "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+          standbyPem,
         status: "disabled",
       },
     }),
@@ -539,7 +549,7 @@ test("complete standby acceptance requires intended usable statuses and identifi
     authorityVerifyKeyringJson: JSON.stringify({
       [STANDBY_AUTHORITY_KEY_VERSION]: {
         publicKeyPem:
-          "-----BEGIN PUBLIC KEY-----\nstandby\n-----END PUBLIC KEY-----",
+          standbyPem,
         status: "verify_only",
       },
       [` ${STANDBY_AUTHORITY_KEY_VERSION} `]: {
@@ -586,15 +596,16 @@ test("complete standby acceptance requires intended usable statuses and identifi
   })).toThrow(HOSTED_CLOUDFLARE_PRIVATE_STANDBY_KEYRING_ERROR);
 });
 
-async function generateP256SigningKeyPair(): Promise<{
+async function generateAuthoritySigningKeyPair(): Promise<{
   privateKey: CryptoKey;
   publicKeyPem: string;
 }> {
   const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     true,
     ["sign", "verify"],
   );
+  if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
   return {
     privateKey: keyPair.privateKey,
     publicKeyPem: toSpkiPem(
@@ -693,7 +704,7 @@ test("split authority standby rings merge unique versions and reject collisions"
 });
 
 test("authority keyrings accept an identical active entry and reject conflicting material or extra fields", () => {
-  const active = { keyVersionName: "current", publicKeyPem: "active-public-key", status: "active" };
+  const active = { keyVersionName: "current", publicKeyPem: generateKeyPairSync("ml-dsa-65").publicKey.export({format: "pem", type: "spki"}).toString().trim(), status: "active" };
   const ring = (entry: object) => createHostedAuthorityVerifyKeyring({
     activeKeyVersionName: active.keyVersionName,
     activePublicKeyPem: active.publicKeyPem,
@@ -703,6 +714,6 @@ test("authority keyrings accept an identical active entry and reject conflicting
   expect(ring({ ...active, publicKeyPem: active.publicKeyPem + "\\n" }).current).toEqual(active);
   expect(() => ring({ ...active, keyVersionName: "other" })).toThrow(/does not match/);
   expect(() => ring({ ...active, status: "verify_only" })).toThrow(/conflicts/);
-  expect(() => ring({ ...active, publicKeyPem: "other-public-key" })).toThrow(/conflicts/);
+  expect(() => ring({ ...active, publicKeyPem: generateKeyPairSync("ml-dsa-65").publicKey.export({format: "pem", type: "spki"}) })).toThrow(/conflicts/);
   expect(() => ring({ ...active, privateKeyPem: "extra-material" })).toThrow(/unexpected field/);
 });

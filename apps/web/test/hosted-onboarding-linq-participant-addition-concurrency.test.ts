@@ -232,18 +232,12 @@ async function createSignedHostedCallbackRequest(input: {
   const key = await crypto.subtle.importKey(
     "jwk",
     input.privateKey,
-    {
-      name: "ECDSA",
-      namedCurve: "P-256",
-    },
+    "ML-DSA-65",
     false,
     ["sign"],
   );
   const signature = await crypto.subtle.sign(
-    {
-      hash: "SHA-256",
-      name: "ECDSA",
-    },
+    "ML-DSA-65",
     key,
     encodeHostedExecutionSignedRequestPayload({
       method: "POST",
@@ -292,7 +286,7 @@ async function buildPreparedThreadContainerCreation(input: {
       domain,
       {
         authoritySignature: {
-          alg: "GCP-KMS-EC-P256-SHA256",
+          alg: "GCP-KMS-ML-DSA-65",
           keyVersionName: TEST_AUTHORITY_KEY_VERSION_NAME,
           signature: "test-authority-signature",
           signedAt: preparedAt,
@@ -674,7 +668,7 @@ const ADDRESS_BOOK_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -682,13 +676,11 @@ function configureHostedAddressBookLocalCryptoForTest(): () => void {
   const previous = new Map(
     ADDRESS_BOOK_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -710,8 +702,8 @@ function configureHostedAddressBookLocalCryptoForTest(): () => void {
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/test/locations/global/keyRings/test/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 7).toString("base64"),
   });
   return () => {
@@ -1604,8 +1596,7 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           signalAccepted: true,
           workflowId: "hosted-user-runtime:linq-lock-order-test",
         });
-        const callbackKey = generateKeyPairSync("ec", {
-          namedCurve: "prime256v1",
+        const callbackKey = generateKeyPairSync("ml-dsa-65", {
           privateKeyEncoding: { format: "jwk" },
           publicKeyEncoding: { format: "jwk" },
         });

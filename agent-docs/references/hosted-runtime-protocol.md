@@ -4479,9 +4479,9 @@ checkpointed retirement of every stored target; the deployment contract is owned
   allowance, change write authority, or create durable spend truth
 - direct-R2 snapshot upload-session plumbing plus legacy encrypted
   bundle/artifact/env/journal object plumbing
-- worker-to-web callback signing
-- verification of signed ingress/runtime root envelopes and Cloudflare automation
-  recipient unwrap by key ID using ML-KEM-768 or legacy P-256. Web holds GCP
+- ML-DSA-65 worker-to-web callback signing
+- ML-DSA-65 verification of signed ingress/runtime root envelopes and Cloudflare automation
+  recipient unwrap by key ID using ML-KEM-768. Web holds GCP
   KMS decrypt authority
 - signed Assistant Ask Web-control transport and normal runner-container process
   hosting; Cloudflare does not own ask routing, membership, queueing, or results

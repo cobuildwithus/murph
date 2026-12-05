@@ -15,7 +15,7 @@ import { verifyHostedWebCallbackSignatureHeaders } from "../src/web-callback-aut
 import { recoveryKeyEnv, recoveryPrivateKeyPem, recoveryRecipient } from "./fixtures/checkpoint-recovery-key.ts";
 import { createTestHostedRuntimeCryptoContext, getTestHostedRuntimeRootKey } from "./hosted-runtime-crypto-fixtures.ts";
 import {
-  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK,
+  TEST_AUTOMATION_RECIPIENT_PRIVATE_JWK, TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
   TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION, TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
 } from "./hosted-execution-fixtures.ts";
 
@@ -216,7 +216,7 @@ describe("bounded recovery census", () => {
         workspaceReads++;
         const signedRequest = new Request(target, init);
         const verification = {
-          environment: { keyId: "test", privateKeyJwkJson: privateJwk }, method: "GET",
+          environment: { keyId: "test", privateKeyJwkJson: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON }, method: "GET",
           nonceStore: { consume: async () => true }, path: target.pathname, payload: "",
           request: signedRequest, userId,
         };
@@ -252,7 +252,7 @@ describe("bounded recovery census", () => {
       RECOVERY_PROTECTED_ENVIRONMENT: "production", RECOVERY_MODE: "assess",
       RECOVERY_SEALED_REQUEST: sealRecoveryAssessmentRequest(request, recoveryRecipient),
       CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "synthetic-token", CF_BUNDLES_ENAM_BUCKET: "synthetic-bucket",
-      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: privateJwk,
+      HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: "test", HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: TEST_HOSTED_WEB_CALLBACK_PRIVATE_JWK_JSON,
       HOSTED_R2_PRESIGN_ACCESS_KEY_ID: "synthetic-access", HOSTED_R2_PRESIGN_SECRET_ACCESS_KEY: "synthetic-secret",
       HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
       HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: TEST_HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,

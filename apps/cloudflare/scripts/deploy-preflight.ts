@@ -2,6 +2,14 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
 import {
+  parseCallbackKeyJsonObject,
+  parseCallbackPublicKeyring,
+  parseCallbackVerificationKey,
+  parsePrivateCallbackSigningJwk,
+  readCallbackVerificationKeyring,
+  toPublicCallbackSigningJwk,
+} from "@murphai/hosted-execution/auth";
+import {
   HOSTED_AI_USAGE_ALLOWANCE_ACCEPTED_MODEL_IDS,
   HOSTED_RUNTIME_PRIVATE_MEDIA_DELIVERY_ORIGIN,
   isHostedAiUsageAllowancePricedModelId,
@@ -11,6 +19,7 @@ import {
 } from "@murphai/hosted-execution/env";
 import {
   assertHostedCryptoStandbyKeyringJsons,
+  assertWorkerBindingSize,
 } from "@murphai/runtime-state";
 
 import { CONTAINER_ROLLOUT_MODE_ERROR, readContainerRolloutMode } from "./container-rollout-policy.ts";
@@ -467,17 +476,41 @@ function appendHostedCryptoKeyringInvariantErrors(
   source: EnvSource,
   errors: string[],
 ): void {
-  for (const name of ["HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON", "HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON_2"]) {
-    if (Buffer.byteLength(source[name] ?? "", "utf8") > 5120) {
-      errors.push(`${name} exceeds the 5120-byte Worker variable limit.`);
-    }
-  }
   try {
+    assertWorkerBindingSize(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON,
+      "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON",
+    );
+    const callbackPrivateJwkJson = normalizeOptionalString(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK,
+    );
+    const callbackPublicKeyringJson = normalizeOptionalString(
+      source.HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON,
+    );
+    if (callbackPrivateJwkJson) {
+      const currentKey = parseCallbackVerificationKey(
+        toPublicCallbackSigningJwk(parsePrivateCallbackSigningJwk(callbackPrivateJwkJson)),
+        "HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK",
+      );
+      readCallbackVerificationKeyring(
+        normalizeOptionalString(source.HOSTED_WEB_CALLBACK_SIGNING_KEY_ID) ?? "v1",
+        currentKey,
+        callbackPublicKeyringJson,
+      );
+    } else if (callbackPublicKeyringJson) {
+      parseCallbackPublicKeyring(
+        parseCallbackKeyJsonObject(
+          callbackPublicKeyringJson,
+          "HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_KEYRING_JSON",
+        ),
+      );
+    }
     assertHostedCryptoStandbyKeyringJsons({
       activeAuthorityKeyVersionName:
         source.HOSTED_CRYPTO_AUTHORITY_SIGN_KEY_VERSION,
       activeCloudflareRecipientKeyId:
         source.HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID,
+      authoritySignPublicKeyPem: source.HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM,
       authorityVerifyKeyringJson:
         source.HOSTED_CRYPTO_AUTHORITY_VERIFY_KEYRING_JSON,
       authorityVerifyKeyringJson2:

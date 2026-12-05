@@ -178,7 +178,7 @@ describe.skipIf(!runPostgresProof)("hosted member-access PostgreSQL projection",
       await assertProduct(false);
       for (const domain of ["control", "device", "ingress", "runtime"] as const) {
         await prisma.hostedUserCryptoEnvelope.create({ data: { id: `root_${domain}_${memberId}`, userId: memberId,
-          domain, rootKeyId: `synthetic-${domain}`, status: "active", signedEnvelopeJson: { wraps: [{}], authoritySignature: { alg: "GCP-KMS-EC-P256-SHA256", keyVersionName: "synthetic-key", signature: "synthetic-signature", signedAt: now.toISOString() } } } });
+          domain, rootKeyId: `synthetic-${domain}`, status: "active", signedEnvelopeJson: { wraps: [{}], authoritySignature: { alg: "GCP-KMS-ML-DSA-65", keyVersionName: "synthetic-key", signature: "synthetic-signature", signedAt: now.toISOString() } } } });
         await assertProduct(domain === "runtime");
       }
       await prisma.hostedUserCryptoEnvelope.updateMany({ where: { userId: memberId, domain: "runtime" }, data: { status: "retired" } });

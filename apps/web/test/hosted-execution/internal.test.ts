@@ -116,13 +116,11 @@ describe("requireHostedCloudflareCallbackRequest", () => {
 
   beforeEach(async () => {
     const keyPair = await crypto.subtle.generateKey(
-      {
-        name: "ECDSA",
-        namedCurve: "P-256",
-      },
+      "ML-DSA-65",
       true,
       ["sign", "verify"],
     );
+    if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
     const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
     const privateJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
 
@@ -564,18 +562,12 @@ async function createHostedCloudflareCallbackHeaders(input: {
   const key = await crypto.subtle.importKey(
     "jwk",
     JSON.parse(input.privateKeyJwkJson) as JsonWebKey,
-    {
-      name: "ECDSA",
-      namedCurve: "P-256",
-    },
+    "ML-DSA-65",
     false,
     ["sign"],
   );
   const signature = await crypto.subtle.sign(
-    {
-      name: "ECDSA",
-      hash: "SHA-256",
-    },
+    "ML-DSA-65",
     key,
     encodeHostedExecutionSignedRequestPayload({
       method: input.method,

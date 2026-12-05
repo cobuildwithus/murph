@@ -868,26 +868,13 @@ class ManagedHostedGcpKmsClient implements HostedGcpKmsClient {
 
 function importLocalAuthoritySigningKey(source: NodeJS.ProcessEnv): Promise<CryptoKey> {
   const pem = readOptionalEnv(source, "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM");
-  const ec = { name: "ECDSA", namedCurve: "P-256" };
-  if (pem) {
-    if (source.HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK) {
-      throw new TypeError("Configure exactly one local authority signing key.");
-    }
-    const privateKey = createPrivateKey(pem.replaceAll("\\n", "\n"));
-    if (privateKey.asymmetricKeyType !== "ml-dsa-65" && privateKey.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
-      throw new TypeError("Local authority signing key must be ML-DSA-65 or EC P-256.");
-    }
-    const der = privateKey.export({ format: "der", type: "pkcs8" });
-    const algorithm = privateKey.asymmetricKeyType === "ml-dsa-65" ? "ML-DSA-65" : ec;
-    return crypto.subtle.importKey("pkcs8", der, algorithm, false, ["sign"]).finally(() => der.fill(0));
+  if (!pem) throw new TypeError("Local authority signing requires an ML-DSA-65 PKCS#8 PEM.");
+  const privateKey = createPrivateKey(pem.replaceAll("\\n", "\n"));
+  if (privateKey.asymmetricKeyType !== "ml-dsa-65") {
+    throw new TypeError("Local authority signing key must be ML-DSA-65.");
   }
-  const name = "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK";
-  const jwk = parseLocalP256PrivateJwk(readRequiredExactEnv(source, name), name);
-  return crypto.subtle.importKey("jwk", jwk, ec, false, ["sign"]).finally(() => {
-    delete jwk.d;
-    delete jwk.x;
-    delete jwk.y;
-  });
+  const der = privateKey.export({ format: "der", type: "pkcs8" });
+  return crypto.subtle.importKey("pkcs8", der, "ML-DSA-65", false, ["sign"]).finally(() => der.fill(0));
 }
 
 class HostedLocalGcpKmsClient implements HostedGcpKmsClient {
@@ -1041,12 +1028,11 @@ class HostedLocalGcpKmsClient implements HostedGcpKmsClient {
     try {
       const key = await this.authoritySignKey;
       throwIfCallerAborted(input.signal);
-      const raw = input.mode === "raw-data";
-      if (key.algorithm.name !== (raw ? "ML-DSA-65" : "ECDSA")) {
+      if (input.mode !== "raw-data") {
         throw new TypeError("Local KMS signing mode does not match the authority key.");
       }
       signature = new Uint8Array(await crypto.subtle.sign(
-        raw ? "ML-DSA-65" : { hash: "SHA-256", name: "ECDSA" },
+        "ML-DSA-65",
         key,
         message,
       ));
@@ -2539,37 +2525,6 @@ function decodeBoundedBase64(value: unknown, maxBytes: number, label: string): O
     throw new ContractValidationError(`${label} must be canonical base64.`);
   }
   return decoded;
-}
-
-function parseLocalP256PrivateJwk(value: string, label: string): JsonWebKey {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new TypeError(`${label} must be valid P-256 EC private JWK JSON.`);
-  }
-  if (!isRecord(parsed)) {
-    throw new TypeError(`${label} must be a P-256 EC private JWK.`);
-  }
-  if (
-    parsed.kty !== "EC"
-    || parsed.crv !== "P-256"
-    || typeof parsed.x !== "string"
-    || typeof parsed.y !== "string"
-    || typeof parsed.d !== "string"
-    || parsed.x.length === 0
-    || parsed.y.length === 0
-    || parsed.d.length === 0
-  ) {
-    throw new TypeError(`${label} must be a P-256 EC private JWK.`);
-  }
-  return {
-    crv: "P-256",
-    d: parsed.d,
-    kty: "EC",
-    x: parsed.x,
-    y: parsed.y,
-  };
 }
 
 function decodeFixedBase64Key(value: string, label: string): OwnedBytes {

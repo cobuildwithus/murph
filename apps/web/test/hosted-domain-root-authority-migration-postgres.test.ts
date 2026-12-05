@@ -20,28 +20,42 @@ function testDatabaseUrl() {
 }
 
 postgresTest(
-  "domain-root authority CHECK accepts both algorithms and rejects missing or JSON-null alg",
+  "domain-root authority CHECK requires ML-DSA-65 for readable rows and preserves retired signatures",
   async () => {
     const client = new pg.Client({ connectionString: testDatabaseUrl() });
     await client.connect();
     try {
       await client.query(`CREATE TEMP TABLE hosted_user_crypto_envelope (
-        signed_envelope_json jsonb NOT NULL,
+        status text NOT NULL, signed_envelope_json jsonb NOT NULL,
         CONSTRAINT hosted_user_crypto_envelope_authority_signature_shape CHECK (true)
       )`);
       await client.query(await readFile(new URL(
         "../prisma/migrations/20261203220000_hosted_domain_root_authority_ml_dsa_65/migration.sql", import.meta.url,
       ), "utf8"));
-      const insert = (alg?: string | null) => client.query(
-        "INSERT INTO hosted_user_crypto_envelope (signed_envelope_json) VALUES ($1::jsonb)",
-        [{ authoritySignature: { alg, keyVersionName: "test-version", signature: "test-signature", signedAt: "2026-01-01" } }],
+      const insert = (status: string, alg?: string | null) => client.query(
+        "INSERT INTO hosted_user_crypto_envelope (status, signed_envelope_json) VALUES ($1, $2::jsonb)",
+        [status, { authoritySignature: { alg, keyVersionName: "test-version", signature: "test-signature", signedAt: "2026-01-01" } }],
       );
-      await insert("GCP-KMS-EC-P256-SHA256");
-      await insert("GCP-KMS-ML-DSA-65");
-      for (const alg of [undefined, null]) {
-        await expect(insert(alg)).rejects.toMatchObject({
-          code: "23514", constraint: "hosted_user_crypto_envelope_authority_signature_shape",
-        });
+      await insert("retired", "GCP-KMS-EC-P256-SHA256");
+      const migration = await readFile(new URL(
+        "../prisma/migrations/20261204000000_hosted_domain_root_authority_ml_dsa_65_only/migration.sql", import.meta.url,
+      ), "utf8");
+      // Simulate a validation failure after the metadata transaction has committed.
+      await insert("active", "GCP-KMS-EC-P256-SHA256");
+      await expect(client.query(migration)).rejects.toMatchObject({ code: "23514" });
+      await client.query("ROLLBACK");
+      for (const status of ["active", "decrypt_only"]) {
+        await expect(insert(status, "GCP-KMS-EC-P256-SHA256")).rejects.toMatchObject({ code: "23514" });
+      }
+      await client.query(`UPDATE hosted_user_crypto_envelope SET signed_envelope_json =
+        jsonb_set(signed_envelope_json, '{authoritySignature,alg}', '"GCP-KMS-ML-DSA-65"') WHERE status = 'active'`);
+      await client.query(migration);
+      await insert("retired", "GCP-KMS-EC-P256-SHA256");
+      for (const status of ["active", "decrypt_only"]) {
+        await insert(status, "GCP-KMS-ML-DSA-65");
+        for (const alg of ["GCP-KMS-EC-P256-SHA256", undefined, null]) {
+          await expect(insert(status, alg)).rejects.toMatchObject({ code: "23514" });
+        }
       }
     } finally {
       await client.end();
@@ -61,7 +75,7 @@ postgresTest("backfill advances past current rows and excludes retired and disab
     )`);
     await pool.query(`INSERT INTO hosted_user_crypto_envelope (id, status, signed_envelope_json)
       SELECT id, status, jsonb_build_object('authoritySignature', jsonb_build_object(
-        'alg', 'GCP-KMS-EC-P256-SHA256', 'keyVersionName', version))
+        'alg', 'GCP-KMS-ML-DSA-65', 'keyVersionName', version))
       FROM (VALUES ('01', 'disabled', 'obsolete'), ('02', 'active', $1::text),
                    ('03', 'retired', 'obsolete'), ('04', 'decrypt_only', $1)) AS roots(id, status, version)`,
       [env.HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION]);

@@ -9,16 +9,13 @@ import { readHostedExecutionEnvironment } from "../src/env.ts";
 import { createHostedExecutionTestEnv } from "./hosted-execution-fixtures.ts";
 import { checkCallbackRoundTrip } from "./helpers/web-callback-round-trip.ts";
 
-it.each(["ML-DSA-65", "ES256"] as const)("authenticates %s callbacks in Node", checkCallbackRoundTrip);
+it("authenticates ML-DSA-65 callbacks in Node", checkCallbackRoundTrip);
 
 it("accepts both callback key IDs before and after the Worker signer rotates", async () => {
-  const keys = { v1: generateKeyPairSync("ec", { namedCurve: "P-256" }), v2: generateKeyPairSync("ml-dsa-65") };
-  const keyring = {
-    v1: keys.v1.publicKey.export({ format: "jwk" }),
-    v2: keys.v2.publicKey.export({ format: "jwk" }),
-  };
+  const keys = { v1: generateKeyPairSync("ml-dsa-65"), v2: generateKeyPairSync("ml-dsa-65") };
   const consume = vi.fn(async () => true);
-  for (const currentId of ["v1", "v2"] as const) {
+  for (const [currentId, retainedId] of [["v1", "v2"], ["v2", "v1"]] as const) {
+    const keyring = { [retainedId]: keys[retainedId].publicKey.export({ format: "jwk" }) };
     const environment = readHostedExecutionEnvironment(createHostedExecutionTestEnv({
       HOSTED_WEB_CALLBACK_SIGNING_KEY_ID: currentId,
       HOSTED_WEB_CALLBACK_SIGNING_PRIVATE_JWK: JSON.stringify(keys[currentId].privateKey.export({ format: "jwk" })),
@@ -48,13 +45,13 @@ it("fails closed when the active key ID has different material or a different al
     const publicKeyringJson = JSON.stringify({ v2: pair.publicKey.export({ format: "jwk" }) });
     await expect(verifyHostedWebCallbackSignatureHeaders({
       environment: { ...environment, publicKeyringJson }, nonceStore: { consume }, payload: "", request,
-    })).rejects.toThrow("must match");
+    })).rejects.toThrow(/must match|ML-DSA-65/);
   }
   expect(consume).not.toHaveBeenCalled();
 });
 
 it("rejects an in-flight duplicate that finishes after its consumed nonce expires and is cleaned up", async () => {
-  const privateKeyJwkJson = JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }));
+  const privateKeyJwkJson = JSON.stringify(generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" }));
   const environment = { privateKeyJwkJson, keyId: "expiry" };
   let time = Date.UTC(2026, 0, 1);
   const input = { environment, now: () => new Date(time), payload: "", timestampToleranceMs: 100 };
@@ -81,7 +78,7 @@ it("rejects an in-flight duplicate that finishes after its consumed nonce expire
 });
 
 it("consumes a still-valid nonce using the clock at the end of verification", async () => {
-  const privateKeyJwkJson = JSON.stringify(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "jwk" }));
+  const privateKeyJwkJson = JSON.stringify(generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" }));
   const environment = { keyId: "boundary", privateKeyJwkJson };
   const issued = Date.UTC(2026, 0, 1);
   const headers = await createHostedWebCallbackSignatureHeaders({ environment, payload: "", timestamp: new Date(issued).toISOString() });

@@ -1517,7 +1517,7 @@ const LOCAL_CRYPTO_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -1525,13 +1525,11 @@ function configureLocalCryptoForTest(): () => void {
   const previous = new Map(
     LOCAL_CRYPTO_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -1546,8 +1544,8 @@ function configureLocalCryptoForTest(): () => void {
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/murph-test/locations/global/keyRings/test/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 23).toString("base64"),
   });
   return () => {

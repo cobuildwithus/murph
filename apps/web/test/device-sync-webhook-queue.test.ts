@@ -1,6 +1,7 @@
 import { createCloudflareHostedControlClient } from "@murphai/cloudflare-hosted-control/client";
 import { isDeviceSyncError } from "@murphai/device-syncd/errors";
 import { DEVICE_SYNC_PREPARED_WEBHOOK_SCHEMA } from "@murphai/device-syncd/prepared-webhook";
+import { generateHostedUserRecipientMlKem768KeyPair } from "@murphai/runtime-state";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -20,14 +21,9 @@ import { enqueueHostedDeviceWebhook } from "../src/lib/device-sync/webhook-queue
 import { jsonError } from "../src/lib/device-sync/http";
 
 beforeAll(async () => {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  );
+  const { publicKeyJwk } = await generateHostedUserRecipientMlKem768KeyPair();
   mocks.getHostedWebCryptoConfig.mockReturnValue({
-    cloudflareAutomationPublicJwk:
-      await crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    cloudflareAutomationPublicJwk: publicKeyJwk,
     cloudflareAutomationRecipientKeyId: "automation:test",
     env: "test",
   });
@@ -61,6 +57,7 @@ describe("hosted device webhook Queue enqueue", () => {
     await expect(enqueueHostedDeviceWebhook({ preparedWebhook })).resolves.toMatchObject({ accepted: true });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(bodies[1]).toBe(bodies[0]);
+    expect(JSON.parse(bodies[0]!)).toHaveProperty("rootKeyWrap.kind", "ml-kem-768-hkdf-sha256-aes-256-gcm");
     expect(accepted.size).toBe(1);
   });
 

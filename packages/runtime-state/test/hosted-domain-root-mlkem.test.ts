@@ -10,6 +10,7 @@ import {
   generateHostedDomainRootKey,
   parseHostedRecipientPrivateJwk,
   parseHostedRecipientPublicJwk,
+  parseHostedRecipientWrappedDomainRootKey,
   unwrapHostedDomainRootKeyForRecipient,
   wrapHostedDomainRootKeyForRecipient,
 } from "../src/index.ts";
@@ -38,12 +39,13 @@ test("AKP recipients require the exact algorithm, canonical public bytes and a 6
   ]) expect(() => parseHostedRecipientPrivateJwk(invalid)).toThrow();
 });
 
-test.each(["ML-KEM-768", "P-256"])("%s accepts only optional encryption use for active and standby keys", algorithm => {
+test.each(["ML-KEM-768", "P-256"])("checks %s algorithm and encryption use on active and standby keys", algorithm => {
   const pair = algorithm === "P-256" ? generateKeyPairSync("ec", { namedCurve: "P-256" }) : generateKeyPairSync("ml-kem-768");
   const publicJwk = pair.publicKey.export({ format: "jwk" });
   const privateJwk = pair.privateKey.export({ format: "jwk" });
   const recipient = "cloudflare-automation-secret";
   const active = { activeRecipient: recipient, activeRecipientKeyId: "current" } as const;
+  const current = kemKeys();
   for (const use of [undefined, "enc", "sig"]) {
     const publicInput = { ...publicJwk, use };
     const privateInput = { ...privateJwk, use };
@@ -52,10 +54,11 @@ test.each(["ML-KEM-768", "P-256"])("%s accepts only optional encryption use for 
     for (const parse of [
       () => createHostedRecipientPublicKeyring({ ...active, activePublicJwk: publicInput }),
       () => createHostedRecipientPrivateKeyring({ ...active, activePrivateJwk: privateInput }),
-      () => createHostedRecipientPublicKeyring({ ...active, activePublicJwk: publicJwk, keyringJson: publicRing }),
-      () => createHostedRecipientPrivateKeyring({ ...active, activePrivateJwk: privateJwk, keyringJson: privateRing }),
+      () => createHostedRecipientPublicKeyring({ ...active, activePublicJwk: current.publicJwk, keyringJson: publicRing }),
+      () => createHostedRecipientPrivateKeyring({ ...active, activePrivateJwk: current.privateJwk, keyringJson: privateRing }),
     ]) {
-      if (use === "sig") expect(parse).toThrow(/use/);
+      if (algorithm === "P-256") expect(parse).toThrow();
+      else if (use === "sig") expect(parse).toThrow(/use/);
       else expect(parse).not.toThrow();
     }
   }
@@ -87,9 +90,9 @@ test("native ML-KEM binds all recipient metadata and rejects mixed algorithms", 
     { encryptionContext: { ...encryptionContext, userId: "other" } },
   ]) await expect(open(change)).rejects.toThrow();
   const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const legacy = await wrapHostedDomainRootKeyForRecipient({ ...input, recipientPublicJwk: ec.publicKey.export({ format: "jwk" }) });
-  await expect(unwrapHostedDomainRootKeyForRecipient({ privateJwk, wrap: legacy })).rejects.toThrow(/algorithm/);
-  await expect(unwrapHostedDomainRootKeyForRecipient({ privateJwk: ec.privateKey.export({ format: "jwk" }), wrap })).rejects.toThrow(/algorithm/);
+  await expect(wrapHostedDomainRootKeyForRecipient({ ...input, recipientPublicJwk: ec.publicKey.export({ format: "jwk" }) })).rejects.toThrow(/ML-KEM/);
+  expect(() => parseHostedRecipientWrappedDomainRootKey({ ...wrap, kind: "p256-ecdh-aesgcm" }, "wrap")).toThrow();
+  await expect(unwrapHostedDomainRootKeyForRecipient({ privateJwk: ec.privateKey.export({ format: "jwk" }), wrap })).rejects.toThrow();
 });
 
 test("a recipient independently derives the envelope key from its full RFC 5869 transcript", async () => {
@@ -119,7 +122,7 @@ test("a recipient independently derives the envelope key from its full RFC 5869 
 
 test("complete standby preload challenges the ML-KEM seed against the declared public key", async () => {
   const keys = kemKeys();
-  const authority = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ format: "pem", type: "spki" });
+  const authority = generateKeyPairSync("ml-dsa-65").publicKey.export({ format: "pem", type: "spki" });
   const recipient = "cloudflare-automation-secret";
   const verify = (privateJwk: JsonWebKey) => assertHostedCryptoCompleteStandbyKeyringJsons({
     activeAuthorityKeyVersionName: "a1", activeCloudflareRecipientKeyId: "k1",

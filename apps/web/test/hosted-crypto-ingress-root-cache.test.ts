@@ -474,7 +474,7 @@ interface EnvelopeRow {
 
 function createFixture() {
   const signer = createSigner();
-  const recipient = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const recipient = generateKeyPairSync("ml-kem-768");
   vi.stubEnv("HOSTED_CRYPTO_ENV", "test");
   vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION", SIGN_KEY);
   vi.stubEnv("HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM", signer.publicKeyPem);
@@ -555,7 +555,7 @@ function createFixture() {
     resign(row: EnvelopeRow, keyVersionName = SIGN_KEY) {
       const body = getHostedDomainRootEnvelopeBody(row.signedEnvelopeJson);
       row.signedEnvelopeJson = attachHostedDomainRootEnvelopeSignature({
-        alg: "GCP-KMS-EC-P256-SHA256",
+        alg: "GCP-KMS-ML-DSA-65",
         body, keyVersionName, signature: signer.signature(buildHostedDomainRootEnvelopeSigningPayload(body)),
         signedAt: row.signedEnvelopeJson.authoritySignature.signedAt,
       });
@@ -582,12 +582,10 @@ function createFixture() {
 }
 
 function createSigner() {
-  const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const keys = generateKeyPairSync("ml-dsa-65");
   return {
     publicKeyPem: keys.publicKey.export({ format: "pem", type: "spki" }).toString(),
-    signature: (message: Uint8Array) => sign("sha256", message, {
-      dsaEncoding: "ieee-p1363", key: keys.privateKey,
-    }).toString("base64"),
+    signature: (message: Uint8Array) => sign(null, message, keys.privateKey).toString("base64"),
   };
 }
 

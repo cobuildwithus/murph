@@ -65,12 +65,11 @@ const ports = {
 function buildValidHostedLocalWorktreeCryptoStateText(
   overrides: Record<string, string> = {},
 ): string {
-  const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const pair = generateKeyPairSync("ml-dsa-65");
+  const automation = generateKeyPairSync("ml-kem-768");
   const privateJwk = JSON.stringify(pair.privateKey.export({ format: "jwk" }));
   const publicJwkRecord = pair.publicKey.export({ format: "jwk" });
-  const publicJwk = JSON.stringify(publicJwkRecord);
-  const publicKeyPem =
-    "-----BEGIN PUBLIC KEY-----\\nabc\\n-----END PUBLIC KEY-----";
+  const publicKeyPem = pair.publicKey.export({ format: "pem", type: "spki" }).toString();
   const authorityVersion =
     "projects/test/locations/global/keyRings/ring/cryptoKeys/sign/cryptoKeyVersions/local-test";
   const values = {
@@ -84,15 +83,15 @@ function buildValidHostedLocalWorktreeCryptoStateText(
     }),
     HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_KEY_ID:
       "cloudflare-automation:local",
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: privateJwk,
-    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: publicJwk,
+    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PRIVATE_JWK: JSON.stringify(automation.privateKey.export({ format: "jwk" })),
+    HOSTED_CRYPTO_CLOUDFLARE_AUTOMATION_PUBLIC_JWK: JSON.stringify(automation.publicKey.export({ format: "jwk" })),
     HOSTED_CRYPTO_ENV: "local",
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_KEY_VERSION: authorityVersion,
     HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: publicKeyPem,
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/murph-local/locations/global/keyRings/hosted-local/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: privateJwk,
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: "local-wrap-key",
     HOSTED_DEVICE_ROUTING_INDEX_KEY: "device-routing-key",
     HOSTED_LOG_FINGERPRINT_SECRET: "local-log-fingerprint-secret",
@@ -697,6 +696,10 @@ describe("hosted-local worktree config", () => {
       }),
     );
 
+    if (alg === "ES256") {
+      await expect(ensureHostedLocalWorktreeDatabase(config)).rejects.toThrow(/invalid HOSTED_WEB_CALLBACK/);
+      return;
+    }
     await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({
       created: false,
     });
@@ -759,14 +762,7 @@ describe("hosted-local worktree config", () => {
 
   it("admits persisted ML-DSA-65 authority state for an existing worktree database", async () => {
     const config = buildHostedLocalWorktreeConfig({ env: { MURPH_DEV_SKIP_WORKTREE_DB_CREATE: "1" }, ports, slug: "pqc-state" });
-    const pair = generateKeyPairSync("ml-dsa-65");
-    const pem = pair.publicKey.export({ format: "pem", type: "spki" }).toString();
-    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText({
-      HOSTED_CRYPTO_AUTHORITY_SIGN_PUBLIC_KEY_PEM: pem,
-      HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM: pem,
-      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK: "",
-      HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM: pair.privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
-    }));
+    worktreeMocks.readFile.mockResolvedValueOnce(buildValidHostedLocalWorktreeCryptoStateText());
     await expect(ensureHostedLocalWorktreeDatabase(config)).resolves.toEqual({ created: false });
   });
 

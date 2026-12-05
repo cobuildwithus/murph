@@ -577,7 +577,8 @@ describe.skipIf(!enabled)("daily clinical admission PostgreSQL", () => {
     });
     try {
       await f.terminal(true);
-      const signing = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+      const signing = await crypto.subtle.generateKey("ML-DSA-65", true, ["sign", "verify"]);
+      if (!("privateKey" in signing)) throw new Error("Expected a key pair.");
       vi.stubEnv("HOSTED_WEB_CALLBACK_SIGNING_PUBLIC_JWK", JSON.stringify(await crypto.subtle.exportKey("jwk", signing.publicKey)));
       const workspace = await client.hostedWorkspace.findUniqueOrThrow({ where: { userId: f.memberId } });
       const claim = await claimHostedRuntime({ prisma: client, userId: f.memberId, processingMode: "default" });
@@ -1066,7 +1067,7 @@ const LOCAL_CRYPTO_ENV_KEYS = [
   "HOSTED_CRYPTO_GCP_AUTHORITY_SIGN_PUBLIC_KEY_PEM",
   "HOSTED_CRYPTO_GCP_KMS_API_ROOT",
   "HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME",
-  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK",
+  "HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM",
   "HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY",
 ] as const;
 
@@ -1074,13 +1075,11 @@ function configureLocalCryptoForTest(): () => void {
   const previous = new Map(
     LOCAL_CRYPTO_ENV_KEYS.map((key) => [key, process.env[key]]),
   );
-  const authorityKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
-    privateKeyEncoding: { format: "jwk" },
+  const authorityKey = generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
     publicKeyEncoding: { format: "pem", type: "spki" },
   });
-  const automationKey = generateKeyPairSync("ec", {
-    namedCurve: "prime256v1",
+  const automationKey = generateKeyPairSync("ml-kem-768", {
     privateKeyEncoding: { format: "jwk" },
     publicKeyEncoding: { format: "jwk" },
   });
@@ -1097,8 +1096,8 @@ function configureLocalCryptoForTest(): () => void {
     HOSTED_CRYPTO_GCP_KMS_API_ROOT: "local://murph-hosted-kms",
     HOSTED_CRYPTO_GCP_WEB_WRAP_KEY_NAME:
       "projects/murph-test/locations/global/keyRings/test/cryptoKeys/web-wrap",
-    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_JWK:
-      JSON.stringify(authorityKey.privateKey),
+    HOSTED_CRYPTO_LOCAL_AUTHORITY_SIGN_PRIVATE_KEY_PEM:
+      authorityKey.privateKey,
     HOSTED_CRYPTO_LOCAL_KMS_WRAP_KEY: Buffer.alloc(32, 23).toString("base64"),
   });
   return () => {

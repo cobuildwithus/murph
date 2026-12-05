@@ -49,10 +49,11 @@ describe("device webhook signed batch callback route", () => {
 
   beforeEach(async () => {
     const keyPair = await crypto.subtle.generateKey(
-      { name: "ECDSA", namedCurve: "P-256" },
+      "ML-DSA-65",
       true,
       ["sign", "verify"],
     );
+    if (!("privateKey" in keyPair)) throw new Error("Expected a key pair.");
     const [privateJwk, publicJwk] = await Promise.all([
       crypto.subtle.exportKey("jwk", keyPair.privateKey),
       crypto.subtle.exportKey("jwk", keyPair.publicKey),
@@ -219,12 +220,12 @@ async function createSignedRequest(input: {
   const privateKey = await crypto.subtle.importKey(
     "jwk",
     JSON.parse(input.privateJwkJson) as JsonWebKey,
-    { name: "ECDSA", namedCurve: "P-256" },
+    "ML-DSA-65",
     false,
     ["sign"],
   );
   const signature = await crypto.subtle.sign(
-    { hash: "SHA-256", name: "ECDSA" },
+    "ML-DSA-65",
     privateKey,
     encodeHostedExecutionSignedRequestPayload({
       method: "POST",

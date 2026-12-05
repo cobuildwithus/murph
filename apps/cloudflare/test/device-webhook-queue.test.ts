@@ -202,6 +202,7 @@ describe("hosted device webhook Queue consumer", () => {
     const original = await createEnvelope(0);
     const mutations: Array<{
       code: string;
+      error?: string;
       status?: number;
       mutate: (envelope: DeviceWebhookQueueEnvelopeV1) => void;
     }> = [
@@ -214,7 +215,7 @@ describe("hosted device webhook Queue consumer", () => {
       { code: "transport_recipient_key_unavailable", status: 500, mutate(envelope) {
         envelope.rootKeyWrap.recipientKeyId = "plaintext-key-marker";
       } },
-      { code: "transport_metadata_invalid", mutate(envelope) {
+      { code: "invalid_request", error: "Malformed device webhook envelope.", mutate(envelope) {
         envelope.rootKeyWrap.iv = btoa("plaintext-marker");
       } },
       { code: "transport_payload_open_failed", status: 500, mutate(envelope) {
@@ -224,7 +225,7 @@ describe("hosted device webhook Queue consumer", () => {
       } },
     ];
 
-    for (const { code, mutate, status = 400 } of mutations) {
+    for (const { code, error = "Unauthenticated device webhook envelope.", mutate, status = 400 } of mutations) {
       const envelope = structuredClone(original);
       mutate(envelope);
       const send = vi.fn(async () => createQueueSendResponse());
@@ -246,7 +247,7 @@ describe("hosted device webhook Queue consumer", () => {
       const body = await response.json();
       expect(body).toEqual(status === 400 ? {
         code,
-        error: "Unauthenticated device webhook envelope.",
+        error,
       } : { error: "Internal error." });
       const visibleResponse = JSON.stringify(body);
       expect(visibleResponse).not.toContain("plaintext");
