@@ -304,15 +304,15 @@
       "years": 0.4,
       "yearsText": "+0.4",
       "list": "needsWork",
-      "gain": 0.5,
+      "gain": 0.4,
       "bar": {
         "zones": [
           {
-            "to": 0.04000000100000001,
+            "to": 0.040000000999999986,
             "tone": "healthy"
           },
           {
-            "to": 0.10409765187900868,
+            "to": 0.10323331147563099,
             "tone": "near"
           },
           {
@@ -320,12 +320,12 @@
             "tone": "off"
           }
         ],
-        "you": 0.06312807585421273,
+        "you": 0.06626518402365403,
         "youText": "8",
         "labels": [
           {
-            "at": 0.04000000100000001,
-            "text": "7.5"
+            "at": 0.040000000999999986,
+            "text": "7.4"
           }
         ],
         "stepped": false
@@ -400,11 +400,11 @@
       "bar": {
         "zones": [
           {
-            "to": 0.5082085509399007,
+            "to": 0.4871076569562232,
             "tone": "healthy"
           },
           {
-            "to": 0.887661695654257,
+            "to": 0.8665653019341032,
             "tone": "near"
           },
           {
@@ -416,8 +416,8 @@
         "youText": "79",
         "labels": [
           {
-            "at": 0.5082085509399007,
-            "text": "101"
+            "at": 0.4871076569562232,
+            "text": "98.5"
           }
         ],
         "stepped": false
@@ -484,7 +484,7 @@
       "years": 0.2,
       "yearsText": "+0.2",
       "list": "needsWork",
-      "gain": 0.4,
+      "gain": 0.3,
       "bar": {
         "zones": [
           {
@@ -866,11 +866,11 @@
       "bar": {
         "zones": [
           {
-            "to": 0.3613368038586236,
+            "to": 0.37937547474166705,
             "tone": "off"
           },
           {
-            "to": 0.6861346211383151,
+            "to": 0.7041732920213587,
             "tone": "near"
           },
           {
@@ -882,8 +882,8 @@
         "youText": "110",
         "labels": [
           {
-            "at": 0.6861346211383151,
-            "text": "91.8"
+            "at": 0.7041732920213587,
+            "text": "93.4"
           }
         ],
         "stepped": false
@@ -1042,11 +1042,32 @@
       "value": "1.1",
       "unit": "index",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.31607838748297795,
+            "tone": "healthy"
+          },
+          {
+            "to": 1,
+            "tone": "near"
+          }
+        ],
+        "you": 0.13192018013820947,
+        "youText": "1.1",
+        "labels": [
+          {
+            "at": 0.31607838748297795,
+            "text": "2.6"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "Fasting insulin and glucose from the same draw estimate insulin resistance.",
       "rank": null,
@@ -1070,7 +1091,7 @@
       "bar": {
         "zones": [
           {
-            "to": 0.23441569094505704,
+            "to": 0.2838741470849277,
             "tone": "near"
           },
           {
@@ -1082,8 +1103,8 @@
         "youText": "95",
         "labels": [
           {
-            "at": 0.23441569094505704,
-            "text": "64.6"
+            "at": 0.2838741470849277,
+            "text": "69.8"
           }
         ],
         "stepped": false
@@ -1112,11 +1133,11 @@
       "bar": {
         "zones": [
           {
-            "to": 0.04000000099999966,
+            "to": 0.04000000099999994,
             "tone": "healthy"
           },
           {
-            "to": 0.13316049471277913,
+            "to": 0.13270728231397216,
             "tone": "near"
           },
           {
@@ -1128,8 +1149,8 @@
         "youText": "88",
         "labels": [
           {
-            "at": 0.04000000099999966,
-            "text": "91.2"
+            "at": 0.04000000099999994,
+            "text": "91.1"
           }
         ],
         "stepped": false
@@ -1170,36 +1191,11 @@
       "value": "61",
       "unit": "bpm",
       "target": null,
-      "change": null,
       "years": 0,
       "yearsText": "+0.0",
-      "list": "needsWork",
-      "gain": 0.1,
-      "bar": {
-        "zones": [
-          {
-            "to": 0.09090909090909091,
-            "tone": "healthy"
-          },
-          {
-            "to": 0.5,
-            "tone": "near"
-          },
-          {
-            "to": 1,
-            "tone": "off"
-          }
-        ],
-        "you": 0.10909090909090909,
-        "youText": "61",
-        "labels": [
-          {
-            "at": 0.09090909090909091,
-            "text": "60"
-          }
-        ],
-        "stepped": false
-      },
+      "list": "healthy",
+      "gain": null,
+      "bar": null,
       "featured": false,
       "whatItIs": "This is the heart rate recorded while resting.",
       "rank": null,
