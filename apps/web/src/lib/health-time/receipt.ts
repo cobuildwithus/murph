@@ -7,7 +7,11 @@ import { mondayOf } from "../health-you/commitments/catalog";
 
 const seconds = z.tuple([z.literal(0), z.number().int().nonnegative(), z.number().int().nonnegative()])
   .refine(([, estimate, high]) => estimate <= high);
+const kernelState = {
+  version: z.number().int().positive(), state: z.record(z.string(), z.json()),
+};
 const valuations = {
+  settlement: z.strictObject(kernelState),
   standard: seconds, reference: seconds.nullish(), personal: seconds.nullish(),
   modelVersion: z.string().min(1), catalogVersion: z.string().min(1),
 };
@@ -19,8 +23,7 @@ export const receiptSchema = z.discriminatedUnion("kind", [
     sourceKind: z.string().min(1), sourceId: z.string().min(1),
   }),
   z.strictObject({
-    kind: z.literal("week_pin"), weekStart: weekStartSchema,
-    version: z.number().int().positive(), state: z.record(z.string(), z.json()),
+    kind: z.literal("week_pin"), weekStart: weekStartSchema, ...kernelState,
   }),
   z.strictObject({ kind: z.literal("week_seal"), weekStart: weekStartSchema, ...valuations }),
 ]);
