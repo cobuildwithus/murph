@@ -45,6 +45,7 @@ export default defineProject({
       "apps/web/test/**/*.test.tsx",
       "apps/web/src/lib/health-wins/**/*.test.ts",
       "apps/web/src/lib/health-you/**/*.test.ts",
+      "apps/web/src/lib/health-time/**/*.test.ts",
       "apps/web/src/lib/health-profile/**/*.test.ts",
     ],
     setupFiles: [path.join(appDir, "test", "setup-env.ts")],

@@ -136,6 +136,11 @@ export function number(v: unknown): number | null {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
+export function validSessionMinutes(value: unknown): value is number {
+  const [min, max] = model.policy.protocol.session_minutes;
+  return typeof value === "number" && value >= min && value <= max;
+}
+
 export function between(n: number | null, lo: number, hi: number): n is number {
   return n !== null && n >= lo && n <= hi;
 }
@@ -429,6 +434,9 @@ export function native(
     target_source: "Development NHANES age/sex comparison",
   };
 }
+export const activityQuality = 0.58;
+export const stepsZoneCap = 0.75;
+
 export function device(key: string, x: number, age: number, sex: Sex, legacy = false): Contribution | null {
   const d = model.hip[key === "steps" ? "steps" : "minutes"];
   const row = curveAt(age, d.refs[sex], (r) => [r.center, ...r.quantiles]);
@@ -454,7 +462,7 @@ export function device(key: string, x: number, age: number, sex: Sex, legacy = f
       : model.policy.watch_hip_reliability
     : steps
       ? 0.76
-      : 0.58;
+      : activityQuality;
   const originalDose = steps
     ? Math.log(
         Math.max(settings.step_floor, Math.min(x, settings.step_plateau[Number(age >= settings.step_age)])),

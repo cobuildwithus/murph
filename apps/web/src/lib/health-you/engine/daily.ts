@@ -97,8 +97,11 @@ export function median(values: number[]) {
   return (values[Math.floor((values.length - 1) / 2)] + values[Math.floor(values.length / 2)]) / 2;
 }
 function summary(window: Samples, timing: boolean) {
-  const values = window.map((r) => r.value);
-  if (!timing) return median(values);
+  return timing ? onsetDeviation(window) : median(window.map(r => r.value));
+}
+
+export function onsetDeviation(window: Samples) {
+  const values = window.map(r => r.value);
   if (
     window.length < config.weekend_min_nights ||
     !window.some((r) => [0, 6].includes(new Date(r.date).getUTCDay()))
