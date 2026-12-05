@@ -253,7 +253,7 @@ when recording is disabled.
 
 | Route | Request and result |
 | --- | --- |
-| `GET time` | Returns the owner’s lifetime `balance`, Monday-to-today `week`, and `today` in reference estimate seconds, plus up to 20 recent `entries` with `class`, `day` and `amount`. Newest earning day comes first. An empty ledger returns zero totals and an empty list. The budget is 60 reads per member per minute. |
+| `GET time` | Returns the owner’s lifetime `balance`, Monday-to-today `week`, and `today` in standard estimate seconds. Up to 20 positive payments appear newest admission first, with `class`, `day` and `amount`. Weekly adjustments use `class: "week_seal"` and `kind: "week_seal"`. An empty ledger returns zero totals and an empty list. The budget is 60 reads per member per minute. |
 | `GET wins` | Returns `{day, setRevision, candidates}`. Ordinary reads reuse today's set for an hour. `?refresh=1` recomputes immediately, once per minute per member. Additional refreshes during that minute return the stored set. A timeout can return a previous day's set. Use the returned day and revision together. |
 | `GET combine/sessions/{id}/cards` | Returns `{cards}` for one of the signed-in member's Combine sessions, by its action ID. Each card has the flat spec with its `picture`, `candidateId`, `specRevision` and `change_options`, and each option carries its own revision and spec. A member outside the You allowlist, or a session that isn't theirs or can't be found, returns 404. A malformed ID returns 400. An unavailable replica returns 503. |
 | `GET payoffs` | Returns `{cards}` with up to 24 eligible original-only game previews, newest settlement first. A feed member outside the payoff allowlist receives an empty list. Each preview includes its `candidateId` and `specRevision`. |
@@ -505,7 +505,7 @@ A blood pressure check-in accepts an optional setting of `clinic` or `home`. A m
 The feed, recording, Diet and payoff allowlists take member IDs, or `*` for every member.
 The private You endpoints also require `MURPH_HEALTH_YOU_MEMBER_IDS`. An empty list disables them and `*` admits feed members. The endpoints return only the signed-in member’s views.
 
-Time additionally requires `MURPH_HEALTH_TIME_MEMBER_IDS`. It accepts the same member list or `*`, defaults off, and returns 404 outside the intersection with You. Health consent and current member authority are checked before and after the read. Each class can earn once per member per local day in the published vault zone, falling back to the game profile zone. The first receipt fixes the day and amount, including after undo or correction. The ledger currently has no earning sources.
+Time additionally requires `MURPH_HEALTH_TIME_MEMBER_IDS`. It accepts the same member list or `*`, defaults off, and returns 404 outside the intersection with You. Health consent and current member authority are checked before and after the read. Each class can earn once per member per local day in the published vault zone, falling back to the game profile zone. A Monday pin fixes the week’s pricing state before its first occurrence. The ledger retains zero-second occurrences. A single seal can pay the remaining standard seconds on the week’s Sunday even when admitted later. Undo and correction preserve past receipts. The ledger currently has no earning sources.
 
 The feed uses `MURPH_HEALTH_FEED_MEMBER_IDS`. Timed recording also requires membership in
 `MURPH_HEALTH_RECORD_MEMBER_IDS`. Route recording additionally requires

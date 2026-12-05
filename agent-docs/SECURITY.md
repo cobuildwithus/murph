@@ -67,7 +67,7 @@ is in; the media route itself stays post-to-unlock.
 
 ## Time earned
 
-Time amounts are health-derived. Web seals both price ranges, the action and its source before taking the member lock. The owner read opens receipts strictly and checks health-processing authority again before disclosure. During contact-privacy key rotation, fence old writers before enabling the new current key. Reindex and reseal retained receipts against the new lookup before retiring the prior key.
+Time amounts and week pins are health-derived. Web seals standard, reference and personal valuations, occurrence details and versioned pricing state before taking the member lock. Owner totals use standard seconds. Reference and personal values stay private. The pricing reader opens every kind strictly within the week and rechecks processing authority before returning. The balance reader skips pins and rechecks authority before disclosure. During contact-privacy key rotation, fence old writers before enabling the new current key. Reindex and reseal each kind against the new lookup before retiring the prior key.
 
 ## Recorded Health wins
 

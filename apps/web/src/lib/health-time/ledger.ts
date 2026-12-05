@@ -1,37 +1,98 @@
 import "server-only";
-import type { Prisma } from "@prisma/client";
+import { addDaysToIsoDate } from "@murphai/contracts";
+import type { HealthTimeEntry, Prisma } from "@prisma/client";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { sealHealthTexts } from "../health-wins/crypto";
 import { assertHealthTimeEnabled } from "../health-wins/flag";
 import { mondayOf } from "../health-you/commitments/catalog";
-import { dbDate } from "../health-you/commitments/sealed";
+import { day, dbDate } from "../health-you/commitments/sealed";
 import { healthTimeLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
 import { earningDay, type TimeZones } from "./day";
 import { receiptBinding, receiptSchema, type TimeReceipt } from "./receipt";
 
-/** Prepare before opening the transaction. The returned operation carries only the sealed receipt and identity. */
-export async function prepareTimeEntry(memberId: string, instant: Date, zones: TimeZones, input: Omit<TimeReceipt, "weekStart">) {
-  const date = earningDay(instant, zones);
-  const receipt = receiptSchema.parse({ ...input, weekStart: mondayOf(date) });
-  const { current } = healthTimeLookupKeys(memberId, receipt.class, date);
-  const [encrypted] = await sealHealthTexts([{ ...receiptBinding(memberId, current, date), value: JSON.stringify(receipt) }]);
-  return insertTimeEntry.bind(null, memberId, receipt.class, date, current, encrypted);
+export type TimeProposal =
+  | (Omit<Extract<TimeReceipt, { kind: "occurrence" }>, "weekStart"> & { instant: Date; zones: TimeZones })
+  | Exclude<TimeReceipt, { kind: "occurrence" }>;
+
+function datedReceipt(proposal: TimeProposal) {
+  if (proposal.kind === "occurrence") {
+    const { instant, zones, ...fact } = proposal;
+    const date = earningDay(instant, zones);
+    return { date, receipt: receiptSchema.parse({ ...fact, weekStart: mondayOf(date) }) };
+  }
+  const receipt = receiptSchema.parse(proposal);
+  return { date: addDaysToIsoDate(receipt.weekStart, receipt.kind === "week_seal" ? 6 : 0), receipt };
 }
 
-async function insertTimeEntry(memberId: string, stableClass: string, date: string, lookup: string,
-  receiptEncrypted: string, tx: Prisma.TransactionClient & { $connect?: never }) {
+type Identity = Parameters<typeof healthTimeLookupKeys>[1];
+type Prepared = Pick<HealthTimeEntry, "kind" | "lookup" | "receiptEncrypted"> & {
+  identity: Identity; date: string; weekStart: string;
+};
+
+/** Seal one ordered batch before starting its source transaction. Zero is the sequence of an empty ledger. */
+export async function prepareTimeEntries(memberId: string, expectedSequence: number, proposals: readonly TimeProposal[]) {
+  if (!Number.isSafeInteger(expectedSequence) || expectedSequence < 0 || !proposals.length) throw new Error("Invalid time batch.");
+  const rows = proposals.map(proposal => {
+    const { date, receipt } = datedReceipt(proposal);
+    const identity: Identity = receipt.kind === "occurrence" ? [receipt.kind, receipt.class, date] : [receipt.kind, receipt.weekStart];
+    const { current: lookup } = healthTimeLookupKeys(memberId, identity);
+    return { identity, lookup, date, weekStart: receipt.weekStart, kind: receipt.kind, receipt };
+  });
+  if (new Set(rows.map(row => row.lookup)).size !== rows.length) throw new Error("Duplicate identity in time batch.");
+  const sealed = await sealHealthTexts(rows.map(row => ({
+    ...receiptBinding(memberId, row.lookup, row.date, row.kind), value: JSON.stringify(row.receipt),
+  })));
+  const batch = rows.map(({ receipt: _receipt, ...row }, i) => ({ ...row, receiptEncrypted: sealed[i] }));
+  return admitTimeEntries.bind(null, memberId, expectedSequence, batch);
+}
+
+function checkWeekOrder(batch: readonly Prepared[], markers: Pick<HealthTimeEntry, "kind" | "day">[]) {
+  const weeks = new Map<string, "open" | "closed">();
+  for (const marker of markers) weeks.set(mondayOf(day(marker.day)), marker.kind === "week_pin" ? "open" : "closed");
+  for (const row of batch) {
+    if (row.kind === "week_pin") {
+      if (weeks.has(row.weekStart)) throw new Error("Time week already pinned.");
+      weeks.set(row.weekStart, "open");
+    } else {
+      if (weeks.get(row.weekStart) !== "open") throw new Error("Time week must be pinned and open.");
+      if (row.kind === "week_seal") weeks.set(row.weekStart, "closed");
+    }
+  }
+}
+
+async function admitTimeEntries(memberId: string, expectedSequence: number, batch: readonly Prepared[],
+  tx: Prisma.TransactionClient & { $connect?: never }) {
   // game/service.ts commandTransaction documents owner before game. Callers touching both must acquire in that order.
   await lockHostedMemberRow(tx, memberId, { noKeyUpdate: true });
   assertHealthTimeEnabled(memberId);
   await assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
-  const { current, candidates } = healthTimeLookupKeys(memberId, stableClass, date);
-  const existing = await tx.healthTimeEntry.findFirst({ where: { memberId, lookup: { in: candidates } } });
-  if (existing) return { inserted: false, receipt: existing };
-  if (current !== lookup) throw new Error("Prepare the time entry again after key rotation.");
-  const result = await tx.healthTimeEntry.createMany({
-    data: { memberId, lookup, day: dbDate(date), receiptEncrypted }, skipDuplicates: true,
-  });
-  const receipt = await tx.healthTimeEntry.findUniqueOrThrow({ where: { memberId_lookup: { memberId, lookup } } });
-  return { inserted: result.count === 1, receipt };
+
+  const keys = batch.map(row => healthTimeLookupKeys(memberId, row.identity));
+  const saved = await tx.healthTimeEntry.findMany({ where: { memberId, lookup: { in: keys.flatMap(key => key.candidates) } } });
+  const byLookup = new Map(saved.map(row => [row.lookup, row]));
+  const existing = keys.map(key => key.candidates.map(candidate => byLookup.get(candidate)).find(row => row !== undefined));
+  const latest = await tx.healthTimeEntry.findFirst({ where: { memberId }, orderBy: { sequence: "desc" }, select: { sequence: true } });
+  const lastSequence = latest?.sequence ?? 0;
+  const missing = batch.filter((_, i) => !existing[i]);
+  if (missing.length && lastSequence !== expectedSequence) return { status: "retry", lastSequence } as const;
+  if (missing.length) {
+    if (batch.some((row, i) => !existing[i] && keys[i].current !== row.lookup)) throw new Error("Prepare time entries again after key rotation.");
+    const weeks = [...new Set(missing.map(row => row.weekStart))];
+    const markers = await tx.healthTimeEntry.findMany({
+      where: { memberId, kind: { in: ["week_pin", "week_seal"] },
+        day: { in: weeks.flatMap(week => [dbDate(week), dbDate(addDaysToIsoDate(week, 6))]) } },
+      select: { day: true, kind: true }, orderBy: { sequence: "asc" },
+    });
+    checkWeekOrder(missing, markers);
+    // One SQL insert. Any unexpected uniqueness violation aborts the entire batch.
+    const inserted = await tx.healthTimeEntry.createManyAndReturn({ data: missing.map((row, index) => ({
+      memberId, lookup: row.lookup, kind: row.kind, day: dbDate(row.date),
+      receiptEncrypted: row.receiptEncrypted, sequence: lastSequence + index + 1,
+    })) });
+    for (const row of inserted) byLookup.set(row.lookup, row);
+  }
+  return { status: "admitted", lastSequence: lastSequence + missing.length,
+    entries: batch.map((row, i) => ({ inserted: !existing[i], receipt: existing[i] ?? byLookup.get(row.lookup)! })),
+  } as const;
 }

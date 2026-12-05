@@ -3564,15 +3564,24 @@ model HealthYouCache {
 /// A null due time retires the member's one-time age notice.
 /// A weekly goal the member started from a Health page idea. The idea, goal and
 /// priced weeks are sealed; the idea's keyed lookup holds one active row per idea.
+enum HealthTimeKind {
+  occurrence
+  week_pin
+  week_seal
+}
+
 model HealthTimeEntry {
   memberId         String       @map("member_id")
   lookup           String
+  kind             HealthTimeKind
+  sequence         Int
   day              DateTime     @db.Date
   createdAt        DateTime     @default(now()) @db.Timestamptz(3) @map("created_at")
   receiptEncrypted String       @map("receipt_encrypted")
   member           HostedMember @relation(fields: [memberId], references: [id], onDelete: Cascade)
 
   @@id([memberId, lookup])
+  @@unique([memberId, sequence])
   @@index([memberId, day])
   @@map("health_time_entry")
 }

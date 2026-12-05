@@ -585,7 +585,7 @@ describe("Settings vault export session route", () => {
       const id = `b41bb55e-c1e5-411a-ba8a-${String(index).padStart(12, "0")}`;
       return { id, memberId, day: "2030-09-12", createdAt, postId: null, summaryEncrypted: `sealed-${id}` };
     });
-    const receipt = { class: "fixture-class", dose: 1, unit: "fixture-unit", reference: [0, 17, 31], personal: null,
+    const receipt = { kind: "occurrence", standard: [0, 23, 39], class: "fixture-class", dose: 1, unit: "fixture-unit", reference: [0, 17, 31], personal: null,
       sourceKind: "fixture-action", sourceId: "fixture-id", weekStart: "2030-09-09", modelVersion: "m1", catalogVersion: "c1" };
     const summary = (id: string) => ({ id, kind: "other", startedAt: "2030-09-12T15:08:00.000Z", elapsedSec: 711, movingSec: 710 });
     const findMany = vi.fn().mockImplementation(({ take, where }) => {
@@ -600,7 +600,7 @@ describe("Settings vault export session route", () => {
       gameProfile: { findUnique: vi.fn().mockResolvedValue({ coverKind: "art", coverArt: "gold" }) },
       healthWorkingOn: { findMany: vi.fn().mockResolvedValue([]) },
       healthWorkingOnCheer: { findMany: vi.fn().mockResolvedValue([]) },
-      healthTimeEntry: { findMany: vi.fn().mockResolvedValue([{ lookup: "fixture-lookup", day: createdAt, createdAt, receiptEncrypted: "fixture-sealed" }]) },
+      healthTimeEntry: { findMany: vi.fn().mockResolvedValue([{ lookup: "fixture-lookup", kind: "occurrence", sequence: 2, day: createdAt, createdAt, receiptEncrypted: "fixture-sealed" }]) },
       healthCommitment: { findMany: vi.fn().mockResolvedValue([]) },
       healthIdeaSnooze: { findMany: vi.fn().mockResolvedValue([]) },
       healthCommitmentReminder: { findUnique: vi.fn().mockResolvedValue(null) },
@@ -622,7 +622,7 @@ describe("Settings vault export session route", () => {
     expect(JSON.parse(await result.blob.text())).toEqual({
       browserVault: null, exportedAt: result.generatedAt, progressShares: [],
       healthProfile: { notificationsSeenThrough: createdAt.toISOString(), cover: { art: "gold" }, pins: [{ key: "age", kind: "age" }], workingOn: [] },
-      healthTimeEntries: [{ ...receipt, day: "2030-09-12", createdAt: createdAt.toISOString() }],
+      healthTimeEntries: [{ ...receipt, sequence: 2, day: "2030-09-12", createdAt: createdAt.toISOString() }],
       recordedActivities: rows.map(row => ({ ...summary(row.id), day: row.day, createdAt: createdAt.toISOString(), postId: null })),
     });
     expect(findMany).toHaveBeenCalledTimes(2);
@@ -633,7 +633,7 @@ describe("Settings vault export session route", () => {
     expect(opened).toEqual([
       ...rows.map(row => ({ memberId, rowId: row.id, table: "health_activity", field: "summary", value: row.summaryEncrypted })),
       { memberId, rowId: "age", table: "health_profile_pin", field: "spec", value: "sealed-pin" },
-      { memberId, rowId: "fixture-lookup", table: "health_time_entry", field: "receipt:2030-09-12", value: "fixture-sealed" },
+      { memberId, rowId: "fixture-lookup", table: "health_time_entry", field: "receipt:occurrence:2030-09-12", value: "fixture-sealed" },
     ]);
     expect(mocks.assertHostedAppSessionCurrentTx).toHaveBeenCalledTimes(8);
     expect(mocks.consumeSensitiveActionChallenge.mock.invocationCallOrder[0])

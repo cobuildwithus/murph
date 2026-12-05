@@ -96,8 +96,8 @@ export function profileFactorLookupKeys(memberId: string, factor: string) {
   return { current: createHostedLookupKey("profile-factor", value)!, candidates: createHostedLookupKeyReadCandidates("profile-factor", value) };
 }
 
-export function healthTimeLookupKeys(memberId: string, stableClassId: string, day: string) {
-  const value = JSON.stringify([memberId, stableClassId, day]);
+export function healthTimeLookupKeys(memberId: string, identity: readonly ["occurrence", string, string] | readonly ["week_pin" | "week_seal", string]) {
+  const value = JSON.stringify([memberId, ...identity]);
   return { current: createHostedLookupKey("health-time", value)!, candidates: createHostedLookupKeyReadCandidates("health-time", value) };
 }
 

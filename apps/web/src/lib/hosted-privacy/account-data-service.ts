@@ -184,7 +184,7 @@ export const HOSTED_ACCOUNT_DATA_STORE_COVERAGE = [
   },
   {
     slug: "prisma.health_time_entry", label: "Time earned", deletion: "live-delete",
-    note: "Settings exports the owner's dated receipts. Deleting the member cascades every entry.",
+    note: "Settings exports occurrences and week seals in admission order and omits derived pricing pins. Account deletion cascades all three kinds.",
   },
   {
     slug: "prisma.health_commitment", label: "Health weekly goals", deletion: "live-delete",

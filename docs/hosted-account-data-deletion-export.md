@@ -181,7 +181,7 @@ The Settings vault export does not include:
 
 | Store | Delete mode | Export mode | Notes |
 | --- | --- | --- | --- |
-| `prisma.health_time_entry` | Member cascade | Approved Settings export | Exports all dated earning receipts, including reference and optional personal seconds, source, and model and catalog versions. Retained receipts remain exportable after health consent withdrawal. |
+| `prisma.health_time_entry` | Member cascade for occurrences, week pins and week seals | Approved Settings export | Exports occurrences and weekly adjustments in server sequence, including zero-second receipts, their recorded valuations and versions. Derived pricing pins are omitted. Retained receipts remain exportable after health consent withdrawal. |
 | `prisma.health_activity` | Member cascade | Approved Settings export | Includes saved activity summaries and their local day. |
 | Health wins posts, comments, cheers, hides and win sets | Cascade from member or parent post | Outside the vault-only Settings export | Deletes the member's posts and comments, activity on their posts, their cheers, hides involving them in either direction, and their suggestion sets. A run post's sealed painting is a field of the post: deleting the post or removing its route card clears it. |
 | Health win text history | Member cascade | Omitted | Deletes the member's opaque achievement digests, version, presentation watermark and evaluation metadata. |
