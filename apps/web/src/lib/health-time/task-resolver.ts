@@ -7,7 +7,7 @@ import { getPrisma } from "../prisma";
 import { askTaskDecision, catalogVersion, exactTask, interpretTaskDecision, type TaskResolution } from "./task-decision";
 import { cleanTimeTask } from "./task-input";
 
-export async function resolveTimeTask(raw: string, memberId: string, signal: AbortSignal): Promise<TaskResolution | null> {
+export async function resolveTimeTask(raw: string, memberId: string, signal: AbortSignal, cacheOnly = false): Promise<TaskResolution | null> {
   if (signal.aborted || !isHealthTimeEnabled(memberId)) return null;
   const text = cleanTimeTask(raw);
   if (!text) return null;
@@ -24,7 +24,7 @@ export async function resolveTimeTask(raw: string, memberId: string, signal: Abo
   if (signal.aborted) return null;
   if (hit) return { catalogVersion, class: hit.class, dose: hit.dose, unit: hit.unit };
   const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return null;
+  if (cacheOnly || !apiKey) return null;
   const budget = await hostedAuthRateLimitStorage(db).consume(`health-time-task:member:${memberId}`, { max: 30, window: 86_400 });
   if (!budget.allowed || signal.aborted) return null;
   const answer = interpretTaskDecision(text, await askTaskDecision(text, apiKey, signal));
@@ -37,9 +37,9 @@ export async function resolveTimeTask(raw: string, memberId: string, signal: Abo
 
 /** Pass authorized, opened game terms. The receipt writer must fence their revision before committing. */
 export async function resolveCreditedDayTask(game: { terms: StoredTerms; words: TermWords },
-  player: { seat: number; memberId: string }, dayIndex: number, signal: AbortSignal) {
+  player: { seat: number; memberId: string }, dayIndex: number, signal: AbortSignal, cacheOnly = false) {
   const revision = termsForDay(game.terms, dayIndex).n;
   const words = effectiveTermWords(game.words, revision);
   const task = words.tasks.find(candidate => candidate.seat === player.seat)?.text ?? words.defaultTask;
-  return task ? resolveTimeTask(task, player.memberId, signal) : null;
+  return task ? resolveTimeTask(task, player.memberId, signal, cacheOnly) : null;
 }

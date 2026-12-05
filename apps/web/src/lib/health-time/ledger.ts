@@ -37,7 +37,8 @@ async function assertTimeWriteAuthority(memberId: string, prisma: Prisma.Transac
 }
 
 /** Seal one ordered batch before starting its source transaction. Zero is the sequence of an empty ledger. */
-export async function prepareTimeEntries(memberId: string, expectedSequence: number, proposals: readonly TimeProposal[]) {
+export async function prepareTimeEntries(memberId: string, expectedSequence: number, proposals: readonly TimeProposal[],
+  guard?: (tx: Prisma.TransactionClient) => Promise<boolean>, signal?: AbortSignal) {
   if (!Number.isSafeInteger(expectedSequence) || expectedSequence < 0 || !proposals.length) throw new Error("Invalid time batch.");
   await assertTimeWriteAuthority(memberId, getPrisma());
   const rows = proposals.map(proposal => {
@@ -49,9 +50,9 @@ export async function prepareTimeEntries(memberId: string, expectedSequence: num
   if (new Set(rows.map(row => row.lookup)).size !== rows.length) throw new Error("Duplicate identity in time batch.");
   const sealed = await sealHealthTexts(rows.map(row => ({
     ...receiptBinding(memberId, row.lookup, row.date, row.kind), value: JSON.stringify(row.receipt),
-  })));
+  })), signal);
   const batch = rows.map(({ receipt: _receipt, ...row }, i) => ({ ...row, receiptEncrypted: sealed[i] }));
-  return admitTimeEntries.bind(null, memberId, expectedSequence, batch);
+  return admitTimeEntries.bind(null, memberId, expectedSequence, batch, guard, signal);
 }
 
 function checkWeekOrder(batch: readonly Prepared[], markers: Pick<HealthTimeEntry, "kind" | "day">[]) {
@@ -69,6 +70,7 @@ function checkWeekOrder(batch: readonly Prepared[], markers: Pick<HealthTimeEntr
 }
 
 async function admitTimeEntries(memberId: string, expectedSequence: number, batch: readonly Prepared[],
+  guard: ((tx: Prisma.TransactionClient) => Promise<boolean>) | undefined, signal: AbortSignal | undefined,
   tx: Prisma.TransactionClient & { $connect?: never }) {
   // game/service.ts commandTransaction documents owner before game. Callers touching both must acquire in that order.
   await lockHostedMemberRow(tx, memberId, { noKeyUpdate: true });
@@ -92,6 +94,7 @@ async function admitTimeEntries(memberId: string, expectedSequence: number, batc
       throw new Error("Existing time entries must form an ascending prefix.");
     }
     if (batch.some((row, i) => !existing[i] && keys[i].current !== row.lookup)) throw new Error("Prepare time entries again after key rotation.");
+    if (guard && !await guard(tx)) return { status: "retry", lastSequence } as const;
     const weeks = [...new Set(missing.map(row => row.weekStart))];
     const markers = await tx.healthTimeEntry.findMany({
       where: { memberId, kind: { in: ["week_pin", "week_seal"] },
@@ -99,11 +102,13 @@ async function admitTimeEntries(memberId: string, expectedSequence: number, batc
       select: { day: true, kind: true }, orderBy: { sequence: "asc" },
     });
     checkWeekOrder(missing, markers);
+    signal?.throwIfAborted();
     // One SQL insert. Any unexpected uniqueness violation aborts the entire batch.
     const inserted = await tx.healthTimeEntry.createManyAndReturn({ data: missing.map((row, index) => ({
       memberId, lookup: row.lookup, kind: row.kind, day: dbDate(row.date),
       receiptEncrypted: row.receiptEncrypted, sequence: lastSequence + index + 1,
     })) });
+    signal?.throwIfAborted();
     for (const row of inserted) byLookup.set(row.lookup, row);
   }
   return { status: "admitted", lastSequence: lastSequence + missing.length,

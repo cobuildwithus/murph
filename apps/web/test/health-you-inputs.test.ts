@@ -144,11 +144,11 @@ function putAnswer(r: BrowserVaultReplica, key: string, value: string | number, 
     },
   });
 }
-function read(r: BrowserVaultReplica, at = clock) {
+function read(r: BrowserVaultReplica, at = clock, timeEnabled = false) {
   return projectYouInputs(
     createBrowserVaultQueryClient(structuredClone(r)),
     at,
-    new Date("2030-01-01T00:00:00Z"),
+    new Date("2030-01-01T00:00:00Z"), [], timeEnabled,
   );
 }
 describe("game lifting titles", () => {
@@ -848,6 +848,29 @@ describe("canonical check-in and sleep timing projections", () => {
     expect(evidence.wear_days).toEqual([]);
   });
 
+  it("binds Time totals to selected device records and the confirmed main sleep session", () => {
+    const r = replica();
+    const endAt = today + "T12:00:00Z", startAt = today + "T03:40:00Z";
+    const context = { contributingRecordIds: ["session-synthetic"], conflictingProviders: [],
+      sourceFamily: "event", sourceKind: "sleep_session", sleepType: "main_sleep", sleepState: "confirmed" };
+    const sleep = { ...r.metricRows[0]!, sourceKind: "sleep-summary", context };
+    const steps = { ...sleep, id: "steps-day", sourceKind: "activity-summary", metricKey: "steps", value: 7811, unit: "count",
+      context: { ...context, sourceKind: "observation:steps" } };
+    r.metricRows = [sleep, steps];
+    r.sleepTiming = [{ date: today, timeZone: "UTC", startAt, endAt }];
+    r.sleepTimingProviders = { [today]: "garmin" };
+    r.entities = [{ id: "session-synthetic", family: "event", kind: "sleep_session", date: today, occurredAt: startAt,
+      attributes: {}, recordClass: "ledger",
+      bodyPreview: null, experimentSlug: null, links: [], lookupIds: [], status: null, stream: null, tags: [], title: null }];
+    const enabled = () => read(r, clock, true).evidence;
+    expect(enabled().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day" }));
+    expect(enabled().sleep_sessions).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: sleep.id }));
+    expect(read(r).evidence.daily?.some(row => row.timeSummary)).toBe(false);
+    sleep.context.contributingRecordIds = ["other-session"];
+    steps.context.sourceKind = "activity_session";
+    expect(enabled().daily?.some(row => row.timeSummary)).toBe(false);
+    expect(enabled().sleep_sessions?.some(row => row.timeSummary)).toBe(false);
+  });
   it("keeps wear unknown when step metadata claims a duration without a measured source", () => {
     const r = replica();
     const steps = { ...r.metricRows[0]!, metricKey: "steps", value: 4310, unit: "count", sourceLabel: "Manual" };

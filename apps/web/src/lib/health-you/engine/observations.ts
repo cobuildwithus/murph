@@ -130,7 +130,7 @@ function recordDailyMetrics(
   recordIntensity(r, source, add);
 }
 // Separate hardware without allowing delimiters inside a measurement protocol to change its meaning.
-function physiologyStream(vendor: string, method: unknown, deviceId: unknown) {
+export function physiologyStream(vendor: string, method: unknown, deviceId: unknown) {
   return [
     vendor.replaceAll("%", "%25").replaceAll("|", "%7C"),
     String(method || "").replaceAll("%", "%25").replaceAll("|", "%7C"),

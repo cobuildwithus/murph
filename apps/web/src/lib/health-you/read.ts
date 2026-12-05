@@ -8,7 +8,7 @@ import { resolveFloatingIsoTimestampInTimeZone, toLocalDayKey } from "@murphai/c
 import { assessBrowserVaultReplicaFreshness } from "@murphai/hosted-execution";
 import { parseHostedBrowserVaultReplicaRef } from "@murphai/hosted-execution/parsers";
 import * as z from "@murphai/contracts/zod-runtime";
-import type { HealthYouCache, Prisma } from "@prisma/client";
+import { type HealthYouCache, Prisma } from "@prisma/client";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
@@ -21,7 +21,8 @@ import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboar
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { openHealthTexts, sealHealthTexts } from "../health-wins/crypto";
 import { settleHealthReads, withInputAuthority } from "../health-wins/input-authority";
-import { isHealthYouEnabled } from "../health-wins/flag";
+import { eligibleDay, movementDays } from "../health-time/vault-facts";
+import { isHealthTimeEnabled, isHealthYouEnabled } from "../health-wins/flag";
 import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settlement";
 import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { YouReadTiming, type ReadKind } from "./read-timing";
@@ -39,6 +40,8 @@ import { offset } from "./engine/model";
 
 const cacheSchema = z.object({
   timeZone: z.string(),
+  timeEligible: z.boolean().optional(),
+  timeMovementDays: z.array(z.iso.date()).optional(),
   generatedAt: z.iso.datetime().optional(),
   views: bundleSchema,
   // The quiz answers this publication already holds, so a read scores only newer ones.
@@ -230,6 +233,7 @@ async function rebuild(
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
+      ...(isHealthTimeEnabled(memberId) && { timeEligible: eligibleDay(inputs, inputs.asOf), timeMovementDays: movementDays(inputs) }),
       timeZone: inputs.timeZone, generatedAt: ref.generatedAt, views,
       publication: { dataVersion: ref.dataVersion, answerIds: inputs.publishedAnswerIds ?? [] },
     }) }, ...weeks],
@@ -252,6 +256,18 @@ async function rebuild(
     const stored = await open(winner, signal);
     if (!stored) throw unavailable();
     return { ...stored, revision: winner.revision, stale: null };
+  }
+  if (isHealthTimeEnabled(memberId)) {
+    const published = inputs;
+    try {
+      after(async () => {
+        try {
+          const { reconcileTime } = await import("../health-time/reconcile");
+          await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision },
+            new Date(), AbortSignal.timeout(12000)));
+        } catch { /* The next admitted publication can retry. */ }
+      });
+    } catch { /* No after-response lifetime outside a request. */ }
   }
   return { views, revision, timeZone: inputs.timeZone, stale: null };
 }
@@ -608,4 +624,26 @@ export async function isYouAgePinCurrent(
           (await gameProofs(tx, memberId, clock)).revision,
         ),
   );
+}
+
+/** Current published eligibility for hot paths. No dependency computation or refresh. */
+export async function readTimePublication(memberId: string, signal: AbortSignal) {
+  const row = await getPrisma().healthYouCache.findUnique({ where: { memberId } });
+  const saved = row && await open(row, signal);
+  if (!row || !saved?.publication || !saved.generatedAt) return null;
+  return { revision: row.revision, sourceRevision: saved.publication.dataVersion, observedAt: saved.generatedAt,
+    asOf: saved.views.you.asOf, timeZone: saved.timeZone, eligible: saved.timeEligible === true, dates: saved.timeMovementDays ?? [],
+    commitments: saved.views.commitments };
+}
+
+export async function currentTimePublication(tx: Prisma.TransactionClient, memberId: string,
+  publication: { revision: string; sourceRevision: string; observedAt: string }, clock: Date, lock = false) {
+  const rows = await tx.$queryRaw<{ ref: unknown; revision: string }[]>`
+    SELECT w.browser_vault_replica_ref AS ref, c.revision FROM hosted_workspace w JOIN health_you_cache c ON c.member_id=w.user_id
+    WHERE w.user_id=${memberId} ${lock ? Prisma.sql`FOR SHARE OF w,c` : Prisma.empty}`;
+  const row = rows[0];
+  if (!row || row.revision !== publication.revision) return false;
+  const ref = parseHostedBrowserVaultReplicaRef(row.ref, "Time publication");
+  return !!ref && ref.dataVersion === publication.sourceRevision && ref.generatedAt === publication.observedAt &&
+    assessBrowserVaultReplicaFreshness({ now: clock, replicaRef: ref }).freshness === "fresh";
 }

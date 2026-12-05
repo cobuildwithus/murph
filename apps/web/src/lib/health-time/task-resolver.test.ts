@@ -129,3 +129,10 @@ it("uses the accepted seat override or group default on the credited day, inheri
   expect(await day(3, 1)).toEqual(await resolve("reading"));
   expect(await day(3, 4)).toBeNull();
 });
+
+it("abstains on a cache-only miss without consuming a provider attempt", async () => {
+  expect(await resolveTimeTask("an unclassified challenge", member, signal(), true)).toBeNull();
+  expect(findMany).toHaveBeenCalledOnce();
+  expect(consume).not.toHaveBeenCalled();
+  expect(post).not.toHaveBeenCalled();
+});
