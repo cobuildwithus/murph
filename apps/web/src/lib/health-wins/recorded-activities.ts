@@ -1,4 +1,5 @@
 import "server-only";
+import { reconcileTimeAfterEvent } from "../health-time/event";
 import { formatTimeZoneDateTimeParts } from "@murphai/contracts";
 import type { HealthActivity, Prisma } from "@prisma/client";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
@@ -133,6 +134,7 @@ export async function saveRecordedActivity(auth: HostedNativeMemberAuth, activit
     });
     if (saved) {
       await assertSameSummary(saved, memberId, activity);
+      await reconcileTimeAfterEvent(memberId, { kind: "recording", recordingId: activity.id });
       return { id: activity.id };
     }
     admitActivityName(activity.name, "recording");
@@ -147,5 +149,6 @@ export async function saveRecordedActivity(auth: HostedNativeMemberAuth, activit
     return tx.healthActivity.findUniqueOrThrow({ where: { id: activity.id }, select: { ...sealedFields, deletedAt: true } });
   });
   if (prior) await assertSameSummary(prior, memberId, activity);
+  await reconcileTimeAfterEvent(memberId, { kind: "recording", recordingId: activity.id });
   return { id: activity.id };
 }

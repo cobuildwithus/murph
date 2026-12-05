@@ -86,6 +86,7 @@ export function projectYouInputs(
     publishedDemographics,
     acceptedDemographics,
   );
+  const sleepIds = mainSleepRecordIds(client, from, asOf);
   const metrics: Observation[] = [],
     labRows: Observation[] = [];
   const markers: MarkerInput[] = [];
@@ -99,7 +100,7 @@ export function projectYouInputs(
         ? client.metrics.list({ metricKey: key, from, to: asOf })
         : client.metrics.series({ metricKey: key, from, to: asOf, grain: "day" });
     for (const row of samples) {
-      recordMetric(metrics, minutes, row, key, from, asOf, timeZone);
+      recordMetric(metrics, minutes, row, key, from, asOf, timeZone, sleepIds);
     }
   }
   const labResults = client.labResults.list({ from: offset(asOf, -365), to: asOf });
@@ -112,11 +113,16 @@ export function projectYouInputs(
     accepted,
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
+  let timeRestrictionFrom: string | undefined;
   const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
     const { assertedOn, verificationStatus } = row.attributes;
     const date = day(assertedOn);
     const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
-    if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name || !exclusions.includes(name)) return [];
+    if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name) return [];
+    if (["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"].includes(name)) {
+      if (!timeRestrictionFrom || date < timeRestrictionFrom) timeRestrictionFrom = date;
+    }
+    if (!exclusions.includes(name)) return [];
     return [{ date, conditions: [name] }];
   });
   const pressureRows = pressureKeys.flatMap((metricKey) =>
@@ -165,7 +171,8 @@ export function projectYouInputs(
   });
   const historyFrom = [from, evidence.joined!].sort().at(-1)!;
 
-  const generation = replica.generation ?? 0;
+  const hasTiming = Array.isArray(timing);
+  const timingGeneration = hasTiming ? replica.generation ?? 0 : 0;
   return {
     asOf,
     timeZone,
@@ -177,24 +184,27 @@ export function projectYouInputs(
     hasPendingAnswers: assessments.hasPendingAnswers,
     publishedDemographics,
     hasPendingDemographics,
-    hasAnswerProjection: generation >= 21 && Array.isArray(timing),
-    hasHabitQuestions: generation >= 22 && Array.isArray(timing),
-    ...whoopEligibility(evidence, asOf, Array.isArray(timing)),
+    hasAnswerProjection: timingGeneration >= 21,
+    hasHabitQuestions: timingGeneration >= 22,
+    ...whoopEligibility(evidence, asOf, hasTiming),
     markers,
     lifts,
     activeMinutes,
     workouts,
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
+    timeObservedAt: replica.generatedAt,
+    timeRestrictionFrom,
     historyFrom,
-    ageHistoryFrom: [
-      historyFrom,
-      ...(sessions.length ? [offset(publication, -62 + 27)] : []),
-      ...(training.length ? [offset([publication, asOf].sort().at(-1)!, -183 + 27)] : []),
-    ]
-      .sort()
-      .at(-1)!,
+    ageHistoryFrom: completeWorkoutHistory(historyFrom, publication, asOf, sessions.length, training.length),
   };
+}
+
+function completeWorkoutHistory(from: string, publication: string, asOf: string, sessions: number, training: number) {
+  const starts = [from];
+  if (sessions) starts.push(offset(publication, -62 + 27));
+  if (training) starts.push(offset([publication, asOf].sort().at(-1)!, -183 + 27));
+  return starts.sort().at(-1)!;
 }
 
 function sleepTimingEvidence(
@@ -361,7 +371,8 @@ export async function readYouInputs(
     };
     return { ...inputs, publishedInputs };
   };
-  const project = () => withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted, acceptedDemographics));
+  const project = () =>
+    withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted, acceptedDemographics));
   return timing ? timing.measure("projectInputs", project) : project();
 }
 
@@ -429,6 +440,41 @@ function metricReleaseDay(value: unknown, timeZone: string) {
   const instant = Date.parse(value);
   return Number.isFinite(instant) ? toLocalDayKey(instant, timeZone) : undefined;
 }
+// Age accepts additional context and estimates. Time needs the selected device total and its provenance.
+type MainSleepRecords = Map<string, { day: string; provider: string }>;
+
+function mainSleepRecordIds(client: BrowserVaultCoreCapableQueryClient, from: string, through: string) {
+  const replica = client.replica;
+  const nights = "sleepTiming" in replica ? replica.sleepTiming ?? [] : [];
+  const providers = "sleepTimingProviders" in replica ? replica.sleepTimingProviders : undefined;
+  const sessions = new Map<number, string | null>();
+  for (const e of client.entities.list({ families: ["event"], kinds: ["sleep_session"], from, to: through })) {
+    const instant = Date.parse(e.occurredAt ?? "");
+    if (Number.isFinite(instant)) sessions.set(instant, sessions.has(instant) ? null : e.id);
+  }
+  const ids: MainSleepRecords = new Map();
+  for (const n of nights) {
+    const id = sessions.get(Date.parse(n.startAt));
+    const provider = measuringDevice(providers?.[n.date]);
+    if (id && provider) ids.set(id, { day: n.date, provider });
+  }
+  return ids;
+}
+
+function certifiedDailyTotal(row: BrowserVaultMetricRow, provider: string | undefined, sleepIds: MainSleepRecords) {
+  const c = row.context;
+  if (!provider || !Array.isArray(c.conflictingProviders) || c.conflictingProviders.length ||
+    !Array.isArray(c.contributingRecordIds) || !c.contributingRecordIds.length) return false;
+  if (row.metricKey === "steps") return row.sourceKind === "activity-summary" &&
+    (c.sourceFamily === "sample" || c.sourceFamily === "event") && c.sourceKind !== "activity_session" &&
+    ["garmin", "whoop", "fitbit", "apple"].includes(provider);
+  return row.metricKey === "total-sleep-minutes" && row.sourceKind === "sleep-summary" &&
+    c.sleepType === "main_sleep" && c.sleepState === "confirmed" &&
+    c.contributingRecordIds.some(id => {
+      const night = typeof id === "string" ? sleepIds.get(id) : undefined;
+      return night?.provider === provider && night.day === row.date;
+    });
+}
 function recordMetric(
   metrics: Observation[],
   minutes: Map<string, Set<number>>,
@@ -437,6 +483,7 @@ function recordMetric(
   from: string,
   asOf: string,
   timeZone: string,
+  sleepIds: MainSleepRecords,
 ) {
   const normalized = validMetric(row, from, asOf);
   if (!normalized || normalized.canonicalValue === null) return;
@@ -455,6 +502,7 @@ function recordMetric(
   const reported = metricReleaseDay(ctx.recordedAt, timeZone);
   metrics.push({
     ...(reported && { reported_at: reported }),
+    ...(certifiedDailyTotal(row, provider, sleepIds) && { timeSummary: true, timeSourceId: row.id }),
     date,
     key,
     value,

@@ -46,7 +46,7 @@ it("spends the member's minute budget before opening health data", async () => {
   expect(read).not.toHaveBeenCalled();
 });
 it("serves only the authenticated owner's balance with current authority", async () => {
-  const result = { balance: 0, week: 0, today: 0, entries: [] };
+  const result = { balance: 0, week: 0, today: 0, since: null, entries: [], groups: [], cards: [], ideas: {} };
   read.mockResolvedValue([]);
   const response = await GET(req);
   expect(response.status).toBe(200);

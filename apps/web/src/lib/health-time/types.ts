@@ -9,7 +9,7 @@ export type Timing = "onset_week" | "sri_week";
 export type Slot = Frequency | Timing | "sleep" | "steps" | "activity" | "fibre";
 export type Family = "motion" | "food" | "sleep";
 export type Mode = "personal" | "reference";
-export type Triple = [low: number, estimate: number, high: number];
+export type Triple = [low: 0, estimate: number, high: number];
 export type Amounts = Record<Mode, Triple>;
 export type Days = Record<Slot, Map<string, number>>;
 export interface Pin {
@@ -39,6 +39,8 @@ export interface Pin {
 export type PacedSlot = "lift" | "sauna";
 export interface Time3Pin extends Omit<Pin, "version"> {
   version: "time-3";
+  sleep_stream?: string | null;
+  step_stream?: string | null;
   schedule?: Partial<Record<PacedSlot, number>>;
   /** Opaque references to authenticated schedule or frequency evidence, retained by the pin opener. */
   schedule_provenance?: Partial<Record<PacedSlot, { source: "game" | "verified_history"; evidenceKey: string }>>;

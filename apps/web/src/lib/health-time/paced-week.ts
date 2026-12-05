@@ -32,6 +32,7 @@ function withSchedule<T extends Dose>(dose: T, plan: Plan): (T & { schedule_days
 }
 
 interface Pool {
+  dates: number;
   expected: number;
   pinned: boolean;
   seconds: Record<keyof Time3Amounts, [central: number, extra: number]>;
@@ -42,7 +43,7 @@ function poolForSlot(pin: Time3Pin, slot: PacedSlot): Pool {
   if (planned !== undefined && !validSchedule(planned)) throw new Error("Expected one to seven scheduled dates");
   const history = pin.history[slot] ?? 0;
   const expected = planned ?? (history > 0 ? Math.max(1, Math.min(7, Math.floor(history + 0.5))) : 3);
-  return { expected, pinned: planned !== undefined, seconds: { personal: [0, 0], reference: [0, 0], standard: [0, 0] } };
+  return { dates: 0, expected, pinned: planned !== undefined, seconds: { personal: [0, 0], reference: [0, 0], standard: [0, 0] } };
 }
 
 function share(funded: number, count: number, expected: number) {
@@ -53,6 +54,7 @@ function share(funded: number, count: number, expected: number) {
 function release(pool: Pool, counts: { before: number; after: number },
   increment: Time3Amounts, scheduleDays: number | undefined) {
   if (!counts.before && !pool.pinned && scheduleDays !== undefined) pool.expected = scheduleDays;
+  pool.dates = counts.after;
   const credit = zero();
   for (const mode of modes) {
     const [central, extra] = pool.seconds[mode];
@@ -143,6 +145,20 @@ export class PacedWeek {
     return paced(fact.slot)
       ? release(structuredClone(this.pools[fact.slot]), this.member.dateCounts(fact), funded, fact.schedule_days)
       : funded;
+  }
+
+  /** Advance a disposable quote book with a planned dose. No observation or ledger row is created. */
+  projectPlan(plan: Plan & { id: string }) {
+    if (this.closed) return false;
+    const dose = this.member.planDose(plan);
+    if (!dose || dose === "step_card") return false;
+    this.admitFact({ ...dose, id: plan.id });
+    return true;
+  }
+
+  standardRemainders() {
+    const remainder = (p: Pool) => p.seconds.standard[0] - share(p.seconds.standard[0], p.dates, p.expected);
+    return { strength_session: remainder(this.pools.lift), traditional_sauna: remainder(this.pools.sauna) };
   }
 
   stepCard(kind: string, minutes: number, day: string, preCount: unknown, cadences?: unknown): Time3Amounts | null {

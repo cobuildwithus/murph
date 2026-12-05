@@ -3,7 +3,7 @@ import { lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { knownSensors, onsetLog } from "../health-you/engine/observations";
 import { measuredZones, zoneMinuteTolerance } from "../health-you/engine/workout-zones";
 import { recorderMinutes, sriLogBenefit, timingDose } from "./proofs";
-import { bounded, classes, supportedCatalog, type Pin, type Action, type Dose, type Slot } from "./types";
+import { bounded, catalog, classes, supportedCatalog, type Pin, type Action, type Dose, type Slot } from "./types";
 
 export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_identity" | "timing_proof" |
   "other_owner" | "exposure_mismatch" | "photo_proof" | "route_proof" | "movement_gate" | "zones_missing" |
@@ -33,7 +33,7 @@ function ruleDose(m: Pin, a: Action, rule: string): Qualified {
   const lifting = rule === "bodyweight" || rule === "lift";
   const gate = lifting ? strengthGate(rule, a) : null;
   if (gate) return gate;
-  if (a.proof === "recorder") return recordedDose(m, a);
+  if (a.proof === "recorder" || a.proof === "recorder_summary") return recordedDose(m, a);
   if (!m.movement_ok && rule !== "sleep" && rule !== "fibre") return "movement_gate";
   const device = a.proof === "device" && a.original === true && typeof a.provider === "string" && knownSensors.includes(a.provider);
   if (rule === "fibre") return fibreDose(m, a);
@@ -54,9 +54,17 @@ function strengthGate(rule: string, a: Action): Rejection | null {
   return null;
 }
 
+/** Launch-1 accepts a sealed first-party summary. The full route proof retains its own stricter checks. */
+function summaryMinutes(a: Action) {
+  const bounds = lookup(catalog.recorder_kmh, a.kind);
+  if (!bounds || a.provider !== "app_recorder" || a.original !== true || !validSessionMinutes(a.dose) ||
+    (typeof a.elapsed_s !== "number" || !validSessionMinutes(a.elapsed_s / 60) || a.elapsed_s < a.dose * 60) || !bounded(a.distance_m, 100, 1e6)) return null;
+  return bounded(a.distance_m * 0.06 / a.dose, bounds[0], bounds[1]) ? a.dose : null;
+}
+
 function recordedDose(m: Pin, a: Action): Qualified {
   const proxy = lookup(model.daily.workout_proxy, a.kind);
-  const minutes = recorderMinutes(a);
+  const minutes = a.proof === "recorder_summary" ? summaryMinutes(a) : recorderMinutes(a);
   if (minutes === null || proxy === undefined) return "route_proof";
   if (!m.movement_ok) return "movement_gate";
   if (m.lane === "full_day" || (stepsOwn(m) && a.kind !== "cycling")) return "other_owner";

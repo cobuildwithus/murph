@@ -8,6 +8,7 @@ import { buildViews } from "../src/lib/health-you/views";
 import { MODEL_VERSION } from "../src/lib/health-you/engine";
 const mocks = vi.hoisted(() => ({
   accepted: vi.fn(),
+  earn: vi.fn(),
   profileName: vi.fn(),
   after: vi.fn<(task: () => Promise<void>) => void>(),
   consume: vi.fn(),
@@ -30,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   priorWeek: vi.fn(),
   save: vi.fn(),
 }));
+vi.mock("../src/lib/health-time/reconcile", () => ({ reconcileTime: mocks.earn }));
 vi.mock("../src/lib/health-you/accepted-answers", async (original) => ({
   ...await original<typeof import("../src/lib/health-you/accepted-answers")>(),
   readAcceptedYouAdmissions: mocks.accepted,
@@ -137,11 +139,11 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 describe("private view authority and dependency lifecycle", () => {
-  function warm() {
+  function warm(dependency = dependencyKey(memberId, ref, "UTC", asOf)) {
     mocks.cache.mockResolvedValue({
       memberId,
       revision: "fixture",
-      dependency: dependencyKey(memberId, ref, "UTC", asOf),
+      dependency,
       viewsEncrypted: "sealed",
     });
     mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: "UTC", views: buildViews(snapshot) })]);
@@ -236,6 +238,22 @@ describe("private view authority and dependency lifecycle", () => {
     await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46 });
     expect(mocks.publish).toHaveBeenCalledTimes(2);
     expect(mocks.refresh).not.toHaveBeenCalled();
+  });
+  it("hands the winning revision and its inputs to Time after publication", async () => {
+    // Older publications lacked the Time projection in their dependency key.
+    warm(dependencyKey(memberId, ref, "UTC", asOf).replace('"time-projection-2",', ""));
+    const inputs = { ...snapshot, timeObservedAt: ref.generatedAt };
+    mocks.inputs.mockResolvedValue(inputs);
+    mocks.publish.mockResolvedValue(["sealed"]);
+    await readPrivateYou(auth, "age", signal);
+    expect(mocks.earn).not.toHaveBeenCalled();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    await finishRefresh();
+    const revision = mocks.publish.mock.lastCall![0][0].rowId;
+    expect(mocks.after).toHaveBeenCalledTimes(2);
+    await mocks.after.mock.lastCall![0]();
+    expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision, time: { eligible: true, dates: [asOf] } }, expect.any(Date), expect.any(AbortSignal));
+    expect(mocks.consume).toHaveBeenCalledOnce();
   });
   it("defers the missing vault refresh until after the private You response", async () => {
     const { scheduleBrowserVaultRefresh } = await vi.importActual<typeof import("../src/lib/browser-vault/session-handler")>(
@@ -367,7 +385,10 @@ describe("private view authority and dependency lifecycle", () => {
     mocks.inputs.mockResolvedValue({ ...snapshot, sourceRevision: next.dataVersion });
     mocks.publish.mockResolvedValue(["sealed"]);
     await expect(readPrivateYou(auth, "age", signal)).resolves.toMatchObject({ real: 46, stale: null });
-    expect(mocks.after).not.toHaveBeenCalled();
+    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    await mocks.after.mock.lastCall![0]();
+    expect(mocks.earn).toHaveBeenCalledOnce();
   });
   it("keeps a genuine miss unavailable and releases a failed compute for a later retry", async () => {
     mocks.inputs.mockRejectedValueOnce(new Error("Unavailable"));
@@ -612,7 +633,9 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.publish).not.toHaveBeenCalled();
     expect(mocks.save).not.toHaveBeenCalled();
 
-    // Shared displayable age reads remain strictly on the published vault and never preview pending actions.
+    expect(mocks.earn).not.toHaveBeenCalled();
+    expect(mocks.after).not.toHaveBeenCalled();
+    // Shared displayable age reads use the published vault.
     mocks.accepted.mockClear();
     mocks.inputs.mockClear();
     expect(await readDisplayableAge(memberId, signal)).toBeNull();
@@ -731,7 +754,7 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.inputs).not.toHaveBeenCalled();
     expect(mocks.consume).not.toHaveBeenCalled();
   });
-  it("synchronously rebuilds instead of flashing stale paused copy when a demographics edit settled in a newer replica", async () => {
+  it("rebuilds a settled demographics edit from the newer replica and reconciles Time", async () => {
     const pausedSnapshot = {
       ...snapshot,
       evidence: { ...snapshot.evidence, profile: { age: 46, age_as_of: asOf } },
@@ -749,16 +772,15 @@ describe("private view authority and dependency lifecycle", () => {
     const next = { ...ref, dataVersion: "b".repeat(64) };
     mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: next });
     mocks.accepted.mockResolvedValue({ answers: [], demographics: [], hasSettledDemographics: true });
-    mocks.inputs.mockResolvedValue({
-      ...snapshot,
-      sourceRevision: next.dataVersion,
-      publishedDemographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved" },
-    });
+    const inputs = { ...snapshot, sourceRevision: next.dataVersion, timeObservedAt: next.generatedAt,
+      publishedDemographics: { birthYear: 1985, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved" } };
+    mocks.inputs.mockResolvedValue(inputs);
     mocks.publish.mockResolvedValue(["replacement"]);
-
     await expect(readPrivateYou(auth, "you", signal)).resolves.toMatchObject({ state: "ready", age: { real: 46 } });
     expect(mocks.publish).toHaveBeenCalledOnce();
-    expect(mocks.after).not.toHaveBeenCalled();
+    expect(mocks.after).toHaveBeenCalledOnce();
+    await mocks.after.mock.lastCall![0]();
+    expect(mocks.earn).toHaveBeenCalledWith(memberId, expect.objectContaining({ inputs }), expect.any(Date), expect.any(AbortSignal));
   });
   it("never confirms a detail missing while the replica can't be checked", async () => {
     warm();

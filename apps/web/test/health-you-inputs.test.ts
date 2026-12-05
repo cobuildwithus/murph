@@ -14,6 +14,7 @@ import {
   type BrowserVaultReplica,
   type BrowserVaultMetricRow,
 } from "@murphai/query/browser";
+import { buildPin, movementDays, vaultFacts } from "../src/lib/health-time/vault-facts";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
@@ -848,6 +849,28 @@ describe("canonical check-in and sleep timing projections", () => {
     expect(evidence.wear_days).toEqual([]);
   });
 
+  it("binds Time totals to selected device records and the confirmed main sleep session", () => {
+    const r = replica();
+    const endAt = today + "T12:00:00Z", startAt = today + "T03:40:00Z";
+    const context = { contributingRecordIds: ["session-synthetic"], conflictingProviders: [],
+      sourceFamily: "event", sourceKind: "sleep_session", sleepType: "main_sleep", sleepState: "confirmed" };
+    const sleep = { ...r.metricRows[0]!, sourceKind: "sleep-summary", context };
+    const steps = { ...sleep, id: "steps-day", sourceKind: "activity-summary", metricKey: "steps", value: 7811, unit: "count",
+      context: { ...context, sourceKind: "observation:steps" } };
+    r.metricRows = [sleep, steps];
+    r.sleepTiming = [{ date: today, timeZone: "UTC", startAt, endAt }];
+    r.sleepTimingProviders = { [today]: "garmin" };
+    r.entities = [{ id: "session-synthetic", family: "event", kind: "sleep_session", date: today, occurredAt: startAt,
+      attributes: {}, recordClass: "ledger",
+      bodyPreview: null, experimentSlug: null, links: [], lookupIds: [], status: null, stream: null, tags: [], title: null }];
+    const evidence = () => read(r).evidence;
+    expect(evidence().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day" }));
+    expect(evidence().sleep_sessions).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: sleep.id }));
+    sleep.context.contributingRecordIds = ["other-session"];
+    steps.context.sourceKind = "activity_session";
+    expect(evidence().daily?.some(row => row.timeSummary)).toBe(false);
+    expect(evidence().sleep_sessions?.some(row => row.timeSummary)).toBe(false);
+  });
   it("keeps wear unknown when step metadata claims a duration without a measured source", () => {
     const r = replica();
     const steps = { ...r.metricRows[0]!, metricKey: "steps", value: 4310, unit: "count", sourceLabel: "Manual" };
@@ -1526,6 +1549,37 @@ it("retains lab history for a long-tenured member with one strength session 90 d
   expect(buildViews(input).age?.history.some(p => p.date < offset(today,-90))).toBe(true);
 });
 
+it("carries a confirmed dated exercise restriction to the Time adapter", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  const base = r.entities[0];
+  r.entities = [{ ...base, family: "condition", kind: "condition", id: "fixture-mobility",
+    status: "active", title: "Exercise restriction", attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
+  const input = read(r);
+  expect(input.timeRestrictionFrom).toBe(today);
+  expect(movementDays(input)).not.toContain(today);
+  expect(movementDays(input)).toContain(offset(today,-1));
+});
+
+it("prices only attributable original wearable sessions from the published projection", () => {
+  const r = replica();
+  const day = today;
+  r.activitySessions = [
+    { date: day, type: "run", minutes: 32, zones: { first: 1, minutes: [4,7,12,7,2], provider: "apple_watch" } },
+    { date: day, type: "walk", minutes: 22 },
+    { date: day, type: "walk", minutes: 23, zones: { first: 1, minutes: [10,10,3], provider: "apple_health" } },
+  ];
+  r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
+  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25 }, { date: day, provider: "manual", minutes: 20 }];
+  const input = read(r);
+  const pin = buildPin(input, day)!;
+  const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
+  const workouts = facts.filter(r => ["running","walking","strength_session","cycling"].includes(r.action.kind));
+  expect(workouts.map(r => [r.action.kind,r.action.provider,r.action.dose])).toEqual([
+    ["running","apple",32], ["cycling","garmin",28], ["strength_session","fitbit",1],
+  ]);
+});
+
 it("overlays accepted demographics edits to unlock a paused biological age before replica refresh", () => {
   const r = addPulse(replica());
   r.demographics = {
@@ -1535,7 +1589,9 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
     status: "resolved",
     revision: "d".repeat(64),
   };
-  const paused = buildViews(read(r));
+  const before = read(r);
+  expect(buildPin(before, today)).toBeNull();
+  const paused = buildViews(before);
   expect(paused.you.state).toBe("paused");
   expect(paused.you.paused?.text).toBe("Add your sex in About you to see your age");
 
@@ -1557,4 +1613,11 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
   expect(unlocked.you.state).toBe("ready");
   expect(unlocked.you.age).toBeDefined();
   expect(unlocked.age?.real).toBeGreaterThan(40);
+  expect(projected.timeObservedAt).toBe(r.generatedAt);
+  r.demographics.biologicalSex = "female";
+  const published = read(r);
+  expect(published.hasPendingDemographics).toBe(false);
+  const pin = buildPin(published, today);
+  expect(pin).toMatchObject({ sex: "2", eligible: true });
+  expect(pin).toEqual(buildPin(projected, today));
 });

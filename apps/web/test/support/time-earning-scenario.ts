@@ -1,0 +1,465 @@
+import { randomUUID } from "node:crypto";
+import { toLocalDayKey } from "@murphai/contracts";
+import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/browser-vault";
+import { expect, vi } from "vitest";
+import { GET } from "../../app/api/game/v1/health/time/route";
+import * as gameFacts from "../../src/lib/health-time/game-facts";
+import { createHealthPost } from "../../src/lib/health-wins/writes";
+import * as gameMedia from "../../src/lib/game/media";
+import { runGameCommand, mediaKeyPrefixFor } from "../../src/lib/game/service";
+import * as gameAuth from "../../src/lib/game/http/auth";
+import type { HostedNativeMemberAuth } from "../../src/lib/better-auth/native-auth";
+import * as gameCrypto from "../../src/lib/game/crypto";
+import { exactTask } from "../../src/lib/health-time/task-decision";
+import { sealGameText } from "../../src/lib/game/crypto";
+import { occurrenceId, pay, replayWeek, storedPin, type Candidate } from "../../src/lib/health-time/earning-week";
+import { PacedWeek } from "../../src/lib/health-time/paced-week";
+import * as timeEvent from "../../src/lib/health-time/event";
+import { readTime, readTimeWeek } from "../../src/lib/health-time/read";
+import { reconcileTime } from "../../src/lib/health-time/reconcile";
+import { movementDays } from "../../src/lib/health-time/vault-facts";
+import { sealHealthTexts } from "../../src/lib/health-wins/crypto";
+import { recordedActivitySummary } from "../../src/lib/health-wins/engine/recorded";
+import { activitySummaryTarget } from "../../src/lib/health-wins/recorded-summary";
+import type { RecordedActivitySummary } from "../../src/lib/health-wins/engine/types";
+import { saveRecordedActivity } from "../../src/lib/health-wins/recorded-activities";
+import type { YouInputs } from "../../src/lib/health-you/evidence";
+import { offset } from "../../src/lib/health-you/engine/model";
+import { buildViews } from "../../src/lib/health-you/views";
+import { revokeHostedConsentScope } from "../../src/lib/legal/consent";
+import { getPrisma } from "../../src/lib/prisma";
+
+import { mondayOf } from "../../src/lib/health-you/commitments/catalog";
+import { ageAt, legacyRiskAnchor, reservedLogs, snapshot } from "../../src/lib/health-you/engine";
+import type { Time3Pin } from "../../src/lib/health-time/types";
+import * as taskResolver from "../../src/lib/health-time/task-resolver";
+import * as recorderFacts from "../../src/lib/health-time/recorder-facts";
+
+const monday = "2030-07-01", noon = (day: string) => new Date(day + "T12:00:00Z");
+function inputs(asOf: string): YouInputs {
+  const history = Array.from({ length: 35 }, (_,i) => ({ date: offset(monday,i-35), type: "main", source: "garmin",
+    series_method: "unspecified", asleep_min: 458 }));
+  return { asOf, timeObservedAt: noon(asOf).toISOString(), timeZone: "UTC", sourceRevision: "b".repeat(64),
+    historyFrom: offset(monday,-60), hasWearableData: true, hasRecentLabReport: false, markers: [],
+    evidence: { profile: { age: 43, sex: "female" },
+      sleep_sessions: [...history, { date: monday, key: "total-sleep-minutes", type: "main", series_method: "unspecified",
+        source: "garmin", asleep_min: 460, timeSummary: true, timeSourceId: "observed-night" }],
+      workouts: [...Array.from({ length: 20 }, (_,i) => ({ date: offset(monday,-28 + Math.floor(i/5)*7 + i%5),
+        type: "strength_training", provider: "garmin", minutes: 32 })), { id: "relayed-lift", type: "strength_training", provider: "apple_health", minutes: 24, date: monday }] },
+  };
+}
+function oraclePin(source: YouInputs, week: string, lift?: number): Time3Pin {
+  const day = offset(week,-1), { age } = ageAt(source.evidence,week,source.asOf);
+  const rows = snapshot(source.evidence,day,age,"2");
+  return { version: "time-3", week, zone: source.timeZone, age, sex: "2", lane: "sessions", eligible: true,
+    movement_ok: true, food_ok: false, zones_ok: false, history: lift === undefined ? {} : { lift }, schedule: { lift: 7 }, step_wear: "unknown",
+    sleep_provider: "garmin", step_provider: null, reserve: reservedLogs(rows,age,new Set(["lifting","sleep","aerobic"])),
+    ...legacyRiskAnchor(source.evidence,day,age,"2") };
+}
+
+async function publication(memberId: string, day: string, source = inputs(day)) {
+  const db = getPrisma(), revision = randomUUID();
+  const ref = { schema: "murph.hosted-browser-vault-replica-ref.v1", replicaSchema: "murph.browser-vault-replica",
+    dataVersion: source.sourceRevision, sourceBundleHash: "a".repeat(64), byteLength: 128, generatedAt: source.timeObservedAt!,
+    generation: BROWSER_VAULT_REPLICA_CURRENT_GENERATION, keyId: "fixture-key", runtimeRootKeyId: "fixture-root",
+    objectKey: "users/browser-vault-replicas/opaque/replica.json" };
+  await db.hostedWorkspace.upsert({ where: { userId: memberId }, create: { userId: memberId, browserVaultReplicaRef: ref },
+    update: { browserVaultReplicaRef: ref } });
+  const views = buildViews(source);
+  if (!views.commitments) throw Error("Missing synthetic commitment view.");
+  views.commitments.offers = [{ idea: "strength", goal: 3, last: 1, weeks: 1, threshold: null },
+    { idea: "runs", goal: 1, last: 0, weeks: 1, threshold: null }];
+  const [viewsEncrypted] = await sealHealthTexts([{ memberId, table: "health_you_cache", rowId: revision, field: "views",
+    value: JSON.stringify({ views, timeZone: source.timeZone, generatedAt: ref.generatedAt, timeEligible: true, timeMovementDays: movementDays(source),
+      publication: { dataVersion: ref.dataVersion, answerIds: [] } }) }]);
+  const data = { revision, dependency: "fixture", viewsEncrypted };
+  await db.healthYouCache.upsert({ where: { memberId }, create: { memberId, ...data }, update: data });
+  return { inputs: source, revision };
+}
+async function dailyGame(memberId: string, zone = "UTC", task = "pushups", kind = "photo", custom = "a synthetic uncatalogued task") {
+  const db = getPrisma(), id = randomUUID();
+  const words = JSON.stringify({ v: 1, versions: [{ n: 1, stakes: [], tasks: [{ seat: 0, text: task }] },
+    { n: 2, stakes: [], tasks: [{ seat: 0, text: custom }] },
+    { n: 3, stakes: [], tasks: [{ seat: 0, text: task }] }] });
+  const termsWordsEncrypted = await sealGameText({ table: "game", rowId: id, memberId, field: "terms_words" }, words);
+  return db.game.create({ data: { id, status: "live", wordsOwnerMemberId: memberId, lengthDays: 14,
+    termsWordsEncrypted: termsWordsEncrypted!, terms: { v: 1, versions: [0, 3, 7].map((fromDay,i) => ({
+      n: i+1, fromDay, checkInKind: kind, stakes: [], schedule: { days: [0,1,2,3,4,5,6] } })) },
+    players: { create: { seat: 0, memberId, dayOne: noon(monday), timeZone: zone, joinedAt: noon(offset(monday,-1)) } } } });
+}
+
+export async function earningScenario(auth: HostedNativeMemberAuth) {
+  vi.stubEnv("OPENAI_API_KEY", "");
+  vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
+  const db = getPrisma(), id = auth.member.id;
+  const firstNameEncrypted = await sealGameText({ table: "game_profile", rowId: id, memberId: id, field: "first_name" }, "Fixture");
+  await db.gameProfile.create({ data: { memberId: id, firstNameEncrypted: firstNameEncrypted!, timeZone: "UTC" } });
+  const game = await dailyGame(id);
+  const post = (idx: number, kind = "photo", received = idx) => db.gameEntry.create({ data: { id: randomUUID(), gameId: game.id,
+    dayIndex: idx, memberId: id, attempt: 1, kind, receivedAt: noon(offset(monday,received)), mediaKeys: [randomUUID()] } });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(noon(monday));
+    const first = await publication(id,monday);
+    await timeEvent.reconcileTimeAfterEvent(id,{ kind: "photo", gameId: game.id, entryId: randomUUID() });
+    expect(await db.healthTimeEntry.count({ where: { memberId: id } })).toBe(0);
+    const initial = await reconcileTime(id,first);
+    expect(initial.map(r => r.kind)).toEqual(["week_pin","occurrence"]);
+    const before = await readTime(auth,{ today: monday });
+    const identity = vi.spyOn(gameAuth,"requireGameMemberAuth").mockResolvedValue(auth);
+    try {
+      const response = await GET(new Request("https://unit.example.test/api/game/v1/health/time"));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(before);
+    } finally { identity.mockRestore(); }
+    const quote = before.cards.find(c => c.gameId === game.id)?.amount;
+    expect(quote).toBeGreaterThan(0);
+    expect(before.ideas.strength).toBeGreaterThan(0);
+    expect(before.ideas).not.toHaveProperty("runs");
+    const firstPhoto = await post(0);
+    const started = performance.now();
+    const event = timeEvent.reconcileTimeAfterEvent(id,{ kind: "photo", gameId: game.id, entryId: firstPhoto.id }).then(() => Math.round(performance.now() - started));
+    const [eventMs] = await Promise.all([event,reconcileTime(id,first)]);
+    console.info("Photo event reconciliation (ms)", eventMs);
+    const after = await readTime(auth,{ today: monday });
+    expect(after.balance-before.balance).toBe(quote);
+    // An original device lift and a credited photo consume the same daily identity.
+    const watchCopy: Candidate = { observedAt: noon(monday).toISOString(), sourceKind: "vault", sourceId: "synthetic-device-session", revision: "device-fixture",
+      action: { kind: "strength_session", id: occurrenceId("strength_session", monday), day: monday, received: monday,
+        proof: "device", provider: "garmin", original: true, complete: true, eligible_on_day: true, identity_resolved: true,
+        dose: 1, minutes: 24, strength_purpose: true, start_s: noon(monday).getTime()/1000,
+        end_s: noon(monday).getTime()/1000 + 24*60 },
+    };
+    const savedWeek = await readTimeWeek(id, monday);
+    const pinned = storedPin(savedWeek.rows)!.pin;
+    expect(pay(new PacedWeek(pinned), watchCopy)?.kind).toBe("occurrence");
+    expect(pay(replayWeek(pinned, savedWeek.rows), watchCopy)).toBeNull();
+    expect(after.cards).toEqual([{ gameId: game.id, amount: 0 }]);
+    expect(await reconcileTime(id,first)).toEqual([]);
+    await db.gameEntry.update({ where: { id: firstPhoto.id }, data: { withdrawnAt: noon(monday) } });
+
+    const tuesday = offset(monday,1);
+    vi.setSystemTime(noon(tuesday));
+    await publication(id,tuesday);
+    const pending = await post(1);
+    const realEvent = timeEvent.reconcileTimeAfterEvent;
+    const measure = vi.spyOn(timeEvent, "reconcileTimeAfterEvent").mockImplementation(async (...args) => {
+      const start = performance.now();
+      await realEvent(...args);
+      console.info("Recording event reconciliation (ms)", Math.round(performance.now() - start));
+    });
+    try {
+      await saveRecordedActivity(auth, { id: randomUUID(), kind: "run", startedAt: noon(tuesday).toISOString(), movingSec: 1800, elapsedSec: 1900 });
+      expect(measure).toHaveBeenCalledOnce();
+    } finally { measure.mockRestore(); }
+    expect((await readTime(auth,{ today: tuesday })).balance).toBe(after.balance);
+    await timeEvent.reconcileTimeAfterEvent(id,{ kind: "photo", gameId: game.id, entryId: pending.id });
+    const tuesdayView = await readTime(auth,{ today: tuesday });
+    expect(tuesdayView.balance).toBeGreaterThan(after.balance);
+    await post(2,"photo",4);
+
+    await post(4,"words");
+
+    const next = offset(monday,9);
+    vi.setSystemTime(noon(next));
+    const second = await publication(id,next);
+    // A timely custom photo becomes visible between the seal scan and its locked recheck.
+    const readGames = gameFacts.weekGames;
+    const interleave = vi.spyOn(gameFacts,"weekGames").mockImplementationOnce(async (...args) => {
+      const before = await readGames(...args);
+      await post(3);
+      return before;
+    });
+    const late = await reconcileTime(id,second).finally(() => interleave.mockRestore());
+    expect(late.map(r => r.kind)).toEqual(["occurrence","week_pin"]);
+    // The recording event and an unresolved publication both precede the definitive classifier response.
+    await timeEvent.reconcileTimeAfterEvent(id,{ kind: "recording", recordingId: randomUUID() });
+    expect((await readTimeWeek(id,monday)).rows.some(r => r.kind === "week_seal")).toBe(false);
+    const resolve = vi.spyOn(taskResolver,"lookupTimeTask").mockResolvedValue(exactTask("strength session")!);
+    try { expect((await reconcileTime(id,second)).map(r => r.kind)).toEqual(["occurrence","week_seal"]); }
+    finally { resolve.mockRestore(); }
+    expect(await reconcileTime(id,second)).toEqual([]);
+    const persisted = await readTimeWeek(id,monday);
+    const pin = oraclePin(first.inputs,monday,5);
+    expect(pinned.history).toEqual(pin.history);
+    const pure = new PacedWeek({ ...pin, schedule: { lift: 7 } });
+    const qualified = { eligible_on_day: true, complete: true, identity_resolved: true };
+    const sleep = pure.apply({ ...qualified, id: "sleep_duration/"+monday, day: monday, received: monday, kind: "sleep_duration",
+      dose: 460/60, proof: "device", original: true, provider: "garmin", main: true });
+    const expected = [sleep.credit];
+    for (const d of [0,1,2,3]) {
+      const day = offset(monday,d);
+      expected.push(pure.apply({ ...qualified, id: "strength_session/"+day, kind: "strength_session", day, received: offset(day,d === 2 ? 2 : 0),
+        dose: 1, proof: "photo", strength_purpose: true, movement_visible: true, unique_photo: true,
+        own_joined: true, matched: true, credited: true, schedule_days: 7 }).credit);
+    }
+    const shares = expected.slice(1).map(credit => credit.standard[1]);
+    expect(Math.max(...shares) - Math.min(...shares)).toBeLessThanOrEqual(1);
+    const seal = pure.seal(next);
+    expect(seal.credit.standard[1]).toBeGreaterThan(0);
+    expected.push(seal.credit);
+    const restart = replayWeek(pinned,persisted.rows);
+    expect(restart.balance).toEqual(seal.balance);
+    expect(restart.seal(next).reason).toBe("already_sealed");
+    const older = savedWeek.rows.map(row => row.kind === "week_pin" ? { ...row, state: { ...row.state, modelVersion: "prior-scorer" } } : row);
+    expect(replayWeek(storedPin(older)!.pin,older).balance).toEqual(replayWeek(pinned,savedWeek.rows).balance);
+    expect(persisted.rows.filter(r => r.kind !== "week_pin").map(({ standard, reference, personal }) =>
+      ({ standard, reference, personal }))).toEqual(expected);
+    expect((await readTime(auth,{ today: next })).balance).toEqual(seal.balance.standard[1]);
+    const nextQuote = (await readTime(auth, { today: next })).cards.find(c => c.gameId === game.id)?.amount;
+    expect(nextQuote).toBeGreaterThan(0);
+    const storedMedia = vi.spyOn(gameMedia, "statGameMedia").mockResolvedValue({ byteLength: 291, contentType: "image/jpeg" });
+    const observe = vi.spyOn(timeEvent, "reconcileTimeAfterEvent").mockImplementation(async (...args) => {
+      const start = performance.now();
+      await realEvent(...args);
+      console.info("Committed photo event reconciliation (ms)", Math.round(performance.now() - start));
+    });
+    try {
+      const posted = await runGameCommand({ actorMemberId: id, now: noon(next), command: {
+        type: "post", gameId: game.id, entryId: randomUUID(), kind: "photo", mediaKeys: [mediaKeyPrefixFor(id) + "c".repeat(64) + ".jpg"],
+      } });
+      expect(posted).toMatchObject({ ok: true });
+      expect(observe).toHaveBeenCalledOnce();
+    } finally { observe.mockRestore(); storedMedia.mockRestore(); }
+    expect(await reconcileTime(id, second)).toEqual([]);
+    const nextWeek = offset(monday, 7);
+    const nextPin = oraclePin(second.inputs,nextWeek);
+    expect(storedPin((await readTimeWeek(id,nextWeek)).rows)?.pin.history).toEqual(nextPin.history);
+    const secondBook = new PacedWeek(nextPin);
+    const added = secondBook.apply({ ...qualified, id: "strength_session/" + next, kind: "strength_session",
+      day: next, received: next, dose: 1, proof: "photo", strength_purpose: true, movement_visible: true,
+      unique_photo: true, own_joined: true, matched: true, credited: true, schedule_days: 7 }).credit;
+    expect((await readTimeWeek(id, nextWeek)).rows.at(-1)).toMatchObject({ kind: "occurrence", class: "strength_session", ...added });
+    expect(nextQuote).toBe(added.standard[1]);
+    const final = await readTime(auth, { today: next });
+    expect(final.balance).toBe(seal.balance.standard[1] + added.standard[1]);
+    expect(final.groups.reduce((sum, group) => sum + group.amount, 0)).toBe(final.balance);
+    const distant = offset(monday, 37);
+    vi.setSystemTime(noon(distant));
+    const returnVisit = await publication(id, distant);
+    await timeEvent.reconcileTimeAfterEvent(id,{ kind: "photo", gameId: game.id, entryId: randomUUID() });
+    // Publication alone can open or seal a week.
+    const currentWeek = offset(monday, 35);
+    expect((await readTimeWeek(id, currentWeek)).rows).toEqual([]);
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
+    expect(await reconcileTime(id, returnVisit)).toEqual([]);
+    vi.stubEnv("MURPH_GAME_ENABLED", "true");
+    const catchUp = await reconcileTime(id, returnVisit);
+    const closed = catchUp.filter(r => r.kind === "week_seal");
+    expect(closed.length).toBeGreaterThanOrEqual(1);
+    expect(closed.length).toBeLessThanOrEqual(2);
+    expect((await readTimeWeek(id, currentWeek)).rows[0]?.kind).toBe("week_pin");
+    await reconcileTime(id, returnVisit);
+    await reconcileTime(id, returnVisit);
+    expect(await reconcileTime(id, returnVisit)).toEqual([]);
+    const count = await db.healthTimeEntry.count({ where: { memberId: id } });
+    await revokeHostedConsentScope({ memberId: id, scope: "launch.health-data", prisma: db });
+    await timeEvent.reconcileTimeAfterEvent(id,{ kind: "photo", gameId: game.id, entryId: randomUUID() });
+    await expect(reconcileTime(id,returnVisit)).rejects.toMatchObject({ httpStatus: 403 });
+    expect(await db.healthTimeEntry.count({ where: { memberId: id } })).toBe(count);
+  } finally {
+    vi.useRealTimers();
+    await db.game.delete({ where: { id: game.id } });
+  }
+}
+
+/** Model a durable historical save using the source's server receipt time. Retry through the real PUT service. */
+async function recorded(memberId: string, kind: "walk" | "run", day: string, distanceM: number) {
+  const summary: RecordedActivitySummary = { id: randomUUID(), kind, startedAt: day + "T09:00:00Z", elapsedSec: 1800,
+    movingSec: 1800, route: { distanceM, climbM: 6, splits: Array.from({ length: Math.ceil(distanceM / 1000) }, (_,i) => {
+      const meters = Math.min(1000,distanceM - 1000*i);
+      return { distanceM: meters, seconds: Math.floor(1800 * meters / distanceM) };
+    }) } };
+  const [summaryEncrypted] = await sealHealthTexts([{ ...activitySummaryTarget(memberId,summary.id), value: JSON.stringify(recordedActivitySummary(summary)) }]);
+  await getPrisma().healthActivity.create({ data: { id: summary.id, memberId, day, createdAt: noon(day), summaryEncrypted } });
+  return summary;
+}
+
+function launchInputs(day: string, restricted: boolean, stepWeek = false) {
+  const input = inputs(day);
+  if (restricted) input.evidence.profile = { ...input.evidence.profile, exercise_restriction: true };
+  input.evidence.workouts = [{ id: "original-run", type: "run", date: monday, provider: "apple_watch", minutes: 30 }];
+  if (stepWeek) {
+    const week = offset(monday,7);
+    input.evidence.daily = Array.from({ length: 43 }, (_,i) => ({ date: offset(week,i-42),
+      key: "steps", source: "garmin", series_method: "wrist", steps: i === 42 ? 9015 : 6000,
+      timeSummary: i === 42, timeSourceId: "wrist-day-" + i }));
+  }
+  return input;
+}
+
+export async function launchScenario(auth: HostedNativeMemberAuth, restricted: boolean) {
+  const db = getPrisma(), member = auth.member.id;
+  vi.stubEnv("OPENAI_API_KEY", "");
+  vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
+  const firstNameEncrypted = await sealGameText({ table: "game_profile", rowId: member, memberId: member, field: "first_name" }, "Fixture");
+  await db.gameProfile.create({ data: { memberId: member, firstNameEncrypted: firstNameEncrypted!, timeZone: "UTC" } });
+  const game = await dailyGame(member);
+  try {
+    vi.setSystemTime(noon(monday));
+    const start = await publication(member,monday,launchInputs(monday,restricted));
+    await reconcileTime(member,start);
+    const runBefore = await readTime(auth);
+    const duplicate = await recorded(member,"run",monday,4750);
+    await saveRecordedActivity(auth,duplicate);
+    expect((await readTime(auth)).balance).toBe(runBefore.balance);
+
+    const tue = offset(monday,1);
+    vi.setSystemTime(noon(tue));
+    await publication(member,tue,launchInputs(tue,restricted));
+    const walk = await recorded(member,"walk",tue,2500);
+    await saveRecordedActivity(auth,walk);
+    const view = await readTime(auth);
+    const quote = view.cards[0]?.amount;
+    if (restricted) expect(quote).toBeNull();
+    else expect(quote).toBeGreaterThan(0);
+    const media = vi.spyOn(gameMedia,"statGameMedia").mockResolvedValue({ byteLength: 292, contentType: "image/jpeg" });
+    try {
+      const result = await runGameCommand({ actorMemberId: member, now: noon(tue), command: { type: "post", gameId: game.id,
+        entryId: randomUUID(), kind: "photo", mediaKeys: [mediaKeyPrefixFor(member) + "a".repeat(64) + ".jpg"] } });
+      expect(result).toMatchObject({ ok: true });
+    } finally { media.mockRestore(); }
+    const wed = offset(monday,2);
+    vi.setSystemTime(noon(wed));
+    const pub = await publication(member,wed,launchInputs(wed,restricted));
+    const implausible = await recorded(member,"run",wed,20000); // 40 km/h, including a previously stored summary.
+    await expect(saveRecordedActivity(auth,implausible)).rejects.toThrow("Check the recorded pace.");
+    await reconcileTime(member,pub);
+    expect(await reconcileTime(member,pub)).toEqual([]);
+    const history = await readTimeWeek(member,monday);
+    const occurrences = history.rows.filter(r => r.kind === "occurrence");
+    const classes = occurrences.map(r => r.class).sort();
+    expect(classes).toEqual(restricted ? ["sleep_duration"] : ["running","sleep_duration","strength_session","walking"]);
+    expect(occurrences.every(r => r.settlement.state.evidence === "launch-1")).toBe(true);
+    if (!restricted) {
+      expect(occurrences.find(r => r.class === "running")?.sourceKind).toBe("vault");
+      expect(occurrences.find(r => r.class === "walking")?.sourceKind).toBe("recorder");
+      expect(occurrences.find(r => r.class === "strength_session")?.standard[1]).toBe(quote);
+      const actor = vi.spyOn(gameAuth,"requireGameMemberAuth").mockResolvedValue(auth);
+      try {
+        const res = await GET(new Request("https://unit.example.test/api/game/v1/health/time"));
+        expect(res.status).toBe(200);
+        const wire = await res.json();
+        expect(wire.entries).toHaveLength(4);
+        expect(wire.groups).toHaveLength(4);
+        expect(wire.cards[0].amount).toBeGreaterThan(0);
+      } finally { actor.mockRestore(); }
+    }
+    const replayed = replayWeek(storedPin(history.rows)!.pin,history.rows);
+    expect(replayed.balance.standard[1]).toBe((await readTime(auth)).balance);
+
+    // A new Monday can select the settled wrist stream. The same pin cannot own walking and wrist steps.
+    const next = offset(monday,8);
+    vi.setSystemTime(noon(next));
+    const steps = await publication(member,next,launchInputs(next,restricted,true));
+    await reconcileTime(member,steps);
+    const nextRows = (await readTimeWeek(member,offset(monday,7))).rows;
+    expect(nextRows.filter(r => r.kind === "occurrence").map(r => r.class)).toEqual(restricted ? [] : ["steps_day"]);
+    const all = await readTime(auth);
+    // Independent kernel examples in receipt seconds for this schedule, dose and week owner.
+    const totals = Object.fromEntries(all.groups.map(group => [group.key,group.amount]));
+    expect(totals).toEqual(restricted ? { sleep: 159 } : { runs: 2493, walks: 997, strength: 982, sleep: 160, steps: 1829 });
+    expect(all.groups.map(g => g.key).sort()).toEqual(restricted ? ["sleep"] : ["runs","sleep","steps","strength","walks"]);
+  } finally { await db.game.delete({ where: { id: game.id } }); }
+}
+
+export async function freshRecorderScenario(auth: HostedNativeMemberAuth, direct = false) {
+  const db = getPrisma(), member = auth.member.id, realNow = Date.now();
+  // Keep the whole synthetic walk on one local day even when this suite runs at midnight UTC.
+  const zone = [ "America/New_York", "Asia/Tokyo" ].find(zone =>
+    toLocalDayKey(new Date(realNow - 2100000),zone) === toLocalDayKey(new Date(realNow + 60000),zone))!;
+  const clock = new Date(realNow + 60000);
+  const day = toLocalDayKey(clock,zone);
+  const name = await sealGameText({ table: "game_profile", rowId: member, memberId: member, field: "first_name" }, "Fixture");
+  await db.gameProfile.create({ data: { memberId: member, firstNameEncrypted: name!, timeZone: zone } });
+  const input: YouInputs = { ...inputs(day), timeZone: zone, historyFrom: offset(day,-70), timeObservedAt: clock.toISOString(),
+    evidence: { profile: { age: 43, sex: "female" } } };
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(clock);
+  try {
+    await reconcileTime(member,await publication(member,day,input));
+    const activity = { id: randomUUID(), kind: "walk" as const, startedAt: new Date(realNow - 2100000).toISOString(),
+      elapsedSec: 1800, movingSec: 1800, route: { distanceM: 2000, climbM: 1,
+        splits: [{ distanceM: 1000, seconds: 900 }, { distanceM: 1000, seconds: 900 }] } };
+    expect(await db.healthActivity.count({ where: { id: activity.id } })).toBe(0);
+    const receipts = (await readTimeWeek(member,mondayOf(day))).rows;
+    const card = replayWeek(storedPin(receipts)!.pin,receipts).estimate({ day, kind: "walking", dose: 30,
+      id: occurrenceId("walking",day), eligible_on_day: true });
+    expect(card?.standard[1]).toBe(997);
+    // Swap the published pointer after loading the source, before its admission guard.
+    const original = recorderFacts.weekRecordings;
+    const swap = vi.spyOn(recorderFacts,"weekRecordings").mockImplementationOnce(async (...args) => {
+      await publication(member,day,input);
+      return original(...args);
+    });
+    try {
+      if (direct) {
+        await createHealthPost(auth,{ id: randomUUID(), activity, caption: "Circuit beside the reservoir" });
+      } else await saveRecordedActivity(auth,activity);
+      expect(swap).toHaveBeenCalledTimes(2);
+    }
+    finally { swap.mockRestore(); }
+    const view = await readTime(auth);
+    expect(view.entries).toMatchObject([{ day, label: "Walk", amount: 997 }]);
+    expect(view.balance).toBe(card?.standard[1]);
+  } finally { vi.useRealTimers(); }
+}
+
+export async function gameCalendarScenario(auth: HostedNativeMemberAuth) {
+  const db = getPrisma(), member = auth.member.id;
+  const games: string[] = [];
+  const zone = "America/Los_Angeles";
+  const name = await sealGameText({ table: "game_profile", rowId: member, memberId: member, field: "first_name" }, "Fixture");
+  await db.gameProfile.create({ data: { memberId: member, timeZone: zone, firstNameEncrypted: name! } });
+  const create = async (tz: string, task = "pushups", kind = "photo") => {
+    const g = await dailyGame(member,tz,task,kind,task);
+    games.push(g.id);
+    return g.id;
+  };
+  const photo = (gameId: string, id: string, dayIndex: number, receivedAt: Date) =>
+    db.gameEntry.create({ data: { id, gameId, dayIndex, receivedAt, memberId: member, kind: "photo", attempt: 1, mediaKeys: [randomUUID()] } });
+  const publish = async (clock: Date) => {
+    vi.setSystemTime(clock);
+    const day = toLocalDayKey(clock,zone);
+    return publication(member,day,{ ...inputs(day), timeZone: zone, timeObservedAt: clock.toISOString() });
+  };
+  try {
+    const early = await create("Asia/Tokyo"), later = await create("Asia/Tokyo");
+    const grace = await create(zone), hr = await create(zone,"pushups","heart_rate");
+    const first = await photo(early,"z-"+randomUUID(),0,new Date("2030-06-30T19:00:00Z"));
+    await photo(later,"a-"+randomUUID(),0,new Date("2030-06-30T19:30:00Z"));
+    await db.gamePlayer.updateMany({ where: { gameId: early,memberId: member }, data: { leftAt: new Date("2030-06-30T20:00:00Z") } });
+    await reconcileTime(member,await publish(noon(monday)));
+    const week = await readTimeWeek(member,monday);
+    expect(week.rows.find(r => r.kind === "occurrence" && r.class === "strength_session")).toMatchObject({ sourceId: first.id });
+    const earlyView = await readTime(auth);
+    expect(earlyView.cards.map(c => c.gameId)).not.toContain(early);
+    expect(earlyView.cards.find(c => c.gameId === hr)?.amount).toBeNull();
+    const clock = new Date("2030-07-08T08:00:00Z"); // 01:00 Monday in the game's zone.
+    await reconcileTime(member,await publish(clock));
+    const view = await readTime(auth);
+    const quote = view.cards.find(c => c.gameId === grace)?.amount;
+    expect(quote).toBeGreaterThan(0);
+    const posted = await photo(grace,randomUUID(),6,clock);
+    const opens = vi.spyOn(gameCrypto,"openGameTexts");
+    try {
+      await timeEvent.reconcileTimeAfterEvent(member,{ kind: "photo", gameId: grace, entryId: posted.id });
+      expect(opens.mock.calls.flatMap(([rows]) => rows.map(r => r.rowId))).toEqual([grace]);
+    } finally { opens.mockRestore(); }
+    const paid = (await readTimeWeek(member,monday)).rows.at(-1);
+    expect(paid).toMatchObject({ day: offset(monday,6), sourceId: posted.id, standard: [0,quote,expect.any(Number)] });
+    // Repeated normalized wording consumes one read. Each additional distinct cache miss is bounded.
+    for (const task of ["fixture alpha","  FIXTURE alpha  ","fixture beta","fixture gamma","fixture delta","fixture epsilon"]) await create(zone,task);
+    const lookup = vi.spyOn(taskResolver,"lookupTimeTask").mockResolvedValue(undefined);
+    try {
+      await readTime(auth);
+      const keys = lookup.mock.calls.map(([text,, revision,, mode]) => {
+        expect(revision).toBe(storedPin(week.rows)?.catalogVersion);
+        expect(mode).toBe("cache-only");
+        return text;
+      });
+      expect(keys).toHaveLength(4);
+      expect(new Set(keys).size).toBe(4);
+    } finally { lookup.mockRestore(); }
+  } finally { await db.game.deleteMany({ where: { id: { in: games } } }); }
+}

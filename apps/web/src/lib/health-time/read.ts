@@ -1,13 +1,16 @@
 import "server-only";
-import { addDaysToIsoDate } from "@murphai/contracts";
+import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { assertHealthEnabled } from "../health-wins/flag";
 import { assertPrivateHealthAuthority, withInputAuthority } from "../health-wins/input-authority";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
 import { mondayOf } from "../health-you/commitments/catalog";
-import { dbDate } from "../health-you/commitments/sealed";
+import { day, dbDate } from "../health-you/commitments/sealed";
+import { currentTimePublication, readTimePublication } from "../health-you/read";
 import { getPrisma } from "../prisma";
+import { balanceView, ownerQuotes } from "./owner-view";
+import type { OpenedRow } from "./earning-week";
 import { earningDay } from "./day";
 import { openTimeReceipts, weekStartSchema } from "./receipt";
 
@@ -29,31 +32,39 @@ export async function readTime(auth: HostedNativeMemberAuth, range: TimeRange = 
   }, () => readBalance(memberId, range, signal));
 }
 
-async function readBalance(memberId: string, range: TimeRange, signal: AbortSignal) {
-  const rows = await getPrisma().healthTimeEntry.findMany({
-    where: { memberId, kind: { in: ["occurrence", "week_seal"] }, day: { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) } },
-    orderBy: { sequence: "desc" },
-  });
-  const result = { balance: 0, week: 0, today: 0, entries: [] as { class: string; day: string; amount: number; kind?: "week_seal" }[] };
-  if (!rows.length) return result;
-  const today = range.today ?? await memberTimeDay(memberId, signal);
-  const monday = mondayOf(today);
-  // One database snapshot for all totals. Keep each strict secure-box batch bounded.
-  for (let start = 0; start < rows.length; start += 64) {
-    const receipts = await openTimeReceipts(memberId, rows.slice(start, start + 64), signal);
-    for (const receipt of receipts) {
-      if (receipt.kind === "week_pin") throw new Error("Unexpected pin in time balance.");
-      const amount = receipt.standard[1];
-      result.balance += amount;
-      if (receipt.day >= monday && receipt.day <= today) result.week += amount;
-      if (receipt.day === today) result.today += amount;
-      if (amount && result.entries.length < 20) result.entries.push({
-        ...(receipt.kind === "week_seal" ? { class: "week_seal", kind: receipt.kind } : { class: receipt.class }),
-        day: receipt.day, amount,
-      });
+function quoteWeeks(today: string, range: TimeRange, published: Awaited<ReturnType<typeof readTimePublication>>) {
+  const weeks = new Map<string, OpenedRow[]>();
+  if (published?.eligible && published.asOf === today) {
+    for (const n of [-2,0,2]) {
+      const week = mondayOf(addDaysToIsoDate(today,n));
+      if (!range.from || range.from <= week) weeks.set(week,[]);
     }
   }
-  return result;
+  return weeks;
+}
+
+async function readBalance(memberId: string, range: TimeRange, signal: AbortSignal) {
+  const rows = await getPrisma().healthTimeEntry.findMany({
+    where: { memberId, day: { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) } },
+    orderBy: { sequence: "desc" },
+  });
+  const balance = balanceView(), clock = new Date();
+  if (!rows.length) return { ...balance.finish(), cards: [], ideas: {} };
+  const saved = await readTimePublication(memberId, signal);
+  const published = saved && await currentTimePublication(getPrisma(), memberId, saved, clock) ? saved : null;
+  const today = range.today ?? (published ? toLocalDayKey(clock, published.timeZone) : await memberTimeDay(memberId, signal));
+  const monday = mondayOf(today), weeks = quoteWeeks(today,range,published);
+  const selected = rows.filter(r => r.kind !== "week_pin" || weeks.has(day(r.day)));
+  for (let start = 0; start < selected.length; start += 64) {
+    for (const receipt of await openTimeReceipts(memberId, selected.slice(start, start + 64), signal)) {
+      balance.add(receipt,today,monday);
+      weeks.get(receipt.weekStart)?.push(receipt);
+    }
+  }
+  const complete = (!range.from || range.from <= monday) && (!range.through || range.through >= today);
+  for (const opened of weeks.values()) opened.reverse();
+  const quotes = complete ? await ownerQuotes(memberId, today, clock, weeks, published, signal) : { cards: [], ideas: {} };
+  return { ...balance.finish(), ...quotes };
 }
 
 /** A pricing read observes the week's rows and the member-wide sequence in one snapshot. */
