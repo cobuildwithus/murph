@@ -3755,7 +3755,11 @@ When ordinary mailbox import produces or reuses a canonical write receipt, the r
 publishes the receipt-log fingerprint and the advanced imported watermark in
 the same status checkpoint. That progress checkpoint is still required when
 the receipt fingerprint is already durable: receipt durability proves the
-canonical write, not the corresponding mailbox watermark. Pending attachment
+canonical write, not the corresponding mailbox watermark. An import that performs
+no canonical write does not publish an extra pre-provider status checkpoint
+merely because an earlier turn left an active receipt fingerprint; concurrent
+status publishers read mailbox watermarks before wakes so a live import cannot
+be published without its due wake. Pending attachment
 backups are excluded from the provider-start barrier. A completed attachment
 backup publishes its receipt status before releasing canonical write ownership,
 so a later writer observes the same receipt chain. A later attachment capture
