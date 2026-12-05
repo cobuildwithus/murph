@@ -16,6 +16,10 @@ interface Target {
   choices?: Choice[];
 }
 const targets: Record<string, Target> = model.targets;
+/** The thinnest healthy zone a bar draws, as a share of its width. */
+const HEALTHY_WIDTH = 0.04;
+/** The healthy zone drawn on a point that has no better side. */
+const POINT_WIDTH = 0.06;
 /** `distance` is to the healthy zone, for trends. `nearest` is the healthy value one change of the member's reaches. */
 type Position = { at: number; distance: number; nearest: Scalar | null; inRange: boolean | null };
 export interface FactorScale {
@@ -132,7 +136,16 @@ export function factorScale(key: string, row: Contribution, age: number, sex: Se
   };
   const low = edge(spec.edges[0], -Infinity), high = edge(spec.edges[1], Infinity);
   if (low === null || high === null) return null;
-  return continuousScale(low, high, spec.bar.map(inUnits), spec.ticks.map(Number).map(inUnits), spec.better_region, labelFor);
+  return continuousScale(low, high, spec.bar.map(inUnits), thresholds(spec).map(inUnits), spec.better_region, labelFor);
+}
+
+/**
+ * The ticks that say where near ends and off begins. The model lays a current reference's ticks along the
+ * axis, not around a reference that moves with age and sex. With no better side to say which way is worse,
+ * those set no threshold: both sides of the reference are near.
+ */
+function thresholds(spec: Target) {
+  return spec.edges[0] === "current reference" && !spec.better_region ? [] : spec.ticks.map(Number);
 }
 
 function continuousScale(low: number, high: number, range: number[], ticks: number[], direction: Target["better_region"],
@@ -140,9 +153,9 @@ function continuousScale(low: number, high: number, range: number[], ticks: numb
   const [start, end] = range;
   const at = (v: number) => clamp((v - start) / (end - start), 0, 1);
   const point = low === high;
-  const band = point ? pointBand(low, start, end, direction) : [low, high];
+  const band = point ? pointBand(low, range, direction) : [low, high];
   return {
-    bar: band && continuousBar(band, low, high, range, ticks, at, labelFor),
+    bar: continuousBar(band, low, high, range, ticks, at, labelFor),
     read(r) {
       if (typeof r.value !== "number") return null;
       const nearest = clamp(r.value, low, high);
@@ -155,14 +168,18 @@ function continuousScale(low: number, high: number, range: number[], ticks: numb
   };
 }
 
-function pointBand(point: number, start: number, end: number, direction: Target["better_region"]) {
-  if (point < start || point > end) return null;
-  if (direction?.above !== undefined) return [point, Infinity];
-  if (direction?.below !== undefined) return [-Infinity, point];
-  const width = 0.06 * (end - start);
-  if (point === start) return [start, start + width];
-  if (point === end) return [end - width, end];
-  return null;
+/**
+ * A point's healthy zone. A named better side runs from the point to that end of the bar, and is drawn at
+ * the thinnest width a bar draws when it is thinner than that or the point lies past that end. With no
+ * better side, the zone sits on the point at its own width, kept inside the bar.
+ */
+function pointBand(point: number, [start, end]: number[], direction: Target["better_region"]) {
+  const thinnest = HEALTHY_WIDTH * (end - start);
+  if (direction?.above !== undefined) return [Math.min(point, end - thinnest), Infinity];
+  if (direction?.below !== undefined) return [-Infinity, Math.max(point, start + thinnest)];
+  const width = POINT_WIDTH * (end - start);
+  const low = clamp(point - width / 2, start, end - width);
+  return [low, low + width];
 }
 
 /** Only where healthy starts and ends: a number anywhere else on the bar means nothing to a member. */
@@ -179,9 +196,10 @@ function barLabels(edges: number[], at: (value: number) => number, labelFor: (va
 
 function continuousBar([low, high]: number[], targetLow: number, targetHigh: number, [start, end]: number[],
   ticks: number[], at: (value: number) => number, labelFor: (value: Scalar) => string): Geometry | null {
-  if (at(high) - at(low) < 0.04) return null;
-  const nearLow = Number.isFinite(low) ? ticks.filter(t => t < targetLow).at(-1) ?? start : start;
-  const nearHigh = Number.isFinite(high) ? ticks.find(t => t > targetHigh) ?? end : end;
+  // The width is a difference of two rounded positions, so it is compared with a hair of slack.
+  if (at(high) - at(low) < HEALTHY_WIDTH - 1e-9) return null;
+  const nearLow = Number.isFinite(low) ? ticks.filter(t => t < low).at(-1) ?? start : start;
+  const nearHigh = Number.isFinite(high) ? ticks.find(t => t > high) ?? end : end;
   const boundaries = [...new Set([nearLow, low, high, nearHigh, end].map(v => clamp(v, start, end)))]
     .filter(v => v > start).sort((a, b) => a - b);
   let left = start;

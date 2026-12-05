@@ -21,6 +21,12 @@ const position = n.min(0).max(1);
 const factorBar = z.object({
   zones: z.array(z.object({ to: position, tone: z.enum(["off", "near", "healthy"]) })),
   you: position,
+  /**
+   * The member's value as the bar writes it, short enough to print under the dot: "6.9k", "36.3%", "8h 4m",
+   * or the first question's answer of a joint one. `labels` are written the same way. A view saved before
+   * this field has none, and the row's `value` stands in.
+   */
+  youText: s.optional(),
   /** Where a comparable earlier reading sat, however small the move. Absent when it sat on `you`. */
   from: position.optional(),
   labels: z.array(z.object({ at: position, text: s })).max(3),

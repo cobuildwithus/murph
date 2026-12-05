@@ -205,6 +205,7 @@
           }
         ],
         "you": 0.8999999999999999,
+        "youText": "4.6",
         "labels": [
           {
             "at": 0.7000000000000002,
@@ -252,11 +253,12 @@
           }
         ],
         "you": 0.7966666666666666,
+        "youText": "9.6k",
         "from": 0.80625,
         "labels": [
           {
             "at": 0.9166666666666666,
-            "text": "11,000"
+            "text": "11k"
           }
         ],
         "stepped": false
@@ -298,11 +300,36 @@
       "value": "8",
       "unit": "µmol/L",
       "target": null,
+      "change": null,
       "years": 0.4,
       "yearsText": "+0.4",
       "list": "needsWork",
       "gain": 0.5,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.039999999999999994,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0.043478260869565216,
+        "youText": "8",
+        "labels": [
+          {
+            "at": 0.013309534969470843,
+            "text": "7.3"
+          }
+        ],
+        "stepped": false
+      },
       "featured": true,
       "whatItIs": "This is a substance formed as the body processes an amino acid.",
       "rank": null,
@@ -340,6 +367,7 @@
           }
         ],
         "you": 0.8695652173913043,
+        "youText": "32%",
         "labels": [
           {
             "at": 0.8009999312547262,
@@ -456,6 +484,7 @@
           }
         ],
         "you": 0.3270833333333333,
+        "youText": "6h 37m",
         "labels": [
           {
             "at": 0.375,
@@ -505,6 +534,7 @@
           }
         ],
         "you": 1,
+        "youText": "15.2",
         "labels": [
           {
             "at": 0.9569199367543483,
@@ -550,6 +580,7 @@
           }
         ],
         "you": 0.14615384615384605,
+        "youText": "12.5%",
         "labels": [
           {
             "at": 0.15384615384615385,
@@ -595,6 +626,7 @@
           }
         ],
         "you": 0.18,
+        "youText": "5.8",
         "labels": [
           {
             "at": 0.28538670883043454,
@@ -640,6 +672,7 @@
           }
         ],
         "you": 0.06153846153846154,
+        "youText": "4",
         "labels": [
           {
             "at": 0,
@@ -688,6 +721,7 @@
           }
         ],
         "you": 0.15555555555555556,
+        "youText": "66",
         "labels": [
           {
             "at": 0.16694807787520166,
@@ -753,6 +787,7 @@
           }
         ],
         "you": 0.20000000000000004,
+        "youText": "5.2%",
         "labels": [
           {
             "at": 0.2833333333333334,
@@ -777,11 +812,32 @@
       "value": "0.9",
       "unit": "mg/dL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.060000000000000005,
+            "tone": "healthy"
+          },
+          {
+            "to": 1,
+            "tone": "near"
+          }
+        ],
+        "you": 0.018604651162790715,
+        "youText": "0.9",
+        "labels": [
+          {
+            "at": 0,
+            "text": "0.7"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "Creatinine is a waste product that kidneys filter from blood.",
       "rank": null,
@@ -846,6 +902,7 @@
           }
         ],
         "you": 0.26,
+        "youText": "89",
         "labels": [
           {
             "at": 0.13333333333333333,
@@ -976,11 +1033,36 @@
       "value": "88",
       "unit": "fL",
       "target": null,
+      "change": null,
       "years": 0,
       "yearsText": "+0.0",
       "list": "healthy",
       "gain": null,
-      "bar": null,
+      "bar": {
+        "zones": [
+          {
+            "to": 0.03999999999999994,
+            "tone": "healthy"
+          },
+          {
+            "to": 0.5,
+            "tone": "near"
+          },
+          {
+            "to": 1,
+            "tone": "off"
+          }
+        ],
+        "you": 0,
+        "youText": "88",
+        "labels": [
+          {
+            "at": 0,
+            "text": "90.2"
+          }
+        ],
+        "stepped": false
+      },
       "featured": false,
       "whatItIs": "This measures the average size of a red blood cell.",
       "rank": null,
@@ -1038,6 +1120,7 @@
           }
         ],
         "you": 0.10909090909090909,
+        "youText": "61",
         "labels": [
           {
             "at": 0.09090909090909091,

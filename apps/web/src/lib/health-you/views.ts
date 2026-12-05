@@ -176,6 +176,12 @@ function displayUnit(unit: string) {
   return lookup(units, unit) ?? unit;
 }
 const fmt = (v: number, decimals = 1) => v.toLocaleString("en-US", { maximumFractionDigits: decimals });
+/** A number on a bar is read small, so thousands are cut: "11k", and under ten thousand "6.9k" or "8k". */
+function short(v: number, decimals = 1) {
+  if (Math.abs(Number(v.toFixed(decimals))) < 1000) return fmt(v, decimals);
+  const k = v / 1000;
+  return (Math.abs(k) < 10 ? k.toFixed(1).replace(/\.0$/, "") : String(Math.round(k))) + "k";
+}
 function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
@@ -509,25 +515,41 @@ function movedCloser(now?: { distance: number } | null, past?: { distance: numbe
   return now && past && now.distance !== past.distance ? now.distance < past.distance : null;
 }
 
-/** A healthy edge written the way the row writes its own value. */
-function edgeLabel(k: string, row: Contribution, value: Contribution["value"]) {
-  const shown = displayValue(k, { ...row, value, quit: undefined });
+/**
+ * The first question's answer in a joint answer, in that question's own words: "Every day" for daily visits,
+ * living alone. The bar moves by the first question alone, and the model's derivation names it.
+ */
+function firstAnswer(k: string, value: Contribution["value"]) {
+  const joint = lookup(model.evidence.derivations, k);
+  const [answer, rest] = Object.entries(joint?.codes ?? {}).find(([, code]) => code === value)?.[0].split("|") ?? [];
+  if (!joint || rest === undefined) return undefined;
+  return Object.entries(habitSpec(joint.inputs[0])?.options ?? {}).find(([, code]) => code === answer)?.[0];
+}
+
+/**
+ * A value as its bar writes it. The row's own value and unit stay whole. Bar text is read small, so it is
+ * short: thousands are cut, a percent carries its sign, a whole hour drops its minutes, and a joint answer
+ * is its first question's.
+ */
+function barText(k: string, row: Contribution, saved?: SavedChoice) {
+  const shown = displayValue(k, row, saved, short);
   if (shown.unit === "%") return shown.value + "%";
-  return shown.value.replace(/h 0m$/, "h");
+  return firstAnswer(k, row.value) ?? shown.value.replace(/h 0m$/, "h");
 }
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
 function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: Week[], showAge: boolean,
   kept: DateReadings) {
   const now = current.rows[k];
-  const scale = factorScale(k, now, current.age, current.sex, value => edgeLabel(k, now, value));
+  const scale = factorScale(k, now, current.age, current.sex, value => barText(k, { ...now, value, quit: undefined }));
   const saved = input.answers?.get(k);
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
   // With no age to compare, the row's own years stand in.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
-  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
+  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list)
+    ? { ...scale.bar, you: point.at, youText: barText(k, now, saved) } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   if (!bar) return fields;
@@ -745,22 +767,22 @@ function habitLabel(k: string, value: Contribution["value"], question: Habit) {
     ?? Object.entries(question.legacy ?? {}).find(([, code]) => code === value)?.[0];
 }
 
-function displayValue(k: string, r: Contribution, saved?: SavedChoice) {
+function displayValue(k: string, r: Contribution, saved?: SavedChoice, write = fmt) {
   const label = answerLabel(k, r, saved);
   if (label !== undefined) return { value: label, unit: null };
-  let value = typeof r.value === "number" ? fmt(r.value) : r.value,
+  let value = typeof r.value === "number" ? write(r.value) : r.value,
     unit: string | null = displayUnit(r.unit) || null;
   if (k === "vo2" || k === "vo2_peak") {
-    value = fmt(Number(r.value) * (k === "vo2_peak" ? 3.5 : 1), 0);
+    value = write(Number(r.value) * (k === "vo2_peak" ? 3.5 : 1), 0);
     unit = "VO2 max";
   }
   if (r.unit === "HEI-2015 cohort quintile") value = String(r.value).replace(/^Q/, "");
   if (r.unit === "habitual weightlifting frequency category") value = value.replace("/week", " a week").replace("/month", " a month");
-  if (r.unit === "h SD") value = fmt(Number(r.value) * 60, 0);
+  if (r.unit === "h SD") value = write(Number(r.value) * 60, 0);
   // The median of an even number of days can be half a step.
-  if (r.unit === "steps/day") value = fmt(Number(r.value), 0);
+  if (r.unit === "steps/day") value = write(Number(r.value), 0);
   if (["moderate-equivalent min/day", "recorded moderate-equivalent min/day"].includes(r.unit)) {
-    value = fmt(Number(r.value) * 7, 0);
+    value = write(Number(r.value) * 7, 0);
     unit = "active min a week";
   }
   const sleep = k === "sleep" && typeof r.value === "number" ? Math.round(r.value * 60) : null;
