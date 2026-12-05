@@ -623,7 +623,10 @@ test.each(["due", "not-due"] as const)("cold-start recording with %s publication
       await withRealTimeout(snapshotStarted.promise, 5_000,
         () => `Due publication did not start snapshot capture: projection starts=${scopeReads}, acknowledgments=${acknowledgments}.`);
       assert.equal(scopeReads, 0, "Due publication must start before the optional projection.");
+      // Once published, the same invocation offers the projection it skipped.
+      projectionRelease.resolve();
       await withRealTimeout(runtimeCompletion, 10_000, () => "Due publication did not finish.");
+      assert.equal(scopeReads, 1, "The skipped projection must run once, after publication.");
       assert.equal(acknowledgments, 1, "Replay must acknowledge the restored recording exactly once.");
       assert.deepEqual(capturedPending, [[]], "One snapshot must contain recording cleanup without an extra ack capture.");
     } else {

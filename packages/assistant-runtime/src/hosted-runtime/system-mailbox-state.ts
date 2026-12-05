@@ -232,6 +232,53 @@ export function resolveHostedSystemMailboxHandledThroughSeq(input: {
   return resolveHostedSystemMailboxProgress(input).handledThroughSeq;
 }
 
+/**
+ * Derives the highest system-mailbox `laneSeq` whose `member.action.requested`
+ * mutations are guaranteed reflected in the vault read that follows.
+ * Recording items already mutated the vault; non-member-action wakes (such as
+ * `device-sync.wake`) do not hold back the member-action watermark.
+ */
+export async function readHostedSystemMailboxMemberActionsThrough(
+  vaultRoot: string,
+): Promise<string | undefined> {
+  try {
+    // Watermark before queue: the importer writes the queue first, so this
+    // order can only underclaim, never cover an action the queue read missed.
+    const importState = await readHostedMailboxImportState({ vaultRoot });
+    const state = await readHostedSystemMailboxState(vaultRoot);
+    return resolveHostedSystemMailboxMemberActionsThrough({
+      importedSeq: importState.watermarks.system,
+      state,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveHostedSystemMailboxMemberActionsThrough(input: {
+  importedSeq: string;
+  state: HostedSystemMailboxState;
+}): string {
+  const importedSystemSeq = BigInt(input.importedSeq);
+  let earliestUnappliedSeq: bigint | null = null;
+  for (const item of input.state.pending) {
+    if (item.wake.kind !== "member.action.requested") continue;
+    if (
+      item.status === "recording"
+      && item.postCheckpointRecord?.kind === "member-action.outcome-recorded"
+    ) {
+      continue;
+    }
+    if (item.mailboxLaneSeq === null) return "0";
+    const seq = BigInt(item.mailboxLaneSeq);
+    if (earliestUnappliedSeq === null || seq < earliestUnappliedSeq) earliestUnappliedSeq = seq;
+  }
+  const through = earliestUnappliedSeq !== null && earliestUnappliedSeq - 1n < importedSystemSeq
+    ? earliestUnappliedSeq - 1n
+    : importedSystemSeq;
+  return (through < 0n ? 0n : through).toString();
+}
+
 export function resolveHostedSystemMailboxProgress(input: {
   importedSeq: string;
   now?: string;
@@ -774,6 +821,22 @@ export function findNextHostedSystemMailboxQueueItem(input: {
       return delegatedItem;
     }
   }
+  if (
+    input.allowedRouteActions == null
+    || input.allowedRouteActions.includes("apply-member-action")
+  ) {
+    const memberActionItem = findNextHostedSystemMailboxQueueItemByOrder({
+      allowedRouteActions: input.allowedRouteActions,
+      pendingOnly: input.pendingOnly,
+      now: input.now,
+      state: {
+        pending: state.pending.filter(isHostedMemberActionSystemMailboxItem),
+      },
+    });
+    if (memberActionItem) {
+      return memberActionItem;
+    }
+  }
 
   return findNextHostedSystemMailboxQueueItemByOrder({
     ...input,
@@ -1191,6 +1254,13 @@ function isHostedPendingEffectsContinuationSystemMailboxItem(
 ): boolean {
   return item.routeAction === "apply-runtime-control-request"
     && item.wake.kind === "runtime.pending-effects-reconcile-requested";
+}
+
+function isHostedMemberActionSystemMailboxItem(
+  item: HostedSystemMailboxPendingItem,
+): boolean {
+  return item.routeAction === "apply-member-action"
+    && item.wake.kind === "member.action.requested";
 }
 
 function isHostedUserInvokedDelegatedSystemMailboxItem(
@@ -1793,6 +1863,14 @@ function findNextHostedSystemMailboxQueueItemsForWake(input: {
     }
     appendSerializationFrontier(
       input.state.pending.filter(isHostedUserInvokedDelegatedSystemMailboxItem),
+    );
+  }
+  if (
+    input.allowedRouteActions === null
+    || input.allowedRouteActions.includes("apply-member-action")
+  ) {
+    appendSerializationFrontier(
+      input.state.pending.filter(isHostedMemberActionSystemMailboxItem),
     );
   }
   appendSerializationFrontier(input.state.pending);

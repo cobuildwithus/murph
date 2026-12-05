@@ -53,6 +53,85 @@ export async function readJsonObject(
   return parseInput(parseJsonInput(await readRequestBodyText(request, options)), requireJsonObject);
 }
 
+/**
+ * Reads a JSON object body that may optionally be `Content-Encoding: gzip`
+ * (enforcing `limitBytes` on both the compressed wire bytes and the
+ * decompressed payload to prevent decompression bombs).
+ */
+export async function readMaybeGzipJsonObject(
+  request: Request,
+  options: JsonBodyReadOptions = {},
+): Promise<Record<string, unknown>> {
+  const encoding = request.headers.get("content-encoding")?.trim().toLowerCase();
+  if (!encoding || encoding === "identity") {
+    return readJsonObject(request, options);
+  }
+  if (encoding !== "gzip") {
+    throw new RequestInputError("Unsupported Content-Encoding.");
+  }
+  const compressed = await readRequestBodyBytes(request, options);
+  const decompressed = await gunzipBoundedBytes(compressed, options.limitBytes);
+  return parseInput(parseJsonInput(new TextDecoder().decode(decompressed)), requireJsonObject);
+}
+
+async function gunzipBoundedBytes(
+  compressed: Uint8Array<ArrayBuffer>,
+  limitBytes: number | undefined,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const source = new ReadableStream<BufferSource>({
+    start(controller) {
+      controller.enqueue(compressed);
+      controller.close();
+    },
+  });
+  const stream = source.pipeThrough(new DecompressionStream("gzip"));
+  try {
+    return await readStreamBytesBounded(stream, limitBytes);
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      throw error;
+    }
+    throw new InvalidJsonInputError("Request body is not valid gzip JSON.");
+  }
+}
+
+async function readStreamBytesBounded(
+  stream: ReadableStream<Uint8Array>,
+  limitBytes: number | undefined,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (limitBytes !== undefined && totalBytes > limitBytes) {
+        await reader.cancel();
+        throw new RequestBodyTooLargeError(limitBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const body = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
 export async function readOptionalJsonObject(
   request: Request,
   options: JsonBodyReadOptions = {},
@@ -76,7 +155,7 @@ export async function readRequestBodyText(
 export async function readRequestBodyBytes(
   request: Request,
   options: JsonBodyReadOptions,
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   if (options.limitBytes === undefined) {
     return new Uint8Array(await request.arrayBuffer());
   }
@@ -93,42 +172,7 @@ export async function readRequestBodyBytes(
     return new Uint8Array();
   }
 
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-
-      if (done) {
-        break;
-      }
-
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-
-      totalBytes += value.byteLength;
-      if (totalBytes > options.limitBytes) {
-        await reader.cancel();
-        throw new RequestBodyTooLargeError(options.limitBytes);
-      }
-
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const body = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return body;
+  return readStreamBytesBounded(request.body, options.limitBytes);
 }
 
 export function requireJsonObject(parsed: unknown): Record<string, unknown> {

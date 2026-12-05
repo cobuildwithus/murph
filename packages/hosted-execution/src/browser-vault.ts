@@ -2,6 +2,7 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   BROWSER_VAULT_REPLICA_CURRENT_GENERATION,
   BROWSER_VAULT_REPLICA_SCHEMA,
+  requireNonNegativeDecimalSeq,
 } from "@murphai/contracts/browser-vault";
 import { parseHostedDataKeyEnvelope } from "@murphai/runtime-state";
 import type {
@@ -103,6 +104,14 @@ export function parseHostedBrowserVaultReplicaRef(
       ? {}
       : { generation: requirePositiveSafeInteger(record.generation, `${label}.generation`) }),
     keyId: requireString(record.keyId, `${label}.keyId`),
+    ...(record.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            record.memberActionsThrough,
+            `${label}.memberActionsThrough`,
+          ),
+        }),
     ...(metricBuckets === undefined ? {} : { metricBuckets }),
     objectKey,
     replicaSchema,

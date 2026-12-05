@@ -1307,6 +1307,39 @@ export async function readHostedMailboxFirstLiveSystemItemAfterSeq(input: {
     : null;
 }
 
+export async function readHostedMailboxFirstLiveMemberActionAfterSeq(input: {
+  afterSeq: bigint | number | string;
+  at: Date;
+  prisma?: HostedMailboxStoreClient;
+  userId: string;
+}): Promise<{ laneSeq: string } | null> {
+  const prisma = input.prisma ?? getPrisma();
+  const userId = requireNonEmptyString(input.userId, "Hosted mailbox userId");
+  const afterSeq = normalizeHostedMailboxSeq(
+    input.afterSeq,
+    "Hosted mailbox member action frontier afterSeq",
+  );
+  const row = await prisma.hostedMailboxItem.findFirst({
+    orderBy: {
+      laneSeq: "asc",
+    },
+    select: {
+      laneSeq: true,
+    },
+    where: {
+      ...buildHostedMailboxLiveItemWhere(input.at),
+      kind: "member.action.requested",
+      lane: "system",
+      laneSeq: {
+        gt: afterSeq,
+      },
+      userId,
+    },
+  });
+
+  return row ? { laneSeq: row.laneSeq.toString() } : null;
+}
+
 export async function readHostedMailboxConsumedSeqByLane(input: {
   lanes?: readonly (HostedMailboxLane | string)[];
   prisma?: HostedMailboxStoreClient;

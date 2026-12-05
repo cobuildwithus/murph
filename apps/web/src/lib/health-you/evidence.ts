@@ -1,3 +1,4 @@
+import type { MemoryDemographicsProjection } from "@murphai/contracts";
 import type { MemberEvidence } from "./engine/model";
 
 export interface LabBounds {
@@ -50,6 +51,8 @@ export interface YouInputs {
   answers?: ReadonlyMap<string, SavedChoice>;
   publishedAnswerIds?: string[];
   hasPendingAnswers?: boolean;
+  publishedDemographics?: MemoryDemographicsProjection;
+  hasPendingDemographics?: boolean;
   hasHabitQuestions?: boolean;
   hasAnswerProjection?: boolean;
   hasRecentWhoop?: boolean;
