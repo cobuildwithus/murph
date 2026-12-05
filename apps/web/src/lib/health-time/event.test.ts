@@ -8,7 +8,6 @@ afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
 it("returns the source response at its deadline and signals cancellation to admission", async () => {
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS", "*");
   vi.useFakeTimers();
   try {
     // An uninterruptible read ignores cancellation and never settles within the request.
@@ -26,8 +25,8 @@ it("returns the source response at its deadline and signals cancellation to admi
   } finally { vi.useRealTimers(); }
 });
 
-it("does no earning work for excluded members", async () => {
-  vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "");
+it("does no earning work when games are off", async () => {
+  vi.stubEnv("MURPH_GAME_ENABLED", "false");
   await reconcileTimeAfterEvent("fixture-owner",{ kind: "photo", gameId: "fixture-game", entryId: "fixture-entry" });
   expect(reconcileTime).not.toHaveBeenCalled();
 });

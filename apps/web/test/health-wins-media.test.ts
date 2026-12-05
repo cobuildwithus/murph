@@ -8,7 +8,7 @@ import { getPrisma } from "../src/lib/prisma";
 const mocks = vi.hoisted(() => ({
   find: vi.fn(), many: vi.fn(), retire: vi.fn(), create: vi.fn(), count: vi.fn(), update: vi.fn(), remove: vi.fn(),
   post: vi.fn(), reauth: vi.fn(), readAuth: vi.fn(), openKey: vi.fn(), openPhoto: vi.fn(), delivery: vi.fn(), purgeImage: vi.fn(),
-  read: vi.fn(), put: vi.fn(), purge: vi.fn(), authority: vi.fn(), flag: vi.fn(),
+  read: vi.fn(), put: vi.fn(), purge: vi.fn(), authority: vi.fn(),
 }));
 const db = {
   healthPostAttachment: {
@@ -21,7 +21,6 @@ vi.mock("../src/lib/game/http/auth", () => ({
   requireGameMemberAuth: async () => ({ member: { id: "reader" } }), assertGameMemberAuthCurrentTx: mocks.reauth,
   assertGameMemberAuthCurrentForRead: mocks.readAuth,
 }));
-vi.mock("../src/lib/health-wins/flag", () => ({ assertHealthFeedEnabled: mocks.flag }));
 vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
 vi.mock("../src/lib/health-wins/audience", () => ({ findVisibleHealthPost: mocks.post }));
 vi.mock("../src/lib/health-wins/crypto", () => ({

@@ -27,7 +27,7 @@ import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { openHealthTexts, sealHealthTexts } from "../health-wins/crypto";
 import { settleHealthReads, withInputAuthority } from "../health-wins/input-authority";
 import { eligibleDay, movementDays } from "../health-time/vault-facts";
-import { isHealthTimeEnabled, isHealthYouEnabled } from "../health-wins/flag";
+import { isHealthEnabled } from "../health-wins/flag";
 import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settlement";
 import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { YouReadTiming, type ReadKind } from "./read-timing";
@@ -103,7 +103,7 @@ export function dependencyKey(
       memberId,
       MODEL_VERSION,
       YOU_SCHEMA_VERSION,
-      ...(isHealthTimeEnabled(memberId) ? ["time-projection-2"] : []),
+      "time-projection-2",
       ref.dataVersion,
       ref.generatedAt,
       ref.objectKey,
@@ -260,10 +260,10 @@ async function rebuild(
   const dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision);
   const revision = randomUUID();
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
-  const time = isHealthTimeEnabled(memberId) ? { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs) } : null;
+  const time = { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs) };
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
-      ...(time && { timeEligible: time.eligible, timeMovementDays: time.dates }),
+      timeEligible: time.eligible, timeMovementDays: time.dates,
       timeZone: inputs.timeZone, generatedAt: ref.generatedAt, views,
       publication: {
         dataVersion: ref.dataVersion,
@@ -291,18 +291,16 @@ async function rebuild(
     if (!stored) throw unavailable();
     return { ...stored, revision: winner.revision, stale: null };
   }
-  if (time) {
-    const published = inputs;
-    try {
-      after(async () => {
-        try {
-          signal.throwIfAborted();
-          const { reconcileTime } = await import("../health-time/reconcile");
-          await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision, time }, new Date(), signal));
-        } catch { /* The next admitted publication can retry. */ }
-      });
-    } catch { /* No after-response lifetime outside a request. */ }
-  }
+  const published = inputs;
+  try {
+    after(async () => {
+      try {
+        signal.throwIfAborted();
+        const { reconcileTime } = await import("../health-time/reconcile");
+        await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision, time }, new Date(), signal));
+      } catch { /* The next admitted publication can retry. */ }
+    });
+  } catch { /* No after-response lifetime outside a request. */ }
   return { views, revision, timeZone: inputs.timeZone, stale: null };
 }
 
@@ -741,7 +739,7 @@ export async function readDisplayableAge(memberId: string, signal: AbortSignal) 
 
 /** The member's current published view, rebuilt if it's behind; null when it can't be shown now. */
 async function readCurrentViews(memberId: string, signal: AbortSignal) {
-  if (!isHealthYouEnabled(memberId)) return null;
+  if (!isHealthEnabled()) return null;
   const db = getPrisma();
   const check = (tx: Prisma.TransactionClient) => assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
   try {
@@ -776,7 +774,7 @@ export async function readCurrentCommitmentFacts(memberId: string, signal: Abort
 
 /** Read only the owner's existing estimate. A cache miss never starts a model run here. */
 export async function cachedAgeChange(memberId: string, signal: AbortSignal) {
-  if (!isHealthYouEnabled(memberId)) return null;
+  if (!isHealthEnabled()) return null;
   const db = getPrisma();
   const row = await db.healthYouCache.findUnique({ where: { memberId } });
   if (!row) return null;

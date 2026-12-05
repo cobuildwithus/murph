@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { GET } from "../../../app/api/game/v1/health/posts/[id]/see-yours/route";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import type { CardSpec, HealthWinRankResult, HealthWinsInput } from "./engine/types";
@@ -23,9 +23,6 @@ const frozenLab: Extract<CardSpec, { kind: "percentile" }> = {
 const labInput: HealthWinsInput = {
   member, labs: [{ date: member.today, analyte: "insulin", unit: "uIU/mL", value: 7.3, fasting: true, referenceRange: { low: 1, high: 20 } }],
 };
-
-beforeEach(() => vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "fixture-viewer"));
-afterEach(() => vi.unstubAllEnvs());
 
 function requestCard() {
   const request = new Request(`https://fixture.test/api/game/v1/health/posts/${postId}/see-yours?card=fixture-card`);

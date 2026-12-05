@@ -5,7 +5,6 @@ import { hostedAuthRateLimitStorage } from "../../better-auth/rate-limit";
 import { assertBrowserVaultMemberAuthority } from "../../browser-vault/authority";
 import { assertGameMemberAuthCurrentForRead } from "../../game/http/auth";
 import { gameNotFound } from "../../game/http/errors";
-import { assertHealthYouEnabled } from "../../health-wins/flag";
 import { withHealthRoute } from "../../health-wins/http";
 import { hostedOnboardingError } from "../../hosted-onboarding/errors";
 import { readHostedOnboardingJsonObject } from "../../hosted-onboarding/http";
@@ -26,7 +25,6 @@ function invalid() {
 
 function route(handler: Handler) {
   return withHealthRoute(async (request: Request, auth: HostedNativeMemberAuth, context: Context) => {
-    assertHealthYouEnabled(auth.member.id);
     if (new URL(request.url).searchParams.size) throw invalid();
     const budget = await hostedAuthRateLimitStorage(getPrisma()).consume(`health-commitment:member:${auth.member.id}`, { max: 60, window: 60 });
     if (!budget.allowed) {

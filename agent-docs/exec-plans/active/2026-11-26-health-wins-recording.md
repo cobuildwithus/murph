@@ -2,7 +2,7 @@
 
 ## Outcome and ownership
 
-A member with recording enabled can preview a timed session, save its summary privately,
+A member with games enabled can preview a timed session, save its summary privately,
 or post chosen cards to the existing game-partner audience. The phone owns the recording.
 Web validates the submitted data, builds the exact cards the member can share, and stores
 the summary under the member's key. Settings exports the member's saved summaries, including
@@ -10,7 +10,7 @@ after health-consent withdrawal. Deleting the account removes the rows.
 
 This plan spans the server and companion rollouts. The first Web change delivers timed cards,
 the recording capability, storage and export.
-GPS capture, map rendering, splits and painting have separate rollout gates.
+GPS capture, map rendering and splits use the same game switch. Painting has its own switch.
 
 ## Product decisions
 
@@ -96,7 +96,7 @@ work remain open.
 
 ## GPS Web handoff
 
-Route-enabled members can preview and publish a run or walk map, splits and
+Members with games enabled can preview and publish a run or walk map, splits and
 available heart rate. The Companion API section of the product spec defines
 the submit, private-save and card-option shapes for iOS. A local PostgreSQL
 run verified the partner's number-free map, a private save followed by a

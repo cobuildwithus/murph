@@ -10,7 +10,7 @@ import { gameMediaUrl, stakeItem } from "../game/views";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { factorInfo } from "../health-profile/factors";
 import { workingFactor } from "../health-profile/storage";
-import { isHealthYouEnabled } from "../health-wins/flag";
+import { isHealthEnabled } from "../health-wins/flag";
 import { assertPrivateHealthAuthority, withInputAuthority } from "../health-wins/input-authority";
 import { getPrisma } from "../prisma";
 import { ownEvents, type OwnEvent } from "./private";
@@ -140,7 +140,7 @@ export async function readNotifications(auth: HostedNativeMemberAuth, signal: Ab
     if (!profile) return countOnly ? { unread: 0 } : { unread: 0, highlights: [], items: [] };
     const now = new Date(), from = new Date(now.getTime() - 30 * 86400000);
     const social = async () => socialRows(member, from, now, profile.timeZone,
-      contacts.length ? await verifiedGameContactKeys(db, member, contacts) : [], isHealthYouEnabled(member));
+      contacts.length ? await verifiedGameContactKeys(db, member, contacts) : [], isHealthEnabled());
     const [rows, own] = await Promise.all([social(), ownEvents(member, profile.timeZone, from, now, signal, units, countOnly)]);
     const page = rows.slice(0, 80);
     const [people, invites, items] = countOnly ? [new Map<string, Person>(), new Map<string, string | null>(), new Map<string, string>()]

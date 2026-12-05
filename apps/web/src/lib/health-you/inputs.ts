@@ -33,7 +33,6 @@ import {
 import { markerSystem, youLabel } from "./labels";
 import { localBedtime } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
-import { isHealthTimeEnabled } from "../health-wins/flag";
 import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
 import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
@@ -70,7 +69,6 @@ export function projectYouInputs(
   joinedAt: Date,
   accepted: readonly AcceptedAnswer[] = [],
   acceptedDemographics: readonly AcceptedDemographicsPatch[] = [],
-  timeEnabled = false,
 ): YouInputs {
   if (
     !("metrics" in client) ||
@@ -88,7 +86,7 @@ export function projectYouInputs(
     publishedDemographics,
     acceptedDemographics,
   );
-  const sleepIds = timeEnabled ? mainSleepRecordIds(client, from, asOf) : null;
+  const sleepIds = mainSleepRecordIds(client, from, asOf);
   const metrics: Observation[] = [],
     labRows: Observation[] = [];
   const markers: MarkerInput[] = [];
@@ -121,7 +119,7 @@ export function projectYouInputs(
     const date = day(assertedOn);
     const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
     if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name) return [];
-    if (timeEnabled && ["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"].includes(name)) {
+    if (["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"].includes(name)) {
       if (!timeRestrictionFrom || date < timeRestrictionFrom) timeRestrictionFrom = date;
     }
     if (!exclusions.includes(name)) return [];
@@ -195,7 +193,8 @@ export function projectYouInputs(
     workouts,
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
-    ...(timeEnabled && { timeObservedAt: replica.generatedAt, timeRestrictionFrom }),
+    timeObservedAt: replica.generatedAt,
+    timeRestrictionFrom,
     historyFrom,
     ageHistoryFrom: completeWorkoutHistory(historyFrom, publication, asOf, sessions.length, training.length),
   };
@@ -373,7 +372,7 @@ export async function readYouInputs(
     return { ...inputs, publishedInputs };
   };
   const project = () =>
-    withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted, acceptedDemographics, isHealthTimeEnabled(memberId)));
+    withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted, acceptedDemographics));
   return timing ? timing.measure("projectInputs", project) : project();
 }
 
@@ -484,7 +483,7 @@ function recordMetric(
   from: string,
   asOf: string,
   timeZone: string,
-  sleepIds: MainSleepRecords | null,
+  sleepIds: MainSleepRecords,
 ) {
   const normalized = validMetric(row, from, asOf);
   if (!normalized || normalized.canonicalValue === null) return;
@@ -503,7 +502,7 @@ function recordMetric(
   const reported = metricReleaseDay(ctx.recordedAt, timeZone);
   metrics.push({
     ...(reported && { reported_at: reported }),
-    ...(sleepIds && certifiedDailyTotal(row, provider, sleepIds) && { timeSummary: true, timeSourceId: row.id }),
+    ...(certifiedDailyTotal(row, provider, sleepIds) && { timeSummary: true, timeSourceId: row.id }),
     date,
     key,
     value,

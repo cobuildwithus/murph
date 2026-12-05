@@ -341,13 +341,11 @@ it("reads meal days only when generating Diet wins and keys the source revision 
       experimentOutcomes: [] },
     entities: { list: () => [] }, metrics: { series: () => [] }, labResults: { list: () => [] },
   } });
-  vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", memberId);
-  vi.stubEnv("MURPH_GAME_ENABLED", "true");
-  vi.stubEnv("MURPH_HEALTH_DIET_MEMBER_IDS", "");
+  vi.stubEnv("MURPH_GAME_ENABLED", "false");
   const off = await readHealthWinInputs(memberId, mock.authority, today, signal);
   expect(off.input.meals).toBeUndefined();
   expect(days).not.toHaveBeenCalled();
-  vi.stubEnv("MURPH_HEALTH_DIET_MEMBER_IDS", memberId);
+  vi.stubEnv("MURPH_GAME_ENABLED", "true");
   const on = await readHealthWinInputs(memberId, mock.authority, today, signal);
   expect(on.input.meals).toEqual([{ date: today, proteinG: 17.25, fiberG: 3 }]);
   expect(days).toHaveBeenCalledOnce();

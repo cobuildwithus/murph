@@ -153,7 +153,6 @@ describe.skipIf(!enabled)("pair board PostgreSQL authority and routes", () => {
     expect(await f.read()).not.toHaveProperty("sleepTimes");
   });
   it("removes a withdrawn steps grant from every field at final profile disclosure", async () => {
-    vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
     const f = await fixture(true);
     await db.game.update({ where: { id: f.gameId }, data: { status: "settled", settledAt: new Date() } });
     const auth = await requireGameMemberAuth(f.request());

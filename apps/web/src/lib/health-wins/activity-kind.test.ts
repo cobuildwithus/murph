@@ -18,8 +18,8 @@ const answers = (kind: RecordedActivityKind, route: number, timer: number) => [
   { type: "predicate", name: "timer", probability: timer },
 ] as const;
 const memberId = "fixture-recorder";
-const decide = (name: string, routeEnabled = true) => decideHealthActivityKind({
-  name, routeEnabled, memberId, signal: new AbortController().signal,
+const decide = (name: string) => decideHealthActivityKind({
+  name, memberId, signal: new AbortController().signal,
 });
 const fallback = (name: string) => ({ name, kind: "other", timer: false, decided: false });
 
@@ -64,32 +64,30 @@ it("sends only the admitted name in three question instructions", async () => {
 });
 
 it.each([
-  ["Forest hike", "hike", 0.5, 0.49, true, "hike", false],
-  ["Canal stroll", "walk", 0.5, 0, true, "walk", false],
-  ["Cycling", "ride", 0.9, 0, true, "ride", false],
-  ["Gravel loop", "ride", 0.9, 0, false, "other", false],
-  ["Spin class", "ride", 0.49, 0.1, true, "other", false],
-  ["Ridge walk", "hike", 1, 0, false, "other", false],
-  ["Steam room", "sauna", 0, 0, false, "sauna", true],
-  ["Cool dip", "cold_plunge", 0, 0, false, "cold_plunge", true],
-  ["Plank", "other", 0, 0.5, false, "other", true],
-  ["Trail jog", "run", 1, 0, false, "other", false],
-  ["Powerlifting", "lift", 0, 0, true, "lift", false],
-] as const)("maps the most likely recorder and thresholds for %s", async (name, closest, route, timer, enabled, kind, useTimer) => {
+  ["Forest hike", "hike", 0.5, 0.49, "hike", false],
+  ["Canal stroll", "walk", 0.5, 0, "walk", false],
+  ["Cycling", "ride", 0.9, 0, "ride", false],
+  ["Spin class", "ride", 0.49, 0.1, "other", false],
+  ["Steam room", "sauna", 0, 0, "sauna", true],
+  ["Cool dip", "cold_plunge", 0, 0, "cold_plunge", true],
+  ["Plank", "other", 0, 0.5, "other", true],
+  ["Trail jog", "run", 1, 0, "run", false],
+  ["Powerlifting", "lift", 0, 0, "lift", false],
+] as const)("maps the most likely recorder and thresholds for %s", async (name, closest, route, timer, kind, useTimer) => {
   post.mockResolvedValue({ answers: answers(closest, route, timer) });
-  expect(await decide(name, enabled)).toEqual({ name, kind, timer: useTimer, decided: true });
+  expect(await decide(name)).toEqual({ name, kind, timer: useTimer, decided: true });
 });
 
-it("reuses a normalized opaque key across members, applying current route access on each hit", async () => {
+it("reuses a normalized opaque key across members", async () => {
   post.mockResolvedValue({ answers: answers("hike", 1, 0) });
   const name = "Ｆorest hike";
-  expect(await decide(name, false)).toEqual({ name, kind: "other", timer: false, decided: true });
+  expect(await decide(name)).toEqual({ name, kind: "hike", timer: false, decided: true });
   const [{ data, skipDuplicates }] = createMany.mock.calls[0];
   expect(skipDuplicates).toBe(true);
   expect(data).toEqual({ key: expect.stringMatching(/^name:v2:v2:[A-Za-z0-9_-]{43}$/u), kind: "hike", route: true, timer: false });
   // The kind is a closed value; the key carries no part of the name or the member.
   expect(data.key).not.toMatch(/forest|hike|recorder/iu);
-  expect(await decideHealthActivityKind({ name: "FOREST HIKE", memberId: "fixture-partner", routeEnabled: true,
+  expect(await decideHealthActivityKind({ name: "FOREST HIKE", memberId: "fixture-partner",
     signal: new AbortController().signal })).toEqual({ name: "FOREST HIKE", kind: "hike", timer: false, decided: true });
   expect(post).toHaveBeenCalledTimes(1);
   expect(consume).toHaveBeenCalledTimes(1);
@@ -133,7 +131,7 @@ it.each(["request", "deadline"])("honors the %s abort signal before caching", as
     return { answers: answers("run", 1, 1) };
   });
   const name = "Track intervals";
-  expect(await decideHealthActivityKind({ name, memberId, routeEnabled: true, signal: request.signal })).toEqual(fallback(name));
+  expect(await decideHealthActivityKind({ name, memberId, signal: request.signal })).toEqual(fallback(name));
   expect(post.mock.calls[0][1].signal.aborted).toBe(true);
   expect(timeout).toHaveBeenCalledWith(3_000);
   expect(createMany).not.toHaveBeenCalled();

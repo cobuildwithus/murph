@@ -1,6 +1,5 @@
 import * as z from "@murphai/contracts/zod-runtime";
 import { gameNotFound } from "../game/http/errors";
-import { assertHealthYouEnabled } from "../health-wins/flag";
 import { withHealthRoute } from "../health-wins/http";
 import { readPrivateYou } from "./read";
 import { YouReadTiming, type ReadKind } from "./read-timing";
@@ -13,7 +12,6 @@ export function privateYouRoute(kind: Exclude<ReadKind, "marker">): (request: Re
 export function privateYouRoute(kind: ReadKind) {
   const route = withHealthRoute(async (request, auth, timing: YouReadTiming, start: number, context?: Context) => {
     timing.phaseMs.auth = Math.round(performance.now() - start);
-    assertHealthYouEnabled(auth.member.id);
     let key: string | undefined;
     if (kind === "marker") {
       const parsed = markerKey.safeParse((await context?.params)?.key);
