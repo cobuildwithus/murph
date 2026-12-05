@@ -20,6 +20,7 @@ import {
   readHostedSystemMailboxProgress,
   removeHostedSystemMailboxPendingItemIfCurrent,
   resolveHostedSystemMailboxHandledThroughSeq,
+  resolveHostedSystemMailboxMemberActionsThrough,
   resolveHostedSystemMailboxProgress,
   resolveHostedSystemMailboxNextWakeCandidate,
   resolveHostedSystemMailboxWakeCandidates,
@@ -427,6 +428,30 @@ describe("hosted runtime system mailbox state", () => {
       expect(await readHostedSystemMailboxProgress({ assistantExecutionBlocked, importedSeq: "1", now: () => now, vaultRoot }))
         .toMatchObject({ handledThroughSeq: "0", modelFreeWakeAt: assistantExecutionBlocked ? retryAt : null });
     } finally { await rm(vaultRoot, { recursive: true, force: true }); }
+  });
+
+  it("puts the member-action watermark below the first unapplied member action only", () => {
+    const action = (itemId: string, mailboxLaneSeq: string) =>
+      buildPendingMemberActionMailboxItem({ actionId: crypto.randomUUID(), itemId, mailboxLaneSeq });
+    const through = (...pending: HostedSystemMailboxPendingItem[]) =>
+      resolveHostedSystemMailboxMemberActionsThrough({ importedSeq: "9", state: { pending } });
+
+    expect(through()).toBe("9");
+    expect(through(action("a7", "7"), action("a4", "4"))).toBe("3");
+    // Background wakes never hold back member actions.
+    expect(through(buildPendingDeviceSyncMailboxItem({ itemId: "device", mailboxLaneSeq: "2" }))).toBe("9");
+    // An action whose outcome is already recorded has mutated the vault.
+    const recorded: HostedSystemMailboxPendingItem = {
+      ...action("a5", "5"),
+      status: "recording",
+      postCheckpointRecord: {
+        kind: "member-action.outcome-recorded",
+        outcome: { actionId: crypto.randomUUID(), completedAt: "2026-04-27T00:00:00.000Z", reason: null, schemaVersion: 1, status: "applied" },
+      },
+    };
+    expect(through(recorded, action("a8", "8"))).toBe("7");
+    // A pending action without a lane position settles nothing.
+    expect(through({ ...action("unknown", "6"), mailboxLaneSeq: null })).toBe("0");
   });
 
   it("acknowledges only the contiguous imported prefix before pending system work", () => {

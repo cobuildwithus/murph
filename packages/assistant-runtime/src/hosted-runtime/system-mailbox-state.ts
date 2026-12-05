@@ -242,39 +242,41 @@ export async function readHostedSystemMailboxMemberActionsThrough(
   vaultRoot: string,
 ): Promise<string | undefined> {
   try {
-    const [importState, systemState] = await Promise.all([
-      readHostedMailboxImportState({ vaultRoot }),
-      readHostedSystemMailboxState(vaultRoot),
-    ]);
-    const importedSystemSeq = BigInt(importState.watermarks.system);
-    let earliestUnappliedSeq: bigint | null = null;
-    for (const item of systemState.pending) {
-      if (item.wake.kind !== "member.action.requested") {
-        continue;
-      }
-      if (
-        item.status === "recording"
-        && item.postCheckpointRecord?.kind === "member-action.outcome-recorded"
-      ) {
-        continue;
-      }
-      if (item.mailboxLaneSeq === null) {
-        return "0";
-      }
-      const seq = BigInt(item.mailboxLaneSeq);
-      if (earliestUnappliedSeq === null || seq < earliestUnappliedSeq) {
-        earliestUnappliedSeq = seq;
-      }
-    }
-    const through = earliestUnappliedSeq === null
-      ? importedSystemSeq
-      : earliestUnappliedSeq - 1n < importedSystemSeq
-        ? earliestUnappliedSeq - 1n
-        : importedSystemSeq;
-    return (through < 0n ? 0n : through).toString();
+    // Watermark before queue: the importer writes the queue first, so this
+    // order can only underclaim, never cover an action the queue read missed.
+    const importState = await readHostedMailboxImportState({ vaultRoot });
+    const state = await readHostedSystemMailboxState(vaultRoot);
+    return resolveHostedSystemMailboxMemberActionsThrough({
+      importedSeq: importState.watermarks.system,
+      state,
+    });
   } catch {
     return undefined;
   }
+}
+
+export function resolveHostedSystemMailboxMemberActionsThrough(input: {
+  importedSeq: string;
+  state: HostedSystemMailboxState;
+}): string {
+  const importedSystemSeq = BigInt(input.importedSeq);
+  let earliestUnappliedSeq: bigint | null = null;
+  for (const item of input.state.pending) {
+    if (item.wake.kind !== "member.action.requested") continue;
+    if (
+      item.status === "recording"
+      && item.postCheckpointRecord?.kind === "member-action.outcome-recorded"
+    ) {
+      continue;
+    }
+    if (item.mailboxLaneSeq === null) return "0";
+    const seq = BigInt(item.mailboxLaneSeq);
+    if (earliestUnappliedSeq === null || seq < earliestUnappliedSeq) earliestUnappliedSeq = seq;
+  }
+  const through = earliestUnappliedSeq !== null && earliestUnappliedSeq - 1n < importedSystemSeq
+    ? earliestUnappliedSeq - 1n
+    : importedSystemSeq;
+  return (through < 0n ? 0n : through).toString();
 }
 
 export function resolveHostedSystemMailboxProgress(input: {

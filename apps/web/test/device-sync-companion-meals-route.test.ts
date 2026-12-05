@@ -104,6 +104,10 @@ it("overlays pending meal deletions immediately across list, day totals, and det
     nextCursor: null,
   });
   expect((await detail(request(), context(meal.id))).status).toBe(404);
+  // A retried removal checks the saved meals, so it is queued again rather than refused.
+  mocks.pending.mockClear();
+  expect((await DELETE(request("", { method: "DELETE" }), context(meal.id))).status).toBe(202);
+  expect(mocks.pending).not.toHaveBeenCalled();
 });
 
 it.each([undefined, null, 0, 6.5])("serves legacy and fiber core replicas through both route presenters: %s", async fiberGrams => {

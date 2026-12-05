@@ -10266,14 +10266,14 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     const replicaRef = createBrowserVaultReplicaRef(sourceBundleHash);
     const { readMaybeGzipJsonObject } = await import("../src/json.ts");
     const observedEncodings: (string | null)[] = [];
-    let failFirstWith400: string | null = null;
+    let rejectNext400 = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       observedEncodings.push(req.headers.get("content-encoding"));
-      if (failFirstWith400) {
-        const error = failFirstWith400;
-        failFirstWith400 = null;
-        return new Response(JSON.stringify({ error }), {
+      if (rejectNext400 > 0) {
+        rejectNext400 -= 1;
+        // The Worker's fixed body for every RequestInputError.
+        return new Response(JSON.stringify({ error: "Invalid request." }), {
           headers: { "content-type": "application/json; charset=utf-8" },
           status: 400,
         });
@@ -10304,23 +10304,23 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     })).resolves.toEqual(replicaRef);
     expect(observedEncodings).toEqual(["gzip"]);
 
-    // Verify split-version rolling-deploy fallback when an older Worker returns HTTP 400 on gzip.
+    // An older Worker rejects the gzip body with its generic 400: resend once as plain JSON.
     observedEncodings.length = 0;
-    failFirstWith400 = "Request body is not valid JSON.";
+    rejectNext400 = 1;
     await expect(platform.browserVaultReplicaPort!.write({
       replica: largeReplica,
       serializedReplicaJson,
     })).resolves.toEqual(replicaRef);
     expect(observedEncodings).toEqual(["gzip", null]);
 
-    // Verify real schema-validation 400s do not re-upload uncompressed JSON.
+    // A 400 the plain body also gets is surfaced after that one resend.
     observedEncodings.length = 0;
-    failFirstWith400 = "Browser vault replica dataVersion must be a non-empty string.";
+    rejectNext400 = 2;
     await expect(platform.browserVaultReplicaPort!.write({
       replica: largeReplica,
       serializedReplicaJson,
-    })).rejects.toThrow(/Browser vault replica dataVersion/u);
-    expect(observedEncodings).toEqual(["gzip"]);
+    })).rejects.toMatchObject({ status: 400 });
+    expect(observedEncodings).toEqual(["gzip", null]);
   });
 
   it("exposes callback-only browser-vault writes without legacy provider delivery effects", async () => {

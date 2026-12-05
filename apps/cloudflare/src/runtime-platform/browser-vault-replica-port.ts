@@ -87,10 +87,11 @@ export function createCloudflareBrowserVaultReplicaPort(input: {
         try {
           payload = await send(compressedBody, gzipHeaders);
         } catch (error) {
-          if (!isGzipUnsupportedBadRequestError(error)) {
+          if (!isBadRequestError(error)) {
             throw error;
           }
-          // Fall back once to uncompressed JSON during a split-version Worker rollout.
+          // An older Worker answers a gzip body with a generic 400, which can't be
+          // told apart from a schema rejection: resend once as plain JSON.
           payload = await send(rawBody, baseHeaders);
         }
       } else {
@@ -124,17 +125,8 @@ async function maybeGzipReplicaWriteBody(rawBody: Blob): Promise<Blob | null> {
   return compressed.size < rawBody.size ? compressed : null;
 }
 
-function isGzipUnsupportedBadRequestError(error: unknown): boolean {
-  if (
-    typeof error !== "object"
-    || error === null
-    || !("status" in error)
-    || (error as { status?: unknown }).status !== 400
-  ) {
-    return false;
-  }
-  const message = error instanceof Error ? error.message : "";
-  return /not valid JSON|Content-Encoding/i.test(message);
+function isBadRequestError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "status" in error && error.status === 400;
 }
 
 export async function createHostedBrowserVaultReplicaWriteHeaders(input: {

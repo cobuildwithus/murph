@@ -19,6 +19,7 @@ import { readRawBodyBuffer } from "../http";
 import { recoverCompanionMealUploadIds } from "./companion-meal-upload-links";
 import { describeCompanionProjectionFailure } from "./companion-projection-failure";
 import {
+  EMPTY_PENDING_MEMBER_ACTIONS,
   overlayPendingMealDeletions,
   readPendingMemberActionsBestEffort,
 } from "../member-actions/pending";
@@ -35,20 +36,23 @@ function projectionUnavailable(stage: string) {
   });
 }
 
-export async function readCompanionMeals(request: Request) {
+/** Saved meals with queued removals applied; `overlayPending: false` returns them as saved. */
+export async function readCompanionMeals(request: Request, { overlayPending = true } = {}) {
   const prisma = getPrisma();
   const auth = await requireActiveHostedMemberAuthFromBearerToken(request, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
   const snapshot = await loadSavedMeals(auth.member.id, request.signal);
-  const pending = await readPendingMemberActionsBestEffort(
-    auth.member.id,
-    {
-      memberActionsThrough: snapshot.memberActionsThrough,
-      replicaGeneratedAt: snapshot.savedAt,
-    },
-    new Date(),
-    request.signal,
-  );
+  const pending = overlayPending
+    ? await readPendingMemberActionsBestEffort(
+      auth.member.id,
+      {
+        memberActionsThrough: snapshot.memberActionsThrough,
+        replicaGeneratedAt: snapshot.savedAt,
+      },
+      new Date(),
+      request.signal,
+    )
+    : EMPTY_PENDING_MEMBER_ACTIONS;
   // External ciphertext loading cannot preserve access after consent/session loss.
   await assertHostedNativeMemberAuthCurrentTx(auth, prisma);
   await assertBrowserVaultMemberAuthority({ memberId: auth.member.id, prisma });
@@ -133,7 +137,8 @@ export function requireProjectedMeal(projection: CompanionMealsProjection, id: s
 }
 
 export async function queueCompanionMealRemoval(request: Request, id: string) {
-  const { auth, prisma, projection } = await readCompanionMeals(request);
+  // Check the saved meals, so a retried removal finds a meal whose first removal is still queued.
+  const { auth, prisma, projection } = await readCompanionMeals(request, { overlayPending: false });
   requireProjectedMeal(projection, id);
   try {
     await readRawBodyBuffer(request, { limitBytes: 0 });
