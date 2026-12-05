@@ -166,6 +166,46 @@ describe.runIf(enabled)("billing control hydration in real Chromium", () => {
     }
   });
 
+  it("opens the collapsed Card row in the Stripe form frame and leaves Bank closed", async () => {
+    const context = await browser.newContext();
+    const scratch = await mkdtemp(join(tmpdir(), "billing-browser-"));
+    try {
+      const page = await context.newPage();
+      // Checkout's shape when it offers Card and Bank: the form lives in a
+      // js.stripe.com frame and card inputs appear only after Card opens.
+      await page.route("**/*", (route) => route.fulfill({
+        contentType: "text/html",
+        body: new URL(route.request().url()).hostname === "js.stripe.com"
+          ? `<form onsubmit="event.preventDefault(); this.dataset.submitted = 'yes'">
+              <div role="button" tabindex="0" aria-expanded="false"
+                onkeydown="if (event.key === 'Enter') { this.dataset.opens = Number(this.dataset.opens || 0) + 1; this.nextElementSibling.hidden = false; }"
+              >Card<span aria-hidden="true"> Visa Mastercard</span></div>
+              <div hidden><input autocomplete="cc-number"><input autocomplete="cc-exp"><input autocomplete="cc-csc"></div>
+              <div role="button" tabindex="0" aria-expanded="false" onkeydown="this.dataset.opens = 'yes'">Bank</div>
+              <button type="submit">Subscribe</button>
+            </form>`
+          : '<iframe src="https://js.stripe.com/v3/elements-inner-synthetic.html"></iframe>',
+      }));
+      await page.goto("https://checkout.stripe.com/synthetic");
+      const driver = new HostedBillingBrowserDriver({
+        diagnosticsPath: join(scratch, "redacted.json"),
+        runId: "synthetic-card-row",
+        timeoutMs: 3_000,
+        webBaseUrl: "https://murph.example.invalid",
+      });
+      await driver.assertStripeCheckoutReady({ context, page, close: () => context.close() });
+      const form = page.frameLocator("iframe");
+      await browserExpect(form.getByRole("button", { name: "Card", exact: true }))
+        .toHaveAttribute("data-opens", "1");
+      await browserExpect(form.getByRole("button", { name: "Bank", exact: true }))
+        .not.toHaveAttribute("data-opens");
+      await browserExpect(form.locator("form")).not.toHaveAttribute("data-submitted");
+    } finally {
+      await context.close();
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+
   it.each([false, true])("rechecks current Checkout frames after detachment without accepting missing fields (missing=%s)", async (missing) => {
     const context = await browser.newContext();
     const scratch = await mkdtemp(join(tmpdir(), "billing-browser-"));

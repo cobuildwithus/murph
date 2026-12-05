@@ -399,6 +399,9 @@ export class HostedStripeBillingSandbox {
     }
 
     await runOfficialStripeCheckoutFixture({
+      // Stripe refuses to confirm a Session created with customer_email when
+      // the PaymentMethod is billed to a different address.
+      email: session.customer_email ?? "hosted-billing-fixture@example.invalid",
       expectedAmount: input.expectedAmount,
       runId: this.runId,
       scenario: input.ownership.scenario,
@@ -733,6 +736,7 @@ export class HostedStripeBillingSandbox {
 }
 
 export function buildStripeFixtureChildEnvironmentForTest(input: {
+  email: string;
   expectedAmount: number;
   runId: string;
   scenario: string;
@@ -753,6 +757,7 @@ export function buildStripeFixtureChildEnvironmentForTest(input: {
       return value === undefined ? [] : [[key, value]];
     })),
     NODE_ENV: input.sourceEnv.NODE_ENV,
+    MURPH_HOSTED_STRIPE_FIXTURE_EMAIL: input.email,
     MURPH_HOSTED_STRIPE_FIXTURE_EXPECTED_AMOUNT: String(input.expectedAmount),
     MURPH_HOSTED_STRIPE_FIXTURE_RUN_ID: input.runId,
     MURPH_HOSTED_STRIPE_FIXTURE_SCENARIO: input.scenario,
@@ -762,6 +767,7 @@ export function buildStripeFixtureChildEnvironmentForTest(input: {
 }
 
 async function runOfficialStripeCheckoutFixture(input: {
+  email: string;
   expectedAmount: number;
   runId: string;
   scenario: string;
