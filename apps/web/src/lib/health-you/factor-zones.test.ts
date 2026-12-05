@@ -21,7 +21,7 @@ it("holds what the engine answers today for every reading the probe can make, at
   expect(JSON.parse(JSON.stringify(probeZones()))).toEqual(zones);
 }, 900_000);
 
-it("stores an edge where a lone reading's cost crosses a tenth of a year and a year, and none where it never does", () => {
+it("stores an edge where a lone reading's cost rounds to a tenth of a year and to a year, and none where it never does", () => {
   for (const { key, sex, age, edges, span, name } of entries()) {
     const lone = loneCost(key, age, sex)!;
     expect(lone.cost(lone.reference), name).toBe(0);
@@ -87,8 +87,8 @@ it("draws zones at an age between two stored ones that say what the engine charg
       if (tones.length !== 1) continue;
       const name = [key, sex, age, value].join(" ");
       dots++;
-      // Between two ages a dot's zone is right to within 0.02 years of the tenth-of-a-year line. The one-year
-      // line can be 0.15 out where an off zone starts at the end of the scale at one of the two ages only.
+      // Between two ages a dot's zone is right to within 0.02 years of the healthy line. The off line can be 0.15
+      // out where an off zone starts at the end of the scale at one of the two ages only.
       if (tones[0] === "healthy") expect(cost, name).toBeLessThan(HEALTHY_YEARS + 0.02);
       else expect(cost, name).toBeGreaterThan(HEALTHY_YEARS - 0.02);
       if (tones[0] === "off") expect(cost, name).toBeGreaterThan(OFF_YEARS - 0.15);
@@ -110,7 +110,7 @@ it("reads an edge midway between two stored ages off a straight line that stays 
       if (edge === null || after[j] === null) return;
       const years = j < 2 ? HEALTHY_YEARS : OFF_YEARS;
       const line = scale.priced!.lines.find(line => line.years === years && line.away === (j % 2 ? 1 : -1))!;
-      // The nearer stored age alone would miss the tenth-of-a-year line by 0.06 years and the one-year line by 0.15.
+      // The nearer stored age alone would miss the healthy line by 0.06 years and the off line by 0.15.
       expect(Math.abs(lone.cost(line.value) - years), [key, sex, age + 1, line.value].join(" ")).toBeLessThan(j < 2 ? 0.025 : 0.06);
       lines++;
     });
@@ -148,7 +148,7 @@ it("accounts for every single-value signal target: probed, or drawn by its targe
     .filter(([key, spec]) => spec.role === "signal" && spec.bar && !spec.choices && spec.edges?.[0] === spec.edges?.[1] && !(key in keys))
     .map(([key]) => key).sort();
   // A new key lands here until it gets a seed in the probe or is left to its target on purpose.
-  expect(unprobed).toEqual(["cac", "chair", "delayed", "fev1", "floor_rise", "gait", "gait_speed", "grip", "homa_ir", "k6", "knee",
+  expect(unprobed).toEqual(["cac", "chair", "delayed", "fev1", "floor_rise", "gait", "gait_speed", "grip", "k6", "knee",
     "meal_density", "omega_3_index", "oral_rating", "phq9", "pulse", "pushups_max", "triglycerides", "vo2", "vo2_peak", "weight_loss", "whtr"]);
   expect(zones.model).toBe(model.version);
 });
