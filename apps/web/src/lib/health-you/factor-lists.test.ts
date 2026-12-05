@@ -793,9 +793,9 @@ it("labels a band that costs on both sides at its two edges, or once at its midd
 });
 
 it("draws no bar where the engine charges nothing or the bar could not show it", () => {
-  // Urea and ferritin cost nothing on either side.
-  expect(rowOf("bun", oneLab("bun", "mg/dL", 30))).toMatchObject({ list: "healthy", bar: null });
-  expect(rowOf("ferritin", oneLab("ferritin", "ng/mL", 200))).toMatchObject({ list: "healthy", bar: null });
+  // Urea and ferritin cost nothing on either side, so they have no row at all and stay on the blood page.
+  expect(rowOf("bun", oneLab("bun", "mg/dL", 30))).toBeUndefined();
+  expect(rowOf("ferritin", oneLab("ferritin", "ng/mL", 200))).toBeUndefined();
   // A urine albumin ratio is healthy under half a percent of its scale, which cannot grow past zero.
   const ratio = rowOf("acr", oneLab("urine_acr", "mg/g", 40));
   expect(ratio).toMatchObject({ list: "needsWork", bar: null });
