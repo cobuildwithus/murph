@@ -5,6 +5,10 @@ import {
 
 import type { HostedMemberChannelBarrierTiming } from "./delivery-latency-trace.ts";
 import { HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS } from "./workspace-system-work.ts";
+import {
+  isHostedClinicalEnrichmentWakeItem,
+  isHostedClinicalSyncWakeItem,
+} from "./clinical-enrichment-wake.ts";
 import { isHostedManualMealPhotoWake } from "./meal-photo-import.ts";
 import { createHash } from "node:crypto";
 
@@ -4461,6 +4465,20 @@ async function resolveHostedDefaultProcessingWakeState(input: {
   if (
     systemMailboxWake.executionClass === "default_owned"
     && hostedRuntimeWakeCandidateIsDue(systemMailboxWake, nowMs)
+  ) {
+    return createUnavailableHostedAssistantCronWakeState();
+  }
+  const systemMailboxState = await readHostedSystemMailboxState(
+    input.phaseInput.restored.vaultRoot,
+  );
+  // Default-owned clinical work claimed asynchronously by workspaceSystemWork
+  // runs with status "sending" while the foreground phase runs; keep the
+  // default wake alive instead of disproving it or handing off mid-sync.
+  if (
+    systemMailboxState.pending.some((item) =>
+      item.status === "sending"
+      && (isHostedClinicalSyncWakeItem(item) || isHostedClinicalEnrichmentWakeItem(item))
+    )
   ) {
     return createUnavailableHostedAssistantCronWakeState();
   }
