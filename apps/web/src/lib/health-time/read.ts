@@ -1,8 +1,9 @@
 import "server-only";
 import { addDaysToIsoDate } from "@murphai/contracts";
+import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { assertHealthTimeEnabled } from "../health-wins/flag";
-import { withInputAuthority } from "../health-wins/input-authority";
+import { assertPrivateHealthAuthority, withInputAuthority } from "../health-wins/input-authority";
 import { loadPublishedCompanionMetricReplica } from "../device-sync/companion-numbers";
 import { mondayOf } from "../health-you/commitments/catalog";
 import { dbDate } from "../health-you/commitments/sealed";
@@ -17,8 +18,18 @@ async function memberTimeDay(memberId: string, signal: AbortSignal) {
   return earningDay(new Date(), { publishedZone, profileZone: profile?.timeZone });
 }
 
+type TimeRange = { today?: string; from?: string; through?: string };
+
 /** Inclusive local-day window. The owner endpoint omits the window for a lifetime balance. */
-export async function readTime(memberId: string, range: { today?: string; from?: string; through?: string } = {}, signal = new AbortController().signal) {
+export async function readTime(auth: HostedNativeMemberAuth, range: TimeRange = {}, signal = new AbortController().signal) {
+  const memberId = auth.member.id;
+  return withInputAuthority(async () => {
+    assertHealthTimeEnabled(memberId);
+    await assertPrivateHealthAuthority(auth);
+  }, () => readBalance(memberId, range, signal));
+}
+
+async function readBalance(memberId: string, range: TimeRange, signal: AbortSignal) {
   const rows = await getPrisma().healthTimeEntry.findMany({
     where: { memberId, kind: { in: ["occurrence", "week_seal"] }, day: { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) } },
     orderBy: { sequence: "desc" },

@@ -586,7 +586,7 @@ describe("Settings vault export session route", () => {
       return { id, memberId, day: "2030-09-12", createdAt, postId: null, summaryEncrypted: `sealed-${id}` };
     });
     const receipt = { kind: "occurrence", standard: [0, 23, 39], class: "fixture-class", dose: 1, unit: "fixture-unit", reference: [0, 17, 31], personal: null,
-      sourceKind: "fixture-action", sourceId: "fixture-id", weekStart: "2030-09-09", modelVersion: "m1", catalogVersion: "c1" };
+      settlement: { version: 1, state: { expectedDates: 4 } }, sourceKind: "fixture-action", sourceId: "fixture-id", weekStart: "2030-09-09", modelVersion: "m1", catalogVersion: "c1" };
     const summary = (id: string) => ({ id, kind: "other", startedAt: "2030-09-12T15:08:00.000Z", elapsedSec: 711, movingSec: 710 });
     const findMany = vi.fn().mockImplementation(({ take, where }) => {
       const cursorId = where.OR?.[1].id.gt;

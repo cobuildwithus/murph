@@ -31,7 +31,9 @@ export async function prepareHealthProfileExport(memberId: string, assertCurrent
     } }) + "\n";
     if (goals) {
       await assertCurrent();
-      yield JSON.stringify({ healthWeeklyGoals: await goals() }) + "\n";
+      const healthWeeklyGoals = await goals();
+      await assertCurrent();
+      yield JSON.stringify({ healthWeeklyGoals }) + "\n";
     }
     if (time) yield* time();
     let page = first;

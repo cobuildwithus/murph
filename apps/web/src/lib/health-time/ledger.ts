@@ -1,5 +1,6 @@
 import "server-only";
 import { addDaysToIsoDate } from "@murphai/contracts";
+import * as z from "@murphai/contracts/zod-runtime";
 import type { HealthTimeEntry, Prisma } from "@prisma/client";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { sealHealthTexts } from "../health-wins/crypto";
@@ -8,17 +9,17 @@ import { mondayOf } from "../health-you/commitments/catalog";
 import { day, dbDate } from "../health-you/commitments/sealed";
 import { healthTimeLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { lockHostedMemberRow } from "../hosted-onboarding/shared";
-import { earningDay, type TimeZones } from "./day";
+import { getPrisma } from "../prisma";
 import { receiptBinding, receiptSchema, type TimeReceipt } from "./receipt";
 
 export type TimeProposal =
-  | (Omit<Extract<TimeReceipt, { kind: "occurrence" }>, "weekStart"> & { instant: Date; zones: TimeZones })
+  | (Omit<Extract<TimeReceipt, { kind: "occurrence" }>, "weekStart"> & { day: string })
   | Exclude<TimeReceipt, { kind: "occurrence" }>;
 
 function datedReceipt(proposal: TimeProposal) {
   if (proposal.kind === "occurrence") {
-    const { instant, zones, ...fact } = proposal;
-    const date = earningDay(instant, zones);
+    const { day: sourceDay, ...fact } = proposal;
+    const date = z.iso.date().parse(sourceDay);
     return { date, receipt: receiptSchema.parse({ ...fact, weekStart: mondayOf(date) }) };
   }
   const receipt = receiptSchema.parse(proposal);
@@ -30,9 +31,15 @@ type Prepared = Pick<HealthTimeEntry, "kind" | "lookup" | "receiptEncrypted"> & 
   identity: Identity; date: string; weekStart: string;
 };
 
+async function assertTimeWriteAuthority(memberId: string, prisma: Prisma.TransactionClient) {
+  assertHealthTimeEnabled(memberId);
+  await assertBrowserVaultMemberAuthority({ memberId, prisma });
+}
+
 /** Seal one ordered batch before starting its source transaction. Zero is the sequence of an empty ledger. */
 export async function prepareTimeEntries(memberId: string, expectedSequence: number, proposals: readonly TimeProposal[]) {
   if (!Number.isSafeInteger(expectedSequence) || expectedSequence < 0 || !proposals.length) throw new Error("Invalid time batch.");
+  await assertTimeWriteAuthority(memberId, getPrisma());
   const rows = proposals.map(proposal => {
     const { date, receipt } = datedReceipt(proposal);
     const identity: Identity = receipt.kind === "occurrence" ? [receipt.kind, receipt.class, date] : [receipt.kind, receipt.weekStart];
@@ -65,8 +72,10 @@ async function admitTimeEntries(memberId: string, expectedSequence: number, batc
   tx: Prisma.TransactionClient & { $connect?: never }) {
   // game/service.ts commandTransaction documents owner before game. Callers touching both must acquire in that order.
   await lockHostedMemberRow(tx, memberId, { noKeyUpdate: true });
-  assertHealthTimeEnabled(memberId);
-  await assertBrowserVaultMemberAuthority({ memberId, prisma: tx });
+  // The member lock fences withdrawal. Each authority query needs a snapshot taken after that lock.
+  const [settings] = await tx.$queryRaw<{ transaction_isolation: string }[]>`SHOW transaction_isolation`;
+  if (settings?.transaction_isolation !== "read committed") throw new Error("Time admission requires ReadCommitted.");
+  await assertTimeWriteAuthority(memberId, tx);
 
   const keys = batch.map(row => healthTimeLookupKeys(memberId, row.identity));
   const saved = await tx.healthTimeEntry.findMany({ where: { memberId, lookup: { in: keys.flatMap(key => key.candidates) } } });
@@ -77,6 +86,11 @@ async function admitTimeEntries(memberId: string, expectedSequence: number, batc
   const missing = batch.filter((_, i) => !existing[i]);
   if (missing.length && lastSequence !== expectedSequence) return { status: "retry", lastSequence } as const;
   if (missing.length) {
+    // The new rows will be appended in order. Every replayed row must precede them in ledger order.
+    const prefix = existing.slice(0, batch.length - missing.length);
+    if (prefix.some((row, i) => !row || row.sequence <= (prefix[i - 1]?.sequence ?? 0))) {
+      throw new Error("Existing time entries must form an ascending prefix.");
+    }
     if (batch.some((row, i) => !existing[i] && keys[i].current !== row.lookup)) throw new Error("Prepare time entries again after key rotation.");
     const weeks = [...new Set(missing.map(row => row.weekStart))];
     const markers = await tx.healthTimeEntry.findMany({

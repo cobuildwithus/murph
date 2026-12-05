@@ -9,8 +9,9 @@ vi.mock("../src/lib/game/http/auth", () => ({ requireGameMemberAuth: requireAuth
 vi.mock("../src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentForRead: current }));
 vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: consent }));
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
-vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ $transaction: (work: (tx: object) => unknown) => work({}) }) }));
-vi.mock("../src/lib/health-time/read", () => ({ readTime: read }));
+vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
+  $transaction: (work: (tx: object) => unknown) => work({}), healthTimeEntry: { findMany: read },
+}) }));
 
 const req = new Request("https://unit.example.test/api/game/v1/health/time");
 const memberId = "fixture-time-owner";
@@ -48,12 +49,12 @@ it("spends the member's minute budget before opening health data", async () => {
   expect(read).not.toHaveBeenCalled();
 });
 it("serves only the authenticated owner's balance with current authority", async () => {
-  const result = { balance: 32, week: 21, today: 13, entries: [{ class: "fixture", day: "2025-03-13", amount: 13 }] };
-  read.mockResolvedValue(result);
+  const result = { balance: 0, week: 0, today: 0, entries: [] };
+  read.mockResolvedValue([]);
   const response = await GET(req);
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual(result);
-  expect(read).toHaveBeenCalledWith(memberId, {}, req.signal);
+  expect(read).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ memberId }) }));
   expect(current).toHaveBeenCalledTimes(2);
   expect(consent).toHaveBeenCalledTimes(2);
 });
@@ -65,7 +66,7 @@ it("returns the private-health denial on withdrawal before opening the ledger", 
 it("withholds a loaded balance when consent is withdrawn during the read", async () => {
   read.mockImplementation(() => {
     consent.mockRejectedValue(denied());
-    return { balance: 51 };
+    return [];
   });
   const response = await GET(req);
   expect(response.status).toBe(403);

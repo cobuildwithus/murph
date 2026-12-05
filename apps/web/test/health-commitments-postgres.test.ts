@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toLocalDayKey } from "@murphai/contracts";
-import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
+import { assertHostedNativeMemberAuthCurrentForRead, type HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import { recordHostedLaunchRequiredConsent } from "../src/lib/legal/consent";
 import { offset } from "../src/lib/health-you/engine/model";
 import type { Facts } from "../src/lib/health-you/commitments/catalog";
 import { commitmentDetail } from "../src/lib/health-you/commitments/page";
+import * as healthCrypto from "../src/lib/health-wins/crypto";
+import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { exportCommitments } from "../src/lib/health-you/commitments/export";
 import {
   actOnCommitment, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment,
@@ -102,6 +104,21 @@ describe.skipIf(!enabled)("Health commitments", () => {
     expect((await readCommitments(memberId, today(), signal)).reminders).toBe("on");
     await setReminders(auth, false);
     expect((await readCommitments(memberId, today(), signal)).reminders).toBe("off");
+  });
+
+  it("withholds the weekly goals record if its Settings session is revoked while opening specs", async () => {
+    const auth = await member(), db = getPrisma();
+    await startCommitment(auth, "glasses", null, signal);
+    const records = await prepareHealthProfileExport(auth.member.id, () => assertHostedNativeMemberAuthCurrentForRead(auth, db));
+    const stream = records!();
+    expect((await stream.next()).value).toContain('"healthProfile"');
+    const open = healthCrypto.openHealthTexts;
+    vi.spyOn(healthCrypto, "openHealthTexts").mockImplementationOnce(async (...args) => {
+      const specs = await open(...args);
+      await db.hostedAuthRecord.delete({ where: { model_id: { model: "session", id: auth.sessionId } } });
+      return specs;
+    });
+    await expect(stream.next()).rejects.toMatchObject({ code: "AUTH_REQUIRED" });
   });
 
   it("exports the member's goals and removes everything with the member", async () => {
