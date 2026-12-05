@@ -66,6 +66,7 @@ export const hostedWebVitestProjects = [
     path.join(appDir, "src/lib/health-wins/**/*.test.ts"),
     path.join(appDir, "src/lib/health-time/**/*.test.ts"),
     path.join(appDir, "src/lib/health-you/**/*.test.ts"),
+    path.join(appDir, "src/lib/health-time/**/*.test.ts"),
     path.join(appDir, "src/lib/health-profile/**/*.test.ts"),
   ]),
 ];

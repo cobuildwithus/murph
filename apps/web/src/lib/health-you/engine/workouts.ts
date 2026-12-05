@@ -13,6 +13,7 @@ import {
   offset,
   rowDay,
   sumYears,
+  validSessionMinutes,
   type Contribution,
   swappedNumber,
   type FactorSwap,
@@ -25,18 +26,22 @@ import { factor, releasedGroups, updateLevel, visibleRevisions } from "./daily";
 import { restrictions } from "./observations";
 
 const config = model.daily;
-const saunaSource = "https://doi.org/10.1001/jamainternmed.2014.8187";
-const saunaWeight = model.catalog.sauna.shrinkage;
-function saunaEligible(r: Observation, age: number, sex: Sex) {
-  return r.traditional_sauna === true && sex === "1" && between(age, 42, 60);
+const sauna = model.catalog.sauna;
+export function saunaPopulation(age: number, sex: Sex) {
+  const [lo, hi] = sauna.age_range;
+  return sex === "1" && between(age, lo, hi);
+}
+function saunaLog(value: number) {
+  const rows = sauna.curve.rows;
+  return interp(value, rows.map(r => r.value), rows.map(r => Math.log(r.ratio)));
 }
 function sessionDose(r: Observation, age: number, sex: Sex, core: Rows): [string, number] | null {
   if (typeof r.type !== "string" || r.pain_or_stop) return null;
   const kind = r.type.trim().toLowerCase().replaceAll("-", "_");
   const minutes = number(r.minutes);
-  if (!between(minutes, 1, 480)) return null;
+  if (!validSessionMinutes(minutes)) return null;
   if (isStrengthSession(kind)) return ["lifting", 1];
-  if (kind === "sauna") return saunaEligible(r, age, sex) ? ["sauna", 1] : null;
+  if (kind === "sauna") return r.traditional_sauna === true && saunaPopulation(age, sex) ? ["sauna", 1] : null;
   if (core.hip_minutes || core.activity || (core.steps && !config.nonstep.includes(kind))) return null;
   const mod = number(r.moderate_min),
     vig = number(r.vigorous_min);
@@ -45,7 +50,7 @@ function sessionDose(r: Observation, age: number, sex: Sex, core: Rows): [string
   const proxy = lookup(config.workout_proxy, kind);
   return proxy === undefined ? null : ["aerobic", minutes * proxy];
 }
-function sessionFactor(key: string, measured: number, age: number, sex: Sex, mult: number, swap?: FactorSwap) {
+export function sessionFactor(key: string, measured: number, age: number, sex: Sex, mult: number, swap?: FactorSwap) {
   if (key === "lifting") return liftingFactor(measured, "days/week", age, sex, mult, swap);
   const value = swappedNumber(swap, key, measured);
   if (key === "aerobic")
@@ -68,10 +73,10 @@ function sessionFactor(key: string, measured: number, age: number, sex: Sex, mul
     value,
     "days/week",
     2,
-    mult * saunaWeight * interp(value, [1, 2, 4], [0, Math.log(0.76), Math.log(0.6)]),
-    saunaWeight,
+    mult * sauna.shrinkage * saunaLog(value),
+    sauna.shrinkage,
     undefined,
-    saunaSource,
+    sauna.source,
   );
 }
 function workoutDoses(data: MemberEvidence, at: string, age: number, sex: Sex, core: Rows) {
@@ -222,7 +227,7 @@ function habitFactor(
     return row && ["lifting", row];
   }
   const v = swappedNumber(swap, key, measured);
-  if (key === "sauna" && !core.sauna && !restricted && sex === "1" && between(age, 42, 60))
+  if (key === "sauna" && !core.sauna && !restricted && saunaPopulation(age, sex))
     return [
       "sauna",
       factor(
@@ -230,10 +235,10 @@ function habitFactor(
         v,
         "verified days/week",
         2,
-        mult * q * saunaWeight * interp(v, [1, 2, 4], [0, Math.log(0.76), Math.log(0.6)]),
-        q * saunaWeight,
+        mult * q * sauna.shrinkage * saunaLog(v),
+        q * sauna.shrinkage,
         undefined,
-        saunaSource,
+        sauna.source,
       ),
     ];
   return null;

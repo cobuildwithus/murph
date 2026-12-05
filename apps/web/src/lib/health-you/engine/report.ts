@@ -1,4 +1,3 @@
-import { completeness } from "./panel";
 import {
   coef,
   between,
@@ -267,15 +266,26 @@ export function absoluteRisk(
   age: number,
   sex: Sex,
   year: number,
-  rows: Rows,
-  chronological: number,
-  nonHdl: number | null,
+  anchor: { gap: number; coverage: number; panel: number },
 ) {
-  const { reference: t, calibration: c, policy } = model;
+  const years = model.policy.risk_horizon;
+  return {
+    probability: riskAtHorizon(age + anchor.gap, sex, year, years, age, anchor.coverage, anchor.panel),
+    years,
+    reference_year: Math.min(Math.max(year, model.reference.years[0]), model.reference.years.at(-1)!),
+  };
+}
+
+export function bloodCoverage(rows: Rows, nonHdl: number | null) {
+  const c = model.calibration;
   const sum = (keys: string[]) => keys.reduce((v, k) => v + coef[k] ** 2, 0);
   const pairedLipid = (rows.apob || rows.ldl) && between(nonHdl, fields.non_hdl.min, fields.non_hdl.max);
-  const coverage =
-    sum(c.blood_keys.filter((k) => rows[k] || (k === "non_hdl" && pairedLipid))) / sum(c.blood_keys);
+  return sum(c.blood_keys.filter((k) => rows[k] || (k === "non_hdl" && pairedLipid))) / sum(c.blood_keys);
+}
+
+export function riskAtHorizon(age: number, sex: Sex, year: number, years: number,
+  chronological: number, coverage: number, panelFraction: number) {
+  const c = model.calibration;
   const [base, younger, older] = model.clinical_fit.panel;
   const panel =
     base +
@@ -290,17 +300,10 @@ export function absoluteRisk(
     panel * coverage +
     background.young_panel * young * coverage +
     background.historical * interp(year, [1979, 1988, 1994, 1999], [0, 1, 1, 0]);
-  const years = policy.risk_horizon;
   const hazard =
     (1 - fraction) * integratedHazard(age, sex, year, years, shift) +
     (fraction ? fraction * integratedHazard(chronological, sex, year, years, 0) : 0);
-  return {
-    probability: -Math.expm1(
-      -hazard * (year >= 2015 ? Math.exp(model.panel.log_multiplier * completeness(rows)) : 1),
-    ),
-    years,
-    reference_year: Math.min(Math.max(year, t.years[0]), t.years.at(-1)!),
-  };
+  return -Math.expm1(-hazard * (year >= 2015 ? Math.exp(model.panel.log_multiplier * panelFraction) : 1));
 }
 
 function integratedHazard(age: number, sex: Sex, year: number, years: number, shift: number) {
