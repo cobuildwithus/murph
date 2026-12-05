@@ -254,7 +254,7 @@ describe("private view authority and dependency lifecycle", () => {
       const revision = mocks.publish.mock.lastCall![0][0].rowId;
       expect(mocks.after).toHaveBeenCalledOnce();
       await mocks.after.mock.lastCall![0]();
-      expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision }, expect.any(Date), expect.any(AbortSignal));
+      expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision }, expect.any(Date), mocks.inputs.mock.lastCall![1]);
       expect(mocks.consume).toHaveBeenCalledOnce();
     } finally { vi.unstubAllEnvs(); }
   });

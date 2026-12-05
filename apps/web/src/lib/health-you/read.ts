@@ -262,9 +262,9 @@ async function rebuild(
     try {
       after(async () => {
         try {
+          signal.throwIfAborted();
           const { reconcileTime } = await import("../health-time/reconcile");
-          await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision },
-            new Date(), AbortSignal.timeout(12000)));
+          await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision }, new Date(), signal));
         } catch { /* The next admitted publication can retry. */ }
       });
     } catch { /* No after-response lifetime outside a request. */ }
