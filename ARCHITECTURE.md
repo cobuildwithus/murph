@@ -6635,17 +6635,14 @@ owners; no additional table or plaintext private field is introduced:
 | Friend award `data_encrypted.data` | `amount`, `otherAmount`: crossing facts; `face.member` contains subject id, name and avatar; common medal presentation and scoring evidence |
 | Route award `data_encrypted.data` | `from`, `to`, `distanceM`, `startTotal`: frozen journey facts; common medal presentation and scoring evidence |
 
-`friend-cohort.ts` includes the viewer and unsuspended partners from
-`game/partners.ts`, filtered for blocks in both directions. The initial profile query applies both block directions and the partner predicate
-in SQL before opening names. The final IDs query uses the same predicate. Both
-run alongside the independent departure lookup. Only joined,
-present seats in live or settled games qualify. A separate departure query
-includes void games with a joined, departed seat and excludes cancellations.
-The caller rechecks the cohort once after opening private inputs and before
-returning names, a departure notice or rankings. Deleted-member notices use the
-existing viewer-owned `GamePlayer.departedLabel` and `leftAt`; no former member
-identifier or separate deletion ledger is retained. `friend-games.ts` reads
-every contributing game in pages of 500, including each friend's
+`friend-cohort.ts` selects the viewer and unsuspended, unblocked partners with
+joined, present seats in live or settled games. It filters in SQL before opening
+names and scopes individual exercise and Time requests to the pair. A final
+cohort check guards names, departure notices and rankings. The separate
+departure lookup includes joined departures from void games and excludes
+cancellations. It uses viewer-owned `GamePlayer.departedLabel` and `leftAt`
+without retaining a former member ID or deletion ledger.
+`friend-games.ts` reads contributing games in pages of 500, including friends’
 other games, and exposes only exercise aggregates. Individual exercise comparisons admit the
 viewer and the selected friend. A board covers one member-local period:
 `friendPeriod` turns `range` (Monday-to-Sunday `week`, calendar `month`, the six
@@ -6674,12 +6671,13 @@ The board owner still checks the exact grantor, membership and generation.
 An unscoped Steps or Sleep board starts the viewer's replica alongside cohort
 discovery and checks vault authority again before returning the board.
 
-Time reads daily sums of standard ledger seconds for the viewer and current
-pair-room friends. The reader checks the viewer’s session and health authority,
-each owner’s Time access and consent, and the current unblocked pair before and
-after loading receipts. Time needs no pair-board grant. Private and empty
-series are unranked. Time boards offer the fixed pills and skip exercise
-history, inference, prewarming and awards.
+Time sums standard ledger seconds by day. Before opening receipts and again
+after all decryption and catalog reads, one repeatable-read snapshot verifies
+the viewer’s session, health authority, consent and current unblocked pair
+rooms. Both members need Time. No pair-board grant is required. Only a currently
+authorized owner’s unreadable receipt fails the board. Empty and withheld peers
+have identical unranked rows and no chart points. The exercise catalog stays
+available without inference, prewarming or awards.
 Unresolved inference excludes only those check-ins from displayed totals.
 Current friends still appear, and known own exercise pills remain available
 while classifications are pending. Pass-award settlement waits for all pending

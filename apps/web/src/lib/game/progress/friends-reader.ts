@@ -6,7 +6,7 @@ import { toLocalDayKey } from "@murphai/contracts";
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import type { ClientUnits } from "../../companion/client-info";
 import { assertBrowserVaultMemberAuthority } from "../../browser-vault/authority";
-import { readFriendTimeDays } from "../../health-time/friends";
+import { prepareFriendTimeDays } from "../../health-time/friends";
 import { assertHealthTimeEnabled } from "../../health-wins/flag";
 import { getPrisma } from "../../prisma";
 import { hostedOnboardingError, isHostedOnboardingError } from "../../hosted-onboarding/errors";
@@ -23,7 +23,7 @@ import { friendChallenge, friendDaily, friendPasses, friendSeriesPeriod, friends
 import { settleAwards } from "./awards";
 import type { Candidate } from "./registry";
 import { scheduleInference } from "./series";
-import { fixedFriendPills, friendExerciseIds, friendPills } from "./friend-pills";
+import { friendExerciseIds, friendPills } from "./friend-pills";
 
 export async function readProgressFriends(auth: HostedNativeMemberAuth, query: FriendsQuery, signal: AbortSignal, units: ClientUnits, timing = new ProgressReadTiming()) {
   try {
@@ -31,38 +31,44 @@ export async function readProgressFriends(auth: HostedNativeMemberAuth, query: F
     const metric = query.measure;
     if (metric === "time") assertHealthTimeEnabled(memberId);
     const health = metric === "steps" || metric === "sleep";
-    const contextRead = timing.measure("cohort", () => readFriendCohort(memberId)).then(cohort => {
+    const contextRead = timing.measure("cohort", () => readFriendCohort(memberId, health ? undefined : query.with)).then(cohort => {
       const ids = cohort.people.map(person => person.memberId);
       timing.counts.friends = ids.length - 1;
       assertSelectedFriend(query.with, ids);
       const today = toLocalDayKey(new Date(), cohort.timeZone);
       return { cohort, today, ...seriesScope(cohort.people, query, today, health) };
     });
+    const gameRead = contextRead.then(({ players, period }) => timing.measure("gameSeries", () =>
+      readFriendGameSeries(players.map(person => person.memberId), timing, { viewer: memberId, period }, signal)));
     if (metric === "time") {
-      const { cohort, today, players, period } = await contextRead;
-      const ids = players.map(person => person.memberId);
-      const days = await timing.measure("friendBoards", () => readFriendTimeDays(auth, ids, period ?? { to: today }, signal));
-      const { currentIds, common } = await currentFriendBoard(memberId, cohort, timing);
+      const prepare = contextRead.then(({ players, period, today }) => timing.measure("friendBoards", () =>
+        prepareFriendTimeDays(auth, players.map(person => person.memberId), period ?? { to: today }, signal)));
+      const [{ cohort, today, players }, games, disclose, profile] = await progressReads(
+        contextRead, gameRead, prepare, readBoardProfile(memberId, timing),
+      );
+      // All names, catalog entries and receipts are ready. Only this snapshot releases the response.
+      const { cohort: current, days } = await disclose();
+      const { currentIds, common } = boardMembership(cohort, current, profile);
       const people = players.filter(person => currentIds.has(person.memberId))
         .map(person => ({ ...person, daily: days.get(person.memberId) ?? null }));
-      assertSelectedFriend(query.with, people.map(person => person.memberId));
-      assertHealthTimeEnabled(memberId);
-      signal.throwIfAborted();
-      return friendsView({ ...common, pills: fixedFriendPills(memberId), query, units, today, people,
-        measure: friendMeasure(metric), challenge: null, shareAudience: [] });
+      const visibleIds = people.map(person => person.memberId);
+      assertSelectedFriend(query.with, visibleIds);
+      const pills = friendPills({ ...games, pending: games.pending.filter(task => currentIds.has(task.memberId)) }, memberId, visibleIds, metric);
+      return friendsView({ ...common, pills, query, units, today, people, measure: friendMeasure(metric), challenge: null, shareAudience: [] });
     }
     // A ranking's own numbers need no friend identities. Drawers first admit their selected friend.
     const ownRead = health
       ? (query.with ? contextRead : Promise.resolve()).then(() => timing.measure("ownReplica",
         () => readProgressHealthSeries(auth, signal, [metric], { counts: timing.counts })))
       : Promise.resolve(null);
-    const gameRead = contextRead.then(({ players, period }) => timing.measure("gameSeries", () =>
-      readFriendGameSeries(players.map(person => person.memberId), timing, { viewer: memberId, period }, signal)));
     const roomRead = contextRead.then(({ cohort }) => readFriendsHealth(auth, cohort, query, ownRead, signal, timing));
     const [{ cohort, today, players }, games, series] = await progressReads(contextRead, gameRead, roomRead, ownRead);
     const measure = friendMeasure(metric);
     // Recheck once after the private reads. A departure or block must remove the friend before rendering.
-    const { currentIds, common } = await currentFriendBoard(memberId, cohort, timing);
+    const [current, profile] = await progressReads(
+      timing.measure("cohort", () => friendCohortIds(memberId, db)), readBoardProfile(memberId, timing),
+    );
+    const { currentIds, common } = boardMembership(cohort, current, profile);
     const visiblePlayers = players.filter(person => currentIds.has(person.memberId));
     const exercisePeople = (id: string) => visiblePlayers.map(person => ({
       ...person, daily: friendDaily(games.amounts.get(person.memberId) ?? [], id),
@@ -110,12 +116,12 @@ export async function readProgressFriends(auth: HostedNativeMemberAuth, query: F
   }
 }
 
-async function currentFriendBoard(memberId: string, cohort: Awaited<ReturnType<typeof readFriendCohort>>, timing: ProgressReadTiming) {
-  const db = getPrisma();
-  const [current, profile] = await progressReads(
-    timing.measure("cohort", () => friendCohortIds(memberId, db)),
-    timing.measure("profile", () => db.gameProfile.findUnique({ where: { memberId }, select: { everyoneJoinedAt: true } })),
-  );
+function readBoardProfile(memberId: string, timing: ProgressReadTiming) {
+  return timing.measure("profile", () => getPrisma().gameProfile.findUnique({ where: { memberId }, select: { everyoneJoinedAt: true } }));
+}
+
+function boardMembership(cohort: Awaited<ReturnType<typeof readFriendCohort>>, current: Awaited<ReturnType<typeof friendCohortIds>>,
+  profile: Awaited<ReturnType<typeof readBoardProfile>>) {
   return { currentIds: new Set(current.ids), common: { everyoneJoined: profile?.everyoneJoinedAt != null,
     departureNotice: cohort.departure?.nameEncrypted === current.departure?.nameEncrypted ? cohort.departureNotice : null } };
 }

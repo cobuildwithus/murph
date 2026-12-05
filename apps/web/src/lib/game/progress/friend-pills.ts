@@ -10,7 +10,7 @@ export function friendExerciseIds(games: FriendGameSeries, memberId: string, ids
   return [...mine].filter(id => ids.length === 1 || shared.has(id) || games.pending.length > 0);
 }
 
-export function fixedFriendPills(memberId: string) {
+function fixedFriendPills(memberId: string) {
   return ["steps", "sleep", ...(isHealthTimeEnabled(memberId) ? ["time"] : [])].map(id => {
     const { label, icon } = friendMeasure(id);
     return { id, label, icon, everyone: false };
@@ -20,7 +20,7 @@ export function fixedFriendPills(memberId: string) {
 /** Pending classifications must not remove the member's known exercise pills. */
 export function friendPills(games: FriendGameSeries, memberId: string, ids: string[], selected: string, requireSelected = true): Friends["pills"] {
   const mine = new Set((games.amounts.get(memberId) ?? []).map(day => day.measureId));
-  if (requireSelected && !["steps", "sleep"].includes(selected) && !mine.has(selected) && !games.pending.length) throw gameNotFound();
+  if (requireSelected && !["steps", "sleep", "time"].includes(selected) && !mine.has(selected) && !games.pending.length) throw gameNotFound();
   const exercises = games.windowed ? [...mine] : friendExerciseIds(games, memberId, ids);
   if (!requireSelected && !exercises.includes(selected)) exercises.push(selected);
   return [...exercises.map(id => games.measures.get(id) ?? friendMeasure(id)),

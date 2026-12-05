@@ -1,62 +1,80 @@
 import "server-only";
-import { Prisma } from "@prisma/client";
+import { Prisma, type HealthTimeEntry } from "@prisma/client";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
-import { visiblePartners } from "../game/progress/friend-cohort";
+import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
+import { assertGameMemberAuthCurrentForRead } from "../game/http/auth";
+import { friendCohortIds } from "../game/progress/friend-cohort";
 import { readFriendRooms } from "../game/progress/friend-sharing";
 import { healthMemberAccessSql } from "../health-wins/audience";
 import { assertHealthTimeEnabled, isHealthTimeEnabled } from "../health-wins/flag";
-import { assertPrivateHealthAuthority, withInputAuthority } from "../health-wins/input-authority";
 import { dbDate } from "../health-you/commitments/sealed";
 import { getPrisma } from "../prisma";
 import { openTimeReceipts } from "./receipt";
 
-async function allowedOwners(viewer: string, requested: readonly string[]) {
-  const peers = requested.filter(id => id !== viewer && isHealthTimeEnabled(id));
-  const rooms = await readFriendRooms(viewer, peers, "time");
-  const candidates = rooms.map(room => room.otherMemberId);
-  if (requested.includes(viewer)) candidates.push(viewer);
-  if (!candidates.length) return [];
-  const owners = await getPrisma().$queryRaw<{ id: string }[]>`
-    SELECT id FROM hosted_member m WHERE id = ANY(${candidates}::text[])
-      AND (id = ${viewer} OR id IN (${visiblePartners(viewer)}))
-      AND ${healthMemberAccessSql(Prisma.sql`m.id`)}`;
-  return owners.map(row => row.id).filter(id => isHealthTimeEnabled(id));
+async function timeAudience(auth: HostedNativeMemberAuth, requested: readonly string[]) {
+  const viewer = auth.member.id;
+  const { cohort, owners } = await getPrisma().$transaction(async tx => {
+    await assertGameMemberAuthCurrentForRead(auth, tx);
+    await assertBrowserVaultMemberAuthority({ memberId: viewer, prisma: tx });
+    const cohort = await friendCohortIds(viewer, tx);
+    const rooms = await readFriendRooms(viewer, requested.filter(id => id !== viewer), "time", tx);
+    const current = new Set(cohort.ids);
+    const candidates = rooms.map(room => room.otherMemberId).filter(id => current.has(id));
+    if (requested.includes(viewer)) candidates.push(viewer);
+    const owners = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM hosted_member m WHERE id = ANY(${candidates}::text[])
+        AND ${healthMemberAccessSql(Prisma.sql`m.id`)}`;
+    return { cohort, owners };
+  }, { isolationLevel: "RepeatableRead" });
+  assertHealthTimeEnabled(viewer);
+  return { cohort, allowed: owners.map(row => row.id).filter(id => isHealthTimeEnabled(id)) };
 }
 
-/** The social ledger read. A missing permission yields null, an authorized empty window yields []. */
-export async function readFriendTimeDays(auth: HostedNativeMemberAuth, requested: readonly string[],
-  window: { from?: string; to: string }, signal: AbortSignal) {
-  const viewer = auth.member.id;
-  return withInputAuthority(async () => {
-    await assertPrivateHealthAuthority(auth);
-    assertHealthTimeEnabled(viewer);
-  }, async () => {
-    const allowed = await allowedOwners(viewer, requested);
-    const owners = await getPrisma().hostedMember.findMany({
-      where: { id: { in: allowed } },
-      select: { id: true, healthTimeEntries: {
-        where: { kind: { in: ["occurrence", "week_seal"] }, day: { gte: window.from && dbDate(window.from), lte: dbDate(window.to) } },
-        orderBy: { day: "asc" },
-      } },
-    });
-    type Days = { date: string; amount: number }[];
-    const days = new Map<string, Days | null>(requested.map(id => [id, null]));
-    for (const { id, healthTimeEntries: rows } of owners) {
-      const totals = new Map<string, number>();
-      for (let start = 0; start < rows.length; start += 64) {
-        signal.throwIfAborted();
-        for (const receipt of await openTimeReceipts(id, rows.slice(start, start + 64), signal)) {
-          if (receipt.kind === "week_pin") throw new Error("Unexpected pin in time totals.");
-          const amount = receipt.standard[1];
-          // A zero-only date would reveal a recorded action without any earned time.
-          if (amount > 0) totals.set(receipt.day, (totals.get(receipt.day) ?? 0) + amount);
-        }
-      }
-      days.set(id, [...totals].map(([date, amount]) => ({ date, amount })));
-    }
-    const current = new Set(await allowedOwners(viewer, allowed));
-    for (const id of allowed) if (!current.has(id)) days.set(id, null);
+type Days = { date: string; amount: number }[];
+
+async function sumDays(id: string, rows: HealthTimeEntry[], signal: AbortSignal): Promise<Days> {
+  const totals = new Map<string, number>();
+  for (let start = 0; start < rows.length; start += 64) {
     signal.throwIfAborted();
-    return days;
+    for (const receipt of await openTimeReceipts(id, rows.slice(start, start + 64), signal)) {
+      if (receipt.kind === "week_pin") throw new Error("Unexpected pin in time totals.");
+      const amount = receipt.standard[1];
+      // A zero-only date would reveal a recorded action without any earned time.
+      if (amount > 0) totals.set(receipt.day, (totals.get(receipt.day) ?? 0) + amount);
+    }
+  }
+  return [...totals].map(([date, amount]) => ({ date, amount }));
+}
+
+/** Prepare strict daily sums outside a transaction. Only the final audience snapshot can release them. */
+export async function prepareFriendTimeDays(auth: HostedNativeMemberAuth, requested: readonly string[],
+  window: { from?: string; to: string }, signal: AbortSignal) {
+  const { allowed } = await timeAudience(auth, requested);
+  const owners = await getPrisma().hostedMember.findMany({
+    where: { id: { in: allowed } },
+    select: { id: true, healthTimeEntries: {
+      where: { kind: { in: ["occurrence", "week_seal"] }, day: { gte: window.from && dbDate(window.from), lte: dbDate(window.to) } },
+      orderBy: { day: "asc" },
+    } },
   });
+  const prepared = new Map<string, Days>();
+  const failures = new Map<string, unknown>();
+  for (const { id, healthTimeEntries } of owners) {
+    try {
+      prepared.set(id, await sumDays(id, healthTimeEntries, signal));
+    } catch (error) {
+      signal.throwIfAborted();
+      failures.set(id, error);
+    }
+  }
+  return async function disclose() {
+    const { allowed: current, cohort } = await timeAudience(auth, requested);
+    signal.throwIfAborted();
+    const days = new Map<string, Days | null>(requested.map(id => [id, null]));
+    for (const id of current) {
+      if (failures.has(id)) throw failures.get(id);
+      days.set(id, prepared.get(id) ?? null);
+    }
+    return { cohort, days };
+  };
 }

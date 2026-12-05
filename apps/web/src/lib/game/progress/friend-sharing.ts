@@ -1,4 +1,5 @@
 import "server-only";
+import type { Prisma } from "@prisma/client";
 import { buildHostedVaultShareProjectionScopeKey } from "@murphai/hosted-execution/vault-share";
 import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import { getPrisma } from "../../prisma";
@@ -21,8 +22,8 @@ export interface FriendRoom {
 }
 
 /** Rooms remain the sole health-sharing owner; a group-game acquaintance gains no grant. */
-export async function readFriendRooms(memberId: string, friendIds: readonly string[], incomingMetric?: "steps" | "sleep" | "time"): Promise<FriendRoom[]> {
-  const db = getPrisma();
+export async function readFriendRooms(memberId: string, friendIds: readonly string[], incomingMetric?: "steps" | "sleep" | "time",
+  db: Prisma.TransactionClient = getPrisma()): Promise<FriendRoom[]> {
   if (!friendIds.length) return [];
   const games = await db.game.findMany({ where: { maxPlayers: 2, status: { in: ["live", "settled"] },
     chatContainerMemberId: { not: null }, AND: [
@@ -49,7 +50,7 @@ export async function readFriendRooms(memberId: string, friendIds: readonly stri
     projectionScopeKey: buildHostedVaultShareProjectionScopeKey(incomingScope),
   } } };
   const [groups, containers, shares] = await Promise.all([
-    db.hostedGroup.findMany({ where: { runtimeMemberId: { in: roomIds }, ...(incoming && { runtimeMember: incoming }) },
+    db.hostedGroup.findMany({ where: { runtimeMemberId: { in: roomIds }, runtimeMember: incoming },
       select: { id: true, runtimeMemberId: true, members: { take: 3, select: { id: true, memberId: true } } } }),
     db.hostedThreadContainer.findMany({ where: { memberId: { in: roomIds } },
       select: { memberId: true, participants: { where: { removedAt: null }, take: 3, select: { participantMemberId: true } } } }),

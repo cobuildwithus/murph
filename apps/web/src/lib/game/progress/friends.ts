@@ -63,7 +63,7 @@ export function friendsView(input: {
   const rows: Friends["rows"] = [...ranked, ...unranked].map(({ person, total, ranked: hasTotal }) => {
     const identity = { memberId: person.memberId, firstName: person.firstName, avatarUrl: person.avatarUrl,
       me: person.me, invited: false, joinedOn: person.joinedOn };
-    return person.daily === null ? { ...identity, private: true, rank: null, total: null }
+    return person.daily === null || measure.id === "time" && !person.me && !hasTotal ? { ...identity, private: true, rank: null, total: null }
       : { ...identity, private: false, rank: hasTotal && ranked.length > 1 ? friendRank(ranked, total) : null,
         total: hasTotal ? friendAmount(total, measure, input.units) : null };
   });

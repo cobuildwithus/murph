@@ -14,7 +14,7 @@ import type { FriendSeries } from "./friends";
 type Db = Pick<Prisma.TransactionClient, "$queryRaw" | "gamePlayer">;
 type Profile = Pick<GameProfile, "memberId" | "firstNameEncrypted" | "photoKey" | "createdAt" | "timeZone">;
 
-export function visiblePartners(memberId: string) {
+function visiblePartners(memberId: string) {
   return Prisma.sql`SELECT m.id FROM hosted_member m
     WHERE m.suspended_at IS NULL AND m.id <> ${memberId} AND m.id IN (${gamePartnersSql(memberId)})
       AND NOT EXISTS (SELECT 1 FROM game_block b WHERE b.blocker_member_id = ${memberId} AND b.blocked_member_id = m.id)
@@ -40,13 +40,15 @@ export async function friendCohortIds(memberId: string, db: Db) {
   return { ids: [memberId, ...partners.map(partner => partner.id)], departure };
 }
 
-export async function readFriendCohort(memberId: string) {
+export async function readFriendCohort(memberId: string, selected?: string) {
   const db = getPrisma();
   const [profiles, departure] = await progressReads(
     db.$queryRaw<Profile[]>(Prisma.sql`
       SELECT member_id AS "memberId", first_name_encrypted AS "firstNameEncrypted", photo_key AS "photoKey",
         created_at AS "createdAt", time_zone AS "timeZone" FROM game_profile
-      WHERE member_id IN (SELECT ${memberId} UNION ALL ${visiblePartners(memberId)}) ORDER BY member_id`),
+      WHERE member_id IN (SELECT ${memberId} UNION ALL ${visiblePartners(memberId)})
+        ${selected ? Prisma.sql`AND member_id IN (${memberId}, ${selected})` : Prisma.empty}
+      ORDER BY member_id`),
     latestDeparture(memberId, db),
   );
   const ownProfile = profiles.find(profile => profile.memberId === memberId);

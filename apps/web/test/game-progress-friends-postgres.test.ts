@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
-import { readFriendTimeDays } from "../src/lib/health-time/friends";
+import * as friendTime from "../src/lib/health-time/friends";
 import * as receipts from "../src/lib/health-time/receipt";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
 import { hostedAuthAdapter } from "../src/lib/better-auth/adapter";
 import { readHostedAuthSession } from "../src/lib/better-auth/session";
+import * as gameCrypto from "../src/lib/game/crypto";
+import { runWithPrismaOperationTimings, type PrismaOperationTiming } from "../src/lib/prisma-operation-timing";
 import { sealGameText } from "../src/lib/game/crypto";
 import { lockGamePair } from "../src/lib/game/blocks";
 import { friendsSchema } from "../src/lib/game/progress/contract";
@@ -298,7 +300,7 @@ describe.skipIf(!enabled)("Friends deferred inference with PostgreSQL", () => {
 });
 
 describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
-  async function pair() {
+  async function pair({ emptyPeer = false } = {}) {
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
     for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv(`MURPH_HEALTH_${flag}_MEMBER_IDS`, "*");
     const { ava: viewer, leo: peer, shared, auth } = await fixture("Fixture drill");
@@ -331,22 +333,25 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     await db.$transaction(await prepareTimeEntries(viewer, 0, [
       pin("2026-10-19"), seal("2026-10-19", 7200), pin("2026-11-16"), occurrence(12047, "first"),
     ]));
-    await db.$transaction(await prepareTimeEntries(peer, 0, [
+    if (!emptyPeer) await db.$transaction(await prepareTimeEntries(peer, 0, [
       pin("2026-11-09"), pin("2026-11-16"), occurrence(11700, "first"), occurrence(347, "second"), seal("2026-11-09", 2700),
     ]));
-    const daily = (ids: string[]) => readFriendTimeDays(auth, ids, { to: "2026-11-16" }, new AbortController().signal);
-    return { viewer, peer, shared, room, daily };
+    const daily = async (ids: string[]) => {
+      const disclose = await friendTime.prepareFriendTimeDays(auth, ids, { to: "2026-11-16" }, new AbortController().signal);
+      return (await disclose()).days;
+    };
+    return { viewer, peer, shared, room, daily, sessionId: auth.sessionId };
   }
 
-  const board = async (query: string) => {
+  const rawBoard = async (query: string): Promise<unknown> => {
     const response = await GET(new Request(`https://example.test/api/game/v1/progress/friends?measure=time&${query}`));
     expect(response.status).toBe(200);
-    return friendsSchema.parse(await response.json());
+    return response.json();
   };
+  const board = async (query: string) => friendsSchema.parse(await rawBoard(query));
 
   it("opens only standard daily sums for a pair without grants and ranks each calendar window", async () => {
     const { viewer, peer, daily } = await pair();
-    const gamesRead = vi.spyOn(friendGames, "readFriendGameSeries");
     const stranger = await member("Outside");
     expect(await daily([peer, stranger])).toEqual(new Map([
       [peer, [{ date: "2026-11-15", amount: 2700 }, { date: "2026-11-16", amount: 12047 }]], [stranger, null],
@@ -365,36 +370,120 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     const prior = await board("range=week&back=1");
     expect(prior.rows.find(row => !row.me)?.total).toEqual({ value: 2700, unit: "seconds", text: "45m" });
     expect(prior.rows.find(row => row.me)).toMatchObject({ private: false, rank: null, total: null });
-    expect(gamesRead).not.toHaveBeenCalled();
     expect(mocks.after).not.toHaveBeenCalled();
     vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
     expect(await daily([peer])).toEqual(new Map([[peer, null]]));
     expect((await board("range=week")).rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
   });
 
-  it.each(["consent", "block", "departure", "room", "flag"])("withholds a peer who loses %s during the read", async loss => {
-    const { viewer, peer, shared, room, daily } = await pair();
-    const open = receipts.openTimeReceipts;
-    const spy = vi.spyOn(receipts, "openTimeReceipts").mockImplementationOnce(async (...args) => {
-      const result = await open(...args);
-      if (loss === "consent") await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
-      if (loss === "block") await db.gameBlock.create({ data: { blockerMemberId: peer, blockedMemberId: viewer } });
-      if (loss === "departure") await db.gamePlayer.update({ where: { gameId_memberId: { gameId: shared, memberId: peer } }, data: { leftAt: new Date() } });
-      if (loss === "room") await db.hostedThreadContainerParticipant.update({
-        where: { containerMemberId_participantMemberId: { containerMemberId: room, participantMemberId: peer } }, data: { removedAt: new Date() },
+  it.each(["consent", "block", "departure", "room", "flag", "session", "viewer consent", "viewer flag"])(
+    "checks %s at disclosure after the ledger helper returns", async loss => {
+      const { viewer, peer, shared, room, sessionId } = await pair();
+      const read = friendTime.prepareFriendTimeDays;
+      const loaded = vi.spyOn(friendTime, "prepareFriendTimeDays").mockImplementationOnce(async (...args) => {
+        const result = await read(...args);
+        if (loss === "consent" || loss === "viewer consent") await revokeHostedConsentScope({
+          memberId: loss === "consent" ? peer : viewer, scope: "launch.health-data", prisma: db,
+        });
+        if (loss === "block") await db.gameBlock.create({ data: { blockerMemberId: peer, blockedMemberId: viewer } });
+        if (loss === "departure") await db.gamePlayer.update({
+          where: { gameId_memberId: { gameId: shared, memberId: peer } }, data: { leftAt: new Date() },
+        });
+        if (loss === "room") await db.hostedThreadContainerParticipant.update({
+          where: { containerMemberId_participantMemberId: { containerMemberId: room, participantMemberId: peer } }, data: { removedAt: new Date() },
+        });
+        if (loss === "flag" || loss === "viewer flag") vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", loss === "flag" ? viewer : peer);
+        if (loss === "session") await db.hostedAuthRecord.delete({ where: { model_id: { model: "session", id: sessionId } } });
+        return result;
       });
-      if (loss === "flag") vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
-      return result;
+      const response = await GET(new Request(`https://example.test/api/game/v1/progress/friends?measure=time&range=week&with=${peer}`));
+      expect(loaded).toHaveBeenCalledOnce();
+      if (["room", "consent", "flag"].includes(loss)) {
+        expect(response.status).toBe(200);
+        const result = friendsSchema.parse(await response.json());
+        expect(result.rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
+        expect(result.chart.map(line => line.memberId)).toEqual([viewer]);
+      } else {
+        expect(response.status).toBe(loss === "session" ? 401 : loss === "viewer consent" ? 403 : 404);
+      }
     });
-    expect(await daily([peer])).toEqual(new Map([[peer, null]]));
-    expect(spy).toHaveBeenCalledOnce();
-    expect(await daily([peer])).toEqual(new Map([[peer, null]]));
-    expect(spy).toHaveBeenCalledOnce();
+
+  it("returns identical complete Rankings and Numbers responses for empty, disabled and withdrawn peers", async () => {
+    const { viewer, peer, daily } = await pair({ emptyPeer: true });
+    expect((await daily([peer])).get(peer)).toEqual([]);
+    const both = () => Promise.all(["", `&with=${peer}`].map(withPeer => rawBoard("range=week" + withPeer)));
+    const empty = await both();
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
+    expect(await both()).toEqual(empty);
+    expect((await daily([peer])).get(peer)).toBeNull();
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "*");
+    await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
+    expect(await both()).toEqual(empty);
+    for (const body of empty) {
+      const result = friendsSchema.parse(body);
+      expect(result.rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
+      expect(result.chart.map(line => line.memberId)).toEqual([viewer]);
+    }
+  });
+
+  it("checks the same room queries for an empty, disabled or withdrawn peer", async () => {
+    const { viewer, peer } = await pair({ emptyPeer: true });
+    const counts = async () => {
+      const ops: PrismaOperationTiming[] = [];
+      await runWithPrismaOperationTimings(ops, () => board(`range=week&with=${peer}`));
+      return ["Game.findMany", "HostedGroup.findMany", "HostedThreadContainer.findMany"]
+        .map(key => ops.filter(op => op.key === key).length);
+    };
+    const empty = await counts();
+    expect(empty.every(n => n >= 2)).toBe(true);
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", viewer);
+    expect(await counts()).toEqual(empty);
+    vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "*");
+    await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
+    expect(await counts()).toEqual(empty);
+  });
+
+  it("keeps a failed receipt local to a peer who withdraws before disclosure", async () => {
+    const { viewer, peer } = await pair();
+    const open = receipts.openTimeReceipts;
+    vi.spyOn(receipts, "openTimeReceipts").mockImplementation(async (id, ...args) => {
+      if (id !== peer) return open(id, ...args);
+      await revokeHostedConsentScope({ memberId: peer, scope: "launch.health-data", prisma: db });
+      throw new Error("Unreadable fixture receipt");
+    });
+    const result = await board("range=week");
+    expect(result.rows.find(row => !row.me)).toMatchObject({ private: true, rank: null, total: null });
+    expect(result.chart.map(line => line.memberId)).toEqual([viewer]);
+  });
+
+  it("opens only the selected pair's profile names on Numbers", async () => {
+    const { viewer, peer } = await pair();
+    const others = await Promise.all(Array.from({ length: 8 }, (_, i) => member(`Extra ${i}`)));
+    await game([viewer, ...others], "Fixture drill");
+    const open = vi.spyOn(gameCrypto, "openGameTexts");
+    await board(`range=week&with=${peer}`);
+    const names = open.mock.calls.flatMap(([rows]) => rows.filter(r => r.table === "game_profile").map(r => r.memberId));
+    expect(names.sort()).toEqual([viewer, peer].sort());
+  });
+
+  it("switches from an exercise to Time and directly back with the same catalog", async () => {
+    await pair();
+    const exercise = async () => friendsSchema.parse(await (await readFriends()).json());
+    const first = await exercise();
+    mocks.after.mockClear();
+    const result = await board("range=month&warm=exercises");
+    expect(result.pills).toEqual(first.pills);
+    expect(result.pills.map(pill => pill.id)).toContain("pushups.reps");
+    expect(result.warmBoards).toBeUndefined();
+    expect(mocks.after).not.toHaveBeenCalled();
+    expect((await exercise()).pills).toEqual(result.pills);
   });
 
   it("fails the board on an unreadable counted receipt and rechecks the viewer after opening", async () => {
     const { viewer, peer, daily } = await pair();
     await db.healthTimeEntry.updateMany({ where: { memberId: peer, kind: "week_seal" }, data: { receiptEncrypted: "invalid" } });
+    const response = await GET(new Request("https://example.test/api/game/v1/progress/friends?measure=time&range=all"));
+    expect(response.status).toBe(503);
     await expect(daily([peer])).rejects.toThrow();
     const open = receipts.openTimeReceipts;
     vi.spyOn(receipts, "openTimeReceipts").mockImplementationOnce(async (...args) => {
