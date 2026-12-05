@@ -1066,6 +1066,14 @@ async function holdPreparedClinicalDocument(vaultRoot: string, job: Job, reason:
   return { receipt, canonical: null, counts: job.counts, readback: job.lastReadback };
 }
 
+export async function completedClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string, sources: ClinicalStructuredSource[]) {
+  const job = await readOptional(jobPath(vaultRoot, jobId));
+  const parsed = jobSchema.safeParse(job);
+  return parsed.success && parsed.data.jobId === jobId && parsed.data.root.sha256 === jobId && parsed.data.root.manifestPath === manifestPath && parsed.data.status === "complete"
+    && sources.every(source => parsed.data.structuredSources?.some(prior => prior.sha256 === source.sha256
+      && prior.rawRef === source.rawRef && prior.resourceId === source.resourceId && prior.resourceType === source.resourceType));
+}
+
 export async function readClinicalEnrichmentStatus(input: { vaultRoot: string; jobId: string }) {
   const job = await readJob(input.vaultRoot, input.jobId);
   return { status: job.status, counts: job.counts, nextAttemptAt: job.nextAttemptAt, reason: job.reason, holdReasons: job.holdReasons };

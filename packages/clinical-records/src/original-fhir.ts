@@ -76,3 +76,62 @@ export function indexOriginalClinicalResources(text: string): ReadonlyMap<string
   }
   return index;
 }
+
+/**
+ * Compare admitted search pages across retrievals without changing stored bytes.
+ * Keep resource metadata, original number tokens, entry order and Bundle extensions.
+ * Opaque entry URLs can associate included resources, so keep them when referenced.
+ */
+export function clinicalSearchPageComparison(text: string): string {
+  const root = readOriginalJson(text);
+  if (!(root instanceof Map) || root.get("resourceType") !== "Bundle" || root.get("type") !== "searchset") {
+    return canonical(root);
+  }
+  root.delete("id");
+  const meta = root.get("meta");
+  if (meta instanceof Map) {
+    meta.delete("lastUpdated");
+    if (!meta.size) root.delete("meta");
+  }
+  const links = root.get("link");
+  if (Array.isArray(links)) {
+    const retained = links.filter(link => !(link instanceof Map && link.size === 2 && typeof link.get("url") === "string"
+      && (link.get("relation") === "self" || link.get("relation") === "next")));
+    if (retained.length) root.set("link", retained);
+    else root.delete("link");
+  }
+  omitEphemeralEntryUrls(root);
+  return canonical(root);
+}
+
+// Only unreferenced, Bundle-local UUIDs on uniquely identified resources are incidental.
+// Other fullUrls can identify an issuer, an unidentified resource, or a cross-resource link.
+function omitEphemeralEntryUrls(bundle: Map<string, Value>) {
+  const entries = bundle.get("entry");
+  if (!Array.isArray(entries)) return;
+  if (!entries.some(entry => entry instanceof Map && entry.has("fullUrl"))) return;
+  const uuid = /urn:uuid:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/giu;
+  const mentions = new Map<string, number>();
+  for (const [url] of canonical(bundle).matchAll(uuid)) {
+    const key = url.toLowerCase();
+    mentions.set(key, (mentions.get(key) ?? 0) + 1);
+  }
+  if (!mentions.size) return;
+  const identities = new Map<string, number>();
+  const candidates = [];
+  for (const entry of entries) {
+    if (!(entry instanceof Map)) continue;
+    const resource = entry.get("resource");
+    if (!(resource instanceof Map)) continue;
+    const id = resource.get("id");
+    const type = resource.get("resourceType");
+    if (typeof id !== "string" || !id || typeof type !== "string" || !type) continue;
+    const identity = JSON.stringify([type, id]);
+    identities.set(identity, (identities.get(identity) ?? 0) + 1);
+    const url = entry.get("fullUrl");
+    if (typeof url === "string" && mentions.get(url.toLowerCase()) === 1) candidates.push({ entry, identity });
+  }
+  for (const { entry, identity } of candidates) {
+    if (identities.get(identity) === 1) entry.delete("fullUrl");
+  }
+}

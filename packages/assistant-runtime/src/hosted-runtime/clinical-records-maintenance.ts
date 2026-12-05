@@ -36,6 +36,7 @@ import {
   createHostedBackgroundMaintenanceCancellation,
 } from "./background-maintenance-cancellation.ts";
 
+import { ClinicalRetrievalPrefix } from "./clinical-retrieval-prefix.ts";
 import { fetchPendingClinicalDocuments, stageClinicalPageDocuments } from "./clinical-records-maintenance-documents.ts";
 import { admitHostedClinicalEnrichmentWake } from "./clinical-enrichment-wake.ts";
 
@@ -53,8 +54,9 @@ type ClinicalRecordsVaultModule = {
     identity: Pick<ClinicalFhirRetrievalCheckpointIdentity, "generation" | "runId">;
     vaultRoot: string;
   }): Promise<void>;
+  checkRepeatedClinicalPage: typeof import("@murphai/vault-usecases/clinical-records").checkRepeatedClinicalPage;
   importClinicalFhirSnapshot(
-    input: ClinicalFhirSnapshotImportInput,
+    input: ClinicalFhirSnapshotImportInput, pageIndex?: number,
   ): Promise<Omit<ClinicalFhirSnapshotImportResult, "receipt">>;
   readClinicalFhirRetrievalCheckpoint(input: {
     identity: ClinicalFhirRetrievalCheckpointIdentity;
@@ -190,10 +192,17 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       })) ?? emptyRetrievalCheckpoint();
   }
 
-  await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
+  let hasAdmittedPage = checkpoint.successfulPageCount > checkpoint.pages.length;
+  const prefix = new ClinicalRetrievalPrefix(input.vaultRoot);
+  let recoveryMayRefetchPages = false;
+  const persist = (state = checkpoint) => persistRetrievalCheckpoint({
+    checkpoint: recoveryMayRefetchPages ? interruptedPaginationCheckpoint(state) : state, checkpointIdentity, input, vaultModule,
+  });
+  const persistProgress = async () => { if (!prefix.pending) await persist(); };
+  await persist();
   const fetchDocuments = () => fetchPendingClinicalDocuments({
     checkpoint, retrievalProtocol: checkpointIdentity.retrievalProtocol, generation: checkpointIdentity.generation, runId: checkpointIdentity.runId, port, signal: input.signal,
-    persist: () => persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule }),
+    persist: persistProgress,
     throwIfPreempted: () => throwIfPreempted(input),
   });
   const retrievalWork = checkpointIdentity.retrievalSlices;
@@ -209,18 +218,16 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       checkpoint,
       retrievalWork,
     });
-    await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
+    await persist();
     throwIfPreempted(input);
   }
 
-  const flushBatch = async () => {
-    if (checkpoint.pages.length === 0) return;
-    await fetchDocuments();
+  const makeSnapshot = () => {
     const page = checkpoint.pages[0]!;
     const scope = retrievalWork.find((slice) => slice.queryScopeId === page.queryScopeId && slice.sliceId === page.sliceId);
     if (!scope) throw new HostedClinicalRecordsRuntimeError("CLINICAL_RECORDS_SCOPE_UNAVAILABLE", "Clinical page scope is unavailable.");
     const nextPageUrlHash = clinicalPageNextUrlHash(page.content);
-    const result = await (input.importSnapshot ?? vaultModule.importClinicalFhirSnapshot)({
+    return {
       assertCurrent: () => assertClinicalRecordsRunCurrent({ allowAuthorizationRequired: checkpoint.authorizationRequired, expectedProtocol: checkpointIdentity.retrievalProtocol, input, port }),
       attachments: checkpoint.attachments,
       documentAttachments: checkpoint.documentAttachments,
@@ -247,7 +254,12 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       signal: input.signal,
       sourceSystem,
       vaultRoot: input.vaultRoot,
-    });
+    } satisfies ClinicalFhirSnapshotImportInput;
+  };
+  const publishBatch = async (pageIndex?: number) => {
+    const snapshot = makeSnapshot();
+    const writer = input.importSnapshot ?? vaultModule.importClinicalFhirSnapshot;
+    const result = input.importSnapshot ? await writer(snapshot) : await writer(snapshot, pageIndex);
     if (checkpoint.documentAttachments.some((attachment) => attachment.status === "downloaded") || result.structuredEnrichmentSources?.length) {
       const { enqueueClinicalEnrichment } = await import("@murphai/vault-usecases/clinical-enrichment");
       const { jobId } = await enqueueClinicalEnrichment({
@@ -268,6 +280,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
         occurredAt: input.wake.occurredAt,
       });
     }
+    hasAdmittedPage = true;
     checkpoint.importedCounts.createdCount += result.canonical.createdCount;
     checkpoint.importedCounts.retractedCount += result.canonical.retractedCount;
     checkpoint.importedCounts.skippedExistingCount += result.canonical.skippedExistingCount;
@@ -279,14 +292,77 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     checkpoint.importedCounts.incompleteRevisionCount += result.incompleteRevisionCount;
     checkpoint.previousBatch = { manifestPath: result.manifestPath, sha256: result.manifestSha256 };
     checkpoint.batchIndex += 1;
-    checkpoint.pages = [];
-    checkpoint.attachments = [];
-    checkpoint.documentAttachments = [];
-    checkpoint.totalBodyBytes = 0;
-    checkpoint.totalResourceCount = 0;
-    checkpoint.resourcePageStartIndex = 0;
-    await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
+    clearStagedPage(checkpoint);
+    await persist();
     throwIfPreempted(input);
+  };
+
+  let predecessor: Awaited<ReturnType<ClinicalRecordsVaultModule["checkRepeatedClinicalPage"]>> = null;
+  let physicalTip: Pick<ClinicalFhirRetrievalCheckpoint, "batchIndex" | "previousBatch"> | undefined;
+  const closeRepeatedSlice = async () => {
+    recoveryMayRefetchPages = false;
+    if (physicalTip) Object.assign(checkpoint, physicalTip);
+    await prefix.clear();
+    physicalTip = undefined;
+    predecessor = null;
+  };
+  const flushBatch = async (pageIndex?: number) => {
+    if (!checkpoint.pages.length) return;
+    await fetchDocuments();
+    // Only independent slice roots and their still-unpublished successors can be elided.
+    const canCheck = pageIndex !== undefined && !input.importSnapshot && (pageIndex === 0 || prefix.pending);
+    const repeated = canCheck ? await vaultModule.checkRepeatedClinicalPage(makeSnapshot(), pageIndex, predecessor?.previous) : null;
+    if (repeated) {
+      hasAdmittedPage = true;
+      if (checkpoint.cursor) {
+        // Re-fetching the second page after a crash can select a different third URL.
+        // Web counts unique provider URLs. Both runner versions must report partial
+        // coverage if recovery can no longer reproduce every fetch from this attempt.
+        if (prefix.pending && !recoveryMayRefetchPages) {
+          const recovery = await vaultModule.readClinicalFhirRetrievalCheckpoint({ identity: checkpointIdentity, vaultRoot: input.vaultRoot });
+          if (!recovery) throw new Error("Missing clinical pagination recovery checkpoint.");
+          recoveryMayRefetchPages = true;
+          await persist(recovery);
+        }
+        physicalTip ??= { batchIndex: checkpoint.batchIndex, previousBatch: checkpoint.previousBatch };
+        await prefix.append(checkpoint);
+        predecessor = repeated;
+      } else {
+        // The next slice starts at a root. Its physical predecessor is the last published batch.
+        await closeRepeatedSlice();
+      }
+      for (const key of Object.keys(repeated.counts) as (keyof typeof repeated.counts)[]) {
+        checkpoint.importedCounts[key] += repeated.counts[key];
+      }
+      if (checkpoint.cursor) {
+        checkpoint.previousBatch = { manifestPath: repeated.previous.manifestPath, sha256: repeated.manifestSha256 };
+        checkpoint.batchIndex++;
+      }
+      clearStagedPage(checkpoint);
+      await persistProgress();
+      return;
+    }
+    if (prefix.pending) {
+      const current = checkpoint;
+      let index = 0;
+      // Publish the exact fresh prefix before its changed successor, checkpoint by checkpoint.
+      let actual: ClinicalFhirRetrievalCheckpoint | undefined;
+      for await (const staged of prefix.pages()) {
+        checkpoint = staged;
+        if (actual) checkpoint.importedCounts = actual.importedCounts;
+        await persist();
+        await publishBatch(index++);
+        actual = checkpoint;
+      }
+      recoveryMayRefetchPages = false;
+      checkpoint = current;
+      checkpoint.importedCounts = actual!.importedCounts;
+      await persist();
+      physicalTip = undefined;
+      predecessor = null;
+      await prefix.clear();
+    }
+    await publishBatch(pageIndex);
   };
   try {
     await flushBatch();
@@ -313,7 +389,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       throwIfPreempted(input);
       if (checkpoint.cursor && checkpoint.seenCursors.includes(checkpoint.cursor)) {
         return await terminalFailureAfterClearingCheckpoint({
-          checkpoint,
+          hasAdmittedPage, checkpoint,
           checkpointIdentity,
           errorCode: "cursor_cycle",
           input,
@@ -322,6 +398,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       }
 
       const requestedCursor = checkpoint.cursor;
+      const pageIndex = currentSlicePageIndex(checkpoint);
       const responsePayload = await port.fetchPage(
         {
           cursor: checkpoint.cursor,
@@ -340,17 +417,13 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       checkpoint.pageFetchCount += 1;
       if (response.status === "unavailable") {
         if (response.retryable) {
-          await persistRetrievalCheckpoint({
-            checkpoint,
-            checkpointIdentity,
-            input,
-            vaultModule,
-          });
+          await persistProgress();
           throw new HostedClinicalRecordsRuntimeError(
             "CLINICAL_RECORDS_PAGE_RETRYABLE",
             "Hosted clinical records page is temporarily unavailable.",
           );
         }
+        await closeRepeatedSlice();
         if (response.errorCode === HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE) {
           finalizeAuthorizationRequiredCheckpoint({ checkpoint, retrievalWork });
         } else {
@@ -367,7 +440,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
           checkpoint.seenCursors = [];
           checkpoint.seenPageUrlHashes = [];
         }
-        await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
+        await persistProgress();
         throwIfPreempted(input);
         break;
       }
@@ -375,8 +448,9 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
 
       const pageBodyBytes = Buffer.byteLength(response.body, "utf8");
       if (pageBodyBytes > CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES) {
+        await closeRepeatedSlice();
         finishIncompleteRetrieval({ checkpoint, retrievalWork, code: "page_size_exceeded" });
-        await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
+        await persistProgress();
         break retrieval;
       }
       let pageResourceCount: number;
@@ -384,7 +458,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
         pageResourceCount = countClinicalFhirPageResources(response.body);
       } catch {
         return await terminalFailureAfterClearingCheckpoint({
-          checkpoint,
+          hasAdmittedPage, checkpoint,
           checkpointIdentity,
           errorCode: "invalid_fhir_page",
           input,
@@ -392,17 +466,18 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
         });
       }
       if (pageResourceCount > CLINICAL_RAW_MANIFEST_MAX_RESOURCES_PER_FILE) {
+        await closeRepeatedSlice();
         finishIncompleteRetrieval({
           checkpoint,
           retrievalWork,
           code: "page_resource_limit_exceeded",
         });
-        await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
+        await persistProgress();
         break retrieval;
       }
       if (response.pageUrlHash && checkpoint.seenPageUrlHashes.includes(response.pageUrlHash)) {
         return await terminalFailureAfterClearingCheckpoint({
-          checkpoint,
+          hasAdmittedPage, checkpoint,
           checkpointIdentity,
           errorCode: "cursor_cycle",
           input,
@@ -450,8 +525,8 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
         checkpoint.seenCursors = [];
         checkpoint.seenPageUrlHashes = [];
       }
-      await persistRetrievalCheckpoint({ checkpoint, checkpointIdentity, input, vaultModule });
-      await flushBatch();
+      await persistProgress();
+      await flushBatch(pageIndex);
       throwIfPreempted(input);
     }
 
@@ -464,6 +539,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     if (isClinicalFhirSnapshotRejectedError(error)) {
       await clearRetrievalCheckpoint({ checkpointIdentity, input, vaultModule });
       const failure = terminalFailure({
+        hasAdmittedPage,
         counts: checkpointOutcomeCounts(checkpoint, checkpointIdentity),
         checkpointIdentity,
         errorCode: "snapshot_rejected",
@@ -479,6 +555,8 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
       };
     }
     throw error;
+  } finally {
+    await prefix.clear();
   }
   await clearRetrievalCheckpoint({ checkpointIdentity, input, vaultModule });
   const { incompleteRevisionCount, ...importedCounts } = checkpoint.importedCounts;
@@ -491,13 +569,14 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     checkpoint.errors.length > 0 || incompleteRevisionCount > 0
       ? "partial"
       : "completed";
+  const firstError = primaryRetrievalError(checkpoint);
   const outcome = {
     ...await terminalClinicalProof(checkpointIdentity.retrievalProtocol, checkpoint, input),
     counts,
     ...(checkpoint.authorizationRequired
       ? { errorCode: HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE }
-      : checkpoint.errors[0]
-        ? { errorCode: checkpoint.errors[0].code }
+      : firstError
+        ? { errorCode: firstError.code }
         : incompleteRevisionCount > 0
           ? { errorCode: "incomplete-source-revision" }
           : {}),
@@ -519,6 +598,30 @@ async function loadClinicalRecordsVaultModule(): Promise<ClinicalRecordsVaultMod
   return await loadRuntimeModule<ClinicalRecordsVaultModule>(
     CLINICAL_RECORDS_VAULT_MODULE_SPECIFIER,
   );
+}
+
+const PAGINATION_REPLAYED = "pagination-replayed";
+
+function primaryRetrievalError(checkpoint: ClinicalFhirRetrievalCheckpoint) {
+  return checkpoint.errors.find(error => error.code !== PAGINATION_REPLAYED) ?? checkpoint.errors[0];
+}
+
+function interruptedPaginationCheckpoint(checkpoint: ClinicalFhirRetrievalCheckpoint): ClinicalFhirRetrievalCheckpoint {
+  if (checkpoint.errors.length) return checkpoint;
+  return { ...checkpoint, errors: [{ code: PAGINATION_REPLAYED, message: "The interrupted search may have returned different continuation pages." }] };
+}
+
+function currentSlicePageIndex(checkpoint: ClinicalFhirRetrievalCheckpoint) {
+  return checkpoint.cursor ? checkpoint.seenCursors.length + 1 : 0;
+}
+
+function clearStagedPage(checkpoint: ClinicalFhirRetrievalCheckpoint) {
+  checkpoint.pages = [];
+  checkpoint.attachments = [];
+  checkpoint.documentAttachments = [];
+  checkpoint.totalBodyBytes = 0;
+  checkpoint.totalResourceCount = 0;
+  checkpoint.resourcePageStartIndex = 0;
 }
 
 function emptyRetrievalCheckpoint(): ClinicalFhirRetrievalCheckpoint {
@@ -619,6 +722,7 @@ async function clearRetrievalCheckpoint(input: {
 }
 
 async function terminalFailureAfterClearingCheckpoint(input: {
+  hasAdmittedPage: boolean;
   checkpoint: ClinicalFhirRetrievalCheckpoint;
   checkpointIdentity: ClinicalFhirRetrievalCheckpointIdentity;
   errorCode: string;
@@ -630,6 +734,7 @@ async function terminalFailureAfterClearingCheckpoint(input: {
 }): Promise<HostedClinicalRecordsSyncMetrics> {
   await clearRetrievalCheckpoint(input);
   return terminalFailure({
+    hasAdmittedPage: input.hasAdmittedPage,
     counts: checkpointOutcomeCounts(input.checkpoint, input.checkpointIdentity),
     checkpointIdentity: input.checkpointIdentity,
     errorCode: input.errorCode,
@@ -714,11 +819,12 @@ function throwIfPreempted(input: {
 }
 
 function terminalFailure(input: {
+  hasAdmittedPage: boolean;
   checkpointIdentity: ClinicalFhirRetrievalCheckpointIdentity;
   counts: HostedClinicalRecordsOutcomeCounts;
   errorCode: string;
 }): HostedClinicalRecordsSyncMetrics {
-  const status = input.counts.rawFileCount > 0 ? "partial" : "failed";
+  const status = input.hasAdmittedPage ? "partial" : "failed";
   return {
     counts: input.counts,
     outcome: {

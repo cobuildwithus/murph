@@ -5,6 +5,7 @@ import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   CLINICAL_RAW_MANIFEST_MAX_RESOURCE_FILES,
@@ -35,6 +36,7 @@ import {
 import type { EventImportDecision } from "@murphai/contracts";
 import {
   applyCanonicalWriteBatch,
+  clinicalUnitPublication,
   readClinicalChangeReceipt,
   type ClinicalChangeReceipt,
   type ClinicalChangeReceiptIdentity,
@@ -48,6 +50,7 @@ import {
 } from "@murphai/runtime-state/node";
 import * as z from "@murphai/contracts/zod-runtime";
 
+import { currentClinicalSliceWasStaged, retainedClinicalPage, rememberClinicalPage } from "./clinical-repeat-evidence.ts";
 import { clinicalStructuredSources, type ClinicalStructuredSource } from "./clinical-structured-enrichment.ts";
 import { retainUnchangedClinicalParserHolds } from "./clinical-parser-holds.ts";
 import { confirmUnchangedClinicalSources, keptClinicalSources, keptClinicalSourcesOnReplay, type ClinicalKeptAttachment, type ClinicalKeptSource } from "./clinical-source-resources.ts";
@@ -519,13 +522,18 @@ export async function importAppleHealthClinicalBatch(input: {
   return { r4: resources.length, skipped, snapshot };
 }
 
-export function importClinicalFhirSnapshot(input: ClinicalFhirSnapshotImportInput): Promise<ClinicalFhirSnapshotImportResult> {
-  return importClinicalSnapshot(input);
+export async function importClinicalFhirSnapshot(input: ClinicalFhirSnapshotImportInput, pageIndex?: number): Promise<ClinicalFhirSnapshotImportResult> {
+  const result = await importClinicalSnapshot(input);
+  if (pageIndex !== undefined) {
+    // A disposable lookup must never strand a published batch before its enrichment admission.
+    await rememberClinicalPage(input, pageIndex, result).catch(() => undefined);
+  }
+  return result;
 }
 
-async function importClinicalSnapshot(
-  input: ClinicalSnapshotInput,
-): Promise<ClinicalFhirSnapshotImportResult> {
+type PreviousPage = NonNullable<Parameters<ClinicalImporterModule["buildClinicalImportPlanFromSnapshot"]>[0]["previousBatch"]>;
+
+async function planClinicalSnapshot(input: ClinicalSnapshotInput, predecessor?: PreviousPage) {
   await yieldClinicalFhirImportControl(input.signal ?? null);
   let prepared: ReturnType<typeof prepareClinicalFhirSnapshot>;
   try {
@@ -538,7 +546,7 @@ async function importClinicalSnapshot(
     CLINICAL_IMPORTER_MODULE_SPECIFIER,
   );
   input.signal?.throwIfAborted();
-  const previousBatch = await readPreviousClinicalBatch(input);
+  const previousBatch = predecessor ?? await readPreviousClinicalBatch(input);
   const attachmentFiles = await prepareClinicalDocumentExtraction(input);
   let plan: ClinicalImportPlan;
   let executableDecisions: EventImportDecision[];
@@ -557,6 +565,78 @@ async function importClinicalSnapshot(
   } catch (error) {
     throw new ClinicalFhirSnapshotRejectedError(error);
   }
+  return { prepared, plan, executableDecisions };
+}
+
+/** Validate the fresh page and dry-run its publication against a fully attested retained page. */
+export async function checkRepeatedClinicalPage(input: ClinicalFhirSnapshotImportInput, pageIndex: number, predecessor?: PreviousPage) {
+  if (!input.batch || !input.generation || input.pages.length !== 1 || input.attachments?.some(item => item.extractedText !== undefined)) return null;
+  try {
+    return await previewRetainedPage(input, pageIndex, predecessor);
+  } catch {
+    // The ordinary import rechecks authority, validates input and reports its own failures.
+    input.signal?.throwIfAborted();
+    return null;
+  }
+}
+
+async function previewRetainedPage(input: ClinicalFhirSnapshotImportInput, pageIndex: number, predecessor?: PreviousPage) {
+  const manifest = prepareClinicalFhirSnapshot(input).manifest;
+  if (manifest.schemaVersion !== "murph.clinical-raw-manifest.v3") return null;
+  // The index is disposable. Missing, obsolete or damaged proof takes the normal writer.
+  const retained = await retainedClinicalPage(input, manifest, pageIndex);
+  if (!retained) return null;
+  const { prepared, plan, executableDecisions } = await planClinicalSnapshot(input, predecessor);
+  const page = prepared.pages[0]!;
+  const manifestContent = JSON.stringify(prepared.manifest, null, 2) + "\n";
+  const manifestSha256 = createHash("sha256").update(manifestContent).digest("hex");
+  await input.assertCurrent?.();
+  return withCanonicalWriteLock(input.vaultRoot, async () => {
+    input.signal?.throwIfAborted();
+    // A committed current-run unit must replay its actual evidence and admissions.
+    if (await currentClinicalSliceWasStaged(input.vaultRoot, prepared.manifestPath, manifest)) return null;
+    const retainedDirectory = path.posix.dirname(retained.manifestPath);
+    const currentDirectory = path.posix.dirname(prepared.manifestPath);
+    const decisions = executableDecisions.map(decision => {
+      const items = decision.action === "upsert" ? decision.payload.evidence : decision.evidence;
+      const evidence = items?.map(item => ({ ...item, ...(item.rawRef?.startsWith(currentDirectory + "/")
+        ? { rawRef: retainedDirectory + item.rawRef.slice(currentDirectory.length) } : {}) }));
+      return decision.action === "upsert" ? { ...decision, payload: { ...decision.payload, evidence } } : { ...decision, evidence };
+    });
+    const retainedPage = { ...page, rawPath: retained.rawPath, content: retained.content };
+    const pages = new Map([[retained.rawPath, retained.content]]);
+    const holds = await retainUnchangedClinicalParserHolds({ vaultRoot: input.vaultRoot, decisions, manifest: retained.manifest, pages });
+    const reviews = plan.decisions.filter(d => d.action === "review").length + holds.retainedCount;
+    const publication = await prepareClinicalPublication(input, { ...retained, pages: [retainedPage] }, retained.sha256, holds.decisions, reviews);
+    const confirmed = await confirmUnchangedClinicalSources({ vaultRoot: input.vaultRoot, decisions: publication.decisions, manifest: retained.manifest });
+    const preview = confirmed.decisions.length ? await importEventBatch({ vaultRoot: input.vaultRoot, decisions: confirmed.decisions,
+      apply: false, signal: input.signal }) : null;
+    if (preview && (preview.createdCount || preview.supersededCount || preview.retractedCount || preview.eventIds.length || preview.retractedEventIds.length)) return null;
+    let labResultCount = plan.decisions.filter(d => d.action === "upsert" && d.payload.kind === "test" && d.payload.testCategory === "laboratory").length - holds.retainedLabCount;
+    if (publication.clinicalEvidence) {
+      const proof = await clinicalUnitPublication(input.vaultRoot, publication.clinicalEvidence, { createdCount: 0, retractedCount: 0, supersededCount: 0 }, []);
+      if (proof.witnesses?.length || !isDeepStrictEqual(proof.binding, retained.receipt.binding)) return null;
+      labResultCount = proof.presentation.labResultCount;
+    }
+    const sources = clinicalStructuredSources(plan, new Map([[page.rawPath, page.content]])).map(source => ({ ...source, rawRef: retained.rawPath }));
+    if (sources.length || manifest.documentAttachments?.some(item => item.status === "downloaded")) {
+      const { completedClinicalEnrichmentCovers } = await import("./clinical-enrichment.js");
+      if (!await completedClinicalEnrichmentCovers(input.vaultRoot, retained.manifestPath, retained.sha256, sources)) return null;
+    }
+    return {
+      previous: { manifestPath: prepared.manifestPath, manifestContent, page: { relativePath: page.relativePath, content: page.content } },
+      manifestSha256,
+      counts: { createdCount: 0, supersededCount: 0, retractedCount: 0, rawFileCount: 0, labResultCount,
+        skippedExistingCount: confirmed.unchangedCount + (preview?.skippedExistingCount ?? 0), reviewDecisionCount: reviews,
+        executableDecisionCount: executableDecisions.length, incompleteRevisionCount: plan.decisions.filter(d => d.action === "review" && d.disposition === "incomplete").length },
+    };
+  });
+}
+
+async function importClinicalSnapshot(
+  input: ClinicalSnapshotInput,
+): Promise<ClinicalFhirSnapshotImportResult> {
+  const { prepared, plan, executableDecisions } = await planClinicalSnapshot(input);
   await yieldClinicalFhirImportControl(input.signal ?? null);
   await input.assertCurrent?.();
   input.signal?.throwIfAborted();
