@@ -69,6 +69,7 @@ describe("hosted billing live browser support", () => {
 
   it("passes only the fixture contract and allowlisted process values to Stripe CLI", () => {
     expect(buildStripeFixtureChildEnvironmentForTest({
+      email: "starter.fixture@example.invalid",
       expectedAmount: 800,
       runId: "billing_pr_123_run_456",
       scenario: "starter-pulse-checkout",
@@ -83,6 +84,7 @@ describe("hosted billing live browser support", () => {
       },
     })).toEqual({
       HOME: "/tmp/opaque-home",
+      MURPH_HOSTED_STRIPE_FIXTURE_EMAIL: "starter.fixture@example.invalid",
       MURPH_HOSTED_STRIPE_FIXTURE_EXPECTED_AMOUNT: "800",
       MURPH_HOSTED_STRIPE_FIXTURE_RUN_ID: "billing_pr_123_run_456",
       MURPH_HOSTED_STRIPE_FIXTURE_SCENARIO: "starter-pulse-checkout",
@@ -109,6 +111,9 @@ describe("hosted billing live browser support", () => {
     );
     expect(fixtureSource).toContain(
       "${.env:MURPH_HOSTED_STRIPE_FIXTURE_RUN_ID}",
+    );
+    expect(fixtureSource).toContain(
+      '"email": "${.env:MURPH_HOSTED_STRIPE_FIXTURE_EMAIL}"',
     );
   });
 
@@ -490,6 +495,7 @@ describe("official Stripe Checkout fixture diagnostics", () => {
       ["fixtures", expect.stringMatching(/complete-checkout-session\.json$/u)],
       {
         env: buildStripeFixtureChildEnvironmentForTest({
+          email: "starter.fixture@example.invalid",
           expectedAmount: 800,
           runId: "billing_clock_fixture",
           scenario: "checkout",
@@ -625,6 +631,7 @@ describe("official Stripe Checkout fixture diagnostics", () => {
       id: "cs_test_fixture",
       amount_total: 800,
       customer: null,
+      customer_email: "starter.fixture@example.invalid",
       livemode: false,
       metadata,
       mode: "subscription",

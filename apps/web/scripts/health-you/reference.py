@@ -112,7 +112,8 @@ def main(study):
                  completion=age.COMPLETION, display=age.FACTOR_TEXT, extra_ranks=age.EXTRA_RANKS,
                  background={k: BACKGROUND[k] for k in ("accident_fraction","young_panel","historical")},
                  calibration=age.CAL, reference=age.TABLE)
-    model.update(display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CENTER,
+    model.update(conditioning_cap=age.doses.CAT["overlap"]["absolute_log_caps"]["conditioning"]["max_abs_log"],
+                 display_weights=age.doses.EXTRA, step_center=age.doses.STEP_LOG_CENTER,
                  dose_curves={k: v["curve"] for k,v in age.doses.CAT["factors"].items()
                              if k in ("bmi","hba1c","hs_crp","steps","mvpa_device","egfr","fasting_glucose")},
                  landmark=age.projection.FIT, bootstrap=age.projection.BOOT, projection=age.projection.POL,
@@ -120,6 +121,8 @@ def main(study):
                  panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
     model["targets"] = list_targets(study, age.evidence_inputs.QUESTIONS)
     model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
+    # Frozen behaviour.session and zones both validate measured session minutes against this interval.
+    model["policy"]["protocol"]["session_minutes"] = [1, 480]
     write(web / "src/lib/health-you/engine/model.json", model)
     # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
     action_contract = web.parents[1] / "packages/contracts/src/member-action.ts"

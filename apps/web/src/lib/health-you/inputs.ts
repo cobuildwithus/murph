@@ -282,7 +282,7 @@ function workoutDays(sessions: { date: string; type: string; zone2_min?: number 
       }
       if (r.type === "strength_training") lifted.add(r.date);
       const minutes = "zone2_min" in r ? r.zone2_min : undefined;
-      if (typeof minutes === "number" && minutes >= 0 && minutes <= 480) zone2.set(r.date, (zone2.get(r.date) ?? 0) + minutes);
+      if (typeof minutes === "number" && minutes >= 0 && minutes <= model.policy.protocol.session_minutes[1]) zone2.set(r.date, (zone2.get(r.date) ?? 0) + minutes);
     }
   }
   return {

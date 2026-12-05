@@ -110,7 +110,14 @@ import {
 import { createHostedWorkspaceSystemWork, HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS } from "./hosted-runtime/workspace-system-work.ts";
 import { classifyHostedClinicalPendingCheckpointWork, resolveHostedBackgroundReadCheckpointDeadline, type HostedClinicalEnrichmentController } from "./hosted-runtime/clinical-enrichment-controller.ts";
 import { createHostedClinicalEnrichmentRunner } from "./hosted-runtime/clinical-enrichment.ts";
-import { deliverHostedClinicalEnrichmentWake, hasDueHostedClinicalEnrichmentWake, isHostedClinicalEnrichmentWakeItem, setHostedClinicalEnrichmentWakeNextAttempt } from "./hosted-runtime/clinical-enrichment-wake.ts";
+import {
+  deliverHostedClinicalEnrichmentWake,
+  hasDueHostedClinicalEnrichmentWake,
+  hasDueHostedClinicalSyncWake,
+  isHostedClinicalEnrichmentWakeItem,
+  isHostedClinicalSyncWakeItem,
+  setHostedClinicalEnrichmentWakeNextAttempt,
+} from "./hosted-runtime/clinical-enrichment-wake.ts";
 import {
   cancelHostedLinqInputTyping,
   createHostedAssistantChannelTypingDependencies,
@@ -1807,8 +1814,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
   let deviceImportAdmissionOpenedAt: number | null = null;
   let detachedAssistantAskController: HostedDetachedAssistantAskController | null = null;
   let clinicalEnrichmentController: HostedClinicalEnrichmentController | null = null;
-  // Only an invocation whose extractor found work may continue it after a checkpoint.
+  // Only an invocation whose clinical work ran may continue it after a checkpoint.
   let clinicalEnrichmentWorkObserved = false;
+  let clinicalSyncWorkObserved = false;
+  let clinicalSyncContinuationsWithoutProgress = 0;
   let exactDetachedAssistantAskCompletion: Promise<void> | null = null;
   let startExactDetachedAssistantAsk: (() => Promise<void>) | null = null;
   let ordinaryConsentedAssistantAskSelected = false;
@@ -2166,6 +2175,9 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         pendingReceiptBytes: pendingCanonicalReceiptBytes,
       });
     const recordCanonicalReceiptLog = (entryCount: number, pendingReceiptBytes: number): void => {
+      if (entryCount > pendingCanonicalReceiptCount) {
+        clinicalSyncContinuationsWithoutProgress = 0;
+      }
       pendingCanonicalReceiptCount = entryCount;
       pendingCanonicalReceiptBytes = pendingReceiptBytes;
     };
@@ -3059,6 +3071,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     // while sibling items may still be due. Keep that wake separate so draining
     // or deferring siblings replaces it instead of latching a stale due time.
     let latestSystemWorkWake: HostedRuntimePendingWake | null = null;
+    let passProducedWakeSinceCheckpoint = false;
     // Hold a later durable wake while its earlier assistant predecessor is
     // checkpointed and serviced.
     let pendingWakeAfterDueAssistantService: HostedRuntimeHeldDurableWake | null = null;
@@ -3175,6 +3188,12 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         // Canonical imports can publish progress during preparation already.
         if (acceptedCanonicalSystemProgressCheckpointOrdinal === 0) {
           systemMailboxProgressedSinceCheckpoint ||= completion.systemProgressed === true;
+        }
+        if (completion.clinicalSyncObserved) {
+          clinicalSyncWorkObserved = true;
+        }
+        if (completion.clinicalSyncProgressed) {
+          clinicalSyncContinuationsWithoutProgress = 0;
         }
         clinicalEnrichmentController?.kick(completion.systemProgressed === true);
         // A restored recording journal is already durable. Its replay will
@@ -5445,6 +5464,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         nextWakeReason: workspace.nextWakeReason ?? null,
       };
       latestSystemWorkWake = null;
+      passProducedWakeSinceCheckpoint = false;
       invocationLocalProjectedAssistantWakeKey = null;
       redactedStatus = workspace.redactedStatus
         ?? omitHostedCanonicalWriteReceiptLogStatusFields(redactedStatus)
@@ -5488,6 +5508,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         reason: durableWake.nextWakeReason,
       });
       if (durableWake.nextWakeAt !== null) {
+        passProducedWakeSinceCheckpoint = true;
         // The selected predecessor is the next step required to expose a
         // masked durable continuation. Presenting it removes only that key;
         // the durable wake stays marked until it is committed or serviced.
@@ -6222,6 +6243,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           };
         }
         if (passProducedDefaultWake && passWake.nextWakeAt !== null) {
+          passProducedWakeSinceCheckpoint = true;
           recordUnservicedRecheckWake(passWake);
         }
         if (passResult.assistantPhaseResult !== null) {
@@ -6453,17 +6475,16 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           if (!runtimeStateDirty) await drainCleanDurableCheckpointEffects();
         }
       };
-      // Enrichment keeps provider calls running across a plain checkpoint. When
-      // it is the only due work, continue it here instead of restoring a successor.
+      // Enrichment keeps provider calls running across a plain checkpoint, and
+      // clinical retrieval resumes after receipt-compaction or sibling checkpoints.
+      // When clinical work is due, continue it here instead of restoring a successor.
       const continueClinicalEnrichmentAfterCheckpoint = async (
         idleMaintenance: HostedIdleMaintenanceOutcome,
         signal: AbortSignal,
       ): Promise<boolean> => {
         const controller = clinicalEnrichmentController;
         if (
-          !controller
-          || !clinicalEnrichmentWorkObserved
-          || backgroundWorkSignal.aborted
+          backgroundWorkSignal.aborted
           || runtimeOwnerHandoffRequested
           || mailboxBudgetExhausted()
           || resolveForegroundProcessingMode() !== "default"
@@ -6474,8 +6495,15 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         }
         const nowMs = Date.now();
         const mailboxState = await readHostedSystemMailboxState(restored.vaultRoot);
-        const clinicalWakeDue = hasDueHostedClinicalEnrichmentWake(mailboxState, nowMs);
-        if (!controller.canContinueAfterCheckpoint(clinicalWakeDue)) {
+        const continuation = selectClinicalPostCheckpointContinuation({
+          clinicalEnrichmentWorkObserved,
+          clinicalSyncContinuationsWithoutProgress,
+          clinicalSyncWorkObserved,
+          controller,
+          mailboxState,
+          nowMs,
+        });
+        if (!continuation) {
           return false;
         }
         const otherWake = await resolveHostedSystemMailboxProcessingModeWake({
@@ -6497,13 +6525,21 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           operatorHomeRoot: restored.operatorHomeRoot,
           runtimeEnv: invocationRuntimeEnv,
           systemMailboxState: {
-            pending: mailboxState.pending.filter((item) => !isHostedClinicalEnrichmentWakeItem(item)),
+            pending: filterNonContinuedClinicalSystemMailboxItems(
+              mailboxState.pending,
+              continuation.canContinueSync,
+            ),
           },
           vaultRoot: restored.vaultRoot,
         });
         // Continuing reopens publication and marks the runtime dirty, so owned
-        // provider calls and the cursor's apply wake both run before release.
-        if (!controller.continueAfterCheckpoint(clinicalWakeDue)) {
+        // provider calls and the cursor's apply/retrieval wakes run before release.
+        const resumedEnrichment = continuation.canContinueEnrichment
+          && controller?.continueAfterCheckpoint(continuation.clinicalWakeDue) === true;
+        if (continuation.canContinueSync) {
+          clinicalSyncContinuationsWithoutProgress += 1;
+        }
+        if (!resumedEnrichment && !continuation.canContinueSync) {
           return false;
         }
         workspaceSystemWork.resume();
@@ -7009,7 +7045,47 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           unsubscribe();
         }
       };
+      let pendingCheckpointWakeLatencySeed: HostedRuntimeWakeLatencySeed | null = null;
+      const settleClinicalWorkBeforeCleanRelease = async (): Promise<void> => {
+        while (
+          !runtimeStateDirty
+          && !runtimeOwnerHandoffRequested
+          && !runtimeAbortController.signal.aborted
+          && options.shutdownSignal?.aborted !== true
+        ) {
+          await workspaceSystemWork.settleClinicalSyncProbe();
+          const clinicalSync = workspaceSystemWork.readClinicalSync();
+          if (
+            !clinicalSync.pending
+            || clinicalSync.deadlineMs === null
+            || clinicalSync.deadlineMs <= Date.now()
+          ) {
+            break;
+          }
+          const waitResult = await waitForHostedRuntimeDirtyWindow({
+            clinicalApplyDrained: clinicalSync.drained,
+            idleCheckpointStartByMs: clinicalSync.deadlineMs,
+            projectedWakeAtMs: null,
+            runtimeAbortSignal: runtimeAbortController.signal,
+            runtimeWakeSignal: options.runtimeWakeSignal ?? null,
+            shutdownSignal: options.shutdownSignal ?? null,
+          });
+          if (waitResult.kind === "external_wake") {
+            const latencySeed = createHostedRuntimeWakeLatencySeed(
+              waitResult.notification,
+            );
+            if (!await runPreCheckpointConversationWake(latencySeed)) {
+              pendingCheckpointWakeLatencySeed ??= latencySeed;
+            }
+            continue;
+          }
+          if (waitResult.kind === "idle_checkpoint") {
+            break;
+          }
+        }
+      };
       const prepareNextRuntimeCheckpoint = async (): Promise<boolean> => {
+        await settleClinicalWorkBeforeCleanRelease();
         await settleClinicalPlanning();
         if (!runtimeStateDirty) {
           await closeDetachedAssistantAskBeforeWorkspaceRelease();
@@ -7312,6 +7388,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             );
           }
         }
+        await settleClinicalWorkBeforeCleanRelease();
         await settleClinicalPlanning();
         if (mayFinishRuntime()) {
           // Closing is terminal for this invocation. Do it at the clean-return
@@ -7323,14 +7400,19 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           await workspaceSystemWork.quiesce();
         }
       };
-      let pendingCheckpointWakeLatencySeed: HostedRuntimeWakeLatencySeed | null = null;
       const readBackgroundCheckpointWait = () => {
         const noWait = { deadline: null, clinicalApplyDrained: null };
         if (options.shutdownSignal?.aborted) return noWait;
         const effects = readOutstandingDurableCheckpointEffects();
         if (hostedDurableEffectsCheckpointIsDue(effects)) return noWait;
         const clinicalApplies = workspaceSystemWork.readClinicalApplies();
-        const clinicalDeadline = clinicalEnrichmentController?.activeDeadline(clinicalApplies.pending) ?? null;
+        const clinicalSync = workspaceSystemWork.readClinicalSync();
+        const { clinicalDeadline, clinicalDrained } =
+          resolveHostedClinicalCheckpointDeadlineAndDrainSignal({
+            clinicalApplies,
+            clinicalSync,
+            enrichmentDeadline: clinicalEnrichmentController?.activeDeadline(clinicalApplies.pending) ?? null,
+          });
         const backgroundReadDeadline = resolveHostedBackgroundReadCheckpointDeadline({
           assistantAskDeadline: detachedAssistantAskController?.activeDeadline() ?? null,
           clinicalDeadline,
@@ -7354,7 +7436,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         return {
           deadline: Math.min(workDeadline, readHostedDurableEffectsCheckpointStartByMs(effects)),
           clinicalApplyDrained: resolveClinicalApplyDrainSignal(
-            clinicalDeadline, backgroundReadDeadline, clinicalApplies.drained,
+            clinicalDeadline, backgroundReadDeadline, clinicalDrained,
           ),
         };
       };
@@ -7405,6 +7487,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         if (runtimeOwnerHandoffRequested) {
           setIdleCheckpointStartBy(Date.now());
         }
+        await workspaceSystemWork.settleClinicalSyncProbe();
         // Projected wakes share the full wait deadline, including retained work.
         const backgroundWait = readBackgroundCheckpointWait();
         const waitDeadlineMs = Math.max(idleCheckpointStartByMs, backgroundWait.deadline ?? 0);
@@ -7435,6 +7518,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         if (options.shutdownSignal?.aborted === true) {
           await flushImageGenerationWork();
           if (hostedAssistantInputBatchHasWork(readyImageCompletionInputBatch)) {
+            passProducedWakeSinceCheckpoint = true;
             pendingWake = selectEarliestHostedRuntimeWake([
               {
                 at: pendingWake.nextWakeAt,
@@ -7461,6 +7545,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           pendingCheckpointWakeLatencySeed ??= checkpointWakeLatencySeed;
           return null;
         }
+        // A finished sync may have chained the next one; let it register first.
+        await workspaceSystemWork.settleClinicalSyncProbe();
         if (readBackgroundCheckpointWait().deadline !== null) {
           // Recheck work that arrived during the wait and drain staged results.
           return null;
@@ -7744,15 +7830,28 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
             );
             checkpointWakeInterruption.signal?.throwIfAborted();
             const quiescentMailboxWake = await resolveHostedIdleBoundarySystemMailboxWake({ vaultRoot: restored.vaultRoot });
+            const checkpointNowMs = Date.now();
+            const recomputeCarriedDueAssistantWake = shouldRecomputeCarriedDueAssistantWake({
+              checkpointNowMs,
+              clinicalEnrichmentWorkObserved,
+              committedWorkspace,
+              durableCheckpointFollowUpPending,
+              idleCheckpointWake: checkpointInput.idleCheckpointWake,
+              invocationLocalProjectedAssistantWakeKey,
+              latestSystemWorkWake,
+              passProducedWakeSinceCheckpoint,
+            });
             const idleWake = await resolveHostedQuiescentIdleWakeWithSystemWork({
               assistantExecutionBlocked,
               clinicalEnrichmentWorkObserved,
-              idleWake: checkpointInput.idleCheckpointWake,
+              idleWake: clearCarriedAssistantWakeIfRecomputed(
+                checkpointInput.idleCheckpointWake,
+                recomputeCarriedDueAssistantWake,
+              ),
               latestSystemWorkWake,
               vaultRoot: restored.vaultRoot,
             });
             redactedStatus = { ...redactedStatus, ...checkpointRequestBuilder.readRedactedStatus() };
-            const checkpointNowMs = Date.now();
             const autonomousWakeWindow = readHostedAutonomousWakeWindow(
               redactedStatus,
               checkpointNowMs,
@@ -7791,10 +7890,11 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                 runtimeEnv: invocationRuntimeEnv,
                 vaultRoot: restored.vaultRoot,
               });
-            const checkpointWake = selectCheckpointWakeAfterAutonomousFloor(
-              quiescentWake,
+            const checkpointWake = selectHostedDirtyCheckpointWake({
               defaultProcessingWake,
-            );
+              quiescentWake,
+              recomputeCarriedDueAssistantWake,
+            });
             const autonomousPublication = prepareAutonomousPublication(
               checkpointWake, defaultProcessingWake, redactedStatus,
               checkpointNowMs,
@@ -9198,6 +9298,135 @@ function resolveClinicalApplyDrainSignal(
   drained: AbortSignal,
 ): AbortSignal | null {
   return clinicalDeadline !== null && clinicalDeadline === backgroundReadDeadline ? drained : null;
+}
+
+function resolveHostedClinicalCheckpointDeadlineAndDrainSignal(input: {
+  clinicalApplies: { drained: AbortSignal; pending: boolean };
+  clinicalSync: { deadlineMs: number | null; drained: AbortSignal; pending: boolean };
+  enrichmentDeadline: number | null;
+}): {
+  clinicalDeadline: number | null;
+  clinicalDrained: AbortSignal;
+} {
+  const syncDeadline = input.clinicalSync.pending ? input.clinicalSync.deadlineMs : null;
+  const clinicalDeadline = Math.max(input.enrichmentDeadline ?? 0, syncDeadline ?? 0) || null;
+  if (input.clinicalSync.pending && input.enrichmentDeadline !== null) {
+    return {
+      clinicalDeadline,
+      clinicalDrained: AbortSignal.any([input.clinicalApplies.drained, input.clinicalSync.drained]),
+    };
+  }
+  return {
+    clinicalDeadline,
+    clinicalDrained: input.clinicalSync.pending
+      ? input.clinicalSync.drained
+      : input.clinicalApplies.drained,
+  };
+}
+
+function selectClinicalPostCheckpointContinuation(input: {
+  clinicalEnrichmentWorkObserved: boolean;
+  clinicalSyncContinuationsWithoutProgress: number;
+  clinicalSyncWorkObserved: boolean;
+  controller: HostedClinicalEnrichmentController | null;
+  mailboxState: HostedSystemMailboxState;
+  nowMs: number;
+}): {
+  canContinueEnrichment: boolean;
+  canContinueSync: boolean;
+  clinicalWakeDue: boolean;
+} | null {
+  const clinicalWakeDue = hasDueHostedClinicalEnrichmentWake(input.mailboxState, input.nowMs);
+  const canContinueEnrichment = Boolean(
+    input.controller
+    && input.clinicalEnrichmentWorkObserved
+    && input.controller.canContinueAfterCheckpoint(clinicalWakeDue),
+  );
+  const canContinueSync =
+    input.clinicalSyncWorkObserved
+    && hasDueHostedClinicalSyncWake(input.mailboxState, input.nowMs)
+    && input.clinicalSyncContinuationsWithoutProgress < 2;
+  if (!canContinueEnrichment && !canContinueSync) {
+    return null;
+  }
+  return {
+    canContinueEnrichment,
+    canContinueSync,
+    clinicalWakeDue,
+  };
+}
+
+function filterNonContinuedClinicalSystemMailboxItems(
+  pending: HostedSystemMailboxState["pending"],
+  canContinueSync: boolean,
+): HostedSystemMailboxState["pending"] {
+  return pending.filter((item) =>
+    !isHostedClinicalEnrichmentWakeItem(item)
+    && !(canContinueSync && isHostedClinicalSyncWakeItem(item)),
+  );
+}
+
+function shouldRecomputeCarriedDueAssistantWake(input: {
+  checkpointNowMs: number;
+  clinicalEnrichmentWorkObserved: boolean;
+  committedWorkspace: HostedWorkspaceState | null;
+  durableCheckpointFollowUpPending: boolean;
+  idleCheckpointWake: ReturnType<typeof selectHostedIdleCheckpointWake>;
+  invocationLocalProjectedAssistantWakeKey: string | null;
+  latestSystemWorkWake: HostedRuntimePendingWake | null;
+  passProducedWakeSinceCheckpoint: boolean;
+}): boolean {
+  if (input.passProducedWakeSinceCheckpoint || input.invocationLocalProjectedAssistantWakeKey !== null) {
+    return false;
+  }
+  if (
+    input.latestSystemWorkWake === null
+    && !input.clinicalEnrichmentWorkObserved
+    && !input.durableCheckpointFollowUpPending
+  ) {
+    return false;
+  }
+  if (
+    input.idleCheckpointWake.nextWakeReason !== HOSTED_ASSISTANT_WAKE_REASON
+    || !hostedRuntimeWakeIsDue(input.idleCheckpointWake.nextWakeAt, input.checkpointNowMs)
+  ) {
+    return false;
+  }
+  const committedWakeKey = buildHostedRuntimeWakeKey({
+    nextWakeAt: input.committedWorkspace?.nextWakeAt ?? null,
+    nextWakeReason: input.committedWorkspace?.nextWakeReason ?? null,
+  });
+  return buildHostedRuntimeWakeKey(input.idleCheckpointWake) === committedWakeKey;
+}
+
+function clearCarriedAssistantWakeIfRecomputed(
+  idleCheckpointWake: ReturnType<typeof selectHostedIdleCheckpointWake>,
+  recompute: boolean,
+): ReturnType<typeof selectHostedIdleCheckpointWake> {
+  return recompute
+    ? { ...idleCheckpointWake, nextWakeAt: null, nextWakeReason: null }
+    : idleCheckpointWake;
+}
+
+function selectHostedDirtyCheckpointWake(input: {
+  defaultProcessingWake: HostedRuntimePendingWake;
+  quiescentWake: HostedRuntimePendingWake;
+  recomputeCarriedDueAssistantWake: boolean;
+}): HostedRuntimePendingWake {
+  if (!input.recomputeCarriedDueAssistantWake) {
+    return selectCheckpointWakeAfterAutonomousFloor(
+      input.quiescentWake,
+      input.defaultProcessingWake,
+    );
+  }
+  return {
+    nextWakeAt: input.defaultProcessingWake.nextWakeAt,
+    nextWakeReason: input.defaultProcessingWake.nextWakeReason,
+    ...(input.defaultProcessingWake.autonomous ? { autonomous: true as const } : {}),
+    ...(input.defaultProcessingWake.autonomousWakeFloorApplied
+      ? { autonomousWakeFloorApplied: true as const }
+      : {}),
+  };
 }
 
 interface HostedRuntimeDirtyWindowInput {

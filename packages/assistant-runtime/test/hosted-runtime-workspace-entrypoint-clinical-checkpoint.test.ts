@@ -1,4 +1,4 @@
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,6 +14,11 @@ import * as clinicalEnrichment from "../src/hosted-runtime/clinical-enrichment.t
 import type { HostedRuntimeUsageRecordPort } from "../src/hosted-runtime/platform.ts";
 import { createCoalescingRuntimeWakeSignal } from "../src/hosted-runtime.ts";
 import { importClinicalEnrichmentSource, importClinicalStructuredSources } from "./clinical-enrichment-source.fixture.ts";
+import {
+  advanceHostedMailboxLaneWatermark,
+  createEmptyHostedMailboxImportState,
+  writeHostedMailboxImportState,
+} from "../src/hosted-runtime/mailbox-state.ts";
 import { enqueueHostedSystemMailboxItem } from "../src/hosted-runtime/system-mailbox.ts";
 import { readHostedSystemMailboxState, updateHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
 import { admitHostedClinicalEnrichmentWake, isHostedClinicalEnrichmentWakeItem } from "../src/hosted-runtime/clinical-enrichment-wake.ts";
@@ -942,5 +947,679 @@ test("does not latch a stale due wake when sibling clinical applies fail and def
     applied.mockRestore();
     runner.mockRestore();
     for (const root of roots) await removeTempRoot(root);
+  }
+});
+
+const SYNTHETIC_CLINICAL_RUN = {
+  connectionId: "connection_synthetic_sync",
+  evidenceRepresentation: "original-json-v1" as const,
+  fetchedAt: TEST_NOW,
+  fhirBaseUrlHash: "a".repeat(64),
+  generation: 1,
+  grantedScopes: ["patient/Observation.read"],
+  patientIdHash: "b".repeat(64),
+  requestedScopes: ["patient/Observation.read"],
+  retrievalJobId: "clinical_run_sync_1",
+  retrievalProtocol: "query-slices-v2" as const,
+  retrievalSlices: [{
+    coverage: "whole-family" as const,
+    queryFingerprint: "c".repeat(64),
+    queryScopeId: "observation",
+    resourceType: "Observation" as const,
+    sliceId: "whole",
+  }],
+  runId: "clinical_run_sync_1",
+  sourceSystem: "epic-fhir" as const,
+};
+
+async function enqueueSyntheticClinicalSyncItem(input: {
+  itemId: string;
+  vaultRoot: string;
+}): Promise<void> {
+  const syncItem = createMailboxItem({
+    id: input.itemId,
+    kind: "clinical-records.sync-requested",
+    lane: "system",
+    laneSeq: "1",
+  });
+  const wake = {
+    eventId: syncItem.dedupeKey,
+    generation: 1,
+    kind: "clinical-records.sync-requested" as const,
+    occurredAt: TEST_NOW,
+    runId: SYNTHETIC_CLINICAL_RUN.runId,
+    userId: TEST_USER_ID,
+  };
+  await enqueueHostedSystemMailboxItem({
+    item: {
+      item: syncItem,
+      payload: {
+        decodedWake: wake,
+        payloadCiphertext: syncItem.payloadInlineCiphertext ?? "",
+        payloadSchema: syncItem.payloadSchema,
+        requestId: null,
+        source: "inline",
+        status: "resolved",
+      },
+      route: {
+        action: "run-clinical-records-sync",
+        advanceProgress: true,
+        itemRef: {
+          id: syncItem.id,
+          kind: syncItem.kind,
+          lane: syncItem.lane,
+          laneSeq: syncItem.laneSeq,
+        },
+        state: "route",
+      },
+    },
+    vaultRoot: input.vaultRoot,
+    wake,
+  });
+  await writeHostedMailboxImportState({
+    state: advanceHostedMailboxLaneWatermark(createEmptyHostedMailboxImportState(), {
+      lane: "system",
+      seq: "1",
+    }).state,
+    vaultRoot: input.vaultRoot,
+  });
+}
+
+const EMPTY_FHIR_BUNDLE = JSON.stringify({
+  entry: [],
+  resourceType: "Bundle",
+  type: "searchset",
+});
+
+test("waits for freshly imported clinical-records.sync-requested in default mode instead of aborting at idle_shutdown", async () => {
+  const source = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-dirty-source-"));
+  const restored = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-dirty-restored-"));
+  const events: string[] = [];
+  const checkpointRequests: HostedWorkspaceCheckpointRequest[] = [];
+  const fetchStarted = createDeferred<void>();
+  const releaseFetch = createDeferred<void>();
+  let fetchAborted = false;
+  const recordedOutcomes: unknown[] = [];
+  const syncItem = createMailboxItem({
+    id: "clinical_sync_item_1",
+    kind: "clinical-records.sync-requested",
+    lane: "system",
+    laneSeq: "1",
+  });
+  let activeVaultRoot = restored;
+  try {
+    await initializeVault({ vaultRoot: source, createdAt: TEST_NOW });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(source);
+    const state = await createDurableRuntimeState(source);
+    const job = withRealTimeout(runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({
+        request: {
+          attemptId: "attempt_clinical_sync_dirty",
+          leaseGeneration: "7",
+          runnerIdleTtlMs: 1,
+          workspaceVersion: state.workspace.version,
+        },
+      }),
+      {
+        vaultRoot: restored,
+        runtimeWakeSignal: createCoalescingRuntimeWakeSignal(),
+        async createCheckpointSnapshot() {
+          const bundle = await createVaultSnapshotBundle({ vaultRoot: restored });
+          state.artifacts.set(bundle.hash, bundle.bytes);
+          state.snapshots += 1;
+          events.push("snapshot");
+          return { snapshotRef: bundle.snapshotRef };
+        },
+        async importItem(item) {
+          events.push(`import:${item.item.kind}`);
+          if (item.item.kind !== "clinical-records.sync-requested") return { status: "imported" };
+          return enqueueHostedSystemMailboxItem({
+            item,
+            vaultRoot: activeVaultRoot,
+            wake: {
+              eventId: item.item.dedupeKey,
+              generation: 1,
+              kind: "clinical-records.sync-requested",
+              occurredAt: TEST_NOW,
+              runId: SYNTHETIC_CLINICAL_RUN.runId,
+              userId: TEST_USER_ID,
+            },
+          });
+        },
+        async runAssistantPhase({ restored: restoredContext }) {
+          activeVaultRoot = restoredContext.vaultRoot;
+          events.push("assistant-pass");
+          return { progressed: false, nextWakeAt: null, nextWakeReason: null };
+        },
+        platform: {
+          ...createPlatform({
+            artifactBytesByHash: state.artifacts,
+            mailboxPort: createMailboxPort({ events, items: [syncItem] }),
+            workspacePort: createWorkspacePort({
+              checkpointRequests,
+              events,
+              workspace: state.workspace,
+              checkpointWorkspace(request) {
+                const next = createWorkspaceState({
+                  nextDefaultProcessingWakeAt: request.nextDefaultProcessingWakeAt ?? null,
+                  nextDefaultProcessingWakeReason: request.nextDefaultProcessingWakeReason ?? null,
+                  nextWakeAt: request.nextWakeAt ?? null,
+                  nextWakeReason: request.nextWakeReason ?? null,
+                  redactedStatus: request.redactedStatus ?? null,
+                  snapshotRef: request.snapshotRef,
+                  systemMailboxProgressGeneration: request.systemMailboxProgressGeneration ?? null,
+                  version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                });
+                state.workspace = next;
+                return next;
+              },
+            }),
+          }),
+          clinicalRecordsPort: {
+            async readRun() {
+              events.push("clinical:readRun");
+              return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
+            },
+            async fetchPage(_request, options) {
+              events.push("clinical:fetchPage:start");
+              fetchStarted.resolve();
+              options?.signal?.addEventListener("abort", () => {
+                fetchAborted = true;
+                events.push("clinical:fetchPage:aborted");
+              }, { once: true });
+              await Promise.race([
+                releaseFetch.promise,
+                ...(options?.signal ? [untilAborted(options.signal)] : []),
+              ]);
+              options?.signal?.throwIfAborted();
+              events.push("clinical:fetchPage:done");
+              return { body: EMPTY_FHIR_BUNDLE, nextCursor: null, status: "page" };
+            },
+            async recordOutcome(request) {
+              events.push("clinical:recordOutcome");
+              recordedOutcomes.push(request);
+            },
+          },
+        },
+      },
+    ), 15_000, () => events.join(","));
+
+    await withRealTimeout(fetchStarted.promise, 5_000, () => events.join(","));
+    // Let the foreground pass finish and reach the checkpoint boundary while fetchPage is still in flight.
+    for (let turn = 0; turn < 10; turn += 1) await setImmediate();
+    releaseFetch.resolve();
+
+    const result = await job;
+    expect(fetchAborted, events.join(",")).toBe(false);
+    expect(recordedOutcomes, events.join(",")).toHaveLength(1);
+    expect((await readHostedSystemMailboxState(restored)).pending).toEqual([]);
+    expect(checkpointRequests.at(-1)?.redactedStatus?.hostedMailboxSystemHandledThroughSeq).toBe("1");
+    expect(result.nextWakeAt).toBeNull();
+  } finally {
+    releaseFetch.resolve();
+    await removeTempRoot(source);
+    await removeTempRoot(restored);
+  }
+});
+
+test("waits for restored clinical-records.sync-requested on a clean default start without falsely disproving the default wake", async () => {
+  const source = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-clean-source-"));
+  const restored = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-clean-restored-"));
+  const events: string[] = [];
+  const fetchStarted = createDeferred<void>();
+  const releaseFetch = createDeferred<void>();
+  let fetchAborted = false;
+  const recordedOutcomes: unknown[] = [];
+  try {
+    await initializeVault({ vaultRoot: source, createdAt: TEST_NOW });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(source);
+    await enqueueSyntheticClinicalSyncItem({ itemId: "clinical_sync_clean_1", vaultRoot: source });
+    const state = await createDurableRuntimeState(source);
+    state.workspace.nextWakeAt = new Date(Date.now() - 1_000).toISOString();
+    state.workspace.nextWakeReason = "assistant";
+    state.workspace.nextDefaultProcessingWakeAt = state.workspace.nextWakeAt;
+    state.workspace.nextDefaultProcessingWakeReason = "assistant";
+    state.workspace.redactedStatus = {
+      hostedMailboxSystemHandledThroughSeq: "0",
+      hostedMailboxSystemImportedSeq: "1",
+    };
+
+    const job = withRealTimeout(runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({
+        request: {
+          attemptId: "attempt_clinical_sync_clean",
+          leaseGeneration: "7",
+          runnerIdleTtlMs: 1,
+          workspaceVersion: state.workspace.version,
+        },
+      }),
+      {
+        vaultRoot: restored,
+        runtimeWakeSignal: createCoalescingRuntimeWakeSignal(),
+        async createCheckpointSnapshot() {
+          const bundle = await createVaultSnapshotBundle({ vaultRoot: restored });
+          state.artifacts.set(bundle.hash, bundle.bytes);
+          state.snapshots += 1;
+          events.push("snapshot");
+          return { snapshotRef: bundle.snapshotRef };
+        },
+        async importItem() { return { status: "imported" }; },
+        platform: {
+          ...createPlatform({
+            artifactBytesByHash: state.artifacts,
+            mailboxPort: createMailboxPort({ events, items: [] }),
+            workspacePort: createWorkspacePort({
+              checkpointRequests: [],
+              events,
+              workspace: state.workspace,
+              checkpointWorkspace(request) {
+                const next = createWorkspaceState({
+                  nextDefaultProcessingWakeAt: request.nextDefaultProcessingWakeAt ?? null,
+                  nextDefaultProcessingWakeReason: request.nextDefaultProcessingWakeReason ?? null,
+                  nextWakeAt: request.nextWakeAt ?? null,
+                  nextWakeReason: request.nextWakeReason ?? null,
+                  redactedStatus: request.redactedStatus ?? null,
+                  snapshotRef: request.snapshotRef,
+                  systemMailboxProgressGeneration: request.systemMailboxProgressGeneration ?? null,
+                  version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                });
+                state.workspace = next;
+                return next;
+              },
+            }),
+          }),
+          clinicalRecordsPort: {
+            async readRun() {
+              events.push("clinical:readRun");
+              return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
+            },
+            async fetchPage(_request, options) {
+              events.push("clinical:fetchPage:start");
+              fetchStarted.resolve();
+              options?.signal?.addEventListener("abort", () => {
+                fetchAborted = true;
+                events.push("clinical:fetchPage:aborted");
+              }, { once: true });
+              await Promise.race([
+                releaseFetch.promise,
+                ...(options?.signal ? [untilAborted(options.signal)] : []),
+              ]);
+              options?.signal?.throwIfAborted();
+              events.push("clinical:fetchPage:done");
+              return { body: EMPTY_FHIR_BUNDLE, nextCursor: null, status: "page" };
+            },
+            async recordOutcome(request) {
+              events.push("clinical:recordOutcome");
+              recordedOutcomes.push(request);
+            },
+          },
+          usageRecordPort: recordingUsage(events, []),
+        },
+      },
+    ), 30_000, () => events.join(","));
+
+    await withRealTimeout(fetchStarted.promise, 10_000, () => events.join(","));
+    // Hold fetchPage past the real assistant phase's completion so any premature
+    // clean-release quiesce or false stale-default-wake disproof would abort it.
+    await delay(150);
+    releaseFetch.resolve();
+
+    const result = await job;
+    expect(fetchAborted, events.join(",")).toBe(false);
+    expect(recordedOutcomes, events.join(",")).toHaveLength(1);
+    expect((await readHostedSystemMailboxState(restored)).pending).toEqual([]);
+    expect(state.workspace.redactedStatus?.hostedMailboxSystemHandledThroughSeq).toBe("1");
+    expect(result.nextWakeAt).toBeNull();
+  } finally {
+    releaseFetch.resolve();
+    await removeTempRoot(source);
+    await removeTempRoot(restored);
+  }
+});
+
+test("serves foreground conversation wakes immediately while clinical retrieval waits on a clean start, and respects shutdown", async () => {
+  const source = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-fg-source-"));
+  const restored = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-fg-restored-"));
+  const events: string[] = [];
+  const fetchStarted = createDeferred<void>();
+  const releaseFetch = createDeferred<void>();
+  const foregroundAnswered = createDeferred<void>();
+  const runtimeWakeSignal = createCoalescingRuntimeWakeSignal();
+  const mailboxItems: ReturnType<typeof createMailboxItem>[] = [];
+  let fetchAborted = false;
+  const recordedOutcomes: unknown[] = [];
+  try {
+    await initializeVault({ vaultRoot: source, createdAt: TEST_NOW });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(source);
+    await enqueueSyntheticClinicalSyncItem({ itemId: "clinical_sync_fg_1", vaultRoot: source });
+    const state = await createDurableRuntimeState(source);
+    state.workspace.redactedStatus = {
+      hostedMailboxSystemHandledThroughSeq: "0",
+      hostedMailboxSystemImportedSeq: "1",
+    };
+
+    const job = withRealTimeout(runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({
+        request: {
+          attemptId: "attempt_clinical_sync_fg",
+          leaseGeneration: "7",
+          runnerIdleTtlMs: 1,
+          workspaceVersion: state.workspace.version,
+        },
+      }),
+      {
+        vaultRoot: restored,
+        runtimeWakeSignal,
+        async createCheckpointSnapshot() {
+          const bundle = await createVaultSnapshotBundle({ vaultRoot: restored });
+          state.artifacts.set(bundle.hash, bundle.bytes);
+          events.push("snapshot");
+          return { snapshotRef: bundle.snapshotRef };
+        },
+        async importItem(item) {
+          events.push(`import:${item.item.kind}`);
+          return { status: "imported" };
+        },
+        async runAssistantPhase({ initialMailboxImport }) {
+          if (initialMailboxImport?.importResult.conversationImportedCount) {
+            events.push("foreground:replied");
+            foregroundAnswered.resolve();
+            return { checkpointReason: "assistant_runtime_commit", progressed: true };
+          }
+          return { progressed: false, nextWakeAt: null, nextWakeReason: null };
+        },
+        platform: {
+          ...createPlatform({
+            artifactBytesByHash: state.artifacts,
+            mailboxPort: createMailboxPort({ events, items: mailboxItems }),
+            workspacePort: createWorkspacePort({
+              checkpointRequests: [],
+              events,
+              workspace: state.workspace,
+              checkpointWorkspace(request) {
+                const next = createWorkspaceState({
+                  nextDefaultProcessingWakeAt: request.nextDefaultProcessingWakeAt ?? null,
+                  nextDefaultProcessingWakeReason: request.nextDefaultProcessingWakeReason ?? null,
+                  nextWakeAt: request.nextWakeAt ?? null,
+                  nextWakeReason: request.nextWakeReason ?? null,
+                  redactedStatus: request.redactedStatus ?? null,
+                  snapshotRef: request.snapshotRef,
+                  systemMailboxProgressGeneration: request.systemMailboxProgressGeneration ?? null,
+                  version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                });
+                state.workspace = next;
+                return next;
+              },
+            }),
+          }),
+          clinicalRecordsPort: {
+            async readRun() {
+              events.push("clinical:readRun");
+              return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
+            },
+            async fetchPage(_request, options) {
+              events.push("clinical:fetchPage:start");
+              fetchStarted.resolve();
+              options?.signal?.addEventListener("abort", () => {
+                fetchAborted = true;
+                events.push("clinical:fetchPage:aborted");
+              }, { once: true });
+              await Promise.race([
+                releaseFetch.promise,
+                ...(options?.signal ? [untilAborted(options.signal)] : []),
+              ]);
+              options?.signal?.throwIfAborted();
+              events.push("clinical:fetchPage:done");
+              return { body: EMPTY_FHIR_BUNDLE, nextCursor: null, status: "page" };
+            },
+            async recordOutcome(request) {
+              events.push("clinical:recordOutcome");
+              recordedOutcomes.push(request);
+            },
+          },
+        },
+      },
+    ), 15_000, () => events.join(","));
+
+    await withRealTimeout(fetchStarted.promise, 5_000, () => events.join(","));
+    for (let turn = 0; turn < 10; turn += 1) await setImmediate();
+    // Arrive a foreground conversation message while clinical retrieval is still awaiting fetchPage.
+    mailboxItems.push(createMailboxItem({ id: "conv_during_sync", lane: "conversation", laneSeq: "1" }));
+    runtimeWakeSignal.notify({ notifiedAtEpochMs: Date.now(), requestedProcessingMode: "default" });
+    await withRealTimeout(foregroundAnswered.promise, 5_000, () => events.join(","));
+    expect(fetchAborted, events.join(",")).toBe(false);
+    releaseFetch.resolve();
+    await job;
+    expect(events.indexOf("foreground:replied")).toBeLessThan(events.indexOf("clinical:fetchPage:done"));
+    expect(recordedOutcomes, events.join(",")).toHaveLength(1);
+  } finally {
+    releaseFetch.resolve();
+    await removeTempRoot(source);
+    await removeTempRoot(restored);
+  }
+});
+
+test("aborts in-flight clinical retrieval promptly on shutdownSignal and checkpoints the pending wake cleanly", async () => {
+  const source = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-shutdown-source-"));
+  const restored = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-shutdown-restored-"));
+  const events: string[] = [];
+  const fetchStarted = createDeferred<void>();
+  const shutdown = new AbortController();
+  let fetchAborted = false;
+  try {
+    await initializeVault({ vaultRoot: source, createdAt: TEST_NOW });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(source);
+    await enqueueSyntheticClinicalSyncItem({ itemId: "clinical_sync_shutdown_1", vaultRoot: source });
+    const state = await createDurableRuntimeState(source);
+    state.workspace.redactedStatus = {
+      hostedMailboxSystemHandledThroughSeq: "0",
+      hostedMailboxSystemImportedSeq: "1",
+    };
+
+    const job = withRealTimeout(runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({
+        request: {
+          attemptId: "attempt_clinical_sync_shutdown",
+          leaseGeneration: "7",
+          runnerIdleTtlMs: 60_000,
+          workspaceVersion: state.workspace.version,
+        },
+      }),
+      {
+        vaultRoot: restored,
+        runtimeWakeSignal: createCoalescingRuntimeWakeSignal(),
+        shutdownSignal: shutdown.signal,
+        async createCheckpointSnapshot() {
+          const bundle = await createVaultSnapshotBundle({ vaultRoot: restored });
+          state.artifacts.set(bundle.hash, bundle.bytes);
+          state.snapshots += 1;
+          events.push("snapshot");
+          return { snapshotRef: bundle.snapshotRef };
+        },
+        async importItem() { return { status: "imported" }; },
+        async runAssistantPhase() {
+          return { progressed: false, nextWakeAt: null, nextWakeReason: null };
+        },
+        platform: {
+          ...createPlatform({
+            artifactBytesByHash: state.artifacts,
+            mailboxPort: createMailboxPort({ events, items: [] }),
+            workspacePort: createWorkspacePort({
+              checkpointRequests: [],
+              events,
+              workspace: state.workspace,
+              checkpointWorkspace(request) {
+                const next = createWorkspaceState({
+                  nextWakeAt: request.nextWakeAt ?? null,
+                  nextWakeReason: request.nextWakeReason ?? null,
+                  redactedStatus: request.redactedStatus ?? null,
+                  snapshotRef: request.snapshotRef,
+                  version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                });
+                state.workspace = next;
+                return next;
+              },
+            }),
+          }),
+          clinicalRecordsPort: {
+            async readRun() {
+              events.push("clinical:readRun");
+              return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
+            },
+            async fetchPage(_request, options) {
+              events.push("clinical:fetchPage:start");
+              fetchStarted.resolve();
+              options?.signal?.addEventListener("abort", () => {
+                fetchAborted = true;
+                events.push("clinical:fetchPage:aborted");
+              }, { once: true });
+              await (options?.signal ? untilAborted(options.signal) : new Promise<void>(() => {}));
+              options?.signal?.throwIfAborted();
+              return { body: EMPTY_FHIR_BUNDLE, nextCursor: null, status: "page" };
+            },
+            async recordOutcome() {},
+          },
+        },
+      },
+    ), 15_000, () => events.join(","));
+
+    await withRealTimeout(fetchStarted.promise, 5_000, () => events.join(","));
+    for (let turn = 0; turn < 10; turn += 1) await setImmediate();
+    shutdown.abort(new DOMException("Synthetic rollout SIGTERM.", "AbortError"));
+    await job;
+    expect(fetchAborted, events.join(",")).toBe(true);
+    expect(state.snapshots, events.join(",")).toBeGreaterThanOrEqual(1);
+    expect((await readHostedSystemMailboxState(restored)).pending).toEqual([
+      expect.objectContaining({
+        itemId: "clinical_sync_shutdown_1",
+        lastErrorCode: null,
+        routeAction: "run-clinical-records-sync",
+        status: "pending",
+      }),
+    ]);
+  } finally {
+    shutdown.abort();
+    await removeTempRoot(source);
+    await removeTempRoot(restored);
+  }
+});
+
+test("delivers a foreground reply before clinical retrieval, then continues clinical retrieval in the same invocation", async () => {
+  const source = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-cont-source-"));
+  const restored = await mkdtemp(path.join(tmpdir(), "murph-clinical-sync-cont-restored-"));
+  const events: string[] = [];
+  const firstFetchStarted = createDeferred<void>();
+  const recordedOutcomes: unknown[] = [];
+  let fetchAttempts = 0;
+  let replied = false;
+  try {
+    await initializeVault({ vaultRoot: source, createdAt: TEST_NOW });
+    await ensureHostedBootstrapMetadataForSystemMailboxTest(source);
+    await enqueueSyntheticClinicalSyncItem({ itemId: "clinical_sync_cont_1", vaultRoot: source });
+    const state = await createDurableRuntimeState(source);
+    state.workspace.redactedStatus = {
+      hostedMailboxSystemHandledThroughSeq: "0",
+      hostedMailboxSystemImportedSeq: "1",
+    };
+
+    const result = await withRealTimeout(runHostedWorkspaceRuntimeJobInProcess(
+      createWorkspaceRuntimeJobInput({
+        request: {
+          attemptId: "attempt_clinical_sync_cont",
+          leaseGeneration: "7",
+          runnerIdleTtlMs: 1,
+          workspaceVersion: state.workspace.version,
+        },
+      }),
+      {
+        vaultRoot: restored,
+        runtimeWakeSignal: createCoalescingRuntimeWakeSignal(),
+        async createCheckpointSnapshot() {
+          const bundle = await createVaultSnapshotBundle({ vaultRoot: restored });
+          state.artifacts.set(bundle.hash, bundle.bytes);
+          state.snapshots += 1;
+          events.push("snapshot");
+          return { snapshotRef: bundle.snapshotRef };
+        },
+        async importItem() { return { status: "imported" }; },
+        async runAssistantPhase() {
+          if (!replied) {
+            replied = true;
+            // Hold the first foreground reply just until clinical retrieval starts fetching,
+            // then return a durable reply effect so the checkpoint publishes the reply first.
+            await withRealTimeout(firstFetchStarted.promise, 5_000, () => events.join(","));
+            return {
+              checkpointReason: "assistant_runtime_commit",
+              progressed: true,
+              afterCheckpoint: async () => ({
+                checkpointReason: "assistant_runtime_commit",
+                afterDurableCheckpoint: async () => {
+                  events.push("reply:delivered");
+                },
+              }),
+            };
+          }
+          return { progressed: false, nextWakeAt: null, nextWakeReason: null };
+        },
+        platform: {
+          ...createPlatform({
+            artifactBytesByHash: state.artifacts,
+            mailboxPort: createMailboxPort({ events, items: [] }),
+            workspacePort: createWorkspacePort({
+              checkpointRequests: [],
+              events,
+              workspace: state.workspace,
+              checkpointWorkspace(request) {
+                const next = createWorkspaceState({
+                  nextDefaultProcessingWakeAt: request.nextDefaultProcessingWakeAt ?? null,
+                  nextDefaultProcessingWakeReason: request.nextDefaultProcessingWakeReason ?? null,
+                  nextWakeAt: request.nextWakeAt ?? null,
+                  nextWakeReason: request.nextWakeReason ?? null,
+                  redactedStatus: request.redactedStatus ?? null,
+                  snapshotRef: request.snapshotRef,
+                  systemMailboxProgressGeneration: request.systemMailboxProgressGeneration ?? null,
+                  version: String(BigInt(request.expectedWorkspaceVersion) + 1n),
+                });
+                state.workspace = next;
+                return next;
+              },
+            }),
+          }),
+          clinicalRecordsPort: {
+            async readRun() {
+              events.push("clinical:readRun");
+              return { status: "ready", run: SYNTHETIC_CLINICAL_RUN };
+            },
+            async fetchPage(_request, options) {
+              fetchAttempts += 1;
+              events.push(`clinical:fetchPage:start:${fetchAttempts}`);
+              if (fetchAttempts === 1) {
+                firstFetchStarted.resolve();
+                await (options?.signal ? untilAborted(options.signal) : new Promise<void>(() => {}));
+                options?.signal?.throwIfAborted();
+              }
+              events.push(`clinical:fetchPage:done:${fetchAttempts}`);
+              return { body: EMPTY_FHIR_BUNDLE, nextCursor: null, status: "page" };
+            },
+            async recordOutcome(request) {
+              events.push("clinical:recordOutcome");
+              recordedOutcomes.push(request);
+            },
+          },
+        },
+      },
+    ), 20_000, () => events.join(","));
+
+    expect(fetchAttempts, events.join(",")).toBe(2);
+    expect(events.indexOf("reply:delivered")).toBeGreaterThan(-1);
+    expect(events.indexOf("reply:delivered")).toBeLessThan(events.indexOf("clinical:fetchPage:done:2"));
+    expect(recordedOutcomes, events.join(",")).toHaveLength(1);
+    expect((await readHostedSystemMailboxState(restored)).pending).toEqual([]);
+    expect(state.workspace.redactedStatus?.hostedMailboxSystemHandledThroughSeq).toBe("1");
+    expect(result.nextWakeAt).toBeNull();
+  } finally {
+    firstFetchStarted.resolve();
+    await removeTempRoot(source);
+    await removeTempRoot(restored);
   }
 });

@@ -3,16 +3,17 @@ import { combineContext, tapeFactors } from "./combine";
 import { workoutZones } from "./workout-zones";
 import { chooseLifting, liftingFactor } from "./lifting";
 import { exclusiveStudyReason, reportedLifting, studyFactors } from "./instruments";
-import { centerPanel, comparisonValue, isolatedRdw } from "./panel";
+import { completeness, centerPanel, comparisonValue, isolatedRdw } from "./panel";
 import { clinical, habits, hasUnknownStepWear, labValues, rdwDisclosure, restrictions, type WearReadings } from "./observations";
 import { foodFactors } from "./food";
 import { capFamily, clinicalMarkers } from "./clinical-markers";
 import { workoutFactors, verifiedHabits } from "./workouts";
-import { finishFactors, missingEvidence, absoluteRisk } from "./report";
+import { finishFactors, missingEvidence, absoluteRisk, bloodCoverage } from "./report";
 import { adapt } from "./feeds";
 import { published } from "./extensions";
 import {
   calendarAge,
+  stepsZoneCap,
   coef,
   native,
   sumYears,
@@ -131,6 +132,34 @@ function zoneSwap(swap: FactorSwap | undefined, workouts: Rows) {
   return swap?.fill && workouts.aerobic ? undefined : swap;
 }
 
+const conditioningFactors = [
+  ...model.overlap.absolute_log_caps.conditioning.factors, "running", "pulse", "hip_minutes", "activity",
+  "aerobic", "zone_intensity", "pushups_max", "knee", "gait", "vo2",
+];
+
+const sleepFactors = ["sleep", "onset_sd", "sleep_regularity", "l5_midpoint"];
+const foodBudgetFactors = [...model.overlap.absolute_log_caps.food.factors, "food_pattern", "meal_fibre", "meal_density"];
+
+/** Capacity occupied by other owners, in retained log units before age projection. */
+export function reservedLogs(rows: Rows, age: number, payable: ReadonlySet<string>) {
+  const mult = model.policy.years_per_published_log_unit * shrink(age) * model.strength;
+  function used(keys: string[]) {
+    return sumYears([...new Set(keys)].filter(k => !payable.has(k) && rows[k]).map(k => {
+      const value = rows[k].current_years;
+      if (value === undefined) throw new Error("Expected a projected display snapshot");
+      return Math.abs(value) / mult;
+    }));
+  }
+  return { motion: used(conditioningFactors), sleep: used(sleepFactors), food: used(foodBudgetFactors) };
+}
+
+/** Inputs to the frozen hazard calculation, evaluated from the separate legacy snapshot. */
+export function legacyRiskAnchor(data: MemberEvidence, at: string, age: number, sex: Sex) {
+  const rows = snapshot(data, at, age, sex, true);
+  return { gap: sumYears(Object.values(rows).map(r => r.years)), coverage: bloodCoverage(rows, labValues(data, at).non_hdl),
+    panel: completeness(rows) };
+}
+
 export function snapshot(
   data: MemberEvidence,
   at: string,
@@ -159,7 +188,7 @@ export function snapshot(
     workouts.zone_intensity = zones;
   }
   Object.assign(result, workouts);
-  if (zones) capFamily(result, ["steps", "zone_intensity"], 0.75 * mult);
+  if (zones) capFamily(result, ["steps", "zone_intensity"], stepsZoneCap * mult);
   Object.assign(result, foodFactors(data, at, age, sex, ci, result, mult, swap));
   const caps = model.overlap.absolute_log_caps;
   Object.assign(
@@ -182,27 +211,15 @@ export function snapshot(
   if (result.sleep_regularity) delete result.onset_sd;
   capFamily(
     result,
-    [...caps.food.factors, "food_pattern", "meal_fibre", "meal_density"],
+    foodBudgetFactors,
     model.daily.food_cap * mult,
   );
-  capFamily(result, ["sleep", "onset_sd", "sleep_regularity", "l5_midpoint"], model.daily.sleep_cap * mult);
+  capFamily(result, sleepFactors, model.daily.sleep_cap * mult);
   if (result.pushups_max || [wear, workouts, streaks].some((r) => Object.keys(r).length))
     capFamily(
       result,
-      [
-        ...caps.conditioning.factors,
-        "running",
-        "pulse",
-        "hip_minutes",
-        "activity",
-        "aerobic",
-        "zone_intensity",
-        "pushups_max",
-        "knee",
-        "gait",
-        "vo2",
-      ],
-      mult * (legacy ? caps.conditioning.max_abs_log : 0.9),
+      conditioningFactors,
+      mult * (legacy ? caps.conditioning.max_abs_log : model.conditioning_cap),
     );
   const egfrCreatinineYear = clinicalMarkers(result, data, at, age, sex, mult, labs.non_hdl, legacy, swap);
   if (!legacy) {
@@ -506,7 +523,7 @@ export function fromRaw(member: Observation, at: string, history?: Observation) 
       wearable_reassessment_years: null,
     };
   const factors = finishFactors(result.rows, result.parts, result.age, result.sex);
-  const riskRows = snapshot(data, at, result.age, result.sex, true);
+  const risk = legacyRiskAnchor(data, at, result.age, result.sex);
   const ranks = Object.fromEntries(Object.entries(factors).map(([k, r]) => [k, r.percentile]));
   return {
     version: model.version,
@@ -539,14 +556,7 @@ export function fromRaw(member: Observation, at: string, history?: Observation) 
     not_counted_yet: missingEvidence(data, at, result.rows, result.reasons),
     research_risk: {
       scope: "current_r5_measurements",
-      ...absoluteRisk(
-        result.age + sumYears(Object.values(riskRows).map((r) => r.years)),
-        result.sex,
-        Number(at.slice(0, 4)),
-        riskRows,
-        result.age,
-        labValues(data, at).non_hdl,
-      ),
+      ...absoluteRisk(result.age, result.sex, Number(at.slice(0, 4)), risk),
     },
   };
 }

@@ -477,15 +477,6 @@ export function requireHostedPulseTrialPolicy(
   return HOSTED_PULSE_TRIAL_POLICIES[policyVersion as HostedPulseTrialPolicyVersion];
 }
 
-export function parseHostedPulseTrialPolicyVersion(
-  policyVersion: unknown,
-): HostedPulseTrialPolicyVersion | null {
-  return typeof policyVersion === "string" &&
-    Object.prototype.hasOwnProperty.call(HOSTED_PULSE_TRIAL_POLICIES, policyVersion)
-    ? policyVersion as HostedPulseTrialPolicyVersion
-    : null;
-}
-
 export function listHostedBillingPlanPresentations(input?: {
   configuredPlanCodes?: readonly HostedBillingPlanCode[] | null;
 }): readonly HostedBillingPlanPresentation[] {

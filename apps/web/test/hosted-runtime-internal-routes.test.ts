@@ -305,7 +305,6 @@ describe("hosted runtime internal web routes", () => {
       schema: "murph.hosted-runtime-crypto-context.v1", userId: "member_routes_1",
       cacheMaxAgeMs: 300_000, cryptoContextVersion: "synthetic-version", envelopes: { ingress: {} },
     });
-    delete process.env.HOSTED_CUSTOM_CHAT_COMPLETIONS_ENABLED;
     mocks.hostedRuntimeMailboxMemberFindUnique.mockResolvedValue(
       buildRuntimeMailboxAccessRecord(),
     );
