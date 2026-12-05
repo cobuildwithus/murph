@@ -21,6 +21,15 @@ const position = n.min(0).max(1);
 const factorBar = z.object({
   zones: z.array(z.object({ to: position, tone: z.enum(["off", "near", "healthy"]) })),
   you: position,
+  /**
+   * The member's value as the bar writes it, short enough to print under the dot: "6.9k", "36.3%", "8h 4m",
+   * or the first question's answer of a joint one. `labels` are written the same way. Where the short text
+   * would read as another value's label, the value is written whole: "10,960" beside "11k", or the whole
+   * joint answer. Two numbers that round to one text are both written with the decimals that tell them
+   * apart: "25.04" beside "25", "4.23" beside "4.21". A view saved before this field has none, and the
+   * row's `value` stands in.
+   */
+  youText: s.optional(),
   /** Where a comparable earlier reading sat, however small the move. Absent when it sat on `you`. */
   from: position.optional(),
   labels: z.array(z.object({ at: position, text: s })).max(3),
