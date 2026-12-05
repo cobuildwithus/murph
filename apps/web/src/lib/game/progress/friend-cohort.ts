@@ -40,13 +40,15 @@ export async function friendCohortIds(memberId: string, db: Db) {
   return { ids: [memberId, ...partners.map(partner => partner.id)], departure };
 }
 
-export async function readFriendCohort(memberId: string) {
+export async function readFriendCohort(memberId: string, selected?: string) {
   const db = getPrisma();
   const [profiles, departure] = await progressReads(
     db.$queryRaw<Profile[]>(Prisma.sql`
       SELECT member_id AS "memberId", first_name_encrypted AS "firstNameEncrypted", photo_key AS "photoKey",
         created_at AS "createdAt", time_zone AS "timeZone" FROM game_profile
-      WHERE member_id IN (SELECT ${memberId} UNION ALL ${visiblePartners(memberId)}) ORDER BY member_id`),
+      WHERE member_id IN (SELECT ${memberId} UNION ALL ${visiblePartners(memberId)})
+        ${selected ? Prisma.sql`AND member_id IN (${memberId}, ${selected})` : Prisma.empty}
+      ORDER BY member_id`),
     latestDeparture(memberId, db),
   );
   const ownProfile = profiles.find(profile => profile.memberId === memberId);

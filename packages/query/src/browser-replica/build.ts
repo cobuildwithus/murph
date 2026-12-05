@@ -1,4 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { requireNonNegativeDecimalSeq } from "@murphai/contracts/browser-vault";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import { projectedCheckInSchema, memoryDisplayNameSchema, memoryDemographicsSchema, experimentOutcomeSchema, normalizeIanaTimeZone, toLocalDayKey } from "@murphai/contracts";
 import { metricPointRecordIds } from "../metrics/index.ts";
@@ -111,6 +112,14 @@ async function projectReplica(
     ),
     generatedAt,
     generation: BROWSER_VAULT_REPLICA_CURRENT_GENERATION,
+    ...(input.memberActionsThrough === undefined
+      ? {}
+      : {
+          memberActionsThrough: requireNonNegativeDecimalSeq(
+            input.memberActionsThrough,
+            "Browser vault replica memberActionsThrough",
+          ),
+        }),
     // Absent means unknown (unreadable memory, or a builder without memory).
     ...(input.demographics ? { demographics: memoryDemographicsSchema.parse(input.demographics) } : {}),
     ...(input.displayName === undefined ? {} : { displayName: memoryDisplayNameSchema.parse(input.displayName) }),
@@ -205,8 +214,9 @@ export async function hashBrowserVaultReplicaData(
 async function hashReplica(
   replica: BrowserVaultReplica, signal?: AbortSignal, hashJson?: BrowserReplicaSourceProjection["hashJson"],
 ): Promise<string> {
+  const { memberActionsThrough: _memberActionsThrough, ...contentReplica } = replica;
   const stableReplica = {
-    ...replica,
+    ...contentReplica,
     generatedAt: "",
     source: {
       ...replica.source,

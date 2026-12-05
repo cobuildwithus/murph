@@ -6635,17 +6635,14 @@ owners; no additional table or plaintext private field is introduced:
 | Friend award `data_encrypted.data` | `amount`, `otherAmount`: crossing facts; `face.member` contains subject id, name and avatar; common medal presentation and scoring evidence |
 | Route award `data_encrypted.data` | `from`, `to`, `distanceM`, `startTotal`: frozen journey facts; common medal presentation and scoring evidence |
 
-`friend-cohort.ts` includes the viewer and unsuspended partners from
-`game/partners.ts`, filtered for blocks in both directions. The initial profile query applies both block directions and the partner predicate
-in SQL before opening names. The final IDs query uses the same predicate. Both
-run alongside the independent departure lookup. Only joined,
-present seats in live or settled games qualify. A separate departure query
-includes void games with a joined, departed seat and excludes cancellations.
-The caller rechecks the cohort once after opening private inputs and before
-returning names, a departure notice or rankings. Deleted-member notices use the
-existing viewer-owned `GamePlayer.departedLabel` and `leftAt`; no former member
-identifier or separate deletion ledger is retained. `friend-games.ts` reads
-every contributing game in pages of 500, including each friend's
+`friend-cohort.ts` selects the viewer and unsuspended, unblocked partners with
+joined, present seats in live or settled games. It filters in SQL before opening
+names and scopes individual exercise and Time requests to the pair. A final
+cohort check guards names, departure notices and rankings. The separate
+departure lookup includes joined departures from void games and excludes
+cancellations. It uses viewer-owned `GamePlayer.departedLabel` and `leftAt`
+without retaining a former member ID or deletion ledger.
+`friend-games.ts` reads contributing games in pages of 500, including friends’
 other games, and exposes only exercise aggregates. Individual exercise comparisons admit the
 viewer and the selected friend. A board covers one member-local period:
 `friendPeriod` turns `range` (Monday-to-Sunday `week`, calendar `month`, the six
@@ -6671,8 +6668,16 @@ Health pills, Everyone and individual drawers use their own reads. Missing
 boards use the ordinary single-pill route. Before opening a friend's health
 board the initial room lookup checks for an incoming grant for the metric.
 The board owner still checks the exact grantor, membership and generation.
-An unscoped health board starts the viewer's replica alongside cohort discovery
-and checks vault authority again before returning the board.
+An unscoped Steps or Sleep board starts the viewer's replica alongside cohort
+discovery and checks vault authority again before returning the board.
+
+Time sums standard ledger seconds by day. Before opening receipts and again
+after all decryption and catalog reads, one repeatable-read snapshot verifies
+the viewer’s session, health authority, consent and current unblocked pair
+rooms. Both members need Time. No pair-board grant is required. Only a currently
+authorized owner’s unreadable receipt fails the board. Empty and withheld peers
+have identical unranked rows and no chart points. The exercise catalog stays
+available without inference, prewarming or awards.
 Unresolved inference excludes only those check-ins from displayed totals.
 Current friends still appear, and known own exercise pills remain available
 while classifications are pending. Pass-award settlement waits for all pending
@@ -6990,17 +6995,13 @@ deletion cascades to these rows.
 
 ### Storage and lifecycle
 
-The classification below covers the Health wins tables. Approved metadata
-supports ownership, access, ordering and retry checks. Text and card content is sealed under
-the author's member-private-field key with the `health-post` scope and the
-table, row and field bound to the envelope. Web batches crypto outside
-database transactions.
+Health wins metadata supports ownership, access, ordering and retries. Web seals text and cards to table, row and field under the author’s member-private-field key and `health-post` scope. It batches crypto outside transactions.
 
 | Table | Encrypted content | Approved operational metadata |
 | --- | --- | --- |
 | `health_post` | `caption_encrypted`, `cards_encrypted` (one envelope per selected card, including payoff scores, profile names and stake text) | `id` is the client's replay key. `author_member_id` owns it. Nullable `game_id` scopes a payoff to its game. Only cards selected from suggestion sets enter `posted_card_keys`, as opaque keyed digests of the author's member ID and each candidate ID. `created_at`, `deleted_at` and `version` order and fence changes. `cheer_push_claimed_at` coalesces notifications. |
 | `health_activity` | `summary_encrypted` holds the activity kind, optional name, start, durations, optional timer, heart-rate summary and route summary (moving distance, climb and split seconds), sealed under the owner's `health-post` scope. | `id` is the client UUID. `member_id` owns the recording. Local `day` supports bounded session reads. `created_at` and nullable `deleted_at` track lifecycle. Nullable `post_id` binds the recording to its post. |
-| `health_time_task_decision` | None | Shared challenge interpretations. The primary key combines the catalogue revision with a versioned, purpose-specific HMAC of normalized task text. Each insert stores the class, optional per-completion dose and catalogue unit. Only affirmative decisions are cached. There is no member relation or account export. |
+| `health_time_task_decision` | None | Shared affirmative decisions keyed by catalogue revision and versioned, purpose-specific HMAC of normalized task text. Stores class, optional per-completion dose and unit. No member relation or account export. |
 | `health_activity_kind_decision` | None | Shared across members. `key` contains the prompt version, privacy key version and a purpose-specific HMAC of the NFKC-normalized, lowercased name. `kind`, `route` and `timer` hold the classifier's answer before member capability checks. `created_at` records insertion. The table excludes raw names, member references and fallback answers. |
 | `health_post_comment` | `body_encrypted` | `id` is the client's replay key. `post_id` and `author_member_id` bind it to a target and writer. `visibility` selects everyone or poster. A poster's private answer stores its partner in `recipient_member_id`. The partner's return reply leaves it null. Recipient account deletion cascades the addressed answer. Nullable `parent_comment_id` records thread structure and clears on hard parent deletion. `created_at`, `deleted_at` and `push_claimed_at` order, tombstone and claim the comment. |
 | `health_post_cheer` | None | `post_id`, `member_id` and `created_at` identify a member's single cheer on a post and when it was recorded. |
@@ -7009,7 +7010,7 @@ database transactions.
 | `health_age_week` | `point_encrypted` holds the date, estimate and real age from Murph's last computation that week, sealed to owner and week | `member_id` and the local Monday `week_start` key at most one row per member per week. `model_version` names the scorer that produced it. Only the private-cache publication winner writes it, in the same transaction, and a later computation that week replaces it. Weeks before the first saved one are recalculated and flagged. Account deletion cascades it. |
 | `game_profile` cover | Member-owned media key references the existing game media store | Cover kind and built-in art key are presentation choices. The active cover photo requires current profile audience. |
 | `health_profile_pin` | `spec_encrypted` contains the frozen, dated card or live selector, authenticated to owner and source key | Member, position, source kind, opaque source key and selection timestamp. Three positions per owner. |
-| `health_time_entry` | Week pins seal pricing state. Occurrences seal normalized facts, source revision and receipt date, class, dose, unit, versions and valuations. Seals retain group remainders. Occurrences and seals retain versioned settlement state. Payloads bind to owner, lookup, kind and local day. | Kind-scoped lookups identify one class per earning day or one pin or seal per week. Sequence, kind, earning day and creation time are plaintext. Under the member lock at ReadCommitted, the writer rechecks authority and expected sequence. Existing receipts must form an ascending batch prefix. Account deletion cascades all rows. |
+| `health_time_entry` | Pins seal versioned pricing state. Occurrences seal normalized facts, class, dose, unit, source, revision and receipt date. Occurrences and seals carry versioned settlement, pricing versions, standard seconds and optional reference and personal seconds. Seals retain group remainders. Payloads bind to owner, lookup, kind and local day. | Kind-scoped member keys identify a class/day or pin/seal/week. Sequence, kind, day and creation time are plaintext. Under the ReadCommitted member lock, writes recheck authority and sequence. Existing rows in mixed batches form an ascending prefix. Account deletion cascades. |
 | `health_commitment` | `spec_encrypted` holds the idea, weekly goal, its threshold (a step count or bedtime) and the weeks priced at start, sealed to owner and row | Member, the member-keyed `health-idea` lookup (one active row per idea, by partial unique index), start day, optional pause-until day, stop time and creation time. Progress is computed from the private view, never stored. |
 | `health_commitment_day` | No health values | Commitment and local day the member tapped Done. Cascades with its commitment. |
 | `health_idea_snooze` | No health values | Member, keyed `health-idea` lookup and the day the idea returns. |

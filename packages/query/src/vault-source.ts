@@ -461,6 +461,19 @@ export function isCanonicalQuerySourcePath(relativePath: string): boolean {
   return false;
 }
 
+const MAX_CACHED_CANONICAL_FILE_HASHES = 4_096;
+const FILE_HASH_STAT_SAFE_AGE_MS = 2_000;
+
+interface CachedCanonicalFileHash {
+  byteLength: number;
+  cachedAtMs: number;
+  hash: string;
+  mtimeMs: number;
+  sizeBytes: number;
+}
+
+const canonicalFileHashCache = new Map<string, CachedCanonicalFileHash>();
+
 /** Pass `manifest` to hash exactly the files a caller already listed. */
 export async function hashCanonicalQuerySources(
   vaultRoot: string,
@@ -469,16 +482,20 @@ export async function hashCanonicalQuerySources(
   const manifest = options.manifest
     ?? await listCanonicalSourceManifest(vaultRoot, { signal: options.signal });
   options.signal?.throwIfAborted();
+  const fileHashes = await mapWithConcurrency(
+    manifest,
+    DEFAULT_FILE_READ_CONCURRENCY,
+    async (entry) => hashManifestEntry(path.join(vaultRoot, entry.relativePath), entry, options.signal),
+    options.signal,
+  );
+  options.signal?.throwIfAborted();
   const digest = createHash("sha256");
   let totalBytes = 0;
 
   digest.update("murph.query-source.v1\0");
-  for (const entry of manifest) {
-    const fileHash = await hashFileContents(
-      path.join(vaultRoot, entry.relativePath),
-      options.signal,
-    );
-    options.signal?.throwIfAborted();
+  for (let index = 0; index < manifest.length; index += 1) {
+    const entry = manifest[index]!;
+    const fileHash = fileHashes[index]!;
     totalBytes += fileHash.byteLength;
     digest.update(entry.relativePath);
     digest.update("\0");
@@ -493,6 +510,44 @@ export async function hashCanonicalQuerySources(
     hash: digest.digest("hex"),
     totalBytes,
   };
+}
+
+async function hashManifestEntry(
+  filePath: string,
+  entry: QuerySourceManifestEntry,
+  signal?: AbortSignal,
+): Promise<{ byteLength: number; hash: string }> {
+  const cached = canonicalFileHashCache.get(filePath);
+  if (
+    cached
+    && cached.sizeBytes === entry.sizeBytes
+    && cached.mtimeMs === entry.mtimeMs
+    && cached.cachedAtMs - entry.mtimeMs >= FILE_HASH_STAT_SAFE_AGE_MS
+  ) {
+    canonicalFileHashCache.delete(filePath);
+    canonicalFileHashCache.set(filePath, cached);
+    return { byteLength: cached.byteLength, hash: cached.hash };
+  }
+  const computed = await hashFileContents(filePath, signal);
+  if (computed.byteLength === entry.sizeBytes) {
+    rememberCanonicalFileHash(filePath, {
+      byteLength: computed.byteLength,
+      cachedAtMs: Date.now(),
+      hash: computed.hash,
+      mtimeMs: entry.mtimeMs,
+      sizeBytes: entry.sizeBytes,
+    });
+  }
+  return computed;
+}
+
+function rememberCanonicalFileHash(filePath: string, entry: CachedCanonicalFileHash): void {
+  canonicalFileHashCache.delete(filePath);
+  canonicalFileHashCache.set(filePath, entry);
+  if (canonicalFileHashCache.size > MAX_CACHED_CANONICAL_FILE_HASHES) {
+    const oldest = canonicalFileHashCache.keys().next().value;
+    if (oldest !== undefined) canonicalFileHashCache.delete(oldest);
+  }
 }
 
 function hashFileContents(

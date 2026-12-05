@@ -6876,26 +6876,6 @@ export function createJunctionDeviceSyncProvider(
     };
   }
 
-  function hasTerminalJunctionHistoricalBackfill(
-    account: Pick<StoredDeviceSyncAccount, "connectedAt" | "metadata">,
-  ): boolean {
-    const status = readJunctionHistoricalBackfillStatus(
-      account.metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.status],
-    );
-    const connectWindow = buildConnectHistoricalBackfillWindow(
-      account,
-      summaryBackfillDays,
-    );
-    return status?.coverageVersion === JUNCTION_HISTORICAL_BACKFILL_COVERAGE_VERSION
-      && (status.status === "complete" || status.status === "exhausted")
-      && normalizeString(
-        account.metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.windowStart],
-      ) === connectWindow.windowStart
-      && normalizeString(
-        account.metadata[JUNCTION_HISTORICAL_BACKFILL_METADATA_KEYS.windowEnd],
-      ) === connectWindow.windowEnd;
-  }
-
   function buildInitialJobs(
     now: string,
     sourceProviderSlug?: string | null,

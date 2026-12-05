@@ -6,16 +6,27 @@ import { POST as session } from "../app/api/game/v1/health/combine/sessions/rout
 import { POST as answer } from "../app/api/game/v1/health/you/answers/route";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 
-const mocks = vi.hoisted(() => ({ load: vi.fn(), submit: vi.fn(), inputs: vi.fn(), authority: vi.fn() }));
+const mocks = vi.hoisted(() => ({ load: vi.fn(), submit: vi.fn(), inputs: vi.fn(), authority: vi.fn(), replicaState: vi.fn(), pending: vi.fn() }));
 vi.mock("../src/lib/game/http/auth", () => ({ requireGameMemberAuth: async () => ({ member: { id: "synthetic-only" } }) }));
 vi.mock("../src/lib/device-sync/companion-numbers", () => ({ loadPublishedCompanionMetricReplica: mocks.load }));
+vi.mock("../src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.replicaState }));
 vi.mock("../src/lib/health-you/inputs", () => ({ readYouInputs: mocks.inputs }));
 vi.mock("../src/lib/device-sync/companion-member-actions", () => ({ submitCompanionMemberAction: mocks.submit }));
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: async () => ({ allowed: true }) }) }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ $transaction: async (fn: (tx: object) => unknown) => fn({}) }) }));
 vi.mock("../src/lib/better-auth/native-auth", () => ({ assertHostedNativeMemberAuthCurrentForRead: async () => {} }));
 vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
+vi.mock("../src/lib/member-actions/pending", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/lib/member-actions/pending")>()),
+  readPendingMemberActionsBestEffort: mocks.pending,
+}));
 const id = "9a7c04e4-7f87-46d7-af2b-fbb09ab470a2";
+const replicaRef = (generation = 21) => ({
+  byteLength: 128, dataVersion: "d".repeat(64), generatedAt: "2026-11-04T18:00:00.000Z", generation,
+  keyId: "browser-vault-replica:d", objectKey: "users/browser-vault-replicas/opaque/replica.json",
+  replicaSchema: "murph.browser-vault-replica", runtimeRootKeyId: "udrk:runtime:test-root",
+  schema: "murph.hosted-browser-vault-replica-ref.v1", sourceBundleHash: "a".repeat(64),
+});
 const replica = { generation: 21, sleepTiming: [], meals: { timeZone: "America/Denver", days: [] }, entities: [],
   demographics: { status: "resolved", birthYear: 1992, biologicalSex: "male" } };
 const ready = (data: object) => ({ state: "ready", freshness: "fresh", client: { replica: data } });
@@ -29,6 +40,11 @@ beforeEach(() => {
   vi.stubEnv("MURPH_HEALTH_FEED_MEMBER_IDS", "*");
   vi.stubEnv("MURPH_HEALTH_YOU_MEMBER_IDS", "synthetic-only");
   mocks.load.mockResolvedValue(ready(replica));
+  mocks.replicaState.mockResolvedValue({ browserVaultReplicaRef: replicaRef(21), version: "v1" });
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "0", quizAnswers: [], demographics: [], measurements: [],
+    deletedMealIds: [], foodWeeks: [], combines: [], hasSettledDemographics: false,
+  });
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -149,22 +165,26 @@ describe("private check-in routes", () => {
     ["other_tobacco", "Another history"], ["exercise_last_week", "No"],
     ["visit_frequency", "Once a month"], ["sitting_hours", "4 to 8 hours"],
   ])("confirms the saved %s answer without a score promise", async (key, value) => {
+    mocks.replicaState.mockResolvedValue({ browserVaultReplicaRef: replicaRef(22), version: "v2" });
     mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
     const receipt = await (await answer(req({ id, key, value }))).json();
     // Build 132 already renders the selected answer after “Saved” and appends countsBy if supplied.
     expect(receipt).toEqual({ state: "accepted" });
+    expect(mocks.load).not.toHaveBeenCalled();
     expect(mocks.submit.mock.calls[0][0].request.action.response.answer).toEqual({ key, value });
   });
   it("accepts separate quiz answers on the same day", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(new Date("2031-04-12T15:00:00Z"));
+      mocks.replicaState.mockResolvedValue({ browserVaultReplicaRef: replicaRef(22), version: "v2" });
       mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
       const submissions = [
         { id, key: "smoking", value: "current" },
         { id: "245eec8a-19e3-42bb-a119-011130362b22", key: "coffee_cups", value: "Three" },
       ];
       for (const fields of submissions) expect((await (await answer(req(fields))).json()).state).toBe("accepted");
+      expect(mocks.load).not.toHaveBeenCalled();
       expect(mocks.submit.mock.calls.map(([call]) => call.request.action.response.answer))
         .toEqual(submissions.map(({ key, value }) => ({ key, value })));
     } finally {
@@ -174,6 +194,7 @@ describe("private check-in routes", () => {
   it("submits a closed habit answer with a replayable action ID after the publication upgrade", async () => {
     const fields = { id, key: "coffee_cups", value: "Three" };
     expect((await answer(req(fields))).status).toBe(503);
+    mocks.replicaState.mockResolvedValue({ browserVaultReplicaRef: replicaRef(22), version: "v2" });
     mocks.load.mockResolvedValue(ready({ ...replica, generation: 22 }));
     expect((await answer(req({ ...fields, value: "unlisted" }))).status).toBe(400);
     expect(mocks.submit).not.toHaveBeenCalled();
@@ -222,5 +243,17 @@ describe("private check-in routes", () => {
     expect((await pressure(req({ id, systolic: 115, takenAt: pair.takenAt }))).status).toBe(400);
     expect((await saveFood(req({ id, answers: [...answers, answers[0]] }))).status).toBe(400);
     expect(mocks.submit).toHaveBeenCalledTimes(2);
+  });
+  it("enforces trailing authority after pending action decryption on check-in reads", async () => {
+    mocks.pending.mockImplementationOnce(async () => {
+      mocks.authority.mockRejectedValueOnce(hostedOnboardingError({
+        code: "CONSENT_REQUIRED", httpStatus: 403, message: "Consent is required.", retryable: false,
+      }));
+      return {
+        maxPendingSeq: "0", quizAnswers: [], demographics: [], measurements: [],
+        deletedMealIds: [], foodWeeks: [], combines: [], hasSettledDemographics: false,
+      };
+    });
+    expect((await food(req())).status).toBe(403);
   });
 });

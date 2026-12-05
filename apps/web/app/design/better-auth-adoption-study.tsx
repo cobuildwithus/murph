@@ -63,7 +63,7 @@ export function BetterAuthAdoptionStudy() {
       <h3 className="mb-4 font-serif text-xl">Connected accounts</h3>
       <HostedLoginMethodSettingsView onSelect={ignoreAction}
         referralAction={<HostedSignupReferralLinkButtonView status="ready" onAction={() => undefined} />}
-        account={{ email: { address: null, verifiedAt: null }, phone: { number: null, verifiedAt: null }, telegram: { telegramUserId: null } }} />
+        account={{ email: { address: null, verifiedAt: null }, phone: { number: null, verifiedAt: null }, telegram: { telegramUserId: null }, referralIdentityKey: "synthetic-unconnected-member" }} />
     </div>
     <div className="rounded-2xl border border-border bg-background p-5" data-auth-study="compact-code">
       <h3 className="mb-4 font-serif text-xl">Verify your phone</h3>

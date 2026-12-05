@@ -50,13 +50,13 @@ import {
   replaceTranscriptEntries,
   resolveAssistantSessionPath,
   resolveAssistantSessionRoutingDatabasePath,
+  resolveAssistantSessionSecretsPath,
   resolveAssistantTranscriptPath,
   synchronizeAssistantIndexes,
   writeAssistantSession,
   writeAutomationState,
 } from '../src/assistant/store/persistence.ts'
 import { resolveAssistantStatePaths } from '../src/assistant/store/paths.ts'
-import { resolveAssistantSessionSecretsPath } from '../src/assistant/state-secrets.ts'
 import { createTempVaultContext } from './test-helpers.ts'
 
 const tempRoots: string[] = []
@@ -529,6 +529,28 @@ describe('assistant store persistence seams', () => {
     expect(await readFile(outsideSidecar, 'utf8')).toBe('synthetic legacy sidecar')
     await expect(readFile(resolveAssistantSessionPath(paths, session.sessionId)))
       .rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('emits the session event only after legacy sidecar cleanup succeeds on retry', async () => {
+    const paths = await createAssistantPaths('assistant-sidecar-retry-')
+    const session = createSession()
+    await ensureAssistantState(paths)
+    const sidecar = resolveAssistantSessionSecretsPath(paths, session.sessionId)
+    await mkdir(sidecar)
+
+    await expect(writeAssistantSession(paths, session)).rejects.toThrow()
+    expect(await readAssistantSession({ paths, sessionId: session.sessionId })).toMatchObject({
+      sessionId: session.sessionId,
+    })
+    expect(await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)).toEqual([])
+
+    await rm(sidecar, { recursive: true })
+    await writeFile(sidecar, 'obsolete fixture')
+    await writeAssistantSession(paths, session)
+    await expect(readFile(sidecar)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await listAssistantRuntimeEventsAtPath(paths.runtimeEventsPath)).toEqual([
+      expect.objectContaining({ kind: 'session.upserted', entityId: session.sessionId }),
+    ])
   })
 
   it('leaves a stale legacy secret sidecar committed when a Codex session write fails', async () => {

@@ -18,7 +18,7 @@
           "token": "tok_visa"
         },
         "billing_details": {
-          "email": "hosted-billing-fixture@example.invalid",
+          "email": "${.env:MURPH_HOSTED_STRIPE_FIXTURE_EMAIL}",
           "name": "Sandbox Fixture",
           "address": {
             "postal_code": "10001",

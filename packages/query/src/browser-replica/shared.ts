@@ -268,6 +268,8 @@ export interface BrowserVaultReplica {
   generatedAt: string;
   /** Absent only on legacy replicas produced before generation-aware freshness. */
   generation?: number;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   labResultRows: BrowserVaultLabResultRow[];
   /** Absent only on replicas produced before the derived Journal view shipped. */
   journal?: JournalView;
@@ -304,6 +306,7 @@ type BrowserVaultLegacyCompatibleCoreReplica = Pick<
   | "entities"
   | "generatedAt"
   | "generation"
+  | "memberActionsThrough"
   | "hasLabBiomarkers"
   | "journal"
   | "meals"
@@ -360,6 +363,8 @@ export interface CreateBrowserVaultReplicaInput {
   displayName?: string;
   experimentOutcomes?: readonly ExperimentOutcome[];
   generatedAt?: string;
+  /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
+  memberActionsThrough?: string;
   metricPoints: readonly MetricPoint[];
   signal?: AbortSignal;
   sourceBundleHash: string;

@@ -1,4 +1,4 @@
-import { barAgrees, factorList, factorScale } from "./factor-targets";
+import { barAgrees, factorList, factorScale, type FactorScale } from "./factor-targets";
 import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
@@ -11,6 +11,7 @@ import { finishFactors } from "./engine/report";
 import { commitmentFacts } from "./commitments/facts";
 import { ageAt, MODEL_VERSION, pauseReason, score, snapshot, targetHeadline, type DateReadings } from "./engine";
 import { derivedFrom } from "./engine/clinical-markers";
+import { WEARABLE_FRESH_DAYS } from "./engine/daily";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
 
@@ -176,6 +177,15 @@ function displayUnit(unit: string) {
   return lookup(units, unit) ?? unit;
 }
 const fmt = (v: number, decimals = 1) => v.toLocaleString("en-US", { maximumFractionDigits: decimals });
+/** A number on a bar is read small, so thousands are cut to one decimal: "6.9k", "10.5k", "11k". */
+function short(v: number, decimals = 1) {
+  const whole = fmt(v, decimals);
+  return Math.abs(Number(whole.replaceAll(",", ""))) < 1000 ? whole : fmt(v / 1000) + "k";
+}
+/** More decimals than the row writes, to tell apart two values that round to the same text. */
+const finer = (more: number) => (v: number, decimals = 1) => fmt(v, decimals + more);
+/** Two values that still read alike with this many more decimals are one place on any bar. */
+const FINEST = 3;
 function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
@@ -419,22 +429,25 @@ type Week = Pick<Score, "rows"> | null;
  * Rows for the weeks before the chart's first one, newest first, back to six months. The chart starts
  * where workout sessions are whole, which can be five weeks back. A lab, a body measure, an answer or a
  * watch stream is right on any date, so these weeks are read without sessions. A row that sessions shape
- * today is left out of them: its earlier value stays inside the chart's weeks.
+ * today is left out of them: its earlier value stays inside the chart's weeks. So is a row in a week whose
+ * sessions, as far as they are still held, make that row on their own: an answer read there may have been
+ * outranked by them at the time.
  */
 function olderRows(input: YouInputs, current: Score, charted: number): Week[] {
   const dates: string[] = [];
   for (let i = charted + 1; i <= BEFORE_WEEKS && offset(input.asOf, -7 * i) >= input.historyFrom; i++)
     dates.push(offset(input.asOf, -7 * i));
   if (!dates.length) return [];
+  const { profile, joined, workouts } = input.evidence;
   const evidence = { ...input.evidence, workouts: [] };
-  const read = (date: string) => pauseReason(evidence, date, date) ? null
-    : snapshot(evidence, date, ageAt(evidence, date, date).age, current.sex);
+  const read = (date: string, from: YouInputs["evidence"] = evidence) => pauseReason(evidence, date, date) ? null
+    : snapshot(from, date, ageAt(evidence, date, date).age, current.sex);
   const reading = (row?: Contribution) => row && JSON.stringify([row.value, row.unit, row.source, row.reference, row.series]);
   const today = read(input.asOf);
   const own = Object.keys(current.rows).filter(k => reading(current.rows[k]) === reading(today?.[k]));
   return dates.map(date => {
-    const rows = read(date);
-    return rows && { rows: Object.fromEntries(own.flatMap(k => rows[k] ? [[k, rows[k]]] : [])) };
+    const rows = read(date), sessions = read(date, { profile, joined, workouts }) ?? {};
+    return rows && { rows: Object.fromEntries(own.flatMap(k => rows[k] && !sessions[k] ? [[k, rows[k]]] : [])) };
   });
 }
 
@@ -451,9 +464,17 @@ function stream(series?: string) {
   return series?.startsWith("[") ? JSON.stringify(JSON.parse(series).slice(0, -1)) : series;
 }
 
-/** A wearable row can rest on three days. A move is read only once its stream holds a full week of them. */
+/**
+ * A wearable row's value is read from the days its stream holds among the last nine up to its latest day,
+ * and three are enough for a row. A move is read only when they are a full week. The engine cuts the row's
+ * confidence by the share of a week those days make and by the age of the latest one, so a row at full
+ * confidence for its age holds a week. On its last day before going stale a row has no confidence left to
+ * read, and waits.
+ */
 function settled(row: Contribution) {
-  return (row.wear_observations ?? Infinity) >= model.daily.full_dates;
+  if (row.wear_confidence === undefined) return true;
+  const aged = 1 - (row.wear_age_days ?? 0) / WEARABLE_FRESH_DAYS;
+  return aged > 0 && row.wear_confidence >= aged;
 }
 
 /** An earlier reading of today's measurement (unit, source, reference and stream) whose wording is known. */
@@ -486,11 +507,14 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   };
 }
 
-/** The oldest reading in range. A watch stream's first week can rest on three days, so its first full week is read. */
-function earlierReading(k: string, weeks: Week[]) {
+/**
+ * The oldest reading in range that compares with today's. A reading from another device, method, unit or
+ * reference is passed over, and so is a watch week that holds under a week of days.
+ */
+function earlierReading(k: string, now: Contribution, weeks: Week[]) {
   for (let i = Math.min(BEFORE_WEEKS, weeks.length); i >= BEFORE_MIN_WEEKS; i--) {
     const row = weeks[i - 1]?.rows[k];
-    if (row && settled(row)) return row;
+    if (row && comparable(k, now, row)) return row;
   }
 }
 
@@ -509,34 +533,90 @@ function movedCloser(now?: { distance: number } | null, past?: { distance: numbe
   return now && past && now.distance !== past.distance ? now.distance < past.distance : null;
 }
 
-/** A healthy edge written the way the row writes its own value. */
-function edgeLabel(k: string, row: Contribution, value: Contribution["value"]) {
-  const shown = displayValue(k, { ...row, value, quit: undefined });
+/**
+ * The first question's answer in a joint answer, in that question's own words: "Every day" for daily visits,
+ * living alone. The bar moves by the first question alone, and the model's derivation names it. `steps` are
+ * the joint answers that share it, each a step of the bar.
+ */
+function firstAnswer(k: string, value: Contribution["value"]) {
+  const joint = lookup(model.evidence.derivations, k), codes = Object.entries(joint?.codes ?? {});
+  const [answer, rest] = codes.find(([, code]) => code === value)?.[0].split("|") ?? [];
+  if (!joint || rest === undefined) return undefined;
+  return { text: Object.entries(habitSpec(joint.inputs[0])?.options ?? {}).find(([, code]) => code === answer)?.[0],
+    steps: codes.filter(([answers]) => answers.split("|")[0] === answer).map(([, code]) => code) };
+}
+
+/**
+ * A value as its bar writes it. The row's own value and unit stay whole. Bar text is read small, so it is
+ * short: thousands are cut, a percent carries its sign, a whole hour drops its minutes, and a joint answer
+ * is its first question's. With `fmt` the number and the answer are written as the row writes them, and
+ * with `finer` the number has more decimals.
+ */
+function barText(k: string, row: Contribution, saved?: SavedChoice, write = short) {
+  const shown = displayValue(k, row, saved, write);
   if (shown.unit === "%") return shown.value + "%";
-  return shown.value.replace(/h 0m$/, "h");
+  return (write === short ? firstAnswer(k, row.value)?.text : undefined) ?? shown.value.replace(/h 0m$/, "h");
+}
+
+/**
+ * The texts of one row's bar. The same text never stands at two places for two values:
+ * - a number cut to the text of a label it does not equal is written whole ("10,960" beside "11k");
+ * - two numbers that round to one text are both written with as many more decimals as tell them apart
+ *   ("4.23" beside "4.21", "4.214" beside "4.21"), so the two texts also read in the order they sit;
+ * - a joint answer on any step but the first that carries its first answer is written whole ("Every day,
+ *   living alone"), so a member on a near step is never shown the healthy step's words.
+ */
+function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) {
+  const own = barText(k, now, saved), whole = barText(k, now, saved, fmt);
+  // What a label asked of the member's own text: more decimals, or the whole number.
+  let decimals = 0, cut = false;
+  return {
+    label(value: Contribution["value"]) {
+      const edge = { ...now, value, quit: undefined }, text = barText(k, edge);
+      if (text !== own || value === now.value || typeof value !== "number") return text;
+      if (text !== barText(k, edge, undefined, fmt)) {
+        cut = true;
+        return text;
+      }
+      for (let more = 1; more <= FINEST; more++) {
+        const fine = barText(k, edge, undefined, finer(more));
+        if (fine === barText(k, now, saved, finer(more))) continue;
+        decimals = Math.max(decimals, more);
+        return fine;
+      }
+      return text;
+    },
+    you(scale: FactorScale) {
+      const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
+      const joint = firstAnswer(k, now.value);
+      if (joint) return joint.steps.some(code => at(code) < at(now.value)) ? whole : own;
+      return decimals ? barText(k, now, saved, finer(decimals)) : cut ? whole : own;
+    },
+  };
 }
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
 function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: Week[], showAge: boolean,
   kept: DateReadings) {
   const now = current.rows[k];
-  const scale = factorScale(k, now, current.age, current.sex, value => edgeLabel(k, now, value));
-  const saved = input.answers?.get(k);
+  const saved = input.answers?.get(k), texts = barTexts(k, now, saved);
+  const scale = factorScale(k, now, current.age, current.sex, texts.label);
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
   // With no age to compare, the row's own years stand in.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
-  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list) ? { ...scale.bar, you: point.at } : null;
+  const bar: Factor["bar"] = scale?.bar && point && barAgrees(scale.bar, point.at, list)
+    ? { ...scale.bar, you: point.at, youText: texts.you(scale) } : null;
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   if (!bar) return fields;
-  const before = earlierReading(k, weeks);
+  const before = earlierReading(k, now, weeks);
   if (before) {
     const past = scale?.read(before);
     fields.change = factorChange(k, now, before, movedCloser(point, past));
     // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
-    if (past && past.at !== bar.you && comparable(k, now, before)) bar.from = past.at;
+    if (past && past.at !== bar.you) bar.from = past.at;
   }
   return fields;
 }
@@ -745,22 +825,22 @@ function habitLabel(k: string, value: Contribution["value"], question: Habit) {
     ?? Object.entries(question.legacy ?? {}).find(([, code]) => code === value)?.[0];
 }
 
-function displayValue(k: string, r: Contribution, saved?: SavedChoice) {
+function displayValue(k: string, r: Contribution, saved?: SavedChoice, write = fmt) {
   const label = answerLabel(k, r, saved);
   if (label !== undefined) return { value: label, unit: null };
-  let value = typeof r.value === "number" ? fmt(r.value) : r.value,
+  let value = typeof r.value === "number" ? write(r.value) : r.value,
     unit: string | null = displayUnit(r.unit) || null;
   if (k === "vo2" || k === "vo2_peak") {
-    value = fmt(Number(r.value) * (k === "vo2_peak" ? 3.5 : 1), 0);
+    value = write(Number(r.value) * (k === "vo2_peak" ? 3.5 : 1), 0);
     unit = "VO2 max";
   }
   if (r.unit === "HEI-2015 cohort quintile") value = String(r.value).replace(/^Q/, "");
   if (r.unit === "habitual weightlifting frequency category") value = value.replace("/week", " a week").replace("/month", " a month");
-  if (r.unit === "h SD") value = fmt(Number(r.value) * 60, 0);
+  if (r.unit === "h SD") value = write(Number(r.value) * 60, 0);
   // The median of an even number of days can be half a step.
-  if (r.unit === "steps/day") value = fmt(Number(r.value), 0);
+  if (r.unit === "steps/day") value = write(Number(r.value), 0);
   if (["moderate-equivalent min/day", "recorded moderate-equivalent min/day"].includes(r.unit)) {
-    value = fmt(Number(r.value) * 7, 0);
+    value = write(Number(r.value) * 7, 0);
     unit = "active min a week";
   }
   const sleep = k === "sleep" && typeof r.value === "number" ? Math.round(r.value * 60) : null;

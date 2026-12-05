@@ -758,8 +758,13 @@ async function assertStripeHostedCardFieldsReady(
 async function openStripeCardMethod(page: Page, deadline: number): Promise<boolean> {
   for (const frame of page.frames()) {
     if (!/^https:\/\/(?:checkout|js)\.stripe\.com\//u.test(frame.url())) continue;
-    const method = frame.getByRole("button", { name: "Pay with card", exact: true })
-      .and(frame.locator('button[type="button"]:enabled'));
+    // When Checkout offers more than one method (Card and Bank), it collapses
+    // them into rows. The card row is a role=button element named "Card";
+    // an earlier layout named it "Pay with card".
+    const method = frame.getByRole("button", {
+      disabled: false,
+      name: /^(?:pay with )?card$/iu,
+    });
     try {
       if (await method.count() !== 1) continue;
       // The accordion expands its pointer target with CSS. The actual button

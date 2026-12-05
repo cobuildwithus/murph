@@ -13,7 +13,7 @@ import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), current: vi.fn(), authority: vi.fn(), workspace: vi.fn(),
-  control: vi.fn(), decode: vi.fn(), wake: vi.fn(), refresh: vi.fn(), prisma: vi.fn(() => ({})),
+  control: vi.fn(), decode: vi.fn(), wake: vi.fn(), refresh: vi.fn(), pending: vi.fn(), prisma: vi.fn(() => ({})),
 }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: mocks.prisma }));
 vi.mock("@/src/lib/hosted-onboarding/request-auth", () => ({ requireActiveHostedMemberAuthFromBearerToken: mocks.auth }));
@@ -22,6 +22,10 @@ vi.mock("@/src/lib/better-auth/native-auth", () => ({
 }));
 vi.mock("@/src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberAuthority: mocks.authority }));
 vi.mock("@/src/lib/hosted-workspace/store", () => ({ readHostedBrowserVaultReplicaState: mocks.workspace }));
+vi.mock("@/src/lib/member-actions/pending", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/src/lib/member-actions/pending")>()),
+  readPendingMemberActionsBestEffort: mocks.pending,
+}));
 vi.mock("@/src/lib/hosted-execution/control", () => ({ readHostedExecutionControlClientIfConfigured: () => ({
   createBrowserVaultSession: mocks.control, ensureProcessing: mocks.wake, requestBrowserVaultRefresh: mocks.refresh,
 }) }));
@@ -104,6 +108,10 @@ beforeEach(async () => {
   mocks.auth.mockResolvedValue({ member: { id: "member_native" } });
   mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: replicaRef, version: "v1" });
   mocks.control.mockResolvedValue({ state: "ready" });
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "0", quizAnswers: [], demographics: [], measurements: [],
+    deletedMealIds: [], foodWeeks: [], combines: [], hasSettledDemographics: false,
+  });
   // The external decryption boundary is mocked, while real saved-shard selection
   // and query construction reject absent buckets and preserve provider rows.
   mocks.decode.mockImplementation(async (input: Parameters<typeof decodeReadyBrowserVaultSession>[0]) => ({
@@ -786,4 +794,49 @@ it("expires successful reads and retries a failed refill", async () => {
   await expect(read()).rejects.toMatchObject({ code: "NUMBERS_PROJECTION_UNAVAILABLE" });
   expect(await read()).toBeTruthy();
   expect(mocks.control).toHaveBeenCalledTimes(3);
+});
+
+it("overlays pending demographics and body/VO2 measurements on owner About You reads while keeping Progress strictly published", async () => {
+  const auth = { ...await mocks.auth(), member: { id: "overlay-member" } };
+  mocks.auth.mockResolvedValue(auth);
+  mocks.pending.mockResolvedValue({
+    maxPendingSeq: "12",
+    quizAnswers: [],
+    demographics: [{
+      id: "d1", laneSeq: "10", requestedAt: savedAt, applied: false, patch: { biologicalSex: "male" },
+    }],
+    measurements: [
+      { id: "m1", laneSeq: "11", requestedAt: savedAt, metric: "body-height", value: 181 },
+      { id: "m2", laneSeq: "12", requestedAt: savedAt, metric: "body-weight", value: 76.5 },
+    ],
+    deletedMealIds: [],
+    foodWeeks: [],
+    combines: [],
+    hasSettledDemographics: false,
+  });
+
+  const body = await (await GET(request())).json();
+  expect(body.demographics).toEqual({
+    birthYear: 1986, birthYearPrecision: "exact", biologicalSex: "male", status: "resolved",
+  });
+  expect(body.heightCm).toBe(181);
+  expect(body.weightKg).toBe(76.5);
+
+  // Authority loss after pending mailbox decryption must still reject the read.
+  mocks.pending.mockImplementationOnce(async () => {
+    mocks.current.mockRejectedValueOnce(hostedOnboardingError({
+      code: "NATIVE_AUTH_INVALID", httpStatus: 401, message: "Session unavailable.",
+    }));
+    return {
+      maxPendingSeq: "0", quizAnswers: [], demographics: [], measurements: [],
+      deletedMealIds: [], foodWeeks: [], combines: [], hasSettledDemographics: false,
+    };
+  });
+  expect((await GET(request())).status).toBe(401);
+
+  // Shared Progress reads never apply speculative owner overlays.
+  const progress = await readProgressHealthSeries(auth, request().signal, ["steps"]);
+  expect(progress?.demographics).toEqual({
+    birthYear: 1986, birthYearPrecision: "exact", biologicalSex: "female", status: "resolved",
+  });
 });

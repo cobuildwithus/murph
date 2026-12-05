@@ -34,6 +34,8 @@ import { markerSystem, youLabel } from "./labels";
 import { localBedtime } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
 import { isHealthTimeEnabled } from "../health-wins/flag";
+import { overlayPendingDemographics } from "../member-actions/pending";
+import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
 import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 
@@ -49,11 +51,25 @@ const labAliases: Record<string, string> = {
   "total-bilirubin": "bilirubin_total",
 };
 const labs: Record<string, string[]> = model.labs;
+
+function readPublishedDemographics(
+  demographics: NonNullable<BrowserVaultCoreCapableQueryClient["replica"]["demographics"]>,
+): ProjectedDemographics {
+  return {
+    birthYear: demographics.birthYear,
+    birthYearPrecision: demographics.birthYearPrecision,
+    ...(demographics.birthYearSource === undefined ? {} : { birthYearSource: demographics.birthYearSource }),
+    biologicalSex: demographics.biologicalSex,
+    status: demographics.status,
+  };
+}
+
 export function projectYouInputs(
   client: BrowserVaultCoreCapableQueryClient,
   clock: Date,
   joinedAt: Date,
   accepted: readonly AcceptedAnswer[] = [],
+  acceptedDemographics: readonly AcceptedDemographicsPatch[] = [],
   timeEnabled = false,
 ): YouInputs {
   if (
@@ -66,8 +82,12 @@ export function projectYouInputs(
   const { replica } = client,
     timeZone = client.replica.meals.timeZone,
     asOf = toLocalDayKey(clock, timeZone);
-  const from = offset(asOf, -364),
-    demo = client.replica.demographics;
+  const from = offset(asOf, -364);
+  const publishedDemographics = readPublishedDemographics(client.replica.demographics);
+  const { demographics: demo, changed: hasPendingDemographics } = overlayPendingDemographics(
+    publishedDemographics,
+    acceptedDemographics,
+  );
   const sleepIds = timeEnabled ? mainSleepRecordIds(client, from, asOf) : null;
   const metrics: Observation[] = [],
     labRows: Observation[] = [];
@@ -163,6 +183,8 @@ export function projectYouInputs(
     answers: assessments.choices,
     publishedAnswerIds: assessments.publishedAnswerIds,
     hasPendingAnswers: assessments.hasPendingAnswers,
+    publishedDemographics,
+    hasPendingDemographics,
     hasAnswerProjection: generation >= 21 && Array.isArray(timing),
     hasHabitQuestions: generation >= 22 && Array.isArray(timing),
     ...whoopEligibility(evidence, asOf, Array.isArray(timing)),
@@ -319,9 +341,14 @@ export async function readYouInputs(
   clock: Date,
   joinedAt: Date,
   replicaState: Parameters<typeof loadPublishedCompanionMetricReplica>[0]["replicaState"],
-  options: { timing?: YouReadTiming; accepted?: readonly AcceptedAnswer[]; allowStale?: boolean } = {},
+  options: {
+    timing?: YouReadTiming;
+    accepted?: readonly AcceptedAnswer[];
+    acceptedDemographics?: readonly AcceptedDemographicsPatch[];
+    allowStale?: boolean;
+  } = {},
 ): Promise<YouInputs & { publishedInputs?: (habits: MemberEvidence["habits"]) => YouInputs }> {
-  const { timing, accepted = [], allowStale = false } = options;
+  const { timing, accepted = [], acceptedDemographics = [], allowStale = false } = options;
   const saved = await loadPublishedCompanionMetricReplica({
     memberId,
     signal,
@@ -336,15 +363,16 @@ export async function readYouInputs(
   // A cold Health summary also needs its canonical headline and daily card.
   // Reuse this exact client without fetching the replica a second time.
   const withPublished = (inputs: YouInputs) => {
-    if (!inputs.hasPendingAnswers) return inputs;
+    if (!inputs.hasPendingAnswers && !inputs.hasPendingDemographics) return inputs;
     const publishedInputs = (habits: MemberEvidence["habits"]) => {
-      const published = projectYouInputs(saved.client, clock, joinedAt);
+      const published = projectYouInputs(saved.client, clock, joinedAt, [], acceptedDemographics);
       published.evidence.habits = habits;
       return published;
     };
     return { ...inputs, publishedInputs };
   };
-  const project = () => withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted, isHealthTimeEnabled(memberId)));
+  const project = () =>
+    withPublished(projectYouInputs(saved.client, clock, joinedAt, accepted, acceptedDemographics, isHealthTimeEnabled(memberId)));
   return timing ? timing.measure("projectInputs", project) : project();
 }
 

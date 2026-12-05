@@ -95,13 +95,9 @@ export async function submitMemberAction(input: {
     }).catch(() => {
       // Durable acceptance stands; the existing mailbox handoff sweeper retries.
     });
-    const action = input.request.action;
-    if (action.kind === "assessment.respond" && action.response.instrument === "you-answer") {
-      // Dispatch immediately. Vercel keeps the bounded handoff alive after the receipt.
-      try { after(() => signal); } catch { await signal; }
-    } else {
-      await signal;
-    }
+    // Dispatch immediately after durable commit; Next `after()` keeps the
+    // bounded wake handoff alive without blocking the 202 response.
+    try { after(() => signal); } catch { await signal; }
   }
 
   return {

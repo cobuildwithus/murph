@@ -169,6 +169,7 @@ const DESIGN_AI_USAGE_ACTIVITY: HostedAiUsageActivitySnapshot = {
     },
   ],
   missionsEnabled: true,
+  referralIdentityKey: "synthetic-funding-member",
 };
 
 const DESIGN_AI_USAGE_WAITING_ACTIVITY: HostedAiUsageActivitySnapshot = {
@@ -188,12 +189,14 @@ const DESIGN_AI_USAGE_WAITING_ACTIVITY: HostedAiUsageActivitySnapshot = {
     },
   ],
   missionsEnabled: true,
+  referralIdentityKey: "synthetic-funding-member",
 };
 
 const DESIGN_AI_USAGE_EMPTY_ACTIVITY: HostedAiUsageActivitySnapshot = {
   credits: [],
   missions: [],
   missionsEnabled: true,
+  referralIdentityKey: "synthetic-funding-member",
 };
 
 const DESIGN_AI_USAGE_DISABLED_HISTORY: HostedAiUsageActivitySnapshot = {
@@ -220,12 +223,14 @@ const DESIGN_AI_USAGE_DISABLED_HISTORY: HostedAiUsageActivitySnapshot = {
     },
   ],
   missionsEnabled: false,
+  referralIdentityKey: "synthetic-funding-member",
 };
 
 const DESIGN_AI_USAGE_HISTORY_INTERACTION: HostedAiUsageActivitySnapshot = {
   credits: DESIGN_AI_USAGE_DISABLED_HISTORY.credits,
   missions: DESIGN_AI_USAGE_DISABLED_HISTORY.missions,
   missionsEnabled: true,
+  referralIdentityKey: "synthetic-funding-member",
 };
 
 const DESIGN_PERSONAL_USAGE_STATUS: HostedPlanUsageAvailableStatus = {

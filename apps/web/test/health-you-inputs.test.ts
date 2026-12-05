@@ -149,7 +149,7 @@ function read(r: BrowserVaultReplica, at = clock, timeEnabled = false) {
   return projectYouInputs(
     createBrowserVaultQueryClient(structuredClone(r)),
     at,
-    new Date("2030-01-01T00:00:00Z"), [], timeEnabled,
+    new Date("2030-01-01T00:00:00Z"), [], [], timeEnabled,
   );
 }
 describe("game lifting titles", () => {
@@ -1579,4 +1579,47 @@ it("prices only attributable original wearable sessions from the published proje
   expect(workouts.map(r => [r.action.kind,r.action.provider,r.action.dose])).toEqual([
     ["running","apple",32], ["cycling","garmin",28], ["strength_session","fitbit",1],
   ]);
+});
+
+it("overlays accepted demographics edits to unlock a paused biological age before replica refresh", () => {
+  const r = addPulse(replica());
+  r.demographics = {
+    birthYear: 1990,
+    birthYearPrecision: "exact",
+    biologicalSex: null,
+    status: "resolved",
+    revision: "d".repeat(64),
+  };
+  const before = read(r, clock, true);
+  expect(buildPin(before, today)).toBeNull();
+  const paused = buildViews(before);
+  expect(paused.you.state).toBe("paused");
+  expect(paused.you.paused?.text).toBe("Add your sex in About you to see your age");
+
+  const projected = projectYouInputs(
+    createBrowserVaultQueryClient(structuredClone(r)),
+    clock,
+    new Date("2030-01-01T00:00:00Z"),
+    [],
+    [{ id: randomUUID(), requestedAt: clock.toISOString(), applied: false, patch: { biologicalSex: "female" } }],
+    true,
+  );
+  expect(projected.hasPendingDemographics).toBe(true);
+  expect(projected.publishedDemographics).toEqual({
+    birthYear: 1990,
+    birthYearPrecision: "exact",
+    biologicalSex: null,
+    status: "resolved",
+  });
+  const unlocked = buildViews(projected);
+  expect(unlocked.you.state).toBe("ready");
+  expect(unlocked.you.age).toBeDefined();
+  expect(unlocked.age?.real).toBeGreaterThan(40);
+  expect(projected.timeObservedAt).toBe(r.generatedAt);
+  r.demographics.biologicalSex = "female";
+  const published = read(r, clock, true);
+  expect(published.hasPendingDemographics).toBe(false);
+  const pin = buildPin(published, today);
+  expect(pin).toMatchObject({ sex: "2", eligible: true });
+  expect(pin).toEqual(buildPin(projected, today));
 });

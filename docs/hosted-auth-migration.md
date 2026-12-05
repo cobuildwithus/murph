@@ -71,7 +71,7 @@ were published.
 
 | Work | Executed result and remaining boundary |
 | --- | --- |
-| Web retirement #3134 | Merged after round-5 PASS and required CI. Production now serves `5d56f443eb1b2e705b47f3b1e227c6c02ec79932`, including browser-fixture corrections #4276 and #4280. Exact-candidate production admission [39640574045](https://github.com/cobuildwithus/murph/actions/runs/39640574045) passed all hosted browser/runtime scenarios. |
+| Web retirement #3134 | Merged after round-5 PASS and required CI. The October 21 production release served `5d56f443eb1b2e705b47f3b1e227c6c02ec79932`, including browser-fixture corrections #4276 and #4280. Exact-candidate production admission [39640574045](https://github.com/cobuildwithus/murph/actions/runs/39640574045) passed all hosted browser/runtime scenarios. |
 | Canonical signup cleanup | The explicitly authorized unused-signup deletion completed through the guarded canonical Ops owner with terminal cleanup. No retained member was deleted to satisfy convergence. The temporary endpoint is removed. |
 | Schema contraction | [39642935706](https://github.com/cobuildwithus/murph/actions/runs/39642935706) verified the production alias, drained prior functions, and applied guarded contract migrations. Read-only catalog checks confirmed the legacy session table and all nine retired identity/wallet/cleanup columns are absent. |
 | Deployed configuration | Removed all 14 Privy project settings across Vercel production, preview, and development; metadata inventory is clear. The shared session HMAC key remains for billing, referrals, and device flows. Existing immutable deployment snapshots are not vendor credential revocation. |
@@ -92,29 +92,14 @@ any correction. Preserve the shared session HMAC key.
 
 ## Backend configuration and deployment
 
-The following flags and import commands apply to the additive transition
-releases. The retirement release removes the native bridge, importer and legacy
-configuration after their obligations converge; do not run transition commands
-against the contracted deployment.
-
-PR 2 is an additive compatibility release. Apply both additive schema migrations
-before its Web build reaches requests; old builds tolerate the new tables. Keep
-new issuance off while all current routes, historical executable deployments and
-recovery builds acquire the new readers and per-member writer guards. Do not
-activate PR 2 alone: PR 3 supplies the new login/settings clients, Telegram login,
-and credential-change/recovery journeys. Those must be usable before importing
-members or distributing a dependent native release.
-
-PR 3 changes the main Web dialog and invite entry to first-party authentication
-unconditionally. Deploy that client with issuance enabled only after the complete
-PR 3 qualification below; do not ship its new login UI with issuance still off.
-After cutover, pausing issuance keeps the new UI and both session readers in
-place. It must not reload Privy login or restore legacy credential writers.
+The additive release introduced first-party session readers before client
+adoption enabled issuance. The retirement release removed the Privy native
+bridge, importer, and legacy configuration. The first-party settings below
+remain in use.
 
 | Configuration | Purpose | Pause behavior |
 | --- | --- | --- |
-| `HOSTED_BETTER_AUTH_ENABLED=true` | Enable OTP send/verify, native exchange and importer apply; stop old full Privy completion | Unset/false pauses new issuance. Existing Better Auth sessions still read, renew and sign out. Handed-off members retain legacy-write guards. |
-| `HOSTED_PRIVY_NATIVE_ENABLED` | Default allows verified, already-bound legacy native principals | Exact `false` rejects old native tokens with an upgrade response; replacement tokens still work. Disable only after native recovery/adoption gates. |
+| `HOSTED_BETTER_AUTH_ENABLED=true` | Enables first-party sign-in and credential changes | Unset or false pauses issuance. Existing sessions can still be read, renewed, and signed out. |
 | `HOSTED_BETTER_AUTH_SECRET` | Independent canonical 32-byte base64url Better Auth signing secret | Retain while any replacement session exists. |
 | `HOSTED_AUTH_STORAGE_KEY` | Independent canonical 32-byte base64url pre-auth encryption and separated blind-lookup/rate-limit domains | Retain while auth records exist. Rotation needs a reviewed reindex/re-encryption procedure; do not replace it as a rollout toggle. |
 | `HOSTED_AUTH_EMAIL_FROM`, existing `RESEND_API_KEY` | OTP email delivery through the existing email owner | Qualify sender/delivery in hosted staging. |
@@ -132,9 +117,8 @@ No production secret is downloaded for local tests or previews.
 The closed route surface is `/api/auth/otp/send`, `/api/auth/otp/verify`,
 `/api/auth/telegram/start`, `/api/auth/telegram/verify`, `/api/auth/session`,
 `/api/auth/logout` and `/api/auth/complete`. Native OTP/session equivalents
-live below `/api/device-sync/companion/auth`, with an additional `/exchange` and
-existing companion admission for product bootstrap. No Better Auth catch-all
-handler is exposed. A successful browser OTP response sets only its cookie;
+live below `/api/device-sync/companion/auth`. Companion admission handles
+product bootstrap. No Better Auth catch-all handler is exposed. A successful browser OTP response sets only its cookie;
 native completion returns the prefixed bearer and sets no cookies. Session GET
 reads; POST renews. Renewal preserves the token and primary-auth time. Login
 commits before retryable product bootstrap, so billing/runtime projection errors
@@ -143,9 +127,9 @@ through the protected adapter, retries bounded renewal conflicts, and propagates
 storage failures. Better Auth's best-effort sign-out response is not evidence of
 durable revocation.
 
-Before widening, prove hosted email/SMS delivery, same-member login, consent and
-billing continuations, settings recovery, cross-format logout and background
-native renewal. Issuance pause and legacy-admission disable have separate tests.
+The transition qualification required hosted email/SMS delivery, same-member
+login, consent and billing continuations, settings recovery, cross-format
+logout, background native renewal, and the separate issuance and admission controls.
 These local proofs do not qualify actual KMS, provider deliverability, app-store
 upgrades or dormant devices.
 
@@ -549,36 +533,18 @@ Legacy native admission is credential-read-only: it resolves an already-bound pr
 
 ## Import and writer handoff
 
-Use a bounded, resumable hosted importer with keyset pagination and explicit per-member outcomes. Reconcile local records and current provider evidence independently, including dormant, pending, text-first, invited, conflicting, protected, suspended and deleting cohorts. Provider-only accounts belong in retirement inventory, not automatic signup.
+The retired Ops importer inspected up to five canonical members per page.
+Operators reconciled retained members with provider evidence and inventoried
+provider-only accounts separately. Inspection and apply shared the same bounded
+scan. Apply required issuance to be enabled and used member and contact locks
+to recheck the evidence before recording first-party ownership. Disputed
+credentials required account-bound proof because legacy settings could change
+Privy before the corresponding Murph request succeeded.
 
-Prepare provider reads and crypto outside transactions. Under existing contact/member locks, recheck the source fingerprints, current member and migration generation; atomically write the login projection and handoff outcome. The handoff is monotonic. No stale importer, completion handler, old settings route or operational helper may overwrite new credentials.
-
-The authenticated Ops endpoint `POST /api/ops/auth-migration` defaults to
-`{"mode":"dry-run"}`. It requires the existing operator allowlist, active
-browser session and mutation origin. Each request inspects at most five
-canonical members using one six-row keyset probe. Send the returned `next` as
-`after` for the next page; `{"mode":"apply"}` uses the same bounded scan and
-requires issuance enabled. Provider evidence and crypto preparation happen
-outside each short member/contact transaction. Applying twice is safe.
-
-Responses are private operator data: member IDs, a continuation and closed
-outcomes, never contacts or provider messages. `ready` is an inspection result;
-`imported` and `already_owned` are committed ownership. `conflict`, `unbound`,
-`suspended` and `unavailable` remain unresolved. A null continuation means only
-that this scan ended. Aggregate every page and repeat inspection after repairs;
-zero unresolved retained members and separately inventoried provider orphans
-are retirement gates. Do not copy response rows into PRs, docs or logs.
-
-Old settings code can mutate Privy before its Murph request succeeds. Database timestamps alone cannot detect this. Refresh exact provider evidence before handoff and reconcile remaining legacy-owned principals. If provider mutation cannot be reliably fenced, disputed credentials need account-bound proof before activation. Other users and existing sessions continue.
-
-Canonical deletion already establishes the FK-free encrypted provider-cleanup
-receipt before removing the member. Reuse that owner as the legacy-principal
-deletion fence; do not add another tombstone table. Auth user/account/session
-rows cascade with the canonical member. Import and native exchange recheck the
-receipt and member under commit locks, so a stale preparation cannot recreate
-a deleted member. Expired pre-auth OTP/rate-limit records drain through bounded
-hourly retention. A later independently verified new signup receives a new
-canonical member; it cannot resurrect the deleted one.
+Import and native exchange also checked the encrypted provider-cleanup receipt
+under the member lock to prevent a stale operation from recreating a deleted
+member. Auth rows cascade with the canonical member. Expired pre-auth OTP and
+rate-limit records drain through bounded hourly retention.
 
 ## Recovery and observation
 
@@ -715,37 +681,15 @@ monotonically increasing integer iOS build numbers across marketing versions.
 Clear the setting to withdraw the requirement; app foreground or Check again
 rereads it. This is a user-facing compatibility control, not a security fence.
 Older installed binaries without the reader cannot show the new screen and
-still require an ordinary App Store update. Keep legacy auth until its separate
-retirement gates pass; publishing a new app does not prove adoption.
+still require an ordinary App Store update.
 
 ## Operator disposition of unused legacy signups
 
-The preparation release in #3589 provides this operation. It is deliberately
-absent from retirement readers and must finish before deploying them. During
-preparation, an explicitly authorized unused signup can be
-removed through `POST /api/ops/auth-migration/unused-signup`. This temporary
-endpoint requires the existing active Ops allowlist and same-origin checks,
-one exact `memberId`, its ISO `createdAt`, and the confirmation
-`DELETE UNUSED SIGNUP`. There is no discovery, batch delete, impersonated session
-or contact-based target selection. Keep private target values in the authenticated
-request only; do not record them in rollout documents or command logs.
-
-Before any external operation, the normal deletion locks protect a fresh check
-that the target is the specified never-onboarded legacy signup, with no
-first-party authentication, verified/contact routing, wallet, approval protection,
-billing, workspace, messaging, group, device or other admitted product use.
-Any unrevoked, unexpired legacy session rejects cleanup. Legacy cookie reads do
-not advance `lastSeenAt`, so signup-only timestamps cannot prove absence of
-return visits. Recorded session activity outside the first ten minutes also
-rejects cleanup. Eligibility means no durable product use and no live legacy
-authority; it is not a claim that the person never revisited the site.
-The same transaction establishes the ordinary suspension fence. A changed target
-returns `UNUSED_SIGNUP_CHANGED`; missing or conflicting data never becomes
-permission to delete a retained member.
-
-The existing deletion service then owns revocation, canonical deletion and the
-encrypted provider/runtime cleanup receipt. Partial failure retains suspension
-and the existing retry owners. An HTTP success with `cleanupPending: true` is
-not provider convergence. Verify canonical absence and receipt outcomes before
-clearing the retirement inventory. The retirement change removes this endpoint and its unused-signup check with
-the importer; do not deploy retirement before authorized cleanup converges.
+Preparation release #3589 provided a temporary Ops endpoint for explicitly
+authorized deletion of one unused legacy signup. Under the ordinary deletion
+locks it checked the target's identity and creation time, absence of admitted
+product use and live legacy sessions, and recorded session activity. Eligible
+deletions went through the existing suspension, revocation, and encrypted
+cleanup receipt owners. Retirement required both canonical absence and terminal
+provider cleanup. The October 21 rollout record documents completion and
+removal of the endpoint.
