@@ -37,13 +37,17 @@ export function fitted(key: string, row: Contribution, sex: Sex) {
     : (row.quality * (z - lookup(fit.refs, key)![sex]) * lookup(fit.beta, key)!) / fit.slope;
 }
 
+export function transportFor(key: string) {
+  return policy.transport.includes(key) ? 1 : (lookup(policy.limited_transport, key) ?? 0);
+}
+
 export function blend(rows: Rows, age: number, sex: Sex) {
   const w = projectionWeight(age);
   for (const [key, row] of Object.entries(rows)) {
     row.current_years = row.years;
     if (!w) continue;
     const landmark = fitted(key, row, sex);
-    const transport = policy.transport.includes(key) ? 1 : (lookup(policy.limited_transport, key) ?? 0);
+    const transport = transportFor(key);
     const projected = transport
       ? (row.years * transport) / shrink(age)
       : (landmark ?? 0) * (lookup(policy.landmark_display_fraction, key) ?? 1);

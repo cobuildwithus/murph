@@ -1,0 +1,101 @@
+import { day, isObject, lookup, model, contrast, distance, offset } from "../health-you/engine/model";
+import { onset, onsetDeviation } from "../health-you/engine/daily";
+import { onsetLog } from "../health-you/engine/observations";
+import { bounded, catalog, type Action, type Pin } from "./types";
+
+const maxGap = 30;
+const minElapsed = 60;
+const maxElapsed = 480 * 60;
+
+/** Transient authenticated fixes in separate unpaused legs. Return only scalar evidence. */
+export function routeSummary(kind: string, legs: readonly (readonly (readonly number[])[])[], elapsed: number, distanceM: number) {
+  if (!lookup(catalog.recorder_kmh, kind) || !Array.isArray(legs) || !legs.length) return null;
+  let active = 0, covered = 0, path = 0, peak = 0, gap = 0;
+  let first: number | undefined, last: number | undefined;
+  const radians = Math.PI / 180;
+  for (const leg of legs) {
+    if (!Array.isArray(leg) || leg.length < 2) return null;
+    let previous: readonly number[] | undefined;
+    for (const fix of leg) {
+      if (!Array.isArray(fix) || fix.length !== 4) return null;
+      const [stamp, lat, lon, accuracy] = fix;
+      if (!bounded(stamp, 0, 1e11) || !bounded(lat, -90, 90) || !bounded(lon, -180, 180) ||
+        !bounded(accuracy, 0, 10000) || (last !== undefined && stamp <= last)) return null;
+      first ??= stamp;
+      last = stamp;
+      if (previous) {
+        const [start, y, x, acc] = previous;
+        const dt = stamp - start;
+        active += dt;
+        gap = Math.max(gap, dt);
+        if (Math.max(accuracy, acc) <= 25) {
+          const hav = Math.sin((lat - y) * radians / 2) ** 2 +
+            Math.cos(y * radians) * Math.cos(lat * radians) * Math.sin((lon - x) * radians / 2) ** 2;
+          const meters = 12742000 * Math.asin(Math.sqrt(Math.min(1, Math.max(0, hav))));
+          path += meters;
+          covered += dt;
+          peak = Math.max(peak, 3.6 * meters / dt);
+        }
+      }
+      previous = fix;
+    }
+  }
+  if (!bounded(elapsed, minElapsed, maxElapsed) || last === undefined || first === undefined ||
+    Math.abs(last - first - elapsed) > 0.5) return null;
+  return { elapsed_s: elapsed, active_s: active, covered_s: covered, path_m: path, distance_m: distanceM,
+    max_gap_s: gap, peak_segment_kmh: peak, clean_segments: true, native_capture: true };
+}
+
+export function recorderMinutes(a: Action) {
+  const r = a.route, bounds = lookup(catalog.recorder_kmh, a.kind);
+  if (!bounds || !isObject(r) || a.provider !== "app_recorder" || a.original !== true ||
+      r.native_capture !== true || r.clean_segments !== true) return null;
+  const { active_s: active, elapsed_s: elapsed, path_m: path, distance_m: recorded } = r;
+  if (!bounded(elapsed, minElapsed, maxElapsed) || !bounded(active, minElapsed, elapsed) ||
+    !bounded(r.covered_s, 0.95 * active, active) || !bounded(r.max_gap_s, 0, maxGap) ||
+    !bounded(path, 100, 1e6) || !bounded(recorded, 100, 1e6) || Math.abs(path - recorded) > Math.max(25, 0.1 * recorded))
+    return null;
+  const speed = 3.6 * path / active;
+  if (!bounded(speed, bounds[0], bounds[1]) || !bounded(r.peak_segment_kmh, speed, 2 * bounds[1]) ||
+    !bounded(a.dose, 1, 480) || Math.abs(a.dose * 60 - active) > 0.5) return null;
+  return active / 60;
+}
+
+/** Paired known seconds exactly one day apart on a stable-offset epoch stream. */
+export function sriPairs(states: readonly number[], epoch: number) {
+  if (!Number.isInteger(epoch) || !bounded(epoch, 1, 60) || 86400 % epoch) return null;
+  const lag = 86400 / epoch;
+  if (states.length !== 7 * lag || !states.every(s => s === -1 || s === 0 || s === 1)) return null;
+  let paired = 0, matching = 0;
+  for (let i = lag; i < states.length; i++) {
+    if (states[i] === -1 || states[i - lag] === -1) continue;
+    paired += epoch;
+    if (states[i] === states[i - lag]) matching += epoch;
+  }
+  return { paired_s: paired, matching_s: matching };
+}
+
+export function timingDose(m: Pin, a: Action) {
+  if (a.kind !== m.timing_owner || !m.sleep_provider || a.provider !== m.sleep_provider ||
+    a.proof !== "device" || a.original !== true || a.week_sealed !== true || a.stream_verified !== true ||
+    a.day !== offset(m.week, 6) || a.received <= a.day || a.dose !== 1) return null;
+  if (a.kind === "sri_week") {
+    const { paired_s: paired, matching_s: same } = a;
+    if (a.protocol !== "windred_24h" || a.stable_offset !== true ||
+      !bounded(paired, 120 * 3600, 144 * 3600) || !Number.isInteger(paired) ||
+      !bounded(same, 0, paired) || !Number.isInteger(same)) return null;
+    const field = model.catalog.sleep_regularity;
+    return Math.max(0, -field.shrinkage * contrast(field, 200 * same / paired - 100)!);
+  }
+  if (m.shift_worker !== false || !Array.isArray(a.nights) || a.nights.length > 7) return null;
+  const nights = new Map<string, number>();
+  for (const night of a.nights) {
+    if (!isObject(night) || night.main !== true || typeof night.wake !== "string" ||
+      day(night.wake) !== night.wake || nights.has(night.wake) || !bounded(distance(night.wake, m.week), 0, 6)) return null;
+    const clock = onset({ ...night, date: night.wake });
+    if (clock === null) return null;
+    nights.set(night.wake, clock);
+  }
+  const sd = onsetDeviation([...nights].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, value })));
+  return sd === null ? null : Math.max(0, -onsetLog(sd));
+}

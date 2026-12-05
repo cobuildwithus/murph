@@ -45,7 +45,7 @@ function sessionDose(r: Observation, age: number, sex: Sex, core: Rows): [string
   const proxy = lookup(config.workout_proxy, kind);
   return proxy === undefined ? null : ["aerobic", minutes * proxy];
 }
-function sessionFactor(key: string, measured: number, age: number, sex: Sex, mult: number, swap?: FactorSwap) {
+export function sessionFactor(key: string, measured: number, age: number, sex: Sex, mult: number, swap?: FactorSwap) {
   if (key === "lifting") return liftingFactor(measured, "days/week", age, sex, mult, swap);
   const value = swappedNumber(swap, key, measured);
   if (key === "aerobic")

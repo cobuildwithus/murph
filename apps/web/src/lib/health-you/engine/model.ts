@@ -429,6 +429,9 @@ export function native(
     target_source: "Development NHANES age/sex comparison",
   };
 }
+export const activityQuality = 0.58;
+export const stepsZoneCap = 0.75;
+
 export function device(key: string, x: number, age: number, sex: Sex, legacy = false): Contribution | null {
   const d = model.hip[key === "steps" ? "steps" : "minutes"];
   const row = curveAt(age, d.refs[sex], (r) => [r.center, ...r.quantiles]);
@@ -454,7 +457,7 @@ export function device(key: string, x: number, age: number, sex: Sex, legacy = f
       : model.policy.watch_hip_reliability
     : steps
       ? 0.76
-      : 0.58;
+      : activityQuality;
   const originalDose = steps
     ? Math.log(
         Math.max(settings.step_floor, Math.min(x, settings.step_plateau[Number(age >= settings.step_age)])),
