@@ -310,15 +310,6 @@ export const assistantProviderSessionOptionsSchema = z.object({
   headers: assistantHeadersSchema.nullable().optional(),
 })
 
-export const assistantSessionSecretsSchema = z
-  .object({
-    schema: z.literal('murph.assistant-session-secrets.v1'),
-    sessionId: assistantSessionIdSchema,
-    updatedAt: isoTimestampSchema,
-    providerHeaders: assistantHeadersSchema.nullable().default(null),
-  })
-  .strict()
-
 export const assistantAliasStoreSchema = z
   .object({
     version: z.literal(1),
@@ -1644,7 +1635,6 @@ export type AssistantStatusOutboxSummary = z.infer<
   typeof assistantStatusOutboxSummarySchema
 >
 
-export type AssistantSessionSecrets = z.infer<typeof assistantSessionSecretsSchema>
 export type AssistantInputCursor = z.infer<typeof assistantInputCursorSchema>
 export type AssistantAutomationState = z.infer<
   typeof assistantAutomationStateSchema

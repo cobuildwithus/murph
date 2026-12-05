@@ -29,7 +29,6 @@ import {
   assistantChannelNameValues,
   assistantOutboxIntentSchema,
   assistantResponseMediaSchema,
-  assistantSessionSecretsSchema,
   assistantSessionIdSchema,
   assistantSelfDeliveryTargetSchema,
   assistantTurnReceiptSchema,
@@ -782,22 +781,6 @@ describe('assistant CLI delivery contracts', () => {
     expect(() => assistantSessionIdSchema.parse('../session_123')).toThrow(
       /opaque runtime ids/i,
     )
-  })
-
-  it('rejects the obsolete provider binding header bucket', () => {
-    expect(() =>
-      assistantSessionSecretsSchema.parse({
-        schema: 'murph.assistant-session-secrets.v1',
-        sessionId: 'sess_headers_roundtrip',
-        updatedAt: '2026-04-13T00:00:00.000Z',
-        providerHeaders: {
-          'X-Upstream-Auth': 'Bearer firstsecret123',
-        },
-        providerBindingHeaders: {
-          'X-Old-Binding-Auth': 'Bearer oldsecret456',
-        },
-      }),
-    ).toThrow()
   })
 })
 
