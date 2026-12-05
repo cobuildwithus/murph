@@ -9,7 +9,7 @@ import { catalog, classes, type Action, type Pin } from "./types";
 import { Week } from "./week";
 
 const week = "2030-01-07";
-const pin: SettlementPin = { week, zone: "UTC", age: 48, sex: "2", eligible: true, movement_ok: true,
+const pin: SettlementPin = { version: "time-2", week, zone: "UTC", age: 48, sex: "2", eligible: true, movement_ok: true,
   food_ok: true, zones_ok: true, lane: "sessions", gap: 0, coverage: 0, panel: 0,
   history: {}, reserve: {}, sleep_provider: "apple", step_provider: "apple", step_wear: "full" };
 function action(kind: string, dose: number, more: Partial<Action> = {}): Action {

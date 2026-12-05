@@ -1,6 +1,6 @@
 import { distance, isObject } from "../health-you/engine/model";
 import type { Rejection } from "./qualification";
-import { bounded, classes, localDate, type Action, type Dose, type Fact, type PacedSlot, type Pin,
+import { bounded, classes, localDate, supportedCatalog, type Action, type Dose, type Fact, type PacedSlot, type Pin,
   type Plan, type Time3Amounts, type Time3Pin, type WeekPin } from "./types";
 import { Week, type Receipt } from "./week";
 
@@ -108,9 +108,11 @@ export class PacedWeek {
   /** Replay an authenticated, already admitted fact, exactly once in its original commit order. */
   admitFact(fact: Time3Fact): Time3Receipt {
     if (this.closed) throw new Error("Cannot fund a sealed week");
-    const counts = this.member.dateCounts(fact);
+    if (!fact || ("schedule_days" in fact && (!paced(fact.slot) || !validSchedule(fact.schedule_days))))
+      throw new Error("Invalid stored fact schedule");
+    const counts = paced(fact.slot) ? this.member.dateCounts(fact) : null;
     const funded = { ...this.member.admitFact(fact), standard: this.standard.admitFact(fact).personal };
-    const credit = paced(fact.slot)
+    const credit = counts && paced(fact.slot)
       ? release(this.pools[fact.slot], counts, funded, fact.schedule_days)
       : funded;
     for (const mode of modes) {
@@ -121,7 +123,8 @@ export class PacedWeek {
   }
 
   estimate(plan: Plan): Time3Amounts | null {
-    if (this.closed) return null;
+    if (this.closed || !supportedCatalog(plan)) return null;
+    if (this.member.hasSeen(plan.id)) return zero();
     let dose: Dose | null;
     if (classes.get(plan.kind)?.rule === "sauna") {
       if (typeof plan.id !== "string" || typeof plan.received !== "string") return null;

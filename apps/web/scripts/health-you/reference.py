@@ -121,6 +121,8 @@ def main(study):
                  panel=age.panel.FIT, standalone=age.panel.STANDALONE, creatinine_reference=age.panel.CREATININE, combine=age.combine_context.CFG)
     model["targets"] = list_targets(study, age.evidence_inputs.QUESTIONS)
     model["policy"]["protocol"]["member_entered_home_cuff_assumed_validated"] = True
+    # Frozen behaviour.session and zones both validate measured session minutes against this interval.
+    model["policy"]["protocol"]["session_minutes"] = [1, 480]
     write(web / "src/lib/health-you/engine/model.json", model)
     # The canonical action and the scorer share a frozen, versioned closed-choice vocabulary.
     action_contract = web.parents[1] / "packages/contracts/src/member-action.ts"

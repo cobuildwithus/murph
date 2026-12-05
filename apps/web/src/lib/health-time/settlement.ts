@@ -1,35 +1,50 @@
+import { isValidIanaTimeZone, toLocalDayKey } from "@murphai/contracts";
 import { isDeepStrictEqual } from "node:util";
-import { bounded, type Action, type Fact, type WeekPin } from "./types";
+import { bounded, type Action, type Fact, type Pin, type WeekPin } from "./types";
 import type { Week, Receipt } from "./week";
 import { openWeek, PacedWeek, type Time3Receipt, type SealReceipt } from "./paced-week";
 import { isObject } from "../health-you/engine/model";
 
 export type SettlementPin = WeekPin & { zone: string };
+type HistoricalPin = Omit<Pin, "version"> & { version?: undefined; zone: string };
+const historicalFields = new Set<string>([
+  "version", "week", "zone", "age", "sex", "eligible", "movement_ok", "food_ok", "zones_ok", "lane",
+  "gap", "coverage", "panel", "history", "reserve", "step_provider", "sleep_provider", "step_wear",
+  "timing_owner", "shift_worker", "setting",
+] satisfies (keyof HistoricalPin)[]);
+
+function restorePin(pin: SettlementPin | HistoricalPin): SettlementPin {
+  if (pin.version !== undefined) return pin;
+  for (const key of Object.keys(pin)) {
+    if (!historicalFields.has(key)) throw new Error("Unrecognized unversioned pin");
+  }
+  return { ...pin, version: "time-2" };
+}
+
 export type Operation = ["post", week: string, action: Action] | ["withdraw", week: string, key: string]
   | ["seal", week: string, asOfLocalDate: string];
 type Interval = [start: number, end: number];
 
-function timedInterval(action: Action, fact: Fact, zone: Intl.DateTimeFormat): Interval | null {
+function timedInterval(action: Action, fact: Fact, zone: string): Interval | null {
   const { start_s: start, end_s: end } = action;
   const minutes = fact.slot === "lift" || fact.slot === "sauna" ? action.minutes : action.dose;
   const duration = action.proof === "recorder" && isObject(action.route) ? action.route.elapsed_s :
     typeof minutes === "number" ? minutes * 60 : null;
   if (!bounded(start, 0, 1e11) || !bounded(end, start, 1e11) || start === end ||
     !Number.isInteger(start) || !Number.isInteger(end) || typeof duration !== "number" ||
-    Math.abs(end - start - duration) > 1 || zone.format(start * 1000) !== action.day) return null;
+    Math.abs(end - start - duration) > 1 || toLocalDayKey(start * 1000, zone) !== action.day) return null;
   return [start, end];
 }
 
 /** Fold one member's ordered operations across all supplied pins, including zero-credit facts. */
-export function settle(pins: readonly SettlementPin[], operations: readonly Operation[]) {
-  const weeks = new Map<string, { pin: SettlementPin; week: Week | PacedWeek; zone: Intl.DateTimeFormat }>();
+export function settle(pins: readonly (SettlementPin | HistoricalPin)[], operations: readonly Operation[]) {
+  const weeks = new Map<string, { pin: SettlementPin; week: Week | PacedWeek }>();
   for (const input of pins) {
-    const pin = input.version === undefined ? { ...input, version: "time-2" as const } : input;
+    const pin = restorePin(input);
     const old = weeks.get(pin.week);
     if (old && !isDeepStrictEqual(old.pin, pin)) throw new Error("Conflicting week pin");
-    if (typeof pin.zone !== "string" || !pin.zone) throw new Error("Missing pinned zone");
-    if (!old) weeks.set(pin.week, { pin, week: openWeek(pin),
-      zone: new Intl.DateTimeFormat("en-CA", { timeZone: pin.zone, year: "numeric", month: "2-digit", day: "2-digit" }) });
+    if (!isValidIanaTimeZone(pin.zone)) throw new Error("Invalid pinned zone");
+    if (!old) weeks.set(pin.week, { pin, week: openWeek(pin) });
   }
   const final = new Set<string>(), photos = new Set<string>(), intervals: Interval[] = [];
   return operations.map((op): Receipt | Time3Receipt | SealReceipt | "withdrawn" | "already_final" => {
@@ -40,6 +55,7 @@ export function settle(pins: readonly SettlementPin[], operations: readonly Oper
       final.add(key);
       return "withdrawn";
     }
+    if (op[0] !== "post" && op[0] !== "seal") throw new Error("Unknown settlement operation");
     const entry = weeks.get(op[1]);
     if (!entry) throw new Error("Missing supported week pin");
     if (op[0] === "seal") {
@@ -53,7 +69,7 @@ export function settle(pins: readonly SettlementPin[], operations: readonly Oper
       if (action.proof === "photo")
         return typeof action.photo_key === "string" && action.photo_key && !photos.has(action.photo_key) ? null : "photo_identity";
       if (["aerobic", "zone", "lift", "sauna"].includes(fact.slot)) {
-        const span = timedInterval(action, fact, entry.zone);
+        const span = timedInterval(action, fact, entry.pin.zone);
         if (!span || intervals.some(([s, e]) => s < span[1] && e > span[0])) return "unresolved_interval";
         interval = span;
       }

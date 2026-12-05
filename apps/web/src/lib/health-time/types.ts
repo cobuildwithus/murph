@@ -13,8 +13,7 @@ export type Triple = [low: number, estimate: number, high: number];
 export type Amounts = Record<Mode, Triple>;
 export type Days = Record<Slot, Map<string, number>>;
 export interface Pin {
-  /** Historical time-2 snapshots predate the explicit version field. */
-  version?: "time-2";
+  version: "time-2";
   week: string;
   zone?: string;
   age: number;
@@ -54,6 +53,9 @@ export interface Plan extends Observation {
   dose: number;
   eligible_on_day?: boolean;
 }
+export function supportedCatalog(plan: Plan) {
+  return !("catalogVersion" in plan) || plan.catalogVersion === catalog.version;
+}
 export interface Action extends Plan {
   id: string;
   received: string;
@@ -78,7 +80,7 @@ function validBudget(value: unknown, keys: string[]) {
 }
 export function validatePin(m: Pin) {
   const protocol = model.policy.protocol;
-  if ((m.version !== undefined && m.version !== "time-2") || new Date(localDate(m.week)).getUTCDay() !== 1 ||
+  if (m.version !== "time-2" || new Date(localDate(m.week)).getUTCDay() !== 1 ||
     ![m.eligible, m.movement_ok, m.food_ok, m.zones_ok].every(v => typeof v === "boolean") ||
     !bounded(m.age, protocol.min_age, protocol.max_age + 1) || m.age >= protocol.max_age + 1 ||
     !["1", "2"].includes(m.sex) || !["sessions", "steps", "zones", "steps_zones", "full_day"].includes(m.lane) ||

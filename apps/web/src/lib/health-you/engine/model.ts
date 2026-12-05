@@ -136,6 +136,11 @@ export function number(v: unknown): number | null {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
+export function validSessionMinutes(value: unknown): value is number {
+  const [min, max] = model.policy.protocol.session_minutes;
+  return typeof value === "number" && value >= min && value <= max;
+}
+
 export function between(n: number | null, lo: number, hi: number): n is number {
   return n !== null && n >= lo && n <= hi;
 }

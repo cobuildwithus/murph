@@ -212,15 +212,15 @@ export function recentSleepNights(data: MemberEvidence, at: string) {
 
 export const knownSensors = ["apple", "garmin", "whoop", "fitbit", "oura", "research_hip"];
 
-export function sleepLog(hours: number) {
+export function sleepLog(hours: number, mult = 1) {
   const d = model.daily;
   const logs = d.sleep_hr.map(x => Math.log(x));
-  return d.sleep_quality * (interp(hours, d.sleep_hours, logs) - interp(d.sleep_center_hours, d.sleep_hours, logs));
+  return mult * d.sleep_quality * (interp(hours, d.sleep_hours, logs) - interp(d.sleep_center_hours, d.sleep_hours, logs));
 }
 
-export function onsetLog(deviation: number) {
+export function onsetLog(deviation: number, mult = 1) {
   const d = model.daily;
-  return d.timing_quality * Math.log(d.onset_hr_hour) * (Math.min(3, deviation) - d.onset_ref_hours);
+  return mult * d.timing_quality * Math.log(d.onset_hr_hour) * (Math.min(3, deviation) - d.onset_ref_hours);
 }
 
 function wearableFactor(key: Stream, value: number, source: string, age: number, sex: Sex, legacy: boolean) {
@@ -253,14 +253,14 @@ function wearableFactor(key: Stream, value: number, source: string, age: number,
     return rec;
   }
   if (key === "sleep")
-    return factor(key, value, "h/night", 7.5, mult * sleepLog(value), d.sleep_quality);
+    return factor(key, value, "h/night", 7.5, sleepLog(value, mult), d.sleep_quality);
   if (key === "onset_sd")
     return factor(
       key,
       value,
       "h SD",
       0.75,
-      mult * onsetLog(value),
+      onsetLog(value, mult),
       d.timing_quality,
     );
   if (key === "hrv") return factor(key, value, "ms RMSSD", null, 0, 0, "C, overnight measurement only");

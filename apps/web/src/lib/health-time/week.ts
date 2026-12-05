@@ -1,7 +1,7 @@
-import { distance, lookup, model } from "../health-you/engine/model";
+import { day, distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { familyYears, pricingProfile } from "./pricing";
-import { qualify, type Rejection } from "./qualification";
-import { bounded, catalog, classes, localDate, validatePin, type Action, type Amounts, type Days,
+import { qualify, validFactDose, type Rejection } from "./qualification";
+import { bounded, catalog, classes, localDate, supportedCatalog, validatePin, type Action, type Amounts, type Days,
   type Dose, type Fact, type Family, type Mode, type Pin, type Plan, type Slot } from "./types";
 
 const modes = ["personal", "reference"] as const;
@@ -50,6 +50,8 @@ export class Week {
     return structuredClone(this.state.balance);
   }
 
+  hasSeen(id: unknown) { return typeof id === "string" && this.seen.has(id); }
+
   rejection(reason: Rejection): Receipt {
     return { reason, credit: emptyAmounts(), balance: this.balance };
   }
@@ -62,7 +64,7 @@ export class Week {
 
   assess(a: Action): Rejection | Fact {
     const date = localDate(a.day), received = localDate(a.received);
-    if (typeof a.id !== "string" || !a.id) throw new Error("Missing canonical identity");
+    if (typeof a.id !== "string" || !a.id.trim()) throw new Error("Missing canonical identity");
     if (this.seen.has(a.id)) return "duplicate";
     if (!bounded(distance(date, this.pin.week), 0, 6) || !bounded(distance(received, date), 0, 2)) return "outside_window";
     const qualified = qualify(this.pin, a);
@@ -99,6 +101,14 @@ export class Week {
 
   /** Apply an already qualified fact to this valuation, including zero-increment admissions. */
   admitFact(fact: Fact): Amounts {
+    if (!fact || typeof fact.id !== "string" || !fact.id.trim() || this.seen.has(fact.id) ||
+      !fact.day || day(fact.day) !== fact.day || !bounded(distance(fact.day, this.pin.week), 0, 6) ||
+      !validFactDose(fact)) throw new Error("Invalid stored fact");
+    if (["onset_week", "sri_week"].includes(fact.slot) &&
+      (fact.slot !== this.pin.timing_owner || distance(fact.day, this.pin.week) !== 6))
+      throw new Error("Invalid stored timing fact");
+    if (["sleep", "fibre", "onset_week", "sri_week"].includes(fact.slot) && this.state.days[fact.slot].has(fact.day))
+      throw new Error("Repeated date in stored facts");
     const before = this.balance;
     this.fund(this.state, fact.slot, fact.day, fact.dose);
     this.seen.add(fact.id);
@@ -114,14 +124,14 @@ export class Week {
   planDose(plan: Plan): Dose | "step_card" | null {
     const m = this.pin, { kind, dose } = plan;
     const date = localDate(plan.day);
-    if (!m.eligible || !m.movement_ok || plan.eligible_on_day !== true || !bounded(distance(date, m.week), 0, 6)) return null;
+    if (!supportedCatalog(plan) || !m.eligible || !m.movement_ok || plan.eligible_on_day !== true || !bounded(distance(date, m.week), 0, 6)) return null;
     const rule = classes.get(kind)?.rule;
     let slot: Slot, value: number;
     if (rule === "lift" || rule === "bodyweight") {
       if (dose !== 1 || plan.assessment || plan.strength_purpose === false) return null;
       slot = "lift";
       value = 1;
-    } else if (lookup(catalog.recorder_kmh, kind) && bounded(dose, 1, 480)) {
+    } else if (lookup(catalog.recorder_kmh, kind) && validSessionMinutes(dose)) {
       if ((m.lane === "steps" || m.lane === "steps_zones") && lookup(catalog.preview_steps_per_minute, kind))
         return "step_card";
       if (m.lane !== "sessions" && m.lane !== "steps") return null;
@@ -132,6 +142,7 @@ export class Week {
   }
 
   estimate(plan: Plan): Amounts | null {
+    if (this.hasSeen(plan.id)) return supportedCatalog(plan) ? emptyAmounts() : null;
     const dose = this.planDose(plan);
     if (dose === "step_card") return this.stepCard(plan.kind, plan.dose, plan.day, plan.pre_count, plan.cadences);
     return dose && this.previewFact(dose);
@@ -143,9 +154,9 @@ export class Week {
     const day = localDate(date);
     if (fallback === undefined || (m.lane !== "steps" && m.lane !== "steps_zones") || !m.eligible || !m.movement_ok ||
       !m.step_provider || m.step_provider === "research_hip" || !bounded(distance(day, m.week), 0, 6) ||
-      !bounded(minutes, 1, 480) || !Number.isInteger(preCount) || !bounded(preCount, this.state.days.steps.get(day) ?? 0, max)) return null;
+      !validSessionMinutes(minutes) || !Number.isInteger(preCount) || !bounded(preCount, this.state.days.steps.get(day) ?? 0, max)) return null;
     const values = cadences ?? [];
-    if (!Array.isArray(values) || values.length > 28 || !values.every(v => bounded(v, 1, 300))) return null;
+    if (!Array.isArray(values) || values.length > 28 || !Array.from(values).every(v => bounded(v, 1, 300))) return null;
     const samples: number[] = values.length >= 3 ? values : [fallback];
     const base = structuredClone(this.state);
     this.fund(base, "steps", day, preCount);

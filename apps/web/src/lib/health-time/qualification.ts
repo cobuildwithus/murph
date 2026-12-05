@@ -1,8 +1,9 @@
-import { lookup, model } from "../health-you/engine/model";
-import { knownSensors } from "../health-you/engine/observations";
-import { measuredZones } from "../health-you/engine/workout-zones";
-import { recorderMinutes, timingDose } from "./proofs";
-import { bounded, classes, type Pin, type Action, type Slot } from "./types";
+import { saunaPopulation } from "../health-you/engine/workouts";
+import { lookup, model, validSessionMinutes } from "../health-you/engine/model";
+import { knownSensors, onsetLog } from "../health-you/engine/observations";
+import { measuredZones, zoneMinuteTolerance } from "../health-you/engine/workout-zones";
+import { recorderMinutes, sriLogBenefit, timingDose } from "./proofs";
+import { bounded, classes, supportedCatalog, type Pin, type Action, type Dose, type Slot } from "./types";
 
 export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_identity" | "timing_proof" |
   "other_owner" | "exposure_mismatch" | "photo_proof" | "route_proof" | "movement_gate" | "zones_missing" |
@@ -11,7 +12,7 @@ export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_iden
 
 export function qualify(m: Pin, a: Action): Rejection | { slot: Slot; dose: number } {
   const rule = classes.get(a.kind)?.rule;
-  if (!rule || rule === "none") return "unpriced";
+  if (!supportedCatalog(a) || !rule || rule === "none") return "unpriced";
   if (!m.eligible || a.eligible_on_day !== true) return "profile";
   if (a.complete !== true || a.deleted || a.partial || a.off_body || a.pain_or_stop) return "incomplete";
   if (a.identity_resolved !== true) return "unresolved_identity";
@@ -48,13 +49,12 @@ export function qualify(m: Pin, a: Action): Rejection | { slot: Slot; dose: numb
   }
   if (lifting) {
     const photo = a.proof === "photo" && a.own_joined === true && a.credited === true && a.matched === true;
-    return dose === 1 && (photo || (device && bounded(a.minutes, 1, 480))) ? { slot: "lift", dose } : "proof_or_dose";
+    return dose === 1 && (photo || (device && validSessionMinutes(a.minutes))) ? { slot: "lift", dose } : "proof_or_dose";
   }
   if (!device) return "proof_or_dose";
   if (rule === "sauna") {
-    if (dose !== 1 || a.traditional !== true || !bounded(a.minutes, 1, 480)) return "proof_or_dose";
-    const [low, high] = model.catalog.sauna.age_range;
-    return m.sex === "1" && bounded(m.age, low, high) ? { slot: "sauna", dose } : "population";
+    if (dose !== 1 || a.traditional !== true || !validSessionMinutes(a.minutes)) return "proof_or_dose";
+    return saunaPopulation(m.age, m.sex) ? { slot: "sauna", dose } : "population";
   }
   if (rule === "sleep") {
     const [lo, hi] = protocol.sleep_bounds;
@@ -71,13 +71,32 @@ export function qualify(m: Pin, a: Action): Rejection | { slot: Slot; dose: numb
     return a.provider === "research_hip" && a.full_wear === true && bounded(dose, 0, protocol.max_equivalent_minutes)
       ? { slot: "activity", dose } : "proof_or_dose";
   }
-  if (!bounded(dose, 1, 480)) return "proof_or_dose";
+  if (!validSessionMinutes(dose)) return "proof_or_dose";
   if (m.lane === "full_day" || (stepsOwn && !model.daily.nonstep.includes(a.kind))) return "other_owner";
   if (zonesOwn) {
     if (!m.zones_ok) return "zone_gate";
-    const edges = a.edges ?? (a.provider === "whoop" && a.standard === true ? model.projection.whoop_default_hrr : null);
-    const pair = measuredZones({ minutes: dose, zone_min: a.bins, type: a.kind }, a.provider, edges);
+    const pair = measuredZones({ minutes: dose, zone_min: a.bins, type: a.kind }, a.provider,
+      () => a.edges ?? (a.provider === "whoop" && a.standard === true ? model.projection.whoop_default_hrr : null));
     return pair ? { slot: "zone", dose: pair.mod + 2 * pair.vig } : "zones_missing";
   }
   return proxy === undefined ? "zones_missing" : { slot: "aerobic", dose: proxy * dose };
+}
+
+/** Stored doses are already in slot units (weighted minutes or retained log benefit where applicable). */
+export function validFactDose({ slot, dose }: Dose) {
+  const protocol = model.policy.protocol;
+  const [min, max] = protocol.session_minutes;
+  switch (slot) {
+    case "lift":
+    case "sauna": return dose === 1;
+    case "steps": return Number.isInteger(dose) && bounded(dose, 1, protocol.max_steps);
+    case "sleep": return bounded(dose, protocol.sleep_bounds[0], protocol.sleep_bounds[1]);
+    case "activity": return bounded(dose, 0, protocol.max_equivalent_minutes);
+    case "fibre": return bounded(dose, 0, protocol.max_meal_fibre);
+    case "zone": return bounded(dose, 0, 2 * (max + zoneMinuteTolerance));
+    case "aerobic": return Object.values(model.daily.workout_proxy).some(w => bounded(dose, min * w, max * w));
+    case "onset_week": return bounded(dose, 0, Math.max(0, -onsetLog(0)));
+    case "sri_week": return bounded(dose, 0, sriLogBenefit(100));
+    default: return false;
+  }
 }

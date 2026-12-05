@@ -1,5 +1,8 @@
-import { expect, it } from "vitest";
-import { offset } from "../health-you/engine/model";
+import { recorderMinutes, routeSummary, sriPairs } from "./proofs";
+import { sessionFactor, workoutFactors } from "../health-you/engine/workouts";
+import { workoutZones } from "../health-you/engine/workout-zones";
+import { expect, it, vi } from "vitest";
+import { model, offset } from "../health-you/engine/model";
 import { openWeek, sealWeek, type Time3Fact } from "./paced-week";
 import { settle, type Operation } from "./settlement";
 import type { Action, Time3Pin } from "./types";
@@ -104,4 +107,148 @@ it("preserves canonical identities, media and half-open UTC intervals across the
   const first = result[0], last = result.at(-1)!;
   expect(typeof first === "object" && Object.keys(first.credit).sort()).toEqual(["personal", "reference"]);
   expect(typeof last === "object" && Object.keys(last.credit).sort()).toEqual(["personal", "reference", "standard"]);
+});
+
+it("refuses sparse sleep epochs", () => {
+  expect(sriPairs(new Array(10080), 60)).toBeNull();
+});
+
+it("refuses sparse zone thresholds", () => {
+  const edges = [0, 0.3, 0.5, 0.7, 0.9];
+  delete edges[1];
+  const run = action("running", 0, { dose: 30, bins: [0, 0, 0, 15, 15], edges });
+  expect(openWeek({ ...pin, lane: "zones" }).apply(run).reason).toBe("zones_missing");
+});
+
+it("refuses sparse cadence samples", () => {
+  expect(openWeek({ ...pin, lane: "steps" }).stepCard("running", 30, monday, 0, new Array(3))).toBeNull();
+});
+
+const first: Time3Fact = { slot: "lift", day: monday, id: "first", dose: 1 };
+it.each([
+  { slot: "unknown" }, { slot: "constructor" }, { day: offset(monday, 7) }, { day: "2030-02-30" },
+  { id: "first" }, { id: "" }, { id: 3 }, { dose: NaN }, { dose: Infinity }, { dose: 0 },
+  { slot: "sauna", dose: 2 }, { slot: "steps", dose: 1.5 }, { slot: "steps", dose: 1e8 },
+  { slot: "zone", dose: -1 }, { slot: "zone", dose: 1e4 }, { slot: "aerobic", dose: 0 },
+  { slot: "aerobic", dose: 1e4 }, { slot: "activity", dose: 1e4 }, { slot: "fibre", dose: 1e4 },
+  { slot: "sleep", dose: 25 }, { slot: "sri_week", dose: 10 }, { slot: "onset_week", dose: 10 },
+  { schedule_days: 0 }, { schedule_days: 1.5 }, { schedule_days: 8 }, { slot: "steps", schedule_days: 3 },
+])("refuses a malformed stored fact %j before funding it", patch => {
+  const week = openWeek(pin);
+  week.admitFact(first);
+  const bad = { ...first, id: "second", ...patch } as Time3Fact;
+  const paid = week.balance, funded = week.funded;
+  expect(() => week.admitFact(bad)).toThrow(/fact/i);
+  expect(week.balance).toEqual(paid);
+  expect(week.funded).toEqual(funded);
+  expect(() => sealWeek(pin, [first, bad], close)).toThrow(/fact/i);
+});
+
+it("requires a version to open a new pin and restricts unversioned stored pins to time-2", () => {
+  const legacy = { ...pin, version: undefined };
+  expect(settle([legacy], [])).toEqual([]);
+  expect(() => openWeek(JSON.parse(JSON.stringify(legacy)))).toThrow();
+  for (const extra of [{ schedule: { lift: 7 } }, { schedule_provenance: {} }]) {
+    expect(() => settle([{ ...legacy, ...extra }], [])).toThrow();
+  }
+});
+
+it.each(["time-2", "time-3"] as const)("refuses unsupported resolver catalogues in %s", version => {
+  const week = openWeek({ ...pin, version });
+  for (const catalogVersion of ["time-99", null]) {
+    const run = action("running", 0, { dose: 20, catalogVersion });
+    expect(week.estimate(run)).toBeNull();
+    expect(week.apply(run).reason).toBe("unpriced");
+  }
+  expect(week.apply(action("running", 0, { dose: 20, catalogVersion: "time-2" })).reason).toBe("ok");
+});
+
+it("rejects unknown settlement operations", () => {
+  const ops = JSON.parse(JSON.stringify([["preview", monday, lift(0)]]));
+  expect(() => settle([pin], ops)).toThrow(/operation/i);
+});
+
+it.each(["time-2", "time-3"] as const)("quotes zero for a consumed occurrence in %s", version => {
+  const week = openWeek({ ...pin, version });
+  const paid = week.apply(lift(0));
+  expect(paid.reason).toBe("ok");
+  const moved = lift(1, { id: lift(0).id });
+  expect(week.estimate(moved)).toEqual(week.apply(moved).credit);
+  const run = action("running", 0, { dose: 10 });
+  week.apply(run);
+  const longer = { ...run, dose: 45 };
+  expect(week.estimate(longer)).toEqual(week.apply(longer).credit);
+});
+
+it.each(["start_at", "end_at"] as const)("rejects calendar rollover in sleep %s", field => {
+  const week = openWeek({ ...pin, week: "2025-02-24", shift_worker: false, timing_owner: "onset_week" });
+  const nights = ["2025-02-24", "2025-02-25", "2025-02-26", "2025-03-01"].map(wake =>
+    ({ wake, main: true, start_at: wake + "T00:30:00+01:00", end_at: wake + "T08:30:00+01:00" }));
+  const sleep = action("onset_week", 0, { day: "2025-03-02", received: "2025-03-03", nights,
+    week_sealed: true, stream_verified: true });
+  const night = nights[3];
+  const valid = night[field];
+  night[field] = valid.replace("03-01", "02-29");
+  expect(week.apply(sleep).reason).toBe("timing_proof");
+  night[field] = valid;
+  expect(week.apply(sleep).reason).toBe("ok");
+});
+
+it("derives the timed session date independently of locale display order", () => {
+  const prototype = Intl.DateTimeFormat.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "format")!;
+  Object.defineProperty(prototype, "format", { ...descriptor, get: () => () => "01/07/2030" });
+  try {
+    const start = Date.parse("2030-01-08T03:00:00Z") / 1000;
+    const run = action("running", 0, { dose: 10, start_s: start, end_s: start + 600 });
+    expect(settle([{ ...pin, zone: "America/New_York" }], [["post", monday, run]])[0]).toMatchObject({ reason: "ok" });
+  } finally { Object.defineProperty(prototype, "format", descriptor); }
+});
+
+it("skips the boundary lookup for workouts without usable zone bins", () => {
+  const checkins = vi.fn(() => []);
+  const data = { profile: {}, workouts: [{ date: monday, type: "running", source: "whoop", minutes: 20 }],
+    get checkins() { return checkins(); } };
+  expect(workoutZones(data, monday, {}, 1)).toBeNull();
+  expect(checkins).not.toHaveBeenCalled();
+});
+
+it("uses the model sauna curve in session pricing", () => {
+  const row = model.catalog.sauna.curve.rows[1], ratio = row.ratio;
+  try {
+    row.ratio = 0.8;
+    expect(sessionFactor("sauna", row.value, 50, "1", 1)?.years).toBe(model.catalog.sauna.shrinkage * Math.log(0.8));
+  } finally { row.ratio = ratio; }
+});
+
+it("shares the sauna age range across workout factors and time admission", () => {
+  const saunaModel = model.catalog.sauna;
+  const original = saunaModel.age_range;
+  const workouts = Array.from({ length: 28 }, (_, i) => ({
+    date: offset(monday, -i), type: "sauna", traditional_sauna: true, minutes: 15,
+  }));
+  const factors = () => workoutFactors({ profile: {}, workouts }, monday, 50, "1", {}, 1);
+  expect(factors().sauna).toBeDefined();
+  try {
+    saunaModel.age_range = [51, 60];
+    expect(factors().sauna).toBeUndefined();
+    const week = openWeek(pin);
+    expect(week.estimate(sauna(0))).toBeNull();
+    expect(week.apply(sauna(0)).reason).toBe("population");
+  } finally { saunaModel.age_range = original; }
+});
+
+it("uses the model session duration bounds in both quote and receipt", () => {
+  const protocol = model.policy.protocol;
+  const original = protocol.session_minutes;
+  try {
+    protocol.session_minutes = [1, 8];
+    const week = openWeek(pin), run = action("running", 0, { dose: 9 });
+    expect(week.estimate(run)).toBeNull();
+    expect(week.apply(run).reason).toBe("proof_or_dose");
+    const route = { native_capture: true, clean_segments: true, active_s: 540, elapsed_s: 540,
+      covered_s: 540, max_gap_s: 20, path_m: 1500, distance_m: 1500, peak_segment_kmh: 10 };
+    expect(recorderMinutes({ ...run, proof: "recorder", provider: "app_recorder", route })).toBeNull();
+    expect(routeSummary("running", [[[0, 0, 0, 5], [540, 0, 0.01, 5]]], 540, 1500)).toBeNull();
+  } finally { protocol.session_minutes = original; }
 });

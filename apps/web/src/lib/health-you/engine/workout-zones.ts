@@ -5,6 +5,7 @@ import {
   dose,
   effectiveAnswer,
   sumYears,
+  validSessionMinutes,
   eligible,
   isObject,
   model,
@@ -44,11 +45,13 @@ function zoneBoundaries(r: Observation, data: MemberEvidence, provider: unknown)
   return edges;
 }
 
+export const zoneMinuteTolerance = 1e-6;
+
 function zoneMinutes(r: Observation, binsRaw: unknown[], edges: unknown[]) {
-  const bins = binsRaw.map(number),
-    lower = edges.map(number),
+  const bins = Array.from(binsRaw, number),
+    lower = Array.from(edges, number),
     duration = number(r.minutes);
-  if (!between(duration, 1, 480) || lower[0] !== 0) return null;
+  if (!validSessionMinutes(duration) || lower[0] !== 0) return null;
   let mod = 0,
     vig = 0,
     total = 0;
@@ -60,7 +63,7 @@ function zoneMinutes(r: Observation, binsRaw: unknown[], edges: unknown[]) {
     if (e >= model.projection.zone_vigorous_hrr) vig += m;
     else if (e >= model.projection.zone_moderate_hrr) mod += m;
   }
-  return total > 0 && total <= duration + 0.000001
+  return total > 0 && total <= duration + zoneMinuteTolerance
     ? { mod, vig, steps: !model.daily.nonstep.includes(String(r.type)) }
     : null;
 }
@@ -69,10 +72,10 @@ function intensity(r: Observation, data: MemberEvidence, at: string) {
   const provider = (isObject(r.devices) ? r.devices.zone_min : null) || r.source || r.provider;
   if (!eligible(r, at) || r.off_body || r.partial || r.pain_or_stop || r.type === "sauna" || isStrengthSession(r.type))
     return null;
-  return measuredZones(r, provider, zoneBoundaries(r, data, provider));
+  return measuredZones(r, provider, () => zoneBoundaries(r, data, provider));
 }
 
-export function measuredZones(r: Observation, provider: unknown, edges: unknown) {
+export function measuredZones(r: Observation, provider: unknown, readEdges: () => unknown) {
   const count =
     provider === "whoop"
       ? 6
@@ -80,6 +83,7 @@ export function measuredZones(r: Observation, provider: unknown, edges: unknown)
         ? 5
         : 0;
   if (!count || !Array.isArray(r.zone_min) || r.zone_min.length !== count) return null;
+  const edges = readEdges();
   if (!Array.isArray(edges) || edges.length !== count) return null;
   const minutes = zoneMinutes(r, r.zone_min, edges);
   return minutes && { ...minutes, method: JSON.stringify([provider, r.type, edges.map(number)]) };
