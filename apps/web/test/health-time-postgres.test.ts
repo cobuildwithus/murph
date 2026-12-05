@@ -1,4 +1,4 @@
-import { earningScenario } from "./support/time-earning-scenario";
+import { earningScenario, freshRecorderScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -68,6 +68,16 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
     try { await earningScenario(await member(21)); } finally { vi.useRealTimers(); }
   }, 30000);
+
+  it("pays a new first-party recording before the save returns", async () => {
+    await freshRecorderScenario(await member());
+  });
+
+  it.each([false,true])("applies launch evidence including recorded exercise restriction %s", async restricted => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await launchScenario(await member(21),restricted); } finally { vi.useRealTimers(); }
+  }, 60000);
 
   it("admits one competing batch and requires the loser to recompute, including for a partial replay", async () => {
     const auth = await member(), id = auth.member.id, db = getPrisma();

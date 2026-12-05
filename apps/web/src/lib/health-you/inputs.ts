@@ -95,11 +95,16 @@ export function projectYouInputs(
     accepted,
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
+  let timeRestrictionFrom: string | undefined;
   const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
     const { assertedOn, verificationStatus } = row.attributes;
     const date = day(assertedOn);
     const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
-    if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name || !exclusions.includes(name)) return [];
+    if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name) return [];
+    if (timeEnabled && ["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"].includes(name)) {
+      if (!timeRestrictionFrom || date < timeRestrictionFrom) timeRestrictionFrom = date;
+    }
+    if (!exclusions.includes(name)) return [];
     return [{ date, conditions: [name] }];
   });
   const pressureRows = pressureKeys.flatMap((metricKey) =>
@@ -167,7 +172,7 @@ export function projectYouInputs(
     workouts,
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
-    ...(timeEnabled && { timeObservedAt: replica.generatedAt }),
+    ...(timeEnabled && { timeObservedAt: replica.generatedAt, timeRestrictionFrom }),
     historyFrom,
     ageHistoryFrom: completeWorkoutHistory(historyFrom, publication, asOf, sessions.length, training.length),
   };

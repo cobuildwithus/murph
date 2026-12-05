@@ -13,10 +13,13 @@ function source(): YouInputs {
   };
 }
 
-it("requires dated movement clearance and a reconstructible anchor", () => {
+it("honors dated restrictions and a reconstructible anchor", () => {
   const input = source();
   expect(buildPin(input, monday)?.movement_ok).toBe(true);
   input.evidence = { ...input.evidence, profile: { ...input.evidence.profile, pem: undefined } };
+  expect(buildPin(input, monday)?.movement_ok).toBe(true);
+  expect(movementDays(input)).toContain(monday);
+  input.evidence = { ...input.evidence, profile: { ...input.evidence.profile, exercise_restriction: true } };
   expect(buildPin(input, monday)?.movement_ok).toBe(false);
   expect(movementDays(input)).toEqual([]);
   input.ageHistoryFrom = monday;
@@ -40,4 +43,12 @@ it("requires one settled observation on the pinned step stream", () => {
   }
   input.evidence.daily = [observation, { ...observation, steps: 8193 }];
   expect(facts()).toEqual([]);
+});
+
+it("applies a confirmed restriction starting on its source date", () => {
+  const input = source();
+  input.timeRestrictionFrom = input.asOf;
+  expect(buildPin(input,monday)?.movement_ok).toBe(true);
+  expect(movementDays(input)).toContain(monday);
+  expect(movementDays(input)).not.toContain(input.asOf);
 });

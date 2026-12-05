@@ -14,6 +14,7 @@ import {
   type BrowserVaultReplica,
   type BrowserVaultMetricRow,
 } from "@murphai/query/browser";
+import { buildPin, movementDays, vaultFacts } from "../src/lib/health-time/vault-facts";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
@@ -1547,4 +1548,35 @@ it("retains lab history for a long-tenured member with one strength session 90 d
   const input = read(r);
   expect(input.ageHistoryFrom).toBe(offset(today,-156));
   expect(buildViews(input).age?.history.some(p => p.date < offset(today,-90))).toBe(true);
+});
+
+it("carries a confirmed dated exercise restriction to the Time adapter", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  const base = r.entities[0];
+  r.entities = [{ ...base, family: "condition", kind: "condition", id: "fixture-mobility",
+    status: "active", title: "Exercise restriction", attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
+  const input = read(r,clock,true);
+  expect(input.timeRestrictionFrom).toBe(today);
+  expect(movementDays(input)).not.toContain(today);
+  expect(movementDays(input)).toContain(offset(today,-1));
+});
+
+it("prices only attributable original wearable sessions from the published projection", () => {
+  const r = replica();
+  const day = today;
+  r.activitySessions = [
+    { date: day, type: "run", minutes: 32, zones: { first: 1, minutes: [4,7,12,7,2], provider: "apple_watch" } },
+    { date: day, type: "walk", minutes: 22 },
+    { date: day, type: "walk", minutes: 23, zones: { first: 1, minutes: [10,10,3], provider: "apple_health" } },
+  ];
+  r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
+  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25 }, { date: day, provider: "manual", minutes: 20 }];
+  const input = read(r,clock,true);
+  const pin = buildPin(input, day)!;
+  const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
+  const workouts = facts.filter(r => ["running","walking","strength_session","cycling"].includes(r.action.kind));
+  expect(workouts.map(r => [r.action.kind,r.action.provider,r.action.dose])).toEqual([
+    ["running","apple",32], ["cycling","garmin",28], ["strength_session","fitbit",1],
+  ]);
 });

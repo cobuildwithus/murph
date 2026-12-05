@@ -8,16 +8,18 @@ afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 it("returns the source response at its deadline and signals cancellation to admission", async () => {
   vi.stubEnv("MURPH_GAME_ENABLED", "true");
   for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS", "*");
-  vi.mocked(reconcileTime).mockImplementation((_id, _published, _clock, signal) => new Promise((_resolve, reject) => {
-    signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
-  }));
-  const start = performance.now();
-  await reconcileTimeAfterEvent("fixture-owner");
-  const elapsed = Math.round(performance.now() - start);
-  expect(vi.mocked(reconcileTime).mock.calls[0]?.[3]?.aborted).toBe(true);
-  expect(elapsed).toBeGreaterThanOrEqual(600);
-  expect(elapsed).toBeLessThan(1500);
-  console.info("Time event deadline observed (ms)", elapsed);
+  vi.useFakeTimers();
+  try {
+    // An uninterruptible read ignores cancellation and never settles within the request.
+    vi.mocked(reconcileTime).mockReturnValue(new Promise(() => {}));
+    let returned = false;
+    const response = reconcileTimeAfterEvent("fixture-owner").then(() => { returned = true; });
+    await vi.advanceTimersByTimeAsync(649);
+    expect(returned).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await response;
+    expect(vi.mocked(reconcileTime).mock.calls[0]?.[3]?.aborted).toBe(true);
+  } finally { vi.useRealTimers(); }
 });
 
 it("does no earning work for excluded members", async () => {

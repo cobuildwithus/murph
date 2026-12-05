@@ -2,29 +2,29 @@ import { toLocalDayKey } from "@murphai/contracts";
 import { lastSettledStepDay } from "../settled-step-day";
 import type { YouInputs } from "../health-you/evidence";
 import { ageAt, legacyRiskAnchor, pauseReason, reservedLogs, snapshot, withDatedConditions } from "../health-you/engine";
-import { offset, type Observation, type MemberEvidence, type Rows } from "../health-you/engine/model";
+import { offset, type MemberEvidence, type Observation, type Rows } from "../health-you/engine/model";
 import { hasUnknownStepWear, knownSensors, physiologyStream, restrictions } from "../health-you/engine/observations";
 import { occurrenceId, type Candidate } from "./earning-week";
+import { wearableWorkout } from "./workout-facts";
 import type { Time3Pin } from "./types";
 
 export function eligibleDay(input: YouInputs, day: string) {
   return day >= input.historyFrom && day <= input.asOf && !pauseReason(input.evidence, day, input.asOf);
 }
 
-function movementAllowed(data: MemberEvidence) {
-  const p = data.profile;
-  return ["wheelchair", "adapted_mobility", "exercise_restriction", "pem"].every(k => p[k] === false)
-    && !restrictions(p).restricted;
+function movementAllowed(input: YouInputs, day: string) {
+  const { profile } = withDatedConditions(input.evidence, day);
+  return !(input.timeRestrictionFrom && input.timeRestrictionFrom <= day) && !restrictions(profile).restricted;
 }
 
 /** Cache only the dated decisions needed by a later photo. Never run the scorer on that path. */
 export function movementDays(input: YouInputs) {
-  if (!movementAllowed(input.evidence) || !eligibleDay(input, input.asOf)) return [];
+  if (!eligibleDay(input, input.asOf)) return [];
   const dates = [];
   for (let day = input.historyFrom; day <= input.asOf; day = offset(day, 1)) {
-    if (eligibleDay(input, day) && movementAllowed(withDatedConditions(input.evidence, day))) dates.push(day);
+    if (eligibleDay(input, day) && movementAllowed(input, day)) dates.push(day);
   }
-  return dates.includes(input.asOf) ? dates : [];
+  return dates;
 }
 
 function selectedStream(rows: Rows, kind: string) {
@@ -48,6 +48,11 @@ export function canPinWeek(input: YouInputs, week: string) {
   return !input.evidence.profile.approximate_birth_date || (age >= 20.5 && age < 80.5);
 }
 
+function zoneClearance({ profile }: MemberEvidence) {
+  return ["wheelchair", "adapted_mobility", "exercise_restriction", "pem", "rate_limiting_medication", "arrhythmia"]
+    .every(k => profile[k] === false) && !restrictions(profile).pulse;
+}
+
 export function buildPin(input: YouInputs, week: string): Time3Pin | null {
   if (!canPinWeek(input, week)) return null;
   const anchor = offset(week, -1);
@@ -60,14 +65,17 @@ export function buildPin(input: YouInputs, week: string): Time3Pin | null {
   const sleep_stream = rows.sleep_regularity ? null : selectedStream(rows, "sleep");
   const step_provider = step_stream?.split("|")[0] ?? null;
   const sleep_provider = sleep_stream?.split("|")[0] ?? null;
-  const movement_ok = movementAllowed(data);
+  const movement_ok = movementAllowed(input, week);
+  const zones_ok = movement_ok && zoneClearance(data);
   const payable = new Set<string>();
   if (movement_ok) payable.add("lifting");
+  if (movement_ok && ["sessions","steps"].includes(lane)) payable.add("aerobic");
+  if (zones_ok && ["zones","steps_zones"].includes(lane)) payable.add("zone_intensity");
   if (movement_ok && step_provider) payable.add("steps");
   if (sleep_provider && !rows.sleep_regularity) payable.add("sleep");
   return {
     week, version: "time-3", zone: input.timeZone, eligible: true, age, sex, lane, movement_ok,
-    zones_ok: movement_ok && data.profile.rate_limiting_medication === false && data.profile.arrhythmia === false && !restrictions(data.profile).pulse,
+    zones_ok,
     food_ok: false, step_provider, step_stream, sleep_provider, sleep_stream,
     step_wear: step_provider && !hasUnknownStepWear(rows) ? "full" : "unknown", timing_owner: null,
     setting: "default", history: {}, reserve: reservedLogs(rows, age, payable), ...legacyRiskAnchor(data, anchor, age, sex),
@@ -103,5 +111,10 @@ export function vaultFacts(input: YouInputs, pin: Time3Pin, clock: Date, movemen
       main: total.kind === "sleep_duration", complete: true, original: true, eligible_on_day: true, identity_resolved: true };
     seen.set(id, seen.has(id) ? null : { action, sourceId: r.timeSourceId, sourceKind: "vault", revision: input.sourceRevision });
   }
-  return [...seen.values()].filter(v => v !== null);
+  const workouts = (input.evidence.workouts ?? []).flatMap(row => {
+    if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week, 6) || !movement.has(row.date)) return [];
+    const candidate = wearableWorkout(row, row.date, received, input.sourceRevision);
+    return candidate ? [candidate] : [];
+  });
+  return [...seen.values()].filter(v => v !== null).concat(workouts);
 }

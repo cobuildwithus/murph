@@ -11,6 +11,7 @@ import { getPrisma } from "../prisma";
 import { closingPayment, earningVersions, pay, replayWeek, storedPin } from "./earning-week";
 import { weekGames } from "./game-facts";
 import { prepareTimeEntries, type TimeProposal } from "./ledger";
+import { weekRecordings } from "./recorder-facts";
 import { readTimeWeek } from "./read";
 import { buildPin, canPinWeek, eligibleDay, movementDays, vaultFacts } from "./vault-facts";
 
@@ -60,7 +61,8 @@ async function reconcileWeek(c: Context, week: string) {
   }
   const book = replayWeek(pin, rows);
   const photos = await games.photos(pin.zone, clock, d => c.dates.has(d));
-  const candidates = [...photos, ...(inputs ? vaultFacts(inputs, pin, clock, c.dates) : [])];
+  const recordings = await weekRecordings(member, week, pin.zone, clock, c.dates, signal);
+  const candidates = [...photos, ...recordings.facts, ...(inputs ? vaultFacts(inputs, pin, clock, c.dates) : [])];
   candidates.sort((a,b) => a.action.received.localeCompare(b.action.received) || a.action.day.localeCompare(b.action.day) ||
     a.sourceId.localeCompare(b.sourceId));
   for (const candidate of candidates) {
@@ -68,14 +70,14 @@ async function reconcileWeek(c: Context, week: string) {
     if (receipt) proposals.push(receipt);
   }
   // Never close over unseen payable vault observations on a photo-only call.
-  if (inputs || toLocalDayKey(new Date(c.observedAt), pin.zone) > offset(week, 8) || (!pin.sleep_provider && !pin.step_provider)) {
+  if (inputs || toLocalDayKey(new Date(c.observedAt), pin.zone) > offset(week, 8) || (!pin.movement_ok && !pin.sleep_provider)) {
     const close = closingPayment(book, week, toLocalDayKey(clock, pin.zone));
     if (close) proposals.push(close);
   }
   if (!proposals.length) return [];
   const write = await prepareTimeEntries(member, lastSequence, proposals, async tx => {
     signal.throwIfAborted();
-    const valid = await currentTimePublication(tx, member, c, clock, true) && await games.unchanged(tx);
+    const valid = await currentTimePublication(tx, member, c, clock, true) && await games.unchanged(tx) && await recordings.unchanged(tx);
     signal.throwIfAborted();
     return valid;
   }, signal);

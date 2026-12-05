@@ -7,7 +7,7 @@ import type { openTimeReceipts } from "./receipt";
 import { catalog, classes, type Action, type Time3Pin } from "./types";
 
 export type OpenedRow = Awaited<ReturnType<typeof openTimeReceipts>>[number];
-export type Candidate = { action: Action; sourceId: string; sourceKind: "game_photo" | "vault"; revision: string };
+export type Candidate = { action: Action; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder"; revision: string };
 export const isStrength = (kind: string) => ["lift", "bodyweight"].includes(classes.get(kind)?.rule ?? "");
 export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session" : kind;
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
@@ -61,7 +61,7 @@ export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }:
   return {
     kind: "occurrence", day: action.day, class: dailyClass(action.kind), dose: action.dose, unit: classes.get(action.kind)!.unit,
     ...earningVersions, sourceKind, sourceId, ...receipt.credit,
-    settlement: { version: 3, state: { fact: { ...admitted.fact }, kind: action.kind, received: action.received, revision } },
+    settlement: { version: 3, state: { evidence: "launch-1", fact: { ...admitted.fact }, kind: action.kind, received: action.received, revision } },
   };
 }
 
