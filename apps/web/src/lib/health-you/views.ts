@@ -460,10 +460,11 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
   };
 }
 
+/** The oldest reading in range. A watch stream's first week can rest on three days, so its first full week is read. */
 function earlierReading(k: string, weeks: (Score | null)[]) {
   for (let i = Math.min(BEFORE_WEEKS, weeks.length); i >= BEFORE_MIN_WEEKS; i--) {
     const row = weeks[i - 1]?.rows[k];
-    if (row) return row;
+    if (row && settled(row)) return row;
   }
 }
 

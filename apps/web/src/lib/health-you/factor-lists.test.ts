@@ -307,10 +307,16 @@ it("compares a wearable reading across a backfill or a gap in wear, and not acro
   expect(switched).toMatchObject({ value: "8,400", change: null });
   expect(switched.bar).not.toHaveProperty("from");
 
-  // Under a week of days is too little to measure a move from: five days in the earlier week, then four today.
-  const early = row("steps", [...steps(-200, -117, 7200, pulled), ...steps(-116, -100, 7200), ...steps(-99, 0, 8400)]);
-  expect(early).toMatchObject({ value: "8,400", change: null });
-  expect(early.bar).not.toHaveProperty("from");
+  // The watch's first scored week rests on five days of 5,000 steps: too few to measure a move from, so the
+  // row reads its first full week. A row with no day count still reads its oldest week.
+  const fresh = buildViews(input(adapt({ profile, joined, checkins: [{ date, smoking: "never" }],
+    metrics: [...steps(-116, -112, 5000), ...steps(-111, -100, 7200), ...steps(-99, 0, 8400)],
+    body: [{ date: offset(date, -182), bmi: 27 }, { date: offset(date, -105), bmi: 31 }, { date, bmi: 28 }] }))).you.factors;
+  const early = fresh.find(f => f.key === "steps")!;
+  expect(early).toMatchObject({ value: "8,400", change: { from: "7,200", direction: "up", better: true } });
+  expect(early.bar!.from).toBeCloseTo(7200 / 12000);
+  expect(fresh.find(f => f.key === "bmi")!.bar!.from).toBeCloseTo((27 - 15) / 25);
+  // Four days back on the wrist after a gap are too few to say today's number moved.
   const resumed = row("steps", [...steps(-200, -30, 7200), ...steps(-3, 0, 8400)]);
   expect(resumed).toMatchObject({ value: "8,400", change: null });
   expect(resumed.bar).not.toHaveProperty("from");
