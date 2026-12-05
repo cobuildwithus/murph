@@ -678,9 +678,9 @@ it("puts a reading on the better side of its reference in Healthy and draws a ba
 });
 
 /** A member who holds one blood result, and an earlier one when `before` is given. */
-function oneLab(marker: string, unit: string, value: number, sex = "male", before?: number): MemberEvidence {
+function oneLab(marker: string, unit: string, value: number, sex = "male", before?: number, age = 55): MemberEvidence {
   const earlier = "2031-10-13";
-  return { profile: { age: 55, sex }, joined: earlier, checkins: [{ date, smoking: "never" }],
+  return { profile: { age, sex }, joined: earlier, checkins: [{ date, smoking: "never" }],
     labs: [...(before === undefined ? [] : [{ date: earlier, marker, value: before, unit }]), { date, marker, value, unit }] };
 }
 function rowOf(key: string, evidence: MemberEvidence, history = false) {
@@ -705,7 +705,7 @@ it("draws a single value's bar from what the engine charges when its target draw
   const result = { value: 150, unit: "mg/dL" } as Contribution;
   const reference = factorScale("apob", result, 55, "1", String)!.read(result)!.nearest as number;
   expect(reference).toBeLessThan(103.6);
-  expect(factorScale("apob", result, 55, "1", String)!.priced).toEqual({ stepped: false, unsided: true,
+  expect(factorScale("apob", result, 55, "1", String)!.priced).toEqual({ stepped: false,
     lines: [{ value: 103.64, years: 0.1, away: 1 }, { value: 145.44, years: 1, away: 1 }] });
   // A marker scored in steps goes from Healthy straight to a year.
   const crp = rowOf("inflammation", oneLab("hs_crp", "mg/L", 5));
@@ -769,8 +769,6 @@ it("grows a bar drawn from what the engine charges until each end zone has four 
   expect(high.bar!.you).toBeGreaterThan(high.bar!.zones[1].to);
   expect(homocysteine(9)).toMatchObject({ list: "needsWork", gain: 0.9 });
   expect(homocysteine(6)).toMatchObject({ list: "healthy", bar: { you: 0, youText: "6" } });
-  // The declared side still names it, so the move is read by distance as on every bar a target draws.
-  expect(factorScale("homocysteine", { value: 13 } as Contribution, 55, "2", String)!.priced!.unsided).toBe(false);
   expect(rowOf("homocysteine", oneLab("homocysteine", "umol/L", 9, "female", 13), true).change)
     .toEqual({ from: "13", direction: "down", better: true });
   // Lp(a) costs a year from the last value on its scale, so the scale grows to show where that starts.
@@ -785,9 +783,9 @@ it("grows a bar drawn from what the engine charges until each end zone has four 
   expect(lpa(20)).toMatchObject({ list: "healthy", gain: null });
 });
 
-it("asks the engine which way a move went where the target names no better side", () => {
-  const moved = (marker: string, unit: string, key: string, before: number, now: number) =>
-    rowOf(key, oneLab(marker, unit, now, "male", before), true);
+it("asks the engine which way a move went on a bar drawn from what the engine charges", () => {
+  const moved = (marker: string, unit: string, key: string, before: number, now: number, sex = "male", age = 55) =>
+    rowOf(key, oneLab(marker, unit, now, sex, before, age), true);
   // A lipid rising through its reference, and coming back down.
   expect(moved("apob", "mg/dL", "apob", 60, 110).change).toEqual({ from: "60", direction: "up", better: false });
   expect(moved("apob", "mg/dL", "apob", 150, 110).change).toEqual({ from: "150", direction: "down", better: true });
@@ -805,13 +803,25 @@ it("asks the engine which way a move went where the target names no better side"
   expect(moved("sodium", "mmol/L", "sodium", 125, 146).change).toEqual({ from: "125", direction: "up", better: true });
   expect(moved("sodium", "mmol/L", "sodium", 146, 125).change).toEqual({ from: "146", direction: "down", better: false });
   expect(moved("potassium", "mmol/L", "potassium", 3.4, 4.6).change).toEqual({ from: "3.4", direction: "up", better: true });
+  // A named side does not say which way either: the healthy zone is the engine's and runs past it. Red cell size
+  // from 80 to 91 ends further from the target's side and leaves the age shown where it was.
+  expect(moved("mcv", "fL", "mcv", 80, 91)).toMatchObject({ list: "healthy", change: { from: "80", direction: "up", better: null } });
+  expect(moved("hemoglobin", "g/dL", "hemoglobin", 16.6, 14.1).change).toEqual({ from: "16.6", direction: "down", better: null });
+  // A woman's AST at 62 is on its named side at 14 and at 22.5, and the engine charges three tenths more at 22.5.
+  expect(moved("ast", "U/L", "ast", 14, 22.5, "female", 62))
+    .toMatchObject({ list: "healthy", change: { from: "14", direction: "up", better: false } });
+  expect(moved("ast", "U/L", "ast", 22.5, 14, "female", 62).change).toEqual({ from: "22.5", direction: "down", better: true });
+  // Only the direction is shown, so an earlier age past the range the model can show still counts.
+  expect(moved("apob", "mg/dL", "apob", 250, 80, "male", 79))
+    .toMatchObject({ list: "healthy", change: { from: "250", direction: "down", better: true } });
 
   // Every such move against the two ages a member would have been shown.
   const age = (marker: string, unit: string, value: number) => buildCurrentViews(input(oneLab(marker, unit, value))).you.age!.value;
   let checked = 0;
   for (const [marker, unit, key, values] of [["apob", "mg/dL", "apob", [50, 80, 120, 135, 150]],
     ["sodium", "mmol/L", "sodium", [125, 133, 140, 147]], ["potassium", "mmol/L", "potassium", [3.2, 4.2, 5.4]],
-    ["platelets", "Thousand/uL", "platelets", [160, 235, 265, 350]]] as const) {
+    ["platelets", "Thousand/uL", "platelets", [160, 235, 265, 350]], ["mcv", "fL", "mcv", [80, 91, 100]],
+    ["hemoglobin", "g/dL", "hemoglobin", [12, 14.1, 16.6]]] as const) {
     for (const before of values) for (const now of values) {
       const row = before === now ? undefined : moved(marker, unit, key, before, now);
       if (!row?.bar || !row.change) continue;

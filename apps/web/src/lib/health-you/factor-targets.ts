@@ -25,8 +25,6 @@ export interface Priced {
   lines: { value: number; years: number; away: 1 | -1 }[];
   /** The engine prices the reading in steps, so its cost jumps over a line instead of climbing through it. */
   stepped: boolean;
-  /** The target names no better side, so only the engine can say which way a move went. */
-  unsided: boolean;
 }
 export interface FactorScale {
   bar: Geometry | null;
@@ -181,10 +179,10 @@ function pricedEdges(key: string, age: number, sex: Sex): PricedEdges | null {
   return edges && { edges, stepped };
 }
 
-function pricedLines({ edges: [from, to, offBelow, offAbove], stepped }: PricedEdges, unsided: boolean): Priced {
+function pricedLines({ edges: [from, to, offBelow, offAbove], stepped }: PricedEdges): Priced {
   const [healthy, off] = zones.years;
   const line = (value: number | null, years: number, away: 1 | -1) => value === null ? [] : [{ value, years, away }];
-  return { stepped, unsided,
+  return { stepped,
     lines: [...line(offBelow, off, -1), ...line(from, healthy, -1), ...line(to, healthy, 1), ...line(offAbove, off, 1)] };
 }
 
@@ -198,7 +196,7 @@ function continuousScale(low: number, high: number, range: number[], ticks: numb
   const at = position(grown ?? range);
   return {
     bar: listed ?? (grown && pricedBar(priced!.edges, grown, at, labelFor)),
-    ...(grown && { priced: pricedLines(priced!, !direction) }),
+    ...(grown && { priced: pricedLines(priced!) }),
     read(r) {
       if (typeof r.value !== "number") return null;
       const nearest = clamp(r.value, low, high);

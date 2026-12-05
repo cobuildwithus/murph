@@ -536,14 +536,15 @@ function movedCloser(now?: { distance: number } | null, past?: { distance: numbe
 }
 
 /**
- * Whether a move was for the better on a bar drawn from what the engine charges, for a target that names no
- * better side. The engine is asked: a move is for the better when the age shown today would be older with the
- * earlier value, and neither when it would be the same.
+ * Whether a move was for the better on a bar drawn from what the engine charges. Its healthy zone is the
+ * engine's, and can run past a side the target names, so the engine is asked: a move is for the better when
+ * the age shown today would be older with the earlier value, and neither when it would be the same. Only the
+ * direction is shown, so an earlier age past the range the model can show still counts.
  */
 function pricedMove(k: string, input: YouInputs, current: Score, before: Contribution, kept: DateReadings) {
   const then = targetHeadline(input.evidence, input.asOf, current.age, current.sex,
     { key: k, value: before.value, unit: current.rows[k].unit }, kept);
-  const older = then && !then.outside ? then.tenths - Math.round(current.value * 10) : 0;
+  const older = then ? then.tenths - Math.round(current.value * 10) : 0;
   return older === 0 ? null : older > 0;
 }
 
@@ -628,7 +629,7 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   if (!bar || !scale || !before) return fields;
   const past = scale.read(before), change = factorChange(k, now, before);
   fields.change = change && { ...change,
-    better: scale.priced?.unsided ? pricedMove(k, input, current, before, kept) : movedCloser(point, past) };
+    better: scale.priced ? pricedMove(k, input, current, before, kept) : movedCloser(point, past) };
   // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
   if (past && past.at !== bar.you) bar.from = past.at;
   return fields;
