@@ -37,12 +37,13 @@ const response = z.object({ answers: z.array(z.discriminatedUnion("name", [
 ])).length(3) });
 
 export const taskThreshold = 0.95;
-export function interpretTaskDecision(text: string, payload: unknown, threshold = taskThreshold): TaskResolution | null {
+export function classifyTaskResponse(text: string, payload: unknown, threshold = taskThreshold): TaskResolution | null | undefined {
   const parsed = response.safeParse(payload);
-  if (!parsed.success) return null;
+  if (!parsed.success) return undefined;
   const { answers } = parsed.data;
   const action = answers.find(a => a.name === "action"), single = answers.find(a => a.name === "single"), amount = answers.find(a => a.name === "amount");
-  if (!action || !single || !amount || single.probability < threshold) return null;
+  if (!action || !single || !amount) return undefined;
+  if (single.probability < threshold) return null;
   const best = action.probabilities.reduce((a, b) => a.probability >= b.probability ? a : b);
   const row = rows.get(best.value);
   if (!row || best.probability < threshold || (action.confidence !== undefined && action.confidence < threshold)
@@ -51,6 +52,10 @@ export function interpretTaskDecision(text: string, payload: unknown, threshold 
   const candidate = candidateDose(row, taskQuantities(text));
   if (candidate !== null && !validDose(row.rule, candidate)) return null;
   return { catalogVersion, class: row.id, unit: row.unit, dose: amount.probability >= threshold ? candidate : null };
+}
+
+export function interpretTaskDecision(text: string, payload: unknown, threshold = taskThreshold) {
+  return classifyTaskResponse(text,payload,threshold) ?? null;
 }
 
 export async function askTaskDecision(text: string, apiKey: string, requestSignal: AbortSignal): Promise<unknown> {

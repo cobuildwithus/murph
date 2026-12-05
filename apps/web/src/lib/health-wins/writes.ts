@@ -1,4 +1,5 @@
 import "server-only";
+import { reconcileTimeAfterEvent } from "../health-time/event";
 import { Prisma } from "@prisma/client";
 import { after } from "next/server";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
@@ -180,6 +181,7 @@ export async function createHealthPost(
     if (payoff) await redeemGameTicketTx(tx, { actor: memberId, gameId: payoff.gameId, ticketId: payoff.ticketId });
     return { receipt: { id, version: 1 }, created: true };
   });
+  if (created && recording) await reconcileTimeAfterEvent(memberId, { kind: "recording", recordingId: recording.prepared.id });
   if (created && input.activity?.route && process.env.MURPH_HEALTH_PAINTED_RUNS === "true") paintRunPostAfterCommit(memberId, id, cards ?? []);
   return receipt;
 }

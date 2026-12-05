@@ -4,6 +4,7 @@ import type { YouInputs } from "../health-you/evidence";
 import { ageAt, legacyRiskAnchor, pauseReason, reservedLogs, snapshot, withDatedConditions } from "../health-you/engine";
 import { offset, type MemberEvidence, type Observation, type Rows } from "../health-you/engine/model";
 import { hasUnknownStepWear, knownSensors, physiologyStream, restrictions } from "../health-you/engine/observations";
+import { completeWear, durations, stepWear } from "../health-you/engine/wear-days";
 import { occurrenceId, type Candidate } from "./earning-week";
 import { wearableWorkout } from "./workout-facts";
 import type { Time3Pin } from "./types";
@@ -82,38 +83,40 @@ export function buildPin(input: YouInputs, week: string): Time3Pin | null {
   };
 }
 
-function measuredTotal(r: Observation, pin: Time3Pin, stepsThrough: string, movement: Set<string>) {
+function measuredTotal(r: Observation, pin: Time3Pin, stepsThrough: string, movement: Set<string>, wear: ReturnType<typeof durations>) {
   if (typeof r.date !== "string" || r.partial || r.off_body || r.nap || r.timeSummary !== true) return null;
   if (typeof r.source !== "string") return null;
-  const stepStream = [r.source, r.series_method, r.device_id].filter(Boolean).join("|");
+  const sample = stepWear(r,wear,false);
+  const stepStream = [r.source,r.series_method,sample.instrument && r.device_id].filter(Boolean).join("|");
   if (r.key === "steps" && stepStream === pin.step_stream && r.source === pin.step_provider && movement.has(r.date) && r.date <= stepsThrough &&
-    typeof r.steps === "number") return { kind: "steps_day", dose: r.steps };
+    typeof r.steps === "number") return { kind: "steps_day", dose: r.steps, full_wear: completeWear(sample.row) };
   if (r.key === "total-sleep-minutes" && physiologyStream(r.source, r.series_method, r.device_id) === pin.sleep_stream && typeof r.asleep_min === "number")
     return { kind: "sleep_duration", dose: r.asleep_min / 60 };
   return null;
 }
 
-/** Publication is a conservative receipt bound, including when the device supplied only a measurement time. */
+/** Vault evidence remains payable until the week seals. Its measurement day is the kernel receipt day. */
 export function vaultFacts(input: YouInputs, pin: Time3Pin, clock: Date, movement: Set<string>): Candidate[] {
   if (!pin.zone || !input.timeObservedAt || !eligibleDay(input,input.asOf)) return [];
   const observed = new Date(input.timeObservedAt);
   if (observed > clock) return [];
   const received = toLocalDayKey(observed, pin.zone);
   const settled = lastSettledStepDay(observed, input.timeZone);
+  const wear = durations(input.evidence, input.asOf);
   const seen = new Map<string, Candidate | null>();
   const metrics = [...input.evidence.daily ?? [], ...input.evidence.sleep_sessions ?? []];
   for (const r of metrics) {
     if (typeof r.date !== "string" || r.date < pin.week || r.date > offset(pin.week, 6) || !eligibleDay(input,r.date)) continue;
-    const total = measuredTotal(r, pin, settled, movement);
+    const total = measuredTotal(r, pin, settled, movement, wear);
     if (!total || typeof r.timeSourceId !== "string") continue;
     const id = occurrenceId(total.kind, r.date);
-    const action = { ...total, id, day: r.date, received, provider: r.source, proof: "device",
+    const action = { ...total, id, day: r.date, received: r.date, provider: r.source, proof: "device",
       main: total.kind === "sleep_duration", complete: true, original: true, eligible_on_day: true, identity_resolved: true };
-    seen.set(id, seen.has(id) ? null : { action, sourceId: r.timeSourceId, sourceKind: "vault", revision: input.sourceRevision });
+    seen.set(id, seen.has(id) ? null : { action, observedAt: observed.toISOString(), sourceId: r.timeSourceId, sourceKind: "vault", revision: input.sourceRevision });
   }
   const workouts = (input.evidence.workouts ?? []).flatMap(row => {
     if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week, 6) || !movement.has(row.date)) return [];
-    const candidate = wearableWorkout(row, row.date, received, input.sourceRevision);
+    const candidate = wearableWorkout(row, row.date, observed.toISOString(), input.sourceRevision, received);
     return candidate ? [candidate] : [];
   });
   return [...seen.values()].filter(v => v !== null).concat(workouts);

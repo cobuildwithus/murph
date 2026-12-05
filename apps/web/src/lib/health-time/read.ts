@@ -32,6 +32,17 @@ export async function readTime(auth: HostedNativeMemberAuth, range: TimeRange = 
   }, () => readBalance(memberId, range, signal));
 }
 
+function quoteWeeks(today: string, range: TimeRange, published: Awaited<ReturnType<typeof readTimePublication>>) {
+  const weeks = new Map<string, OpenedRow[]>();
+  if (published?.eligible && published.asOf === today) {
+    for (const n of [-2,0,2]) {
+      const week = mondayOf(addDaysToIsoDate(today,n));
+      if (!range.from || range.from <= week) weeks.set(week,[]);
+    }
+  }
+  return weeks;
+}
+
 async function readBalance(memberId: string, range: TimeRange, signal: AbortSignal) {
   const rows = await getPrisma().healthTimeEntry.findMany({
     where: { memberId, day: { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) } },
@@ -42,16 +53,17 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   const saved = await readTimePublication(memberId, signal);
   const published = saved && await currentTimePublication(getPrisma(), memberId, saved, clock) ? saved : null;
   const today = range.today ?? (published ? toLocalDayKey(clock, published.timeZone) : await memberTimeDay(memberId, signal));
-  const monday = mondayOf(today), current: OpenedRow[] = [];
-  const selected = rows.filter(r => r.kind !== "week_pin" || day(r.day) === monday);
+  const monday = mondayOf(today), weeks = quoteWeeks(today,range,published);
+  const selected = rows.filter(r => r.kind !== "week_pin" || weeks.has(day(r.day)));
   for (let start = 0; start < selected.length; start += 64) {
     for (const receipt of await openTimeReceipts(memberId, selected.slice(start, start + 64), signal)) {
       balance.add(receipt,today,monday);
-      if (receipt.weekStart === monday) current.push(receipt);
+      weeks.get(receipt.weekStart)?.push(receipt);
     }
   }
   const complete = (!range.from || range.from <= monday) && (!range.through || range.through >= today);
-  const quotes = complete ? await ownerQuotes(memberId, today, clock, current.reverse(), published, signal) : { cards: [], ideas: {} };
+  for (const opened of weeks.values()) opened.reverse();
+  const quotes = complete ? await ownerQuotes(memberId, today, clock, weeks, published, signal) : { cards: [], ideas: {} };
   return { ...balance.finish(), ...quotes };
 }
 

@@ -1614,7 +1614,7 @@ async function post(context: CommandContext, command: Extract<GameCommand, { typ
     }
     return [{ payload: { attempt, dayIndex, entryId, graceUsed, kind }, type: "posted" }];
   });
-  if (kind === "photo") await reconcileTimeAfterEvent(actor);
+  if (kind === "photo") await reconcileTimeAfterEvent(actor, { kind: "photo", gameId, entryId });
   sendGamePostNotificationAfterResponse(notification);
   return gameId;
 }

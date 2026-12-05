@@ -1,10 +1,11 @@
-import { earningScenario, freshRecorderScenario, launchScenario } from "./support/time-earning-scenario";
+import { earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import * as healthCrypto from "../src/lib/health-wins/crypto";
 import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
+import { commitTimeBatch } from "../src/lib/health-time/reconcile";
 import { readTime, readTimeWeek } from "../src/lib/health-time/read";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
@@ -69,9 +70,15 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await earningScenario(await member(21)); } finally { vi.useRealTimers(); }
   }, 30000);
 
-  it("pays a new first-party recording before the save returns", async () => {
-    await freshRecorderScenario(await member());
+  it.each([false,true])("pays a quoted recording on private save or direct publish (direct=%s)", async direct => {
+    await freshRecorderScenario(await member(),direct);
   });
+
+  it("prices and pays the frozen game date across zones, departures and the Monday grace window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await gameCalendarScenario(await member(21)); } finally { vi.useRealTimers(); }
+  },30000);
 
   it.each([false,true])("applies launch evidence including recorded exercise restriction %s", async restricted => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -99,6 +106,31 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     if (replay.status !== "admitted") throw Error("Expected replay");
     expect(replay.entries).toEqual(winner.entries.map(({ receipt }) => ({ inserted: false, receipt })));
     expect(replay.lastSequence).toBe(next.lastSequence + 1);
+  });
+
+  it("expires a blocked event admission in SQL while the member lock is still held", async () => {
+    const db = getPrisma(), id = (await member()).member.id;
+    const write = await prepareTimeEntries(id,0,[pin()]);
+    await db.$transaction(async holder => {
+      const [owner] = await holder.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM hosted_member WHERE id=${id} FOR UPDATE`;
+      const refused = commitTimeBatch(write,performance.now()+400).then(() => false,() => true);
+      const waiting = async () => {
+        const [row] = await db.$queryRaw<{ blocked: boolean }[]>`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+          WHERE datname=current_database() AND ${owner.pid}::integer=ANY(pg_blocking_pids(pid))) AS blocked`;
+        return row.blocked;
+      };
+      await vi.waitFor(async () => expect(await waiting()).toBe(true),{ timeout: 600, interval: 10 });
+      expect(await refused).toBe(true);
+      await vi.waitFor(async () => expect(await waiting()).toBe(false),{ timeout: 200 });
+    });
+    expect((await readTimeWeek(id,monday)).rows).toEqual([]);
+  });
+
+  it("uses the first committed pin by sequence as a floor under the member lock", async () => {
+    const id = (await member()).member.id;
+    await admit(id,0,pin("2025-03-17"));
+    expect(await admit(id,1,pin())).toEqual({ status: "retry", lastSequence: 1 });
+    expect((await readTimeWeek(id,monday)).rows).toEqual([]);
   });
 
   it("returns the winning receipt to concurrent admissions of the same key", async () => {

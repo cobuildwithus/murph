@@ -88,6 +88,7 @@ export function dependencyKey(
       memberId,
       MODEL_VERSION,
       YOU_SCHEMA_VERSION,
+      ...(isHealthTimeEnabled(memberId) ? ["time-projection-2"] : []),
       ref.dataVersion,
       ref.generatedAt,
       ref.objectKey,
@@ -231,9 +232,10 @@ async function rebuild(
   const dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision);
   const revision = randomUUID();
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
+  const time = isHealthTimeEnabled(memberId) ? { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs) } : null;
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
-      ...(isHealthTimeEnabled(memberId) && { timeEligible: eligibleDay(inputs, inputs.asOf), timeMovementDays: movementDays(inputs) }),
+      ...(time && { timeEligible: time.eligible, timeMovementDays: time.dates }),
       timeZone: inputs.timeZone, generatedAt: ref.generatedAt, views,
       publication: { dataVersion: ref.dataVersion, answerIds: inputs.publishedAnswerIds ?? [] },
     }) }, ...weeks],
@@ -257,14 +259,14 @@ async function rebuild(
     if (!stored) throw unavailable();
     return { ...stored, revision: winner.revision, stale: null };
   }
-  if (isHealthTimeEnabled(memberId)) {
+  if (time) {
     const published = inputs;
     try {
       after(async () => {
         try {
           signal.throwIfAborted();
           const { reconcileTime } = await import("../health-time/reconcile");
-          await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision }, new Date(), signal));
+          await runWithFreshHostedDomainRootUnwrapCache(() => reconcileTime(memberId, { inputs: published, revision, time }, new Date(), signal));
         } catch { /* The next admitted publication can retry. */ }
       });
     } catch { /* No after-response lifetime outside a request. */ }

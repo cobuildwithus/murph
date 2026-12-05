@@ -14,16 +14,16 @@ function originalProvider(value: unknown) {
 
 /** The short workout projection carries a provider only when it retained the original's zones.
  * Dated strength sessions carry their provider independently. A manual or relay source cannot attest to either. */
-export function wearableWorkout(row: Observation, day: string, received: string, revision: string): Candidate | null {
+export function wearableWorkout(row: Observation, day: string, observedAt: string, revision: string, publishedDay: string): Candidate | null {
   const provider = originalProvider(row.source ?? row.provider);
   if (!provider || (row.provider != null && originalProvider(row.provider) !== provider) || !sensorRecord(row)) return null;
-  if (!eligible(row, received) || row.assessment || row.unfinished || typeof row.type !== "string" || !validSessionMinutes(row.minutes)) return null;
+  if (!eligible(row, publishedDay) || row.assessment || row.unfinished || typeof row.type !== "string" || !validSessionMinutes(row.minutes)) return null;
   const strength = isStrengthSession(row.type);
   const kind = strength ? "strength_session" : row.type === "run" ? "running" : row.type;
   if (!strength && classes.get(kind)?.rule !== "workout") return null;
   const id = occurrenceId(kind, day);
-  return { sourceId: [provider,id,row.id ?? row.minutes].join("/"), sourceKind: "vault", revision,
-    action: { id, kind, day, received, proof: "device", provider, original: true, complete: !row.partial,
+  return { observedAt, sourceId: [provider,id,row.id ?? row.minutes].join("/"), sourceKind: "vault", revision,
+    action: { id, kind, day, received: day, proof: "device", provider, original: true, complete: !row.partial,
       identity_resolved: true, eligible_on_day: true, minutes: row.minutes, dose: strength ? 1 : row.minutes,
       assessment: row.assessment, strength_purpose: strength && row.strength_purpose !== false,
       deleted: row.deleted, partial: row.partial, off_body: row.off_body, pain_or_stop: row.pain_or_stop,

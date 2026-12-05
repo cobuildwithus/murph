@@ -1,3 +1,4 @@
+import { mondayOf } from "../health-you/commitments/catalog";
 import type { Spec } from "../health-you/commitments/catalog";
 import { commitmentIdeas } from "../health-you/commitments/page";
 import { readCommitments } from "../health-you/commitments/store";
@@ -53,35 +54,44 @@ export function balanceView() {
 function ideaDose(offer: Spec): [kind: string, dose: number] | null {
   switch (offer.idea) {
     case "strength": return ["strength_session", 1];
-    case "runs": return ["running", 30];
     case "steps": return offer.threshold ? ["steps_day", offer.threshold] : null;
     default: return null;
   }
 }
 
-export async function ownerQuotes(member: string, today: string, clock: Date, rows: OpenedRow[],
+function openBooks(weeks: Map<string, OpenedRow[]>) {
+  const books = new Map<string, ReturnType<typeof replayWeek>>();
+  for (const [week, receipts] of weeks) {
+    const frozen = storedPin(receipts);
+    if (frozen && !receipts.some(r => r.kind === "week_seal")) books.set(week,replayWeek(frozen,receipts));
+  }
+  return books;
+}
+
+export async function ownerQuotes(member: string, today: string, clock: Date, weeks: Map<string, OpenedRow[]>,
   published: Awaited<ReturnType<typeof readTimePublication>>, signal: AbortSignal) {
+  const monday = mondayOf(today);
+  const rows = weeks.get(monday) ?? [];
   const pin = storedPin(rows);
   const cards: { gameId: string; amount: number | null }[] = [];
   const ideas: Record<string, number> = {};
-  if (!pin || rows.some(r => r.kind === "week_seal")) return { cards, ideas };
   if (!published?.eligible || published.asOf !== today) return { cards, ideas };
-  const book = replayWeek(pin, rows);
-  const games = await weekGames(member, pin.week, signal, "cards");
+  const books = openBooks(weeks);
+  const games = await weekGames(member, monday, signal, "cards");
   for (const { gameId, plan } of await games.cards(clock)) {
     const allowed = plan && published.dates.includes(plan.day);
-    const quote = allowed && book.estimate({ kind: plan.kind, day: plan.day, ...(plan.schedule_days === undefined ? {} : { schedule_days: plan.schedule_days }),
+    const quote = allowed && books.get(mondayOf(plan.day))?.estimate({ kind: plan.kind, day: plan.day, ...(plan.schedule_days === undefined ? {} : { schedule_days: plan.schedule_days }),
       id: occurrenceId(plan.kind, plan.day), dose: 1, eligible_on_day: true });
     cards.push({ gameId, amount: quote ? quote.standard[1] : null });
   }
   const facts = published.commitments;
-  if (facts && published.dates.includes(today)) {
+  if (pin && books.has(monday) && facts && published.dates.includes(today)) {
     const mine = await readCommitments(member,today,signal);
     for (const idea of commitmentIdeas(facts, mine.items, mine.later)) {
       const offer = facts.offers.find(o => o.idea === idea.key);
       if (!offer) continue;
       const mapped = ideaDose(offer);
-      const amount = mapped && estimateGoal(pin, rows, mapped[0], mapped[1], offer.goal);
+      const amount = mapped && estimateGoal(pin, rows, mapped[0], mapped[1], offer.goal, today);
       if (amount !== null) ideas[idea.key] = amount;
     }
   }

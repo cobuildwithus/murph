@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { areHostedDomainRootProviderCallsDisabled } from "../hosted-crypto/domain-root-unwrap-cache";
 import { reconcileTimeAfterEvent } from "./event";
 import { reconcileTime } from "./reconcile";
 
@@ -11,9 +12,12 @@ it("returns the source response at its deadline and signals cancellation to admi
   vi.useFakeTimers();
   try {
     // An uninterruptible read ignores cancellation and never settles within the request.
-    vi.mocked(reconcileTime).mockReturnValue(new Promise(() => {}));
+    vi.mocked(reconcileTime).mockImplementation(() => {
+      expect(areHostedDomainRootProviderCallsDisabled()).toBe(true);
+      return new Promise(() => {});
+    });
     let returned = false;
-    const response = reconcileTimeAfterEvent("fixture-owner").then(() => { returned = true; });
+    const response = reconcileTimeAfterEvent("fixture-owner",{ kind: "photo", gameId: "fixture-game", entryId: "fixture-entry" }).then(() => { returned = true; });
     await vi.advanceTimersByTimeAsync(649);
     expect(returned).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
@@ -24,6 +28,6 @@ it("returns the source response at its deadline and signals cancellation to admi
 
 it("does no earning work for excluded members", async () => {
   vi.stubEnv("MURPH_HEALTH_TIME_MEMBER_IDS", "");
-  await reconcileTimeAfterEvent("fixture-owner");
+  await reconcileTimeAfterEvent("fixture-owner",{ kind: "photo", gameId: "fixture-game", entryId: "fixture-entry" });
   expect(reconcileTime).not.toHaveBeenCalled();
 });

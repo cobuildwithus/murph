@@ -7,7 +7,7 @@ import type { openTimeReceipts } from "./receipt";
 import { catalog, classes, type Action, type Time3Pin } from "./types";
 
 export type OpenedRow = Awaited<ReturnType<typeof openTimeReceipts>>[number];
-export type Candidate = { action: Action; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder"; revision: string };
+export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder"; revision: string };
 export const isStrength = (kind: string) => ["lift", "bodyweight"].includes(classes.get(kind)?.rule ?? "");
 export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session" : kind;
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
@@ -31,7 +31,12 @@ export const earningVersions = { modelVersion: MODEL_VERSION, catalogVersion: ca
 export function replayWeek(pin: Time3Pin, rows: readonly OpenedRow[]) {
   const week = new PacedWeek(pin);
   for (const row of rows) {
-    if (row.kind !== "occurrence") continue;
+    if (row.kind === "week_pin") continue;
+    if (row.kind === "week_seal") {
+      const closed = week.seal(z.iso.date().parse(row.settlement.state.asOf));
+      if (closed.reason !== "sealed") throw Error("Invalid stored week seal.");
+      continue;
+    }
     if (row.settlement.version !== 3) throw Error("Unsupported stored time fact.");
     const fact = factSchema.parse(row.settlement.state.fact);
     if (fact.day !== row.day || fact.id !== occurrenceId(row.class, row.day)) throw Error("Time fact identity mismatch.");
@@ -44,14 +49,14 @@ export function storedPin(rows: readonly OpenedRow[]) {
   const row = rows.find(r => r.kind === "week_pin");
   if (!row) return null;
   if (row.version !== 3) return null;
-  if (row.state.modelVersion !== earningVersions.modelVersion || row.state.catalogVersion !== earningVersions.catalogVersion)
+  if (row.state.catalogVersion !== earningVersions.catalogVersion)
     throw Error("Unsupported stored time pricing version.");
   const pin = pinSchema.parse(row.state.pin);
   if (pin.week !== row.weekStart) throw Error("Time pin date mismatch.");
   return pin;
 }
 
-export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }: Candidate): TimeProposal | null {
+export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
   const admitted: { fact?: Time3Fact } = {};
   const receipt = week.apply(action, qualified => {
     admitted.fact = qualified;
@@ -65,14 +70,14 @@ export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }:
   };
 }
 
-export function closingPayment(week: PacedWeek, weekStart: string, today: string): TimeProposal | null {
+export function closingPayment(week: PacedWeek, weekStart: string, today: string): Extract<TimeProposal, { kind: "week_seal" }> | null {
   const close = week.seal(today);
   return close.reason === "sealed" ? { kind: "week_seal", weekStart, ...earningVersions, ...close.credit,
     settlement: { version: 3, state: { asOf: today, byClass: week.standardRemainders() } } } : null;
 }
 
-/** Estimate an entire proposed goal on a private replay. Closing both alternatives isolates the goal's funded value. */
-export function estimateGoal(pin: Time3Pin, rows: OpenedRow[], kind: string, dose: number, count: number) {
+/** Estimate an entire proposed goal on a private replay. The funded delta includes its weekly adjustment. */
+export function estimateGoal(pin: Time3Pin, rows: OpenedRow[], kind: string, dose: number, count: number, today: string) {
   if (!Number.isInteger(count) || count < 1 || count > 7) return null;
   const book = replayWeek(pin, rows);
   const before = book.funded.standard[1];
@@ -85,7 +90,7 @@ export function estimateGoal(pin: Time3Pin, rows: OpenedRow[], kind: string, dos
   }
   for (let i = 0; i < 7 && met < count; i++) {
     const day = offset(pin.week, i);
-    if (dates.has(day)) continue;
+    if (day < today || dates.has(day)) continue;
     if (!book.projectPlan({ kind, dose, day, id: occurrenceId(kind, day), eligible_on_day: pin.eligible })) return null;
     met++;
   }

@@ -244,6 +244,7 @@ describe("private view authority and dependency lifecycle", () => {
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
   it("hands the winning revision and its inputs to Time after publication", async () => {
+    warm(); // A cache produced while Time was disabled must miss on enablement.
     for (const flag of ["FEED", "YOU", "TIME"]) vi.stubEnv("MURPH_HEALTH_" + flag + "_MEMBER_IDS", memberId);
     try {
       const inputs = { ...snapshot, timeObservedAt: ref.generatedAt };
@@ -251,10 +252,12 @@ describe("private view authority and dependency lifecycle", () => {
       mocks.publish.mockResolvedValue(["sealed"]);
       await readPrivateYou(auth, "age", signal);
       expect(mocks.earn).not.toHaveBeenCalled();
-      const revision = mocks.publish.mock.lastCall![0][0].rowId;
       expect(mocks.after).toHaveBeenCalledOnce();
+      await finishRefresh();
+      const revision = mocks.publish.mock.lastCall![0][0].rowId;
+      expect(mocks.after).toHaveBeenCalledTimes(2);
       await mocks.after.mock.lastCall![0]();
-      expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision }, expect.any(Date), mocks.inputs.mock.lastCall![1]);
+      expect(mocks.earn).toHaveBeenCalledWith(memberId, { inputs, revision, time: { eligible: true, dates: [asOf] } }, expect.any(Date), expect.any(AbortSignal));
       expect(mocks.consume).toHaveBeenCalledOnce();
     } finally { vi.unstubAllEnvs(); }
   });

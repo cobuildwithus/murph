@@ -101,6 +101,13 @@ async function admitTimeEntries(memberId: string, expectedSequence: number, batc
         day: { in: weeks.flatMap(week => [dbDate(week), dbDate(addDaysToIsoDate(week, 6))]) } },
       select: { day: true, kind: true }, orderBy: { sequence: "asc" },
     });
+    const pins = missing.filter(row => row.kind === "week_pin");
+    if (pins.length) {
+      const first = await tx.healthTimeEntry.findFirst({ where: { memberId, kind: "week_pin" },
+        orderBy: { sequence: "asc" }, select: { day: true } });
+      const floor = first ? day(first.day) : pins[0].weekStart;
+      if (pins.some(row => row.weekStart < floor)) return { status: "retry", lastSequence } as const;
+    }
     checkWeekOrder(missing, markers);
     signal?.throwIfAborted();
     // One SQL insert. Any unexpected uniqueness violation aborts the entire batch.
