@@ -226,9 +226,130 @@ it("uses the same earlier reading for position and direction, including two heal
   // As far under the range as it is now over it.
   expect(change(17, 28).change?.better).toBeNull();
   expect(change(20, 24).change?.better).toBeNull();
+  // Both readings sit past the end of the bar, so the dot has nowhere to point from.
   const clipped = change(44, 50);
-  expect(clipped.bar).toMatchObject({ from: 1, you: 1 });
+  expect(clipped.bar!.you).toBe(1);
+  expect(clipped.bar).not.toHaveProperty("from");
   expect(clipped.change?.better).toBe(false);
+});
+
+it("puts a comparable earlier reading on the bar however small the move and keeps the words for a tenth", () => {
+  const earlier = "2031-10-13";
+  const bmi = (before: number, now: number) => buildViews(input({ profile, joined: earlier,
+    body: [{ date: earlier, bmi: before }, { date, bmi: now }], checkins: [{ date, smoking: "never" }] }))
+    .you.factors.find(f => f.key === "bmi")!;
+  const drift = bmi(27, 28);
+  expect(drift.change).toBeNull();
+  expect(drift.bar!.you).toBeCloseTo((28 - 15) / 25);
+  expect(drift.bar!.from).toBeCloseTo((27 - 15) / 25);
+  // The same reading twice sits on the dot.
+  expect(bmi(28, 28).bar).not.toHaveProperty("from");
+  const moved = bmi(36, 28);
+  expect(moved.change).toEqual({ from: "36", direction: "down", better: true });
+  expect(moved.bar!.from).toBeCloseTo((36 - 15) / 25);
+});
+
+it("leaves the earlier position off the bar when the earlier reading is another series or its wording is unknown", () => {
+  const joined = offset(date, -200);
+  const steps = (later: string) => {
+    const metrics = Array.from({ length: 201 }, (_, i) => ({ date: offset(joined, i), key: "steps", method: "device",
+      provider: i > 100 ? later : "garmin", unit: "steps", value: i > 100 ? 7600 : 7200 }));
+    return buildViews(input(adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] })))
+      .you.factors.find(f => f.key === "steps")!;
+  };
+  const same = steps("garmin");
+  expect(same.change).toBeNull();
+  expect(same.bar!.from).toBeCloseTo(7200 / 12000);
+  // A new watch starts a new series, and its counts are not the old watch's.
+  const switched = steps("apple");
+  expect(switched).toMatchObject({ value: "7,600", change: null });
+  expect(switched.bar!.you).toBeCloseTo(7600 / 12000);
+  expect(switched.bar).not.toHaveProperty("from");
+
+  // "Rarely or never" and "Sometimes" share one code, so the earlier answer has no known place on the bar.
+  const { source, protocol, unit } = model.evidence.factors.sleep_initiation;
+  const asked = (was: string) => buildViews({ ...input({ profile, joined: "2031-10-13", checkins: [{ date, smoking: "never" }],
+    extensions: [{ key: "sleep_initiation", value: was, date: "2031-10-13", source, protocol, unit },
+      { key: "sleep_initiation", value: "infrequent", date, source, protocol, unit }] }),
+    answers: new Map([["sleep_initiation", { value: "Sometimes", expired: false }]]) })
+    .you.factors.find(f => f.key === "sleep_initiation")!;
+  const unchanged = asked("infrequent").bar;
+  expect(unchanged).toMatchObject({ stepped: true, you: 0.5 });
+  expect(unchanged).not.toHaveProperty("from");
+  expect(asked("most").bar!.from).toBeCloseTo(2.5 / 3);
+});
+
+it("compares a wearable reading across a backfill or a gap in wear, and not across watches or from under a week of days", () => {
+  const joined = offset(date, -200);
+  const days = (key: string, unit: string, from: number, to: number, value: number, extra: Observation = {}) =>
+    Array.from({ length: to - from + 1 }, (_, i) => ({ date: offset(date, from + i), key, method: "device", provider: "garmin",
+      unit, value, ...extra }));
+  const steps = (from: number, to: number, value: number, extra?: Observation) => days("steps", "steps", from, to, value, extra);
+  const row = (key: string, metrics: Observation[]) =>
+    buildViews(input(adapt({ profile, joined, metrics, checkins: [{ date, smoking: "never" }] }))).you.factors.find(f => f.key === key)!;
+  // The watch was connected 120 days ago. A history pull 20 days ago filled in the 80 days before that, so
+  // the week Murph scored 16 weeks back saw a stream that started later than the one it sees today.
+  const pulled = { reported_at: offset(date, -20) };
+  const backfilled = row("steps", [...steps(-200, -121, 7200, pulled), ...steps(-120, -100, 7200), ...steps(-99, 0, 8400)]);
+  expect(backfilled).toMatchObject({ value: "8,400", change: { from: "7,200", direction: "up", better: true } });
+  expect(backfilled.bar!.from).toBeCloseTo(7200 / 12000);
+
+  // Three weeks off the wrist restart the stream on the same watch.
+  const sleep = row("sleepTime", [...days("total-sleep-minutes", "min", -200, -70, 390), ...days("total-sleep-minutes", "min", -49, 0, 440)]);
+  expect(sleep).toMatchObject({ value: "7h 20m", change: { from: "6h 30m", direction: "up", better: true } });
+  expect(sleep.bar!.from).toBeLessThan(sleep.bar!.you);
+  const pulse = row("restingHeartRate", [...days("resting-heart-rate", "bpm", -200, -70, 66), ...days("resting-heart-rate", "bpm", -49, 0, 58)]);
+  expect(pulse).toMatchObject({ value: "58", change: { from: "66", direction: "down" } });
+  expect(pulse.bar!.from).toBeGreaterThan(pulse.bar!.you);
+
+  // Another watch counts differently, however far the number moved.
+  const switched = row("steps", [...steps(-200, -100, 7200), ...steps(-99, 0, 8400, { provider: "apple" })]);
+  expect(switched).toMatchObject({ value: "8,400", change: null });
+  expect(switched.bar).not.toHaveProperty("from");
+
+  // The watch's first scored week rests on five days of 5,000 steps: too few to measure a move from, so the
+  // row reads its first full week. A row with no day count still reads its oldest week.
+  const fresh = buildViews(input(adapt({ profile, joined, checkins: [{ date, smoking: "never" }],
+    metrics: [...steps(-116, -112, 5000), ...steps(-111, -100, 7200), ...steps(-99, 0, 8400)],
+    body: [{ date: offset(date, -182), bmi: 27 }, { date: offset(date, -105), bmi: 31 }, { date, bmi: 28 }] }))).you.factors;
+  const early = fresh.find(f => f.key === "steps")!;
+  expect(early).toMatchObject({ value: "8,400", change: { from: "7,200", direction: "up", better: true } });
+  expect(early.bar!.from).toBeCloseTo(7200 / 12000);
+  expect(fresh.find(f => f.key === "bmi")!.bar!.from).toBeCloseTo((27 - 15) / 25);
+  // Four days back on the wrist after a gap are too few to say today's number moved.
+  const resumed = row("steps", [...steps(-200, -30, 7200), ...steps(-3, 0, 8400)]);
+  expect(resumed).toMatchObject({ value: "8,400", change: null });
+  expect(resumed.bar).not.toHaveProperty("from");
+});
+
+it("lets a row read back six months when workout sessions start the age chart five weeks back", () => {
+  const joined = offset(date, -200), weekday = (d: number) => ((d % 7) + 7) % 7;
+  const days = Array.from({ length: 201 }, (_, i) => i - 200);
+  // Two half-hour runs a week, then four 45-minute runs from 60 days ago. One lift a week, then three from 30 days ago.
+  const runs = days.filter(d => d > -60 ? weekday(d) % 2 === 0 : [1, 4].includes(weekday(d)))
+    .map(d => ({ date: offset(date, d), id: "run" + d, minutes: d > -60 ? 45 : 30, type: "running" }));
+  const lifts = days.filter(d => d > -30 ? [1, 3, 5].includes(weekday(d)) : weekday(d) === 3)
+    .map(d => ({ date: offset(date, d), id: "lift" + d, minutes: 40, type: "strength_training" }));
+  // Photo-verified strength days from long ago give the older weeks a lifting row that no session shaped.
+  const habits = days.filter(d => d <= -150)
+    .map(d => ({ date: offset(date, d), type: "strength_training", done: weekday(d) < 2, verified_by: "photo" }));
+  const evidence = { profile: { ...profile, age: 55 }, joined, checkins: [{ date, smoking: "never" }], workouts: [...runs, ...lifts], habits,
+    labs: [{ date: offset(date, -150), marker: "albumin", value: 4.9, unit: "g/dL" },
+      { date: offset(date, -70), marker: "albumin", value: 3.9, unit: "g/dL" }] };
+  const rows = (ageHistoryFrom?: string) => {
+    const factors = buildViews({ ...input(evidence), ageHistoryFrom }).you.factors;
+    return (key: string) => factors.find(f => f.key === key)!;
+  };
+  const cut = rows(offset(date, -35)), whole = rows();
+  // The draw ten weeks ago still reads against the draw before it, 21 weeks back.
+  expect(cut("albumin").change).toEqual({ from: "4.9", direction: "down", better: false });
+  // Sessions shape these rows, so they read no further back than the chart's first week.
+  expect(cut("aerobic")).toMatchObject({ value: "180", change: null });
+  expect(cut("aerobic").bar!.from).toBeCloseTo(176.25 / 450);
+  expect(cut("lifts").change).toMatchObject({ from: "1", direction: "up" });
+  // A chart that runs the whole way reads every row from its own weeks, as before.
+  expect(whole("aerobic").change).toEqual({ from: "60", direction: "up", better: true });
+  expect(whole("albumin")).toEqual(cut("albumin"));
 });
 
 it("resolves the step plateau on the birthday and writes sleep, step and blood labels in display units", () => {
