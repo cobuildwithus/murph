@@ -127,6 +127,7 @@ import {
   readHostedMailboxImportState,
   writeHostedMailboxImportState,
 } from "../src/hosted-runtime/mailbox-state.ts";
+import { updateHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
 import { drainHostedRuntimeLogWritesBestEffort } from "../src/hosted-runtime/runtime-logs.ts";
 import {
   drainHostedProviderCleanupAfterCommit,
@@ -11712,6 +11713,107 @@ test("a checkpoint can observe clinical applies draining before the first apply 
   } finally {
     first.resolve(null);
     second.resolve(null);
+    await Promise.allSettled(tracked);
+    preparation.mockRestore();
+    await fixture.cleanup();
+  }
+});
+
+test("readClinicalSync tracks bounded clinical retrieval only when a due sync item exists and never blocks on empty kicks or device sync", async () => {
+  const fixture = await createForegroundDeviceFixture();
+  const syncDeferred = createDeferred<null>();
+  const deviceDeferred = createDeferred<null>();
+  let syncCalls = 0;
+  const preparation = vi.spyOn(systemMailbox, "prepareHostedSystemMailboxItemForCheckpoint")
+    .mockImplementation(async (input) => {
+      if (input.allowedRouteActions?.includes("run-clinical-records-sync")) {
+        syncCalls += 1;
+        return syncCalls === 1 ? null : await syncDeferred.promise;
+      }
+      if (input.allowedRouteActions?.includes("run-device-sync-wake")) {
+        return await deviceDeferred.promise;
+      }
+      return null;
+    });
+  const tracked: Promise<void>[] = [];
+  const owner = createHostedWorkspaceSystemWork({
+    preparation: fixture.ownerInput,
+    runnerInput: {
+      checkpointRequestBuilder: createRunnerCheckpointBuilder({ attemptId: "attempt_synthetic_clinical_work_drain" }),
+      expectedUserId: TEST_USER_ID,
+      async importItem() { throw new Error("Unexpected mailbox import."); },
+      limitPerLane: 1,
+      platform: fixture.platform,
+      requestId: "request_synthetic_clinical_work_drain",
+      trackLocalWorkspaceMutationCompletion(completion) { if (completion) tracked.push(completion); },
+      vaultRoot: fixture.vaultRoot,
+      workspace: fixture.workspace,
+    },
+    onCompleted() { throw new Error("Unexpected prepared item."); },
+    onFailure(error) { throw error; },
+    settleOwnedMutations: async () => { await Promise.all(tracked); },
+  });
+  try {
+    owner.resume();
+    assert.equal(owner.readClinicalSync().pending, false);
+    assert.equal(owner.readClinicalSync().deadlineMs, null);
+
+    // Non-clinical device sync and empty clinical sync kicks must not acquire a clinical wait window.
+    owner.kick(["run-device-sync-wake"]);
+    owner.kick(["run-clinical-records-sync"]);
+    await owner.settleClinicalSyncProbe();
+    await tracked[1];
+    assert.equal(owner.readClinicalSync().pending, false);
+    assert.equal(owner.readClinicalSync().deadlineMs, null);
+
+    // Once a due clinical sync item exists, the lock-free probe claims the bounded clinical window.
+    await updateHostedSystemMailboxState(fixture.vaultRoot, () => ({
+      pending: [{
+        attemptCount: 0,
+        itemId: "clinical_sync_runner_1",
+        lastAttemptAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        mailboxDedupeKey: "clinical-records.sync-requested:run_runner_1:1",
+        mailboxItemId: "clinical_sync_runner_1",
+        mailboxLaneSeq: "1",
+        nextAttemptAt: null,
+        occurredAt: "2026-04-01T00:00:00.000Z",
+        postCheckpointRecord: null,
+        requestId: null,
+        routeAction: "run-clinical-records-sync",
+        status: "pending",
+        wake: {
+          eventId: "evt_clinical_sync_runner_1",
+          generation: 1,
+          kind: "clinical-records.sync-requested",
+          occurredAt: "2026-04-01T00:00:00.000Z",
+          runId: "run_runner_1",
+          userId: TEST_USER_ID,
+        },
+      }],
+    }));
+    const beforeSync = owner.readClinicalSync();
+    const startedMs = Date.now();
+    owner.kick(["run-clinical-records-sync"]);
+    await owner.settleClinicalSyncProbe();
+    const active = owner.readClinicalSync();
+    assert.equal(active.pending, true);
+    assert.equal(typeof active.deadlineMs, "number");
+    assert.ok((active.deadlineMs ?? 0) >= startedMs + 14 * 60_000);
+    assert.equal(beforeSync.drained.aborted, false);
+
+    syncDeferred.resolve(null);
+    await tracked[2];
+    assert.equal(owner.readClinicalSync().pending, false);
+    assert.equal(owner.readClinicalSync().deadlineMs, null);
+    assert.equal(beforeSync.drained.aborted, true);
+
+    deviceDeferred.resolve(null);
+    await tracked[0];
+  } finally {
+    syncDeferred.resolve(null);
+    deviceDeferred.resolve(null);
     await Promise.allSettled(tracked);
     preparation.mockRestore();
     await fixture.cleanup();

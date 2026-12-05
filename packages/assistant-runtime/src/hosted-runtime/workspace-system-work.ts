@@ -1,3 +1,5 @@
+import { HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS } from "./clinical-enrichment-controller.ts";
+import { hasDueHostedClinicalSyncWake } from "./clinical-enrichment-wake.ts";
 import type { RuntimeWakeNotification, RuntimeWakeSignal } from "./runtime-wake.ts";
 import {
   deferHostedSystemMailboxItemAfterVaultShareProjectionFailure,
@@ -43,7 +45,12 @@ export function createHostedWorkspaceSystemWork(input: {
   >;
   runnerInput: HostedWorkspaceRunnerInput;
   onCompleted(
-    result: HostedWorkspaceRunnerAssistantPhasePostCheckpoint & { systemProgressed?: true; alreadyCheckpointed?: true },
+    result: HostedWorkspaceRunnerAssistantPhasePostCheckpoint & {
+      alreadyCheckpointed?: true;
+      clinicalSyncObserved?: true;
+      clinicalSyncProgressed?: true;
+      systemProgressed?: true;
+    },
     notify: boolean,
   ): void;
   onFailure(error: unknown, notify: boolean): void;
@@ -53,6 +60,10 @@ export function createHostedWorkspaceSystemWork(input: {
   let cancellation = new AbortController();
   let pendingClinicalApplies = 0;
   let clinicalApplyDrained = new AbortController();
+  let pendingClinicalSync = 0;
+  let clinicalSyncWindowDeadline: number | null = null;
+  let clinicalSyncDrained = new AbortController();
+  const pendingClinicalSyncProbes = new Set<Promise<void>>();
   const completed = async (
     preparation: HostedSystemMailboxCheckpointPreparation,
   ): Promise<void> => {
@@ -61,9 +72,14 @@ export function createHostedWorkspaceSystemWork(input: {
       ...(input.preparation.now ? { now: input.preparation.now } : {}),
       vaultRoot: input.preparation.vaultRoot,
     });
+    const isClinicalSync = preparation.status !== "retryable_failed"
+      && preparation.item.routeAction === "run-clinical-records-sync";
     input.onCompleted({
       ...(preparation.status === "recording" && preparation.item.routeAction === "run-device-sync-wake"
         ? { alreadyCheckpointed: true as const } : {}),
+      ...(isClinicalSync ? { clinicalSyncObserved: true as const } : {}),
+      ...(isClinicalSync && preparation.status === "processed"
+        ? { clinicalSyncProgressed: true as const } : {}),
       checkpointReason: "system_mailbox_receipt",
       ...(preparation.status === "processed" && preparation.metrics.systemProgressed === true
         ? { systemProgressed: true as const } : {}),
@@ -108,6 +124,24 @@ export function createHostedWorkspaceSystemWork(input: {
         : {}),
     }, !paused);
   };
+  const probeDueClinicalSyncWindow = (signal: AbortSignal): Promise<boolean> => {
+    const probe = (async () => {
+      const nowMs = input.preparation.now ? Date.parse(input.preparation.now()) : Date.now();
+      const state = await readHostedSystemMailboxState(input.preparation.vaultRoot);
+      if (paused || signal.aborted || !hasDueHostedClinicalSyncWake(state, nowMs)) {
+        return false;
+      }
+      if (pendingClinicalSync === 0) {
+        clinicalSyncWindowDeadline = Date.now() + HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS;
+      }
+      pendingClinicalSync++;
+      return true;
+    })();
+    const tracking = probe.then(() => undefined, () => undefined);
+    pendingClinicalSyncProbes.add(tracking);
+    void tracking.finally(() => { pendingClinicalSyncProbes.delete(tracking); });
+    return probe;
+  };
   const kick = (
     allowedRouteActions: readonly HostedSystemMailboxRouteAction[] =
       HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS,
@@ -118,14 +152,19 @@ export function createHostedWorkspaceSystemWork(input: {
       : cancellation.signal;
     for (const routeAction of HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS) {
       const isClinicalApply = routeAction === "apply-clinical-enrichment";
-      const isClinical = isClinicalApply || routeAction === "run-clinical-records-sync";
+      const isClinicalSync = routeAction === "run-clinical-records-sync";
+      const isClinical = isClinicalApply || isClinicalSync;
       const shouldYieldBackgroundMaintenance = isClinical
         ? input.runnerInput.shouldYieldClinicalApply ?? input.runnerInput.shouldYieldBackgroundMaintenance
         : input.runnerInput.shouldYieldBackgroundMaintenance;
       if (!allowedRouteActions.includes(routeAction) || shouldYieldBackgroundMaintenance?.()) continue;
       if (isClinicalApply) pendingClinicalApplies++;
       const completion = (async () => {
+        let claimedSyncWindow = false;
         try {
+          if (isClinicalSync) {
+            claimedSyncWindow = await probeDueClinicalSyncWindow(signal);
+          }
           const { result: preparation } = await runHostedWorkspaceCanonicalWriteAtBoundary({
             previousRedactedStatus: input.runnerInput.checkpointRequestBuilder.readRedactedStatus(),
             runnerInput: input.runnerInput,
@@ -148,10 +187,16 @@ export function createHostedWorkspaceSystemWork(input: {
         } catch (error) {
           input.onFailure(error, !paused);
         } finally {
-          // A chained apply takes ownership above before its predecessor settles.
+          // A chained apply or sync takes ownership above before its predecessor settles.
           if (isClinicalApply && --pendingClinicalApplies === 0) {
             const drained = clinicalApplyDrained;
             clinicalApplyDrained = new AbortController();
+            drained.abort();
+          }
+          if (claimedSyncWindow && --pendingClinicalSync === 0) {
+            clinicalSyncWindowDeadline = null;
+            const drained = clinicalSyncDrained;
+            clinicalSyncDrained = new AbortController();
             drained.abort();
           }
         }
@@ -204,6 +249,18 @@ export function createHostedWorkspaceSystemWork(input: {
     kick,
     // A checkpoint can start waiting while the provider is still preparing its first apply.
     readClinicalApplies: () => ({ pending: pendingClinicalApplies > 0, drained: clinicalApplyDrained.signal }),
+    // Clinical retrieval is default-owned and waits within a bounded window instead of
+    // aborting at an immediate idle checkpoint.
+    readClinicalSync: () => ({
+      deadlineMs: pendingClinicalSync > 0 ? clinicalSyncWindowDeadline : null,
+      drained: clinicalSyncDrained.signal,
+      pending: pendingClinicalSync > 0,
+    }),
+    async settleClinicalSyncProbe(): Promise<void> {
+      while (pendingClinicalSyncProbes.size > 0) {
+        await Promise.allSettled([...pendingClinicalSyncProbes]);
+      }
+    },
     recoverProjectedWake,
     async waitForCompletion(
       wakeSignal: RuntimeWakeSignal | null,
