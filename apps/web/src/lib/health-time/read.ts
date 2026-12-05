@@ -9,7 +9,7 @@ import { mondayOf } from "../health-you/commitments/catalog";
 import { day, dbDate } from "../health-you/commitments/sealed";
 import { currentTimePublication, readTimePublication } from "../health-you/read";
 import { getPrisma } from "../prisma";
-import { balanceView, ownerQuotes } from "./owner-view";
+import { balanceView, ownerQuotes, pendingRunLines } from "./owner-view";
 import type { OpenedRow } from "./earning-week";
 import { earningDay } from "./day";
 import { openTimeReceipts, weekStartSchema } from "./receipt";
@@ -64,7 +64,8 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   const complete = (!range.from || range.from <= monday) && (!range.through || range.through >= today);
   for (const opened of weeks.values()) opened.reverse();
   const quotes = complete ? await ownerQuotes(memberId, today, clock, weeks, published, signal) : { cards: [], ideas: {} };
-  return { ...balance.finish(), ...quotes };
+  const pending = complete && published?.eligible ? await pendingRunLines(memberId,weeks,published,clock,signal) : [];
+  return { ...balance.finish(), ...quotes, ...(pending.length > 0 && { pendingRuns: pending }) };
 }
 
 /** A pricing read observes the week's rows and the member-wide sequence in one snapshot. */
@@ -82,4 +83,10 @@ export async function readTimeWeek(memberId: string, weekStart: string, signal?:
     ], { isolationLevel: "RepeatableRead" });
     return { lastSequence: latest?.sequence ?? 0, rows: await openTimeReceipts(memberId, rows, signal) };
   });
+}
+
+export async function neighboringReceipts(memberId: string, week: string, signal: AbortSignal) {
+  const rows = await getPrisma().healthTimeEntry.findMany({ where: { memberId, kind: "occurrence",
+    day: { in: [-1,7].map(n => dbDate(addDaysToIsoDate(week,n))) } } });
+  return openTimeReceipts(memberId,rows,signal);
 }

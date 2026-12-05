@@ -4,18 +4,21 @@ import { MODEL_VERSION } from "../health-you/engine";
 import type { TimeProposal } from "./ledger";
 import { PacedWeek, type Time3Fact } from "./paced-week";
 import type { openTimeReceipts } from "./receipt";
-import { catalog, classes, type Action, type Time3Pin } from "./types";
+import { catalog, classes, type Action, type PacedPin } from "./types";
 
 export type OpenedRow = Awaited<ReturnType<typeof openTimeReceipts>>[number];
-export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder"; revision: string };
+export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder" | "workout" | "watch"; revision: string };
 export const isStrength = (kind: string) => ["lift", "bodyweight"].includes(classes.get(kind)?.rule ?? "");
 export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session" : kind;
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
 
 const slot = z.enum(["aerobic", "zone", "lift", "sauna", "steps", "activity", "sleep", "fibre", "onset_week", "sri_week"]);
-const factSchema = z.object({ slot, dose: z.number(), day: z.iso.date(), id: z.string(), schedule_days: z.number().optional() });
+const factSchema = z.object({ slot, dose: z.number(), day: z.iso.date(), id: z.string(), run: z.literal(true).optional(), overlap: z.number().nonnegative().optional(),
+  method: z.enum(["hrr","hrmax","absolute","session","recorded"]).optional(), mv: z.tuple([z.number(),z.number()]).optional(),
+  provider: z.string().optional(), copy_id: z.string().optional(), copy_ids: z.array(z.string()).optional(),
+  interval: z.tuple([z.number(), z.number()]).optional(), schedule_days: z.number().optional() });
 const pinSchema = z.object({
-  version: z.literal("time-3"), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
+  version: z.enum(["time-3", "time-4", "time-5"]), workout_providers: z.array(z.string()).optional(), zone_provider: z.enum(["apple","garmin","whoop"]).nullish(), zone_instrument: z.string().nullish(), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
   eligible: z.boolean(), movement_ok: z.boolean(), food_ok: z.boolean(), zones_ok: z.boolean(),
   gap: z.number(), coverage: z.number(), panel: z.number(), reserve: z.record(z.string(), z.number()),
   history: z.record(z.string(), z.number()), lane: z.enum(["sessions", "steps", "zones", "steps_zones", "full_day"]),
@@ -28,7 +31,7 @@ const pinSchema = z.object({
 
 export const earningVersions = { modelVersion: MODEL_VERSION, catalogVersion: catalog.version };
 
-export function replayWeek(pin: Time3Pin, rows: readonly OpenedRow[]) {
+export function replayWeek(pin: PacedPin, rows: readonly OpenedRow[]) {
   const week = new PacedWeek(pin);
   for (const row of rows) {
     if (row.kind === "week_pin") continue;
@@ -39,7 +42,9 @@ export function replayWeek(pin: Time3Pin, rows: readonly OpenedRow[]) {
     }
     if (row.settlement.version !== 3) throw Error("Unsupported stored time fact.");
     const fact = factSchema.parse(row.settlement.state.fact);
-    if (fact.day !== row.day || fact.id !== occurrenceId(row.class, row.day)) throw Error("Time fact identity mismatch.");
+    const timed = pin.version === "time-4" && fact.interval && ["watch", "recorder"].includes(row.sourceKind);
+    const expected = pin.version === "time-5" && fact.method ? row.sourceId : timed ? row.sourceKind + "/" + row.sourceId : occurrenceId(row.class, row.day);
+    if (fact.day !== row.day || fact.id !== expected) throw Error("Time fact identity mismatch.");
     week.admitFact(fact);
   }
   return week;
@@ -59,6 +64,12 @@ export function storedPin(rows: readonly OpenedRow[]) {
 export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
   const admitted: { fact?: Time3Fact } = {};
   const receipt = week.apply(action, qualified => {
+    if (week.version === "time-4" && (sourceKind === "watch" || sourceKind === "recorder")) {
+      if (typeof action.start_s !== "number" || typeof action.end_s !== "number" || !(action.start_s < action.end_s))
+        return "unresolved_interval";
+      qualified.interval = [action.start_s, action.end_s];
+      if (week.overlaps(qualified.interval)) return "unresolved_interval";
+    }
     admitted.fact = qualified;
     return null;
   });
@@ -77,7 +88,7 @@ export function closingPayment(week: PacedWeek, weekStart: string, today: string
 }
 
 /** Estimate an entire proposed goal on a private replay. The funded delta includes its weekly adjustment. */
-export function estimateGoal(pin: Time3Pin, rows: OpenedRow[], kind: string, dose: number, count: number, today: string) {
+export function estimateGoal(pin: PacedPin, rows: OpenedRow[], kind: string, dose: number, count: number, today: string) {
   if (!Number.isInteger(count) || count < 1 || count > 7) return null;
   const book = replayWeek(pin, rows);
   const before = book.funded.standard[1];

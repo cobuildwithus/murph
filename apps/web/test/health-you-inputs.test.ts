@@ -14,7 +14,7 @@ import {
   type BrowserVaultReplica,
   type BrowserVaultMetricRow,
 } from "@murphai/query/browser";
-import { buildPin, movementDays, vaultFacts } from "../src/lib/health-time/vault-facts";
+import { buildPin, movementDays, vaultFacts, zoneDays } from "../src/lib/health-time/vault-facts";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
@@ -1562,6 +1562,17 @@ it("carries a confirmed dated exercise restriction to the Time adapter", () => {
   expect(movementDays(input)).toContain(offset(today,-1));
 });
 
+it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into dated workout clearance", title => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "pulse-gate",
+    status: "active", title, attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
+  const input = read(r,clock,true), prior = offset(today,-1);
+  expect(input.timePulseRestrictionFrom).toBe(today);
+  expect(movementDays(input)).toContain(today);
+  expect(zoneDays(input,[prior,today])).toEqual([prior]);
+});
+
 it("prices only attributable original wearable sessions from the published projection", () => {
   const r = replica();
   const day = today;
@@ -1577,7 +1588,7 @@ it("prices only attributable original wearable sessions from the published proje
   const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
   const workouts = facts.filter(r => ["running","walking","strength_session","cycling"].includes(r.action.kind));
   expect(workouts.map(r => [r.action.kind,r.action.provider,r.action.dose])).toEqual([
-    ["running","apple",32], ["cycling","garmin",28], ["strength_session","fitbit",1],
+    ["cycling","garmin",28], ["strength_session","fitbit",1],
   ]);
 });
 

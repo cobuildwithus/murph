@@ -5,13 +5,13 @@ import { offset } from "../health-you/engine/model";
 import type { Candidate } from "./earning-week";
 import { weekGames } from "./game-facts";
 import { weekRecordings } from "./recorder-facts";
-import type { Time3Pin } from "./types";
+import type { PacedPin } from "./types";
 import { vaultFacts } from "./vault-facts";
 import { Week } from "./week";
 
 const frequencies = ["aerobic", "zone", "lift", "sauna"] as const;
 
-function weeklyDoses(pin: Time3Pin, candidates: Candidate[], before: string, zone: string, unresolved: boolean) {
+function weeklyDoses(pin: PacedPin, candidates: Candidate[], before: string, zone: string, unresolved: boolean) {
   const kernel = new Week({ ...pin, version: "time-2" });
   const maxima = new Map<string, Map<string,number>>();
   const fullWearDates = new Set<string>();
@@ -35,8 +35,8 @@ function weeklyDoses(pin: Time3Pin, candidates: Candidate[], before: string, zon
 }
 
 /** Four observed weeks, using the same qualification and daily maximum as settlement. */
-export async function priorHistory(member: string, pin: Time3Pin, catalogVersion: string, inputs: YouInputs, dates: Set<string>, clock: Date, signal: AbortSignal) {
-  const history: Time3Pin["history"] = {};
+export async function priorHistory(member: string, pin: PacedPin, catalogVersion: string, inputs: YouInputs, dates: Set<string>, clock: Date, signal: AbortSignal) {
+  const history: PacedPin["history"] = {};
   const guards: ((tx: Prisma.TransactionClient) => Promise<boolean>)[] = [];
   const result = { history, async unchanged(tx: Prisma.TransactionClient) {
     for (const guard of guards) if (!await guard(tx)) return false;

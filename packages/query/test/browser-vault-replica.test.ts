@@ -1222,3 +1222,27 @@ test("private core keeps selected sleep instants across DST and only projects re
   assert.ok(sleepTiming);
   assert.equal(parseBrowserVaultReplica(legacy).sleepTiming, undefined);
 });
+
+test("workout projection preserves same-record evidence and distinguishes a native alias", async () => {
+  function session(system: string, provider: string, version: string) {
+    return createEntity("event", system, { kind: "activity_session", attributes: {
+      source: "device", activityType: "running", externalRef: { system, resourceId: "track" },
+      distanceKm: 4.1, dataOrigin: { normalizerVersion: version, sourceProviderSlug: provider },
+      workout: { sport: "running", sourceWorkoutId: "track", startedAt: "2026-04-20T10:00:00Z",
+        endedAt: "2026-04-20T10:31:00Z", movingTimeMinutes: 29.5 },
+    } });
+  }
+  const replica = await createBrowserVaultReplicaFromVault({ generatedAt: "2026-04-20T12:00:00Z", sourceBundleHash: "a".repeat(64),
+    vault: createVaultReadModel({ vaultRoot: "browser://vault", entities: [
+      session("junction","whoop","junction-workout.v2"), session("whoop","whoop","whoop-typed-workout.v1"),
+      session("oura","oura","oura-workout.v1"), session("unverified","garmin","junction-normalizer.v1"),
+    ] }) });
+  const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).entities.list({ kinds: ["activity_session"] });
+  const forId = (id: string) => rows.find(r => r.id === id)?.attributes.typedWorkout;
+  const common = { provider: "whoop", kind: "running", sourceId: "track", start: "2026-04-20T10:00:00Z",
+    end: "2026-04-20T10:31:00Z", instrument: null, distance_m: 4100 };
+  assert.deepEqual(forId("junction"), { ...common, moving_s: 1770 });
+  assert.deepEqual(forId("whoop"), { ...common, native: true, moving_s: null, corroborationRequired: true });
+  assert.deepEqual(forId("oura"), { ...common, native: true, provider: "oura", moving_s: null });
+  assert.equal(forId("unverified"), undefined);
+});

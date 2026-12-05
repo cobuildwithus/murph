@@ -41,7 +41,9 @@ export interface YouInputs {
   sourceRevision: string;
   /** This publication proves its selected observations existed by this instant. */
   timeObservedAt?: string;
+  typedWorkouts?: import("../health-time/workout-source").ProjectedWorkout[];
   timeRestrictionFrom?: string;
+  timePulseRestrictionFrom?: string;
   evidence: MemberEvidence;
   markers: MarkerInput[];
   /** First date for which this projection can supply any dated evidence. */

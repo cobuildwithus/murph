@@ -1,4 +1,4 @@
-import { earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -6,6 +6,8 @@ import * as healthCrypto from "../src/lib/health-wins/crypto";
 import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
 import { commitTimeBatch } from "../src/lib/health-time/reconcile";
+import { earningVersions, pay, replayWeek, storedPin } from "../src/lib/health-time/earning-week";
+import { PacedWeek } from "../src/lib/health-time/paced-week";
 import { readTime, readTimeWeek } from "../src/lib/health-time/read";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
@@ -63,6 +65,28 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     await getPrisma().hostedMember.deleteMany({ where: { id: { in: members.splice(0) } } });
     vi.unstubAllEnvs();
   });
+
+  it.each(["time-3","time-4","time-5"] as const)("restores a saved %s pin and its paid seconds", async version => {
+    const auth = await member(), id = auth.member.id;
+    const pin = { week: monday, version, zone: "UTC", sex: "2" as const, age: 48, eligible: true,
+      movement_ok: true, zones_ok: true, food_ok: false, lane: "steps_zones" as const, step_provider: "apple",
+      zone_provider: "apple" as const, sleep_provider: null, step_wear: "unknown" as const, reserve: {}, history: {},
+      gap: 0, coverage: 0, panel: 0 };
+    const original = new PacedWeek(pin);
+    const action = { kind: "steps_day", dose: 8150, id: "steps_day/" + today, day: today, received: today,
+      proof: "device", provider: "apple", original: true, complete: true, identity_resolved: true, eligible_on_day: true };
+    const payment = pay(original, { action, sourceId: "daily-count", sourceKind: "vault", revision: "one", observedAt: today })!;
+    await admit(id,0,{ kind: "week_pin", weekStart: monday, version: 3, state: { pin, ...earningVersions } },payment);
+    const rows = (await readTimeWeek(id,monday)).rows;
+    expect(original.balance.standard[1]).toBeGreaterThan(0);
+    expect(replayWeek(storedPin(rows)!.pin,rows).balance).toEqual(original.balance);
+  });
+
+  it("prices typed wearable runs and deduplicates a recorder under the member lock", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await typedRunScenario(await member(21)); } finally { vi.useRealTimers(); }
+  },30000);
 
   it("reconciles dated game, vault and recording evidence across two weeks", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

@@ -4,7 +4,10 @@ import { commitmentIdeas } from "../health-you/commitments/page";
 import { readCommitments } from "../health-you/commitments/store";
 import type { readTimePublication } from "../health-you/read";
 import { estimateGoal, occurrenceId, replayWeek, storedPin, type OpenedRow } from "./earning-week";
-import type { Time3Pin } from "./types";
+import type { PacedPin } from "./types";
+import { isObject } from "../health-you/engine/model";
+import { groupedWorkouts } from "./workout-groups";
+import { weekRecordings } from "./recorder-facts";
 import { weekGames } from "./game-facts";
 
 const labels: Record<string, [string,string,string]> = {
@@ -15,9 +18,16 @@ const labels: Record<string, [string,string,string]> = {
 };
 const label = (kind: string) => (Object.hasOwn(labels,kind) && labels[kind]) || ["other","other activities","Activity"];
 
+function runEntry(r: OpenedRow, amount: number) {
+  if (r.kind !== "occurrence") return null;
+  const fact = r.settlement.state.fact;
+  if (!isObject(fact) || fact.run !== true) return null;
+  return { id: r.sourceId, effortAmount: amount, ...(typeof fact.method === "string" && { method: fact.method }) };
+}
+
 export function balanceView() {
   const result = { balance: 0, week: 0, today: 0, since: null as string | null,
-    entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
+    entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal"; run?: { id: string; effortAmount: number; method?: string } }[],
     groups: [] as { key: string; label: string; count: number; amount: number }[] };
   const groups = new Map<string, typeof result.groups[number]>();
   function group(kind: string) {
@@ -42,10 +52,11 @@ export function balanceView() {
         for (const [kind, value] of Object.entries(split)) if (typeof value === "number" && value > 0) group(kind).amount += value;
       }
     }
-    if (!amount) return;
-    if (!result.since || r.day < result.since) result.since = r.day;
+    const run = runEntry(r,amount);
+    if (!amount && !run) return;
+    if (amount && (!result.since || r.day < result.since)) result.since = r.day;
     if (result.entries.length < 20) result.entries.push({ id: r.sequence, label: r.kind === "week_seal" ? "Weekly adjustment" : label(r.class)[2],
-      day: r.day, amount, kind: r.kind });
+      day: r.day, amount, kind: r.kind, ...(run && { run }) });
   }, finish() {
     result.groups = [...groups.values()].filter(g => g.count > 0).sort((a,b) => b.amount-a.amount || a.key.localeCompare(b.key));
     return result;
@@ -61,7 +72,7 @@ function ideaDose(offer: Spec): [kind: string, dose: number] | null {
 }
 
 function openBooks(weeks: Map<string, OpenedRow[]>) {
-  const books = new Map<string, { pin: Time3Pin; catalogVersion: string; book: ReturnType<typeof replayWeek> }>();
+  const books = new Map<string, { pin: PacedPin; catalogVersion: string; book: ReturnType<typeof replayWeek> }>();
   for (const [week, receipts] of weeks) {
     const frozen = storedPin(receipts);
     if (frozen && !receipts.some(r => r.kind === "week_seal")) books.set(week, {
@@ -71,20 +82,58 @@ function openBooks(weeks: Map<string, OpenedRow[]>) {
   return books;
 }
 
+type Published = NonNullable<Awaited<ReturnType<typeof readTimePublication>>>;
+type CardQuote = { gameId: string; amount: number | null; plannedRun?: { movingSeconds: number; distanceMeters: number } };
+type CardPlan = { kind: string; dose: number; day: string; schedule_days?: number; distanceM?: number };
+function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: ReturnType<typeof replayWeek> }, pub: Published, clock: Date) {
+  const { book, pin } = current;
+  const target = { ...plan, id: occurrenceId(plan.kind,plan.day), eligible_on_day: true };
+  if (plan.kind === "running" && pin.version === "time-3") return null;
+  if (plan.kind !== "running" || pin.lane === "sessions") return { amount: book.estimate(target)?.standard[1] ?? null };
+  const provider = pin.workout_providers?.[0];
+  if (plan.distanceM !== undefined && provider && pub.zones.includes(plan.day) && pin.lane === "steps_zones") {
+    const planned_run = { provider, distance_m: plan.distanceM, moving_s: plan.dose*60 };
+    const quote = book.estimate({ ...target,planned_run });
+    return { amount: quote?.standard[1] ?? null, plannedRun: { movingSeconds: planned_run.moving_s, distanceMeters: plan.distanceM } };
+  }
+  const counts = pub.stepCounts.filter(s => s.day === plan.day && s.stream === pin.step_stream &&
+    (pin.step_wear !== "full" || s.full) && Date.parse(s.at) <= +clock && +clock-Date.parse(s.at) <= 5*60_000);
+  return { amount: book.stepCard(plan.kind,plan.dose,plan.day,counts.length === 1 ? counts[0].count : undefined)?.standard[1] ?? null };
+}
+
+export async function pendingRunLines(member: string, weeks: Map<string, OpenedRow[]>, pub: Published, clock: Date, signal: AbortSignal) {
+  const pending = [];
+  const dates = new Set(pub.dates), zones = new Set(pub.zones);
+  const all = [...weeks.values()].flat();
+  for (const [week,{ pin }] of openBooks(weeks)) {
+    if (pin.version !== "time-5") continue;
+    const recordings = await weekRecordings(member,week,pin.zone!,clock,dates,signal,undefined,true);
+    for (const group of groupedWorkouts(pin,pub.workouts,recordings.facts,dates,zones,clock)) {
+      const c = group.candidate;
+      if (c.action.kind !== "running" || all.some(row => {
+        if (row.kind !== "occurrence") return false;
+        const fact = row.settlement.state.fact, span = isObject(fact) && fact.interval;
+        return Array.isArray(span) && Number(span[0]) < group.interval[1] && Number(span[1]) > group.interval[0];
+      })) continue;
+      pending.push({ id: c.sourceId, day: c.action.day, label: "Run", status: "pending" as const });
+    }
+  }
+  return pending;
+}
+
 export async function ownerQuotes(member: string, today: string, clock: Date, weeks: Map<string, OpenedRow[]>,
   published: Awaited<ReturnType<typeof readTimePublication>>, signal: AbortSignal) {
   const monday = mondayOf(today);
   const rows = weeks.get(monday) ?? [];
-  const cards: { gameId: string; amount: number | null }[] = [];
+  const cards: CardQuote[] = [];
   const ideas: Record<string, number> = {};
   if (!published?.eligible || published.asOf !== today) return { cards, ideas };
   const books = openBooks(weeks);
   const games = await weekGames(member, monday, signal, "cards");
   for (const { gameId, plan } of await games.cards(clock, day => books.get(mondayOf(day))?.catalogVersion)) {
-    const allowed = plan && published.dates.includes(plan.day);
-    const quote = allowed && books.get(mondayOf(plan.day))?.book.estimate({ kind: plan.kind, day: plan.day, ...(plan.schedule_days === undefined ? {} : { schedule_days: plan.schedule_days }),
-      id: occurrenceId(plan.kind, plan.day), dose: 1, eligible_on_day: true });
-    cards.push({ gameId, amount: quote ? quote.standard[1] : null });
+    const current = plan && books.get(mondayOf(plan.day));
+    const priced = plan && current && published.dates.includes(plan.day) ? cardQuote(plan,current,published,clock) : null;
+    cards.push({ gameId, amount: null, ...priced });
   }
   const facts = published.commitments;
   const pin = books.get(monday)?.pin;

@@ -33,6 +33,7 @@ import {
 import { markerSystem, youLabel } from "./labels";
 import { localBedtime } from "./bedtime";
 import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswer } from "./checkins";
+import { projectedWorkout } from "../health-time/workout-source";
 import { isHealthTimeEnabled } from "../health-wins/flag";
 import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
@@ -116,6 +117,7 @@ export function projectYouInputs(
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
   let timeRestrictionFrom: string | undefined;
+  let timePulseRestrictionFrom: string | undefined;
   const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
     const { assertedOn, verificationStatus } = row.attributes;
     const date = day(assertedOn);
@@ -123,6 +125,9 @@ export function projectYouInputs(
     if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name) return [];
     if (timeEnabled && ["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"].includes(name)) {
       if (!timeRestrictionFrom || date < timeRestrictionFrom) timeRestrictionFrom = date;
+    }
+    if (timeEnabled && ["arrhythmia","rate_limiting_medication","beta_blocker","rate_limiting"].includes(name)) {
+      if (!timePulseRestrictionFrom || date < timePulseRestrictionFrom) timePulseRestrictionFrom = date;
     }
     if (!exclusions.includes(name)) return [];
     return [{ date, conditions: [name] }];
@@ -195,7 +200,10 @@ export function projectYouInputs(
     workouts,
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
-    ...(timeEnabled && { timeObservedAt: replica.generatedAt, timeRestrictionFrom }),
+    ...(timeEnabled && { timeObservedAt: replica.generatedAt, timeRestrictionFrom, timePulseRestrictionFrom, typedWorkouts: trainingRows.flatMap(row => {
+      const parsed = projectedWorkout.safeParse(row.attributes.typedWorkout);
+      return parsed.success ? [parsed.data] : [];
+    }) }),
     historyFrom,
     ageHistoryFrom: completeWorkoutHistory(historyFrom, publication, asOf, sessions.length, training.length),
   };
@@ -476,6 +484,14 @@ function certifiedDailyTotal(row: BrowserVaultMetricRow, provider: string | unde
       return night?.provider === provider && night.day === row.date;
     });
 }
+function stepCountAt(row: BrowserVaultMetricRow, timeZone: string) {
+  const origin = row.context.dataOrigin;
+  if (row.metricKey !== "steps" || !isRecord(origin)) return undefined;
+  const raw = origin.observedAtRaw;
+  if (typeof raw !== "string" || !/T.*(?:Z|[+-]\d{2}:\d{2})$/iu.test(raw) || !Number.isFinite(Date.parse(raw))) return undefined;
+  return toLocalDayKey(raw,timeZone) === row.date ? raw : undefined;
+}
+
 function recordMetric(
   metrics: Observation[],
   minutes: Map<string, Set<number>>,
@@ -503,7 +519,7 @@ function recordMetric(
   const reported = metricReleaseDay(ctx.recordedAt, timeZone);
   metrics.push({
     ...(reported && { reported_at: reported }),
-    ...(sleepIds && certifiedDailyTotal(row, provider, sleepIds) && { timeSummary: true, timeSourceId: row.id }),
+    ...(sleepIds && certifiedDailyTotal(row, provider, sleepIds) && { timeSummary: true, timeSourceId: row.id, timeCountAt: stepCountAt(row,timeZone) }),
     date,
     key,
     value,

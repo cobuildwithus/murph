@@ -5,6 +5,7 @@ import { projectedCheckInSchema, memoryDisplayNameSchema, memoryDemographicsSche
 import { metricPointRecordIds } from "../metrics/index.ts";
 import { buildJournalView } from "../journal-view.ts";
 import { buildCompanionMealsProjection } from "./meals.ts";
+import { projectTypedWorkout } from "./typed-workout.ts";
 import { projectActivitySessions } from "./activity-sessions.ts";
 import { buildCompanionRunsProjection } from "./runs.ts";
 import { projectSleepTiming } from "./sleep-timing.ts";
@@ -548,6 +549,8 @@ function projectSafeEventAttributes(
       return projectSafeAttributeKeys(entity, ["mealId", "source", "externalRef"]);
     case "activity_session": {
       const attributes = projectSafeAttributeKeys(entity, ["source"]);
+      const typedWorkout = projectTypedWorkout(entity);
+      if (typedWorkout) attributes.typedWorkout = typedWorkout;
       const activityKind = resolveAdherenceObservationActivityKind({
         attributes: entity.attributes,
       });

@@ -522,3 +522,21 @@ test("Junction activity import tolerates repeated records and keeps unattributed
     await rm(vaultRoot, { recursive: true, force: true });
   }
 });
+
+test("Junction binds typed motion to the workout recording source", () => {
+  const workout = { id: "track-session", sport: { slug: "running" }, time_start: START, time_end: WORKOUT_END,
+    moving_time: 1787, distance: 4100, source: { provider: "whoop", type: "strap", device_id: "sensor-a" } };
+  const normalize = (row: Record<string,unknown>) =>
+    normalizeJunctionSnapshot({ importedAt: WORKOUT_END, summaries: { workouts: [row] } }).events?.[0];
+  const original = normalize(workout);
+  assert.equal(original?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+  const motion = original?.fields?.workout;
+  assert.ok(motion && typeof motion === "object" && "movingTimeMinutes" in motion);
+  assert.equal(motion.movingTimeMinutes, 1787 / 60);
+  assert.equal(original?.fields?.distanceKm, 4.1);
+  for (const overrides of [{ edited: true }, { sport: undefined, title: "Running" },
+    { source: { provider: "apple-health-kit", type: "phone" } },
+    { source: { provider: "apple-health-kit", type: "watch", app_id: "example.third-party" } }]) {
+    assert.notEqual(normalize({ ...workout, ...overrides })?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+  }
+});

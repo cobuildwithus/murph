@@ -10,10 +10,10 @@ import { occurrenceId, type Candidate } from "./earning-week";
 const classes = new Map([["run","running"], ["walk","walking"], ["ride","cycling"], ["hike","hiking"]]);
 type Row = Pick<HealthActivity, "id" | "memberId" | "day" | "createdAt" | "summaryEncrypted">;
 
-function recordingRows(db: Prisma.TransactionClient, member: string, week: string, lock: boolean, recordingId?: string) {
+function recordingRows(db: Prisma.TransactionClient, member: string, week: string, lock: boolean, recordingId?: string, adjacent = false) {
   return db.$queryRaw<Row[]>`
     SELECT id, member_id AS "memberId", day, created_at AS "createdAt", summary_encrypted AS "summaryEncrypted"
-    FROM health_activity WHERE member_id=${member} AND day BETWEEN ${week} AND ${offset(week,6)} AND deleted_at IS NULL
+    FROM health_activity WHERE member_id=${member} AND day BETWEEN ${adjacent ? offset(week,-1) : week} AND ${offset(week,adjacent ? 7 : 6)} AND deleted_at IS NULL
       ${recordingId ? Prisma.sql`AND id=${recordingId}::uuid` : Prisma.empty}
     ORDER BY day,id LIMIT 1001 ${lock ? Prisma.sql`FOR SHARE` : Prisma.empty}`;
 }
@@ -25,16 +25,17 @@ function recording(row: Row, summary: Awaited<ReturnType<typeof openRecordedActi
   return { observedAt: row.createdAt.toISOString(), sourceId: row.id, sourceKind: "recorder", revision: createHash("sha256").update(row.summaryEncrypted).digest("hex"),
     action: { kind, dose, id: occurrenceId(kind,row.day), day: row.day, received: toLocalDayKey(row.createdAt,zone),
       proof: "recorder_summary", provider: "app_recorder", original: true, complete: true, identity_resolved: true,
-      eligible_on_day: true, distance_m: summary.route.distanceM, elapsed_s: summary.elapsedSec } };
+      eligible_on_day: true, start_s: Math.floor(Date.parse(summary.startedAt) / 1000), end_s: Math.floor(Date.parse(summary.startedAt) / 1000) + summary.elapsedSec,
+      distance_m: summary.route.distanceM, elapsed_s: summary.elapsedSec } };
 }
 
-export async function weekRecordings(member: string, week: string, zone: string, clock: Date, days: Set<string>, signal: AbortSignal, recordingId?: string) {
-  const rows = await recordingRows(getPrisma(),member,week,false,recordingId);
+export async function weekRecordings(member: string, week: string, zone: string, clock: Date, days: Set<string>, signal: AbortSignal, recordingId?: string, adjacent = false) {
+  const rows = await recordingRows(getPrisma(),member,week,false,recordingId,adjacent);
   if (rows.length > 1000) throw Error("Time recordings exceed the read limit.");
   const eligible = rows.filter(row => days.has(row.day) && row.createdAt <= clock);
   const opened = await openRecordedActivitySummaries(eligible,signal);
   const facts = eligible.map((row,i) => recording(row,opened[i]!,zone)).filter(r => r !== null);
   return { facts, async unchanged(tx: Prisma.TransactionClient) {
-    return JSON.stringify(rows) === JSON.stringify(await recordingRows(tx,member,week,true,recordingId));
+    return JSON.stringify(rows) === JSON.stringify(await recordingRows(tx,member,week,true,recordingId,adjacent));
   } };
 }

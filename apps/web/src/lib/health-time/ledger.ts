@@ -43,7 +43,11 @@ export async function prepareTimeEntries(memberId: string, expectedSequence: num
   await assertTimeWriteAuthority(memberId, getPrisma());
   const rows = proposals.map(proposal => {
     const { date, receipt } = datedReceipt(proposal);
-    const identity: Identity = receipt.kind === "occurrence" ? [receipt.kind, receipt.class, date] : [receipt.kind, receipt.weekStart];
+    const fact = receipt.kind === "occurrence" && receipt.settlement.state.fact;
+    const timed = fact && typeof fact === "object" && !Array.isArray(fact) && Array.isArray(fact.interval);
+    const identity: Identity = receipt.kind === "occurrence"
+      ? [receipt.kind, timed ? receipt.sourceKind + "/" + receipt.sourceId : receipt.class, timed && receipt.sourceKind === "workout" ? "occurrence" : date]
+      : [receipt.kind, receipt.weekStart];
     const { current: lookup } = healthTimeLookupKeys(memberId, identity);
     return { identity, lookup, date, weekStart: receipt.weekStart, kind: receipt.kind, receipt };
   });

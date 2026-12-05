@@ -7656,6 +7656,19 @@ function localDayKeyAtMs(timestampMs: number, timeZone: string): string | undefi
   }
 }
 
+function isOriginalWorkoutDevice(entry: PlainObject, resourceContext: ResourceContext, identityFields: unknown[]) {
+  if (!identityFields.every(Boolean)) return false;
+  // Bind the sport and endpoints to this record's device, independently of connection defaults.
+  const recorder = resolveJunctionOrigin(entry);
+  const deviceId = firstStringFromPaths(entry, ["source.device_id","source.deviceId","sourceDeviceId","source_device_id","device_id","deviceId"]);
+  const hardware = ["watch", "ring", "fitness_tracker", "fitness-tracker", "band", "strap", "chest_strap"].includes(recorder.sourceType ?? "") ||
+    (recorder.sourceType === "wearable" && Boolean(deviceId));
+  const app = firstStringFromPaths(entry, ["source.app_id","source.appId","sourceAppId","source_app_id"]);
+  const apple = ["apple","apple-health-kit","apple-watch"].includes(recorder.sourceProviderSlug ?? "");
+  return hardware && recorder.sourceProviderSlug === resourceContext.sourceProviderSlug && ![entry.manual, entry.user_entered, entry.userEntered, entry.edited, entry.is_manual, entry.isManual, entry.isEdited, entry.deleted, entry.partial, entry.off_body].some(Boolean) &&
+    (!apple || (recorder.sourceType === "watch" && /^com\.apple\.health\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(app ?? "")));
+}
+
 function pushWorkoutSummary(
   entry: PlainObject,
   resourceContext: ResourceContext,
@@ -7684,7 +7697,7 @@ function pushWorkoutSummary(
       millisecondsToMinutes(firstNumberFromPaths(entry, ["durationMillis", "duration_millis"])),
     );
   const elapsedDurationMinutes = normalizePositiveIntegerMinutes(minutesBetween(startAt, endAt));
-  const durationMinutes = explicitDurationMinutes ?? elapsedDurationMinutes ?? movingTimeMinutes;
+  const durationMinutes = explicitDurationMinutes ?? elapsedDurationMinutes ?? normalizePositiveIntegerMinutes(movingTimeMinutes);
   const occurredAt = startAt ?? subtractMinutes(endAt, durationMinutes) ?? timestamp.occurredAt;
 
   const workoutTimestamp = occurredAt
@@ -7730,6 +7743,8 @@ function pushWorkoutSummary(
     metersToKilometers(firstNumberFromPaths(entry, ["distanceMeters", "distance_meters", "distance"]));
   const workoutMetrics = buildWorkoutSessionMetrics(entry);
 
+  const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
+  if (isOriginalWorkoutDevice(entry, resourceContext, [startAt, endAt, sourceWorkoutId, sport])) origin.normalizerVersion = "junction-workout.v2";
   context.events.push(stripUndefined({
     kind: "activity_session",
     occurredAt,
@@ -7740,7 +7755,7 @@ function pushWorkoutSummary(
     title,
     evidenceRoles: resourceContext.evidenceRoles,
     externalRef: makeJunctionExternalRef(resourceContext, entry, workoutTimestamp, "session"),
-    dataOrigin: buildDataOrigin(entry, resourceContext, workoutTimestamp),
+    dataOrigin: origin,
     fields: stripUndefined({
       durationMinutes,
       activityType,
@@ -9242,13 +9257,13 @@ function buildWorkoutSessionMetrics(entry: PlainObject): WorkoutSessionMetrics |
 }
 
 function resolveWorkoutMovingTimeMinutes(entry: PlainObject): number | undefined {
-  return normalizePositiveIntegerMinutes(
+  return normalizePositiveMinutes(
     firstNumberFromPaths(entry, ["movingTimeMinutes", "moving_time_minutes"]),
   ) ??
-    normalizePositiveIntegerMinutes(
+    normalizePositiveMinutes(
       secondsToMinutes(firstNumberFromPaths(entry, ["movingTime", "moving_time"])),
     ) ??
-    normalizePositiveIntegerMinutes(
+    normalizePositiveMinutes(
       millisecondsToMinutes(firstNumberFromPaths(entry, ["movingTimeMillis", "moving_time_millis"])),
     );
 }

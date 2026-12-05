@@ -1,7 +1,8 @@
+import { wearables } from "./typed-workout";
 import { distance, isObject } from "../health-you/engine/model";
 import type { Rejection } from "./qualification";
 import { bounded, classes, localDate, supportedCatalog, type Action, type Dose, type Fact, type PacedSlot, type Pin,
-  type Plan, type Time3Amounts, type Time3Pin, type WeekPin } from "./types";
+  type Plan, type Time3Amounts, type PacedPin, type WeekPin } from "./types";
 import { Week, type Receipt } from "./week";
 
 const modes = ["personal", "reference", "standard"] as const;
@@ -38,7 +39,7 @@ interface Pool {
   seconds: Record<keyof Time3Amounts, [central: number, extra: number]>;
 }
 
-function poolForSlot(pin: Time3Pin, slot: PacedSlot): Pool {
+function poolForSlot(pin: PacedPin, slot: PacedSlot): Pool {
   const planned = pin.schedule?.[slot];
   if (planned !== undefined && !validSchedule(planned)) throw new Error("Expected one to seven scheduled dates");
   const history = pin.history[slot] ?? 0;
@@ -72,20 +73,44 @@ function release(pool: Pool, counts: { before: number; after: number },
 
 /** Funding is time-2 in each valuation. The paid balances additionally reflect the release schedule. */
 export class PacedWeek {
+  readonly version: PacedPin["version"];
+  private readonly copies = new Set<string>();
+  private readonly intervals: [number, number][] = [];
+  private readonly runs = new Map<string, { day: string; workout: Time3Amounts; method?: Fact["method"]; mv?: Fact["mv"]; provider?: string }>();
+  private readonly dailySteps = new Map<string, Time3Amounts>();
+  line(id: string) {
+    const row = this.runs.get(id);
+    return row ? structuredClone({ ...row, steps: null, total: row.workout }) : null;
+  }
+  activityDay(day: string) {
+    const runs = Object.fromEntries([...this.runs].filter(([, r]) => r.day === day).map(([id]) => [id, this.line(id)]));
+    return { other_steps: structuredClone(this.dailySteps.get(day) ?? zero()), runs };
+  }
   private readonly member: Week;
+  overlaps([start, end]: [number, number]) {
+    return this.intervals.some(([s, e]) => s < end && start < e);
+  }
+  rememberInterval(interval: [number, number], copies: string[] = []) {
+    this.intervals.push([...interval]);
+    for (const id of copies) this.copies.add(id);
+  }
   private readonly standard: Week;
   private readonly monday: string;
   private readonly pools: Record<PacedSlot, Pool>;
   private paid = zero();
   private closed = false;
 
-  constructor(pin: Time3Pin) {
-    if (pin.version !== "time-3") throw new Error("Expected a time-3 pin");
+  constructor(pin: PacedPin) {
+    this.version = pin.version;
+    if (!["time-3","time-4","time-5"].includes(pin.version)) throw new Error("Expected a time-3 pin");
     if (pin.schedule !== undefined && (!isObject(pin.schedule) || !Object.keys(pin.schedule).every(paced)))
       throw new Error("Invalid frequency schedule");
     const snapshot: Pin = { ...pin, version: "time-2" };
-    this.member = new Week(snapshot);
-    this.standard = new Week({ ...snapshot, age: 48, sex: "2", gap: 0, coverage: 0, panel: 0, reserve: {} });
+    const effort = pin.version !== "time-3" ? structuredClone(pin) : undefined;
+    if (pin.version === "time-5" && pin.workout_providers?.some(p => ![...wearables,"app_recorder"].includes(p))) throw Error("Unsupported workout provider");
+    if (effort?.zone_provider != null && !["apple", "garmin", "whoop"].includes(effort.zone_provider)) throw Error("Unsupported zone provider");
+    this.member = new Week(snapshot, effort);
+    this.standard = new Week({ ...snapshot, age: 48, sex: "2", gap: 0, coverage: 0, panel: 0, reserve: {} }, effort);
     this.monday = pin.week;
     this.pools = { lift: poolForSlot(pin, "lift"), sauna: poolForSlot(pin, "sauna") };
   }
@@ -101,6 +126,7 @@ export class PacedWeek {
     if (this.closed) return this.rejection("week_sealed");
     const qualified = this.member.assess(action);
     if (typeof qualified === "string") return this.rejection(qualified);
+    if (qualified.interval && (this.overlaps(qualified.interval) || qualified.copy_ids?.some(id => this.copies.has(id)))) return this.rejection("unresolved_interval");
     const fact = withSchedule(qualified, action);
     if (fact === "invalid_schedule") return this.rejection(fact);
     const rejected = checkFact?.(fact);
@@ -114,6 +140,7 @@ export class PacedWeek {
       throw new Error("Invalid stored fact schedule");
     const counts = paced(fact.slot) ? this.member.dateCounts(fact) : null;
     const funded = { ...this.member.admitFact(fact), standard: this.standard.admitFact(fact).personal };
+    if (fact.interval) this.rememberInterval(fact.interval, fact.copy_ids);
     const credit = counts && paced(fact.slot)
       ? release(this.pools[fact.slot], counts, funded, fact.schedule_days)
       : funded;
@@ -121,12 +148,22 @@ export class PacedWeek {
       this.paid[mode][1] += credit[mode][1];
       this.paid[mode][2] += credit[mode][2];
     }
+    if (fact.run) this.runs.set(fact.id, { day: fact.day, workout: structuredClone(credit),
+      ...(fact.method && { method: fact.method, provider: fact.provider, mv: fact.mv }) });
+    if (this.version !== "time-3" && fact.slot === "steps") {
+      const total = this.dailySteps.get(fact.day) ?? zero();
+      for (const mode of modes) {
+        total[mode][1] += credit[mode][1];
+        total[mode][2] += credit[mode][2];
+      }
+      this.dailySteps.set(fact.day, total);
+    }
     return { reason: modes.some(k => credit[k][2] > 0) ? "ok" : "no_increment", credit, balance: this.balance };
   }
 
   estimate(plan: Plan): Time3Amounts | null {
     if (this.closed || !supportedCatalog(plan)) return null;
-    if (this.member.hasSeen(plan.id)) return zero();
+    if (this.member.hasSeen(plan.id)) return this.version !== "time-3" && plan.kind === "running" ? null : zero();
     let dose: Dose | null;
     if (classes.get(plan.kind)?.rule === "sauna") {
       if (typeof plan.id !== "string" || typeof plan.received !== "string") return null;
@@ -184,15 +221,15 @@ export class PacedWeek {
 }
 
 /** Closing receipt for an unsealed pin and its ordered persisted facts. The caller owns seal uniqueness. */
-export function sealWeek(pin: Time3Pin, facts: readonly Time3Fact[], asOf: string): SealReceipt {
+export function sealWeek(pin: PacedPin, facts: readonly Time3Fact[], asOf: string): SealReceipt {
   const week = new PacedWeek(pin);
   for (const fact of facts) week.admitFact(fact);
   return week.seal(asOf);
 }
 
-export function openWeek(pin: Time3Pin): PacedWeek;
+export function openWeek(pin: PacedPin): PacedWeek;
 export function openWeek(pin: Pin): Week;
 export function openWeek(pin: WeekPin): Week | PacedWeek;
 export function openWeek(pin: WeekPin): Week | PacedWeek {
-  return pin.version === "time-3" ? new PacedWeek(pin) : new Week(pin);
+  return pin.version === "time-2" ? new Week(pin) : new PacedWeek(pin);
 }

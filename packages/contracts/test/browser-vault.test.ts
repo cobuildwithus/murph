@@ -9,8 +9,8 @@ import {
   isBrowserVaultMetricBucketId,
 } from "../src/browser-vault.ts";
 
-test("browser vault generation rebuilds replicas with canonical check-ins and nightly sleep timing", () => {
-  assert.equal(BROWSER_VAULT_REPLICA_CURRENT_GENERATION, 23);
+test("browser vault generation rebuilds replicas with typed workout evidence", () => {
+  assert.equal(BROWSER_VAULT_REPLICA_CURRENT_GENERATION, 24);
 });
 
 test("browser vault owns one fixed 32-bucket lowercase hexadecimal namespace", () => {

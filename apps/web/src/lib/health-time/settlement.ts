@@ -69,7 +69,7 @@ export function settle(pins: readonly (SettlementPin | HistoricalPin)[], operati
       if (action.proof === "photo")
         return typeof action.photo_key === "string" && action.photo_key && !photos.has(action.photo_key) ? null : "photo_identity";
       if (["aerobic", "zone", "lift", "sauna"].includes(fact.slot)) {
-        const span = timedInterval(action, fact, entry.pin.zone);
+        const span = fact.interval ?? timedInterval(action, fact, entry.pin.zone);
         if (!span || intervals.some(([s, e]) => s < span[1] && e > span[0])) return "unresolved_interval";
         interval = span;
       }

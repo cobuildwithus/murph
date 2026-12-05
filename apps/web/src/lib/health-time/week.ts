@@ -1,8 +1,9 @@
-import { day, distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
+import { isObject, day, distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
+import { absoluteRun, ambulatory, combined, selectWorkout } from "./typed-workout";
 import { familyYears, pricingProfile } from "./pricing";
 import { qualify, validFactDose, type Rejection } from "./qualification";
 import { bounded, catalog, classes, localDate, supportedCatalog, validatePin, type Action, type Amounts, type Days,
-  type Dose, type Fact, type Family, type Mode, type Pin, type Plan, type Slot } from "./types";
+  type Dose, type Fact, type Family, type Mode, type Pin, type PacedPin, type Plan, type Slot } from "./types";
 
 const modes = ["personal", "reference"] as const;
 const families: Family[] = ["motion", "sleep", "food"];
@@ -23,8 +24,32 @@ function plannedSteps(m: Pin, day: string, dose: number): Dose | null {
   return Number.isInteger(dose) && bounded(dose, 1, model.policy.protocol.max_steps) ? { slot: "steps", day, dose } : null;
 }
 
+function plannedEffort(pin: PacedPin, plan: Plan): Dose | null {
+  const capable = pin.version === "time-5" ? combined(pin) :
+    pin.lane === "steps_zones" && Boolean(pin.zone_provider && pin.step_provider && pin.step_provider !== "research_hip");
+  return pricedPlan(pin,plan,capable,plan.planned_zones);
+}
+
+function plannedPace(pin: PacedPin | undefined, plan: Plan): Dose | null {
+  const scenario = plan.planned_run;
+  if (pin?.version !== "time-5" || !combined(pin) || plan.kind !== "running" || !validSessionMinutes(plan.dose) ||
+      "planned_zones" in plan || !isObject(scenario) || !pin.workout_providers?.includes(String(scenario.provider))) return null;
+  const estimate = absoluteRun({ ...plan, moving_s: scenario.moving_s, distance_m: scenario.distance_m, segments: scenario.segments });
+  return pricedPlan(pin,plan,true,estimate ? [estimate.mod,estimate.vig] : null);
+}
+
+function pricedPlan(pin: PacedPin,plan: Plan,capable: boolean,pair: unknown): Dose | null {
+  const full = pin.lane === "zones";
+  const zero: Dose = { slot: "zone", day: plan.day, dose: 0 };
+  if (!pin.zones_ok || !(full || capable) || pair === null) return zero;
+  if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => bounded(v,0,plan.dose)) || pair[0]+pair[1] > plan.dose+1e-6) return null;
+  const [mod,vig] = pair;
+  return { ...zero, dose: full || vig ? mod+2*vig : 0, overlap: full || !vig ? 0 : mod+vig };
+}
+
 interface State {
   days: Days;
+  overlaps: Map<string, number>;
   peaks: Record<Mode, Record<Family, number>>;
   balance: Amounts;
 }
@@ -47,12 +72,13 @@ export class Week {
   private readonly profiles: Record<Mode, ReturnType<typeof pricingProfile>>;
   private readonly seen = new Set<string>();
   private readonly state: State = {
+    overlaps: new Map(),
     days: { aerobic: new Map(), zone: new Map(), lift: new Map(), sauna: new Map(), steps: new Map(),
       activity: new Map(), sleep: new Map(), fibre: new Map(), onset_week: new Map(), sri_week: new Map() },
     peaks: { personal: emptyPeaks(), reference: emptyPeaks() }, balance: emptyAmounts(),
   };
 
-  constructor(pin: Pin) {
+  constructor(pin: Pin, private readonly effort?: PacedPin) {
     validatePin(pin);
     this.pin = structuredClone(pin);
     this.profiles = { personal: pricingProfile(this.pin, "personal"), reference: pricingProfile(this.pin, "reference") };
@@ -75,11 +101,13 @@ export class Week {
   }
 
   assess(a: Action): Rejection | Fact {
-    const date = localDate(a.day), received = localDate(a.received);
     if (typeof a.id !== "string" || !a.id.trim()) throw new Error("Missing canonical identity");
+    if (this.effort?.version === "time-5" && (a.op === "workout" || ambulatory(a.kind)))
+      return this.seen.has(a.id) ? "duplicate" : selectWorkout(this.effort,a);
+    const date = localDate(a.day), received = localDate(a.received);
     if (this.seen.has(a.id)) return "duplicate";
     if (!bounded(distance(date, this.pin.week), 0, 6) || !bounded(distance(received, date), 0, 2)) return "outside_window";
-    const qualified = qualify(this.pin, a);
+    const qualified = qualify(this.pin, a, this.effort);
     if (typeof qualified === "string") return qualified;
     const { slot } = qualified;
     if (["sleep", "fibre", "onset_week", "sri_week"].includes(slot) && this.state.days[slot].has(date)) return "date_settled";
@@ -87,12 +115,16 @@ export class Week {
     return { ...qualified, day: date, id: a.id };
   }
 
-  private fund(state: State, slot: Slot, date: string, dose: number) {
+  private fund(state: State, slot: Slot, date: string, dose: number, covered = 0) {
     const bucket = state.days[slot];
+    if (slot === "zone" && this.effort) {
+      const old = bucket.get(date) ?? 0;
+      if (dose > old || (dose === old && covered < (state.overlaps.get(date) ?? 0))) state.overlaps.set(date, covered);
+    }
     bucket.set(date, Math.max(bucket.get(date) ?? 0, dose));
     for (const mode of modes) {
       const profile = this.profiles[mode];
-      const raw = familyYears(this.pin, state.days, profile);
+      const raw = familyYears(this.pin, state.days, profile, [...state.overlaps.values()].reduce((sum, v) => sum + v, 0));
       const peak = state.peaks[mode];
       for (const family of families) peak[family] = Math.max(peak[family], raw[family]);
       const total = peak.motion + peak.sleep + peak.food;
@@ -115,21 +147,21 @@ export class Week {
   admitFact(fact: Fact): Amounts {
     if (!fact || typeof fact.id !== "string" || !fact.id.trim() || this.seen.has(fact.id) ||
       !fact.day || day(fact.day) !== fact.day || !bounded(distance(fact.day, this.pin.week), 0, 6) ||
-      !validFactDose(fact)) throw new Error("Invalid stored fact");
+      (fact.overlap !== undefined && (!this.effort || fact.slot !== "zone" && fact.overlap !== 0 || !bounded(fact.overlap, 0, fact.dose))) || !validFactDose(fact)) throw new Error("Invalid stored fact");
     if (["onset_week", "sri_week"].includes(fact.slot) &&
       (fact.slot !== this.pin.timing_owner || distance(fact.day, this.pin.week) !== 6))
       throw new Error("Invalid stored timing fact");
     if (["sleep", "fibre", "onset_week", "sri_week"].includes(fact.slot) && this.state.days[fact.slot].has(fact.day))
       throw new Error("Repeated date in stored facts");
     const before = this.balance;
-    this.fund(this.state, fact.slot, fact.day, fact.dose);
+    this.fund(this.state, fact.slot, fact.day, fact.dose, fact.overlap);
     this.seen.add(fact.id);
     return difference(this.state.balance, before);
   }
 
-  previewFact({ slot, day, dose }: Dose): Amounts {
+  previewFact({ slot, day, dose, overlap }: Dose): Amounts {
     const scratch = structuredClone(this.state);
-    this.fund(scratch, slot, day, dose);
+    this.fund(scratch, slot, day, dose, overlap);
     return difference(scratch.balance, this.state.balance);
   }
 
@@ -137,6 +169,7 @@ export class Week {
     const m = this.pin, { kind, dose } = plan;
     const date = localDate(plan.day);
     if (!supportedCatalog(plan) || !m.eligible || !m.movement_ok || plan.eligible_on_day !== true || !bounded(distance(date, m.week), 0, 6)) return null;
+    if ("planned_run" in plan) return plannedPace(this.effort,plan);
     const rule = classes.get(kind)?.rule;
     let slot: Slot, value: number;
     if (rule === "steps") return plannedSteps(m,date,dose);
@@ -145,13 +178,19 @@ export class Week {
       slot = "lift";
       value = 1;
     } else if (lookup(catalog.recorder_kmh, kind) && validSessionMinutes(dose)) {
-      if ((m.lane === "steps" || m.lane === "steps_zones") && lookup(catalog.preview_steps_per_minute, kind))
-        return "step_card";
-      if (m.lane !== "sessions" && m.lane !== "steps") return null;
-      slot = "aerobic";
-      value = lookup(model.daily.workout_proxy, kind)! * dose;
+      return this.planSession(plan);
     } else return null;
     return { slot, day: date, dose: value };
+  }
+
+  private planSession(plan: Plan): Dose | "step_card" | null {
+    const m = this.pin, { kind, dose } = plan;
+    if (this.effort && ambulatory(kind) && m.lane !== "sessions" && (kind === "running" || "planned_zones" in plan))
+      return plannedEffort(this.effort,plan);
+    if ((m.lane === "steps" || m.lane === "steps_zones") && lookup(catalog.preview_steps_per_minute, kind))
+      return "step_card";
+    if (m.lane !== "sessions" && m.lane !== "steps") return null;
+    return { slot: "aerobic", day: plan.day, dose: lookup(model.daily.workout_proxy, kind)! * dose };
   }
 
   estimate(plan: Plan): Amounts | null {
