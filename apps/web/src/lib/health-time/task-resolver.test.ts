@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { healthTimeTaskLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import type { StoredTerms, TermWords } from "../game/rules";
 import { catalogVersion, interpretTaskDecision, taskChoices, type TaskResolution } from "./task-decision";
-import { resolveCreditedDayTask, resolveTimeTask } from "./task-resolver";
+import { lookupTimeTask, resolveCreditedDayTask, resolveTimeTask } from "./task-resolver";
 
 const { post, consume, findMany, findUnique, createMany } = vi.hoisted(() => ({
   post: vi.fn(), consume: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), createMany: vi.fn(),
 }));
-vi.mock("openai", () => ({ default: class { post = post; } }));
+vi.mock("openai", () => ({ default: class { decisions = { create: post }; } }));
 vi.mock("../prisma", () => ({ getPrisma: () => ({ healthTimeTaskDecision: { findMany, findUnique, createMany } }) }));
 vi.mock("../better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
 
@@ -15,7 +16,7 @@ const signal = () => new AbortController().signal;
 const resolve = (text: string, id = member) => resolveTimeTask(text, id, signal());
 function payload(id: string, amount = 1, single = 1, score = 1) {
   return { answers: [
-    { type: "choice", name: "action", probabilities: taskChoices.map(c => ({ value: c.value, probability: c.value === id ? score : 0 })) },
+    { type: "choice", name: "action", choice: id, confidence: score, probabilities: taskChoices.map(c => ({ value: c.value, probability: c.value === id ? score : 0 })) },
     { type: "predicate", name: "amount", probability: amount },
     { type: "predicate", name: "single", probability: single },
   ] };
@@ -36,7 +37,7 @@ beforeEach(() => {
   findUnique.mockImplementation(({ where }) => {
     const row = stored.find(item => item.lookup === where.catalogVersion_lookup.lookup && item.catalogVersion === where.catalogVersion_lookup.catalogVersion);
     if (!row) return null;
-    return { catalogVersion, class: row.class, dose: row.dose, unit: row.unit };
+    return { catalogVersion: row.catalogVersion, class: row.class, dose: row.dose, unit: row.unit };
   });
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -56,7 +57,7 @@ it("reuses the stored winner across members and read-key epochs, scoped to the c
   const first = await resolve(text);
   expect(first).toEqual({ catalogVersion, class: "running", dose: 19, unit: "session minutes" });
   expect(consume).toHaveBeenCalledExactlyOnceWith(`health-time-task:member:${member}`, { max: 30, window: 86_400 });
-  expect(createMany).toHaveBeenCalledWith({ data: { ...first, lookup: expect.stringMatching(/^hbidx:health-time-task:v1:[a-f0-9]{64}$/u) }, skipDuplicates: true });
+  expect(createMany).toHaveBeenCalledWith({ data: { ...first, lookup: expect.stringMatching(/^task-v2:hbidx:health-time-task:v1:[a-f0-9]{64}$/u) }, skipDuplicates: true });
   vi.stubEnv("HOSTED_CONTACT_PRIVACY_KEYS", keys.join(","));
   vi.stubEnv("HOSTED_CONTACT_PRIVACY_CURRENT_KEY_VERSION", "v2");
   vi.stubEnv("OPENAI_API_KEY", "");
@@ -65,7 +66,7 @@ it("reuses the stored winner across members and read-key epochs, scoped to the c
   stored[0].catalogVersion = "earlier-catalog";
   vi.stubEnv("OPENAI_API_KEY", "fixture-eval");
   expect(await resolve(text)).toEqual(first);
-  expect(stored[1].lookup).toMatch(/^hbidx:health-time-task:v2:/u);
+  expect(stored[1].lookup).toMatch(/^task-v2:hbidx:health-time-task:v2:/u);
   expect(post).toHaveBeenCalledTimes(2);
 });
 
@@ -91,7 +92,9 @@ it.each(["budget", "failure", "deadline", "unknown", "subthreshold", "compound",
       answer.answers[2] = answer.answers[1];
       post.mockResolvedValue(answer);
     } else post.mockResolvedValue(payload(reason === "unknown" ? "undecided" : "running", 1, reason === "compound" ? 0 : 1, reason === "subthreshold" ? 0.94 : 1));
-    expect(await resolve(task)).toBeNull();
+    const decision = await lookupTimeTask(task, member, catalogVersion, signal(), "publication");
+    if (["unknown", "subthreshold", "compound"].includes(reason)) expect(decision).toBeNull();
+    else expect(decision).toBeUndefined();
     expect(createMany).not.toHaveBeenCalled();
     if (reason === "budget") expect(post).not.toHaveBeenCalled();
     if (reason === "deadline") expect(AbortSignal.timeout).toHaveBeenCalledWith(3000);
@@ -104,7 +107,7 @@ it.each([
   ["swim for a quarter hour", "swimming", 1, 15], ["sleep for 7.5 hours", "sleep_duration", 1, 7.5],
   ["end today at 6,200 steps", "steps_day", 1, 6200], ["eat 31 grams throughout today", "whole_day_fibre", 1, 31],
   ["25 pullups", "pullups", 1, null], ["hold plank for 2 minutes", "plank", 1, null],
-  ["dance 15 to 23 minutes", "dance", 1, null],
+  ["dance 15 to 23 minutes", "dance", 1, null], ["half-court drills for 8 minutes", "basketball", 1, 8],
   ["ride for 29 minutes on 2 days", "cycling", 1, 29], ["dance for 1/2 hour", "dance", 1, null],
   ["cook 3 meals", "cooking", 1, 3], ["hit a total of 730 steps", "photo_step_goal", 1, 730],
   ["steam room for 9 minutes", "generic_sauna", 1, 9],
@@ -122,7 +125,7 @@ it("uses the accepted seat override or group default on the credited day, inheri
     { n: 1, tasks: [{ seat: 2, text: "pullups" }], defaultTask: "reading", stakes: [] },
     { n: 2, tasks: [{ seat: 2, text: "pushups" }], stakes: [] },
   ] };
-  const day = (seat: number, index: number) => resolveCreditedDayTask({ terms, words }, { seat, memberId: member }, index, signal());
+  const day = (seat: number, index: number) => resolveCreditedDayTask({ terms, words }, { seat, memberId: member }, index, catalogVersion, signal());
   expect(await day(2, 2)).toEqual(await resolve("pullups"));
   expect(await day(2, 3)).toEqual(await resolve("pushups"));
   expect(await day(2, 6)).toEqual(await resolve("pushups"));
@@ -130,9 +133,88 @@ it("uses the accepted seat override or group default on the credited day, inheri
   expect(await day(3, 4)).toBeNull();
 });
 
-it("abstains on a cache-only miss without consuming a provider attempt", async () => {
-  expect(await resolveTimeTask("an unclassified challenge", member, signal(), true)).toBeNull();
-  expect(findMany).toHaveBeenCalledOnce();
+function credit(text: string, pinned = catalogVersion) {
+  return resolveCreditedDayTask({
+    terms: { v: 1, versions: [{ fromDay: 1, n: 1, schedule: { count: 1 }, stakes: [] }] },
+    words: { v: 1, versions: [{ n: 1, tasks: [{ seat: 1, text }], stakes: [] }] },
+  }, { seat: 1, memberId: member }, 1, pinned, signal());
+}
+
+it("returns a cold credited day without spending, dispatching or writing", async () => {
+  post.mockResolvedValue(payload("walking"));
+  expect(await credit("Walk the towpath")).toBeNull();
+  expect(findMany).toHaveBeenCalledTimes(1);
   expect(consume).not.toHaveBeenCalled();
   expect(post).not.toHaveBeenCalled();
+  expect(createMany).not.toHaveBeenCalled();
+});
+
+it("honors the outstanding pin for both exact titles and warmed words", async () => {
+  const prior = "fixture-older";
+  const text = "Walk the towpath";
+  post.mockResolvedValue(payload("walking"));
+  const current = await resolve(text);
+  expect(current?.class).toBe("walking");
+  stored.push({ ...stored[0], catalogVersion: prior, dose: 12 });
+  expect(await credit(text, prior)).toEqual({ ...current, catalogVersion: prior, dose: 12 });
+  expect(await credit(text)).toEqual(current);
+  expect(await credit("pullups", prior)).toBeNull();
+  expect(await credit("pullups")).toMatchObject({ catalogVersion, class: "pullups" });
+  expect(post).toHaveBeenCalledOnce();
+});
+
+it("leaves a cache-only miss and an unavailable catalogue pending without provider work", async () => {
+  for (const [revision, mode] of [[catalogVersion, "cache-only"], ["fixture-older", "publication"]] as const) {
+    expect(await lookupTimeTask("custom challenge", member, revision, signal(), mode)).toBeUndefined();
+  }
+  expect(findMany).toHaveBeenCalledTimes(2);
+  expect(consume).not.toHaveBeenCalled();
+  expect(post).not.toHaveBeenCalled();
+  expect(createMany).not.toHaveBeenCalled();
+});
+
+it("ignores decisions written before the policy correction", async () => {
+  const text = "Jog in the courtyard";
+  stored.push({ lookup: healthTimeTaskLookupKeys(text.toLowerCase()).current, catalogVersion,
+    class: "running", dose: 11, unit: "session minutes" });
+  expect(await credit(text)).toBeNull();
+  post.mockResolvedValue(payload("running", 0));
+  expect(await resolve(text)).toMatchObject({ dose: null });
+  expect(post).toHaveBeenCalledOnce();
+  expect(await credit(text)).toMatchObject({ dose: null });
+});
+
+it.each(["choice", "confidence"])("rejects and never stores a choice answer missing %s", async field => {
+  const answer = payload("walking");
+  Reflect.deleteProperty(answer.answers[0], field);
+  post.mockResolvedValue(answer);
+  expect(await resolve("Walk the towpath")).toBeNull();
+  expect(createMany).not.toHaveBeenCalled();
+});
+
+it("disables SDK prompt caching for the private task request", async () => {
+  post.mockResolvedValue(payload("walking"));
+  await resolve("Walk the towpath");
+  const [body, options] = post.mock.calls[0];
+  expect(body.prompt_cache_options).toEqual({ mode: "explicit" });
+  expect(JSON.stringify(body)).not.toContain("prompt_cache_breakpoint");
+  expect(options).toMatchObject({ timeout: 3000, maxRetries: 0 });
+});
+
+it.each([
+  "dance for two and a half hours", "dance for 2 and 1/2 hours", "dance for 2½ hours",
+  "dance between 16 and 22 minutes", "dance for twelve or fifteen minutes",
+  "dance for 16 minutes to 22", "dance for 16 minutes x2", "dance 3x 16 minutes",
+  "dance for 16 minutes per side", "dance for half an hour twice",
+  "dance for a day and four hours", "dance for four hours and one day",
+  "dance for up to sixteen minutes", "dance for 16 minutes per-side",
+  "dance for an hour and a half", "dance for 1 hour and a half", "dance for 1 h and 1/2 h",
+])("never publishes a partial or repeated quantity for %s", text => {
+  // A conservative parser can abstain on these forms.
+  expect(interpretTaskDecision(text, payload("dance"))).toMatchObject({ class: "dance", dose: null });
+});
+it("keeps a recognized class when the rejected quantity is out of bounds", () => {
+  expect(interpretTaskDecision("swim before a 12-hour shift", payload("swimming", 0))).toMatchObject({
+    class: "swimming", dose: null,
+  });
 });

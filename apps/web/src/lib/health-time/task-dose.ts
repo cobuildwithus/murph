@@ -5,12 +5,20 @@ const tens = "twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
 const fraction = ["three quarters of an", "half an", "a quarter", "half", "quarter"];
 const numeral = [
   /\d+(?:,\d{3})*(?:\.\d+)?/.source, ...fraction,
-  `(?:${tens.join("|")})(?:[- ](?:${small.slice(1, 10).join("|")}))?`, ...small,
+  `(?:${tens.join("|")})(?:[- ](?:${small.slice(1, 10).join("|")}))?`, ...small, /an?\b/.source,
 ].join("|");
 const measure = new RegExp(`(?<![\\w.,:/⁄+−-])(${numeral})[- ]*(seconds?|secs?|minutes?|mins?|hours?|hrs?|h|min|s|(?:total )?steps?|grams?|g|servings?|meals?|nights?|days?|doses?|answers?|assessments?|forms?|contacts?|measurements?|finishes|finish)\\b`, "gu");
 
+// Unconsumed numbers or units can extend the matched amount. A hyphenated
+// fraction adjective can also describe the activity (for example, a half-court game).
+const unconsumedNumber = new RegExp(`[\\p{N}⁄]|\\b(?:${[...small, ...tens, "hundred", "thousand", "dozen", "point"].join("|")})\\b`, "u");
+const unfinishedFraction = /\b(?:half|quarters?|thirds?)\b(?!-[a-z])|\b(?:hours?|hrs?|minutes?|mins?|seconds?|secs?)\b/u;
+const qualifiedAmount = /\b(?:between|up to|at (?:most|least)|(?:less|more) than|twice|thrice|double|triple|alternating sides|times|multiplied by)\b|[×±]|\b(?:per|each|both|either)[ -](?:side|arm|leg|hand)s?\b|\b(?:on (?:the )?)?(?:left and right|right and left)\b/u;
+const durationScale = (unit: string) => unit.startsWith("h") ? 3600 : unit.startsWith("m") ? 60 : 1;
+
 function numberValue(raw: string): number {
   if (/^\d/u.test(raw)) return Number(raw.replaceAll(",", ""));
+  if (raw === "a" || raw === "an") return 1;
   if (fraction.includes(raw)) return raw.startsWith("three") ? 0.75 : raw.includes("half") ? 0.5 : 0.25;
   const [lead, tail] = raw.split(/[- ]/u);
   return tens.includes(lead) ? (tens.indexOf(lead) + 2) * 10 + (tail ? small.indexOf(tail) : 0) : small.indexOf(lead);
@@ -21,9 +29,15 @@ export function taskQuantities(text: string) {
   const values: { minutes: number | null; steps: number | null; grams: number | null; counts: Record<string, number | undefined> } = {
     minutes: null, steps: null, grams: null, counts: {},
   };
-  // A trailing number in a range or a partially parsed word number is not a dose.
-  if (matches.some(m => /(?:\b(?:to|through|hundred|thousand)(?: and)?|\d\s*[-–—×x])\s*$/u.test(text.slice(0, m.index)))) return values;
+  const remainder = text.replace(measure, " ");
+  if (unconsumedNumber.test(remainder) || unfinishedFraction.test(remainder) || qualifiedAmount.test(remainder) || /\bx\b/u.test(remainder)) return values;
   const durations = matches.filter(m => /^(?:sec|s$|min|h)/u.test(m[2]));
+  // Joined unlike units can be parts of a single quantity (days and hours, for example).
+  for (let i = 1; i < matches.length; i++) {
+    const previous = matches[i - 1], next = matches[i];
+    const join = text.slice(previous.index + previous[0].length, next.index).trim();
+    if (/^(?:and|or|plus|to|through|[-–—])?$/u.test(join) && !(durations.includes(previous) && durations.includes(next))) return values;
+  }
   for (const [, raw, unit] of matches.filter(m => !durations.includes(m))) {
     const key = unit.endsWith("step") || unit.endsWith("steps") ? "steps"
       : unit.startsWith("g") ? "grams" : unit === "finishes" ? "finish" : unit.replace(/s$/u, "");
@@ -33,9 +47,10 @@ export function taskQuantities(text: string) {
   values.grams = values.counts.grams ?? null;
   // Only combine adjacent components of one duration, never two targets or a range.
   if (!durations.length || durations.some((m, i) => i > 0 &&
-    !/^\s*(?:and\s*)?$/u.test(text.slice(durations[i - 1].index + durations[i - 1][0].length, m.index)))) return values;
+    (durationScale(durations[i - 1][2]) <= durationScale(m[2]) ||
+      !/^\s*(?:and\s*)?$/u.test(text.slice(durations[i - 1].index + durations[i - 1][0].length, m.index))))) return values;
   values.minutes = durations.reduce((sum, [, raw, unit]) =>
-    sum + numberValue(raw) * (unit.startsWith("h") ? 60 : unit.startsWith("s") ? 1 / 60 : 1), 0);
+    sum + numberValue(raw) * durationScale(unit) / 60, 0);
   return values;
 }
 export type TaskQuantities = ReturnType<typeof taskQuantities>;

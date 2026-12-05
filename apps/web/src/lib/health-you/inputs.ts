@@ -173,7 +173,8 @@ export function projectYouInputs(
   });
   const historyFrom = [from, evidence.joined!].sort().at(-1)!;
 
-  const generation = replica.generation ?? 0;
+  const hasTiming = Array.isArray(timing);
+  const timingGeneration = hasTiming ? replica.generation ?? 0 : 0;
   return {
     asOf,
     timeZone,
@@ -185,9 +186,9 @@ export function projectYouInputs(
     hasPendingAnswers: assessments.hasPendingAnswers,
     publishedDemographics,
     hasPendingDemographics,
-    hasAnswerProjection: generation >= 21 && Array.isArray(timing),
-    hasHabitQuestions: generation >= 22 && Array.isArray(timing),
-    ...whoopEligibility(evidence, asOf, Array.isArray(timing)),
+    hasAnswerProjection: timingGeneration >= 21,
+    hasHabitQuestions: timingGeneration >= 22,
+    ...whoopEligibility(evidence, asOf, hasTiming),
     markers,
     lifts,
     activeMinutes,

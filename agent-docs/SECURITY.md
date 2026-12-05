@@ -95,9 +95,9 @@ The image GET and inline delivery both require a visible post with its route car
 Web rechecks visibility after signing and serves the result with `private, no-store`. Removing the map or deleting the post retires the attachment in the same update.
 Legacy paintings in `health_post.painting_encrypted` use the authenticated image GET.
 
-## Typed challenge preview
+## Accepted challenge tasks and Time
 
-Alongside game ideas, `POST /api/game/v1/health/time/classify` can receive typed challenge words before a friend agrees. Preview requires native member auth, the Time allowlist and current health-processing authority. On an exact-title and cache miss, Web can send the normalized task by itself to the Decisions provider for one interpretation. Typed words can contain personal details. Web neither logs nor stores them on this path. The shared cache stores only an opaque keyed lookup, catalogue revision, class, dose and unit. The blinded member budget applies only to provider attempts. Accepted game terms retain their existing sealed storage and revision history.
+Credited-day lookup reads accepted game words from their existing sealed terms, resolves exact titles and consults the pinned catalogue's shared cache. Only the full resolver for publication reconciliation can send normalized words for a single decision on a miss. The request disables SDK logging and prompt caching. Web stores the catalogue revision, policy-scoped keyed lookup, class, optional dose and unit. Task text and member identifiers stay out of the cache.
 
 ## Typed-word game ideas
 

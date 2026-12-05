@@ -131,7 +131,7 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
         end_s: noon(monday).getTime()/1000 + 24*60 },
     };
     const savedWeek = await readTimeWeek(id, monday);
-    const pinned = storedPin(savedWeek.rows)!;
+    const pinned = storedPin(savedWeek.rows)!.pin;
     expect(pay(new PacedWeek(pinned), watchCopy)?.kind).toBe("occurrence");
     expect(pay(replayWeek(pinned, savedWeek.rows), watchCopy)).toBeNull();
     expect(after.cards).toEqual([{ gameId: game.id, amount: 0 }]);
@@ -202,7 +202,7 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
     expect(restart.balance).toEqual(seal.balance);
     expect(restart.seal(next).reason).toBe("already_sealed");
     const older = savedWeek.rows.map(row => row.kind === "week_pin" ? { ...row, state: { ...row.state, modelVersion: "prior-scorer" } } : row);
-    expect(replayWeek(storedPin(older)!,older).balance).toEqual(replayWeek(pinned,savedWeek.rows).balance);
+    expect(replayWeek(storedPin(older)!.pin,older).balance).toEqual(replayWeek(pinned,savedWeek.rows).balance);
     expect(persisted.rows.filter(r => r.kind !== "week_pin").map(({ standard, reference, personal }) =>
       ({ standard, reference, personal }))).toEqual(expected);
     expect((await readTime(auth,{ today: next })).balance).toEqual(seal.balance.standard[1]);
@@ -224,7 +224,7 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
     expect(await reconcileTime(id, second)).toEqual([]);
     const nextWeek = offset(monday, 7);
     const nextPin = oraclePin(second.inputs,nextWeek);
-    expect(storedPin((await readTimeWeek(id,nextWeek)).rows)?.history).toEqual(nextPin.history);
+    expect(storedPin((await readTimeWeek(id,nextWeek)).rows)?.pin.history).toEqual(nextPin.history);
     const secondBook = new PacedWeek(nextPin);
     const added = secondBook.apply({ ...qualified, id: "strength_session/" + next, kind: "strength_session",
       day: next, received: next, dose: 1, proof: "photo", strength_purpose: true, movement_visible: true,
@@ -345,7 +345,7 @@ export async function launchScenario(auth: HostedNativeMemberAuth, restricted: b
         expect(wire.cards[0].amount).toBeGreaterThan(0);
       } finally { actor.mockRestore(); }
     }
-    const replayed = replayWeek(storedPin(history.rows)!,history.rows);
+    const replayed = replayWeek(storedPin(history.rows)!.pin,history.rows);
     expect(replayed.balance.standard[1]).toBe((await readTime(auth)).balance);
 
     // A new Monday can select the settled wrist stream. The same pin cannot own walking and wrist steps.
@@ -383,7 +383,7 @@ export async function freshRecorderScenario(auth: HostedNativeMemberAuth, direct
         splits: [{ distanceM: 1000, seconds: 900 }, { distanceM: 1000, seconds: 900 }] } };
     expect(await db.healthActivity.count({ where: { id: activity.id } })).toBe(0);
     const receipts = (await readTimeWeek(member,mondayOf(day))).rows;
-    const card = replayWeek(storedPin(receipts)!,receipts).estimate({ day, kind: "walking", dose: 30,
+    const card = replayWeek(storedPin(receipts)!.pin,receipts).estimate({ day, kind: "walking", dose: 30,
       id: occurrenceId("walking",day), eligible_on_day: true });
     expect(card?.standard[1]).toBe(997);
     // Swap the published pointer after loading the source, before its admission guard.
@@ -454,7 +454,11 @@ export async function gameCalendarScenario(auth: HostedNativeMemberAuth) {
     const lookup = vi.spyOn(taskResolver,"lookupTimeTask").mockResolvedValue(undefined);
     try {
       await readTime(auth);
-      const keys = lookup.mock.calls.map(args => args[0]);
+      const keys = lookup.mock.calls.map(([text,, revision,, mode]) => {
+        expect(revision).toBe(storedPin(week.rows)?.catalogVersion);
+        expect(mode).toBe("cache-only");
+        return text;
+      });
       expect(keys).toHaveLength(4);
       expect(new Set(keys).size).toBe(4);
     } finally { lookup.mockRestore(); }

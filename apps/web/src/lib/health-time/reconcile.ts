@@ -47,12 +47,12 @@ async function pendingWeeks(member: string, monday: string, inputs?: YouInputs) 
   return rows.map(r => r.week);
 }
 
-async function scanSources(c: Context, pin: Time3Pin, zone: string) {
+async function scanSources(c: Context, pin: Time3Pin, zone: string, catalogVersion: string) {
   const { member, clock, signal, inputs, dates } = c;
   const event = c.event?.source;
   const games = event?.kind === "recording" ? null : await weekGames(member,pin.week,signal,
     event ? "event" : "publication",event?.gameId,event?.entryId);
-  const photos = await games?.photos(clock,day => dates.has(day));
+  const photos = await games?.photos(clock,catalogVersion,day => dates.has(day));
   const recordings = event?.kind === "photo" ? null : await weekRecordings(member,pin.week,zone,clock,dates,signal,event?.recordingId);
   const candidates = [...(photos?.candidates ?? []), ...(recordings?.facts ?? []), ...(inputs ? vaultFacts(inputs,pin,clock,dates) : [])];
   candidates.sort((a,b) => Date.parse(a.observedAt) - Date.parse(b.observedAt) || a.sourceId.localeCompare(b.sourceId));
@@ -60,9 +60,9 @@ async function scanSources(c: Context, pin: Time3Pin, zone: string) {
 }
 
 async function openingPin(c: Context, pin: Time3Pin, inputs: YouInputs, games: Awaited<ReturnType<typeof weekGames>> | null) {
-  const prior = await priorHistory(c.member,pin,inputs,c.dates,c.clock,c.signal);
+  const prior = await priorHistory(c.member,pin,earningVersions.catalogVersion,inputs,c.dates,c.clock,c.signal);
   pin.history = prior.history;
-  const schedule = await games?.primarySchedule();
+  const schedule = await games?.primarySchedule(earningVersions.catalogVersion);
   if (schedule) {
     pin.schedule = { lift: schedule.days };
     pin.schedule_provenance = { lift: { source: "game", evidenceKey: schedule.key } };
@@ -92,9 +92,10 @@ async function reconcileWeek(c: Context, week: string) {
   signal.throwIfAborted();
   const { rows, lastSequence } = await readTimeWeek(member,week,signal);
   if (rows.some(r => r.kind === "week_seal")) return [];
-  const pin = rows.length ? storedPin(rows) : inputs && buildPin(inputs,week);
+  const frozen = storedPin(rows);
+  const pin = rows.length ? frozen?.pin : inputs && buildPin(inputs,week);
   if (!pin?.zone) return [];
-  const scan = await scanSources(c,pin,pin.zone);
+  const scan = await scanSources(c,pin,pin.zone,frozen?.catalogVersion ?? earningVersions.catalogVersion);
   const proposals: TimeProposal[] = [];
   const opening = !rows.length && inputs ? await openingPin(c,pin,inputs,scan.games) : null;
   if (opening) proposals.push(opening.receipt);

@@ -59,16 +59,17 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
   const byId = new Map(games.map(g => [g.gameId, g]));
   type Game = typeof games[number];
   const memo = new Map<string, ReturnType<typeof lookupTimeTask>>();
-  function task(g: Game, idx: number) {
+  function task(g: Game, idx: number, catalogVersion: string) {
     const text = creditedTaskText(g,g.seat,idx);
     if (!text) return null;
-    const exact = exactTask(text);
+    const exact = exactTask(text, catalogVersion);
     if (exact) return exact;
-    const hit = memo.get(text);
+    const key = JSON.stringify([catalogVersion, text]);
+    const hit = memo.get(key);
     if (hit) return hit;
     if (mode === "cards" && memo.size >= 4) return undefined;
-    const pending = lookupTimeTask(text,member,signal,mode !== "publication");
-    memo.set(text,pending);
+    const pending = lookupTimeTask(text, member, catalogVersion, signal, mode === "publication" ? "publication" : "cache-only");
+    memo.set(key,pending);
     return pending;
   }
   function schedule(g: Game, idx: number) {
@@ -77,33 +78,35 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
     // A count over a multi-week game does not prescribe a weekly frequency.
     return g.length <= 7 ? schedule.count : undefined;
   }
-  async function strength(g: Game, date: string) {
+  async function strength(g: Game, date: string, catalogVersion: string) {
     const idx = distance(date, g.first);
     if (idx < 0 || idx >= g.length || date < gameLocalDate(g.joined, g.zone)) return null;
     if (termsForDay(g.terms,idx).checkInKind === "heart_rate") return null;
-    const resolved = await task(g, idx);
+    const resolved = await task(g, idx, catalogVersion);
     if (resolved === undefined) return undefined;
     return resolved && isStrength(resolved.class) ? { kind: resolved.class, idx, schedule_days: schedule(g, idx) } : null;
   }
   return {
-    async primarySchedule() {
+    async primarySchedule(catalogVersion: string) {
       for (const g of games) {
         if (gameLocalDate(g.joined,g.zone) > week || (g.leftAt && gameLocalDate(g.leftAt,g.zone) < week)) continue;
-        const match = await strength(g, week);
+        const match = await strength(g, week, catalogVersion);
         if (match?.schedule_days) return { days: match.schedule_days, key: g.gameId + "/" + termsForDay(g.terms, match.idx).n };
       }
     },
-    async cards(clock: Date) {
+    async cards(clock: Date, catalogForDay: (day: string) => string | undefined) {
       const cards = [];
       for (const g of games) {
-        const date = gameLocalDate(clock, g.zone), match = await strength(g, date);
+        const date = gameLocalDate(clock, g.zone);
+        const revision = catalogForDay(date);
+        const match = revision && await strength(g, date, revision);
         const rule = match && termsForDay(g.terms, match.idx).schedule;
         const scheduled = rule && ("count" in rule || rule.days.includes(weekdayOf(date)));
         cards.push({ gameId: g.gameId, plan: scheduled && match ? { ...match, day: date } : null });
       }
       return cards;
     },
-    async photos(clock: Date, eligible: (day: string) => boolean) {
+    async photos(clock: Date, catalogVersion: string, eligible: (day: string) => boolean) {
       const candidates: Candidate[] = [];
       let unresolved = false;
       for (const p of data.photos) {
@@ -112,7 +115,7 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
         const received = toLocalDayKey(p.at,g.zone);
         if (p.at > clock || p.at < g.joined || (g.leftAt && p.at >= g.leftAt) || !eligible(date)) continue;
         if (received < date || received > offset(date,2)) continue;
-        const match = await strength(g, date);
+        const match = await strength(g, date, catalogVersion);
         if (match === undefined) unresolved = true;
         if (!match) continue;
         const mediaKey = createHash("sha256").update(JSON.stringify([...p.media].sort())).digest("hex");

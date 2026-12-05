@@ -35,7 +35,7 @@ function weeklyDoses(pin: Time3Pin, candidates: Candidate[], before: string, zon
 }
 
 /** Four observed weeks, using the same qualification and daily maximum as settlement. */
-export async function priorHistory(member: string, pin: Time3Pin, inputs: YouInputs, dates: Set<string>, clock: Date, signal: AbortSignal) {
+export async function priorHistory(member: string, pin: Time3Pin, catalogVersion: string, inputs: YouInputs, dates: Set<string>, clock: Date, signal: AbortSignal) {
   const history: Time3Pin["history"] = {};
   const guards: ((tx: Prisma.TransactionClient) => Promise<boolean>)[] = [];
   const result = { history, async unchanged(tx: Prisma.TransactionClient) {
@@ -49,7 +49,7 @@ export async function priorHistory(member: string, pin: Time3Pin, inputs: YouInp
     const week = offset(pin.week,-7 * back);
     const past = { ...pin, week };
     const games = await weekGames(member,week,signal,"publication");
-    const photos = await games.photos(clock,d => dates.has(d));
+    const photos = await games.photos(clock,catalogVersion,d => dates.has(d));
     const recordings = await weekRecordings(member,week,pin.zone,clock,dates,signal);
     guards.push(games.unchanged, recordings.unchanged);
     const candidates = [...photos.candidates,...recordings.facts,...vaultFacts(inputs,past,clock,dates)];

@@ -4,9 +4,9 @@ Status: completed
 Created: 2026-12-04
 Updated: 2026-12-04
 
-Use the frozen catalogue for exact titles and provider choices. Preview and settlement preparation share admission, abstention, dose interpretation and the cache. Only server-owned historical terms supply a credited day's task. Unresolved text leaves no cache record.
+Use the frozen catalogue for exact titles and provider choices. Publication resolves accepted tasks and warms the shared decision cache. Only server-owned historical terms supply a credited day's task. Unresolved text leaves no cache record.
 
-Verify private preview admission, both digest epochs, duplicate insertion, failure paths, historical terms, and the labelled research corpus. Run the Web typecheck, focused tests and diff checks before handing off the local commit.
+Verify both digest epochs, duplicate insertion, failure paths, historical terms, and the labelled research corpus. Run the Web typecheck, focused tests and diff checks before handing off the local commit.
 
 ## Evaluation on the 392 time-2 labels
 
@@ -16,5 +16,5 @@ The independent stub classified 7 of 237 positive labels, with 7 correct doses a
 
 A separate replay supplied the expected class to isolate the dose and unit logic. All 237 expected doses passed across the 24 labelled classes, including class-only bodyweight tasks. Replay measures the conversion and validation contract. The evaluator prints each class's numerator and denominator and identifies any false price by corpus row.
 
-Focused verification passed the 53 resolver, route and storage-guard tests and a separate PostgreSQL concurrency and constraint test. The Web typecheck, raw-log guard, provider-request guard and documentation checks passed.
+Focused verification passed 53 focused tests and a separate PostgreSQL concurrency and constraint test. The Web typecheck, raw-log guard, provider-request guard and documentation checks passed.
 Completed: 2026-12-04
