@@ -1,6 +1,7 @@
 import type { Factor } from "./contract";
 import { clamp } from "./engine/daily";
 import { curveAt, interp, lookup, model, refs, type Contribution, type Scalar, type Sex } from "./engine/model";
+import zones from "./factor-zones.json";
 
 type Bar = NonNullable<Factor["bar"]>;
 type Geometry = Pick<Bar, "zones" | "labels" | "stepped">;
@@ -18,10 +19,21 @@ interface Target {
 const targets: Record<string, Target> = model.targets;
 /** `distance` is to the healthy zone, for trends. `nearest` is the healthy value one change of the member's reaches. */
 type Position = { at: number; distance: number; nearest: Scalar | null; inRange: boolean | null };
+/** What the engine charges a lone reading, behind a bar the target could not draw. */
+export interface Priced {
+  /** Each value where the cost reaches a tenth of a year or a year, and the way from there that costs more. */
+  lines: { value: number; years: number; away: 1 | -1 }[];
+  /** The engine prices the reading in steps, so its cost jumps over a line instead of climbing through it. */
+  stepped: boolean;
+}
 export interface FactorScale {
   bar: Geometry | null;
+  priced?: Priced;
   read: (row: Contribution, label?: string) => Position | null;
 }
+/** Healthy from and to, then where a year is lost below and above. Null: not reached on that side. */
+type Edges = (number | null)[];
+type PricedEdges = { edges: Edges; stepped: boolean };
 
 /**
  * A range decides by position. A single point is healthy on its better side; past it, the member is in
@@ -37,6 +49,16 @@ export function barAgrees(bar: Pick<Bar, "zones">, at: number, list: "healthy" |
   // A dot on the line between two zones belongs to both.
   return bar.zones.some((zone, i) => at >= (bar.zones[i - 1]?.to ?? 0) - 1e-9 && at <= zone.to + 1e-9
     && (zone.tone === "healthy") === (list === "healthy"));
+}
+
+/**
+ * A bar drawn from what the engine charges also says how much: its dot is in the off zone when the member's
+ * own row costs a year or more, and only then. The rest of what a member holds can cap or move a cost, so
+ * this is asked of each row.
+ */
+export function severityAgrees(bar: Pick<Bar, "zones">, at: number, years: number) {
+  return bar.zones.some((zone, i) => at >= (bar.zones[i - 1]?.to ?? 0) - 1e-9 && at <= zone.to + 1e-9
+    && zone.tone !== "healthy" && (zone.tone === "off") === (years >= zones.years[1]));
 }
 
 function currentReference(key: string, row: Contribution, age: number, sex: Sex) {
@@ -132,17 +154,49 @@ export function factorScale(key: string, row: Contribution, age: number, sex: Se
   };
   const low = edge(spec.edges[0], -Infinity), high = edge(spec.edges[1], Infinity);
   if (low === null || high === null) return null;
-  return continuousScale(low, high, spec.bar.map(inUnits), spec.ticks.map(Number).map(inUnits), spec.better_region, labelFor);
+  // The engine was asked about a lone reading in the model's own units.
+  const priced = low === high && shift === 0 && multiplier === 1 ? pricedEdges(key, age, sex) : null;
+  return continuousScale(low, high, spec.bar.map(inUnits), spec.ticks.map(Number).map(inUnits), spec.better_region, labelFor, priced);
+}
+
+/**
+ * Where a lone reading starts to cost, for this age and sex. `factor-zones.json` holds the engine's answer
+ * every second year of age. Between two of them an edge is read off a straight line. The nearer year stands
+ * instead where the engine prices the reading in steps, since its edges sit only on those steps, and where an
+ * edge is there at one age and not the other.
+ */
+function pricedEdges(key: string, age: number, sex: Sex): PricedEdges | null {
+  const zone = lookup(zones.keys as Record<string, { stepped?: boolean; "1": (Edges | null)[]; "2": (Edges | null)[] }>, key);
+  if (!zone) return null;
+  const years = clamp((age - zones.ages[0]) / (zones.ages[1] - zones.ages[0]), 0, zones.ages.length - 1);
+  const before = zone[sex][Math.floor(years)], after = zone[sex][Math.ceil(years)], share = years - Math.floor(years);
+  const stepped = zone.stepped === true;
+  // At the first or last age the engine takes a reading, the one year that has it stands.
+  const edges = !before || !after ? before ?? after : before.map((a, i) => {
+    const b = after[i];
+    return stepped || a === null || b === null ? (share < 0.5 ? a : b) : a + (b - a) * share;
+  });
+  return edges && { edges, stepped };
+}
+
+function pricedLines({ edges: [from, to, offBelow, offAbove], stepped }: PricedEdges): Priced {
+  const [healthy, off] = zones.years;
+  const line = (value: number | null, years: number, away: 1 | -1) => value === null ? [] : [{ value, years, away }];
+  return { stepped,
+    lines: [...line(offBelow, off, -1), ...line(from, healthy, -1), ...line(to, healthy, 1), ...line(offAbove, off, 1)] };
 }
 
 function continuousScale(low: number, high: number, range: number[], ticks: number[], direction: Target["better_region"],
-  labelFor: (value: Scalar) => string): FactorScale {
-  const [start, end] = range;
-  const at = (v: number) => clamp((v - start) / (end - start), 0, 1);
+  labelFor: (value: Scalar) => string, priced: PricedEdges | null): FactorScale {
   const point = low === high;
-  const band = point ? pointBand(low, start, end, direction) : [low, high];
+  const band = point ? pointBand(low, range[0], range[1], direction) : [low, high];
+  const listed = band && continuousBar(band, low, high, range, ticks, position(range), labelFor);
+  // A bar the target cannot draw is drawn from what the engine charges, on a range grown to show its healthy side.
+  const grown = listed ? null : priced && pricedRange(priced.edges, range);
+  const at = position(grown ?? range);
   return {
-    bar: band && continuousBar(band, low, high, range, ticks, at, labelFor),
+    bar: listed ?? (grown && pricedBar(priced!.edges, grown, at, labelFor)),
+    ...(grown && { priced: pricedLines(priced!) }),
     read(r) {
       if (typeof r.value !== "number") return null;
       const nearest = clamp(r.value, low, high);
@@ -153,6 +207,65 @@ function continuousScale(low: number, high: number, range: number[], ticks: numb
         inRange: point ? null : r.value === nearest };
     },
   };
+}
+
+function position([start, end]: number[]) {
+  return (v: number) => clamp((v - start) / (end - start), 0, 1);
+}
+
+/** The share of a priced bar its end zones get: main's four percent, and a hair so it still measures that. */
+const ROOM = 0.04 + 1e-9;
+
+/**
+ * The range a priced bar is drawn on: the target's own, grown at an end whose zone would be under four
+ * percent of the bar. It never grows past zero, and a healthy band with a cost on both sides keeps four
+ * percent of what is drawn. Null: nothing honest to draw.
+ */
+function pricedRange([from, to, offBelow, offAbove]: Edges, [start, end]: number[]) {
+  if (!onScale(from, to, start, end)) return null;
+  // Each end zone runs to the first edge from that end.
+  const [low, high] = withRoom(offBelow ?? from ?? to!, offAbove ?? to ?? from!, start, end);
+  if (low < 0 && start >= 0) return null;
+  return from !== null && to !== null && to - from < 0.04 * (high - low) ? null : [low, high];
+}
+
+/** A healthy edge is labelled, so it has to sit on the scale with something on its other side. */
+function onScale(from: number | null, to: number | null, start: number, end: number) {
+  if (from === null) return to !== null && to < end;
+  if (to === null) return from > start;
+  return from >= start && to <= end;
+}
+
+/** Moves an end out until the zone that runs to `first`, or from `last`, has its share of the range. */
+function withRoom(first: number, last: number, start: number, end: number) {
+  let low = start, high = end;
+  const short = (zone: number) => zone < 0.04 * (high - low);
+  if (short(first - low)) low = (first - ROOM * high) / (1 - ROOM);
+  if (short(high - last)) high = (last - ROOM * low) / (1 - ROOM);
+  // Moving the far end can leave the near one short again. Then each takes its share of the whole.
+  if (short(first - low)) {
+    const room = ROOM * (last - first) / (1 - 2 * ROOM);
+    [low, high] = [first - room, last + room];
+  }
+  return [low, high];
+}
+
+/** Healthy where a lone reading costs under a tenth of a year, off from a year, near between. */
+function pricedBar(edges: Edges, [start, end]: number[], at: (value: number) => number,
+  labelFor: (value: Scalar) => string): Geometry {
+  const [from, to, offBelow, offAbove] = edges.map((edge, i) => edge ?? (i % 2 ? Infinity : -Infinity));
+  const cuts = [...new Set([offBelow, from, to, offAbove, end].map(v => clamp(v, start, end)))]
+    .filter(v => v > start).sort((a, b) => a - b);
+  let left = start;
+  const zones = cuts.map((right): Bar["zones"][number] => {
+    const mid = (left + right) / 2;
+    left = right;
+    return { to: at(right), tone: mid >= from && mid <= to ? "healthy" : mid >= offBelow && mid <= offAbove ? "near" : "off" };
+  });
+  // A band with room for two labels reads as a range. A narrower one is marked once, at its middle.
+  const marks = [from, to].filter(Number.isFinite);
+  const middle = marks.length === 2 && at(to) - at(from) < 0.12 ? [(from + to) / 2] : marks;
+  return { stepped: false, zones, labels: barLabels(middle, at, labelFor) };
 }
 
 function pointBand(point: number, start: number, end: number, direction: Target["better_region"]) {
