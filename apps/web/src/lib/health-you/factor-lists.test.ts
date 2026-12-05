@@ -34,25 +34,17 @@ it("keeps a favorable blood panel healthy and prices high ApoB against the actua
   const reference = model.clinical_ranks.apob["2"][3][2];
   const gain = Math.round((high.age!.value - labPanel(reference).age!.value) * 10) / 10;
   expect(gain).toBeGreaterThanOrEqual(0.1);
-  const apob = high.factors.find(f => f.key === "apob")!;
-  expect(apob).toMatchObject({ list: "needsWork", gain });
-  // The reference has no better side, so its bar draws six percent on the reference and calls both sides near.
-  expect(apob.bar).toMatchObject({ you: (150 - 40) / 120, youText: "150", labels: [{ at: (reference - 40) / 120, text: String(reference) }] });
-  expect(apob.bar!.zones.map(z => z.tone)).toEqual(["near", "healthy", "near"]);
-  expect(apob.bar!.zones[1].to - apob.bar!.zones[0].to).toBeCloseTo(0.06);
+  expect(high.factors.find(f => f.key === "apob")).toMatchObject({ list: "needsWork", gain, bar: null });
 });
 
 it("prices both sides of the U-shaped sodium curve without drawing a direction", () => {
-  const center = labPanel(90, 140).factors.find(f => f.key === "sodium")!;
-  expect(center).toMatchObject({ list: "healthy", gain: null });
-  expect(barAgrees(center.bar!, center.bar!.you, "healthy")).toBe(true);
+  const center = labPanel(90, 140);
+  expect(center.factors.find(f => f.key === "sodium")).toMatchObject({ list: "healthy", gain: null, bar: null });
   for (const value of [129, 148]) {
     const row = labPanel(90, value).factors.find(f => f.key === "sodium")!;
     expect(row.list).toBe("needsWork");
     expect(row.gain).toBeGreaterThanOrEqual(0.1);
-    // Neither side is called worse than the other.
-    expect(row.bar!.zones.map(z => z.tone)).toEqual(["near", "healthy", "near"]);
-    expect(row.bar).toMatchObject({ you: (value - 128) / 21, youText: String(value), labels: center.bar!.labels });
+    expect(row.bar).toBeNull();
   }
 });
 
@@ -110,95 +102,18 @@ it("draws declared better sides, end caps, and spaced labels with priority for t
   expect(bar("red_meat")?.zones[0]).toEqual({ to: 0.06, tone: "healthy" });
   expect(bar("sleep_regularity")?.zones.at(-1)?.tone).toBe("healthy");
   expect(bar("sleep_regularity")?.zones.at(-2)?.to).toBeCloseTo(0.94);
+  expect(bar("vegetables")).toBeNull();
+  expect(bar("homocysteine")).toBeNull();
   const pulseBar = (target: number) =>
     factorScale("pulse", { unit: "bpm asleep", target } as Contribution, 55, "2", String)!.bar;
+  expect(pulseBar(57.19)).toBeNull();
   expect(pulseBar(57.2)?.zones[0].to).toBeCloseTo(0.04, 14);
-  // A better side under four percent of the bar is drawn four percent wide. The label stays on the point.
-  expect(pulseBar(57.19)).toMatchObject({ zones: [{ tone: "healthy" }, { to: 0.5, tone: "near" }, { to: 1, tone: "off" }],
-    labels: [{ at: (57.19 - 55) / 55, text: "57.19" }] });
-  expect(pulseBar(57.19)!.zones[0].to).toBeCloseTo(0.04);
-  // So is a better side that ends at the bar's end, or one whose point lies past it.
-  expect(bar("phq9")).toMatchObject({ stepped: false, zones: [{ tone: "healthy" }, { to: 0.5, tone: "near" }, { to: 1, tone: "off" }],
-    labels: [{ at: 0, text: "0" }] });
-  expect(bar("phq9")!.zones[0].to).toBeCloseTo(0.04);
-  expect(pulseBar(50)).toMatchObject({ zones: [{ tone: "healthy" }, { to: 0.5 }, { to: 1 }], labels: [{ at: 0, text: "50" }] });
-  expect(pulseBar(50)!.zones[0].to).toBeCloseTo(0.04);
-  // A point past the far end leaves the whole bar on its better side.
-  expect(pulseBar(120)).toEqual({ stepped: false, zones: [{ to: 1, tone: "healthy" }], labels: [{ at: 1, text: "120" }] });
+  expect(bar("phq9")).toBeNull(); // Its declared better side ends at the left endpoint.
   const albumin = bar("albumin")!;
   expect(albumin.zones.at(-1)?.tone).toBe("healthy");
   const edge = albumin.zones.at(-2)!.to;
   expect(albumin.labels.map(l => l.at)).toContain(edge);
   expect(albumin.labels.every(l => l.at === edge || Math.abs(l.at - edge) >= 0.12)).toBe(true);
-});
-
-it("draws a point's target when it has no better side, lies past the bar, or leaves its better side too thin", () => {
-  function panel(sex: string, age: number, results: Record<string, number>) {
-    const labs = Object.entries(results).map(([marker, value]) => ({ date, marker, value, unit: lookup(model.fields, marker)!.unit }));
-    const factors = buildCurrentViews(input({ profile: { age, sex }, checkins: [{ date, smoking: "never" }], labs })).you.factors;
-    return (key: string) => factors.find(f => f.key === key)!;
-  }
-  const tones = (row: Factor) => row.bar!.zones.map(z => z.tone);
-  const healthy = (row: Factor) => {
-    const i = row.bar!.zones.findIndex(z => z.tone === "healthy");
-    return [row.bar!.zones[i - 1]?.to ?? 0, row.bar!.zones[i].to];
-  };
-  const man = panel("male", 55, { platelets: 345, hemoglobin: 11.8, mcv: 101 });
-  // No better side, reference inside the bar: six percent on the reference, labelled with it, near on both sides.
-  const platelets = man("platelets");
-  expect(platelets).toMatchObject({ list: "needsWork", bar: { stepped: false, you: (345 - 150) / 230, youText: "345" } });
-  expect(tones(platelets)).toEqual(["near", "healthy", "near"]);
-  const [label] = platelets.bar!.labels;
-  expect(platelets.bar!.labels).toHaveLength(1);
-  expect(healthy(platelets)[0]).toBeCloseTo(label.at - 0.03);
-  expect(healthy(platelets)[1]).toBeCloseTo(label.at + 0.03);
-  // Better above, reference past the bar's end: four percent at that end, with the reference's value on it.
-  const hemoglobin = man("hemoglobin");
-  expect(hemoglobin).toMatchObject({ list: "needsWork", bar: { you: (11.8 - 9) / 5, youText: "11.8" } });
-  expect(tones(hemoglobin)).toEqual(["off", "near", "healthy"]);
-  expect(healthy(hemoglobin)[0]).toBeCloseTo(0.96);
-  expect(hemoglobin.bar!.labels).toMatchObject([{ at: 1 }]);
-  expect(Number(hemoglobin.bar!.labels[0].text)).toBeGreaterThan(14);
-  // Better below, reference under the bar's start: the same at the other end.
-  const mcv = man("mcv");
-  expect(mcv.list).toBe("needsWork");
-  expect(tones(mcv)).toEqual(["healthy", "near", "off"]);
-  expect(healthy(mcv)[1]).toBeCloseTo(0.04);
-  expect(mcv.bar!.labels).toMatchObject([{ at: 0 }]);
-  // Better below, reference inside the bar but under four percent from its start: four percent, label on the reference.
-  const woman = panel("female", 54, { homocysteine: 16, platelets: 250 });
-  const homocysteine = woman("homocysteine");
-  expect(homocysteine).toMatchObject({ list: "needsWork", bar: { you: (16 - 7) / 23, youText: "16" } });
-  expect(healthy(homocysteine)[1]).toBeCloseTo(0.04);
-  expect(homocysteine.bar!.labels[0].at).toBeGreaterThan(0);
-  expect(homocysteine.bar!.labels[0].at).toBeLessThan(0.04);
-  // A Healthy row whose dot lies outside its reference's zone still has no bar: the dot would say otherwise.
-  expect(woman("platelets")).toMatchObject({ list: "healthy", bar: null });
-});
-
-it("keeps a point's zone inside the bar and reads near and off from ticks the model laid around the point", () => {
-  const bar = (key: string, sex: "1" | "2" = "2") => factorScale(key, { value: 0 } as Contribution, 55, sex, String)!.bar!;
-  const shape = (key: string, sex?: "1" | "2") => bar(key, sex).zones.map(z => z.tone[0] + Math.round(z.to * 100)).join(" ");
-  // A fixed point with ticks around it: near to the next tick on each side, off past it.
-  expect(shape("vegetables")).toBe("o33 n47 h53 n67 o100");
-  expect(bar("vegetables").labels).toEqual([{ at: 0.5, text: "240" }]);
-  expect(shape("omega_3_index")).toBe("o28 n57 h63 n100");
-  // A current reference with no better side: the model's ticks only mark the axis, so nothing is off.
-  expect(shape("platelets", "1")).toBe("n37 h43 n100");
-  expect(shape("apob")).toMatchObject(/^n\d+ h\d+ n100$/);
-  // Near the bar's start the zone stays six percent wide and inside the bar, and the label stays on the reference.
-  const ferritin = bar("ferritin");
-  expect(ferritin.zones.map(z => z.tone)).toEqual(["near", "healthy", "near"]);
-  expect(ferritin.zones[1].to - ferritin.zones[0].to).toBeCloseTo(0.06);
-  const creatinine = bar("creatinine");
-  expect(creatinine.zones).toMatchObject([{ tone: "healthy" }, { to: 1, tone: "near" }]);
-  expect(creatinine.zones[0].to).toBeCloseTo(0.06);
-  expect(creatinine.labels).toMatchObject([{ at: 0 }]);
-  // Past the bar's end it sits at that end.
-  const folate = bar("folate");
-  expect(folate.zones).toMatchObject([{ tone: "near" }, { to: 1, tone: "healthy" }]);
-  expect(folate.zones[0].to).toBeCloseTo(0.94);
-  expect(folate.labels).toMatchObject([{ at: 1 }]);
 });
 
 it("writes a bar's own text short and leaves the row's value whole", () => {
@@ -601,23 +516,16 @@ it("calls a lab moving out of its healthy side worse and a move inside it neithe
 
 it("says how a row moved only when it has a bar to read the move against", () => {
   const earlier = "2031-10-13";
-  const rows = (before: number, now: number) => {
-    const you = buildViews(input({ profile: { ...profile, age: 55 }, joined: earlier, checkins: [{ date, smoking: "never" }],
-      labs: [
-        { date: earlier, marker: "apob", value: before, unit: "mg/dL" }, { date, marker: "apob", value: now, unit: "mg/dL" },
-        { date: earlier, marker: "albumin", value: 4.9, unit: "g/dL" }, { date, marker: "albumin", value: 3.9, unit: "g/dL" },
-      ] })).you;
-    return (key: string) => you.factors.find(f => f.key === key)!;
-  };
-  const low = rows(60, 78), high = rows(150, 110);
-  // Below its reference ApoB costs nothing. The row is Healthy with its dot outside the reference's zone, so
-  // it has no bar, and a move of more than a tenth has no words.
-  expect(low("apob")).toMatchObject({ value: "78", list: "healthy", bar: null });
-  expect(low("apob")).not.toHaveProperty("change");
-  // Above it the reference is drawn, and the move reads against it.
-  expect(high("apob")).toMatchObject({ value: "110", list: "needsWork", change: { from: "150", direction: "down", better: true } });
-  expect(high("apob").bar!.from).toBeGreaterThan(high("apob").bar!.you);
-  const albumin = high("albumin");
+  const you = buildViews(input({ profile: { ...profile, age: 55 }, joined: earlier, checkins: [{ date, smoking: "never" }],
+    labs: [
+      { date: earlier, marker: "apob", value: 150, unit: "mg/dL" }, { date, marker: "apob", value: 110, unit: "mg/dL" },
+      { date: earlier, marker: "albumin", value: 4.9, unit: "g/dL" }, { date, marker: "albumin", value: 3.9, unit: "g/dL" },
+    ] })).you;
+  const row = (key: string) => you.factors.find(f => f.key === key)!;
+  // ApoB moved by more than a tenth, but its reference draws no bar.
+  expect(row("apob")).toMatchObject({ value: "110", list: "needsWork", bar: null });
+  expect(row("apob")).not.toHaveProperty("change");
+  const albumin = row("albumin");
   expect(albumin.change).toEqual({ from: "4.9", direction: "down", better: false });
   expect(albumin.bar!.from).toBeGreaterThan(albumin.bar!.you);
 });
@@ -756,7 +664,7 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
     }
     if (!row.bar) continue;
     const { you, youText, from, labels, zones } = row.bar;
-    expect(zones.some((z, i) => z.tone === "healthy" && z.to - (zones[i - 1]?.to ?? 0) >= 0.04 - 1e-9)).toBe(true);
+    expect(zones.some((z, i) => z.tone === "healthy" && z.to - (zones[i - 1]?.to ?? 0) >= 0.04)).toBe(true);
     // Every bar says the member's value in its own short text.
     expect(youText?.length, key).toBeGreaterThan(0);
     expect(youText, key).not.toMatch(/\d,\d{3}/);
