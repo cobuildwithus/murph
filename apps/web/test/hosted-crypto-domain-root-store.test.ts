@@ -72,9 +72,6 @@ const decodeText = TextDecoder.prototype.decode;
 const gcpKmsMock = vi.hoisted(() => ({
   client: null as HostedGcpKmsClient | null,
 }));
-const privyUserMock = vi.hoisted(() => ({
-  readHostedPrivyUserById: vi.fn(async (userId: string) => ({ id: userId })),
-}));
 
 vi.mock("../src/lib/hosted-crypto/gcp-kms", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/hosted-crypto/gcp-kms")>();
@@ -92,7 +89,6 @@ vi.mock("../src/lib/hosted-crypto/gcp-kms", async (importOriginal) => {
 
 afterEach(() => {
   gcpKmsMock.client = null;
-  privyUserMock.readHostedPrivyUserById.mockClear();
   restoreHostedSecureBoxTestCodec();
   vi.unstubAllEnvs();
 });
