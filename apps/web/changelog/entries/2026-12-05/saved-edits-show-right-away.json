@@ -9,6 +9,6 @@
     "summary": "When you change your details in About you, answer a Health question, delete a meal or finish a check-in, the app shows the change as soon as it saves, including after you close and reopen it.",
     "details": "Murph still finishes saving in the background. If it can't keep a change, such as a birth year that doesn't match your date of birth, the screen goes back to what was saved.",
     "relevanceTags": ["health", "reliability", "biological-age"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5679]
   }
 }
