@@ -1,14 +1,12 @@
 import type { HostedClinicalRecordsDirectoryMatch } from "@murphai/hosted-execution/clinical-records";
 
-import { MURPH_PUBLIC_SITE_URL } from "../site-metadata";
 import { clinicalProviderPlaceLabels, type ClinicalProviderSearchResultContract } from "./client-contracts";
 import type { DirectoryLocality, LocationCell } from "./directory-geography";
 import { ALL_DOCTOR_SOURCE_SYSTEMS, searchClinicalDoctors } from "./doctor-search";
+import { medicalRecordsConnectUrl } from "./medical-records-link";
 import { searchClinicalProviderDirectory } from "./provider-directory-store";
 import { clinicalLogoPath } from "./provider-logos";
 
-// The app's search box takes this many characters, so a link's name always works as a search.
-const FIND_NAME_MAX_LENGTH = 120;
 const ASSISTANT_MATCHES_PER_KIND = 5;
 
 function discoveryPlace(provider: ClinicalProviderSearchResultContract): string {
@@ -62,17 +60,6 @@ export async function searchCompanionProviders(input: {
   return { doctors, providers: providers.map(provider => appRow(provider, discovery)) };
 }
 
-/**
- * The link Murph texts for a portal. The app opens Find on it; a browser
- * without the app lands on the records connect page. The fragment is form
- * encoded, so a space is "+", and never reaches a server.
- */
-export function medicalRecordsFindUrl(portal: { id: string; name: string }): string {
-  const url = new URL("/connect/medical-records", MURPH_PUBLIC_SITE_URL);
-  url.hash = new URLSearchParams({ find: portal.name.slice(0, FIND_NAME_MAX_LENGTH).trimEnd(), provider: portal.id }).toString();
-  return url.toString();
-}
-
 /** The same search for Murph: a few hospitals and doctors in plain words, and a link for each that can connect now. */
 export async function searchClinicalRecordsDirectoryForAssistant(query: string, memberId: string): Promise<HostedClinicalRecordsDirectoryMatch[]> {
   const { doctors, providers } = await searchCompanionProviders({ query }, memberId);
@@ -83,7 +70,7 @@ export async function searchClinicalRecordsDirectoryForAssistant(query: string, 
       kind: "hospital" as const,
       name: provider.name,
       place: placeOf(provider.matchedFacility?.city, provider.matchedFacility?.state),
-      connectUrl: medicalRecordsFindUrl(provider),
+      connectUrl: medicalRecordsConnectUrl(provider.id),
     })),
     ...doctors.slice(0, ASSISTANT_MATCHES_PER_KIND).map(doctor => {
       const portal = doctor.portals[0];
@@ -93,7 +80,7 @@ export async function searchClinicalRecordsDirectoryForAssistant(query: string, 
         specialty: doctor.primarySpecialty || undefined,
         practice: doctor.practiceName || undefined,
         place: placeOf(doctor.city, doctor.state),
-        ...(portal && { recordsFrom: portal.name, connectUrl: medicalRecordsFindUrl(portal) }),
+        ...(portal && { recordsFrom: portal.name, connectUrl: medicalRecordsConnectUrl(portal.id) }),
       };
     }),
   ];

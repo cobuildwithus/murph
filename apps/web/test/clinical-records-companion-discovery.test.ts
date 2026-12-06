@@ -102,12 +102,19 @@ describe("companion hospital discovery", () => {
     else expect(result.providers[0].matchedFacility).not.toHaveProperty("approximateDistanceMiles");
   });
 
+  it("opens a link's place from its provider id alone, and lists nearby hospitals when the id is gone", async () => {
+    const linked = await post({ providerId: "epic-grove" }, geo("New%20York", "NY"));
+    expect(await linked.json()).toMatchObject({ doctors: [], providers: [{ id: "epic-grove", name: "Grove" }] });
+    const gone = await post({ providerId: "epic-gone" }, geo("New%20York", "NY"));
+    expect(await gone.json()).toMatchObject({ doctors: [], providers: [{ name: "Rill", place: "New York, NY" }] });
+    expect(searchClinicalDoctors).not.toHaveBeenCalled();
+  });
+
   it.each([
-    {}, { query: null }, { query: "a".repeat(121) }, { query: "a".repeat(4096) },
+    { query: null }, { query: "a".repeat(121) }, { query: "a".repeat(4096) },
     { query: "", near: null }, { query: "", near: { lat: 40.71, lon: -74 } },
     { query: "", near: { lat: 90, lon: -74 } }, { query: "", near: { lat: 40.7, lon: -74, radius: 500 } },
-    { query: "", city: "New York" }, { providerId: "epic-grove" }, { query: "Grove", providerId: 7 },
-    { query: "Grove", providerId: "a".repeat(101) },
+    { query: "", city: "New York" }, { providerId: 7 }, { providerId: "a".repeat(101) },
   ])("rejects invalid request bodies before falling back (%#)", async body => {
     const response = await post(body, geo("New York", "NY"));
     expect(response.status).toBe(400);

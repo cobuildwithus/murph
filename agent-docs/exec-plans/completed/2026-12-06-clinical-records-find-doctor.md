@@ -12,10 +12,11 @@ Help a member who cannot name a doctor or hospital recognize it in private chat,
 
 - A separate read-only tool, `murph.search_clinical_records_directory`, instead of an argument on the connect-link tool. The connect link issues a single-use member-bound claim with its own replay and per-turn rules; the search returns durable public links and replays safely. Each tool keeps one rule. It is offered exactly when the connect link is.
 - The tool runs the app's own Find search (`searchCompanionProviders`), so names, grouping, vendors and doctor matches cannot drift.
-- Companion `providers/search` takes an optional `providerId`. A current id returns only its grouped row, searched by its own name among its registrations so rank and the result cap cannot hide it; any other id leaves `query` to search. The app sends one request.
-- With no app, `/connect/medical-records` redirects to the existing `/records/connect?launch=clinical-records` launcher. No new web UI.
+- The link is `https://www.withmurph.ai/connect/medical-records?provider=<id>`. The owner wanted a link preview that names the place, and a fragment never reaches the server, so the public directory id moved into the query and the name left the link.
+- Companion `providers/search` takes an optional `providerId`, and an absent `query` is empty. A current id returns only its grouped row, searched by its own name among its registrations so rank and the result cap cannot hide it; any other id leaves `query` to search, so `{ providerId }` alone falls back to the nearby list.
+- A static `/connect/medical-records` page serves the preview. A metadata image file never sees the query, so the image is a route, `card?provider=<id>`, laid out in that one file on the shared `MurphHeroOg` frame as the approved design draws it. In a browser the page offers the iPhone app and the website's records launcher. No new records UI.
 
 ## Proof
 
-Web, Cloudflare port, runtime wiring, engine tool and planning suites cover name, city and ZIP search, doctors with and without a portal, link encoding, the pinned row and stale-id fallback, the app round trip, the no-app redirect and group exclusion. Affected typechecks and instruction budgets pass.
+Web, Cloudflare port, runtime wiring, engine tool and planning suites cover name, city and ZIP search, doctors with and without a portal, the link, the pinned row and stale-id fallback, the app round trip, the preview title and card for a known and an unknown place, the no-app page and group exclusion. Affected typechecks and instruction budgets pass.
 Completed: 2026-12-06

@@ -718,7 +718,7 @@ describe("hosted clinical records runtime port", () => {
 
   it("searches the records directory once more after a retryable failure and accepts only Find links", async () => {
     const matches = [{ kind: "hospital", name: "Harbor Valley Health", place: "Cove, ME",
-      connectUrl: "https://www.withmurph.ai/connect/medical-records#find=Harbor+Valley+Health&provider=epic-harbor-valley" }];
+      connectUrl: "https://www.withmurph.ai/connect/medical-records?provider=epic-harbor-valley" }];
     const bodies: unknown[] = [];
     const responses = [new Response(null, { status: 503 }), Response.json({ matches, ok: true })];
     const port = createHostedWebClinicalRecordsPort({
@@ -738,7 +738,7 @@ describe("hosted clinical records runtime port", () => {
     const forged = createHostedWebClinicalRecordsPort({
       boundUserId: "member_1",
       fetchImpl: async () => Response.json({ ok: true,
-        matches: [{ ...matches[0], connectUrl: "https://elsewhere.example.test/connect/medical-records#find=x&provider=y" }] }),
+        matches: [{ ...matches[0], connectUrl: "https://elsewhere.example.test/connect/medical-records?provider=epic-harbor-valley" }] }),
       timeoutMs: 5_000,
       transport: { mode: "proxy" },
     });

@@ -369,6 +369,7 @@ export function buildHostedWebNextConfig(
       "/opengraph-image": OG_SHARE_ASSET_TRACE_INCLUDES,
       "/connect/*/opengraph-image": CONNECT_LINK_OG_ICON_TRACE_INCLUDES,
       "/changelog/card/v1/[items]": OG_SHARE_ASSET_TRACE_INCLUDES,
+      "/connect/medical-records/card": OG_SHARE_ASSET_TRACE_INCLUDES,
       "/api/murph-contact-card": MURPH_CONTACT_CARD_AVATAR_TRACE_INCLUDES,
       "/api/ops/app-review-game": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,
       "/api/game/v1/home": APP_REVIEW_GAME_PHOTO_TRACE_INCLUDES,

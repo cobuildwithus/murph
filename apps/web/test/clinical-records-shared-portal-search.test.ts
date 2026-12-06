@@ -196,12 +196,12 @@ describe("a provider id from a Murph link", () => {
     findMany.mockResolvedValue([]);
     vi.stubEnv("CLINICAL_RECORDS_ORACLE_SEARCH", "1");
     expect((await companion({ query: "Clinic" })).providers.map((row: { id: string }) => row.id)).not.toContain(providerId);
-    expect(await companion({ query: "Clinic", providerId })).toMatchObject({
+    expect(await companion({ providerId })).toMatchObject({
       doctors: [], providers: [{ id: providerId, sharedPlaces: [shared], matchedFacility: { city: "Cove" } }],
     });
   });
 
-  it.each(["epic-retired", "oracle-00000000000000000000", "Not an id"])("searches the name when the id %s is gone or off", async providerId => {
+  it.each(["epic-retired", "oracle-00000000000000000000", "Not an id"])("leaves the query to search when the id %s is gone or off", async providerId => {
     findMany.mockResolvedValue([]);
     expect((await companion({ query: "Alder", providerId })).providers).toMatchObject([{ id: "epic-alder", sharedPlaces: ["Birch"] }]);
   });

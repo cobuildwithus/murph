@@ -82,10 +82,6 @@ describe("the connect link page", () => {
     await expect(page("whoop")).rejects.toThrow("redirect:/connect#whoop");
   });
 
-  it("sends a medical records link to the records connect page, which needs no app", async () => {
-    await expect(page("medical-records")).rejects.toThrow("redirect:/records/connect?launch=clinical-records");
-  });
-
   it.each(["not-a-source", "strava", "dexcom", "google-fit", "mobvoi-health", "../settings"])(
     "sends an unknown or paused source (%s) to the website's connect page",
     async (source) => {

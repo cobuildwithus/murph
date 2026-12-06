@@ -13,7 +13,8 @@ export const POST = withClinicalJsonError(async (request: Request) => {
     if (error instanceof RequestBodyTooLargeError) throw new RequestInputError("Invalid provider search.");
     throw error;
   });
-  const { query, providerId } = body;
+  // A link from Murph sends only its provider id, so an absent query is an empty one.
+  const { query = "", providerId } = body;
   if (typeof query !== "string" || query.length > 120 || Object.keys(body).some(key => !SEARCH_FIELDS.has(key))
     || (providerId !== undefined && (typeof providerId !== "string" || providerId.length > 100))) {
     throw new RequestInputError("Invalid provider search.");

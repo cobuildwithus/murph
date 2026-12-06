@@ -104,9 +104,9 @@ export const hostedClinicalRecordsDirectorySearchRequestSchema = z.object({
   query: z.string().trim().min(2).max(120),
 }).strict();
 
-// The public app link for one portal: `#find=<name>&provider=<id>`, form encoded.
-const medicalRecordsFindUrlSchema = z.string().max(1_024)
-  .regex(/^https:\/\/www\.withmurph\.ai\/connect\/medical-records#find=[^#&]+&provider=[a-z0-9-]+$/u);
+// The public link for one place: its directory id and nothing about the member.
+const medicalRecordsConnectUrlSchema = z.string().max(200)
+  .regex(/^https:\/\/www\.withmurph\.ai\/connect\/medical-records\?provider=[a-z0-9-]+$/u);
 const directoryText = (max: number) => z.string().min(1).max(max).optional();
 
 export const hostedClinicalRecordsDirectoryMatchSchema = z.discriminatedUnion("kind", [
@@ -114,7 +114,7 @@ export const hostedClinicalRecordsDirectoryMatchSchema = z.discriminatedUnion("k
     kind: z.literal("hospital"),
     name: z.string().min(1).max(160),
     place: directoryText(240),
-    connectUrl: medicalRecordsFindUrlSchema,
+    connectUrl: medicalRecordsConnectUrlSchema,
   }).strict(),
   z.object({
     kind: z.literal("doctor"),
@@ -123,7 +123,7 @@ export const hostedClinicalRecordsDirectoryMatchSchema = z.discriminatedUnion("k
     practice: directoryText(160),
     place: directoryText(240),
     recordsFrom: directoryText(160),
-    connectUrl: medicalRecordsFindUrlSchema.optional(),
+    connectUrl: medicalRecordsConnectUrlSchema.optional(),
   }).strict(),
 ]);
 

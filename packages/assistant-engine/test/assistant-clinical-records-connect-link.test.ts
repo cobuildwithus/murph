@@ -209,7 +209,7 @@ describe('assistant Clinical Records connect-link tool', () => {
 })
 
 describe('assistant Clinical Records directory search tool', () => {
-  const FIND_URL = 'https://www.withmurph.ai/connect/medical-records#find=Lakeview+Health&provider=epic-lakeview'
+  const CONNECT_URL = 'https://www.withmurph.ai/connect/medical-records?provider=epic-lakeview'
 
   it('is offered with the connect link and takes one bounded query', () => {
     expect(resolveMurphDynamicTools({ clinicalRecordsConnectLinkAvailable: true }))
@@ -229,7 +229,7 @@ describe('assistant Clinical Records directory search tool', () => {
   it('returns the matches it finds and forwards cancellation', async () => {
     const controller = new AbortController()
     const matches = [
-      { kind: 'hospital' as const, name: 'Lakeview Health', place: 'Fairmont, OR', connectUrl: FIND_URL },
+      { kind: 'hospital' as const, name: 'Lakeview Health', place: 'Fairmont, OR', connectUrl: CONNECT_URL },
       { kind: 'doctor' as const, name: 'Rowan Ashby', specialty: 'Pediatrics', place: 'Fairmont, OR' },
     ]
     const search = vi.fn(async () => ({ matches, ok: true as const }))

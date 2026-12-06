@@ -95,7 +95,7 @@ The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 | Method and path | Body | Response |
 | --- | --- | --- |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
-| POST `providers/search` | `{ query, near?: { lat, lon }, providerId? }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each; a `providerId` that still names a portal returns only its grouped row and no doctors, otherwise `query` searches as usual |
+| POST `providers/search` | `{ query?, near?: { lat, lon }, providerId? }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each; an absent `query` is empty; a `providerId` that still names a portal returns only its grouped row and no doctors, otherwise `query` searches as usual |
 | POST `providers/doctor-lookup` | `{ query, city?, state?, near? }` | `{ ok: true, status, doctors, fallback }` |
 | POST `providers/office-requests` | `{ doctorDisplayName, matchSource, npi?, practiceName?, city?, state?, postalCode?, websiteUrl? }` | `{ ok: true, requestId, alreadyRequested, requestedAt }` |
 | POST `start` | `{ providerId, appReturn }` | `{ authorizationUrl, completionProof }` |
@@ -795,14 +795,18 @@ automatic transport replay because it creates the live single-use claim.
 member through `/api/internal/clinical-records/directory-search` and returns up to five
 hospitals and five doctors. It is offered exactly when the connect-link tool is, and is
 read-only, so the transport replays it once. Each place that can connect carries
-`https://www.withmurph.ai/connect/medical-records#find=<name>&provider=<id>`: the
-fragment is form encoded (`+` for a space), `find` is the portal's name cut to 120
-characters and `provider` its directory id. The app decodes it once and sends both to
-companion `providers/search` as `query` and `providerId`; the AASA `/connect/?*` claim
-covers the path. A browser without the app is redirected to the stable
-`/records/connect?launch=clinical-records` launcher, which ignores the fragment; browser
-retirement must move this redirect with the launcher. The `health-records` skill owns the
-conversation for a member who cannot name the place.
+`https://www.withmurph.ai/connect/medical-records?provider=<id>`, the public directory
+id and nothing about the member. The app reads `provider` and sends companion
+`providers/search` `{ providerId }`; a gone id falls back to the nearby list. The AASA
+`/connect/?*` claim covers the path. In a browser the static
+`app/connect/medical-records` page serves the preview: `og:title` is "Connect <place> to
+Murph" and the image is `/connect/medical-records/card?provider=<id>`, the place's name
+over "Connect your medical records." in the Murph share frame. A missing id, or one the
+public directory does not list without a member (athenahealth and preview ids), gets
+"Connect medical records | Murph" and the plain card. The page offers the iPhone app,
+and the website's records launcher for someone who cannot use it; web records
+retirement must remove that link. The `health-records` skill owns the conversation for a
+member who cannot name the place.
 
 Once an import is queued, the retrieval runtime uses four signed POST operations:
 

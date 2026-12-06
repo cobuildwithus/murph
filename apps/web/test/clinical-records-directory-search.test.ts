@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { POST as companionSearch } from "../app/api/clinical-records/companion/providers/search/route";
 import { POST as directorySearch } from "../app/api/internal/clinical-records/directory-search/route";
-import { medicalRecordsFindUrl } from "@/src/lib/clinical-records/companion-provider-search";
+import { medicalRecordsConnectUrl } from "@/src/lib/clinical-records/medical-records-link";
 
 const mocks = vi.hoisted(() => ({ findMany: vi.fn(), searchClinicalDoctors: vi.fn() }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ clinicalRecordConnection: { findMany: mocks.findMany } }) }));
@@ -35,7 +35,7 @@ vi.mock("@/src/lib/clinical-records/provider-directory.v2.json", async () => {
   } };
 });
 
-const HARBOR_URL = "https://www.withmurph.ai/connect/medical-records#find=Harbor+Valley+Health&provider=epic-harbor-valley";
+const HARBOR_URL = "https://www.withmurph.ai/connect/medical-records?provider=epic-harbor-valley";
 const FENCE = {
   "x-hosted-runtime-attempt-id": "attempt_directory_1",
   "x-hosted-runtime-lease-generation": "3",
@@ -91,9 +91,9 @@ describe("Murph's records directory search", () => {
   it("opens the same place in the app that Murph linked", async () => {
     const [match] = (await (await search({ query: "St. Elm" })).json()).matches;
     mocks.searchClinicalDoctors.mockClear();
-    const fragment = new URLSearchParams(new URL(match.connectUrl).hash.slice(1));
+    const providerId = new URL(match.connectUrl).searchParams.get("provider");
     const response = await companionSearch(new Request("https://app.example.test/api/clinical-records/companion/providers/search", {
-      method: "POST", body: JSON.stringify({ query: fragment.get("find"), providerId: fragment.get("provider") }),
+      method: "POST", body: JSON.stringify({ providerId }),
     }));
     expect(await response.json()).toMatchObject({ doctors: [], providers: [{ id: "epic-st-elms", name: "St. Elm's Children's & Family Care" }] });
     expect(mocks.searchClinicalDoctors).not.toHaveBeenCalled();
@@ -109,20 +109,8 @@ describe("Murph's records directory search", () => {
   });
 });
 
-describe("the medical records Find link", () => {
-  it("form encodes the name so spaces and punctuation survive one decode", () => {
-    const name = "St. Elm's Children's & Family Care #2 (North+South)";
-    const url = medicalRecordsFindUrl({ id: "epic-st-elms", name });
-    expect(url).toBe("https://www.withmurph.ai/connect/medical-records"
-      + "#find=St.+Elm%27s+Children%27s+%26+Family+Care+%232+%28North%2BSouth%29&provider=epic-st-elms");
-    const fragment = new URLSearchParams(new URL(url).hash.slice(1));
-    expect(Object.fromEntries(fragment)).toEqual({ find: name, provider: "epic-st-elms" });
-  });
-
-  it("keeps the name short enough for the app's search box", () => {
-    const url = medicalRecordsFindUrl({ id: "epic-long", name: `${"Lakeside ".repeat(20)}Clinic` });
-    const find = new URLSearchParams(new URL(url).hash.slice(1)).get("find")!;
-    expect(find.length).toBeLessThanOrEqual(120);
-    expect(find).toBe(find.trim());
+describe("the medical records link", () => {
+  it("carries only the public directory id", () => {
+    expect(medicalRecordsConnectUrl("epic-st-elms")).toBe("https://www.withmurph.ai/connect/medical-records?provider=epic-st-elms");
   });
 });
