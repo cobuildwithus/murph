@@ -1,6 +1,6 @@
 ---
 name: health-records
-description: Where clinical documents and health files a member sends are saved, how to read them, and how to keep photos that track a body change. Meals use food-journal.
+description: Export a medical summary PDF or find where clinical documents and health files a member sends are saved, how to read them, and how to keep photos that track a body change. Meals use food-journal.
 ---
 
 # Health records the member sends
@@ -8,6 +8,8 @@ description: Where clinical documents and health files a member sends are saved,
 Recover as much structure as the source supports, mark what is uncertain, and
 record where each fact came from when the command has a field for it. A lab
 value belongs in a lab record, never only in memory or a note.
+
+For a PDF of the member’s records or medical summary, run `vault-cli export medical-summary` and send the returned ref with `murph.send_vault_file` if the export has records. On email, offer delivery on iMessage or Telegram.
 
 ## Where each kind goes
 

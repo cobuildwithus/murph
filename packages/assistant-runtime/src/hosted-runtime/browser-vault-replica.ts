@@ -207,6 +207,7 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
 }): Promise<BrowserVaultReplica> {
   const {
     createBrowserVaultReplica,
+    readMedicalSummaryIdentity,
     readBrowserVaultReplicaSource,
   } = await import("@murphai/query/browser-replica-server");
   input.onRefreshStep?.("replica_construction_source_read");
@@ -230,8 +231,10 @@ export async function createHostedBrowserVaultReplicaForSourceState(input: {
   input.signal?.throwIfAborted();
 
   input.onRefreshStep?.("replica_construction_projection");
+  const { identity, demographics } = await readMedicalSummaryIdentity(input.vaultRoot);
   return await createBrowserVaultReplica({
-    demographics: (await readReplicaDemographics(input.vaultRoot)) ?? undefined,
+    summaryIdentity: identity,
+    demographics,
     displayName: await readReplicaDisplayName(input.vaultRoot),
     experimentOutcomes: outcomeProjection.outcomes,
     generatedAt: input.generatedAt,

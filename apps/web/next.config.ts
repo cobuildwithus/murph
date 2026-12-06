@@ -115,7 +115,7 @@ const MURPH_CONTACT_CARD_AVATAR_TRACE_INCLUDES = [
 // The footer availability indicator reads the incident.io status-page summary
 // from the browser, so the status-page origin must be reachable client-side.
 const STATUS_PAGE_CONNECT_SOURCES = ["https://status.withmurph.ai"] as const;
-const HOSTED_WEB_SERVER_EXTERNAL_PACKAGES = ["@temporalio/client"];
+const HOSTED_WEB_SERVER_EXTERNAL_PACKAGES = ["@temporalio/client", "pdfkit"];
 
 const appDir = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -356,6 +356,7 @@ export function buildHostedWebNextConfig(
       webpackMemoryOptimizations: true,
     },
     outputFileTracingIncludes: {
+      "/api/clinical-records/companion/summary-pdf": ["./app/fonts/Fraunces-400.ttf", "./app/fonts/DMSans-400.ttf"],
       "/api/internal/hosted-execution/groups/tool": ["../../agent-docs/assets/murph-character-sheet-v1.png"],
       "/measurement-methods/[measurementMethodId]": [
         "../../packages/health-commons/generated/web/routes/index.json",

@@ -94,6 +94,7 @@ The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 
 | Method and path | Body | Response |
 | --- | --- | --- |
+| GET `summary-pdf` | — | Inline `application/pdf`, `Cache-Control: no-store`. Empty records return 404 `SUMMARY_EMPTY`. A missing, stale or older publication schedules a refresh and returns retryable 503 `SUMMARY_NOT_READY`. A read or render failure returns retryable 503 `SUMMARY_UNAVAILABLE`. The bearer session and health-data consent are checked again before release. |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
 | POST `providers/search` | `{ query, near?: { lat, lon } }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each |
 | POST `providers/doctor-lookup` | `{ query, city?, state?, near? }` | `{ ok: true, status, doctors, fallback }` |

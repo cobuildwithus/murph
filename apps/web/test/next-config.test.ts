@@ -287,8 +287,8 @@ test("next.config externalizes one Temporal client instance in every server arti
     createHostedWebSmokeEnvironment(createProcessEnv({})),
   );
 
-  assert.deepEqual(smokeNextConfig.serverExternalPackages, ["@temporalio/client"]);
-  assert.deepEqual(productionNextConfig.serverExternalPackages, ["@temporalio/client"]);
+  assert.deepEqual(smokeNextConfig.serverExternalPackages, ["@temporalio/client", "pdfkit"]);
+  assert.deepEqual(productionNextConfig.serverExternalPackages, ["@temporalio/client", "pdfkit"]);
 });
 
 test("hosted web smoke can isolate concurrent dev and production runs with a dist-dir suffix", () => {

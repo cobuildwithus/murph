@@ -1,3 +1,4 @@
+import { medicalSummarySchema } from "../medical-summary.ts";
 import { DETAILED_WORKOUT_TYPES } from "./activity-session-types.ts";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { requireNonNegativeDecimalSeq } from "@murphai/contracts/browser-vault";
@@ -146,6 +147,7 @@ export function parseBrowserVaultReplica(value: unknown, label = "Browser vault 
     ...(record.strengthSessions === undefined ? {} : { strengthSessions: strengthSessionsSchema.parse(record.strengthSessions) }),
     ...(record.activitySessions === undefined ? {} : { activitySessions: activitySessionsSchema.parse(record.activitySessions) }),
     ...(record.runs === undefined ? {} : { runs: companionRunsProjectionSchema.parse(record.runs) }),
+    ...(record.medicalSummary === undefined ? {} : { medicalSummary: medicalSummarySchema.parse(record.medicalSummary) }),
     labResultRows: readOptionalArray(record.labResultRows, `${label}.labResultRows`).map((entry, index) =>
       parseLabResultRow(entry, `${label}.labResultRows[${index}]`)
     ),
@@ -443,6 +445,7 @@ export function parseBrowserVaultLabsShard(
 
   return {
     identity: parseShardIdentity(record.identity, `${label}.identity`),
+    ...(record.medicalSummary === undefined ? {} : { medicalSummary: medicalSummarySchema.parse(record.medicalSummary) }),
     labResultRows: requireArray(record.labResultRows, `${label}.labResultRows`).map((entry, index) =>
       parseLabResultRow(entry, `${label}.labResultRows[${index}]`)
     ),

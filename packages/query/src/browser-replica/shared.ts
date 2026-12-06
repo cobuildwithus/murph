@@ -1,3 +1,4 @@
+import type { MedicalSummary } from "../medical-summary.ts";
 import type { StrengthSession, DetailedWorkout, ProjectedActivitySession } from "./activity-session-types.ts";
 import type { CanonicalRecordClass } from "../canonical-entities.ts";
 import type {
@@ -271,6 +272,7 @@ export interface BrowserVaultReplica {
   /** Highest system-mailbox laneSeq guaranteed reflected for member actions in this replica. */
   memberActionsThrough?: string;
   labResultRows: BrowserVaultLabResultRow[];
+  medicalSummary?: MedicalSummary;
   /** Absent only on replicas produced before the derived Journal view shipped. */
   journal?: JournalView;
   /** Absent on older replicas or when canonical timezone is unavailable. */
@@ -354,10 +356,11 @@ export type BrowserVaultMetricsIndexReplica = BrowserVaultCoreReplica & Pick<
 
 export type BrowserVaultLabsReplica = BrowserVaultCoreReplica & Pick<
   BrowserVaultReplica,
-  "labResultRows"
+  "labResultRows" | "medicalSummary"
 >;
 
 export interface CreateBrowserVaultReplicaInput {
+  summaryIdentity?: Pick<MedicalSummary, "name" | "dob">;
   demographics?: MemoryDemographics;
   /** Resolved vault name; absent on older replicas or when unreadable. */
   displayName?: string;
@@ -474,7 +477,7 @@ export interface BrowserVaultInteractiveQueryClient extends BrowserVaultCoreQuer
   capability: "core+metrics-partial+labs";
   loadedMetricBuckets: readonly BrowserVaultMetricBucketId[];
   metricCoverage: BrowserVaultInteractiveMetricsQueryClient["metricCoverage"];
-  replica: BrowserVaultMetricsIndexReplica & Pick<BrowserVaultReplica, "labResultRows">;
+  replica: BrowserVaultMetricsIndexReplica & Pick<BrowserVaultReplica, "labResultRows" | "medicalSummary">;
 }
 
 export interface BrowserVaultLabsQueryClient extends BrowserVaultCoreQueryAccess, BrowserVaultLabsQueryAccess {

@@ -384,7 +384,7 @@ function buildStableRouteCapabilityBlocks(
         : null,
     ),
     directOnly("route.member-content-saving", buildAssistantMemberContentSavingText),
-    directOnly("route.vault-file-sends", buildAssistantVaultFileSendGuidanceText),
+    directOnly("route.vault-file-sends", () => buildAssistantVaultFileSendGuidanceText(input.channel)),
     buildAssistantStableExecutionGuidanceBlocks(input),
     directOnly("route.computer-use", buildAssistantComputerUseGuidanceText),
     directOnly("route.phone-calls", buildAssistantPhoneCallGuidanceText),
@@ -1636,7 +1636,7 @@ function buildAssistantMemberContentSavingText(): string {
 - In this private conversation, health information the member sends or tells you is yours to save with its source. No request is needed and you do not ask: messages, voice notes, photos, screenshots, PDFs, exports, labels, lab results, visit notes, meals, workouts, symptoms. That includes facts they mention while asking for advice, such as a symptom, something they did, or relevant context: save them in the same turn as your answer. Skip saving only when they ask you not to keep it, ask for a one-off analysis, or the content is hypothetical. Help with anything urgent first.
 - Save each fact once, in the record made for it: \`blood-test\` for blood labs and \`diagnostic-test\` for other tests such as stool or microbiome kits; \`measurement\` for vitals and body values; the meal and workout commands; for medicines, \`regimen save --kind medication\` for a current regimen with its status and dates, \`vault-cli medication history add\` for a finished course, and \`event medication-intake add\` for one dose at a specific time; a regimen for supplements; \`encounter\` for visits and clinical documents; \`capture\` for photos kept to track change; and a Journal note for lived facts no typed record holds. Memory and freeform notes can add context but never replace these.
 - Journal notes: one \`vault-cli event note add\` per independent fact; a symptom and something they did are separate notes. Read \`$MURPH_ASSISTANT_SKILLS_ROOT/journal/SKILL.md\` once before writing or correcting notes or answering whether something was saved; it gives the write contract, so no help or schema preflight is needed. Never surface Journal content in a group.
-- Before saving clinical documents, lab reports, medication lists, allergy statements, PDFs, exports, audio or video, or photos kept to track a body change, read \`$MURPH_ASSISTANT_SKILLS_ROOT/health-records/SKILL.md\`. Meals go through food-journal.
+- Before exporting a medical summary or saving clinical documents, lab reports, medication lists, allergy statements, PDFs, exports, audio or video, or photos kept to track a body change, read \`$MURPH_ASSISTANT_SKILLS_ROOT/health-records/SKILL.md\`. Meals go through food-journal.
 - Save what was reported, as reported. Do not save a cause or diagnosis, even one the member suggests, and do not save passing remarks, your own guesses about their state of mind, or anything they declined.
 - Save what is clear now. Omit unreported workout duration, symptom severity, and intake dose and unit. Include dose and unit only as a known pair. Ask for these details only when the member wants them tracked, then update the same record. If nothing structured can be recovered, keep the original through an attachment, document, capture, manifest, or import, and say what is still unparsed. If even that fails, say plainly that it was not saved. Nothing the member sends should end up only in a chat reply, a casual note, or memory.
 - When the member asks whether something was saved, or says they cannot see it, read the record now with a list or show command and answer from what comes back. Do not answer from memory of the earlier save, and do not save it a second time; if the read shows it is missing, save it then and say so. Say you cannot tell why they do not see it rather than guessing at a filter or a sync problem, and do not tell them to change settings or say you refreshed or fixed anything.
@@ -1646,9 +1646,10 @@ function buildAssistantMemberContentSavingText(): string {
 - Keep routine saves quiet. The member can see and correct what is saved, decline collection, and have memory notes forgotten. Typed records are corrected or marked through their own commands, so do not promise that everything can be deleted.`;
 }
 
-function buildAssistantVaultFileSendGuidanceText(): string {
+function buildAssistantVaultFileSendGuidanceText(channel: string | null): string {
   return [
     "Vault file sends:",
+    ...(channel?.toLowerCase() === "email" ? ["This conversation is on email. For a medical summary PDF, invite the member to request it in iMessage or Telegram, where they can approve delivery."] : []),
     "- Read file-send before calling `send_vault_file` for a saved file, a newly made file, an export, or a ZIP, and before replying when the member says they approved a file, asks whether it arrived, or wants to see or cancel files waiting for approval.",
   ].join("\n");
 }

@@ -106,7 +106,7 @@ export interface BrowserVaultMetricsShard extends Pick<
 
 export type BrowserVaultMetricsIndexShard = BrowserVaultMetricsShard;
 
-export interface BrowserVaultLabsShard extends Pick<BrowserVaultReplica, "labResultRows"> {
+export interface BrowserVaultLabsShard extends Pick<BrowserVaultReplica, "labResultRows" | "medicalSummary"> {
   identity: BrowserVaultReplicaShardIdentity;
   schema: typeof BROWSER_VAULT_LABS_SHARD_SCHEMA;
 }
@@ -195,7 +195,7 @@ export async function splitBrowserVaultReplica(
       timelineRows: replica.timelineRows,
       weeklySampleSummaries: replica.weeklySampleSummaries,
     },
-    labs: { identity, labResultRows: replica.labResultRows, schema: BROWSER_VAULT_LABS_SHARD_SCHEMA },
+    labs: { identity, ...(replica.medicalSummary && { medicalSummary: replica.medicalSummary }), labResultRows: replica.labResultRows, schema: BROWSER_VAULT_LABS_SHARD_SCHEMA },
     metricBuckets: emptyBuckets,
     metrics: {
       experimentOutcomes: replica.experimentOutcomes ?? [],
@@ -216,7 +216,7 @@ export function assembleBrowserVaultReplicaShards(shards: BrowserVaultReplicaSha
   const metricsFields = assembleBrowserVaultMetricsReplicaFields(shards.core, shards.metrics, shards.metricBuckets);
   requireSchema(shards.labs.schema, BROWSER_VAULT_LABS_SHARD_SCHEMA, "Browser vault labs shard.schema");
   requireMatchingIdentity(shards.core.identity, shards.labs.identity, "labs");
-  return attachLazySearchRows({ ...metricsFields, labResultRows: shards.labs.labResultRows }, shards.core.entities);
+  return attachLazySearchRows({ ...metricsFields, ...(shards.labs.medicalSummary && { medicalSummary: shards.labs.medicalSummary }), labResultRows: shards.labs.labResultRows }, shards.core.entities);
 }
 
 export function assembleBrowserVaultCoreReplica(core: BrowserVaultCoreShard): BrowserVaultCoreReplica {
@@ -384,7 +384,7 @@ export function markBrowserVaultMetricBucketShardVerified(
 export function assembleBrowserVaultLabsReplica(core: BrowserVaultCoreShard, labs: BrowserVaultLabsShard): BrowserVaultLabsReplica {
   requireSchema(labs.schema, BROWSER_VAULT_LABS_SHARD_SCHEMA, "Browser vault labs shard.schema");
   requireMatchingIdentity(core.identity, labs.identity, "labs");
-  return attachLazySearchRows({ ...assembleBrowserVaultCoreReplicaFields(core), labResultRows: labs.labResultRows }, core.entities);
+  return attachLazySearchRows({ ...assembleBrowserVaultCoreReplicaFields(core), ...(labs.medicalSummary && { medicalSummary: labs.medicalSummary }), labResultRows: labs.labResultRows }, core.entities);
 }
 
 export function hasAllBrowserVaultMetricBuckets(

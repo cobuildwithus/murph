@@ -49,6 +49,7 @@ import {
   toBrowserVaultMetricRows,
   type BrowserVaultRequestedMetric,
 } from "./metric-points.ts";
+import { buildMedicalSummary } from "../medical-summary.ts";
 import { toBrowserVaultLabResultRows } from "./lab-results.ts";
 import { projectBrowserTrainingSession } from "./training.ts";
 import { stringifyJsonCooperatively } from "./json.ts";
@@ -145,6 +146,7 @@ async function projectReplica(
       asOf: addDaysToIsoDate(generatedAt.slice(0, 10), 1),
     }),
     labResultRows,
+    medicalSummary: buildMedicalSummary(defaultProjectedVault.entities, labResultRows, input.summaryIdentity ?? { name: input.displayName ?? null, dob: null }),
     metricGoalProgressRows: buildMetricGoalProgressRows(defaultProjectedVault.entities, allMetricPoints, generatedAt),
     metricRows,
     metricSelectionRows,

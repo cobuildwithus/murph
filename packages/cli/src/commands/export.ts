@@ -100,6 +100,17 @@ export function registerExportCommands(cli: Cli.Cli, services: VaultServices) {
     description: 'Export commands routed through the query layer.',
   })
 
+  exportCli.command('medical-summary', {
+    description: 'Create a medical summary PDF for delivery to the member.',
+    args: emptyArgsSchema,
+    options: withBaseOptions(),
+    output: z.object({ ref: pathSchema.nullable(), message: z.string() }),
+    async run({ options }) {
+      const { exportMedicalSummary } = await import('./export-medical-summary.js')
+      return exportMedicalSummary(options.vault)
+    },
+  })
+
   const packCli = Cli.create('pack', {
     description: 'Build and inspect derived export packs.',
   })
