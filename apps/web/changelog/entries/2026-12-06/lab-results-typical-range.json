@@ -9,6 +9,6 @@
     "summary": "On Health, a blood result whose lab report came without a range now shows Murph's typical adult range for that test, and reads as in range, high or low against it.",
     "details": "Your lab's own range and flag always come first: Murph's range is used only when the report has no range at all, and never against a high, low or normal your lab gave. Tests that differ between men and women use the sex in your profile. A few tests have no single typical range, such as ratios and the hormones that change through a woman's cycle, and still show without one. These ranges never change your age.",
     "relevanceTags": ["health", "labs"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5692]
   }
 }
