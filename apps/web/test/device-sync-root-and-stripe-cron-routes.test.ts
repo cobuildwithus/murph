@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getPrisma: vi.fn(),
   drainGameChatLifecycle: vi.fn(),
   dispatchDueHostedStripeEvents: vi.fn(),
+  recoverMissedHostedUsageCreditDirectPaymentEvents: vi.fn(),
   requireVercelCronRequest: vi.fn(),
 }));
 
@@ -34,6 +35,10 @@ vi.mock("@/src/lib/hosted-onboarding/stripe-event-reconciliation", () => ({
   dispatchDueHostedStripeEvents: mocks.dispatchDueHostedStripeEvents,
 }));
 
+vi.mock("@/src/lib/hosted-onboarding/usage-credit-direct-payment-event-recovery", () => ({
+  recoverMissedHostedUsageCreditDirectPaymentEvents:
+    mocks.recoverMissedHostedUsageCreditDirectPaymentEvents,
+}));
 vi.mock("@/src/lib/game/chat-lifecycle", () => ({ drainGameChatLifecycle: mocks.drainGameChatLifecycle }));
 
 vi.mock("@/src/lib/prisma", () => ({
@@ -180,6 +185,10 @@ describe("hosted onboarding Stripe cron route", () => {
       sent: 0,
     });
     mocks.dispatchDueHostedStripeEvents.mockResolvedValue(["evt_paid", "evt_trial"]);
+    mocks.recoverMissedHostedUsageCreditDirectPaymentEvents.mockResolvedValue({
+      checked: 0,
+      recoveredEventIds: [],
+    });
     mocks.requireVercelCronRequest.mockReturnValue(undefined);
   });
 
@@ -204,6 +213,9 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.dispatchDueHostedStripeEvents).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
     });
+    expect(mocks.recoverMissedHostedUsageCreditDirectPaymentEvents).toHaveBeenCalledWith({
+      prisma: { label: "test-prisma" },
+    });
     expect(
       mocks.requireVercelCronRequest.mock.invocationCallOrder[0],
     ).toBeLessThan(mocks.getPrisma.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY);
@@ -222,7 +234,32 @@ describe("hosted onboarding Stripe cron route", () => {
         recoveryRequired: 0,
       },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
+      directPaymentEventRecovery: { checked: 0, recoveredEventIds: [] },
     });
+  });
+
+  it("reports a failed direct-payment event recovery by fixed reason without failing the cron", async () => {
+    mocks.recoverMissedHostedUsageCreditDirectPaymentEvents.mockRejectedValueOnce(
+      new Error("Synthetic private detail."),
+    );
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const response = await hostedOnboardingStripeCronRoute.GET(
+      new Request("https://join.example.test/api/internal/hosted-onboarding/stripe/cron"),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      directPaymentEventRecovery: { kind: "failed" },
+      dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
+    });
+    expect(info).toHaveBeenCalledWith(expect.any(String), {
+      diagnostic: "hosted-onboarding.direct-payment-event-recovery",
+      kind: "cron_failed",
+      reason: "unhandled",
+    });
+    expect(JSON.stringify(info.mock.calls)).not.toContain("Synthetic private detail");
+    info.mockRestore();
   });
 
   it("logs a failed game drain by fixed reason and still reports Stripe reconciliation", async () => {
@@ -272,6 +309,7 @@ describe("hosted onboarding Stripe cron route", () => {
         recoveryRequired: 0,
       },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
+      directPaymentEventRecovery: { checked: 0, recoveredEventIds: [] },
     });
   });
 
@@ -294,6 +332,7 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.dispatchHostedGroupSponsorshipRefills).not.toHaveBeenCalled();
     expect(mocks.drainHostedGroupJoinOutreachSweep).not.toHaveBeenCalled();
     expect(mocks.dispatchDueHostedStripeEvents).not.toHaveBeenCalled();
+    expect(mocks.recoverMissedHostedUsageCreditDirectPaymentEvents).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({
       error: {
         code: "VERCEL_CRON_UNAUTHORIZED",

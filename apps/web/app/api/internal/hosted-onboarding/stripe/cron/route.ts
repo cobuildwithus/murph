@@ -6,6 +6,7 @@ import { isHostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
 import { logHostedOnboardingDiagnostic } from "@/src/lib/hosted-onboarding/logging";
 import { dispatchDueHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
+import { recoverMissedHostedUsageCreditDirectPaymentEvents } from "@/src/lib/hosted-onboarding/usage-credit-direct-payment-event-recovery";
 import { getPrisma } from "@/src/lib/prisma";
 
 export const maxDuration = 180;
@@ -16,7 +17,13 @@ export const GET = withJsonError(async (request: Request) => {
   // This is the existing minute-level hosted-onboarding sweep. Pre-member
   // outreach cannot belong to a member runtime/system mailbox, and the hourly
   // contact-card sweep is too coarse for paced backlog drainage.
-  const [groupJoinOutreach, groupSponsorshipRefills, dispatchedStripeEventIds, gameChatLifecycle] = await Promise.all([
+  const [
+    groupJoinOutreach,
+    groupSponsorshipRefills,
+    dispatchedStripeEventIds,
+    directPaymentEventRecovery,
+    gameChatLifecycle,
+  ] = await Promise.all([
     // Outreach shares this sweep, so its failure must not fail a
     // billing-critical cron. The drain owns durable deferral/retry state, so
     // the next invocation retries the same row; swallowing here only keeps
@@ -41,6 +48,15 @@ export const GET = withJsonError(async (request: Request) => {
     dispatchDueHostedStripeEvents({
       prisma,
     }),
+    // A saved-card payment grants only through its Stripe event. If the push
+    // never arrives, pull that same event into the webhook receipt.
+    recoverMissedHostedUsageCreditDirectPaymentEvents({ prisma }).catch((error: unknown) => {
+      logHostedOnboardingDiagnostic("hosted-onboarding.direct-payment-event-recovery", {
+        kind: "cron_failed",
+        reason: isHostedOnboardingError(error) ? error.code : "unhandled",
+      });
+      return { kind: "failed" as const };
+    }),
     drainGameChatLifecycle({ prisma, signal: request.signal }).catch((error: unknown) => {
       logHostedOnboardingDiagnostic("game.chat-lifecycle-drain", {
         kind: "cron_failed",
@@ -54,6 +70,7 @@ export const GET = withJsonError(async (request: Request) => {
     groupJoinOutreach,
     groupSponsorshipRefills,
     dispatchedStripeEventIds,
+    directPaymentEventRecovery,
     gameChatLifecycle,
   });
 });

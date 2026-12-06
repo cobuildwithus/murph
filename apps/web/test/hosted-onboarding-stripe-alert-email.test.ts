@@ -10,6 +10,7 @@ vi.mock("next/server", () => ({
 
 import {
   buildHostedStripeOperationCorrelationId,
+  sendHostedStripeMissedWebhookAlert,
   sendHostedStripeOperationFailureAlert,
   sendHostedStripePaymentFailureEventAlert,
   sendHostedStripeReconciliationFailureAlert,
@@ -247,6 +248,36 @@ describe("hosted Stripe alert email", () => {
       "error code: HOSTED_STRIPE_EVENT_RETRIEVE_RETRY_REQUIRED",
     );
     expect(sendEmail.mock.calls[0]?.[0].text).toContain("mode: test");
+  });
+
+  it("tells the operator a payment event was pulled because its webhook never arrived", async () => {
+    const sendEmail = createSendEmailMock();
+
+    await expect(sendHostedStripeMissedWebhookAlert({
+      env: ALERT_ENV,
+      eventId: "evt_missed_123",
+      eventType: "payment_intent.succeeded",
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("sent");
+
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({
+      idempotencyKey: expect.stringMatching(/^hosted-stripe-alert\/missed-webhook\/[a-f0-9]{64}$/u),
+      subject: "Murph Stripe webhook missed — payment_intent.succeeded",
+      to: ["operator@example.com"],
+    }));
+    const text = sendEmail.mock.calls[0]?.[0].text ?? "";
+    expect(text).toContain("Stripe event id: evt_missed_123");
+    expect(text).toContain("mode: live");
+    expect(text).toContain("subscribes to this event type");
+    await expect(sendHostedStripeMissedWebhookAlert({
+      env: {},
+      eventId: "evt_missed_123",
+      eventType: "payment_intent.succeeded",
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("not_configured");
+    expect(sendEmail).toHaveBeenCalledTimes(1);
   });
 
   it("does not send when the shared operational email channel is unconfigured", async () => {

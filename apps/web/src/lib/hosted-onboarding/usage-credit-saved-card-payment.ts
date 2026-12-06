@@ -722,7 +722,7 @@ function assertHostedGroupSponsorshipCheckoutPaymentIntent(input: {
   }
 }
 
-async function retrieveBoundHostedUsageCreditPaymentIntent(input: {
+export async function retrieveBoundHostedUsageCreditPaymentIntent(input: {
   prisma: PrismaClient;
   purchase: HostedUsageCreditPurchase;
   stripe: Stripe;

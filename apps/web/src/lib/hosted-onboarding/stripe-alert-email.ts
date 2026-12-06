@@ -209,6 +209,63 @@ export async function sendHostedStripeReconciliationFailureAlert(input: {
   return "sent";
 }
 
+export function scheduleHostedStripeMissedWebhookAlert(input: {
+  eventId: string;
+  eventType: string;
+  livemode: boolean;
+}): void {
+  scheduleHostedStripeAlert(async () => {
+    try {
+      await sendHostedStripeMissedWebhookAlert(input);
+    } catch (error) {
+      logHostedStripeAlertDeliveryFailure({
+        alertKind: "missed-webhook",
+        error,
+        stripeType: readHostedStripeAlertToken(input.eventType),
+      });
+    }
+  });
+}
+
+export async function sendHostedStripeMissedWebhookAlert(input: {
+  env?: Readonly<Record<string, string | undefined>>;
+  eventId: string;
+  eventType: string;
+  livemode: boolean;
+  sendEmail?: HostedStripeAlertEmailSend;
+}): Promise<HostedStripeAlertEmailOutcome> {
+  const emailConfig = readHostedOperationalAlertEmailConfig(
+    input.env ?? process.env,
+  );
+  if (!emailConfig) {
+    return "not_configured";
+  }
+
+  const eventId = readHostedStripeAlertEventId(input.eventId);
+  const eventType = readHostedStripeAlertToken(input.eventType) ?? "unknown";
+
+  await (input.sendEmail ?? sendHostedResendPlainTextEmail)({
+    config: emailConfig.resend,
+    idempotencyKey: buildHostedStripeAlertEmailIdempotencyKey({
+      category: "missed-webhook",
+      identity: input.eventId,
+    }),
+    subject: `Murph Stripe webhook missed — ${eventType}`,
+    text: [
+      "Stripe did not deliver a payment event Murph was waiting for, so Murph pulled it from Stripe and is processing it now.",
+      "",
+      `event type: ${eventType}`,
+      `Stripe event id: ${eventId ?? "unavailable"}`,
+      `mode: ${input.livemode ? "live" : "test"}`,
+      "",
+      "Check that the Stripe webhook endpoint subscribes to this event type and that its recent deliveries succeed. No member identity, contact detail, or raw provider payload is included.",
+    ].join("\n"),
+    to: emailConfig.recipients,
+  });
+
+  return "sent";
+}
+
 export function isHostedStripePaymentFailureEventType(type: string): boolean {
   return HOSTED_STRIPE_PAYMENT_FAILURE_EVENT_TYPES.has(type);
 }
@@ -278,7 +335,7 @@ function scheduleHostedStripeAlert(task: () => Promise<void>): void {
 }
 
 function buildHostedStripeAlertEmailIdempotencyKey(input: {
-  category: "operation" | "payment-event" | "reconciliation";
+  category: "missed-webhook" | "operation" | "payment-event" | "reconciliation";
   identity: string;
 }): string {
   return `hosted-stripe-alert/${input.category}/${sha256Hex(input.identity)}`;
@@ -313,7 +370,7 @@ function readHostedStripeAlertHttpStatus(value: number | null): number | null {
 }
 
 function logHostedStripeAlertDeliveryFailure(details: {
-  alertKind: "operation" | "payment-event" | "reconciliation";
+  alertKind: "missed-webhook" | "operation" | "payment-event" | "reconciliation";
   error: unknown;
   stripeType: string | null;
 }): void {
