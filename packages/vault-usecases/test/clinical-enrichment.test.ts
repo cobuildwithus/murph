@@ -392,6 +392,19 @@ describe("clinical document enrichment durable application", () => {
     expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
   });
 
+  it("declines reuse for an unchanged hold on another source's fact", async () => {
+    const input = await fixture();
+    await importEventBatch({ vaultRoot: input.vaultRoot, apply: true,
+      payloads: [{ ...measurement(), measurements: [{ metric: "heart-rate", value: 91, unit: "bpm" }], source: "import",
+        externalRef: { system: "s-72", resourceType: "observation", resourceId: "r-85", version: parentRevision } }] });
+    await prepare(input, { outputs: { labs: empty, history: empty, measurements: { status: "complete", records: [{ dateBasis: "document",
+      dateEvidence: occurredAt, payload: { ...measurement(), measurements: [{ metric: "heart-rate", value: 77, unit: "bpm" }] } }] } } });
+    expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ held: 1 });
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked" });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+  });
+
   it("declines reuse when two proposals exchange the same overlap hold", async () => {
     const input = await fixture();
     const observed = async (value: number, version: string) => importEventBatch({ vaultRoot: input.vaultRoot, apply: true,

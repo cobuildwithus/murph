@@ -898,6 +898,8 @@ async function planClinicalEnrichmentPage(
   const dayReads = new Map<string, CanonicalEntity[]>();
   const accepted: { day: string; externalRef: ExternalRef; decision: ReturnType<typeof eventImportDecisionSchema.parse> }[] = [];
   let existing = 0;
+  // Outcomes decided by another source's canonical facts, which a later slice can change.
+  let otherSourceOutcomes = 0;
   const holds: PlannedHold[] = [];
   const identities = new Set<string>();
   const verifiedIds: string[] = [];
@@ -948,11 +950,12 @@ async function planClinicalEnrichmentPage(
       return;
     }
     const rows = dayReads.get(day)!;
-    if (rows.length >= 501) return hold("Clinical date exceeds the bounded canonical overlap lookup.");
+    if (rows.length >= 501) { otherSourceOutcomes++; return hold("Clinical date exceeds the bounded canonical overlap lookup."); }
     if (!payload.title.trim() || (payload.kind === "note" && !payload.note.trim())) {
       return hold("Clinical fact lacks required non-empty text.");
     }
     const result = overlap(payload, rows);
+    if (result !== "new") otherSourceOutcomes++;
     if (result === "existing") { existing++; return; }
     if (result === "held") return hold("Clinical fact overlaps canonical data without a unique equivalent identity.");
     accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
@@ -962,7 +965,7 @@ async function planClinicalEnrichmentPage(
     } }) });
   };
   unmatched.forEach((entry, index) => admit(entry, stored[index]));
-  return { accepted, existing, holds, verifiedIds };
+  return { accepted, existing, otherSourceOutcomes, holds, verifiedIds };
 }
 
 async function readbackClinicalEnrichmentPage(
@@ -1077,6 +1080,7 @@ type RecheckedEnrichment = {
   documents: number;
   held: number;
   existing: number;
+  otherSourceOutcomes: number;
   ineligibleResources: number;
   reasons: Set<string>;
   recordReasons: Set<string>;
@@ -1102,7 +1106,7 @@ export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manife
     const units = [...downloaded, ...priorSources.map((_, resourceIndex) => ({ resourceIndex }))];
     // The caller matched every fresh attachment outcome to the retained manifest.
     const checked: RecheckedEnrichment = {
-      pages: 0, documents: 0, held: attachments.length - downloaded.length, existing: 0,
+      pages: 0, documents: 0, held: attachments.length - downloaded.length, existing: 0, otherSourceOutcomes: 0,
       ineligibleResources: 0, reasons: new Set(), recordReasons: new Set(),
     };
     for (const locator of units) {
@@ -1119,6 +1123,10 @@ export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manife
 function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment) {
   if (checked.pages !== job.counts.pages || checked.held !== job.counts.held) return false;
   if (job.status === "complete") return checked.held === 0;
+  // A later slice of this retrieval can withdraw the other source's fact. Without
+  // reuse the fresh job plans after the whole retrieval; a one-time import has no
+  // later retrieval that would repeat this page.
+  if (checked.otherSourceOutcomes) return false;
   if (!checked.held || checked.documents !== job.counts.documents
     || checked.existing !== job.counts.existing + job.counts.created) return false;
   // The job retains 20 distinct reasons at most. A full list could have lost an earlier one.
@@ -1154,6 +1162,7 @@ async function recheckClinicalUnit(vaultRoot: string, job: Job, reads: ClinicalJ
     if (plan.accepted.length) return false;
     checked.pages++;
     checked.existing += plan.existing;
+    checked.otherSourceOutcomes += plan.otherSourceOutcomes;
     checked.held += plan.holds.length;
     for (const hold of plan.holds) {
       checked.reasons.add(hold.reason);
