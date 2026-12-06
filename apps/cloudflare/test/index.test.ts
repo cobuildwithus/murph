@@ -491,6 +491,62 @@ describe("cloudflare worker routes", { concurrent: false }, () => {
   });
 
   it.each([
+    { label: "ready configured inventory", ready: ["slot-one", "slot-two"], provisioning: [], status: 200 },
+    { label: "zero inventory", ready: [], provisioning: [], status: 503 },
+    { label: "provisioning inventory", ready: [], provisioning: ["slot-one", "slot-two"], status: 503 },
+  ])("keeps hosted-local deploy smoke checking configured standby target during the quiet window ($label)", async ({
+    ready,
+    provisioning,
+    status,
+  }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-01-15T08:00:00Z")); // 03:00 EST (quiet window)
+    try {
+      const ensureReadyStandby = vi.fn(async () => ({ accepted: true as const }));
+      const getByName = vi.fn(() => ({
+        claimReadyStandby: vi.fn(async () => ({ outcome: "disabled" as const })),
+        ensureReadyStandby,
+        reportStandbySlotStopped: vi.fn(),
+        async readStandbyCoordinatorState() {
+          return {
+            readySlotNames: ready,
+            provisioningSlotNames: provisioning,
+            releaseId: "version-123",
+            region: HOSTED_RUNNER_REGION,
+          };
+        },
+      }));
+      const env = createWorkerEnv(createUserRunnerStub(), {
+        CF_VERSION_METADATA: { id: "version-123" },
+        HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+        HOSTED_EXECUTION_STANDBY_TARGET: "2",
+        STANDBY_COORDINATOR: { getByName },
+      });
+      const url = new URL("https://runner.example.test/internal/deploy/container-smoke");
+      const response = await hostedLocalTestWorker.fetch(new Request(url, {
+        headers: await createHostedWebCallbackSignatureHeaders({
+          environment: readHostedExecutionEnvironment(asWorkerStringEnvironment(env)).webCallbackSigning,
+          method: "POST", path: url.pathname, payload: "", search: url.search,
+        }),
+        method: "POST",
+      }), env);
+      expect(response.status).toBe(status);
+      await expect(response.json()).resolves.toMatchObject({
+        standbyInventory: {
+          ready: status === 200,
+          readyCount: ready.length,
+          provisioningCount: provisioning.length,
+          target: 2,
+          releaseMatches: true,
+        },
+      });
+      expect(ensureReadyStandby).toHaveBeenCalledWith({ releaseId: "version-123", region: HOSTED_RUNNER_REGION });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
     { mode: "off", fails: false },
     { mode: "off", fails: true },
     { mode: "shadow", fails: false },

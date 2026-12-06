@@ -729,8 +729,16 @@ export async function readCommitmentFacts(memberId: string, signal: AbortSignal)
 }
 
 /** Profile callers authorize the audience and the selector. The owner still needs vault authority. */
-export async function readYouAgeForPin(memberId: string) {
-  return readDisplayableAge(memberId, AbortSignal.timeout(12000));
+export async function readYouAgeForPin(memberId: string, requestSignal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(12000);
+  const signal = requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;
+  try {
+    return await readDisplayableAge(memberId, signal);
+  } catch (error) {
+    requestSignal?.throwIfAborted();
+    if (timeout.aborted) return null;
+    throw error;
+  }
 }
 
 export async function readDisplayableAge(memberId: string, signal: AbortSignal) {

@@ -2090,9 +2090,14 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         || BigInt(item.laneSeq) <= latestDeviceImportAdmissionConversationSeq) return;
       latestDeviceImportAdmissionConversationSeq = BigInt(item.laneSeq);
       deviceImportAdmissionOpenedAt = Date.now();
+      suspendHostedClinicalEnrichmentForForeground(clinicalEnrichmentController);
     };
     const closeDeviceImportAdmission = (): void => {
       deviceImportAdmissionOpenedAt = null;
+      resumeHostedBackgroundAfterForegroundAdmission(
+        clinicalEnrichmentController,
+        systemWork,
+      );
     };
     const importMailboxItem: HostedWorkspaceRunnerInput["importItem"] = (item, context) =>
       mailboxBudget.importItem(
@@ -2165,6 +2170,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     let pendingCanonicalReceiptCount = restored.canonicalWriteReceiptCount;
     // A restored log's metadata size is unknown until this invocation appends.
     let pendingCanonicalReceiptBytes: number | null = null;
+    let receiptCapacityBlocksDueNonClinicalSystemWork = false;
     const canonicalWriteReceiptLogBlocksBackgroundMaintenance = (): boolean =>
       pendingCanonicalReceiptCount
         >= HOSTED_CANONICAL_WRITE_RECEIPT_LOG_BACKGROUND_YIELD_THRESHOLD;
@@ -2184,6 +2190,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     const clearPendingCanonicalReceiptCount = (): void => {
       pendingCanonicalReceiptCount = 0;
       pendingCanonicalReceiptBytes = 0;
+      receiptCapacityBlocksDueNonClinicalSystemWork = false;
     };
     const canonicalWriteReceiptRecoveryFailed =
       restored.canonicalWriteReceiptRecoveryFailed;
@@ -3103,7 +3110,8 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
     // Only canonical receipts may share an extraction window's checkpoint; see the controller.
     const readClinicalPendingCheckpointWork = () => classifyHostedClinicalPendingCheckpointWork({
       canonicalReceiptCount: pendingCanonicalReceiptCount,
-      canonicalReceiptLogNearlyFull: clinicalReceiptCapacityExhausted(),
+      canonicalReceiptLogNearlyFull:
+        clinicalReceiptCapacityExhausted() || receiptCapacityBlocksDueNonClinicalSystemWork,
       durableEffectCount: readOutstandingDurableCheckpointEffects().length,
       durableFollowUpPending: durableCheckpointFollowUpPending,
     });
@@ -4977,6 +4985,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                     // even when the provider outlasted the admission window.
                     if (acceptedInputContext.foregroundPriorityInputAccepted) {
                       deviceImportAdmissionOpenedAt = Date.now();
+                      suspendHostedClinicalEnrichmentForForeground(clinicalEnrichmentController);
                     }
                   };
                 },
@@ -5242,6 +5251,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
         emitPhaseLog({ error, input, requestId, stage: "runtime", status: "fail" });
       },
     });
+    syncHostedClinicalEnrichmentForegroundSuspension(
+      clinicalEnrichmentController,
+      deviceImportAdmissionOpenedAt,
+    );
     pauseDetachedAssistantAskBeforeWorkspaceBoundary = async () => {
       await Promise.all([
         detachedAssistantAskController?.pauseAndRequeue(),
@@ -7488,6 +7501,12 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           setIdleCheckpointStartBy(Date.now());
         }
         await workspaceSystemWork.settleClinicalSyncProbe();
+        receiptCapacityBlocksDueNonClinicalSystemWork =
+          await isDueNonClinicalSystemWorkBlockedByCanonicalReceipts({
+            blockedByReceipts: canonicalWriteReceiptLogBlocksBackgroundMaintenance(),
+            nowMs: Date.now(),
+            vaultRoot: restored.vaultRoot,
+          });
         // Projected wakes share the full wait deadline, including retained work.
         const backgroundWait = readBackgroundCheckpointWait();
         const waitDeadlineMs = Math.max(idleCheckpointStartByMs, backgroundWait.deadline ?? 0);
@@ -10694,6 +10713,42 @@ function hasHostedRuntimeEnvValue(
   key: string,
 ): boolean {
   return typeof env[key] === "string" && env[key].trim().length > 0;
+}
+
+function suspendHostedClinicalEnrichmentForForeground(
+  controller: HostedClinicalEnrichmentController | null,
+): void {
+  controller?.suspendForForeground();
+}
+
+function syncHostedClinicalEnrichmentForegroundSuspension(
+  controller: HostedClinicalEnrichmentController | null,
+  admissionOpenedAt: number | null,
+): void {
+  if (admissionOpenedAt !== null) {
+    controller?.suspendForForeground();
+  }
+}
+
+function resumeHostedBackgroundAfterForegroundAdmission(
+  controller: HostedClinicalEnrichmentController | null,
+  systemWork: ReturnType<typeof createHostedWorkspaceSystemWork> | null,
+): void {
+  controller?.resumeAfterForeground();
+  systemWork?.flushDeferredKick();
+}
+
+async function isDueNonClinicalSystemWorkBlockedByCanonicalReceipts(input: {
+  blockedByReceipts: boolean;
+  nowMs: number;
+  vaultRoot: string;
+}): Promise<boolean> {
+  if (!input.blockedByReceipts) return false;
+  const state = await readHostedSystemMailboxState(input.vaultRoot);
+  return state.pending.some((item) =>
+    (item.routeAction === "run-device-sync-wake" || item.routeAction === "import-apple-clinical-batch")
+    && item.status === "pending"
+    && (item.nextAttemptAt === null || Date.parse(item.nextAttemptAt) <= input.nowMs));
 }
 
 function createHostedDeferredStartupBackgroundController(input: {

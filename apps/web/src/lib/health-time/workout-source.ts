@@ -17,6 +17,8 @@ export const projectedWorkout = z.object({
 export type ProjectedWorkout = z.infer<typeof projectedWorkout>;
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+export const recorderSourceId = (activityId: string) => digest(["app_recorder", activityId]);
+
 /** Each Monday starts in its own pin's zone. The previous week lasts until that instant. */
 export function workoutCalendar(defaultZone: string, zones = new Map<string,string>()) {
   return (startMs: number) => {

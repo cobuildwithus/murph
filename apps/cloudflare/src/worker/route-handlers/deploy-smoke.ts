@@ -141,6 +141,7 @@ async function handleDeployArtifactSmokeRoute(context: WorkerRouteContext): Prom
 export async function handleDeployContainerSmokeRoute(
   context: WorkerRouteContext,
   artifactOnly = false,
+  resolveStandbyTarget?: (env: WorkerEnvironmentSource) => number,
 ): Promise<Response> {
   const directR2PresignedPut = context.url.searchParams.get("directR2PresignedPut") === "1";
   let liveModelTurnModel: string | null;
@@ -163,7 +164,10 @@ export async function handleDeployContainerSmokeRoute(
   }
   const checkServing = !artifactOnly;
   const standbyInventory = checkServing
-    ? await readDeployStandbyInventory(scopeHostedRunnerReleaseEnvironment(context.env, "candidate"))
+    ? await readDeployStandbyInventory(
+        scopeHostedRunnerReleaseEnvironment(context.env, "candidate"),
+        resolveStandbyTarget,
+      )
     : null;
   if (standbyInventory && !standbyInventory.ready) {
     return json({ ok: false, error: "Deploy standby inventory is not ready.", standbyInventory }, 503);
@@ -285,7 +289,10 @@ async function proveDeployRunnerTarget(env: WorkerEnvironmentSource): Promise<vo
   }
 }
 
-async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
+async function readDeployStandbyInventory(
+  env: WorkerEnvironmentSource,
+  resolveStandbyTarget: (env: WorkerEnvironmentSource) => number = resolveHostedStandbyEffectiveTarget,
+) {
   if (readHostedStandbyMode(env) === "off") return null;
   const releaseId = readHostedStandbyReleaseId(env);
   const namespace = env.STANDBY_COORDINATOR;
@@ -302,7 +309,7 @@ async function readDeployStandbyInventory(env: WorkerEnvironmentSource) {
   // This never claims a slot or invokes a member's runtime.
   await coordinator.ensureReadyStandby({ releaseId, region: HOSTED_RUNNER_REGION });
   const state = await coordinator.readStandbyCoordinatorState();
-  const target = resolveHostedStandbyEffectiveTarget(env);
+  const target = resolveStandbyTarget(env);
   const readyCount = new Set(state.readySlotNames).size;
   const provisioningCount = state.provisioningSlotNames.length;
   const releaseMatches = state.releaseId === releaseId && state.region === HOSTED_RUNNER_REGION;

@@ -3,6 +3,7 @@ import { settleHealthReads } from "./input-authority";
 import { Prisma } from "@prisma/client";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
+import { readRecordingAmounts } from "../health-time/recording-amounts";
 import { readPairBoard } from "../game/board";
 import { openGameTexts } from "../game/crypto";
 import { assertGameMemberAuthCurrentForRead } from "../game/http/auth";
@@ -40,7 +41,7 @@ interface PostRow extends Identity, HealthPagePosition, Partial<PostAttachments>
   version: number; captionEncrypted: string | null; cardsEncrypted: string[]; cheered: boolean;
 }
 interface CurrentPostRow extends Pick<PostRow, "id" | "authorMemberId" | "version" | "receiptOnly">, PostAttachments {
-  painted: boolean;
+  painted: boolean; activityId?: string | null;
 }
 interface CommentRow extends Identity, HealthPagePosition {
   postId: string; parentId: string | null; bodyEncrypted: string; visibility: "everyone" | "poster";
@@ -70,6 +71,7 @@ async function names(rows: readonly Identity[]) {
 interface PostFilter { author?: string; postId?: string; cursor?: HealthPagePosition; signed?: boolean }
 interface HealthPostReceipt { id: string; createdAt: string; version: number }
 export interface PublishedHealthPost extends HealthPostReceipt {
+  time?: { amount: number };
   authorMemberId: string; firstName: string | null; avatarUrl: string | null;
   caption: string | null; cheered: boolean; cards: Array<FrozenHealthCard & { spec: { picture?: string } }>;
   attachmentId: string | null; photoDelivery?: PrivateImageDelivery;
@@ -228,16 +230,24 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter, timing?:
   return { posts: available, nextCursor, signed: await signing };
 }
 
+type PreparedPosts = Awaited<ReturnType<typeof preparePosts>>;
+
 /** Reject edits, deletion, revoked consent and changed relationships after all slow work. */
-async function finishPosts(db: Db, viewer: string, page: Awaited<ReturnType<typeof preparePosts>>) {
-  if (!page.posts.length) return { posts: [], nextCursor: page.nextCursor };
+async function currentPostRows(db: Db, viewer: string, page: PreparedPosts, recordings = false) {
+  if (!page.posts.length) return [];
   const ids = page.posts.map(({ receipt }) => Prisma.sql`${receipt.id}::uuid`);
-  const rows = await db.$queryRaw<CurrentPostRow[]>`
+  return db.$queryRaw<CurrentPostRow[]>`
     SELECT p.id, p.author_member_id AS "authorMemberId", p.version, ${ownerReceiptOnlySql(viewer)} AS "receiptOnly",
+      ${recordings ? Prisma.sql`activity.id AS "activityId",` : Prisma.empty}
       ${attachmentIds}, ${page.signed.size ? Prisma.sql`${imageKeysSql(viewer)},` : Prisma.empty}
       (painting.id IS NOT NULL OR p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted
     FROM health_post p ${publishedAttachments}
+    ${recordings ? Prisma.sql`LEFT JOIN health_activity activity ON activity.post_id = p.id
+      AND activity.member_id = p.author_member_id AND p.author_member_id = ${viewer} AND activity.deleted_at IS NULL` : Prisma.empty}
     WHERE p.id IN (${Prisma.join(ids)}) AND ${visibleHealthPostSql(viewer, "includeOwnerReceipt")}`;
+}
+
+function finishPosts(viewer: string, page: PreparedPosts, rows: CurrentPostRow[], amounts?: ReadonlyMap<string, number>) {
   const current = new Map(rows.map(row => [row.id, row]));
   const posts = page.posts.flatMap<HealthPostReceipt | PublishedHealthPost>(({ receipt, post }) => {
     const row = current.get(receipt.id);
@@ -250,7 +260,8 @@ async function finishPosts(db: Db, viewer: string, page: Awaited<ReturnType<type
     const cards = post.cards.map(card => ({
       ...card, spec: withCardPicture(withRoutePainting(card.spec, painting, paintingDelivery), card.id, receipt.id),
     }));
-    return [{ ...post, attachmentId: row.attachmentId, ...(photoDelivery && { photoDelivery }), cards } satisfies PublishedHealthPost];
+    const amount = post.authorMemberId === viewer && row.authorMemberId === viewer && row.activityId && amounts?.get(row.activityId);
+    return [{ ...post, ...(amount && { time: { amount } }), attachmentId: row.attachmentId, ...(photoDelivery && { photoDelivery }), cards } satisfies PublishedHealthPost];
   });
   return { posts, nextCursor: page.nextCursor };
 }
@@ -264,7 +275,17 @@ export async function readHealthFeed(auth: Auth, query: HealthPostPageQuery = {}
   const db = getPrisma(), viewer = auth.member.id, timing = new GameRequestTiming("game.health.feed.read.timing");
   const cursor = await timing.measure("cursor", () => openHealthCursor(viewer, "feed", query.cursor));
   const page = await preparePosts(db, viewer, { cursor, signed: query.delivery === "signed" }, timing);
-  const feed = await timing.measure("finish", () => finishRead(auth, tx => finishPosts(tx, viewer, page)));
+  const feed = await timing.measure("finish", async () => {
+    const current = () => finishRead(auth, tx => currentPostRows(tx, viewer, page, true));
+    const rows = await current();
+    const published = new Map(page.posts.map(({ receipt, post }) => [receipt.id, post]));
+    const recordings = rows.flatMap(row => row.authorMemberId === viewer && !row.receiptOnly &&
+      row.activityId && published.get(row.id)?.version === row.version ? [row.activityId] : []);
+    if (!recordings.length) return finishPosts(viewer, page, rows);
+    const amounts = await readRecordingAmounts(auth, recordings);
+    // Receipt decryption can outlast an edit, deletion or withdrawal.
+    return finishPosts(viewer, page, await current(), amounts);
+  });
   timing.log({ posts: feed.posts.length, signed: page.signed.size, next: Boolean(query.cursor) });
   return feed;
 }
@@ -272,7 +293,8 @@ export async function readHealthFeed(auth: Auth, query: HealthPostPageQuery = {}
 export async function readHealthPost(auth: Auth, postId: string, signed = false) {
   const db = getPrisma(), viewer = auth.member.id;
   const page = await preparePosts(db, viewer, { postId, signed });
-  const { posts } = await finishRead(auth, tx => finishPosts(tx, viewer, page));
+  const rows = await finishRead(auth, tx => currentPostRows(tx, viewer, page));
+  const { posts } = finishPosts(viewer, page, rows);
   if (!posts[0]) throw gameNotFound();
   return { post: posts[0] };
 }
@@ -466,7 +488,7 @@ export async function readHealthProfile(auth: Auth, memberId: string, query: Hea
   const finishProfile = allowed?.allowed ? await prepareExtendedProfile(auth, memberId, signal) : null;
   const fallback = finishProfile ? null : await profileNumbers(viewer, memberId);
   const [page, extended] = await db.$transaction(async tx => {
-    const page = await finishPosts(tx, viewer, prepared);
+    const page = finishPosts(viewer, prepared, await currentPostRows(tx, viewer, prepared));
     if (finishProfile) return [page, await finishProfile(tx)] as const;
     await assertGameMemberAuthCurrentForRead(auth, tx);
     await profileIdentity(tx, viewer, memberId);

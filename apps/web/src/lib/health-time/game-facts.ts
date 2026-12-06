@@ -2,13 +2,14 @@ import "server-only";
 import { toLocalDayKey } from "@murphai/contracts";
 import { Prisma } from "@prisma/client";
 import { createHash } from "node:crypto";
+import type { GameSchedule } from "../game/contract";
 import { openGameTexts } from "../game/crypto";
 import { parseStoredTerms, parseTermWords, termsForDay } from "../game/rules";
 import { gameLocalDate, weekdayOf } from "../game/time";
 import { distance, offset } from "../health-you/engine/model";
 import { getPrisma } from "../prisma";
 import { isStrength, occurrenceId, type Candidate } from "./earning-week";
-import { exactTask } from "./task-decision";
+import { exactTask, type TaskResolution } from "./task-decision";
 import { creditedTaskText, lookupTimeTask } from "./task-resolver";
 
 type Source = { gameId: string; seat: number; joined: Date; leftAt: Date | null; zone: string; first: string; length: number;
@@ -51,6 +52,30 @@ async function sources(db: Tx, member: string, week: string, lock: boolean, mode
   return { games, photos };
 }
 
+export type GameTaskSchedule = { schedule: GameSchedule; lengthDays: number };
+
+function weeklyGameSchedule({ schedule, lengthDays }: GameTaskSchedule) {
+  if ("days" in schedule) return { schedule_days: schedule.days.length };
+  // A count over a multi-week game does not prescribe a weekly frequency.
+  return lengthDays <= 7 ? { schedule_days: schedule.count } : {};
+}
+
+export function explicitRunPlan(text: string) {
+  const explicit = /^run(?: for)? (\d+(?:\.\d+)?) (?:minutes?|min) at (\d+(?:\.\d+)?) (mph|km\/h)$/u.exec(text);
+  if (explicit) {
+    const dose = Number(explicit[1]), mps = Number(explicit[2]) * (explicit[3] === "mph" ? .44704 : 1/3.6);
+    if (dose >= 1 && dose <= 480 && mps > 0 && mps <= 30/3.6)
+      return { kind: "running", dose, distanceM: dose*60*mps };
+  }
+  return null;
+}
+
+export function resolvedGamePlan(task: TaskResolution, game?: GameTaskSchedule) {
+  if (isStrength(task.class)) return { kind: task.class, dose: 1, ...(game && weeklyGameSchedule(game)) };
+  if (task.class === "running" && task.dose !== null) return { kind: task.class, dose: task.dose };
+  return null;
+}
+
 export async function weekGames(member: string, week: string, signal: AbortSignal, mode: Mode, gameId?: string, entryId?: string) {
   const data = await sources(getPrisma(), member, week, false, mode, gameId, entryId);
   const plain = await openGameTexts(data.games.map(g => ({ memberId: g.owner, table: "game", rowId: g.gameId,
@@ -72,32 +97,19 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
     memo.set(key,pending);
     return pending;
   }
-  function schedule(g: Game, idx: number) {
-    const { schedule } = termsForDay(g.terms, idx);
-    if ("days" in schedule) return { schedule_days:schedule.days.length };
-    // A count over a multi-week game does not prescribe a weekly frequency.
-    return g.length <= 7 ? {schedule_days:schedule.count} : {};
-  }
   async function scheduledTask(g: Game, date: string, catalogVersion: string): Promise<{ kind:string; idx:number; dose:number; schedule_days?:number; distanceM?:number } | null | undefined> {
     const idx = distance(date, g.first);
     if (idx < 0 || idx >= g.length || date < gameLocalDate(g.joined, g.zone)) return null;
     if (termsForDay(g.terms,idx).checkInKind === "heart_rate") return null;
     if (mode === "cards") {
-      const explicit = /^run(?: for)? (\d+(?:\.\d+)?) (?:minutes?|min) at (\d+(?:\.\d+)?) (mph|km\/h)$/u.exec(creditedTaskText(g,g.seat,idx) ?? "");
-      if (explicit) {
-        const dose = Number(explicit[1]), mps = Number(explicit[2]) * (explicit[3] === "mph" ? .44704 : 1/3.6);
-        if (dose >= 1 && dose <= 480 && mps > 0 && mps <= 30/3.6)
-          return { kind: "running", idx, dose, distanceM: dose*60*mps };
-      }
+      const run = explicitRunPlan(creditedTaskText(g,g.seat,idx) ?? "");
+      if (run) return { ...run, idx };
     }
     const resolved = await task(g, idx, catalogVersion);
     if (resolved === undefined) return undefined;
-    if (resolved && isStrength(resolved.class)) {
-      return { kind: resolved.class, idx, dose: 1, ...schedule(g,idx) };
-    }
-    if (mode === "cards" && resolved?.class === "running" && resolved.dose !== null)
-      return { kind: resolved.class, idx, dose: resolved.dose };
-    return null;
+    if (!resolved || (mode !== "cards" && !isStrength(resolved.class))) return null;
+    const plan = resolvedGamePlan(resolved, { schedule: termsForDay(g.terms, idx).schedule, lengthDays: g.length });
+    return plan && { ...plan, idx };
   }
   return {
     async primarySchedule(catalogVersion: string) {

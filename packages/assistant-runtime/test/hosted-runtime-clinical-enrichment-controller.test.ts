@@ -326,4 +326,53 @@ describe("clinical enrichment controller", () => {
     expect(controller.canContinueAfterCheckpoint(true)).toBe(false);
     await expect(controller.closeAndRequeue()).rejects.toBe(failure);
   });
+
+  it("suspends new slots and result publications during foreground admission without aborting calls or resetting the checkpoint window", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(2_000);
+    try {
+      const first = deferred<string>();
+      const started: string[] = [];
+      const published: string[] = [];
+      const aborted: string[] = [];
+      const queue = ["page-1", "page-2"];
+      const controller = createHostedClinicalEnrichmentController<string, string>({
+        slots: 1,
+        keyOf: (unit) => unit,
+        plan: async (inFlight, limit) => queue.filter((unit) => !inFlight.has(unit) && !published.includes(unit)).slice(0, limit),
+        run: async (unit, signal) => {
+          started.push(unit);
+          signal.addEventListener("abort", () => aborted.push(unit), { once: true });
+          return unit === "page-1" ? first.promise : unit;
+        },
+        publish: async (outcome) => {
+          published.push(outcome);
+        },
+        onActivity: vi.fn(),
+        onError: vi.fn(),
+      });
+
+      controller.kick();
+      await vi.waitFor(() => expect(started).toEqual(["page-1"]));
+      const initialDeadline = controller.activeDeadline();
+      expect(initialDeadline).toBe(2_000 + HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS);
+
+      clock.mockReturnValue(5_000);
+      controller.suspendForForeground();
+      first.resolve("page-1");
+      await flushMicrotasks();
+
+      // In-flight provider call was not aborted, but neither publication nor page-2 starts yet.
+      expect(aborted).toEqual([]);
+      expect(published).toEqual([]);
+      expect(started).toEqual(["page-1"]);
+
+      controller.resumeAfterForeground();
+      await vi.waitFor(() => expect(published).toEqual(["page-1", "page-2"]));
+      expect(started).toEqual(["page-1", "page-2"]);
+      expect(controller.activeDeadline(true)).toBe(initialDeadline);
+      await controller.closeAndRequeue();
+    } finally {
+      clock.mockRestore();
+    }
+  });
 });

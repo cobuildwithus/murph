@@ -21,6 +21,10 @@ import { generateHealthWins, type HealthWinsInput } from "../src/lib/health-wins
 import * as inputs from "../src/lib/health-wins/inputs";
 import * as companion from "../src/lib/device-sync/companion-numbers";
 import { GET as profile } from "../app/api/game/v1/health/people/[memberId]/profile/route";
+import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
+import { receiptBinding } from "../src/lib/health-time/receipt";
+import { recorderSourceId } from "../src/lib/health-time/workout-source";
+import { GET as ownerTime } from "../app/api/game/v1/health/time/route";
 import { GET as feed } from "../app/api/game/v1/health/feed/route";
 import { GET as photo } from "../app/api/game/v1/health/photos/[id]/route";
 import { POST as post } from "../app/api/game/v1/health/posts/route";
@@ -208,6 +212,84 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     deferred.length = 0;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it("shows settled recorder seconds only to the owner, including a payment through a workout alias", async () => {
+    const owner = await person(), friend = await person();
+    await pair(owner, friend);
+    const day = "2031-02-03";
+    const activities = [owner, owner, owner, friend].map(person => ({
+      id: randomUUID(), postId: randomUUID(), memberId: person.id, day, summaryEncrypted: "unused",
+    }));
+    await db.healthPost.createMany({ data: activities.map(a => ({ id: a.postId, authorMemberId: a.memberId })) });
+    await db.healthActivity.createMany({ data: activities });
+    const [direct, copy, zero, peer] = activities;
+    const device = randomUUID();
+    const interval = (hour: number): [number, number] => {
+      const start = Date.parse(day) + hour * 3_600_000;
+      return [start, start + 600_000];
+    };
+    const occurrence = (sourceId: string, amount: number, hour: number): TimeProposal => ({
+      kind: "occurrence", day, class: "running", dose: 10, unit: "min", sourceKind: "workout", sourceId,
+      modelVersion: "fixture", catalogVersion: "fixture", standard: [0, amount, amount + 1],
+      settlement: { version: 1, state: { fact: { interval: interval(hour), run: true } } },
+    });
+    const pin: TimeProposal = { kind: "week_pin", weekStart: day, version: 1, state: {} };
+    await db.$transaction(await prepareTimeEntries(owner.id, 0, [pin, occurrence(recorderSourceId(direct.id), 73, 8),
+      occurrence(device, 149, 14), { kind: "workout_alias", day, copyId: recorderSourceId(copy.id), occurrenceId: device, interval: interval(14) },
+      occurrence(recorderSourceId(zero.id), 0, 19)]));
+    await db.$transaction(await prepareTimeEntries(friend.id, 0, [pin, occurrence(recorderSourceId(peer.id), 211, 9)]));
+
+    const reads = vi.spyOn(db.healthTimeEntry, "findMany");
+    async function posts(who: Person) {
+      const response = await feed(who.request("feed"));
+      expect(response.status).toBe(200);
+      const page: { posts: { id: string; time?: { amount: number } }[] } = await response.json();
+      return new Map(page.posts.map(post => [post.id, post]));
+    }
+    const own = await posts(owner);
+    expect(own.size).toBe(4);
+    expect(own.get(direct.postId)?.time).toEqual({ amount: 73 });
+    expect(own.get(copy.postId)?.time).toEqual({ amount: 149 });
+    expect(own.get(zero.postId)).not.toHaveProperty("time");
+    expect(own.get(peer.postId)).not.toHaveProperty("time");
+    expect(reads).toHaveBeenCalledTimes(2);
+    const other = await posts(friend);
+    expect(other.size).toBe(4);
+    expect(other.get(peer.postId)?.time).toEqual({ amount: 211 });
+    expect(other.get(copy.postId)).not.toHaveProperty("time");
+    expect(reads).toHaveBeenCalledTimes(3);
+
+    const receipt = await db.healthTimeEntry.findFirstOrThrow({ where: { memberId: owner.id, kind: "workout_alias" } });
+    const [malformed] = await crypto.sealHealthTexts([{
+      ...receiptBinding(owner.id, receipt.lookup, day, receipt.kind), value: "{}",
+    }]);
+    const where = { memberId_lookup: { memberId: owner.id, lookup: receipt.lookup } };
+    await db.healthTimeEntry.update({ where, data: { receiptEncrypted: malformed } });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const degraded = await posts(owner);
+    expect([...degraded.keys()]).toEqual([...own.keys()]);
+    for (const post of degraded.values()) expect(post).not.toHaveProperty("time");
+    expect(warning.mock.calls).toEqual([["Time amounts omitted from health feed."]]);
+    await db.healthTimeEntry.update({ where, data: { receiptEncrypted: receipt.receiptEncrypted } });
+
+    const open = crypto.openHealthTexts;
+    vi.spyOn(crypto, "openHealthTexts").mockImplementation(async (entries, signal) => {
+      if (entries.some(entry => entry.table === "health_time_entry")) {
+        await revokeHostedConsentScope({ memberId: owner.id, scope: "launch.health-data", prisma: db });
+      }
+      return open(entries, signal);
+    });
+    const withdrawn = await posts(owner);
+    expect(withdrawn.get(direct.postId)).toEqual({ id: direct.postId, version: 1, createdAt: expect.any(String) });
+    reads.mockClear();
+
+    vi.stubEnv("MURPH_GAME_ENABLED", "false");
+    expect((await ownerTime(friend.request("time"))).status).toBe(404);
+    const disabled = await feed(friend.request("feed"));
+    expect(disabled.status).toBe(404);
+    expect(await disabled.json()).not.toHaveProperty("posts");
+    expect(reads).not.toHaveBeenCalled();
   });
 
   it("posts and freezes the same personal milestone while a partner cannot read the private award", async () => {

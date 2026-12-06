@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BROWSER_VAULT_REPLICA_CURRENT_GENERATION } from "@murphai/contracts/browser-vault";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
-import { cachedAgeChange, dependencyKey, readDisplayableAge, readPrivateYou } from "../src/lib/health-you/read";
+import { cachedAgeChange, dependencyKey, readDisplayableAge, readPrivateYou, readYouAgeForPin } from "../src/lib/health-you/read";
 import { adapt } from "../src/lib/health-you/engine/feeds";
 import { buildViews } from "../src/lib/health-you/views";
 import { MODEL_VERSION } from "../src/lib/health-you/engine";
@@ -1030,5 +1030,29 @@ describe("saved weekly ages", () => {
     mocks.claim.mockResolvedValue({ count: 0 });
     await expect(ageDetail()).resolves.toMatchObject({ history: winner.age!.history });
     expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("returns null when readYouAgeForPin hits its internal timeout, while preserving caller aborts", async () => {
+    const internalTimeout = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(internalTimeout.signal);
+    try {
+      mocks.inputs.mockImplementationOnce(async (_memberId: string, readSignal: AbortSignal) => {
+        internalTimeout.abort(new DOMException("The operation timed out.", "TimeoutError"));
+        readSignal.throwIfAborted();
+        return snapshot;
+      });
+      const caller = new AbortController();
+      await expect(readYouAgeForPin(memberId, caller.signal)).resolves.toBeNull();
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    const caller = new AbortController();
+    mocks.inputs.mockImplementationOnce(async (_memberId: string, readSignal: AbortSignal) => {
+      caller.abort(new DOMException("Client disconnected.", "AbortError"));
+      readSignal.throwIfAborted();
+      return snapshot;
+    });
+    await expect(readYouAgeForPin(memberId, caller.signal)).rejects.toMatchObject({ name: "AbortError" });
   });
 });
