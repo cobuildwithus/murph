@@ -25,18 +25,18 @@ import { sensorRecord } from "./wear-days";
 import { factor, median, updateLevel } from "./daily";
 import { restrictions } from "./observations";
 
-function zoneBoundaries(r: Observation, data: MemberEvidence, provider: unknown) {
-  let edges = r.zone_lower_hrr;
+export function workoutZoneEdges(workout: Observation, data: MemberEvidence, provider: unknown) {
+  let edges = workout.zone_lower_hrr;
   if (edges == null && provider === "whoop") {
     const confirmed =
-      "whoop_standard_zones" in r
-        ? r.whoop_standard_zones
+      "whoop_standard_zones" in workout
+        ? workout.whoop_standard_zones
         : pick(
             (data.checkins ?? []).filter(
-              (c) =>
-                eligible(c, rowDay(r)) &&
-                effectiveAnswer(c, rowDay(r)) &&
-                typeof c.whoop_standard_zones === "boolean",
+              (checkin) =>
+                eligible(checkin, rowDay(workout)) &&
+                effectiveAnswer(checkin, rowDay(workout)) &&
+                typeof checkin.whoop_standard_zones === "boolean",
             ),
             "whoop_standard_zones",
           );
@@ -47,7 +47,7 @@ function zoneBoundaries(r: Observation, data: MemberEvidence, provider: unknown)
 
 export const zoneMinuteTolerance = 1e-6;
 
-function zoneMinutes(r: Observation, binsRaw: unknown[], edges: unknown[]) {
+function zoneMinutes(r: Observation, binsRaw: unknown[], edges: unknown[], elapsedMs?: number) {
   const bins = Array.from(binsRaw, number),
     lower = Array.from(edges, number),
     duration = number(r.minutes);
@@ -59,11 +59,11 @@ function zoneMinutes(r: Observation, binsRaw: unknown[], edges: unknown[]) {
     const m = bins[i],
       e = lower[i];
     if (m === null || m < 0 || e === null || e < 0 || e >= 1 || (i > 0 && e <= lower[i - 1]!)) return null;
-    total += m;
+    total += elapsedMs === undefined ? m : Math.round(m * 60000);
     if (e >= model.projection.zone_vigorous_hrr) vig += m;
     else if (e >= model.projection.zone_moderate_hrr) mod += m;
   }
-  return total > 0 && total <= duration + zoneMinuteTolerance
+  return total > 0 && total <= (elapsedMs ?? duration + zoneMinuteTolerance)
     ? { mod, vig, steps: !model.daily.nonstep.includes(String(r.type)) }
     : null;
 }
@@ -72,10 +72,10 @@ function intensity(r: Observation, data: MemberEvidence, at: string) {
   const provider = (isObject(r.devices) ? r.devices.zone_min : null) || r.source || r.provider;
   if (!eligible(r, at) || r.off_body || r.partial || r.pain_or_stop || r.type === "sauna" || isStrengthSession(r.type))
     return null;
-  return measuredZones(r, provider, () => zoneBoundaries(r, data, provider));
+  return measuredZones(r, provider, () => workoutZoneEdges(r, data, provider));
 }
 
-export function measuredZones(r: Observation, provider: unknown, readEdges: () => unknown) {
+export function measuredZones(r: Observation, provider: unknown, readEdges: () => unknown, elapsedMs?: number) {
   const count =
     provider === "whoop"
       ? 6
@@ -85,7 +85,7 @@ export function measuredZones(r: Observation, provider: unknown, readEdges: () =
   if (!count || !Array.isArray(r.zone_min) || r.zone_min.length !== count) return null;
   const edges = readEdges();
   if (!Array.isArray(edges) || edges.length !== count) return null;
-  const minutes = zoneMinutes(r, r.zone_min, edges);
+  const minutes = zoneMinutes(r, r.zone_min, edges, elapsedMs);
   return minutes && { ...minutes, method: JSON.stringify([provider, r.type, edges.map(number)]) };
 }
 function sessionRevisions(data: MemberEvidence, at: string) {

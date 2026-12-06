@@ -14,7 +14,7 @@ import {
   type BrowserVaultReplica,
   type BrowserVaultMetricRow,
 } from "@murphai/query/browser";
-import { buildPin, movementDays, vaultFacts } from "../src/lib/health-time/vault-facts";
+import { buildPin, datedClearance, dailyVaultFacts } from "../src/lib/health-time/vault-facts";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
@@ -856,7 +856,7 @@ describe("canonical check-in and sleep timing projections", () => {
       sourceFamily: "event", sourceKind: "sleep_session", sleepType: "main_sleep", sleepState: "confirmed" };
     const sleep = { ...r.metricRows[0]!, sourceKind: "sleep-summary", context };
     const steps = { ...sleep, id: "steps-day", sourceKind: "activity-summary", metricKey: "steps", value: 7811, unit: "count",
-      context: { ...context, sourceKind: "observation:steps" } };
+      context: { ...context, sourceKind: "observation:steps", stepCountAt: endAt } };
     r.metricRows = [sleep, steps];
     r.sleepTiming = [{ date: today, timeZone: "UTC", startAt, endAt }];
     r.sleepTimingProviders = { [today]: "garmin" };
@@ -864,7 +864,7 @@ describe("canonical check-in and sleep timing projections", () => {
       attributes: {}, recordClass: "ledger",
       bodyPreview: null, experimentSlug: null, links: [], lookupIds: [], status: null, stream: null, tags: [], title: null }];
     const evidence = () => read(r).evidence;
-    expect(evidence().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day" }));
+    expect(evidence().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day", timeCountAt: endAt }));
     expect(evidence().sleep_sessions).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: sleep.id }));
     sleep.context.contributingRecordIds = ["other-session"];
     steps.context.sourceKind = "activity_session";
@@ -1562,12 +1562,43 @@ it("carries a confirmed dated exercise restriction to the Time adapter", () => {
   r.entities = [{ ...base, family: "condition", kind: "condition", id: "fixture-mobility",
     status: "active", title: "Exercise restriction", attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
   const input = read(r);
-  expect(input.timeRestrictionFrom).toBe(today);
-  expect(movementDays(input)).not.toContain(today);
-  expect(movementDays(input)).toContain(offset(today,-1));
+  expect(input.timeRestrictions).toContainEqual({ kind: "movement", from: today });
+  expect(datedClearance(input).dates).not.toContain(today);
+  expect(datedClearance(input).dates).toContain(offset(today,-1));
 });
 
-it("prices only attributable original wearable sessions from the published projection", () => {
+it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into dated workout clearance", title => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "pulse-gate",
+    status: "active", title, attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
+  const input = read(r,clock), prior = offset(today,-1);
+  expect(input.timeRestrictions).toContainEqual({ kind: "pulse", from: today });
+  expect(datedClearance(input).dates).toContain(today);
+  expect(datedClearance(input).zones.filter(date => date === prior || date === today)).toEqual([prior]);
+});
+
+it("uses the frozen time-3 movement rule after a Tuesday restriction resolves Wednesday", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  const tue = offset(today,-6), wed = offset(tue,1), thu = offset(tue,2);
+  r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "restricted",
+    status: "resolved", title: "Exercise restriction", attributes: { verificationStatus: "confirmed", assertedOn: tue, resolvedOn: wed } }];
+  const input = read(r);
+  expect(input.timeRestrictionFrom).toBe(tue);
+  expect(datedClearance(input).legacyDates).not.toContain(thu);
+  expect(datedClearance(input).dates).toContain(thu);
+});
+
+it("treats an unknown onset as active on earlier earning dates until resolution", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "undated",
+    status: "resolved", title: "Arrhythmia", attributes: { verificationStatus: "confirmed", resolvedOn: today } }];
+  expect(datedClearance(read(r)).zones.filter(date => date === offset(today,-3) || date === today)).toEqual([today]);
+});
+
+it("keeps display-only rides and lifts outside time-5 admission", () => {
   const r = replica();
   const day = today;
   r.activitySessions = [
@@ -1576,14 +1607,12 @@ it("prices only attributable original wearable sessions from the published proje
     { date: day, type: "walk", minutes: 23, zones: { first: 1, minutes: [10,10,3], provider: "apple_health" } },
   ];
   r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
-  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25 }, { date: day, provider: "manual", minutes: 20 }];
+  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25, id: "lift" }, { date: day, provider: "manual", minutes: 20 }];
   const input = read(r);
   const pin = buildPin(input, day)!;
-  const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
+  const facts = dailyVaultFacts(input,pin,clock,new Set(datedClearance(input).dates)).filter(fact => fact.action.proof === "device");
   const workouts = facts.filter(r => ["running","walking","strength_session","cycling"].includes(r.action.kind));
-  expect(workouts.map(r => [r.action.kind,r.action.provider,r.action.dose])).toEqual([
-    ["running","apple",32], ["cycling","garmin",28], ["strength_session","fitbit",1],
-  ]);
+  expect(workouts).toEqual([]);
 });
 
 it("overlays accepted demographics edits to unlock a paused biological age before replica refresh", () => {
@@ -1626,4 +1655,24 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
   const pin = buildPin(published, today);
   expect(pin).toMatchObject({ sex: "2", eligible: true });
   expect(pin).toEqual(buildPin(projected, today));
+});
+
+it("bounds current and historical workout clearance to confirmed restriction intervals", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  const base = r.entities[0], prior = offset(today,-1), first = offset(today,-3);
+  r.entities = [
+    { ...base, family: "condition", kind: "condition", id: "unknown-onset", title: "Arrhythmia",
+      status: "active", attributes: { verificationStatus: "confirmed" } },
+    { ...base, family: "condition", kind: "condition", id: "resolved-mobility", title: "Exercise restriction",
+      status: "resolved", attributes: { verificationStatus: "confirmed", assertedOn: first, resolvedOn: prior } },
+    { ...base, family: "regimen", kind: "medication", id: "finished-regimen", title: "Morning medicine",
+      status: "stopped", attributes: { substance: "beta blocker", startedOn: first, stoppedOn: prior } },
+  ];
+  const input = read(r), days = [first,prior,today];
+  expect(datedClearance(input).dates).toContain(prior);
+  expect(datedClearance(input).dates).not.toContain(first);
+  expect(datedClearance(input).zones.filter(day => days.includes(day))).toEqual([]);
+  r.entities = [{ ...r.entities[2], status: "active", attributes: { substance: "beta blocker", startedOn: prior } }];
+  expect(datedClearance(read(r)).zones.filter(day => days.includes(day))).toEqual([first]);
 });

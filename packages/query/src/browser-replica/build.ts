@@ -5,6 +5,7 @@ import { projectedCheckInSchema, memoryDisplayNameSchema, memoryDemographicsSche
 import { metricPointRecordIds } from "../metrics/index.ts";
 import { buildJournalView } from "../journal-view.ts";
 import { buildCompanionMealsProjection } from "./meals.ts";
+import { workoutDeletions, projectTypedWorkout } from "./typed-workout.ts";
 import { projectActivitySessions } from "./activity-sessions.ts";
 import { buildCompanionRunsProjection } from "./runs.ts";
 import { projectSleepTiming } from "./sleep-timing.ts";
@@ -88,9 +89,17 @@ async function projectReplica(
   input: CreateBrowserVaultReplicaInput, generatedAt: string, wearableInputs?: BrowserReplicaSourceProjection["wearableInputs"],
 ): Promise<BrowserVaultReplica> {
   const defaultProjectedVault = createDefaultProjectedVault(input.vault);
-  const entities = defaultProjectedVault.entities
+  const deletions = workoutDeletions(input.vault.entities);
+  const entities = await Promise.all(defaultProjectedVault.entities
     .filter((entity) => isBrowserVaultIncludedFamily(entity.family))
-    .map((entity) => projectEntity(entity, generatedAt));
+    .map(async entity => {
+      const projected = projectEntity(entity,generatedAt);
+      if (entity.kind === "activity_session") {
+        const workout = await projectTypedWorkout(entity,deletions);
+        if (workout) projected.attributes.typedWorkout = workout;
+      }
+      return projected;
+    }));
   const timelineRows = buildTimeline(defaultProjectedVault, { limit: TIMELINE_LIMIT })
     .map(projectTimelineRow);
   const weeklySampleSummaries = projectWeeklySampleSummaries(defaultProjectedVault, generatedAt);
@@ -531,7 +540,8 @@ function projectSafeAttributes(entity: CanonicalEntity): Record<string, unknown>
     "summary",
     "unit",
     "value",
-    ...(entity.family === "condition" ? ["assertedOn", "verificationStatus"] : []),
+    ...(entity.family === "regimen" ? ["stoppedOn", "substance"] : []),
+    ...(entity.family === "condition" ? ["assertedOn", "resolvedOn", "clinicalStatus", "verificationStatus"] : []),
   ]);
 }
 

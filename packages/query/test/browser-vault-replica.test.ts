@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 
 import {
@@ -1221,4 +1222,43 @@ test("private core keeps selected sleep instants across DST and only projects re
   const { sleepTiming, ...legacy } = replica;
   assert.ok(sleepTiming);
   assert.equal(parseBrowserVaultReplica(legacy).sleepTiming, undefined);
+});
+
+test("workout projection preserves same-record evidence and distinguishes a native alias", async () => {
+  function session(system: string, provider: string, version: string, id = system) {
+    return createEntity("event", id, { kind: "activity_session", attributes: {
+      source: "device", activityType: id === "deleted-strap" ? "cycling" : "running", externalRef: { system, resourceType: "workout", resourceId: id, version: "2026-04-20T11:00:00Z" },
+      distanceKm: 4.1, dataOrigin: { normalizerVersion: version, sourceProviderSlug: provider },
+      workout: { sport: "running", sourceWorkoutId: "track", startedAt: "2026-04-20T10:00:00Z",
+        endedAt: "2026-04-20T10:31:00Z", movingTimeMinutes: 29.5 },
+    } });
+  }
+  const replica = await createBrowserVaultReplicaFromVault({ generatedAt: "2026-04-20T12:00:00Z", sourceBundleHash: "a".repeat(64),
+    vault: createVaultReadModel({ vaultRoot: "browser://vault", entities: [
+      session("junction","whoop-v2","junction-workout.v2"), session("whoop","whoop","whoop-typed-workout.v1"),
+      session("junction","google_health","junction-workout.v2","second-instrument"),
+      session("junction","apple_health_kit","junction-workout.v2","third-instrument"),
+      session("oura","oura","oura-workout.v1","removed"),
+      session("whoop","whoop","whoop-typed-workout.v1","deleted-strap"),
+      createEntity("event","strap-tombstone",{kind:"observation", attributes: { metric:"external-resource-deleted", source:"device",
+        externalRef:{system:"whoop",resourceType:"workout",resourceId:"deleted-strap",facet:"deleted",version:"2026-04-20T11:30:00Z"} }}),
+      ...["removed","oura"].map(id => createEntity("event", "deletion-"+id, { kind: "observation", attributes: {
+        metric: "external-resource-deleted", source: "device", externalRef: { system: "oura", resourceType: "workout", resourceId: id,
+          facet: "deleted", version: id === "removed" ? "2026-04-20T11:00:00Z" : "2026-04-20T10:40:00Z" },
+      } })),
+      session("oura","oura","oura-workout.v1"), session("unverified","garmin","junction-normalizer.v1"),
+    ] }) });
+  const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).entities.list({ kinds: ["activity_session"] });
+  const forId = (id: string) => rows.find(r => r.id === id)?.attributes.typedWorkout;
+  const key = (system: string,id: string) => createHash("sha256").update(JSON.stringify([system,"workout",id,null])).digest("hex");
+  const common = { provider: "whoop", kind: "running",  start: "2026-04-20T10:00:00Z",
+    end: "2026-04-20T10:31:00Z",  distance_m: 4100 };
+  assert.deepEqual(forId("junction"), { ...common, sourceId: key("junction","junction"), movingMs:1770000 });
+  assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: key("junction","second-instrument"), movingMs:1770000 });
+  assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: key("junction","third-instrument"), movingMs:1770000 });
+  assert.equal(forId("removed"), undefined);
+  assert.equal(forId("deleted-strap"), undefined);
+  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:null, corroborationRequired: true });
+  assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", movingMs:null });
+  assert.equal(forId("unverified"), undefined);
 });

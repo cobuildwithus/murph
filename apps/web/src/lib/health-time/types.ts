@@ -1,4 +1,4 @@
-import { day, isObject, model, type Observation, type Sex } from "../health-you/engine/model";
+import { day, isObject, model, type Sex } from "../health-you/engine/model";
 import { knownSensors } from "../health-you/engine/observations";
 import catalog from "./catalog.time-2.json";
 
@@ -36,20 +36,35 @@ export interface Pin {
   setting?: "conservative" | "default" | "generous";
 }
 
+export type QualificationPin = Omit<Pin,"version">;
 export type PacedSlot = "lift" | "sauna";
-export interface Time3Pin extends Omit<Pin, "version"> {
-  version: "time-3";
+export interface PacedPin extends Omit<Pin, "version"> {
+  version: "time-3" | "time-5";
+  workout_providers?: string[];
+  pace_providers?: string[];
   sleep_stream?: string | null;
   step_stream?: string | null;
   schedule?: Partial<Record<PacedSlot, number>>;
   /** Opaque references to authenticated schedule or frequency evidence, retained by the pin opener. */
   schedule_provenance?: Partial<Record<PacedSlot, { source: "game" | "verified_history"; evidenceKey: string }>>;
 }
-export type WeekPin = Pin | Time3Pin;
+export type Time3Pin = PacedPin & { version: "time-3" };
+export type WeekPin = Pin | PacedPin;
 export type Time3Amounts = Amounts & { standard: Triple };
 
 // Evidence values are checked at the proof boundary. A malformed attestation earns zero.
-export interface Plan extends Observation {
+export interface Plan {
+  assessment?: unknown;
+  strength_purpose?: unknown;
+  catalogVersion?: unknown;
+  id?: unknown;
+  received?: unknown;
+  schedule_days?: unknown;
+  pre_count?: unknown;
+  cadences?: unknown;
+  planned_run?: unknown;
+  moving_s?: unknown;
+  distance_m?: unknown;
   kind: string;
   day: string;
   dose: number;
@@ -58,17 +73,38 @@ export interface Plan extends Observation {
 export function supportedCatalog(plan: Plan) {
   return !("catalogVersion" in plan) || plan.catalogVersion === catalog.version;
 }
-export interface Action extends Plan {
+// Legacy proof values are narrowed at qualification. Timed inputs additionally require a validated span.
+type ProofField = "proof" | "provider" | "original" | "recorded" | "complete" | "identity_resolved" |
+  "deleted" | "partial" | "off_body" | "pain_or_stop" | "zones_allowed_on_day" | "minutes" |
+  "bins" | "edges" | "standard" | "elapsed_s" | "route" | "movement_visible" | "unique_photo" |
+  "own_joined" | "credited" | "matched" | "main" | "full_wear" | "traditional" | "week_sealed" |
+  "stream_verified" | "protocol" | "paired_s" | "matching_s" | "stable_offset" | "nights";
+interface EvidenceAction extends Plan, Partial<Record<ProofField,unknown>> {
   id: string;
   received: string;
 }
+export interface DailyAction extends EvidenceAction { op?: undefined; [proofField: string]: unknown }
+export interface TimedAction extends EvidenceAction {
+  op: "workout";
+  interval: [startMs: number, endMs: number];
+  provider: string;
+}
+export type WorkoutInput = Omit<TimedAction,"dose"> & { dose?: number; movingMs?: number | null; zoneMs?: number[] };
+export type Action = DailyAction | TimedAction;
+export type WorkoutMethod = "hrr" | "hrmax" | "absolute" | "session" | "recorded";
 export interface Fact {
+  method?: WorkoutMethod;
+  mv?: [number, number];
+  provider?: string;
+  overlap?: number;
+  run?: true;
+  interval?: [number, number];
   slot: Slot;
   dose: number;
   day: string;
   id: string;
 }
-export type Dose = Pick<Fact, "slot" | "day" | "dose">;
+export type Dose = Pick<Fact, "slot" | "day" | "dose" | "overlap">;
 
 export function bounded(value: unknown, lo: number, hi: number): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= lo && value <= hi;

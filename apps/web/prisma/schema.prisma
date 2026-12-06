@@ -3577,6 +3577,7 @@ model HealthYouCache {
 /// A weekly goal the member started from a Health page idea. The idea, goal and
 /// priced weeks are sealed; the idea's keyed lookup holds one active row per idea.
 enum HealthTimeKind {
+  workout_alias
   occurrence
   week_pin
   week_seal

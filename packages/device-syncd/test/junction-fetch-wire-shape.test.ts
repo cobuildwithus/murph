@@ -31,6 +31,7 @@ import {
   normalizeJunctionSnapshot,
   type JunctionSnapshotInput,
 } from "@murphai/importers/device-providers/junction";
+import { createBrowserVaultReplica, readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
 import { test } from "vitest";
 
 import { JunctionClient } from "../src/providers/junction-client.ts";
@@ -311,6 +312,7 @@ function createClient(response: unknown): JunctionClient {
 async function importResource(input: {
   category: "summary" | "timeseries";
   inlineRecord?: unknown;
+  account?: ReturnType<typeof createAccount>;
   resource: string;
   response?: unknown;
 }): Promise<JunctionSnapshotInput[]> {
@@ -334,6 +336,7 @@ async function importResource(input: {
   await executeJunctionJob(provider, createJunctionJobContext({
     now: "2026-04-05T12:00:00.000Z",
     vaultTimeZone: VAULT_TIME_ZONE,
+    account: input.account ?? createAccount(),
     importSnapshot: async (snapshot) => {
       // The import boundary is JSON: the runner receives the snapshot serialized.
       snapshots.push(JSON.parse(JSON.stringify(snapshot)) as JunctionSnapshotInput);
@@ -353,6 +356,105 @@ async function importResource(input: {
   }));
   return snapshots;
 }
+
+test("hosted workout admission uses raw hardware evidence and keeps hardware evidence separate from the canonical reference", async () => {
+  const row = SUMMARY_FIXTURES.workouts!.record;
+  const ingest = async (source: Record<string,unknown>, extra = {}) => {
+    const [snapshot] = await importResource({category:"summary",resource:"workouts",inlineRecord:{...row,...extra,source}});
+    assert.ok(snapshot);
+    const session = normalizeJunctionSnapshot(snapshot).events?.find(e => e.kind === "activity_session");
+    assert.ok(session);
+    assert.equal(JSON.stringify(snapshot).includes("synthetic-hardware"),false);
+    return session;
+  };
+  const source = {slug:"garmin",type:"wearable",device_id:"synthetic-hardware-a"};
+  assert.equal((await ingest(source)).dataOrigin?.normalizerVersion,"junction-workout.v2");
+  assert.notEqual((await ingest({...source,type:"phone"},{sourceType:"watch"})).dataOrigin?.normalizerVersion,"junction-workout.v2");
+  const apple = {slug:"apple-health-kit",type:"watch",app_id:"com.apple.health.00000000-0000-4000-8000-000000000001"};
+  assert.notEqual((await ingest(apple,{sourceAppId:"synthetic.conflict"})).dataOrigin?.normalizerVersion,"junction-workout.v2");
+  const [snapshot] = await importResource({category:"summary",resource:"workouts",
+    inlineRecord:{providerWorkoutId:"trail-lap",edited:true,source:{slug:"garmin",type:"watch"}}});
+  const correction = normalizeJunctionSnapshot(snapshot!).events?.find(event => event.kind === "activity_session");
+  assert.ok(correction);
+  assert.notEqual(correction.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  const watch = await ingest(apple);
+  assert.equal(watch.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  assert.equal((await ingest({slug:apple.slug,type:"watch"},{app_id:apple.app_id})).dataOrigin?.normalizerVersion,"junction-workout.v2");
+});
+
+test("a moved hosted workout keeps its canonical and projected identities without a record connection ID", async () => {
+  const vaultRoot = await makeTempDirectory("hosted-workout-revisions");
+  const core = await import("@murphai/core");
+  const source = {slug:"garmin",type:"watch",device_id:"lake-watch"};
+  async function ingest(record: Record<string,unknown>, account = createAccount()) {
+    const [snapshot] = await importResource({category:"summary",resource:"workouts",inlineRecord:record,account});
+    assert.ok(snapshot);
+    const batch = normalizeJunctionSnapshot(snapshot);
+    const session = batch.events?.find(event => event.kind === "activity_session");
+    assert.ok(session?.externalRef);
+    await importDeviceProviderSnapshot({vaultRoot,provider:"junction",snapshot},{corePort:core});
+    return session.externalRef;
+  }
+  try {
+    await initializeVault({vaultRoot});
+    async function projectedSourceId() {
+      const replica = await createBrowserVaultReplica({ ...await readBrowserVaultReplicaSource(vaultRoot), sourceBundleHash:"fixture" });
+      const sessions = replica.entities.filter(row => row.kind === "activity_session");
+      assert.equal(sessions.length,1);
+      const workout = sessions[0]!.attributes.typedWorkout;
+      if (workout === undefined) return undefined;
+      assert.ok(workout && typeof workout === "object" && "sourceId" in workout && typeof workout.sourceId === "string");
+      return workout.sourceId;
+    }
+    const original = {...SUMMARY_FIXTURES.workouts!.record,providerWorkoutId:"lake-ride",source};
+    const ref = await ingest({...original,connectionId:"lake-account",updated_at:"2026-04-03T12:00:00Z"});
+    const sourceId = await projectedSourceId();
+    assert.ok(sourceId);
+    const revised = await ingest({...original,time_start:"2026-04-09T07:00:00Z",time_end:"2026-04-09T07:45:00Z",updated_at:"2026-04-09T13:00:00Z"});
+    if (revised.resourceId !== ref.resourceId) assert.equal(await core.findEventByExternalRef({vaultRoot,...revised}),null);
+    assert.equal(await projectedSourceId(),sourceId);
+    const lookup = () => core.findEventByExternalRef({vaultRoot,...ref});
+    assert.equal((await lookup())?.occurredAt,"2026-04-09T07:00:00.000Z");
+    await ingest({providerWorkoutId:original.providerWorkoutId,source:{slug:"garmin"},edited:true,updated_at:"2026-04-10T13:00:00Z"});
+    const revoked = await lookup();
+    assert.ok(revoked?.kind === "activity_session" && revoked.workout?.deviceWorkoutRevoked);
+    assert.equal(await projectedSourceId(),undefined);
+
+    const separate = createAccount({id:"ridge-connection",externalAccountId:"ridge-account"});
+    const pending = await ingest({...original,source:{slug:"garmin",type:"unknown"},updated_at:"2026-04-03T12:00:00Z"},separate);
+    await ingest({...original,updated_at:"2026-04-11T13:00:00Z"},separate);
+    const other = await core.findEventByExternalRef({vaultRoot,...pending});
+    assert.equal(other?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+    assert.notEqual(other?.id,revoked.id);
+    assert.notEqual((await lookup())?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  } finally { await rm(vaultRoot,{recursive:true,force:true}); }
+});
+
+test("a main-era workout without a record connection upgrades in place and remains scoped to its account", async () => {
+  const vaultRoot = await makeTempDirectory("legacy-workout-connection");
+  const core = await import("@murphai/core");
+  const raw = {...SUMMARY_FIXTURES.workouts!.record,providerWorkoutId:"ridge-circuit",source:{slug:"garmin",type:"watch",device_id:"ridge-watch"}};
+  try {
+    await initializeVault({vaultRoot});
+    const legacy = normalizeJunctionSnapshot({summaries:{workouts:[raw]}});
+    const activity = legacy.events?.find(event => event.kind === "activity_session");
+    assert.ok(activity?.dataOrigin && activity.externalRef);
+    delete activity.dataOrigin.normalizerVersion;
+    await core.importDeviceBatch({vaultRoot,provider:legacy.provider,events:[{...activity}],
+      evidenceParts:legacy.evidenceParts?.map(part => ({...part}))});
+    const lookup = () => core.findEventByExternalRef({vaultRoot,...activity.externalRef!});
+    const id = (await lookup())?.id;
+    for (const account of [createAccount(),createAccount({id:"second-connection",externalAccountId:"second-account"})]) {
+      const [snapshot] = await importResource({category:"summary",resource:"workouts",inlineRecord:raw,account});
+      await importDeviceProviderSnapshot({vaultRoot,provider:"junction",snapshot},{corePort:core});
+      const saved = await lookup();
+      assert.equal(saved?.id,id);
+      assert.equal(saved?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+      const {vault} = await readBrowserVaultReplicaSource(vaultRoot);
+      assert.equal(vault.entities.filter(entity => entity.kind === "activity_session").length,account.id === createAccount().id ? 1 : 2);
+    }
+  } finally { await rm(vaultRoot,{recursive:true,force:true}); }
+});
 
 function normalizedEvents(snapshot: JunctionSnapshotInput | undefined) {
   assert.ok(snapshot, "the job should import one snapshot");

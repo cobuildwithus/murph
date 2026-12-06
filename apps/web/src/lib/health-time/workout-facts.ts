@@ -1,3 +1,4 @@
+import type { DailyAction } from "./types";
 import { isStrengthSession } from "@murphai/contracts";
 import { eligible, validSessionMinutes, type Observation } from "../health-you/engine/model";
 import { knownSensors } from "../health-you/engine/observations";
@@ -14,7 +15,7 @@ function originalProvider(value: unknown) {
 
 /** The short workout projection carries a provider only when it retained the original's zones.
  * Dated strength sessions carry their provider independently. A manual or relay source cannot attest to either. */
-export function wearableWorkout(row: Observation, day: string, observedAt: string, revision: string, publishedDay: string): Candidate | null {
+export function wearableWorkout(row: Observation, day: string, observedAt: string, revision: string, publishedDay: string): Candidate<DailyAction> | null {
   const provider = originalProvider(row.source ?? row.provider);
   if (!provider || (row.provider != null && originalProvider(row.provider) !== provider) || !sensorRecord(row)) return null;
   if (!eligible(row, publishedDay) || row.assessment || row.unfinished || typeof row.type !== "string" || !validSessionMinutes(row.minutes)) return null;

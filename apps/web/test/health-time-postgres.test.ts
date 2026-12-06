@@ -1,4 +1,4 @@
-import { earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -6,6 +6,8 @@ import * as healthCrypto from "../src/lib/health-wins/crypto";
 import { prepareHealthProfileExport } from "../src/lib/health-profile/export";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
 import { commitTimeBatch } from "../src/lib/health-time/reconcile";
+import { earningVersions, pay, replayWeek, storedPin } from "../src/lib/health-time/earning-week";
+import { PacedWeek } from "../src/lib/health-time/paced-week";
 import { readTime, readTimeWeek } from "../src/lib/health-time/read";
 import { recordHostedLaunchRequiredConsent, revokeHostedConsentScope } from "../src/lib/legal/consent";
 import { getPrisma } from "../src/lib/prisma";
@@ -61,6 +63,70 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
   afterEach(async () => {
     await getPrisma().hostedMember.deleteMany({ where: { id: { in: members.splice(0) } } });
     vi.unstubAllEnvs();
+  });
+
+  it.each(["time-3","time-5"] as const)("restores a saved %s pin and its paid seconds", async version => {
+    const auth = await member(), id = auth.member.id;
+    const pin = { week: monday, version, zone: "UTC", sex: "2" as const, age: 48, eligible: true,
+      movement_ok: true, zones_ok: true, food_ok: false, lane: "steps_zones" as const, step_provider: "apple",
+      sleep_provider: null, step_wear: "unknown" as const, reserve: {}, history: {},
+      gap: 0, coverage: 0, panel: 0 };
+    const original = new PacedWeek(pin);
+    const action = { kind: "steps_day", dose: 8150, id: "steps_day/" + today, day: today, received: today,
+      proof: "device", provider: "apple", original: true, complete: true, identity_resolved: true, eligible_on_day: true };
+    const payment = pay(original, { action, sourceId: "daily-count", sourceKind: "vault", revision: "one", observedAt: today })!;
+    await admit(id,0,{ kind: "week_pin", weekStart: monday, version: 3, state: { pin, ...earningVersions } },payment);
+    const rows = (await readTimeWeek(id,monday)).rows;
+    expect(original.balance.standard[1]).toBeGreaterThan(0);
+    expect(replayWeek(storedPin(rows)!.pin,rows).balance).toEqual(original.balance);
+  });
+
+  it.each(["legacy","recorded","absolute"] as const)("uses qualified %s run receipts in four-week history", async method => {
+    vi.useFakeTimers({toFake:["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await historicalReceiptScenario(await member(65),method); } finally { vi.useRealTimers(); }
+  },30000);
+
+  it.each([false, true])("preserves step-week ride tariffs with Garmin workouts available=%s", async available => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await stepWeekRides(await member(65), available); } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it("prices typed wearable runs and deduplicates a recorder under the member lock", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await typedRunScenario(await member(21)); } finally { vi.useRealTimers(); }
+  },30000);
+
+  it.each(["run","ride"] as const)("reserves a cross-midnight recorder %s against the opposite device classification", async kind => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await reversedWorkoutScenario(await member(65),kind); } finally { vi.useRealTimers(); }
+  },30000);
+
+  it.each(["cycling","running"] as const)("keeps one paid Garmin %s occurrence across a connectionless correction", async sport => {
+    vi.useFakeTimers({toFake:["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await correctedDeviceWorkout(await member(65),sport); } finally { vi.useRealTimers(); }
+  },30000);
+
+  it.each([["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+    "%s", async (_label, scenario) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+      try { await scenario(await member(65)); } finally { vi.useRealTimers(); }
+    }, 30000);
+
+  it("keeps twenty positive payouts visible under a newer page of zero-effort runs", async () => {
+    const auth = await member(), id = auth.member.id;
+    const paid = Array.from({ length: 20 }, (_,i) => fact(i+1,today,"positive-"+i));
+    const runs = Array.from({ length: 21 }, (_,i) => ({ ...fact(0,today,"run-"+i),
+      settlement: { version: 3, state: { fact: { run: true, method: "recorded" } } } } as TimeProposal));
+    await admit(id,0,pin(),...paid,...runs);
+    const view = await readTime(auth,{ today });
+    expect(view.entries.map(row => row.amount)).toEqual(paid.map((_,i) => 20-i));
+    expect(view.runLines).toHaveLength(20);
   });
 
   it("reconciles dated game, vault and recording evidence across two weeks", async () => {

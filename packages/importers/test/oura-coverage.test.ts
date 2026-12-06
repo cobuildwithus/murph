@@ -448,3 +448,18 @@ test("an Oura workout without a day uses the local start date of its mirrored ru
   assert.equal(event?.occurredAt, "2026-04-21T20:20:00.000Z");
   assert.equal(event.dayKey, "2026-04-22");
 });
+
+test("only complete original Oura workout-HR sessions carry workout provenance", () => {
+  const run = { id: "ridge-track", activity: "running", source: "workout_heart_rate",
+    start_datetime: "2030-08-12T06:12:00Z", end_datetime: "2030-08-12T06:49:00Z" };
+  const stamp = (flags: Record<string, unknown>) =>
+    normalizeOuraSnapshot({ workouts: [{ ...run, ...flags }] }).events?.[0]?.dataOrigin?.normalizerVersion;
+  for (const disqualified of [{partial:true},{source:"manual"}]) {
+    const correction = normalizeOuraSnapshot({workouts:[{...run,...disqualified,end_datetime:undefined}]}).events?.[0];
+    assert.ok(correction);
+    assert.equal(correction.externalRef?.resourceId,run.id);
+    assert.equal(correction.dataOrigin?.normalizerVersion,undefined);
+  }
+  assert.equal(stamp({}), "oura-workout.v1");
+  for (const flags of [{ partial: true }, { offBody: true }, { is_edited: true }]) assert.equal(stamp(flags), undefined);
+});

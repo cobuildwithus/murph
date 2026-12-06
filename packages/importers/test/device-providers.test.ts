@@ -4705,3 +4705,17 @@ test("replaying a legacy closed-cycle recovery preserves its placement and verif
     await rm(vaultRoot, { recursive: true, force: true });
   }
 });
+
+test("WHOOP flags exclude ineligible workout evidence across naming conventions", () => {
+  const run = { id: "valley-track", sport_name: "running", start: "2030-09-10T07:11:00Z", end: "2030-09-10T07:39:00Z" };
+  const stamp = (flags: Record<string, unknown>) =>
+    normalizeWhoopSnapshot({ workouts: [{ ...run, ...flags }] }).events?.[0]?.dataOrigin?.normalizerVersion;
+  assert.equal(stamp({}), "whoop-typed-workout.v1");
+  assert.equal(stamp({source:{provider:"other-recorder"}}),undefined);
+  const correction = normalizeWhoopSnapshot({workouts:[{...run,end:undefined,source:"manual"}]}).events?.[0];
+  assert.ok(correction);
+  assert.equal(correction.externalRef?.resourceId,run.id);
+  assert.equal(correction.dataOrigin?.normalizerVersion,undefined);
+  for (const flags of [{ offBody: true }, { is_partial: true }, { userEntered: true },
+    { sourceType: "watch", source: { type: "phone" } }]) assert.equal(stamp(flags), undefined);
+});
