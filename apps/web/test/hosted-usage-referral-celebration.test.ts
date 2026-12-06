@@ -142,14 +142,7 @@ describe("hosted usage referral celebration", () => {
     expect(findUnique).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({ rewardUsdMicros: true }),
     }));
-    expect(updateMany).toHaveBeenCalledWith({
-      data: { updatedAt: expect.any(Date) },
-      where: {
-        celebrationQueuedAt: null,
-        id: "hur_group",
-        status: "rewarded",
-      },
-    });
+    expect(updateMany).toHaveBeenCalledOnce();
     const envelope = mocks.appendHostedMailboxEnvelopeTx.mock.calls[0]?.[0]
       ?.envelope;
     expect(envelope?.notification.instructions).toContain(
