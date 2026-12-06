@@ -1,4 +1,4 @@
-import { medicalSummarySchema } from "../medical-summary.ts";
+import { medicalSummarySchema } from "../medical-summary-model.ts";
 import { DETAILED_WORKOUT_TYPES } from "./activity-session-types.ts";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import { requireNonNegativeDecimalSeq } from "@murphai/contracts/browser-vault";

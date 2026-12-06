@@ -356,7 +356,7 @@ export function buildHostedWebNextConfig(
       webpackMemoryOptimizations: true,
     },
     outputFileTracingIncludes: {
-      "/api/clinical-records/companion/summary-pdf": ["./app/fonts/Fraunces-400.ttf", "./app/fonts/DMSans-400.ttf"],
+      "/api/clinical-records/companion/summary-pdf": ["./app/fonts/Fraunces-600.ttf", "./app/fonts/DMSans-400.ttf", "./app/fonts/DMSans-600.ttf"],
       "/api/internal/hosted-execution/groups/tool": ["../../agent-docs/assets/murph-character-sheet-v1.png"],
       "/measurement-methods/[measurementMethodId]": [
         "../../packages/health-commons/generated/web/routes/index.json",

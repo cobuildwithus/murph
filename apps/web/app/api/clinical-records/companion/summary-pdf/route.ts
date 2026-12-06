@@ -1,4 +1,4 @@
-import { dmSans400FontPath, fraunces400FontPath } from "@/app/font-files";
+import { dmSans400FontPath, dmSans600FontPath, fraunces600FontPath } from "@/app/font-files";
 import { renderMedicalSummaryPdf } from "@murphai/query/medical-summary-pdf";
 import { scheduleBrowserVaultRefresh } from "@/src/lib/browser-vault/session-handler";
 import { clinicalRecordsError } from "@/src/lib/clinical-records/errors";
@@ -30,7 +30,7 @@ export const GET = withClinicalJsonError(async (request: Request) => {
     if (!summary.sections.length) throw clinicalRecordsError({ code: "SUMMARY_EMPTY", httpStatus: 404,
       message: "There are no medical records to export yet." });
     const pdf = await renderMedicalSummaryPdf(summary, new Date().toISOString().slice(0, 10),
-      { body: dmSans400FontPath, heading: fraunces400FontPath })
+      { body: dmSans400FontPath, bold: dmSans600FontPath, heading: fraunces600FontPath })
       .catch(() => { throw unavailable(); });
     return new Response(new Uint8Array(pdf), { headers: {
       "Content-Type": "application/pdf", "Content-Disposition": 'inline; filename="medical-summary.pdf"',

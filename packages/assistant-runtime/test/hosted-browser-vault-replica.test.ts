@@ -119,7 +119,7 @@ describe("hosted browser-vault replica refresh preparation", () => {
       await upsertAllergy({ vaultRoot: root, title: "Synthetic allergy", substance: "Millet", status: "active" });
       const expected = await readMedicalSummary(root);
       expect(expected).toMatchObject({ name: "Indigo", dob: "1975-10-03",
-        sections: [{ heading: "Allergies", rows: ["Millet · active"] }] });
+        sections: [{ heading: "Allergies", rows: [{ label: "Millet", detail: "" }] }] });
       const replica = await createHostedBrowserVaultReplicaForSourceState({ vaultRoot: root, sourceStateHash: "sample" });
       const { labs, ...other } = await splitBrowserVaultReplica(replica);
       expect(JSON.stringify(other)).not.toContain("1975-10-03");

@@ -90,6 +90,8 @@ Within a member vault, a completed direct SMART retrieval can corroborate an App
 
 The clinical receipt retains both evidence locations, their integrity bindings and the import's outward counts. Default vault, assistant and Browser reads show the direct parent. A subsequent direct correction, withdrawal or reinstatement governs that presentation. An exact lookup through the old Apple ID shows the direct fact with labelled physical source detail. Edits and deletes operate on the requested physical event. Explicit raw vault inspection retains each source. Direct document enrichment continues to follow its existing source parent.
 
+The companion and CLI render the same printable medical summary. Generation 24 stores bounded label and detail cells, condition status groups, and lab table cells in the labs shard. The PDF prioritizes flagged results and shows up to six additional results. Only results explicitly marked in range by the lab count toward the in-range footnote.
+
 The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 
 | Method and path | Body | Response |

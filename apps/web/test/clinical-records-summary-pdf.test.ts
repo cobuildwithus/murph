@@ -10,7 +10,7 @@ vi.mock("@/src/lib/health-wins/input-authority", async original => ({
 vi.mock("@/src/lib/device-sync/companion-numbers", () => ({ loadPublishedCompanionMetricReplica: mocks.load }));
 vi.mock("@/src/lib/browser-vault/session-handler", () => ({ scheduleBrowserVaultRefresh: mocks.refresh }));
 const auth = { member: { id: "signed-in-member" } };
-const summary = { name: null, dob: null, sections: [{ heading: "Allergies", rows: ["Rye"], omitted: 0 }], sources: ["Vault records"] };
+const summary = { name: null, dob: null, sections: [{ heading: "Allergies", rows: [{ label: "Rye", detail: "" }], omitted: 0 }], sources: ["your medical records"] };
 const request = () => new Request("https://app.test/api/clinical-records/companion/summary-pdf?memberId=different-member");
 beforeEach(() => {
   vi.resetAllMocks();
