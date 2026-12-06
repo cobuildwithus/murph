@@ -56,8 +56,8 @@ export function balanceView() {
         for (const [kind, value] of Object.entries(split)) if (typeof value === "number" && value > 0) group(kind).amount += value;
       }
     }
-    const run = runEntry(r,amount);
-    if (run && runLines.length < 20) runLines.push({ ...run, day: r.day, label: "Run" });
+    const run = runLines.length < 20 ? runEntry(r,amount) : null;
+    if (run) runLines.push({ ...run, day: r.day, label: "Run" });
     if (!amount) return;
     if (!result.since || r.day < result.since) result.since = r.day;
     if (result.entries.length < 20) result.entries.push({ id: r.sequence, label: r.kind === "week_seal" ? "Weekly adjustment" : label(r.class)[2],

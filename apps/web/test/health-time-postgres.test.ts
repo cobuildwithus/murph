@@ -134,12 +134,14 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
 
   it("keeps twenty positive payouts visible under a newer page of zero-effort runs", async () => {
     const auth = await member(), id = auth.member.id;
-    const paid = Array.from({ length: 20 }, (_,i) => fact(i+1,today,"positive-"+i));
-    const runs = Array.from({ length: 21 }, (_,i) => ({ ...fact(0,today,"run-"+i),
+    const paid = Array.from({ length: 19 }, (_,i) => fact(i+1,today,"positive-"+i));
+    paid.push({ ...fact(20, today, "running"), settlement: { version: 3, state: { fact: { run: true } } } });
+    const runs = Array.from({ length: 20 }, (_,i) => ({ ...fact(0,today,"run-"+i),
       settlement: { version: 3, state: { fact: { run: true, method: "recorded" } } } } as TimeProposal));
     await admit(id,0,pin(),...paid,...runs);
     const view = await readTime(auth,{ today });
     expect(view.entries.map(row => row.amount)).toEqual(paid.map((_,i) => 20-i));
+    expect(view.entries[0]).not.toHaveProperty("runId");
     expect(view.runLines).toHaveLength(20);
   });
 

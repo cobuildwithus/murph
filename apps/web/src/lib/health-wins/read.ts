@@ -260,7 +260,7 @@ function finishPosts(viewer: string, page: PreparedPosts, rows: CurrentPostRow[]
     const cards = post.cards.map(card => ({
       ...card, spec: withCardPicture(withRoutePainting(card.spec, painting, paintingDelivery), card.id, receipt.id),
     }));
-    const amount = row.authorMemberId === viewer && row.activityId && amounts?.get(row.activityId);
+    const amount = post.authorMemberId === viewer && row.authorMemberId === viewer && row.activityId && amounts?.get(row.activityId);
     return [{ ...post, ...(amount && { time: { amount } }), attachmentId: row.attachmentId, ...(photoDelivery && { photoDelivery }), cards } satisfies PublishedHealthPost];
   });
   return { posts, nextCursor: page.nextCursor };

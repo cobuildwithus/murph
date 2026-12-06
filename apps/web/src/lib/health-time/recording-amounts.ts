@@ -17,8 +17,8 @@ async function workoutReceipts(memberId: string, ids: string[]) {
 export async function readRecordingAmounts(auth: HostedNativeMemberAuth, recordings: string[]) {
   const amounts = new Map<string, number>();
   const memberId = auth.member.id;
-  const sources = new Map(recordings.map(id => [id, recorderSourceId(id)]));
   try {
+    const sources = new Map(recordings.map(id => [id, recorderSourceId(id)]));
     return await withInputAuthority(() => assertPrivateHealthAuthority(auth), async () => {
       const receipts = await workoutReceipts(memberId, [...sources.values()]);
       const aliases = new Map(receipts.flatMap(r => r.kind === "workout_alias" ? [[r.copyId, r.occurrenceId]] : []));
@@ -32,7 +32,9 @@ export async function readRecordingAmounts(auth: HostedNativeMemberAuth, recordi
     });
   } catch (error) {
     // The feed can still return deletion receipts after health consent is withdrawn.
-    if (isHostedOnboardingError(error) && error.httpStatus === 403) return new Map<string, number>();
-    throw error;
+    if (!(isHostedOnboardingError(error) && error.httpStatus === 403)) {
+      console.warn("Time amounts omitted from health feed.");
+    }
+    return new Map<string, number>();
   }
 }

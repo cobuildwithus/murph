@@ -22,6 +22,7 @@ import * as inputs from "../src/lib/health-wins/inputs";
 import * as companion from "../src/lib/device-sync/companion-numbers";
 import { GET as profile } from "../app/api/game/v1/health/people/[memberId]/profile/route";
 import { prepareTimeEntries, type TimeProposal } from "../src/lib/health-time/ledger";
+import { receiptBinding } from "../src/lib/health-time/receipt";
 import { recorderSourceId } from "../src/lib/health-time/workout-source";
 import { GET as ownerTime } from "../app/api/game/v1/health/time/route";
 import { GET as feed } from "../app/api/game/v1/health/feed/route";
@@ -258,6 +259,19 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(other.get(peer.postId)?.time).toEqual({ amount: 211 });
     expect(other.get(copy.postId)).not.toHaveProperty("time");
     expect(reads).toHaveBeenCalledTimes(3);
+
+    const receipt = await db.healthTimeEntry.findFirstOrThrow({ where: { memberId: owner.id, kind: "workout_alias" } });
+    const [malformed] = await crypto.sealHealthTexts([{
+      ...receiptBinding(owner.id, receipt.lookup, day, receipt.kind), value: "{}",
+    }]);
+    const where = { memberId_lookup: { memberId: owner.id, lookup: receipt.lookup } };
+    await db.healthTimeEntry.update({ where, data: { receiptEncrypted: malformed } });
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const degraded = await posts(owner);
+    expect([...degraded.keys()]).toEqual([...own.keys()]);
+    for (const post of degraded.values()) expect(post).not.toHaveProperty("time");
+    expect(warning.mock.calls).toEqual([["Time amounts omitted from health feed."]]);
+    await db.healthTimeEntry.update({ where, data: { receiptEncrypted: receipt.receiptEncrypted } });
 
     const open = crypto.openHealthTexts;
     vi.spyOn(crypto, "openHealthTexts").mockImplementation(async (entries, signal) => {
