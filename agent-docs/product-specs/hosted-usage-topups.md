@@ -229,8 +229,11 @@ count, or automatic refill events. The exact payer privately sees the current
 period's fulfilled and pending amounts, maximum, period end, status, and
 management controls. Automatic refill fulfillment does not send a near-cap
 notice. The room is notified only when the existing usage gate actually pauses
-work. Every exhausted room receives the ordinary pause copy and the current
-first-party funding link. The message does not branch on or expose the current
+work. While an automatic refill admitted in the last three minutes is still
+created or payment-pending, the pause notice is held until three minutes after
+that admission; a landed grant changes the capacity epoch and retires the held
+notice, and otherwise the retry sends it. Every exhausted room receives the
+ordinary pause copy and the current first-party funding link. The message does not branch on or expose the current
 funding setup; the funding page separately preserves any active automatic
 sponsor and the single-sponsor billing invariant.
 
