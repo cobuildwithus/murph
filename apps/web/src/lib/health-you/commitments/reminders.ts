@@ -8,7 +8,7 @@ import { distance, offset } from "../engine/model";
 import { readCurrentCommitmentFacts } from "../read";
 import { goalPhrase, idea, list, mondayOf, progressPhrase, week, type Facts } from "./catalog";
 import type { Commitment } from "./page";
-import { memberToday, nextReminder, readCommitments } from "./store";
+import { activeOn, memberToday, nextReminder, readCommitments } from "./store";
 
 /** A slot missed by more than this waits for the next one. */
 const LATE_MS = 6 * 60 * 60_000;
@@ -44,7 +44,7 @@ async function remind(memberId: string, slot: Date, next: Date, signal: AbortSig
   const { items } = await readCommitments(memberId, today, signal);
   const live = items.filter((item) => !item.pausedUntil || item.pausedUntil <= today);
   if (!live.length) return false;
-  const facts = live.some((item) => idea(item.spec.idea).counter !== "tap") ? await readCurrentCommitmentFacts(memberId, signal) : null;
+  const facts = live.some((item) => idea(item.spec.idea).counter !== "tap") ? await readCurrentCommitmentFacts(memberId, today, signal) : null;
   const text = reminderText(live, facts, today);
   if (!text) return false;
   return queueDirectText({
@@ -72,7 +72,15 @@ export async function drainCommitmentTexts(requestSignal: AbortSignal) {
   for (const row of due) {
     if (budget.aborted) break;
     try {
-      const { timeZone } = await memberToday(row.memberId);
+      const { today, timeZone } = await memberToday(row.memberId);
+      const inactive = await db.healthCommitmentReminder.updateMany({
+        where: { memberId: row.memberId, nextAt: row.nextAt, member: { healthCommitments: { none: activeOn(today) } } },
+        data: { nextAt: null },
+      });
+      if (inactive.count) {
+        summary.checked++;
+        continue;
+      }
       const next = nextReminder(new Date(), timeZone);
       const won = await db.healthCommitmentReminder.updateMany({
         where: { memberId: row.memberId, nextAt: row.nextAt },

@@ -70,5 +70,6 @@ export interface YouInputs {
   activeMinutes?: { date: string; value: number }[];
   /** Local bedtime minute of the day, per night. */
   bedtimes?: { date: string; minute: number }[];
+  runDistances?: { date: string; km: number }[];
   workouts?: { runs: string[]; lifts: string[]; zone2: { date: string; minutes: number }[]; recent: boolean };
 }

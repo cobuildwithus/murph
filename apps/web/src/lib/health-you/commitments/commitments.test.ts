@@ -22,7 +22,7 @@ function set(series: (number | null)[], date: string, value: number) {
   series[(Date.parse(date) - Date.parse(from)) / 86_400_000] = value;
 }
 function item(spec: Spec, startedOn = "2033-06-13", taps: string[] = []): Commitment {
-  return { id: "c-" + spec.idea, spec, startedOn, pausedUntil: null, taps: new Set(taps) };
+  return { id: "c-" + spec.idea, spec, startedOn, endsOn: null, pausedUntil: null, taps: new Set(taps) };
 }
 
 describe("step up from last week", () => {
@@ -104,10 +104,50 @@ describe("the page", () => {
     const runs = item({ idea: "runs", goal: 2, threshold: null, weeks: 3 }, "2033-05-30");
     const [row] = commitmentRows([runs], { ...f, runs: ["2033-06-14"] }, asOf);
     expect(row).toMatchObject({ kind: "commitment", title: "2 runs", text: "1 of 2", progress: 0.5 });
-    expect(row.kind === "commitment" && row.watch).toEqual({ text: "Resting heart rate 59", words: "down from 61 on May 30" });
+    expect(row.kind === "commitment" && row.watch).toEqual({ text: "Resting heart rate 59", words: "down from 61 on May 30", soFar: "RHR down 2 bpm" });
     const worse = facts((f) => { for (let n = 0; n < 21; n++) set(f.rhr, offset(asOf, -n), n < 7 ? 63 : 61); });
     const [quiet] = commitmentRows([runs], worse, asOf);
     expect(quiet.kind === "commitment" && quiet.watch).toBeNull();
+  });
+
+  it("uses the final Sunday for the outcome and only counts dates inside the term", () => {
+    const start = "2033-05-25", end = "2033-06-12";
+    const goal = { ...item({ idea: "runs", goal: 3, threshold: null, weeks: 8 }, start), endsOn: end };
+    const f = facts(f => {
+      f.runs = [offset(start, -1), start, end, end, offset(end, 1)];
+      for (let i = 1; i <= 3; i++) set(f.rhr, offset(start, -i), 69);
+      for (let i = 0; i < 3; i++) set(f.rhr, offset(end, -i), 65);
+      set(f.rhr, offset(end, 1), 91);
+    });
+    const detail = commitmentDetail(goal, f, asOf, "off");
+    expect(detail.finished).toEqual({ total: 3, label: "runs", weeks: 3, watch: "RHR down 4 bpm" });
+    expect(detail.watch?.soFar).toBe(detail.finished?.watch);
+    expect(commitmentDetail(goal, f, end, "off").finished).toBeUndefined();
+    set(f.rhr, end, 95);
+    expect(commitmentDetail(goal, f, asOf, "off").watch?.better).toBe(false);
+    expect(commitmentDetail(goal, f, asOf, "off").finished).not.toHaveProperty("watch");
+    f.rhr.fill(null);
+    set(f.rhr, end, 51);
+    expect(commitmentDetail(goal, f, asOf, "off").watch).toBeNull();
+  });
+
+  it("shows applicable progress, distance and completion on the weekly rows", () => {
+    const steps = item({ idea: "steps", goal: 4, threshold: 7000, weeks: null });
+    const run = item({ idea: "runs", goal: 1, threshold: null, weeks: null });
+    const tap = { ...item({ idea: "glasses", goal: 4, threshold: null, weeks: null }, asOf, [asOf]), endsOn: "2033-07-03" };
+    const f = facts(f => {
+      set(f.steps, asOf, 6381);
+      f.runs = [asOf];
+      f.runMeters = { [asOf]: 5794 };
+    });
+    const [s, r, t] = commitmentRows([steps, run, tap], f, asOf);
+    expect(s).toMatchObject({ tap: false, today: "6,381 so far", doneToday: false });
+    expect(r).toMatchObject({ tap: false, today: "3.6 miles today", doneToday: true });
+    expect(r).not.toHaveProperty("easier");
+    expect(r).not.toHaveProperty("endsOn");
+    expect(t).toMatchObject({ tap: true, doneToday: true, endsOn: tap.endsOn, easier: "Red light glasses on 3 nights" });
+    expect(t).not.toHaveProperty("today");
+    expect(commitmentRows([run], facts(), asOf)[0]).not.toHaveProperty("today");
   });
 
   it("lists ideas not started or put off, the ones worth the most first", () => {

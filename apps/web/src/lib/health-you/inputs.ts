@@ -193,6 +193,7 @@ export function projectYouInputs(
     lifts,
     activeMinutes,
     workouts,
+    runDistances: replica.runs?.days,
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
     timeObservedAt: replica.generatedAt,

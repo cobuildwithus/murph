@@ -132,7 +132,7 @@ beforeEach(() => {
   mocks.accepted.mockResolvedValue({ answers: [], demographics: [], hasSettledDemographics: false });
   mocks.profileName.mockResolvedValue(["Example"]);
   mocks.proofs.mockResolvedValue({ rows: [], revision: "" });
-  mocks.extras.mockResolvedValue([]);
+  mocks.extras.mockResolvedValue({ thisWeek: [], finished: [], ideas: [] });
   mocks.claim.mockResolvedValue({ count: 1 });
   mocks.weeks.mockResolvedValue([]);
   mocks.priorWeek.mockResolvedValue({ modelVersion: MODEL_VERSION });
@@ -872,6 +872,14 @@ describe("private view authority and dependency lifecycle", () => {
     for (const headers of [typed, undefined]) {
       expect(await readPrivateYou(auth, "you", signal, undefined, headers)).toMatchObject({ questions: [{ key: "tv_hours" }] });
     }
+  });
+  it("keeps completed goals on You when the age publication is unavailable", async () => {
+    mocks.inputs.mockRejectedValue(new Error("Source unavailable"));
+    const finished = [{ id: "goal-example", idea: "glasses", title: "Red light glasses", icon: "glasses",
+      endsOn: "2031-04-06", finished: { total: 9, label: "nights", weeks: 3 } }];
+    mocks.extras.mockResolvedValue({ thisWeek: [], finished, ideas: [] });
+    expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ state: "unavailable", finished });
+    expect(mocks.extras).toHaveBeenCalledWith(memberId, asOf, now, expect.any(AbortSignal), null, expect.anything());
   });
   it("rejects the previous model's cache for the same member, publication and day", async () => {
     warm();

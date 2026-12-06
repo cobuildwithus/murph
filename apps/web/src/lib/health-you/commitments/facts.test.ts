@@ -4,6 +4,7 @@ import { adapt } from "../engine/feeds";
 import { offset, type Observation } from "../engine/model";
 import { buildViews } from "../views";
 import type { YouInputs } from "../evidence";
+import { runTotals, type TimedRun } from "./runs";
 import { commitmentFacts } from "./facts";
 
 /** The weeks between two kept doses of one row, the way goal pricing compares them. */
@@ -99,4 +100,22 @@ it("prices cardio through the row the age already counts it in, never over it", 
   const offer = facts.offers.find((o) => o.idea === "zone2")!;
   expect(offer.weeks).toBeGreaterThanOrEqual(1);
   expect(offer.weeks).toBe(weeksMoving(whoop, asOf, "zone_intensity", row, row + (offer.goal - offer.last!) / 7));
+});
+
+it("counts a watch and phone run once at 80 percent overlap in either order, keeping separate runs", () => {
+  const day = "2032-09-18";
+  const start = Date.parse(day + "T15:00:00Z");
+  const input: YouInputs = {
+    asOf: day, historyFrom: day, timeZone: "UTC", evidence: { profile: {} }, markers: [], sourceRevision: "synthetic",
+    hasWearableData: true, hasRecentLabReport: false, workouts: { runs: [day], lifts: [], zone2: [], recent: true },
+    typedWorkouts: [{ provider: "garmin", kind: "running", sourceId: "example-run",
+      start: new Date(start).toISOString(), end: new Date(start + 1500000).toISOString(), movingMs: null, distance_m: 4500 }],
+  };
+  const watch = commitmentFacts(input, null);
+  const phone: TimedRun = { day, interval: [start + 300000, start + 1800000], meters: 4500 };
+  for (const [first, second] of [[watch.timedRuns!, [phone]], [[phone], watch.timedRuns!]]) {
+    expect(runTotals([day], first, second)).toMatchObject({ runs: [day], runMeters: { [day]: 4500 } });
+  }
+  const separate: TimedRun = { ...phone, interval: [start + 300001, start + 1800001] };
+  expect(runTotals([day], watch.timedRuns!, [separate])).toMatchObject({ runs: [day, day], runMeters: { [day]: 9000 } });
 });
