@@ -7,8 +7,11 @@
     "priority": 3,
     "title": "Runs you record on your phone count toward your run goal",
     "summary": "A run you record with Record in the app now counts toward a weekly run goal on You, the same as a run your watch logs.",
-    "details": "If your phone and your watch both log the same run, it counts once. Runs you recorded before this change count too. New goals also run for a set number of weeks, four unless you pick another length, and end with a summary of what you did.",
-    "relevanceTags": ["health", "goals"],
+    "details": "If your phone and your watch both log the same run, it counts once. Runs you recorded before this change count too.",
+    "relevanceTags": [
+      "health",
+      "goals"
+    ],
     "sourcePullRequests": []
   }
 }
