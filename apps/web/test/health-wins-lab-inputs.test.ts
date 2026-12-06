@@ -51,6 +51,63 @@ it.each([
   expect(generateHealthWins({ member, labs })).toMatchObject([{ kind: "lab_range" }]);
 });
 
+// A lab that prints one range sometimes names it; the name doesn't change the range.
+it.each([
+  ["Optimal <100", { high: 100 }],
+  ["OPTIMAL: <= 95", { high: 95 }],
+  ["Desirable: <150", { high: 150 }],
+  ["Normal 89-104", { low: 89, high: 104 }],
+  ["Normal range: 89 - 104 mg/dL", { low: 89, high: 104 }],
+  ["Reference range 89-104", { low: 89, high: 104 }],
+  ["Ref. range: 89–104", { low: 89, high: 104 }],
+  ["Reference interval: <100", { high: 100 }],
+  ["Preferred <100", { high: 100 }],
+  [">89 mg/dL (preferred/optimal)", { low: 89 }],
+  ["<100 (optimal)", { high: 100 }],
+] as const)("reads the reporting lab's labelled range %s", (text, bounds) => {
+  const labs = readHealthWinLabs([{ ...latest, referenceRange: { text } }], today);
+  expect(labs).toMatchObject([{ referenceRange: bounds }]);
+  expect(generateHealthWins({ member, labs })).toMatchObject([{ kind: "lab_range" }]);
+});
+
+it.each([
+  "Low <100; Average 100-150; High >150",
+  "<100 low risk; 100-150 intermediate; >150 high",
+  "<150; cardiovascular low risk <100",
+  "Optimal <100; Borderline 100-129",
+  "Optimal <100 fasting",
+  "Low risk <100",
+  "Fasting: <150",
+  "Male: 89-104",
+  "Adult 89-104",
+  "Normal Range: Not Estab.",
+  "Not Estab.",
+  "Optimal <100 mmol/L",
+  "89-104 (borderline)",
+])("keeps a multi-band, conditional or unlabelled-word range unreadable (%s)", text => {
+  const draw = { ...latest, parentResultStatus: "unknown" as const, referenceRange: { text } };
+  const labs = readHealthWinLabs([first, second, draw], today);
+  expect(labs.map(lab => lab.value)).toEqual([128, 134, 95]);
+  expect(labs[2]?.referenceRange).toBeUndefined();
+  expect(generateHealthWins({ member, labs })).toMatchObject([{ kind: "lab_change" }]);
+});
+
+it("withholds a result past its labelled range, as past any range the lab printed", () => {
+  // 95 is past "Optimal <90": the draw no longer counts, so the change card it once carried is gone.
+  expect(readHealthWinLabs([first, second, { ...latest, referenceRange: { text: "Optimal <90" } }], today)).toEqual([]);
+  expect(readHealthWinLabs([first, second, { ...latest, referenceRange: { text: "Optimal <95" } }], today)).toEqual([]);
+  const labs = readHealthWinLabs([first, second, { ...latest, referenceRange: { text: "Optimal <96" } }], today);
+  expect(labs.map(lab => lab.value)).toEqual([128, 134, 95]);
+  expect(labs[2]?.referenceRange).toEqual({ high: 96 });
+});
+
+it("reads the labelled limit's strictness beside numeric bounds", () => {
+  // The numeric high of 95 with text "Optimal <95" is strict, so a value of 95 sits outside it.
+  expect(readHealthWinLabs([first, second, { ...latest, referenceRange: { high: 95, text: "Optimal <95" } }], today)).toEqual([]);
+  expect(readHealthWinLabs([first, second, { ...latest, referenceRange: { high: 95, text: "Optimal <=95" } }], today))
+    .toHaveLength(3);
+});
+
 it.each(["<95", ">95"])("withholds the analyte at the strict limit %s", text => {
   expect(readHealthWinLabs([first, second, { ...latest, referenceRange: { text } }], today)).toEqual([]);
 });

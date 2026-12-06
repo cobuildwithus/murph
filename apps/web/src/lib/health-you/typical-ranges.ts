@@ -15,6 +15,8 @@ import { labFlag, type LabBounds } from "./evidence";
  * 3. The ABIM Laboratory Test Reference Ranges, revised January 2025, for other standard tests.
  * 4. Named guidelines for heart, sugar, kidney and vitamin D markers, where ABIM prints risk categories or the
  *    guideline is what laboratories print.
+ * 5. Quest, Labcorp or Mayo's own interval, for a test whose interval depends on the laboratory, the method or the
+ *    time of day, given only when the result says which.
  * A key whose entry is text has no typical range, and the text says why.
  */
 type Sexed = { female: LabBounds | null; male: LabBounds | null };
@@ -26,6 +28,12 @@ export interface Typical {
   fasting?: true;
   /** Only a result whose printed test name matches, where the key also holds a test this range is wrong for. */
   named?: RegExp;
+  /** Only a result from a laboratory whose name matches, where the major laboratories print intervals that differ. */
+  lab?: RegExp;
+  /** Only a morning draw: see `morningDraw`. */
+  morning?: true;
+  /** Only a member whose age at the draw is certainly within these years, inclusive. */
+  ages?: readonly [number, number];
   source: string;
 }
 
@@ -76,6 +84,64 @@ const PHASE = "A woman's level depends on the phase of her cycle and on menopaus
 const HIGH_SENSITIVITY = /(?<![a-z])hs(?=crp|[^a-z]|$)|high[\s-]*sens|cardi(?:o|ac)/iu;
 const LDL: Typical[] = all("mg/dL", undefined, 100, `${ATP3}: optimal LDL cholesterol is below 100 mg/dL`, true);
 const EGFR: Typical[] = all("mL/min/1.73m^2", 60, undefined, KDIGO);
+
+// The reporting laboratory, by the name it reports under ("Quest Diagnostics / Function Health").
+const QUEST = /(?<![a-z])quest(?![a-z])/iu;
+const LABCORP = /(?<![a-z])lab\s?corp(?![a-z])|laboratory corporation of america/iu;
+const MAYO = /(?<![a-z])mayo(?![a-z])/iu;
+const quest = (test: string, code: number) =>
+  `Quest Diagnostics, ${test}, test code ${code}, https://testdirectory.questdiagnostics.com/test/test-detail/${code}`;
+const labcorp = (test: string, code: string) => `Labcorp, ${test}, test ${code}, https://www.labcorp.com/tests/${code}`;
+
+/** [from, to, female, male] in years, inclusive; a side is null where the laboratory prints none for that sex. */
+type Band = readonly [number, number, readonly (number | undefined)[] | null, readonly (number | undefined)[] | null];
+const banded = (unit: string, bands: readonly Band[], source: string, only: Pick<Typical, "named" | "lab"> = {}): Typical[] =>
+  bands.map(([from, to, female, male]) => ({ unit, ...only, ages: [from, to],
+    range: { female: female && bounds(female[0], female[1]), male: male && bounds(male[0], male[1]) },
+    source: `${source}, ${from}${to === Infinity ? " years and over" : `–${to} years`}` }));
+
+// Advanced lipoprotein tests: ion mobility and NMR count particles differently, so a range needs the method named.
+const ION_MOBILITY = /ion[\s-]*mobility/iu;
+const NMR = /(?<![a-z])nmr(?![a-z])|lipoprofile/iu;
+const CARDIO_IQ = `${quest("Cardio IQ Lipoprotein Fractionation, Ion Mobility", 91604)}, sample report in the Cardio IQ advanced cardiovascular testing guide, https://cdn.reachmd.com/uploads/qcm_11625.pdf: the optimal band`;
+const NMR_LIPOPROFILE = "Labcorp, NMR LipoProfile, test 884247, sample report reference intervals, https://files.labcorp.com/testmenu-d8/sample_reports/884247.pdf";
+const particles = (ionMobility: LabBounds, nmr: LabBounds | null, what: string): Typical[] => [
+  { unit: "nmol/L", range: ionMobility, named: ION_MOBILITY, source: `${CARDIO_IQ} for ${what}` },
+  ...(nmr ? [{ unit: "nmol/L", range: nmr, named: NMR, source: `${NMR_LIPOPROFILE} for ${what}` }] : []),
+];
+
+// Mayo's adult DHEA-S intervals fall with age, in bands for each sex.
+const DHEAS = banded("mcg/dL", [
+  [18, 30, [83, 377], [105, 728]],
+  [31, 40, [45, 295], [57, 522]],
+  [41, 50, [27, 240], [34, 395]],
+  [51, 60, [16, 195], [20, 299]],
+  [61, 70, [9.7, 159], [12, 227]],
+  [71, Infinity, [5.3, 124], [6.6, 162]],
+], mayo("Dehydroepiandrosterone Sulfate, Serum (DHES1)", 113595));
+
+// Cortisol follows the time of day: each laboratory's adult morning interval, for a morning draw from that laboratory.
+const CORTISOL_AM = (range: LabBounds, lab: RegExp, source: string): Typical =>
+  ({ unit: "mcg/dL", range, lab, morning: true, source });
+
+// Free testosterone differs several-fold by method, and the laboratories disagree within a method (equilibrium
+// dialysis runs 35–155 pg/mL at one and 52–280 at another): the result must name both its method and its laboratory.
+const CALCULATED = /calc/iu, DIRECT = /direct|analog/iu, DIALYSIS = /dialy/iu;
+const FREE_T: Typical[] = [
+  ...banded("pg/mL", [
+    [20, 29, null, [9.3, 26.5]], [30, 39, null, [8.7, 25.1]], [40, 49, null, [6.8, 21.5]], [50, 59, null, [7.2, 24]],
+    [60, Infinity, null, [6.6, 18.1]], [20, Infinity, [undefined, 4.2], null],
+  ], labcorp("Testosterone, Free, Direct (analog immunoassay)", "144980"), { named: DIRECT, lab: LABCORP }),
+  ...banded("pg/mL", [
+    [18, 30, [1.1, 12.9], [47.7, 173.9]], [31, 40, [0.7, 7.9], [42.3, 190]], [41, 50, [0.5, 6], [30.3, 183.2]],
+    [51, 60, [0.4, 6.7], [35.8, 168.2]], [61, 70, [0.4, 7], [34.7, 150.3]], [71, 80, [0.3, 5.7], [31.7, 120.8]],
+    [81, 100, [0.2, 5.6], [20.7, 97.4]],
+  ], labcorp("Testosterone Free, Profile II (calculated)", "070130"), { named: CALCULATED, lab: LABCORP }),
+  ...banded("pg/mL", [[18, 69, [0.2, 5], [46, 224]], [70, 89, [0.3, 5], [6, 73]]],
+    quest("Testosterone Free, Calculation", 18944), { named: CALCULATED, lab: QUEST }),
+  { unit: "pg/mL", named: DIALYSIS, lab: LABCORP, range: { female: bounds(1.1, 6.3), male: bounds(52, 280) },
+    source: `${labcorp("Testosterone, Free, Mass Spectrometry/Equilibrium Dialysis (Endocrine Sciences)", "500726")}, adults` },
+];
 
 export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string>> = {
   // Kidney and electrolytes.
@@ -140,10 +206,11 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   homocysteine: all("umol/L", 5, 15, ABIM),
   "cholesterol-hdl-ratio": RATIO,
   "vldl-cholesterol-calculated": "Worked out as triglycerides divided by five; the cholesterol guidelines don't grade it.",
-  "ldl-particle-number": ADVANCED_LIPIDS,
+  // Ion mobility's optimal band is below 1138, 215 and 142 nmol/L; NMR has no medium count.
+  "ldl-particle-number": particles(bounds(undefined, 1138, true), bounds(undefined, 1000, true), "LDL particle number"),
   "ldl-large-particles": ADVANCED_LIPIDS,
-  "ldl-medium-particles": ADVANCED_LIPIDS,
-  "ldl-small-particles": ADVANCED_LIPIDS,
+  "ldl-medium-particles": particles(bounds(undefined, 215, true), null, "medium LDL particles"),
+  "ldl-small-particles": particles(bounds(undefined, 142, true), bounds(undefined, 527), "small LDL particles"),
   "ldl-peak-size": ADVANCED_LIPIDS,
   "ldl-pattern": "A letter pattern from an advanced lipoprotein test, not a number on a scale.",
   "poc-troponin-i": "A point-of-care test for heart injury, read against its own device's cut-off.",
@@ -183,16 +250,23 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "thyroid-peroxidase-antibodies": ANTIBODY,
   // Hormones.
   "total-testosterone": sexed("ng/dL", [18, 54], [291, 1100], ABIM),
-  "free-testosterone": "Depends on the assay: equilibrium dialysis, calculated and analog methods print intervals that differ several-fold.",
+  "free-testosterone": FREE_T,
   estradiol: sexed("pg/mL", null, [10, 40], `${mayo("Estradiol, Serum", 81816)}. ${PHASE}`),
   "follicle-stimulating-hormone": sexed(["mIU/mL", "U/L"], null, [1.2, 15.8],
     `${mayo("Follicle-Stimulating Hormone (FSH), Serum", 8670)}, men over 18. ${PHASE}`),
   "luteinizing-hormone": sexed(["mIU/mL", "U/L"], null, [2, 9], `${ABIM}. ${PHASE}`),
   "sex-hormone-binding-globulin": sexed("nmol/L", [18, 144], [10, 57], `${ABIM} (women not pregnant)`),
-  "dhea-sulfate": "Falls steadily with age, so laboratories print an interval for each age band rather than one adult range.",
+  "dhea-sulfate": DHEAS,
   prolactin: all("ng/mL", undefined, 20, ABIM, true),
-  cortisol: "Depends on the time of day it was drawn: ABIM gives 5–25 µg/dL at 8 AM and below 10 µg/dL at 4 PM.",
-  "psa-total": "ABIM: no specific normal or abnormal level.",
+  // The laboratories' morning intervals differ (Quest's runs from 4.0, Mayo's from 7), so the draw's own laboratory's.
+  cortisol: [
+    CORTISOL_AM(bounds(4, 22), QUEST, `${quest("Cortisol, Total", 367)}: adult 8 a.m. (7–9 a.m.) specimen 4.0–22.0 mcg/dL`),
+    CORTISOL_AM(bounds(6.2, 19.4), LABCORP, `${labcorp("Cortisol", "004051")}: AM 6.2–19.4 µg/dL`),
+    CORTISOL_AM(bounds(7, 25), MAYO, `${mayo("Cortisol, Serum", 8545)}: 18 years and over, a.m. 7–25 mcg/dL`),
+  ],
+  // Many urologists read a lower limit for younger men; 4.0 is the one the laboratories print for any adult man.
+  "psa-total": sexed("ng/mL", null, [undefined, 4], `${quest("PSA, Total", 5363)}: male ≤4.00 ng/mL, female not established; `
+    + `${labcorp("Prostate-Specific Antigen (PSA)", "010322")}: male 0–4.0 ng/mL. Neither prints an age-specific limit.`),
   "psa-free": "Read only as a share of the total PSA, which itself has no normal level.",
   "psa-percent-free": "Read only beside a total PSA, which itself has no normal level.",
   // Vitamins, minerals and metals.
@@ -202,7 +276,11 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   ],
   zinc: reviewed("biomarker:zinc"),
   "methylmalonic-acid": reviewed("biomarker:methylmalonic-acid"),
-  "magnesium-rbc": "Red-cell magnesium: ABIM ranges serum magnesium only, and laboratories differ.",
+  // Quest prints 4.0–6.4 and Labcorp 3.7–7.0, so each laboratory's result gets its own.
+  "magnesium-rbc": [
+    { unit: "mg/dL", range: bounds(4, 6.4), lab: QUEST, source: `${quest("Magnesium, RBC", 623)}: 4.0–6.4 mg/dL` },
+    { unit: "mg/dL", range: bounds(3.7, 7), lab: LABCORP, source: `${labcorp("Magnesium, RBC", "080283")}: 3.7–7.0 mg/dL` },
+  ],
   lead: all("mcg/dL", undefined, 5, ABIM, true),
   mercury: "Measured for exposure: ABIM gives no interval, and laboratories read it against exposure limits.",
   "omega-3-total-omegacheck": FATTY_ACIDS,
@@ -223,24 +301,62 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
 /** µg, ug and mcg are one unit; any other unit must match once normalized. */
 const unitKey = (unit: string | null) => normalizeUnit(unit)?.replace(/^(?:µ|μ|u|mc)g\//u, "mcg/") ?? null;
 
+const AM = /(?<![a-z])(?:a\.?\s?m\.?|morning)(?![a-z])/iu;
+const NOT_AM = /(?<![a-z])(?:p\.?\s?m\.?|afternoon|evening|(?:mid)?night)(?![a-z])/iu;
+/**
+ * A morning draw is one whose test name says AM or morning, or, when the name names no time, one drawn 7:00–9:00
+ * local time: the window Quest gives for its 8 a.m. interval. Labcorp and Mayo name no wider one.
+ */
+export function morningDraw(name: string, localTime: string | null) {
+  if (NOT_AM.test(name)) return false;
+  return AM.test(name) || (localTime !== null && localTime >= "07:00" && localTime <= "09:00");
+}
+
+export interface TypicalMember {
+  sex: "female" | "male" | null | undefined;
+  /** The age the member turns in the draw's year. */
+  age: number | null | undefined;
+  /** A birth year worked out from a stated age may be a year early, so the member may be a year older still. */
+  birthYearExact?: boolean;
+}
+/** The member's age at the draw is within the band whichever side of their birthday, and of their birth year, it was. */
+function inBand([from, to]: readonly [number, number], { age, birthYearExact }: TypicalMember) {
+  return age != null && from <= age - 1 && age + (birthYearExact ? 0 : 1) <= to;
+}
+export interface TypicalReading {
+  value: number;
+  unit: string | null;
+  flag: string | null;
+  fasting: boolean;
+  name: string;
+  lab?: string | null;
+  morning?: boolean;
+}
+
+function fits(e: Typical, reading: TypicalReading, unit: string | null, member: TypicalMember) {
+  return [e.unit].flat().some((u) => unitKey(u) === unit) && (!e.fasting || reading.fasting)
+    && (!e.named || e.named.test(reading.name)) && (!e.lab || e.lab.test(reading.lab ?? ""))
+    && (!e.morning || reading.morning === true) && (!e.ages || inBand(e.ages, member));
+}
+
 /**
  * Murph's typical range for a result its lab sent without one, in the result's own unit, for this member's sex and
- * the draw's fasting state and test name. None when the key has none, when it can't apply, for a member known to be
- * under 18 at the draw, or when any word the lab gave disagrees with where the range puts the value: the lab's own
- * word wins.
+ * age and the draw's fasting state, test name, laboratory and time. None when the key has none, when it can't apply,
+ * for a member known to be under 18 at the draw, or when any word the lab gave disagrees with where the range puts
+ * the value: the lab's own word wins.
  */
 export function typicalRange(
   key: string,
-  reading: { value: number; unit: string | null; flag: string | null; fasting: boolean; name: string },
-  member: { sex: "female" | "male" | null | undefined; age: number | null | undefined },
+  reading: TypicalReading,
+  member: TypicalMember,
 ): LabBounds | undefined {
   const entries = TYPICAL_RANGES[key];
   if (typeof entries === "string" || !entries || (member.age != null && member.age < 18)) return undefined;
   const unit = unitKey(reading.unit);
-  const entry = entries.find((e) => [e.unit].flat().some((u) => unitKey(u) === unit) && (!e.fasting || reading.fasting));
-  if (!entry || (entry.named && !entry.named.test(reading.name))) return undefined;
   const { sex } = member;
-  const range = "female" in entry.range ? (sex ? entry.range[sex] : null) : entry.range;
+  const forSex = ({ range }: Typical) => ("female" in range ? (sex ? range[sex] : null) : range);
+  const entry = entries.find((e) => fits(e, reading, unit, member) && forSex(e));
+  const range = entry && forSex(entry);
   if (!range) return undefined;
   const flag = labFlag(reading.value, reading.flag, range);
   return flag && flag === labFlag(reading.value, null, range) ? { ...range } : undefined;
