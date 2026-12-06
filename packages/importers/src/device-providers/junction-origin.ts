@@ -182,7 +182,8 @@ function firstKnownProviderNameSlugFromPaths(source: PlainObject | undefined, pa
 
 export function attestedJunctionAppId(record: PlainObject) {
   const values = SOURCE_APP_ID_PATHS.map(path => readPath(record,path)).filter(value => value != null && value !== "");
-  return values.every(value => value === values[0]) && typeof values[0] === "string" ? values[0] : undefined;
+  if (!values.length) return undefined;
+  return values.every(value => value === values[0]) && typeof values[0] === "string" ? values[0] : null;
 }
 
 function junctionSourceAppId(record: PlainObject | undefined) {

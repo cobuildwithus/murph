@@ -113,6 +113,7 @@ import {
   buildPublicEventImportRecord,
   workoutAttestation,
   withoutWorkoutAttestation,
+  revokeWorkout,
   loadEventLedgerShardsById,
   selectLatestMatchedEvent,
   toEventLedgerFile,
@@ -2275,7 +2276,7 @@ function orderEventImportDecisionsBySourceVersion(
 }
 
 interface EventExternalRefIndex {
-  revokedWorkoutRefs: Set<string>;
+  revokedWorkoutIds: Set<string>;
   junctionWorkoutRefs: Map<string, ExternalRef>;
   entriesById: Map<string, EventExternalRefIndexState>;
   matchesByRefKey: Map<string, IndexedEventExternalRefMatch[]>;
@@ -2328,7 +2329,7 @@ interface EventExternalRefIndexState {
 
 function createEventExternalRefIndex(): EventExternalRefIndex {
   return {
-    revokedWorkoutRefs: new Set(),
+    revokedWorkoutIds: new Set(),
     junctionWorkoutRefs: new Map(),
     entriesById: new Map(),
     matchesByRefKey: new Map(),
@@ -3614,21 +3615,22 @@ function buildLegacyExternalRefReservations(
 
 async function buildDeviceEventIdentityContext(
   vaultRoot: string,
-  entries: readonly PreparedDeviceEventEntry[],
+  incoming: readonly PreparedDeviceEventEntry[],
   authoritativeEventSets: readonly NormalizedDeviceAuthoritativeEventSet[] = [],
   signal?: AbortSignal | null,
   cachedIndex?: EventExternalRefIndex,
-): Promise<DeviceEventIdentityContext> {
+): Promise<DeviceEventIdentityContext & { entries: PreparedDeviceEventEntry[] }> {
   signal?.throwIfAborted();
-  if (entries.length === 0 && authoritativeEventSets.length === 0) {
+  if (incoming.length === 0 && authoritativeEventSets.length === 0) {
     return {
-      index: createEventExternalRefIndex(),
+      entries: [], index: createEventExternalRefIndex(),
       legacyReservations: new Map(),
     };
   }
   const shardPaths = cachedIndex ? []
     : (await listEventLedgerShardPathsInterruptible({ vaultRoot, signal })).relativePaths;
   const index = cachedIndex ?? await indexLatestEventsByExternalRef(vaultRoot, shardPaths, signal);
+  const entries = applyWorkoutRevocations(incoming,index);
   const context: DeviceEventIdentityContext = { index, legacyReservations: new Map() };
   // A legitimate primary spine may advance before the duplicate is repaired.
   // Load only structural candidates first so reservations can use the bounded
@@ -3660,7 +3662,7 @@ async function buildDeviceEventIdentityContext(
     };
   }
   context.legacyReservations = buildLegacyExternalRefReservations(entries, context.index);
-  return context;
+  return { ...context, entries };
 }
 
 // Alias proofs and reservations are read from the ledger before any repair is
@@ -4734,7 +4736,7 @@ function buildDeviceProviderRevisionEntries(input: {
     relativePath: migratesMemberOccurrence
       ? entry.relativePath
       : memberMatch.relativePath || toEventLedgerFile(latest.occurredAt),
-    record: withoutWorkoutAttestation({
+    record: revokeWorkout({
       ...latest,
       ...(migratesMemberOccurrence
         ? { occurredAt: entry.record.occurredAt, dayKey: entry.record.dayKey }
@@ -4752,39 +4754,49 @@ function buildDeviceProviderRevisionEntries(input: {
 // remains the canonical resource, even if later source metadata changes its spelling.
 function junctionWorkoutGroup(record: EventRecord) {
   if (record.kind !== "activity_session" || record.externalRef?.system !== "junction" || !record.workout?.sourceWorkoutId) return;
-  if (!workoutAttestation(record) && !record.workout.deviceWorkoutRevoked) return;
+  if (!record.workout.workoutAccountKey && !workoutAttestation(record) && !record.workout.deviceWorkoutRevoked) return;
   return JSON.stringify([record.workout.workoutAccountKey ?? record.dataOrigin?.sourceProviderSlug,record.workout.sourceWorkoutId]);
 }
 
 function indexWorkoutRevision(index: EventExternalRefIndex, record: EventRecord) {
   const group = junctionWorkoutGroup(record), ref = record.externalRef;
   if (group && ref && !index.junctionWorkoutRefs.has(group)) index.junctionWorkoutRefs.set(group,ref);
-  if (record.kind === "activity_session" && ref && !workoutAttestation(record)) index.revokedWorkoutRefs.add(eventExternalRefKey(ref));
+  if (record.kind === "activity_session" && (record.workout?.deviceWorkoutRevoked || isDeletedEventSpineRecord(record))) index.revokedWorkoutIds.add(record.id);
 }
 
-function applyWorkoutRevocations(entries: PreparedDeviceEventEntry[], index: EventExternalRefIndex) {
-  const firstRefs = new Map<string,ExternalRef>();
-  const revoked = new Set<string>();
-  const canonical = entries.map(entry => {
-    const { record } = entry, group = junctionWorkoutGroup(record);
-    if (!record.externalRef || record.kind !== "activity_session") return entry;
-    const first = group && (index.junctionWorkoutRefs.get(group) ?? firstRefs.get(group));
-    const ref = first ? { ...record.externalRef, resourceId:first.resourceId } : record.externalRef;
-    if (group && !first) firstRefs.set(group,ref);
-    if (!workoutAttestation(record)) revoked.add(eventExternalRefKey(ref));
-    return ref === record.externalRef ? entry : { ...entry, record:{...record,externalRef:ref} };
-  });
+function canonicalWorkoutRevision(entry: PreparedDeviceEventEntry, index: EventExternalRefIndex, firstRefs: Map<string, ExternalRef>) {
+  const record = entry.record, ref = record.externalRef, group = junctionWorkoutGroup(record);
+  if (!group || !ref || record.kind !== "activity_session") return entry;
+
+  // Adopt main's exact unscoped reference once. A different authenticated account keeps its own reference.
+  const legacy = entry.legacyExternalRefs.find(alias => alias.system === ref.system && alias.resourceType === ref.resourceType &&
+    alias.facet === ref.facet && /^workouts-[a-f0-9]{16}$/u.test(alias.resourceId));
+  const owner = legacy && index.latestByRefKey.get(eventExternalRefKey(legacy))?.record;
+  const original = owner?.kind === "activity_session" && owner.workout?.sourceWorkoutId === record.workout?.sourceWorkoutId &&
+    !owner.workout?.workoutAccountKey ? legacy : undefined;
+  const first = index.junctionWorkoutRefs.get(group) ?? firstRefs.get(group) ?? original ?? ref;
+  firstRefs.set(group, first);
+  if (first.resourceId === ref.resourceId && !legacy) return entry;
+  return { ...entry, record: { ...record, externalRef: { ...ref, resourceId: first.resourceId } },
+    legacyExternalRefs: entry.legacyExternalRefs.filter(alias => alias !== legacy) };
+}
+
+function applyWorkoutRevocations(entries: readonly PreparedDeviceEventEntry[], index: EventExternalRefIndex) {
+  const firstRefs = new Map<string, ExternalRef>();
+  const canonical = entries.map(entry => canonicalWorkoutRevision(entry,index,firstRefs));
+  const revoked = new Set(canonical.flatMap(({record}) => record.kind === "activity_session" && record.workout?.deviceWorkoutRevoked &&
+    record.externalRef ? [eventExternalRefKey(record.externalRef)] : []));
   return canonical.map(entry => {
     const { record } = entry, ref = record.externalRef;
     if (record.kind !== "activity_session" || !ref) return entry;
     const key = eventExternalRefKey(ref);
-    if (!revoked.has(key) && !index.revokedWorkoutRefs.has(key)) return entry;
     const current = index.latestByRefKey.get(key);
-    if (current && workoutAttestation(current.record) && current.record.externalRef &&
+    if (!revoked.has(key) && !(workoutAttestation(record) && current && index.revokedWorkoutIds.has(current.record.id))) return entry;
+    if (current?.record.kind === "activity_session" && current.record.workout && current.record.externalRef &&
       (compareIncomingExternalRefVersion(current.record.externalRef,ref) ?? 1) <= 0) {
-      return { ...entry, relativePath: current.relativePath, record: { ...withoutWorkoutAttestation(current.record), id: record.id } };
+      return { ...entry, relativePath: current.relativePath, record: { ...revokeWorkout(current.record), id: record.id } };
     }
-    return { ...entry, record: withoutWorkoutAttestation(record) };
+    return { ...entry, record: revokeWorkout(record) };
   });
 }
 
@@ -4822,6 +4834,13 @@ function shouldRetainJunctionSparseRevision(
   return comparison !== null && comparison < 0;
 }
 
+// Legacy WHOOP workouts may have no origin. Compare their provider-owned fields before upgrading evidence.
+function upgradesWhoopWorkoutEvidence(attested: EventRecord, unstamped: EventRecord) {
+  if (!workoutAttestation(attested) || workoutAttestation(unstamped)) return false;
+  const comparable = unstamped.dataOrigin ? withoutWorkoutAttestation(attested) : { ...attested, dataOrigin: undefined };
+  return deviceEventContentKey(comparable) === deviceEventContentKey(unstamped);
+}
+
 function shouldRetainWhoopProviderRevision(input: {
   index: EventExternalRefIndex;
   refKey: string;
@@ -4843,13 +4862,12 @@ function shouldRetainWhoopProviderRevision(input: {
   if (comparison !== 0) {
     return false;
   }
-  if (externalRef.resourceType === "workout" && incoming.kind === "activity_session"
-    && !input.indexedRecord.dataOrigin
-    && deviceEventContentKey({ ...incoming, dataOrigin: undefined }) === deviceEventContentKey(input.indexedRecord)) {
-    return true;
+  if (externalRef.resourceType === "workout" && incoming.kind === "activity_session") {
+    const stored = input.indexedRecord;
+    if (incoming.workout?.deviceWorkoutRevoked && deviceEventContentKey(revokeWorkout(stored)) === deviceEventContentKey(incoming)) return false;
+    if (upgradesWhoopWorkoutEvidence(incoming, stored)) return false;
+    if (upgradesWhoopWorkoutEvidence(stored, incoming)) return true;
   }
-  if (workoutAttestation(input.indexedRecord) && !workoutAttestation(incoming) &&
-    deviceEventContentKey(withoutWorkoutAttestation(input.indexedRecord)) === deviceEventContentKey(incoming)) return false;
   // Recovery placement used to follow the cycle end. On an equal recovery revision
   // retain the stored placement if every provider-owned measurement field agrees.
   if (externalRef.resourceType === "recovery" && incoming.kind === "observation"
@@ -7410,10 +7428,9 @@ timing: DeviceBatchImportTiming,
   if (requiresEventIdentityContext) {
     retainDeviceEventIdentityIndex(cache, vaultRoot, initialEventIdentityContext.index, fingerprint);
   }
-  deviceBatchPlan.preparedEvents = applyWorkoutRevocations(resolveJunctionFloatingFallbackEntries(
-    deviceBatchPlan.preparedEvents,
-    initialEventIdentityContext,
-  ), initialEventIdentityContext.index);
+  deviceBatchPlan.preparedEvents = resolveJunctionFloatingFallbackEntries(
+    initialEventIdentityContext.entries, initialEventIdentityContext,
+  );
   const eventIdentityContext: DeviceEventIdentityContext = {
     index: initialEventIdentityContext.index,
     legacyReservations: buildLegacyExternalRefReservations(
@@ -7474,7 +7491,7 @@ timing: DeviceBatchImportTiming,
           return false;
         }
         const current = currentEventOwners.currentRecordByPreparedId.get(entry.record.id);
-        if (current && workoutAttestation(current) && !workoutAttestation(entry.record)) return false;
+        if (current && workoutAttestation(current) && entry.record.kind === "activity_session" && entry.record.workout?.deviceWorkoutRevoked) return false;
         if (!findCurrentAuthoritativeDeviceEventSet(
           entry.record.externalRef,
           deviceBatchPlan.authoritativeEventSets,

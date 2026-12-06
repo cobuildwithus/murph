@@ -8,7 +8,8 @@ const record = (value: unknown): value is Record<string,unknown> => !!value && t
 function workoutProvenance(externalRef: unknown, origin: Record<string,unknown>, deletions: ReadonlyMap<string, number>) {
   const ref = readWearableExternalRef(externalRef);
   const system = ref?.system;
-  const junction = system === "junction" && origin.normalizerVersion === "junction-workout.v2";
+  const reportedRun = system === "junction" && origin.normalizerVersion === "junction-reported-run.v1";
+  const junction = system === "junction" && (origin.normalizerVersion === "junction-workout.v2" || reportedRun);
   const oura = system === "oura" && origin.normalizerVersion === "oura-workout.v1";
   const whoop = system === "whoop" && origin.normalizerVersion === "whoop-typed-workout.v1";
   if (!junction && !oura && !whoop) return null;
@@ -16,7 +17,7 @@ function workoutProvenance(externalRef: unknown, origin: Record<string,unknown>,
   if (!provider || !ref?.resourceId) return null;
   const deleted = oura || whoop ? deletions.get(JSON.stringify([system,ref.resourceId])) : undefined;
   if (deleted !== undefined && !(Date.parse(ref.version ?? "") > deleted)) return null;
-  return { provider, junction, whoop, ref };
+  return { provider, junction, reportedRun, whoop, ref };
 }
 
 export function workoutDeletions(entities: readonly CanonicalEntity[]) {
@@ -39,16 +40,16 @@ export async function projectTypedWorkout(entity: CanonicalEntity, deletions: Re
     !workout.sourceWorkoutId || typeof workout.startedAt !== "string" || typeof workout.endedAt !== "string") return null;
   const provenance = workoutProvenance(externalRef, dataOrigin, deletions);
   if (!provenance) return null;
-  const { provider, junction, whoop, ref } = provenance;
+  const { provider, junction, reportedRun, whoop, ref } = provenance;
   const kind = timeWorkoutKind(junction ? workout.sport : activityType);
-  if (!kind) return null;
+  if (!kind || (reportedRun && kind !== "running")) return null;
   const key = JSON.stringify([ref.system,ref.resourceType,ref.resourceId,ref.facet]);
   const hash = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key));
   const sourceId = Array.from(new Uint8Array(hash),byte => byte.toString(16).padStart(2,"0")).join("");
   const zoneMs = ambulatoryWorkout(kind) ? undefined : indexedZoneMilliseconds(workout.heartRateZones,provider);
   return { sourceId, provider, kind, start: workout.startedAt, end: workout.endedAt,
     ...(whoop && { corroborationRequired: true }), ...(zoneMs && { zoneMs }),
-    movingMs: junction && typeof workout.movingTimeMinutes === "number" ? Math.round(workout.movingTimeMinutes * 60000) : null,
+    movingMs: junction && !reportedRun && typeof workout.movingTimeMinutes === "number" ? Math.round(workout.movingTimeMinutes * 60000) : null,
     distance_m: typeof distanceKm === "number" ? distanceKm * 1000 : null };
 }
 

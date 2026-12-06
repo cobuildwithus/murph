@@ -12046,7 +12046,7 @@ test("Junction workout trust changes append exactly one revision and public edit
   assert.equal(edited.event.dataOrigin?.normalizerVersion, undefined);
 });
 
-test("WHOOP retains an unstamped same-revision workout and redacts a genuine conflict", async () => {
+test("WHOOP upgrades an unstamped same-revision workout and redacts a genuine conflict", async () => {
   const vaultRoot = await makeTempDirectory("workout-provider-migration");
   await initializeVault({ vaultRoot });
   const event = buildJunctionStyleWorkoutEvent();
@@ -12057,7 +12057,7 @@ test("WHOOP retains an unstamped same-revision workout and redacts a genuine con
   const upgraded = { ...baseline, dataOrigin: stamp };
   const batch = { vaultRoot, provider: "whoop", events: [upgraded, { ...baseline, externalRef: { ...externalRef, resourceId: "second-track" } }] };
   await importDeviceBatch(batch);
-  assert.equal((await findEventByExternalRef({ vaultRoot, ...externalRef }))?.dataOrigin?.normalizerVersion, undefined);
+  assert.equal((await findEventByExternalRef({ vaultRoot, ...externalRef }))?.dataOrigin?.normalizerVersion, stamp.normalizerVersion);
   assert.ok(await findEventByExternalRef({ vaultRoot, ...externalRef, resourceId: "second-track" }));
   await assert.rejects(() => importDeviceBatch({ ...batch, events: [{ ...upgraded, fields: { ...event.fields, distanceKm: 7 } }] }),
     (e: unknown) => e instanceof VaultError && e.code === "EVENT_SOURCE_REVISION_CONFLICT" &&
@@ -12094,7 +12094,7 @@ test("a stale workout revocation preserves newer measurements and survives a lat
   const ingest = (version: string, trusted: boolean, distanceKm: number) => importDeviceBatch({
     vaultRoot, provider: "whoop", events: [{ ...event, externalRef: { ...ref, version },
       dataOrigin: { version: 1, sourceProviderSlug: "whoop", normalizerVersion: trusted ? "whoop-typed-workout.v1" : "whoop-normalizer.v1" },
-      fields: { ...event.fields, distanceKm } }],
+      fields: { ...event.fields, distanceKm, workout: { ...event.fields.workout, deviceWorkoutRevoked: trusted ? undefined : true } } }],
   });
   const older = "2029-02-01T10:00:00Z", newer = "2029-02-02T10:00:00Z", latest = "2029-02-03T10:00:00Z";
   await ingest(newer,true,4);
@@ -12114,8 +12114,7 @@ test.each([false,true])("an unscoped correction revokes the earlier Junction res
   await initializeVault({vaultRoot});
   const event = buildJunctionStyleWorkoutEvent();
   const dataOrigin = {version:1,sourceProviderSlug:"whoop"};
-  const grant = { ...event,dataOrigin:{...dataOrigin,normalizerVersion:"junction-workout.v2"},
-    fields:{...event.fields,workout:{...event.fields.workout,deviceWorkoutKey:"aaaaaaaaaaaaaaaa"}} };
+  const grant = { ...event,dataOrigin:{...dataOrigin,normalizerVersion:"junction-workout.v2"} };
   const correction = {...event,externalRef:{...event.externalRef,resourceId:"unscoped-session"},dataOrigin,
     fields:{activityType:"running",workout:{deviceWorkoutRevoked:true,sourceWorkoutId:event.fields.workout.sourceWorkoutId,exercises:[]}}};
   for (const revision of correctionFirst ? [correction,grant] : [grant,correction,grant]) {
@@ -12131,7 +12130,7 @@ test("Junction preserves its first canonical reference for a moved workout withi
   await initializeVault({vaultRoot});
   const base = buildJunctionStyleWorkoutEvent();
   const event = { ...base, dataOrigin:{ version:1,sourceProviderSlug:"garmin",normalizerVersion:"junction-workout.v2" } };
-  const first = {...event, fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa",deviceWorkoutKey:"bbbbbbbbbbbbbbbb"}}};
+  const first = {...event, fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa"}}};
   const changed = {...event,occurredAt:"2034-04-11T08:45:00Z",externalRef:{...event.externalRef,resourceId:"changed-scope",version:"2034-04-11T10:00:00Z"},
     fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa"}}};
   await importDeviceBatch({vaultRoot,provider:"junction",events:[first]});

@@ -1916,7 +1916,7 @@ export function createJunctionDeviceSyncProvider(
             summaries,
             sourceProviders,
             currentSummarySources,
-            {},
+            { workoutConnectionId: context.account.externalAccountId },
             { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
           );
     const importConnections = preparedSummaryImport.connections;
@@ -2306,7 +2306,7 @@ export function createJunctionDeviceSyncProvider(
           snapshots,
           sourceProviders,
           await readJunctionImportSources(context),
-          {},
+          { workoutConnectionId: context.account.externalAccountId },
           { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
         );
         await commitPreparedJunctionCanonicalImport(
@@ -3019,7 +3019,7 @@ export function createJunctionDeviceSyncProvider(
       summaries,
       sourceProviders,
       currentSources,
-      {},
+      { workoutConnectionId: context.account.externalAccountId },
       { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
     );
     await commitPreparedJunctionCanonicalImport(
@@ -4654,7 +4654,7 @@ export function createJunctionDeviceSyncProvider(
         summaries,
         input.sourceProviders,
         currentSources,
-        {},
+        { workoutConnectionId: input.context.account.externalAccountId },
         { allowUnlistedSources: input.context.connectionSourceAdmissionMode !== "listed_only" },
       );
       await commitPreparedJunctionCanonicalImport(
@@ -9201,7 +9201,7 @@ async function prepareJunctionImportSnapshot(
     snapshots,
     providers,
     currentSources,
-    { ...options, sourceIdentities },
+    { ...options, sourceIdentities, workoutConnectionId: context.account.externalAccountId },
     {
       allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only",
       sourceStatusRequirement,
@@ -9433,13 +9433,14 @@ interface JunctionImportSnapshotSanitizeOptions {
   preserveSourceReferenceKeys?: boolean;
   preparedWorkoutEvidence?: boolean;
   workout?: boolean;
+  workoutConnectionId?: string;
   projectAccountSourceIdentities?: boolean;
   sourceIdentities?: readonly JunctionAccountSourceIdentity[];
 }
 
 function sanitizedWorkoutEvidence(record: Record<string,unknown>, options: JunctionImportSnapshotSanitizeOptions) {
   if (!options.workout || options.preparedWorkoutEvidence) return {};
-  return junctionWorkoutId(record) ? { workoutEvidence: junctionWorkoutEvidence(record) } : {};
+  return junctionWorkoutId(record) ? { workoutEvidence: junctionWorkoutEvidence(record, options.workoutConnectionId) } : {};
 }
 
 function sanitizeJunctionImportSnapshotValue(
@@ -9481,7 +9482,7 @@ function sanitizeJunctionImportSnapshotValue(
       identity.sourceProviderSlug,
     ));
 
-  const workout = sanitizedWorkoutEvidence(record,options);
+  const workout = sanitizedWorkoutEvidence(record, options);
   return stripUndefined({
     ...sanitized, ...workout,
     sourceProviderSlug:
@@ -12704,6 +12705,7 @@ function buildJunctionWebhookDataJobJsons(input: {
       blockedStringValues: [input.externalAccountId],
       preserveSourceReferenceKeys: true,
       workout: input.resource.name === "workouts",
+      workoutConnectionId: input.externalAccountId,
     },
   );
   const record = readPlainObject(sanitized);

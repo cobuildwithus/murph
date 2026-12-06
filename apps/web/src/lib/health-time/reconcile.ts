@@ -33,6 +33,7 @@ function adjacentWeeks(day: string) {
 
 async function workoutRouting(memberId: string, today: string, defaultZone: string, clock: Date, signal: AbortSignal, inputs?: YouInputs, event?: EventRequest) {
   const weeks = event ? await eventWeeks(memberId,event.source) : await pendingWeeks(memberId,mondayOf(today),inputs);
+  if (event?.source.kind === "photo") return { weeks, earningDay: workoutCalendar(defaultZone) };
   const nearby = new Set(weeks.flatMap(week => [-7,0,7].map(delta => offset(week,delta))));
   const rows = await getPrisma().healthTimeEntry.findMany({ where:{memberId,kind:"week_pin",day:{in:[...nearby].map(dbDate)}} });
   const zones = new Map<string,string>();

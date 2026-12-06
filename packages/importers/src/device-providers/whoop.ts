@@ -737,6 +737,14 @@ function workoutZones(score: PlainObject | undefined) {
   return bins.every(bin => bin !== null) ? bins : undefined;
 }
 
+function whoopWorkoutEvidence(workout: PlainObject) {
+  const source = asPlainObject(workout.source);
+  const declared = typeof workout.source === "string" ? workout.source : source?.provider ?? source?.slug;
+  const provider = typeof declared === "string" ? declared.trim().toLowerCase() : undefined;
+  const revoked = !eligibleWorkoutSource(workout) || Boolean(provider && provider !== "unknown" && provider !== "whoop");
+  return { trustedSource: !revoked && provider !== "unknown", revokesWorkout: Boolean(stringId(workout.id) && revoked) };
+}
+
 function emitWhoopWorkout(
   events: DeviceEventPayload[],
   evidenceParts: DeviceEvidencePartPayload[],
@@ -754,14 +762,14 @@ function emitWhoopWorkout(
     : "Workout";
   const activityType = slugify(sportName, "workout");
   const score = asPlainObject(workout.score);
+  const distanceMeters = finiteNumber(score?.distance_meter ?? workout.distance_meter);
 
   pushEvidencePart(
     evidenceParts,
     createEvidencePart(workoutRole, `workout-${workoutId}.json`, workout),
   );
 
-  const trustedSource = eligibleWorkoutSource(workout,"whoop");
-  const revokesWorkout = stringId(workout.id) && !trustedSource;
+  const { trustedSource, revokesWorkout } = whoopWorkoutEvidence(workout);
   if (occurredAt && ((startAt && endAt && durationMinutes) || revokesWorkout)) {
     events.push(
       stripUndefined({
@@ -779,13 +787,11 @@ function emitWhoopWorkout(
         fields: stripUndefined({
           activityType,
           durationMinutes,
-          distanceKm:
-            finiteNumber(score?.distance_meter ?? workout.distance_meter) !== undefined
-              ? Number(score?.distance_meter ?? workout.distance_meter) / 1000
-              : undefined,
+          distanceKm: distanceMeters === undefined ? undefined : distanceMeters / 1000,
           workout: {
             sourceApp: "whoop",
             sourceWorkoutId: workoutId,
+            deviceWorkoutRevoked: revokesWorkout ? true : undefined,
             startedAt: startAt,
             endedAt: endAt,
             sessionNote: `WHOOP ${sportName}`,

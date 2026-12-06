@@ -526,15 +526,22 @@ test("Junction activity import tolerates repeated records and keeps unattributed
 
 test("Junction binds typed motion to the workout recording source", () => {
   const workout = { id: "track-session", sport: { slug: "running" }, time_start: START, time_end: WORKOUT_END,
-    moving_time: 1787, distance: 4100, source: { provider: "whoop", type: "strap", device_id: "sensor-a" } };
+    moving_time: 1787, distance: 4100, source: { provider: "garmin", type: "strap", device_id: "sensor-a" } };
   const normalize = (row: Record<string,unknown>) =>
     normalizeJunctionSnapshot({ importedAt: WORKOUT_END, summaries: { workouts: [row] } }).events?.[0];
   const original = normalize(workout);
   assert.equal(original?.dataOrigin?.normalizerVersion, "junction-workout.v2");
   // Main hashes the provider, hardware type, resolved source instance and provider workout ID.
   assert.equal(original?.externalRef?.resourceId,"workouts-"+createHash("sha256")
-    .update(JSON.stringify(["whoop","strap",original.dataOrigin?.sourceInstanceId,workout.id])).digest("hex").slice(0,16));
-  const incomplete = normalize({ id:workout.id, edited:true, source:{provider:"whoop",type:"strap"} });
+    .update(JSON.stringify(["garmin","strap",original.dataOrigin?.sourceInstanceId,workout.id])).digest("hex").slice(0,16));
+  for (const provider of ["whoop", "fitbit"]) {
+    const reported = normalize({ ...workout, source: { provider, type: "unknown" } });
+    assert.equal(reported?.dataOrigin?.normalizerVersion, "junction-reported-run.v1");
+  }
+  const polar = (device_id?: string) => normalize({ ...workout, source: { provider: "polar", type: "unknown", device_id } });
+  assert.notEqual(polar()?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+  assert.equal(polar("bike-sensor")?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+  const incomplete = normalize({ id:workout.id, edited:true, source:{provider:"garmin",type:"strap"} });
   assert.ok(incomplete);
   assert.notEqual(incomplete.dataOrigin?.normalizerVersion,"junction-workout.v2");
   const motion = original?.fields?.workout;
@@ -542,7 +549,7 @@ test("Junction binds typed motion to the workout recording source", () => {
   assert.equal(motion.movingTimeMinutes, 1787 / 60);
   assert.equal(original?.fields?.distanceKm, 4.1);
   for (const overrides of [{ edited: true }, { offBody: true }, { isPartial: true },
-    { sourceType: "watch", source: { provider: "whoop", type: "phone" } }, { sport: undefined, title: "Running" },
+    { sourceType: "watch", source: { provider: "garmin", type: "phone" } }, { sport: undefined, title: "Running" },
     { source: { provider: "apple-health-kit", type: "phone" } },
     { source: { provider: "apple-health-kit", type: "watch", app_id: "example.third-party" } }]) {
     assert.notEqual(normalize({ ...workout, ...overrides })?.dataOrigin?.normalizerVersion, "junction-workout.v2");

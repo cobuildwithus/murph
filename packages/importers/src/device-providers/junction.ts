@@ -1,5 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
-import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { junctionPaceCapability, timeWorkoutKind, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -195,6 +195,7 @@ export interface JunctionCompanionHrvRmssdSnapshotEntry {
 }
 
 export interface JunctionSnapshotInput {
+  connectionId?: string | null;
   preparedWorkoutEvidence?: boolean;
   accountId?: string | number;
   importedAt?: string | number | Date;
@@ -249,7 +250,8 @@ type MealNutritionTotals = NonNullable<MealNutrition["totals"]>;
 type MealNutritionTotalKey = keyof MealNutritionTotals;
 
 const junctionWorkoutEvidenceSchema = z.object({
-  accountKey: z.string().regex(/^[0-9a-f]{16}$/u).optional(), recorder: z.string().nullish(), deviceKey: z.string().regex(/^[0-9a-f]{16}$/u).optional(), revoked: z.boolean(),
+  scopedInstanceId: z.string().regex(/^source-[0-9a-f]{24}$/u).nullish(),
+  accountKey: z.string().regex(/^[0-9a-f]{16}$/u).optional(), recorder: z.string().nullish(), revoked: z.boolean(),
 });
 interface ResourceContext {
   workoutEvidence?: z.infer<typeof junctionWorkoutEvidenceSchema>;
@@ -267,6 +269,7 @@ interface ResourceContext {
 }
 
 interface NormalizationContext {
+  workoutConnectionId?: string;
   workoutAccount?: string;
   preparedWorkoutEvidence?: boolean;
   defaultTimeZone?: string;
@@ -309,6 +312,7 @@ interface MetricDescriptor {
 }
 
 const junctionSnapshotSchema = z.object({
+  connectionId: z.string().nullish(),
   preparedWorkoutEvidence: z.boolean().optional(),
   accountId: z.union([z.string(), z.number()]).optional(),
   importedAt: z.union([z.string(), z.number(), z.date()]).optional(),
@@ -1235,8 +1239,10 @@ export function normalizeJunctionSnapshot(
     const normalized = asPlainObject(connection);
     return normalized ? [normalized] : [];
   });
+  const connectionId = providerContext.connectionId ?? snapshot.connectionId ?? undefined;
   const context: NormalizationContext = {
-    workoutAccount: accountId && shortHash(["account",accountId]),
+    workoutConnectionId: connectionId,
+    workoutAccount: accountId ? shortHash(["account", accountId]) : connectionId && shortHash(["connection", connectionId]),
     preparedWorkoutEvidence: snapshot.preparedWorkoutEvidence,
     defaultTimeZone: providerContext.defaultTimeZone,
     importedAt,
@@ -7669,35 +7675,36 @@ function localDayKeyAtMs(timestampMs: number, timeZone: string): string | undefi
   }
 }
 
-function isOriginalWorkoutDevice(entry: PlainObject, recorder: DeviceDataOrigin, deviceId: string | undefined) {
-  // Bind the sport and endpoints to this record's device, independently of connection defaults.
-  const hardware = ["watch", "ring", "fitness_tracker", "fitness-tracker", "band", "strap", "chest_strap"].includes(recorder.sourceType ?? "") ||
-    (recorder.sourceType === "wearable" && Boolean(deviceId));
-  const app = attestedJunctionAppId(entry);
-  const apple = workoutProviderFamily(recorder.sourceProviderSlug) === "apple";
-  return hardware && Boolean(recorder.sourceProviderSlug) &&
-    (!apple || (recorder.sourceType === "watch" && /^com\.apple\.health\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(app ?? "")));
-}
+const appleWorkoutApp = /^com\.apple\.health\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+const workoutConnectionPaths = ["connectionId", "connection_id", "providerConnectionId", "provider_connection_id"];
 
 export function junctionWorkoutId(entry: PlainObject) {
   return firstStringFromPaths(entry,JUNCTION_WORKOUT_STABLE_ID_PATHS);
 }
 
-/** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
-export function junctionWorkoutEvidence(entry: PlainObject) {
-  const origin = resolveJunctionOrigin(entry);
-  const id = junctionWorkoutId(entry);
-  const device = firstStringFromPaths(entry,["source.device_id","source.deviceId","sourceDeviceId","source_device_id","device_id","deviceId"]);
-  const scope = device ?? origin.sourceInstanceId;
-  const deviceKey = scope && id ? shortHash([origin.sourceProviderSlug,scope,id]) : undefined;
-  const connection = firstStringFromPaths(entry,["connectionId","connection_id","providerConnectionId","provider_connection_id"]);
-  const accountKey = connection ? shortHash(["connection",connection]) : undefined;
-  const eligible = eligibleWorkoutSource(entry);
-  const recorder = eligible && isOriginalWorkoutDevice(entry,origin,device) ? origin.sourceProviderSlug : null;
-  return { revoked: Boolean(id && (!eligible || origin.sourceType && !recorder)), recorder, ...(accountKey && {accountKey}),
-    ...(deviceKey && { deviceKey }) };
+function hasWorkoutHardware(entry: PlainObject, type: string | undefined, family: ReturnType<typeof workoutProviderFamily>) {
+  const device = firstStringFromPaths(entry, ["source.device_id", "source.deviceId"]);
+  return ["watch", "ring", "fitness_tracker", "fitness-tracker", "band", "strap", "chest_strap"].includes(type ?? "") ||
+    (type === "wearable" && firstStringFromPaths(entry, ["source.device_id", "source.deviceId", "sourceDeviceId", "source_device_id", "device_id", "deviceId"])) ||
+    (family === "polar" && device && (!type || type === "unknown"));
 }
 
+/** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
+export function junctionWorkoutEvidence(entry: PlainObject, ingestionConnection?: string) {
+  const origin = resolveJunctionOrigin(entry);
+  const family = workoutProviderFamily(origin.sourceProviderSlug);
+  const type = origin.sourceType;
+  const id = junctionWorkoutId(entry);
+  const app = attestedJunctionAppId(entry);
+  const firstParty = appleWorkoutApp.test(app ?? "");
+  const revoked = !eligibleWorkoutSource(entry) || (family === "apple" && app !== undefined && !firstParty);
+  const recorder = !revoked && hasWorkoutHardware(entry,type,family) && (family !== "apple" || (type === "watch" && firstParty)) ? origin.sourceProviderSlug : null;
+  const connection = firstStringFromPaths(entry, workoutConnectionPaths);
+  const scopedInstanceId = id && ingestionConnection && !connection
+    ? resolveJunctionOrigin({ ...entry, connectionId: ingestionConnection }).sourceInstanceId : undefined;
+  return { revoked: Boolean(id && revoked), recorder, scopedInstanceId,
+    accountKey: connection && shortHash(["connection", connection]) };
+}
 
 function junctionWorkoutTiming(
   entry: PlainObject,
@@ -7746,7 +7753,16 @@ function junctionWorkoutTiming(
 }
 
 function junctionWorkoutAccount(resource: ResourceContext, context: NormalizationContext) {
-  return resource.workoutEvidence?.accountKey ?? (context.workoutAccount && shortHash([context.workoutAccount,resource.sourceProviderSlug]));
+  return context.workoutAccount ? shortHash([context.workoutAccount, resource.sourceProviderSlug]) : resource.workoutEvidence?.accountKey;
+}
+
+// Main may already own the reference made before the ingestion connection was filled in.
+function junctionWorkoutRefs(entry: PlainObject, resource: ResourceContext, timestamp: ReturnType<typeof resolveRecordTimestamp>) {
+  const original = makeJunctionExternalRef(resource, entry, timestamp, "session");
+  const sourceInstanceId = resource.workoutEvidence?.scopedInstanceId;
+  if (!sourceInstanceId || sourceInstanceId === resource.origin.sourceInstanceId) return { externalRef: original };
+  const scoped = { ...resource, origin: { ...resource.origin, sourceInstanceId } };
+  return { externalRef: makeJunctionExternalRef(scoped, entry, timestamp, "session"), legacyExternalRefs: [original] };
 }
 
 function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext, context: NormalizationContext): void {
@@ -7786,7 +7802,15 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
   const workoutMetrics = buildWorkoutSessionMetrics(entry);
 
   const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
-  if (startAt && endAt && sourceWorkoutId && sport && resourceContext.workoutEvidence?.recorder === resourceContext.sourceProviderSlug && resourceContext.sourceProviderSlug) origin.normalizerVersion = "junction-workout.v2";
+  const evidence = resourceContext.workoutEvidence;
+  if (startAt && endAt && sourceWorkoutId && sport && evidence && !evidence.revoked) {
+    const family = workoutProviderFamily(resourceContext.sourceProviderSlug);
+    if (family && !junctionPaceCapability[family] && timeWorkoutKind(sport) === "running") {
+      origin.normalizerVersion = "junction-reported-run.v1";
+    } else if (evidence.recorder === resourceContext.sourceProviderSlug) {
+      origin.normalizerVersion = "junction-workout.v2";
+    }
+  }
   context.events.push(stripUndefined({
     kind: "activity_session",
     occurredAt,
@@ -7796,7 +7820,7 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
     source: "device",
     title,
     evidenceRoles: resourceContext.evidenceRoles,
-    externalRef: makeJunctionExternalRef(resourceContext, entry, workoutTimestamp, "session"),
+    ...junctionWorkoutRefs(entry, resourceContext, workoutTimestamp),
     dataOrigin: origin,
     fields: stripUndefined({
       durationMinutes,
@@ -7807,7 +7831,6 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
         sourceWorkoutId,
         deviceWorkoutRevoked: revoked || undefined,
         workoutAccountKey: junctionWorkoutAccount(resourceContext,context),
-        deviceWorkoutKey: resourceContext.workoutEvidence?.deviceKey,
         sport,
         sportName,
         startedAt: startAt ?? (revoked ? undefined : occurredAt),
@@ -9618,10 +9641,11 @@ function buildResourceContext(input: {
   fallbackIdentityDisambiguator?: string;
   context: NormalizationContext;
 }): ResourceContext | null {
-  const connection = resolveEntryConnection(input.entry, input.context.connectionsByKey);
+  const entry = input.entry;
+  const connection = resolveEntryConnection(entry, input.context.connectionsByKey);
   const originFallback = buildJunctionOriginFallback(connection, input.originFallback);
-  const origin = resolveJunctionOrigin(input.entry, originFallback);
-  const sourceProviderSlug = readJunctionSourceProviderSlug(input.entry, originFallback)
+  const origin = resolveJunctionOrigin(entry, originFallback);
+  const sourceProviderSlug = readJunctionSourceProviderSlug(entry, originFallback)
     ?? origin.sourceProviderSlug;
 
   if (!sourceProviderSlug) {
@@ -9634,7 +9658,7 @@ function buildResourceContext(input: {
     resourceSlug: input.resourceSlug,
     ...(input.resource === "workouts" && { workoutEvidence: input.context.preparedWorkoutEvidence
       ? junctionWorkoutEvidenceSchema.safeParse(input.entry.workoutEvidence).data
-      : junctionWorkoutEvidence(input.entry) }),
+      : junctionWorkoutEvidence(entry, input.context.workoutConnectionId) }),
     identityKind: input.identityKind,
     sourceProviderSlug,
     origin,

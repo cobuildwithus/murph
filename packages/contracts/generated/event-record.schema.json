@@ -10227,10 +10227,6 @@
               "type": "string",
               "pattern": "^[a-f0-9]{16}$"
             },
-            "deviceWorkoutKey": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{16}$"
-            },
             "sport": {
               "type": "string",
               "minLength": 1,

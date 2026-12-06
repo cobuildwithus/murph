@@ -372,6 +372,10 @@ export function normalizeWearableQueryProviderSlug(provider: string): string | n
 export const workoutFamilies = ["apple", "garmin", "whoop", "oura", "fitbit", "polar"] as const;
 export type WorkoutFamily = typeof workoutFamilies[number];
 
+export const junctionPaceCapability = {
+  apple: true, garmin: true, oura: true, polar: true, whoop: false, fitbit: false,
+} satisfies Record<WorkoutFamily, boolean>;
+
 export function workoutProviderFamily(slug: unknown): WorkoutFamily | null {
   if (typeof slug !== "string") return null;
   const name = normalizeWearableQueryProviderSlug(slug);

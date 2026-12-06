@@ -1,4 +1,4 @@
-import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { junctionPaceCapability, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { toLocalDayKey } from "@murphai/contracts";
 import type { Prisma } from "@prisma/client";
 import { healthRecordCapability } from "../health-wins/flag";
@@ -33,7 +33,7 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
     const name = workoutProviderFamily(slug);
     if (!name || toLocalDayKey(at,zone) >= week) return;
     providers.add(name);
-    if (junction) pace.add(name);
+    if (junction && junctionPaceCapability[name]) pace.add(name);
   }
   for (const connection of connections) {
     include(connection.provider,connection.connectedAt);

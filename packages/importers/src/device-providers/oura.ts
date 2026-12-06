@@ -621,7 +621,7 @@ function emitOuraSession(
 function ouraWorkoutEvidence(workout: PlainObject) {
   const eligible = eligibleWorkoutSource(workout);
   const trustedSource = eligible && workout.source === "workout_heart_rate";
-  return { trustedSource, revokesWorkout: stringId(workout.id) && (!eligible || workout.source != null && !trustedSource) };
+  return { trustedSource, revokesWorkout: stringId(workout.id) && !eligible };
 }
 
 function emitOuraWorkout(
@@ -677,6 +677,7 @@ function emitOuraWorkout(
           workout: {
             sourceApp: "oura",
             sourceWorkoutId: workoutId,
+            deviceWorkoutRevoked: revokesWorkout ? true : undefined,
             startedAt: startAt,
             endedAt: endAt,
             sessionNote: `Oura ${activityType}`,
