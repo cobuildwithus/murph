@@ -1,5 +1,5 @@
 import { resolveMetricDefinition, resolveWearableProviderDescriptor } from "@murphai/health-metrics";
-import { extractMetricPointsFromCanonicalEntities } from "./metrics/index.ts";
+import { toLocalDayKey } from "@murphai/contracts/time";
 import type { CanonicalEntity } from "./canonical-entities.ts";
 import type { BrowserVaultLabResultRow } from "./browser-replica/shared.ts";
 import { buildLabSection } from "./medical-summary-labs.ts";
@@ -41,6 +41,16 @@ function condition(name: string, status: string, verification: string, onset: st
   const qualifier = verification && verification !== "confirmed" ? sentence(verification) : "";
   return [{ ...row("Conditions", name, [since, ended, qualifier].filter(Boolean).join(" ")), group }];
 }
+function fhirAllergyLabel(concept: unknown) {
+  const name = label(concept);
+  if (name !== "716186003") return name;
+  const noKnown = list(fields(concept).coding).map(fields).some(c =>
+    c.system === "http://snomed.info/sct" && c.code === "716186003");
+  return noKnown ? "No known allergies" : name;
+}
+function noKnownAllergy(name: string) {
+  return /^(?:no known (?:drug |food )?allerg(?:ies|y)(?: \(situation\))?|nka|nkda|nkfa)$/iu.test(name);
+}
 function allergy(name: string, reaction: string, criticality: string, status: string, verification = "") {
   const details = [sentence(reaction), criticality === "high" ? "Severe." : "",
     ["resolved", "inactive"].includes(status) ? sentence(status) : "", verification === "unconfirmed" ? "Unconfirmed." : ""];
@@ -62,6 +72,7 @@ function historyCondition(f: Fields, clinical: string, verification: string) {
     str(f.abatementDateTime || fields(f.abatementPeriod).end || f.abatementString));
 }
 function careTeamRows(f: Fields): Entry[] {
+  if (f.status && f.status !== "active") return [];
   const organizations = list(f.managingOrganization).map(label).filter(Boolean);
   const rows = organizations.map(name => ({ ...row("Doctors and hospitals", name), organization: name }));
   for (const participant of list(f.participant).map(fields)) {
@@ -80,7 +91,7 @@ function historyRows(type: string, f: Fields): Entry[] {
   if (["refuted", "entered-in-error"].includes(verification) || ["entered-in-error", "not-done", "cancelled"].includes(str(f.status))) return [];
   switch (type) {
     case "fhir_condition": return historyCondition(f, clinical, verification);
-    case "fhir_allergyintolerance": return [allergy(label(f.code),
+    case "fhir_allergyintolerance": return [allergy(fhirAllergyLabel(f.code),
       list(f.reaction).flatMap(r => list(fields(r).manifestation).map(label)).join(", "), str(f.criticality), clinical, verification)];
     case "fhir_medicationrequest":
     case "fhir_medicationstatement": return medication(f);
@@ -89,27 +100,13 @@ function historyRows(type: string, f: Fields): Entry[] {
       str(f.performedDateTime || fields(f.performedPeriod).start || f.performedString))];
     case "fhir_familymemberhistory": return list(f.condition).map(c =>
       row("Family history", capitalize(label(f.relationship) || "Relative"), label(fields(c).code)));
-    case "fhir_encounter": return visit(label(list(f.type)[0]) || label(f.class), str(fields(f.period).start), "", label(f.serviceProvider));
+    case "fhir_encounter": return f.status && f.status !== "finished" ? [] :
+      visit(label(list(f.type)[0]) || label(f.class), str(fields(f.period).start), "", label(f.serviceProvider));
     case "fhir_careteam": return careTeamRows(f);
     default: return [];
   }
 }
 function noteRows(a: Fields): Entry[] {
-  const fact = fields(a.clinicalFact);
-  const date = str(fact.clinicalDate);
-  if (fact.category === "family-history" && ["member", "family"].includes(str(fact.subject))) {
-    const relationship = list(fact.qualifiers).map(fields).find(q => q.name === "relationship");
-    return [row("Family history", capitalize(str(relationship?.value) || "Relative"), str(fact.statement))];
-  }
-  if (fact.subject === "member") {
-    switch (fact.category) {
-      case "condition-history": return condition(str(fact.label), code(fact.status), "", "", "");
-      case "allergy-history": return [row("Allergies", fact.label, sentence(str(fact.statement)))];
-      case "procedure-history": return [row("Surgeries and procedures", fact.label, "", date)];
-      case "immunization-history": return [row("Vaccines", fact.label, "", date)];
-      case "encounter-history": return visit(str(fact.label), date, "", str(a.facility));
-    }
-  }
   const type = str(a.noteType);
   if (!/^fhir_(condition|allergyintolerance|medicationrequest|medicationstatement|procedure|immunization|encounter|familymemberhistory|careteam)$/u.test(type)) return [];
   const note = list(a.sections).length ? list(a.sections).map(s => fields(s).text).join("") : a.note;
@@ -120,9 +117,9 @@ function noteRows(a: Fields): Entry[] {
   catch { return []; }
 }
 
-function deviceName(a: Fields, fallback?: string | null) {
+function deviceName(a: Fields) {
   const origin = fields(a.dataOrigin);
-  const provider = str(origin.sourceProviderSlug || a.provider || fallback || origin.aggregatorProvider);
+  const provider = str(origin.sourceProviderSlug || a.provider || origin.aggregatorProvider);
   if (["apple-health-kit", "apple-healthkit", "apple-health"].includes(provider)) return "Apple Health";
   if (provider === "apple-watch") return "Apple Watch";
   return resolveWearableProviderDescriptor(provider)?.displayName ?? "";
@@ -131,8 +128,9 @@ function isVitalMetric(key: string, category?: string) {
   return category === "vital" || category === "body" ||
     ["heart-rate", "resting-heart-rate", "respiratory-rate", "temperature", "body-temperature"].includes(key);
 }
-function vitalRows(measurements: Fields[], date: string, where: string): Entry[] {
-  const values = measurements.map(m => {
+function vitalRows(e: CanonicalEntity, a: Fields, date: string): Entry[] {
+  const where = str(a.facility) || deviceName(a);
+  const values = list(a.measurements).map(fields).map(m => {
     const raw = str(m.metric || m.type);
     const def = resolveMetricDefinition(raw);
     return { key: def?.key ?? raw, label: def?.displayName ?? capitalize(raw.replaceAll("-", " ")),
@@ -141,7 +139,7 @@ function vitalRows(measurements: Fields[], date: string, where: string): Entry[]
   const systolic = values.find(m => m.key === "systolic-blood-pressure");
   const diastolic = values.find(m => m.key === "diastolic-blood-pressure");
   const paired = systolic && diastolic && systolic.unit && systolic.unit === diastolic.unit;
-  const vital = (name: string, value: string) => row("Latest vitals", name, join(value, summaryDate(date), where), date);
+  const vital = (name: string, value: string) => row("Latest vitals", name, join(value, summaryDate(date), where), e.occurredAt ?? date);
   const rows = paired ? [vital("Blood pressure", `${systolic.value}/${diastolic.value} ${systolic.unit}`)] : [];
   for (const m of values) {
     if (paired && (m === systolic || m === diastolic)) continue;
@@ -152,8 +150,7 @@ function vitalRows(measurements: Fields[], date: string, where: string): Entry[]
   return rows;
 }
 function eventRows(e: CanonicalEntity, a: Fields): Entry[] {
-  const date = e.occurredAt ?? e.date ?? "";
-  const where = str(a.facility) || deviceName(a);
+  const date = e.date ?? e.occurredAt ?? "";
   switch (e.kind) {
     case "note": return noteRows(a);
     case "clinical_assertion": return a.domain === "allergy" && str(a.assertion).startsWith("no_known_")
@@ -162,15 +159,15 @@ function eventRows(e: CanonicalEntity, a: Fields): Entry[] {
     case "immunization": return [row("Vaccines", a.vaccineName || e.title, "", date)];
     case "encounter": return visit(str(a.encounterType || e.title), date, str(a.clinician), str(a.facility));
     case "body_measurement":
-    case "measurement": return vitalRows(list(a.measurements).map(fields), date, where);
+    case "measurement": return vitalRows(e, a, date);
     default: return [];
   }
 }
 function memberReported(a: Fields) {
   return /^(?:member[- ]reported|self[- ]reported|told to murph)[.!]?$/iu.test(str(a.note));
 }
-function regimen(a: Fields, title: string): Entry[] {
-  if (!["medication", "supplement"].includes(str(a.kind)) || a.status !== "active" || a.stoppedOn) return [];
+function regimen(a: Fields, title: string, today: string): Entry[] {
+  if (!["medication", "supplement"].includes(str(a.kind)) || a.status !== "active" || (typeof a.stoppedOn === "string" && a.stoppedOn <= today)) return [];
   const substance = str(a.substance);
   const name = title && title.toLowerCase().includes(substance.toLowerCase()) ? title : substance || title;
   const strength = [str(a.dose), str(a.unit)].filter(Boolean).join(" ");
@@ -178,12 +175,12 @@ function regimen(a: Fields, title: string): Entry[] {
   const schedule = str(a.schedule);
   return [row("Medications", label, memberReported(a) ? [sentence(schedule), "Told to Murph."].filter(Boolean).join(" ") : schedule)];
 }
-function entityRows(e: CanonicalEntity, a: Fields): Entry[] {
+function entityRows(e: CanonicalEntity, a: Fields, today: string): Entry[] {
   const name = str(e.title);
   switch (e.family) {
     case "condition": return condition(name, str(a.clinicalStatus), str(a.verificationStatus), "", str(a.resolvedOn));
     case "allergy": return [allergy(str(a.substance || name), str(a.reaction), str(a.criticality), str(a.status))];
-    case "regimen": return regimen(a, name);
+    case "regimen": return regimen(a, name, today);
     case "family": {
       const history = list(a.conditionHistory).map(fields);
       const relation = capitalize(str(a.relationship) || name);
@@ -240,7 +237,8 @@ function mergeGroup(heading: ClinicalHeading, rows: Entry[]): Entry {
   return first;
 }
 function sectionFor(heading: ClinicalHeading, entries: Entry[]): MedicalSummary["sections"][number] {
-  const sorted = groupedRows(heading, entries);
+  const allergies = heading === "Allergies" ? entries.filter(r => !noKnownAllergy(r.label)) : [];
+  const sorted = groupedRows(heading, allergies.length ? allergies : entries);
   const limit = sectionLimits[heading];
   const omitted = Math.max(0, sorted.length - limit);
   const cells = (r: Entry) => ({ label: cell(r.label), detail: cell(r.detail, 800) });
@@ -252,13 +250,13 @@ function sectionFor(heading: ClinicalHeading, entries: Entry[]): MedicalSummary[
   return { heading, rows: sorted.slice(0, limit).map(cells), omitted };
 }
 
-function collectClinicalRows(entities: readonly CanonicalEntity[]) {
+function collectClinicalRows(entities: readonly CanonicalEntity[], today: string) {
   const groups = new Map<ClinicalHeading, Entry[]>();
   const sources = new Set<string>(), devices = new Set<string>();
   let personal = false;
   for (const e of entities) {
     const a = e.frontmatter ?? e.attributes;
-    const rows = entityRows(e, a).filter(r => r.label);
+    const rows = entityRows(e, a, today).filter(r => r.label);
     if (!rows.length) continue;
     const facility = str(a.facility || a.organization);
     if (facility) sources.add(facility);
@@ -275,34 +273,10 @@ function collectClinicalRows(entities: readonly CanonicalEntity[]) {
   return { groups, sources, devices, personal };
 }
 
-function addObservedVitals(entities: readonly CanonicalEntity[], collections: ReturnType<typeof collectClinicalRows>) {
-  const { groups, sources, devices } = collections;
-  const observations = entities.filter(e => {
-    if (e.kind !== "observation" && e.kind !== "metric_sample") return false;
-    const key = str(e.attributes.metric || e.stream);
-    const definition = resolveMetricDefinition(key);
-    return isVitalMetric(definition?.key ?? key, definition?.category);
-  });
-  const byId = new Map(observations.map(e => [e.entityId, e]));
-  const newestVitals = new Map<string, Entry>();
-  for (const point of extractMetricPointsFromCanonicalEntities(observations)) {
-    const entity = byId.get(point.source.recordId);
-    if (!entity || point.value === null) continue;
-    const where = str(entity.attributes.facility) || deviceName(entity.attributes, point.provenance.provider);
-    const [entry] = vitalRows([{ metric: point.metricKey, value: point.value, unit: point.unit }], point.effectiveDate, where);
-    if (!entry) continue;
-    entry.date = point.observedAt || point.effectiveDate;
-    const previous = newestVitals.get(entry.label);
-    if (!previous || newestFirst(entry, previous) < 0) newestVitals.set(entry.label, entry);
-    if (where) (entity.attributes.facility ? sources : devices).add(where);
-  }
-  if (newestVitals.size) groups.set("Latest vitals", [...(groups.get("Latest vitals") ?? []), ...newestVitals.values()]);
-}
-
 function sourceNames(labs: readonly BrowserVaultLabResultRow[], name: string | null, collections: ReturnType<typeof collectClinicalRows>) {
   const { sources, devices, personal } = collections;
   const reports = new Set<string>();
-  for (const lab of labs) reports.add(`${lab.labName || "a lab PDF"} (${summaryDate(lab.date)})`);
+  for (const lab of labs) reports.add(`${lab.labName || "a lab report"} (${summaryDate(lab.date)})`);
   const firstName = name?.trim().split(/\s+/u)[0];
   const names = [...sources].sort().concat([...reports].sort(), [...devices].sort());
   const shown = names.slice(0, personal ? 22 : 23);
@@ -313,9 +287,8 @@ function sourceNames(labs: readonly BrowserVaultLabResultRow[], name: string | n
 }
 
 export function buildMedicalSummary(entities: readonly CanonicalEntity[], labs: readonly BrowserVaultLabResultRow[],
-  identity: Pick<MedicalSummary, "name" | "dob">): MedicalSummary {
-  const collections = collectClinicalRows(entities);
-  addObservedVitals(entities, collections);
+  identity: Pick<MedicalSummary, "name" | "dob">, timeZone = "UTC", now: Date | string = new Date()): MedicalSummary {
+  const collections = collectClinicalRows(entities, toLocalDayKey(now, timeZone));
   const sections: MedicalSummary["sections"] = [];
   for (const heading of Object.keys(sectionLimits) as Heading[]) {
     if (heading === "Recent lab results") {
@@ -327,5 +300,5 @@ export function buildMedicalSummary(entities: readonly CanonicalEntity[], labs: 
     }
   }
   if (!sections.length) return { name: null, dob: null, sections, sources: [] };
-  return { ...identity, sections, sources: sourceNames(labs, identity.name, collections) };
+  return { ...identity, ...(timeZone !== "UTC" && { timeZone }), sections, sources: sourceNames(labs, identity.name, collections) };
 }

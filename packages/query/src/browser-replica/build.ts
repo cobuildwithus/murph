@@ -107,7 +107,8 @@ async function projectReplica(
   await yieldToBrowserVaultReplicaCancellation(input.signal);
   const allMetricPoints = input.metricPoints;
   const zone = input.vault.metadata?.timezone;
-  const today = toLocalDayKey(generatedAt, normalizeIanaTimeZone(typeof zone === "string" ? zone : null) ?? "UTC");
+  const timeZone = normalizeIanaTimeZone(typeof zone === "string" ? zone : null) ?? "UTC";
+  const today = toLocalDayKey(generatedAt, timeZone);
   const cutoff = subtractDaysFromIsoDate(today, METRIC_LOOKBACK_DAYS);
   const { metricRows, labResultRows, metricSelectionRows } = await projectReplicaMetricRows(
     defaultProjectedVault, allMetricPoints, generatedAt, today, cutoff, input.signal,
@@ -146,7 +147,8 @@ async function projectReplica(
       asOf: addDaysToIsoDate(generatedAt.slice(0, 10), 1),
     }),
     labResultRows,
-    medicalSummary: buildMedicalSummary(defaultProjectedVault.entities, labResultRows, input.summaryIdentity ?? { name: input.displayName ?? null, dob: null }),
+    medicalSummary: buildMedicalSummary(defaultProjectedVault.entities, labResultRows,
+      input.summaryIdentity ?? { name: input.displayName ?? null, dob: null }, timeZone, generatedAt),
     metricGoalProgressRows: buildMetricGoalProgressRows(defaultProjectedVault.entities, allMetricPoints, generatedAt),
     metricRows,
     metricSelectionRows,

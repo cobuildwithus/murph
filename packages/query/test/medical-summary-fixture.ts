@@ -49,8 +49,8 @@ export function sampleRecords() {
       { metric: "diastolic-blood-pressure", value: 82, unit: "mmHg" },
       { metric: "body-height", value: 171, unit: "cm" }, { metric: "body-weight", value: 74, unit: "kg" },
     ] }, "2025-09-10"),
-    entity("event", "observation", "Daily reading", { visibility: "display", metric: "resting-heart-rate", value: 65, unit: "bpm",
-      dataOrigin: { sourceProviderSlug: "garmin" } }, "2025-09-16"),
+    entity("event", "measurement", "Resting pulse", { facility: clinic,
+      measurements: [{ metric: "resting-heart-rate", value: 65, unit: "bpm" }] }, "2025-09-16"),
     ...[["Brother", "Eczema"], ["Mother", "Osteoporosis"], ["Maternal aunt", "Glaucoma"], ["Father", "Gout"]]
       .map(([relationship, condition]) => entity("family", "family", relationship!, { relationship, conditions: [condition] })),
     entity("provider", "provider", "Dr. Una Feld", { specialty: "Primary care", organization: clinic }),
@@ -64,6 +64,7 @@ export function sampleLabs() {
   const panel = entity("event", "test", "Chemistry panel", { labName: "Birch Path Laboratory", results: [
     { analyte: "Potassium", value: 3.2, unit: "mmol/L", flag: "low", referenceRange: { low: 3.5, high: 5.1 } },
     { analyte: "Uric acid", value: 8.1, unit: "mg/dL", flag: "high", referenceRange: { high: 7 } },
+    { analyte: "Vitamin A", value: 7, unit: "μg/dL", flag: "critical", referenceRange: { low: 20, high: 60 } },
     { analyte: "Sodium", value: 139, unit: "mmol/L", referenceRange: { low: 135, high: 145 } },
     ...[["Albumin", 4.1, "g/dL", 3.6, 5], ["Calcium", 9.1, "mg/dL", 8.6, 10.2],
       ["Chloride", 101, "mmol/L", 98, 107], ["Magnesium", 2.1, "mg/dL", 1.7, 2.4],

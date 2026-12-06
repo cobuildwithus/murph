@@ -1,3 +1,4 @@
+import { normalizeIanaTimeZone } from "@murphai/contracts/time";
 import * as z from "@murphai/contracts/zod-runtime";
 
 export const sectionLimits = {
@@ -8,13 +9,14 @@ export const sectionLimits = {
 export type Heading = keyof typeof sectionLimits;
 const group = z.enum(["current", "past", "unknown"]);
 export type ConditionGroup = z.infer<typeof group>;
-export const cell = (text: string, max = 320) => text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
+export const cell = (text: string, max = 320) =>
+  (text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text).replaceAll("μ", "µ");
 const text = z.string().max(320);
 const count = z.number().int().nonnegative();
 const row = z.object({ label: text, detail: z.string().max(800) });
 const lab = z.object({
-  test: text, value: text, unit: text, range: text, flag: z.enum(["", "LOW", "HIGH", "ABNORMAL"]),
-  date: text, critical: z.literal(true).optional(), pending: z.literal(true).optional(),
+  test: text, value: text, unit: text, range: text, flag: z.enum(["", "LOW", "HIGH", "ABNORMAL", "CRITICAL"]),
+  date: text, pending: z.literal(true).optional(),
 });
 const labs = z.object({
   heading: z.literal("Recent lab results"), rows: lab.array().max(24), omitted: count,
@@ -28,6 +30,7 @@ const section = z.discriminatedUnion("heading", [
     "Family history", "Doctors and hospitals", "Recent visits"]), rows: row.array().max(24), omitted: count }),
 ]);
 export const medicalSummarySchema = z.object({
+  timeZone: z.string().refine(tz => normalizeIanaTimeZone(tz) !== null).optional(),
   name: text.nullable(), dob: z.iso.date().nullable(), sections: section.array().max(10), sources: text.array().max(24),
 });
 export type MedicalSummary = z.infer<typeof medicalSummarySchema>;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -525,6 +525,16 @@ test("next.config traces generated Health Commons route files without the monoli
     JSON.stringify(productionNextConfig.outputFileTracingIncludes),
     /generated\/catalog\.json/u,
   );
+});
+
+test("the medical summary route traces its fonts, PDFKit profile and Unicode data", () => {
+  const includes = productionNextConfig.outputFileTracingIncludes?.["/api/clinical-records/companion/summary-pdf"];
+  assert.ok(includes);
+  const paths = globSync(includes, { cwd: path.join(repoRoot, "apps/web") });
+  for (const asset of ["DMSans-400.ttf", "DMSans-600.ttf", "Fraunces-600.ttf",
+    "pdfkit/js/data/sRGB_IEC61966_2_1.icc", "unicode-properties/data.trie"]) {
+    assert.ok(paths.some(file => file.endsWith("/" + asset)), `Missing PDF trace asset: ${asset}`);
+  }
 });
 
 test("next.config traces bundled image assets for the iMessage nutrition route", () => {

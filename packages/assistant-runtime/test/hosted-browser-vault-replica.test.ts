@@ -113,12 +113,12 @@ describe("hosted browser-vault replica refresh preparation", () => {
     const { createHostedBrowserVaultReplicaForSourceState } = await import("../src/hosted-runtime/browser-vault-replica.ts");
     const root = await mkdtemp(path.join(os.tmpdir(), "summary-parity-"));
     try {
-      await initializeVault({ vaultRoot: root, timezone: "UTC" });
+      await initializeVault({ vaultRoot: root, timezone: "America/Chicago" });
       await setMemoryDisplayName(root, { displayName: "Indigo" });
       await upsertMemory(root, { section: "Identity", text: "Date of birth: 1975-10-03" });
       await upsertAllergy({ vaultRoot: root, title: "Synthetic allergy", substance: "Millet", status: "active" });
       const expected = await readMedicalSummary(root);
-      expect(expected).toMatchObject({ name: "Indigo", dob: "1975-10-03",
+      expect(expected).toMatchObject({ timeZone: "America/Chicago", name: "Indigo", dob: "1975-10-03",
         sections: [{ heading: "Allergies", rows: [{ label: "Millet", detail: "" }] }] });
       const replica = await createHostedBrowserVaultReplicaForSourceState({ vaultRoot: root, sourceStateHash: "sample" });
       const { labs, ...other } = await splitBrowserVaultReplica(replica);

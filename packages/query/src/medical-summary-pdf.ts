@@ -1,6 +1,7 @@
 import { buffer } from "node:stream/consumers";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { toLocalDayKey } from "@murphai/contracts/time";
 import PDFDocument from "pdfkit";
 import { summaryDate, type MedicalSummary, type LabSection } from "./medical-summary-model.ts";
 
@@ -19,17 +20,17 @@ const small = (text: string, x: number, width: number): Cell =>
   ({ text, x, width, face: "bold", size: 7.5, spacing: 1, color: gray });
 
 function labLines(section: LabSection) {
-  const wideFlag = section.rows.some(r => r.flag === "ABNORMAL");
+  const wideFlag = section.rows.some(r => r.flag === "ABNORMAL" || r.flag === "CRITICAL");
   const xs = [172, wideFlag ? 307 : 326, wideFlag ? 373 : 392, wideFlag ? 447 : 466, 504, right + 4];
   const cells = (texts: string[], heading = false): Cell[] => texts.map((text, i) => {
     const width = xs[i + 1]! - xs[i]! - 8;
     return heading ? small(text, xs[i]!, width) : { text, x: xs[i]!, width };
   });
   const header: Line = { cells: cells(["TEST", "RESULT", "LAB’S RANGE", "FLAG", "DATE"], true), rule: ink, after: 3 };
-  const flagged = section.rows.map(r => Boolean(r.flag || r.critical));
+  const flagged = section.rows.map(r => Boolean(r.flag));
   const rows: Line[] = section.rows.map((r, index) => {
     const emphasized = flagged[index];
-    const parts = cells([r.test, r.pending ? "Pending" : [r.value, r.unit].filter(Boolean).join(" "), r.range, r.flag, r.date]);
+    const parts = cells([r.test, [r.value, r.unit].filter(Boolean).join(" "), r.range, r.flag, r.date]);
     if (emphasized) for (const i of [0, 1, 3]) parts[i]!.face = "bold";
     return { cells: parts, shaded: emphasized, top: 2 + (index === 0 || flagged[index - 1] !== emphasized ? 2 : 0),
       after: 2 + (emphasized && !flagged[index + 1] ? 2 : 0), rule: emphasized ? undefined : "#e2e2e2" };
@@ -64,7 +65,8 @@ function sectionLines(section: MedicalSummary["sections"][number]) {
   return { rows, header: undefined };
 }
 
-export async function renderMedicalSummaryPdf(summary: MedicalSummary, day: string, fonts = installedFonts()) {
+export async function renderMedicalSummaryPdf(summary: MedicalSummary, now: Date | string = new Date(), fonts = installedFonts()) {
+  const day = toLocalDayKey(now, summary.timeZone ?? "UTC");
   const doc = new PDFDocument({ size: "LETTER", margin: 0, font: fonts.body, bufferPages: true, autoFirstPage: false,
     info: { Title: "Medical summary", Creator: "Murph", CreationDate: new Date(day + "T00:00:00Z") } });
   const output = buffer(doc);

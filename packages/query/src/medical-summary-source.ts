@@ -1,4 +1,4 @@
-import { hasMemoryDisplayNameEvidence, resolveMemoryDemographics, resolveMemoryDisplayName } from "@murphai/contracts";
+import { normalizeIanaTimeZone, hasMemoryDisplayNameEvidence, resolveMemoryDemographics, resolveMemoryDisplayName } from "@murphai/contracts";
 import { readLegacyProfileName, readMemoryDocument } from "@murphai/core";
 import { toBrowserVaultLabResultRows } from "./browser-replica/lab-results.ts";
 import { readBrowserVaultReplicaVault } from "./browser-replica/source.ts";
@@ -24,5 +24,6 @@ export async function readMedicalSummary(vaultRoot: string) {
   const [vault, { identity }] = await Promise.all([readBrowserVaultReplicaVault(vaultRoot), readMedicalSummaryIdentity(vaultRoot)]);
   const tests = vault.events.filter(e => e.kind === "test");
   const labs = toBrowserVaultLabResultRows({ entities: tests, points: extractMetricPointsFromCanonicalEntities(tests) });
-  return buildMedicalSummary(vault.entities, labs, identity);
+  const zone = vault.metadata?.timezone;
+  return buildMedicalSummary(vault.entities, labs, identity, normalizeIanaTimeZone(typeof zone === "string" ? zone : null) ?? "UTC");
 }

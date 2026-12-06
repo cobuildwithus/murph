@@ -1,18 +1,17 @@
 import type { BrowserVaultLabResultRow as Lab } from "./browser-replica/shared.ts";
 import { cell, sectionLimits, summaryDate, type LabSection } from "./medical-summary-model.ts";
 
-function labFlag(raw: string | null): "" | "HIGH" | "LOW" | "ABNORMAL" {
-  switch (raw?.toLowerCase().replace(/[ _]/gu, "-")) {
-    case "h": case "hh": case "high": case "critical-high": return "HIGH";
-    case "l": case "ll": case "low": case "critical-low": return "LOW";
-    case "a": case "abnormal": return "ABNORMAL";
+function labFlag(lab: Lab): LabSection["rows"][number]["flag"] {
+  if (lab.value == null && !lab.textValue?.trim()) return "";
+  switch (lab.flag) {
+    case "high": return "HIGH";
+    case "low": return "LOW";
+    case "abnormal": return "ABNORMAL";
+    case "critical": return "CRITICAL";
     default: return "";
   }
 }
-function flagged(lab: Lab) {
-  // A non-directional critical result needs priority even though its flag cell has no direction to print.
-  return Boolean(labFlag(lab.flag)) || lab.flag?.toLowerCase() === "critical";
-}
+function flagged(lab: Lab) { return Boolean(labFlag(lab)); }
 function rangeText(range: Lab["referenceRange"]) {
   if (range?.text) {
     return range.text.replace(/^<\s*(\d+(?:\.\d+)?)$/u, "under $1")
@@ -38,17 +37,16 @@ export function buildLabSection(labs: readonly Lab[]): LabSection | undefined {
   const sorted = [...latest.values()].sort((a, b) => Number(flagged(b)) - Number(flagged(a)) || latestFirst(a, b));
   const visible = Math.min(sectionLimits["Recent lab results"], sorted.filter(flagged).length + 6);
   const hidden = sorted.slice(visible);
-  const inRange = hidden.filter(lab => lab.parentResultStatus !== "pending" && /^(?:normal|n)$/iu.test(lab.flag ?? ""));
+  const inRange = hidden.filter(lab => lab.parentResultStatus !== "pending" && lab.flag === "normal");
   const dates = new Set(inRange.map(lab => lab.date));
   return {
     heading: "Recent lab results", omitted: hidden.length, inRangeOmitted: inRange.length,
     ...(dates.size === 1 && { inRangeOmittedDate: summaryDate(inRange[0]!.date) }),
     rows: sorted.slice(0, visible).map(lab => {
       const pending = lab.parentResultStatus === "pending";
-      const value = lab.value == null ? lab.textValue ?? "" : `${lab.comparator ?? ""}${lab.value}`;
-      return { test: cell(lab.analyte), value: pending ? "Pending" : cell(value), unit: pending ? "" : cell(lab.unit ?? ""),
-        range: cell(rangeText(lab.referenceRange)), flag: labFlag(lab.flag), date: summaryDate(lab.date),
-        ...(lab.flag?.toLowerCase() === "critical" && { critical: true as const }),
+      const value = lab.value == null ? lab.textValue?.trim() ?? "" : `${lab.comparator ?? ""}${lab.value}`;
+      return { test: cell(lab.analyte), value: cell(value || (pending ? "Pending" : "")), unit: value ? cell(lab.unit ?? "") : "",
+        range: cell(rangeText(lab.referenceRange)), flag: labFlag(lab), date: summaryDate(lab.date),
         ...(pending && { pending: true as const }) };
     }),
   };

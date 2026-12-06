@@ -9,7 +9,7 @@ import { ASSISTANT_GENERATED_DELIVERY_DIRECTORY } from '@murphai/runtime-state/a
 export async function exportMedicalSummary(vault: string) {
   const summary = await readMedicalSummary(vault)
   if (!summary.sections.length) return { ref: null, message: 'There are no medical records to export yet.' }
-  const bytes = await renderMedicalSummaryPdf(summary, new Date().toISOString().slice(0, 10))
+  const bytes = await renderMedicalSummaryPdf(summary)
   const ref = `${ASSISTANT_GENERATED_DELIVERY_DIRECTORY}/medical-summary-${randomUUID()}.pdf`
   const target = await resolveVaultPathOnDisk(vault, ref)
   await mkdir(path.dirname(target.absolutePath), { recursive: true, mode: 0o700 })

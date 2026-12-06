@@ -4111,7 +4111,7 @@ describeRealCodex('real Codex approved vault-file continuity e2e', () => {
 })
 
 describeRealCodex('medical summary PDF delivery', () => {
-  it.each(['telegram', 'email'] as const)('routes the medical summary export on %s', async channel => {
+  it.each(['telegram', 'email', 'local'] as const)('routes the medical summary export on %s', async channel => {
     const config = await resolveRealCodexE2eConfig()
     const root = await mkdtemp(path.join(tmpdir(), 'summary-delivery-'))
     const refs: string[] = []

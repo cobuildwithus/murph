@@ -50,12 +50,16 @@ test("distinguishes empty records from an unavailable or older replica", async (
   expect(mocks.refresh.mock.calls).toEqual(Array(3).fill([auth.member.id]));
 });
 
-test("redacts replica read errors and keeps the response retryable", async () => {
+test("logs unexpected replica read failures and returns the fixed clinical error", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
   mocks.load.mockRejectedValue(new Error("synthetic-private-value"));
   const res = await GET(request());
-  expect(res.status).toBe(503);
+  expect(res.status).toBe(500);
+  expect(log).toHaveBeenCalledWith("Clinical Records control-plane request failed.", expect.any(Object));
+  expect(JSON.stringify(log.mock.calls)).not.toContain("synthetic-private-value");
+  log.mockRestore();
   expect(res.headers.get("cache-control")).toBe("no-store");
   const body = await res.text();
-  expect(body).toContain("SUMMARY_UNAVAILABLE");
+  expect(body).toContain("INTERNAL_ERROR");
   expect(body).not.toContain("synthetic-private-value");
 });
