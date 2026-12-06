@@ -1144,7 +1144,10 @@ retrieval compares each fresh query slice with previously admitted evidence
 before publishing another immutable batch chain.
 The comparison verifies source authority, complete page and document contents,
 resource revisions, document availability, canonical reconciliation, overlap
-proof and completed enrichment. Uncertain comparisons use ordinary import.
+proof and completed enrichment. Before reusing a completed job, it checks the
+cached proposals against current facts under the retained parent revision. If
+another source withdrew an overlapping fact, ordinary publication creates a
+fresh job so the document can supply it. Uncertain comparisons use ordinary import.
 Provider search warnings still produce partial outcomes with the current run
 ID, fetched-page counts and frozen slices. The first new-runner publication
 establishes a reusable baseline for existing vaults.

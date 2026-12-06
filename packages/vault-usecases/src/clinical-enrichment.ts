@@ -1066,12 +1066,51 @@ async function holdPreparedClinicalDocument(vaultRoot: string, job: Job, reason:
   return { receipt, canonical: null, counts: job.counts, readback: job.lastReadback };
 }
 
-export async function completedClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string, sources: ClinicalStructuredSource[]) {
-  const job = await readOptional(jobPath(vaultRoot, jobId));
-  const parsed = jobSchema.safeParse(job);
-  return parsed.success && parsed.data.jobId === jobId && parsed.data.root.sha256 === jobId && parsed.data.root.manifestPath === manifestPath && parsed.data.status === "complete"
-    && sources.every(source => parsed.data.structuredSources?.some(prior => prior.sha256 === source.sha256
-      && prior.rawRef === source.rawRef && prior.resourceId === source.resourceId && prior.resourceType === source.resourceType));
+/** Recheck a completed job's cached pages against the facts that are live on this read. */
+export async function completedClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string,
+  sources: ClinicalStructuredSource[], keptAttachments: ClinicalKeptAttachment[] = []) {
+  try {
+    const job = await readJob(vaultRoot, jobId);
+    if (job.status !== "complete" || job.root.manifestPath !== manifestPath) return false;
+    const reads = await readJobSources(vaultRoot, job);
+    const priorSources = job.structuredSources ?? [];
+    const sourceKeys = new Set(priorSources.map(stable));
+    if (!sources.every(source => sourceKeys.has(stable(source)))) return false;
+
+    // A newly proved keep supplies the active revision and extraction identity for this read.
+    job.keptAttachments = [...keptAttachments, ...(job.keptAttachments ?? [])];
+    const units = [
+      ...(reads.manifest.documentAttachments ?? []).map((_, attachmentIndex) => ({ attachmentIndex })),
+      ...priorSources.map((_, resourceIndex) => ({ resourceIndex })),
+    ];
+    let checkedPages = 0;
+    for (const locator of units) {
+      const pages = await countReusableClinicalPages(vaultRoot, { ...job, ...locator }, reads, locator);
+      if (!pages) return false;
+      checkedPages += pages;
+    }
+    return checkedPages === job.counts.pages;
+  } catch {
+    // Missing or unreadable proof leaves the new retrieval to ordinary admission.
+    return false;
+  }
+}
+
+async function countReusableClinicalPages(vaultRoot: string, job: Job, reads: ClinicalJobReads, locator: ClinicalExtractionUnit["locator"]) {
+  const { parent, source, extractedText } = await attestClinicalUnitSource(vaultRoot, job, reads, locator);
+  if (!parent.eligible) return 0;
+  const sha256 = source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, source.sha256);
+  let totalPages = 1;
+  for (let page = 1; page <= totalPages; page++) {
+    const proposal = await readCachedClinicalProposal(vaultRoot, sha256, source.mediaType, page, parent.clinicalOccurredAt);
+    if (!proposal || (page > 1 && proposal.totalPages !== totalPages)) return 0;
+    totalPages = proposal.totalPages;
+    if (source.resource && totalPages !== 1) return 0;
+    // Reuse retains this parent. Look up moved and member-deleted facts by identity as on a kept read.
+    const plan = await planClinicalEnrichmentPage(vaultRoot, job, proposal, source, { ...parent, boundToEarlierRead: true }, extractedText);
+    if (plan.accepted.length || plan.held) return 0;
+  }
+  return totalPages;
 }
 
 export async function readClinicalEnrichmentStatus(input: { vaultRoot: string; jobId: string }) {

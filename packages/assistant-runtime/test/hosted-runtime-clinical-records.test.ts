@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -8,7 +8,7 @@ import {
   CLINICAL_RAW_MANIFEST_MAX_RESOURCES_PER_FILE,
   CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES,
 } from "@murphai/clinical-records";
-import { findEventByExternalRef, importEventBatch, initializeVault } from "@murphai/core";
+import { deleteEvent, findEventByExternalRef, importEventBatch, initializeVault } from "@murphai/core";
 import {
   HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
   parseHostedClinicalRecordsRecordOutcomeRequest,
@@ -18,12 +18,13 @@ import {
   importClinicalFhirSnapshot,
   readClinicalFhirRetrievalCheckpointForRun,
 } from "@murphai/vault-usecases/clinical-records";
+import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { importAppleClinicalWake } from "../src/hosted-runtime/events/apple-clinical.ts";
 import { runHostedClinicalRecordsSyncWakeLane } from "../src/hosted-runtime/clinical-records-maintenance.ts";
 import { readHostedSystemMailboxState } from "../src/hosted-runtime/system-mailbox-state.ts";
-import { applyClinicalEnrichmentProposals, persistClinicalEnrichmentProposals, readNextClinicalEnrichment } from "@murphai/vault-usecases/clinical-enrichment";
+import { applyClinicalEnrichmentProposals, persistClinicalEnrichmentProposals, readClinicalEnrichmentStatus, readNextClinicalEnrichment } from "@murphai/vault-usecases/clinical-enrichment";
 import type { HostedRuntimeClinicalRecordsPort } from "../src/hosted-runtime/platform.ts";
 
 const HASH = "a".repeat(64);
@@ -372,7 +373,7 @@ describe("hosted clinical records maintenance", () => {
     }
   });
 
-  it("resumes materializing a changed suffix after its first predecessor committed", async () => {
+  it.each(["interrupted write", "unreadable staged slot"])("resumes publication after its first predecessor commits (%s)", async fault => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     let day = 1;
     let interrupt = false;
@@ -386,9 +387,15 @@ describe("hosted clinical records maintenance", () => {
       return { status: "page", body: bundle([resource], n < 2 ? url(n + 1) : undefined), nextCursor: n < 2 ? String(n + 1) : null,
         ...(n ? { pageUrlHash: hash(url(n)) } : {}) };
     } });
+    const slot = path.join(vaultRoot, ".runtime/operations/clinical-records/retrieval-resume", hash(RUN.connectionId), "prefix/1.json");
     const writer: ImportSnapshot = async (snapshot, index) => {
       const result = await importClinicalFhirSnapshot(snapshot, index);
-      if (interrupt && index === 0) throw new Error("Interrupted after predecessor publication");
+      if (interrupt && index === 0) {
+        if (fault === "interrupted write") throw new Error("Interrupted after predecessor publication");
+        // Reading a directory as a file produces a system error even for privileged runners.
+        await rename(slot, slot + ".saved");
+        await mkdir(slot);
+      }
       return result;
     };
     const sync = () => runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, importSnapshot: writer,
@@ -396,11 +403,27 @@ describe("hosted clinical records maintenance", () => {
     await sync();
     day++;
     interrupt = true;
-    await expect(sync()).rejects.toThrow("Interrupted after predecessor publication");
+    if (fault === "unreadable staged slot") {
+      await expect(sync()).rejects.toMatchObject({ code: "EISDIR" });
+      interrupt = false;
+      port.fetchPage.mockClear();
+      await expect(sync()).rejects.toMatchObject({ code: "EISDIR" });
+      expect(port.fetchPage).not.toHaveBeenCalled();
+      await rm(slot, { recursive: true });
+      await rename(slot + ".saved", slot);
+    } else {
+      await expect(sync()).rejects.toThrow("Interrupted after predecessor publication");
+    }
     interrupt = false;
     port.fetchPage.mockClear();
     expect(await sync()).toMatchObject({ status: "completed", counts: { rawFileCount: 6, supersededCount: 1, skippedExistingCount: 2, fetchedPageCount: 3 } });
     expect(port.fetchPage).not.toHaveBeenCalled();
+    const root = "raw/clinical/fhir/" + RUN.connectionId;
+    for (const index of [1, 2]) {
+      const manifest = JSON.parse(await readFile(path.join(vaultRoot, root, `commit-replay-2-batch-${index}/manifest.json`), "utf8"));
+      const previous = root + `/commit-replay-2-batch-${index - 1}/manifest.json`;
+      expect(manifest.batch.previous).toMatchObject({ manifestPath: previous, sha256: hash(await readFile(path.join(vaultRoot, previous), "utf8")) });
+    }
   });
 
   it("redelivers a mixed run without reopening a slot now occupied by a later slice", async () => {
@@ -432,6 +455,63 @@ describe("hosted clinical records maintenance", () => {
     expect(await sync()).toEqual(mixed);
     expect(port.fetchPage).not.toHaveBeenCalled();
     expect(await readFile(manifestPath, "utf8")).toBe(bytes);
+  });
+
+  it("restores a document's cached measurement after the overlapping Observation is withdrawn", async () => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const documentId = "pulse-report";
+    const body = bundle([{ resourceType: "DocumentReference", id: documentId, status: "current",
+      subject: { reference: "Patient/patient-1" }, meta: { lastUpdated: RUN.fetchedAt }, date: RUN.fetchedAt,
+      content: [{ attachment: { contentType: "text/plain", url: "Binary/pulse" } }] }]);
+    const measurements = () => listCanonicalEntities(vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 });
+    const sync = (generation: number) => {
+      const runId = `overlap-recovery-${generation}`;
+      const scopes = [...RUN.requestedScopes, ...documentRun().requestedScopes];
+      const run = { ...RUN, runId, retrievalJobId: runId, generation, fetchedAt: `2026-08-0${generation}T12:00:00.000Z`,
+        requestedScopes: scopes, grantedScopes: scopes, retrievalSlices: [...RUN.retrievalSlices, ...documentRun().retrievalSlices] };
+      const port = createPort({ readRun: async () => ({ status: "ready", run }),
+        fetchDocument: async () => documentResponse("Resting pulse 76 bpm."),
+        fetchPage: async request => request.resourceType === "DocumentReference"
+          ? { status: "page", body, nextCursor: null, documents: [{ parentPageSha256: hash(body), resourceType: "DocumentReference",
+            resourceId: documentId, attachmentIndex: 0, ticket: "pulse" }] }
+          : { status: "page", nextCursor: null, body: bundle([{ resourceType: "Observation", id: "pulse-reading",
+            status: generation === 1 ? "final" : "entered-in-error", subject: { reference: "Patient/patient-1" },
+            meta: { lastUpdated: generation === 1 ? RUN.fetchedAt : "2026-08-02T12:00:00.000Z" }, effectiveDateTime: RUN.fetchedAt,
+            code: { coding: [{ system: "http://loinc.org", code: "8867-4" }] }, valueQuantity: { value: 76, unit: "bpm", code: "/min", system: "http://unitsofmeasure.org" } }]) } });
+      return runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: { ...WAKE, generation, runId } });
+    };
+
+    expect((await sync(1)).status).toBe("completed");
+    const work = await readNextClinicalEnrichment({ vaultRoot });
+    if (work?.status !== "extract") throw new Error("Expected document extraction");
+    const empty = { status: "complete" as const, records: [] };
+    await persistClinicalEnrichmentProposals({ vaultRoot, jobId: work.jobId, sourceSha256: work.source.sha256, page: 1, totalPages: 1,
+      outputs: { labs: empty, history: empty, measurements: { status: "complete", records: [{ dateBasis: "document", dateEvidence: RUN.fetchedAt,
+        payload: { kind: "measurement", occurredAt: RUN.fetchedAt, title: "Resting pulse", note: null,
+          measurements: [{ metric: "heart-rate", unit: "bpm", value: 76 }] } }] } } });
+    await drainClinicalEnrichment();
+    expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: work.jobId })).toMatchObject({
+      status: "complete", counts: { created: 0, existing: 1, held: 0 } });
+    expect(await measurements()).toMatchObject([{ attributes: { externalRef: { resourceType: "observation", resourceId: "pulse-reading" } } }]);
+
+    expect(await sync(2)).toMatchObject({ status: "completed", counts: { retractedCount: 1 } });
+    expect(await measurements()).toEqual([]);
+    const repair = await readNextClinicalEnrichment({ vaultRoot });
+    expect(repair).toMatchObject({ status: "apply" });
+    await drainClinicalEnrichment();
+    const restored = await measurements();
+    expect(restored).toMatchObject([{ attributes: { externalRef: { resourceType: "document-reference", resourceId: documentId,
+      facet: expect.stringMatching(/^document-extraction-/u) }, measurements: [{ metric: "heart-rate", value: 76 }] } }]);
+    const before = await storageUsage(".");
+    expect(await sync(3)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+    expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+    expect(await measurements()).toEqual(restored);
+    expect(await storageUsage(".")).toEqual(before);
+
+    await deleteEvent({ vaultRoot, eventId: restored[0]!.entityId });
+    expect(await sync(4)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+    expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+    expect(await measurements()).toEqual([]);
   });
 
   it("publishes an unchanged document while its earlier enrichment is outstanding", async () => {
