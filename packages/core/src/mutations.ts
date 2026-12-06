@@ -111,6 +111,8 @@ import {
 import {
   buildEventImportDecisionRecord,
   buildPublicEventImportRecord,
+  workoutAttestation,
+  withoutWorkoutAttestation,
   loadEventLedgerShardsById,
   selectLatestMatchedEvent,
   toEventLedgerFile,
@@ -2103,6 +2105,7 @@ function deviceEventContentKey(record: EventRecord): string {
       ? {
           // This is the fixed data-origin schema discriminator, not the
           // provider resource version used for ordering.
+          ...(workoutAttestation(record) && { workoutAttestation: dataOrigin.normalizerVersion }),
           version: dataOrigin.version,
           aggregatorProvider: dataOrigin.aggregatorProvider ?? null,
           sourceProviderSlug: dataOrigin.sourceProviderSlug ?? null,
@@ -4726,7 +4729,7 @@ function buildDeviceProviderRevisionEntries(input: {
     relativePath: migratesMemberOccurrence
       ? entry.relativePath
       : memberMatch.relativePath || toEventLedgerFile(latest.occurredAt),
-    record: {
+    record: withoutWorkoutAttestation({
       ...latest,
       ...(migratesMemberOccurrence
         ? { occurredAt: entry.record.occurredAt, dayKey: entry.record.dayKey }
@@ -4735,9 +4738,20 @@ function buildDeviceProviderRevisionEntries(input: {
         ? { externalRef, dataOrigin: entry.record.dataOrigin }
         : {}),
       lifecycle: buildEventSpineLifecycle(revision + 1),
-    },
+    }),
   };
   return { providerEntry, memberEntry };
+}
+
+// An exact historical delivery still replays as a no-op. A distinct delivery
+// can change only the device attestation while returning to an earlier fingerprint.
+function changesJunctionWorkoutTrust(current: EventRecord | undefined, incoming: EventRecord) {
+  if (!current || current.kind !== "activity_session" || current.externalRef?.system !== "junction"
+    || !incoming.externalRef || isDeletedEventSpineRecord(current)
+    || workoutAttestation(current) === workoutAttestation(incoming)) return false;
+  const order = compareIncomingExternalRefVersion(current.externalRef, incoming.externalRef);
+  return (order === null || order >= 0) && deviceEventContentKey(withoutWorkoutAttestation(current))
+    === deviceEventContentKey(withoutWorkoutAttestation(incoming));
 }
 
 function shouldRetainJunctionSparseRevision(
@@ -4795,6 +4809,12 @@ function shouldRetainWhoopProviderRevision(input: {
   if (comparison !== 0) {
     return false;
   }
+  if (externalRef.resourceType === "workout" && incoming.kind === "activity_session"
+    && workoutAttestation(incoming) === "whoop-typed-workout.v1" && !input.indexedRecord.dataOrigin
+    && deviceEventContentKey({ ...incoming, dataOrigin: undefined }) === deviceEventContentKey(input.indexedRecord)) {
+    return isDeletedEventSpineRecord(latest) || matchedEntries.some(match =>
+      hasHistoricalExternalRefUserAuthoredChanges(match.indexedMatch));
+  }
   // Recovery placement used to follow the cycle end. On an equal recovery revision
   // retain the stored placement if every provider-owned measurement field agrees.
   if (externalRef.resourceType === "recovery" && incoming.kind === "observation"
@@ -4804,9 +4824,7 @@ function shouldRetainWhoopProviderRevision(input: {
   if (baselineRevision === null) {
     throw new VaultError(
       "EVENT_SOURCE_REVISION_CONFLICT",
-      `Event externalRef "${externalRef.system}/${externalRef.resourceType}/${externalRef.resourceId}` +
-        `${externalRef.facet ? `#${externalRef.facet}` : ""}" has conflicting content for source revision ` +
-        `"${externalRef.version}"; nothing was imported.`,
+      "WHOOP supplied conflicting content for source revision; nothing was imported.",
     );
   }
   // sleepType normalization cannot resurrect deletions or replace a newer
@@ -7422,6 +7440,7 @@ timing: DeviceBatchImportTiming,
         if (!replayRetainedPreparedIds.has(entry.record.id)) {
           return false;
         }
+        if (changesJunctionWorkoutTrust(currentEventOwners.currentRecordByPreparedId.get(entry.record.id), entry.record)) return false;
         if (!findCurrentAuthoritativeDeviceEventSet(
           entry.record.externalRef,
           deviceBatchPlan.authoritativeEventSets,

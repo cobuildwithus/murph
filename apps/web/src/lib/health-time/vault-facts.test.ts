@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import type { YouInputs } from "../health-you/evidence";
+import { cardQuote } from "./owner-view";
 import { estimateGoal } from "./earning-week";
 import { groupedWorkouts } from "./workout-groups";
 import { stageWorkouts, type StagedWorkout } from "./workout-source";
@@ -54,7 +55,7 @@ it("requires one settled observation on the pinned step stream", () => {
 
 it("applies a confirmed restriction starting on its source date", () => {
   const input = source();
-  input.timeRestrictionFrom = input.asOf;
+  input.timeRestrictions = [{ kind: "movement", from: input.asOf }];
   expect(buildPin(input,monday)?.movement_ok).toBe(true);
   expect(movementDays(input)).toContain(monday);
   expect(movementDays(input)).not.toContain(input.asOf);
@@ -112,4 +113,46 @@ it("reserves the union across a Monday boundary, and requires independent eviden
   expect(book.apply({ ...joined.candidate.action,id: "retry" }).reason).toBe("unresolved_interval");
   const revised = { ...original, distance_m: 6000, instrument: "corrected" };
   expect(stageWorkouts([revised],[original],clock.toISOString(),"UTC")).toEqual([original]);
+});
+
+it("requires a pace-capable connection and prices the same dose as the chosen proof", () => {
+  const pin = { ...buildPin(source(),monday)!, lane: "steps_zones" as const, step_stream: "garmin|wrist",
+    step_provider: "garmin", workout_providers: ["app_recorder","garmin"], pace_providers: ["garmin"] };
+  const day = source().asOf;
+  const plan = { day, kind: "running", dose: 30, distanceM: 4200 };
+  const book = new PacedWeek(pin), pub = { zones: [day], stepCounts: [] };
+  const quote = cardQuote(plan,{ pin,book },pub,clock);
+  const w: StagedWorkout = { kind: "running", sourceId: "summit", provider: "garmin", instrument: null,
+    start: day+"T08:00:00Z", end: day+"T08:30:00Z", moving_s: 1800, distance_m: 4200, observedAt: clock.toISOString() };
+  const days = new Set([day]);
+  const [group] = groupedWorkouts(pin,[w],[],days,days,clock);
+  expect(quote?.amount).toBeGreaterThan(0);
+  expect(book.apply(group.candidate.action).credit.standard[1]).toBe(quote?.amount);
+  const only = { ...pin, workout_providers: ["app_recorder"], pace_providers: [] };
+  const current = { pin: only, book: new PacedWeek(only) };
+  expect(cardQuote(plan,current,pub,clock)).toEqual({ amount: null });
+  const stepCounts = [{ day, stream: "garmin|wrist", full: true, at: clock.toISOString(), count: 4500 }];
+  expect(cardQuote(plan,current,{ ...pub,stepCounts },clock)?.amount).toBeGreaterThan(0);
+});
+
+it("quarantines conflicting ride and run classifications across midnight and reserves a paid ride", () => {
+  const pin = { ...buildPin(source(),monday)!, lane: "sessions" as const, workout_providers: ["app_recorder"] };
+  const start = Date.parse("2031-03-09T23:58:00Z") / 1000, day = "2031-03-09";
+  const dates = new Set([day,"2031-03-10"]), later = new Date("2031-03-11T07:00:00Z");
+  const ride = { sourceId: "ride-a", sourceKind: "recorder" as const, observedAt: "2031-03-10T05:00:00Z", revision: "a",
+    action: { kind: "cycling", day, received: "2031-03-10", id: "ride", provider: "app_recorder", proof: "recorder_summary",
+      eligible_on_day: true, original: true, complete: true, identity_resolved: true, dose: 30, elapsed_s: 1800,
+      distance_m: 7000, start_s: start, end_s: start+1800 } };
+  const run: StagedWorkout = { kind: "running", provider: "garmin", sourceId: "other-track", instrument: null, moving_s: 1800, distance_m: 3800,
+    start: "2031-03-10T00:01:00Z", end: "2031-03-10T00:31:00Z", observedAt: "2031-03-10T02:00:00Z" };
+  expect(groupedWorkouts(pin,[run],[ride],dates,dates,later)).toEqual([]);
+  const [only] = groupedWorkouts(pin,[],[ride],dates,dates,later);
+  expect(only.interval).toEqual([start,start+1800]);
+  const book = new PacedWeek(pin);
+  expect(book.apply(only.candidate.action, fact => {
+    expect(fact.copy_ids).toEqual(only.copyIds);
+    expect(fact.interval).toEqual(only.interval);
+    return null;
+  }).reason).toBe("ok");
+  expect(stageWorkouts([], [{ ...run, observedAt: run.observedAt }], "2031-03-14T03:00:00Z","UTC")).toEqual([]);
 });

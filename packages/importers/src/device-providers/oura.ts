@@ -19,6 +19,7 @@ import {
   stringId,
   toIso,
   trimToLength,
+  eligibleWorkoutSource,
 } from "./shared-normalization.ts";
 
 import type {
@@ -659,7 +660,7 @@ function emitOuraWorkout(
         source: "device",
         title: trimToLength(`Oura ${activityType}`, 160),
         evidenceRoles: [role],
-        ...(workout.source === "workout_heart_rate" && stringId(workout.id) && typeof workout.activity === "string" && ![workout.edited, workout.manual, workout.user_entered].some(Boolean) && { dataOrigin: { version: 1 as const,
+        ...(workout.source === "workout_heart_rate" && stringId(workout.id) && typeof workout.activity === "string" && eligibleWorkoutSource(workout) && { dataOrigin: { version: 1 as const,
           sourceProviderSlug: "oura", sourceType: "ring", normalizerVersion: "oura-workout.v1" } }),
         externalRef: makeExternalRef("workout", workoutId, version),
         fields: stripUndefined({

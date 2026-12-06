@@ -546,6 +546,7 @@ function metricEvidence(
         conflictingProviders: resolved.confidence.conflictingProviders,
         contributingRecordIds,
         exactDuplicateCount: resolved.confidence.exactDuplicateCount,
+        ...selectedStepTime(metricKey, selection, sourceCandidate),
         recordedAt: selection.recordedAt,
         sleepType,
         sleepState,
@@ -584,6 +585,15 @@ function wearableMetricSourceLabel(
     return "Apple Watch";
   }
   return publicProvider ? formatProviderName(publicProvider) : candidate?.title ?? "Wearable summary";
+}
+
+function selectedStepTime(metricKey: string, selection: WearableResolvedMetric["selection"],
+  candidate: WearableResolvedMetric["candidates"][number] | null) {
+  const stepCountAt = candidate?.dataOrigin?.observedAtRaw;
+  if (!stepCountAt || metricKey !== "steps" || selection.resolution !== "direct" ||
+    candidate.provider !== selection.provider || candidate.value !== selection.value ||
+    !candidate.recordIds.some(id => selection.recordIds.includes(id))) return {};
+  return { stepCountAt };
 }
 
 function selectWearableSourceCandidate(resolved: WearableResolvedMetric): WearableResolvedMetric["candidates"][number] | null {

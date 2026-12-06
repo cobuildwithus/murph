@@ -76,16 +76,6 @@ export class PacedWeek {
   readonly version: PacedPin["version"];
   private readonly copies = new Set<string>();
   private readonly intervals: [number, number][] = [];
-  private readonly runs = new Map<string, { day: string; workout: Time3Amounts; method?: Fact["method"]; mv?: Fact["mv"]; provider?: string }>();
-  private readonly dailySteps = new Map<string, Time3Amounts>();
-  line(id: string) {
-    const row = this.runs.get(id);
-    return row ? structuredClone({ ...row, steps: null, total: row.workout }) : null;
-  }
-  activityDay(day: string) {
-    const runs = Object.fromEntries([...this.runs].filter(([, r]) => r.day === day).map(([id]) => [id, this.line(id)]));
-    return { other_steps: structuredClone(this.dailySteps.get(day) ?? zero()), runs };
-  }
   private readonly member: Week;
   private overlaps([start, end]: [number, number]) {
     return this.intervals.some(([s, e]) => s < end && start < e);
@@ -146,16 +136,6 @@ export class PacedWeek {
     for (const mode of modes) {
       this.paid[mode][1] += credit[mode][1];
       this.paid[mode][2] += credit[mode][2];
-    }
-    if (fact.run) this.runs.set(fact.id, { day: fact.day, workout: structuredClone(credit),
-      ...(fact.method && { method: fact.method, provider: fact.provider, mv: fact.mv }) });
-    if (this.version === "time-5" && fact.slot === "steps") {
-      const total = this.dailySteps.get(fact.day) ?? zero();
-      for (const mode of modes) {
-        total[mode][1] += credit[mode][1];
-        total[mode][2] += credit[mode][2];
-      }
-      this.dailySteps.set(fact.day, total);
     }
     return { reason: modes.some(k => credit[k][2] > 0) ? "ok" : "no_increment", credit, balance: this.balance };
   }

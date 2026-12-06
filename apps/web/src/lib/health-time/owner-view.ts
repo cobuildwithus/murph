@@ -6,7 +6,7 @@ import type { readTimePublication } from "../health-you/read";
 import { estimateGoal, occurrenceId, replayWeek, storedPin, type OpenedRow } from "./earning-week";
 import type { PacedPin } from "./types";
 import { isObject } from "../health-you/engine/model";
-import { groupedWorkouts } from "./workout-groups";
+import { groupedWorkouts, unreservedWorkoutGroups } from "./workout-groups";
 import { weekRecordings } from "./recorder-facts";
 import { weekGames } from "./game-facts";
 
@@ -27,8 +27,9 @@ function runEntry(r: OpenedRow, amount: number) {
 
 export function balanceView() {
   const result = { balance: 0, week: 0, today: 0, since: null as string | null,
-    entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal"; run?: { id: string; effortAmount: number; method?: string } }[],
+    entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
     groups: [] as { key: string; label: string; count: number; amount: number }[] };
+  const runLines: { id: string; day: string; label: string; effortAmount: number; method?: string }[] = [];
   const groups = new Map<string, typeof result.groups[number]>();
   function group(kind: string) {
     const [key, noun] = label(kind);
@@ -53,13 +54,14 @@ export function balanceView() {
       }
     }
     const run = runEntry(r,amount);
-    if (!amount && !run) return;
+    if (run && runLines.length < 20) runLines.push({ ...run, day: r.day, label: "Run" });
+    if (!amount) return;
     if (amount && (!result.since || r.day < result.since)) result.since = r.day;
     if (result.entries.length < 20) result.entries.push({ id: r.sequence, label: r.kind === "week_seal" ? "Weekly adjustment" : label(r.class)[2],
-      day: r.day, amount, kind: r.kind, ...(run && { run }) });
+      day: r.day, amount, kind: r.kind });
   }, finish() {
     result.groups = [...groups.values()].filter(g => g.count > 0).sort((a,b) => b.amount-a.amount || a.key.localeCompare(b.key));
-    return result;
+    return { ...result, ...(runLines.length > 0 && { runLines }) };
   } };
 }
 
@@ -85,12 +87,12 @@ function openBooks(weeks: Map<string, OpenedRow[]>) {
 type Published = NonNullable<Awaited<ReturnType<typeof readTimePublication>>>;
 type CardQuote = { gameId: string; amount: number | null; plannedRun?: { movingSeconds: number; distanceMeters: number } };
 type CardPlan = { kind: string; dose: number; day: string; schedule_days?: number; distanceM?: number };
-function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: ReturnType<typeof replayWeek> }, pub: Published, clock: Date) {
+export function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: ReturnType<typeof replayWeek> }, pub: Pick<Published, "zones" | "stepCounts">, clock: Date) {
   const { book, pin } = current;
   const target = { ...plan, id: occurrenceId(plan.kind,plan.day), eligible_on_day: true };
   if (plan.kind === "running" && pin.version === "time-3") return null;
   if (plan.kind !== "running" || pin.lane === "sessions") return { amount: book.estimate(target)?.standard[1] ?? null };
-  const provider = pin.workout_providers?.[0];
+  const provider = pin.pace_providers?.find(p => pin.workout_providers?.includes(p));
   if (plan.distanceM !== undefined && provider && pub.zones.includes(plan.day) && pin.lane === "steps_zones") {
     const planned_run = { provider, distance_m: plan.distanceM, moving_s: plan.dose*60 };
     const quote = book.estimate({ ...target,planned_run });
@@ -102,23 +104,19 @@ function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: ReturnType<ty
 }
 
 export async function pendingRunLines(member: string, weeks: Map<string, OpenedRow[]>, pub: Published, clock: Date, signal: AbortSignal) {
-  const pending = [];
+  const candidates: ReturnType<typeof groupedWorkouts> = [];
   const dates = new Set(pub.dates), zones = new Set(pub.zones);
-  const all = [...weeks.values()].flat();
   for (const [week,{ pin }] of openBooks(weeks)) {
     if (pin.version !== "time-5") continue;
     const recordings = await weekRecordings(member,week,pin.zone!,clock,dates,signal,undefined,true);
-    for (const group of groupedWorkouts(pin,pub.workouts,recordings.facts,dates,zones,clock)) {
-      const c = group.candidate;
-      if (c.action.kind !== "running" || all.some(row => {
-        if (row.kind !== "occurrence") return false;
-        const fact = row.settlement.state.fact, span = isObject(fact) && fact.interval;
-        return Array.isArray(span) && Number(span[0]) < group.interval[1] && Number(span[1]) > group.interval[0];
-      })) continue;
-      pending.push({ id: c.sourceId, day: c.action.day, label: "Run", status: "pending" as const });
-    }
+    const groups = groupedWorkouts(pin,pub.workouts,recordings.facts,dates,zones,clock)
+      .filter(group => group.candidate.action.kind === "running");
+    candidates.push(...groups);
   }
-  return pending;
+  const pending = await unreservedWorkoutGroups(member,candidates,signal);
+  return pending.map(({ candidate }) => ({
+    id: candidate.sourceId, day: candidate.action.day, label: "Run", status: "pending" as const,
+  }));
 }
 
 export async function ownerQuotes(member: string, today: string, clock: Date, weeks: Map<string, OpenedRow[]>,

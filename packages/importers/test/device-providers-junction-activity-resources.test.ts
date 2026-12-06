@@ -534,7 +534,8 @@ test("Junction binds typed motion to the workout recording source", () => {
   assert.ok(motion && typeof motion === "object" && "movingTimeMinutes" in motion);
   assert.equal(motion.movingTimeMinutes, 1787 / 60);
   assert.equal(original?.fields?.distanceKm, 4.1);
-  for (const overrides of [{ edited: true }, { sport: undefined, title: "Running" },
+  for (const overrides of [{ edited: true }, { offBody: true }, { isPartial: true },
+    { sourceType: "watch", source: { provider: "whoop", type: "phone" } }, { sport: undefined, title: "Running" },
     { source: { provider: "apple-health-kit", type: "phone" } },
     { source: { provider: "apple-health-kit", type: "watch", app_id: "example.third-party" } }]) {
     assert.notEqual(normalize({ ...workout, ...overrides })?.dataOrigin?.normalizerVersion, "junction-workout.v2");

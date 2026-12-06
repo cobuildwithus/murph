@@ -14,11 +14,10 @@ import { closingPayment, earningVersions, pay, replayWeek, storedPin, type Opene
 import { weekGames } from "./game-facts";
 import { prepareTimeEntries, type TimeProposal } from "./ledger";
 import { weekRecordings } from "./recorder-facts";
-import { neighboringReceipts, readTimeWeek } from "./read";
+import { readTimeWeek } from "./read";
 import type { PacedPin } from "./types";
-import { groupedWorkouts, connectedWorkoutProviders } from "./workout-groups";
+import { groupedWorkouts, connectedWorkoutProviders, unreservedWorkoutGroups } from "./workout-groups";
 import { stageWorkouts, type StagedWorkout } from "./workout-source";
-import { ambulatory } from "./typed-workout";
 import { zoneDays, buildPin, canPinWeek, eligibleDay, movementDays, vaultFacts } from "./vault-facts";
 
 type Publication = { inputs: YouInputs; revision: string; time?: { eligible: boolean; dates: string[]; workouts?: StagedWorkout[] } };
@@ -70,14 +69,15 @@ async function scanSources(c: Context, pin: PacedPin, zone: string, catalogVersi
   const photos = await games?.photos(clock,catalogVersion,day => dates.has(day));
   const recordings = await recordingSources(c,pin,zone);
   let movement = recordings?.facts ?? [];
+  let pending = false;
   if (pin.version === "time-5") {
-    const groups = groupedWorkouts(pin,c.workouts,movement,c.dates,c.zones,clock);
-    movement = [...movement.filter(r => !ambulatory(r.action.kind) && mondayOf(r.action.day) === pin.week),
-      ...groups.filter(g => g.ready).map(g => g.candidate)];
+    const groups = await unreservedWorkoutGroups(member, groupedWorkouts(pin,c.workouts,movement,c.dates,c.zones,clock),signal);
+    pending = groups.some(group => !group.ready);
+    movement = groups.filter(group => group.ready).map(group => group.candidate);
   }
   const candidates = [...(photos?.candidates ?? []), ...movement, ...vaultCandidates(c,pin)];
   candidates.sort((a,b) => Date.parse(a.observedAt) - Date.parse(b.observedAt) || a.sourceId.localeCompare(b.sourceId));
-  return { games, recordings, candidates, canSeal: Boolean(inputs && !photos?.unresolved) };
+  return { games, recordings, candidates, canSeal: Boolean(inputs && !pending && !photos?.unresolved) };
 }
 
 async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: Awaited<ReturnType<typeof weekGames>> | null) {
@@ -93,21 +93,12 @@ async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: A
   return { receipt, unchanged: prior.unchanged };
 }
 
-function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnType<typeof scanSources>>, today: string, nearby: OpenedRow[]) {
+function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnType<typeof scanSources>>, today: string) {
   const proposals: TimeProposal[] = [];
   const frozen = rows.find(row => row.kind === "week_pin");
   const modelVersion = frozen ? frozen.state.modelVersion : earningVersions.modelVersion;
   if (typeof modelVersion !== "string") throw Error("Invalid frozen model version.");
   const book = replayWeek(pin,rows);
-  for (const row of nearby) {
-    if (row.kind !== "occurrence") continue;
-    const fact = row.settlement.state.fact;
-    const span = fact && typeof fact === "object" && !Array.isArray(fact) && fact.interval;
-    if (Array.isArray(span) && typeof span[0] === "number" && typeof span[1] === "number") {
-      const ids = fact && typeof fact === "object" && !Array.isArray(fact) && fact.copy_ids;
-      book.rememberInterval([span[0],span[1]], Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : []);
-    }
-  }
   for (const candidate of scan.candidates) {
     const receipt = pay(book,candidate);
     if (receipt) proposals.push({ ...receipt, modelVersion });
@@ -123,16 +114,15 @@ async function reconcileWeek(c: Context, week: string) {
   const { rows, lastSequence } = await readTimeWeek(member,week,signal);
   if (rows.some(r => r.kind === "week_seal")) return [];
   const frozen = storedPin(rows);
-  const providers = !rows.length && inputs ? await connectedWorkoutProviders(getPrisma(),member,week,inputs.timeZone) : [];
-  const pin = rows.length ? frozen?.pin : inputs && buildPin(inputs,week,providers);
+  const providers = !rows.length && inputs ? await connectedWorkoutProviders(getPrisma(),member,week,inputs.timeZone) : { workouts: [], pace: [] };
+  const pin = rows.length ? frozen?.pin : inputs && buildPin(inputs,week,providers.workouts);
+  if (pin && !rows.length) pin.pace_providers = providers.pace;
   if (!pin?.zone) return [];
   const scan = await scanSources(c,pin,pin.zone,frozen?.catalogVersion ?? earningVersions.catalogVersion);
   const proposals: TimeProposal[] = [];
   const opening = !rows.length && inputs ? await openingPin(c,pin,inputs,scan.games) : null;
   if (opening) proposals.push(opening.receipt);
-  const nearby = pin.version === "time-5" && scan.candidates.some(c => c.sourceKind === "workout")
-    ? await neighboringReceipts(member,week,signal) : [];
-  proposals.push(...priceCandidates(pin,rows,scan,toLocalDayKey(clock,pin.zone),nearby));
+  proposals.push(...priceCandidates(pin,rows,scan,toLocalDayKey(clock,pin.zone)));
   if (!proposals.length) return [];
   const { games, recordings } = scan;
   const write = await prepareTimeEntries(member, lastSequence, proposals, async tx => {
@@ -177,11 +167,11 @@ async function eventWeeks(member: string, source: TimeEvent) {
   return rows.map(r => mondayOf(r.day));
 }
 
-function publicationContext({ inputs, revision, time }: Publication, clock: Date) {
+function publicationContext({ inputs, revision, time }: Publication) {
   if (!inputs.timeObservedAt) return null;
   const dates = time?.dates ?? movementDays(inputs);
   return {
-    zones: zoneDays(inputs,dates), workouts: time?.workouts ?? stageWorkouts(inputs.typedWorkouts ?? [],[],clock.toISOString(),inputs.timeZone),
+    zones: zoneDays(inputs,dates), workouts: time?.workouts ?? stageWorkouts(inputs.typedWorkouts ?? [],[],inputs.timeObservedAt,inputs.timeZone),
     revision, sourceRevision: inputs.sourceRevision, observedAt: inputs.timeObservedAt,
     asOf: inputs.asOf, timeZone: inputs.timeZone, ...(time ?? { eligible: eligibleDay(inputs,inputs.asOf), dates: movementDays(inputs) }),
   };
@@ -195,7 +185,7 @@ export async function reconcileTime(member: string, published?: Publication, clo
     const admitted: TimeProposal[] = [];
     for (let attempt = 0; attempt < 2; attempt++) {
       signal.throwIfAborted();
-      const source = published ? publicationContext(published,clock) : await readTimePublication(member,signal);
+      const source = published ? publicationContext(published) : await readTimePublication(member,signal);
       if (!source?.eligible) break;
       if (!await currentTimePublication(db,member,source,clock)) {
         if (published) break;

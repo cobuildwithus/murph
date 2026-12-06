@@ -856,7 +856,7 @@ describe("canonical check-in and sleep timing projections", () => {
       sourceFamily: "event", sourceKind: "sleep_session", sleepType: "main_sleep", sleepState: "confirmed" };
     const sleep = { ...r.metricRows[0]!, sourceKind: "sleep-summary", context };
     const steps = { ...sleep, id: "steps-day", sourceKind: "activity-summary", metricKey: "steps", value: 7811, unit: "count",
-      context: { ...context, sourceKind: "observation:steps" } };
+      context: { ...context, sourceKind: "observation:steps", stepCountAt: endAt } };
     r.metricRows = [sleep, steps];
     r.sleepTiming = [{ date: today, timeZone: "UTC", startAt, endAt }];
     r.sleepTimingProviders = { [today]: "garmin" };
@@ -864,7 +864,7 @@ describe("canonical check-in and sleep timing projections", () => {
       attributes: {}, recordClass: "ledger",
       bodyPreview: null, experimentSlug: null, links: [], lookupIds: [], status: null, stream: null, tags: [], title: null }];
     const evidence = () => read(r).evidence;
-    expect(evidence().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day" }));
+    expect(evidence().daily).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: "steps-day", timeCountAt: endAt }));
     expect(evidence().sleep_sessions).toContainEqual(expect.objectContaining({ timeSummary: true, timeSourceId: sleep.id }));
     sleep.context.contributingRecordIds = ["other-session"];
     steps.context.sourceKind = "activity_session";
@@ -1562,7 +1562,7 @@ it("carries a confirmed dated exercise restriction to the Time adapter", () => {
   r.entities = [{ ...base, family: "condition", kind: "condition", id: "fixture-mobility",
     status: "active", title: "Exercise restriction", attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
   const input = read(r);
-  expect(input.timeRestrictionFrom).toBe(today);
+  expect(input.timeRestrictions).toContainEqual({ kind: "movement", from: today });
   expect(movementDays(input)).not.toContain(today);
   expect(movementDays(input)).toContain(offset(today,-1));
 });
@@ -1573,7 +1573,7 @@ it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into 
   r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "pulse-gate",
     status: "active", title, attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
   const input = read(r,clock), prior = offset(today,-1);
-  expect(input.timePulseRestrictionFrom).toBe(today);
+  expect(input.timeRestrictions).toContainEqual({ kind: "pulse", from: today });
   expect(movementDays(input)).toContain(today);
   expect(zoneDays(input,[prior,today])).toEqual([prior]);
 });
@@ -1637,4 +1637,24 @@ it("overlays accepted demographics edits to unlock a paused biological age befor
   const pin = buildPin(published, today);
   expect(pin).toMatchObject({ sex: "2", eligible: true });
   expect(pin).toEqual(buildPin(projected, today));
+});
+
+it("bounds current and historical workout clearance to confirmed restriction intervals", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  const base = r.entities[0], prior = offset(today,-1), first = offset(today,-3);
+  r.entities = [
+    { ...base, family: "condition", kind: "condition", id: "unknown-onset", title: "Arrhythmia",
+      status: "active", attributes: { verificationStatus: "confirmed" } },
+    { ...base, family: "condition", kind: "condition", id: "resolved-mobility", title: "Exercise restriction",
+      status: "resolved", attributes: { verificationStatus: "confirmed", assertedOn: first, resolvedOn: prior } },
+    { ...base, family: "regimen", kind: "medication", id: "finished-regimen", title: "Morning medicine",
+      status: "stopped", attributes: { substance: "beta blocker", startedOn: first, stoppedOn: prior } },
+  ];
+  const input = read(r), days = [first,prior,today];
+  expect(movementDays(input)).toContain(prior);
+  expect(movementDays(input)).not.toContain(first);
+  expect(zoneDays(input,days)).toEqual([prior]);
+  r.entities = [{ ...r.entities[2], status: "active", attributes: { substance: "beta blocker", startedOn: prior } }];
+  expect(zoneDays(read(r),days)).toEqual([first]);
 });

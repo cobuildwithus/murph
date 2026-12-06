@@ -1,6 +1,6 @@
 import { toLocalDayKey } from "@murphai/contracts";
-import { distance, isObject, model } from "../health-you/engine/model";
-import { actionZones, summaryMinutes, type Rejection } from "./qualification";
+import { distance, isObject, lookup, model } from "../health-you/engine/model";
+import { actionZones, qualify, summaryMinutes, type Rejection } from "./qualification";
 import { recorderMinutes } from "./proofs";
 import { bounded, catalog, type Action, type Fact, type PacedPin, type Plan, type WorkoutMethod } from "./types";
 
@@ -118,16 +118,23 @@ function copyInterval(pin: PacedPin,a: Action): Rejection | Span {
 }
 
 function candidate(pin: PacedPin, a: Action): { fact: Fact; covered: number; kind: string } | Rejection {
-  if (!ambulatory(a.kind)) return "unresolved_identity";
+  const ride = a.kind === "cycling" && a.proof === "recorder_summary";
+  if (!ride && !ambulatory(a.kind)) return "unresolved_identity";
   const rejected = eligibleCopy(pin,a);
   if (rejected) return rejected;
   const interval = copyInterval(pin,a);
   if (typeof interval === "string") return interval;
+  if (ride) {
+    const dose = qualify({ ...pin, version: "time-2" }, a);
+    if (typeof dose === "string") return dose;
+    return { kind: a.kind, covered: 0, fact: { ...dose, day: a.day, id: a.id, interval, copy_id: a.id,
+      provider: "app_recorder", method: "session" } };
+  }
   const measure = effort(pin,a) ?? { method: "recorded" as const, mod: 0, vig: 0, covered: 0 };
   const { mod, vig } = measure;
   const session = pin.lane === "sessions" && a.original === true;
   const full = pin.lane === "zones";
-  const dose = session ? model.daily.workout_proxy[a.kind] * a.dose : full || vig ? mod+2*vig : 0;
+  const dose = session ? lookup(model.daily.workout_proxy, a.kind)! * a.dose : full || vig ? mod+2*vig : 0;
   return { kind: a.kind, covered: measure.covered, fact: { slot: session ? "aerobic" : "zone", day: a.day, id: a.id,
     interval, copy_id: a.id, provider: String(a.provider), dose, overlap: !full && vig ? mod+vig : 0,
     method: session ? "session" : measure.method, mv: [mod,vig], ...(a.kind === "running" && { run: true }) } };

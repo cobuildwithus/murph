@@ -76,7 +76,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 25;
+export const YOU_SCHEMA_VERSION = 26;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
@@ -265,7 +265,7 @@ async function rebuild(
   const revision = randomUUID();
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
   const time = { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs),
-    workouts: stageWorkouts(inputs.typedWorkouts ?? [], cached?.timeWorkouts ?? [], ctx.clock.toISOString(),inputs.timeZone) };
+    workouts: stageWorkouts(inputs.typedWorkouts ?? [], cached?.timeWorkouts ?? [], ref.generatedAt,inputs.timeZone) };
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
       timeEligible: time.eligible, timeWorkouts: time.workouts, timeStepCounts: currentStepCounts(inputs), timeMovementDays: time.dates, timeZoneDays: zoneDays(inputs, time.dates),

@@ -2,7 +2,8 @@ import { toLocalDayKey } from "@murphai/contracts";
 import type { Prisma } from "@prisma/client";
 import type { YouInputs } from "../health-you/evidence";
 import { offset } from "../health-you/engine/model";
-import type { Candidate } from "./earning-week";
+import { readTimeWeek } from "./read";
+import { factSchema, storedPin, type OpenedRow, type Candidate } from "./earning-week";
 import { weekGames } from "./game-facts";
 import { weekRecordings } from "./recorder-facts";
 import type { PacedPin } from "./types";
@@ -11,18 +12,34 @@ import { Week } from "./week";
 
 const frequencies = ["aerobic", "zone", "lift", "sauna"] as const;
 
-function weeklyDoses(pin: PacedPin, candidates: Candidate[], before: string, zone: string, unresolved: boolean) {
+function* previousWinners(receipts: OpenedRow[], before: string) {
+  for (const row of receipts) {
+    if (row.kind !== "occurrence" || row.sourceKind !== "workout") continue;
+    const { received, fact } = row.settlement.state;
+    if (typeof received !== "string" || received >= before) continue;
+    const winner = factSchema.parse(fact);
+    yield winner;
+  }
+}
+
+function weeklyDoses(pin: PacedPin, candidates: Candidate[], receipts: OpenedRow[], before: string, zone: string, unresolved: boolean) {
   const kernel = new Week({ ...pin, version: "time-2" });
   const maxima = new Map<string, Map<string,number>>();
   const fullWearDates = new Set<string>();
+  function record(slot: string, date: string, dose: number) {
+    const days = maxima.get(slot) ?? new Map<string, number>();
+    days.set(date, Math.max(dose, days.get(date) ?? 0));
+    maxima.set(slot, days);
+  }
+  for (const winner of previousWinners(receipts, before)) record(winner.slot, winner.day, winner.dose);
+  const typedWeek = storedPin(receipts)?.pin.version === "time-5";
   for (const candidate of candidates) {
+    if (typedWeek && candidate.sourceKind === "recorder") continue;
     if (candidate.sourceKind !== "vault" && toLocalDayKey(new Date(candidate.observedAt),zone) >= before) continue;
     const fact = kernel.assess(candidate.action);
     if (typeof fact === "string") continue;
     if (fact.slot === "steps" && candidate.action.full_wear === true) fullWearDates.add(fact.day);
-    const days = maxima.get(fact.slot) ?? new Map<string,number>();
-    days.set(fact.day,Math.max(fact.dose,days.get(fact.day) ?? 0));
-    maxima.set(fact.slot,days);
+    record(fact.slot, fact.day, fact.dose);
   }
   const amounts = new Map<string,number>();
   for (const slot of frequencies) {
@@ -52,8 +69,9 @@ export async function priorHistory(member: string, pin: PacedPin, catalogVersion
     const photos = await games.photos(clock,catalogVersion,d => dates.has(d));
     const recordings = await weekRecordings(member,week,pin.zone,clock,dates,signal);
     guards.push(games.unchanged, recordings.unchanged);
+    const { rows } = await readTimeWeek(member, week, signal);
     const candidates = [...photos.candidates,...recordings.facts,...vaultFacts(inputs,past,clock,dates)];
-    for (const [slot,dose] of weeklyDoses(past,candidates,pin.week,pin.zone,photos.unresolved)) {
+    for (const [slot,dose] of weeklyDoses(past,candidates,rows,pin.week,pin.zone,photos.unresolved)) {
       const weeks = totals.get(slot) ?? [];
       weeks.push(dose);
       totals.set(slot,weeks);

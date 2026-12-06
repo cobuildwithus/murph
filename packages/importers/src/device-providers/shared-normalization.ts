@@ -501,3 +501,19 @@ export function pushDeletionObservation(
     }),
   );
 }
+
+const ineligibleWorkoutFlags = new Set(["manual", "userentered", "edited", "deleted", "partial", "offbody", "incomplete", "painorstop"]);
+
+export function eligibleWorkoutSource(row: PlainObject): boolean {
+  const source = asPlainObject(row.source);
+  const types = [row.sourceType, row.source_type, source?.type].filter(value => value != null)
+    .map(value => String(value).trim().toLowerCase().replaceAll("_", "-"));
+  if (new Set(types).size > 1 || types.some(type => ["phone", "manual", "app"].includes(type))) return false;
+  return [row, source ?? {}].every(fields => Object.entries(fields).every(([key, value]) => {
+    const flag = key.toLowerCase().replace(/[_-]/gu, "").replace(/^is/u, "");
+    if (value == null) return true;
+    const disabled = ["false", "0"].includes(String(value).trim().toLowerCase());
+    if (flag === "complete" || flag === "onbody") return !disabled;
+    return !ineligibleWorkoutFlags.has(flag) || disabled;
+  }));
+}

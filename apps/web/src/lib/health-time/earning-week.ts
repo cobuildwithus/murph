@@ -13,12 +13,12 @@ export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
 
 const slot = z.enum(["aerobic", "zone", "lift", "sauna", "steps", "activity", "sleep", "fibre", "onset_week", "sri_week"]);
-const factSchema = z.object({ slot, dose: z.number(), day: z.iso.date(), id: z.string(), run: z.literal(true).optional(), overlap: z.number().nonnegative().optional(),
+export const factSchema = z.object({ slot, dose: z.number(), day: z.iso.date(), id: z.string(), run: z.literal(true).optional(), overlap: z.number().nonnegative().optional(),
   method: z.enum(["hrr","hrmax","absolute","session","recorded"]).optional(), mv: z.tuple([z.number(),z.number()]).optional(),
   provider: z.string().optional(), copy_id: z.string().optional(), copy_ids: z.array(z.string()).optional(),
   interval: z.tuple([z.number(), z.number()]).optional(), schedule_days: z.number().optional() });
 const pinSchema = z.object({
-  version: z.enum(["time-3", "time-5"]), workout_providers: z.array(z.string()).optional(), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
+  version: z.enum(["time-3", "time-5"]), workout_providers: z.array(z.string()).optional(), pace_providers: z.array(z.string()).optional(), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
   eligible: z.boolean(), movement_ok: z.boolean(), food_ok: z.boolean(), zones_ok: z.boolean(),
   gap: z.number(), coverage: z.number(), panel: z.number(), reserve: z.record(z.string(), z.number()),
   history: z.record(z.string(), z.number()), lane: z.enum(["sessions", "steps", "zones", "steps_zones", "full_day"]),

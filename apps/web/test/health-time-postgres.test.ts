@@ -1,4 +1,4 @@
-import { typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { pendingBoundaryScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -86,6 +86,24 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
     try { await typedRunScenario(await member(21)); } finally { vi.useRealTimers(); }
   },30000);
+
+  it.each([["arrival, seal and moved secondary",pendingBoundaryScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+    "%s", async (_label, scenario) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+      try { await scenario(await member(65)); } finally { vi.useRealTimers(); }
+    }, 30000);
+
+  it("keeps twenty positive payouts visible under a newer page of zero-effort runs", async () => {
+    const auth = await member(), id = auth.member.id;
+    const paid = Array.from({ length: 20 }, (_,i) => fact(i+1,today,"positive-"+i));
+    const runs = Array.from({ length: 21 }, (_,i) => ({ ...fact(0,today,"run-"+i),
+      settlement: { version: 3, state: { fact: { run: true, method: "recorded" } } } } as TimeProposal));
+    await admit(id,0,pin(),...paid,...runs);
+    const view = await readTime(auth,{ today });
+    expect(view.entries.map(row => row.amount)).toEqual(paid.map((_,i) => 20-i));
+    expect(view.runLines).toHaveLength(20);
+  });
 
   it("reconciles dated game, vault and recording evidence across two weeks", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

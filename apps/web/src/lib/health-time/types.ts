@@ -40,6 +40,7 @@ export type PacedSlot = "lift" | "sauna";
 export interface PacedPin extends Omit<Pin, "version"> {
   version: "time-3" | "time-5";
   workout_providers?: string[];
+  pace_providers?: string[];
   sleep_stream?: string | null;
   step_stream?: string | null;
   schedule?: Partial<Record<PacedSlot, number>>;

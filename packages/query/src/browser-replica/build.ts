@@ -5,7 +5,7 @@ import { projectedCheckInSchema, memoryDisplayNameSchema, memoryDemographicsSche
 import { metricPointRecordIds } from "../metrics/index.ts";
 import { buildJournalView } from "../journal-view.ts";
 import { buildCompanionMealsProjection } from "./meals.ts";
-import { projectTypedWorkout } from "./typed-workout.ts";
+import { ouraWorkoutDeletions, projectTypedWorkout } from "./typed-workout.ts";
 import { projectActivitySessions } from "./activity-sessions.ts";
 import { buildCompanionRunsProjection } from "./runs.ts";
 import { projectSleepTiming } from "./sleep-timing.ts";
@@ -89,9 +89,10 @@ async function projectReplica(
   input: CreateBrowserVaultReplicaInput, generatedAt: string, wearableInputs?: BrowserReplicaSourceProjection["wearableInputs"],
 ): Promise<BrowserVaultReplica> {
   const defaultProjectedVault = createDefaultProjectedVault(input.vault);
+  const deletions = ouraWorkoutDeletions(input.vault.entities);
   const entities = defaultProjectedVault.entities
     .filter((entity) => isBrowserVaultIncludedFamily(entity.family))
-    .map((entity) => projectEntity(entity, generatedAt));
+    .map((entity) => projectEntity(entity, generatedAt, deletions));
   const timelineRows = buildTimeline(defaultProjectedVault, { limit: TIMELINE_LIMIT })
     .map(projectTimelineRow);
   const weeklySampleSummaries = projectWeeklySampleSummaries(defaultProjectedVault, generatedAt);
@@ -429,9 +430,10 @@ function readStringArray(value: unknown): string[] {
 function projectEntity(
   entity: CanonicalEntity,
   generatedAt: string,
+  deletions: ReadonlyMap<string, number>,
 ): BrowserVaultEntity {
   return {
-    attributes: projectEntityAttributes(entity, generatedAt),
+    attributes: projectEntityAttributes(entity, generatedAt, deletions),
     bodyPreview: projectEntityBodyPreview(entity),
     date: entity.date,
     experimentSlug: entity.experimentSlug,
@@ -492,9 +494,10 @@ function projectEntityBodyPreview(entity: CanonicalEntity): string | null {
 function projectEntityAttributes(
   entity: CanonicalEntity,
   generatedAt: string,
+  deletions: ReadonlyMap<string, number>,
 ): Record<string, unknown> {
   if (entity.family === "event") {
-    return projectSafeEventAttributes(entity, generatedAt);
+    return projectSafeEventAttributes(entity, generatedAt, deletions);
   }
 
   if (entity.family === "assessment") {
@@ -532,13 +535,15 @@ function projectSafeAttributes(entity: CanonicalEntity): Record<string, unknown>
     "summary",
     "unit",
     "value",
-    ...(entity.family === "condition" ? ["assertedOn", "verificationStatus"] : []),
+    ...(entity.family === "regimen" ? ["stoppedOn", "substance"] : []),
+    ...(entity.family === "condition" ? ["assertedOn", "resolvedOn", "clinicalStatus", "verificationStatus"] : []),
   ]);
 }
 
 function projectSafeEventAttributes(
   entity: CanonicalEntity,
   generatedAt: string,
+  deletions: ReadonlyMap<string, number>,
 ): Record<string, unknown> {
   if (entity.family !== "event") {
     return {};
@@ -549,7 +554,7 @@ function projectSafeEventAttributes(
       return projectSafeAttributeKeys(entity, ["mealId", "source", "externalRef"]);
     case "activity_session": {
       const attributes = projectSafeAttributeKeys(entity, ["source"]);
-      const typedWorkout = projectTypedWorkout(entity);
+      const typedWorkout = projectTypedWorkout(entity, deletions);
       if (typedWorkout) attributes.typedWorkout = typedWorkout;
       const activityKind = resolveAdherenceObservationActivityKind({
         attributes: entity.attributes,

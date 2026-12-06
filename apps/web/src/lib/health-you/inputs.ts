@@ -114,19 +114,13 @@ export function projectYouInputs(
     accepted,
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
-  let timeRestrictionFrom: string | undefined;
-  let timePulseRestrictionFrom: string | undefined;
-  const conditions = client.entities.list({ families: ["condition"] }).flatMap(row => {
+  const conditionRows = client.entities.list({ families: ["condition"] });
+  const timeRestrictions = workoutRestrictions(conditionRows, client.entities.list({ families: ["regimen"] }), asOf);
+  const conditions = conditionRows.flatMap(row => {
     const { assertedOn, verificationStatus } = row.attributes;
     const date = day(assertedOn);
     const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
     if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name) return [];
-    if (["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"].includes(name)) {
-      if (!timeRestrictionFrom || date < timeRestrictionFrom) timeRestrictionFrom = date;
-    }
-    if (["arrhythmia","rate_limiting_medication","beta_blocker","rate_limiting"].includes(name)) {
-      if (!timePulseRestrictionFrom || date < timePulseRestrictionFrom) timePulseRestrictionFrom = date;
-    }
     if (!exclusions.includes(name)) return [];
     return [{ date, conditions: [name] }];
   });
@@ -199,8 +193,7 @@ export function projectYouInputs(
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
     timeObservedAt: replica.generatedAt,
-    timeRestrictionFrom,
-    timePulseRestrictionFrom,
+    timeRestrictions,
     typedWorkouts: trainingRows.flatMap(row => {
       const parsed = projectedWorkout.safeParse(row.attributes.typedWorkout);
       return parsed.success ? [parsed.data] : [];
@@ -485,10 +478,32 @@ function certifiedDailyTotal(row: BrowserVaultMetricRow, provider: string | unde
       return night?.provider === provider && night.day === row.date;
     });
 }
+const movementRestrictions = new Set(["exercise_restriction", "wheelchair", "wheelchair_user", "adapted_mobility", "pem", "post_exertional_malaise"]);
+const pulseRestrictions = new Set(["arrhythmia", "rate_limiting_medication", "beta_blocker", "rate_limiting"]);
+const restrictionName = (value: unknown) => typeof value === "string" ? value.trim().toLowerCase().replace(/[ -]+/gu, "_") : "";
+
+function workoutRestrictions(conditions: BrowserVaultEntity[], regimens: BrowserVaultEntity[], today: string) {
+  const periods: NonNullable<YouInputs["timeRestrictions"]> = [];
+  for (const row of [...conditions, ...regimens]) {
+    const a = row.attributes;
+    const condition = row.family === "condition";
+    if (condition && a.verificationStatus !== "confirmed") continue;
+    const names = (condition ? [row.title] : [row.title, a.substance]).map(restrictionName);
+    const kind = condition && names.some(name => movementRestrictions.has(name)) ? "movement"
+      : names.some(name => pulseRestrictions.has(name)) ? "pulse" : null;
+    if (!kind) continue;
+    const status = condition ? a.clinicalStatus ?? row.status : a.status ?? row.status;
+    const until = day(condition ? a.resolvedOn : a.stoppedOn);
+    if (status !== "active" && !until) continue;
+    const from = day(condition ? a.assertedOn : a.startedOn) || today;
+    if (!until || from < until) periods.push({ kind, from, ...(until && { until }) });
+  }
+  return periods;
+}
+
 function stepCountAt(row: BrowserVaultMetricRow, timeZone: string) {
-  const origin = row.context.dataOrigin;
-  if (row.metricKey !== "steps" || !isRecord(origin)) return undefined;
-  const raw = origin.observedAtRaw;
+  if (row.metricKey !== "steps") return undefined;
+  const raw = row.context.stepCountAt;
   if (typeof raw !== "string" || !/T.*(?:Z|[+-]\d{2}:\d{2})$/iu.test(raw) || !Number.isFinite(Date.parse(raw))) return undefined;
   return toLocalDayKey(raw,timeZone) === row.date ? raw : undefined;
 }

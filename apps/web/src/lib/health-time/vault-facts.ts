@@ -15,7 +15,7 @@ export function eligibleDay(input: YouInputs, day: string) {
 
 function movementAllowed(input: YouInputs, day: string) {
   const { profile } = withDatedConditions(input.evidence, day);
-  return !(input.timeRestrictionFrom && input.timeRestrictionFrom <= day) && !restrictions(profile).restricted;
+  return !restrictedOn(input, day, "movement") && !restrictions(profile).restricted;
 }
 
 /** Cache only the dated decisions needed by a later photo. Never run the scorer on that path. */
@@ -49,8 +49,12 @@ export function canPinWeek(input: YouInputs, week: string) {
   return !input.evidence.profile.approximate_birth_date || (age >= 20.5 && age < 80.5);
 }
 
+function restrictedOn(input: YouInputs, day: string, kind: "movement" | "pulse") {
+  return input.timeRestrictions?.some(period => period.kind === kind && period.from <= day && (!period.until || day < period.until));
+}
+
 function zoneClearance(input: YouInputs, day: string) {
-  if (input.timePulseRestrictionFrom && input.timePulseRestrictionFrom <= day) return false;
+  if (restrictedOn(input, day, "pulse")) return false;
   const { profile } = withDatedConditions(input.evidence,day);
   const { restricted, pulse } = restrictions(profile);
   return !restricted && !pulse;
@@ -144,8 +148,6 @@ export function vaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movemen
     if (pin.version === "time-5" && candidate && ["walking","running","hiking"].includes(candidate.action.kind)) return [];
     if (candidate && pin.version === "time-5") {
       candidate.action = { ...candidate.action, zones_allowed_on_day: zoneClearance(input,row.date) };
-      // Slim ambulatory projections do not identify the recording instrument.
-      if (["walking", "running", "hiking"].includes(candidate.action.kind) && pin.lane === "steps_zones") return [];
     }
     return candidate ? [candidate] : [];
   });

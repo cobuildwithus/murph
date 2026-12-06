@@ -368,6 +368,15 @@ export function normalizeWearableQueryProviderSlug(provider: string): string | n
     : publicProvider;
 }
 
+/** Recording families used by weekly workout pins and private workout evidence. */
+export function workoutProviderFamily(slug: unknown): string | null {
+  if (typeof slug !== "string") return null;
+  const name = normalizeWearableQueryProviderSlug(slug);
+  if (name === "apple-watch" || name === "apple-health" || name === "apple-health-kit") return "apple";
+  if (name === "google-health") return "fitbit";
+  return name && ["apple", "garmin", "whoop", "oura", "fitbit", "polar"].includes(name) ? name : null;
+}
+
 export function resolveWearableProviderSourcePriority(
   descriptor: WearableProviderDescriptor,
   input: ResolveWearableProviderSourcePriorityInput = {},

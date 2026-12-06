@@ -17,6 +17,7 @@ import { isDeletedEventLifecycle } from "@murphai/contracts";
 import {
   compactIntegrationIngestReceipt,
   dedupeDeviceEventsByExternalRef,
+  importEventBatch,
   deleteEvent,
   deterministicContractId,
   findEventByExternalRef,
@@ -12017,4 +12018,47 @@ test("importDeviceBatch hands a superseded sleep window record to the cycle sess
   } finally {
     await fs.rm(vaultRoot, { recursive: true, force: true });
   }
+});
+
+test("Junction workout trust changes append exactly one revision and public edits clear device trust", async () => {
+  const vaultRoot = await makeTempDirectory("workout-revision");
+  await initializeVault({ vaultRoot });
+  const event = buildJunctionStyleWorkoutEvent();
+  const origin = { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "junction-workout.v2" };
+  const ingest = (normalizerVersion: string, edited: boolean) => importDeviceBatch({ vaultRoot, provider: "junction",
+    evidenceParts: [{ role: "workout", fileName: "workout.json", content: { edited } }],
+    importedAt: event.recordedAt, events: [{ ...event, evidenceRoles: ["workout"], dataOrigin: { ...origin, normalizerVersion } }] });
+  for (const [i, stamp] of ["junction-normalizer.v1","junction-workout.v2","junction-workout.v2",
+    "junction-normalizer.v1","junction-normalizer.v1"].entries()) {
+    const result = await ingest(stamp, i >= 3);
+    const rows = await readJsonlRecords({ vaultRoot, relativePath: result.eventShardPaths[0] ?? "ledger/events/2026/2026-06.jsonl" });
+    assert.equal(rows.length, [1,2,2,3,3][i]);
+    assert.equal(rows.at(-1)?.id, rows[0]?.id);
+  }
+  const payload = { ...event.fields, kind: event.kind, source: "device", title: "Morning activity",
+    occurredAt: event.occurredAt, externalRef: event.externalRef, dataOrigin: origin, distanceKm: 3.2 };
+  await importEventBatch({ vaultRoot, apply: true, payloads: [payload] });
+  const imported = await findEventByExternalRef({ vaultRoot, ...event.externalRef });
+  assert.ok(imported);
+  assert.equal(imported.dataOrigin?.normalizerVersion, undefined);
+  const edited = await upsertEvent({ vaultRoot, payload: { ...payload, id: imported.id, distanceKm: 3.6 } });
+  assert.equal(edited.event.dataOrigin?.normalizerVersion, undefined);
+});
+
+test("WHOOP accepts a same-revision workout stamp migration and redacts a genuine conflict", async () => {
+  const vaultRoot = await makeTempDirectory("workout-provider-migration");
+  await initializeVault({ vaultRoot });
+  const event = buildJunctionStyleWorkoutEvent();
+  const externalRef = { system: "whoop", resourceType: "workout", resourceId: "summit-track", version: event.recordedAt };
+  const baseline = { ...event, externalRef };
+  const stamp = { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "whoop-typed-workout.v1" };
+  await importDeviceBatch({ vaultRoot, provider: "whoop", events: [baseline] });
+  const upgraded = { ...baseline, dataOrigin: stamp };
+  const batch = { vaultRoot, provider: "whoop", events: [upgraded, { ...baseline, externalRef: { ...externalRef, resourceId: "second-track" } }] };
+  await importDeviceBatch(batch);
+  assert.equal((await findEventByExternalRef({ vaultRoot, ...externalRef }))?.dataOrigin?.normalizerVersion, stamp.normalizerVersion);
+  assert.ok(await findEventByExternalRef({ vaultRoot, ...externalRef, resourceId: "second-track" }));
+  await assert.rejects(() => importDeviceBatch({ ...batch, events: [{ ...upgraded, fields: { ...event.fields, distanceKm: 7 } }] }),
+    (e: unknown) => e instanceof VaultError && e.code === "EVENT_SOURCE_REVISION_CONFLICT" &&
+      !e.message.includes(externalRef.resourceId) && !e.message.includes(externalRef.version));
 });

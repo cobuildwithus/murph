@@ -1,4 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
+import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -44,6 +45,7 @@ import {
   slugify,
   stringId,
   trimToLength,
+  eligibleWorkoutSource,
 } from "./shared-normalization.ts";
 import {
   JUNCTION_ALLOWED_SUMMARY_RESOURCES,
@@ -7664,8 +7666,8 @@ function isOriginalWorkoutDevice(entry: PlainObject, resourceContext: ResourceCo
   const hardware = ["watch", "ring", "fitness_tracker", "fitness-tracker", "band", "strap", "chest_strap"].includes(recorder.sourceType ?? "") ||
     (recorder.sourceType === "wearable" && Boolean(deviceId));
   const app = firstStringFromPaths(entry, ["source.app_id","source.appId","sourceAppId","source_app_id"]);
-  const apple = ["apple","apple-health-kit","apple-watch"].includes(recorder.sourceProviderSlug ?? "");
-  return hardware && recorder.sourceProviderSlug === resourceContext.sourceProviderSlug && ![entry.manual, entry.user_entered, entry.userEntered, entry.edited, entry.is_manual, entry.isManual, entry.isEdited, entry.deleted, entry.partial, entry.off_body].some(Boolean) &&
+  const apple = workoutProviderFamily(recorder.sourceProviderSlug) === "apple";
+  return hardware && recorder.sourceProviderSlug === resourceContext.sourceProviderSlug && eligibleWorkoutSource(entry) &&
     (!apple || (recorder.sourceType === "watch" && /^com\.apple\.health\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(app ?? "")));
 }
 

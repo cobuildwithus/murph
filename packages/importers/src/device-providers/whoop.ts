@@ -25,6 +25,7 @@ import {
   stringId,
   toIso,
   trimToLength,
+  eligibleWorkoutSource,
 } from "./shared-normalization.ts";
 
 import type {
@@ -769,7 +770,7 @@ function emitWhoopWorkout(
         source: "device",
         title: trimToLength(`WHOOP ${sportName}`, 160),
         evidenceRoles: [workoutRole],
-        ...(stringId(workout.id) && typeof workout.sport_name === "string" && ![workout.manual, workout.edited, workout.user_entered, workout.is_manual].some(Boolean) && {
+        ...(stringId(workout.id) && typeof workout.sport_name === "string" && eligibleWorkoutSource(workout) && {
           dataOrigin: { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "whoop-typed-workout.v1" },
         }),
         externalRef: makeExternalRef("workout", workoutId, version),

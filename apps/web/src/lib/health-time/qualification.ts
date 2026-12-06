@@ -3,7 +3,7 @@ import { lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { knownSensors, onsetLog } from "../health-you/engine/observations";
 import { measuredZones, zoneMinuteTolerance } from "../health-you/engine/workout-zones";
 import { recorderMinutes, sriLogBenefit, timingDose } from "./proofs";
-import { bounded, catalog, classes, supportedCatalog, type Pin, type Action, type Dose, type Slot } from "./types";
+import { bounded, catalog, classes, supportedCatalog, type Pin, type Action, type Dose } from "./types";
 
 export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_identity" | "timing_proof" |
   "other_owner" | "exposure_mismatch" | "photo_proof" | "route_proof" | "movement_gate" | "zones_missing" |

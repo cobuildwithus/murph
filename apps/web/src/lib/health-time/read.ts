@@ -84,9 +84,3 @@ export async function readTimeWeek(memberId: string, weekStart: string, signal?:
     return { lastSequence: latest?.sequence ?? 0, rows: await openTimeReceipts(memberId, rows, signal) };
   });
 }
-
-export async function neighboringReceipts(memberId: string, week: string, signal: AbortSignal) {
-  const rows = await getPrisma().healthTimeEntry.findMany({ where: { memberId, kind: "occurrence",
-    day: { in: [-1,7].map(n => dbDate(addDaysToIsoDate(week,n))) } } });
-  return openTimeReceipts(memberId,rows,signal);
-}

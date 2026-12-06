@@ -19,6 +19,7 @@ export function stageWorkouts(current: ProjectedWorkout[], prior: StagedWorkout[
   const today = toLocalDayKey(observedAt,zone);
   const result: StagedWorkout[] = [];
   const seen = new Map<string,string>();
+  const present = new Set(current.map(key));
   for (const w of current) {
     const id = key(w), old = previous.get(id);
     const date = toLocalDayKey(w.start,zone);
@@ -36,7 +37,7 @@ export function stageWorkouts(current: ProjectedWorkout[], prior: StagedWorkout[
   }
   for (const old of previous.values()) {
     const day = toLocalDayKey(old.start,zone);
-    if (day >= offset(today,-62) && today > offset(day,2)) result.push(old);
+    if (present.has(key(old)) && day >= offset(today,-62) && today > offset(day,2)) result.push(old);
   }
   return result;
 }
