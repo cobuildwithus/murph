@@ -23,9 +23,6 @@ import { clock, generated, personaInput, prng, type Case } from "./support/healt
 /** Contradictions found and not yet fixed: class → where it comes from (paths under apps/web/src/lib/health-you). */
 const KNOWN: Record<string, string> = {
   // The blood results list.
-  "results.duplicate-analyte": "One analyte under two catalog keys (eGFR and eGFR CKD-EPI; LDL and calculated LDL) lists twice: inputs.ts keys markers by def.key, views.ts bloodViews groups by that key.",
-  "results.duplicate-label": "The same: both results carry the analyte's label.",
-  "results.stale-flag-in-worth-a-look": "The same: the older alias's high or low sits in Worth a look beside a newer normal one.",
   "results.stale:comparator": "A newest result printed with < or > is dropped (inputs.ts markerReading), so an older draw shows as current.",
   "results.missing:comparator": "The same, when the only draws are printed with < or >.",
   "results.stale:no-comparable-value": "The replica gives no comparable value: a unit with a (calc) suffix, or a white count from a report-level specimen such as blood and urine.",
@@ -36,9 +33,6 @@ const KNOWN: Record<string, string> = {
   "page.flagged-on-limit": "A value on an exclusive limit (HbA1c 5.7 against <5.7) is flagged, but labRange drops `exclusive`, so the band holds the dot.",
   // A row against its result page.
   "row.value-worked-out": "eGFR (or non-HDL) worked out from a newer creatinine (or cholesterol) on the row; the page shows the lab's older value.",
-  "row.links-older-alias": "A row links to the first marker with its model key (views.ts factorFor), which can be an older alias key.",
-  "row.link-missing": "The same link lands on a result bloodViews dropped for a same-day conflict, so the row opens no page.",
-  "row.links-other-key": "The same: the draw the row reads is under another key than the page it opens.",
   "row.reads-older-draw": "The fasting glucose row reads the latest fasting draw; its page is keyed glucose and shows a newer non-fasting one.",
   "row.shows-other-value": "The row's value and its page's value differ in text (any of the above).",
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, reading another draw or a worked-out value, lists Healthy.",
@@ -61,7 +55,6 @@ const KNOWN: Record<string, string> = {
   "rows.needs-work-costs-nothing:lab": "The same, for a lab row.",
   "rows.off-dot-costs-nothing": "The same rows with the dot in the off zone.",
   "rows.off-dot-costs-nothing:lab": "The same, for a lab row.",
-  "bar.dot-vs-list": "A row's dot and list disagree outside the accepted lab case: its lab bar is drawn for a draw its page does not show.",
   "bar.same-text-two-places": "A joint answer's bar writes only its first question's answer (views.ts barTexts you), the same word as an end label at another step.",
 };
 /** Accepted by the owner, or not a contradiction. */

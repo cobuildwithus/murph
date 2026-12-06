@@ -192,8 +192,9 @@ const FINEST = 3;
 function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
-function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs, age: number): Omit<Factor, "featured"> {
-  const marker = input.markers.find((m) => m.modelKey === k);
+function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs, age: number, results: LabResult[]): Omit<Factor, "featured"> {
+  // The row opens the one result its readings are listed under.
+  const marker = results.find((result) => result.group.some((m) => m.modelKey === k));
   const key = publicFactorKey(k);
   const label = youLabel(k)!;
   const group = factorGroup(k);
@@ -274,26 +275,32 @@ function labRange(last: MarkerInput) {
   const limits = labLimits(last);
   return limits && { ...limits, unit: displayUnit(last.unit), ...(last.rangeSource && { source: last.rangeSource }) };
 }
-function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
-  const markers: Bundle["markers"] = {},
-    groups = new Map<string, MarkerInput[]>();
+/**
+ * The member's lab results of the last year, one for each analyte whatever catalog key or alias each report gave
+ * it, and keyed by its newest draw's. A day whose copies disagree says nothing, so the latest day that tells one
+ * value stands.
+ */
+function labResults(input: YouInputs) {
+  const groups = new Map<string, MarkerInput[]>();
   for (const row of input.markers)
-    if (row.date <= input.asOf && row.date >= offset(input.asOf, -364)) {
-      const group = groups.get(row.key) ?? [];
-      group.push(row);
-      groups.set(row.key, group);
-    }
+    if (row.date <= input.asOf && row.date >= offset(input.asOf, -364))
+      groups.set(row.analyte, [...(groups.get(row.analyte) ?? []), row]);
+  return [...groups.values()].flatMap((group) => {
+    const dates = [...new Set(group.map((r) => r.date))].sort();
+    const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
+    const last = daily.filter((r): r is MarkerInput => r !== null).at(-1);
+    return last ? [{ key: last.key, last, daily, group }] : [];
+  }).sort((a, b) => a.key.localeCompare(b.key));
+}
+type LabResult = ReturnType<typeof labResults>[number];
+function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
+  const markers: Bundle["markers"] = {};
   const all = new Map<string, Bundle["blood"]["all"]["systems"][number]["markers"]>();
   const unchanged: Bundle["blood"]["unchanged"] = [],
     worthALook: typeof unchanged = [];
   let latest: string | undefined,
     inRange = 0;
-  for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
-    const dates = [...new Set(group.map((r) => r.date))].sort();
-    const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
-    // A day whose copies disagree says nothing, so the latest day that tells one value stands.
-    const last = daily.filter((r): r is MarkerInput => r !== null).at(-1);
-    if (!last) continue;
+  for (const { key, last, daily } of labResults(input)) {
     latest = !latest || latest < last.date ? last.date : latest;
     const f = factors.find((r) => r.markerKey === key);
     const summary = {
@@ -750,9 +757,10 @@ function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], sta
     const worked = listed.get(k), read = listed.get(reading);
     if (worked?.gain != null && read?.gain != null) (worked.gain > read.gain ? read : worked).gain = null;
   }
+  const results = labResults(input);
   const factors = shown
     .map(([k, r]) => ({
-      ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real),
+      ...factorFor(k, { ...r, grade: r.evidence_grade, quit: current.rows[k].quit }, r.contribution_tenths, input, current.real, results),
       ...listed.get(k),
       ...(isLifestyleFactor(k, input, current.rows[k]) && { lifestyle: true as const }),
     }))

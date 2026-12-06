@@ -729,6 +729,7 @@ function readLabs(
     display.set(draw, {
       date: row.date,
       key: def.key,
+      analyte: labs[marker]?.[0] ?? marker,
       label: youLabel(marker) ?? youLabel(def.key)!,
       ...reading,
       ...(typical && { typical }),

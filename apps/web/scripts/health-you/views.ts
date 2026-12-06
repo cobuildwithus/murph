@@ -96,6 +96,7 @@ for (const [name, id] of [
       ...(range && { range }),
       ...(typical && { typical }),
       modelKey: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
+      analyte: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
     }];
   });
   const bundle = bundleSchema.parse(

@@ -242,7 +242,7 @@ export function personaInput(row: Case, rng: Rng, history = true): YouInputs {
     return [{
       date: String(r.date), key, label: youLabel(String(r.marker)) ?? key, unit: String(r.unit), value,
       system: markerSystem(String(r.marker)), flag: labFlag(value, null, range), ...(range && { range }), ...(typical && { typical }),
-      modelKey,
+      modelKey, analyte: modelKey,
     }];
   });
   // Without history the views read no earlier weeks: much faster, and nothing these checks read depends on them.

@@ -379,12 +379,12 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
         // The row's value is on no result page: worked out from other results, or read from a draw the list hides.
         add(k && workedFrom[k] ? "row.value-worked-out" : "row.value-not-on-page", f.key,
           `row ${f.value} ${f.unit ?? ""} (${row?.source}), page ${iosNumber(page.value)} ${page.unit}${flagged(page) ? " " + page.flag : ""}`);
-      } else if (match && (match.key !== f.markerKey || match.date !== pageDate)) {
-        add(match.key !== f.markerKey ? "row.links-other-key" : "row.reads-older-draw", f.key,
+      } else if (match && (analyteOf(match.key) !== analyte || match.date !== pageDate)) {
+        add(analyteOf(match.key) !== analyte ? "row.links-other-key" : "row.reads-older-draw", f.key,
           `row ${match.key}@${match.date}${match.flag ? " " + match.flag : ""}, page ${f.markerKey}@${pageDate}${page.flag ? " " + page.flag : ""}`);
       }
       if (read?.partLater && match) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: a part was drawn later`);
-      const sameDraw = !!match && match.key === f.markerKey && match.date === pageDate;
+      const sameDraw = !!match && analyteOf(match.key) === analyte && match.date === pageDate;
       if (sameDraw && draw && draw.flag !== page.flag) add("row.flag-differs-from-page", f.key, `${draw.flag} / ${page.flag}`);
       if (sameDraw && iosNumber(page.value) !== f.value) add("row.value-text-differs", f.key, `row "${f.value}", page "${iosNumber(page.value)}"`);
       if (sameDraw && (f.unit ?? "") !== page.unit) add("row.unit-text-differs", f.key, `row "${f.unit}", page "${page.unit}"`);

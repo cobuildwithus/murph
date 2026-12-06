@@ -9,7 +9,10 @@ export interface LabBounds {
 }
 export interface MarkerInput {
   date: string;
+  /** The lab catalog's key for the result, as its report named it. */
   key: string;
+  /** What the result measures, the same under every catalog key it arrives under: eGFR and eGFR CKD-EPI are one. */
+  analyte: string;
   label: string;
   value: number;
   unit: string;

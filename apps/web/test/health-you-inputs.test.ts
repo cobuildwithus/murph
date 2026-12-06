@@ -468,6 +468,29 @@ describe("dated private replica projections", () => {
     expect(marker([earlier, row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }]))
       .toMatchObject({ value: 24, flag: "normal", history: [{ date: offset(today, -30), value: 24 }] });
   });
+  it("lists one result for a test whatever catalog key each report names it by, and opens it from its row", () => {
+    const r = replica();
+    r.metricRows = [];
+    const older: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "egfr-old", date: offset(today, -90),
+      observedAt: offset(today, -90) + "T09:00:00Z", metricKey: "egfr", biomarkerKey: null, analyte: "eGFR",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-old",
+      fastingStatus: "unknown", parentResultStatus: "abnormal", flag: "low", specimenKind: "serum",
+      referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 55, normalizedUnit: "mL/min/1.73m2", normalizedValue: 55,
+    };
+    const newer = { ...older, id: "egfr-new", date: today, observedAt: today + "T09:00:00Z", metricKey: "egfr-ckd-epi",
+      drawId: "draw-new", parentResultStatus: "normal" as const, flag: "normal" as const, value: 82, normalizedValue: 82 };
+    r.labResultRows = [older, newer];
+    const views = buildViews(read(r));
+    // One result, at its newest draw, with both draws in its history; the older low no longer sits in Worth a look.
+    expect(Object.keys(views.markers)).toEqual(["egfr-ckd-epi"]);
+    expect(views.markers["egfr-ckd-epi"]).toMatchObject({ value: 82, flag: "normal",
+      history: [{ date: offset(today, -90), value: 55 }, { date: today, value: 82 }] });
+    expect(views.blood.worthALook).toEqual([]);
+    expect(views.blood.all.total).toBe(1);
+    const row = views.you.factors.find(f => f.key === "egfr");
+    expect(row).toMatchObject({ detail: "marker", markerKey: "egfr-ckd-epi" });
+  });
   it("reads a result its lab sent with no range on Murph's typical range, never over the lab's own word", () => {
     const r = replica();
     r.metricRows = [];
@@ -1383,7 +1406,7 @@ describe("private age views", () => {
   it("keeps a marker the age never prices on the blood page alone, with no years or advice", () => {
     const input = read(addPulse(replica()));
     input.evidence.labs = [{ date: today, marker: "b12", value: 480, unit: "pg/mL" }];
-    input.markers = [{ date: today, key: "b12", modelKey: "b12", label: "Vitamin B12",
+    input.markers = [{ date: today, key: "b12", analyte: "b12", modelKey: "b12", label: "Vitamin B12",
       value: 480, unit: "pg/mL", flag: "normal", range: { low: 200, high: 900 }, system: "Other markers" }];
     const views = buildViews(input);
     expect(score(input.evidence, today)?.rows.b12?.years).toBe(0);

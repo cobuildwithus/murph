@@ -700,7 +700,7 @@ const tones = (row: Factor) => row.bar?.zones.map(zone => zone.tone);
 function labDraw(marker: string, value: number, unit: string, range?: LabBounds, day = date): MarkerInput {
   const modelKey = lookup(model.labs, marker)?.[0] ?? marker;
   return { date: day, key: marker, label: youLabel(modelKey)!, value, unit, system: "Blood",
-    flag: range ? labFlag(value, null, range) : null, ...(range && { range }), modelKey };
+    flag: range ? labFlag(value, null, range) : null, ...(range && { range }), modelKey, analyte: modelKey };
 }
 /** One lab result's row, read beside the lab's own report of it. */
 function reported(marker: string, unit: string, value: number, range?: LabBounds) {
