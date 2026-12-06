@@ -68,24 +68,28 @@
       "bar": {
         "zones": [
           {
-            "to": 0.040000000999999986,
-            "tone": "healthy"
-          },
-          {
-            "to": 0.10323331147563099,
+            "to": 0.04000000100000001,
             "tone": "near"
           },
           {
+            "to": 0.4240000006,
+            "tone": "healthy"
+          },
+          {
             "to": 1,
-            "tone": "off"
+            "tone": "near"
           }
         ],
-        "you": 0.06626518402365403,
+        "you": 0.15520000088,
         "youText": "8",
         "labels": [
           {
-            "at": 0.040000000999999986,
-            "text": "7.4"
+            "at": 0.04000000100000001,
+            "text": "5"
+          },
+          {
+            "at": 0.4240000006,
+            "text": "15"
           }
         ],
         "stepped": false
@@ -831,14 +835,14 @@
       "label": "Inflammation",
       "value": 0.6,
       "unit": "mg/L",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "insulin",
       "label": "Insulin",
       "value": 5,
       "unit": "uIU/mL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "iron",
@@ -892,7 +896,7 @@
   ],
   "worthALook": [],
   "all": {
-    "inRange": 20,
+    "inRange": 23,
     "total": 23,
     "systems": [
       {
@@ -988,14 +992,14 @@
             "label": "Homocysteine",
             "value": 8,
             "unit": "µmol/L",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "hs-crp",
             "label": "Inflammation",
             "value": 0.6,
             "unit": "mg/L",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "iron",
@@ -1035,7 +1039,7 @@
             "label": "Insulin",
             "value": 5,
             "unit": "uIU/mL",
-            "flag": null
+            "flag": "normal"
           }
         ]
       },

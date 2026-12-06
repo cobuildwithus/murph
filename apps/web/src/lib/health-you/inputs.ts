@@ -38,6 +38,7 @@ import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
 import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
+import { typicalRange } from "./typical-ranges";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
 const metricKeys = ["activity-minutes", ...model.feeds.projectable.filter((k) => !pressureKeys.includes(k))];
@@ -105,7 +106,7 @@ export function projectYouInputs(
     }
   }
   const labResults = client.labResults.list({ from: offset(asOf, -365), to: asOf });
-  const hasRecentLabReport = readLabs(labResults, from, asOf, timeZone, labRows, markers);
+  const hasRecentLabReport = readLabs(labResults, from, asOf, timeZone, labRows, markers, demo);
   const assessments = assessmentInputs(
     client.entities.list({ families: ["assessment"], to: offset(asOf, 1) }),
     from,
@@ -675,6 +676,22 @@ function appendLatestMarkers(
   }
 }
 
+type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear">;
+/**
+ * Murph's typical range for a result, only where its lab printed no range at all, readable or not. A result the lab
+ * left unflagged on a report where it flagged others is one it passed, so the range may only agree with that. The
+ * member's age at the draw is the age they turn that year.
+ */
+function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, unit: string | null, member: Member) {
+  if (row.referenceRange) return undefined;
+  const unflagged = !row.flag || row.flag === "unknown";
+  const passed = unflagged && ["normal", "abnormal", "mixed"].includes(row.parentResultStatus);
+  const { biologicalSex: sex, birthYear } = member;
+  return typicalRange(key,
+    { value, unit, flag: passed ? "normal" : row.flag, fasting: row.fastingStatus === "fasting", name: row.analyte },
+    { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear });
+}
+
 function readLabs(
   rows: BrowserVaultLabResultRow[],
   from: string,
@@ -682,6 +699,7 @@ function readLabs(
   timeZone: string,
   labRows: Observation[],
   markers: MarkerInput[],
+  member: Member,
 ) {
   const byMarker = new Map<string, LabDraw[]>();
   const display = new Map<LabDraw, MarkerInput>();
@@ -707,11 +725,13 @@ function readLabs(
     group.push(draw);
     byMarker.set(def.key, group);
     if (!reading) continue;
+    const typical = typicalFor(row, def.key, reading.value, unit, member);
     display.set(draw, {
       date: row.date,
       key: def.key,
       label: youLabel(marker) ?? youLabel(def.key)!,
       ...reading,
+      ...(typical && { typical }),
       system: markerSystem(marker),
       modelKey,
     });

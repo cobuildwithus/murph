@@ -252,8 +252,12 @@ const marker = z.object({
   unit: s,
   // Defaults let a cache written before these fields still say the view was ready.
   flag: labFlag.default(null),
-  /** The reporting lab's own range for the latest reading, in its unit; one side can be open. */
-  labRange: z.object({ low: n.nullable(), high: n.nullable(), unit: s }).nullable().default(null),
+  /**
+   * The reporting lab's own range for the latest reading, in its unit; one side can be open. `source: "murph"`
+   * marks Murph's typical adult range, sent when the lab gave none: an app labels it as typical, not the lab's.
+   */
+  labRange: z.object({ low: n.nullable(), high: n.nullable(), unit: s, source: z.literal("murph").optional() })
+    .nullable().default(null),
   years: maybe(n),
   target: maybe(target),
   history: z.array(point),
