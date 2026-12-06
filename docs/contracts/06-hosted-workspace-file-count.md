@@ -126,23 +126,34 @@ landing; record the chosen posture here so the decision is reviewable.
   It never grows per turn, mailbox row, replay, or user action, so its steady
   state is exactly one bounded file with no rotation or compaction lifecycle.
 
-- `raw/clinical/fhir/<connectionId>/<retrievalJobId>/manifest.json` plus
-  `raw/clinical/fhir/<connectionId>/<retrievalJobId>/<resourceType>/...`
-  (`murph.clinical-raw-manifest.v1`) is immutable imported raw clinical
-  evidence. When written inside a hosted workspace it is included in hosted
-  snapshots, because candidates and unsupported-resource rows point back to
-  these raw refs for auditability. The v1 schema bounds one retrieval job to one
-  manifest plus at most `CLINICAL_RAW_MANIFEST_MAX_RESOURCE_FILES` resource
-  files, at most `CLINICAL_RAW_MANIFEST_MAX_TOTAL_RESOURCES` resources, at most
-  `CLINICAL_RAW_MANIFEST_MAX_BYTES` for the manifest, and at most
-  `CLINICAL_RAW_RESOURCE_FILE_MAX_BYTES` per resource file, with at most
-  `CLINICAL_RAW_RESOURCE_FILES_MAX_TOTAL_BYTES` across resource files. This PR
-  defines the contract and importer only; it does not add a production hosted
-  writer that can accumulate repeated retrieval-job directories. Before any
-  production writer enables repeated retrievals, it must keep the family bounded
-  over time by reusing/deduping retrieval identity, pruning superseded job
-  directories after canonical import, or documenting an explicit indefinite raw
-  evidence retention envelope with file-count tests.
+- `raw/clinical/fhir/<connectionId>/<retrievalJobId>/` contains the immutable
+  manifest, verbatim provider pages and downloaded attachments for a published
+  import. The clinical manifest schema still bounds page size, page count and
+  resources per batch. Hosted snapshots include these evidence files.
+  Hosted SMART sync checks fresh pages against previously published evidence
+  before writing. A fully verified repeat of a query slice adds zero raw files,
+  receipt shards, enrichment jobs or extraction-cache entries. Clinical resources,
+  including review-only entries, retain their revision, original numeric values
+  and order in the comparison. A partial provider search can reuse the same
+  evidence while reporting its fresh coverage error.
+  Each connection and query slice has one replaceable locator file under
+  `.runtime/operations/clinical-records/repeat-evidence/`, with at most one
+  entry per previously published page ordinal. A missing locator, changed
+  authority, material correction, new proof or outstanding enrichment uses
+  ordinary immutable publication. A correction can publish the entire affected
+  slice, including its verbatim pagination prefix. Historic evidence and receipts
+  remain available to audit, exports and Apple overlap verification. Storage can
+  grow with real changes and conservative fallbacks.
+  Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
+  replaces one terminal outcome so a redelivered run returns its original counts.
+  During lookahead, encrypted snapshots carry a progress file and one file per
+  staged page, including a pending page while its documents arrive. The v4
+  checkpoint holds the first page and its downloads. Its staged file holds
+  the manifest and its digest. Each later page keeps its body and downloads in the same file
+  through verification. The progress file records the cursor and accepted
+  document descriptors so a changed suffix can replay those exact bytes.
+  The runner removes the staged files after saving the ordinary v4 cursor or
+  terminal outcome. Only the latest outcome survives between syncs.
 
 - `.runtime/operations/assistant/state/hosted-mailbox-inputs.sqlite` is the
   durable hosted mailbox metadata owner: actual acknowledgement IDs and private

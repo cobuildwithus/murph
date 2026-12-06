@@ -1077,9 +1077,10 @@ retries return the original receipt even when overlap checks now exclude every
 proposal. A conflicting binding or digest rejects the import. Run and job
 checkpoints can advance or disappear independently.
 
-Each run adds a private ledger file. Each all-skipped batch adds a canonical write
-and one row. The files accumulate without pruning. Define retention before daily
-checks run at volume. V1 readers ignore additive fields at every level. Replay
+Each run that publishes evidence adds a private ledger file. A published batch
+can add an empty change row. A proved repeat that reuses existing evidence adds
+no row or shard. Published receipts remain available by their original run ID.
+V1 readers ignore additive fields at every level. Replay
 stops on an unfamiliar schema version and requires a compatible reader before
 the batch can proceed. Deploy Core
 readers before enabling receipt-writing imports. Earlier runtimes ignore the
@@ -1138,12 +1139,38 @@ A definite terminal failure consumes an attempted occurrence. Admissions require
 ### Bounded repeat import
 
 A member has at most twenty sources and one unfinished retrieval per source.
-Completed generations no longer impose a lifetime import limit. Each page batch
-has its existing bounded manifest and raw evidence; prior batches remain
-immutable and available to prove continuation. Routine imports do not prune raw
-evidence. Explicit reviewed image omission preserves canonical references and
-clinical text through the storage contract above. Total retained history grows with completed
-checks; this is not a constant-storage design.
+Completed generations no longer impose a lifetime import limit. A hosted SMART
+retrieval compares each fresh query slice with previously admitted evidence
+before publishing another immutable batch chain.
+The comparison verifies source authority, complete page and document contents,
+resource revisions, document availability, canonical reconciliation, overlap
+proof and completed enrichment. Before reusing a completed job, it checks the
+cached proposals against current facts under the retained parent revision. If
+another source withdrew an overlapping fact, ordinary publication creates a
+fresh job so the document can supply it. Uncertain comparisons use ordinary import.
+Provider search warnings still produce partial outcomes with the current run
+ID, fetched-page counts and frozen slices. The first new-runner publication
+establishes a reusable baseline for existing vaults.
+
+During pagination the runner saves the accepted cursor, page bytes and document
+progress in the workspace. A foreground yield, retry or restart continues with
+the next outstanding request. A verified slice advances coverage and preserves
+the last physical batch as the predecessor. A changed successor publishes the
+saved prefix in order, using the live run's authorization. If credentials
+expire during a document request, the runner returns the counts with
+`authorization-required`. A redelivered current run returns its saved outcome
+even if later evidence would change a fresh comparison.
+
+An older runner can resume from the ordinary v4 checkpoint at the first
+pending page and may publish another copy. If it commits that page before
+saving its cursor, the upgraded runner replays the occupied batch before
+allocating a slot to another slice. An unreadable comparison also falls back
+to v4. An obsolete wake discards its checkpoint even if its format is newer.
+If the live cursor is unavailable after multiple speculative pages, the
+checkpoint carries a pagination warning because the provider may replace URLs
+Web already counted.
+Original pages, attachments, terminal jobs, change receipts and witnesses remain
+at their published paths. A correction can cost a complete affected slice.
 Repeated unchanged facts use existing canonical idempotency; newer comparable
 corrections use existing revision handling. A fresh authorization increments
 both generation and credential epoch under the member lock. Old callbacks,
