@@ -11,13 +11,14 @@ const select = { catalogVersion: true, class: true, dose: true, unit: true } as 
 // Bump when prompt, thresholds, or quantity interpretation changes.
 const policyKey = (digest: string) => `task-v2:${digest}`;
 
-/** Only a publication miss in the current catalogue may reach the provider. */
-async function warmTask(text: string, lookup: string, memberId: string, signal: AbortSignal) {
+/** Only an admitted miss in the current catalogue may reach the provider. */
+async function warmTask(text: string, lookup: string, memberId: string, signal: AbortSignal, checkAuthority?: () => Promise<void>) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) return undefined;
   const db = getPrisma();
   const budget = await hostedAuthRateLimitStorage(db).consume(`health-time-task:member:${memberId}`, { max: 30, window: 86_400 });
   if (!budget.allowed || signal.aborted) return undefined;
+  if (checkAuthority) await checkAuthority();
   const payload = await askTaskDecision(text, apiKey, signal);
   if (signal.aborted) return undefined;
   const answer = interpretTaskDecision(text, payload);
@@ -29,7 +30,7 @@ async function warmTask(text: string, lookup: string, memberId: string, signal: 
 
 /** Undefined leaves settlement pending. Null is a definitive abstention. */
 export async function lookupTimeTask(text: string, memberId: string, revision: string, signal: AbortSignal,
-  mode: "cache-only" | "publication"): Promise<TaskResolution | null | undefined> {
+  mode: "cache-only" | "publication", checkAuthority?: () => Promise<void>): Promise<TaskResolution | null | undefined> {
   if (signal.aborted || !isHealthEnabled()) return undefined;
   const exact = exactTask(text, revision);
   if (exact) return exact;
@@ -43,7 +44,7 @@ export async function lookupTimeTask(text: string, memberId: string, revision: s
   const hit = cached.find(row => row.lookup === current) ?? cached[0];
   if (hit) return { catalogVersion: hit.catalogVersion, class: hit.class, dose: hit.dose, unit: hit.unit };
   if (mode === "cache-only" || revision !== catalogVersion) return undefined;
-  return warmTask(text, current, memberId, signal);
+  return warmTask(text, current, memberId, signal, checkAuthority);
 }
 
 export async function resolveTimeTask(raw: string, memberId: string, signal: AbortSignal) {

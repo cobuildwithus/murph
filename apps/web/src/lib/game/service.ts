@@ -164,7 +164,7 @@ import { parseGameTalkPayload, readGroupTalkInvitation } from "./talk";
 import { GAME_ENDED_CHANGE_REASON, GAME_ROSTER_CHANGE_REASON, resolveGroupGameChangeTx } from "./change-resolution";
 import { lockHostedMemberRow, readHostedMemberSuspensionAfterLockTx } from "../hosted-onboarding/shared";
 import { readHostedHealthDataConsentState } from "../legal/consent";
-import { gameMemberIds, hasGameIdentity } from "./roster";
+import { firstOpenSeat, gameMemberIds, hasGameIdentity } from "./roster";
 import { areGamePlayersBlocked, GAME_BLOCK_LIMIT, isHiddenBy, lockGamePair, readGameBlocks, type GameBlocks } from "./blocks";
 import { GAME_REPORT_ALERTS_PER_REPORTER_DAY, sendGameReportAlert } from "./report-alert";
 
@@ -4017,8 +4017,10 @@ async function openInvitePreview(row: PreviewGame, multiplayer: boolean, memberI
   // Link previews share only the default task; addressed readers get yourTask separately.
   if (row.maxPlayers === 10) previewTerms.tasks = [];
   const additions = multiplayer ? await capableInvitePreview(row, termWords, memberId, blocks) : {};
+  const yourTask = memberId && await inviteViewerTask(row, termWords, previewTerms.n, memberId);
   return {
     ...additions,
+    ...(yourTask && { yourTask }),
     expiresAt: row.maxPlayers === 10 ? row.inviteExpiresAt?.toISOString() ?? null : (row.inviteExpiresAt ?? row.createdAt).toISOString(),
     inviterFirstName: inviterFirstName ?? "",
     ...(memberId !== undefined && row.maxPlayers === 2 ? { inviterAvatarUrl: await inviterAvatar(row, memberId) } : {}),
@@ -4065,15 +4067,26 @@ async function inviterAvatar(row: PreviewGame, memberId: string): Promise<string
 }
 
 async function capableInvitePreview(row: PreviewGame, words: TermWords, memberId: string | undefined, blocks: GameBlocks | null) {
-  const invitation = await addressedGameInvitation(row, memberId);
-  const versionWords = words.versions[words.versions.length - 1];
   return {
     maxPlayers: row.maxPlayers === 10 ? 10 as const : 2 as const,
     dayOne: gameDayOne(calendarPlayers(toRuleState(row, []))),
     ...(row.maxPlayers === 10 ? { group: { id: row.audienceKey ?? "", word: words.groupWord ?? "" } } : {}),
-    ...(invitation ? { yourTask: versionWords.tasks.find(task => task.seat === invitation.seat)?.text ?? versionWords.defaultTask ?? "" } : {}),
     ...(memberId && blocks ? { alreadyIn: await inviteAlreadyIn(row, memberId, blocks) } : {}),
   };
+}
+
+async function inviteViewerTask(row: GameRow, words: TermWords, version: number, memberId: string) {
+  const terms = effectiveTermWords(words, version);
+  let seat = row.players.find(player => player.memberId === memberId)?.seat;
+  if (seat === undefined) {
+    if (row.maxPlayers === 2) {
+      if (row.invitees.some(person => person.memberId !== null) && !row.invitees.some(person => person.memberId === memberId)) return;
+      seat = firstOpenSeat(row.players);
+    } else {
+      seat = (await addressedGameInvitation(row, memberId))?.seat;
+    }
+  }
+  return terms.tasks.find(task => task.seat === seat)?.text ?? terms.defaultTask;
 }
 
 /** An addressee may have registered after the invitation was created. */
