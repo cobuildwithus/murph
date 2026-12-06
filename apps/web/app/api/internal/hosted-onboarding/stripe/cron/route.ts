@@ -51,8 +51,8 @@ export const GET = withJsonError(async (request: Request) => {
     dispatchDueHostedStripeEvents({
       prisma,
     }),
-    // A saved-card payment grants only through its Stripe event. If the push
-    // never arrives, pull that same event into the webhook receipt.
+    // A usage-credit purchase settles only through its Stripe event. If the
+    // push never arrives, pull that same event into the webhook receipt.
     recoverMissedHostedUsageCreditStripeEvents({ prisma }).catch((error: unknown) => {
       logHostedOnboardingDiagnostic("hosted-onboarding.usage-credit-event-recovery", {
         kind: "cron_failed",

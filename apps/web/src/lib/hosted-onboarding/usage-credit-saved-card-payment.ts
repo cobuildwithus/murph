@@ -722,6 +722,25 @@ function assertHostedGroupSponsorshipCheckoutPaymentIntent(input: {
   }
 }
 
+/**
+ * A bound intent that is already fulfilled, or still pending on the same
+ * charge, has nothing to write. Bumping the version on such a re-read would
+ * make a concurrent webhook grant fail as stale and retry.
+ */
+function isHostedUsageCreditBoundIntentUnchanged(input: {
+  alreadyBound: boolean;
+  chargeLookupKey: string | null;
+  current: HostedUsageCreditPurchase;
+}): boolean {
+  if (!input.alreadyBound) {
+    return false;
+  }
+  return input.current.status === HostedUsageCreditPurchaseStatus.fulfilled || (
+    input.current.status === HostedUsageCreditPurchaseStatus.payment_pending &&
+    input.current.stripeChargeLookupKey === input.chargeLookupKey
+  );
+}
+
 export async function retrieveBoundHostedUsageCreditPaymentIntent(input: {
   prisma: PrismaClient;
   purchase: HostedUsageCreditPurchase;
@@ -1314,10 +1333,7 @@ async function bindHostedUsageCreditDirectPaymentIntent(input: {
         "saved_card_purchase_missing",
       );
     }
-    if (
-      alreadyBound &&
-      current.status === HostedUsageCreditPurchaseStatus.fulfilled
-    ) {
+    if (isHostedUsageCreditBoundIntentUnchanged({ alreadyBound, chargeLookupKey, current })) {
       return { kind: "bound", purchase: current };
     }
     if (
@@ -1335,11 +1351,6 @@ async function bindHostedUsageCreditDirectPaymentIntent(input: {
       )
     ) {
       return { kind: "not_bound", purchase: current };
-    }
-    if (alreadyBound && current.stripeChargeLookupKey === chargeLookupKey) {
-      // Re-reading the same bound intent changes nothing. Bumping the version
-      // here would make a concurrent webhook grant fail as stale and retry.
-      return { kind: "bound", purchase: current };
     }
     if (
       !alreadyBound &&
