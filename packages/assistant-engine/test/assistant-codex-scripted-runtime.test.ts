@@ -8555,7 +8555,7 @@ text(JSON.stringify(result));
     const turnInput = {
       ...scenario.turnInput,
       env: { ...scenario.turnInput.env, MURPH_HOSTED_RUNTIME_PROCESS: '1' },
-      groupConversation: true,
+      groupConversation: false,
     }
     const replyRequest = {
       requestIncludes: ['"prompt_cache_options":{"ttl":"12h"}'],

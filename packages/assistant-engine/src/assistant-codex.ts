@@ -141,8 +141,11 @@ import {
 import {
   collectCodexCompactionResponseUsage,
   collectCodexTurnResponseUsage,
+  createCodexTurnResponseUsageCollector,
+  readCodexTurnResponseUsages,
   type CodexCompactionResponseUsage,
   type CodexTurnResponseUsage,
+  type CodexTurnResponseUsageCollector,
 } from './assistant-codex/compaction-usage.js'
 import {
   createCodexFinalResponseCompletionTracker,
@@ -529,7 +532,7 @@ function observeCodexRawResponseUsage(input: {
   method: string | null
   serviceTier?: string | null
   turnId: string | null
-  turnResponseUsages: Map<string, CodexTurnResponseUsage>
+  turnResponseUsages: CodexTurnResponseUsageCollector
 }): void {
   if (input.method !== 'rawResponse/completed') {
     return
@@ -585,11 +588,10 @@ function buildCodexTurnContextDigestResultFields(input: {
 }
 
 function buildCodexTurnResponseUsagesField(
-  turnResponseUsages: Map<string, CodexTurnResponseUsage>,
+  turnResponseUsages: CodexTurnResponseUsageCollector,
 ): { responseUsages?: readonly CodexTurnResponseUsage[] } {
-  return turnResponseUsages.size > 0
-    ? { responseUsages: [...turnResponseUsages.values()] }
-    : {}
+  const responseUsages = readCodexTurnResponseUsages(turnResponseUsages)
+  return responseUsages ? { responseUsages } : {}
 }
 
 // A compaction can summarize away an earlier read_game result, so the next read returns its rules again.
@@ -3483,7 +3485,7 @@ async function runCodexAppServerTurnOnProcess(
   ]
   const subagentTokenUsageByTurn =
     new Map<string, CodexSubagentTurnTokenUsageSample>()
-  const turnResponseUsages = new Map<string, CodexTurnResponseUsage>()
+  const turnResponseUsages = createCodexTurnResponseUsageCollector()
   let activeTurnModel = normalizeNullableString(input.model)
   let activeCompactionItemId: string | null = null
   let rolloutRelativePath: string | null = null
@@ -3680,9 +3682,7 @@ async function runCodexAppServerTurnOnProcess(
       })),
       codexThreadId,
       providerTurnId: turnId,
-      ...(turnResponseUsages.size > 0
-        ? { responseUsages: [...turnResponseUsages.values()] }
-        : {}),
+      ...buildCodexTurnResponseUsagesField(turnResponseUsages),
       rolloutRelativePath,
     } satisfies CodexAppServerTurnFailureContext
     codexAppServerTurnFailureContexts.set(error, context)

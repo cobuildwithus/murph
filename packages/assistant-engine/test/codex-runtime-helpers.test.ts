@@ -4738,3 +4738,153 @@ it('attributes compaction-only turns on fallback thread/tokenUsage/updated and i
     totalTokens: null,
   })
 })
+
+it('retains every unique completion past 64 responses and falls back to complete thread totals on collector overflow', async () => {
+  const {
+    collectCodexTurnResponseUsage,
+    createCodexTurnResponseUsageCollector,
+    readCodexTurnResponseUsages,
+  } = await import('../src/assistant-codex/compaction-usage.js')
+
+  const providerConfig = normalizeAssistantProviderConfig({
+    provider: 'codex-cli',
+    model: 'gpt-6.2-sol',
+    modelProvider: 'openai',
+    oss: false,
+  })
+  const identity = { threadId: 'thread-long', turnId: 'turn-long' }
+
+  const buildRawEvents = (count: number) => [
+    { method: 'turn/started', params: { threadId: identity.threadId, turn: { id: identity.turnId } } },
+    ...Array.from({ length: count }, (_, index) => ({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: identity.threadId,
+        turnId: identity.turnId,
+        tokenUsage: {
+          last: {
+            inputTokens: 100_000,
+            cachedInputTokens: 60_000,
+            outputTokens: 100,
+            reasoningOutputTokens: 0,
+            totalTokens: 100_100,
+          },
+          total: {
+            inputTokens: (index + 1) * 100_000,
+            cachedInputTokens: (index + 1) * 60_000,
+            outputTokens: (index + 1) * 100,
+            reasoningOutputTokens: 0,
+            totalTokens: (index + 1) * 100_100,
+          },
+        },
+      },
+    })),
+    {
+      method: 'item/completed',
+      params: {
+        threadId: identity.threadId,
+        turnId: identity.turnId,
+        item: { id: 'msg-final', type: 'agentMessage', text: 'Done.' },
+      },
+    },
+    { method: 'turn/completed', params: { threadId: identity.threadId, turn: { id: identity.turnId } } },
+  ]
+
+  for (const count of [64, 65, 80]) {
+    const collector = createCodexTurnResponseUsageCollector()
+    for (let index = 0; index < count; index += 1) {
+      const event = {
+        method: 'rawResponse/completed',
+        params: {
+          threadId: identity.threadId,
+          turnId: identity.turnId,
+          responseId: `resp_${index + 1}`,
+          usage: {
+            inputTokens: 100_000,
+            cachedInputTokens: 60_000,
+            outputTokens: 100,
+            reasoningOutputTokens: 0,
+            totalTokens: 100_100,
+          },
+        },
+      }
+      collectCodexTurnResponseUsage(event, identity, collector, {
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+        serviceTier: null,
+      })
+      // Duplicate responseId must never double-count or trigger overflow.
+      collectCodexTurnResponseUsage(event, identity, collector, {
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+        serviceTier: null,
+      })
+    }
+
+    expect(collector.overflowed).toBe(false)
+    const responseUsages = readCodexTurnResponseUsages(collector)
+    expect(responseUsages).toHaveLength(count)
+
+    const extracted = extractExactCodexAssistantProviderUsage({
+      providerConfig,
+      rawEvents: buildRawEvents(count),
+      responseUsages,
+    })
+    expect(extracted).toMatchObject({
+      inputTokens: count * 100_000,
+      cachedInputTokens: count * 60_000,
+      outputTokens: count * 100,
+      totalTokens: count * 100_100,
+      usageExtractionSourcePath: 'rawResponse.completed.tokenUsage.total.delta',
+      turnProfileJson: {
+        requestCount: count,
+        requestsTruncated: true,
+      },
+    })
+    expect(extracted?.turnProfileJson?.requests).toHaveLength(32)
+  }
+
+  // If a pathological turn exceeds the collector ceiling, overflow disables the
+  // partial prefix so extraction falls back to the complete thread totals.
+  const overflowCollector = createCodexTurnResponseUsageCollector()
+  for (let index = 0; index < 80; index += 1) {
+    collectCodexTurnResponseUsage(
+      {
+        method: 'rawResponse/completed',
+        params: {
+          threadId: identity.threadId,
+          turnId: identity.turnId,
+          responseId: `resp_overflow_${index + 1}`,
+          usage: {
+            inputTokens: 100_000,
+            cachedInputTokens: 60_000,
+            outputTokens: 100,
+            reasoningOutputTokens: 0,
+            totalTokens: 100_100,
+          },
+        },
+      },
+      identity,
+      overflowCollector,
+      {
+        maxEntries: 64,
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+        serviceTier: null,
+      },
+    )
+  }
+  expect(overflowCollector.overflowed).toBe(true)
+  expect(readCodexTurnResponseUsages(overflowCollector)).toBeUndefined()
+  const overflowFallback = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: buildRawEvents(80),
+    responseUsages: readCodexTurnResponseUsages(overflowCollector),
+  })
+  expect(overflowFallback).toMatchObject({
+    inputTokens: 8_000_000,
+    cachedInputTokens: 4_800_000,
+    outputTokens: 8_000,
+    totalTokens: 8_008_000,
+  })
+})

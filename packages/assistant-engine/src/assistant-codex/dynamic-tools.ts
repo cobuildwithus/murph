@@ -976,7 +976,18 @@ function isGroupParserToolName(tool: string | null): tool is GroupParserToolName
 type GroupArguments = z.infer<typeof groupArgumentsSchema>
 
 type GroupToolFamilyName = keyof typeof MURPH_GROUP_TOOL_FAMILY_ACTIONS
-type GroupParserToolName = typeof MURPH_GROUP_TOOL_NAME | GroupToolFamilyName
+type GroupParserToolName =
+  | typeof MURPH_GROUP_TOOL_NAME
+  | GroupToolFamilyName
+  | 'group_read_shared'
+
+function readAcceptedGroupToolActions(
+  toolName: Exclude<GroupParserToolName, typeof MURPH_GROUP_TOOL_NAME>,
+): readonly GroupArguments['action'][] {
+  return toolName === 'group_read_shared'
+    ? ['read_shared']
+    : MURPH_GROUP_TOOL_FAMILY_ACTIONS[toolName]
+}
 
 const sendVaultFileArgumentsSchema = z
   .object({
@@ -8035,11 +8046,7 @@ function parseGroupArguments(
     toolName === MURPH_GROUP_TOOL_NAME
       ? groupArgumentsSchema
       : groupArgumentsSchema.refine(
-          (request) => {
-            const acceptedActions: readonly GroupArguments["action"][] =
-              MURPH_GROUP_TOOL_FAMILY_ACTIONS[toolName];
-            return acceptedActions.includes(request.action);
-          },
+          (request) => readAcceptedGroupToolActions(toolName).includes(request.action),
           {
             message: "Action is not accepted by this group tool family.",
             path: ["action"],

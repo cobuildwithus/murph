@@ -1018,7 +1018,6 @@ export const MURPH_GROUP_TOOL_FAMILY_ACTIONS = {
     'offer_access',
     'revoke_own_email_share',
   ],
-  group_read_shared: ['read_shared'],
   group_membership: [
     'set_journal_capture',
     'set_current_sender_journal_capture',
@@ -1384,9 +1383,6 @@ const MURPH_GROUP_TOOL_FAMILY_PROPERTIES = {
     'history', 'participantId', 'privateQuestion', 'projectionScopes', 'standaloneLink', 'title', 'unit',
     'value',
   ],
-  group_read_shared: [
-    'audience', 'freshness', 'history', 'participantId', 'projectionScopes',
-  ],
   group_membership: [
     'cursor', 'disclosureGrantCursor', 'enabled', 'membershipId', 'message_ref',
     'scope', 'setup',
@@ -1558,6 +1554,12 @@ const MURPH_GROUP_DATA_GROUP_TOOL = {
   },
 } as const
 
+const MURPH_GROUP_READ_SHARED_ACTIONS = ['read_shared'] as const
+
+const MURPH_GROUP_READ_SHARED_PROPERTIES = [
+  'audience', 'freshness', 'history', 'participantId', 'projectionScopes',
+] as const satisfies readonly MurphGroupToolPropertyName[]
+
 /**
  * Compact eager read-only shared-data tool for group conversations so routine
  * `read_shared` calls avoid a namespace discovery turn without loading the full
@@ -1569,7 +1571,20 @@ export const MURPH_GROUP_READ_SHARED_TOOL = {
   deferLoading: false,
   description:
     `Read what members of this group have shared (action="read_shared"). Ask for one to three exact projectionScopes. companionLastContactAt is only when a member's app last made contact, possibly in the background; its age says nothing about whether the app is closed, Health permission was denied, a sync worked, or why steps are missing. When absent, say nothing about the app.`,
-  inputSchema: buildMurphGroupFamilyInputSchema('group_read_shared'),
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      action: { type: 'string', enum: MURPH_GROUP_READ_SHARED_ACTIONS },
+      ...Object.fromEntries(MURPH_GROUP_READ_SHARED_PROPERTIES.map(
+        (propertyName) => [
+          propertyName,
+          MURPH_GROUP_TOOL_PROPERTIES[propertyName],
+        ],
+      )),
+    },
+    required: ['action'],
+  },
 } as const
 
 export const MURPH_GROUP_MEMBERSHIP_TOOL = buildMurphGroupFamilyTool({
