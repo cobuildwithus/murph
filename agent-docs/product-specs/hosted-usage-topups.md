@@ -1077,6 +1077,9 @@ truth, checked hourly against the live endpoint. Because a missed push would
 otherwise leave a paid purchase pending forever, the minute Stripe cron pulls
 the real Stripe event for a purchase still open or pending two minutes after
 Stripe settled it, records it in the same receipt and alerts the operator.
+In live mode the cron also backfills any handled event type Murph never
+received, and an operator alert fires when a purchase or receipt stays stuck
+past its bound.
 
 The event is a nudge, not the grant payload. Checkout reconciliation re-fetches
 live Stripe state and, before granting, verifies all of these against the
