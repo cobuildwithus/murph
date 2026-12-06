@@ -14,7 +14,7 @@ Help a member who cannot name a doctor or hospital recognize it in private chat,
 - The tool runs the app's own Find search (`searchCompanionProviders`), so names, grouping, vendors and doctor matches cannot drift.
 - The link is `https://www.withmurph.ai/connect/medical-records?provider=<id>`. The owner wanted a link preview that names the place, and a fragment never reaches the server, so the public directory id moved into the query and the name left the link.
 - Companion `providers/search` takes an optional `providerId`, and an absent `query` is empty. A current id returns only its grouped row, searched by its own name among its registrations so rank and the result cap cannot hide it; any other id leaves `query` to search, so `{ providerId }` alone falls back to the nearby list.
-- A static `/connect/medical-records` page serves the preview. A metadata image file never sees the query, so the image is a route, `card?provider=<id>`, laid out in that one file on the shared `MurphHeroOg` frame as the approved design draws it. In a browser the page offers the iPhone app and the website's records launcher. No new records UI.
+- A static `/connect/medical-records` page serves the preview. A metadata image file never sees the query, so the image is a route, `card?provider=<id>`. The card is laid out in one component on the shared `MurphHeroOg` frame, as the approved design draws it, and the route and the `/screenshots/health` study both render it. In a browser the page offers the iPhone app and the website's records launcher. No new records UI.
 
 ## Proof
 

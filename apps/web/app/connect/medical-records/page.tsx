@@ -1,19 +1,14 @@
 import type { Metadata } from "next";
 
-import {
-  LINK_PAGE_LINK_CLASS,
-  LINK_PAGE_PILL_CLASS,
-  LinkPageFrame,
-  LinkPageScreen,
-  linkPageHeadline,
-} from "@/src/components/link-page/link-page-shell";
+import { LinkPageFrame } from "@/src/components/link-page/link-page-shell";
 import { MEDICAL_RECORDS_LINK_PATH, medicalRecordsLinkPlace } from "@/src/lib/clinical-records/medical-records-link";
 import {
   createMurphOgImageRef,
   createMurphPageMetadata,
-  MURPH_IOS_APP_STORE_URL,
   MURPH_NOINDEX_PAGE_ROBOTS,
 } from "@/src/lib/site-metadata";
+
+import { MedicalRecordsLinkView } from "./medical-records-link-view";
 
 type MedicalRecordsLinkPageProps = { searchParams: Promise<{ provider?: string | string[] }> };
 
@@ -46,24 +41,13 @@ export async function generateMetadata(props: MedicalRecordsLinkPageProps): Prom
 
 /**
  * `withmurph.ai/connect/medical-records?provider=<id>`: the app opens Find on
- * that place. A browser gets this page, which offers the app, and the website's
- * records connect page for someone who cannot use it.
+ * that place. A browser gets this page instead.
  */
 export default async function MedicalRecordsLinkPage(props: MedicalRecordsLinkPageProps) {
   const place = await readPlace(props);
   return (
     <LinkPageFrame>
-      <LinkPageScreen
-        actions={(
-          <>
-            <a className={LINK_PAGE_PILL_CLASS} href={MURPH_IOS_APP_STORE_URL}>Get the app</a>
-            <a className={LINK_PAGE_LINK_CLASS} href="/records/connect?launch=clinical-records">Connect on the web instead</a>
-          </>
-        )}
-        announceDetail={false}
-        detail="It's an iPhone app. Get it, then tap the link in your text again."
-        title={linkPageHeadline(`Connect ${place?.name ?? "your medical records"} in Murph`)}
-      />
+      <MedicalRecordsLinkView place={place?.name ?? null} />
     </LinkPageFrame>
   );
 }
