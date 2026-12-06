@@ -10,7 +10,7 @@ import { bpValue, recentSleepNights } from "./engine/observations";
 import { finishFactors } from "./engine/report";
 import { commitmentFacts } from "./commitments/facts";
 import { ageAt, MODEL_VERSION, pauseReason, score, snapshot, targetHeadline, type DateReadings } from "./engine";
-import { derivedFrom } from "./engine/clinical-markers";
+import { derivedFrom, unpricedLabs } from "./engine/clinical-markers";
 import { WEARABLE_FRESH_DAYS } from "./engine/daily";
 import { ambiguousBirthYear, eligible, fields, lookup, model, number, offset, rowDay, YEAR, type Contribution, type Observation } from "./engine/model";
 import { labFlag, type LabBounds, type MarkerInput, type SavedChoice, type YouInputs } from "./evidence";
@@ -526,7 +526,9 @@ function gainAtTarget(input: YouInputs, current: Score, key: string, value: Cont
   const swap = row.value === value ? undefined : { key, value, unit: row.unit };
   const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, swap, kept);
   if (!target || target.outside || !target.keys.length || limitedEvidence(target.keys, target.rows)) return null;
-  const tenths = Math.round(current.value * 10) - target.tenths;
+  // What the row costs, to a tenth, as its years are: the same every day, wherever the age shown rounds, so it
+  // can differ by a tenth from how far that age would move.
+  const tenths = Math.round((current.unrounded - target.value) * 10 + 1e-9);
   return tenths > 0 ? tenths / 10 : null;
 }
 
@@ -671,7 +673,8 @@ function viewFactors(input: YouInputs, current: Score | null, weeks: Week[], sta
   // Every row's comparison is against the same member and date.
   const kept: DateReadings = {};
   const shown = Object.entries(measured).filter(([k]) => {
-    if (adjustments.has(k)) return false;
+    // A lab the age never prices adds nothing, so it stays on the blood page alone.
+    if (adjustments.has(k) || unpricedLabs.has(k)) return false;
     const floor = k === "lifting" ? habitSpec("lifting_frequency")?.ages?.[0]
       : lookup(model.evidence.factors, k)?.ages[0] ?? lookup(model.coverage.factors, k)?.min_age;
     return floor === undefined || !ambiguousBirthYear(input.evidence.profile, input.asOf, floor);

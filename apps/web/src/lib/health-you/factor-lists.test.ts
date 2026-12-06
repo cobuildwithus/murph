@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { youViewSchema, type Factor } from "./contract";
 import { derivedFrom } from "./engine/clinical-markers";
 import { adapt } from "./engine/feeds";
-import { ageAt, snapshot, targetHeadline } from "./engine";
+import { ageAt, score, snapshot, targetHeadline } from "./engine";
 import { barAgrees, factorList, factorScale, severityAgrees } from "./factor-targets";
 import { youLabel } from "./labels";
 import { lookup, model, offset, sumYears, type Contribution, type MemberEvidence, type Observation } from "./engine/model";
@@ -16,13 +16,27 @@ function input(evidence: MemberEvidence, asOf = date) {
     sourceRevision: "synthetic", hasWearableData: false, hasRecentLabReport: false };
 }
 
-function labPanel(apob: number, sodium = 140) {
-  return buildCurrentViews(input({ profile: { ...profile, age: 55 }, checkins: [{ date, smoking: "never" }],
+/** The age a view shows, before it is rounded. */
+function exact(evidence: MemberEvidence, asOf = date) {
+  const pinned = { ...evidence.profile, age_as_of: evidence.profile?.age_as_of ?? asOf };
+  return score({ ...evidence, profile: pinned } as MemberEvidence, asOf)!.unrounded;
+}
+/** A row's gain: what it costs a member against the same member at its target, to a tenth, or null for nothing. */
+function costOf(now: MemberEvidence, target: MemberEvidence) {
+  const tenths = Math.round((exact(now) - exact(target)) * 10 + 1e-9);
+  return tenths > 0 ? tenths / 10 : null;
+}
+
+function panelEvidence(apob: number, sodium = 140): MemberEvidence {
+  return { profile: { ...profile, age: 55 }, checkins: [{ date, smoking: "never" }],
     labs: [
       { date, marker: "apob", value: apob, unit: "mg/dL" },
       { date, marker: "albumin", value: 4.6, unit: "g/dL" },
       { date, marker: "sodium", value: sodium, unit: "mmol/L" },
-    ] })).you;
+    ] };
+}
+function labPanel(apob: number, sodium = 140) {
+  return buildCurrentViews(input(panelEvidence(apob, sodium))).you;
 }
 
 it("keeps a favorable blood panel healthy and prices high ApoB against the actual reference panel", () => {
@@ -32,7 +46,7 @@ it("keeps a favorable blood panel healthy and prices high ApoB against the actua
   for (const f of blood) expect(f).toMatchObject({ list: "healthy", gain: null });
   const high = labPanel(150);
   const reference = model.clinical_ranks.apob["2"][3][2];
-  const gain = Math.round((high.age!.value - labPanel(reference).age!.value) * 10) / 10;
+  const gain = costOf(panelEvidence(150), panelEvidence(reference));
   expect(gain).toBeGreaterThanOrEqual(0.1);
   // Its target draws no bar, so the bar comes from what the engine charges.
   expect(high.factors.find(f => f.key === "apob")).toMatchObject({ list: "needsWork", gain,
@@ -58,13 +72,12 @@ it("compares a current smoker with quitting today and keeps never and former smo
   for (const view of [read("never"), read("former"), read("former", "2024-03-09"), today]) {
     expect(view.factors.find(f => f.key === "smoking")).toMatchObject({ list: "healthy", gain: null });
   }
-  const gain = Math.round(10 * (current.age!.value - today.age!.value));
   const row = current.factors.find(f => f.key === "smoking")!;
   const quit = targetHeadline(evidence("current"), date, profile.age, "2",
     { key: "smoking", value: model.policy.protocol.smoking_codes.former, unit: model.fields.smoking.unit });
   expect(quit?.rows.smoking.quit).toBe(date);
   expect(quit?.tenths).toBe(Math.round(10 * today.age!.value));
-  expect(row).toMatchObject({ list: "needsWork", gain: gain > 0 ? gain / 10 : null });
+  expect(row).toMatchObject({ list: "needsWork", gain: costOf(evidence("current"), evidence("former", date)) });
   expect(row.bar!.zones.map(z => z.tone)).toEqual(["healthy", "healthy", "near"]);
 });
 
@@ -134,56 +147,52 @@ it("writes a bar's own text short and leaves the row's value whole", () => {
 });
 
 it("uses the weekly lifting threshold on every rung and re-scores the nearest weekly answer", () => {
-  const views = model.catalog.lifting.curve.rows.map(({ value }) => buildCurrentViews(input({
+  const members = model.catalog.lifting.curve.rows.map(({ value }): MemberEvidence => ({
     profile, checkins: [{ date, method_verified: true, lifting: value, smoking: "never" }],
-  })).you);
-  const weekly = views[3].age!.value;
+  }));
+  const views = members.map(member => buildCurrentViews(input(member)).you);
   for (const [index, view] of views.entries()) {
     const lift = view.factors.find(f => f.key === "lifts")!;
     expect(lift.list).toBe(index < 3 ? "needsWork" : "healthy");
     expect(lift.bar?.zones.map(z => z.tone)).toEqual(["off", "off", "near", "healthy", "healthy"]);
     expect(lift.bar?.you).toBe((index + 0.5) / views.length);
-    const tenths = Math.round(10 * (view.age!.value - weekly));
-    expect(lift.gain).toBe(index < 3 && tenths > 0 ? tenths / 10 : null);
+    expect(lift.gain).toBe(index < 3 ? costOf(members[index], members[3]) : null);
   }
 });
 
-it("prices a never-lifter's gain as the displayed-age difference to a weekly lifter", () => {
-  const read = (answer: string) => buildCurrentViews(input(adapt({ profile, checkins: [
+it("prices a never-lifter's gain as what lifting costs against a weekly lifter, to a tenth", () => {
+  const member = (answer: string) => adapt({ profile, checkins: [
     { date, smoking: "never" }, { date, form: "murph-habits-v1", topic: "lifting_frequency", answer },
-  ] }))).you;
-  const never = read("Never"), weekly = read("Once or twice a week");
-  const delta = Math.round(10 * (never.age!.value - weekly.age!.value)) / 10;
+  ] });
+  const never = buildCurrentViews(input(member("Never"))).you;
+  const delta = costOf(member("Never"), member("Once or twice a week"));
   expect(delta).toBeGreaterThan(0);
   expect(never.factors.find(f => f.key === "lifts")).toMatchObject({ list: "needsWork", gain: delta });
 });
 
 it("prices the non-negative lifting gain beside protective racquet sport credit", () => {
-  const read = (lifting: string) => buildCurrentViews(input(adapt({ profile, checkins: [
+  const member = (lifting: string) => adapt({ profile, checkins: [
     { date, method_verified: true, lifting, smoking: "never" },
     { date, form: "murph-habits-v1", topic: "racquet_sport", answer: "Yes" },
-  ] }))).you;
-  const monthly = read("under monthly"), weekly = read("1–2/week");
+  ] });
+  const monthly = buildCurrentViews(input(member("under monthly"))).you;
   expect(monthly.factors.find(f => f.key === "racquet_sport")!.years).toBeLessThan(0);
-  const delta = Math.round(10 * (monthly.age!.value - weekly.age!.value)) / 10;
-  expect(delta).toBeGreaterThanOrEqual(0);
-  expect(monthly.factors.find(f => f.key === "lifts")).toMatchObject({ list: "needsWork", gain: delta || null });
+  const delta = costOf(member("under monthly"), member("1–2/week"));
+  expect(monthly.factors.find(f => f.key === "lifts")).toMatchObject({ list: "needsWork", gain: delta });
 });
 
 it("re-scores progressively higher BMI against the inclusive upper edge with the rest of the panel fixed", () => {
-  const read = (bmi: number) => buildCurrentViews(input({ profile, body: [{ date, bmi }],
-    checkins: [{ date, smoking: "never" }] })).you;
-  const healthy = read(25);
-  expect(healthy.factors.find(f => f.key === "bmi")).toMatchObject({ list: "healthy", gain: null });
+  const member = (bmi: number): MemberEvidence => ({ profile, body: [{ date, bmi }], checkins: [{ date, smoking: "never" }] });
+  const read = (bmi: number) => buildCurrentViews(input(member(bmi))).you;
+  expect(read(25).factors.find(f => f.key === "bmi")).toMatchObject({ list: "healthy", gain: null });
   let previous = 0;
   for (const value of [26, 28, 30, 32, 35, 40]) {
-    const view = read(value);
-    const row = view.factors.find(f => f.key === "bmi")!;
+    const row = read(value).factors.find(f => f.key === "bmi")!;
     expect(row.list).toBe("needsWork");
-    const gain = Math.max(0, Math.round(10 * (view.age!.value - healthy.age!.value))) / 10;
-    expect(row.gain).toBe(gain || null);
-    expect(gain).toBeGreaterThanOrEqual(previous);
-    previous = gain;
+    const gain = costOf(member(value), member(25));
+    expect(row.gain).toBe(gain);
+    expect(gain ?? 0).toBeGreaterThanOrEqual(previous);
+    previous = gain ?? 0;
   }
 });
 
@@ -192,29 +201,27 @@ it("prices an answer when reaching its target hands ownership to the joint house
     const { source, protocol, unit } = model.evidence.factors[key];
     return { key, value, date, source, protocol, unit };
   }
-  function read(answer: string) {
-    return buildCurrentViews(input({ profile: { age: 65, sex: "male" },
-      checkins: [{ date, smoking: "never" }],
-      extensions: [observation("visits_household", "daily_shared", "2032-04-09"), observation("living_alone", answer, date)],
-    })).you;
-  }
+  const member = (answer: string): MemberEvidence => ({ profile: { age: 65, sex: "male" },
+    checkins: [{ date, smoking: "never" }],
+    extensions: [observation("visits_household", "daily_shared", "2032-04-09"), observation("living_alone", answer, date)],
+  });
+  const read = (answer: string) => buildCurrentViews(input(member(answer))).you;
   const now = read("yes"), target = read("no");
   expect(target.factors.map(r => r.key)).toContain("visits_household");
   expect(target.factors.map(r => r.key)).not.toContain("living_alone");
   const row = now.factors.find(r => r.key === "living_alone")!;
   expect(row.gain).toBe(0.1);
-  expect(now.age!.value - row.gain!).toBeCloseTo(target.age!.value, 10);
+  expect(row.gain).toBe(costOf(member("yes"), member("no")));
 });
 
 it("preserves the r26 landmark guard when a lower albumin crosses its supported input range", () => {
-  const read = (value: number) => buildCurrentViews(input({ profile: { ...profile, age: 25 },
-    labs: [{ date, marker: "albumin", unit: "g/dL", value }], checkins: [{ date, smoking: "never" }] })).you;
-  const target = read(4.3);
-  expect(target.factors.find(r => r.key === "albumin")).toMatchObject({ list: "healthy", gain: null });
-  for (const [value, gain] of [[2, 7.5], [1.9, 2.2]]) {
-    const view = read(value);
-    expect(view.factors.find(r => r.key === "albumin")).toMatchObject({ list: "needsWork", gain });
-    expect(view.age!.value - gain).toBeCloseTo(target.age!.value, 10);
+  const member = (value: number): MemberEvidence => ({ profile: { ...profile, age: 25 },
+    labs: [{ date, marker: "albumin", unit: "g/dL", value }], checkins: [{ date, smoking: "never" }] });
+  const read = (value: number) => buildCurrentViews(input(member(value))).you;
+  expect(read(4.3).factors.find(r => r.key === "albumin")).toMatchObject({ list: "healthy", gain: null });
+  for (const [value, gain] of [[2, 7.6], [1.9, 2.3]]) {
+    expect(read(value).factors.find(r => r.key === "albumin")).toMatchObject({ list: "needsWork", gain });
+    expect(costOf(member(value), member(4.3))).toBe(gain);
   }
 });
 
@@ -466,16 +473,15 @@ it("imports a target for every public model factor", () => {
 });
 
 it("leaves a joint answer unpriced when no healthy choice keeps the member's household", () => {
-  function read(answer: string) {
+  function member(answer: string): MemberEvidence {
     const { source, protocol, unit } = model.evidence.factors.visits_household;
-    return buildCurrentViews(input({ profile: { age: 61, sex: "male" }, checkins: [{ date, smoking: "never" }],
-      extensions: [{ key: "visits_household", value: answer, date, source, protocol, unit }] })).you;
+    return { profile: { age: 61, sex: "male" }, checkins: [{ date, smoking: "never" }],
+      extensions: [{ key: "visits_household", value: answer, date, source, protocol, unit }] };
   }
-  const visits = (answer: string) => read(answer).factors.find(r => r.key === "visits_household")!;
+  const visits = (answer: string) => buildCurrentViews(input(member(answer))).you.factors.find(r => r.key === "visits_household")!;
   expect(visits("monthly_alone")).toMatchObject({ list: "needsWork", gain: null });
-  const now = read("quarterly_shared"), target = read("weekly_shared");
   expect(visits("quarterly_shared").gain).toBe(0.3);
-  expect(now.age!.value - 0.3).toBeCloseTo(target.age!.value, 10);
+  expect(costOf(member("quarterly_shared"), member("weekly_shared"))).toBe(0.3);
   expect(visits("weekly_shared")).toMatchObject({ list: "healthy", gain: null });
   // The bar moves by the visits question alone, so its end labels are that question's answers. Two steps
   // carry each answer. Under the dot only the first is written that way: the second writes the whole
@@ -508,7 +514,7 @@ it("prices a creatinine result with the filtration worked out from it and shows 
   // Reaching the filtration target takes more off than reaching the creatinine reference, so it carries the number.
   expect(row("creatinine")).toMatchObject({ list: "needsWork", gain: null });
   expect(row("egfr").list).toBe("needsWork");
-  expect(row("egfr").gain).toBeGreaterThanOrEqual((Math.round(now.age!.value * 10) - compared.tenths) / 10);
+  expect(row("egfr").gain).toBeGreaterThanOrEqual(Math.round((exact(evidence) - compared.value) * 10) / 10);
   expect(now.factors.filter(f => f.gain !== null).map(f => f.key)).toEqual(["egfr"]);
 });
 
@@ -568,7 +574,7 @@ it("judges photo-credited step days on the scale that scores them", () => {
   expect(plateau).toMatchObject({ list: "healthy", gain: null });
   expect(plateau).toMatchObject({ value: "10,000", bar: { youText: "10k", labels: [{ text: "10k" }] } });
   expect(above).toMatchObject({ value: "11,000", bar: { youText: "11k" } });
-  expect(steps(59, 7_000)).toMatchObject({ list: "needsWork", gain: 0.3, bar: { youText: "7k" } });
+  expect(steps(59, 7_000)).toMatchObject({ list: "needsWork", gain: 0.2, bar: { youText: "7k" } });
   // One decimal at every size, with a trailing zero dropped.
   expect([6_949, 9_949, 10_499, 11_600].map(goal => steps(59, goal).bar!.youText)).toEqual(["6.9k", "9.9k", "10.5k", "11.6k"]);
   // 9,960 would be cut to "10k", the plateau's label, without being 10,000. It is written whole.
@@ -601,8 +607,8 @@ it("tells two values that round to one text apart by the decimals it takes, on t
     profile: { age, sex }, checkins: [{ date, smoking: "never" }], body, labs: [{ date, marker: "albumin", value, unit: "g/dL" }],
   })).you.factors.find(f => f.key === "albumin")!;
   // At 44 a woman's albumin reference is a little over 4.2, and both write "4.2" at one decimal.
-  const under = albumin(4.2);
-  expect(under).toMatchObject({ value: "4.2", list: "needsWork", bar: { youText: "4.2", labels: [{ text: "4.21" }] } });
+  const under = albumin(4.16);
+  expect(under).toMatchObject({ value: "4.2", list: "needsWork", bar: { youText: "4.16", labels: [{ text: "4.21" }] } });
   expect(under.bar!.you).toBeLessThan(under.bar!.labels[0].at);
   // A finer value past the reference is written as finely as the label, so it reads above it where it sits.
   const over = albumin(4.23);
@@ -689,14 +695,15 @@ function rowOf(key: string, evidence: MemberEvidence, history = false) {
 const tones = (row: Factor) => row.bar?.zones.map(zone => zone.tone);
 
 it("draws a single value's bar from what the engine charges when its target draws none", () => {
-  // ApoB names no better side. At 55 a lone result costs under a tenth of a year up to 103.6 and a year from 145.4.
+  // ApoB names no better side. At 55 a lone result's cost rounds to no tenth up to 101.32 and to a year from 143.12.
   const [low, over, far] = [80, 110, 150].map(value => rowOf("apob", oneLab("apob", "mg/dL", value)));
   for (const row of [low, over, far]) {
     expect(tones(row)).toEqual(["healthy", "near", "off"]);
-    expect(row.bar!.labels).toEqual([{ at: row.bar!.zones[0].to, text: "103.6" }]);
+    // From 100 the label is the whole number, and it sits where that number does.
+    expect(row.bar!.labels).toEqual([{ at: (101 - 40) / 120, text: "101" }]);
   }
   const [healthy, near] = low.bar!.zones.map(zone => zone.to);
-  expect([healthy, near]).toEqual([(103.64 - 40) / 120, (145.44 - 40) / 120]);
+  expect([healthy, near]).toEqual([(101.32 - 40) / 120, (143.12 - 40) / 120]);
   expect(low).toMatchObject({ list: "healthy", gain: null, bar: { you: 40 / 120, youText: "80" } });
   expect(over).toMatchObject({ list: "needsWork", gain: 0.2, bar: { you: 70 / 120 } });
   expect(far.gain).toBeGreaterThanOrEqual(1);
@@ -704,9 +711,21 @@ it("draws a single value's bar from what the engine charges when its target draw
   // The gain is priced against the reference, which sits inside Healthy and is not printed.
   const result = { value: 150, unit: "mg/dL" } as Contribution;
   const reference = factorScale("apob", result, 55, "1", String)!.read(result)!.nearest as number;
-  expect(reference).toBeLessThan(103.6);
+  expect(reference).toBeLessThan(101.32);
   expect(factorScale("apob", result, 55, "1", String)!.priced).toEqual({ stepped: false,
-    lines: [{ value: 103.64, years: 0.1, away: 1 }, { value: 145.44, years: 1, away: 1 }] });
+    lines: [{ value: 101.32, years: 0.05, away: 1 }, { value: 143.12, years: 0.95, away: 1 }] });
+  // An edge that would read 100 is written whole too, as the last whole number before it: at 35 and a half a man's
+  // ApoB edge is 99.95, and 100 would name a value past it.
+  const younger = buildCurrentViews(input({ profile: { age: 35, sex: "male", age_as_of: offset(date, -175) },
+    checkins: [{ date, smoking: "never" }], labs: [{ date, marker: "apob", value: 80, unit: "mg/dL" }] })).you.factors.find(f => f.key === "apob")!;
+  expect(younger.bar!.labels).toEqual([{ at: (99 - 40) / 120, text: "99" }]);
+  expect(younger.bar!.zones[0].to).toBeLessThan(0.5);
+  // A whole label keeps the same-text rules: a value that would also read "101" is written finer, in order.
+  for (const [value, text] of [[100.96, "100.96"], [101.04, "101.04"]] as const) {
+    const row = rowOf("apob", oneLab("apob", "mg/dL", value));
+    expect(row).toMatchObject({ list: "healthy", bar: { youText: text, labels: [{ text: "101" }] } });
+    expect(Math.sign(row.bar!.you - row.bar!.labels[0].at)).toBe(Math.sign(value - 101));
+  }
   // A marker scored in steps goes from Healthy straight to a year.
   const crp = rowOf("inflammation", oneLab("hs_crp", "mg/L", 5));
   expect(tones(crp)).toEqual(["healthy", "off"]);
@@ -715,12 +734,45 @@ it("draws a single value's bar from what the engine charges when its target draw
   expect(rowOf("inflammation", oneLab("hs_crp", "mg/L", 1))).toMatchObject({ list: "healthy", bar: { youText: "1" } });
 });
 
+it("draws insulin resistance from what the engine charges, worked out from a fasting glucose and insulin drawn together", () => {
+  const homa = (insulin: number) => rowOf("insulinResistance", { profile: { age: 55, sex: "male" }, checkins: [{ date, smoking: "never" }],
+    labs: [{ date, marker: "glucose", value: 90, unit: "mg/dL", fasting: true, panel_id: "draw" },
+      { date, marker: "insulin", value: insulin, unit: "uIU/mL", fasting: true, panel_id: "draw" }] });
+  // At 55 a man's estimate costs nothing up to about 3.1, and never a year on its scale, so the bar has no off zone.
+  const [low, high] = [homa(9), homa(20)];
+  for (const row of [low, high]) expect(tones(row)).toEqual(["healthy", "near"]);
+  expect(low).toMatchObject({ list: "healthy", gain: null, bar: { youText: "2", labels: [{ text: "3.1" }] } });
+  expect(high).toMatchObject({ list: "needsWork", gain: 0.2, bar: { youText: "4.4", labels: [{ text: "3.1" }] } });
+  expect(high.bar!.you).toBeGreaterThan(high.bar!.zones[0].to);
+});
+
 it("labels a band that costs on both sides at its two edges, or once at its middle when they would crowd", () => {
   const potassium = (value: number) => rowOf("potassium", oneLab("potassium", "mmol/L", value));
+  // A woman of 55 has healthy platelets from a little over 218 to a little under 282: each edge is labelled with the
+  // whole number just inside it, so neither names a value that is not healthy.
+  const woman = rowOf("platelets", oneLab("platelets", "Thousand/uL", 170, "female"));
+  expect(tones(woman)).toEqual(["near", "healthy", "near"]);
+  expect(woman.bar!.labels).toEqual([{ at: (219 - 150) / 230, text: "219" }, { at: (281 - 150) / 230, text: "281" }]);
+  // A man's run from a little over 236 to a little under 264. The whole numbers just inside, 237 and 263, would sit
+  // under 0.12 of the bar apart, so the band is labelled once, at its middle.
+  const count = rowOf("platelets", oneLab("platelets", "Thousand/uL", 170));
+  expect(tones(count)).toEqual(["near", "healthy", "near"]);
+  expect(count.bar!.labels).toEqual([{ at: (250 - 150) / 230, text: "250" }]);
+  expect(count).toMatchObject({ list: "needsWork", gain: 0.5 });
+  // A man of 45 has healthy chloride from 100.55 to 103.45: its edges are 0.12 of the bar apart, but 101 and 103 are
+  // not, so it is labelled once at its middle rather than at one edge alone.
+  const chloride = rowOf("chloride", oneLab("chloride", "mmol/L", 102, "male", undefined, 45));
+  const band = chloride.bar!.zones.findIndex(zone => zone.tone === "healthy");
+  const [opens, closes] = [chloride.bar!.zones[band - 1].to, chloride.bar!.zones[band].to];
+  expect(closes - opens).toBeGreaterThan(0.12);
+  expect(chloride.bar!.labels).toEqual([{ at: expect.closeTo((opens + closes) / 2, 9), text: "102" }]);
+  // Potassium's band is under 0.12 of its bar, so it is labelled once, at its middle.
   const steady = potassium(4.2);
   expect(tones(steady)).toEqual(["off", "near", "healthy", "near", "off"]);
-  expect(steady.bar!.labels).toEqual([{ at: steady.bar!.zones[1].to, text: "4" }, { at: steady.bar!.zones[2].to, text: "4.4" }]);
-  expect(steady).toMatchObject({ list: "healthy", gain: null });
+  const [, start, end] = steady.bar!.zones.map(zone => zone.to);
+  expect(end - start).toBeLessThan(0.12);
+  expect(steady.bar!.labels).toEqual([{ at: expect.closeTo((start + end) / 2, 12), text: "4.2" }]);
+  expect(steady).toMatchObject({ list: "healthy", gain: null, bar: { youText: "4.2" } });
   expect(potassium(3.6)).toMatchObject({ list: "needsWork", gain: 0.5 });
   expect(potassium(5.3).gain).toBeGreaterThanOrEqual(1);
   // Sodium's band is under 0.12 of its bar, so it carries one number: the value the model scores best.
@@ -738,17 +790,12 @@ it("labels a band that costs on both sides at its two edges, or once at its midd
   const low = sodium(129);
   expect(low.gain).toBeGreaterThanOrEqual(1);
   expect(low.bar!.you).toBeLessThan(low.bar!.zones[0].to);
-  // A count the engine never charges a year for has no off zone.
-  const platelets = rowOf("platelets", oneLab("platelets", "Thousand/uL", 170));
-  expect(tones(platelets)).toEqual(["near", "healthy", "near"]);
-  expect(platelets.bar!.labels.map(label => label.text)).toEqual(["229.4", "270.7"]);
-  expect(platelets).toMatchObject({ list: "needsWork", gain: 0.5 });
 });
 
 it("draws no bar where the engine charges nothing or the bar could not show it", () => {
-  // Urea and ferritin cost nothing on either side.
-  expect(rowOf("bun", oneLab("bun", "mg/dL", 30))).toMatchObject({ list: "healthy", bar: null });
-  expect(rowOf("ferritin", oneLab("ferritin", "ng/mL", 200))).toMatchObject({ list: "healthy", bar: null });
+  // Urea and ferritin cost nothing on either side, so they have no row at all and stay on the blood page.
+  expect(rowOf("bun", oneLab("bun", "mg/dL", 30))).toBeUndefined();
+  expect(rowOf("ferritin", oneLab("ferritin", "ng/mL", 200))).toBeUndefined();
   // A urine albumin ratio is healthy under half a percent of its scale, which cannot grow past zero.
   const ratio = rowOf("acr", oneLab("urine_acr", "mg/g", 40));
   expect(ratio).toMatchObject({ list: "needsWork", bar: null });
@@ -758,13 +805,13 @@ it("draws no bar where the engine charges nothing or the bar could not show it",
 });
 
 it("grows a bar drawn from what the engine charges until each end zone has four percent of it", () => {
-  // A woman's homocysteine is healthy to 7.7 at 55, three percent into a scale that starts at 7.
+  // A woman's homocysteine is healthy to 7.6 at 55, under four percent into a scale that starts at 7.
   const homocysteine = (value: number) => rowOf("homocysteine", oneLab("homocysteine", "umol/L", value, "female"));
   const high = homocysteine(13);
   expect(tones(high)).toEqual(["healthy", "near", "off"]);
   expect(high.bar!.zones[0].to).toBeGreaterThanOrEqual(0.04);
   expect(high.bar!.zones[0].to).toBeCloseTo(0.04, 6);
-  expect(high.bar!.labels).toEqual([{ at: high.bar!.zones[0].to, text: "7.7" }]);
+  expect(high.bar!.labels).toEqual([{ at: high.bar!.zones[0].to, text: "7.6" }]);
   expect(high.gain).toBeGreaterThanOrEqual(1);
   expect(high.bar!.you).toBeGreaterThan(high.bar!.zones[1].to);
   expect(homocysteine(9)).toMatchObject({ list: "needsWork", gain: 0.9 });
@@ -839,20 +886,21 @@ it("sends a bar drawn from what the engine charges only when its dot also says h
   expect([severityAgrees({ zones }, 0.6, 0.4), severityAgrees({ zones }, 0.6, 1.2)]).toEqual([true, false]);
   expect([severityAgrees({ zones }, 0.9, 1.2), severityAgrees({ zones }, 0.9, 0.4)]).toEqual([true, false]);
   expect([severityAgrees({ zones }, 0.8, 0.4), severityAgrees({ zones }, 0.8, 1.2)]).toEqual([true, true]);
-  // The age shown is rounded, so a result just under the one-year line already reads as a year. Its dot would sit
-  // in near beside a gain of a year, so the bar is left out until the dot is past the line.
+  // A lone result's gain is its own cost to a tenth, so its dot is off exactly from a gain of a year, and Healthy
+  // exactly without a gain, wherever the age shown rounds.
   const apob = (value: number) => rowOf("apob", oneLab("apob", "mg/dL", value));
-  expect(apob(143)).toMatchObject({ gain: 0.9, bar: { zones: [{ tone: "healthy" }, { tone: "near" }, { tone: "off" }] } });
-  expect(apob(144.5)).toMatchObject({ list: "needsWork", gain: 1, bar: null });
-  expect(apob(146)).toMatchObject({ gain: 1, bar: { zones: [{ tone: "healthy" }, { tone: "near" }, { tone: "off" }] } });
-  // The same at the tenth-of-a-year line, where the list is the one that disagrees with the dot.
-  expect(apob(103.5)).toMatchObject({ list: "needsWork", gain: 0.1, bar: null });
+  const zone = (row: Factor) => row.bar!.zones.find((z, i) => row.bar!.you > (row.bar!.zones[i - 1]?.to ?? 0) && row.bar!.you <= z.to)!.tone;
+  expect([apob(143), apob(144.5)].map(row => [row.gain, zone(row)])).toEqual([[0.9, "near"], [1, "off"]]);
+  expect([apob(101.3), apob(101.4)].map(row => [row.gain, zone(row)])).toEqual([[null, "healthy"], [0.1, "near"]]);
+  // Between two stored ages a line is read off a straight one, so at 28 a woman's AST of 92 sits just past the
+  // off line while it costs 0.9 of a year. The bar is left out.
+  expect(rowOf("ast", oneLab("ast", "U/L", 92, "female", undefined, 28))).toMatchObject({ list: "needsWork", gain: 0.9, bar: null });
 });
 
 it("sends a lone reading's bar only when its lines are also the member's own", () => {
   const waist = (body: MemberEvidence["body"]) => rowOf("waist", { profile: { age: 55, sex: "male" },
     checkins: [{ date, smoking: "never" }], body });
-  expect(waist([{ date, waist_cm: 90 }])).toMatchObject({ list: "healthy", bar: { labels: [{ text: "105.4" }] } });
+  expect(waist([{ date, waist_cm: 90 }])).toMatchObject({ list: "healthy", bar: { labels: [{ text: "104" }] } });
   // Beside a body mass index a waist costs nothing at any size, so no line of the lone reading's bar is this member's.
   expect(waist([{ date, bmi: 24, waist_cm: 90 }])).toMatchObject({ list: "healthy", gain: null, bar: null });
   expect(waist([{ date, bmi: 24, waist_cm: 125 }])).toMatchObject({ list: "healthy", gain: null, bar: null });
@@ -864,7 +912,7 @@ it("sends a lone reading's bar only when its lines are also the member's own", (
   const reported = kidney([creatinine, { date, marker: "egfr", value: 96, unit: "mL/min/1.73m2" }]);
   expect(reported.find(f => f.key === "creatinine")).toMatchObject({ list: "healthy", bar: null });
   expect(reported.find(f => f.key === "egfr")!.bar).toMatchObject({
-    zones: [{ tone: "off" }, { tone: "near" }, { tone: "healthy" }], labels: [{ text: "92" }] });
+    zones: [{ tone: "off" }, { tone: "near" }, { tone: "healthy" }], labels: [{ text: "93.5" }] });
 });
 
 it("leaves a bar its target draws exactly as it was, with a reference at the start of the scale or anywhere on it", () => {
@@ -1010,9 +1058,11 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
       if (key === "smoking") expect(atTarget.smoking.quit).toBe(sample.as_of);
       else if (atTarget[key]) expect(atTarget[key].value, key).toBe(point.nearest);
       else expect(reasons[key], key).toContain("share one comparison");
-      const years = sumYears(Object.values(atTarget).map(r => r.years));
-      expect(Math.floor((age + years) * 10 + 0.5 + 1e-10), sample.case + "/" + key)
-        .toBe(Math.round(10 * (sample.expected.biological_age! - row.gain!)));
+      // The gain is what the row costs, to a tenth, so it is within a tenth of how far the age shown moves.
+      const years = sumYears(Object.values(atTarget).map(r => r.years)), now = sumYears(rows.map(([, r]) => r.years));
+      expect(Math.round((now - years) * 10 + 1e-9), sample.case + "/" + key).toBe(Math.round(row.gain! * 10));
+      expect(Math.abs(Math.floor((age + years) * 10 + 0.5 + 1e-10) - Math.round(10 * (sample.expected.biological_age! - row.gain!))),
+        sample.case + "/" + key).toBeLessThanOrEqual(1);
     }
     if (!row.bar) continue;
     const { you, youText, from, labels, zones } = row.bar;
