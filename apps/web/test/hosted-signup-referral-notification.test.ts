@@ -207,14 +207,7 @@ describe("hosted signup referral reward notice", () => {
 
     expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(mocks.appendHostedMailboxEnvelopeTx).not.toHaveBeenCalled();
-    expect(prisma.hostedUsageReferral.updateMany).toHaveBeenCalledWith({
-      data: { updatedAt: expect.any(Date) },
-      where: {
-        celebrationQueuedAt: null,
-        id: "hur_signup",
-        status: "rewarded",
-      },
-    });
+    expect(prisma.hostedUsageReferral.updateMany).not.toHaveBeenCalled();
 
     mocks.resolveHostedAssistantNotificationDestination.mockResolvedValue(
       DIRECT_LINQ_DESTINATION,

@@ -8,6 +8,7 @@ import { logHostedOnboardingDiagnostic } from "@/src/lib/hosted-onboarding/loggi
 import { dispatchDueHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
 import { requireHostedStripeApiMode } from "@/src/lib/hosted-onboarding/runtime";
 import { checkHostedStripeWebhookSubscription } from "@/src/lib/hosted-onboarding/stripe-webhook-subscription-check";
+import { releaseUnboundHostedUsageCreditReservations } from "@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion";
 import { recoverMissedHostedUsageCreditStripeEvents } from "@/src/lib/hosted-onboarding/usage-credit-stripe-event-recovery";
 import { getPrisma } from "@/src/lib/prisma";
 
@@ -22,6 +23,7 @@ export const GET = withJsonError(async (request: Request) => {
   const [
     groupJoinOutreach,
     groupSponsorshipRefills,
+    usageCreditReservationRelease,
     dispatchedStripeEventIds,
     usageCreditEventRecovery,
     stripeWebhookSubscription,
@@ -43,6 +45,13 @@ export const GET = withJsonError(async (request: Request) => {
     }),
     dispatchHostedGroupSponsorshipRefills({ prisma }).catch((error: unknown) => {
       logHostedOnboardingDiagnostic("hosted-groups.sponsorship-refill-dispatch", {
+        kind: "cron_failed",
+        reason: isHostedOnboardingError(error) ? error.code : "unhandled",
+      });
+      return { kind: "failed" as const };
+    }),
+    releaseUnboundHostedUsageCreditReservations({ prisma }).catch((error: unknown) => {
+      logHostedOnboardingDiagnostic("hosted-usage-credit.unbound-reservation-release", {
         kind: "cron_failed",
         reason: isHostedOnboardingError(error) ? error.code : "unhandled",
       });
@@ -80,6 +89,7 @@ export const GET = withJsonError(async (request: Request) => {
   return jsonOk({
     groupJoinOutreach,
     groupSponsorshipRefills,
+    usageCreditReservationRelease,
     dispatchedStripeEventIds,
     usageCreditEventRecovery,
     stripeWebhookSubscription,

@@ -132,6 +132,7 @@ for (const [name, id] of [
       id: "synthetic-commitment",
       spec: { idea: "glasses", goal: 4, threshold: null, weeks: null },
       startedOn: offset(asOf, -9),
+      endsOn: null,
       pausedUntil: null,
       taps: new Set([offset(asOf, -1), asOf]),
     };

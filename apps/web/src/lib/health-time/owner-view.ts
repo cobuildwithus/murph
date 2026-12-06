@@ -1,7 +1,7 @@
 import { mondayOf } from "../health-you/commitments/catalog";
 import type { Spec } from "../health-you/commitments/catalog";
 import { commitmentIdeas } from "../health-you/commitments/page";
-import { readCommitments } from "../health-you/commitments/store";
+import { memberToday, readCommitments } from "../health-you/commitments/store";
 import type { readTimePublication } from "../health-you/read";
 import { estimateGoal, occurrenceId, replayWeek, storedPin, type OpenedRow } from "./earning-week";
 import { paceEligible } from "./typed-workout";
@@ -26,7 +26,7 @@ function runEntry(r: OpenedRow, amount: number) {
 
 export function balanceView() {
   const result = { balance: 0, week: 0, today: 0, since: null as string | null,
-    entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
+    entries: [] as { id: number; runId?: string; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
     groups: [] as { key: string; label: string; count: number; amount: number }[] };
   const runLines: { id: string; day: string; label: string; effortAmount: number; method?: string }[] = [];
   const strengthDays = new Set<string>();
@@ -52,16 +52,16 @@ export function balanceView() {
       g.amount += amount;
     } else {
       const split = r.settlement.state.byClass;
-      if (split && typeof split === "object" && !Array.isArray(split)) {
+      if (isObject(split)) {
         for (const [kind, value] of Object.entries(split)) if (typeof value === "number" && value > 0) group(kind).amount += value;
       }
     }
-    const run = runEntry(r,amount);
-    if (run && runLines.length < 20) runLines.push({ ...run, day: r.day, label: "Run" });
+    const run = runLines.length < 20 ? runEntry(r,amount) : null;
+    if (run) runLines.push({ ...run, day: r.day, label: "Run" });
     if (!amount) return;
     if (!result.since || r.day < result.since) result.since = r.day;
     if (result.entries.length < 20) result.entries.push({ id: r.sequence, label: r.kind === "week_seal" ? "Weekly adjustment" : label(r.class)[2],
-      day: r.day, amount, kind: r.kind });
+      day: r.day, amount, kind: r.kind, ...(run && { runId: run.id }) });
   }, finish() {
     result.groups = [...groups.values()].filter(g => g.count > 0).sort((a,b) => b.amount-a.amount || a.key.localeCompare(b.key));
     return { ...result, ...(runLines.length > 0 && { runLines }) };
@@ -76,15 +76,10 @@ function ideaDose(offer: Spec): [kind: string, dose: number] | null {
   }
 }
 
-function openBooks(weeks: Map<string, OpenedRow[]>) {
-  const books = new Map<string, { pin: PacedPin; catalogVersion: string; book: ReturnType<typeof replayWeek> }>();
-  for (const [week, receipts] of weeks) {
-    const frozen = storedPin(receipts);
-    if (frozen && !receipts.some(r => r.kind === "week_seal")) books.set(week, {
-      ...frozen, book: replayWeek(frozen.pin,receipts),
-    });
-  }
-  return books;
+export function openQuoteBook(rows: OpenedRow[]) {
+  const frozen = storedPin(rows);
+  if (!frozen || rows.some(row => row.kind === "week_seal")) return null;
+  return { ...frozen, book: replayWeek(frozen.pin, rows) };
 }
 
 type Published = NonNullable<Awaited<ReturnType<typeof readTimePublication>>>;
@@ -117,7 +112,7 @@ export async function ownerQuotes(member: string, today: string, clock: Date, we
   const cards: CardQuote[] = [];
   const ideas: Record<string, number> = {};
   if (!published?.eligible || published.asOf !== today) return { cards, ideas };
-  const books = openBooks(weeks);
+  const books = new Map(Array.from(weeks, ([week, receipts]) => [week, openQuoteBook(receipts)]));
   const games = await weekGames(member, monday, signal, "cards");
   for (const { gameId, plan } of await games.cards(clock, day => books.get(mondayOf(day))?.catalogVersion)) {
     const current = plan && books.get(mondayOf(plan.day));
@@ -127,7 +122,8 @@ export async function ownerQuotes(member: string, today: string, clock: Date, we
   const facts = published.commitments;
   const pin = books.get(monday)?.pin;
   if (pin && facts && quoteCleared(pin,published,today)) {
-    const mine = await readCommitments(member,today,signal);
+    const calendar = await memberToday(member, clock);
+    const mine = await readCommitments(member, calendar.today, signal);
     for (const idea of commitmentIdeas(facts, mine.items, mine.later)) {
       const offer = facts.offers.find(o => o.idea === idea.key);
       if (!offer) continue;

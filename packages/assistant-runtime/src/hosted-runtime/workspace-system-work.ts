@@ -30,6 +30,16 @@ function finishesWithItsApply(item: HostedSystemMailboxPendingItem): boolean {
   return item.routeAction === "apply-clinical-enrichment" && item.postCheckpointRecord === null;
 }
 
+function takeDeferredRouteActions(
+  deferred: Set<HostedSystemMailboxRouteAction>,
+  requested: readonly HostedSystemMailboxRouteAction[],
+): readonly HostedSystemMailboxRouteAction[] {
+  if (deferred.size === 0) return requested;
+  const merged = [...new Set([...requested, ...deferred])];
+  deferred.clear();
+  return merged;
+}
+
 export const HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS = [
   "run-device-sync-wake",
   "import-apple-clinical-batch",
@@ -64,6 +74,22 @@ export function createHostedWorkspaceSystemWork(input: {
   let clinicalSyncWindowDeadline: number | null = null;
   let clinicalSyncDrained = new AbortController();
   const pendingClinicalSyncProbes = new Set<Promise<void>>();
+  const deferredForegroundActions = new Set<HostedSystemMailboxRouteAction>();
+  let deferredForegroundTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearDeferredForegroundTimer = (): void => {
+    if (deferredForegroundTimer !== null) {
+      clearTimeout(deferredForegroundTimer);
+      deferredForegroundTimer = null;
+    }
+  };
+  const scheduleDeferredForegroundCheck = (): void => {
+    if (deferredForegroundTimer !== null) return;
+    deferredForegroundTimer = setTimeout(() => {
+      deferredForegroundTimer = null;
+      flushDeferredKick();
+    }, 250);
+    deferredForegroundTimer.unref?.();
+  };
   const completed = async (
     preparation: HostedSystemMailboxCheckpointPreparation,
   ): Promise<void> => {
@@ -147,6 +173,16 @@ export function createHostedWorkspaceSystemWork(input: {
       HOSTED_WORKSPACE_SYSTEM_WORK_ACTIONS,
   ): void => {
     if (paused || input.preparation.signal?.aborted) return;
+    if (input.runnerInput.shouldYieldDeviceImportPreparation?.() === true) {
+      for (const action of allowedRouteActions) deferredForegroundActions.add(action);
+      scheduleDeferredForegroundCheck();
+      return;
+    }
+    clearDeferredForegroundTimer();
+    const effectiveRouteActions = takeDeferredRouteActions(
+      deferredForegroundActions,
+      allowedRouteActions,
+    );
     const signal = input.preparation.signal
       ? AbortSignal.any([input.preparation.signal, cancellation.signal])
       : cancellation.signal;
@@ -157,7 +193,7 @@ export function createHostedWorkspaceSystemWork(input: {
       const shouldYieldBackgroundMaintenance = isClinical
         ? input.runnerInput.shouldYieldClinicalApply ?? input.runnerInput.shouldYieldBackgroundMaintenance
         : input.runnerInput.shouldYieldBackgroundMaintenance;
-      if (!allowedRouteActions.includes(routeAction) || shouldYieldBackgroundMaintenance?.()) continue;
+      if (!effectiveRouteActions.includes(routeAction) || shouldYieldBackgroundMaintenance?.()) continue;
       if (isClinicalApply) pendingClinicalApplies++;
       const completion = (async () => {
         let claimedSyncWindow = false;
@@ -204,6 +240,20 @@ export function createHostedWorkspaceSystemWork(input: {
       input.runnerInput.trackLocalWorkspaceMutationCompletion?.(completion);
     }
   };
+  const flushDeferredKick = (): void => {
+    if (deferredForegroundActions.size === 0 || paused || input.preparation.signal?.aborted) {
+      clearDeferredForegroundTimer();
+      return;
+    }
+    if (input.runnerInput.shouldYieldDeviceImportPreparation?.() === true) {
+      scheduleDeferredForegroundCheck();
+      return;
+    }
+    clearDeferredForegroundTimer();
+    const actions = [...deferredForegroundActions];
+    deferredForegroundActions.clear();
+    kick(actions);
+  };
   const recoverProjectedWake = async (workspace: HostedWorkspaceRunnerInput["workspace"]): Promise<void> => {
     const occurredAt = input.preparation.now?.() ?? new Date().toISOString();
     const now = Date.parse(occurredAt);
@@ -246,6 +296,7 @@ export function createHostedWorkspaceSystemWork(input: {
     }
   };
   return {
+    flushDeferredKick,
     kick,
     // A checkpoint can start waiting while the provider is still preparing its first apply.
     readClinicalApplies: () => ({ pending: pendingClinicalApplies > 0, drained: clinicalApplyDrained.signal }),
@@ -342,6 +393,8 @@ export function createHostedWorkspaceSystemWork(input: {
     },
     async quiesce() {
       paused = true;
+      deferredForegroundActions.clear();
+      clearDeferredForegroundTimer();
       cancellation.abort(new DOMException("Workspace boundary paused background work.", "AbortError"));
       await input.settleOwnedMutations();
     },

@@ -13,7 +13,7 @@ import { settleHealthReads } from "../../health-wins/input-authority";
 import { getPrisma } from "../../prisma";
 import type { Reminders } from "../contract";
 import { distance, offset } from "../engine/model";
-import { easier, idea, ideaKeys, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
+import { easier, FINISHED_DAYS, idea, ideaKeys, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
 import type { Commitment } from "./page";
 import { binding, day, dbDate, openSpecs } from "./sealed";
 
@@ -25,34 +25,41 @@ function conflict(message: string) {
   return hostedOnboardingError({ code: "HEALTH_COMMITMENT_CONFLICT", httpStatus: 409, message });
 }
 
+export function goalDay(now: Date, profileZone?: string | null) {
+  return toLocalDayKey(now, profileZone ?? "UTC");
+}
+
 export async function memberToday(memberId: string, now = new Date()) {
   const profile = await getPrisma().gameProfile.findUnique({ where: { memberId }, select: { timeZone: true } });
   const timeZone = profile?.timeZone ?? "UTC";
-  return { timeZone, today: toLocalDayKey(now, timeZone) };
+  return { timeZone, today: goalDay(now, timeZone) };
 }
 
-type Row = Awaited<ReturnType<typeof activeRows>>[number];
-async function activeRows(memberId: string, today: string, where: Prisma.HealthCommitmentWhereInput = {}) {
+export function activeOn(today: string): Prisma.HealthCommitmentWhereInput {
+  return { stoppedAt: null, OR: [{ endsOn: null }, { endsOn: { gte: dbDate(today) } }] };
+}
+
+type Row = Awaited<ReturnType<typeof commitmentRowsSince>>[number];
+function commitmentRowsSince(memberId: string, today: string, since: string, id?: string) {
   return getPrisma().healthCommitment.findMany({
-    where: { memberId, stoppedAt: null, ...where },
+    where: { memberId, id, ...activeOn(since) },
     orderBy: { createdAt: "asc" },
-    take: MAX_ACTIVE + 1,
     include: { days: { where: { date: { gte: dbDate(offset(today, -182)) } }, select: { date: true } } },
   });
 }
 
 function commitment(row: Row, spec: Spec): Commitment {
   return {
-    id: row.id, spec, startedOn: day(row.startedOn), pausedUntil: row.pausedUntil ? day(row.pausedUntil) : null,
+    id: row.id, spec, endsOn: row.endsOn && day(row.endsOn), startedOn: day(row.startedOn), pausedUntil: row.pausedUntil ? day(row.pausedUntil) : null,
     taps: new Set(row.days.map((d) => day(d.date))),
   };
 }
 
 /** Everything the Health page needs about commitments, read live so a change shows at once. */
-export async function readCommitments(memberId: string, today: string, signal: AbortSignal) {
+export async function readCommitments(memberId: string, today: string, signal: AbortSignal, includeFinished = false) {
   const db = getPrisma();
   const [rows, snoozes, reminder] = await settleHealthReads([
-    activeRows(memberId, today),
+    commitmentRowsSince(memberId, today, includeFinished ? offset(today, -FINISHED_DAYS) : today),
     db.healthIdeaSnooze.findMany({ where: { memberId, until: { gt: dbDate(today) } }, take: 50, select: { ideaKey: true } }),
     db.healthCommitmentReminder.findUnique({ where: { memberId }, select: { nextAt: true } }),
   ]);
@@ -60,7 +67,13 @@ export async function readCommitments(memberId: string, today: string, signal: A
   const snoozed = new Set(snoozes.map((s) => s.ideaKey));
   const later = new Set(ideaKeys.filter((key) => healthIdeaLookupKeys(memberId, key).candidates.some((c) => snoozed.has(c))));
   const reminders: Reminders = !reminder ? "unasked" : reminder.nextAt ? "on" : "off";
-  return { items: rows.map((row, i) => commitment(row, specs[i])), later, reminders };
+  const items: Commitment[] = [], finished: Commitment[] = [];
+  for (const [i, row] of rows.entries()) {
+    const item = commitment(row, specs[i]);
+    if (item.endsOn && item.endsOn < today) finished.push(item);
+    else items.push(item);
+  }
+  return { items, finished, later, reminders };
 }
 
 // MARK: - Writes
@@ -73,9 +86,9 @@ async function authorize(auth: HostedNativeMemberAuth, tx: Prisma.TransactionCli
 }
 
 /** Start an idea at this week's step from the member's own numbers. */
-export async function startCommitment(auth: HostedNativeMemberAuth, key: IdeaKey, facts: Facts | null, signal: AbortSignal) {
+export async function startCommitment(auth: HostedNativeMemberAuth, key: IdeaKey, facts: Facts | null, signal: AbortSignal, lengthWeeks = 4) {
   const memberId = auth.member.id;
-  const { today } = await memberToday(memberId);
+  const { timeZone } = await memberToday(memberId);
   const def = idea(key) as { goal?: number };
   const offer = facts?.offers.find((o) => o.idea === key)
     ?? (def.goal ? { idea: key, goal: def.goal, threshold: null, weeks: null } : null);
@@ -87,10 +100,12 @@ export async function startCommitment(auth: HostedNativeMemberAuth, key: IdeaKey
   try {
     await getPrisma().$transaction(async (tx) => {
       await authorize(auth, tx);
-      const active = await tx.healthCommitment.findMany({ where: { memberId, stoppedAt: null }, select: { ideaKey: true }, take: MAX_ACTIVE + 1 });
+      const today = goalDay(new Date(), timeZone);
+      const active = await tx.healthCommitment.findMany({ where: { memberId, ...activeOn(today) }, select: { ideaKey: true }, take: MAX_ACTIVE + 1 });
       if (active.some((r) => keys.candidates.includes(r.ideaKey))) throw conflict("That's already on your list.");
       if (active.length >= MAX_ACTIVE) throw conflict("Finish or stop one first.");
-      await tx.healthCommitment.create({ data: { id, memberId, ideaKey: keys.current, specEncrypted, startedOn: dbDate(today) } });
+      await tx.healthCommitment.create({ data: { id, memberId, ideaKey: keys.current, specEncrypted, startedOn: dbDate(today),
+        endsOn: dbDate(offset(mondayOf(today), lengthWeeks * 7 - 1)) } });
       await tx.healthIdeaSnooze.deleteMany({ where: { memberId, ideaKey: { in: keys.candidates } } });
     });
   } catch (error) {
@@ -104,7 +119,7 @@ export async function startCommitment(auth: HostedNativeMemberAuth, key: IdeaKey
 export type Action = { action: "done" | "undo"; date: string } | { action: "easier" | "pause" | "resume" | "stop" };
 
 export async function readCommitment(memberId: string, id: string, today: string, signal: AbortSignal) {
-  const [row] = await activeRows(memberId, today, { id });
+  const [row] = await commitmentRowsSince(memberId, today, offset(today, -FINISHED_DAYS), id);
   if (!row) throw gameNotFound();
   const [spec] = await openSpecs(memberId, [row], signal);
   return { row, item: commitment(row, spec) };
@@ -112,8 +127,9 @@ export async function readCommitment(memberId: string, id: string, today: string
 
 export async function actOnCommitment(auth: HostedNativeMemberAuth, id: string, change: Action, signal: AbortSignal) {
   const memberId = auth.member.id;
-  const { today } = await memberToday(memberId);
+  const { today, timeZone } = await memberToday(memberId);
   const { row, item } = await readCommitment(memberId, id, today, signal);
+  if (item.endsOn && item.endsOn < today) throw conflict("This goal has finished.");
   const db = getPrisma();
   let data: Prisma.HealthCommitmentUpdateManyMutationInput | null = null;
   if (change.action === "done" || change.action === "undo") {
@@ -134,7 +150,7 @@ export async function actOnCommitment(auth: HostedNativeMemberAuth, id: string, 
   await db.$transaction(async (tx) => {
     await authorize(auth, tx);
     // Another device's change wins: this one asks again.
-    const where = { id, memberId, stoppedAt: null, specEncrypted: row.specEncrypted };
+    const where = { id, memberId, ...activeOn(goalDay(new Date(), timeZone)), specEncrypted: row.specEncrypted };
     if (change.action === "done" || change.action === "undo") {
       if (!(await tx.healthCommitment.count({ where }))) throw conflict("This changed. Try again.");
       const key = { commitmentId: id, date: dbDate(change.date) };
@@ -160,7 +176,7 @@ export async function snoozeIdea(auth: HostedNativeMemberAuth, key: IdeaKey) {
 
 /** Monday 9:00, or Thursday 9:00 when that comes first, in the member's own time. */
 export function nextReminder(now: Date, timeZone: string) {
-  const today = toLocalDayKey(now, timeZone);
+  const today = goalDay(now, timeZone);
   for (let n = 0; n <= 7; n++) {
     const date = offset(today, n),
       weekday = distance(date, mondayOf(date));

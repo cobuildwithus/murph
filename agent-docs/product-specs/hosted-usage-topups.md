@@ -622,7 +622,11 @@ webhook, retrieve/expire, binding, or account-deletion finalization, or an exact
 canceled saved-card PaymentIntent from its explicit terminal owner. Saved-card
 release fallback, local expiry, and ambiguous or recoverable provider state stay
 reserved. Existing unfulfilled rows whose marker is null remain conservatively
-reserved. Explicit recovery may clear a prior release
+reserved. A reference-free `created`, `expired`, or refill `payment_failed` row
+has no provider event left to end that doubt, so the minute Stripe cron runs the
+account-deletion absence proof on it an hour after its frozen expiry: a found
+Session is reconciled from Stripe, and proven absence records the release while
+keeping a refill failure's status. Explicit recovery may clear a prior release
 only after reacquiring capacity. At exactly 32 occupied slots, fulfillment is
 allowed only when the exact purchase reservation is replaced by its positive
 active grant; an unreserved grant is rejected at that boundary.

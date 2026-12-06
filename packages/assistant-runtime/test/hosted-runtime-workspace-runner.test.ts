@@ -14,6 +14,7 @@ import { listMetricPoints, rebuildQueryProjection } from "@murphai/query";
 import * as assistantEngine from "@murphai/assistant-engine";
 import { runHostedAssistantAutomationLane } from "../src/hosted-runtime/maintenance.ts";
 import { createHostedWorkspaceSystemWork } from "../src/hosted-runtime/workspace-system-work.ts";
+import { HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS } from "../src/hosted-runtime/clinical-enrichment-controller.ts";
 import type { HostedWorkspaceRunnerInput, HostedWorkspaceDurableCheckpointEffect } from "../src/hosted-runtime/workspace-runner.ts";
 import { enqueueHostedSystemMailboxItem } from "../src/hosted-runtime/system-mailbox.ts";
 import * as systemMailbox from "../src/hosted-runtime/system-mailbox.ts";
@@ -11917,7 +11918,7 @@ test("readClinicalSync tracks bounded clinical retrieval only when a due sync it
     const active = owner.readClinicalSync();
     assert.equal(active.pending, true);
     assert.equal(typeof active.deadlineMs, "number");
-    assert.ok((active.deadlineMs ?? 0) >= startedMs + 14 * 60_000);
+    assert.ok((active.deadlineMs ?? 0) >= startedMs + HOSTED_CLINICAL_ENRICHMENT_CHECKPOINT_WINDOW_MS - 60_000);
     assert.equal(beforeSync.drained.aborted, false);
 
     syncDeferred.resolve(null);

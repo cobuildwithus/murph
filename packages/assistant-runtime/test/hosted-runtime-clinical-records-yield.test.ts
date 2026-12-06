@@ -8,6 +8,17 @@ import {
   prepareHostedSystemMailboxItemForCheckpoint,
   type HostedSystemMailboxRuntime,
 } from "../src/hosted-runtime/system-mailbox.ts";
+import { createHostedWorkspaceSystemWork } from "../src/hosted-runtime/workspace-system-work.ts";
+import {
+  createHostedWorkspaceSnapshotCheckpointRequestBuilder,
+  type HostedWorkspaceRunnerInput,
+} from "../src/hosted-runtime/workspace-runner.ts";
+import {
+  createMailboxPort,
+  createPlatform,
+  createWorkspacePort,
+  createWorkspaceState,
+} from "./hosted-runtime-workspace-entrypoint.harness.ts";
 import {
   drainHostedRuntimeLogWritesBestEffort,
 } from "../src/hosted-runtime/runtime-logs.ts";
@@ -239,5 +250,100 @@ describe("clinical records retrieval yield", () => {
     const [afterFirstFreshFailure] = (await readHostedSystemMailboxState(workspace.vaultRoot)).pending;
     expect(afterFirstFreshFailure?.consecutiveFailureCount).toBe(1);
     expect(Date.parse(afterFirstFreshFailure!.nextAttemptAt ?? "") - Date.parse(nextTick)).toBe(60_000);
+  });
+
+  it("preempts clinical retrieval before execution when background maintenance must yield", async () => {
+    const vaultRoot = await admit(0);
+    expect(await prepareHostedSystemMailboxItemForCheckpoint({
+      allowedRouteActions: ["run-clinical-records-sync"],
+      now: () => now,
+      runtime: runtime(),
+      runtimeEnv: {},
+      retainProcessedItemUntilRecorded: true,
+      shouldYieldBackgroundMaintenance: () => true,
+      vaultRoot,
+    })).toMatchObject({ status: "preempted", itemId: syncItem.itemId });
+    expect(mocks.execute).not.toHaveBeenCalled();
+    const [retained] = (await readHostedSystemMailboxState(vaultRoot)).pending;
+    expect(retained).toMatchObject({
+      itemId: syncItem.itemId,
+      lastErrorCode: null,
+      status: "pending",
+    });
+  });
+
+  it("defers workspace system-work kicks during foreground admission and flushes them once admission closes", async () => {
+    const vaultRoot = await admit(0);
+    let admittingForeground = true;
+    const completed = vi.fn();
+    const mutations: Promise<void>[] = [];
+    const workspaceState = createWorkspaceState({ userId: "member_synthetic", version: "1" });
+    mocks.execute.mockResolvedValueOnce({
+      bootstrapResult: null,
+      conversationMetrics: null,
+      deliveryIntentIds: [],
+      mailboxLane: "clinical-records",
+      nextWakeAt: null,
+      postCheckpointRecord: null,
+      redactedLogEntries: [],
+    });
+    const mailboxPort = createMailboxPort({ events: [], items: [] });
+    const workspacePort = createWorkspacePort({ checkpointRequests: [], events: [], workspace: workspaceState });
+    const basePlatform = createPlatform({ mailboxPort, workspacePort });
+    const runnerInput: HostedWorkspaceRunnerInput = {
+      checkpointRequestBuilder: createHostedWorkspaceSnapshotCheckpointRequestBuilder({
+        createSnapshot: async () => { throw new Error("Unexpected snapshot."); },
+        metadata: {
+          attemptId: "attempt_synthetic",
+          currentSnapshotRef: null,
+          expectedWorkspaceVersion: workspaceState.version,
+          leaseGeneration: "1",
+        },
+        workspace: workspaceState,
+      }),
+      checkpointRuntimeRedactedStatus: async () => ({ checkpointed: true, workspace: workspaceState }),
+      expectedUserId: "member_synthetic",
+      importItem: async () => ({ status: "imported" }),
+      limitPerLane: 10,
+      now: () => now,
+      platform: {
+        ...basePlatform,
+        mailboxPort,
+        workspacePort,
+      },
+      requestId: "request_synthetic",
+      shouldYieldDeviceImportPreparation: () => admittingForeground,
+      trackLocalWorkspaceMutationCompletion(promise) {
+        if (promise) mutations.push(promise);
+      },
+      vaultRoot,
+      workspace: workspaceState,
+    };
+    const systemWork = createHostedWorkspaceSystemWork({
+      preparation: {
+        assistantExecutionBlocked: false,
+        now: () => now,
+        operatorHomeRoot: null,
+        runtime: runtime(),
+        runtimeEnv: {},
+        vaultRoot,
+      },
+      runnerInput,
+      onCompleted: completed,
+      onFailure: vi.fn(),
+      settleOwnedMutations: async () => {
+        await Promise.allSettled(mutations);
+      },
+    });
+    systemWork.resume();
+    systemWork.kick(["run-clinical-records-sync"]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(mocks.execute).not.toHaveBeenCalled();
+
+    admittingForeground = false;
+    systemWork.flushDeferredKick();
+    await vi.waitFor(() => expect(completed).toHaveBeenCalledOnce());
+    expect(mocks.execute).toHaveBeenCalledOnce();
+    await systemWork.quiesce();
   });
 });

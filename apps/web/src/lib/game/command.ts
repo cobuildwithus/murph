@@ -277,13 +277,13 @@ function terms(input: Record<string, unknown>): GameTerms {
   return {
     ...optional(input.defaultTask, value => ({ defaultTask: words(value, "terms.defaultTask") })),
     checkInKind: input.checkInKind === undefined ? "any" : oneOf(input.checkInKind, "terms.checkInKind", GAME_CHECK_IN_KINDS),
-    schedule: schedule(record(input.schedule, "terms.schedule")),
+    schedule: parseGameSchedule(input.schedule),
     stakes: newStakes(input.stakes),
     tasks: list(input.tasks, "terms.tasks", 10).map((value): GameTask => {
       const task = record(value, "terms.tasks[]");
       return { seat: integer(task.seat, "terms.tasks[].seat", 0), text: words(task.text, "terms.tasks[].text") };
     }),
-    ...optional(input.lengthDays, (value) => ({ lengthDays: integer(value, "terms.lengthDays", GAME_MIN_LENGTH_DAYS, GAME_MAX_LENGTH_DAYS) })),
+    ...optional(input.lengthDays, (value) => ({ lengthDays: parseGameTermsLengthDays(value) })),
     ...optional(input.startsOn, (value) => ({ startsOn: calendarDate(value, "terms.startsOn") })),
   };
 }
@@ -314,7 +314,12 @@ function calendarDate(value: unknown, field: string): string {
   return date;
 }
 
-function schedule(input: Record<string, unknown>): GameSchedule {
+export function parseGameTermsLengthDays(value: unknown): number {
+  return integer(value, "terms.lengthDays", GAME_MIN_LENGTH_DAYS, GAME_MAX_LENGTH_DAYS);
+}
+
+export function parseGameSchedule(value: unknown, field = "terms.schedule"): GameSchedule {
+  const input = record(value, field);
   if (input.days !== undefined && input.count === undefined) {
     return { days: list(input.days, "terms.schedule.days", GAME_WEEKDAYS.length).map((day) => oneOf(day, "terms.schedule.days[]", GAME_WEEKDAYS)) };
   }
@@ -457,7 +462,7 @@ export function parseGameChange(value: unknown, allowSealedWords = false): GameC
     ...optional(input.tasks, parseChangedTasks),
     ...optional(input.stakes, parseChangedStakes),
     ...(input.stakesApplyToWholeGame === true ? { stakesApplyToWholeGame: true as const } : {}),
-    ...optional(input.schedule, (value) => ({ schedule: schedule(record(value, "schedule")) })),
+    ...optional(input.schedule, (value) => ({ schedule: parseGameSchedule(value, "schedule") })),
     ...optional(input.lengthDays, (value) => ({ lengthDays: integer(value, "lengthDays", 1, GAME_MAX_LENGTH_DAYS) })),
     ...optional(input.startsOn, (value) => ({ startsOn: nullable(value, (date) => calendarDate(date, "startsOn")) })),
   };
