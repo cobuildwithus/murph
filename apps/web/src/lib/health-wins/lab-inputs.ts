@@ -17,17 +17,14 @@ const units: Record<Analyte, string> = {
 const quantity = String.raw`([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*([A-Za-zµμ%][\wµμ%/.^²³]*))?`;
 const textInterval = new RegExp(`^${quantity}\\s*-\\s*${quantity}$`);
 const textLimit = new RegExp(`^([<>]=?)\\s*${quantity}$`);
-// A lab that prints one range sometimes names it: "Optimal <1.0", "Desirable: <200", "Reference range 0.6-1.2",
-// ">6729 nmol/L (preferred/optimal)". Only these words: a band named for a risk, a sex, an age or a fasting state
-// is one of several, so text that carries one stays unreadable.
-const good = "optimal|desirable|normal|preferred";
-const leadingLabel = new RegExp(`^(?:(?:${good}|reference|ref\\.?)(?:\\s+(?:range|interval))?)\\s*:?\\s*(?=[<>\\d.+-])`, "i");
-const trailingLabel = new RegExp(`\\s*\\((?:${good})(?:\\s*/\\s*(?:${good}))*\\)$`, "i");
+// A lab that prints one range sometimes names it: "Normal 70-99", "Reference range: 0.6-1.2". Only these names. A
+// target ("Optimal <1.0", "Desirable <200") is a goal, not where healthy results fall, and a band named for a risk, a
+// sex, an age or a fasting state is one of several, so text that carries one stays unreadable.
+const leadingLabel = /^(?:normal(?:\s+(?:range|interval))?|ref(?:erence|\.)?\s*(?:range|interval))\s*:?\s*(?=[<>\d.+-])/i;
 
 function parseTextRange(raw: string, unit: string | null) {
   // Lab reports write "≤80" and "70–90" as often as "<=80" and "70-90".
-  const text = raw.replace(/≤/g, "<=").replace(/≥/g, ">=").replace(/[–—]/g, "-")
-    .replace(leadingLabel, "").replace(trailingLabel, "");
+  const text = raw.replace(/≤/g, "<=").replace(/≥/g, ">=").replace(/[–—]/g, "-").replace(leadingLabel, "");
   const interval = textInterval.exec(text);
   if (interval) {
     const [, start, startUnit, end, endUnit] = interval;

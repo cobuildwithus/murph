@@ -4,7 +4,7 @@ import { labFlag, type LabBounds } from "./evidence";
 import { morningDraw, TYPICAL_RANGES, typicalRange, type Typical, type TypicalMember } from "./typical-ranges";
 
 const reading = (value: number, unit: string, flag: string | null = null, fasting = false, name = "Result",
-  more: { lab?: string | null; morning?: boolean } = {}) => ({ value, unit, flag, fasting, name, ...more });
+  more: { lab?: string | null } = {}) => ({ value, unit, flag, fasting, name, ...more });
 const woman = { sex: "female", age: 40 } as const, man = { sex: "male", age: 40 } as const;
 
 describe("Murph's typical lab ranges", () => {
@@ -98,75 +98,96 @@ describe("Murph's typical lab ranges", () => {
   });
 
   describe("DHEA-S", () => {
-    const dheas = (age: number | null, sex: "female" | "male", birthYearExact = true, value = 150) =>
-      typicalRange("dhea-sulfate", reading(value, "mcg/dL"), { sex, age, birthYearExact });
-    it("reads each sex against Mayo's interval for the member's age band", () => {
-      expect(dheas(25, "male")).toEqual({ low: 105, high: 728 });
-      expect(dheas(25, "female")).toEqual({ low: 83, high: 377 });
-      expect(dheas(36, "male")).toEqual({ low: 57, high: 522 });
-      expect(dheas(36, "female")).toEqual({ low: 45, high: 295 });
-      expect(dheas(45, "male", true, 100)).toEqual({ low: 34, high: 395 });
-      expect(dheas(45, "female", true, 100)).toEqual({ low: 27, high: 240 });
-      expect(dheas(55, "male", true, 100)).toEqual({ low: 20, high: 299 });
-      expect(dheas(55, "female", true, 100)).toEqual({ low: 16, high: 195 });
-      expect(dheas(65, "male", true, 100)).toEqual({ low: 12, high: 227 });
-      expect(dheas(65, "female", true, 100)).toEqual({ low: 9.7, high: 159 });
-      expect(dheas(90, "male", true, 100)).toEqual({ low: 6.6, high: 162 });
-      expect(dheas(90, "female", true, 100)).toEqual({ low: 5.3, high: 124 });
-      expect(dheas(25, "female", true, 80)).toEqual({ low: 83, high: 377 });
+    const dheas = (lab: string | null, age: number | null, sex: "female" | "male" | null,
+      { exact = true, value = 150, flag = null as string | null, name = "DHEA-Sulfate" } = {}) =>
+      typicalRange("dhea-sulfate", reading(value, "mcg/dL", flag, false, name, { lab }), { sex, age, birthYearExact: exact });
+    it("reads each laboratory's own band, and none from an unnamed one", () => {
+      // A woman turning 26: Quest's 22–30 runs from 14, Labcorp's 25–34 from 84.8, Mayo's 18–30 from 83.
+      expect(dheas("Quest Diagnostics", 26, "female")).toEqual({ low: 14, high: 349 });
+      expect(dheas("Labcorp", 26, "female")).toEqual({ low: 84.8, high: 378 });
+      expect(dheas("Mayo Clinic Laboratories", 26, "female")).toEqual({ low: 83, high: 377 });
+      expect(dheas(null, 26, "female")).toBeUndefined();
+      expect(dheas("Example Hospital Lab", 26, "female")).toBeUndefined();
+      // Quest's Nichols Institute prints its own interval on the report, not the regional table.
+      expect(dheas("Quest Diagnostics Nichols Institute", 26, "female")).toBeUndefined();
+      // The tables are immunoassays: a mass spectrometry result gets none.
+      expect(dheas("Quest Diagnostics", 26, "female", { name: "DHEA Sulfate, LC/MS/MS" })).toBeUndefined();
+      // 60 is normal at Quest and low at Labcorp and Mayo: a lab's Normal keeps a range that calls it low out.
+      expect(dheas("Quest", 26, "female", { value: 60, flag: "normal" })).toEqual({ low: 14, high: 349 });
+      expect(dheas("Labcorp", 26, "female", { value: 60, flag: "normal" })).toBeUndefined();
+      expect(dheas("Mayo", 26, "female", { value: 60, flag: "normal" })).toBeUndefined();
+      expect(dheas("Labcorp", 26, "female", { value: 60 })).toEqual({ low: 84.8, high: 378 });
+      // A man turning 60 at 320: high at Mayo (51–60, to 299), normal at Labcorp (55–64, to 344.2).
+      expect(dheas("Labcorp", 60, "male", { value: 320, flag: "normal" })).toEqual({ low: 48.9, high: 344.2 });
+      expect(dheas("Mayo", 60, "male", { value: 320, flag: "normal" })).toBeUndefined();
     });
     it("gives none where the draw may fall either side of a band edge", () => {
-      // Turning 30 in the draw's year: 29 or 30, both in 18–30. Turning 31: 30 or 31, across the edge.
-      expect(dheas(30, "male")).toEqual({ low: 105, high: 728 });
-      expect(dheas(31, "male")).toBeUndefined();
-      expect(dheas(32, "male")).toEqual({ low: 57, high: 522 });
-      expect(dheas(71, "female", true, 100)).toBeUndefined();
-      expect(dheas(72, "female", true, 100)).toEqual({ low: 5.3, high: 124 });
-      // Turning 18: possibly still 17, so no adult band.
-      expect(dheas(18, "male")).toBeUndefined();
-      expect(dheas(19, "male")).toEqual({ low: 105, high: 728 });
+      // Turning 30 in the draw's year: 29 or 30, both in Mayo's 18–30. Turning 31: 30 or 31, across the edge.
+      expect(dheas("Mayo", 30, "male")).toEqual({ low: 105, high: 728 });
+      expect(dheas("Mayo", 31, "male")).toBeUndefined();
+      expect(dheas("Mayo", 32, "male")).toEqual({ low: 57, high: 522 });
+      expect(dheas("Mayo", 71, "female", { value: 100 })).toBeUndefined();
+      expect(dheas("Mayo", 72, "female", { value: 100 })).toEqual({ low: 5.3, high: 124 });
+      // Quest's 61–70 and 70-and-over rows share 70: turning 70 is 69 or 70, turning 71 is 70 or 71.
+      expect(dheas("Quest", 70, "male", { value: 100 })).toEqual({ low: 20, high: 217 });
+      expect(dheas("Quest", 71, "male", { value: 100 })).toEqual({ low: 3, high: 225 });
+      // Labcorp's 15–19 band holds a member turning 18 whichever side of the birthday; Quest's adult rows start at 18.
+      expect(dheas("Labcorp", 18, "male")).toEqual({ low: 115.3, high: 459.6 });
+      expect(dheas("Quest", 18, "male")).toBeUndefined();
+      expect(dheas("Quest", 19, "male")).toEqual({ low: 20, high: 480 });
       // A birth year worked out from a stated age may be a year early: the member may be a year older still.
-      expect(dheas(30, "male", false)).toBeUndefined();
-      expect(dheas(29, "male", false)).toEqual({ low: 105, high: 728 });
-      expect(dheas(17, "male")).toBeUndefined();
-      expect(dheas(null, "male")).toBeUndefined();
-      expect(typicalRange("dhea-sulfate", reading(150, "mcg/dL"), { sex: null, age: 25, birthYearExact: true })).toBeUndefined();
+      expect(dheas("Mayo", 30, "male", { exact: false })).toBeUndefined();
+      expect(dheas("Mayo", 29, "male", { exact: false })).toEqual({ low: 105, high: 728 });
+      expect(dheas("Labcorp", 17, "male")).toBeUndefined();
+      expect(dheas("Quest", null, "male")).toBeUndefined();
+      expect(dheas("Quest", 25, null)).toBeUndefined();
     });
   });
 
   describe("cortisol", () => {
-    it("calls a draw morning by its test name, or by a 7–9 a.m. draw time when the name names no time", () => {
+    const cortisol = (lab: string | null, name = "Cortisol, AM", value = 12, flag: string | null = null) =>
+      typicalRange("cortisol", reading(value, "mcg/dL", flag, false, name, { lab }), man);
+    it("calls a draw morning only by its test name", () => {
       for (const name of ["Cortisol, AM", "Cortisol - A.M.", "CORTISOL AM", "Cortisol (8 a.m.)", "Morning cortisol"])
-        expect(morningDraw(name, null), name).toBe(true);
-      for (const name of ["Cortisol, PM", "Cortisol p.m.", "Cortisol, Evening", "Cortisol, Midnight", "Cortisol AM/PM"])
-        expect(morningDraw(name, "08:00"), name).toBe(false);
-      expect(morningDraw("Cortisol", "07:00")).toBe(true);
-      expect(morningDraw("Cortisol", "09:00")).toBe(true);
-      expect(morningDraw("Cortisol", "06:59")).toBe(false);
-      expect(morningDraw("Cortisol", "09:01")).toBe(false);
-      expect(morningDraw("Cortisol", "15:00")).toBe(false);
-      expect(morningDraw("Cortisol", null)).toBe(false);
+        expect(morningDraw(name), name).toBe(true);
+      for (const name of ["Cortisol", "Cortisol, PM", "Cortisol p.m.", "Cortisol, Evening", "Cortisol, Midnight",
+        "Cortisol AM/PM", "Cortisol, Total"])
+        expect(morningDraw(name), name).toBe(false);
       // A word that only contains "am" is no time.
-      expect(morningDraw("Cortisol, Amplified", null)).toBe(false);
+      expect(morningDraw("Cortisol, Amplified")).toBe(false);
+      expect(cortisol("Quest Diagnostics", "Cortisol")).toBeUndefined();
+      expect(cortisol("Quest Diagnostics", "Cortisol, PM")).toBeUndefined();
     });
-    it("reads a morning draw on its own laboratory's morning interval, and gives none otherwise", () => {
-      const cortisol = (lab: string | null, morning: boolean, value = 12, flag: string | null = null) =>
-        typicalRange("cortisol", reading(value, "mcg/dL", flag, false, "Cortisol", { lab, morning }), man);
-      expect(cortisol("Quest Diagnostics / Example Clinic", true)).toEqual({ low: 4, high: 22 });
-      expect(cortisol("LabCorp Burlington", true)).toEqual({ low: 6.2, high: 19.4 });
-      expect(cortisol("Laboratory Corporation of America", true)).toEqual({ low: 6.2, high: 19.4 });
-      expect(cortisol("Mayo Clinic Laboratories", true)).toEqual({ low: 7, high: 25 });
-      expect(typicalRange("cortisol", reading(12, "µg/dL", null, false, "Cortisol", { lab: "Quest", morning: true }), woman))
+    it("reads a morning test on its own laboratory's interval for its method, and gives none otherwise", () => {
+      expect(cortisol("Quest Diagnostics / Example Clinic")).toEqual({ low: 4, high: 22 });
+      expect(cortisol("Quest Diagnostics", "Cortisol, Total, LC/MS, AM")).toEqual({ low: 4.6, high: 20.6 });
+      expect(cortisol("LabCorp Burlington")).toEqual({ low: 6.2, high: 19.4 });
+      expect(cortisol("Laboratory Corporation of America")).toEqual({ low: 6.2, high: 19.4 });
+      expect(cortisol("Mayo Clinic Laboratories")).toEqual({ low: 7, high: 25 });
+      expect(cortisol("Mayo Clinic Laboratories", "Cortisol, Mass Spectrometry, AM")).toEqual({ low: 5, high: 25 });
+      expect(cortisol("Mayo Clinic Laboratories", "Cortisol (LC-MS/MS), a.m.")).toEqual({ low: 5, high: 25 });
+      // Labcorp's mass spectrometry interval isn't in the table.
+      expect(cortisol("Labcorp", "Cortisol, LC/MS/MS, AM")).toBeUndefined();
+      expect(typicalRange("cortisol", reading(12, "µg/dL", null, false, "Cortisol, AM", { lab: "Quest" }), woman))
         .toEqual({ low: 4, high: 22 });
-      expect(cortisol("Quest Diagnostics", false)).toBeUndefined();
-      expect(cortisol("Example Hospital Lab", true)).toBeUndefined();
-      expect(cortisol(null, true)).toBeUndefined();
-      expect(typicalRange("cortisol", reading(12, "nmol/L", null, false, "Cortisol", { lab: "Quest", morning: true }), man))
-        .toBeUndefined();
-      // 5.0 passes Quest's interval but sits under Labcorp's and Mayo's: each laboratory's word, not another's.
-      expect(cortisol("Quest", true, 5, "normal")).toEqual({ low: 4, high: 22 });
-      expect(cortisol("Labcorp", true, 5, "normal")).toBeUndefined();
-      expect(cortisol("Labcorp", true, 5)).toEqual({ low: 6.2, high: 19.4 });
+      expect(cortisol("Example Hospital Lab")).toBeUndefined();
+      expect(cortisol(null)).toBeUndefined();
+      expect(typicalRange("cortisol", reading(12, "nmol/L", null, false, "Cortisol, AM", { lab: "Quest" }), man)).toBeUndefined();
+      // 5.0 passes Quest's immunoassay and Mayo's mass spectrometry but sits under Labcorp's and Mayo's immunoassay.
+      expect(cortisol("Quest", "Cortisol, AM", 5, "normal")).toEqual({ low: 4, high: 22 });
+      expect(cortisol("Mayo", "Cortisol, AM, Mass Spec", 5, "normal")).toEqual({ low: 5, high: 25 });
+      expect(cortisol("Mayo", "Cortisol, AM", 5, "normal")).toBeUndefined();
+      expect(cortisol("Labcorp", "Cortisol, AM", 5, "normal")).toBeUndefined();
+      expect(cortisol("Labcorp", "Cortisol, AM", 5)).toEqual({ low: 6.2, high: 19.4 });
+    });
+    it("gives none to a stimulation, suppression or timed test, or a free, salivary or urine cortisol", () => {
+      for (const name of ["Cortisol, AM, post dexamethasone", "Cortisol AM (Dex Suppression)", "Cortisol, AM, suppressed",
+        "Cortisol AM, ACTH stimulated", "Cortisol, Cosyntropin, AM", "Cortisol stim AM", "Cortisol AM 30 min",
+        "Cortisol AM 60 Minutes", "Cortisol, AM, 1 hr", "Cortisol, Free, AM", "Salivary Cortisol, AM",
+        "Cortisol, Saliva, Morning", "Cortisol, Urine, AM", "Urinary free cortisol, morning", "Cortisol, AM, LC/MS, post dexamethasone"]) {
+        expect(cortisol("Quest Diagnostics", name), name).toBeUndefined();
+        expect(cortisol("Mayo Clinic Laboratories", name), name).toBeUndefined();
+      }
     });
   });
 
@@ -264,11 +285,80 @@ describe("Murph's typical lab ranges", () => {
       expect(typeof TYPICAL_RANGES[key], key).toBe("string");
   });
 
+  // Every laboratory interval pinned to the numbers its source prints, so a wrong number in the table fails here.
+  describe("each laboratory interval, as its source prints it", () => {
+    type Sex = "female" | "male";
+    type Pin = [key: string, lab: string | null, name: string, unit: string, sex: Sex, age: number,
+      low: number | undefined, high: number | undefined, exclusive: true | undefined];
+    const at = (key: string, lab: string | null, name: string, unit: string) =>
+      (sex: Sex, age: number, low?: number, high?: number, exclusive?: true): Pin =>
+        [key, lab, name, unit, sex, age, low, high, exclusive];
+    const dheas = (lab: string) => at("dhea-sulfate", lab, "DHEA-Sulfate", "mcg/dL");
+    const quest = dheas("Quest Diagnostics"), labcorp = dheas("Labcorp"), mayo = dheas("Mayo Clinic Laboratories");
+    const direct = at("free-testosterone", "Labcorp", "Free Testosterone(Direct)", "pg/mL");
+    const labcorpCalc = at("free-testosterone", "Labcorp", "Free Testosterone (Calc)", "pg/mL");
+    const questCalc = at("free-testosterone", "Quest", "Free Testosterone (Calc)", "pg/mL");
+    const dialysis = at("free-testosterone", "Labcorp", "Free Testosterone, Equilibrium Dialysis", "pg/mL");
+    const morning = (lab: string, name = "Cortisol, AM") => at("cortisol", lab, name, "mcg/dL");
+    const particles = (key: string, name: string) => at(key, null, name, "nmol/L");
+    it.each([
+      // Quest, DHEA Sulfate, Immunoassay (402), regional laboratories.
+      quest("female", 20, 44, 286), quest("male", 20, 20, 480), quest("female", 26, 14, 349), quest("male", 26, 74, 617),
+      quest("female", 36, 19, 237), quest("male", 36, 93, 415), quest("female", 46, 15, 205), quest("male", 46, 61, 442),
+      quest("female", 56, 5, 167), quest("male", 56, 32, 279), quest("female", 66, 9, 118), quest("male", 66, 20, 217),
+      quest("female", 80, 4, 157), quest("male", 80, 3, 225),
+      // Labcorp, DHEA Sulfate (004020).
+      labcorp("female", 19, 110, 433.2), labcorp("male", 19, 115.3, 459.6), labcorp("female", 22, 110, 431.7),
+      labcorp("male", 22, 164.3, 530.5), labcorp("female", 30, 84.8, 378), labcorp("male", 30, 138.5, 475.2),
+      labcorp("female", 40, 57.3, 279.2), labcorp("male", 40, 102.6, 416.3), labcorp("female", 50, 41.2, 243.7),
+      labcorp("male", 50, 71.6, 375.4), labcorp("female", 60, 29.4, 220.5), labcorp("male", 60, 48.9, 344.2),
+      labcorp("female", 70, 20.4, 186.6), labcorp("male", 70, 30.9, 295.6), labcorp("female", 80, 13.9, 142.8),
+      labcorp("male", 80, 20.8, 226.4),
+      // Mayo, DHES1.
+      mayo("female", 25, 83, 377), mayo("male", 25, 105, 728), mayo("female", 36, 45, 295), mayo("male", 36, 57, 522),
+      mayo("female", 46, 27, 240), mayo("male", 46, 34, 395), mayo("female", 56, 16, 195), mayo("male", 56, 20, 299),
+      mayo("female", 66, 9.7, 159), mayo("male", 66, 12, 227), mayo("female", 80, 5.3, 124), mayo("male", 80, 6.6, 162),
+      // Labcorp, Testosterone, Free, Direct (144980).
+      direct("male", 25, 9.3, 26.5), direct("male", 35, 8.7, 25.1), direct("male", 45, 6.8, 21.5),
+      direct("male", 55, 7.2, 24), direct("male", 70, 6.6, 18.1), direct("female", 40, undefined, 4.2),
+      // Labcorp, Testosterone Free, Profile II, calculated (070130).
+      labcorpCalc("female", 25, 1.1, 12.9), labcorpCalc("male", 25, 47.7, 173.9), labcorpCalc("female", 36, 0.7, 7.9),
+      labcorpCalc("male", 36, 42.3, 190), labcorpCalc("female", 46, 0.5, 6), labcorpCalc("male", 46, 30.3, 183.2),
+      labcorpCalc("female", 56, 0.4, 6.7), labcorpCalc("male", 56, 35.8, 168.2), labcorpCalc("female", 66, 0.4, 7),
+      labcorpCalc("male", 66, 34.7, 150.3), labcorpCalc("female", 76, 0.3, 5.7), labcorpCalc("male", 76, 31.7, 120.8),
+      labcorpCalc("female", 90, 0.2, 5.6), labcorpCalc("male", 90, 20.7, 97.4),
+      // Quest, Testosterone Free, Calculation (18944).
+      questCalc("female", 40, 0.2, 5), questCalc("male", 40, 46, 224), questCalc("female", 80, 0.3, 5), questCalc("male", 80, 6, 73),
+      // Labcorp, free testosterone by equilibrium dialysis (500726), adults.
+      dialysis("female", 40, 1.1, 6.3), dialysis("male", 40, 52, 280),
+      // Morning cortisol: Quest 367 and 11281, Labcorp 004051, Mayo CORT and CINP.
+      morning("Quest Diagnostics")("male", 40, 4, 22), morning("Quest Diagnostics", "Cortisol, AM, LC/MS")("male", 40, 4.6, 20.6),
+      morning("Labcorp")("male", 40, 6.2, 19.4), morning("Mayo Clinic Laboratories")("male", 40, 7, 25),
+      morning("Mayo Clinic Laboratories", "Cortisol, AM, LC-MS/MS")("male", 40, 5, 25),
+      // Red-cell magnesium: Quest 623, Labcorp 080283.
+      at("magnesium-rbc", "Quest Diagnostics", "Magnesium, RBC", "mg/dL")("female", 40, 4, 6.4),
+      at("magnesium-rbc", "Labcorp", "Magnesium, RBC", "mg/dL")("female", 40, 3.7, 7),
+      // Total PSA: Quest 5363 and Labcorp 010322 print the same limit for any adult man.
+      at("psa-total", null, "PSA, Total", "ng/mL")("male", 40, undefined, 4),
+      // LDL particles: Quest Cardio IQ ion mobility (91604), Labcorp NMR LipoProfile (884247).
+      particles("ldl-particle-number", "LDL Particle Number, Ion Mobility")("male", 40, undefined, 1138, true),
+      particles("ldl-particle-number", "LDL-P (NMR)")("male", 40, undefined, 1000, true),
+      particles("ldl-small-particles", "LDL Small, Ion Mobility")("male", 40, undefined, 142, true),
+      particles("ldl-small-particles", "Small LDL-P (NMR)")("male", 40, undefined, 527),
+      particles("ldl-medium-particles", "LDL Medium, Ion Mobility")("male", 40, undefined, 215, true),
+    ])("%s at %s, %s in %s: a %s turning %s", (key, lab, name, unit, sex, age, low, high, exclusive) => {
+      const inside = low === undefined ? high! / 2 : (low + high!) / 2;
+      const expected = { ...(low !== undefined && { low }), ...(high !== undefined && { high }), ...(exclusive && { exclusive }) };
+      expect(typicalRange(key, reading(inside, unit, null, false, name, { lab }), { sex, age, birthYearExact: true }))
+        .toEqual(expected);
+    });
+  });
+
   // Every entry, generated: a value just inside each limit reads normal and one just outside reads past it, and a
   // value the lab flagged the other way never gets the range.
   describe("every entry", () => {
-    const names = ["hs-CRP", "LDL Particle Number, Ion Mobility", "LDL-P (NMR)", "Free Testosterone (Calc)",
-      "Free Testosterone(Direct)", "Free Testosterone, Equilibrium Dialysis"];
+    const names = ["Result", "hs-CRP", "LDL Particle Number, Ion Mobility", "LDL-P (NMR)", "Free Testosterone (Calc)",
+      "Free Testosterone(Direct)", "Free Testosterone, Equilibrium Dialysis", "Cortisol, AM", "Cortisol, AM, LC/MS"];
     const labs = ["Quest Diagnostics", "Labcorp", "Mayo Clinic Laboratories"];
     const cases = Object.entries(TYPICAL_RANGES).flatMap(([key, entries]) => typeof entries === "string" ? [] :
       entries.flatMap((entry, index) => ("female" in entry.range
@@ -278,12 +368,12 @@ describe("Murph's typical lab ranges", () => {
         })
         : [{ key, index, entry, sex: "male" as const, range: entry.range as LabBounds }])));
     const setup = ({ entry, sex }: { entry: Typical; sex: "female" | "male" }) => {
-      const name = entry.named ? names.find((n) => entry.named!.test(n)) : "Result";
+      const name = names.find((n) => (!entry.named || entry.named.test(n)) && (!entry.morning || morningDraw(n)));
       const lab = entry.lab ? labs.find((l) => entry.lab!.test(l)) : null;
       const [from, to] = entry.ages ?? [40, 40];
-      const age = entry.ages ? (to === Infinity ? from + 5 : Math.min(from + 1, to)) : 40;
-      return { name, lab, member: { sex, age, birthYearExact: true }, unit: [entry.unit].flat()[0]!, fasting: entry.fasting === true,
-        morning: entry.morning === true, ages: [from, to] };
+      // The youngest age certainly inside the band, and an adult's.
+      const age = entry.ages ? (to === Infinity ? from + 5 : Math.min(Math.max(from + 1, 19), to)) : 40;
+      return { name, lab, member: { sex, age, birthYearExact: true }, unit: [entry.unit].flat()[0]!, fasting: entry.fasting === true };
     };
     it("can be reached: every qualifier has a sample that names it", () => {
       expect(cases.length).toBeGreaterThan(100);
@@ -294,9 +384,9 @@ describe("Murph's typical lab ranges", () => {
       }
     });
     it.each(cases.map((c) => [`${c.key} #${c.index} ${c.sex}`, c] as const))("%s", (_, c) => {
-      const { name, lab, member, unit, fasting, morning } = setup(c);
+      const { name, lab, member, unit, fasting } = setup(c);
       const at = (value: number, flag: string | null = null) =>
-        typicalRange(c.key, { value, unit, flag, fasting, name: name!, lab, morning }, member);
+        typicalRange(c.key, { value, unit, flag, fasting, name: name!, lab }, member);
       const step = (bound: number) => Math.max(Math.abs(bound), 1) * 1e-6;
       const { low, high, exclusive } = c.range;
       const sides = [...(low === undefined ? [] : [[low, -1, "low"] as const]), ...(high === undefined ? [] : [[high, 1, "high"] as const])];
@@ -317,7 +407,7 @@ describe("Murph's typical lab ranges", () => {
         expect(at(inside, "normal")).toEqual(c.range);
       }
       // A member known to be under 18 never gets it.
-      expect(typicalRange(c.key, { value: sides[0]![0], unit, flag: null, fasting, name: name!, lab, morning }, { ...member, age: 17 }))
+      expect(typicalRange(c.key, { value: sides[0]![0], unit, flag: null, fasting, name: name!, lab }, { ...member, age: 17 }))
         .toBeUndefined();
     });
   });

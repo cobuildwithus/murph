@@ -38,7 +38,7 @@ import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
 import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
-import { morningDraw, typicalRange } from "./typical-ranges";
+import { typicalRange } from "./typical-ranges";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
 const metricKeys = ["activity-minutes", ...model.feeds.projectable.filter((k) => !pressureKeys.includes(k))];
@@ -677,26 +677,18 @@ function appendLatestMarkers(
 }
 
 type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear" | "birthYearPrecision">;
-/** The draw's clock time in the member's time zone, only from a collection instant that falls on the result's own day there. */
-function drawTime(row: BrowserVaultLabResultRow, timeZone: string) {
-  const at = row.collectedAt;
-  if (!at || !/T\d\d:\d\d.*(?:Z|[+-]\d\d:\d\d)$/i.test(at) || !Number.isFinite(Date.parse(at))) return null;
-  const local = localPressureTime(new Date(at), timeZone);
-  return local.slice(0, 10) === row.date ? local.slice(11) : null;
-}
 /**
  * Murph's typical range for a result, only where its lab printed no range at all, readable or not. A result the lab
  * left unflagged on a report where it flagged others is one it passed, so the range may only agree with that. The
  * member's age at the draw is the age they turn that year.
  */
-function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, unit: string | null, member: Member,
-  timeZone: string) {
+function typicalFor(row: BrowserVaultLabResultRow, key: string, value: number, unit: string | null, member: Member) {
   if (row.referenceRange) return undefined;
   const unflagged = !row.flag || row.flag === "unknown";
   const passed = unflagged && ["normal", "abnormal", "mixed"].includes(row.parentResultStatus);
   const { biologicalSex: sex, birthYear, birthYearPrecision } = member;
   return typicalRange(key, { value, unit, flag: passed ? "normal" : row.flag, fasting: row.fastingStatus === "fasting",
-    name: row.analyte, lab: row.labName, morning: morningDraw(row.analyte, drawTime(row, timeZone)) },
+    name: row.analyte, lab: row.labName },
   { sex, age: birthYear === null ? null : Number(row.date.slice(0, 4)) - birthYear, birthYearExact: birthYearPrecision === "exact" });
 }
 
@@ -733,7 +725,7 @@ function readLabs(
     group.push(draw);
     byMarker.set(def.key, group);
     if (!reading) continue;
-    const typical = typicalFor(row, def.key, reading.value, unit, member, timeZone);
+    const typical = typicalFor(row, def.key, reading.value, unit, member);
     display.set(draw, {
       date: row.date,
       key: def.key,

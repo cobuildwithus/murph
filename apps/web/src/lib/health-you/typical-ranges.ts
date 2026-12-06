@@ -110,19 +110,39 @@ const particles = (ionMobility: LabBounds, nmr: LabBounds | null, what: string):
   ...(nmr ? [{ unit: "nmol/L", range: nmr, named: NMR, source: `${NMR_LIPOPROFILE} for ${what}` }] : []),
 ];
 
-// Mayo's adult DHEA-S intervals fall with age, in bands for each sex.
-const DHEAS = banded("mcg/dL", [
-  [18, 30, [83, 377], [105, 728]],
-  [31, 40, [45, 295], [57, 522]],
-  [41, 50, [27, 240], [34, 395]],
-  [51, 60, [16, 195], [20, 299]],
-  [61, 70, [9.7, 159], [12, 227]],
-  [71, Infinity, [5.3, 124], [6.6, 162]],
-], mayo("Dehydroepiandrosterone Sulfate, Serum (DHES1)", 113595));
+// Mass spectrometry reads cortisol and DHEA-S on a different scale from the immunoassays the intervals below come from.
+const MASS_SPEC = String.raw`mass\s*spec|lc[\s/-]*ms|ms\s*/\s*ms`;
+const NOT_MASS_SPEC = new RegExp(`^(?!.*(?:${MASS_SPEC}))`, "iu");
 
-// Cortisol follows the time of day: each laboratory's adult morning interval, for a morning draw from that laboratory.
-const CORTISOL_AM = (range: LabBounds, lab: RegExp, source: string): Typical =>
-  ({ unit: "mcg/dL", range, lab, morning: true, source });
+// DHEA-S falls with age, and the laboratories' bands differ widely (a woman of 25 runs from 14 mcg/dL at Quest, 84.8
+// at Labcorp and 83 at Mayo), so a result gets its own laboratory's band, and none from an unnamed one. Quest's
+// regional laboratories print one table; its Nichols Institute prints its own on the report.
+const QUEST_REGIONAL = /^(?!.*nichols).*(?<![a-z])quest(?![a-z])/iu;
+const DHEAS: Typical[] = [
+  ...banded("mcg/dL", [
+    [18, 21, [44, 286], [20, 480]], [22, 30, [14, 349], [74, 617]], [31, 40, [19, 237], [93, 415]],
+    [41, 50, [15, 205], [61, 442]], [51, 60, [5, 167], [32, 279]], [61, 70, [9, 118], [20, 217]],
+    [70, Infinity, [4, 157], [3, 225]],
+  ], `${quest("DHEA Sulfate, Immunoassay", 402)}, regional laboratories`, { named: NOT_MASS_SPEC, lab: QUEST_REGIONAL }),
+  ...banded("mcg/dL", [
+    [15, 19, [110, 433.2], [115.3, 459.6]], [20, 24, [110, 431.7], [164.3, 530.5]], [25, 34, [84.8, 378], [138.5, 475.2]],
+    [35, 44, [57.3, 279.2], [102.6, 416.3]], [45, 54, [41.2, 243.7], [71.6, 375.4]], [55, 64, [29.4, 220.5], [48.9, 344.2]],
+    [65, 74, [20.4, 186.6], [30.9, 295.6]], [75, Infinity, [13.9, 142.8], [20.8, 226.4]],
+  ], labcorp("Dehydroepiandrosterone (DHEA) Sulfate", "004020"), { named: NOT_MASS_SPEC, lab: LABCORP }),
+  ...banded("mcg/dL", [
+    [18, 30, [83, 377], [105, 728]], [31, 40, [45, 295], [57, 522]], [41, 50, [27, 240], [34, 395]],
+    [51, 60, [16, 195], [20, 299]], [61, 70, [9.7, 159], [12, 227]], [71, Infinity, [5.3, 124], [6.6, 162]],
+  ], mayo("Dehydroepiandrosterone Sulfate, Serum (DHES1)", 113595), { named: NOT_MASS_SPEC, lab: MAYO }),
+];
+
+// Cortisol follows the time of day and the method: each laboratory's adult morning interval for its own method, for a
+// test named for the morning. A stimulation, suppression or timed test, or a free, salivary or urine cortisol, has
+// cut-offs of its own.
+const NOT_BASAL = String.raw`(?<![a-z])(?:dex|suppress|acth|cosyntropin|stim|saliv|free|urin)|\d\s*-?\s*(?:min|h(?:ou)?r)`;
+const CORTISOL_IMMUNOASSAY = new RegExp(`^(?!.*(?:${NOT_BASAL}|${MASS_SPEC}))`, "iu");
+const CORTISOL_MASS_SPEC = new RegExp(`^(?!.*(?:${NOT_BASAL}))(?=.*(?:${MASS_SPEC}))`, "iu");
+const CORTISOL_AM = (range: LabBounds, lab: RegExp, named: RegExp, source: string): Typical =>
+  ({ unit: "mcg/dL", range, lab, named, morning: true, source });
 
 // Free testosterone differs several-fold by method, and the laboratories disagree within a method (equilibrium
 // dialysis runs 35–155 pg/mL at one and 52–280 at another): the result must name both its method and its laboratory.
@@ -258,11 +278,18 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "sex-hormone-binding-globulin": sexed("nmol/L", [18, 144], [10, 57], `${ABIM} (women not pregnant)`),
   "dhea-sulfate": DHEAS,
   prolactin: all("ng/mL", undefined, 20, ABIM, true),
-  // The laboratories' morning intervals differ (Quest's runs from 4.0, Mayo's from 7), so the draw's own laboratory's.
+  // The laboratories' morning intervals differ (Quest's immunoassay runs from 4.0, Mayo's from 7), so the draw's own
+  // laboratory's, for its method: a test not named for mass spectrometry is the laboratory's immunoassay.
   cortisol: [
-    CORTISOL_AM(bounds(4, 22), QUEST, `${quest("Cortisol, Total", 367)}: adult 8 a.m. (7–9 a.m.) specimen 4.0–22.0 mcg/dL`),
-    CORTISOL_AM(bounds(6.2, 19.4), LABCORP, `${labcorp("Cortisol", "004051")}: AM 6.2–19.4 µg/dL`),
-    CORTISOL_AM(bounds(7, 25), MAYO, `${mayo("Cortisol, Serum", 8545)}: 18 years and over, a.m. 7–25 mcg/dL`),
+    CORTISOL_AM(bounds(4, 22), QUEST, CORTISOL_IMMUNOASSAY,
+      `${quest("Cortisol, Total", 367)}: immunoassay, adult 8 a.m. (7–9 a.m.) specimen 4.0–22.0 mcg/dL`),
+    CORTISOL_AM(bounds(4.6, 20.6), QUEST, CORTISOL_MASS_SPEC,
+      `${quest("Cortisol, Total, LC/MS", 11281)}: adult 8:00–10:00 AM 4.6–20.6 mcg/dL`),
+    CORTISOL_AM(bounds(6.2, 19.4), LABCORP, CORTISOL_IMMUNOASSAY, `${labcorp("Cortisol", "004051")}: AM 6.2–19.4 µg/dL`),
+    CORTISOL_AM(bounds(7, 25), MAYO, CORTISOL_IMMUNOASSAY,
+      `${mayo("Cortisol, Serum (CORT), immunoassay", 8545)}: 18 years and over, a.m. 7–25 mcg/dL`),
+    CORTISOL_AM(bounds(5, 25), MAYO, CORTISOL_MASS_SPEC,
+      `${mayo("Cortisol, Mass Spectrometry, Serum (CINP)", 9369)}: a.m. 5–25 mcg/dL`),
   ],
   // Many urologists read a lower limit for younger men; 4.0 is the one the laboratories print for any adult man.
   "psa-total": sexed("ng/mL", null, [undefined, 4], `${quest("PSA, Total", 5363)}: male ≤4.00 ng/mL, female not established; `
@@ -304,12 +331,11 @@ const unitKey = (unit: string | null) => normalizeUnit(unit)?.replace(/^(?:µ|μ
 const AM = /(?<![a-z])(?:a\.?\s?m\.?|morning)(?![a-z])/iu;
 const NOT_AM = /(?<![a-z])(?:p\.?\s?m\.?|afternoon|evening|(?:mid)?night)(?![a-z])/iu;
 /**
- * A morning draw is one whose test name says AM or morning, or, when the name names no time, one drawn 7:00–9:00
- * local time: the window Quest gives for its 8 a.m. interval. Labcorp and Mayo name no wider one.
+ * A morning draw is one whose test name says AM or morning and names no later time. The collection clock is no
+ * witness: a report read from a document may stamp its local wall time as UTC.
  */
-export function morningDraw(name: string, localTime: string | null) {
-  if (NOT_AM.test(name)) return false;
-  return AM.test(name) || (localTime !== null && localTime >= "07:00" && localTime <= "09:00");
+export function morningDraw(name: string) {
+  return AM.test(name) && !NOT_AM.test(name);
 }
 
 export interface TypicalMember {
@@ -330,18 +356,17 @@ export interface TypicalReading {
   fasting: boolean;
   name: string;
   lab?: string | null;
-  morning?: boolean;
 }
 
 function fits(e: Typical, reading: TypicalReading, unit: string | null, member: TypicalMember) {
   return [e.unit].flat().some((u) => unitKey(u) === unit) && (!e.fasting || reading.fasting)
     && (!e.named || e.named.test(reading.name)) && (!e.lab || e.lab.test(reading.lab ?? ""))
-    && (!e.morning || reading.morning === true) && (!e.ages || inBand(e.ages, member));
+    && (!e.morning || morningDraw(reading.name)) && (!e.ages || inBand(e.ages, member));
 }
 
 /**
  * Murph's typical range for a result its lab sent without one, in the result's own unit, for this member's sex and
- * age and the draw's fasting state, test name, laboratory and time. None when the key has none, when it can't apply,
+ * age and the draw's fasting state, test name and laboratory. None when the key has none, when it can't apply,
  * for a member known to be under 18 at the draw, or when any word the lab gave disagrees with where the range puts
  * the value: the lab's own word wins.
  */
