@@ -909,7 +909,7 @@ function shouldPreemptHostedBackgroundSystemMailboxItem(
   input: { shouldYieldBackgroundMaintenance?: (() => boolean) | null },
   item: HostedSystemMailboxPendingItem,
 ): boolean {
-  return isHostedResumableBackgroundSystemAction(item.routeAction)
+  return retainsHostedYieldedSystemPass(item.routeAction)
     && input.shouldYieldBackgroundMaintenance?.() === true;
 }
 
