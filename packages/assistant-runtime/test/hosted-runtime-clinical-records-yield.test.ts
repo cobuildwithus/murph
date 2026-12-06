@@ -13,7 +13,12 @@ import {
   createHostedWorkspaceSnapshotCheckpointRequestBuilder,
   type HostedWorkspaceRunnerInput,
 } from "../src/hosted-runtime/workspace-runner.ts";
-import { createWorkspaceState } from "./hosted-runtime-workspace-entrypoint.harness.ts";
+import {
+  createMailboxPort,
+  createPlatform,
+  createWorkspacePort,
+  createWorkspaceState,
+} from "./hosted-runtime-workspace-entrypoint.harness.ts";
 import {
   drainHostedRuntimeLogWritesBestEffort,
 } from "../src/hosted-runtime/runtime-logs.ts";
@@ -282,6 +287,9 @@ describe("clinical records retrieval yield", () => {
       postCheckpointRecord: null,
       redactedLogEntries: [],
     });
+    const mailboxPort = createMailboxPort({ events: [], items: [] });
+    const workspacePort = createWorkspacePort({ checkpointRequests: [], events: [], workspace: workspaceState });
+    const basePlatform = createPlatform({ mailboxPort, workspacePort });
     const runnerInput: HostedWorkspaceRunnerInput = {
       checkpointRequestBuilder: createHostedWorkspaceSnapshotCheckpointRequestBuilder({
         createSnapshot: async () => { throw new Error("Unexpected snapshot."); },
@@ -290,7 +298,6 @@ describe("clinical records retrieval yield", () => {
           currentSnapshotRef: null,
           expectedWorkspaceVersion: workspaceState.version,
           leaseGeneration: "1",
-          requestId: "request_synthetic",
         },
         workspace: workspaceState,
       }),
@@ -300,15 +307,9 @@ describe("clinical records retrieval yield", () => {
       limitPerLane: 10,
       now: () => now,
       platform: {
-        artifactStore: { async get() { return null; }, async put() {} },
-        mailboxPort: {
-          async ack() { return { ackedCount: 0, consumedSeq: "0", lane: "system", userId: "member_synthetic" }; },
-          async fetch() { return { hasMore: false, items: [], laneHighWaters: { conversation: "0", system: "0" } }; },
-        },
-        workspacePort: {
-          async checkpointWorkspace() { return { checkpointed: true, workspace: workspaceState }; },
-          async readWorkspace() { return { workspace: workspaceState }; },
-        },
+        ...basePlatform,
+        mailboxPort,
+        workspacePort,
       },
       requestId: "request_synthetic",
       shouldYieldDeviceImportPreparation: () => admittingForeground,
