@@ -96,10 +96,18 @@ function comparableLabResult(point: MetricPoint, value: number | null, specimen:
   const bloodCount = definition?.key === "white-blood-cell-count";
   const specimenKind = bloodCount && isWholeBloodSpecimen(specimen) ? "whole_blood" : readLabSpecimenKind(specimen);
   // Keep the reported value available even when it cannot be compared as a circulating cell count.
-  const incompatibleCount = bloodCount && specimen != null && specimenKind !== "whole_blood";
+  const incompatibleCount = bloodCount && specimen != null && specimenKind !== "whole_blood" && !namesBlood(specimen);
   const normalizedValue = comparableUnit === null || incompatibleCount ? null : comparableValue;
   const normalizedUnit = normalizedValue === null ? null : comparableUnit;
   return { normalizedUnit, normalizedValue, specimenKind };
+}
+
+/**
+ * A report that names blood beside other specimens ("blood_and_urine") cannot say which one a result came from, so
+ * its specimen is unknown for a blood count rather than one that rules the count out.
+ */
+function namesBlood(specimen: unknown) {
+  return typeof specimen === "string" && specimen.toLowerCase().split(/[^a-z]+/u).includes("blood");
 }
 
 function readLabSpecimenKind(value: unknown): BrowserVaultLabSpecimenKind | null {

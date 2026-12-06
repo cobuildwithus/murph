@@ -309,6 +309,42 @@ test("publishes only comparable circulating WBC while preserving the source resu
   assert.doesNotMatch(JSON.stringify(counts), /venous blood|capillary blood|specimenType|urine/u);
 });
 
+test("counts a blood result from a report that names blood beside another specimen, in a calculated unit", async () => {
+  const count = { analyte: "White blood cells", unit: "Thousand/uL", value: 4.1 };
+  const tests = [
+    createLabTest("evt_mixed", "2030-01-01T09:00:00Z", [
+      count,
+      { analyte: "LDL cholesterol", unit: "mg/dL (calc)", value: 88 },
+      { analyte: "Non-HDL cholesterol", unit: "mg/dL (calc)", value: 124 },
+      { analyte: "Iron saturation", unit: "% (calc)", value: 30 },
+      { analyte: "Red blood cell count", unit: "Million/uL", value: 5.1 },
+    ], "blood_and_urine"),
+    createLabTest("evt_listed", "2030-02-01T09:00:00Z", [count], "blood_urine"),
+    createLabTest("evt_cell_free", "2030-03-01T09:00:00Z", [count], "serum_and_urine"),
+    createLabTest("evt_non_hdl_si", "2030-04-01T09:00:00Z", [
+      { analyte: "Non-HDL cholesterol", unit: "mmol/L", value: 3 },
+    ]),
+  ];
+  const vault = createVaultReadModel({ entities: tests, metadata: null, vaultRoot: "browser://vault" });
+  const replica = await createBrowserVaultReplica({
+    generatedAt: "2030-06-01T12:00:00Z", metricPoints: buildMetricProjection(vault).metricPoints,
+    sourceBundleHash: "6".repeat(64), vault,
+  });
+  const labs = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).labResults;
+  const read = (metricKey: string) =>
+    labs.list({ metricKey }).map(row => [row.date, row.specimenKind, row.normalizedValue, row.normalizedUnit]);
+  // Neither serum nor urine holds a circulating count.
+  assert.deepEqual(read("white-blood-cell-count"), [
+    ["2030-01-01", null, 4.1, "10^3/uL"], ["2030-02-01", null, 4.1, "10^3/uL"], ["2030-03-01", null, null, null],
+  ]);
+  assert.deepEqual(read("ldl-c"), [["2030-01-01", null, 88, "mg/dL"]]);
+  assert.deepEqual(read("non-hdl-cholesterol"), [
+    ["2030-01-01", null, 124, "mg/dL"], ["2030-04-01", "serum", 116.01, "mg/dL"],
+  ]);
+  assert.deepEqual(read("iron-saturation"), [["2030-01-01", null, 30, "percent"]]);
+  assert.deepEqual(read("red-blood-cell-count"), [["2030-01-01", null, 5.1, "10^6/uL"]]);
+});
+
 test("lab-only aliases preserve manual metric selection and goal authority", async () => {
   const vault = createVaultReadModel({
     entities: [

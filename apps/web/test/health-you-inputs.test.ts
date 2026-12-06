@@ -363,6 +363,38 @@ describe("dated private replica projections", () => {
     expect(score(read(r).evidence, today)?.rows.wbc).toBeUndefined();
     expect(buildViews(read(r)).markers[key]).toBeUndefined();
   });
+  it("shows each marker's newest draw in any unit the catalog names, and the age reads it over an older one", () => {
+    const r = replica();
+    const older = offset(today, -40);
+    const result = (metricKey: string, date: string, unit: string, value: number) => ({
+      rowSchema: "murph.browser-vault.lab-result-row.v1" as const, id: metricKey + date, date,
+      observedAt: date + "T09:00:00Z", metricKey, biomarkerKey: null, analyte: metricKey, sourceLabel: null,
+      labName: null, textValue: null, comparator: null, drawId: "draw-" + date, fastingStatus: "unknown" as const,
+      parentResultStatus: "normal" as const, referenceRange: null, flag: null, specimenKind: null,
+      unit, value, normalizedUnit: unit, normalizedValue: value,
+    });
+    r.labResultRows = [
+      result("total-testosterone", older, "nmol/L", 20),
+      result("total-testosterone", today, "ng/dL", 580),
+      // A replica published before "(calc)" was read keeps the printed unit on a result the catalog leaves unconverted.
+      result("non-hdl-cholesterol", older, "mg/dL", 150),
+      result("non-hdl-cholesterol", today, "mg/dL (calc)", 124),
+      result("red-blood-cell-count", today, "10^6/uL", 5.1),
+      result("follicle-stimulating-hormone", today, "mIU/mL", 6.1),
+      result("omega-3-total-omegacheck", today, "% by wt", 6.3),
+      // A unit no conversion names stays off the page.
+      result("free-t4", today, "see note", 1.1),
+    ];
+    const input = read(r);
+    const { markers } = buildViews(input);
+    expect(markers["total-testosterone"]).toMatchObject({ value: 580, unit: "ng/dL" });
+    expect(markers["non-hdl-cholesterol"]).toMatchObject({ value: 124, unit: "mg/dL" });
+    expect(markers["red-blood-cell-count"]).toMatchObject({ value: 5.1, unit: "million/µL" });
+    expect(markers["follicle-stimulating-hormone"]).toMatchObject({ value: 6.1, unit: "mIU/mL" });
+    expect(markers["omega-3-total-omegacheck"]).toMatchObject({ value: 6.3, unit: "%" });
+    expect(markers["free-t4"]).toBeUndefined();
+    expect(score(input.evidence, today)?.rows.non_hdl?.value).toBe(124);
+  });
   it("reads each marker's flag and range from the reporting lab, in the unit it shows", () => {
     const r = replica();
     r.metricRows = [];

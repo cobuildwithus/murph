@@ -2,6 +2,7 @@ import "server-only";
 
 import { isStrengthSession, toLocalDayKey } from "@murphai/contracts";
 import {
+  isKnownUnit,
   normalizeMetricValue,
   normalizeUnit,
   resolveLabResultMetricDefinition,
@@ -552,32 +553,7 @@ function recordMetric(
   });
 }
 
-// Source-unit catalog entries may retain an arbitrary reporting unit. Only publish known physical units.
-const sourceLabUnits = new Set([
-  ...Object.values(fields)
-    .filter((f) => f.group === "blood")
-    .map((f) => normalizeUnit(f.unit)),
-  ...[
-    "mg/dL",
-    "nmol/L",
-    "ng/mL",
-    "mg/L",
-    "mcg/dL",
-    "µg/dL",
-    "pg/mL",
-    "mIU/L",
-    "µIU/mL",
-    "µmol/L",
-    "mmol/L",
-    "%",
-    "g/L",
-    "U/L",
-    "IU/L",
-    "10^9/L",
-    "10^3/uL",
-    "mL/min/1.73m2",
-  ].map(normalizeUnit),
-]);
+// Source-unit catalog entries may retain an arbitrary reporting unit. Only publish a unit the catalog can name.
 function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canonical: string | null) {
   if (
     row.comparator !== null ||
@@ -586,7 +562,7 @@ function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canon
     !unit
   )
     return null;
-  if (!sourceLabUnits.has(unit) && normalizeUnit(canonical) !== unit) return null;
+  if (!isKnownUnit(unit) && normalizeUnit(canonical) !== unit) return null;
   // An unreadable range is no range: the lab's own flag still counts.
   const range = labReferenceBounds(row) ?? undefined;
   return {
