@@ -76,15 +76,10 @@ function ideaDose(offer: Spec): [kind: string, dose: number] | null {
   }
 }
 
-function openBooks(weeks: Map<string, OpenedRow[]>) {
-  const books = new Map<string, { pin: PacedPin; catalogVersion: string; book: ReturnType<typeof replayWeek> }>();
-  for (const [week, receipts] of weeks) {
-    const frozen = storedPin(receipts);
-    if (frozen && !receipts.some(r => r.kind === "week_seal")) books.set(week, {
-      ...frozen, book: replayWeek(frozen.pin,receipts),
-    });
-  }
-  return books;
+export function openQuoteBook(rows: OpenedRow[]) {
+  const frozen = storedPin(rows);
+  if (!frozen || rows.some(row => row.kind === "week_seal")) return null;
+  return { ...frozen, book: replayWeek(frozen.pin, rows) };
 }
 
 type Published = NonNullable<Awaited<ReturnType<typeof readTimePublication>>>;
@@ -117,7 +112,7 @@ export async function ownerQuotes(member: string, today: string, clock: Date, we
   const cards: CardQuote[] = [];
   const ideas: Record<string, number> = {};
   if (!published?.eligible || published.asOf !== today) return { cards, ideas };
-  const books = openBooks(weeks);
+  const books = new Map(Array.from(weeks, ([week, receipts]) => [week, openQuoteBook(receipts)]));
   const games = await weekGames(member, monday, signal, "cards");
   for (const { gameId, plan } of await games.cards(clock, day => books.get(mondayOf(day))?.catalogVersion)) {
     const current = plan && books.get(mondayOf(plan.day));
