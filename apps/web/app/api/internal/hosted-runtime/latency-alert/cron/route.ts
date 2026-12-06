@@ -1,3 +1,4 @@
+import { runHostedBillingStuckStateAlertMonitor } from "@/src/lib/hosted-operational-alert/billing-stuck-state-monitor";
 import { runHostedToolFailureAlertMonitor } from "@/src/lib/hosted-operational-alert/tool-failure-monitor";
 import { runHostedWorkflowHeartbeatAlertMonitor } from "@/src/lib/hosted-operational-alert/workflow-heartbeat-monitor";
 import { runHostedStarterAbuseAlertMonitor } from "@/src/lib/hosted-execution/starter-abuse-alert-monitor";
@@ -16,7 +17,7 @@ import { runHostedRuntimeRunawayAlertMonitor } from "@/src/lib/hosted-runtime-lo
 export const GET = withJsonError(async (request: Request) => {
   requireVercelCronRequest(request);
 
-  const [typingResult, latencyResult, progressResult, usageOvershootResult, starterAbuseResult, deviceImportResult, runawayResult, automationLossResult, providerRejectionResult, finalReplyDeliveryResult, toolFailureResult, workflowHeartbeatResult] = await Promise.allSettled([
+  const [typingResult, latencyResult, progressResult, usageOvershootResult, starterAbuseResult, deviceImportResult, runawayResult, automationLossResult, providerRejectionResult, finalReplyDeliveryResult, toolFailureResult, workflowHeartbeatResult, billingStuckStateResult] = await Promise.allSettled([
     runHostedRuntimeTypingAlertMonitor(),
     runHostedRuntimeLatencyAlertMonitor({
       signal: request.signal,
@@ -35,6 +36,7 @@ export const GET = withJsonError(async (request: Request) => {
     runHostedRuntimeFinalReplyDeliveryAlertMonitor(),
     runHostedToolFailureAlertMonitor({ signal: request.signal }),
     runHostedWorkflowHeartbeatAlertMonitor({ signal: request.signal }),
+    runHostedBillingStuckStateAlertMonitor({ signal: request.signal }),
   ]);
 
   if (typingResult.status === "rejected") {
@@ -60,8 +62,10 @@ export const GET = withJsonError(async (request: Request) => {
 
   if (toolFailureResult.status === "rejected") throw toolFailureResult.reason;
   if (workflowHeartbeatResult.status === "rejected") throw workflowHeartbeatResult.reason;
+  if (billingStuckStateResult.status === "rejected") throw billingStuckStateResult.reason;
 
   return jsonOk({
+    billingStuckStateAlert: billingStuckStateResult.value,
     toolFailureAlert: toolFailureResult.value,
     workflowHeartbeatAlert: workflowHeartbeatResult.value,
     automationLossAlert: automationLossResult.value,
