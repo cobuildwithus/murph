@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getPrisma: vi.fn(),
   drainGameChatLifecycle: vi.fn(),
   dispatchDueHostedStripeEvents: vi.fn(),
+  releaseUnboundHostedUsageCreditReservations: vi.fn(),
   requireVercelCronRequest: vi.fn(),
 }));
 
@@ -32,6 +33,11 @@ vi.mock("@/src/lib/hosted-groups/group-sponsorship-refill-dispatch", () => ({
 
 vi.mock("@/src/lib/hosted-onboarding/stripe-event-reconciliation", () => ({
   dispatchDueHostedStripeEvents: mocks.dispatchDueHostedStripeEvents,
+}));
+
+vi.mock("@/src/lib/hosted-onboarding/usage-credit-purchase-account-deletion", () => ({
+  releaseUnboundHostedUsageCreditReservations:
+    mocks.releaseUnboundHostedUsageCreditReservations,
 }));
 
 vi.mock("@/src/lib/game/chat-lifecycle", () => ({ drainGameChatLifecycle: mocks.drainGameChatLifecycle }));
@@ -180,6 +186,10 @@ describe("hosted onboarding Stripe cron route", () => {
       sent: 0,
     });
     mocks.dispatchDueHostedStripeEvents.mockResolvedValue(["evt_paid", "evt_trial"]);
+    mocks.releaseUnboundHostedUsageCreditReservations.mockResolvedValue({
+      attempted: 1,
+      released: 1,
+    });
     mocks.requireVercelCronRequest.mockReturnValue(undefined);
   });
 
@@ -201,6 +211,9 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.dispatchHostedGroupSponsorshipRefills).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
     });
+    expect(
+      mocks.releaseUnboundHostedUsageCreditReservations,
+    ).toHaveBeenCalledWith({ prisma: { label: "test-prisma" } });
     expect(mocks.dispatchDueHostedStripeEvents).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
     });
@@ -221,6 +234,7 @@ describe("hosted onboarding Stripe cron route", () => {
         dispatched: 0,
         recoveryRequired: 0,
       },
+      usageCreditReservationRelease: { attempted: 1, released: 1 },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
     });
   });
@@ -271,6 +285,7 @@ describe("hosted onboarding Stripe cron route", () => {
         dispatched: 0,
         recoveryRequired: 0,
       },
+      usageCreditReservationRelease: { attempted: 1, released: 1 },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
     });
   });
@@ -292,6 +307,9 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect(mocks.getPrisma).not.toHaveBeenCalled();
     expect(mocks.dispatchHostedGroupSponsorshipRefills).not.toHaveBeenCalled();
+    expect(
+      mocks.releaseUnboundHostedUsageCreditReservations,
+    ).not.toHaveBeenCalled();
     expect(mocks.drainHostedGroupJoinOutreachSweep).not.toHaveBeenCalled();
     expect(mocks.dispatchDueHostedStripeEvents).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({
