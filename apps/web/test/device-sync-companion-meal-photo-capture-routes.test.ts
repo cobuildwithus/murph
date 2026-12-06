@@ -527,6 +527,7 @@ describe("meal photo companion routes", () => {
     expect(mocks.stageMealPhoto).toHaveBeenCalledWith({
       bytes: JPEG,
       captureId: CAPTURE_ID,
+      contentType: "image/jpeg",
       sha256: "b".repeat(64),
       userId: MEMBER_ID,
     });

@@ -50,6 +50,40 @@ export function normalizeHostedVoiceConversationCapture(input: {
   };
 }
 
+/**
+ * A file the member sent from the app, on the direct thread Murph replies in.
+ * Missing bytes leave the attachment unavailable, like a failed provider download.
+ */
+export function normalizeHostedCompanionConversationCapture(input: {
+  data: Uint8Array | null;
+  eventId: string;
+  fileName: string;
+  mime: string;
+  occurredAt: string;
+  source: "email" | "linq" | "telegram";
+  text: string;
+  threadId: string;
+}): InboundCapture {
+  return {
+    source: input.source,
+    externalId: input.eventId,
+    accountId: null,
+    thread: { id: input.threadId, isDirect: true },
+    actor: { isSelf: false },
+    occurredAt: input.occurredAt,
+    receivedAt: input.occurredAt,
+    text: input.text,
+    attachments: [{
+      kind: input.mime === "application/pdf" ? "document" : "image",
+      mime: input.mime,
+      fileName: input.fileName,
+      byteSize: input.data?.byteLength ?? null,
+      data: input.data,
+    }],
+    raw: {},
+  };
+}
+
 export async function normalizeHostedLinqConversationCapture(
   input: NormalizeHostedLinqConversationMessageInput,
 ): Promise<InboundCapture> {

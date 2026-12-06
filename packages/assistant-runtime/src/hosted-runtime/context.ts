@@ -7,6 +7,7 @@ import {
 } from "@murphai/core";
 import {
   emitHostedExecutionStructuredLog,
+  readHostedConversationMessageReplyChannel,
   type HostedExecutionMemberChannels,
   type HostedExecutionMemberPreferencesUpdatedWake,
   type HostedExecutionWake,
@@ -643,11 +644,12 @@ function resolveHostedAutoReplySelfHealTarget(
     return null;
   }
 
-  if (!HOSTED_INBOUND_SELF_HEAL_AUTO_REPLY_CHANNELS.has(wake.message.channel)) {
+  const replyChannel = readHostedConversationMessageReplyChannel(wake.message);
+  if (!HOSTED_INBOUND_SELF_HEAL_AUTO_REPLY_CHANNELS.has(replyChannel)) {
     return null;
   }
 
-  return managedAutoReplyChannels.find((channel) => channel.channel === wake.message.channel)
+  return managedAutoReplyChannels.find((channel) => channel.channel === replyChannel)
     ?? null;
 }
 

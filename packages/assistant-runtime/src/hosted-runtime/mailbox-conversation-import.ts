@@ -9,11 +9,14 @@ import type {
   HostedExecutionEmailConversationMessagePayload,
 } from "@murphai/hosted-execution";
 import {
+  companionFileName,
   emitHostedExecutionStructuredLog,
   isHostedEmailConversationMessageWake,
   isHostedLinqConversationMessageWake,
   isHostedTelegramConversationMessageWake,
+  readHostedConversationMessageReplyChannel,
   readHostedExecutionConversationMessageText,
+  readHostedExecutionDirectRouteTarget,
   readHostedLinqConversationMessageAccountLookupKey,
 } from "@murphai/hosted-execution";
 import {
@@ -514,7 +517,7 @@ async function stageHostedConversationMailboxItem(
       if (foregroundAssistantInputId) {
         notifyForegroundConversationInputStagedBestEffort(
           input.onConversationInputStaged ?? null,
-          decoded.wake.message.channel,
+          readHostedConversationMessageReplyChannel(decoded.wake.message),
         );
       }
     }
@@ -1528,7 +1531,7 @@ function isHostedConversationMailboxPendingReplyEligible(input: {
     return false;
   }
 
-  switch (input.wake.message.channel) {
+  switch (readHostedConversationMessageReplyChannel(input.wake.message)) {
     case "email":
       return input.assistantRuntimeState.emailAutoReplyEnabled;
     case "linq":
@@ -1734,6 +1737,9 @@ function createHostedConversationAssistantInputText(
     if (!authoredText) throw new ContractValidationError("Voice input requires normalized speech text.");
     return authoredText;
   }
+  if (wake.message.channel === "companion") {
+    return authoredText ?? "Received a file from the app.";
+  }
   if (isHostedLinqConversationMessageWake(wake)) {
     if (authoredText) {
       return authoredText;
@@ -1926,6 +1932,24 @@ function createHostedConversationAssistantInputConversation(
       threadIsDirect: true,
     };
   }
+  if (wake.message.channel === "companion") {
+    // Keyed like a texted message on the same route, so the upload joins that conversation.
+    const route = wake.message.directRoute;
+    return {
+      accountId: hashNullableHostedAssistantConversationIdentifier(
+        identifierBlind,
+        wake.message.contactLookupKey,
+      ),
+      actorId: null,
+      actorIsSelf: false,
+      source: route.channel,
+      threadId: hashHostedAssistantConversationIdentifier(
+        identifierBlind,
+        readHostedExecutionDirectRouteTarget(route),
+      ),
+      threadIsDirect: true,
+    };
+  }
   if (isHostedLinqConversationMessageWake(wake)) {
     const accountLookupKey = readHostedLinqConversationMessageAccountLookupKey(wake.message);
     return {
@@ -2005,6 +2029,10 @@ function createHostedConversationAssistantInputReplyTarget(
 ): UpsertAssistantInputEventInput["replyTarget"] {
   if (wake.message.channel === "voice") {
     return { channel: "voice", messageId: wake.message.inputId, threadId: wake.message.callId };
+  }
+  if (wake.message.channel === "companion") {
+    const route = wake.message.directRoute;
+    return { channel: route.channel, messageId: null, threadId: readHostedExecutionDirectRouteTarget(route) };
   }
   if (isHostedLinqConversationMessageWake(wake)) {
     return {
@@ -2246,6 +2274,16 @@ function createHostedConversationAssistantInputAttachmentDescriptors(
   wake: HostedExecutionConversationMessageWake,
   identifierBlind: HostedAssistantConversationIdentifierBlind,
 ): AssistantInputAttachmentDescriptor[] {
+  if (wake.message.channel === "companion") {
+    const { file } = wake.message;
+    return [{
+      attachmentId: hashHostedAssistantConversationIdentifier(identifierBlind, wake.eventId),
+      contentType: file.contentType,
+      fileName: companionFileName(file.contentType),
+      kind: file.contentType === "application/pdf" ? "document" : "image",
+      sizeBytes: file.byteLength,
+    }];
+  }
   if (isHostedLinqConversationMessageWake(wake)) {
     return wake.message.linqMessage.parts.flatMap((part, index) => {
       if (part.type !== "media" && part.type !== "voice_memo") {

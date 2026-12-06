@@ -13,7 +13,8 @@ import {
 } from "@murphai/runtime-state";
 import {
   assertHostedRuntimeProcessingTimeoutMs,
-  HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES,
+  COMPANION_FILE_MAX_BYTES,
+  type CompanionFileType,
   HOSTED_EXECUTION_USER_ID_HEADER,
   HOSTED_RUNTIME_ENSURE_PROCESSING_AUTH_DURATION_MS_HEADER,
   HOSTED_RUNTIME_ENSURE_PROCESSING_DIRECT_REQUEST_STARTED_AT_MS_HEADER,
@@ -305,9 +306,11 @@ export interface CloudflareHostedControlClient {
     request: CloudflareHostedControlTelegramUsageLimitNoticeRequest;
     userId: string;
   }): Promise<CloudflareHostedControlTelegramUsageLimitNoticeResponse>;
+  /** Stages one app upload: a meal photo, or a file the member sends Murph. */
   stageMealPhoto(input: {
     bytes: Uint8Array;
     captureId: string;
+    contentType: CompanionFileType;
     sha256: string;
     userId: string;
   }): Promise<CloudflareHostedControlMealPhotoStageResult>;
@@ -952,10 +955,10 @@ export function createCloudflareHostedControlClient(
       const bytes = copyUint8Array(input.bytes, "Cloudflare meal-photo bytes");
       if (
         bytes.byteLength === 0
-        || bytes.byteLength > HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES
+        || bytes.byteLength > COMPANION_FILE_MAX_BYTES
       ) {
         throw new RangeError(
-          `Cloudflare meal-photo bytes must contain between 1 and ${HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES} bytes.`,
+          `Cloudflare meal-photo bytes must contain between 1 and ${COMPANION_FILE_MAX_BYTES} bytes.`,
         );
       }
       const sha256 = requireSha256(input.sha256, "Cloudflare meal-photo sha256");
@@ -980,7 +983,7 @@ export function createCloudflareHostedControlClient(
           headers: {
             [CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_CAPTURE_ID_HEADER]: captureId,
             [CLOUDFLARE_HOSTED_CONTROL_MEAL_PHOTO_SHA256_HEADER]: sha256,
-            "content-type": "image/jpeg",
+            "content-type": input.contentType,
           },
           method: "POST",
         },
