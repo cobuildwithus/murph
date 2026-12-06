@@ -15,7 +15,7 @@ type Repeat = NonNullable<Awaited<ReturnType<typeof checkRepeatedClinicalPage>>>
 export type ClinicalPagePayload = Pick<Checkpoint, "pages" | "attachments" | "documentAttachments">;
 type PageBytes = Pick<ClinicalPagePayload, "pages" | "attachments">;
 type SavedPage = Partial<PageBytes> & { manifestContent?: string; manifestSha256?: string; previous?: Repeat["previous"] };
-const prefixSchema = "clinical-retrieval-prefix.v2";
+const prefixSchema = "clinical-retrieval-prefix.v1";
 export class InvalidClinicalRetrievalPrefix extends Error {}
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -115,7 +115,7 @@ export class ClinicalRetrievalPrefix {
     try {
       const saved = await optionalJson(await this.file("prefix/progress.json"));
       if (!saved || !anchor.pages.length || saved.identity !== this.identityHash
-        || ![prefixSchema, "clinical-retrieval-prefix.v1"].includes(saved.schema)
+        || saved.schema !== prefixSchema
         || saved.anchor !== this.anchorDigest(anchor)) return anchor;
       // An eager writer can commit the anchor's batch and crash before moving its v4 cursor.
       const slot = await resolveVaultPathOnDisk(this.vaultRoot, this.manifestPath(anchor.batchIndex));
