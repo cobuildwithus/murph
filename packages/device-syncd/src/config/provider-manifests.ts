@@ -160,6 +160,7 @@ const JUNCTION_DEVICE_SYNC_JOB_DEFINITIONS = {
       temporalAuthorityTimeZone: stringJobField({ includeInHostedHint: true }),
       timeseriesWindowHours: numberJobField({ includeInHostedHint: true }),
       webhookDataJson: stringJobField({ includeInHostedHint: true }),
+      workoutEvidencePrepared: booleanJobField({ includeInHostedHint: true }),
       workoutStreamCursor: stringJobField({ includeInHostedHint: true }),
       workoutStreamEmptyReplay: booleanJobField({ includeInHostedHint: true }),
       workoutStreamEmptySeen: booleanJobField({ includeInHostedHint: true }),

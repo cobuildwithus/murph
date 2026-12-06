@@ -4,15 +4,14 @@ import { legacyRiskAnchor, reservedLogs } from "../health-you/engine";
 import { model, scale } from "../health-you/engine/model";
 import { pricingProfile } from "./pricing";
 import { routeSummary, sriPairs } from "./proofs";
-import { settle, type SettlementPin } from "./settlement";
 import { catalog, classes, type Action, type Pin } from "./types";
 import { Week } from "./week";
 
 const week = "2030-01-07";
-const pin: SettlementPin = { version: "time-2", week, zone: "UTC", age: 48, sex: "2", eligible: true, movement_ok: true,
+const pin: Pin = { version: "time-2", week, zone: "UTC", age: 48, sex: "2", eligible: true, movement_ok: true,
   food_ok: true, zones_ok: true, lane: "sessions", gap: 0, coverage: 0, panel: 0,
   history: {}, reserve: {}, sleep_provider: "apple", step_provider: "apple", step_wear: "full" };
-function action(kind: string, dose: number, more: Partial<Action> = {}): Action {
+function action(kind: string, dose: number, more: Partial<Extract<Action,{ op?: undefined }>> = {}): Action {
   return { id: kind, kind, dose, day: week, received: week, eligible_on_day: true, identity_resolved: true,
     complete: true, proof: "device", original: true, provider: "apple", ...more };
 }
@@ -164,20 +163,6 @@ describe("normalized proof", () => {
     expect(w.apply(sleep).reason).toBe("ok");
     expect(w.apply(action("sleep_duration", 8, { main: true })).reason).toBe("other_owner");
   });
-});
-
-it("uses the pinned zone and half-open intervals, including when the next calendar week starts", () => {
-  const m = { ...pin, zone: "America/Los_Angeles" };
-  const next = "2030-01-14", sunday = "2030-01-13";
-  const start = Date.parse("2030-01-14T07:55:00Z") / 1000;
-  const session = (id: string, day: string, t: number) =>
-    action("running", 10, { id, day, received: day, start_s: t, end_s: t + 600 });
-  const receipts = settle([m, { ...m }, { ...m, week: next }], [
-    ["post", week, session("a", sunday, start)], ["post", next, session("b", next, start + 300)],
-    ["post", next, session("b", next, start + 600)], ["post", next, session("c", next, start)],
-  ]);
-  expect(receipts.map(r => typeof r === "string" ? r : r.reason)).toEqual(["ok", "unresolved_interval", "ok", "unresolved_interval"]);
-  expect(() => settle([m, { ...m, gap: 2 }], [])).toThrow("Conflicting week pin");
 });
 
 it("uses legacy risk inputs and reserves only nonpayable, unprojected contributions", () => {

@@ -242,3 +242,24 @@ test("counts member-logged strength interventions with no status", async () => {
   // Belonging to an experiment does not change whether the lift happened.
   assert.deepEqual(replica.strengthSessions?.map(r => r.id).sort(), ["evt_linked", "evt_standalone"]);
 });
+
+test("generation 23 reads a zoned Garmin ride and keeps its Time identity through corrections", async () => {
+  async function publish(date: string, kind: string, stamp = "junction-workout.v2") {
+    const source = watchRun("evt_park_circuit",date,"08",9,"junction",{
+      activityType:kind, source:"device",
+      dataOrigin:{version:1,sourceProviderSlug:"garmin",sourceType:"watch",normalizerVersion:stamp},
+      workout:{ sport:kind,sourceWorkoutId:"device-session",startedAt:date+"T08:00:00Z",endedAt:date+"T08:32:14Z",
+        heartRateZones:[{zone:1,durationMinutes:12},{zone:2,durationMinutes:20}] },
+    });
+    const {core} = await splitBrowserVaultReplica(await runDays([source]));
+    const decoded = parseBrowserVaultCoreShard(JSON.parse(JSON.stringify(core)));
+    return { detail:decoded.detailedWorkouts?.[0], timed:decoded.entities.find(row => row.id === source.entityId)?.attributes.typedWorkout };
+  }
+  const ride = await publish("2026-11-08","cycling");
+  assert.equal(ride.detail?.zones?.provider,"garmin");
+  assert.ok(ride.timed && typeof ride.timed === "object" && "sourceId" in ride.timed);
+  const moved = await publish("2026-11-16","running");
+  assert.ok(moved.timed && typeof moved.timed === "object" && "sourceId" in moved.timed);
+  assert.equal(moved.timed.sourceId,ride.timed.sourceId);
+  assert.equal((await publish("2026-11-16","strength_training","junction-normalizer.v1")).timed,undefined);
+});

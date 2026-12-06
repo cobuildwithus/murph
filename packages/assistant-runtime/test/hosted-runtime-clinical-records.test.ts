@@ -457,7 +457,10 @@ describe("hosted clinical records maintenance", () => {
     expect(await readFile(manifestPath, "utf8")).toBe(bytes);
   });
 
-  it("restores a document's cached measurement after the overlapping Observation is withdrawn", async () => {
+  // A completed job whose fact matched the Observation keeps the slice order these
+  // syncs use; a held conflict also covers the documents slice running first.
+  it.each([{ conflict: false, documentsFirst: false }, { conflict: true, documentsFirst: false }, { conflict: true, documentsFirst: true }])(
+    "restores a document measurement after Observation withdrawal (%o)", async ({ conflict, documentsFirst }) => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const documentId = "pulse-report";
     const body = bundle([{ resourceType: "DocumentReference", id: documentId, status: "current",
@@ -465,19 +468,21 @@ describe("hosted clinical records maintenance", () => {
       content: [{ attachment: { contentType: "text/plain", url: "Binary/pulse" } }] }]);
     const measurements = () => listCanonicalEntities(vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 });
     const sync = (generation: number) => {
+      const withdrawn = generation >= 3;
       const runId = `overlap-recovery-${generation}`;
       const scopes = [...RUN.requestedScopes, ...documentRun().requestedScopes];
       const run = { ...RUN, runId, retrievalJobId: runId, generation, fetchedAt: `2026-08-0${generation}T12:00:00.000Z`,
-        requestedScopes: scopes, grantedScopes: scopes, retrievalSlices: [...RUN.retrievalSlices, ...documentRun().retrievalSlices] };
+        requestedScopes: scopes, grantedScopes: scopes, retrievalSlices: documentsFirst
+          ? [...documentRun().retrievalSlices, ...RUN.retrievalSlices] : [...RUN.retrievalSlices, ...documentRun().retrievalSlices] };
       const port = createPort({ readRun: async () => ({ status: "ready", run }),
         fetchDocument: async () => documentResponse("Resting pulse 76 bpm."),
         fetchPage: async request => request.resourceType === "DocumentReference"
           ? { status: "page", body, nextCursor: null, documents: [{ parentPageSha256: hash(body), resourceType: "DocumentReference",
             resourceId: documentId, attachmentIndex: 0, ticket: "pulse" }] }
           : { status: "page", nextCursor: null, body: bundle([{ resourceType: "Observation", id: "pulse-reading",
-            status: generation === 1 ? "final" : "entered-in-error", subject: { reference: "Patient/patient-1" },
-            meta: { lastUpdated: generation === 1 ? RUN.fetchedAt : "2026-08-02T12:00:00.000Z" }, effectiveDateTime: RUN.fetchedAt,
-            code: { coding: [{ system: "http://loinc.org", code: "8867-4" }] }, valueQuantity: { value: 76, unit: "bpm", code: "/min", system: "http://unitsofmeasure.org" } }]) } });
+            status: withdrawn ? "entered-in-error" : "final", subject: { reference: "Patient/patient-1" },
+            meta: { lastUpdated: withdrawn ? "2026-08-03T12:00:00.000Z" : RUN.fetchedAt }, effectiveDateTime: RUN.fetchedAt,
+            code: { coding: [{ system: "http://loinc.org", code: "8867-4" }] }, valueQuantity: { value: conflict ? 81 : 76, unit: "bpm", code: "/min", system: "http://unitsofmeasure.org" } }]) } });
       return runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: { ...WAKE, generation, runId } });
     };
 
@@ -491,10 +496,21 @@ describe("hosted clinical records maintenance", () => {
           measurements: [{ metric: "heart-rate", unit: "bpm", value: 76 }] } }] } } });
     await drainClinicalEnrichment();
     expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: work.jobId })).toMatchObject({
-      status: "complete", counts: { created: 0, existing: 1, held: 0 } });
+      status: conflict ? "blocked" : "complete", counts: { created: 0, existing: conflict ? 0 : 1, held: conflict ? 1 : 0 } });
+    const initial = await storageUsage(".");
+    const second = await sync(2);
+    if (conflict) {
+      // The hold depends on another source's fact, so the page publishes and plans after the whole retrieval.
+      expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 3 } });
+      await drainClinicalEnrichment();
+    } else {
+      expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+      expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+      expect(await storageUsage(".")).toEqual(initial);
+    }
     expect(await measurements()).toMatchObject([{ attributes: { externalRef: { resourceType: "observation", resourceId: "pulse-reading" } } }]);
 
-    expect(await sync(2)).toMatchObject({ status: "completed", counts: { retractedCount: 1 } });
+    expect(await sync(3)).toMatchObject({ status: "completed", counts: { retractedCount: 1 } });
     expect(await measurements()).toEqual([]);
     const repair = await readNextClinicalEnrichment({ vaultRoot });
     expect(repair).toMatchObject({ status: "apply" });
@@ -503,13 +519,13 @@ describe("hosted clinical records maintenance", () => {
     expect(restored).toMatchObject([{ attributes: { externalRef: { resourceType: "document-reference", resourceId: documentId,
       facet: expect.stringMatching(/^document-extraction-/u) }, measurements: [{ metric: "heart-rate", value: 76 }] } }]);
     const before = await storageUsage(".");
-    expect(await sync(3)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+    expect(await sync(4)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
     expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
     expect(await measurements()).toEqual(restored);
     expect(await storageUsage(".")).toEqual(before);
 
     await deleteEvent({ vaultRoot, eventId: restored[0]!.entityId });
-    expect(await sync(4)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+    expect(await sync(5)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
     expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
     expect(await measurements()).toEqual([]);
   });
@@ -549,6 +565,38 @@ describe("hosted clinical records maintenance", () => {
     }
   });
 
+  it("retries an unavailable download on each sync and enriches it when it arrives", async () => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const sync = async (generation: number) => {
+      const runId = `r-63-${generation}`;
+      const run = { ...documentRun(), runId, retrievalJobId: runId, generation, fetchedAt: `2026-09-0${generation}T12:00:00.000Z` };
+      const port = createPort({ readRun: async () => ({ status: "ready", run }), fetchPage: async () => documentPage().page,
+        fetchDocument: async () => generation === 3 ? documentResponse("d-63")
+          : { status: "unavailable", retryable: false, errorCode: "document-unavailable" } });
+      const result = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot, wake: { ...WAKE, generation, runId } });
+      expect(port.fetchDocument).toHaveBeenCalledTimes(1);
+      return result;
+    };
+    expect((await sync(1)).counts.rawFileCount).toBe(3);
+    const first = await readNextClinicalEnrichment({ vaultRoot });
+    expect(first?.status).toBe("extract");
+    await drainClinicalEnrichment();
+    expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: first!.jobId })).toMatchObject({ status: "blocked", counts: { held: 1 } });
+    const raw = await storageUsage("raw/clinical");
+    expect((await sync(2)).counts.rawFileCount).toBe(0);
+    expect(await storageUsage("raw/clinical")).toEqual(raw);
+    expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+
+    expect(await sync(3)).toMatchObject({ status: "completed", counts: { rawFileCount: 4 } });
+    const recovered = await readNextClinicalEnrichment({ vaultRoot });
+    expect(recovered?.jobId).not.toBe(first!.jobId);
+    // The inline attachment already has a cached reading. The recovered download needs its own.
+    expect(recovered?.status).toBe("advance");
+    expect(await readNextClinicalEnrichment({ vaultRoot })).toMatchObject({ status: "extract", source: { sha256: hash("d-63") } });
+    await drainClinicalEnrichment();
+    expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: recovered!.jobId })).toMatchObject({ status: "complete", counts: { held: 0, documents: 2 } });
+  });
+
   it("publishes a shorter slice even when its remaining resource is identical", async () => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const url = "https://ehr.example.test/fhir/Observation?page=second";
@@ -576,13 +624,15 @@ describe("hosted clinical records maintenance", () => {
         evidenceRepresentation: "original-json-v1" as const,
         requestedScopes: [...RUN.requestedScopes, ...documentRun().requestedScopes],
         grantedScopes: [...RUN.grantedScopes, ...documentRun().grantedScopes],
-        retrievalSlices: [...documentRun().retrievalSlices, ...RUN.retrievalSlices] };
+        retrievalSlices: [...documentRun().retrievalSlices, { ...documentRun().retrievalSlices[0]!, queryScopeId: "q-47", queryFingerprint: hash("q-47") }, ...RUN.retrievalSlices] };
       const nextUrl = `https://ehr.example.test/fhir/Observation?page=${day + 2}`;
       const port = createPort({
         readRun: async () => ({ status: "ready", run }),
-        fetchDocument: async () => documentResponse("Synthetic longitudinal document."),
+        fetchDocument: async ({ ticket }) => documentResponse(ticket === "d-47" ? "u-47" : "Synthetic longitudinal document."),
         fetchPage: async request => {
-          if (request.resourceType === "DocumentReference") return documentPage().page;
+          if (request.resourceType === "DocumentReference") {
+            return request.queryScopeId === "q-47" ? documentPage("d-47", "d-47").page : documentPage().page;
+          }
           const resource = lab(request.cursor ? "follow-up" : "baseline");
           if (corrected && request.cursor) {
             resource.meta.lastUpdated = fetchedAt;
@@ -599,8 +649,13 @@ describe("hosted clinical records maintenance", () => {
       const result = await runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot,
         wake: { ...WAKE, generation: run.generation, runId } });
       expect(result).toMatchObject({ status: "partial", outcome: { errorCode: "provider-search-incomplete" },
-        counts: { fetchedPageCount: 3, fetchedResourceFamilyCount: 2 } });
-      await drainClinicalEnrichment();
+        counts: { fetchedPageCount: 4, fetchedResourceFamilyCount: 2 } });
+      await drainClinicalEnrichment(hash("u-47"));
+      if (!day) {
+        const manifest = path.join(vaultRoot, "raw/clinical/fhir", run.connectionId, runId + "-batch-1/manifest.json");
+        expect(await readClinicalEnrichmentStatus({ vaultRoot, jobId: hash(await readFile(manifest, "utf8")) })).toMatchObject({
+          status: "blocked", counts: { held: 1 } });
+      }
       const enrichment = ".runtime/operations/clinical-records/enrichment";
       const usage = await Promise.all([storageUsage("raw/clinical"), storageUsage("ledger/clinical-change-receipts"),
         storageUsage(enrichment, name => /^[a-f0-9]{64}\.json$/u.test(name)), storageUsage(enrichment + "/extraction-v4")]);
@@ -613,16 +668,19 @@ describe("hosted clinical records maintenance", () => {
       }
       samples.push(usage);
       totals.push(await storageUsage("."));
-      if (!corrected) expect(totals.at(-1)).toEqual(totals[0]);
-      if (day) {
-        expect(usage.slice(2)).toEqual(samples[0]!.slice(2));
-        if (corrected) {
-          expect(result.counts.supersededCount).toBe(1);
-          expect(usage[0]!.files - samples[day - 1]![0]!.files).toBe(4);
-        } else {
-          expect(result.counts.rawFileCount).toBe(0);
-          expect(usage).toEqual(samples[0]);
-        }
+      if (!day) continue;
+      expect(usage.slice(2)).toEqual(samples[0]!.slice(2));
+      if (corrected) {
+        expect(result.counts.supersededCount).toBe(1);
+        expect(usage[0]!.files - samples[day - 1]![0]!.files).toBe(4);
+        expect(usage[1]!.files - samples[day - 1]![1]!.files).toBe(1);
+      } else {
+        expect(result.counts.rawFileCount).toBe(0);
+        expect(usage).toEqual(samples[0]);
+        // The replaceable terminal outcome shrinks when the repeat reports zero new raw files.
+        expect(totals[day]!.files).toBe(totals[0]!.files);
+        expect(totals[day]!.bytes).toBeLessThanOrEqual(totals[0]!.bytes);
+        expect(totals[day]).toEqual(totals[1]);
       }
     }
     console.info("Clinical retention bytes and files", JSON.stringify({ corrected, samples, totals }));
@@ -1219,14 +1277,15 @@ describe("hosted clinical records maintenance", () => {
   });
 });
 
-async function drainClinicalEnrichment() {
+async function drainClinicalEnrichment(blockedDigest?: string) {
   for (;;) {
     const unit = await readNextClinicalEnrichment({ vaultRoot });
     if (!unit) break;
     if (unit.status === "extract") {
       const empty = { status: "complete" as const, records: [] };
       await persistClinicalEnrichmentProposals({ vaultRoot, jobId: unit.jobId, page: 1, totalPages: 1,
-        sourceSha256: unit.source.sha256, outputs: { history: empty, measurements: empty, labs: empty } });
+        sourceSha256: unit.source.sha256, outputs: { history: unit.source.sha256 === blockedDigest
+          ? { status: "blocked", reason: "u-47", records: [] } : empty, measurements: empty, labs: empty } });
     } else if (unit.status === "apply") await applyClinicalEnrichmentProposals({ vaultRoot, jobId: unit.jobId });
     else expect(unit.status).toBe("advance");
   }
@@ -1286,14 +1345,14 @@ function pageSequence(bodies: string[]) {
 function documentRun(): HostedClinicalRecordsRunDescriptor {
   return { ...RUN, requestedScopes: ["patient/DocumentReference.read"], grantedScopes: ["patient/DocumentReference.read"], retrievalSlices: [{ ...RUN.retrievalSlices[0]!, queryScopeId: "documents", resourceType: "DocumentReference" }] };
 }
-function documentPage() {
-  const body = bundle([{ resourceType: "DocumentReference", id: "document-1", status: "current", meta: { lastUpdated: RUN.fetchedAt }, subject: { reference: "Patient/patient-1" }, date: RUN.fetchedAt,
+function documentPage(id = "document-1", ticket = "opaque-document-ticket") {
+  const body = bundle([{ resourceType: "DocumentReference", id, status: "current", meta: { lastUpdated: RUN.fetchedAt }, subject: { reference: "Patient/patient-1" }, date: RUN.fetchedAt,
     content: [
       { attachment: { contentType: "text/plain", data: Buffer.from("inline clinical document").toString("base64") } },
-      { attachment: { contentType: "text/plain", url: "Binary/document-1" } },
+      { attachment: { contentType: "text/plain", url: "Binary/" + id } },
     ],
   }]);
-  return { page: { status: "page" as const, body, nextCursor: null, documents: [{ parentPageSha256: hash(body), resourceType: "DocumentReference" as const, resourceId: "document-1", attachmentIndex: 1, ticket: "opaque-document-ticket" }] } };
+  return { page: { status: "page" as const, body, nextCursor: null, documents: [{ parentPageSha256: hash(body), resourceType: "DocumentReference" as const, resourceId: id, attachmentIndex: 1, ticket }] } };
 }
 function documentResponse(text: string) {
   return { status: "document" as const, contentBase64: Buffer.from(text).toString("base64"), mediaType: "text/plain", sha256: hash(text), byteLength: Buffer.byteLength(text) };

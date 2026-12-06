@@ -29,6 +29,7 @@ import {
   buildJunctionDailyTimeseriesAggregateResourceId,
   canNormalizeJunctionSleepCycleRecordToCompactStages,
   classifyJunctionSummaryNormalizationEvidence,
+  junctionWorkoutEvidence, junctionWorkoutId,
   countAcceptedJunctionDailyTimeseriesProviderRecords,
   identifyJunctionBloodPressureProviderRecords,
   normalizeJunctionCanonicalBodyTimestamp,
@@ -1915,7 +1916,7 @@ export function createJunctionDeviceSyncProvider(
             summaries,
             sourceProviders,
             currentSummarySources,
-            {},
+            { workoutConnectionId: context.account.externalAccountId },
             { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
           );
     const importConnections = preparedSummaryImport.connections;
@@ -2305,7 +2306,7 @@ export function createJunctionDeviceSyncProvider(
           snapshots,
           sourceProviders,
           await readJunctionImportSources(context),
-          {},
+          { workoutConnectionId: context.account.externalAccountId },
           { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
         );
         await commitPreparedJunctionCanonicalImport(
@@ -3018,7 +3019,7 @@ export function createJunctionDeviceSyncProvider(
       summaries,
       sourceProviders,
       currentSources,
-      {},
+      { workoutConnectionId: context.account.externalAccountId },
       { allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only" },
     );
     await commitPreparedJunctionCanonicalImport(
@@ -3321,6 +3322,7 @@ export function createJunctionDeviceSyncProvider(
       directInput.resource,
       [directInput.record],
       connectHistoricalWindow,
+      job.payload.workoutEvidencePrepared === true,
     );
     const directHistoricalWindow = readJunctionDirectHistoricalEvidenceWindow(
       directInput,
@@ -4652,7 +4654,7 @@ export function createJunctionDeviceSyncProvider(
         summaries,
         input.sourceProviders,
         currentSources,
-        {},
+        { workoutConnectionId: input.context.account.externalAccountId },
         { allowUnlistedSources: input.context.connectionSourceAdmissionMode !== "listed_only" },
       );
       await commitPreparedJunctionCanonicalImport(
@@ -6369,6 +6371,7 @@ export function createJunctionDeviceSyncProvider(
     resource: string,
     records: readonly Record<string, unknown>[],
     historicalEvidenceWindow: { windowEnd: string; windowStart: string },
+    preparedWorkoutEvidence: boolean,
   ): Promise<JunctionDirectSummaryImportResult> {
     const snapshots: Record<string, unknown[]> = { [resource]: [...records] };
     const preparedImport = await prepareJunctionImportSnapshot(
@@ -6377,6 +6380,7 @@ export function createJunctionDeviceSyncProvider(
       sourceProviders,
       {
         blockedStringValues: [context.account.externalAccountId],
+        preparedWorkoutEvidence,
       },
     );
     const connections = preparedImport.connections;
@@ -9197,7 +9201,7 @@ async function prepareJunctionImportSnapshot(
     snapshots,
     providers,
     currentSources,
-    { ...options, sourceIdentities },
+    { ...options, sourceIdentities, workoutConnectionId: context.account.externalAccountId },
     {
       allowUnlistedSources: context.connectionSourceAdmissionMode !== "listed_only",
       sourceStatusRequirement,
@@ -9344,6 +9348,7 @@ async function commitPreparedJunctionCanonicalImport(
     accountId: buildJunctionImportAccountId(context.account.externalAccountId),
     connectionId: context.account.id,
     ...snapshot,
+    ...(Object.hasOwn(snapshot.summaries,"workouts") && { preparedWorkoutEvidence: true }),
     connections: preparedImport.connections,
   }, importOptions);
   return receipt;
@@ -9392,7 +9397,7 @@ function sanitizeJunctionImportSnapshots(
   return Object.fromEntries(
     Object.entries(snapshots).map(([resource, records]) => [
       resource,
-      records.map((record) => sanitizeJunctionImportSnapshotValue(record, sourceReferences, options)),
+      records.map((record) => sanitizeJunctionImportSnapshotValue(record, sourceReferences, { ...options, workout: resource === "workouts" })),
     ]),
   );
 }
@@ -9426,8 +9431,16 @@ function buildJunctionSourceReferenceMap(
 interface JunctionImportSnapshotSanitizeOptions {
   blockedStringValues?: readonly string[];
   preserveSourceReferenceKeys?: boolean;
+  preparedWorkoutEvidence?: boolean;
+  workout?: boolean;
+  workoutConnectionId?: string;
   projectAccountSourceIdentities?: boolean;
   sourceIdentities?: readonly JunctionAccountSourceIdentity[];
+}
+
+function sanitizedWorkoutEvidence(record: Record<string,unknown>, options: JunctionImportSnapshotSanitizeOptions) {
+  if (!options.workout || options.preparedWorkoutEvidence) return {};
+  return junctionWorkoutId(record) ? { workoutEvidence: junctionWorkoutEvidence(record, options.workoutConnectionId) } : {};
 }
 
 function sanitizeJunctionImportSnapshotValue(
@@ -9469,8 +9482,9 @@ function sanitizeJunctionImportSnapshotValue(
       identity.sourceProviderSlug,
     ));
 
+  const workout = sanitizedWorkoutEvidence(record, options);
   return stripUndefined({
-    ...sanitized,
+    ...sanitized, ...workout,
     sourceProviderSlug:
       projectedSourceIdentity?.sourceProviderSlug
       ?? sourceProviderSlug
@@ -9514,6 +9528,10 @@ function stripJunctionRawSourceIdentityFields(
   const sanitized: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(record)) {
+    if (key === "workoutEvidence") {
+      if (options.preparedWorkoutEvidence) sanitized[key] = value;
+      continue;
+    }
     if (
       (
         isBlockedJunctionImportSourceIdentityKey(key)
@@ -12496,6 +12514,7 @@ function buildJunctionWebhookJobs(input: {
         resourceCategory: input.resource?.category ?? "",
         sourceProviderSlug: sourceProviderSlug ?? "",
         ...(webhookDataJson ? { webhookDataJson } : {}),
+        ...(webhookDataJson && input.resource?.name === "workouts" && { workoutEvidencePrepared: true }),
         windowStart: input.window.windowStart,
         windowEnd: input.window.windowEnd,
       } satisfies JunctionDeviceSyncJobPayloads["resource"],
@@ -12685,6 +12704,8 @@ function buildJunctionWebhookDataJobJsons(input: {
     {
       blockedStringValues: [input.externalAccountId],
       preserveSourceReferenceKeys: true,
+      workout: input.resource.name === "workouts",
+      workoutConnectionId: input.externalAccountId,
     },
   );
   const record = readPlainObject(sanitized);

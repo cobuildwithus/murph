@@ -7,6 +7,7 @@ import { afterEach, test, vi } from "vitest";
 import { normalizeCliTiming, type CliTiming } from "@murphai/runtime-state/cli-timing";
 import { startCliPhase, withCliTiming } from "@murphai/runtime-state/node/cli-timing";
 
+import { createBrowserVaultReplica } from "../src/browser-replica/build.ts";
 import type { CanonicalEntity } from "../src/canonical-entities.ts";
 import * as metricPoints from "../src/metrics/index.ts";
 import { buildMetricProjection, type MetricProjectionStep } from "../src/metrics/projection.ts";
@@ -83,6 +84,18 @@ test("observed projection is complete-output identical and brackets each fixed s
     "start:query-metric-extract", "run:extract", "end:query-metric-extract",
     "start:query-metric-precedence", "end:query-metric-precedence",
   ]);
+});
+
+test("daily steps retain the observation time of the selected count", async () => {
+  const day = "2031-11-12", observed = day + "T10:17:00Z";
+  const row = entity("wrist-count","observation","event",day,{ metric: "steps", unit: "count", value: 4300,
+    observationGrain: "daily-summary", externalRef: { system: "garmin", resourceType: "daily", resourceId: "field-day" },
+    dataOrigin: { version: 1, sourceProviderSlug: "garmin", observedAtRaw: observed } });
+  const vault = createVaultReadModel({ entities: [row], metadata: null, vaultRoot: "browser://steps" });
+  const replica = await createBrowserVaultReplica({ vault, metricPoints: buildMetricProjection(vault).metricPoints,
+    generatedAt: day + "T12:20:00Z", sourceBundleHash: "b".repeat(64) });
+  const daily = replica.metricRows.find(point => point.metricKey === "steps" && point.sourceKind === "activity-summary");
+  assert.equal(daily?.context.stepCountAt, observed);
 });
 
 test("observer failures never change projection output", () => {

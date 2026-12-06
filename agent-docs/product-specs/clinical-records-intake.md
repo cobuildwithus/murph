@@ -1144,10 +1144,21 @@ retrieval compares each fresh query slice with previously admitted evidence
 before publishing another immutable batch chain.
 The comparison verifies source authority, complete page and document contents,
 resource revisions, document availability, canonical reconciliation, overlap
-proof and completed enrichment. Before reusing a completed job, it checks the
-cached proposals against current facts under the retained parent revision. If
-another source withdrew an overlapping fact, ordinary publication creates a
-fresh job so the document can supply it. Uncertain comparisons use ordinary import.
+proof and the terminal enrichment job. Retrieval retries linked downloads before
+this comparison. A still-unavailable attachment or still-ineligible parent can
+retain its hold. A newly available download goes through ordinary publication
+and enrichment admission. The enrichment owner checks cached proposals against
+current facts under the retained parent revision. Reuse requires zero records
+to apply and proof that the same items still have the same holds. A blocked job
+reuses only holds that its own source decides; a hold or match that rests on
+another source's canonical fact publishes, because a later slice of the same
+retrieval can withdraw that fact and the fresh job plans after the whole
+retrieval. If another source withdraws a conflicting observation, the new job
+can apply the document fact. A completed job checks canonical facts as they
+stand when its slice is compared, so a fact it matched to another source's
+record returns on the next retrieval that repeats the page when a later slice
+of the same retrieval withdraws that record. Missing proposals, extraction
+failures and ambiguous hold identities go through ordinary publication.
 Provider search warnings still produce partial outcomes with the current run
 ID, fetched-page counts and frozen slices. The first new-runner publication
 establishes a reusable baseline for existing vaults.

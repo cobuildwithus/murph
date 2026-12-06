@@ -46,7 +46,7 @@ export function pricingProfile(m: Pin, mode: Mode) {
 
 const activityBenefit = (minutes: number) => activityQuality * (dose("mvpa_device", 0) - dose("mvpa_device", minutes));
 
-function weeklyShare(m: Pin, slot: Frequency, total: number, history: number) {
+function weeklyShare(m: Pin, slot: Frequency, total: number, history: number, covered = 0) {
   const q = Math.min(total, ceilings[slot]), h = Math.min(history, ceilings[slot]);
   function curve(value: number) {
     if (slot === "zone") return model.projection.zone_quality * activityBenefit(value / 7);
@@ -54,14 +54,15 @@ function weeklyShare(m: Pin, slot: Frequency, total: number, history: number) {
   }
   if (slot === "sauna") return curve(q);
   const weeks = daily.workout_weeks;
-  const pieces = Array.from({ length: weeks }, (_, k) => curve((k * h + q) / weeks) - curve(k * h / weeks));
-  return Math.max(0, Math.min(curve(q), sumYears(pieces)));
+  const base = Math.min(covered, ceilings[slot]);
+  const pieces = Array.from({ length: weeks }, (_, k) => curve((k * h + q) / weeks) - curve((k * h + base) / weeks));
+  return Math.max(0, Math.min(curve(q) - (base ? curve(base) : 0), sumYears(pieces)));
 }
 
-export function familyYears(m: Pin, days: Days, profile: ReturnType<typeof pricingProfile>) {
+export function familyYears(m: Pin, days: Days, profile: ReturnType<typeof pricingProfile>, overlap = 0) {
   const logs = { steps: 0, zone: 0, aerobic: 0, activity: 0, lift: 0, sauna: 0 };
   for (const slot of frequencies)
-    logs[slot] = weeklyShare(m, slot, sumYears([...days[slot].values()]), profile.history[slot]);
+    logs[slot] = weeklyShare(m, slot, sumYears([...days[slot].values()]), profile.history[slot], slot === "zone" ? overlap : 0);
 
   const currentScale = model.policy.years_per_published_log_unit * scale(m.age);
   const base = device("steps", 0, m.age, m.sex);
@@ -76,7 +77,7 @@ export function familyYears(m: Pin, days: Days, profile: ReturnType<typeof prici
     if (used > cap) for (const slot of slots) logs[slot] *= cap / used;
   }
   const reserve = profile.reserve;
-  if (m.lane === "steps_zones") limit(["steps", "zone"], stepsZoneCap);
+  if (m.lane === "steps_zones" || overlap > 0) limit(["steps", "zone"], stepsZoneCap);
   limit(motion, Math.max(0, model.conditioning_cap - (reserve.motion ?? 0)));
 
   const weight = projectionWeight(m.age);

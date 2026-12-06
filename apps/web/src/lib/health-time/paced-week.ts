@@ -1,7 +1,8 @@
+import { workoutFamilies } from "@murphai/health-metrics/wearable-provider-catalog";
 import { distance, isObject } from "../health-you/engine/model";
 import type { Rejection } from "./qualification";
 import { bounded, classes, localDate, supportedCatalog, type Action, type Dose, type Fact, type PacedSlot, type Pin,
-  type Plan, type Time3Amounts, type Time3Pin, type WeekPin } from "./types";
+  type Plan, type Time3Amounts, type PacedPin, type WeekPin } from "./types";
 import { Week, type Receipt } from "./week";
 
 const modes = ["personal", "reference", "standard"] as const;
@@ -38,7 +39,7 @@ interface Pool {
   seconds: Record<keyof Time3Amounts, [central: number, extra: number]>;
 }
 
-function poolForSlot(pin: Time3Pin, slot: PacedSlot): Pool {
+function poolForSlot(pin: PacedPin, slot: PacedSlot): Pool {
   const planned = pin.schedule?.[slot];
   if (planned !== undefined && !validSchedule(planned)) throw new Error("Expected one to seven scheduled dates");
   const history = pin.history[slot] ?? 0;
@@ -72,6 +73,7 @@ function release(pool: Pool, counts: { before: number; after: number },
 
 /** Funding is time-2 in each valuation. The paid balances additionally reflect the release schedule. */
 export class PacedWeek {
+  readonly version: PacedPin["version"];
   private readonly member: Week;
   private readonly standard: Week;
   private readonly monday: string;
@@ -79,13 +81,16 @@ export class PacedWeek {
   private paid = zero();
   private closed = false;
 
-  constructor(pin: Time3Pin) {
-    if (pin.version !== "time-3") throw new Error("Expected a time-3 pin");
+  constructor(pin: PacedPin) {
+    this.version = pin.version;
+    if (pin.version !== "time-3" && pin.version !== "time-5") throw new Error("Unsupported paced week version");
     if (pin.schedule !== undefined && (!isObject(pin.schedule) || !Object.keys(pin.schedule).every(paced)))
       throw new Error("Invalid frequency schedule");
     const snapshot: Pin = { ...pin, version: "time-2" };
-    this.member = new Week(snapshot);
-    this.standard = new Week({ ...snapshot, age: 48, sex: "2", gap: 0, coverage: 0, panel: 0, reserve: {} });
+    const effort = pin.version === "time-5" ? structuredClone(pin) : undefined;
+    if (pin.version === "time-5" && pin.workout_providers?.some(provider => ![...workoutFamilies,"app_recorder"].includes(provider))) throw Error("Unsupported workout provider");
+    this.member = new Week(snapshot, effort);
+    this.standard = new Week({ ...snapshot, age: 48, sex: "2", gap: 0, coverage: 0, panel: 0, reserve: {} }, effort);
     this.monday = pin.week;
     this.pools = { lift: poolForSlot(pin, "lift"), sauna: poolForSlot(pin, "sauna") };
   }
@@ -126,7 +131,7 @@ export class PacedWeek {
 
   estimate(plan: Plan): Time3Amounts | null {
     if (this.closed || !supportedCatalog(plan)) return null;
-    if (this.member.hasSeen(plan.id)) return zero();
+    if (this.member.hasSeen(plan.id)) return this.version === "time-5" && plan.kind === "running" ? null : zero();
     let dose: Dose | null;
     if (classes.get(plan.kind)?.rule === "sauna") {
       if (typeof plan.id !== "string" || typeof plan.received !== "string") return null;
@@ -184,15 +189,15 @@ export class PacedWeek {
 }
 
 /** Closing receipt for an unsealed pin and its ordered persisted facts. The caller owns seal uniqueness. */
-export function sealWeek(pin: Time3Pin, facts: readonly Time3Fact[], asOf: string): SealReceipt {
+export function sealWeek(pin: PacedPin, facts: readonly Time3Fact[], asOf: string): SealReceipt {
   const week = new PacedWeek(pin);
   for (const fact of facts) week.admitFact(fact);
   return week.seal(asOf);
 }
 
-export function openWeek(pin: Time3Pin): PacedWeek;
+export function openWeek(pin: PacedPin): PacedWeek;
 export function openWeek(pin: Pin): Week;
 export function openWeek(pin: WeekPin): Week | PacedWeek;
 export function openWeek(pin: WeekPin): Week | PacedWeek {
-  return pin.version === "time-3" ? new PacedWeek(pin) : new Week(pin);
+  return pin.version === "time-2" ? new Week(pin) : new PacedWeek(pin);
 }

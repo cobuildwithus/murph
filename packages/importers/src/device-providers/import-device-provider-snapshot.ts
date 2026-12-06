@@ -150,6 +150,7 @@ export async function prepareDeviceProviderSnapshotImport(
     ? adapter.parseSnapshot(request.snapshot)
     : request.snapshot;
   const normalized = await adapter.normalizeSnapshot(snapshot, {
+    connectionId: request.connectionId,
     completeSourceDay: request.completeSourceDay,
     defaultTimeZone,
   });

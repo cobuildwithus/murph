@@ -8,7 +8,7 @@ import { deleteEvent, findEventByExternalRef, initializeVault, upsertEvent } fro
 import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { applyClinicalEnrichmentProposals, completedClinicalEnrichmentCovers, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
+import { applyClinicalEnrichmentProposals, terminalClinicalEnrichmentCovers, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
 import { importClinicalFhirSnapshot } from "../src/clinical-records.js";
 
 // Counts canonical source-note lookups, which attesting a structured source makes.
@@ -499,7 +499,7 @@ describe("a long text document read in windows", () => {
     const initial = await retrieve(vaultRoot, "cache-coverage", first, longSummary("20261125061300"));
     const completed = await driveReading(vaultRoot, initial, [61, 62, 63]);
     expect(completed.status.status).toBe("complete");
-    const covers = () => completedClinicalEnrichmentCovers(vaultRoot, initial.imported.manifestPath, initial.jobId, []);
+    const covers = () => terminalClinicalEnrichmentCovers(vaultRoot, initial.imported.manifestPath, initial.jobId, []);
     expect(await covers()).toBe(true);
     await dropSharedWindowKeys(vaultRoot, initial.sha256!);
     await rm(path.join(extractionCache(vaultRoot), bytesKey(initial.sha256!), "3.json"));

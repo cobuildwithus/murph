@@ -74,23 +74,36 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
   }
   function schedule(g: Game, idx: number) {
     const { schedule } = termsForDay(g.terms, idx);
-    if ("days" in schedule) return schedule.days.length;
+    if ("days" in schedule) return { schedule_days:schedule.days.length };
     // A count over a multi-week game does not prescribe a weekly frequency.
-    return g.length <= 7 ? schedule.count : undefined;
+    return g.length <= 7 ? {schedule_days:schedule.count} : {};
   }
-  async function strength(g: Game, date: string, catalogVersion: string) {
+  async function scheduledTask(g: Game, date: string, catalogVersion: string): Promise<{ kind:string; idx:number; dose:number; schedule_days?:number; distanceM?:number } | null | undefined> {
     const idx = distance(date, g.first);
     if (idx < 0 || idx >= g.length || date < gameLocalDate(g.joined, g.zone)) return null;
     if (termsForDay(g.terms,idx).checkInKind === "heart_rate") return null;
+    if (mode === "cards") {
+      const explicit = /^run(?: for)? (\d+(?:\.\d+)?) (?:minutes?|min) at (\d+(?:\.\d+)?) (mph|km\/h)$/u.exec(creditedTaskText(g,g.seat,idx) ?? "");
+      if (explicit) {
+        const dose = Number(explicit[1]), mps = Number(explicit[2]) * (explicit[3] === "mph" ? .44704 : 1/3.6);
+        if (dose >= 1 && dose <= 480 && mps > 0 && mps <= 30/3.6)
+          return { kind: "running", idx, dose, distanceM: dose*60*mps };
+      }
+    }
     const resolved = await task(g, idx, catalogVersion);
     if (resolved === undefined) return undefined;
-    return resolved && isStrength(resolved.class) ? { kind: resolved.class, idx, schedule_days: schedule(g, idx) } : null;
+    if (resolved && isStrength(resolved.class)) {
+      return { kind: resolved.class, idx, dose: 1, ...schedule(g,idx) };
+    }
+    if (mode === "cards" && resolved?.class === "running" && resolved.dose !== null)
+      return { kind: resolved.class, idx, dose: resolved.dose };
+    return null;
   }
   return {
     async primarySchedule(catalogVersion: string) {
       for (const g of games) {
         if (gameLocalDate(g.joined,g.zone) > week || (g.leftAt && gameLocalDate(g.leftAt,g.zone) < week)) continue;
-        const match = await strength(g, week, catalogVersion);
+        const match = await scheduledTask(g, week, catalogVersion);
         if (match?.schedule_days) return { days: match.schedule_days, key: g.gameId + "/" + termsForDay(g.terms, match.idx).n };
       }
     },
@@ -99,7 +112,7 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
       for (const g of games) {
         const date = gameLocalDate(clock, g.zone);
         const revision = catalogForDay(date);
-        const match = revision && await strength(g, date, revision);
+        const match = revision && await scheduledTask(g, date, revision);
         const rule = match && termsForDay(g.terms, match.idx).schedule;
         const scheduled = rule && ("count" in rule || rule.days.includes(weekdayOf(date)));
         cards.push({ gameId: g.gameId, plan: scheduled && match ? { ...match, day: date } : null });
@@ -115,7 +128,7 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
         const received = toLocalDayKey(p.at,g.zone);
         if (p.at > clock || p.at < g.joined || (g.leftAt && p.at >= g.leftAt) || !eligible(date)) continue;
         if (received < date || received > offset(date,2)) continue;
-        const match = await strength(g, date, catalogVersion);
+        const match = await scheduledTask(g, date, catalogVersion);
         if (match === undefined) unresolved = true;
         if (!match) continue;
         const mediaKey = createHash("sha256").update(JSON.stringify([...p.media].sort())).digest("hex");

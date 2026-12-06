@@ -832,6 +832,7 @@ const HOSTED_EXECUTION_DEVICE_SYNC_HINT_PAYLOAD_FIELD_KINDS: Readonly<
   timeseriesResourceCursor: "string",
   timeseriesWindowHours: "number",
   webhookDataJson: "string",
+  workoutEvidencePrepared: "boolean",
   workoutStreamCursor: "string",
   workoutStreamEmptyReplay: "boolean",
   workoutStreamEmptySeen: "boolean",

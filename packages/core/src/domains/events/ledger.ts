@@ -291,6 +291,23 @@ function buildEventRecord(
   );
 }
 
+export function workoutAttestation(record: EventRecord) {
+  const stamp = record.dataOrigin?.normalizerVersion;
+  return stamp && ["junction-workout.v2", "junction-reported-run.v1", "oura-workout.v1", "whoop-typed-workout.v1"].includes(stamp) ? stamp : undefined;
+}
+
+export function withoutWorkoutAttestation(record: EventRecord): EventRecord {
+  if (!workoutAttestation(record) || !record.dataOrigin) return record;
+  const { normalizerVersion: _stamp, ...dataOrigin } = record.dataOrigin;
+  return { ...record, dataOrigin };
+}
+
+export function revokeWorkout(record: EventRecord): EventRecord {
+  const clean = withoutWorkoutAttestation(record);
+  if (clean.kind !== "activity_session" || !clean.workout || !clean.externalRef || !["whoop", "oura", "junction"].includes(clean.externalRef.system)) return clean;
+  return { ...clean, workout: { ...clean.workout, deviceWorkoutRevoked: true } };
+}
+
 // Validates one canonical event payload through the same contract path as the
 // single-event upsert, gated to the public-write kinds, without touching the
 // ledger. Batch import builds records up front so an invalid payload can
@@ -332,7 +349,7 @@ export function buildPublicEventImportRecord(
     );
   }
 
-  return buildEventRecord(payload, fallbackTimeZone);
+  return withoutWorkoutAttestation(buildEventRecord(payload, fallbackTimeZone));
 }
 
 // Import decisions are produced by trusted domain owners after their own
@@ -341,7 +358,7 @@ export function buildEventImportDecisionRecord(
   payload: JsonObject,
   fallbackTimeZone?: string,
 ): EventRecord {
-  return buildEventRecord(payload, fallbackTimeZone);
+  return withoutWorkoutAttestation(buildEventRecord(payload, fallbackTimeZone));
 }
 
 export function toEventLedgerFile(occurredAt: string): string {
@@ -927,9 +944,10 @@ async function upsertEventLocked(
   const lifecycle = buildEventSpineLifecycle(
     latestMatchedEvent ? eventSpineRevision(latestMatchedEvent.record) + 1 : 1,
   );
-  const eventRecord = isDraftUpsertInput(input)
+  const draft = isDraftUpsertInput(input)
     ? buildTypedEventRecord(input.draft, vault.metadata.timezone, lifecycle)
     : buildEventRecord(input.payload, vault.metadata.timezone, lifecycle);
+  const eventRecord = latestMatchedEvent ? revokeWorkout(draft) : withoutWorkoutAttestation(draft);
 
   const existingPlan = await findExistingPlanCreation(input.vaultRoot, eventRecord, suppliedEventId);
   if (existingPlan) return existingPlan;

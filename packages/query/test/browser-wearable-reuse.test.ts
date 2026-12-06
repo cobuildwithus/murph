@@ -114,7 +114,7 @@ function replicaSourceFixture(mixed: boolean) {
   return { vaultRoot: vault.vaultRoot, sourceBundleHash };
 }
 
-// SHA-256 of the complete serialized replicas produced by the pre-refactor builder.
+// SHA-256 of the complete serialized replicas produced by the generation-23 builder.
 test.each([
   [false, 1, "94e47256f17f3bc555053bcc93dd96e4b3a7ca963688b7df94a9369acdd9bbbc"],
   [true, 2, "4628a44b992628d80aa1d61a23c0471e97d0319124e7af55136ad6e2b24756f0"],
