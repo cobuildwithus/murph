@@ -126,7 +126,7 @@ const CORTISOL_AM = (range: LabBounds, lab: RegExp, source: string): Typical =>
 
 // Free testosterone differs several-fold by method, and the laboratories disagree within a method (equilibrium
 // dialysis runs 35–155 pg/mL at one and 52–280 at another): the result must name both its method and its laboratory.
-const CALCULATED = /calc/iu, DIRECT = /direct|analog/iu, DIALYSIS = /dialy/iu;
+const CALCULATED = /calc/iu, DIRECT = /(?<![a-z])(?:direct|analog)/iu, DIALYSIS = /dialy/iu;
 const FREE_T: Typical[] = [
   ...banded("pg/mL", [
     [20, 29, null, [9.3, 26.5]], [30, 39, null, [8.7, 25.1]], [40, 49, null, [6.8, 21.5]], [50, 59, null, [7.2, 24]],

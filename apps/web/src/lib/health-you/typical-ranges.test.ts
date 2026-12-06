@@ -186,6 +186,7 @@ describe("Murph's typical lab ranges", () => {
       expect(freeT("Free Testosterone, Equilibrium Dialysis", "Quest Diagnostics", adult("male", 40))).toBeUndefined();
       expect(freeT("Free Testosterone(Direct)", "Quest Diagnostics", adult("male", 45), 12)).toBeUndefined();
       expect(freeT("Testosterone, Free", "Labcorp", adult("male", 40))).toBeUndefined();
+      expect(freeT("Free Testosterone, Indirect", "Labcorp", adult("male", 45), 12)).toBeUndefined();
       expect(freeT("Testosterone, Free", "Quest Diagnostics", adult("male", 40))).toBeUndefined();
     });
     it("reads each sex and age band", () => {

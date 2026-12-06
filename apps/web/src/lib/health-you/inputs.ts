@@ -677,7 +677,7 @@ function appendLatestMarkers(
 }
 
 type Member = Pick<ProjectedDemographics, "biologicalSex" | "birthYear" | "birthYearPrecision">;
-/** The draw's local clock time, only from a collection instant that falls on the result's own day. */
+/** The draw's clock time in the member's time zone, only from a collection instant that falls on the result's own day there. */
 function drawTime(row: BrowserVaultLabResultRow, timeZone: string) {
   const at = row.collectedAt;
   if (!at || !/T\d\d:\d\d.*(?:Z|[+-]\d\d:\d\d)$/i.test(at) || !Number.isFinite(Date.parse(at))) return null;
