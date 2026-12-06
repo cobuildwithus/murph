@@ -1107,6 +1107,8 @@ describe("hosted Stripe event reconciliation", () => {
         stripeType: "StripeInvalidRequestError",
       }),
     );
+    // Poisoning ends retries, so it schedules its own final operator alert.
+    expect(nextServerMocks.after).toHaveBeenCalledOnce();
     errorSpy.mockRestore();
   });
 

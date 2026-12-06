@@ -157,6 +157,7 @@ export async function sendHostedStripePaymentFailureEventAlert(input: {
 }
 
 export function scheduleHostedStripeReconciliationFailureAlert(input: {
+  abandoned?: boolean;
   errorCode: string;
   eventId: string;
   eventType: string;
@@ -168,6 +169,7 @@ export function scheduleHostedStripeReconciliationFailureAlert(input: {
 }
 
 export async function sendHostedStripeReconciliationFailureAlert(input: {
+  abandoned?: boolean;
   env?: Readonly<Record<string, string | undefined>>;
   errorCode: string;
   eventId: string;
@@ -190,18 +192,24 @@ export async function sendHostedStripeReconciliationFailureAlert(input: {
     config: emailConfig.resend,
     idempotencyKey: buildHostedStripeAlertEmailIdempotencyKey({
       category: "reconciliation",
-      identity: input.eventId,
+      identity: input.abandoned ? `${input.eventId}:abandoned` : input.eventId,
     }),
-    subject: `Murph Stripe reconciliation failed — ${eventType}`,
+    subject: input.abandoned
+      ? `Murph Stripe event abandoned after retries — ${eventType}`
+      : `Murph Stripe reconciliation failed — ${eventType}`,
     text: [
-      "Murph could not reconcile a verified Stripe event.",
+      input.abandoned
+        ? "Murph stopped retrying a verified Stripe event. Its billing effect has not been applied and nothing will retry it."
+        : "Murph could not reconcile a verified Stripe event.",
       "",
       `event type: ${eventType}`,
       `Stripe event id: ${eventId ?? "unavailable"}`,
       `mode: ${input.livemode ? "live" : "test"}`,
       `error code: ${errorCode}`,
       "",
-      "The existing Stripe event receipt remains the retry owner. No billing state was changed by this alert, and no member identity, contact detail, or raw provider payload is included.",
+      input.abandoned
+        ? "Set the receipt in hosted_stripe_event back to failed with a past next_attempt_at to retry it once the cause is fixed. No member identity, contact detail, or raw provider payload is included."
+        : "The existing Stripe event receipt remains the retry owner. No billing state was changed by this alert, and no member identity, contact detail, or raw provider payload is included.",
     ].join("\n"),
     to: emailConfig.recipients,
   });
@@ -375,6 +383,7 @@ async function reportHostedStripePaymentFailureEventAlertBestEffort(input: {
 }
 
 async function reportHostedStripeReconciliationFailureAlertBestEffort(input: {
+  abandoned?: boolean;
   errorCode: string;
   eventId: string;
   eventType: string;

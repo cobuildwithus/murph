@@ -1246,8 +1246,10 @@ async function processClaimedHostedStripeEvent(
       poisoned,
       stage: reconciliationStage,
     });
-    if (claimed.attemptCount === 1) {
+    if (claimed.attemptCount === 1 || poisoned) {
+      // A poisoned receipt is never retried, so it gets its own final alert.
       scheduleHostedStripeReconciliationFailureAlert({
+        abandoned: poisoned,
         errorCode: reconciliationErrorCode,
         eventId: claimed.eventId,
         eventType: claimed.type,
