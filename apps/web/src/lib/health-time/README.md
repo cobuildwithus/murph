@@ -6,6 +6,14 @@ A normalized action carries a canonical occurrence ID, class, dose in the catalo
 
 `estimate(plan)` prices a prospective strength or recorded session against the current week. A step-owned ambulatory plan takes the latest verified wrist count and optional cadence samples. A missing prerequisite returns `null`. A verified plateau returns zero seconds. A preview prices the stated dose and a receipt prices the measured dose. They agree for the same qualifying dose and week state. Both use the same daily maxima, family peaks and cumulative rounding.
 
+## Wave 2 additions
+
+`POST /api/game/v1/health/time/quote` accepts a task with optional game terms, such as `{"text":"pullups","schedule":{"count":2},"lengthDays":5}`, and returns `{"amount":720}` or `{"amount":null}`. A positive amount is standard seconds for one completion today, priced by the live card estimator on the member’s current week. The schedule and duration follow the game creation rules, including the seven-day default when duration is omitted. A length alone leaves the quote on the text-only path. A strength task counts as one strength day. Without a schedule, its first estimate needs a weekly frequency already fixed for the member. Running needs a dose in minutes. A missing priceable plan, current open pin, clearance or positive price yields null. An unavailable decision, including a timeout or exhausted daily budget, yields null. The route shares the balance’s private-health checks and disabled 404. Setup and invite quotes share a limit of 60 requests per minute per member. At the limit, setup returns 429 and the invite opens without a price.
+
+New task words go to the resolver only. A cache miss can spend one of the member’s 30 daily decisions with a three-second provider timeout. Only the versioned lookup hash, catalogue version, class, unit and dose go into the decision cache.
+
+An open, signed-in game invite preview can include `{"yourTime":{"amount":720}}`. It prices the viewer’s task on the viewer’s pin with the invite’s schedule. The preview omits `yourTime` for signed-out readers and whenever there is no positive authorized quote.
+
 ## Time-3 valuations and payment
 
 Qualify once as the real member. Cards, balances and friends use `standard`, valued at age 48, female, with zero risk gap, coverage, panel and reserves. It keeps the member’s known history, owner, wear basis, schedule and program rate. Private detail also carries `personal` and the member’s age/sex `reference`. Historical time-2 receipts keep their original seconds.

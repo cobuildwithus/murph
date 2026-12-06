@@ -95,6 +95,11 @@ export class PacedWeek {
     this.pools = { lift: poolForSlot(pin, "lift"), sauna: poolForSlot(pin, "sauna") };
   }
 
+  /** Until the first admission, a game can supply an unpinned release schedule. */
+  hasFixedSchedule(slot: PacedSlot): boolean {
+    return this.pools[slot].pinned || this.pools[slot].dates > 0;
+  }
+
   get balance(): Time3Amounts { return structuredClone(this.paid); }
   get funded(): Time3Amounts { return { ...this.member.balance, standard: this.standard.balance.personal }; }
 

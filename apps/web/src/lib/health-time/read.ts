@@ -1,5 +1,7 @@
 import "server-only";
 import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
+import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
+import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { assertHealthEnabled } from "../health-wins/flag";
@@ -9,8 +11,11 @@ import { mondayOf } from "../health-you/commitments/catalog";
 import { day, dbDate } from "../health-you/commitments/sealed";
 import { currentTimePublication, readTimePublication } from "../health-you/read";
 import { getPrisma } from "../prisma";
-import { balanceView, ownerQuotes } from "./owner-view";
-import type { OpenedRow } from "./earning-week";
+import { balanceView, cardQuote, openQuoteBook, ownerQuotes, quoteCleared } from "./owner-view";
+import { isStrength, type OpenedRow } from "./earning-week";
+import { explicitRunPlan, resolvedGamePlan, type GameTaskSchedule } from "./game-facts";
+import { cleanTimeTask } from "./task-input";
+import { lookupTimeTask } from "./task-resolver";
 import { earningDay } from "./day";
 import { openTimeReceipts, weekStartSchema } from "./receipt";
 
@@ -25,11 +30,55 @@ type TimeRange = { today?: string; from?: string; through?: string };
 
 /** Inclusive local-day window. The owner endpoint omits the window for a lifetime balance. */
 export async function readTime(auth: HostedNativeMemberAuth, range: TimeRange = {}, signal = new AbortController().signal) {
-  const memberId = auth.member.id;
-  return withInputAuthority(async () => {
+  return withTimeAuthority(auth, () => readBalance(auth.member.id, range, signal));
+}
+
+function withTimeAuthority<T>(auth: HostedNativeMemberAuth, read: (checkAuthority: () => Promise<void>) => Promise<T>) {
+  const checkAuthority = () => {
     assertHealthEnabled();
-    await assertPrivateHealthAuthority(auth);
-  }, () => readBalance(memberId, range, signal));
+    return assertPrivateHealthAuthority(auth);
+  };
+  return withInputAuthority(checkAuthority, () => read(checkAuthority));
+}
+
+async function currentPublication(memberId: string, signal: AbortSignal, clock: Date) {
+  const saved = await readTimePublication(memberId, signal);
+  return saved && await currentTimePublication(getPrisma(), memberId, saved, clock) ? saved : null;
+}
+
+async function typedGamePlan(text: string, memberId: string, revision: string, signal: AbortSignal,
+  checkAuthority: () => Promise<void>, game?: GameTaskSchedule) {
+  const run = explicitRunPlan(text);
+  if (run) return run;
+  const task = await lookupTimeTask(text, memberId, revision, signal, "publication", checkAuthority);
+  return task ? resolvedGamePlan(task, game) : null;
+}
+
+export async function consumeTimeQuoteBudget(memberId: string) {
+  const budget = await hostedAuthRateLimitStorage(getPrisma()).consume(`health-time-quote:member:${memberId}`, { max: 60, window: 60 });
+  if (!budget.allowed) throw hostedOnboardingError({
+    code: "HEALTH_TIME_429", httpStatus: 429, retryable: true, message: "Please wait a minute and try again.",
+  });
+}
+
+export function quoteTimeTask(auth: HostedNativeMemberAuth, raw: string, signal: AbortSignal,
+  game?: GameTaskSchedule) {
+  return withTimeAuthority(auth, async checkAuthority => {
+    const memberId = auth.member.id;
+    const text = cleanTimeTask(raw);
+    if (!text) return null;
+    const clock = new Date();
+    const published = await currentPublication(memberId, signal, clock);
+    if (!published?.eligible || published.asOf !== toLocalDayKey(clock, published.timeZone)) return null;
+    const day = published.asOf;
+    const rows = await weekRows(memberId, mondayOf(day));
+    const current = openQuoteBook(await openTimeReceipts(memberId, rows, signal));
+    if (!current || !quoteCleared(current.pin, published, day)) return null;
+    const plan = await typedGamePlan(text, memberId, current.catalogVersion, signal, checkAuthority, game);
+    if (!plan || (!game && isStrength(plan.kind) && !current.book.hasFixedSchedule("lift"))) return null;
+    const amount = cardQuote({ ...plan, day }, current, published, clock)?.amount;
+    return amount != null && amount > 0 ? amount : null;
+  });
 }
 
 function quoteWeeks(today: string, range: TimeRange, published: Awaited<ReturnType<typeof readTimePublication>>) {
@@ -50,8 +99,7 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   });
   const balance = balanceView(), clock = new Date();
   if (!rows.length) return { ...balance.finish(), cards: [], ideas: {} };
-  const saved = await readTimePublication(memberId, signal);
-  const published = saved && await currentTimePublication(getPrisma(), memberId, saved, clock) ? saved : null;
+  const published = await currentPublication(memberId, signal, clock);
   const today = range.today ?? (published ? toLocalDayKey(clock, published.timeZone) : await memberTimeDay(memberId, signal));
   const monday = mondayOf(today), weeks = quoteWeeks(today,range,published);
   const selected = rows.filter(r => r.kind !== "week_pin" || weeks.has(day(r.day)));
@@ -67,6 +115,13 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   return { ...balance.finish(), ...quotes };
 }
 
+function weekRows(memberId: string, weekStart: string) {
+  return getPrisma().healthTimeEntry.findMany({
+    where: { memberId, day: { gte: dbDate(weekStart), lte: dbDate(addDaysToIsoDate(weekStart, 6)) } },
+    orderBy: { sequence: "asc" },
+  });
+}
+
 /** A pricing read observes the week's rows and the member-wide sequence in one snapshot. */
 export async function readTimeWeek(memberId: string, weekStart: string, signal?: AbortSignal) {
   weekStartSchema.parse(weekStart);
@@ -77,8 +132,7 @@ export async function readTimeWeek(memberId: string, weekStart: string, signal?:
   }, async () => {
     const [latest, rows] = await db.$transaction([
       db.healthTimeEntry.findFirst({ where: { memberId }, orderBy: { sequence: "desc" }, select: { sequence: true } }),
-      db.healthTimeEntry.findMany({ where: { memberId, day: { gte: dbDate(weekStart), lte: dbDate(addDaysToIsoDate(weekStart, 6)) } },
-        orderBy: { sequence: "asc" } }),
+      weekRows(memberId, weekStart),
     ], { isolationLevel: "RepeatableRead" });
     return { lastSequence: latest?.sequence ?? 0, rows: await openTimeReceipts(memberId, rows, signal) };
   });
