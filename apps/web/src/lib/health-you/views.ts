@@ -193,8 +193,8 @@ function signed(v: number) {
   return (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1);
 }
 function factorFor(k: string, r: Contribution, tenths: number, input: YouInputs, age: number, results: LabResult[]): Omit<Factor, "featured"> {
-  // The row opens the one result its readings are listed under.
-  const marker = results.find((result) => result.group.some((m) => m.modelKey === k));
+  // The row opens the one result its readings are listed under, or the result of its own draws.
+  const marker = results.find((result) => result.reads === k) ?? results.find((result) => result.group.some((m) => m.modelKey === k));
   const key = publicFactorKey(k);
   const label = youLabel(k)!;
   const group = factorGroup(k);
@@ -275,21 +275,29 @@ function labRange(last: MarkerInput) {
   const limits = labLimits(last);
   return limits && { ...limits, unit: displayUnit(last.unit), ...(last.rangeSource && { source: last.rangeSource }) };
 }
+/** A row that reads only some draws of its analyte opens a result of those alone, which the list leaves out. */
+const ownResults: Record<string, string> = { fasting_glucose: "fasting-glucose" };
 /**
  * The member's lab results of the last year, one for each analyte whatever catalog key or alias each report gave
  * it, and keyed by its newest draw's. A day whose copies disagree says nothing, so the latest day that tells one
- * value stands.
+ * value stands. A fasting glucose row's result holds the fasting draws alone, under its own key, and is not listed.
  */
 function labResults(input: YouInputs) {
-  const groups = new Map<string, MarkerInput[]>();
+  const groups = new Map<string, { reads?: string; group: MarkerInput[] }>();
+  const add = (id: string, row: MarkerInput, reads?: string) =>
+    groups.set(id, { reads, group: [...(groups.get(id)?.group ?? []), row] });
   for (const row of input.markers)
-    if (row.date <= input.asOf && row.date >= offset(input.asOf, -364))
-      groups.set(row.analyte, [...(groups.get(row.analyte) ?? []), row]);
-  return [...groups.values()].flatMap((group) => {
+    if (row.date <= input.asOf && row.date >= offset(input.asOf, -364)) {
+      add(row.analyte, row);
+      const own = row.modelKey !== row.analyte && row.modelKey && lookup(ownResults, row.modelKey);
+      if (own) add(own, row, row.modelKey);
+    }
+  return [...groups].flatMap(([id, { reads, group }]) => {
     const dates = [...new Set(group.map((r) => r.date))].sort();
     const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
     const last = daily.filter((r): r is MarkerInput => r !== null).at(-1);
-    return last ? [{ key: last.key, last, daily, group }] : [];
+    if (!last) return [];
+    return [{ key: reads ? id : last.key, reads, last: reads ? { ...last, label: youLabel(reads) ?? last.label } : last, daily, group }];
   }).sort((a, b) => a.key.localeCompare(b.key));
 }
 type LabResult = ReturnType<typeof labResults>[number];
@@ -300,9 +308,9 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
     worthALook: typeof unchanged = [];
   let latest: string | undefined,
     inRange = 0;
-  for (const { key, last, daily } of labResults(input)) {
-    latest = !latest || latest < last.date ? last.date : latest;
+  for (const { key, reads, last, daily } of labResults(input)) {
     const f = factors.find((r) => r.markerKey === key);
+    if (reads && !f) continue;
     const summary = {
       key,
       label: last.label,
@@ -311,19 +319,17 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       flag: last.flag,
       ...(last.comparator && { comparator: last.comparator }),
     };
-    if (last.flag === "normal") inRange++;
-    const system = all.get(last.system) ?? [];
-    system.push(summary);
-    all.set(last.system, system);
-    if (last.flag === "high" || last.flag === "low") worthALook.push(summary);
-    if (!f?.years) unchanged.push(summary);
+    if (!reads) {
+      latest = !latest || latest < last.date ? last.date : latest;
+      if (last.flag === "normal") inRange++;
+      const system = all.get(last.system) ?? [];
+      system.push(summary);
+      all.set(last.system, system);
+      if (last.flag === "high" || last.flag === "low") worthALook.push(summary);
+      if (!f?.years) unchanged.push(summary);
+    }
     markers[key] = {
-      key,
-      label: last.label,
-      value: last.value,
-      unit: displayUnit(last.unit),
-      flag: last.flag,
-      ...(last.comparator && { comparator: last.comparator }),
+      ...summary,
       labRange: labRange(last),
       years: f?.years || null,
       target: f?.target,
@@ -343,7 +349,7 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       worthALook,
       all: {
         inRange,
-        total: Object.keys(markers).length,
+        total: [...all.values()].flat().length,
         systems: [...all].map(([name, markers]) => ({ name, markers })),
       },
     },

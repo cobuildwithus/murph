@@ -14,6 +14,7 @@ import type { Bundle, Factor } from "../../src/lib/health-you/contract";
 import { score } from "../../src/lib/health-you/engine";
 import { fields, lookup, model, offset, type Contribution, type Observation } from "../../src/lib/health-you/engine/model";
 import { comparableLabSpecimen } from "../../src/lib/health-you/engine/lab-draws";
+import { publicFactorKey } from "../../src/lib/health-you/views";
 import { labFlag, type LabBounds, type MarkerInput, type YouInputs } from "../../src/lib/health-you/evidence";
 
 export interface Violation {
@@ -259,13 +260,14 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
   const { markers, blood } = bundle;
   const factors = bundle.you.factors;
   const shownDate = (key: string) => markers[key]?.history.at(-1)?.date;
-  const inputMarker = (key: string) => input?.markers.find((m) => m.key === key);
 
   // ---- The blood results list and its result pages -----------------------------------------------------------
   const listed = blood.all.systems.flatMap((s) => s.markers);
   const flagged = (m: { flag: Marker["flag"] }) => m.flag === "high" || m.flag === "low";
-  if (blood.all.total !== Object.keys(markers).length) add("results.counts", "total", `${blood.all.total} vs ${Object.keys(markers).length}`);
-  if (listed.length !== Object.keys(markers).length) add("results.counts", "systems", `${listed.length} listed vs ${Object.keys(markers).length}`);
+  if (blood.all.total !== listed.length) add("results.counts", "total", `${blood.all.total} vs ${listed.length} listed`);
+  // A result page the list leaves out is one a row opens for its own draws alone (fasting glucose).
+  for (const key of Object.keys(markers))
+    if (!listed.some((m) => m.key === key) && !factors.some((f) => f.markerKey === key)) add("results.page-unlisted", key);
   const iosInRange = listed.filter((m) => m.flag === "normal").length;
   if (blood.all.inRange !== iosInRange) add("results.counts", "inRange", `${blood.all.inRange} vs ${iosInRange}`);
   if (new Set(listed.map((m) => m.key)).size !== listed.length) add("results.system-duplicate", "systems");
@@ -299,7 +301,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
 
   // One analyte, several results.
   const byAnalyte = new Map<string, string[]>();
-  for (const key of Object.keys(markers)) {
+  for (const { key } of listed) {
     const analyte = analyteOf(key);
     byAnalyte.set(analyte, [...(byAnalyte.get(analyte) ?? []), key]);
   }
@@ -368,8 +370,10 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
     if ((f.detail === "marker" || f.markerKey) && !page) add("row.link-missing", f.key, f.markerKey ?? "no markerKey");
     if (page) {
       const analyte = analyteOf(f.markerKey!);
-      if (shownDate(f.markerKey!)! < newestOf(analyte)!) add("row.links-older-alias", f.key, `${f.markerKey} (${analyte})`);
-      const k = inputMarker(f.markerKey!)?.modelKey;
+      // A page of the row's own draws alone (fasting glucose) can be older than its analyte's newest.
+      const ownPage = !listed.some((m) => m.key === f.markerKey);
+      if (!ownPage && shownDate(f.markerKey!)! < newestOf(analyte)!) add("row.links-older-alias", f.key, `${f.markerKey} (${analyte})`);
+      const k = current && Object.keys(current.rows).find((m) => publicFactorKey(m) === f.key);
       const row = k ? current?.rows[k] : undefined;
       const read = k && row ? rowDraw(k, row, input!) : null;
       const draw = read?.draw ?? null, match = read?.match ?? null;

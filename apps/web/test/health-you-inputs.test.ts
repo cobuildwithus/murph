@@ -491,6 +491,28 @@ describe("dated private replica projections", () => {
     const row = views.you.factors.find(f => f.key === "egfr");
     expect(row).toMatchObject({ detail: "marker", markerKey: "egfr-ckd-epi" });
   });
+  it("opens a fasting glucose row on its fasting draws alone, and lists glucose once", () => {
+    const r = replica();
+    r.metricRows = [];
+    const fasting: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "glucose-fasting", date: offset(today, -30),
+      observedAt: offset(today, -30) + "T08:00:00Z", metricKey: "glucose", biomarkerKey: null, analyte: "Glucose",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-fasting",
+      fastingStatus: "fasting", parentResultStatus: "normal", flag: "normal", specimenKind: "serum",
+      referenceRange: { low: 65, high: 99 }, unit: "mg/dL", value: 92, normalizedUnit: "mg/dL", normalizedValue: 92,
+    };
+    const after = { ...fasting, id: "glucose-after", date: today, observedAt: today + "T13:00:00Z", drawId: "draw-after",
+      fastingStatus: "non_fasting" as const, flag: "high" as const, value: 131, normalizedValue: 131 };
+    r.labResultRows = [fasting, after];
+    const views = buildViews(read(r));
+    expect(views.markers.glucose).toMatchObject({ value: 131, flag: "high" });
+    expect(views.markers["fasting-glucose"]).toMatchObject({ value: 92, flag: "normal", label: youLabel("fasting_glucose"),
+      history: [{ date: offset(today, -30), value: 92 }] });
+    // The list holds glucose once; the fasting result is the row's alone.
+    expect(views.blood.all.systems.flatMap(s => s.markers).map(m => m.key)).toEqual(["glucose"]);
+    expect(views.blood.all.total).toBe(1);
+    expect(views.you.factors.find(f => f.key === "fastingGlucose")).toMatchObject({ value: "92", markerKey: "fasting-glucose" });
+  });
   it("lists a result printed past a value as the newest, flagged only where every value past it is", () => {
     const r = replica();
     r.metricRows = [];

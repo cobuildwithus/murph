@@ -31,7 +31,7 @@ const KNOWN: Record<string, string> = {
   "page.flagged-on-limit": "A value on an exclusive limit (HbA1c 5.7 against <5.7) is flagged, but labRange drops `exclusive`, so the band holds the dot.",
   // A row against its result page.
   "row.value-worked-out": "eGFR (or non-HDL) worked out from a newer creatinine (or cholesterol) on the row; the page shows the lab's older value.",
-  "row.reads-older-draw": "The fasting glucose row reads the latest fasting draw; its page is keyed glucose and shows a newer non-fasting one.",
+  "row.reads-older-draw": "The engine reads an older draw when the newest is in a unit it cannot price (LDL in mmol/L); pricing it changes ages.",
   "row.shows-other-value": "The row's value and its page's value differ in text (any of the above).",
   "row.reads-older-draw:comparator": "The engine never prices a result printed with < or > (pricing it changes ages), so the row reads the draw before the one its page shows.",
   "row.shows-other-value:comparator": "The same, in the values the row and the page write.",
