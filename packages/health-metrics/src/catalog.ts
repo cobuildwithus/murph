@@ -68,6 +68,11 @@ export function listMetricDefinitions(): MetricDefinition[] {
   return METRIC_DEFINITIONS.slice();
 }
 
+/** Every key a test result can resolve to, including the lab keys outside the broader catalog. */
+export function listLabResultMetricDefinitions(): MetricDefinition[] {
+  return LAB_RESULT_METRICS.slice();
+}
+
 export function normalizeMetricKey(value: string): string {
   // Stored keys are already in this form, and every metric point resolves its
   // key several times; the rewrite below leaves such a key unchanged.

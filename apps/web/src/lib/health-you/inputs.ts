@@ -38,6 +38,7 @@ import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
 import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
+import { typicalRange } from "./typical-ranges";
 
 const pressureKeys = ["systolic-blood-pressure", "diastolic-blood-pressure"];
 const metricKeys = ["activity-minutes", ...model.feeds.projectable.filter((k) => !pressureKeys.includes(k))];
@@ -105,7 +106,7 @@ export function projectYouInputs(
     }
   }
   const labResults = client.labResults.list({ from: offset(asOf, -365), to: asOf });
-  const hasRecentLabReport = readLabs(labResults, from, asOf, timeZone, labRows, markers);
+  const hasRecentLabReport = readLabs(labResults, from, asOf, timeZone, labRows, markers, demo.biologicalSex);
   const assessments = assessmentInputs(
     client.entities.list({ families: ["assessment"], to: offset(asOf, 1) }),
     from,
@@ -682,6 +683,7 @@ function readLabs(
   timeZone: string,
   labRows: Observation[],
   markers: MarkerInput[],
+  sex: "female" | "male" | null,
 ) {
   const byMarker = new Map<string, LabDraw[]>();
   const display = new Map<LabDraw, MarkerInput>();
@@ -707,11 +709,15 @@ function readLabs(
     group.push(draw);
     byMarker.set(def.key, group);
     if (!reading) continue;
+    // Murph's typical range stands in only for a lab that printed no range at all, readable or not.
+    const typical = row.referenceRange ? undefined : typicalRange(def.key,
+      { value: reading.value, unit, flag: row.flag, fasting: row.fastingStatus === "fasting" }, sex);
     display.set(draw, {
       date: row.date,
       key: def.key,
       label: youLabel(marker) ?? youLabel(def.key)!,
       ...reading,
+      ...(typical && { typical }),
       system: markerSystem(marker),
       modelKey,
     });

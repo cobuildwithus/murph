@@ -237,7 +237,9 @@ function markerText(last: MarkerInput) {
  * One day's copies of a reading, as one: none when the values differ. Copies
  * that say nothing defer to those that do. One flag stands when every copy
  * that flags agrees and none marked abnormal says normal; one range stands
- * when every copy with a range has the same one. Otherwise neither.
+ * when every copy with a range has the same one. Otherwise neither. Murph's
+ * typical range, and the flag it gives, stand in only when every copy carries
+ * the same one: none came with a range of its lab's own or a flag against it.
  */
 function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const [first] = matches;
@@ -248,18 +250,22 @@ function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const ranged = matches.flatMap((r) => (r.range ? [r.range] : []));
   const same = (a: LabBounds, b: LabBounds) => a.low === b.low && a.high === b.high && !a.exclusive === !b.exclusive;
   const range = ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined;
+  const { typical } = first;
+  if (typical && matches.every((r) => r.typical && same(r.typical, typical)))
+    return { ...first, flag: labFlag(first.value, null, typical), range: typical, rangeSource: "murph", ...(abnormal && { abnormal: true as const }) };
   return { ...first, flag, range, ...(abnormal && { abnormal: true as const }) };
 }
 /**
- * The lab's range, only when the reading's flag agrees with where it sits on
- * it: an unrated result, or one the lab flagged against its own range, draws
- * no "In range" band to contradict it.
+ * The lab's range, or Murph's typical one marked as Murph's, only when the
+ * reading's flag agrees with where it sits on it: an unrated result, or one
+ * the lab flagged against its own range, draws no "In range" band to
+ * contradict it.
  */
 function labRange(last: MarkerInput) {
   const { low, high } = last.range ?? {};
   if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
   if (low === undefined && high === undefined) return null;
-  return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit) };
+  return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit), ...(last.rangeSource && { source: last.rangeSource }) };
 }
 function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
   const markers: Bundle["markers"] = {},

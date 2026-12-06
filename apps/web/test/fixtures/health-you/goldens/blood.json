@@ -766,14 +766,14 @@
       "label": "Inflammation",
       "value": 0.6,
       "unit": "mg/L",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "insulin",
       "label": "Insulin",
       "value": 5,
       "unit": "uIU/mL",
-      "flag": null
+      "flag": "normal"
     },
     {
       "key": "iron",
@@ -827,7 +827,7 @@
   ],
   "worthALook": [],
   "all": {
-    "inRange": 20,
+    "inRange": 23,
     "total": 23,
     "systems": [
       {
@@ -923,14 +923,14 @@
             "label": "Homocysteine",
             "value": 8,
             "unit": "µmol/L",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "hs-crp",
             "label": "Inflammation",
             "value": 0.6,
             "unit": "mg/L",
-            "flag": null
+            "flag": "normal"
           },
           {
             "key": "iron",
@@ -970,7 +970,7 @@
             "label": "Insulin",
             "value": 5,
             "unit": "uIU/mL",
-            "flag": null
+            "flag": "normal"
           }
         ]
       },
