@@ -52,13 +52,13 @@ A private replica workout carries its structured activity, provider event ID, it
 | --- | --- |
 | Apple Watch | Junction needs watch hardware and an original Apple Health recording app identifier. A verified typed run with moving time and distance can use pace. HealthKit transport alone cannot attest to the original watch. Per-workout HRR edges and active coverage are unavailable. |
 | Garmin | Device-attributed Junction sport and motion can support pace. Five durations or BPM bounds lack the session's verified method, denominator and active coverage. |
-| WHOOP | Junction and native typed runs with distance can earn from pace. Other native workouts still require a corroborating recording. |
+| WHOOP | Junction typed runs with distance can earn from pace. Native WHOOP workouts can corroborate another recording. |
 | Oura | Native workout-HR capture with a structured activity and interval can identify a recorded run. Native duration is elapsed and intensity is categorical. A qualifying Junction ring workout with moving time and distance can earn from pace. |
 | Fitbit | Junction Fitbit and Google Health typed runs with distance can earn from pace. Active Zone Minutes are weighted and do not establish elapsed minutes in verified zones. |
 | Polar | Junction’s workout-specific device ID can establish Polar hardware even when the source type is unknown. Verified moving time and distance can support pace. Zone durations lack the required active coverage and contemporaneous boundaries or denominator. |
 | App recorder | A sealed route summary can identify an occurrence and earn the existing sessions tariff. It lacks the fix and pause evidence for a standalone v2 route-based pace estimate. The first eligible copy supplies the effort evidence. |
 
-Time accepts the provider’s run label for WHOOP and Fitbit. Hand-logged or relabelled runs can therefore earn pace credit unless the payload explicitly disqualifies them. When moving time is absent, these runs use the full elapsed interval.
+Time accepts the provider’s run label for WHOOP and Fitbit. Hand-logged or relabelled runs can therefore earn pace credit unless the payload explicitly disqualifies them. When moving time is absent, these runs use the full elapsed interval. An unusable moving-time field earns zero pace credit.
 
 The first eligible copy settles immediately under its own proof. Measured-zone precedence across copies is deferred until a hosted feed supplies verified zones. No current hosted adapter emits measured HR minutes for typed ambulatory workouts. A verified run at or above 4 mph counts its moving time as vigorous. Below that threshold it earns no pace premium. Walking and hiking require measured vigorous minutes for a premium. A combined week prices the winning daily pair against the same curve and history before applying the caps.
 
@@ -72,7 +72,7 @@ A pace card must specify both planned time and speed. Its quote includes the dis
 
 ### Rollout boundary
 
-Deploy Web first to pin the expanded pace-provider set for newly opened weeks, then deploy the runtime to publish the eligible run data. Earlier pins keep their provider sets. Before the runtime update, a reported run may settle with zero effort and a later copy cannot reprice it.
+Deploy Web first to pin the expanded pace-provider set for newly opened weeks, then deploy the runtime to publish the eligible run data. Earlier pins keep their provider sets and use the original null moving time for reported runs they did not admit for pace. On expanded pins, a copy from an old runtime can only corroborate an existing workout. A refreshed, stamped copy can settle later. During Web’s own rollout, an old Web instance can settle a run at zero on a pin opened by a new instance. We accept that window.
 
 The final time-3 Sunday receipt has no reservation interval. A run crossing midnight at the first time-5 Monday can earn once in each week when the recorder and a device report separate copies.
 

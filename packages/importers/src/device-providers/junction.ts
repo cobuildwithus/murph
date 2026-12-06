@@ -7689,6 +7689,12 @@ function hasWorkoutHardware(entry: PlainObject, type: string | undefined, family
     (family === "polar" && device && (!type || type === "unknown"));
 }
 
+function manualFitbitWorkout(entry: PlainObject, provider: string | undefined) {
+  if (workoutProviderFamily(provider) !== "fitbit") return false;
+  const manualValues = asPlainObject(entry.manualValuesSpecified ?? entry.manual_values_specified);
+  return (entry.logType ?? entry.log_type) === "manual" || Object.values(manualValues ?? {}).includes(true);
+}
+
 /** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
 export function junctionWorkoutEvidence(entry: PlainObject, ingestionConnection?: string) {
   const origin = resolveJunctionOrigin(entry);
@@ -7697,7 +7703,7 @@ export function junctionWorkoutEvidence(entry: PlainObject, ingestionConnection?
   const id = junctionWorkoutId(entry);
   const app = attestedJunctionAppId(entry);
   const firstParty = appleWorkoutApp.test(app ?? "");
-  const revoked = !eligibleWorkoutSource(entry) || (family === "apple" && app !== undefined && !firstParty);
+  const revoked = !eligibleWorkoutSource(entry) || manualFitbitWorkout(entry, origin.sourceProviderSlug) || (family === "apple" && app !== undefined && !firstParty);
   const recorder = !revoked && hasWorkoutHardware(entry,type,family) && (family !== "apple" || (type === "watch" && firstParty)) ? origin.sourceProviderSlug : null;
   const connection = firstStringFromPaths(entry, workoutConnectionPaths);
   const scopedInstanceId = id && ingestionConnection && !connection
@@ -7735,7 +7741,9 @@ function junctionWorkoutTiming(
     );
   const elapsedDurationMinutes = normalizePositiveIntegerMinutes(minutesBetween(startAt, endAt));
   const durationMinutes = explicitDurationMinutes ?? elapsedDurationMinutes ?? normalizePositiveIntegerMinutes(movingTimeMinutes);
-  const revoked = resourceContext.workoutEvidence?.revoked === true;
+  // Queued webhooks can carry evidence prepared before Fitbit manual fields were checked.
+  const revoked = resourceContext.workoutEvidence?.revoked === true ||
+    Boolean(junctionWorkoutId(entry) && manualFitbitWorkout(entry, resourceContext.sourceProviderSlug));
   const occurredAt = startAt ?? subtractMinutes(endAt, durationMinutes) ?? timestamp.occurredAt ?? (revoked ? context.importedAt ?? new Date().toISOString() : undefined);
 
   const workoutTimestamp = occurredAt
@@ -7750,6 +7758,13 @@ function junctionWorkoutTiming(
   }
 
   return { occurredAt, workoutTimestamp, startAt, endAt, durationMinutes, movingTimeMinutes, revoked };
+}
+
+function reportedRunMinutes(entry: PlainObject, timing: NonNullable<ReturnType<typeof junctionWorkoutTiming>>) {
+  if (timing.movingTimeMinutes !== undefined) return timing.movingTimeMinutes;
+  const supplied = ["movingTimeMinutes", "moving_time_minutes", "movingTime", "moving_time", "movingTimeMillis", "moving_time_millis"]
+    .some(key => Object.hasOwn(entry, key));
+  return supplied ? 0 : exactPositiveMinutesBetween(timing.startAt, timing.endAt);
 }
 
 function junctionWorkoutAccount(resource: ResourceContext, context: NormalizationContext) {
@@ -7804,7 +7819,7 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
   const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
   const evidence = resourceContext.workoutEvidence;
   const reportedRun = providerReportedRun(workoutProviderFamily(resourceContext.sourceProviderSlug), sport);
-  if (startAt && endAt && sourceWorkoutId && sport && evidence && !evidence.revoked &&
+  if (startAt && endAt && sourceWorkoutId && sport && evidence && !revoked &&
       (reportedRun || evidence.recorder === resourceContext.sourceProviderSlug)) {
     origin.normalizerVersion = "junction-workout.v2";
   }
@@ -7832,7 +7847,7 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
         sportName,
         startedAt: startAt ?? (revoked ? undefined : occurredAt),
         endedAt: endAt,
-        movingTimeMinutes: reportedRun ? movingTimeMinutes : normalizePositiveMinutes(movingTimeMinutes),
+        movingTimeMinutes: reportedRun ? reportedRunMinutes(entry, timing) : movingTimeMinutes,
         sessionNote: title,
         metrics: workoutMetrics,
         heartRateZones: buildWorkoutHeartRateZones(entry),
@@ -9322,15 +9337,15 @@ function buildWorkoutSessionMetrics(entry: PlainObject): WorkoutSessionMetrics |
 }
 
 function resolveWorkoutMovingTimeMinutes(entry: PlainObject): number | undefined {
-  let invalid: number | undefined;
-  for (const [path, divisor] of [["movingTimeMinutes", 1], ["moving_time_minutes", 1], ["movingTime", 60],
-    ["moving_time", 60], ["movingTimeMillis", 60000], ["moving_time_millis", 60000]] as const) {
-    if (entry[path] == null) continue;
-    const value = finiteNumber(entry[path]);
-    if (value !== undefined && value > 0) return value / divisor;
-    invalid = 0; // A supplied but unusable duration must not enable the elapsed-time fallback.
-  }
-  return invalid;
+  return normalizePositiveMinutes(
+    firstNumberFromPaths(entry, ["movingTimeMinutes", "moving_time_minutes"]),
+  ) ??
+    normalizePositiveMinutes(
+      secondsToMinutes(firstNumberFromPaths(entry, ["movingTime", "moving_time"])),
+    ) ??
+    normalizePositiveMinutes(
+      millisecondsToMinutes(firstNumberFromPaths(entry, ["movingTimeMillis", "moving_time_millis"])),
+    );
 }
 
 function buildWorkoutHeartRateZones(entry: PlainObject): WorkoutHeartRateZone[] | undefined {

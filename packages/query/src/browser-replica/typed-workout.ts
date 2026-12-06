@@ -1,4 +1,4 @@
-import { ambulatoryWorkout, providerReportedRun, timeWorkoutKind, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { ambulatoryWorkout, timeWorkoutKind, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import { isDeletionSentinelObservation } from "../observation-sentinels.ts";
 import { readWearableExternalRef } from "../wearables/observation.ts";
@@ -33,11 +33,6 @@ export function workoutDeletions(entities: readonly CanonicalEntity[]) {
   return revisions;
 }
 
-function runMovingMs(minutes: unknown, elapsedMs: number, useElapsed: boolean) {
-  if (typeof minutes === "number") return Math.round(minutes * 60000);
-  return useElapsed && elapsedMs > 0 ? elapsedMs : null;
-}
-
 /** Only normalized recording fields cross the private replica boundary. */
 export async function projectTypedWorkout(entity: CanonicalEntity, deletions: ReadonlyMap<string, number>) {
   const { workout, dataOrigin, source, externalRef, activityType, distanceKm } = entity.attributes;
@@ -52,11 +47,9 @@ export async function projectTypedWorkout(entity: CanonicalEntity, deletions: Re
   const hash = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key));
   const sourceId = Array.from(new Uint8Array(hash),byte => byte.toString(16).padStart(2,"0")).join("");
   const zoneMs = ambulatoryWorkout(kind) ? undefined : indexedZoneMilliseconds(workout.heartRateZones,provider);
-  const elapsedMs = Date.parse(workout.endedAt) - Date.parse(workout.startedAt);
-  const movingMs = reportedRun ? null : runMovingMs(junction ? workout.movingTimeMinutes : null, elapsedMs, providerReportedRun(provider, kind));
   return { sourceId, provider, kind, start: workout.startedAt, end: workout.endedAt,
     ...(whoop && { corroborationRequired: true }), ...(zoneMs && { zoneMs }),
-    movingMs,
+    movingMs: junction && !reportedRun && typeof workout.movingTimeMinutes === "number" ? Math.round(workout.movingTimeMinutes * 60000) : null,
     distance_m: typeof distanceKm === "number" ? distanceKm * 1000 : null };
 }
 

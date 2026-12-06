@@ -12,21 +12,20 @@ import { currentTimePublication, readTimePublication } from "../health-you/read"
 import { getPrisma } from "../prisma";
 import type { TimeEvent } from "./event";
 import { priorHistory } from "./earning-history";
-import { closingPayment, earningVersions, pay, replayWeek, storedPin, type Candidate, type TimedCandidate, type OpenedRow } from "./earning-week";
+import { closingPayment, earningVersions, pay, replayWeek, storedPin, type Candidate, type OpenedRow } from "./earning-week";
 import { weekGames } from "./game-facts";
 import { prepareTimeEntries, type TimeProposal } from "./ledger";
 import { weekRecordings } from "./recorder-facts";
 import { readTimeWeek } from "./read";
 import type { PacedPin } from "./types";
 import { workoutCandidates, connectedWorkoutProviders, readWorkoutReservations } from "./workout-admission";
-import { workoutCalendar } from "./workout-source";
-import { paceEligible } from "./typed-workout";
+import { workoutCalendar, workoutForPin } from "./workout-source";
 import { datedClearance, buildPin, canPinWeek, dailyVaultFacts, legacyVaultFacts } from "./vault-facts";
 
 type Publication = { inputs: YouInputs; revision: string; time?: ReturnType<typeof datedClearance> };
 type EventRequest = { source: TimeEvent; expires: number };
 type Context = { earningDay: ReturnType<typeof workoutCalendar>; member: string; clock: Date; signal: AbortSignal; inputs?: YouInputs;
-  revision: string; sourceRevision: string; observedAt: string; legacyDates: Set<string>; dates: Set<string>; workouts: TimedCandidate[]; zones: Set<string>; event?: EventRequest };
+  revision: string; sourceRevision: string; observedAt: string; legacyDates: Set<string>; dates: Set<string>; workouts: ReturnType<typeof workoutCandidates>; zones: Set<string>; event?: EventRequest };
 
 function adjacentWeeks(day: string) {
   return [...new Set([-2,0,2].map(delta => mondayOf(offset(day,delta))))];
@@ -78,14 +77,10 @@ function byArrival(left: Candidate, right: Candidate) {
   return Date.parse(left.observedAt) - Date.parse(right.observedAt);
 }
 
-function aliasOnly({action}: Candidate, pin?: PacedPin) {
-  if (!action.recorded || action.original) return false;
-  return !(pin && action.op === "workout" && action.kind === "running" && paceEligible(pin, action.provider));
-}
-
-function byWorkoutArrival(left: Candidate, right: Candidate, pin?: PacedPin) {
+function byWorkoutArrival(left: Candidate, right: Candidate) {
+  const aliasOnly = (candidate: Candidate) => candidate.action.recorded === true ? 1 : 0;
   const start = (candidate: Candidate) => candidate.action.op === "workout" ? candidate.action.interval[0] : Number.MAX_SAFE_INTEGER;
-  return Number(aliasOnly(left, pin)) - Number(aliasOnly(right, pin)) || byArrival(left,right) ||
+  return aliasOnly(left) - aliasOnly(right) || byArrival(left,right) ||
     start(left) - start(right) || left.sourceId.localeCompare(right.sourceId);
 }
 
@@ -107,10 +102,11 @@ async function scanSources(context: Context, pin: PacedPin, zone: string, catalo
   }
   const dates = context.dates, scan = await sources(dates,true);
   const from = offset(pin.week,-1), through = offset(pin.week,7);
-  const movement = [...context.workouts,...scan.recordings?.facts ?? []]
-    .filter(candidate => candidate.action.day >= from && candidate.action.day <= through);
+  const inWindow = (candidate: Candidate) => candidate.action.day >= from && candidate.action.day <= through;
+  const movement = [...context.workouts.filter(inWindow).map(candidate => workoutForPin(candidate, pin)),
+    ...scan.recordings?.facts.filter(inWindow) ?? []];
   const candidates = [...scan.photos?.candidates ?? [],...movement,...inputs ? dailyVaultFacts(inputs,pin,clock,dates) : []];
-  return { ...scan, candidates:candidates.sort((left, right) => byWorkoutArrival(left, right, pin)), reservations:await readWorkoutReservations(member,movement,signal) };
+  return { ...scan, candidates:candidates.sort(byWorkoutArrival), reservations:await readWorkoutReservations(member,movement,signal) };
 }
 
 async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: Awaited<ReturnType<typeof weekGames>> | null) {
@@ -140,7 +136,7 @@ function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnT
         if (alias !== "reserved") proposals.push(alias);
         continue;
       }
-      if (aliasOnly(candidate, pin) || mondayOf(action.day) !== pin.week) continue;
+      if (action.recorded && !action.original || mondayOf(action.day) !== pin.week) continue;
     }
     const receipt = pay(book,candidate);
     if (receipt && action.op === "workout") scan.reservations?.reserve(sourceId,sourceId,action.day,action.interval);

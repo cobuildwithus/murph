@@ -7,10 +7,10 @@ import { dbDate } from "../health-you/commitments/sealed";
 import { getPrisma } from "../prisma";
 import { healthTimeLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { openTimeReceipts } from "./receipt";
-import { factSchema, type Candidate, type OpenedRow, type TimedCandidate } from "./earning-week";
+import { factSchema, type Candidate, type OpenedRow } from "./earning-week";
 import { WorkoutReservations, type Reservation } from "./workout-reservations";
 import { revisedWorkoutIdentity, workoutIdentity } from "./ledger";
-import { sourceCandidate, type ProjectedWorkout } from "./workout-source";
+import { sourceCandidate, type DeviceWorkoutCandidate, type ProjectedWorkout } from "./workout-source";
 
 import type { MemberEvidence } from "../health-you/engine/model";
 import { workoutZoneEdges } from "../health-you/engine/workout-zones";
@@ -29,18 +29,18 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
       select: { sourceProviderSlug: true, firstSeenAt: true, resourceAvailabilitySummaryJson: true } } } });
   const providers = new Set<string>();
   const pace = new Set<string>();
-  function include(slug: string, at: Date, transport: string) {
+  function include(slug: string, at: Date, junction = false) {
     const name = workoutProviderFamily(slug);
     if (!name || toLocalDayKey(at,zone) >= week) return;
     providers.add(name);
-    if (transport === "junction" || (transport === name && junctionPaceCapability[name] === "provider")) pace.add(name);
+    if (junction && junctionPaceCapability[name]) pace.add(name);
   }
   for (const connection of connections) {
-    include(connection.provider,connection.connectedAt,connection.provider);
+    include(connection.provider,connection.connectedAt);
     for (const source of connection.sources) {
       const availability = source.resourceAvailabilitySummaryJson;
       if (!workoutAvailable(availability)) continue;
-      include(source.sourceProviderSlug,source.firstSeenAt,connection.provider);
+      include(source.sourceProviderSlug,source.firstSeenAt,connection.provider === "junction");
     }
   }
   if (healthRecordCapability()?.route) providers.add("app_recorder");
@@ -49,8 +49,8 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
 
 export function workoutCandidates(earningDay: (instant: number) => string, workouts: ProjectedWorkout[],
   dates: Set<string>, zones: Set<string>, clock: Date, observedAt: string, evidence?: MemberEvidence) {
-  const ready = new Map<string,TimedCandidate | null>();
-  function include(candidate: TimedCandidate) {
+  const ready = new Map<string,DeviceWorkoutCandidate | null>();
+  function include(candidate: DeviceWorkoutCandidate) {
     const previous = ready.get(candidate.sourceId);
     if (previous === undefined) ready.set(candidate.sourceId,candidate);
     else if (previous?.revision !== candidate.revision) ready.set(candidate.sourceId,null);

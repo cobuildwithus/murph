@@ -538,7 +538,7 @@ test("Junction binds typed motion to the workout recording source", () => {
     const row = { ...workout, source: { provider, type: "unknown" } };
     assert.equal(normalize(row)?.dataOrigin?.normalizerVersion, "junction-workout.v2");
     for (const flags of [{edited: true}, {manual: true}, {isUserEntered: true}, {partial: true}, {deleted: true},
-      {source: {provider, type: "phone"}}, {logType: "manual"}, {manualValuesSpecified: {distance: true}}]) {
+      {source: {provider, type: "phone"}}]) {
       const refused = normalize({...row, ...flags});
       assert.notEqual(refused?.dataOrigin?.normalizerVersion, "junction-workout.v2");
       const detail = refused?.fields?.workout;
@@ -552,6 +552,27 @@ test("Junction binds typed motion to the workout recording source", () => {
       assert.notEqual(normalize({...row, sport})?.dataOrigin?.normalizerVersion, "junction-workout.v2");
       assert.equal(normalize({...row, sport, source: {provider, type: "watch"}})?.dataOrigin?.normalizerVersion, "junction-workout.v2");
     }
+  }
+  for (const provider of ["fitbit", "google_health"]) {
+    const row = {...workout, distance: 5200, time_end: DAY+"T12:40:00Z", source: {provider, type: "unknown"}};
+    for (const flags of [{logType: "manual"}, {manualValuesSpecified: {distance: true}}]) {
+      for (const preparedWorkoutEvidence of [false, true]) {
+        const input = {...row, ...flags, workoutEvidence: {revoked: false, recorder: null}};
+        const result = normalizeJunctionSnapshot({importedAt: WORKOUT_END, preparedWorkoutEvidence, summaries: {workouts: [input]}}).events?.[0];
+        assert.notEqual(result?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+        const detail = result?.fields?.workout;
+        assert.ok(detail && typeof detail === "object" && "deviceWorkoutRevoked" in detail && detail.deviceWorkoutRevoked === true);
+      }
+    }
+  }
+  for (const source of [{provider: "garmin", type: "watch"}, {provider: "oura", type: "ring"},
+    {provider: "polar", type: "watch"}, {provider: "apple_health_kit", type: "watch", app_id: "com.apple.health.12000000-0000-0000-0000-000000000001"}]) {
+    const {moving_time, ...base} = workout;
+    const row = {...base, source, movingTimeMinutes: 0, moving_time_minutes: 20};
+    const baseline = normalize({...base, source});
+    assert.equal(baseline?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+    assert.deepEqual(normalize({...row, logType: "manual", manualValuesSpecified: {distance: true}}), baseline);
+    assert.deepEqual(normalize({...row, moving_time, logType: "manual"}), normalize({...workout, source}));
   }
   const polar = (device_id?: string) => normalize({ ...workout, source: { provider: "polar", type: "unknown", device_id } });
   assert.notEqual(polar()?.dataOrigin?.normalizerVersion, "junction-workout.v2");
@@ -582,9 +603,14 @@ test("a Junction run imported before provider pace upgrades in place at the same
     const batch = await prepareDeviceProviderSnapshotImport(input);
     const [event] = batch.events ?? [];
     assert.ok(event?.dataOrigin);
+    const detail = event.fields?.workout;
+    assert.ok(detail && typeof detail === "object" && "movingTimeMinutes" in detail);
+    const {movingTimeMinutes, ...legacyWorkout} = detail;
+    assert.equal(movingTimeMinutes, 48);
     const previous = await coreRuntime.importDeviceBatch({vaultRoot, provider: batch.provider,
       evidenceParts: batch.evidenceParts?.map(part => ({...part})),
-      events: [{...event, dataOrigin: {...event.dataOrigin, normalizerVersion: "junction-reported-run.v1"}}]});
+      events: [{...event, fields: {...event.fields, workout: legacyWorkout}, dataOrigin: {...event.dataOrigin, normalizerVersion: "junction-reported-run.v1"}}]});
+    await importDeviceProviderSnapshot(input, {corePort: coreRuntime});
     await importDeviceProviderSnapshot(input, {corePort: coreRuntime});
     const records = await coreRuntime.readJsonlRecords({vaultRoot, relativePath: previous.eventShardPaths[0]!});
     assert.deepEqual(records.map(record => record.id), [previous.events[0]!.id, previous.events[0]!.id]);

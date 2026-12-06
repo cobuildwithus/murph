@@ -5,7 +5,7 @@ import * as z from "@murphai/contracts/zod-runtime";
 import { providerReportedRun, timeWorkoutKind, workoutFamilies, type TimedWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 import type { TimedCandidate } from "./earning-week";
-import { bounded } from "./types";
+import { bounded, type PacedPin } from "./types";
 
 export const projectedWorkout = z.object({
   provider: z.enum(workoutFamilies), sourceId: z.string().min(1).max(200),
@@ -15,6 +15,7 @@ export const projectedWorkout = z.object({
   movingMs: z.number().int().nonnegative().nullable(), distance_m: z.number().nullable(),
 });
 export type ProjectedWorkout = z.infer<typeof projectedWorkout>;
+export type DeviceWorkoutCandidate = TimedCandidate & { workout: ProjectedWorkout };
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 /** Each Monday starts in its own pin's zone. The previous week lasts until that instant. */
@@ -28,15 +29,26 @@ export function workoutCalendar(defaultZone: string, zones = new Map<string,stri
   };
 }
 
-export function sourceCandidate(workout: ProjectedWorkout, earningDay: ReturnType<typeof workoutCalendar>, movement: Set<string>, zones: Set<string>, observedAt: string): TimedCandidate | null {
+export function sourceCandidate(workout: ProjectedWorkout, earningDay: ReturnType<typeof workoutCalendar>, movement: Set<string>, zones: Set<string>, observedAt: string): DeviceWorkoutCandidate | null {
   const start = Date.parse(workout.start), end = Date.parse(workout.end);
   if (!bounded(end-start,60000,480*60000)) return null;
   const id = workout.sourceId, day = earningDay(start);
-  return { sourceKind: "workout", sourceId: id, observedAt, revision: digest(workout), action: {
+  return { workout, sourceKind: "workout", sourceId: id, observedAt, revision: digest(workout), action: {
     op: "workout", id, kind: workout.kind, day, received: day, interval: [start,end],
     zoneMs: workout.zoneMs,
     movingMs: workout.movingMs, distance_m: workout.distance_m, provider: workout.provider, proof: "device",
     ...(workout.corroborationRequired ? { recorded: true } : { original: !providerReportedRun(workout.provider, workout.kind) }),
     eligible_on_day: movement.has(day), zones_allowed_on_day: zones.has(day), complete: true, identity_resolved: true,
   } };
+}
+
+export function workoutForPin(candidate: DeviceWorkoutCandidate, pin: PacedPin): TimedCandidate {
+  const {action, workout} = candidate;
+  if (action.original !== false) return candidate;
+  if (!pin.pace_providers?.includes(workout.provider)) {
+    // Older reported-run replicas always projected null motion, including on combined pins with implicit pace.
+    return {...candidate, revision: digest({...workout, movingMs: null}), action: {...action, movingMs: null}};
+  }
+  // An old replica may corroborate an owner until its stamped revision arrives.
+  return workout.movingMs === null ? {...candidate, action: {...action, recorded: true}} : candidate;
 }

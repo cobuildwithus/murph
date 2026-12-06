@@ -507,8 +507,6 @@ const ineligibleWorkoutFlags = new Set(["manual", "userentered", "edited", "dele
 export function eligibleWorkoutSource(row: PlainObject): boolean {
   const source = asPlainObject(row.source);
   if (typeof row.source === "string" && ["manual","app","phone"].includes(row.source.trim().toLowerCase())) return false;
-  const manualValues = asPlainObject(row.manualValuesSpecified ?? row.manual_values_specified);
-  if ((row.logType ?? row.log_type) === "manual" || Object.values(manualValues ?? {}).includes(true)) return false;
   const types = [row.sourceType, row.source_type, source?.type].filter(value => value != null)
     .map(value => String(value).trim().toLowerCase().replaceAll("_", "-")).filter(type => type && type !== "unknown");
   if (new Set(types).size > 1 || types.some(type => ["phone", "manual", "manual-scan", "user-entered", "app", "multiple-sources"].includes(type))) return false;

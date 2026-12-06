@@ -1230,7 +1230,7 @@ test("workout projection preserves same-record evidence and distinguishes a nati
       source: "device", activityType: id === "deleted-strap" ? "cycling" : "running", externalRef: { system, resourceType: "workout", resourceId: id, version: "2026-04-20T11:00:00Z" },
       distanceKm: 4.1, dataOrigin: { normalizerVersion: version, sourceProviderSlug: provider },
       workout: { sport: "running", sourceWorkoutId: "track", startedAt: "2026-04-20T10:00:00Z",
-        endedAt: "2026-04-20T10:31:00Z", movingTimeMinutes: 29.5 },
+        endedAt: "2026-04-20T10:31:00Z", movingTimeMinutes: system === "whoop" ? 0 : 29.5 },
     } });
   }
   const replica = await createBrowserVaultReplicaFromVault({ generatedAt: "2026-04-20T12:00:00Z", sourceBundleHash: "a".repeat(64),
@@ -1264,7 +1264,7 @@ test("workout projection preserves same-record evidence and distinguishes a nati
   assert.deepEqual(forId("old-report"), {...common, sourceId: key("junction", "old-report"), movingMs: null});
   assert.equal(forId("removed"), undefined);
   assert.equal(forId("deleted-strap"), undefined);
-  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:1860000, corroborationRequired: true });
+  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:null, corroborationRequired: true });
   assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", movingMs:null });
   assert.equal(forId("unverified"), undefined);
 });

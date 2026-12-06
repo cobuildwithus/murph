@@ -1,4 +1,4 @@
-import { nativeWhoopPace, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { legacySundayRun, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -125,6 +125,18 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await typedRunScenario(await member(21), provider); } finally { vi.useRealTimers(); }
   },30000);
 
+  it.each([false, true])("preserves pre-expansion Garmin runs and late WHOOP revisions with implicit pace=%s", async implicitPace => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await preExpansionRuns(await member(65), implicitPace); } finally { vi.useRealTimers(); }
+  }, 30000);
+
+  it.each([false, true])("retains the time-3 Sunday boundary when the device arrives first=%s", async deviceFirst => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await legacySundayRun(await member(65), deviceFirst); } finally { vi.useRealTimers(); }
+  }, 30000);
+
   it.each(["run","ride"] as const)("reserves a cross-midnight recorder %s against the opposite device classification", async kind => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
@@ -137,7 +149,7 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await correctedDeviceWorkout(await member(65),sport); } finally { vi.useRealTimers(); }
   },30000);
 
-  it.each([["native WHOOP run pace and ride corroboration",nativeWhoopPace],["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+  it.each([["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
     "%s", async (_label, scenario) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
