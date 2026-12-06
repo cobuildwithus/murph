@@ -226,7 +226,6 @@ export function hiddenReason(row: BrowserVaultLabResultRow): { code: string; tex
   const def = resolveLabResultMetricDefinition(row.metricKey);
   if (!def) return { code: "uncatalogued", text: "not a catalogued lab result" };
   if (row.parentResultStatus === "pending") return { code: "pending", text: "pending" };
-  if (row.comparator !== null) return { code: "comparator", text: `printed with a comparator (${row.comparator})` };
   if (row.normalizedValue === null)
     return row.value === null ? { code: "text", text: "text result" }
       : row.unit === null ? { code: "no-unit", text: "printed with no unit" }
@@ -380,7 +379,8 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
         add(k && workedFrom[k] ? "row.value-worked-out" : "row.value-not-on-page", f.key,
           `row ${f.value} ${f.unit ?? ""} (${row?.source}), page ${iosNumber(page.value)} ${page.unit}${flagged(page) ? " " + page.flag : ""}`);
       } else if (match && (analyteOf(match.key) !== analyte || match.date !== pageDate)) {
-        add(analyteOf(match.key) !== analyte ? "row.links-other-key" : "row.reads-older-draw", f.key,
+        // The engine never prices a result printed past a value, so a row reads the draw before it.
+        add(analyteOf(match.key) !== analyte ? "row.links-other-key" : "row.reads-older-draw" + (page.comparator ? ":comparator" : ""), f.key,
           `row ${match.key}@${match.date}${match.flag ? " " + match.flag : ""}, page ${f.markerKey}@${pageDate}${page.flag ? " " + page.flag : ""}`);
       }
       if (read?.partLater && match) add("row.lab-report-set-aside", f.key, `${match.key}@${match.date}: a part was drawn later`);
@@ -389,7 +389,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       if (sameDraw && iosNumber(page.value) !== f.value) add("row.value-text-differs", f.key, `row "${f.value}", page "${iosNumber(page.value)}"`);
       if (sameDraw && (f.unit ?? "") !== page.unit) add("row.unit-text-differs", f.key, `row "${f.unit}", page "${page.unit}"`);
       if (!sameDraw && input && iosNumber(page.value) !== f.value)
-        add("row.shows-other-value", f.key, `row "${f.value}", page "${iosNumber(page.value)}"`);
+        add("row.shows-other-value" + (page.comparator ? ":comparator" : ""), f.key, `row "${f.value}", page "${page.comparator ?? ""}${iosNumber(page.value)}"`);
 
       const rowFlag = draw?.flag ?? null;
       const labFlagged = rowFlag === "high" || rowFlag === "low";
@@ -411,12 +411,12 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
           const labelled = f.bar.labels.map((l) => parseShown(l.text)).filter((l): l is Parsed => !!l && l.kind !== "text");
           const matches = labelled.every((l) => limits.some((v) => Math.abs(v - l.value) <= l.step + EPS));
           if (!matches || !labelled.length) add("row.bar-not-lab-range", f.key, `${f.bar.labels.map((l) => l.text).join("-")} vs ${limits.join("-")}`);
-          // The number a Needs work row shows is its gain: with one, the model charges a little (accepted); without, the
-          // row asks for work that buys nothing.
-          if (f.list === "needsWork" && dot.includes("healthy"))
-            add(f.gain ? "known.lab-normal-needs-work" : "row.lab-normal-needs-work-no-gain", f.key, `${f.yearsText}, gain ${f.gain}`);
         }
       }
+      // A lab-normal draw in green on its lab's range. The number a Needs work row shows is its gain: with one, the
+      // model charges a little (accepted); without, the row asks for work that buys nothing.
+      if (rowFlag === "normal" && f.bar && f.list === "needsWork" && dot.includes("healthy"))
+        add(f.gain ? "known.lab-normal-needs-work" : "row.lab-normal-needs-work-no-gain", f.key, `${f.yearsText}, gain ${f.gain}`);
       if (sameDraw && !rowFlag && f.list === "needsWork" && dotGreen) add("row.unrated-needs-work-green-dot", f.key);
     }
 

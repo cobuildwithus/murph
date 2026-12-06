@@ -578,21 +578,17 @@ const sourceLabUnits = new Set([
   ].map(normalizeUnit),
 ]);
 function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canonical: string | null) {
-  if (
-    row.comparator !== null ||
-    row.normalizedValue === null ||
-    !Number.isFinite(row.normalizedValue) ||
-    !unit
-  )
-    return null;
+  if (row.normalizedValue === null || !Number.isFinite(row.normalizedValue) || !unit) return null;
   if (!sourceLabUnits.has(unit) && normalizeUnit(canonical) !== unit) return null;
   // An unreadable range is no range: the lab's own flag still counts.
   const range = labReferenceBounds(row) ?? undefined;
+  const { comparator } = row;
   return {
     value: row.normalizedValue,
     unit: unit === "percent" ? "%" : unit,
-    flag: labFlag(row.normalizedValue, row.flag, range),
+    flag: labFlag(row.normalizedValue, row.flag, range, comparator ?? undefined),
     ...(range && { range }),
+    ...(comparator && { comparator }),
     ...((row.flag === "abnormal" || row.flag === "critical") && { abnormal: true as const }),
   };
 }

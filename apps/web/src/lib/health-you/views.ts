@@ -247,7 +247,7 @@ function markerText(last: MarkerInput) {
  */
 function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const [first] = matches;
-  if (!matches.every((r) => r.value === first.value && r.unit === first.unit)) return null;
+  if (!matches.every((r) => r.value === first.value && r.unit === first.unit && r.comparator === first.comparator)) return null;
   const flags = new Set(matches.flatMap((r) => (r.flag ? [r.flag] : [])));
   const abnormal = matches.some((r) => r.abnormal);
   const [flag = null] = flags.size === 1 && !(abnormal && flags.has("normal")) ? flags : [];
@@ -256,7 +256,7 @@ function sameDay(matches: MarkerInput[]): MarkerInput | null {
   const range = ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined;
   const { typical } = first;
   if (typical && matches.every((r) => r.typical && same(r.typical, typical)))
-    return { ...first, flag: labFlag(first.value, null, typical), range: typical, rangeSource: "murph", ...(abnormal && { abnormal: true as const }) };
+    return { ...first, flag: labFlag(first.value, null, typical, first.comparator), range: typical, rangeSource: "murph", ...(abnormal && { abnormal: true as const }) };
   return { ...first, flag, range, ...(abnormal && { abnormal: true as const }) };
 }
 /**
@@ -309,6 +309,7 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       value: last.value,
       unit: displayUnit(last.unit),
       flag: last.flag,
+      ...(last.comparator && { comparator: last.comparator }),
     };
     if (last.flag === "normal") inRange++;
     const system = all.get(last.system) ?? [];
@@ -322,6 +323,7 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
       value: last.value,
       unit: displayUnit(last.unit),
       flag: last.flag,
+      ...(last.comparator && { comparator: last.comparator }),
       labRange: labRange(last),
       years: f?.years || null,
       target: f?.target,
@@ -647,7 +649,8 @@ const workedFrom: Record<string, string[]> = {
  * older report of the same marker gave a number that happens to match.
  */
 function labReading(k: string, row: Contribution, { markers, evidence }: YouInputs, at: string) {
-  const draws = markers.filter((m) => m.modelKey === k && m.date <= at && m.value === row.value);
+  // The engine never reads a result printed past a value ("<0.2").
+  const draws = markers.filter((m) => m.modelKey === k && !m.comparator && m.date <= at && m.value === row.value);
   const date = draws.map((m) => m.date).sort().at(-1), parts = lookup(workedFrom, k) ?? [];
   // A part drawn later means the engine may have worked the row's value out from it.
   const later = (r: Observation) => parts.includes(String(r.marker)) && rowDay(r) > String(date) && rowDay(r) <= at;

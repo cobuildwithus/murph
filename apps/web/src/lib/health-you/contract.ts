@@ -231,7 +231,9 @@ const section = z.object({
 });
 // Normal is inside the lab's range; null means the lab gave no range to read.
 const labFlag = z.enum(["high", "low", "normal"]).nullable();
-const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag });
+/** The lab printed the result past `value`: "<0.2" is a value below 0.2. Absent for an exact result. */
+const comparator = z.enum(["<", "<=", ">", ">="]).optional();
+const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag, comparator });
 const blood = z.object({
   latest: maybe(date),
   years: n,
@@ -252,6 +254,7 @@ const marker = z.object({
   unit: s,
   // Defaults let a cache written before these fields still say the view was ready.
   flag: labFlag.default(null),
+  comparator,
   /**
    * The reporting lab's own range for the latest reading, in its unit; one side can be open. `source: "murph"`
    * marks Murph's typical adult range, sent when the lab gave none: an app labels it as typical, not the lab's.

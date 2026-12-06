@@ -27,19 +27,28 @@ export interface MarkerInput {
   typical?: LabBounds;
   /** The lab marked it abnormal or critical without saying high or low. */
   abnormal?: true;
+  /** The result was printed past `value`, such as "<0.2". The age never reads it. */
+  comparator?: "<" | "<=" | ">" | ">=";
   modelKey?: string;
 }
 /**
  * The lab's own high, low or normal wins. Otherwise the value against the lab's
  * range decides, except that a range never clears a result the lab marked abnormal.
+ * A result printed past its value ("<0.2") takes the value's flag only when every
+ * value past it has the same one: below a low limit is low, and below a value in
+ * range is in range only with no low limit.
  */
-export function labFlag(value: number, labFlag: string | null, range: LabBounds | undefined): MarkerInput["flag"] {
+export function labFlag(value: number, labFlag: string | null, range: LabBounds | undefined,
+  comparator?: MarkerInput["comparator"]): MarkerInput["flag"] {
   if (labFlag === "high" || labFlag === "low" || labFlag === "normal") return labFlag;
   if (!range || (range.low === undefined && range.high === undefined)) return null;
   const past = (bound: number | undefined, side: 1 | -1) =>
     bound !== undefined && ((value - bound) * side > 0 || (range.exclusive === true && value === bound));
   const flag = past(range.low, -1) ? "low" : past(range.high, 1) ? "high" : "normal";
-  return flag === "normal" && labFlag !== null && labFlag !== "unknown" ? null : flag;
+  if (flag === "normal" && labFlag !== null && labFlag !== "unknown") return null;
+  if (!comparator) return flag;
+  const below = comparator.startsWith("<");
+  return flag === (below ? "low" : "high") || (flag === "normal" && (below ? range.low : range.high) === undefined) ? flag : null;
 }
 export type SavedChoice = { value: string | number; date?: string; expired: boolean };
 export interface YouInputs {

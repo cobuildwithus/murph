@@ -491,6 +491,36 @@ describe("dated private replica projections", () => {
     const row = views.you.factors.find(f => f.key === "egfr");
     expect(row).toMatchObject({ detail: "marker", markerKey: "egfr-ckd-epi" });
   });
+  it("lists a result printed past a value as the newest, flagged only where every value past it is", () => {
+    const r = replica();
+    r.metricRows = [];
+    const exact: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "crp-exact", date: offset(today, -60),
+      observedAt: offset(today, -60) + "T09:00:00Z", metricKey: "hs-crp", biomarkerKey: null, analyte: "hs-CRP",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-exact",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: { high: 3 }, unit: "mg/L", value: 1.4, normalizedUnit: "mg/L", normalizedValue: 1.4,
+    };
+    const past = (comparator: "<" | ">", value: number, referenceRange: { low?: number; high?: number }) => ({ ...exact,
+      id: "crp-past", date: today, observedAt: today + "T09:00:00Z", drawId: "draw-past", comparator, value,
+      normalizedValue: value, referenceRange });
+    const marker = (newer: typeof exact) => {
+      r.labResultRows = [exact, newer];
+      return buildViews(read(r)).markers["hs-crp"];
+    };
+    // Below a value in range, with no low limit, is in range, and the older exact draw is history, not the latest.
+    expect(marker(past("<", 0.2, { high: 3 }))).toMatchObject({ value: 0.2, comparator: "<", flag: "normal",
+      labRange: { high: 3 }, history: [{ value: 1.4 }, { value: 0.2 }] });
+    // Below a value already under the low limit is low; above one over the high limit is high.
+    expect(marker(past("<", 0.5, { low: 1, high: 3 }))).toMatchObject({ comparator: "<", flag: "low" });
+    expect(marker(past(">", 10, { high: 3 }))).toMatchObject({ comparator: ">", flag: "high" });
+    // Below a value inside a range with a low limit could be either side of it: no flag, and no band to contradict.
+    expect(marker(past("<", 2, { low: 1, high: 3 }))).toMatchObject({ comparator: "<", flag: null, labRange: null });
+    // The lab's own word stands.
+    expect(marker({ ...past("<", 2, { low: 1, high: 3 }), flag: "normal" })).toMatchObject({ flag: "normal" });
+    // The age never reads it.
+    expect(read(r).evidence.labs?.find(row => row.date === today)?.comparator).toBe("<");
+  });
   it("reads a result its lab sent with no range on Murph's typical range, never over the lab's own word", () => {
     const r = replica();
     r.metricRows = [];

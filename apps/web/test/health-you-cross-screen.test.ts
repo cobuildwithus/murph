@@ -23,8 +23,6 @@ import { clock, generated, personaInput, prng, type Case } from "./support/healt
 /** Contradictions found and not yet fixed: class → where it comes from (paths under apps/web/src/lib/health-you). */
 const KNOWN: Record<string, string> = {
   // The blood results list.
-  "results.stale:comparator": "A newest result printed with < or > is dropped (inputs.ts markerReading), so an older draw shows as current.",
-  "results.missing:comparator": "The same, when the only draws are printed with < or >.",
   "results.stale:no-comparable-value": "The replica gives no comparable value: a unit with a (calc) suffix, or a white count from a report-level specimen such as blood and urine.",
   "results.missing:no-comparable-value": "The same, with no older draw to show.",
   "results.stale:unit-not-listed": "A unit outside inputs.ts sourceLabUnits (a (calc) suffix, ng/dL, mIU/mL, million/uL) hides the newest draw.",
@@ -35,6 +33,8 @@ const KNOWN: Record<string, string> = {
   "row.value-worked-out": "eGFR (or non-HDL) worked out from a newer creatinine (or cholesterol) on the row; the page shows the lab's older value.",
   "row.reads-older-draw": "The fasting glucose row reads the latest fasting draw; its page is keyed glucose and shows a newer non-fasting one.",
   "row.shows-other-value": "The row's value and its page's value differ in text (any of the above).",
+  "row.reads-older-draw:comparator": "The engine never prices a result printed with < or > (pricing it changes ages), so the row reads the draw before the one its page shows.",
+  "row.shows-other-value:comparator": "The same, in the values the row and the page write.",
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, reading another draw or a worked-out value, lists Healthy.",
   "row.lab-report-set-aside": "labReading sets a lab's report aside when a part was drawn later, though the engine still read that report's value.",
   "row.value-text-differs": "The row writes one decimal (views.ts fmt); the app's result page writes two.",
