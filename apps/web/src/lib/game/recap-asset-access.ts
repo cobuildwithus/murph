@@ -1,6 +1,7 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
-import { recapStorageObjects, storedGameRecapSchema, type GameRecapEnvelope } from "@murphai/contracts/recap-show";
+import { recapStorageObjects, storedGameRecapSchema, type GameRecapEnvelope, type RecapTime } from "@murphai/contracts/recap-show";
+import { recapTimeVisible } from "../health-time/friends";
 import { getPrisma } from "../prisma";
 import { openGameTexts } from "./crypto";
 import { isRecapMediaVisible } from "./access";
@@ -13,10 +14,11 @@ import { parseGameRecapEventId } from "@murphai/hosted-execution/runtime-control
 /** Current roster, blocks, reports and exact source keys; a photo may come from
  * any of the pair's settled games. Used at admission, publication and delivery;
  * uploader ownership never bypasses recap authority. */
-export async function recapReferencesCurrent(db: Prisma.TransactionClient, gameId: string, assets: readonly Pick<GameRecapEnvelope["assets"][number], "references">[]): Promise<boolean> {
+export async function recapReferencesCurrent(db: Prisma.TransactionClient, gameId: string, assets: readonly Pick<GameRecapEnvelope["assets"][number], "references">[], time?: RecapTime): Promise<boolean> {
   const game = await db.game.findUnique({ where: { id: gameId }, select: { maxPlayers: true, status: true, players: { select: { memberId: true, leftAt: true }, take: 3 } } });
   if (!game || game.maxPlayers !== 2 || game.status !== "settled" || game.players.length !== 2 || game.players.some(player => !player.memberId || player.leftAt)) return false;
   const memberIds = game.players.flatMap(player => player.memberId ? [player.memberId] : []);
+  if (time && (!time.memberIds.every(id => memberIds.includes(id)) || !await recapTimeVisible(time.memberIds))) return false;
   if (await db.hostedConsentGrant.count({ where: { memberId: { in: memberIds }, scope: "launch.health-data", status: "revoked" } })) return false;
   const blocked = await db.gameBlock.findFirst({ where: { blockerMemberId: { in: memberIds }, blockedMemberId: { in: memberIds } }, select: { blockerMemberId: true } });
   if (blocked) return false;
@@ -62,7 +64,7 @@ export async function readAuthorizedRecapAsset(input: { gameId: string; generati
   // The score and the song are one stored file: the score is all of it, the song starts where the singing does.
   const slot = input.slot === "score" ? "song" : input.slot;
   const object = current && recapStorageObjects(current.envelope).find(item => item.slot === slot);
-  if (!current || !object || !await recapReferencesCurrent(getPrisma(), input.gameId, [object])) return null;
+  if (!current || !object || !await recapReferencesCurrent(getPrisma(), input.gameId, [object], object.mediaType === "video/mp4" ? current.envelope.time : undefined)) return null;
   const songStartMs = current.envelope.assets.find(asset => asset.slot === slot)?.songStartMs;
   if (input.slot === "score" && songStartMs === undefined) return null;
   const stored = await readRecapMedia({ storageKey: object.storageKey, ownerMemberId: current.row.wordsOwnerMemberId });
@@ -81,8 +83,8 @@ export async function readAuthorizedRecapAsset(input: { gameId: string; generati
  * generation and file are still the recap's, and every source it shows is still
  * permitted. Serving a part and sending the file in chat ask the same question. */
 export async function isRecapVideoCurrent(input: { gameId: string; generationId: string; hash: string }): Promise<boolean> {
-  const video = (await readVisibleRecapGeneration(input.gameId, input.generationId))?.envelope.video;
-  return video?.hash === input.hash && await recapReferencesCurrent(getPrisma(), input.gameId, [video]);
+  const envelope = (await readVisibleRecapGeneration(input.gameId, input.generationId))?.envelope;
+  return !!envelope?.video && envelope.video.hash === input.hash && await recapReferencesCurrent(getPrisma(), input.gameId, [envelope.video], envelope.time);
 }
 
 /** The runtime's question before it uploads a recap message's video and before each send that carries it:

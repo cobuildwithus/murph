@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { gameRecapDraftSchema, gameRecapEnvelopeSchema, gameRecapPresentationSchema, gameRecapWriterSchema, recapSongLines, recapStorageObjects, recapVideoDraftSchema, storedGameRecapEnvelopeSchema, storedGameRecapSchema, presentGameRecap, type GameRecapEnvelope } from "../src/recap-show.js";
+import { gameRecapDraftSchema, gameRecapEnvelopeSchema, gameRecapPresentationSchema, gameRecapWriterSchema, recapSongLines, recapStorageObjects, recapVideoDraftSchema, storedGameRecapEnvelopeSchema, storedGameRecapSchema, presentGameRecap, recapShowPageSchema, recapScorePageCount, type GameRecapEnvelope } from "../src/recap-show.js";
 
 const story = { treatment: "Courtroom drama", chatLine: "Player A won. The mat was present.", pages: [
   { background: "paper" as const, blocks: [{ kind: "headline" as const, text: "The mat takes the stand" },
@@ -27,6 +27,47 @@ describe("recap presentation compatibility", () => {
     expect(view.show?.pages[0].kind).toBe("cover");
     expect(JSON.stringify(view)).not.toMatch(/private-storage|prompt|cast|preview/);
   });
+  it("adds one validated time page before the song, sharing only the pair total", () => {
+    const time: NonNullable<GameRecapEnvelope["time"]> = { memberIds: ["seat-a", "seat-b"], amount: 100800 };
+    const stored: GameRecapEnvelope = { ...envelope, time, assets: [{
+      ...envelope.assets[0]!, slot: "song", kind: "song", mediaType: "audio/mpeg", durationMs: 30000,
+      songStartMs: 10000, wordsTimestamps: [{ word: "The", startMs: 10000, endMs: 10400 }],
+    }] };
+    const view = gameRecapPresentationSchema.parse(presentGameRecap({ ...input, stored, timeVisible: true }));
+    const pages = view.show!.pages, page = pages[1]!;
+    expect(pages.map(p => [p.kind, p.cueMs])).toEqual([["cover", 0], ["time", 5000], ["song", 10000], ["result", undefined]]);
+    expect(page).toEqual({ id: "time", kind: "time", background: "paper", blocks: [], ...time, text: "more life together", cueMs: 5000 });
+    const priorKinds = ["cover", "scene", "print", "text", "superlative", "song", "result"];
+    expect(pages.filter(p => priorKinds.includes(p.kind))).toEqual([pages[0], pages[2], pages[3]]);
+    for (const change of [{ amount: 0 }, { amount: 1.5 }, { amount: undefined }, { memberIds: ["seat-a"] },
+      { memberIds: ["seat-a", "seat-a"] }, { text: "different" }, { kind: "cover" }, { amounts: [40, 50] }]) {
+      expect(recapShowPageSchema.safeParse({ ...page, ...change }).success).toBe(false);
+    }
+    expect(gameRecapWriterSchema.safeParse({ ...story, time }).success).toBe(false);
+    const videoEnvelope = gameRecapEnvelopeSchema.parse(JSON.parse(readFileSync(
+      new URL("../fixtures/recap-show/envelope-video.json", import.meta.url), "utf8")));
+    const privateShow = presentGameRecap({ ...input, stored: { ...stored, video: videoEnvelope.video } }).show!;
+    expect(privateShow.video).toBeUndefined();
+    expect(privateShow.pages.map(p => p.kind)).toEqual(["cover", "song", "result"]);
+    expect(privateShow.score).toBeUndefined();
+    expect(privateShow.pages[1]?.media).toMatchObject({ status: "ready", durationMs: 20000 });
+    expect(JSON.stringify(privateShow)).not.toContain(String(time.amount));
+  });
+
+  it.each([6, 7])("preserves both cards, the song and result at %i authored pages", count => {
+    const stored: GameRecapEnvelope = { ...envelope, time: { amount: 600, memberIds: ["seat-a", "seat-b"] },
+      story: { ...story, pages: Array.from({ length: count }, () => story.pages[0]!),
+        superlatives: ["seat-a", "seat-b"].map(memberId => ({ memberId, title: "A title", line: "A line." })) },
+      assets: [{ ...envelope.assets[0]!, slot: "song", kind: "song", mediaType: "audio/mpeg",
+        durationMs: 65000, songStartMs: 45000, wordsTimestamps: [{ word: "The", startMs: 45000, endMs: 46000 }] }] };
+    const { pages } = gameRecapPresentationSchema.parse(presentGameRecap({ ...input, stored, timeVisible: true })).show!;
+    expect(pages).toHaveLength(11);
+    expect(pages.some(page => page.kind === "time")).toBe(count === 6);
+    expect(pages.slice(-2).map(page => page.kind)).toEqual(["song", "result"]);
+    expect(recapScorePageCount(65000)).toBe(9);
+    expect(pages.at(-2)?.cueMs).toBe(45000);
+  });
+
   it("keeps setup, picture position and payoff on a four-block page", () => {
     const page = { background: "paper" as const, blocks: [
       { kind: "kicker" as const, text: "Day three" },

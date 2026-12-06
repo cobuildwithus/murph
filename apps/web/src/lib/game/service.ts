@@ -4,7 +4,8 @@ import { gameAreaCode } from "./area-code";
 import { readHostedMemberIdentity, readHostedMemberVerifiedPhoneNumbers } from "../hosted-onboarding/hosted-member-identity-store";
 import { isBothWinOfferDue, mergeStakeSlots } from "./rules";
 import { buildRecapFallback, gameResultCorrectionLine } from './recap-fallback';
-import { gameRecapEnvelopeSchema, recapStorageObjects, type GameRecapEnvelope, type RecapAsset, type RecapVideoIdentity } from '@murphai/contracts/recap-show';
+import { recapTimeVisible, type RecapTimeWindow } from '../health-time/friends';
+import { gameRecapEnvelopeSchema, type RecapTime, recapStorageObjects, type GameRecapEnvelope, type RecapAsset, type RecapVideoIdentity } from '@murphai/contracts/recap-show';
 import { recapGenerationId, readRecapGenerationObject } from './recap-media';
 import { recapPosterField, selectRecapVideo } from './recap-video';
 import { retainRecapAssetTx } from './recap-retirement';
@@ -3135,6 +3136,7 @@ export type GameRecapMaterial = {
   players: string[];
   entries: Array<{ entryId: string; kind: string; playerName: string; text: string | null; visibleToBoth: boolean }>;
   validation: {
+    timeWindows?: RecapTimeWindow[];
     earnedBothWinPrize?: string;
     group?: boolean;
     show?: boolean;
@@ -3189,6 +3191,9 @@ export async function readGameRecapMaterial(gameId: string, containerMemberId: s
   const anyDays = row.maxPlayers === 2 && "count" in currentTerms(state.game.terms).schedule;
   const playedDays = anyDays && row.settledAt ? Math.min(row.lengthDays,
     Math.max(...state.players.map(player => (dayIndexAt(player, gameNow(row.settledAt!, row)) ?? -1) + 1))) : row.lengthDays;
+  const timeWindows = isPairRecapShowEnabled(row.maxPlayers) && row.settledAt && playedDays > 0
+    ? state.players.flatMap(({ memberId, dayOne }) => dayOne ? [{ memberId, from: dayOne, to: addDays(dayOne, playedDays - 1) }] : [])
+    : undefined;
   const postsByDay = Array.from({ length: playedDays }, (_, dayIndex) => ({
     dayNumber: dayIndex + 1,
     dates: Object.fromEntries(recapPlayers.map((player) => [names.get(player.memberId) ?? "", player.dayOne ? addDays(fromDbDate(player.dayOne)!, dayIndex) : null])),
@@ -3203,7 +3208,7 @@ export async function readGameRecapMaterial(gameId: string, containerMemberId: s
   }));
   return {
     players: recapPlayers.map((player) => names.get(player.memberId) ?? ""), entries,
-    validation: { earnedBothWinPrize: terms.stakes.filter(stake => stake.kind === "both_get" && scores.every(score => score.misses === 0)).map(stake => stake.item)[0], group: row.maxPlayers === 10, show: isPairRecapShowEnabled(row.maxPlayers), startedAt: row.startedAt ?? row.createdAt, settledAt: row.settledAt,
+    validation: { timeWindows, earnedBothWinPrize: terms.stakes.filter(stake => stake.kind === "both_get" && scores.every(score => score.misses === 0)).map(stake => stake.item)[0], group: row.maxPlayers === 10, show: isPairRecapShowEnabled(row.maxPlayers), startedAt: row.startedAt ?? row.createdAt, settledAt: row.settledAt,
       playerNamesByMemberId: recapPlayers.map((player) => ({ memberId: player.memberId, name: names.get(player.memberId) ?? "" })),
       result: scores.filter(score => score.eligible !== false).map((score) => ({ memberId: score.memberId, name: names.get(score.memberId) ?? "", score: score.score })) },
     game: { id: row.id, ...(isPairRecapShowEnabled(row.maxPlayers) ? { recapShow: true } : {}),
@@ -3227,6 +3232,7 @@ type SealGameRecapInput = {
   playerMemberIds: readonly string[];
   recap: HostedGameRecap | null;
   assets?: RecapAsset[];
+  time?: RecapTime;
   /** A candidate only, as the request carried it: it is validated, measured and checked here, and left off when it fails. */
   video?: { draft: unknown; material: GameRecapMaterial };
 };
@@ -3280,7 +3286,7 @@ async function selectedRecapEnvelope(row: Game, input: SealGameRecapInput) {
   const generationId = recapGenerationId(input.eventId), ownerMemberId = row.wordsOwnerMemberId;
   const video = input.video && await selectRecapVideo({ ...input.video, gameId: row.id, eventId: input.eventId, generationId, ownerMemberId, assets: input.assets });
   const generation = gameRecapEnvelopeSchema.parse({ version: 1,
-    generationId, story: input.recap, assets: input.assets, ...(video ? { video } : {}), acceptedAt: new Date().toISOString(),
+    generationId, story: input.recap, time: input.time, assets: input.assets, ...(video ? { video } : {}), acceptedAt: new Date().toISOString(),
     preview: { token: randomBytes(32).toString('base64url'), expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() } });
   for (const asset of generation.assets) {
     if (!await readRecapGenerationObject({ generationId, ownerMemberId, object: asset })) throw new Error('Selected media is unavailable.');
@@ -4422,7 +4428,11 @@ async function buildViewInputs(
   const entryWords = new Map([...entryAt].map(([entryId, at]) => [entryId, {
     text: plain[at.text], data: parseStoredGameEntryData(at.kind, plain[at.payload]),
   }]));
-  const inputs: GameViewInput[] = games.map((game, index) => {
+  const inputs = await Promise.all(games.map(async (game, index): Promise<GameViewInput> => {
+    const stored = recapAt[index] === null ? null : storedGameRecapSchema.parse(JSON.parse(plain[recapAt[index]!] ?? "null"));
+    const time = stored && "version" in stored ? stored.time : undefined;
+    const timeVisible = time && game.row.status === "settled" && time.memberIds.includes(viewerId)
+      && sameGamePlayers(gameMemberIds(game.row.players.filter(player => !player.leftAt)), time.memberIds) && await recapTimeVisible(time.memberIds);
     const invite = inviteAt[index];
     const tokenIndex = tokenAt[index];
     const result: StoredResult | null = game.row.result ? parseStoredResult(game.row.result) : null;
@@ -4455,10 +4465,10 @@ async function buildViewInputs(
       hiddenMemberIds,
       now: gameNow(clock, game.row),
       result,
-      recap: recapAt[index] === null
+      recap: !stored
         ? unwrittenRecapPresentation(game.row, result, names, clock, history)
         : presentGameRecap({
-        stored: storedGameRecapSchema.parse(JSON.parse(plain[recapAt[index]!] ?? "null")),
+        stored, timeVisible,
         mediaVisible: isRecapMediaVisible(),
         permittedPhotoIds: new Set(game.entries.filter(entry => entry.kind === "photo" && !hiddenEntryIds.has(entry.id) && !hiddenMemberIds.has(entry.memberId)).map(entry => entry.id)),
         mediaUrl: (slot, generationId) => `/api/game/v1/games/${encodeURIComponent(game.row.id)}/recap-assets/${encodeURIComponent(slot)}?generation=${encodeURIComponent(generationId)}`,
@@ -4471,7 +4481,7 @@ async function buildViewInputs(
       viewerId,
       words: parseTermWords(plain[wordsAt[index]] ?? ""),
     };
-  });
+  }));
   const verifiedPhones = await ticketRecipientPhones(inputs, prisma);
   return inputs.map(input => ({ ...input, verifiedPhones }));
 }

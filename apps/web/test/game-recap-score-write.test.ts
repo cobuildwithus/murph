@@ -23,3 +23,12 @@ it('refuses stale score page counts and unusable rebased lyrics, while retaining
   const bad = { ...request, assets: [{ ...request.assets![0]!, wordsTimestamps: [{ word: 'Hello', startMs: 0, endMs: 0 }] }] };
   expect(recapShowWriteError(bad, { entries: [] }, [])).toContain('Song timings');
 });
+
+it('validates the score against the planned time page', () => {
+  const withTime = { ...request, timeAmount: 100800 };
+  expect(recapShowWriteError(withTime, { entries: [] }, [])).toContain('different pages');
+  const asset = request.assets![0]!;
+  expect(recapShowWriteError({ ...withTime, assets: [{ ...asset, durationMs: 30_000, songStartMs: 9800,
+    wordsTimestamps: asset.wordsTimestamps!.map(word => ({ ...word, startMs: word.startMs + 5000, endMs: word.endMs + 5000 })) }] },
+  { entries: [] }, [])).toBeNull();
+});

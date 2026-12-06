@@ -1,3 +1,5 @@
+import { readRecapTime } from "../src/lib/health-time/friends";
+vi.mock("../src/lib/health-time/friends", () => ({ readRecapTime: vi.fn() }));
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const m = vi.hoisted(() => ({ audience: vi.fn(), groupAuthority: vi.fn(), exact: vi.fn(), runtime: vi.fn(), access: vi.fn(), wake: vi.fn(), route: vi.fn(), currentRoute: vi.fn(), block: vi.fn(), restriction: vi.fn(), sender: vi.fn(), game: vi.fn(), loreRows: vi.fn(), run: vi.fn(), read: vi.fn(), projection: vi.fn(), profiles: vi.fn(), players: vi.fn(), photo: vi.fn(), recapMaterial: vi.fn(), acceptedVideo: { value: null as null | { generationId: string; hash: string; byteLength: number } }, sealRecap: vi.fn(), mailbox: vi.fn(), decodeMailbox: vi.fn(), participant: vi.fn() }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({ hostedLinqDelivery: { findFirst: async () => null }, game: { findFirst: m.game, findMany: m.loreRows }, gameBlock: { findFirst: m.block }, hostedMember: { findFirst: m.restriction }, $transaction: (fn: (tx: object) => unknown) => fn({ game: { findFirst: m.game } }), hostedMailboxItem: { findMany: m.mailbox } }) }));
@@ -601,6 +603,19 @@ describe("game chat tool authority", () => {
       expect(first.result).toMatchObject({ status: "ok", recapVideo: m.acceptedVideo.value });
       expect(hostedGameToolResponseSchema.parse(first)).toEqual(first);
       expect(m.sealRecap.mock.calls[1][0]).toMatchObject({ recap: story, assets: [], video: { draft: draft("c"), material } });
+      // A changed ledger total is authoritative for the page. Only matching pixels can accompany it.
+      const time = { amount: 100800, memberIds: [actor, "other_synthetic"] } satisfies NonNullable<Awaited<ReturnType<typeof readRecapTime>>>;
+      const timeWindows = time.memberIds.map(memberId => ({ memberId, from: "2030-04-02", to: "2030-04-05" }));
+      m.recapMaterial.mockResolvedValue({ ...material, validation: { ...material.validation, timeWindows } });
+      for (const current of [time, { ...time, amount: 102600 }, undefined]) {
+        vi.mocked(readRecapTime).mockResolvedValueOnce(current);
+        m.sealRecap.mockReset(); m.sealRecap.mockResolvedValueOnce(null).mockResolvedValueOnce(story);
+        await handleGameChatTool({ memberId: group, runtimeIdentity: null, request: { ...write, timeAmount: time.amount, video: draft("c") } });
+        const saved = m.sealRecap.mock.calls[1][0];
+        expect(saved.time).toEqual(current);
+        expect(!!saved.video).toBe(current?.amount === time.amount);
+      }
+      m.recapMaterial.mockResolvedValue(material);
       // A retry with a different file is answered before its draft is looked at, with the stored identity.
       m.sealRecap.mockReset(); m.sealRecap.mockResolvedValue(story);
       const retried = await handleGameChatTool({ memberId: group, runtimeIdentity: null, request: { ...write, video: draft("d") } });

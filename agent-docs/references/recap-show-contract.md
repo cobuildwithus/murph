@@ -27,6 +27,10 @@ Every page has `id`, `kind`, `background` and `blocks`. Backgrounds are `night`,
   and optional `date`; stats carry `statValue` and `text`.
 - `superlative`: exactly one `card` with `memberId`, `title`, `line`. Render
   “Most likely to…” above the title. A pair has zero to two such pages.
+- `time` shows both faces from `memberIds`, the half-sun, the combined `amount`
+  in integer seconds and `text` (“more life together”). Web adds it after the
+  cards when both players share Time and earned a positive amount over their
+  respective game dates. Seven authored pages leave no room for it.
 - `song`: `song.title`, `song.lyrics` and ready audio media. It precedes the result
   and is omitted when generation fails. One playback owner stops on dismissal,
   background, interruptions or access loss. No song or scene file is attached to
@@ -50,7 +54,7 @@ Historical songs without timings omit `lines`; existing fields remain unchanged.
 In a recap, `generate_song` takes `{draftPath, voice}` and reads the final pages,
 style and lyrics from the draft. Its music_v2_5 composition plan has one
 five-second instrumental chunk per music page, followed by twenty seconds of
-singing. Music pages are the authored pages (first is the cover), then the cards.
+singing. Music pages are the authored pages (first is the cover), then the cards and the optional Time page.
 The host binds the generated audio hash to their ordered kinds, style and lyrics
 in attempt-local memory. Changing that sequence, style or lyrics requires a new
 song; text edits, same-kind page swaps and card swaps remain valid. The host keeps
@@ -64,7 +68,7 @@ headline, stepping it down from 58 points to keep it to three lines.
 
 A score adds optional `show.score: { media }` and `show.pages[].cueMs: number`.
 All times are milliseconds. The score media has the same ready-media shape and
-its `durationMs` is the full measured duration **T**. Authored pages and cards
+its `durationMs` is the full measured duration **T**. All music pages
 have `cueMs = 5000 * index`. The song page has `cueMs = S`, where
 `S = 5000 * music pages` is where the sung chunk begins, so every story page
 keeps its five seconds and a singer who comes in late lengthens the song's own
@@ -151,3 +155,11 @@ The authoring preview tool is removed. Native layout and score playback belong
 to the iOS owner; the additive contract preserves installed-client song playback.
 A failed regeneration keeps the current generation. A first-time failure uses
 the historical plain-story representation.
+
+The runner requests Time with `includeRecapTime` on the material read and keeps
+the total outside the editable draft. On write, Web reads the ledger again and
+accepts a video only if its planned total matches. Each presentation, video
+part and video delivery checks current sharing. Losing access hides the page
+and its video. The sliced song remains playable on its own when the visible
+page count differs from the full score. Ship the Web reader and Worker request
+schema before the runner starts requesting Time.

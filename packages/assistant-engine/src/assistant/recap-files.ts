@@ -7,8 +7,8 @@ import { gameRecapDraftSchema, recapMusicPageKinds, type GameRecapStory } from '
 
 export const RECAP_SCORE_MISMATCH = 'The song was made for different pages, lyrics or style. Generate it again from this draft, or remove it from files and submit without a song.'
 
-export function recapScoreSignature(story: GameRecapStory): string {
-  return createHash('sha256').update(JSON.stringify([recapMusicPageKinds(story), story.song?.style, story.song?.lyrics])).digest('hex')
+export function recapScoreSignature(story: GameRecapStory, hasTime = false): string {
+  return createHash('sha256').update(JSON.stringify([recapMusicPageKinds(story, hasTime), story.song?.style, story.song?.lyrics])).digest('hex')
 }
 
 /** Refuse symlinks, including intermediate components, before trusted file IO. */
