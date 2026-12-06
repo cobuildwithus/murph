@@ -9,7 +9,7 @@ import { listCanonicalEntities } from "@murphai/query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { minimizeClinicalDocumentImages } from "../src/clinical-document-storage.js";
-import { applyClinicalEnrichmentProposals, blockClinicalEnrichment, deferClinicalEnrichment, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
+import { applyClinicalEnrichmentProposals, blockClinicalEnrichment, terminalClinicalEnrichmentCovers, deferClinicalEnrichment, enqueueClinicalEnrichment, persistClinicalEnrichmentProposals, planClinicalExtractionUnits, readClinicalEnrichmentStatus, readNextClinicalEnrichment, saveClinicalExtraction } from "../src/clinical-enrichment.js";
 
 // Counts integrity-checked reads of stored downloads.
 const storedReads = vi.hoisted(() => ({ count: 0 }));
@@ -385,12 +385,38 @@ describe("clinical document enrichment durable application", () => {
     expect(await listCanonicalEntities(input.vaultRoot, { family: "event", kinds: ["measurement"], limit: 10 })).toHaveLength(2);
   });
 
+  it("covers an attested ineligible document parent without a cached extraction", async () => {
+    const input = await fixture(false, "UTC", undefined, false, ["superseded"]);
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", counts: { held: 1, pages: 0 } });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
+  });
+
+  it("declines reuse when two proposals exchange the same overlap hold", async () => {
+    const input = await fixture();
+    const observed = async (value: number, version: string) => importEventBatch({ vaultRoot: input.vaultRoot, apply: true,
+      payloads: [{ ...measurement(), measurements: [{ metric: "heart-rate", value, unit: "bpm" }], source: "import",
+        externalRef: { system: "s-71", resourceType: "observation", resourceId: "r-84", version } }] });
+    await observed(72, parentRevision);
+    const records = [72, 78].map(value => ({ dateBasis: "document" as const, dateEvidence: occurredAt,
+      payload: { ...measurement(), measurements: [{ metric: "heart-rate" as const, value, unit: "bpm" }] } }));
+    await prepare(input, { outputs: { labs: empty, history: empty, measurements: { status: "complete", records } } });
+    expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ held: 1, existing: 1 });
+    await readNextClinicalEnrichment(input);
+    expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked" });
+    await observed(78, "2026-07-11T12:00:00.000Z");
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
+  });
+
   it("keeps partial model blockage explicit after applying supported records", async () => {
     const input = await fixture();
     await prepare(input, { outputs: { labs: { status: "blocked", reason: "Synthetic table is illegible.", records: [] }, measurements: { status: "complete", records: [{ dateBasis: "document", dateEvidence: occurredAt, payload: measurement() }] }, history: empty } });
     expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ created: 1, held: 1 });
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked" });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [],
+      [{ attachmentIndex: 0, revision: "2026-07-11T12:00:00.000Z" }])).toBe(false);
   });
 
   it("rejects forged provenance and altered source bytes before any canonical write", async () => {
@@ -421,6 +447,7 @@ describe("clinical document enrichment durable application", () => {
     expect((await applyClinicalEnrichmentProposals(input)).counts).toMatchObject({ created: 1, held: 1 });
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", holdReasons: ["unsupported_document"] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
   });
 
   it("caps failed provider attempts and retains a review hold instead of retrying forever", async () => {
@@ -432,6 +459,7 @@ describe("clinical document enrichment durable application", () => {
     expect(await deferClinicalEnrichment(retry)).toEqual({ status: "pending", nextAttemptAt: undefined });
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", counts: { held: 1 }, holdReasons: ["Clinical extraction exceeded three provider attempts."] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
   });
 
   it("records unavailable source bytes before extraction as a durable hold", async () => {
@@ -439,6 +467,7 @@ describe("clinical document enrichment durable application", () => {
     await rm(path.join(input.vaultRoot, input.rawRef));
     expect(await readNextClinicalEnrichment(input)).toMatchObject({ status: "advance" });
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: "blocked", counts: { held: 1 }, holdReasons: ["Clinical document or parent evidence failed integrity validation."] });
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
     expect(await readNextClinicalEnrichment(input)).toBeNull();
   });
 

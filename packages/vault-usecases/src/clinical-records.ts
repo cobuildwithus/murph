@@ -620,8 +620,8 @@ async function previewRetainedPage(input: ClinicalFhirSnapshotImportInput, pageI
     }
     const sources = clinicalStructuredSources(plan, new Map([[page.rawPath, page.content]])).map(source => ({ ...source, rawRef: retained.rawPath }));
     if (sources.length || manifest.documentAttachments?.some(item => item.status === "downloaded")) {
-      const { completedClinicalEnrichmentCovers } = await import("./clinical-enrichment.js");
-      if (!await completedClinicalEnrichmentCovers(input.vaultRoot, retained.manifestPath, retained.sha256, sources,
+      const { terminalClinicalEnrichmentCovers } = await import("./clinical-enrichment.js");
+      if (!await terminalClinicalEnrichmentCovers(input.vaultRoot, retained.manifestPath, retained.sha256, sources,
         confirmed.kept.flatMap(source => source.attachments))) return null;
     }
     return {
