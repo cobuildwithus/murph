@@ -8,11 +8,12 @@ import { barAgrees, factorList, factorScale, severityAgrees } from "./factor-tar
 import { youLabel } from "./labels";
 import { lookup, model, offset, sumYears, type Contribution, type MemberEvidence, type Observation } from "./engine/model";
 import { buildCurrentViews, buildViews, publicFactorKey } from "./views";
+import { labFlag, type LabBounds, type MarkerInput } from "./evidence";
 
 const date = "2032-04-12";
 const profile = { age: 54, sex: "female" };
-function input(evidence: MemberEvidence, asOf = date) {
-  return { evidence, asOf, historyFrom: evidence.joined ?? asOf, timeZone: "UTC", markers: [],
+function input(evidence: MemberEvidence, asOf = date, markers: MarkerInput[] = []) {
+  return { evidence, asOf, historyFrom: evidence.joined ?? asOf, timeZone: "UTC", markers,
     sourceRevision: "synthetic", hasWearableData: false, hasRecentLabReport: false };
 }
 
@@ -444,7 +445,8 @@ it("resolves the step plateau on the birthday and writes sleep, step and blood l
   const steps = rows.find(r => r.key === "steps")!;
   expect(steps.bar!.labels.map(l => l.text)).toContain("11k");
   expect(steps).toMatchObject({ list: "needsWork", years: -1.6, gain: 0.6 });
-  expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toContain("5.7%");
+  // The golden's lab gives A1c an upper limit of 5.6, so its bar is labelled with the lab's limit.
+  expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toContain("5.6%");
 });
 
 it("accepts archived You responses without any list fields", () => {
@@ -693,6 +695,213 @@ function rowOf(key: string, evidence: MemberEvidence, history = false) {
   return (history ? buildViews(input(evidence)) : buildCurrentViews(input(evidence))).you.factors.find(f => f.key === key)!;
 }
 const tones = (row: Factor) => row.bar?.zones.map(zone => zone.tone);
+
+/** The member's own lab report of a draw: its range when it gives one, and the flag that range gives. */
+function labDraw(marker: string, value: number, unit: string, range?: LabBounds, day = date): MarkerInput {
+  const modelKey = lookup(model.labs, marker)?.[0] ?? marker;
+  return { date: day, key: marker, label: youLabel(modelKey)!, value, unit, system: "Blood",
+    flag: range ? labFlag(value, null, range) : null, ...(range && { range }), modelKey };
+}
+/** One lab result's row, read beside the lab's own report of it. */
+function reported(marker: string, unit: string, value: number, range?: LabBounds) {
+  const markers = [labDraw(marker, value, unit, range)];
+  return buildCurrentViews(input(oneLab(marker, unit, value), date, markers)).you.factors
+    .find(f => f.key === publicFactorKey(markers[0].modelKey!))!;
+}
+
+/** The tone of the zone a bar's dot sits in, or both where it sits on the line between two. */
+function toneAt(bar: NonNullable<Factor["bar"]>, at = bar.you) {
+  return bar.zones.flatMap((zone, i) => at >= (bar.zones[i - 1]?.to ?? 0) - 1e-9 && at <= zone.to + 1e-9 ? [zone.tone] : []).join("+");
+}
+const labels = (row: Factor) => row.bar?.labels.map(label => label.text);
+
+it("lists a result its own lab flags high or low in Needs work with the model's years and gain, on a bar of the lab's own range", () => {
+  // White cells and globulin are healthy anywhere under a reference, so a result under the lab's low edge sat at the green end.
+  // Albumin is healthy anywhere over one, so a result over the lab's high edge sat at the other.
+  for (const [marker, unit, value, range, drawn] of [
+    ["wbc", "Thousand/uL", 3.6, { low: 3.8, high: 10.8 }, ["near", "healthy", "near"]],
+    // Off starts at the target's own off line where that lies past the lab's limit, and never inside the lab's range.
+    ["globulin", "g/dL", 1.6, { low: 2, high: 3.5 }, ["near", "healthy", "near", "off"]],
+    ["albumin", "g/dL", 5.3, { low: 3.6, high: 5.1 }, ["near", "healthy", "near"]]] as const) {
+    const unflagged = reported(marker, unit, value), row = reported(marker, unit, value, range);
+    expect(unflagged).toMatchObject({ list: "healthy", gain: null });
+    expect(toneAt(unflagged.bar!)).toContain("healthy");
+    expect(row).toEqual({ ...unflagged, list: "needsWork", bar: row.bar });
+    expect(tones(row)).toEqual(drawn);
+    // Healthy runs exactly between the lab's two limits, each labelled where it sits.
+    expect(labels(row)).toEqual([String(range.low), String(range.high)]);
+    expect([row.bar!.zones[0].to, row.bar!.zones[1].to]).toEqual(row.bar!.labels.map(label => label.at));
+    expect(toneAt(row.bar!)).toBe("near");
+  }
+  // A result the lab calls normal is listed as the model lists it, and one already in Needs work keeps its gain.
+  expect(reported("wbc", "Thousand/uL", 5, { low: 3.8, high: 10.8 })).toMatchObject({ list: "healthy", gain: null });
+  const high = reported("wbc", "Thousand/uL", 12.5, { low: 3.8, high: 10.8 });
+  expect(high).toMatchObject({ list: "needsWork", gain: reported("wbc", "Thousand/uL", 12.5).gain });
+  expect(high.gain).toBeGreaterThan(0);
+  // Past the lab's high a value under its last label's decimals is written with the decimals that tell them apart.
+  expect(reported("wbc", "Thousand/uL", 10.84, { low: 3.8, high: 10.8 }).bar).toMatchObject({ youText: "10.84",
+    labels: [{ text: "3.8" }, { text: "10.8" }] });
+});
+
+it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from creatinine keeps its own list and bar", () => {
+  const rate = "mL/min/1.73m2", earlier = "2032-02-01";
+  const creatinine = { date, marker: "creatinine", value: 0.6, unit: "mg/dL" };
+  const own = labDraw("creatinine", 0.6, "mg/dL", { low: 0.5, high: 1.05 });
+  const read = (labs: Observation[], markers: MarkerInput[]) => buildCurrentViews(input({ profile,
+    checkins: [{ date, smoking: "never" }], labs: [creatinine, ...labs] }, date, markers)).you.factors.find(f => f.key === "egfr")!;
+  // The lab's own eGFR is from an earlier draw, so the row works the rate out from today's creatinine.
+  const older = { date: earlier, marker: "egfr", value: 52, unit: rate };
+  const worked = read([older], [own, labDraw("egfr", 52, rate, undefined, earlier)]);
+  expect(worked).toMatchObject({ list: "healthy" });
+  expect(Number(worked.value)).toBeGreaterThan(100);
+  expect(read([older], [own, labDraw("egfr", 52, rate, { low: 60 }, earlier)])).toEqual(worked);
+  // Reported with today's creatinine, the lab's own eGFR is the reading the row reads, and its flag and range count.
+  const same = { date, marker: "egfr", value: 115, unit: rate };
+  const reportedRate = read([same], [own, labDraw("egfr", 115, rate)]);
+  expect(reportedRate).toMatchObject({ value: "115", list: "healthy" });
+  const flagged = read([same], [own, labDraw("egfr", 115, rate, { low: 60, high: 110 })]);
+  expect(flagged).toEqual({ ...reportedRate, list: "needsWork", bar: flagged.bar });
+  expect(labels(flagged)).toEqual(["60", "110"]);
+  expect(toneAt(flagged.bar!)).toBe("near");
+});
+
+it("draws a lab's range on a bar the engine charges, off only from where a result costs a year", () => {
+  // At 55 a lone ApoB result's cost rounds to a year from 143.12 on a bar from 40 to 160. The lab's limit is under 90.
+  for (const value of [80, 110]) {
+    const row = reported("apob", "mg/dL", value, { high: 90 });
+    expect(tones(row)).toEqual(["healthy", "near", "off"]);
+    expect(row.bar!.zones[0].to).toBeCloseTo((90 - 40) / 120, 9);
+    expect(row.bar!.zones[1].to).toBeCloseTo((143.12 - 40) / 120, 3);
+    expect(row.bar!.labels).toEqual([{ at: row.bar!.zones[0].to, text: "90" }]);
+    expect(row.bar!.you).toBeCloseTo((value - 40) / 120, 9);
+    expect(row.list).toBe(value < 90 ? "healthy" : "needsWork");
+  }
+});
+
+it("sends a lab's range whatever the row's list says and gives one to a row the model draws none for", () => {
+  // The lab calls this platelet count normal while the model charges it a little: the bar and the years disagree.
+  const platelets = rowOf("platelets", oneLab("platelets", "Thousand/uL", 176, "female"));
+  expect(platelets).toMatchObject({ list: "needsWork", bar: { labels: [{ text: "219" }, { text: "281" }] } });
+  const own = buildCurrentViews(input(oneLab("platelets", "Thousand/uL", 176, "female"), date,
+    [labDraw("platelets", 176, "Thousand/uL", { low: 140, high: 400 })])).you.factors.find(f => f.key === "platelets")!;
+  expect(own).toMatchObject({ list: "needsWork", gain: platelets.gain, years: platelets.years });
+  expect(labels(own)).toEqual(["140", "400"]);
+  expect(toneAt(own.bar!)).toBe("healthy");
+  // Beside ApoB and albumin the model draws sodium no bar. Its lab's range does.
+  expect(labPanel(90, 140).factors.find(f => f.key === "sodium")!.bar).toBeNull();
+  const sodium = buildCurrentViews(input(panelEvidence(90, 140), date, [labDraw("sodium", 140, "mmol/L", { low: 135, high: 146 })]))
+    .you.factors.find(f => f.key === "sodium")!;
+  expect(labels(sodium)).toEqual(["135", "146"]);
+  expect(toneAt(sodium.bar!)).toBe("healthy");
+});
+
+it("gives each end of a lab's bar four percent of it, holds the reading on it, and never draws it below zero", () => {
+  // White cells under 3.8 grow the bar from 4 down until the zone under the lab's low edge has its four percent.
+  const wbc = reported("wbc", "Thousand/uL", 3.6, { low: 3.8, high: 10.8 });
+  expect(wbc.bar!.labels[0].at).toBeCloseTo(0.04, 6);
+  expect(wbc.bar!.you).toBeGreaterThan(0);
+  // An albumin past the bar's end grows it to hold the reading.
+  expect(reported("albumin", "g/dL", 5.3, { low: 3.6, high: 5.1 }).bar!.you).toBe(1);
+  // A range from zero would grow the bar below it, so the bar starts at zero, where its first label sits.
+  const crp = reported("hs_crp", "mg/L", 0.5, { low: 0, high: 3 });
+  expect(crp.bar!.labels).toEqual([{ at: 0, text: "0" }, { at: expect.closeTo(0.3, 9), text: "3" }]);
+  expect(crp.bar!.zones[0]).toEqual({ to: crp.bar!.labels[1].at, tone: "healthy" });
+});
+
+it("reads a move on a lab's range: into what the lab flags is worse, out of it better, and inside it neither", () => {
+  const earlier = "2031-10-13", range = { low: 3.6, high: 5.1 };
+  const change = (before: number, now: number) => rowOf("albumin", oneLab("albumin", "g/dL", now, "male", before), true);
+  const moved = (before: number, now: number) => buildViews(input(oneLab("albumin", "g/dL", now, "male", before), date,
+    [labDraw("albumin", before, "g/dL", range, earlier), labDraw("albumin", now, "g/dL", range)])).you.factors.find(f => f.key === "albumin")!;
+  // The model calls more albumin better, but past the lab's high it is flagged.
+  expect(change(3.9, 5.3).change?.better).toBe(true);
+  expect(moved(3.9, 5.3)).toMatchObject({ list: "needsWork", change: { from: "3.9", direction: "up", better: false } });
+  expect(moved(5.3, 4.4)).toMatchObject({ change: { from: "5.3", direction: "down", better: true } });
+  expect(moved(3.8, 4.6).change?.better ?? null).toBeNull();
+  // Both flagged: closer to the lab's range is better.
+  expect(moved(5.9, 5.3).change?.better).toBe(true);
+  // The earlier reading sits on the lab's bar as the current one does.
+  const row = moved(3.9, 5.3);
+  expect(row.bar!.from).toBeCloseTo(row.bar!.labels[0].at + (3.9 - 3.6) / (5.1 - 3.6) * (row.bar!.labels[1].at - row.bar!.labels[0].at), 9);
+});
+
+it("writes a lab's limits as the row writes its value, so a range converted from other units reads short", () => {
+  /** Where a bar's green starts and ends. */
+  const green = (bar: NonNullable<Factor["bar"]>) => {
+    const i = bar.zones.findIndex(zone => zone.tone === "healthy");
+    return [bar.zones[i - 1]?.to ?? 0, bar.zones[i].to];
+  };
+  const glucose = (range: LabBounds) => buildCurrentViews(input({ profile: { age: 55, sex: "male" }, checkins: [{ date, smoking: "never" }],
+    labs: [{ date, marker: "glucose", value: 92, unit: "mg/dL", fasting: true }] }, date, [labDraw("fasting_glucose", 92, "mg/dL", range)]))
+    .you.factors.find(f => f.key === publicFactorKey("fasting_glucose"))!;
+  // Each lab gave its range in SI units (µmol/L, nmol/L, mmol/L), converted as the vault converts it.
+  for (const [row, written] of [
+    [reported("creatinine", "mg/dL", 0.9, { low: 62 / 88.4, high: 106 / 88.4 }), ["0.7", "1.2"]],
+    [glucose({ low: 3.9 * 18.0182, high: 5.5 * 18.0182 }), ["70.3", "99.1"]],
+    [reported("non_hdl", "mg/dL", 120, { high: 3.4 * 38.67 }), ["131"]],
+    [reported("vitamin_d_25oh", "ng/mL", 40, { low: 75 / 2.496, high: 250 / 2.496 }), ["30", "100"]],
+  ] as const) {
+    expect(labels(row)).toEqual(written);
+    // Green still runs exactly to each converted limit, where its label sits.
+    const ends = green(row.bar!), at = row.bar!.labels.map(label => label.at);
+    expect(written.length === 2 ? ends : [ends[1]]).toEqual(at);
+  }
+  // A value that reads like a label it does not equal is told apart by decimals, the label's and the member's both.
+  expect(reported("vitamin_d_25oh", "ng/mL", 100, { low: 75 / 2.496, high: 250 / 2.496 }).bar)
+    .toMatchObject({ youText: "100", labels: [{ text: "30" }, { text: "100.16" }] });
+});
+
+it("keeps a lab's report of a value Murph can work out off a row it works out from a newer draw", () => {
+  const older = "2031-12-01", man = { age: 55, sex: "male" }, checkins = [{ date, smoking: "never" }];
+  const lipids = [{ date, marker: "total_cholesterol", value: 200, unit: "mg/dL", draw_id: "today" },
+    { date, marker: "hdl", value: 50, unit: "mg/dL", draw_id: "today" }];
+  const nonHdl = (labs: Observation[], markers: MarkerInput[]) => buildCurrentViews(input({ profile: man, checkins, labs }, date, markers))
+    .you.factors.find(f => f.key === publicFactorKey("non_hdl"))!;
+  // An older draw reported non-HDL at 150, flagged against under 140. Today's 150 is worked out from today's draw.
+  const report = { date: older, marker: "non_hdl", value: 150, unit: "mg/dL", draw_id: "older" };
+  const worked = nonHdl([report, ...lipids], [labDraw("non_hdl", 150, "mg/dL", undefined, older)]);
+  expect(worked.value).toBe("150");
+  expect(nonHdl([report, ...lipids], [labDraw("non_hdl", 150, "mg/dL", { high: 140 }, older)])).toEqual(worked);
+  // Reported on today's draw, the lab's non-HDL is the reading the row reads, and its range counts.
+  const today = nonHdl([...lipids, { ...report, date, draw_id: "today" }], [labDraw("non_hdl", 150, "mg/dL", { high: 140 })]);
+  expect(labels(today)).toEqual(["140"]);
+  expect(toneAt(today.bar!)).toBe("near");
+  // Insulin resistance worked out from today's glucose and insulin never takes an older report's flag.
+  const homa = (markers: MarkerInput[]) => buildCurrentViews(input({ profile: man, checkins,
+    labs: [{ date, marker: "glucose", value: 90, unit: "mg/dL", fasting: true, panel_id: "draw" },
+      { date, marker: "insulin", value: 9, unit: "uIU/mL", fasting: true, panel_id: "draw" }] }, date, markers))
+    .you.factors.find(f => f.key === "insulinResistance")!;
+  const unflagged = homa([labDraw("homa_ir", 2, "", undefined, older)]);
+  expect(unflagged).toMatchObject({ value: "2", list: "healthy" });
+  expect(homa([labDraw("homa_ir", 2, "", { high: 1.9 }, older)])).toEqual(unflagged);
+});
+
+it("lists a result its lab flags with no range it can read in Needs work, with no bar where the model's green holds it", () => {
+  // A lab whose range could not be read or converted still flags the result, so the model's green cannot hold it.
+  const flagOnly = (marker: string, unit: string, value: number, before: number, flag?: "high" | "low") =>
+    buildViews(input(oneLab(marker, unit, value, "male", before), date, flag ? [{ ...labDraw(marker, value, unit), flag }] : []))
+      .you.factors.find(f => f.key === publicFactorKey(lookup(model.labs, marker)?.[0] ?? marker))!;
+  const unflagged = flagOnly("wbc", "Thousand/uL", 3.6, 5);
+  expect(toneAt(unflagged.bar!)).toBe("healthy");
+  expect(unflagged.change).toMatchObject({ from: "5", direction: "down" });
+  // Its bar goes, and with it the words on how it moved.
+  const wbc = flagOnly("wbc", "Thousand/uL", 3.6, 5, "low");
+  expect(wbc).toMatchObject({ list: "needsWork", gain: null, bar: null });
+  expect(wbc.change ?? null).toBeNull();
+  // Where the model's own bar already puts the dot outside green, the bar stays.
+  const a1c = flagOnly("hba1c", "%", 5.9, 5.8, "high");
+  expect(a1c).toMatchObject({ list: "needsWork", bar: { labels: [{ text: "5.7%" }] } });
+  expect(toneAt(a1c.bar!)).toBe("near");
+});
+
+it("keeps the lab's limit nearer the reading where its two labels would crowd", () => {
+  // At 60 the bar grows so far that 3.8 and 10.8 sit under 0.12 apart: the high limit, beside the reading, stays.
+  const high = reported("wbc", "Thousand/uL", 60, { low: 3.8, high: 10.8 });
+  expect(labels(high)).toEqual(["10.8"]);
+  expect(high.bar!.labels[0].at).toBe(high.bar!.zones[1].to);
+  // Under the low limit the low one stays.
+  expect(labels(reported("hs_crp", "mg/L", 0.05, { low: 0.1, high: 0.3 }))).toEqual(["0.1"]);
+});
 
 it("draws a single value's bar from what the engine charges when its target draws none", () => {
   // ApoB names no better side. At 55 a lone result's cost rounds to no tenth up to 101.32 and to a year from 143.12.
