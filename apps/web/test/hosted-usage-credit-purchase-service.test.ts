@@ -2409,6 +2409,36 @@ describe("createHostedUsageCreditCheckout", () => {
       stripePaymentIntentIdEncrypted: "encrypted:pi_saved_card_123",
       stripePaymentIntentLookupKey: "billing:pi_saved_card_123",
     });
+
+    // A retry that re-reads the same succeeded intent must leave the row
+    // untouched, so it can't race the webhook grant's version guard.
+    const settled = { ...onlyPurchase(fake.purchases) };
+    mocks.stripePaymentIntentRetrieve.mockImplementationOnce(async () => ({
+      amount: 1_000,
+      amount_received: 1_000,
+      currency: "usd",
+      customer: "cus_group_payer",
+      id: "pi_saved_card_123",
+      latest_charge: "ch_saved_card_123",
+      livemode: false,
+      metadata: {
+        policyVersion: "hosted-usage-credit-checkout-v5",
+        purchaseId: settled.id,
+        purpose: "hosted_usage_credit_saved_card",
+      },
+      object: "payment_intent",
+      status: "succeeded",
+    }));
+    await expect(createHostedGroupUsageCreditCheckout({
+      clientRequestKey: CLIENT_REQUEST_KEY,
+      joinCode: "group_join_code_1234",
+      now: new Date(NOW.getTime() + 60_000),
+      offerCode: "usage_10_usd",
+      payerMemberId: MEMBER_ID,
+      prisma: fake.prisma as never,
+    })).resolves.toMatchObject({ status: "payment_pending" });
+    expect(onlyPurchase(fake.purchases)).toEqual(settled);
+    expect(mocks.stripePaymentIntentConfirm).toHaveBeenCalledOnce();
   });
 
   it.each<{

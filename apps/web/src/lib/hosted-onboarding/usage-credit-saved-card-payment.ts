@@ -1336,6 +1336,11 @@ async function bindHostedUsageCreditDirectPaymentIntent(input: {
     ) {
       return { kind: "not_bound", purchase: current };
     }
+    if (alreadyBound && current.stripeChargeLookupKey === chargeLookupKey) {
+      // Re-reading the same bound intent changes nothing. Bumping the version
+      // here would make a concurrent webhook grant fail as stale and retry.
+      return { kind: "bound", purchase: current };
+    }
     if (
       !alreadyBound &&
       isHostedUsageCreditExactSavedCardPolicy(
