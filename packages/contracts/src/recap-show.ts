@@ -330,25 +330,26 @@ export function presentGameRecap(input: {
   });
   for (const card of story.superlatives ?? []) pages.push({ id: `card-${card.memberId}`, kind: "superlative", background: "paper", blocks: [], card });
   if (time && input.timeVisible && recapHasRoomForTime(story)) pages.push({ id: "time", kind: "time", background: "paper", blocks: [], ...time, text: "more life together" });
-  const songMedia = media("song");
-  let score: { media: z.infer<typeof displayMedia> } | undefined;
-  if (story.song && songMedia.status === "ready") {
-    const asset = envelope.assets.find(item => item.slot === "song")!;
-    const recordedCount = asset.songStartMs === undefined ? undefined : recapScorePageCount(asset.durationMs ?? 0);
-    const sungStartMs = (recordedCount ?? musicKinds.length) * 5000;
-    const lines = recapSongLines(story.song.lyrics, asset, sungStartMs);
-    const cueMs = recordedCount === pages.length ? recapSongCueMs(asset, sungStartMs) : undefined;
-    if (cueMs !== undefined) {
-      score = { media: media("score") };
-      pages.forEach((page, index) => { page.cueMs = index * 5000; });
-    }
-    pages.push({ id: "song", kind: "song", background: "night", blocks: [], media: songMedia,
-      ...(cueMs === undefined ? {} : { cueMs }),
-      song: { title: story.song.title, lyrics: story.song.lyrics, ...(lines ? { lines } : {}) } });
-  }
+  const score = appendRecapSong(pages, story.song, envelope.assets, musicKinds.length, media);
   pages.push({ id: "result", kind: "result", background: "paper", blocks: [] });
   const video = input.mediaVisible === false || (envelope.time && !input.timeVisible) ? undefined : envelope.video;
   return { ...legacy, show: { version: 1, generationId: envelope.generationId, treatment: (story.treatment ?? "").replace(/[\s.,;:]+$/u, ""), acceptedAt: envelope.acceptedAt, pages, ...(score ? { score } : {}),
     ...(video ? { video: { mediaType: "video/mp4" as const, byteLength: video.byteLength, durationMs: video.durationMs, width: video.width, height: video.height,
       parts: video.parts.map((part, index) => ({ url: input.mediaUrl(`video-${index}`, envelope.generationId), byteLength: part.byteLength })) } } : {}) } };
+}
+
+function appendRecapSong(pages: RecapShowPage[], song: GameRecapStory["song"], assets: RecapAsset[],
+  musicPageCount: number, media: (slot: string) => z.infer<typeof displayMedia>) {
+  const songMedia = media("song");
+  if (!song || songMedia.status !== "ready") return;
+  const asset = assets.find(item => item.slot === "song")!;
+  const recordedCount = asset.songStartMs === undefined ? undefined : recapScorePageCount(asset.durationMs ?? 0);
+  const sungStartMs = (recordedCount ?? musicPageCount) * 5000;
+  const lines = recapSongLines(song.lyrics, asset, sungStartMs);
+  const cueMs = recordedCount === pages.length ? recapSongCueMs(asset, sungStartMs) : undefined;
+  if (cueMs !== undefined) pages.forEach((page, index) => { page.cueMs = index * 5000; });
+  pages.push({ id: "song", kind: "song", background: "night", blocks: [], media: songMedia,
+    ...(cueMs === undefined ? {} : { cueMs }),
+    song: { title: song.title, lyrics: song.lyrics, ...(lines ? { lines } : {}) } });
+  return cueMs === undefined ? undefined : { media: media("score") };
 }

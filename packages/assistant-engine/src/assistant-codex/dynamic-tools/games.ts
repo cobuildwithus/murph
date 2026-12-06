@@ -1,8 +1,9 @@
-import { recapHasRoomForTime, recapAssetSchema, gameRecapDraftSchema, recapVideoDraftSchema, recapVideoPartSchema, type GameRecapEnvelope, type RecapAsset, type RecapVideoDraft } from '@murphai/contracts/recap-show'
+import { recapAssetSchema, gameRecapDraftSchema, recapVideoDraftSchema, recapVideoPartSchema, type GameRecapEnvelope, type RecapAsset, type RecapVideoDraft } from '@murphai/contracts/recap-show'
 import { emitHostedExecutionStructuredLog } from '@murphai/hosted-execution'
 import * as z from '@murphai/contracts/zod-runtime'
 import { GAME_ACTIVITIES, type GameActivity, GAME_PRIZE_WORDS, hostedGameUpdateSchema, hostedGamePhotoSchema, hostedGameRecapWriterSchema, type HostedGameChatState, type HostedGameUpdate, type HostedGamePhoto, type HostedGameRecap, type HostedGameToolResponse, type HostedRuntimeGroupToolResponse } from '@murphai/hosted-execution/runtime-control'
 import type { AssistantHostedToolContext } from '../../assistant/hosted-tool-context.js'
+import { recapTimeWriteField } from '../../assistant/recap-files.js'
 import { parseDynamicToolArguments } from './dynamic-tool-wrapper.js'
 import { toolTextResult } from '../tool-failure-diagnostics.js'
 
@@ -643,7 +644,7 @@ async function executeRecapFileWrite(input: { context: AssistantHostedToolContex
   const context = input.context
   const scope = context?.currentGameRecapScope?.()
   const tool = context?.groupTool
-  if (!scope?.show || !tool || !context?.readGameRecapDraft || !context.readGameRecapMedia) return toolTextResult(false, 'File submission requires a bound pair show.', 'authority_rejected')
+  if (!scope?.show || !tool || !context.readGameRecapDraft || !context.readGameRecapMedia) return toolTextResult(false, 'File submission requires a bound pair show.', 'authority_rejected')
   let video: RecapVideoCandidate | null = null
   try {
     const draft = gameRecapDraftSchema.parse(await context.readGameRecapDraft(input.draftPath))
@@ -656,9 +657,8 @@ async function executeRecapFileWrite(input: { context: AssistantHostedToolContex
       video = await prepareRecapVideoCandidate({ context, tool, origin, story: draft.story, assets, signal: input.signal,
         media: new Map(selections.map(({ file, media }) => [file.slot, Buffer.from(media.bytes, 'base64')])) })
     }
-    const time = context.currentRecapTime?.()
     const accepted = await tool.request({ action: 'write_recap', origin, recap: draft.story, assets,
-      ...(time && recapHasRoomForTime(draft.story) ? { timeAmount: time.amount } : {}), ...(video ? { video: video.draft } : {}) })
+      ...recapTimeWriteField(draft.story, context.currentRecapTime?.()), ...(video ? { video: video.draft } : {}) })
     if (accepted.action !== 'write_recap') throw new Error('Unexpected recap response.')
     await recordAcceptedRecap({ context, origin }, accepted.result, true, video)
     return toolTextResult(accepted.result.status === 'ok', 'recapOutcome' in accepted.result ? accepted.result.recapOutcome ?? JSON.stringify(accepted.result) : JSON.stringify(accepted.result))

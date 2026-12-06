@@ -1,4 +1,5 @@
-import { readRecapTime } from "../health-time/friends";
+import { logHostedOnboardingWarning } from "../hosted-onboarding/logging";
+import { readRecapTime, type RecapTimeWindow } from "../health-time/friends";
 import { uploadRecapMedia, uploadRecapVideoPart } from './recap-media';
 import { retireGameRecapGenerationTx } from './recap-witness';
 import { buildRecapFallback } from './recap-fallback';
@@ -328,6 +329,13 @@ export function recapShowWriteError(request: Extract<HostedGameToolRequest, { ac
   return null;
 }
 
+function optionalRecapTime(windows: readonly RecapTimeWindow[]) {
+  return readRecapTime(windows).catch(() => {
+    logHostedOnboardingWarning("game.recap.time-unavailable");
+    return undefined;
+  });
+}
+
 async function handleAuthorizedRecapWrite(input: RecapToolInput & { request: Extract<RecapToolInput['request'], { action: 'write_recap' }> }, context: RecapToolContext): Promise<HostedGameToolResponse> {
   const { gameId, eventId, players, material, authorizeMutation, unavailable, audience } = context;
   const prisma = getPrisma();
@@ -354,7 +362,7 @@ async function handleAuthorizedRecapWrite(input: RecapToolInput & { request: Ext
   }
   if (!await refreshGameChatAudience({ ...input, audience }, players)) return { action: "write_recap", result: { status: "unavailable", error: "recap_authority_unavailable" } };
   const time = material.validation.timeWindows && input.request.timeAmount !== undefined && recapHasRoomForTime(input.request.recap)
-    ? await readRecapTime(material.validation.timeWindows) : undefined;
+    ? await optionalRecapTime(material.validation.timeWindows) : undefined;
   const saved = await acceptGameRecap({ beforeMutationTx: authorizeMutation, containerMemberId: input.memberId, eventId, gameId, playerMemberIds: players, assets: material.validation.show ? input.request.assets ?? [] : undefined, recap: material.validation.show ? input.request.recap : withValidGameSuperlatives(input.request.recap, material.validation.result.map(player => player.memberId), material.validation.group),
     time,
     ...(material.validation.show && input.request.video !== undefined && input.request.timeAmount === time?.amount ? { video: { draft: input.request.video, material } } : {}) });
@@ -475,7 +483,7 @@ async function readRecapForWriter(input: {
     return { action: "read_game", result: bytes ? { status: "ok", recapGame: bytes } : { status: "unavailable", error: "recap_reference_revoked" } };
   }
   const time = input.request.includeRecapTime && input.material.validation.timeWindows
-    ? await readRecapTime(input.material.validation.timeWindows) : undefined;
+    ? await optionalRecapTime(input.material.validation.timeWindows) : undefined;
   return { action: "read_game", result: { status: "ok", recapGame: { ...input.material.game,
     material: { ...(time ? { time } : {}), game: input.material.game, players: input.material.players, entries: input.material.entries,
       result: input.material.validation.result, startedAt: input.material.validation.startedAt.toISOString(),

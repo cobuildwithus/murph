@@ -30,7 +30,10 @@ Every page has `id`, `kind`, `background` and `blocks`. Backgrounds are `night`,
 - `time` shows both faces from `memberIds`, the half-sun, the combined `amount`
   in integer seconds and `text` (“more life together”). Web adds it after the
   cards when both players share Time and earned a positive amount over their
-  respective game dates. Seven authored pages leave no room for it.
+  respective game dates, through settlement or the last playable day, whichever
+  comes first. Each player already sees exact Time totals on Friends and can
+  subtract their own contribution from the recap total. Seven authored pages
+  leave no room for it.
 - `song`: `song.title`, `song.lyrics` and ready audio media. It precedes the result
   and is omitted when generation fails. One playback owner stops on dismissal,
   background, interruptions or access loss. No song or scene file is attached to
@@ -160,6 +163,10 @@ The runner requests Time with `includeRecapTime` on the material read and keeps
 the total outside the editable draft. On write, Web reads the ledger again and
 accepts a video only if its planned total matches. Each presentation, video
 part and video delivery checks current sharing. Losing access hides the page
-and its video. The sliced song remains playable on its own when the visible
+and its video. A video already delivered to chat remains in that conversation.
+If Web cannot read Time, it publishes the story without the page or a video
+that includes it. The sliced song remains playable on its own when the visible
 page count differs from the full score. Ship the Web reader and Worker request
-schema before the runner starts requesting Time.
+schema before the runner starts requesting Time. Once a Time envelope is
+stored, the Web rollback floor is this Time-aware reader or later. Earlier
+Web versions reject the stored envelope when loading Game Detail or Home.

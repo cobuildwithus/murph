@@ -586,6 +586,22 @@ describe("game chat tool authority", () => {
     expect(rejected.result).toMatchObject({ status: "rejected", recapOutcome: expect.stringContaining("treatment") });
     expect(m.sealRecap).toHaveBeenCalledOnce();
   });
+  it("prepares the story material when its optional Time read fails", async () => {
+    const origin = { kind: "game_recap" as const, gameId: "game_synthetic", eventId: "game-recap:game_synthetic" };
+    const timeWindows = [actor, "other_synthetic"].map(memberId => ({ memberId, from: "2030-01-07", to: "2030-01-11" }));
+    m.recapMaterial.mockResolvedValue({ game: { id: origin.gameId }, entries: [], players: [], validation: {
+      show: true, timeWindows, result: [], playerNamesByMemberId: [], startedAt: new Date(timeWindows[0]!.from), settledAt: new Date(timeWindows[0]!.to),
+    } });
+    const references = vi.spyOn(await import("../src/lib/game/recap-inputs"), "readRecapSourceReferences").mockResolvedValue([]);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      vi.mocked(readRecapTime).mockRejectedValueOnce(new Error("Unreadable synthetic receipt"));
+      const response = await handleGameChatTool({ memberId: group, runtimeIdentity: null, request: { action: "read_game", origin, includeRecapTime: true } });
+      expect(response.result).toMatchObject({ status: "ok", recapGame: { material: { game: { id: origin.gameId } } } });
+      expect(response.result).not.toHaveProperty("recapGame.material.time");
+      expect(warning).toHaveBeenCalledExactlyOnceWith("Hosted onboarding warning: game.recap.time-unavailable.", { warning: "game.recap.time-unavailable" });
+    } finally { references.mockRestore(); warning.mockRestore(); }
+  });
   it("answers with the video Web accepted only to a runtime that asked, on a write, a replay and a recovery", async () => {
     const story = { treatment: "A train mystery", chatLine: "The train arrived.", pages: [{ background: "paper" as const, blocks: [{ kind: "headline" as const, text: "The train" }] }] };
     const material = { entries: [], game: {}, players: ["Leo", "Ava"], validation: { show: true, result: [], playerNamesByMemberId: [{ memberId: actor, name: "Leo" }, { memberId: "other_synthetic", name: "Ava" }], startedAt: new Date("2030-03-01T00:00:00Z") } };
@@ -615,6 +631,18 @@ describe("game chat tool authority", () => {
         expect(saved.time).toEqual(current);
         expect(!!saved.video).toBe(current?.amount === time.amount);
       }
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        vi.mocked(readRecapTime).mockRejectedValueOnce(new Error("Unreadable synthetic receipt"));
+        m.sealRecap.mockReset(); m.sealRecap.mockResolvedValueOnce(null).mockResolvedValueOnce(story);
+        const published = await handleGameChatTool({ memberId: group, runtimeIdentity: null, request: { ...write, timeAmount: time.amount, video: draft("c") } });
+        expect(published.result).toMatchObject({ status: "ok" });
+        const accepted = m.sealRecap.mock.calls[1][0];
+        expect(accepted.recap).toEqual(story);
+        expect(accepted.time).toBeUndefined();
+        expect(accepted.video).toBeUndefined();
+        expect(warning).toHaveBeenCalledExactlyOnceWith("Hosted onboarding warning: game.recap.time-unavailable.", { warning: "game.recap.time-unavailable" });
+      } finally { warning.mockRestore(); }
       m.recapMaterial.mockResolvedValue(material);
       // A retry with a different file is answered before its draft is looked at, with the stored identity.
       m.sealRecap.mockReset(); m.sealRecap.mockResolvedValue(story);
