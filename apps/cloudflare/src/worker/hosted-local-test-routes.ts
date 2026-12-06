@@ -1,4 +1,10 @@
 import {
+  resolveHostedLocalTestStandbyTarget,
+} from "../hosted-local-test/standby-runner-coordinator.ts";
+import {
+  handleDeployContainerSmokeRoute,
+} from "./route-handlers/deploy-smoke.ts";
+import {
   testArtifactRoutes,
 } from "./route-handlers/test-artifacts.ts";
 import {
@@ -17,11 +23,26 @@ import {
   workerInternalRoutes,
 } from "./internal-routes.ts";
 
+const hostedLocalWorkerInternalRoutes = workerInternalRoutes.map((route) =>
+  route.name === "deploy-container-smoke"
+    ? {
+        ...route,
+        handle(context: Parameters<typeof handleDeployContainerSmokeRoute>[0]) {
+          return handleDeployContainerSmokeRoute(
+            context,
+            false,
+            resolveHostedLocalTestStandbyTarget,
+          );
+        },
+      }
+    : route,
+);
+
 export const hostedLocalTestInternalRoutes = [
   ...testArtifactRoutes,
   ...testRunnerRoutes,
   ...testStandbyRoutes,
   ...testTemporalMailboxSignalFaultRoutes,
   ...testDirectR2Routes,
-  ...workerInternalRoutes,
+  ...hostedLocalWorkerInternalRoutes,
 ] as const;

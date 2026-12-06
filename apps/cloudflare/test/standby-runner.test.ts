@@ -41,6 +41,7 @@ import {
 } from "../src/hosted-local-test/standby-runner-container.js";
 import {
   HostedLocalTestStandbyRunnerCoordinatorDurableObject,
+  resolveHostedLocalTestStandbyTarget,
 } from "../src/hosted-local-test/standby-runner-coordinator.js";
 import type {
   DurableObjectSqlCursorLike,
@@ -2136,6 +2137,14 @@ describe("StandbyRunnerCoordinatorDurableObject", () => {
 
   it("keeps the hosted-local test coordinator active during the overnight quiet window", async () => {
     vi.setSystemTime(Date.parse("2026-01-15T08:00:00Z")); // 03:00 EST
+    expect(resolveHostedLocalTestStandbyTarget({
+      HOSTED_EXECUTION_STANDBY_MODE: "allocate",
+      HOSTED_EXECUTION_STANDBY_TARGET: "2",
+    })).toBe(2);
+    expect(resolveHostedLocalTestStandbyTarget({
+      HOSTED_EXECUTION_STANDBY_MODE: "off",
+      HOSTED_EXECUTION_STANDBY_TARGET: "2",
+    })).toBe(0);
     const h = createCoordinatorHarness({ target: "2" });
     const localCoordinator = new HostedLocalTestStandbyRunnerCoordinatorDurableObject(
       h.state,
