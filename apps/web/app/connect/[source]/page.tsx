@@ -44,9 +44,12 @@ export async function generateMetadata(props: ConnectLinkPageProps): Promise<Met
  * so it offers the app, or on a computer a code to scan. A source that signs
  * in on its own website goes to the website's connect page, which can
  * connect it with no app; an unknown or paused source goes there too.
+ * Medical records go to the records connect page, which also needs no app.
  */
 export default async function ConnectLinkPage(props: ConnectLinkPageProps) {
-  const source = resolveConnectLinkSource(await resolveDecodedRouteParam(props.params, "source"));
+  const sourceId = await resolveDecodedRouteParam(props.params, "source");
+  if (sourceId === "medical-records") redirect("/records/connect?launch=clinical-records");
+  const source = resolveConnectLinkSource(sourceId);
   if (!source) redirect("/connect");
   if (source.kind === "web") redirect(`/connect#${source.id}`);
   return (

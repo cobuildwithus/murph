@@ -4,6 +4,8 @@ import type { ConversationPollTool } from "@murphai/hosted-execution/conversatio
 import type {
   HostedClinicalRecordsConnectLinkRequest,
   HostedClinicalRecordsConnectLinkResponse,
+  HostedClinicalRecordsDirectorySearchRequest,
+  HostedClinicalRecordsDirectorySearchResponse,
   HostedClinicalRecordsFetchDocumentRequest,
   HostedClinicalRecordsFetchDocumentResponse,
   HostedClinicalRecordsFetchPageRequest,
@@ -635,6 +637,10 @@ export interface HostedRuntimeClinicalRecordsPort {
       signal?: AbortSignal | null
     },
   ): Promise<HostedClinicalRecordsConnectLinkResponse>;
+  searchDirectory?(
+    request: HostedClinicalRecordsDirectorySearchRequest,
+    options?: { signal?: AbortSignal | null },
+  ): Promise<HostedClinicalRecordsDirectorySearchResponse>;
   fetchDocument?(
     request: HostedClinicalRecordsFetchDocumentRequest,
     options?: { signal?: AbortSignal | null },

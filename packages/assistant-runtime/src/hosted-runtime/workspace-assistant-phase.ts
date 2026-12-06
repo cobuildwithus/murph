@@ -1824,8 +1824,6 @@ export async function runHostedWorkspaceAssistantPhase(
     deviceConnectProviders,
     input,
   });
-  const clinicalRecordsConnectLinkTool =
-    resolveHostedClinicalRecordsConnectLinkTool(input.runtime.platform.clinicalRecordsPort);
   const initialLinqDeliveryContexts = resolveHostedInitialLinqDeliveryContexts(input);
   const initialAssistantInputIds = readHostedInitialAssistantInputIds(input);
   const initialLinqLatencyTraceContext = {
@@ -1886,7 +1884,7 @@ export async function runHostedWorkspaceAssistantPhase(
           input.runtime.platform.assistantConfigurationToolPort ?? null,
         customConnections: input.runtime.platform.customConnections,
         connectedApps: input.runtime.platform.connectedApps ?? null,
-        ...(clinicalRecordsConnectLinkTool ? { clinicalRecordsConnectLinkTool } : {}),
+        ...resolveHostedClinicalRecordsTools(input.runtime.platform.clinicalRecordsPort),
         physicalNotes: input.runtime.platform.physicalNotes ?? null,
         phoneCalls: input.runtime.platform.phoneCalls ?? null,
         readLinqMessageAckReaction: ({ signal, targetInputId }) =>
@@ -9132,15 +9130,16 @@ function resolveHostedDeviceToolConnectProvider(input: {
   return target.provider;
 }
 
-function resolveHostedClinicalRecordsConnectLinkTool(
+/** The records tools the port can serve: the connect link and the directory search. */
+function resolveHostedClinicalRecordsTools(
   port: HostedWorkspaceRuntimeAssistantPhaseInput["runtime"]["platform"]["clinicalRecordsPort"],
-): NonNullable<AssistantExecutionContext["hosted"]>["clinicalRecordsConnectLinkTool"] | undefined {
+): Pick<NonNullable<AssistantExecutionContext["hosted"]>, "clinicalRecordsConnectLinkTool" | "clinicalRecordsDirectoryTool"> {
   const createConnectLink = port?.createConnectLink?.bind(port);
-  if (!createConnectLink) {
-    return undefined;
-  }
-
-  return { createConnectLink };
+  const search = port?.searchDirectory?.bind(port);
+  return {
+    ...(createConnectLink && { clinicalRecordsConnectLinkTool: { createConnectLink } }),
+    ...(search && { clinicalRecordsDirectoryTool: { search } }),
+  };
 }
 
 function shouldWriteHostedDeviceConnectContextLog(input: {

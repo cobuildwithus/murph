@@ -5,6 +5,7 @@ import {
 import {
   HOSTED_CLINICAL_RECORDS_MAX_PAGE_BODY_CHARS,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH,
   HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH,
@@ -713,6 +714,37 @@ describe("hosted clinical records runtime port", () => {
       .toBe("clinical_records_fetch_document");
     expect(readHostedRunnerWebControlOperation({ method: "GET", path: HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_DOCUMENT_PATH }))
       .toBe("web_control_blocked");
+  });
+
+  it("searches the records directory once more after a retryable failure and accepts only Find links", async () => {
+    const matches = [{ kind: "hospital", name: "Harbor Valley Health", place: "Cove, ME",
+      connectUrl: "https://www.withmurph.ai/connect/medical-records#find=Harbor+Valley+Health&provider=epic-harbor-valley" }];
+    const bodies: unknown[] = [];
+    const responses = [new Response(null, { status: 503 }), Response.json({ matches, ok: true })];
+    const port = createHostedWebClinicalRecordsPort({
+      boundUserId: "member_1",
+      fetchImpl: async (input, init) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        expect(new URL(request.url).pathname).toBe(HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH);
+        bodies.push(await request.json());
+        return responses.shift()!;
+      },
+      timeoutMs: 5_000,
+      transport: { mode: "proxy" },
+    });
+    await expect(port.searchDirectory?.({ query: "Harbor Valley" })).resolves.toEqual({ matches, ok: true });
+    expect(bodies).toEqual([{ query: "Harbor Valley" }, { query: "Harbor Valley" }]);
+
+    const forged = createHostedWebClinicalRecordsPort({
+      boundUserId: "member_1",
+      fetchImpl: async () => Response.json({ ok: true,
+        matches: [{ ...matches[0], connectUrl: "https://elsewhere.example.test/connect/medical-records#find=x&provider=y" }] }),
+      timeoutMs: 5_000,
+      transport: { mode: "proxy" },
+    });
+    await expect(forged.searchDirectory?.({ query: "Harbor Valley" })).rejects.toThrow();
+    expect(readHostedRunnerWebControlOperation({ method: "POST", path: HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH }))
+      .toBe("clinical_records_directory_search");
   });
 
   it("classifies each clinical records route as an explicit POST-only operation", () => {

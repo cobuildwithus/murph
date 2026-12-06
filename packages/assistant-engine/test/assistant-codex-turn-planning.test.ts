@@ -3697,6 +3697,7 @@ describe('assistant Codex turn planning', () => {
       'computer_open',
       'connected_apps_manage',
       'create_clinical_records_connect_link',
+      'search_clinical_records_directory',
       'family_plan',
       'labs',
       'pending_vault_files',
@@ -3805,7 +3806,7 @@ describe('assistant Codex turn planning', () => {
     ['initial', false],
     ['system', false],
   ] as const)(
-    'gates Clinical Records connect links on eligible current-turn %s input',
+    'gates Clinical Records connect links and directory search on eligible current-turn %s input',
     async (source, expectedAvailable) => {
       mockOrdinaryPromptContext()
       const hostedToolContext: AssistantHostedToolContext = {
@@ -3833,6 +3834,9 @@ describe('assistant Codex turn planning', () => {
 
       expect(plan.dynamicTools.some((tool) =>
         tool.name === 'create_clinical_records_connect_link'
+      )).toBe(expectedAvailable)
+      expect(plan.dynamicTools.some((tool) =>
+        tool.name === 'search_clinical_records_directory'
       )).toBe(expectedAvailable)
     },
   )

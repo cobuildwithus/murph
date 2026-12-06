@@ -9948,6 +9948,9 @@ function createAbortGuardedClinicalRecordsPort(
     ...(port.createConnectLink
       ? { createConnectLink: (options) => guard(() => port.createConnectLink!(options)) }
       : {}),
+    ...(port.searchDirectory
+      ? { searchDirectory: (request, options) => guard(() => port.searchDirectory!(request, options)) }
+      : {}),
     fetchDocument: createAbortGuardedClinicalDocumentFetcher(platform, guard),
     fetchPage: (fetchInput, options) => guard(() => port.fetchPage(fetchInput, options)),
     readRun: (readInput, options) => guard(() => port.readRun(readInput, options)),

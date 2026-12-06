@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   executeMurphDynamicToolRequest,
   MURPH_CREATE_CLINICAL_RECORDS_CONNECT_LINK_TOOL,
+  MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL,
   resolveMurphDynamicTools,
 } from '../src/assistant-codex/dynamic-tools.js'
 import {
@@ -206,6 +207,79 @@ describe('assistant Clinical Records connect-link tool', () => {
     expect(result.rpcResult.contentItems[0]?.text).not.toContain(sensitiveFailure)
   })
 })
+
+describe('assistant Clinical Records directory search tool', () => {
+  const FIND_URL = 'https://www.withmurph.ai/connect/medical-records#find=Lakeview+Health&provider=epic-lakeview'
+
+  it('is offered with the connect link and takes one bounded query', () => {
+    expect(resolveMurphDynamicTools({ clinicalRecordsConnectLinkAvailable: true }))
+      .toContain(MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL)
+    expect(resolveMurphDynamicTools({ clinicalRecordsConnectLinkAvailable: false }))
+      .not.toContain(MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL)
+
+    expect(readDirectorySearchRequest({ query: '  Lakeview  ' })).toEqual({
+      kind: 'search-clinical-records-directory',
+      query: 'Lakeview',
+    })
+    for (const args of [{}, { query: 'L' }, { query: 'x'.repeat(121) }, { query: 'Lakeview', memberId: 'member_other' }]) {
+      expect(readDirectorySearchRequest(args)?.kind).toBe('invalid-clinical-records-directory-search-arguments')
+    }
+  })
+
+  it('returns the matches it finds and forwards cancellation', async () => {
+    const controller = new AbortController()
+    const matches = [
+      { kind: 'hospital' as const, name: 'Lakeview Health', place: 'Fairmont, OR', connectUrl: FIND_URL },
+      { kind: 'doctor' as const, name: 'Rowan Ashby', specialty: 'Pediatrics', place: 'Fairmont, OR' },
+    ]
+    const search = vi.fn(async () => ({ matches, ok: true as const }))
+    const request = readDirectorySearchRequest({ query: 'Lakeview' })
+    if (request?.kind !== 'search-clinical-records-directory') throw new Error('Expected a directory search request.')
+
+    const result = await executeMurphDynamicToolRequest({
+      abortSignal: controller.signal,
+      env: {},
+      fetchImpl: fetch,
+      hostedToolContext: { ...createHostedToolContext({ createConnectLink: vi.fn() }), clinicalRecordsDirectoryTool: { search } },
+      nextUsageOrdinal: () => 0,
+      progressDelivery: null,
+      request,
+    })
+
+    expect(search).toHaveBeenCalledWith({ query: 'Lakeview' }, { signal: controller.signal })
+    expect(result.rpcResult.success).toBe(true)
+    expect(JSON.parse(result.rpcResult.contentItems[0]!.text)).toEqual({ matches })
+  })
+
+  it('fails closed without transport and hides transport errors', async () => {
+    const request = readDirectorySearchRequest({ query: 'Lakeview' })
+    if (request?.kind !== 'search-clinical-records-directory') throw new Error('Expected a directory search request.')
+    const run = (clinicalRecordsDirectoryTool: AssistantHostedToolContext['clinicalRecordsDirectoryTool']) =>
+      executeMurphDynamicToolRequest({
+        env: {},
+        fetchImpl: fetch,
+        hostedToolContext: { ...createHostedToolContext({ createConnectLink: vi.fn() }), clinicalRecordsDirectoryTool },
+        nextUsageOrdinal: () => 0,
+        progressDelivery: null,
+        request,
+      })
+
+    const missing = await run(null)
+    expect(missing.rpcResult.success).toBe(false)
+    expect(missing.rpcResult.contentItems[0]?.text).toBe('the medical records directory is unavailable without hosted transport')
+
+    const failed = await run({ search: vi.fn(async () => { throw new Error('upstream said Lakeview 500') }) })
+    expect(failed.rpcResult.success).toBe(false)
+    expect(failed.rpcResult.contentItems[0]?.text).toBe('the medical records directory search failed')
+  })
+})
+
+function readDirectorySearchRequest(args: unknown) {
+  return readTestMurphDynamicToolRequest({
+    method: 'item/tool/call',
+    params: { arguments: args, namespace: 'murph', tool: 'search_clinical_records_directory' },
+  })
+}
 
 function readConnectLinkRequest(args: unknown) {
   return readTestMurphDynamicToolRequest({

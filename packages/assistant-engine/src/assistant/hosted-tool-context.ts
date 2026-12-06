@@ -47,6 +47,7 @@ import type {
   AssistantHostedFamilyPlanTool,
   AssistantHostedAssistantConfigurationTool,
   AssistantHostedClinicalRecordsConnectLinkTool,
+  AssistantHostedClinicalRecordsDirectoryTool,
   AssistantHostedGroupPermissionOfferTool,
   AssistantHostedGroupSharedReader,
   AssistantHostedGroupTool,
@@ -152,6 +153,7 @@ export interface AssistantHostedToolContext {
   readonly connectedApps?: AssistantConnectedAppsPort | null
   readonly preparedJournal?: import('./journal-connected-context-prepare.js').PreparedJournalContext | null
   readonly clinicalRecordsConnectLinkTool?: AssistantHostedClinicalRecordsConnectLinkTool | null
+  readonly clinicalRecordsDirectoryTool?: AssistantHostedClinicalRecordsDirectoryTool | null
   readonly familyPlanTool?: AssistantHostedFamilyPlanTool | null
   readonly deviceTool?: AssistantHostedDeviceTool | null
   readonly groupPermissionOfferTool?: AssistantHostedGroupPermissionOfferTool | null
@@ -496,6 +498,7 @@ export function createAssistantHostedToolContext(input: {
           },
         }
       : null,
+    clinicalRecordsDirectoryTool: readClinicalRecordsDirectoryTool(executionContext),
     familyPlanTool: executionContext?.familyPlanTool ?? null,
     deviceTool: executionContext?.deviceTool ?? null,
     groupPermissionOfferTool:
@@ -929,6 +932,12 @@ function readUsageTools(context: AssistantHostedExecutionContext | null) {
 
 function readPollTool(context: AssistantHostedExecutionContext | null): ConversationPollTool | null {
   return context?.pollTool ?? null
+}
+
+function readClinicalRecordsDirectoryTool(
+  context: AssistantHostedExecutionContext | null,
+): AssistantHostedClinicalRecordsDirectoryTool | null {
+  return context?.clinicalRecordsDirectoryTool ?? null
 }
 
 function readMyGameRemindersTool(context: AssistantHostedExecutionContext | null): AssistantHostedGroupTool | null {

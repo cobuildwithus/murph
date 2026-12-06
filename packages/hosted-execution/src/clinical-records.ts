@@ -14,6 +14,8 @@ import {
   HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_RESPONSE_MAX_BYTES,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_MAX_CHARS,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_PATTERN,
   HOSTED_CLINICAL_RECORDS_IDENTIFIER_MAX_CHARS,
@@ -41,6 +43,8 @@ export {
   HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH,
   HOSTED_CLINICAL_RECORDS_CONNECT_LINK_RESPONSE_MAX_BYTES,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH,
+  HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_MAX_CHARS,
   HOSTED_CLINICAL_RECORDS_ERROR_CODE_PATTERN,
   HOSTED_CLINICAL_RECORDS_IDENTIFIER_MAX_CHARS,
@@ -95,6 +99,42 @@ export const hostedClinicalRecordsConnectLinkResponseSchema = z.object({
   expiresAt: clinicalIsoDateTimeSchema.nullable(),
   ok: z.literal(true),
 }).strict();
+
+export const hostedClinicalRecordsDirectorySearchRequestSchema = z.object({
+  query: z.string().trim().min(2).max(120),
+}).strict();
+
+// The public app link for one portal: `#find=<name>&provider=<id>`, form encoded.
+const medicalRecordsFindUrlSchema = z.string().max(1_024)
+  .regex(/^https:\/\/www\.withmurph\.ai\/connect\/medical-records#find=[^#&]+&provider=[a-z0-9-]+$/u);
+const directoryText = (max: number) => z.string().min(1).max(max).optional();
+
+export const hostedClinicalRecordsDirectoryMatchSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("hospital"),
+    name: z.string().min(1).max(160),
+    place: directoryText(240),
+    connectUrl: medicalRecordsFindUrlSchema,
+  }).strict(),
+  z.object({
+    kind: z.literal("doctor"),
+    name: z.string().min(1).max(160),
+    specialty: directoryText(120),
+    practice: directoryText(160),
+    place: directoryText(240),
+    recordsFrom: directoryText(160),
+    connectUrl: medicalRecordsFindUrlSchema.optional(),
+  }).strict(),
+]);
+
+export const hostedClinicalRecordsDirectorySearchResponseSchema = z.object({
+  matches: z.array(hostedClinicalRecordsDirectoryMatchSchema).max(10),
+  ok: z.literal(true),
+}).strict();
+
+export type HostedClinicalRecordsDirectorySearchRequest = z.infer<typeof hostedClinicalRecordsDirectorySearchRequestSchema>;
+export type HostedClinicalRecordsDirectoryMatch = z.infer<typeof hostedClinicalRecordsDirectoryMatchSchema>;
+export type HostedClinicalRecordsDirectorySearchResponse = z.infer<typeof hostedClinicalRecordsDirectorySearchResponseSchema>;
 
 export const hostedClinicalRecordsSyncRequestedWakeSchema = z.object({
   eventId: z.string().min(1),

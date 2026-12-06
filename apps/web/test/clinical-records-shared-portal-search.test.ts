@@ -186,3 +186,23 @@ describe("vendor capability negotiation", () => {
     expect((await companion()).every((id: string) => id.startsWith("oracle-"))).toBe(true);
   });
 });
+
+describe("a provider id from a Murph link", () => {
+  const companion = async (body: object) => (await companionSearch(new Request("https://app.example.test/search", {
+    method: "POST", body: JSON.stringify(body),
+  }))).json();
+
+  it.each([["epic-alder", "Birch"], ["epic-birch", "Alder"]])("opens %s on its grouped row where search would rank it out", async (providerId, shared) => {
+    findMany.mockResolvedValue([]);
+    vi.stubEnv("CLINICAL_RECORDS_ORACLE_SEARCH", "1");
+    expect((await companion({ query: "Clinic" })).providers.map((row: { id: string }) => row.id)).not.toContain(providerId);
+    expect(await companion({ query: "Clinic", providerId })).toMatchObject({
+      doctors: [], providers: [{ id: providerId, sharedPlaces: [shared], matchedFacility: { city: "Cove" } }],
+    });
+  });
+
+  it.each(["epic-retired", "oracle-00000000000000000000", "Not an id"])("searches the name when the id %s is gone or off", async providerId => {
+    findMany.mockResolvedValue([]);
+    expect((await companion({ query: "Alder", providerId })).providers).toMatchObject([{ id: "epic-alder", sharedPlaces: ["Birch"] }]);
+  });
+});

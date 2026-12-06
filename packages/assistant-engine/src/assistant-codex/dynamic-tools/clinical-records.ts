@@ -53,3 +53,53 @@ export function readClinicalRecordsConnectLinkDynamicToolRequest(input: {
         validationDigest: parsed.validationDigest,
       }
 }
+
+const directorySearchArgumentsSchema = z.object({
+  query: z.string().trim().min(2).max(120)
+    .describe('A doctor, hospital or clinic name, a city, or a 5-digit ZIP, as the member would type it in the app.'),
+}).strict()
+
+export const MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL = {
+  namespace: 'murph',
+  name: 'search_clinical_records_directory',
+  description: [
+    'Search the doctors and hospitals whose medical records the member can connect in the Murph app, by name, city or ZIP.',
+    'Use it in a private conversation to find or confirm the place the member means; when they cannot name it, read health-records first.',
+    'Returns up to five hospitals and five doctors with kind, name and place; a doctor also has specialty, practice and recordsFrom, the hospital that holds their records.',
+    'connectUrl opens the app on that place to connect it, and is missing when the place cannot connect yet. Put it in the reply unchanged.',
+    'No match does not mean the place does not exist. After an error, never make up a link.',
+  ].join(' '),
+  inputSchema: z.toJSONSchema(directorySearchArgumentsSchema, { io: 'input' }),
+} as const
+
+export type ClinicalRecordsDirectorySearchDynamicToolRequest =
+  | {
+      kind: 'search-clinical-records-directory'
+      query: string
+    }
+  | {
+      kind: 'invalid-clinical-records-directory-search-arguments'
+      validationDigest: SafeToolCallValidationDigest
+    }
+
+export function readClinicalRecordsDirectorySearchDynamicToolRequest(input: {
+  arguments: unknown
+  tool: string | null
+}): ClinicalRecordsDirectorySearchDynamicToolRequest | null {
+  if (input.tool !== MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL.name) {
+    return null
+  }
+
+  const parsed = parseDynamicToolArguments({
+    schema: directorySearchArgumentsSchema,
+    toolName: 'murph.search_clinical_records_directory',
+    value: input.arguments,
+  })
+
+  return parsed.ok
+    ? { kind: 'search-clinical-records-directory', query: parsed.args.query }
+    : {
+        kind: 'invalid-clinical-records-directory-search-arguments',
+        validationDigest: parsed.validationDigest,
+      }
+}

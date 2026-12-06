@@ -1,6 +1,6 @@
 ---
 name: health-records
-description: Where clinical documents and health files a member sends are saved, how to read them, and how to keep photos that track a body change. Meals use food-journal.
+description: Where clinical documents and health files a member sends are saved, how to read them, how to keep photos that track a body change, and how to find a doctor or hospital to connect. Meals use food-journal.
 ---
 
 # Health records the member sends
@@ -92,3 +92,19 @@ You may mention the background work briefly in the same reply, without
 promising when it will finish. Say a helper's records exist only after you
 have read them back. Until then, tell the member plainly which details you do
 not have yet, in ordinary words.
+
+## Finding a doctor or hospital to connect
+
+When a member cannot name the doctor or hospital whose records they want, help
+them recognize it and finish with a link that opens it in the app. Ask the
+town, roughly when, the kind of doctor and any detail such as a nearby hospital
+or school. Look up a few likely places with
+`murph.search_clinical_records_directory` and the NPI and Google Maps lookups
+in connected-apps. If Gmail or Outlook is connected, offer a narrow search
+(patient portal, MyChart, appointment, visit summary, the kind of doctor) and
+run it only after a yes, never in a group chat; if no email is connected, offer
+to connect one. Be honest that parents booked a childhood doctor, so the
+member's email often has nothing, and old records are often missing from
+today's portals; a parent may remember. Send the place's `connectUrl`. If it
+cannot connect yet, explain how to ask the practice's records office for a
+copy, and that the PDF can be added in the app or texted to Murph.

@@ -292,7 +292,9 @@ import {
 } from './dynamic-tools/member-memory.js'
 import {
   readClinicalRecordsConnectLinkDynamicToolRequest,
+  readClinicalRecordsDirectorySearchDynamicToolRequest,
   type ClinicalRecordsConnectLinkDynamicToolRequest,
+  type ClinicalRecordsDirectorySearchDynamicToolRequest,
 } from './dynamic-tools/clinical-records.js'
 import {
   executeConnectedAppsDynamicTool,
@@ -1557,6 +1559,7 @@ export type MurphDynamicToolRequest =
   | PhoneCallDynamicToolRequest
   | PhysicalNoteDynamicToolRequest
   | ClinicalRecordsConnectLinkDynamicToolRequest
+  | ClinicalRecordsDirectorySearchDynamicToolRequest
   | NonNullable<ReturnType<typeof readMaterializeVaultMediaToolRequest>>
   | {
       kind: 'send-vault-file'
@@ -1773,6 +1776,7 @@ export function readMurphDynamicToolRequest(
     readPhoneCallDynamicToolRequest,
     readPhysicalNoteDynamicToolRequest,
     readClinicalRecordsConnectLinkDynamicToolRequest,
+    readClinicalRecordsDirectorySearchDynamicToolRequest,
   ]) {
     const parsed = readRequest(request)
     if (parsed) {
@@ -3188,6 +3192,22 @@ async function executeClinicalRecordsConnectLinkDynamicTool(
   }
 }
 
+async function executeClinicalRecordsDirectorySearchDynamicTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: Extract<MurphDynamicToolRequest, { kind: 'search-clinical-records-directory' }>,
+): Promise<MurphDynamicToolExecutionResult> {
+  const directoryTool = input.hostedToolContext?.clinicalRecordsDirectoryTool ?? null
+  if (!directoryTool) {
+    return toolTextResult(false, 'the medical records directory is unavailable without hosted transport', 'unavailable')
+  }
+  try {
+    const { matches } = await directoryTool.search({ query: request.query }, { signal: input.abortSignal ?? null })
+    return toolTextResult(true, safeToolPayloadText({ matches }))
+  } catch (error) {
+    return toolTextResult(false, 'the medical records directory search failed', 'handler_exception', error)
+  }
+}
+
 async function executeGenerateImageDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
   request: Extract<MurphDynamicToolRequest, { kind: 'generate-image' }>,
@@ -3703,6 +3723,20 @@ function isCurrentConversationToolRequest(request: MurphDynamicToolRequest): req
   return ['leave-group', 'game', 'poll', 'plan-usage', 'usage-diagnostics', 'imessage-contact'].includes(request.kind)
 }
 
+type ClinicalRecordsToolRequest = Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' | 'search-clinical-records-directory' }>
+function isClinicalRecordsToolRequest(request: MurphDynamicToolRequest): request is ClinicalRecordsToolRequest {
+  return ['create-clinical-records-connect-link', 'search-clinical-records-directory'].includes(request.kind)
+}
+
+function executeClinicalRecordsTool(
+  input: ExecuteMurphDynamicToolRequestInput,
+  request: ClinicalRecordsToolRequest,
+): Promise<MurphDynamicToolExecutionResult> {
+  return request.kind === 'search-clinical-records-directory'
+    ? executeClinicalRecordsDirectorySearchDynamicTool(input, request)
+    : executeClinicalRecordsConnectLinkDynamicTool(input, request)
+}
+
 async function dispatchMurphDynamicToolRequest(
   input: ExecuteMurphDynamicToolRequestInput,
 ): Promise<MurphDynamicToolExecutionResult> {
@@ -3733,6 +3767,7 @@ async function dispatchMurphDynamicToolRequest(
   }
 
   if (isCurrentConversationToolRequest(input.request)) return executeCurrentConversationTool(input, input.request)
+  if (isClinicalRecordsToolRequest(input.request)) return executeClinicalRecordsTool(input, input.request)
   switch (input.request.kind) {
     case 'invalid-automation-arguments':
       return executeInvalidAutomationArgumentsDynamicTool(input.request)
@@ -3856,8 +3891,6 @@ async function dispatchMurphDynamicToolRequest(
       return await executeGetPhoneCallStatusDynamicTool(input, input.request)
     case 'stop-phone-call':
       return await executeStopPhoneCallDynamicTool(input, input.request)
-    case 'create-clinical-records-connect-link':
-      return await executeClinicalRecordsConnectLinkDynamicTool(input, input.request)
     case 'submit-product-feedback':
       return await executeSubmitProductFeedbackTool({
         feedback: input.request.feedback,

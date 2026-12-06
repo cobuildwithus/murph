@@ -33,6 +33,9 @@ export const HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE =
 export const HOSTED_CLINICAL_RECORDS_CONNECT_LINK_PATH =
   "/api/internal/clinical-records/connect-link";
 export const HOSTED_CLINICAL_RECORDS_CONNECT_LINK_RESPONSE_MAX_BYTES = 4 * 1024;
+export const HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_PATH =
+  "/api/internal/clinical-records/directory-search";
+export const HOSTED_CLINICAL_RECORDS_DIRECTORY_SEARCH_RESPONSE_MAX_BYTES = 32 * 1024;
 export const HOSTED_CLINICAL_RECORDS_RUNTIME_READ_RUN_PATH =
   "/api/internal/clinical-records/runtime/read-run";
 export const HOSTED_CLINICAL_RECORDS_RUNTIME_FETCH_PAGE_PATH =
