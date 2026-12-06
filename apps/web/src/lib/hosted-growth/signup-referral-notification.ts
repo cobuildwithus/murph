@@ -54,10 +54,6 @@ export async function appendHostedSignupReferralRewardNotice(input: {
     prisma: input.prisma,
   });
   if (!destination) {
-    await rotateHostedSignupReferralRewardNoticeRetry({
-      prisma: input.prisma,
-      referralId: input.referralId,
-    });
     return null;
   }
 
@@ -159,19 +155,5 @@ export function buildHostedSignupReferralRewardNoticeWake(input: {
       route: boundDestination.route,
     },
     occurredAt: input.rewardedAt.toISOString(),
-  });
-}
-
-async function rotateHostedSignupReferralRewardNoticeRetry(input: {
-  prisma: PrismaClient;
-  referralId: string;
-}): Promise<void> {
-  await input.prisma.hostedUsageReferral.updateMany({
-    data: { updatedAt: new Date() },
-    where: {
-      celebrationQueuedAt: null,
-      id: input.referralId,
-      status: "rewarded",
-    },
   });
 }

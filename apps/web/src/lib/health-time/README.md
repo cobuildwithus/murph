@@ -6,6 +6,14 @@ A normalized action carries a canonical occurrence ID, class, dose in the catalo
 
 `estimate(plan)` prices a prospective strength or recorded session against the current week. A step-owned ambulatory plan takes the latest verified wrist count and optional cadence samples. A missing prerequisite returns `null`. A verified plateau returns zero seconds. A preview prices the stated dose and a receipt prices the measured dose. They agree for the same qualifying dose and week state. Both use the same daily maxima, family peaks and cumulative rounding.
 
+## Wave 2 additions
+
+`POST /api/game/v1/health/time/quote` accepts a task with optional game terms, such as `{"text":"pullups","schedule":{"count":2},"lengthDays":5}`, and returns `{"amount":720}` or `{"amount":null}`. A positive amount is standard seconds for one completion today, priced by the live card estimator on the member’s current week. The schedule and duration follow the game creation rules, including the seven-day default when duration is omitted. A length alone leaves the quote on the text-only path. A strength task counts as one strength day. Without a schedule, its first estimate needs a weekly frequency already fixed for the member. Running needs a dose in minutes. A missing priceable plan, current open pin, clearance or positive price yields null. An unavailable decision, including a timeout or exhausted daily budget, yields null. The route shares the balance’s private-health checks and disabled 404. Setup and invite quotes share a limit of 60 requests per minute per member. At the limit, setup returns 429 and the invite opens without a price.
+
+New task words go to the resolver only. A cache miss can spend one of the member’s 30 daily decisions with a three-second provider timeout. Only the versioned lookup hash, catalogue version, class, unit and dose go into the decision cache.
+
+An open, signed-in game invite preview can include `{"yourTime":{"amount":720}}`. It prices the viewer’s task on the viewer’s pin with the invite’s schedule. The preview omits `yourTime` for signed-out readers and whenever there is no positive authorized quote.
+
 ## Time-3 valuations and payment
 
 Qualify once as the real member. Cards, balances and friends use `standard`, valued at age 48, female, with zero risk gap, coverage, panel and reserves. It keeps the member’s known history, owner, wear basis, schedule and program rate. Private detail also carries `personal` and the member’s age/sex `reference`. Historical time-2 receipts keep their original seconds.
@@ -67,6 +75,8 @@ A provider workout ID is assumed unique within its account. Two watches on the s
 Each week starts at local Monday midnight in its pin's zone and ends at the next pin's start. During travel, any extra hours before that cutoff belong to the earlier Sunday. Clearance and settlement use that earning day.
 
 The week seal closes financial admission. An open week can admit a workout on refresh regardless of its publication date. The earliest admitted copy fixes the earning day and its clearance. An undated restriction covers all earlier dates until its resolution or stop. The member ledger reserves intervals for all timed workout classes across midnight. A later copy overlapping each reserved copy by at least 80% of the longer interval gets a sealed alias under its own ID, including after the earning week seals. Any other intersecting interval is withheld. The owner sees one run line, including zero-credit runs. Its method records measured HR, estimated pace, session, or recorded-only. Steps keep their daily receipt.
+
+On the owner Time route, a paid run entry carries `runId` only when its matching line appears in `runLines`. On the health feed, a viewer’s own phone-recorded post carries `time: { amount }` when the settled workout earned positive standard seconds. Recordings from weeks pinned to time-3 use the legacy class/day key and have no feed amount. A recorder alias uses the original occurrence’s payment. Other viewers receive no amount.
 
 A pace card must specify both planned time and speed. Its quote includes the distance and moving-time assumption. Without an explicit pace, a steps-owned card uses the qualified same-day count with its existing freshness check.
 

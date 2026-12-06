@@ -34,10 +34,10 @@ function profileCover(cover: { coverKind: string; coverArt: string | null; cover
   return cover?.coverKind === "art" ? { kind: "art", key: cover.coverArt } : null;
 }
 
-async function viewerAge(viewer: string, compare: boolean) {
+async function viewerAge(viewer: string, compare: boolean, signal: AbortSignal) {
   if (!compare) return null;
   const rows = (await storedPins(viewer)).filter(p => p.stored.kind === "age");
-  const [published] = await publishedPins(viewer, rows);
+  const [published] = await publishedPins(viewer, rows, undefined, signal);
   return published && { row: rows[0].row, published };
 }
 
@@ -49,9 +49,9 @@ export async function prepareExtendedProfile(auth: ProfileAuth, owner: string, s
   const pinRows = await storedPins(owner);
   const items = await readWorkingSelections(owner, viewer);
   const streaks = await readProfileStreaks(owner, viewer);
-  const pins = await publishedPins(owner, pinRows, isMe ? streaks : undefined);
+  const pins = await publishedPins(owner, pinRows, isMe ? streaks : undefined, signal);
   const theirAge = pins.find(p => p.card.kind === "biological_age");
-  const myAge = await viewerAge(viewer, !isMe && Boolean(theirAge));
+  const myAge = await viewerAge(viewer, !isMe && Boolean(theirAge), signal);
   const pair = isMe ? null : await readProfilePairBoard(viewer, owner, items.some(i => i.factor === "bedtime")).catch(error => {
     // A game partner can have a group game and no pair board.
     if (error?.code === "GAME_NOT_FOUND" || error?.code === "BOARD_PROJECTION_UNAVAILABLE") return null;

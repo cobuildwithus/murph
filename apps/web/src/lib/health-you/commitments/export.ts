@@ -19,7 +19,7 @@ export async function exportCommitments(memberId: string) {
     const named = new Map(ideaKeys.flatMap((key) => healthIdeaLookupKeys(memberId, key).candidates.map((c) => [c, key] as const)));
     return {
       goals: rows.map((row, i) => ({
-        ...specs[i], startedOn: day(row.startedOn), pausedUntil: row.pausedUntil && day(row.pausedUntil),
+        ...specs[i], endsOn: row.endsOn && day(row.endsOn), startedOn: day(row.startedOn), pausedUntil: row.pausedUntil && day(row.pausedUntil),
         stoppedAt: row.stoppedAt, done: row.days.map((d) => day(d.date)),
       })),
       putOff: snoozes.map((s) => ({ idea: named.get(s.ideaKey) ?? null, until: day(s.until) })),

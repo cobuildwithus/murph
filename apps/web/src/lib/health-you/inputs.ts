@@ -193,13 +193,14 @@ export function projectYouInputs(
     lifts,
     activeMinutes,
     workouts,
+    runDistances: replica.runs?.days,
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
     timeObservedAt: replica.generatedAt,
     timeRestrictions, timeRestrictionFrom,
     typedWorkouts: client.entities.list({families:["event"], kinds:["activity_session"]}).flatMap(row => {
       const parsed = projectedWorkout.safeParse(row.attributes.typedWorkout);
-      return parsed.success ? [parsed.data] : [];
+      return parsed.success ? [{ ...parsed.data, sourceDay: row.date ?? undefined }] : [];
     }),
     historyFrom,
     ageHistoryFrom: completeWorkoutHistory(historyFrom, publication, asOf, sessions.length, training.length),

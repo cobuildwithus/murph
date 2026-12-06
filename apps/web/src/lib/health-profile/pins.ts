@@ -42,10 +42,15 @@ function filter(card: { filter: string; kind: string }) {
   }
 }
 
-export async function publishedPins(memberId: string, pins: Awaited<ReturnType<typeof storedPins>>, ownStreaks?: Streak[]) {
+export async function publishedPins(
+  memberId: string,
+  pins: Awaited<ReturnType<typeof storedPins>>,
+  ownStreaks?: Streak[],
+  signal?: AbortSignal,
+) {
   const ids = pins.flatMap(({ stored }) => stored.kind === "streak" ? [stored.gameId] : []);
   const streaks = ownStreaks ?? (ids.length ? await readProfileStreaks(memberId, memberId, ids, false) : []);
-  const age = pins.some(({ stored }) => stored.kind === "age") && await profileAge.read(memberId);
+  const age = pins.some(({ stored }) => stored.kind === "age") && await profileAge.read(memberId, signal);
   return pins.map(({ row, stored }) => {
     const key = row.sourceKey;
     if (stored.kind === "milestone") return { key, revision: savedRevision(row), card: stored.card, pinnedOn: stored.pinnedOn };
@@ -63,7 +68,7 @@ async function offered(auth: ProfileAuth, signal: AbortSignal, units: ClientUnit
     throw error;
   });
   const streaks = await readProfileStreaks(owner, owner, undefined, false);
-  const age = await profileAge.read(owner);
+  const age = await profileAge.read(owner, signal);
   const pins = await storedPins(owner);
   const liveKey = (gameId: string) => pins.find(p => p.stored.kind === "streak" && p.stored.gameId === gameId)?.row.sourceKey ?? streakKey(owner, gameId);
   const offered = [

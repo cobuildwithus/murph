@@ -643,6 +643,7 @@ export type GameInvitePreview =
       maxPlayers?: 2 | 10;
       group?: GameGroupView;
       yourTask?: string;
+      yourTime?: { amount: number };
       alreadyIn?: { count: number; firstNames: string[]; avatarUrl: string | null };
       dayOne?: string | null;
       supportsNegotiation?: boolean;
