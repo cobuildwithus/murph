@@ -44,7 +44,6 @@ const KNOWN: Record<string, string> = {
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, reading another draw or a worked-out value, lists Healthy.",
   "row.lab-report-set-aside": "labReading sets a lab's report aside when a part was drawn later, though the engine still read that report's value.",
   "row.value-text-differs": "The row writes one decimal (views.ts fmt); the app's result page writes two.",
-  "row.unit-text-differs": "views.ts displayUnit maps ug/dL to µg/dL but not mcg/dL, so the row and page spell the unit differently.",
   "row.flagged-dot-on-green-edge": "A flagged result's dot sits on the green edge: an exclusive limit, or a flag the lab gave against its own range.",
   "row.lab-normal-needs-work-no-gain": "A lab-normal result in green lists Needs work with no gain: factorList ignores the cost when the model's band says out.",
   // Years against lists, and what the app adds up.
