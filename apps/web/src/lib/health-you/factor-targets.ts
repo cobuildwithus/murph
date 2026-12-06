@@ -29,7 +29,14 @@ export interface Priced {
 export interface FactorScale {
   bar: Geometry | null;
   priced?: Priced;
+  /** The bar is the member's own lab's range, not the model's. */
+  lab?: true;
   read: (row: Contribution, label?: string) => Position | null;
+}
+/** The member's own lab's range for a reading. A side the lab leaves open is null. */
+export interface LabLimits {
+  low: number | null;
+  high: number | null;
 }
 /** Healthy from and to, then where a year is lost below and above. Null: not reached on that side. */
 type Edges = (number | null)[];
@@ -125,9 +132,12 @@ function choiceScale(key: string, choices: Choice[], labelFor: (value: Scalar) =
   };
 }
 
-/** All geometry is in the selected instrument's units until the final normalization. */
+/**
+ * All geometry is in the selected instrument's units until the final normalization. With `lab`, the bar is the
+ * member's own lab's range for the reading.
+ */
 export function factorScale(key: string, row: Contribution, age: number, sex: Sex,
-  labelFor: (value: Scalar) => string): FactorScale | null {
+  labelFor: (value: Scalar) => string, lab?: LabLimits): FactorScale | null {
   const spec = targets[key];
   if (!spec || spec.role === "history" || spec.role === "descriptive") return null;
   if (spec.choices) return choiceScale(key, spec.choices, labelFor);
@@ -157,7 +167,8 @@ export function factorScale(key: string, row: Contribution, age: number, sex: Se
   if (low === null || high === null) return null;
   // The engine was asked about a lone reading in the model's own units.
   const priced = low === high && shift === 0 && multiplier === 1 ? pricedEdges(key, age, sex) : null;
-  return continuousScale(low, high, spec.bar.map(inUnits), spec.ticks.map(Number).map(inUnits), spec.better_region, labelFor, priced);
+  return continuousScale(low, high, spec.bar.map(inUnits), spec.ticks.map(Number).map(inUnits), spec.better_region, labelFor, priced,
+    lab, row.value);
 }
 
 /**
@@ -188,10 +199,15 @@ function pricedLines({ edges: [from, to, offBelow, offAbove], stepped }: PricedE
 }
 
 function continuousScale(low: number, high: number, range: number[], ticks: number[], direction: Target["better_region"],
-  labelFor: (value: Scalar) => string, priced: PricedEdges | null): FactorScale {
+  labelFor: (value: Scalar) => string, priced: PricedEdges | null, lab?: LabLimits, value?: Scalar): FactorScale {
   const point = low === high;
   const band = point ? pointBand(low, range[0], range[1], direction) : [low, high];
-  const listed = band && continuousBar(band, low, high, range, ticks, position(range), labelFor);
+  // A healthy band under four percent of the bar is not drawn.
+  const drawn = band && position(range)(band[1]) - position(range)(band[0]) >= 0.04 ? band : null;
+  // A year or more is lost past the target's near zones, or where the engine's cost rounds to a year.
+  if (lab) return labScale({ ...lab, value: Number(value) }, drawn ? offEdges(drawn, low, high, range, ticks)
+    : priced?.edges.slice(2) ?? [null, null], range, labelFor);
+  const listed = drawn && continuousBar(drawn, low, high, range, ticks, position(range), labelFor);
   // A bar the target cannot draw is drawn from what the engine charges, on a range grown to show its healthy side.
   const grown = listed ? null : priced && pricedRange(priced.edges, range);
   const at = position(grown ?? range);
@@ -294,11 +310,53 @@ function barLabels(edges: number[], at: (value: number) => number, labelFor: (va
   return labels.sort((a, b) => a.at - b.at);
 }
 
+/** Where a target's near zones end on each side. Off lies past them. */
+function nearEdges([low, high]: number[], targetLow: number, targetHigh: number, [start, end]: number[], ticks: number[]) {
+  return [Number.isFinite(low) ? ticks.filter(t => t < targetLow).at(-1) ?? start : start,
+    Number.isFinite(high) ? ticks.find(t => t > targetHigh) ?? end : end];
+}
+
+/** Where a target's bar turns off on each side, or null where it has no off zone. */
+function offEdges(band: number[], targetLow: number, targetHigh: number, range: number[], ticks: number[]) {
+  const [nearLow, nearHigh] = nearEdges(band, targetLow, targetHigh, range, ticks);
+  return [nearLow > range[0] ? nearLow : null, nearHigh < range[1] ? nearHigh : null];
+}
+
+/**
+ * A lab result's bar where the member's own lab gives a range. Healthy is exactly that range, open to the bar's end
+ * on a side the lab leaves open. Outside it is near, and off only past the model's own line for a year or more where
+ * that lies on or past the lab's limit on its side. The bar spans the target's range, grown to hold the reading and to give
+ * each end zone four percent of it, and never below zero. Its labels are the lab's limits as the lab writes them.
+ */
+function labScale({ low, high, value }: LabLimits & { value: number }, [offBelow, offAbove]: (number | null)[],
+  span: number[], labelFor: (value: Scalar) => string): FactorScale {
+  const off = [low !== null && offBelow !== null && offBelow <= low ? offBelow : null,
+    high !== null && offAbove !== null && offAbove >= high ? offAbove : null];
+  const cuts = [off[0], low, high, off[1]].filter((v): v is number => v !== null);
+  const [grown, end] = withRoom(Math.min(...cuts), Math.max(...cuts), Math.min(span[0], value), Math.max(span[1], value));
+  const start = span[0] >= 0 ? Math.max(grown, 0) : grown;
+  const at = position([start, end]), [from, to] = [low ?? -Infinity, high ?? Infinity];
+  let left = start;
+  const zones = [...new Set([...cuts, end].map(v => clamp(v, start, end)))].filter(v => v > start).sort((a, b) => a - b)
+    .map((right): Bar["zones"][number] => {
+      const mid = (left + right) / 2;
+      left = right;
+      return { to: at(right), tone: mid >= from && mid <= to ? "healthy" : mid < (off[0] ?? -Infinity) || mid > (off[1] ?? Infinity) ? "off" : "near" };
+    });
+  return {
+    lab: true,
+    bar: { stepped: false, zones, labels: barLabels([from, to], at, labelFor) },
+    read(r) {
+      if (typeof r.value !== "number") return null;
+      const nearest = clamp(r.value, from, to);
+      return { at: at(r.value), distance: Math.abs(r.value - nearest), nearest, inRange: r.value === nearest };
+    },
+  };
+}
+
 function continuousBar([low, high]: number[], targetLow: number, targetHigh: number, [start, end]: number[],
-  ticks: number[], at: (value: number) => number, labelFor: (value: Scalar) => string): Geometry | null {
-  if (at(high) - at(low) < 0.04) return null;
-  const nearLow = Number.isFinite(low) ? ticks.filter(t => t < targetLow).at(-1) ?? start : start;
-  const nearHigh = Number.isFinite(high) ? ticks.find(t => t > targetHigh) ?? end : end;
+  ticks: number[], at: (value: number) => number, labelFor: (value: Scalar) => string): Geometry {
+  const [nearLow, nearHigh] = nearEdges([low, high], targetLow, targetHigh, [start, end], ticks);
   const boundaries = [...new Set([nearLow, low, high, nearHigh, end].map(v => clamp(v, start, end)))]
     .filter(v => v > start).sort((a, b) => a - b);
   let left = start;

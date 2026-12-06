@@ -1,4 +1,4 @@
-import { barAgrees, factorList, factorScale, severityAgrees, type FactorScale, type Priced } from "./factor-targets";
+import { barAgrees, factorList, factorScale, severityAgrees, type FactorScale, type LabLimits, type Priced } from "./factor-targets";
 import { habitSpec, type Habit } from "./engine/habit-catalog";
 import { lifestyleDetail, isLifestyleFactor, sumYears } from "./lifestyle";
 import { offerings } from "./offerings";
@@ -184,6 +184,8 @@ function short(v: number, decimals = 1) {
 }
 /** More decimals than the row writes, to tell apart two values that round to the same text. */
 const finer = (more: number) => (v: number, decimals = 1) => fmt(v, decimals + more);
+/** A lab's limit as the lab writes it, with every decimal it gives. */
+const exact = (v: number) => fmt(v, 6);
 /** Two values that still read alike with this many more decimals are one place on any bar. */
 const FINEST = 3;
 function signed(v: number) {
@@ -255,11 +257,15 @@ function sameDay(matches: MarkerInput[]): MarkerInput | null {
  * it: an unrated result, or one the lab flagged against its own range, draws
  * no "In range" band to contradict it.
  */
-function labRange(last: MarkerInput) {
+function labLimits(last: MarkerInput): LabLimits | null {
   const { low, high } = last.range ?? {};
   if (!last.flag || labFlag(last.value, null, last.range) !== last.flag) return null;
   if (low === undefined && high === undefined) return null;
-  return { low: low ?? null, high: high ?? null, unit: displayUnit(last.unit) };
+  return { low: low ?? null, high: high ?? null };
+}
+function labRange(last: MarkerInput) {
+  const limits = labLimits(last);
+  return limits && { ...limits, unit: displayUnit(last.unit) };
 }
 function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["notCounted"]) {
   const markers: Bundle["markers"] = {},
@@ -516,7 +522,7 @@ export function factorChange(k: string, now: Contribution, before: Contribution 
 function earlierReading(k: string, now: Contribution, weeks: Week[]) {
   for (let i = Math.min(BEFORE_WEEKS, weeks.length); i >= BEFORE_MIN_WEEKS; i--) {
     const row = weeks[i - 1]?.rows[k];
-    if (row && comparable(k, now, row)) return row;
+    if (row && comparable(k, now, row)) return { row, weeks: i };
   }
 }
 
@@ -588,20 +594,21 @@ function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) 
   // What a label asked of the member's own text: more decimals, or the whole number.
   let decimals = 0, cut = false;
   return {
-    label(value: Contribution["value"]) {
-      const edge = { ...now, value, quit: undefined }, text = barText(k, edge);
-      if (text !== own || value === now.value || typeof value !== "number") return text;
+    /** With `write`, a label keeps its own text, and the member's text alone takes what tells the two apart. */
+    label(value: Contribution["value"], write = short) {
+      const edge = { ...now, value, quit: undefined }, text = barText(k, edge), wrote = barText(k, edge, undefined, write);
+      if (text !== own || value === now.value || typeof value !== "number") return wrote;
       if (text !== barText(k, edge, undefined, fmt)) {
         cut = true;
-        return text;
+        return wrote;
       }
       for (let more = 1; more <= FINEST; more++) {
         const fine = barText(k, edge, undefined, finer(more));
         if (fine === barText(k, now, saved, finer(more))) continue;
         decimals = Math.max(decimals, more);
-        return fine;
+        return write === short ? fine : wrote;
       }
-      return text;
+      return wrote;
     },
     you(scale: FactorScale) {
       const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
@@ -623,9 +630,33 @@ function labReading(k: string, row: Contribution, markers: MarkerInput[], at: st
   const date = draws.map((m) => m.date).sort().at(-1);
   return date ? sameDay(draws.filter((m) => m.date === date)) : null;
 }
-function labFlagged(k: string, row: Contribution, input: YouInputs) {
-  const flag = labReading(k, row, input.markers, input.asOf)?.flag;
-  return flag === "high" || flag === "low";
+const flagged = (lab: Pick<MarkerInput, "flag"> | null | undefined) => lab?.flag === "high" || lab?.flag === "low";
+
+/** A comparable earlier reading, and how many weeks back the row read it. */
+type Earlier = NonNullable<ReturnType<typeof earlierReading>>;
+
+/**
+ * The member's own lab's range as a row's bar, where the lab gives one for the draw the row reads. It is sent
+ * whatever the row's list says: the bar shows where the lab puts the reading, the list and years what the model
+ * charges for it, and the two can disagree.
+ */
+function labBar(k: string, input: YouInputs, current: Score, lab: MarkerInput | null) {
+  const now = current.rows[k], limits = lab && labLimits(lab), texts = barTexts(k, now, input.answers?.get(k));
+  const scale = limits && factorScale(k, now, current.age, current.sex, (v) => texts.label(v, exact), limits);
+  if (!scale?.lab || !scale.bar) return null;
+  return { scale, bar: { ...scale.bar, you: scale.read(now)!.at, youText: texts.you(scale) },
+    better: (before: Earlier) => labMove(k, input, scale, now, before, lab!) };
+}
+
+/**
+ * Whether a move was for the better on a lab's own range. Out of what its lab flagged is better and into it worse,
+ * whatever range each lab gave. Otherwise closer to this lab's range is better, and a move inside it is neither.
+ */
+function labMove(k: string, input: YouInputs, scale: FactorScale, now: Contribution, before: Earlier, lab: MarkerInput) {
+  const was = labReading(k, before.row, input.markers, offset(input.asOf, -7 * before.weeks));
+  if (was?.flag === "normal" && flagged(lab)) return false;
+  if (flagged(was) && lab.flag === "normal") return true;
+  return movedCloser(scale.read(now), scale.read(before.row));
 }
 
 /** Compare against the same model ID before any rows acquire shared public keys. */
@@ -637,17 +668,18 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
+  const lab = labReading(k, now, input.markers, input.asOf);
   // With no age to compare, the row's own years stand in. A reading its lab flags keeps the model's years and gain.
-  const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, labFlagged(k, now, input));
-  const bar = drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
-    priced => ownLines(k, input, current, priced, Number(point!.nearest), kept));
-  const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
+  const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, flagged(lab));
+  const better = ({ row }: Earlier) => scale!.priced ? pricedMove(k, input, current, row, kept) : movedCloser(point, scale!.read(row));
+  const shown = labBar(k, input, current, lab) ?? { scale, better, bar: drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
+    priced => ownLines(k, input, current, priced, Number(point!.nearest), kept)) };
+  const bar: Factor["bar"] = shown.bar, fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   const before = bar && earlierReading(k, now, weeks);
-  if (!bar || !scale || !before) return fields;
-  const past = scale.read(before), change = factorChange(k, now, before);
-  fields.change = change && { ...change,
-    better: scale.priced ? pricedMove(k, input, current, before, kept) : movedCloser(point, past) };
+  if (!bar || !shown.scale || !before) return fields;
+  const past = shown.scale.read(before.row), change = factorChange(k, now, before.row);
+  fields.change = change && { ...change, better: shown.better(before) };
   // The bar shows where a comparable earlier reading sat, however small the move. The words need a tenth.
   if (past && past.at !== bar.you) bar.from = past.at;
   return fields;

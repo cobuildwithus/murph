@@ -445,7 +445,8 @@ it("resolves the step plateau on the birthday and writes sleep, step and blood l
   const steps = rows.find(r => r.key === "steps")!;
   expect(steps.bar!.labels.map(l => l.text)).toContain("11k");
   expect(steps).toMatchObject({ list: "needsWork", years: -1.6, gain: 0.6 });
-  expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toContain("5.7%");
+  // The golden's lab gives A1c an upper limit of 5.6, so its bar is labelled with the lab's limit.
+  expect(rows.find(r => r.key === "bloodSugar")!.bar!.labels.map(l => l.text)).toContain("5.6%");
 });
 
 it("accepts archived You responses without any list fields", () => {
@@ -708,26 +709,41 @@ function reported(marker: string, unit: string, value: number, range?: LabBounds
     .find(f => f.key === publicFactorKey(markers[0].modelKey!))!;
 }
 
-it("lists a result its own lab flags high or low in Needs work with the model's years and gain, and sends no bar whose dot is green", () => {
-  // White cells and globulin are healthy anywhere under a reference, so a result under the lab's low edge sits at the green end.
-  // Albumin is healthy anywhere over one, so a result over the lab's high edge sits at the other.
-  for (const [marker, unit, value, range] of [["wbc", "Thousand/uL", 3.6, { low: 3.8, high: 10.8 }],
-    ["globulin", "g/dL", 1.6, { low: 2, high: 3.5 }], ["albumin", "g/dL", 5.3, { low: 3.6, high: 5.1 }]] as const) {
-    const unflagged = reported(marker, unit, value);
+/** The tone of the zone a bar's dot sits in, or both where it sits on the line between two. */
+function toneAt(bar: NonNullable<Factor["bar"]>, at = bar.you) {
+  return bar.zones.flatMap((zone, i) => at >= (bar.zones[i - 1]?.to ?? 0) - 1e-9 && at <= zone.to + 1e-9 ? [zone.tone] : []).join("+");
+}
+const labels = (row: Factor) => row.bar?.labels.map(label => label.text);
+
+it("lists a result its own lab flags high or low in Needs work with the model's years and gain, on a bar of the lab's own range", () => {
+  // White cells and globulin are healthy anywhere under a reference, so a result under the lab's low edge sat at the green end.
+  // Albumin is healthy anywhere over one, so a result over the lab's high edge sat at the other.
+  for (const [marker, unit, value, range, drawn] of [
+    ["wbc", "Thousand/uL", 3.6, { low: 3.8, high: 10.8 }, ["near", "healthy", "near"]],
+    // Off starts at the target's own off line where that lies past the lab's limit, and never inside the lab's range.
+    ["globulin", "g/dL", 1.6, { low: 2, high: 3.5 }, ["near", "healthy", "near", "off"]],
+    ["albumin", "g/dL", 5.3, { low: 3.6, high: 5.1 }, ["near", "healthy", "near"]]] as const) {
+    const unflagged = reported(marker, unit, value), row = reported(marker, unit, value, range);
     expect(unflagged).toMatchObject({ list: "healthy", gain: null });
-    expect(barAgrees(unflagged.bar!, unflagged.bar!.you, "healthy")).toBe(true);
-    expect(reported(marker, unit, value, range)).toEqual({ ...unflagged, list: "needsWork", bar: null });
+    expect(toneAt(unflagged.bar!)).toContain("healthy");
+    expect(row).toEqual({ ...unflagged, list: "needsWork", bar: row.bar });
+    expect(tones(row)).toEqual(drawn);
+    // Healthy runs exactly between the lab's two limits, each labelled where it sits.
+    expect(labels(row)).toEqual([String(range.low), String(range.high)]);
+    expect([row.bar!.zones[0].to, row.bar!.zones[1].to]).toEqual(row.bar!.labels.map(label => label.at));
+    expect(toneAt(row.bar!)).toBe("near");
   }
-  // A result the lab calls normal is untouched, and so is one the model already lists in Needs work.
-  const normal = reported("wbc", "Thousand/uL", 5, { low: 3.8, high: 10.8 });
-  expect(normal).toEqual(reported("wbc", "Thousand/uL", 5));
-  expect(normal).toMatchObject({ list: "healthy", bar: { zones: expect.any(Array) } });
+  // A result the lab calls normal is listed as the model lists it, and one already in Needs work keeps its gain.
+  expect(reported("wbc", "Thousand/uL", 5, { low: 3.8, high: 10.8 })).toMatchObject({ list: "healthy", gain: null });
   const high = reported("wbc", "Thousand/uL", 12.5, { low: 3.8, high: 10.8 });
-  expect(high).toEqual(reported("wbc", "Thousand/uL", 12.5));
-  expect(high).toMatchObject({ list: "needsWork", gain: expect.any(Number), bar: { zones: expect.any(Array) } });
+  expect(high).toMatchObject({ list: "needsWork", gain: reported("wbc", "Thousand/uL", 12.5).gain });
+  expect(high.gain).toBeGreaterThan(0);
+  // Past the lab's high a value under its last label's decimals is written with the decimals that tell them apart.
+  expect(reported("wbc", "Thousand/uL", 10.84, { low: 3.8, high: 10.8 }).bar).toMatchObject({ youText: "10.84",
+    labels: [{ text: "3.8" }, { text: "10.8" }] });
 });
 
-it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from creatinine keeps its own list", () => {
+it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from creatinine keeps its own list and bar", () => {
   const rate = "mL/min/1.73m2", earlier = "2032-02-01";
   const creatinine = { date, marker: "creatinine", value: 0.6, unit: "mg/dL" };
   const own = labDraw("creatinine", 0.6, "mg/dL", { low: 0.5, high: 1.05 });
@@ -739,12 +755,74 @@ it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from
   expect(worked).toMatchObject({ list: "healthy" });
   expect(Number(worked.value)).toBeGreaterThan(100);
   expect(read([older], [own, labDraw("egfr", 52, rate, { low: 60 }, earlier)])).toEqual(worked);
-  // Reported with today's creatinine, the lab's own eGFR is the reading the row reads, and its flag counts.
+  // Reported with today's creatinine, the lab's own eGFR is the reading the row reads, and its flag and range count.
   const same = { date, marker: "egfr", value: 115, unit: rate };
   const reportedRate = read([same], [own, labDraw("egfr", 115, rate)]);
   expect(reportedRate).toMatchObject({ value: "115", list: "healthy" });
-  expect(read([same], [own, labDraw("egfr", 115, rate, { low: 60, high: 110 })]))
-    .toEqual({ ...reportedRate, list: "needsWork", bar: null });
+  const flagged = read([same], [own, labDraw("egfr", 115, rate, { low: 60, high: 110 })]);
+  expect(flagged).toEqual({ ...reportedRate, list: "needsWork", bar: flagged.bar });
+  expect(labels(flagged)).toEqual(["60", "110"]);
+  expect(toneAt(flagged.bar!)).toBe("near");
+});
+
+it("draws a lab's range on a bar the engine charges, off only from where a result costs a year", () => {
+  // At 55 a lone ApoB result's cost rounds to a year from 143.12 on a bar from 40 to 160. The lab's limit is under 90.
+  for (const value of [80, 110]) {
+    const row = reported("apob", "mg/dL", value, { high: 90 });
+    expect(tones(row)).toEqual(["healthy", "near", "off"]);
+    expect(row.bar!.zones[0].to).toBeCloseTo((90 - 40) / 120, 9);
+    expect(row.bar!.zones[1].to).toBeCloseTo((143.12 - 40) / 120, 3);
+    expect(row.bar!.labels).toEqual([{ at: row.bar!.zones[0].to, text: "90" }]);
+    expect(row.bar!.you).toBeCloseTo((value - 40) / 120, 9);
+    expect(row.list).toBe(value < 90 ? "healthy" : "needsWork");
+  }
+});
+
+it("sends a lab's range whatever the row's list says and gives one to a row the model draws none for", () => {
+  // The lab calls this platelet count normal while the model charges it a little: the bar and the years disagree.
+  const platelets = rowOf("platelets", oneLab("platelets", "Thousand/uL", 176, "female"));
+  expect(platelets).toMatchObject({ list: "needsWork", bar: { labels: [{ text: "219" }, { text: "281" }] } });
+  const own = buildCurrentViews(input(oneLab("platelets", "Thousand/uL", 176, "female"), date,
+    [labDraw("platelets", 176, "Thousand/uL", { low: 140, high: 400 })])).you.factors.find(f => f.key === "platelets")!;
+  expect(own).toMatchObject({ list: "needsWork", gain: platelets.gain, years: platelets.years });
+  expect(labels(own)).toEqual(["140", "400"]);
+  expect(toneAt(own.bar!)).toBe("healthy");
+  // Beside ApoB and albumin the model draws sodium no bar. Its lab's range does.
+  expect(labPanel(90, 140).factors.find(f => f.key === "sodium")!.bar).toBeNull();
+  const sodium = buildCurrentViews(input(panelEvidence(90, 140), date, [labDraw("sodium", 140, "mmol/L", { low: 135, high: 146 })]))
+    .you.factors.find(f => f.key === "sodium")!;
+  expect(labels(sodium)).toEqual(["135", "146"]);
+  expect(toneAt(sodium.bar!)).toBe("healthy");
+});
+
+it("gives each end of a lab's bar four percent of it, holds the reading on it, and never draws it below zero", () => {
+  // White cells under 3.8 grow the bar from 4 down until the zone under the lab's low edge has its four percent.
+  const wbc = reported("wbc", "Thousand/uL", 3.6, { low: 3.8, high: 10.8 });
+  expect(wbc.bar!.labels[0].at).toBeCloseTo(0.04, 6);
+  expect(wbc.bar!.you).toBeGreaterThan(0);
+  // An albumin past the bar's end grows it to hold the reading.
+  expect(reported("albumin", "g/dL", 5.3, { low: 3.6, high: 5.1 }).bar!.you).toBe(1);
+  // A range from zero would grow the bar below it, so the bar starts at zero, where its first label sits.
+  const crp = reported("hs_crp", "mg/L", 0.5, { low: 0, high: 3 });
+  expect(crp.bar!.labels).toEqual([{ at: 0, text: "0" }, { at: expect.closeTo(0.3, 9), text: "3" }]);
+  expect(crp.bar!.zones[0]).toEqual({ to: crp.bar!.labels[1].at, tone: "healthy" });
+});
+
+it("reads a move on a lab's range: into what the lab flags is worse, out of it better, and inside it neither", () => {
+  const earlier = "2031-10-13", range = { low: 3.6, high: 5.1 };
+  const change = (before: number, now: number) => rowOf("albumin", oneLab("albumin", "g/dL", now, "male", before), true);
+  const moved = (before: number, now: number) => buildViews(input(oneLab("albumin", "g/dL", now, "male", before), date,
+    [labDraw("albumin", before, "g/dL", range, earlier), labDraw("albumin", now, "g/dL", range)])).you.factors.find(f => f.key === "albumin")!;
+  // The model calls more albumin better, but past the lab's high it is flagged.
+  expect(change(3.9, 5.3).change?.better).toBe(true);
+  expect(moved(3.9, 5.3)).toMatchObject({ list: "needsWork", change: { from: "3.9", direction: "up", better: false } });
+  expect(moved(5.3, 4.4)).toMatchObject({ change: { from: "5.3", direction: "down", better: true } });
+  expect(moved(3.8, 4.6).change?.better ?? null).toBeNull();
+  // Both flagged: closer to the lab's range is better.
+  expect(moved(5.9, 5.3).change?.better).toBe(true);
+  // The earlier reading sits on the lab's bar as the current one does.
+  const row = moved(3.9, 5.3);
+  expect(row.bar!.from).toBeCloseTo(row.bar!.labels[0].at + (3.9 - 3.6) / (5.1 - 3.6) * (row.bar!.labels[1].at - row.bar!.labels[0].at), 9);
 });
 
 it("draws a single value's bar from what the engine charges when its target draws none", () => {
