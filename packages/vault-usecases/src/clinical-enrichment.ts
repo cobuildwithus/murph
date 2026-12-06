@@ -37,6 +37,8 @@ const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const manifestRefSchema = z.object({ manifestPath: clinicalRawPathSchema, sha256: digestSchema }).strict();
 const sourceSchema = z.object({ rawRef: clinicalRawPathSchema, sha256: digestSchema, mediaType: z.string().min(1).max(255), byteLength: z.number().int().positive().max(20 * 1024 * 1024), resource: clinicalStructuredSourceSchema.optional() }).strict();
 const outputsSchema = z.object({ labs: clinicalDocumentExtractionOutputSchema, measurements: clinicalDocumentExtractionOutputSchema, history: clinicalDocumentExtractionOutputSchema }).strict();
+const maxHoldReasons = 20;
+const finishedWithHolds = "Some clinical document records require review.";
 const countsSchema = z.object({ created: z.number().int().nonnegative(), existing: z.number().int().nonnegative(), held: z.number().int().nonnegative(), pages: z.number().int().nonnegative(), documents: z.number().int().nonnegative() }).strict();
 const jobSchema = z.object({
   retrievalProtocol: z.literal(CLINICAL_RECEIPT_PROTOCOL).optional(),
@@ -60,7 +62,7 @@ const jobSchema = z.object({
   counts: countsSchema,
   lastReadback: z.object({ eventIds: z.array(z.string()).max(300), verifiedCount: z.number().int().nonnegative() }).strict().optional(),
   reason: z.string().min(1).max(500).optional(),
-  holdReasons: z.array(z.string().min(1).max(500)).max(20).default([]),
+  holdReasons: z.array(z.string().min(1).max(500)).max(maxHoldReasons).default([]),
 }).strict();
 type Job = z.infer<typeof jobSchema>;
 export type ClinicalEnrichmentSource = Pick<z.infer<typeof sourceSchema>, "rawRef" | "sha256" | "mediaType" | "resource"> & { clinicalOccurredAt?: string; recordedAt?: string };
@@ -220,7 +222,7 @@ async function prepareClinicalResourceOrFinish(vaultRoot: string, job: Job, mani
     return work ?? { status: "advance", jobId: job.jobId };
   }
   job.status = job.counts.held > 0 ? "blocked" : "complete";
-  if (job.status === "blocked") job.reason = "Some clinical document records require review.";
+  if (job.status === "blocked") job.reason = finishedWithHolds;
   await saveJob(vaultRoot, job);
   // The next pass compacts the index after this terminal receipt commits.
   return { status: "advance", jobId: job.jobId };
@@ -649,12 +651,11 @@ function keptClinicalParent<T extends { parentExternalRef: ExternalRef; parentRe
  */
 async function acceptCachedClinicalProposal(vaultRoot: string, job: Job, proposal: ClinicalPreparedProposal,
   attested: { parent: Parameters<typeof planClinicalEnrichmentPage>[4]; extractedText?: string }): Promise<ClinicalEnrichmentWork> {
-  const trial = structuredClone(job);
-  const plan = await planClinicalEnrichmentPage(vaultRoot, trial, proposal, job.source!, attested.parent, attested.extractedText);
+  const plan = await planClinicalEnrichmentPage(vaultRoot, job, proposal, job.source!, attested.parent, attested.extractedText);
   if (plan.accepted.length === 0) {
     job.counts.existing += plan.existing;
-    job.counts.held += plan.held;
-    job.holdReasons = trial.holdReasons;
+    job.counts.held += plan.holds.length;
+    recordPlannedReasons(job, plan.holds);
     job.totalPages = proposal.totalPages;
     // Like an accepted proposal, a finished page settles any earlier retry.
     job.failures = 0;
@@ -878,6 +879,12 @@ function clinicalResourcePayloadHold(payload: ClinicalDocumentExtractionPayload,
   return null;
 }
 
+type PlannedHold = { kind: "record" | "family"; reason: string };
+
+function recordPlannedReasons(job: Job, holds: PlannedHold[]) {
+  for (const hold of holds) recordHoldReason(job, hold.reason);
+}
+
 async function planClinicalEnrichmentPage(
   vaultRoot: string,
   job: Job,
@@ -891,18 +898,18 @@ async function planClinicalEnrichmentPage(
   const dayReads = new Map<string, CanonicalEntity[]>();
   const accepted: { day: string; externalRef: ExternalRef; decision: ReturnType<typeof eventImportDecisionSchema.parse> }[] = [];
   let existing = 0;
-  let overlapping = 0;
-  let held = 0;
+  // Outcomes decided by another source's canonical facts, which a later slice can change.
+  let otherSourceOutcomes = 0;
+  const holds: PlannedHold[] = [];
   const identities = new Set<string>();
   const verifiedIds: string[] = [];
   const evidence = clinicalResourceEvidence(source, sourceText);
   const hold = (reason: string) => {
-    held++;
-    recordHoldReason(job, reason);
+    holds.push({ kind: "record", reason });
   };
   for (const family of families) {
     const output = clinicalDocumentExtractionOutputSchemaForFamily(family).parse(prepared.outputs[family]);
-    if (output.status === "blocked") hold(`${family}: ${output.reason}`.slice(0, 500));
+    if (output.status === "blocked") holds.push({ kind: "family", reason: `${family}: ${output.reason}`.slice(0, 500) });
     for (const record of output.records) {
       const evidenceHold = clinicalEvidenceHoldReason(record, evidence, sourceText);
       if (evidenceHold) {
@@ -943,12 +950,13 @@ async function planClinicalEnrichmentPage(
       return;
     }
     const rows = dayReads.get(day)!;
-    if (rows.length >= 501) return hold("Clinical date exceeds the bounded canonical overlap lookup.");
+    if (rows.length >= 501) { otherSourceOutcomes++; return hold("Clinical date exceeds the bounded canonical overlap lookup."); }
     if (!payload.title.trim() || (payload.kind === "note" && !payload.note.trim())) {
       return hold("Clinical fact lacks required non-empty text.");
     }
     const result = overlap(payload, rows);
-    if (result === "existing") { existing++; overlapping++; return; }
+    if (result !== "new") otherSourceOutcomes++;
+    if (result === "existing") { existing++; return; }
     if (result === "held") return hold("Clinical fact overlaps canonical data without a unique equivalent identity.");
     accepted.push({ day, externalRef, decision: eventImportDecisionSchema.parse({ action: "upsert", sourceParent: parent.parentExternalRef, payload: {
       ...payload, tags: clinicalProposalTags(record), source: "import", rawRefs: [source.rawRef],
@@ -957,7 +965,7 @@ async function planClinicalEnrichmentPage(
     } }) });
   };
   unmatched.forEach((entry, index) => admit(entry, stored[index]));
-  return { accepted, existing, overlapping, held, verifiedIds };
+  return { accepted, existing, otherSourceOutcomes, holds, verifiedIds };
 }
 
 async function readbackClinicalEnrichmentPage(
@@ -1010,7 +1018,8 @@ export async function applyClinicalEnrichmentProposals(input: { vaultRoot: strin
     if (!attested.parent.eligible) {
       return completeHeld(attested.parent.reason ?? "Clinical document parent is not eligible.");
     }
-    const { accepted, existing, held, verifiedIds } = await planClinicalEnrichmentPage(input.vaultRoot, job, job.prepared, job.source, attested.parent, attested.extractedText);
+    const { accepted, existing, holds, verifiedIds } = await planClinicalEnrichmentPage(input.vaultRoot, job, job.prepared, job.source, attested.parent, attested.extractedText);
+    recordPlannedReasons(job, holds);
     let canonical;
     try {
       await ensureAcceptedJobCommitted();
@@ -1031,9 +1040,9 @@ export async function applyClinicalEnrichmentProposals(input: { vaultRoot: strin
     } else {
       verifiedIds.push(...await readbackClinicalEnrichmentPage(input.vaultRoot, accepted));
     }
+    job.counts.held += holds.length;
     job.counts.created += canonical?.createdCount ?? 0;
     job.counts.existing += existing + (canonical?.skippedExistingCount ?? 0);
-    job.counts.held += held;
     const readback = await finishClinicalEnrichmentPage(input.vaultRoot, job, verifiedIds, job.prepared.totalPages);
     return { receipt: saved ?? canonical!.receipt, canonical: accepted.length ? canonical : null, counts: job.counts, readback };
   }));
@@ -1066,51 +1075,102 @@ async function holdPreparedClinicalDocument(vaultRoot: string, job: Job, reason:
   return { receipt, canonical: null, counts: job.counts, readback: job.lastReadback };
 }
 
-/** Recheck a completed job's cached pages against the facts that are live on this read. */
-export async function completedClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string,
+type RecheckedEnrichment = {
+  pages: number;
+  documents: number;
+  held: number;
+  existing: number;
+  otherSourceOutcomes: number;
+  ineligibleResources: number;
+  reasons: Set<string>;
+  recordReasons: Set<string>;
+};
+
+/** Replan the retained sources against current facts without advancing the terminal job. */
+export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string,
   sources: ClinicalStructuredSource[], keptAttachments: ClinicalKeptAttachment[] = []) {
   try {
     const job = await readJob(vaultRoot, jobId);
-    if (job.status !== "complete" || job.root.manifestPath !== manifestPath) return false;
+    if ((job.status !== "complete" && job.status !== "blocked") || job.root.manifestPath !== manifestPath) return false;
+    if (job.status === "blocked" && job.reason !== finishedWithHolds) return false;
     const reads = await readJobSources(vaultRoot, job);
     const priorSources = job.structuredSources ?? [];
     const sourceKeys = new Set(priorSources.map(stable));
     if (!sources.every(source => sourceKeys.has(stable(source)))) return false;
 
-    // A newly proved keep supplies the active revision and extraction identity for this read.
-    job.keptAttachments = [...keptAttachments, ...(job.keptAttachments ?? [])];
-    const units = [
-      ...(reads.manifest.documentAttachments ?? []).map((_, attachmentIndex) => ({ attachmentIndex })),
-      ...priorSources.map((_, resourceIndex) => ({ resourceIndex })),
-    ];
-    let checkedPages = 0;
+    // A completed job can use the active keep directly. A blocked job must
+    // first prove the hold belonged to that same parent and cached proposal.
+    if (job.status === "complete") job.keptAttachments = [...keptAttachments, ...(job.keptAttachments ?? [])];
+    const attachments = reads.manifest.documentAttachments ?? [];
+    const downloaded = attachments.flatMap((item, attachmentIndex) => item.status === "downloaded" ? [{ attachmentIndex }] : []);
+    const units = [...downloaded, ...priorSources.map((_, resourceIndex) => ({ resourceIndex }))];
+    // The caller matched every fresh attachment outcome to the retained manifest.
+    const checked: RecheckedEnrichment = {
+      pages: 0, documents: 0, held: attachments.length - downloaded.length, existing: 0, otherSourceOutcomes: 0,
+      ineligibleResources: 0, reasons: new Set(), recordReasons: new Set(),
+    };
     for (const locator of units) {
-      const pages = await countReusableClinicalPages(vaultRoot, { ...job, ...locator }, reads, locator);
-      if (!pages) return false;
-      checkedPages += pages;
+      const kept = "attachmentIndex" in locator ? keptAttachments.find(item => item.attachmentIndex === locator.attachmentIndex) : undefined;
+      if (!await recheckClinicalUnit(vaultRoot, { ...job, ...locator }, reads, locator, checked, kept)) return false;
     }
-    return checkedPages === job.counts.pages;
+    return terminalOutcomeMatches(job, checked);
   } catch {
     // Missing or unreadable proof leaves the new retrieval to ordinary admission.
     return false;
   }
 }
 
-async function countReusableClinicalPages(vaultRoot: string, job: Job, reads: ClinicalJobReads, locator: ClinicalExtractionUnit["locator"]) {
+function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment) {
+  if (checked.pages !== job.counts.pages || checked.held !== job.counts.held) return false;
+  if (job.status === "complete") return checked.held === 0;
+  // A later slice of this retrieval can withdraw the other source's fact. Without
+  // reuse the fresh job plans after the whole retrieval; a one-time import has no
+  // later retrieval that would repeat this page.
+  if (checked.otherSourceOutcomes) return false;
+  if (!checked.held || checked.documents !== job.counts.documents
+    || checked.existing !== job.counts.existing + job.counts.created) return false;
+  // The job retains 20 distinct reasons at most. A full list could have lost an earlier one.
+  if (job.holdReasons.length >= maxHoldReasons || checked.reasons.size !== job.holdReasons.length
+    || !job.holdReasons.every(reason => checked.reasons.has(reason))) return false;
+  // Structured parents can change independently. An aggregate cannot identify a swap.
+  if (checked.ineligibleResources && checked.ineligibleResources !== job.structuredSources?.length) return false;
+  // Family holds belong to frozen outputs. Record holds have no persisted identity.
+  // If some records succeeded, or different reasons could trade places, publish again.
+  return !checked.recordReasons.size || (checked.recordReasons.size === 1 && checked.existing === 0);
+}
+
+async function recheckClinicalUnit(vaultRoot: string, job: Job, reads: ClinicalJobReads,
+  locator: ClinicalExtractionUnit["locator"], checked: RecheckedEnrichment, kept?: ClinicalKeptAttachment) {
   const { parent, source, extractedText } = await attestClinicalUnitSource(vaultRoot, job, reads, locator);
-  if (!parent.eligible) return 0;
   const sha256 = source.resource?.sha256 ?? documentContentSha(job, job.attachmentIndex, source.sha256);
+  if (kept && (parent.parentRevision !== kept.revision || sha256 !== (kept.sha256 ?? source.sha256))) return false;
+  if (!parent.eligible) {
+    if (!parent.reason) return false;
+    checked.held++;
+    checked.reasons.add(parent.reason);
+    if (source.resource) checked.ineligibleResources++;
+    return true;
+  }
   let totalPages = 1;
   for (let page = 1; page <= totalPages; page++) {
     const proposal = await readCachedClinicalProposal(vaultRoot, sha256, source.mediaType, page, parent.clinicalOccurredAt);
-    if (!proposal || (page > 1 && proposal.totalPages !== totalPages)) return 0;
+    if (!proposal || (page > 1 && proposal.totalPages !== totalPages)) return false;
     totalPages = proposal.totalPages;
-    if (source.resource && totalPages !== 1) return 0;
+    if (source.resource && totalPages !== 1) return false;
     // Reuse retains this parent. Look up moved and member-deleted facts by identity as on a kept read.
     const plan = await planClinicalEnrichmentPage(vaultRoot, job, proposal, source, { ...parent, boundToEarlierRead: true }, extractedText);
-    if (plan.accepted.length || plan.held) return 0;
+    if (plan.accepted.length) return false;
+    checked.pages++;
+    checked.existing += plan.existing;
+    checked.otherSourceOutcomes += plan.otherSourceOutcomes;
+    checked.held += plan.holds.length;
+    for (const hold of plan.holds) {
+      checked.reasons.add(hold.reason);
+      if (hold.kind === "record") checked.recordReasons.add(hold.reason);
+    }
   }
-  return totalPages;
+  checked.documents++;
+  return true;
 }
 
 export async function readClinicalEnrichmentStatus(input: { vaultRoot: string; jobId: string }) {
@@ -1148,7 +1208,7 @@ export async function deferClinicalEnrichment(input: { vaultRoot: string; jobId:
 }
 
 function recordHoldReason(job: Job, reason: string) {
-  if (!job.holdReasons.includes(reason)) job.holdReasons = [...job.holdReasons, reason].slice(-20);
+  if (!job.holdReasons.includes(reason)) job.holdReasons = [...job.holdReasons, reason].slice(-maxHoldReasons);
 }
 
 function holdCurrentSource(job: Job, reason: string, structured?: boolean) {

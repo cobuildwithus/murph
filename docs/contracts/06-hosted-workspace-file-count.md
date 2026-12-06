@@ -132,10 +132,13 @@ landing; record the chosen posture here so the decision is reviewable.
   resources per batch. Hosted snapshots include these evidence files.
   Hosted SMART sync checks fresh pages against previously published evidence
   before writing. A fully verified repeat of a query slice adds zero raw files,
-  receipt shards, enrichment jobs or extraction-cache entries. Clinical resources,
-  including review-only entries, retain their revision, original numeric values
-  and order in the comparison. A partial provider search can reuse the same
-  evidence while reporting its fresh coverage error.
+  receipt shards, enrichment jobs or extraction-cache entries. This includes
+  a blocked job when fresh downloads, parent checks and cached proposals prove
+  the same holds and none depends on another source's canonical fact. A
+  recovered download or changed hold can publish the slice.
+  Clinical resources, including review-only entries, retain their revision,
+  original numeric values and order in the comparison. A partial provider search
+  can reuse the same evidence while reporting its fresh coverage error.
   Each connection and query slice has one replaceable locator file under
   `.runtime/operations/clinical-records/repeat-evidence/`, with at most one
   entry per previously published page ordinal. A missing locator, changed
