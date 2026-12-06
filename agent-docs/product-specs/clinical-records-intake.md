@@ -1151,7 +1151,11 @@ and enrichment admission. The enrichment owner checks cached proposals against
 current facts under the retained parent revision. Reuse requires zero records
 to apply and proof that the same items still have the same holds. If another
 source withdraws a conflicting observation, the new job can apply the document
-fact. Missing proposals, extraction failures and ambiguous hold identities
+fact. The check reads canonical facts as they stand when that slice is
+compared. A withdrawal that a later slice of the same retrieval imports
+therefore restores the document fact on the next retrieval that repeats the
+document page, as it already does when the withdrawal arrives in a different
+retrieval. Missing proposals, extraction failures and ambiguous hold identities
 go through ordinary publication.
 Provider search warnings still produce partial outcomes with the current run
 ID, fetched-page counts and frozen slices. The first new-runner publication

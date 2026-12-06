@@ -135,6 +135,8 @@ landing; record the chosen posture here so the decision is reviewable.
   receipt shards, enrichment jobs or extraction-cache entries. This includes
   a blocked job when fresh downloads, parent checks and cached proposals prove
   the same holds. A recovered download or changed hold can publish the slice.
+  The check sees canonical facts as of that slice, so a hold that a later
+  slice of the same run clears republishes on the next repeat of the page.
   Clinical resources, including review-only entries, retain their revision,
   original numeric values and order in the comparison. A partial provider search
   can reuse the same evidence while reporting its fresh coverage error.
