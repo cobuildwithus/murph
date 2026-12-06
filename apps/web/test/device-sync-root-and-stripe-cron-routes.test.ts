@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   drainGameChatLifecycle: vi.fn(),
   dispatchDueHostedStripeEvents: vi.fn(),
   checkHostedStripeWebhookSubscription: vi.fn(),
-  recoverMissedHostedUsageCreditDirectPaymentEvents: vi.fn(),
+  recoverMissedHostedUsageCreditStripeEvents: vi.fn(),
   requireVercelCronRequest: vi.fn(),
 }));
 
@@ -36,9 +36,9 @@ vi.mock("@/src/lib/hosted-onboarding/stripe-event-reconciliation", () => ({
   dispatchDueHostedStripeEvents: mocks.dispatchDueHostedStripeEvents,
 }));
 
-vi.mock("@/src/lib/hosted-onboarding/usage-credit-direct-payment-event-recovery", () => ({
-  recoverMissedHostedUsageCreditDirectPaymentEvents:
-    mocks.recoverMissedHostedUsageCreditDirectPaymentEvents,
+vi.mock("@/src/lib/hosted-onboarding/usage-credit-stripe-event-recovery", () => ({
+  recoverMissedHostedUsageCreditStripeEvents:
+    mocks.recoverMissedHostedUsageCreditStripeEvents,
 }));
 vi.mock("@/src/lib/hosted-onboarding/stripe-webhook-subscription-check", () => ({
   checkHostedStripeWebhookSubscription: mocks.checkHostedStripeWebhookSubscription,
@@ -189,7 +189,7 @@ describe("hosted onboarding Stripe cron route", () => {
       sent: 0,
     });
     mocks.dispatchDueHostedStripeEvents.mockResolvedValue(["evt_paid", "evt_trial"]);
-    mocks.recoverMissedHostedUsageCreditDirectPaymentEvents.mockResolvedValue({
+    mocks.recoverMissedHostedUsageCreditStripeEvents.mockResolvedValue({
       checked: 0,
       recoveredEventIds: [],
     });
@@ -218,7 +218,7 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.dispatchDueHostedStripeEvents).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
     });
-    expect(mocks.recoverMissedHostedUsageCreditDirectPaymentEvents).toHaveBeenCalledWith({
+    expect(mocks.recoverMissedHostedUsageCreditStripeEvents).toHaveBeenCalledWith({
       prisma: { label: "test-prisma" },
     });
     expect(mocks.checkHostedStripeWebhookSubscription).toHaveBeenCalledWith({
@@ -242,13 +242,13 @@ describe("hosted onboarding Stripe cron route", () => {
         recoveryRequired: 0,
       },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
-      directPaymentEventRecovery: { checked: 0, recoveredEventIds: [] },
+      usageCreditEventRecovery: { checked: 0, recoveredEventIds: [] },
       stripeWebhookSubscription: { kind: "skipped" },
     });
   });
 
   it("reports a failed direct-payment event recovery by fixed reason without failing the cron", async () => {
-    mocks.recoverMissedHostedUsageCreditDirectPaymentEvents.mockRejectedValueOnce(
+    mocks.recoverMissedHostedUsageCreditStripeEvents.mockRejectedValueOnce(
       new Error("Synthetic private detail."),
     );
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -259,11 +259,11 @@ describe("hosted onboarding Stripe cron route", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({
-      directPaymentEventRecovery: { kind: "failed" },
+      usageCreditEventRecovery: { kind: "failed" },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
     });
     expect(info).toHaveBeenCalledWith(expect.any(String), {
-      diagnostic: "hosted-onboarding.direct-payment-event-recovery",
+      diagnostic: "hosted-onboarding.usage-credit-event-recovery",
       kind: "cron_failed",
       reason: "unhandled",
     });
@@ -318,7 +318,7 @@ describe("hosted onboarding Stripe cron route", () => {
         recoveryRequired: 0,
       },
       dispatchedStripeEventIds: ["evt_paid", "evt_trial"],
-      directPaymentEventRecovery: { checked: 0, recoveredEventIds: [] },
+      usageCreditEventRecovery: { checked: 0, recoveredEventIds: [] },
       stripeWebhookSubscription: { kind: "skipped" },
     });
   });
@@ -342,7 +342,7 @@ describe("hosted onboarding Stripe cron route", () => {
     expect(mocks.dispatchHostedGroupSponsorshipRefills).not.toHaveBeenCalled();
     expect(mocks.drainHostedGroupJoinOutreachSweep).not.toHaveBeenCalled();
     expect(mocks.dispatchDueHostedStripeEvents).not.toHaveBeenCalled();
-    expect(mocks.recoverMissedHostedUsageCreditDirectPaymentEvents).not.toHaveBeenCalled();
+    expect(mocks.recoverMissedHostedUsageCreditStripeEvents).not.toHaveBeenCalled();
     expect(mocks.checkHostedStripeWebhookSubscription).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({
       error: {

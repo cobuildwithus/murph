@@ -8,7 +8,7 @@ import { logHostedOnboardingDiagnostic } from "@/src/lib/hosted-onboarding/loggi
 import { dispatchDueHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
 import { requireHostedStripeApiMode } from "@/src/lib/hosted-onboarding/runtime";
 import { checkHostedStripeWebhookSubscription } from "@/src/lib/hosted-onboarding/stripe-webhook-subscription-check";
-import { recoverMissedHostedUsageCreditDirectPaymentEvents } from "@/src/lib/hosted-onboarding/usage-credit-direct-payment-event-recovery";
+import { recoverMissedHostedUsageCreditStripeEvents } from "@/src/lib/hosted-onboarding/usage-credit-stripe-event-recovery";
 import { getPrisma } from "@/src/lib/prisma";
 
 export const maxDuration = 180;
@@ -23,7 +23,7 @@ export const GET = withJsonError(async (request: Request) => {
     groupJoinOutreach,
     groupSponsorshipRefills,
     dispatchedStripeEventIds,
-    directPaymentEventRecovery,
+    usageCreditEventRecovery,
     stripeWebhookSubscription,
     gameChatLifecycle,
   ] = await Promise.all([
@@ -53,8 +53,8 @@ export const GET = withJsonError(async (request: Request) => {
     }),
     // A saved-card payment grants only through its Stripe event. If the push
     // never arrives, pull that same event into the webhook receipt.
-    recoverMissedHostedUsageCreditDirectPaymentEvents({ prisma }).catch((error: unknown) => {
-      logHostedOnboardingDiagnostic("hosted-onboarding.direct-payment-event-recovery", {
+    recoverMissedHostedUsageCreditStripeEvents({ prisma }).catch((error: unknown) => {
+      logHostedOnboardingDiagnostic("hosted-onboarding.usage-credit-event-recovery", {
         kind: "cron_failed",
         reason: isHostedOnboardingError(error) ? error.code : "unhandled",
       });
@@ -81,7 +81,7 @@ export const GET = withJsonError(async (request: Request) => {
     groupJoinOutreach,
     groupSponsorshipRefills,
     dispatchedStripeEventIds,
-    directPaymentEventRecovery,
+    usageCreditEventRecovery,
     stripeWebhookSubscription,
     gameChatLifecycle,
   });
