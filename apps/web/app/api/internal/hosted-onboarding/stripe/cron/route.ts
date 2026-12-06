@@ -6,6 +6,8 @@ import { isHostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
 import { logHostedOnboardingDiagnostic } from "@/src/lib/hosted-onboarding/logging";
 import { dispatchDueHostedStripeEvents } from "@/src/lib/hosted-onboarding/stripe-event-reconciliation";
+import { requireHostedStripeApiMode } from "@/src/lib/hosted-onboarding/runtime";
+import { checkHostedStripeWebhookSubscription } from "@/src/lib/hosted-onboarding/stripe-webhook-subscription-check";
 import { recoverMissedHostedUsageCreditDirectPaymentEvents } from "@/src/lib/hosted-onboarding/usage-credit-direct-payment-event-recovery";
 import { getPrisma } from "@/src/lib/prisma";
 
@@ -22,6 +24,7 @@ export const GET = withJsonError(async (request: Request) => {
     groupSponsorshipRefills,
     dispatchedStripeEventIds,
     directPaymentEventRecovery,
+    stripeWebhookSubscription,
     gameChatLifecycle,
   ] = await Promise.all([
     // Outreach shares this sweep, so its failure must not fail a
@@ -57,6 +60,14 @@ export const GET = withJsonError(async (request: Request) => {
       });
       return { kind: "failed" as const };
     }),
+    // Hourly: the production endpoint must subscribe to every handled type.
+    checkHostedStripeWebhookSubscription({ readStripe: requireHostedStripeApiMode }).catch((error: unknown) => {
+      logHostedOnboardingDiagnostic("hosted-onboarding.stripe-webhook-subscription-check", {
+        kind: "cron_failed",
+        reason: isHostedOnboardingError(error) ? error.code : "unhandled",
+      });
+      return { kind: "failed" as const };
+    }),
     drainGameChatLifecycle({ prisma, signal: request.signal }).catch((error: unknown) => {
       logHostedOnboardingDiagnostic("game.chat-lifecycle-drain", {
         kind: "cron_failed",
@@ -71,6 +82,7 @@ export const GET = withJsonError(async (request: Request) => {
     groupSponsorshipRefills,
     dispatchedStripeEventIds,
     directPaymentEventRecovery,
+    stripeWebhookSubscription,
     gameChatLifecycle,
   });
 });
