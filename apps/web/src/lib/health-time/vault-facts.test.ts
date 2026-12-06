@@ -6,7 +6,7 @@ import { workoutCalendar } from "./workout-source";
 import { expect, it } from "vitest";
 import type { YouInputs } from "../health-you/evidence";
 import { cardQuote, quoteCleared } from "./owner-view";
-import { estimateGoal } from "./earning-week";
+import { estimateGoal, pay } from "./earning-week";
 import { workoutCandidates } from "./workout-admission";
 import { WorkoutReservations } from "./workout-reservations";
 import type { ProjectedWorkout } from "./workout-source";
@@ -146,6 +146,26 @@ it.each(nonAmbulatory)("keeps the step week's recorder and device tariffs for %s
     const action = workoutPricingAction({...evidence, op: "workout", interval: [start, start + 1800000]})!;
     expect(new PacedWeek(pin).apply(action), proof).toEqual(expected);
   }
+});
+
+it.each([
+  {lane: "steps", pace: ["app_recorder"], metres: 3218.688, method: "absolute"},
+  {lane: "steps_zones", pace: ["app_recorder"], metres: 3218.688, method: "absolute"},
+  {lane: "steps", pace: ["app_recorder"], metres: 3218.687, method: "recorded"},
+  {lane: "steps", pace: ["garmin"], metres: 3218.688, method: "recorded"},
+  {lane: "steps_zones", pace: undefined, metres: 3218.688, method: "recorded"},
+  {lane: "sessions", pace: ["app_recorder"], metres: 3218.688, method: "session"},
+] as const)("prices recorder distance $metres in $lane with $pace as $method", ({lane, pace, metres, method}) => {
+  const pin = {...buildPin(source(), monday)!, lane, step_provider: "garmin", workout_providers: ["app_recorder","garmin"],
+    pace_providers: pace && [...pace]};
+  const start = Date.parse(monday+"T08:00:00Z");
+  const receipt = pay(new PacedWeek(pin), {sourceKind: "workout", sourceId: "route", revision: "sealed-summary", observedAt: monday,
+    action: {op: "workout", kind: "running", proof: "recorder_summary", provider: "app_recorder", original: true,
+      id: "route", day: monday, received: monday, eligible_on_day: true, complete: true, identity_resolved: true,
+      interval: [start,start+2400000], elapsed_s: 2400, moving_s: 1800, distance_m: metres}});
+  expect(receipt).toMatchObject({dose: 30, settlement: {state: {revision: "sealed-summary",
+    fact: {method, mv: method === "absolute" ? [0,30] : [0,0]}}}});
+  expect(receipt!.standard[1] > 0).toBe(method !== "recorded");
 });
 
 it("keeps the combined cap when a step week pays steps and typed pace", () => {

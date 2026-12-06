@@ -52,8 +52,11 @@ export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Reject
 }
 
 function eligiblePace(pin: PacedPin, action: TimedAction) {
-  return action.zones_allowed_on_day !== false && action.proof !== "recorder_summary" &&
+  const pace = action.zones_allowed_on_day !== false &&
     paceEligible(pin, action.provider) ? absoluteRun(action,action.interval[1]-action.interval[0]) : null;
+  // The legacy combined-lane fallback never granted recorder pace. Slower summaries keep their recorded tariff.
+  if (action.proof === "recorder_summary" && (!pin.pace_providers || !pace?.vig)) return null;
+  return pace;
 }
 
 function ambulatoryFact(pin: PacedPin, action: TimedAction): Fact | Rejection {

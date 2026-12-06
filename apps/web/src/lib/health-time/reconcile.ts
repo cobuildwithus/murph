@@ -103,8 +103,10 @@ async function scanSources(context: Context, pin: PacedPin, zone: string, catalo
   const dates = context.dates, scan = await sources(dates,true);
   const from = offset(pin.week,-1), through = offset(pin.week,7);
   const inWindow = (candidate: Candidate) => candidate.action.day >= from && candidate.action.day <= through;
+  const recordings = scan.recordings?.facts.filter(inWindow) ?? [];
+  for (const {action} of recordings) action.zones_allowed_on_day = context.zones.has(action.day);
   const movement = [...context.workouts.filter(inWindow).map(candidate => workoutForPin(candidate, pin)),
-    ...scan.recordings?.facts.filter(inWindow) ?? []];
+    ...recordings];
   const candidates = [...scan.photos?.candidates ?? [],...movement,...inputs ? dailyVaultFacts(inputs,pin,clock,dates) : []];
   return { ...scan, candidates:candidates.sort(byWorkoutArrival), reservations:await readWorkoutReservations(member,movement,signal) };
 }
@@ -117,7 +119,8 @@ async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: A
     pin.schedule = { lift: schedule.days };
     pin.schedule_provenance = { lift: { source: "game", evidenceKey: schedule.key } };
   }
-  const receipt: TimeProposal = { kind: "week_pin", weekStart: pin.week, version: 3,
+  // Older Web skips pin receipts it cannot price. The settlement kernel stays time-5.
+  const receipt: TimeProposal = { kind: "week_pin", weekStart: pin.week, version: 4,
     state: { pin: { ...pin }, ...earningVersions, revision: c.sourceRevision, publication: c.revision } };
   return { receipt, unchanged: prior.unchanged };
 }

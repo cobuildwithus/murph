@@ -56,7 +56,7 @@ A private replica workout carries its structured activity, provider event ID, it
 | Oura | Native workout-HR capture with a structured activity and interval can identify a recorded run. Native duration is elapsed and intensity is categorical. A qualifying Junction ring workout with moving time and distance can earn from pace. |
 | Fitbit | Junction Fitbit and Google Health typed runs with distance can earn from pace. Active Zone Minutes are weighted and do not establish elapsed minutes in verified zones. |
 | Polar | Junction’s workout-specific device ID can establish Polar hardware even when the source type is unknown. Verified moving time and distance can support pace. Zone durations lack the required active coverage and contemporaneous boundaries or denominator. |
-| App recorder | A sealed route summary can identify an occurrence and earn the existing sessions tariff. It lacks the fix and pause evidence for a standalone v2 route-based pace estimate. The first eligible copy supplies the effort evidence. |
+| App recorder | A qualified GPS run can earn the same 4 mph premium on a step-owned week that pins the app recorder for pace. Its sealed route supplies distance and required moving seconds. Sessions weeks keep the session tariff. |
 
 Time accepts the provider’s run label for WHOOP and Fitbit. Hand-logged or relabelled runs can therefore earn pace credit unless the payload explicitly disqualifies them. When moving time is absent, these runs use the full elapsed interval. An unusable moving-time field earns zero pace credit.
 
@@ -72,7 +72,7 @@ A pace card must specify both planned time and speed. Its quote includes the dis
 
 ### Rollout boundary
 
-Deploy Web first to pin the expanded pace-provider set for newly opened weeks, then deploy the runtime to publish the eligible run data. Earlier pins keep their provider sets and use the original null moving time for reported runs they did not admit for pace. On expanded pins, a copy from an old runtime can only corroborate an existing workout. A refreshed, stamped copy can settle later. During Web’s own rollout, an old Web instance can settle a run at zero on a pin opened by a new instance. We accept that window.
+Deploy Web first to pin the expanded pace-provider set for newly opened weeks, then deploy the runtime to publish the eligible run data. Earlier pins keep their provider sets and use the original null moving time for reported runs they did not admit for pace. On expanded pins, a copy from an old runtime can only corroborate an existing workout. A refreshed, stamped copy can settle later. New Web writes version 4 of the week-pin receipt. Older Web can still open a week under its existing rules. It skips version 4 pins, leaving settlement to a compatible instance. Web reads recorder summaries directly from its database across runtime versions. Settlement facts and the time-5 kernel keep their existing versions.
 
 The final time-3 Sunday receipt has no reservation interval. A run crossing midnight at the first time-5 Monday can earn once in each week when the recorder and a device report separate copies.
 

@@ -55,7 +55,7 @@ export function replayWeek(pin: PacedPin, rows: readonly OpenedRow[]) {
 export function storedPin(rows: readonly OpenedRow[]) {
   const row = rows.find(r => r.kind === "week_pin");
   if (!row) return null;
-  if (row.version !== 3) return null;
+  if (row.version !== 3 && row.version !== 4) return null;
   if (row.state.catalogVersion !== earningVersions.catalogVersion)
     throw Error("Unsupported stored time pricing version.");
   const pin = pinSchema.parse(row.state.pin);

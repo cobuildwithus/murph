@@ -43,7 +43,10 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
       include(source.sourceProviderSlug,source.firstSeenAt,connection.provider === "junction");
     }
   }
-  if (healthRecordCapability()?.route) providers.add("app_recorder");
+  if (healthRecordCapability()?.route) {
+    providers.add("app_recorder");
+    pace.add("app_recorder");
+  }
   return { workouts: [...providers].sort(), pace: [...pace].sort() };
 }
 
