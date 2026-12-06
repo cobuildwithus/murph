@@ -1071,6 +1071,13 @@ Relevant events include:
   `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`, and
   `charge.dispute.closed`.
 
+Production must subscribe to every one of them; the code-owned list in
+`packages/hosted-execution/src/stripe-webhook-events.ts` is the source of
+truth, checked hourly against the live endpoint. Because a missed push would
+otherwise leave a paid purchase pending forever, the minute Stripe cron pulls
+the real Stripe event for a purchase still open or pending two minutes after
+Stripe settled it, records it in the same receipt and alerts the operator.
+
 The event is a nudge, not the grant payload. Checkout reconciliation re-fetches
 live Stripe state and, before granting, verifies all of these against the
 immutable purchase:
