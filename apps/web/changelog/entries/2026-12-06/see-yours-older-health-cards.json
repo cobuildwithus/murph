@@ -9,6 +9,6 @@
     "summary": "A friend's older health post now shows See yours too, so you can put your own number beside theirs.",
     "details": "Posts shared with Hide my numbers still show no numbers, and your friend's post itself doesn't change.",
     "relevanceTags": ["health", "sharing"],
-    "sourcePullRequests": []
+    "sourcePullRequests": [5693]
   }
 }
