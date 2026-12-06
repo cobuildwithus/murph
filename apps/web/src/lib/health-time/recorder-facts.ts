@@ -32,9 +32,10 @@ function recording(row: Row, summary: Awaited<ReturnType<typeof openRecordedActi
 export async function weekRecordings(member: string, week: string, zone: string, clock: Date, days: Set<string>, signal: AbortSignal, recordingId?: string, adjacent = false) {
   const rows = await recordingRows(getPrisma(),member,week,false,recordingId,adjacent);
   if (rows.length > 1000) throw Error("Time recordings exceed the read limit.");
-  const eligible = rows.filter(row => days.has(row.day) && row.createdAt <= clock);
+  const eligible = rows.filter(row => (adjacent || days.has(row.day)) && row.createdAt <= clock);
   const opened = await openRecordedActivitySummaries(eligible,signal);
   const facts = eligible.map((row,i) => recording(row,opened[i]!,zone)).filter(r => r !== null);
+  for (const candidate of facts) candidate.action.eligible_on_day = days.has(candidate.action.day);
   return { facts, async unchanged(tx: Prisma.TransactionClient) {
     return JSON.stringify(rows) === JSON.stringify(await recordingRows(tx,member,week,true,recordingId,adjacent));
   } };

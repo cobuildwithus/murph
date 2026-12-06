@@ -13,17 +13,18 @@ export function eligibleDay(input: YouInputs, day: string) {
   return day >= input.historyFrom && day <= input.asOf && !pauseReason(input.evidence, day, input.asOf);
 }
 
-function movementAllowed(input: YouInputs, day: string) {
+function movementAllowed(input: YouInputs, day: string, legacy = false) {
   const { profile } = withDatedConditions(input.evidence, day);
-  return !restrictedOn(input, day, "movement") && !restrictions(profile).restricted;
+  const restricted = legacy ? input.timeRestrictionFrom && input.timeRestrictionFrom <= day : restrictedOn(input, day, "movement");
+  return !restricted && !restrictions(profile).restricted;
 }
 
 /** Cache only the dated decisions needed by a later photo. Never run the scorer on that path. */
-export function movementDays(input: YouInputs) {
+export function movementDays(input: YouInputs, legacy = false) {
   if (!eligibleDay(input, input.asOf)) return [];
   const dates = [];
   for (let day = input.historyFrom; day <= input.asOf; day = offset(day, 1)) {
-    if (eligibleDay(input, day) && movementAllowed(input, day)) dates.push(day);
+    if (eligibleDay(input, day) && movementAllowed(input, day, legacy)) dates.push(day);
   }
   return dates;
 }
@@ -70,7 +71,7 @@ function workoutLane(rows: Rows, stepProvider: string | null, zonesOk: boolean, 
     ? zonesOk && providers.length ? "steps_zones" : "steps" : rows.zone_intensity && zonesOk ? "zones" : "sessions";
 }
 
-export function buildPin(input: YouInputs, week: string, providers: string[] = []): PacedPin | null {
+export function buildPin(input: YouInputs, week: string, providers: string[] = [], pace?: string[]): PacedPin | null {
   if (!canPinWeek(input, week)) return null;
   const anchor = offset(week, -1);
   const data = withDatedConditions(input.evidence, anchor);
@@ -91,7 +92,7 @@ export function buildPin(input: YouInputs, week: string, providers: string[] = [
   if (movement_ok && step_provider) payable.add("steps");
   if (sleep_provider) payable.add("sleep");
   return {
-    week, version: "time-5", workout_providers: providers, zone: input.timeZone, eligible: true, age, sex, lane, movement_ok,
+    week, version: "time-5", workout_providers: providers, pace_providers: pace, zone: input.timeZone, eligible: true, age, sex, lane, movement_ok,
     zones_ok,
     food_ok: false, step_provider, step_stream, sleep_provider, sleep_stream,
     step_wear: step_provider && !hasUnknownStepWear(rows) ? "full" : "unknown", timing_owner: null,
@@ -143,11 +144,17 @@ export function vaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movemen
     seen.set(id, seen.has(id) ? null : { action, observedAt: observed.toISOString(), sourceId: r.timeSourceId, sourceKind: "vault", revision: input.sourceRevision });
   }
   const workouts = (input.evidence.workouts ?? []).flatMap(row => {
-    if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week, 6) || !movement.has(row.date)) return [];
+    if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week, 6) || pin.version === "time-3" && !movement.has(row.date)) return [];
     const candidate = wearableWorkout(row, row.date, observed.toISOString(), input.sourceRevision, received);
     if (pin.version === "time-5" && candidate && ["walking","running","hiking"].includes(candidate.action.kind)) return [];
     if (candidate && pin.version === "time-5") {
-      candidate.action = { ...candidate.action, zones_allowed_on_day: zoneClearance(input,row.date) };
+      const id = "timeWorkoutId" in row ? row.timeWorkoutId : row.id;
+      if (typeof row.start !== "string" || typeof id !== "string") return [];
+      const start = Date.parse(row.start) / 1000;
+      const end = typeof row.end === "string" ? Date.parse(row.end) / 1000 : start + Number(row.minutes)*60;
+      if (end*1000 > +clock) return [];
+      candidate.sourceId = id;
+      candidate.action = { ...candidate.action, eligible_on_day: movement.has(row.date), start_s: start, end_s: end, zones_allowed_on_day: zoneClearance(input,row.date) };
     }
     return candidate ? [candidate] : [];
   });

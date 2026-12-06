@@ -9,7 +9,7 @@ import { mondayOf } from "../health-you/commitments/catalog";
 import { day, dbDate } from "../health-you/commitments/sealed";
 import { currentTimePublication, readTimePublication } from "../health-you/read";
 import { getPrisma } from "../prisma";
-import { balanceView, ownerQuotes, pendingRunLines } from "./owner-view";
+import { balanceView, ownerQuotes } from "./owner-view";
 import type { OpenedRow } from "./earning-week";
 import { earningDay } from "./day";
 import { openTimeReceipts, weekStartSchema } from "./receipt";
@@ -64,8 +64,7 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   const complete = (!range.from || range.from <= monday) && (!range.through || range.through >= today);
   for (const opened of weeks.values()) opened.reverse();
   const quotes = complete ? await ownerQuotes(memberId, today, clock, weeks, published, signal) : { cards: [], ideas: {} };
-  const pending = complete && published?.eligible ? await pendingRunLines(memberId,weeks,published,clock,signal) : [];
-  return { ...balance.finish(), ...quotes, ...(pending.length > 0 && { pendingRuns: pending }) };
+  return { ...balance.finish(), ...quotes };
 }
 
 /** A pricing read observes the week's rows and the member-wide sequence in one snapshot. */

@@ -4,7 +4,6 @@ import { workoutZones } from "../health-you/engine/workout-zones";
 import { expect, it, vi } from "vitest";
 import { model, offset } from "../health-you/engine/model";
 import { openWeek, sealWeek, type Time3Fact } from "./paced-week";
-import { settle, type Operation } from "./settlement";
 import type { Action, Time3Pin } from "./types";
 
 const monday = "2030-01-07";
@@ -86,29 +85,6 @@ it("uses the program rate and known history in the standard book and spends unpa
   expect(openWeek({ ...pin, sex: "2" }).apply(sauna(0)).reason).toBe("population");
 });
 
-it("preserves canonical identities, media and half-open UTC intervals across the version boundary", () => {
-  const next = offset(monday, 7);
-  const old = { ...pin, version: "time-2" } as const;
-  const newer = { ...pin, week: next };
-  const start = Date.parse(offset(monday, 6) + "T23:55:00Z") / 1000;
-  const session = (id: string, n: number, t: number) => action("running", n, { id, dose: 10, start_s: t, end_s: t + 600 });
-  const photo = (id: string, n: number) => action("pushups", n, { id, proof: "photo", movement_visible: true,
-    strength_purpose: true, unique_photo: true, matched: true, credited: true, own_joined: true, photo_key: "media" });
-  const ops: Operation[] = [["post", monday, session("route", 6, start)], ["post", monday, photo("training", 6)],
-    ["withdraw", monday, "cancelled"], ["post", next, photo("cancelled", 7)], ["post", next, photo("training", 7)],
-    ["post", next, photo("alias", 7)], ["post", next, session("overlap", 7, start + 300)],
-    ["post", next, session("touching", 7, start + 600)], ["seal", next, offset(next, 9)],
-    ["post", next, session("touching", 7, start + 600)]];
-  expect(() => settle([old, pin], [])).toThrow("Conflicting week pin");
-  const result = settle([{ ...old, version: undefined }, old, newer], ops);
-  expect(result.map(r => typeof r === "string" ? r : r.reason)).toStrictEqual([
-    "ok", "ok", "withdrawn", "duplicate", "duplicate", "photo_identity", "unresolved_interval", "ok", "sealed", "week_sealed",
-  ]);
-  const first = result[0], last = result.at(-1)!;
-  expect(typeof first === "object" && Object.keys(first.credit).sort()).toEqual(["personal", "reference"]);
-  expect(typeof last === "object" && Object.keys(last.credit).sort()).toEqual(["personal", "reference", "standard"]);
-});
-
 it("refuses sparse sleep epochs", () => {
   expect(sriPairs(new Array(10080), 60)).toBeNull();
 });
@@ -144,15 +120,6 @@ it.each([
   expect(() => sealWeek(pin, [first, bad], close)).toThrow(/fact/i);
 });
 
-it("requires a version to open a new pin and restricts unversioned stored pins to time-2", () => {
-  const legacy = { ...pin, version: undefined };
-  expect(settle([legacy], [])).toEqual([]);
-  expect(() => openWeek(JSON.parse(JSON.stringify(legacy)))).toThrow();
-  for (const extra of [{ schedule: { lift: 7 } }, { schedule_provenance: {} }]) {
-    expect(() => settle([{ ...legacy, ...extra }], [])).toThrow();
-  }
-});
-
 it.each(["time-2", "time-3"] as const)("refuses unsupported resolver catalogues in %s", version => {
   const week = openWeek({ ...pin, version });
   for (const catalogVersion of ["time-99", null]) {
@@ -161,11 +128,6 @@ it.each(["time-2", "time-3"] as const)("refuses unsupported resolver catalogues 
     expect(week.apply(run).reason).toBe("unpriced");
   }
   expect(week.apply(action("running", 0, { dose: 20, catalogVersion: "time-2" })).reason).toBe("ok");
-});
-
-it("rejects unknown settlement operations", () => {
-  const ops = JSON.parse(JSON.stringify([["preview", monday, lift(0)]]));
-  expect(() => settle([pin], ops)).toThrow(/operation/i);
 });
 
 it.each(["time-2", "time-3"] as const)("quotes zero for a consumed occurrence in %s", version => {
@@ -192,17 +154,6 @@ it.each(["start_at", "end_at"] as const)("rejects calendar rollover in sleep %s"
   expect(week.apply(sleep).reason).toBe("timing_proof");
   night[field] = valid;
   expect(week.apply(sleep).reason).toBe("ok");
-});
-
-it("derives the timed session date independently of locale display order", () => {
-  const prototype = Intl.DateTimeFormat.prototype;
-  const descriptor = Object.getOwnPropertyDescriptor(prototype, "format")!;
-  Object.defineProperty(prototype, "format", { ...descriptor, get: () => () => "01/07/2030" });
-  try {
-    const start = Date.parse("2030-01-08T03:00:00Z") / 1000;
-    const run = action("running", 0, { dose: 10, start_s: start, end_s: start + 600 });
-    expect(settle([{ ...pin, zone: "America/New_York" }], [["post", monday, run]])[0]).toMatchObject({ reason: "ok" });
-  } finally { Object.defineProperty(prototype, "format", descriptor); }
 });
 
 it("skips the boundary lookup for workouts without usable zone bins", () => {

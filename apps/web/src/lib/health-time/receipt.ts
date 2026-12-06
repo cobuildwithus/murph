@@ -22,6 +22,8 @@ export const receiptSchema = z.discriminatedUnion("kind", [
     class: z.string().min(1), dose: z.number().nonnegative(), unit: z.string().min(1),
     sourceKind: z.string().min(1), sourceId: z.string().min(1),
   }),
+  z.strictObject({ kind: z.literal("workout_alias"), weekStart: weekStartSchema, copyId: z.string().min(1),
+    occurrenceId: z.string().min(1), interval: z.tuple([z.number().int(),z.number().int()]) }),
   z.strictObject({
     kind: z.literal("week_pin"), weekStart: weekStartSchema, ...kernelState,
   }),

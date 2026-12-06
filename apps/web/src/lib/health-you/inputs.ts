@@ -115,12 +115,14 @@ export function projectYouInputs(
   );
   const exclusions = model.evidence.attestations.free_of_cvd_and_cancer.exclude_conditions;
   const conditionRows = client.entities.list({ families: ["condition"] });
-  const timeRestrictions = workoutRestrictions(conditionRows, client.entities.list({ families: ["regimen"] }), asOf);
+  const timeRestrictions = workoutRestrictions(conditionRows, client.entities.list({ families: ["regimen"] }));
+  let timeRestrictionFrom: string | undefined;
   const conditions = conditionRows.flatMap(row => {
     const { assertedOn, verificationStatus } = row.attributes;
     const date = day(assertedOn);
     const name = row.title?.trim().toLowerCase().replace(/[ -]+/g, "_");
     if (verificationStatus !== "confirmed" || !date || date !== assertedOn || date > asOf || !name) return [];
+    if (movementRestrictions.has(name) && (!timeRestrictionFrom || date < timeRestrictionFrom)) timeRestrictionFrom = date;
     if (!exclusions.includes(name)) return [];
     return [{ date, conditions: [name] }];
   });
@@ -193,8 +195,8 @@ export function projectYouInputs(
     bedtimes: bedtimeNights(timing),
     sourceRevision: replica.source.dataVersion,
     timeObservedAt: replica.generatedAt,
-    timeRestrictions,
-    typedWorkouts: trainingRows.flatMap(row => {
+    timeRestrictions, timeRestrictionFrom,
+    typedWorkouts: client.entities.list({families:["event"], kinds:["activity_session"]}).flatMap(row => {
       const parsed = projectedWorkout.safeParse(row.attributes.typedWorkout);
       return parsed.success ? [parsed.data] : [];
     }),
@@ -249,7 +251,7 @@ function projectWorkouts(
     const type = workoutType(r.type);
     if (!type || r.date < offset(publication,-62) || r.date > asOf) return [];
     const z = r.zones;
-    return [{date:r.date, minutes:r.minutes, type, id:String(index), ...(z && {
+    return [{date:r.date, minutes:r.minutes, type, id:String(index), timeWorkoutId:r.id, start: r.start, end: r.end, ...(z && {
       provider:z.provider, zone_min: z.first === 0 || (z.provider !== "whoop" && z.first===1) ? z.minutes : undefined,
       zone2_min: z.minutes[2 - z.first],
       reported_at: type !== "strength_training" && z.reportedAt ? toLocalDayKey(z.reportedAt, timeZone) : undefined,
@@ -482,7 +484,7 @@ const movementRestrictions = new Set(["exercise_restriction", "wheelchair", "whe
 const pulseRestrictions = new Set(["arrhythmia", "rate_limiting_medication", "beta_blocker", "rate_limiting"]);
 const restrictionName = (value: unknown) => typeof value === "string" ? value.trim().toLowerCase().replace(/[ -]+/gu, "_") : "";
 
-function workoutRestrictions(conditions: BrowserVaultEntity[], regimens: BrowserVaultEntity[], today: string) {
+function workoutRestrictions(conditions: BrowserVaultEntity[], regimens: BrowserVaultEntity[]) {
   const periods: NonNullable<YouInputs["timeRestrictions"]> = [];
   for (const row of [...conditions, ...regimens]) {
     const a = row.attributes;
@@ -495,7 +497,7 @@ function workoutRestrictions(conditions: BrowserVaultEntity[], regimens: Browser
     const status = condition ? a.clinicalStatus ?? row.status : a.status ?? row.status;
     const until = day(condition ? a.resolvedOn : a.stoppedOn);
     if (status !== "active" && !until) continue;
-    const from = day(condition ? a.assertedOn : a.startedOn) || today;
+    const from = day(condition ? a.assertedOn : a.startedOn) || "0001-01-01";
     if (!until || from < until) periods.push({ kind, from, ...(until && { until }) });
   }
   return periods;

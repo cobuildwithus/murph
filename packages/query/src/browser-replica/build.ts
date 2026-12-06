@@ -5,7 +5,7 @@ import { projectedCheckInSchema, memoryDisplayNameSchema, memoryDemographicsSche
 import { metricPointRecordIds } from "../metrics/index.ts";
 import { buildJournalView } from "../journal-view.ts";
 import { buildCompanionMealsProjection } from "./meals.ts";
-import { ouraWorkoutDeletions, projectTypedWorkout } from "./typed-workout.ts";
+import { workoutDeletions, projectTypedWorkout } from "./typed-workout.ts";
 import { projectActivitySessions } from "./activity-sessions.ts";
 import { buildCompanionRunsProjection } from "./runs.ts";
 import { projectSleepTiming } from "./sleep-timing.ts";
@@ -89,7 +89,7 @@ async function projectReplica(
   input: CreateBrowserVaultReplicaInput, generatedAt: string, wearableInputs?: BrowserReplicaSourceProjection["wearableInputs"],
 ): Promise<BrowserVaultReplica> {
   const defaultProjectedVault = createDefaultProjectedVault(input.vault);
-  const deletions = ouraWorkoutDeletions(input.vault.entities);
+  const deletions = workoutDeletions(input.vault.entities);
   const entities = defaultProjectedVault.entities
     .filter((entity) => isBrowserVaultIncludedFamily(entity.family))
     .map((entity) => projectEntity(entity, generatedAt, deletions));

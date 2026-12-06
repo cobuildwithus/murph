@@ -1238,6 +1238,9 @@ test("workout projection preserves same-record evidence and distinguishes a nati
       session("junction","google_health","junction-workout.v2","second-instrument"),
       session("junction","apple_health_kit","junction-workout.v2","third-instrument"),
       session("oura","oura","oura-workout.v1","removed"),
+      session("whoop","whoop","whoop-typed-workout.v1","deleted-strap"),
+      createEntity("event","strap-tombstone",{kind:"observation", attributes: { metric:"external-resource-deleted", source:"device",
+        externalRef:{system:"whoop",resourceType:"workout",resourceId:"deleted-strap",facet:"deleted",version:"2026-04-20T11:30:00Z"} }}),
       ...["removed","oura"].map(id => createEntity("event", "deletion-"+id, { kind: "observation", attributes: {
         metric: "external-resource-deleted", source: "device", externalRef: { system: "oura", resourceType: "workout", resourceId: id,
           facet: "deleted", version: id === "removed" ? "2026-04-20T11:00:00Z" : "2026-04-20T10:40:00Z" },
@@ -1252,6 +1255,7 @@ test("workout projection preserves same-record evidence and distinguishes a nati
   assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: "second-instrument", moving_s: 1770 });
   assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: "third-instrument", moving_s: 1770 });
   assert.equal(forId("removed"), undefined);
+  assert.equal(forId("deleted-strap"), undefined);
   assert.deepEqual(forId("whoop"), { ...common, native: true, moving_s: null, corroborationRequired: true });
   assert.deepEqual(forId("oura"), { ...common, native: true, provider: "oura", moving_s: null });
   assert.equal(forId("unverified"), undefined);

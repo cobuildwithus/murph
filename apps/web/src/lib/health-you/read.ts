@@ -26,7 +26,6 @@ import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboar
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { openHealthTexts, sealHealthTexts } from "../health-wins/crypto";
 import { settleHealthReads, withInputAuthority } from "../health-wins/input-authority";
-import { stagedWorkout, stageWorkouts } from "../health-time/workout-source";
 import { currentStepCounts, eligibleDay, movementDays, zoneDays } from "../health-time/vault-facts";
 import { isHealthEnabled } from "../health-wins/flag";
 import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settlement";
@@ -48,8 +47,8 @@ const cacheSchema = z.object({
   timeZone: z.string(),
   timeEligible: z.boolean().optional(),
   timeStepCounts: z.array(z.object({ stream: z.string(), day: z.iso.date(), count: z.number().int(), at: z.iso.datetime(), full: z.boolean() })).optional(),
-  timeWorkouts: z.array(stagedWorkout).optional(),
   timeZoneDays: z.array(z.iso.date()).optional(),
+  timeLegacyMovementDays: z.array(z.iso.date()).optional(),
   timeMovementDays: z.array(z.iso.date()).optional(),
   generatedAt: z.iso.datetime().optional(),
   views: bundleSchema,
@@ -76,7 +75,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 26;
+export const YOU_SCHEMA_VERSION = 27;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
@@ -264,11 +263,10 @@ async function rebuild(
   const dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision);
   const revision = randomUUID();
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
-  const time = { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs),
-    workouts: stageWorkouts(inputs.typedWorkouts ?? [], cached?.timeWorkouts ?? [], ref.generatedAt,inputs.timeZone) };
+  const time = { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs) };
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
-      timeEligible: time.eligible, timeWorkouts: time.workouts, timeStepCounts: currentStepCounts(inputs), timeMovementDays: time.dates, timeZoneDays: zoneDays(inputs, time.dates),
+      timeEligible: time.eligible, timeStepCounts: currentStepCounts(inputs), timeLegacyMovementDays: movementDays(inputs,true), timeMovementDays: time.dates, timeZoneDays: zoneDays(inputs, time.dates),
       timeZone: inputs.timeZone, generatedAt: ref.generatedAt, views,
       publication: {
         dataVersion: ref.dataVersion,
@@ -837,7 +835,7 @@ export async function readTimePublication(memberId: string, signal: AbortSignal)
   if (!row || !saved?.publication || !saved.generatedAt) return null;
   return { revision: row.revision, sourceRevision: saved.publication.dataVersion, observedAt: saved.generatedAt,
     asOf: saved.views.you.asOf, timeZone: saved.timeZone, eligible: saved.timeEligible === true, dates: saved.timeMovementDays ?? [],
-    workouts: saved.timeWorkouts ?? [], stepCounts: saved.timeStepCounts ?? [], zones: saved.timeZoneDays ?? [], commitments: saved.views.commitments };
+    legacyDates: saved.timeLegacyMovementDays ?? (saved.timeZoneDays === undefined ? saved.timeMovementDays ?? [] : []), stepCounts: saved.timeStepCounts ?? [], zones: saved.timeZoneDays ?? [], commitments: saved.views.commitments };
 }
 
 export async function currentTimePublication(tx: Prisma.TransactionClient, memberId: string,

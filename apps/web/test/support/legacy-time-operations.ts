@@ -1,11 +1,11 @@
 import { isValidIanaTimeZone, toLocalDayKey } from "@murphai/contracts";
 import { isDeepStrictEqual } from "node:util";
-import { bounded, type Action, type Fact, type Pin, type WeekPin } from "./types";
-import type { Week, Receipt } from "./week";
-import { openWeek, PacedWeek, type Time3Receipt, type SealReceipt } from "./paced-week";
-import { isObject } from "../health-you/engine/model";
+import { bounded, type Action, type Fact, type Pin, type Time3Pin } from "../../src/lib/health-time/types";
+import type { Week, Receipt } from "../../src/lib/health-time/week";
+import { openWeek, PacedWeek, type Time3Receipt, type SealReceipt } from "../../src/lib/health-time/paced-week";
+import { isObject } from "../../src/lib/health-you/engine/model";
 
-export type SettlementPin = WeekPin & { zone: string };
+export type SettlementPin = (Pin | Time3Pin) & { zone: string };
 type HistoricalPin = Omit<Pin, "version"> & { version?: undefined; zone: string };
 const historicalFields = new Set<string>([
   "version", "week", "zone", "age", "sex", "eligible", "movement_ok", "food_ok", "zones_ok", "lane",
@@ -14,7 +14,10 @@ const historicalFields = new Set<string>([
 ] satisfies (keyof HistoricalPin)[]);
 
 function restorePin(pin: SettlementPin | HistoricalPin): SettlementPin {
-  if (pin.version !== undefined) return pin;
+  if (pin.version !== undefined) {
+    if (pin.version !== "time-2" && pin.version !== "time-3") throw Error("Expected a legacy pin");
+    return pin;
+  }
   for (const key of Object.keys(pin)) {
     if (!historicalFields.has(key)) throw new Error("Unrecognized unversioned pin");
   }
@@ -37,7 +40,7 @@ function timedInterval(action: Action, fact: Fact, zone: string): Interval | nul
 }
 
 /** Fold one member's ordered operations across all supplied pins, including zero-credit facts. */
-export function settle(pins: readonly (SettlementPin | HistoricalPin)[], operations: readonly Operation[]) {
+export function replayLegacyOperations(pins: readonly (SettlementPin | HistoricalPin)[], operations: readonly Operation[]) {
   const weeks = new Map<string, { pin: SettlementPin; week: Week | PacedWeek }>();
   for (const input of pins) {
     const pin = restorePin(input);

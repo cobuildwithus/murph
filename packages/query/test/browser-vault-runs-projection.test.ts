@@ -159,7 +159,7 @@ test("deduplicated wearable strength workouts retain their minutes and provider 
 });
 
 
-test("qualified strength sessions retain only dated workout facts through the core shard", async () => {
+test("strength sessions retain verified wearable intervals through the core shard", async () => {
   const date = "2026-11-09";
   const older = "2026-08-18";
   const replica = await runDays([
@@ -171,7 +171,7 @@ test("qualified strength sessions retain only dated workout facts through the co
   const decoded = assembleBrowserVaultCoreReplica(parseBrowserVaultCoreShard(core));
   const expected = [
     { date: older, minutes: 30, provider: "manual", id: "evt_older_lift" },
-    { date, minutes: 40, provider: "garmin", id: "evt_verified_lift" },
+    { date, minutes: 40, provider: "garmin", id: "evt_verified_lift", start: date+"T08:00:00.000Z", end: date+"T08:40:00.000Z" },
   ];
   assert.deepEqual(decoded.strengthSessions, expected);
   assert.deepEqual(parseBrowserVaultReplica(replica).strengthSessions, expected);

@@ -2,6 +2,9 @@ export interface ProjectedActivitySession {
   type: "run" | "walk" | "sauna" | "hiit" | "basketball" | "other";
   date: string;
   minutes: number;
+  start?: string;
+  end?: string;
+  id?: string;
   zones?: {
     provider: "whoop" | "garmin" | "apple_watch" | "apple_health" | "fitbit" | "google_health";
     first: number;
@@ -30,5 +33,7 @@ export interface StrengthSession {
   date: string;
   minutes: number;
   provider: string;
+  start?: string;
+  end?: string;
   id?: string;
 }

@@ -14,10 +14,11 @@ import { receiptBinding, receiptSchema, type TimeReceipt } from "./receipt";
 
 export type TimeProposal =
   | (Omit<Extract<TimeReceipt, { kind: "occurrence" }>, "weekStart"> & { day: string })
-  | Exclude<TimeReceipt, { kind: "occurrence" }>;
+  | (Omit<Extract<TimeReceipt, { kind: "workout_alias" }>, "weekStart"> & { day: string })
+  | Exclude<TimeReceipt, { kind: "occurrence" | "workout_alias" }>;
 
 function datedReceipt(proposal: TimeProposal) {
-  if (proposal.kind === "occurrence") {
+  if ("day" in proposal) {
     const { day: sourceDay, ...fact } = proposal;
     const date = z.iso.date().parse(sourceDay);
     return { date, receipt: receiptSchema.parse({ ...fact, weekStart: mondayOf(date) }) };
@@ -27,6 +28,7 @@ function datedReceipt(proposal: TimeProposal) {
 }
 
 type Identity = Parameters<typeof healthTimeLookupKeys>[1];
+export const workoutIdentity = (id: string) => ["occurrence", "workout/" + id, "occurrence"] as const;
 type Prepared = Pick<HealthTimeEntry, "kind" | "lookup" | "receiptEncrypted"> & {
   identity: Identity; date: string; weekStart: string;
 };
@@ -46,8 +48,9 @@ export async function prepareTimeEntries(memberId: string, expectedSequence: num
     const fact = receipt.kind === "occurrence" && receipt.sourceKind === "workout" && receipt.settlement.state.fact;
     const timedWorkout = fact && typeof fact === "object" && !Array.isArray(fact) && Array.isArray(fact.interval);
     let identity: Identity;
-    if (receipt.kind !== "occurrence") identity = [receipt.kind, receipt.weekStart];
-    else if (timedWorkout) identity = [receipt.kind, "workout/" + receipt.sourceId, "occurrence"];
+    if (receipt.kind === "workout_alias") identity = workoutIdentity(receipt.copyId);
+    else if (receipt.kind !== "occurrence") identity = [receipt.kind, receipt.weekStart];
+    else if (timedWorkout) identity = workoutIdentity(receipt.sourceId);
     else identity = [receipt.kind, receipt.class, date];
     const { current: lookup } = healthTimeLookupKeys(memberId, identity);
     return { identity, lookup, date, weekStart: receipt.weekStart, kind: receipt.kind, receipt };
@@ -68,6 +71,7 @@ function checkWeekOrder(batch: readonly Prepared[], markers: Pick<HealthTimeEntr
       if (weeks.has(row.weekStart)) throw new Error("Time week already pinned.");
       weeks.set(row.weekStart, "open");
     } else {
+      if (row.kind === "workout_alias" && weeks.has(row.weekStart)) continue;
       if (weeks.get(row.weekStart) !== "open") throw new Error("Time week must be pinned and open.");
       if (row.kind === "week_seal") weeks.set(row.weekStart, "closed");
     }

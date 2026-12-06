@@ -354,6 +354,27 @@ async function importResource(input: {
   return snapshots;
 }
 
+test("hosted workout admission uses raw hardware evidence and keeps device-scoped identities", async () => {
+  const row = SUMMARY_FIXTURES.workouts!.record;
+  const ingest = async (source: Record<string,unknown>, extra = {}) => {
+    const [snapshot] = await importResource({category:"summary",resource:"workouts",inlineRecord:{...row,...extra,source}});
+    assert.ok(snapshot);
+    const session = normalizeJunctionSnapshot(snapshot).events?.find(e => e.kind === "activity_session");
+    assert.ok(session);
+    assert.equal(JSON.stringify(snapshot).includes("synthetic-hardware"),false);
+    return session;
+  };
+  const source = {slug:"garmin",type:"wearable",device_id:"synthetic-hardware-a"};
+  const first = await ingest(source), second = await ingest({...source,device_id:"synthetic-hardware-b"});
+  assert.equal(first.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  assert.notEqual(first.externalRef?.resourceId,second.externalRef?.resourceId);
+  assert.notEqual((await ingest({...source,type:"phone"},{sourceType:"watch"})).dataOrigin?.normalizerVersion,"junction-workout.v2");
+  const apple = {slug:"apple-health-kit",type:"watch",app_id:"com.apple.health.00000000-0000-4000-8000-000000000001"};
+  const watch = await ingest(apple);
+  assert.equal(watch.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  assert.notEqual(watch.externalRef?.resourceId,(await ingest({...apple,app_id:"com.apple.health.00000000-0000-4000-8000-000000000002"})).externalRef?.resourceId);
+});
+
 function normalizedEvents(snapshot: JunctionSnapshotInput | undefined) {
   assert.ok(snapshot, "the job should import one snapshot");
   return (normalizeJunctionSnapshot(snapshot, { defaultTimeZone: VAULT_TIME_ZONE }).events ?? [])

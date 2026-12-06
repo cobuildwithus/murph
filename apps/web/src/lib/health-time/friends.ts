@@ -37,6 +37,7 @@ async function sumDays(id: string, rows: HealthTimeEntry[], signal: AbortSignal)
   for (let start = 0; start < rows.length; start += 64) {
     signal.throwIfAborted();
     for (const receipt of await openTimeReceipts(id, rows.slice(start, start + 64), signal)) {
+      if (receipt.kind === "workout_alias") continue;
       if (receipt.kind === "week_pin") throw new Error("Unexpected pin in time totals.");
       const amount = receipt.standard[1];
       // A zero-only date would reveal a recorded action without any earned time.

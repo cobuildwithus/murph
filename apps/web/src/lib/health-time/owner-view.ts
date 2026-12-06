@@ -6,8 +6,6 @@ import type { readTimePublication } from "../health-you/read";
 import { estimateGoal, occurrenceId, replayWeek, storedPin, type OpenedRow } from "./earning-week";
 import type { PacedPin } from "./types";
 import { isObject } from "../health-you/engine/model";
-import { groupedWorkouts, unreservedWorkoutGroups } from "./workout-groups";
-import { weekRecordings } from "./recorder-facts";
 import { weekGames } from "./game-facts";
 
 const labels: Record<string, [string,string,string]> = {
@@ -38,7 +36,7 @@ export function balanceView() {
     return row;
   }
   return { result, add(r: OpenedRow, today: string, monday: string) {
-    if (r.kind === "week_pin") return;
+    if (!("standard" in r)) return;
     const amount = r.standard[1];
     result.balance += amount;
     if (r.day >= monday && r.day <= today) result.week += amount;
@@ -56,7 +54,7 @@ export function balanceView() {
     const run = runEntry(r,amount);
     if (run && runLines.length < 20) runLines.push({ ...run, day: r.day, label: "Run" });
     if (!amount) return;
-    if (amount && (!result.since || r.day < result.since)) result.since = r.day;
+    if (!result.since || r.day < result.since) result.since = r.day;
     if (result.entries.length < 20) result.entries.push({ id: r.sequence, label: r.kind === "week_seal" ? "Weekly adjustment" : label(r.class)[2],
       day: r.day, amount, kind: r.kind });
   }, finish() {
@@ -101,22 +99,6 @@ export function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: Return
   const counts = pub.stepCounts.filter(s => s.day === plan.day && s.stream === pin.step_stream &&
     (pin.step_wear !== "full" || s.full) && Date.parse(s.at) <= +clock && +clock-Date.parse(s.at) <= 5*60_000);
   return { amount: book.stepCard(plan.kind,plan.dose,plan.day,counts.length === 1 ? counts[0].count : undefined)?.standard[1] ?? null };
-}
-
-export async function pendingRunLines(member: string, weeks: Map<string, OpenedRow[]>, pub: Published, clock: Date, signal: AbortSignal) {
-  const candidates: ReturnType<typeof groupedWorkouts> = [];
-  const dates = new Set(pub.dates), zones = new Set(pub.zones);
-  for (const [week,{ pin }] of openBooks(weeks)) {
-    if (pin.version !== "time-5") continue;
-    const recordings = await weekRecordings(member,week,pin.zone!,clock,dates,signal,undefined,true);
-    const groups = groupedWorkouts(pin,pub.workouts,recordings.facts,dates,zones,clock)
-      .filter(group => group.candidate.action.kind === "running");
-    candidates.push(...groups);
-  }
-  const pending = await unreservedWorkoutGroups(member,candidates,signal);
-  return pending.map(({ candidate }) => ({
-    id: candidate.sourceId, day: candidate.action.day, label: "Run", status: "pending" as const,
-  }));
 }
 
 export async function ownerQuotes(member: string, today: string, clock: Date, weeks: Map<string, OpenedRow[]>,

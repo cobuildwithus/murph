@@ -91,7 +91,8 @@ function elapsed(a: Action): number | Rejection {
   if (a.proof === "recorder_summary") return summaryMinutes(a) === null ? "route_proof" : Number(a.elapsed_s);
   if (a.proof !== "device" || !wearables.includes(String(a.provider)) ||
     !(a.original === true || a.original == null && a.recorded === true)) return "workout_proof";
-  return bounded(a.dose,1,480) ? 60*a.dose : "unresolved_interval";
+  const minutes = a.minutes ?? a.dose;
+  return bounded(minutes,1,480) ? 60*minutes : "unresolved_interval";
 }
 
 function effort(pin: PacedPin, a: Action) {
@@ -100,75 +101,47 @@ function effort(pin: PacedPin, a: Action) {
   return combined(pin) ? measured(a) ?? absoluteRun(a) : null;
 }
 
-function eligibleCopy(pin: PacedPin, a: Action): Rejection | null {
-  if (a.identity_resolved !== true) return "unresolved_identity";
-  if (!pin.eligible || !pin.movement_ok || a.eligible_on_day !== true) return "profile";
-  if (a.complete !== true || a.deleted || a.partial || a.off_body || a.pain_or_stop) return "incomplete";
-  return null;
-}
-
-function copyInterval(pin: PacedPin,a: Action): Rejection | Span {
+export function workoutSpan(pin: PacedPin,a: Action): Rejection | Span {
+  if (a.identity_resolved !== true || a.complete !== true || a.deleted || a.partial || a.off_body || a.pain_or_stop) return "incomplete";
   const duration = elapsed(a);
   if (typeof duration === "string") return duration;
   const { start_s: s, end_s: e } = a;
   if (!bounded(s,0,1e11) || !bounded(e,s+1,1e11) || !Number.isInteger(s) || !Number.isInteger(e) ||
     Math.abs(e-s-duration) > 1 || toLocalDayKey(s*1000,pin.zone!) !== a.day) return "unresolved_interval";
-  if (!bounded(distance(a.day,pin.week),0,6) || !bounded(distance(a.received,a.day),0,2)) return "outside_window";
   return [s,e];
 }
 
-function candidate(pin: PacedPin, a: Action): { fact: Fact; covered: number; kind: string } | Rejection {
-  const ride = a.kind === "cycling" && a.proof === "recorder_summary";
-  if (!ride && !ambulatory(a.kind)) return "unresolved_identity";
-  const rejected = eligibleCopy(pin,a);
-  if (rejected) return rejected;
-  const interval = copyInterval(pin,a);
+function candidate(pin: PacedPin, a: Action): Fact | Rejection {
+  if (!bounded(distance(a.day,pin.week),0,6)) return "outside_window";
+  if (!pin.eligible || !pin.movement_ok || a.eligible_on_day !== true) return "profile";
+  const interval = workoutSpan(pin,a);
   if (typeof interval === "string") return interval;
-  if (ride) {
+  if (!ambulatory(a.kind)) {
     const dose = qualify({ ...pin, version: "time-2" }, a);
     if (typeof dose === "string") return dose;
-    return { kind: a.kind, covered: 0, fact: { ...dose, day: a.day, id: a.id, interval, copy_id: a.id,
-      provider: "app_recorder", method: "session" } };
+    return { ...dose, day: a.day, id: a.id, interval, copy_id: a.id,
+      provider: String(a.provider), method: "session" };
   }
   const measure = effort(pin,a) ?? { method: "recorded" as const, mod: 0, vig: 0, covered: 0 };
   const { mod, vig } = measure;
   const session = pin.lane === "sessions" && a.original === true;
   const full = pin.lane === "zones";
   const dose = session ? lookup(model.daily.workout_proxy, a.kind)! * a.dose : full || vig ? mod+2*vig : 0;
-  return { kind: a.kind, covered: measure.covered, fact: { slot: session ? "aerobic" : "zone", day: a.day, id: a.id,
+  return { slot: session ? "aerobic" : "zone", day: a.day, id: a.id,
     interval, copy_id: a.id, provider: String(a.provider), dose, overlap: !full && vig ? mod+vig : 0,
-    method: session ? "session" : measure.method, mv: [mod,vig], ...(a.kind === "running" && { run: true }) } };
+    method: session ? "session" : measure.method, mv: [mod,vig], ...(a.kind === "running" && { run: true }) };
 }
 
 export function sameOccurrence(a: Span, b: Span) {
   return 5*(Math.min(a[1],b[1])-Math.max(a[0],b[0])) >= 4*Math.max(a[1]-a[0],b[1]-b[0]);
 }
-const rank: Record<WorkoutMethod,number> = { hrr: 0, hrmax: 1, absolute: 2, session: 3, recorded: 4 };
-const compareId = (a: string,b: string) => a < b ? -1 : a > b ? 1 : 0;
-
 export function selectWorkout(pin: PacedPin, action: Action): Fact | Rejection {
-  const copies = action.op === "workout" ? action.copies : [action];
-  if (!Array.isArray(copies) || !copies.length) return "workout_proof";
-  const accepted: Exclude<ReturnType<typeof candidate>,string>[] = [];
-  let reason: Rejection = "workout_proof";
-  for (const a of copies) {
-    if (!a || typeof a.id !== "string" || !a.id) return "unresolved_identity";
-    // The adapter assigns a midnight-spanning group to its earliest start.
-    const adjacent = typeof action.anchor_day === "string" && action.anchor_day === action.day && distance(a.day,pin.week) === 7 && distance(a.day,action.day) === 1;
-    const result = candidate(adjacent ? { ...pin, week: a.day } : pin,a);
-    if (typeof result === "string") reason = result;
-    else accepted.push(result);
-  }
-  if (!accepted.length) return reason;
-  const keys = new Set(accepted.map(({fact}) => JSON.stringify([fact.provider,fact.copy_id])));
-  if (keys.size !== accepted.length) return "unresolved_identity";
-  if (accepted.some((a,i) => accepted.slice(i+1).some(b => a.kind !== b.kind ||
-    !sameOccurrence(a.fact.interval!,b.fact.interval!)))) return "unresolved_interval";
-  accepted.sort((a,b) => rank[a.fact.method!] - rank[b.fact.method!] || b.covered-a.covered ||
-    compareId(a.fact.provider!,b.fact.provider!) || compareId(a.fact.id,b.fact.id));
-  const fact = accepted[0].fact;
+  // Single-copy reference vectors wrap the evidence in an operation envelope.
+  if (Array.isArray(action.copies) && action.copies.length !== 1) return "unresolved_interval";
+  const copy = Array.isArray(action.copies) ? action.copies[0] : action;
+  if (!copy || typeof copy.id !== "string" || !copy.id) return "unresolved_identity";
+  const fact = candidate(pin,copy);
+  if (typeof fact === "string") return fact;
   if (!fact.run && !fact.dose) return "other_owner";
-  const interval: Span = [Math.min(...accepted.map(a => a.fact.interval![0])), Math.max(...accepted.map(a => a.fact.interval![1]))];
-  return { ...fact, day: typeof action.anchor_day === "string" && action.anchor_day === action.day ? action.day : fact.day, id: action.id, interval,
-    copy_ids: [...keys].sort() };
+  return { ...fact, id: action.id, copy_ids: [JSON.stringify([fact.provider,fact.copy_id])] };
 }

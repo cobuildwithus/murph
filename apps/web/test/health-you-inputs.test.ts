@@ -1578,6 +1578,26 @@ it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into 
   expect(zoneDays(input,[prior,today])).toEqual([prior]);
 });
 
+it("uses the frozen time-3 movement rule after a Tuesday restriction resolves Wednesday", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  const tue = offset(today,-6), wed = offset(tue,1), thu = offset(tue,2);
+  r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "restricted",
+    status: "resolved", title: "Exercise restriction", attributes: { verificationStatus: "confirmed", assertedOn: tue, resolvedOn: wed } }];
+  const input = read(r);
+  expect(input.timeRestrictionFrom).toBe(tue);
+  expect(movementDays(input,true)).not.toContain(thu);
+  expect(movementDays(input)).toContain(thu);
+});
+
+it("treats an unknown onset as active on earlier earning dates until resolution", () => {
+  const r = replica();
+  putAnswer(r,"usual_pace","steady",today);
+  r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "undated",
+    status: "resolved", title: "Arrhythmia", attributes: { verificationStatus: "confirmed", resolvedOn: today } }];
+  expect(zoneDays(read(r),[offset(today,-3),today])).toEqual([today]);
+});
+
 it("prices only attributable original wearable sessions from the published projection", () => {
   const r = replica();
   const day = today;
@@ -1586,8 +1606,8 @@ it("prices only attributable original wearable sessions from the published proje
     { date: day, type: "walk", minutes: 22 },
     { date: day, type: "walk", minutes: 23, zones: { first: 1, minutes: [10,10,3], provider: "apple_health" } },
   ];
-  r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
-  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25 }, { date: day, provider: "manual", minutes: 20 }];
+  r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, id: "circle", start: day+"T00:00:00Z", zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
+  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25, id: "lift", start: day+"T02:00:00Z" }, { date: day, provider: "manual", minutes: 20 }];
   const input = read(r);
   const pin = buildPin(input, day)!;
   const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
@@ -1654,7 +1674,7 @@ it("bounds current and historical workout clearance to confirmed restriction int
   const input = read(r), days = [first,prior,today];
   expect(movementDays(input)).toContain(prior);
   expect(movementDays(input)).not.toContain(first);
-  expect(zoneDays(input,days)).toEqual([prior]);
+  expect(zoneDays(input,days)).toEqual([]);
   r.entities = [{ ...r.entities[2], status: "active", attributes: { substance: "beta blocker", startedOn: prior } }];
   expect(zoneDays(read(r),days)).toEqual([first]);
 });

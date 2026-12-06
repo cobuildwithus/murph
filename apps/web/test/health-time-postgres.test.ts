@@ -1,4 +1,4 @@
-import { pendingBoundaryScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -81,13 +81,25 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     expect(replayWeek(storedPin(rows)!.pin,rows).balance).toEqual(original.balance);
   });
 
+  it.each(["legacy","recorded","absolute"] as const)("uses qualified %s run receipts in four-week history", async method => {
+    vi.useFakeTimers({toFake:["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await historicalReceiptScenario(await member(65),method); } finally { vi.useRealTimers(); }
+  },30000);
+
   it("prices typed wearable runs and deduplicates a recorder under the member lock", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
     try { await typedRunScenario(await member(21)); } finally { vi.useRealTimers(); }
   },30000);
 
-  it.each([["arrival, seal and moved secondary",pendingBoundaryScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+  it.each(["run","ride"] as const)("reserves a cross-midnight recorder %s against the opposite device classification", async kind => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await reversedWorkoutScenario(await member(65),kind); } finally { vi.useRealTimers(); }
+  },30000);
+
+  it.each([["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
     "%s", async (_label, scenario) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));

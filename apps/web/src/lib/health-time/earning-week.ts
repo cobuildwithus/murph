@@ -34,7 +34,7 @@ export const earningVersions = { modelVersion: MODEL_VERSION, catalogVersion: ca
 export function replayWeek(pin: PacedPin, rows: readonly OpenedRow[]) {
   const week = new PacedWeek(pin);
   for (const row of rows) {
-    if (row.kind === "week_pin") continue;
+    if (row.kind === "week_pin" || row.kind === "workout_alias") continue;
     if (row.kind === "week_seal") {
       const closed = week.seal(z.iso.date().parse(row.settlement.state.asOf));
       if (closed.reason !== "sealed") throw Error("Invalid stored week seal.");

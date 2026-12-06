@@ -4,7 +4,8 @@ import {
   type StrengthSession,
   type ProjectedActivitySession,
 } from "./activity-session-types.ts";
-import { activityTextMatchesKind, addDaysToIsoDate, isStrictIsoDate } from "@murphai/contracts";
+import { activityTextMatchesKind, addDaysToIsoDate, isStrictIsoDate, isStrictIsoDateTime } from "@murphai/contracts";
+import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { resolveExperimentSessionStatus } from "../experiment-adherence.ts";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import type { VaultReadModel } from "../read-model.ts";
@@ -100,6 +101,10 @@ const zoneProviders: Record<string, NonNullable<ProjectedActivitySession["zones"
   google_health: "google_health",
 };
 
+function workoutInterval(row: WearableMetricCandidate) {
+  return { ...(row.sessionStartAt && isStrictIsoDateTime(row.sessionStartAt) && { start: row.sessionStartAt }), ...(row.sessionEndAt && isStrictIsoDateTime(row.sessionEndAt) && { end: row.sessionEndAt }) };
+}
+
 function sessionZones(row: WearableMetricCandidate): ProjectedActivitySession["zones"] {
   const zones = row.heartRateZones;
   if (!zones?.length || zones.length > 20) return;
@@ -145,8 +150,9 @@ export function projectActivitySessions(
   const lifts = [...recent, ...loggedLifts.filter(usable)].filter(row => isStrengthType(row.activityType));
   const strengthSessions: StrengthSession[] = lifts.map(row => {
     const id = row.recordIds[0] ?? row.sessionStartAt;
-    return { date: row.date, minutes: row.value, provider: resolveActivitySessionCandidatePublicProvider(row),
-      ...(id && { id }) };
+    const provider = resolveActivitySessionCandidatePublicProvider(row);
+    return { date: row.date, minutes: row.value, provider,
+      ...(workoutProviderFamily(provider) && workoutInterval(row)), ...(id && { id }) };
   }).sort((a, b) => a.date.localeCompare(b.date));
   const activitySessions = [...groupMetricCandidatesByDate(recent.filter(row => row.date >= from))]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -158,9 +164,10 @@ export function projectActivitySessions(
         const detail = type === "other" && detailedType(row.activityType);
         const source = originals.get(row.candidateId);
         const zones = source && sessionZones(source);
-        const session = {date, minutes:row.value, ...(zones && {zones})};
+        const interval = source && zones ? { ...workoutInterval(source), id: source.candidateId } : {};
+        const session = {date, minutes:row.value, ...interval, ...(zones && {zones})};
         if (detail) detailedWorkouts.push({ ...session, type: detail });
-        return [{date,type,minutes:row.value,...(!detail && zones && {zones})}];
+        return [{date,type,minutes:row.value,...(!detail && zones && {zones,...interval})}];
       });
     });
   return { activitySessions, detailedWorkouts, strengthSessions };

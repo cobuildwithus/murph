@@ -19,19 +19,20 @@ function workoutProvenance(externalRef: unknown, origin: Record<string,unknown>,
   if (!junction && !oura && !whoop) return null;
   const provider = workoutProviderFamily(origin.sourceProviderSlug);
   if (!provider || !ref?.resourceId) return null;
-  const deleted = oura ? deletions.get(ref.resourceId) : undefined;
+  const deleted = oura || whoop ? deletions.get(JSON.stringify([system,ref.resourceId])) : undefined;
   if (deleted !== undefined && !(Date.parse(ref.version ?? "") > deleted)) return null;
   return { provider, junction, whoop, resourceId: ref.resourceId };
 }
 
-export function ouraWorkoutDeletions(entities: readonly CanonicalEntity[]) {
+export function workoutDeletions(entities: readonly CanonicalEntity[]) {
   const revisions = new Map<string, number>();
   for (const entity of entities) {
     if (!isDeletionSentinelObservation(entity)) continue;
     const ref = readWearableExternalRef(entity.attributes.externalRef);
-    if (ref?.system !== "oura" || ref.resourceType !== "workout" || !ref.resourceId) continue;
+    if ((ref?.system !== "oura" && ref?.system !== "whoop") || ref.resourceType !== "workout" || !ref.resourceId) continue;
     const time = Date.parse(ref.version ?? "");
-    if (Number.isFinite(time)) revisions.set(ref.resourceId, Math.max(time, revisions.get(ref.resourceId) ?? -Infinity));
+    const key = JSON.stringify([ref.system,ref.resourceId]);
+    if (Number.isFinite(time)) revisions.set(key, Math.max(time, revisions.get(key) ?? -Infinity));
   }
   return revisions;
 }

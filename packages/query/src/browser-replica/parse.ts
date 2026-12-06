@@ -72,6 +72,7 @@ const sessionSchema = z.object({
   type: z.enum(["run", "walk", "sauna", "hiit", "basketball", "other"]),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
   minutes: z.number().positive().max(1440),
+  start: z.isoDateTime({offset:true}).optional(), end: z.isoDateTime({offset:true}).optional(), id: z.string().optional(),
   zones: z.object({
     provider: z.enum(["whoop", "garmin", "apple_watch", "apple_health", "fitbit", "google_health"]),
     first: z.number().int().min(0).max(20),
@@ -83,6 +84,7 @@ const strengthSessionsSchema = z.array(z.object({
   date: z.iso.date(),
   minutes: z.number().positive().max(1440),
   provider: z.string(),
+  start: z.isoDateTime({offset:true}).optional(), end: z.isoDateTime({offset:true}).optional(),
   id: z.string().optional(),
 }));
 const activitySessionsSchema = z.array(sessionSchema);

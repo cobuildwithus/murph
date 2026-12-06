@@ -194,6 +194,7 @@ export interface JunctionCompanionHrvRmssdSnapshotEntry {
 }
 
 export interface JunctionSnapshotInput {
+  preparedWorkoutEvidence?: boolean;
   accountId?: string | number;
   importedAt?: string | number | Date;
   windowStart?: string | number | Date;
@@ -247,6 +248,7 @@ type MealNutritionTotals = NonNullable<MealNutrition["totals"]>;
 type MealNutritionTotalKey = keyof MealNutritionTotals;
 
 interface ResourceContext {
+  workoutEvidence?: { workoutRecorder?: unknown; workoutIdentity?: unknown };
   resource: string;
   resourceSlug: string;
   identityKind: "summary" | "timeseries";
@@ -261,6 +263,7 @@ interface ResourceContext {
 }
 
 interface NormalizationContext {
+  preparedWorkoutEvidence?: boolean;
   defaultTimeZone?: string;
   importedAt?: string;
   windowStart?: string;
@@ -301,6 +304,7 @@ interface MetricDescriptor {
 }
 
 const junctionSnapshotSchema = z.object({
+  preparedWorkoutEvidence: z.boolean().optional(),
   accountId: z.union([z.string(), z.number()]).optional(),
   importedAt: z.union([z.string(), z.number(), z.date()]).optional(),
   windowStart: z.union([z.string(), z.number(), z.date()]).optional(),
@@ -1227,6 +1231,7 @@ export function normalizeJunctionSnapshot(
     return normalized ? [normalized] : [];
   });
   const context: NormalizationContext = {
+    preparedWorkoutEvidence: snapshot.preparedWorkoutEvidence,
     defaultTimeZone: providerContext.defaultTimeZone,
     importedAt,
     windowStart,
@@ -7658,17 +7663,29 @@ function localDayKeyAtMs(timestampMs: number, timeZone: string): string | undefi
   }
 }
 
-function isOriginalWorkoutDevice(entry: PlainObject, resourceContext: ResourceContext, identityFields: unknown[]) {
-  if (!identityFields.every(Boolean)) return false;
+function isOriginalWorkoutDevice(entry: PlainObject, recorder: DeviceDataOrigin, deviceId: string | undefined) {
   // Bind the sport and endpoints to this record's device, independently of connection defaults.
-  const recorder = resolveJunctionOrigin(entry);
-  const deviceId = firstStringFromPaths(entry, ["source.device_id","source.deviceId","sourceDeviceId","source_device_id","device_id","deviceId"]);
   const hardware = ["watch", "ring", "fitness_tracker", "fitness-tracker", "band", "strap", "chest_strap"].includes(recorder.sourceType ?? "") ||
     (recorder.sourceType === "wearable" && Boolean(deviceId));
   const app = firstStringFromPaths(entry, ["source.app_id","source.appId","sourceAppId","source_app_id"]);
   const apple = workoutProviderFamily(recorder.sourceProviderSlug) === "apple";
-  return hardware && recorder.sourceProviderSlug === resourceContext.sourceProviderSlug && eligibleWorkoutSource(entry) &&
+  return hardware && Boolean(recorder.sourceProviderSlug) && eligibleWorkoutSource(entry) &&
     (!apple || (recorder.sourceType === "watch" && /^com\.apple\.health\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(app ?? "")));
+}
+
+/** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
+export function junctionWorkoutEvidence(entry: PlainObject) {
+  const origin = resolveJunctionOrigin(entry);
+  const id = firstStringFromPaths(entry,JUNCTION_WORKOUT_STABLE_ID_PATHS);
+  const device = firstStringFromPaths(entry,["source.device_id","source.deviceId","sourceDeviceId","source_device_id","device_id","deviceId"]);
+  const scope = device ?? origin.sourceInstanceId;
+  const workoutIdentity = scope && id ? shortHash([origin.sourceProviderSlug,scope,id]) : undefined;
+  return { workoutRecorder: isOriginalWorkoutDevice(entry,origin,device) ? origin.sourceProviderSlug : null,
+    ...(workoutIdentity && { workoutIdentity }) };
+}
+
+function hasWorkoutAttestation(entry: PlainObject, context: ResourceContext, identity: unknown[]) {
+  return identity.every(Boolean) && context.workoutEvidence?.workoutRecorder === context.sourceProviderSlug && eligibleWorkoutSource(entry);
 }
 
 function pushWorkoutSummary(
@@ -7746,7 +7763,7 @@ function pushWorkoutSummary(
   const workoutMetrics = buildWorkoutSessionMetrics(entry);
 
   const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
-  if (isOriginalWorkoutDevice(entry, resourceContext, [startAt, endAt, sourceWorkoutId, sport])) origin.normalizerVersion = "junction-workout.v2";
+  if (hasWorkoutAttestation(entry,resourceContext,[startAt,endAt,sourceWorkoutId,sport])) origin.normalizerVersion = "junction-workout.v2";
   context.events.push(stripUndefined({
     kind: "activity_session",
     occurredAt,
@@ -9589,6 +9606,9 @@ function buildResourceContext(input: {
   return {
     resource: input.resource,
     resourceSlug: input.resourceSlug,
+    ...(input.resource === "workouts" && { workoutEvidence: input.context.preparedWorkoutEvidence
+      ? { workoutRecorder: input.entry.workoutRecorder, workoutIdentity: input.entry.workoutIdentity }
+      : junctionWorkoutEvidence(input.entry) }),
     identityKind: input.identityKind,
     sourceProviderSlug,
     origin,
@@ -9759,6 +9779,10 @@ function buildStableSummaryResourceId(
       ? firstStringFromPaths(entry, JUNCTION_MEAL_STABLE_ID_PATHS)
     : firstStringFromPaths(entry, JUNCTION_GENERIC_SUMMARY_ID_PATHS);
 
+  if (resourceContext.resource === "workouts") {
+    const identity = resourceContext.workoutEvidence?.workoutIdentity;
+    if (typeof identity === "string" && /^[a-f0-9]{16}$/u.test(identity)) return `${resourceContext.resourceSlug}-${identity}`;
+  }
   if (explicitId) {
     return `${resourceContext.resourceSlug}-${shortHash([
       resourceContext.sourceProviderSlug,

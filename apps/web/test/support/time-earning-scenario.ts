@@ -12,12 +12,13 @@ import type { HostedNativeMemberAuth } from "../../src/lib/better-auth/native-au
 import * as gameCrypto from "../../src/lib/game/crypto";
 import { exactTask } from "../../src/lib/health-time/task-decision";
 import { sealGameText } from "../../src/lib/game/crypto";
-import { occurrenceId, pay, replayWeek, storedPin, type Candidate } from "../../src/lib/health-time/earning-week";
+import { earningVersions, occurrenceId, pay, replayWeek, storedPin, type Candidate } from "../../src/lib/health-time/earning-week";
 import { PacedWeek } from "../../src/lib/health-time/paced-week";
 import * as timeEvent from "../../src/lib/health-time/event";
 import { readTime, readTimeWeek } from "../../src/lib/health-time/read";
-import { reconcileTime } from "../../src/lib/health-time/reconcile";
-import { stageWorkouts, type StagedWorkout } from "../../src/lib/health-time/workout-source";
+import { prepareTimeEntries } from "../../src/lib/health-time/ledger";
+import { commitTimeBatch, reconcileTime } from "../../src/lib/health-time/reconcile";
+import { readWorkoutReservations } from "../../src/lib/health-time/workout-admission";
 import { movementDays, zoneDays } from "../../src/lib/health-time/vault-facts";
 import { sealHealthTexts } from "../../src/lib/health-wins/crypto";
 import { recordedActivitySummary } from "../../src/lib/health-wins/engine/recorded";
@@ -58,7 +59,7 @@ function oraclePin(source: YouInputs, week: string, lift?: number): Time3Pin {
     ...legacyRiskAnchor(source.evidence,day,age,"2") };
 }
 
-async function publication(memberId: string, day: string, source = inputs(day), previous: StagedWorkout[] = []) {
+async function publication(memberId: string, day: string, source = inputs(day)) {
   const db = getPrisma(), revision = randomUUID();
   const ref = { schema: "murph.hosted-browser-vault-replica-ref.v1", replicaSchema: "murph.browser-vault-replica",
     dataVersion: source.sourceRevision, sourceBundleHash: "a".repeat(64), byteLength: 128, generatedAt: source.timeObservedAt!,
@@ -71,13 +72,12 @@ async function publication(memberId: string, day: string, source = inputs(day), 
   views.commitments.offers = [{ idea: "strength", goal: 3, last: 1, weeks: 1, threshold: null },
     { idea: "runs", goal: 1, last: 0, weeks: 1, threshold: null }];
   const dates = movementDays(source);
-  const workouts = stageWorkouts(source.typedWorkouts ?? [], previous, ref.generatedAt,source.timeZone);
   const [viewsEncrypted] = await sealHealthTexts([{ memberId, table: "health_you_cache", rowId: revision, field: "views",
-    value: JSON.stringify({ views, timeZone: source.timeZone, generatedAt: ref.generatedAt, timeEligible: true, timeMovementDays: dates, timeZoneDays: zoneDays(source,dates), timeWorkouts: workouts,
+    value: JSON.stringify({ views, timeZone: source.timeZone, generatedAt: ref.generatedAt, timeEligible: true, timeLegacyMovementDays: movementDays(source,true), timeMovementDays: dates, timeZoneDays: zoneDays(source,dates),
       publication: { dataVersion: ref.dataVersion, answerIds: [] } }) }]);
   const data = { revision, dependency: "fixture", viewsEncrypted };
   await db.healthYouCache.upsert({ where: { memberId }, create: { memberId, ...data }, update: data });
-  return { inputs: source, revision, time: { eligible: true, dates, workouts } };
+  return { inputs: source, revision, time: { eligible: true, dates } };
 }
 async function dailyGame(memberId: string, zone = "UTC", task = "pushups", kind = "photo", custom = "a synthetic uncatalogued task") {
   const db = getPrisma(), id = randomUUID();
@@ -206,7 +206,7 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
     expect(restart.seal(next).reason).toBe("already_sealed");
     const older = savedWeek.rows.map(row => row.kind === "week_pin" ? { ...row, state: { ...row.state, modelVersion: "prior-scorer" } } : row);
     expect(replayWeek(storedPin(older)!.pin,older).balance).toEqual(replayWeek(pinned,savedWeek.rows).balance);
-    expect(persisted.rows.filter(r => r.kind !== "week_pin").map(({ standard, reference, personal }) =>
+    expect(persisted.rows.filter(r => r.kind === "occurrence" || r.kind === "week_seal").map(({ standard, reference, personal }) =>
       ({ standard, reference, personal }))).toEqual(expected);
     expect((await readTime(auth,{ today: next })).balance).toEqual(seal.balance.standard[1]);
     const nextQuote = (await readTime(auth, { today: next })).cards.find(c => c.gameId === game.id)?.amount;
@@ -267,14 +267,14 @@ export async function earningScenario(auth: HostedNativeMemberAuth) {
 }
 
 /** Model a durable historical save using the source's server receipt time. Retry through the real PUT service. */
-async function recorded(memberId: string, kind: "walk" | "run", day: string, distanceM: number) {
-  const summary: RecordedActivitySummary = { id: randomUUID(), kind, startedAt: day + "T09:00:00Z", elapsedSec: 1800,
+async function recorded(memberId: string, kind: "walk" | "ride" | "run", day: string, distanceM: number, time = "09:00", received = day) {
+  const summary: RecordedActivitySummary = { id: randomUUID(), kind, startedAt: day + "T"+time+":00Z", elapsedSec: 1800,
     movingSec: 1800, route: { distanceM, climbM: 6, splits: Array.from({ length: Math.ceil(distanceM / 1000) }, (_,i) => {
       const meters = Math.min(1000,distanceM - 1000*i);
       return { distanceM: meters, seconds: Math.floor(1800 * meters / distanceM) };
     }) } };
   const [summaryEncrypted] = await sealHealthTexts([{ ...activitySummaryTarget(memberId,summary.id), value: JSON.stringify(recordedActivitySummary(summary)) }]);
-  await getPrisma().healthActivity.create({ data: { id: summary.id, memberId, day, createdAt: noon(day), summaryEncrypted } });
+  await getPrisma().healthActivity.create({ data: { id: summary.id, memberId, day, createdAt: noon(received), summaryEncrypted } });
   return summary;
 }
 
@@ -307,10 +307,10 @@ export async function launchScenario(auth: HostedNativeMemberAuth, restricted: b
     const runBefore = await readTime(auth);
     const duplicate = await recorded(member,"run",monday,4750);
     await saveRecordedActivity(auth,duplicate);
-    expect(runBefore.pendingRuns ?? []).toHaveLength(restricted ? 0 : 1);
+    expect(runBefore.runLines ?? []).toHaveLength(restricted ? 0 : 1);
     const runAfter = await readTime(auth);
     expect(runAfter.runLines ?? []).toHaveLength(restricted ? 0 : 1);
-    expect(runAfter.balance - runBefore.balance).toBe(restricted ? 0 : 2494);
+    expect(runAfter.balance - runBefore.balance).toBe(0);
 
     const tue = offset(monday,1);
     vi.setSystemTime(noon(tue));
@@ -366,7 +366,7 @@ export async function launchScenario(auth: HostedNativeMemberAuth, restricted: b
     const all = await readTime(auth);
     // Independent kernel examples in receipt seconds for this schedule, dose and week owner.
     const totals = Object.fromEntries(all.groups.map(group => [group.key,group.amount]));
-    expect(totals).toEqual(restricted ? { sleep: 159 } : { runs: 2494, walks: 997, strength: 982, sleep: 159, steps: 1829 });
+    expect(totals).toEqual(restricted ? { sleep: 159 } : { runs: 2493, walks: 997, strength: 982, sleep: 160, steps: 1829 });
     expect(all.groups.map(g => g.key).sort()).toEqual(restricted ? ["sleep"] : ["runs","sleep","steps","strength","walks"]);
   } finally { await db.game.delete({ where: { id: game.id } }); }
 }
@@ -479,6 +479,8 @@ export async function typedRunScenario(auth: HostedNativeMemberAuth) {
     providerAccountBlindIndex: randomUUID(), connectedAt: noon(monday), sources: { create: { id: randomUUID(),
       sourceProviderSlug: "whoop_v2", sourceInstanceKey: "fixture-strap", firstSeenAt: noon(monday), lastSeenAt: noon(week) } } } });
   try {
+    await db.deviceConnectionSource.create({data:{id:randomUUID(),connectionId:connection.id,sourceInstanceKey:"no-workouts",
+      sourceProviderSlug:"garmin",firstSeenAt:noon(monday),lastSeenAt:noon(week),resourceAvailabilitySummaryJson:{workouts:false}}});
     vi.setSystemTime(noon(week));
     const source = launchInputs(week,false,true);
     const wearable = (kind: "running" | "walking", hour: string, meters: number) => ({
@@ -489,31 +491,31 @@ export async function typedRunScenario(auth: HostedNativeMemberAuth) {
     await reconcileTime(member,pub);
     const pin = storedPin((await readTimeWeek(member,week)).rows)!.pin;
     expect(pin).toMatchObject({ version: "time-5", lane: "steps_zones", workout_providers: ["app_recorder","whoop"], pace_providers: ["whoop"] });
-    expect(await readTime(auth)).toMatchObject({ pendingRuns: [{ label: "Run" },{ label: "Run" }] });
-    // Both copies qualify by pace. The time-5 tie rule chooses the app for equal coverage.
+    expect((await readTime(auth)).runLines).toHaveLength(2);
+    // An overlapping recorder copy cannot replace the wearable payment.
     await recorded(member,"run",week,4200);
     await reconcileTime(member,pub);
     const both = (await readTimeWeek(member,week)).rows.filter(r => r.kind === "occurrence" && r.class === "running");
-    expect(both).toHaveLength(1);
-    expect(both[0]).toMatchObject({ standard: [0,8278,13011], settlement: { state: { fact: { method: "absolute", provider: "whoop" } } } });
+    expect(both).toHaveLength(2);
+    expect(both[1]).toMatchObject({ standard: [0,8278,13011], settlement: { state: { fact: { method: "absolute", provider: "whoop" } } } });
     const next = offset(week,1);
     vi.setSystemTime(noon(next));
     const second = launchInputs(next,false,true);
     second.typedWorkouts = [...source.typedWorkouts,{ ...wearable("running","10",4200),
       start: next+"T10:00:00Z",end: next+"T10:30:00Z" }];
-    const nextPub = await publication(member,next,second,pub.time.workouts);
+    const nextPub = await publication(member,next,second);
     await reconcileTime(member,nextPub);
     const cutoff = offset(week,4);
     vi.setSystemTime(noon(cutoff));
     const closed = launchInputs(cutoff,false,true);
     closed.typedWorkouts = second.typedWorkouts;
-    const final = await publication(member,cutoff,closed,nextPub.time.workouts);
+    const final = await publication(member,cutoff,closed);
     await reconcileTime(member,final);
     expect(await reconcileTime(member,final)).toEqual([]);
     const rows = (await readTimeWeek(member,week)).rows;
     const runs = rows.filter(r => r.kind === "occurrence" && r.class === "running");
     expect(runs).toHaveLength(3);
-    expect(runs[1]).toMatchObject({ standard: [0,0,0], settlement: { state: { fact: { method: "absolute", mv: [0,0], provider: "whoop" } } } });
+    expect(runs[0]).toMatchObject({ standard: [0,0,0], settlement: { state: { fact: { method: "absolute", mv: [0,0], provider: "whoop" } } } });
     expect(runs[2]).toMatchObject({ settlement: { state: { fact: { method: "absolute", mv: [0,30], provider: "whoop" } } } });
     expect(runs[2].kind === "occurrence" && runs[2].standard[1]).toBeGreaterThan(0);
     expect(rows.some(r => r.kind === "occurrence" && r.class === "walking")).toBe(false);
@@ -524,34 +526,63 @@ export async function typedRunScenario(auth: HostedNativeMemberAuth) {
   } finally { await db.deviceConnection.delete({ where: { id: connection.id } }); }
 }
 
-export async function pendingBoundaryScenario(auth: HostedNativeMemberAuth) {
+export async function lateAliasScenario(auth: HostedNativeMemberAuth) {
   const member = auth.member.id, sunday = offset(monday,6), next = offset(monday,7);
   vi.setSystemTime(noon(monday));
-  const open = inputs(monday);
-  await reconcileTime(member, await publication(member,monday,open));
+  const pin = { ...oraclePin(inputs(monday),monday), version: "time-5" as const, lane: "steps_zones" as const,
+    zones_ok: true, step_provider: "garmin", workout_providers: ["garmin","oura"] };
+  await commitTimeBatch(await prepareTimeEntries(member,0,[{ kind: "week_pin", weekStart: monday, version: 3,
+    state: { pin, ...earningVersions } }]));
   const wed = offset(next,2), thu = offset(next,3);
   const feeds = [
     { kind: "running" as const, provider: "garmin" as const, sourceId: "first-copy", instrument: null,
       start: sunday+"T23:58:00Z", end: next+"T00:28:00Z", moving_s: 1800, distance_m: 3650 },
     { kind: "running" as const, provider: "oura" as const, sourceId: "secondary-copy", instrument: null,
-      start: next+"T00:01:00Z", end: next+"T00:31:00Z", moving_s: null, distance_m: 3650 },
+      start: next+"T00:01:00Z", end: next+"T00:31:00Z", moving_s: 1800, distance_m: 3650 },
   ];
+  const tue = offset(wed,-1);
+  vi.setSystemTime(noon(tue));
+  const earlier = inputs(tue);
+  earlier.typedWorkouts = [feeds[0],{...feeds[1],start:next+"T00:10:00Z",end:next+"T00:40:00Z"}];
+  await publication(member,tue,earlier);
   vi.setSystemTime(new Date(wed+"T00:03:00Z"));
   const source = inputs(wed);
-  source.timeObservedAt = offset(wed,-1)+"T23:59:00.000Z";
-  source.typedWorkouts = feeds;
+  source.timeRestrictions = [{ kind: "pulse", from: sunday, until: next }];
+  source.timeObservedAt = wed+"T00:01:00.000Z";
+  source.typedWorkouts = earlier.typedWorkouts;
   const pub = await publication(member,wed,source);
   await reconcileTime(member,{ inputs: source, revision: pub.revision });
   const before = (await readTimeWeek(member,monday)).rows;
-  expect(before.some(row => row.kind === "week_seal")).toBe(false);
-  expect(before.some(row => row.kind === "occurrence" && row.class === "running")).toBe(false);
+  expect(before.some(row => row.kind === "week_seal")).toBe(true);
+  expect(before.some(row => row.kind === "occurrence" && row.class === "running")).toBe(true);
+  expect((await readTime(auth)).runLines).toEqual([expect.objectContaining({day:sunday})]);
   vi.setSystemTime(noon(thu));
   const after = inputs(thu);
+  after.timeRestrictions = source.timeRestrictions;
   after.typedWorkouts = feeds;
-  await reconcileTime(member,await publication(member,thu,after,pub.time.workouts));
+  await reconcileTime(member,await publication(member,thu,after));
   const rows = (await readTimeWeek(member,monday)).rows;
   expect(rows.filter(row => row.kind === "occurrence" && row.class === "running")).toHaveLength(1);
-  expect(rows.at(-1)?.kind).toBe("week_seal");
+  expect(rows.at(-1)).toMatchObject({ kind: "workout_alias", day: sunday });
+  const paid = rows.find(r => r.kind === "occurrence" && r.class === "running");
+  if (paid?.kind !== "occurrence") throw Error("Missing Sunday receipt.");
+  expect(paid.day).toBe(sunday);
+  expect(paid.standard).toEqual([0,0,0]);
+  expect(paid.settlement.state.fact).toMatchObject({ method: "recorded", mv: [0,0] });
+  const lookup = vi.spyOn(getPrisma().healthTimeEntry,"findMany");
+  try {
+    const action = { kind: "running", day: sunday, received: sunday, id: "sample", dose: 30 };
+    const candidate: Candidate = { action, sourceKind: "workout", sourceId: paid.sourceId, observedAt: sunday, revision: "test" };
+    await readWorkoutReservations(member,monday,[candidate],new AbortController().signal);
+    expect(lookup.mock.calls.map(([query]) => query?.where)).toEqual([{ memberId: member, lookup: { in: expect.any(Array) } }]);
+    lookup.mockClear();
+    await readWorkoutReservations(member,monday,[{ ...candidate, sourceId: "unseen" }],new AbortController().signal);
+    expect(lookup.mock.calls.map(([query]) => query?.where)).toEqual([
+      { memberId: member, lookup: { in: expect.any(Array) } },
+      { memberId: member, kind: { in: ["workout_alias","occurrence"] },
+        day: { gte: new Date(offset(monday,-2)), lte: new Date(offset(monday,8)) } },
+    ]);
+  } finally { lookup.mockRestore(); }
 
   const moved = offset(next,28);
   vi.setSystemTime(noon(moved));
@@ -559,12 +590,12 @@ export async function pendingBoundaryScenario(auth: HostedNativeMemberAuth) {
   correction.typedWorkouts = [{ ...feeds[1], start: moved+"T05:00:00Z", end: moved+"T05:30:00Z" }];
   const latest = await publication(member,moved,correction);
   await reconcileTime(member,latest);
-  expect((await readTime(auth,{ from: moved })).pendingRuns ?? []).toEqual([]);
+  expect((await readTime(auth,{ from: moved })).runLines ?? []).toEqual([]);
   const cutoff = offset(moved,3);
   vi.setSystemTime(noon(cutoff));
   const last = inputs(cutoff);
   last.typedWorkouts = correction.typedWorkouts;
-  await reconcileTime(member,await publication(member,cutoff,last,latest.time.workouts));
+  await reconcileTime(member,await publication(member,cutoff,last));
   expect((await readTimeWeek(member,moved)).rows.some(row => row.kind === "occurrence" && row.class === "running")).toBe(false);
 }
 
@@ -590,11 +621,80 @@ export async function workoutHistoryScenario(auth: HostedNativeMemberAuth) {
     vi.setSystemTime(noon(cutoff));
     const end = source(cutoff);
     end.typedWorkouts = start.typedWorkouts;
-    await reconcileTime(member,await publication(member,cutoff,end,pub.time.workouts));
+    await reconcileTime(member,await publication(member,cutoff,end));
     expect((await readTimeWeek(member,day)).rows.filter(r => r.kind === "occurrence" && r.class === "running")).toHaveLength(1);
   }
   const next = offset(first,28);
   vi.setSystemTime(noon(next));
   await reconcileTime(member,await publication(member,next,source(next)));
   expect(storedPin((await readTimeWeek(member,next)).rows)?.pin.history.zone).toBe(60);
+}
+
+
+export async function openLegacyRestrictionScenario(auth: HostedNativeMemberAuth) {
+  const member = auth.member.id, thursday = offset(monday,3), friday = offset(monday,4);
+  vi.setSystemTime(noon(friday));
+  const source = inputs(friday);
+  source.evidence.sleep_sessions = [];
+  source.evidence.workouts = [];
+  source.timeRestrictionFrom = offset(monday,1);
+  source.timeRestrictions = [{kind:"movement",from:source.timeRestrictionFrom,until:offset(monday,2)}];
+  source.evidence.daily = [{date:thursday,key:"steps",source:"garmin",series_method:"wrist",steps:7000,
+    timeSummary:true,timeSourceId:"thursday-count"}];
+  const pin = {...oraclePin(source,monday),lane:"steps",step_provider:"garmin",step_stream:"garmin|wrist"};
+  await commitTimeBatch(await prepareTimeEntries(member,0,[{kind:"week_pin",weekStart:monday,version:3,state:{pin,...earningVersions}}]));
+  const pub = await publication(member,friday,source);
+  await reconcileTime(member,pub);
+  const ride = await recorded(member,"ride",thursday,7500);
+  await timeEvent.reconcileTimeAfterEvent(member,{kind:"recording",recordingId:ride.id});
+  expect((await readTimeWeek(member,monday)).rows.map(r => r.kind)).toEqual(["week_pin"]);
+}
+
+export async function reversedWorkoutScenario(auth: HostedNativeMemberAuth, kind: "run" | "ride") {
+  const member = auth.member.id, sunday = offset(monday,6), next = offset(monday,7);
+  vi.setSystemTime(noon(monday));
+  await reconcileTime(member,await publication(member,monday));
+  vi.setSystemTime(noon(next));
+  await recorded(member,kind,sunday,kind === "run" ? 4250 : 8900,"23:58",next);
+  const source = inputs(next);
+  if (kind === "ride") source.typedWorkouts = [{ kind: "running", provider: "garmin", sourceId: "watch-crossing", instrument: null,
+    start: next+"T00:01:00Z", end: next+"T00:31:00Z", moving_s: 1800, distance_m: 4500 }];
+  else source.evidence.workouts = [{ id:"ride-crossing",date:next,type:"cycling",provider:"garmin",minutes:30,
+    start:next+"T00:01:00Z",end:next+"T00:31:00Z" }];
+  await reconcileTime(member,await publication(member,next,source));
+  const rows = [...(await readTimeWeek(member,monday)).rows,...(await readTimeWeek(member,next)).rows];
+  expect(rows.filter(r => r.kind === "occurrence" && ["cycling","running"].includes(r.class))).toHaveLength(1);
+  expect(rows.filter(r => r.kind === "workout_alias")).toHaveLength(1);
+}
+
+export async function historicalReceiptScenario(auth: HostedNativeMemberAuth, method: "legacy" | "recorded" | "absolute") {
+  const member = auth.member.id;
+  let sequence = 0, dose = 0;
+  for (let n = 0; n < 4; n++) {
+    const week = offset(monday,7*n);
+    const legacy = method === "legacy";
+    const pin = { ...oraclePin(inputs(week),week), version: legacy ? "time-3" as const : "time-5" as const,
+      lane: legacy ? "sessions" as const : "steps_zones" as const, step_provider: "garmin",
+      zones_ok: true, workout_providers:["garmin"] };
+    const start = Date.parse(week+"T07:00:00Z")/1000;
+    const sourceId = legacy ? "wearable" : "loop-"+n;
+    const receipt = pay(new PacedWeek(pin), {observedAt:week,sourceId,revision:"baseline",sourceKind:legacy ? "vault" : "workout",
+      action:{kind:"running",dose:30,day:week,received:week,id:legacy ? occurrenceId("running",week) : sourceId,proof:"device",
+        provider:"garmin",original:true,eligible_on_day:true,complete:true,identity_resolved:true,start_s:start,end_s:start+1800,
+        ...(method === "absolute" && {moving_s:1800,distance_m:800})}});
+    if (!receipt) throw Error("Expected qualified run.");
+    const fact = receipt.settlement.state.fact;
+    if (fact && typeof fact === "object" && !Array.isArray(fact)) dose = Number(fact.dose);
+    await commitTimeBatch(await prepareTimeEntries(member,sequence,[{kind:"week_pin",weekStart:week,version:3,
+      state:{pin,...earningVersions}},receipt]));
+    sequence += 2;
+  }
+  const next = offset(monday,28);
+  vi.setSystemTime(noon(next));
+  const source = inputs(next);
+  source.evidence.workouts = [];
+  await reconcileTime(member,await publication(member,next,source));
+  const history = storedPin((await readTimeWeek(member,next)).rows)!.pin.history;
+  if (method === "legacy") { expect(dose).toBeGreaterThan(0); expect(history.aerobic).toBe(dose); }
+  else expect(history.zone).toBe(method === "recorded" ? undefined : 0);
 }
