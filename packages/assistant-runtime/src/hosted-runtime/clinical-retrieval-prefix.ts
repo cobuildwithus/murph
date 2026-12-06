@@ -14,10 +14,15 @@ import {
 type Repeat = NonNullable<Awaited<ReturnType<typeof checkRepeatedClinicalPage>>>;
 export type ClinicalPagePayload = Pick<Checkpoint, "pages" | "attachments" | "documentAttachments">;
 type PageBytes = Pick<ClinicalPagePayload, "pages" | "attachments">;
-type SavedPage = Partial<PageBytes> & { manifestContent?: string; manifestSha256?: string; previous?: Repeat["previous"] };
+type SavedPage = Partial<PageBytes> & { manifestContent?: string; manifestSha256?: string };
 const prefixSchema = "clinical-retrieval-prefix.v1";
 export class InvalidClinicalRetrievalPrefix extends Error {}
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/** A failed system read is not damage: rethrow so the wake retries with the companion intact. */
+function isTransientReadError(error: unknown) {
+  return error instanceof Error && "syscall" in error && "code" in error && error.code !== "ENOENT";
+}
 
 function pendingPageDigest(page: Checkpoint["pages"][number]) {
   const descriptor = [page.queryScopeId, page.sliceId, page.resourceType, page.pageUrlHash];
@@ -133,8 +138,9 @@ export class ClinicalRetrievalPrefix {
       }
       this.previous = previous;
       return live;
-    } catch {
+    } catch (error) {
       this.finish();
+      if (isTransientReadError(error)) throw error;
       return null;
     }
   }
@@ -197,14 +203,12 @@ export class ClinicalRetrievalPrefix {
   async page(index: number) {
     try {
       const saved = await this.readSlot(index);
-      const manifestContent = saved.manifestContent ?? saved.previous?.manifestContent;
-      if (!manifestContent || (saved.manifestContent && hash(manifestContent) !== saved.manifestSha256)) {
-        throw new Error("Invalid clinical prefix manifest.");
-      }
+      const manifestContent = saved.manifestContent;
+      if (!manifestContent || hash(manifestContent) !== saved.manifestSha256) throw new Error("Invalid clinical prefix manifest.");
       const manifest = clinicalRawManifestV3Schema.parse(JSON.parse(manifestContent));
       const file = manifest.resourceFiles[0]!;
       const bytes = index === 0 ? this.anchor! : saved;
-      const content = bytes.pages?.[0]?.content ?? saved.previous?.page.content;
+      const content = bytes.pages?.[0]?.content;
       const batchIndex = this.anchor!.batchIndex + index;
       if (content === undefined || !bytes.attachments || manifest.connectionId !== this.identity.connectionId || manifest.batch?.runId !== this.identity.retrievalJobId
         || manifest.batch.index !== batchIndex || file.sha256 !== hash(content)) throw new Error("Clinical prefix page mismatch.");
@@ -215,6 +219,7 @@ export class ClinicalRetrievalPrefix {
       const previous = { manifestContent, manifestPath: this.manifestPath(batchIndex), page: { content, relativePath: file.relativePath } };
       return { previous, payload };
     } catch (cause) {
+      if (isTransientReadError(cause)) throw cause;
       throw new InvalidClinicalRetrievalPrefix("Unusable staged clinical page.", { cause });
     }
   }
