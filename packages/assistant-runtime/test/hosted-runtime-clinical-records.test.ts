@@ -457,10 +457,14 @@ describe("hosted clinical records maintenance", () => {
     expect(await readFile(manifestPath, "utf8")).toBe(bytes);
   });
 
-  // A completed job whose fact matched the Observation keeps the slice order these
-  // syncs use; a held conflict also covers the documents slice running first.
-  it.each([{ conflict: false, documentsFirst: false }, { conflict: true, documentsFirst: false }, { conflict: true, documentsFirst: true }])(
-    "restores a document measurement after Observation withdrawal (%o)", async ({ conflict, documentsFirst }) => {
+  // Each case starts with a document fact decided by the Observation. Daily sync reuses an
+  // unchanged match; a held conflict or a one-time import publishes, so enrichment plans after
+  // the whole retrieval. With documents first, daily sync restores a reused match on the next repeat.
+  it.each([
+    { conflict: false, documentsFirst: false, daily: true }, { conflict: false, documentsFirst: true, daily: true },
+    { conflict: true, documentsFirst: true, daily: true }, { conflict: false, documentsFirst: true, daily: false },
+    { conflict: true, documentsFirst: true, daily: false },
+  ])("restores a document measurement after Observation withdrawal (%o)", async ({ conflict, documentsFirst, daily }) => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const documentId = "pulse-report";
     const body = bundle([{ resourceType: "DocumentReference", id: documentId, status: "current",
@@ -470,7 +474,7 @@ describe("hosted clinical records maintenance", () => {
     const sync = (generation: number) => {
       const withdrawn = generation >= 3;
       const runId = `overlap-recovery-${generation}`;
-      const scopes = [...RUN.requestedScopes, ...documentRun().requestedScopes];
+      const scopes = [...RUN.requestedScopes, ...documentRun().requestedScopes, ...(daily ? ["offline_access"] : [])];
       const run = { ...RUN, runId, retrievalJobId: runId, generation, fetchedAt: `2026-08-0${generation}T12:00:00.000Z`,
         requestedScopes: scopes, grantedScopes: scopes, retrievalSlices: documentsFirst
           ? [...documentRun().retrievalSlices, ...RUN.retrievalSlices] : [...RUN.retrievalSlices, ...documentRun().retrievalSlices] };
@@ -499,19 +503,24 @@ describe("hosted clinical records maintenance", () => {
       status: conflict ? "blocked" : "complete", counts: { created: 0, existing: conflict ? 0 : 1, held: conflict ? 1 : 0 } });
     const initial = await storageUsage(".");
     const second = await sync(2);
-    if (conflict) {
-      // The hold depends on another source's fact, so the page publishes and plans after the whole retrieval.
-      expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 3 } });
-      await drainClinicalEnrichment();
-    } else {
+    const reused = daily && !conflict;
+    if (reused) {
       expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
       expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
       expect(await storageUsage(".")).toEqual(initial);
+    } else {
+      expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 3 } });
+      await drainClinicalEnrichment();
     }
     expect(await measurements()).toMatchObject([{ attributes: { externalRef: { resourceType: "observation", resourceId: "pulse-reading" } } }]);
 
     expect(await sync(3)).toMatchObject({ status: "completed", counts: { retractedCount: 1 } });
     expect(await measurements()).toEqual([]);
+    let generation = 4;
+    if (reused && documentsFirst) {
+      expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
+      expect(await sync(generation++)).toMatchObject({ status: "completed", counts: { rawFileCount: 3 } });
+    }
     const repair = await readNextClinicalEnrichment({ vaultRoot });
     expect(repair).toMatchObject({ status: "apply" });
     await drainClinicalEnrichment();
@@ -519,13 +528,13 @@ describe("hosted clinical records maintenance", () => {
     expect(restored).toMatchObject([{ attributes: { externalRef: { resourceType: "document-reference", resourceId: documentId,
       facet: expect.stringMatching(/^document-extraction-/u) }, measurements: [{ metric: "heart-rate", value: 76 }] } }]);
     const before = await storageUsage(".");
-    expect(await sync(4)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+    expect(await sync(generation++)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
     expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
     expect(await measurements()).toEqual(restored);
     expect(await storageUsage(".")).toEqual(before);
 
     await deleteEvent({ vaultRoot, eventId: restored[0]!.entityId });
-    expect(await sync(5)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
+    expect(await sync(generation)).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
     expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
     expect(await measurements()).toEqual([]);
   });

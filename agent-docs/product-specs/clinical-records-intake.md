@@ -1149,15 +1149,15 @@ this comparison. A still-unavailable attachment or still-ineligible parent can
 retain its hold. A newly available download goes through ordinary publication
 and enrichment admission. The enrichment owner checks cached proposals against
 current facts under the retained parent revision. Reuse requires zero records
-to apply and proof that the same items still have the same holds. A blocked job
-reuses only holds that its own source decides; a hold or match that rests on
-another source's canonical fact publishes, because a later slice of the same
-retrieval can withdraw that fact and the fresh job plans after the whole
-retrieval. If another source withdraws a conflicting observation, the new job
-can apply the document fact. A completed job checks canonical facts as they
-stand when its slice is compared, so a fact it matched to another source's
-record returns on the next retrieval that repeats the page when a later slice
-of the same retrieval withdraws that record. Missing proposals, extraction
+to apply and proof that the same items still have the same holds. A later
+slice of the same retrieval can withdraw another source's canonical fact, and a
+fresh job plans after the whole retrieval. A blocked job therefore reuses only
+holds that its own source decides. A completed job reuses a match on another
+source's fact only when the grant keeps `offline_access`, which Web records only
+with an issued refresh token. The next whole-history retrieval, at most a week
+later, rechecks the page. A one-time import publishes it instead. If another
+source withdraws a conflicting or matching observation, the fresh job can apply
+the document fact. Missing proposals, extraction
 failures and ambiguous hold identities go through ordinary publication.
 Provider search warnings still produce partial outcomes with the current run
 ID, fetched-page counts and frozen slices. The first new-runner publication
