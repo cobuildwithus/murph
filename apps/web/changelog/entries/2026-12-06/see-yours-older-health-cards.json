@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-06",
+  "order": 100,
+  "item": {
+    "id": "see-yours-older-health-cards",
+    "kind": "improvement",
+    "priority": 2,
+    "title": "See yours on older posts",
+    "summary": "A friend's older health post now shows See yours too, so you can put your own number beside theirs.",
+    "details": "Posts shared with Hide my numbers still show no numbers, and your friend's post itself doesn't change.",
+    "relevanceTags": ["health", "sharing"],
+    "sourcePullRequests": [5693]
+  }
+}
