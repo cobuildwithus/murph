@@ -22,6 +22,8 @@ import { workoutCandidates, connectedWorkoutProviders, readWorkoutReservations }
 import { workoutCalendar, workoutForPin } from "./workout-source";
 import { datedClearance, buildPin, canPinWeek, dailyVaultFacts, legacyVaultFacts } from "./vault-facts";
 
+const newPinReceiptVersion = 4;
+
 type Publication = { inputs: YouInputs; revision: string; time?: ReturnType<typeof datedClearance> };
 type EventRequest = { source: TimeEvent; expires: number };
 type Context = { earningDay: ReturnType<typeof workoutCalendar>; member: string; clock: Date; signal: AbortSignal; inputs?: YouInputs;
@@ -120,15 +122,15 @@ async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: A
     pin.schedule_provenance = { lift: { source: "game", evidenceKey: schedule.key } };
   }
   // Older Web skips pin receipts it cannot price. The settlement kernel stays time-5.
-  const receipt: TimeProposal = { kind: "week_pin", weekStart: pin.week, version: 4,
+  const receipt: TimeProposal = { kind: "week_pin", weekStart: pin.week, version: newPinReceiptVersion,
     state: { pin: { ...pin }, ...earningVersions, revision: c.sourceRevision, publication: c.revision } };
   return { receipt, unchanged: prior.unchanged };
 }
 
 function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnType<typeof scanSources>>, today: string) {
   const proposals: TimeProposal[] = [...scan.reservations?.corrections ?? []];
-  const frozen = rows.find(row => row.kind === "week_pin");
-  const modelVersion = frozen ? frozen.state.modelVersion : earningVersions.modelVersion;
+  const pinReceipt = rows.find(row => row.kind === "week_pin") ?? {state: earningVersions, version: newPinReceiptVersion};
+  const {modelVersion} = pinReceipt.state;
   if (typeof modelVersion !== "string") throw Error("Invalid frozen model version.");
   const book = replayWeek(pin,rows);
   for (const candidate of scan.candidates) {
@@ -141,7 +143,7 @@ function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnT
       }
       if (action.recorded && !action.original || mondayOf(action.day) !== pin.week) continue;
     }
-    const receipt = pay(book,candidate);
+    const receipt = pay(book,candidate,pinReceipt.version);
     if (receipt && action.op === "workout") scan.reservations?.reserve(sourceId,sourceId,action.day,action.interval);
     if (receipt) proposals.push({ ...receipt, modelVersion });
   }

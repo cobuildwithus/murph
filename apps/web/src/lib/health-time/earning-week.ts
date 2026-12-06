@@ -63,8 +63,8 @@ export function storedPin(rows: readonly OpenedRow[]) {
   return { pin, catalogVersion: row.state.catalogVersion };
 }
 
-export function pay(week: PacedWeek, { action: input, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
-  const action = input.op === "workout" ? workoutPricingAction(input) : input;
+export function pay(week: PacedWeek, { action: input, sourceId, sourceKind, revision }: Candidate, pinReceiptVersion: number): Extract<TimeProposal, { kind: "occurrence" }> | null {
+  const action = input.op === "workout" ? workoutPricingAction(input, pinReceiptVersion) : input;
   if (!action) return null;
   const admitted: { fact?: Time3Fact } = {};
   const receipt = week.apply(action, qualified => {

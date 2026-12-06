@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as coreRuntime from "@murphai/core";
 import { resolveMetricInputKey } from "@murphai/health-metrics";
-import { test } from "vitest";
+import { expect, test } from "vitest";
 
 import {
   importDeviceProviderSnapshot,
@@ -555,13 +555,17 @@ test("Junction binds typed motion to the workout recording source", () => {
   }
   for (const provider of ["fitbit", "google_health"]) {
     const row = {...workout, distance: 5200, time_end: DAY+"T12:40:00Z", source: {provider, type: "unknown"}};
-    for (const flags of [{logType: "manual"}, {manualValuesSpecified: {distance: true}}]) {
+    for (const flags of [
+      {logType: "manual", log_type: "tracker"}, {logType: "tracker", log_type: "manual"},
+      {manualValuesSpecified: {distance: true}, manual_values_specified: {distance: false}},
+      {manualValuesSpecified: {distance: false}, manual_values_specified: {distance: true}},
+    ]) {
       for (const preparedWorkoutEvidence of [false, true]) {
         const input = {...row, ...flags, workoutEvidence: {revoked: false, recorder: null}};
         const result = normalizeJunctionSnapshot({importedAt: WORKOUT_END, preparedWorkoutEvidence, summaries: {workouts: [input]}}).events?.[0];
-        assert.notEqual(result?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+        assert.equal(result?.dataOrigin?.normalizerVersion, "junction-reported-run.v1");
         const detail = result?.fields?.workout;
-        assert.ok(detail && typeof detail === "object" && "deviceWorkoutRevoked" in detail && detail.deviceWorkoutRevoked === true);
+        assert.ok(detail && typeof detail === "object" && !("deviceWorkoutRevoked" in detail));
       }
     }
   }
@@ -615,5 +619,27 @@ test("a Junction run imported before provider pace upgrades in place at the same
     const records = await coreRuntime.readJsonlRecords({vaultRoot, relativePath: previous.eventShardPaths[0]!});
     assert.deepEqual(records.map(record => record.id), [previous.events[0]!.id, previous.events[0]!.id]);
     assert.deepEqual(records.at(-1)?.dataOrigin, event.dataOrigin);
+  } finally { await rm(vaultRoot, {recursive: true, force: true}); }
+});
+
+test("a queued manual correction removes Fitbit pace evidence on the existing workout", async () => {
+  const vaultRoot = await mkdtemp(join(tmpdir(), "junction-run-correction-"));
+  try {
+    await coreRuntime.initializeVault({vaultRoot});
+    const row = {id: "indoor-loop", source: {slug: "google_health", type: "watch"}, sport: "running",
+      time_start: START, time_end: WORKOUT_END, moving_time: 1800, distance: 4200, updated_at: WORKOUT_END};
+    const write = (preparedWorkoutEvidence: boolean, flags: Record<string, unknown>) =>
+      importDeviceProviderSnapshot<{eventShardPaths: string[]}>({provider: "junction", vaultRoot, snapshot: {
+        importedAt: WORKOUT_END, preparedWorkoutEvidence,
+        summaries: {workouts: [{...row, ...flags, workoutEvidence: {revoked: false, recorder: "google_health"}}]},
+      }}, {corePort: coreRuntime});
+    const initial = await write(false, {});
+    const flags = {logType: "tracker", log_type: "manual"};
+    await write(true, flags);
+    await write(false, flags);
+    const records = await coreRuntime.readJsonlRecords({vaultRoot, relativePath: initial.eventShardPaths[0]!});
+    expect(records).toMatchObject([{dataOrigin: {normalizerVersion: "junction-workout.v2"}},
+      {dataOrigin: {normalizerVersion: "junction-reported-run.v1"}}]);
+    assert.equal(records[0]?.id, records[1]?.id);
   } finally { await rm(vaultRoot, {recursive: true, force: true}); }
 });

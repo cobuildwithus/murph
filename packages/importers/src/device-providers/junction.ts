@@ -7689,10 +7689,12 @@ function hasWorkoutHardware(entry: PlainObject, type: string | undefined, family
     (family === "polar" && device && (!type || type === "unknown"));
 }
 
-function manualFitbitWorkout(entry: PlainObject, provider: string | undefined) {
-  if (workoutProviderFamily(provider) !== "fitbit") return false;
-  const manualValues = asPlainObject(entry.manualValuesSpecified ?? entry.manual_values_specified);
-  return (entry.logType ?? entry.log_type) === "manual" || Object.values(manualValues ?? {}).includes(true);
+function reportedRunStamp(entry: PlainObject, provider: string | undefined, sport: string | undefined) {
+  const family = workoutProviderFamily(provider);
+  if (!providerReportedRun(family, sport)) return;
+  const manual = family === "fitbit" && (entry.logType === "manual" || entry.log_type === "manual" ||
+    [entry.manualValuesSpecified, entry.manual_values_specified].some(values => Object.values(asPlainObject(values) ?? {}).includes(true)));
+  return manual ? "junction-reported-run.v1" : "junction-workout.v2";
 }
 
 /** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
@@ -7703,7 +7705,7 @@ export function junctionWorkoutEvidence(entry: PlainObject, ingestionConnection?
   const id = junctionWorkoutId(entry);
   const app = attestedJunctionAppId(entry);
   const firstParty = appleWorkoutApp.test(app ?? "");
-  const revoked = !eligibleWorkoutSource(entry) || manualFitbitWorkout(entry, origin.sourceProviderSlug) || (family === "apple" && app !== undefined && !firstParty);
+  const revoked = !eligibleWorkoutSource(entry) || (family === "apple" && app !== undefined && !firstParty);
   const recorder = !revoked && hasWorkoutHardware(entry,type,family) && (family !== "apple" || (type === "watch" && firstParty)) ? origin.sourceProviderSlug : null;
   const connection = firstStringFromPaths(entry, workoutConnectionPaths);
   const scopedInstanceId = id && ingestionConnection && !connection
@@ -7741,9 +7743,7 @@ function junctionWorkoutTiming(
     );
   const elapsedDurationMinutes = normalizePositiveIntegerMinutes(minutesBetween(startAt, endAt));
   const durationMinutes = explicitDurationMinutes ?? elapsedDurationMinutes ?? normalizePositiveIntegerMinutes(movingTimeMinutes);
-  // Queued webhooks can carry evidence prepared before Fitbit manual fields were checked.
-  const revoked = resourceContext.workoutEvidence?.revoked === true ||
-    Boolean(junctionWorkoutId(entry) && manualFitbitWorkout(entry, resourceContext.sourceProviderSlug));
+  const revoked = resourceContext.workoutEvidence?.revoked === true;
   const occurredAt = startAt ?? subtractMinutes(endAt, durationMinutes) ?? timestamp.occurredAt ?? (revoked ? context.importedAt ?? new Date().toISOString() : undefined);
 
   const workoutTimestamp = occurredAt
@@ -7818,10 +7818,10 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
 
   const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
   const evidence = resourceContext.workoutEvidence;
-  const reportedRun = providerReportedRun(workoutProviderFamily(resourceContext.sourceProviderSlug), sport);
+  const runStamp = reportedRunStamp(entry, resourceContext.sourceProviderSlug, sport);
   if (startAt && endAt && sourceWorkoutId && sport && evidence && !revoked &&
-      (reportedRun || evidence.recorder === resourceContext.sourceProviderSlug)) {
-    origin.normalizerVersion = "junction-workout.v2";
+      (runStamp || evidence.recorder === resourceContext.sourceProviderSlug)) {
+    origin.normalizerVersion = runStamp ?? "junction-workout.v2";
   }
   context.events.push(stripUndefined({
     kind: "activity_session",
@@ -7847,7 +7847,7 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
         sportName,
         startedAt: startAt ?? (revoked ? undefined : occurredAt),
         endedAt: endAt,
-        movingTimeMinutes: reportedRun ? reportedRunMinutes(entry, timing) : movingTimeMinutes,
+        movingTimeMinutes: runStamp === "junction-workout.v2" ? reportedRunMinutes(entry, timing) : movingTimeMinutes,
         sessionNote: title,
         metrics: workoutMetrics,
         heartRateZones: buildWorkoutHeartRateZones(entry),

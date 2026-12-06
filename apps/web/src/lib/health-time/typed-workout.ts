@@ -29,14 +29,17 @@ export function absoluteRun(plan: Plan, elapsedMs = Math.round(plan.dose * 60000
 }
 
 /** Convert authenticated durations to tariff units at the entrance to pricing. */
-export function workoutPricingAction(input: WorkoutInput): TimedAction | null {
+export function workoutPricingAction(input: WorkoutInput, pinReceiptVersion: number): TimedAction | null {
   const elapsedMs = input.interval[1] - input.interval[0];
   const minutes = Math.round(elapsedMs / 60000);
   if (!bounded(elapsedMs,60000,480*60000)) return null;
-  const movingMs = input.proof === "recorder_summary" && typeof input.moving_s === "number" ? input.moving_s * 1000 : elapsedMs;
-  const dose = input.kind === "strength_session" ? 1 : ambulatory(input.kind) || input.proof === "recorder_summary" ? movingMs/60000 : minutes;
-  return { ...input, dose, minutes, moving_s: input.movingMs != null ? input.movingMs / 1000 : input.moving_s,
+  const tariffMs = input.proof === "recorder_summary" && typeof input.moving_s === "number" ? input.moving_s * 1000 : elapsedMs;
+  const dose = input.kind === "strength_session" ? 1 : ambulatory(input.kind) || input.proof === "recorder_summary" ? tariffMs/60000 : minutes;
+  const action = { ...input, dose, minutes, moving_s: input.movingMs != null ? input.movingMs / 1000 : input.moving_s,
     bins:input.zoneMs?.map(duration => duration / 60000) ?? input.bins };
+  // Expanded weeks accept a pace-qualified run as the original session for its moving minutes.
+  const runMinutes = pinReceiptVersion >= 4 && absoluteRun(action, elapsedMs)?.vig;
+  return runMinutes ? {...action, dose: runMinutes, original: true} : action;
 }
 
 export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Rejection {

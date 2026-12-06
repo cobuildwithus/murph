@@ -1,4 +1,4 @@
-import { recorderFirstPace, legacySundayRun, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { recorderFirstPace, legacySundayRun, preExpansionManualFitbit, preExpansionRuns, stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -74,7 +74,7 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     const original = new PacedWeek(pin);
     const action = { kind: "steps_day", dose: 8150, id: "steps_day/" + today, day: today, received: today,
       proof: "device", provider: "apple", original: true, complete: true, identity_resolved: true, eligible_on_day: true };
-    const payment = pay(original, { action, sourceId: "daily-count", sourceKind: "vault", revision: "one", observedAt: today })!;
+    const payment = pay(original, { action, sourceId: "daily-count", sourceKind: "vault", revision: "one", observedAt: today }, 3)!;
     await admit(id,0,{ kind: "week_pin", weekStart: monday, version: 3, state: { pin, ...earningVersions } },payment);
     const rows = (await readTimeWeek(id,monday)).rows;
     expect(original.balance.standard[1]).toBeGreaterThan(0);
@@ -90,13 +90,13 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     const book = new PacedWeek(frozen);
     const evidence = {day: today, received: today, eligible_on_day: true, complete: true, identity_resolved: true, proof: "device"};
     const steps = pay(book, {sourceId: "wrist", sourceKind: "vault", revision: "1", observedAt: today,
-      action: {...evidence, id: occurrenceId("steps_day", today), kind: "steps_day", original: true, provider: "apple", dose: 8150}})!;
+      action: {...evidence, id: occurrenceId("steps_day", today), kind: "steps_day", original: true, provider: "apple", dose: 8150}}, 3)!;
     const start = Date.parse(today + "T07:00:00Z");
     const runs = ["whoop", "fitbit"].map((provider, i) => {
       const session = {sourceId: provider, sourceKind: "workout" as const, revision: "1", observedAt: today,
         action: {...evidence, id: provider, kind: "running", provider, op: "workout" as const,
           interval: [start+i*3600000, start+i*3600000+1800000] as [number,number], movingMs: 1800000, distance_m: 4600}};
-      const receipt = pay(book, session)!;
+      const receipt = pay(book, session, 3)!;
       expect(receipt).toMatchObject({standard:[0,0,0], settlement:{state:{fact:{method:"recorded",mv:[0,0]}}}});
       return receipt;
     });
@@ -124,6 +124,12 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
     try { await typedRunScenario(await member(21), provider); } finally { vi.useRealTimers(); }
   },30000);
+
+  it("keeps the old sessions tariff and reservation for manual Fitbit workouts", async () => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await preExpansionManualFitbit(await member(65)); } finally { vi.useRealTimers(); }
+  }, 30000);
 
   it.each([false, true])("preserves pre-expansion Garmin runs and late WHOOP revisions with implicit pace=%s", async implicitPace => {
     vi.useFakeTimers({toFake: ["Date"]});
