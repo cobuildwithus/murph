@@ -1524,9 +1524,9 @@ describe("hosted runtime internal web routes", () => {
     expect(workspace.hostedAssistantAstraAllowed).toBe(astraAllowed);
     expect(workspace.hostedAssistantPriorityUntil).toBe(!group
       ? "2026-09-24T12:00:00.000Z" : undefined);
-    // Every listed paid plan (and every group) may select Sol; Astra stays
-    // independently restricted by the assertion above.
-    expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(true);
+    // Every listed paid personal plan may select Sol for subagents; groups stay
+    // inherited on their route's default model/effort, and Astra stays restricted above.
+    expect(workspace.hostedAssistantSubagentModelOverridesAllowed).toBe(!group);
   });
 
   it("preloads approved customConnections only on fresh-claim reads, skips tools JSON, falls back without losing assistant settings, and omits invalid rows", async () => {

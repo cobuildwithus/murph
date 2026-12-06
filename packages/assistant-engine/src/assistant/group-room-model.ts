@@ -265,6 +265,120 @@ export async function replaceAssistantGroupRoomModel(input: {
   })
 }
 
+export interface AssistantGroupRoomModelPatchReplacement {
+  newText: string
+  oldText: string
+}
+
+export async function patchAssistantGroupRoomModel(input: {
+  append?: string | null
+  expectedDigest: string
+  replacements?: readonly AssistantGroupRoomModelPatchReplacement[] | null
+  vaultRoot: string
+}): Promise<Extract<AssistantGroupRoomModelReadState, { kind: 'present' }>> {
+  const replacements = input.replacements ?? []
+  const append = normalizeNullableString(input.append)
+  if (replacements.length === 0 && append === null) {
+    throw new VaultCliError(
+      'group_room_model_patch_empty',
+      'Group room-model patch requires at least one replacement or append text.',
+    )
+  }
+  const relativePath = buildKnowledgePageRelativePath(
+    ASSISTANT_GROUP_ROOM_MODEL_SLUG,
+  )
+
+  return await withCanonicalResourceLocks({
+    vaultRoot: input.vaultRoot,
+    resources: [canonicalPathResource(relativePath)],
+    run: async () => {
+      const state = await readAssistantGroupRoomModelState({
+        vaultRoot: input.vaultRoot,
+      })
+      assertAssistantGroupRoomModelMutationState({
+        expectedDigest: input.expectedDigest,
+        state,
+      })
+      if (state.kind !== 'present') {
+        throw new VaultCliError(
+          'group_room_model_missing',
+          'Group room-model patch requires an existing page; use upsert to create one.',
+        )
+      }
+
+      let nextBody = state.body
+      for (const replacement of replacements) {
+        const firstIndex = nextBody.indexOf(replacement.oldText)
+        if (firstIndex < 0) {
+          throw new VaultCliError(
+            'group_room_model_patch_not_found',
+            'Group room-model patch target text was not found.',
+          )
+        }
+        if (nextBody.indexOf(replacement.oldText, firstIndex + replacement.oldText.length) >= 0) {
+          throw new VaultCliError(
+            'group_room_model_patch_ambiguous',
+            'Group room-model patch target text matched more than once.',
+          )
+        }
+        nextBody =
+          nextBody.slice(0, firstIndex)
+          + replacement.newText
+          + nextBody.slice(firstIndex + replacement.oldText.length)
+      }
+      if (append !== null) {
+        const trimmedBase = nextBody.trimEnd()
+        nextBody = trimmedBase.length > 0 ? `${trimmedBase}\n\n${append}` : append
+      }
+
+      const body = normalizeKnowledgeBody(nextBody)
+      assertAssistantGroupRoomModelBodyValid(body)
+
+      const savedAt = new Date().toISOString()
+      const markdown = buildKnowledgeMarkdown({
+        body,
+        compiledAt: savedAt,
+        librarySlugs: [],
+        pageType: ASSISTANT_GROUP_ROOM_MODEL_PAGE_TYPE,
+        relatedSlugs: [],
+        slug: ASSISTANT_GROUP_ROOM_MODEL_SLUG,
+        sourcePaths: [],
+        status: 'active',
+        summary: null,
+        title: 'Group room model',
+      })
+      assertAssistantGroupRoomModelFileValid(markdown)
+      const runtime = await loadIntegratedRuntime()
+      await runtime.core.applyCanonicalWriteBatch({
+        vaultRoot: input.vaultRoot,
+        operationType: 'group_room_model.patch',
+        summary: 'Patched the group room model.',
+        audit: {
+          action: 'group_room_model_replace',
+          commandName: 'assistantEngine.patchAssistantGroupRoomModel',
+          summary: 'Patched the group room model.',
+        },
+        textWrites: [{
+          content: markdown,
+          overwrite: true,
+          relativePath,
+        }],
+      })
+
+      return {
+        body,
+        compiledAt: savedAt,
+        digest: digestAssistantGroupRoomModelState({
+          body,
+          status: 'active',
+        }),
+        kind: 'present',
+        status: 'active',
+      }
+    },
+  })
+}
+
 /**
  * Initializes the fixed page once for a newly activated group runtime. Exact
  * activation replay is idempotent; a different existing page is never

@@ -2744,6 +2744,66 @@ describe('assistant auto-reply event-first path', () => {
     })
   })
 
+  it('keeps batched trusted image completions on the foreground provider contract without rotating style tools', async () => {
+    const firstInputId = `ain_${'e'.repeat(32)}`
+    const secondInputId = `ain_${'f'.repeat(32)}`
+    const makeCompletion = (inputId: string, hashChar: string, occurredAt: string) => {
+      const sourceIdentity = `image-completion:${hashChar.repeat(64)}`
+      return createLinqGroupCandidate({
+        inputId,
+        messageId: sourceIdentity,
+        occurredAt,
+        sourceRef: {
+          dedupeKey: sourceIdentity,
+          eventId: sourceIdentity,
+          itemId: sourceIdentity,
+          kind: 'hosted-mailbox',
+          lane: 'system',
+          laneSeq: sourceIdentity,
+          payloadSchema: 'murph.hosted-image-completion.v1',
+          payloadSource: 'inline',
+          source: 'hosted-mailbox',
+          wakeSchema: 'murph.hosted-image-completion.v1',
+        },
+        text: renderAssistantHostedImageCompletionSystemText({
+          originAssistantInputId: `ain_${'1'.repeat(32)}`,
+          originAssistantInputIdExact: true,
+          result: {
+            media: {
+              alt: 'Generated group image',
+              contentType: 'image/webp',
+              filename: `batch-${hashChar}.webp`,
+              kind: 'vault_image',
+              ref: `raw/captures/2026/08/generated/batch-${hashChar}.webp`,
+              sha256: hashChar.repeat(64),
+              sizeBytes: 12,
+              source: 'gpt-image-2',
+            },
+            runtimeIssue: null,
+            savedImageRef: `raw/captures/2026/08/generated/batch-${hashChar}.webp`,
+          },
+        }),
+      })
+    }
+
+    await processReply({
+      context: createReplyContextFromCandidates([
+        makeCompletion(firstInputId, 'e', '2026-08-08T16:02:00.000Z'),
+        makeCompletion(secondInputId, 'f', '2026-08-08T16:02:05.000Z'),
+      ]),
+      enabledChannels: ['linq'],
+      vault: await createTempVault(),
+    })
+
+    const sendInput = readSentInput()
+    expect(sendInput).not.toHaveProperty('assistantStyleSettingsAuthorized')
+    expect(sendInput.hostedImageCompletionEffectRestriction).toEqual({
+      authorizedOriginAssistantInputId: null,
+      completionAssistantInputId: secondInputId,
+      exactMedia: null,
+    })
+  })
+
   it.each([
     ['null', null],
     [

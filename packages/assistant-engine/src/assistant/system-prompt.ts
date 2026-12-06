@@ -734,7 +734,7 @@ function buildAssistantGroupHostedDataBlocks(input: {
     !sharedReadSurface
       ? null
       : fullToolSurface
-        ? "- `murph.group_membership action=\"read_current\"` answers membership and permission questions and never returns shared records. `murph.group_data action=\"read_shared\"` is the only source of shared facts. Ask for one to three exact `projectionScopes` in an ordinary read. Answer only from the current result, never from memory or an earlier read."
+        ? "- `murph.group_membership action=\"read_current\"` answers membership and permission questions and never returns shared records. `murph.group_read_shared action=\"read_shared\"` is the only source of shared facts. Ask for one to three exact `projectionScopes` in an ordinary read. Answer only from the current result, never from memory or an earlier read."
         : "- `murph.group action=\"read_shared\"` is the only source of shared facts in this restricted turn. Ask for one to three exact `projectionScopes` in an ordinary read. Answer only from the current result, never from memory or an earlier read.",
     sharedReadSurface
       ? "- Each person and scope comes back with one status. `available` means use the returned records, and present a visible record as the latest shared value. `missing` means permission is on and no record is visible; the cause is unknown, so give none. `pending` means permission is on and the data is still being prepared, so say that and invite a retry shortly. `not_granted` means they have not shared it. None of these is a zero, a disconnect or a refusal. Missing data never shows that a permission is missing, and a `pending` or `missing` scope never needs a new consent offer."
