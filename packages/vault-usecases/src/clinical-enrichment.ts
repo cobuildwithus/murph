@@ -1086,9 +1086,12 @@ type RecheckedEnrichment = {
   recordReasons: Set<string>;
 };
 
-/** Replan the retained sources against current facts without advancing the terminal job. */
+/**
+ * Replan the retained sources against current facts without advancing the terminal job.
+ * `scheduledRepeat` says a later retrieval of this connection rechecks the page.
+ */
 export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string,
-  sources: ClinicalStructuredSource[], keptAttachments: ClinicalKeptAttachment[] = []) {
+  sources: ClinicalStructuredSource[], keptAttachments: ClinicalKeptAttachment[] = [], scheduledRepeat = false) {
   try {
     const job = await readJob(vaultRoot, jobId);
     if ((job.status !== "complete" && job.status !== "blocked") || job.root.manifestPath !== manifestPath) return false;
@@ -1113,20 +1116,20 @@ export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manife
       const kept = "attachmentIndex" in locator ? keptAttachments.find(item => item.attachmentIndex === locator.attachmentIndex) : undefined;
       if (!await recheckClinicalUnit(vaultRoot, { ...job, ...locator }, reads, locator, checked, kept)) return false;
     }
-    return terminalOutcomeMatches(job, checked);
+    return terminalOutcomeMatches(job, checked, scheduledRepeat);
   } catch {
     // Missing or unreadable proof leaves the new retrieval to ordinary admission.
     return false;
   }
 }
 
-function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment) {
+function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment, scheduledRepeat: boolean) {
   if (checked.pages !== job.counts.pages || checked.held !== job.counts.held) return false;
-  if (job.status === "complete") return checked.held === 0;
   // A later slice of this retrieval can withdraw the other source's fact. Without
-  // reuse the fresh job plans after the whole retrieval; a one-time import has no
-  // later retrieval that would repeat this page.
-  if (checked.otherSourceOutcomes) return false;
+  // reuse the fresh job plans after the whole retrieval. With reuse only the next
+  // retrieval rechecks it, and a one-time import never runs one.
+  if (checked.otherSourceOutcomes && !scheduledRepeat) return false;
+  if (job.status === "complete") return checked.held === 0;
   if (!checked.held || checked.documents !== job.counts.documents
     || checked.existing !== job.counts.existing + job.counts.created) return false;
   // The job retains 20 distinct reasons at most. A full list could have lost an earlier one.

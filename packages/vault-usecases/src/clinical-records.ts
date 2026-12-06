@@ -621,8 +621,10 @@ async function previewRetainedPage(input: ClinicalFhirSnapshotImportInput, pageI
     const sources = clinicalStructuredSources(plan, new Map([[page.rawPath, page.content]])).map(source => ({ ...source, rawRef: retained.rawPath }));
     if (sources.length || manifest.documentAttachments?.some(item => item.status === "downloaded")) {
       const { terminalClinicalEnrichmentCovers } = await import("./clinical-enrichment.js");
+      // Web keeps offline_access only with an issued refresh token, so daily sync repeats this retrieval.
+      const scheduledRepeat = input.grantedScopes.includes("offline_access");
       if (!await terminalClinicalEnrichmentCovers(input.vaultRoot, retained.manifestPath, retained.sha256, sources,
-        confirmed.kept.flatMap(source => source.attachments))) return null;
+        confirmed.kept.flatMap(source => source.attachments), scheduledRepeat)) return null;
     }
     return {
       previous: { manifestPath: prepared.manifestPath, manifestContent, page: { relativePath: page.relativePath, content: page.content } },
