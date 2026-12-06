@@ -526,7 +526,9 @@ function gainAtTarget(input: YouInputs, current: Score, key: string, value: Cont
   const swap = row.value === value ? undefined : { key, value, unit: row.unit };
   const target = targetHeadline(input.evidence, input.asOf, current.age, current.sex, swap, kept);
   if (!target || target.outside || !target.keys.length || limitedEvidence(target.keys, target.rows)) return null;
-  const tenths = Math.round(current.value * 10) - target.tenths;
+  // What the row costs, to a tenth, as its years are: the same every day, wherever the age shown rounds, so it
+  // can differ by a tenth from how far that age would move.
+  const tenths = Math.round((current.unrounded - target.value) * 10 + 1e-9);
   return tenths > 0 ? tenths / 10 : null;
 }
 
