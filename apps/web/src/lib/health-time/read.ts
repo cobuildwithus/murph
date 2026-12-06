@@ -1,5 +1,7 @@
 import "server-only";
 import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
+import { hostedAuthRateLimitStorage } from "../better-auth/rate-limit";
+import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import type { HostedNativeMemberAuth } from "../better-auth/native-auth";
 import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { assertHealthEnabled } from "../health-wins/flag";
@@ -31,11 +33,12 @@ export async function readTime(auth: HostedNativeMemberAuth, range: TimeRange = 
   return withTimeAuthority(auth, () => readBalance(auth.member.id, range, signal));
 }
 
-function withTimeAuthority<T>(auth: HostedNativeMemberAuth, read: () => Promise<T>) {
-  return withInputAuthority(async () => {
+function withTimeAuthority<T>(auth: HostedNativeMemberAuth, read: (checkAuthority: () => Promise<void>) => Promise<T>) {
+  const checkAuthority = () => {
     assertHealthEnabled();
-    await assertPrivateHealthAuthority(auth);
-  }, read);
+    return assertPrivateHealthAuthority(auth);
+  };
+  return withInputAuthority(checkAuthority, () => read(checkAuthority));
 }
 
 async function currentPublication(memberId: string, signal: AbortSignal, clock: Date) {
@@ -43,16 +46,24 @@ async function currentPublication(memberId: string, signal: AbortSignal, clock: 
   return saved && await currentTimePublication(getPrisma(), memberId, saved, clock) ? saved : null;
 }
 
-async function typedGamePlan(text: string, memberId: string, revision: string, signal: AbortSignal, game?: GameTaskSchedule) {
+async function typedGamePlan(text: string, memberId: string, revision: string, signal: AbortSignal,
+  checkAuthority: () => Promise<void>, game?: GameTaskSchedule) {
   const run = explicitRunPlan(text);
   if (run) return run;
-  const task = await lookupTimeTask(text, memberId, revision, signal, "publication");
+  const task = await lookupTimeTask(text, memberId, revision, signal, "publication", checkAuthority);
   return task ? resolvedGamePlan(task, game) : null;
+}
+
+export async function consumeTimeQuoteBudget(memberId: string) {
+  const budget = await hostedAuthRateLimitStorage(getPrisma()).consume(`health-time-quote:member:${memberId}`, { max: 60, window: 60 });
+  if (!budget.allowed) throw hostedOnboardingError({
+    code: "HEALTH_TIME_429", httpStatus: 429, retryable: true, message: "Please wait a minute and try again.",
+  });
 }
 
 export function quoteTimeTask(auth: HostedNativeMemberAuth, raw: string, signal: AbortSignal,
   game?: GameTaskSchedule) {
-  return withTimeAuthority(auth, async () => {
+  return withTimeAuthority(auth, async checkAuthority => {
     const memberId = auth.member.id;
     const text = cleanTimeTask(raw);
     if (!text) return null;
@@ -63,7 +74,7 @@ export function quoteTimeTask(auth: HostedNativeMemberAuth, raw: string, signal:
     const rows = await weekRows(memberId, mondayOf(day));
     const current = openQuoteBook(await openTimeReceipts(memberId, rows, signal));
     if (!current || !quoteCleared(current.pin, published, day)) return null;
-    const plan = await typedGamePlan(text, memberId, current.catalogVersion, signal, game);
+    const plan = await typedGamePlan(text, memberId, current.catalogVersion, signal, checkAuthority, game);
     if (!plan || (!game && isStrength(plan.kind) && !current.book.hasFixedSchedule("lift"))) return null;
     const amount = cardQuote({ ...plan, day }, current, published, clock)?.amount;
     return amount != null && amount > 0 ? amount : null;

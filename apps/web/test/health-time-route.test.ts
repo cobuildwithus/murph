@@ -167,6 +167,21 @@ it.each(["missing pin", "stale publication", "restricted", "no dose", "no class"
   },
 );
 
+it("checks consent after daily budget admission and before dispatching private words", async () => {
+  setupWeek();
+  classifyTaskAs("running");
+  let admit!: (budget: { allowed: boolean }) => void;
+  const admission = new Promise<{ allowed: boolean }>(resolve => { admit = resolve; });
+  consume.mockResolvedValueOnce({ allowed: true }).mockReturnValueOnce(admission);
+  const response = quote("Jog the orchard loop for fourteen minutes");
+  await vi.waitFor(() => expect(consume).toHaveBeenCalledWith(`health-time-task:member:${memberId}`, { max: 30, window: 86400 }));
+  consent.mockRejectedValue(denied());
+  admit({ allowed: true });
+  expect((await response).status).toBe(403);
+  expect(provider).not.toHaveBeenCalled();
+  expect(cache.createMany).not.toHaveBeenCalled();
+});
+
 it.each([{}, { lengthDays: 5 }])("withholds a first strength quote without a known weekly frequency %j", async terms => {
   setupWeek({});
   const response = await postBody(JSON.stringify({ text: "strength session", ...terms }));
@@ -231,7 +246,7 @@ it.each(["Jog around the sundial for 26 minutes", "run for 32 minutes at 5 mph",
     expect(before.status).toBe(200);
     const { amount } = await before.json();
     expect(amount).toBeGreaterThan(0);
-    expect(consent).toHaveBeenCalledTimes(2);
+    expect(consent).toHaveBeenCalledTimes(text.startsWith("Jog") ? 3 : 2);
     if (text.startsWith("Jog")) {
       expect(cache.createMany).toHaveBeenCalledExactlyOnceWith({ data: { catalogVersion, class: "running", dose: 26,
         unit: "session minutes", lookup: expect.stringMatching(/^task-v2:hbidx:health-time-task:v1:[a-f0-9]{64}$/u) }, skipDuplicates: true });
