@@ -1,5 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 
+import type { PrismaClient } from "@prisma/client";
+
 import { createHostedWebSmokeEnvironment } from "../../next-artifacts";
 import {
   HOSTED_PULSE_TRIAL_POLICY_VERSION,
@@ -36,6 +38,10 @@ const hostedFamilyPlanModuleSpecifier = new URL(
 ).href;
 const hostedUsageAllowanceModuleSpecifier = new URL(
   "../../src/lib/hosted-execution/usage-allowance.ts",
+  import.meta.url,
+).href;
+const hostedGroupUsageFundingLocatorModuleSpecifier = new URL(
+  "../../src/lib/hosted-groups/group-usage-funding-locator.ts",
   import.meta.url,
 ).href;
 
@@ -200,6 +206,33 @@ interface HostedUsageAllowanceModule {
     now: Date;
     prisma: HostedBillingTestPrisma;
   }): Promise<HostedBillingUsageGateForTest>;
+  resolveHostedAiUsageGate(input: {
+    memberId: string;
+    now: Date;
+    prisma: PrismaClient;
+  }): Promise<HostedBillingUsageGateForTest>;
+}
+
+export interface HostedGroupSponsorshipForTest {
+  authorizationStatus: string | null;
+  purchases: readonly {
+    chargeOrdinal: number;
+    createdAt: Date;
+    id: string;
+    paidAt: Date | null;
+    status: string;
+  }[];
+  usageCreditBalanceUsdMicros: bigint;
+}
+
+export interface HostedStripeEventReceiptForTest {
+  attemptCount: number;
+  eventId: string;
+  lastErrorCode: string | null;
+  receivedAt: Date;
+  status: string;
+  stripeCreatedAt: Date;
+  type: string;
 }
 
 interface HostedMemberStoreModule {
@@ -534,6 +567,182 @@ export async function readHostedBillingUsageGateForTest(input: {
   });
 }
 
+/**
+ * The mutating gate a runtime turn passes through. Unlike the read above, it
+ * admits the room's next automatic sponsorship refill when capacity is low.
+ */
+export async function resolveHostedBillingUsageGateForTest(input: {
+  environment?: NodeJS.ProcessEnv;
+  memberId: string;
+}): Promise<HostedBillingUsageGateForTest> {
+  return withHostedBillingPrismaClient(input.environment, async (prisma) => {
+    const usageAllowance: HostedUsageAllowanceModule = await import(
+      hostedUsageAllowanceModuleSpecifier
+    );
+    return usageAllowance.resolveHostedAiUsageGate({
+      memberId: input.memberId,
+      now: new Date(),
+      prisma,
+    });
+  });
+}
+
+/** A group room whose included usage is funded by its paid owner. */
+export async function seedHostedGroupRoomForTest(input: {
+  environment?: NodeJS.ProcessEnv;
+  monthlyUsageLimitUsdMicros: bigint;
+  ownerMemberId: string;
+  roomMemberId: string;
+}): Promise<void> {
+  await withHostedBillingPrismaClient(input.environment, async (prisma) => {
+    await prisma.$transaction(async (tx) => {
+      await tx.hostedMember.create({
+        data: { billingStatus: "not_started", id: input.roomMemberId },
+      });
+      await tx.hostedThreadContainer.create({
+        data: {
+          memberId: input.roomMemberId,
+          monthlyUsageLimitUsdMicros: input.monthlyUsageLimitUsdMicros,
+          ownerMemberId: input.ownerMemberId,
+        },
+      });
+    });
+  });
+}
+
+/** The signed funding link a room's pause notice carries. */
+export async function buildHostedGroupUsageFundingLocatorForTest(input: {
+  hostedAppSessionHmacKey: string;
+  runtimeMemberId: string;
+}): Promise<string> {
+  const locatorModule: {
+    buildHostedGroupUsageFundingLocatorForRuntimeMember(
+      runtimeMemberId: string,
+      environment: Readonly<Record<string, string | undefined>>,
+    ): string | null;
+  } = await import(hostedGroupUsageFundingLocatorModuleSpecifier);
+  const locator = locatorModule.buildHostedGroupUsageFundingLocatorForRuntimeMember(
+    input.runtimeMemberId,
+    { HOSTED_APP_SESSION_HMAC_KEY: input.hostedAppSessionHmacKey },
+  );
+  if (!locator) {
+    throw new Error("Hosted group funding locator could not be signed.");
+  }
+  return locator;
+}
+
+export async function setHostedUsagePeriodSpentForTest(input: {
+  environment?: NodeJS.ProcessEnv;
+  memberId: string;
+  periodStart: Date;
+  spentUsdMicros: bigint;
+}): Promise<void> {
+  await withHostedBillingPrismaClient(input.environment, async (prisma) => {
+    const updated = await prisma.hostedAiUsagePeriod.updateMany({
+      data: { spentUsdMicros: input.spentUsdMicros },
+      where: { memberId: input.memberId, periodStart: input.periodStart },
+    });
+    if (updated.count !== 1) {
+      throw new Error("Hosted usage period was not found for the spend seed.");
+    }
+  });
+}
+
+export async function readHostedGroupSponsorshipForTest(input: {
+  environment?: NodeJS.ProcessEnv;
+  roomMemberId: string;
+}): Promise<HostedGroupSponsorshipForTest> {
+  return withHostedBillingPrismaClient(input.environment, async (prisma) => {
+    const [authorization, purchases, room] = await Promise.all([
+      prisma.hostedGroupSponsorshipAuthorization.findFirst({
+        orderBy: { createdAt: "desc" },
+        select: { status: true },
+        where: { beneficiaryMemberId: input.roomMemberId },
+      }),
+      prisma.hostedUsageCreditPurchase.findMany({
+        orderBy: { groupSponsorshipChargeOrdinal: "asc" },
+        select: {
+          createdAt: true,
+          groupSponsorshipChargeOrdinal: true,
+          id: true,
+          paidAt: true,
+          status: true,
+        },
+        where: {
+          beneficiaryMemberId: input.roomMemberId,
+          groupSponsorshipChargeOrdinal: { not: null },
+        },
+      }),
+      prisma.hostedMember.findUnique({
+        select: { usageCreditBalanceUsdMicros: true },
+        where: { id: input.roomMemberId },
+      }),
+    ]);
+    if (!room) {
+      throw new Error("Hosted group room was not found.");
+    }
+    return {
+      authorizationStatus: authorization?.status ?? null,
+      purchases: purchases.map((purchase) => ({
+        chargeOrdinal: purchase.groupSponsorshipChargeOrdinal ?? -1,
+        createdAt: purchase.createdAt,
+        id: purchase.id,
+        paidAt: purchase.paidAt,
+        status: purchase.status,
+      })),
+      usageCreditBalanceUsdMicros: room.usageCreditBalanceUsdMicros ?? 0n,
+    };
+  });
+}
+
+export async function waitForHostedGroupSponsorshipForTest(input: {
+  environment?: NodeJS.ProcessEnv;
+  label: string;
+  ready: (sponsorship: HostedGroupSponsorshipForTest) => boolean;
+  roomMemberId: string;
+  timeoutMs?: number;
+}): Promise<HostedGroupSponsorshipForTest> {
+  const deadline = Date.now() + (input.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS);
+  let sponsorship = await readHostedGroupSponsorshipForTest(input);
+  while (!input.ready(sponsorship) && Date.now() < deadline) {
+    await delay(DEFAULT_POLL_INTERVAL_MS);
+    sponsorship = await readHostedGroupSponsorshipForTest(input);
+  }
+  if (!input.ready(sponsorship)) {
+    const purchases = sponsorship.purchases
+      .map((purchase) => `${purchase.chargeOrdinal}:${purchase.status}`)
+      .join(",");
+    throw new Error(
+      `Timed out waiting for group sponsorship: ${input.label}.`
+      + ` Last state (authorization=${sponsorship.authorizationStatus ?? "absent"},`
+      + ` purchases=${purchases || "none"}).`,
+    );
+  }
+  return sponsorship;
+}
+
+/** The pointer receipts Murph wrote for these Stripe event ids. */
+export async function readHostedStripeEventReceiptsForTest(input: {
+  environment?: NodeJS.ProcessEnv;
+  eventIds: readonly string[];
+}): Promise<HostedStripeEventReceiptForTest[]> {
+  return withHostedBillingPrismaClient(input.environment, async (prisma) =>
+    await prisma.hostedStripeEvent.findMany({
+      orderBy: { eventId: "asc" },
+      select: {
+        attemptCount: true,
+        eventId: true,
+        lastErrorCode: true,
+        receivedAt: true,
+        status: true,
+        stripeCreatedAt: true,
+        type: true,
+      },
+      where: { eventId: { in: [...input.eventIds] } },
+    })
+  );
+}
+
 export async function readHostedFamilyProjectionForTest(input: {
   environment?: NodeJS.ProcessEnv;
   memberId: string;
@@ -702,6 +911,28 @@ async function withHostedBillingTestkit<T>(
     }
     prisma = modules.createPrismaClient({ databaseUrl, poolMax: 1 });
     return await run({ modules, prisma });
+  } finally {
+    await prisma?.$disconnect();
+    scope.restore();
+  }
+}
+
+async function withHostedBillingPrismaClient<T>(
+  source: NodeJS.ProcessEnv | undefined,
+  run: (prisma: PrismaClient) => Promise<T>,
+): Promise<T> {
+  const scope = applyHostedBillingTestkitEnvironment(source);
+  let prisma: PrismaClient | null = null;
+  try {
+    const prismaModule: {
+      createPrismaClient(input: { databaseUrl: string; poolMax?: number }): PrismaClient;
+    } = await import(prismaModuleSpecifier);
+    const databaseUrl = scope.environment.DATABASE_URL?.trim();
+    if (!databaseUrl) {
+      throw new Error("Hosted billing testkit requires DATABASE_URL.");
+    }
+    prisma = prismaModule.createPrismaClient({ databaseUrl, poolMax: 1 });
+    return await run(prisma);
   } finally {
     await prisma?.$disconnect();
     scope.restore();
