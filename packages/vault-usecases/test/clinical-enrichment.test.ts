@@ -392,8 +392,8 @@ describe("clinical document enrichment durable application", () => {
     expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(true);
   });
 
-  // A later slice can withdraw the other source's fact; only a scheduled repeat rechecks a reused page.
-  it.each([91, 77])("reuses an outcome on another source's fact only before a scheduled repeat (%i bpm)", async (observed) => {
+  // A later slice can withdraw the other source's fact; only a scheduled repeat rechecks a reused match.
+  it.each([91, 77])("reuses a match on another source's fact only before a scheduled repeat (%i bpm)", async (observed) => {
     const input = await fixture();
     await importEventBatch({ vaultRoot: input.vaultRoot, apply: true,
       payloads: [{ ...measurement(), measurements: [{ metric: "heart-rate", value: observed, unit: "bpm" }], source: "import",
@@ -404,7 +404,7 @@ describe("clinical document enrichment durable application", () => {
     await readNextClinicalEnrichment(input);
     expect(await readClinicalEnrichmentStatus(input)).toMatchObject({ status: observed === 77 ? "complete" : "blocked" });
     expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [])).toBe(false);
-    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [], [], true)).toBe(true);
+    expect(await terminalClinicalEnrichmentCovers(input.vaultRoot, input.manifestPath, input.jobId, [], [], true)).toBe(observed === 77);
   });
 
   it("declines reuse when two proposals exchange the same overlap hold", async () => {

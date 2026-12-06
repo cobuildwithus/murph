@@ -457,12 +457,12 @@ describe("hosted clinical records maintenance", () => {
     expect(await readFile(manifestPath, "utf8")).toBe(bytes);
   });
 
-  // Each case starts with a document fact decided by the Observation. Daily sync reuses the
-  // unchanged page; a one-time import publishes it so enrichment plans after the whole retrieval.
-  // With documents first, daily sync restores a same-run withdrawal on the next repeat.
+  // Each case starts with a document fact decided by the Observation. Daily sync reuses an
+  // unchanged match; a held conflict or a one-time import publishes, so enrichment plans after
+  // the whole retrieval. With documents first, daily sync restores a reused match on the next repeat.
   it.each([
-    { conflict: false, documentsFirst: false, daily: true }, { conflict: true, documentsFirst: false, daily: true },
-    { conflict: false, documentsFirst: true, daily: true }, { conflict: false, documentsFirst: true, daily: false },
+    { conflict: false, documentsFirst: false, daily: true }, { conflict: false, documentsFirst: true, daily: true },
+    { conflict: true, documentsFirst: true, daily: true }, { conflict: false, documentsFirst: true, daily: false },
     { conflict: true, documentsFirst: true, daily: false },
   ])("restores a document measurement after Observation withdrawal (%o)", async ({ conflict, documentsFirst, daily }) => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
@@ -503,7 +503,8 @@ describe("hosted clinical records maintenance", () => {
       status: conflict ? "blocked" : "complete", counts: { created: 0, existing: conflict ? 0 : 1, held: conflict ? 1 : 0 } });
     const initial = await storageUsage(".");
     const second = await sync(2);
-    if (daily) {
+    const reused = daily && !conflict;
+    if (reused) {
       expect(second).toMatchObject({ status: "completed", counts: { rawFileCount: 0 } });
       expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
       expect(await storageUsage(".")).toEqual(initial);
@@ -516,7 +517,7 @@ describe("hosted clinical records maintenance", () => {
     expect(await sync(3)).toMatchObject({ status: "completed", counts: { retractedCount: 1 } });
     expect(await measurements()).toEqual([]);
     let generation = 4;
-    if (daily && documentsFirst) {
+    if (reused && documentsFirst) {
       expect(await readNextClinicalEnrichment({ vaultRoot })).toBeNull();
       expect(await sync(generation++)).toMatchObject({ status: "completed", counts: { rawFileCount: 3 } });
     }

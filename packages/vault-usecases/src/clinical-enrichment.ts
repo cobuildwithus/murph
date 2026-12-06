@@ -1088,7 +1088,7 @@ type RecheckedEnrichment = {
 
 /**
  * Replan the retained sources against current facts without advancing the terminal job.
- * `scheduledRepeat` says a later retrieval of this connection rechecks the page.
+ * `scheduledRepeat` says a later whole-history retrieval of this connection rechecks the page.
  */
 export async function terminalClinicalEnrichmentCovers(vaultRoot: string, manifestPath: string, jobId: string,
   sources: ClinicalStructuredSource[], keptAttachments: ClinicalKeptAttachment[] = [], scheduledRepeat = false) {
@@ -1127,8 +1127,10 @@ function terminalOutcomeMatches(job: Job, checked: RecheckedEnrichment, schedule
   if (checked.pages !== job.counts.pages || checked.held !== job.counts.held) return false;
   // A later slice of this retrieval can withdraw the other source's fact. Without
   // reuse the fresh job plans after the whole retrieval. With reuse only the next
-  // retrieval rechecks it, and a one-time import never runs one.
-  if (checked.otherSourceOutcomes && !scheduledRepeat) return false;
+  // whole-history retrieval, at most a week later, rechecks it; a one-time import
+  // never runs one. Completed matches are common, so daily sync reuses them.
+  // Blocked conflicts are rare and always publish.
+  if (checked.otherSourceOutcomes && (!scheduledRepeat || job.status === "blocked")) return false;
   if (job.status === "complete") return checked.held === 0;
   if (!checked.held || checked.documents !== job.counts.documents
     || checked.existing !== job.counts.existing + job.counts.created) return false;
