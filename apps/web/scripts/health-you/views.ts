@@ -77,12 +77,14 @@ for (const [name, id] of [
   }
   if (name === "paused") evidence.profile = { age: 17, sex: "female" };
   // Keyed as the server keys them, by the lab catalog; a marker it can't name never shows.
-  const sex = evidence.profile?.sex === "female" || evidence.profile?.sex === "male" ? evidence.profile.sex : null;
+  const { sex, age } = evidence.profile ?? {};
+  const member = { sex: sex === "female" || sex === "male" ? (sex as "female" | "male") : null, age: typeof age === "number" ? age : null };
   const markers: YouInputs["markers"] = (evidence.labs ?? []).flatMap((r) => {
     const key = resolveLabResultMetricDefinition(String(r.marker))?.key;
     if (!key) return [];
     const range = lookup(labRanges, key), value = Number(r.value);
-    const typical = range ? undefined : typicalRange(key, { value, unit: String(r.unit), flag: null, fasting: r.fasting === true }, sex);
+    const typical = range ? undefined
+      : typicalRange(key, { value, unit: String(r.unit), flag: null, fasting: r.fasting === true, name: String(r.marker) }, member);
     return [{
       date: String(r.date),
       key,

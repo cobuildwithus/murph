@@ -3,13 +3,15 @@ import { labFlag, type LabBounds } from "./evidence";
 
 /**
  * Murph's typical adult range for each lab result key a vault can hold, shown only when the member's lab sent a
- * result with no range of its own. The lab's range and flag always win, and the age never reads these.
+ * result with no range of its own. It stands for what the lab would have printed. The lab's range and flag always
+ * win, and the age never reads these.
  *
  * Where the numbers come from, in this order:
  * 1. Murph's reviewed Mayo Clinic Laboratories intervals (`lab-reference-ranges.ts` in health-metrics), where that
  *    table already holds an in-range interval, so Murph shows one typical range for a marker.
- * 2. Mayo Clinic Laboratories for the rest of the blood count, from the same complete blood count those reviewed
- *    counts cite, and for iron and uric acid, which the ABIM table gives one interval for both sexes.
+ * 2. Mayo Clinic Laboratories for the rest of the blood count, creatine kinase, iron, uric acid and the male
+ *    estradiol and FSH intervals, and Labcorp for MCH and MCHC: where ABIM gives one interval for both sexes, or
+ *    an interval narrower or shifted from what the large laboratories print.
  * 3. The ABIM Laboratory Test Reference Ranges, revised January 2025, for other standard tests.
  * 4. Named guidelines for heart, sugar, kidney and vitamin D markers, where ABIM prints risk categories or the
  *    guideline is what laboratories print.
@@ -20,8 +22,10 @@ export interface Typical {
   /** A result in any other unit gets no typical range rather than a wrong one. */
   unit: string | readonly string[];
   range: LabBounds | Sexed;
-  /** Only a draw the lab marked fasting. */
+  /** Only a draw the lab marked fasting. Without it, the entry is for a draw whatever its fasting state. */
   fasting?: true;
+  /** Only a result whose printed test name matches, where the key also holds a test this range is wrong for. */
+  named?: RegExp;
   source: string;
 }
 
@@ -29,8 +33,10 @@ const ABIM = "ABIM Laboratory Test Reference Ranges, revised January 2025, https
 const mayo = (test: string, id: number) =>
   `Mayo Clinic Laboratories, ${test}, adult reference values, https://www.mayocliniclabs.com/test-catalog/overview/${id}`;
 const CBC = mayo("Complete Blood Cell Count with Differential, Blood", 9109);
-const ADA = "American Diabetes Association, Standards of Care in Diabetes 2025, section 2: normal is A1C below 5.7% and fasting glucose below 100 mg/dL";
+const LABCORP_CBC = "Labcorp, Complete Blood Count (CBC) With Differential/Platelet, test 005009, sample report reference intervals, https://files.labcorp.com/testmenu-d8/sample_reports/005009.pdf";
+const ADA ="American Diabetes Association, Standards of Care in Diabetes 2025, section 2: normal is A1C below 5.7% and fasting glucose below 100 mg/dL";
 const ATP3 = "NCEP Adult Treatment Panel III, Circulation 2002;106:3143 (ABIM prints the same categories)";
+const EAS_EFLM = "EAS/EFLM joint consensus statement on non-fasting lipid profiles, Eur Heart J 2016;37:1944: flag non-fasting triglycerides at 175 mg/dL (2 mmol/L) or above";
 const KDIGO = "KDIGO 2024 Clinical Practice Guideline for Chronic Kidney Disease, Kidney Int 2024;105(4S): a GFR below 60 is decreased";
 const EAS = "European Atherosclerosis Society Lp(a) consensus statement, Eur Heart J 2022;43:3925: below 30 mg/dL or 75 nmol/L rules out raised risk";
 const AHA_CDC = "AHA/CDC scientific statement on inflammation markers, Circulation 2003;107:499: above 3.0 mg/L is the higher-risk group";
@@ -65,6 +71,9 @@ const ADVANCED_LIPIDS = "An advanced lipoprotein test whose cut-offs depend on t
 const FATTY_ACIDS = "A fatty-acid test whose risk cut-offs come from the assay's maker; no clinical guideline sets a reference range.";
 const ANTIBODY = "Antibody cut-offs depend on the assay and differ several-fold between laboratories.";
 const PHASE = "A woman's level depends on the phase of her cycle and on menopause, so no single adult interval applies.";
+// A standard CRP resolves to the hs-CRP key too, and laboratories read it on a wider scale meant for infection: only
+// a high-sensitivity test's name ("hs-CRP", "high sensitivity", "cardio", "cardiac") gets the heart-risk range.
+const HIGH_SENSITIVITY = /(?<![a-z])hs(?=crp|[^a-z]|$)|high[\s-]*sens|cardi(?:o|ac)/iu;
 const LDL: Typical[] = all("mg/dL", undefined, 100, `${ATP3}: optimal LDL cholesterol is below 100 mg/dL`, true);
 const EGFR: Typical[] = all("mL/min/1.73m^2", 60, undefined, KDIGO);
 
@@ -100,21 +109,26 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "total-globulin": all("g/dL", 2.0, 3.5, ABIM),
   "albumin-globulin-ratio": RATIO,
   ldh: reviewed("biomarker:ldh"),
-  "creatine-kinase": sexed("U/L", [30, 135], [55, 170], ABIM),
+  "creatine-kinase": sexed("U/L", [26, 192], [39, 308], mayo("Creatine Kinase (CK), Serum", 8336)),
   fib4: "A liver-scarring risk score, not a measurement: its cut-offs sort risk and change after age 65.",
   // Sugar.
   glucose: [{ unit: "mg/dL", range: bounds(70, 99), fasting: true,
     source: `${ABIM} (fasting plasma glucose 70–99 mg/dL); ${ADA}. A glucose not marked fasting gets none: after a meal it runs higher.` }],
   hba1c: all("percent", undefined, 5.7, `${ADA}. ABIM prints 4.0–5.6%.`, true),
   insulin: [{ unit: "mIU/L", range: bounds(undefined, 20, true), fasting: true, source: `${ABIM} (fasting insulin below 20 µU/mL)` }],
-  "c-peptide": all("ng/mL", 0.8, 3.1, ABIM),
+  "c-peptide": [{ unit: "ng/mL", range: bounds(0.8, 3.1), fasting: true,
+    source: `${ABIM} (fasting C-peptide 0.8–3.1 ng/mL). Like insulin, it rises after a meal.` }],
   // Cholesterol and heart.
   "total-cholesterol": all("mg/dL", undefined, 200, `${ATP3}: desirable total cholesterol is below 200 mg/dL`, true),
   "ldl-c": LDL,
   "ldl-calculated": LDL,
   "ldl-chol-calc-nih": LDL,
   "hdl-c": sexed("mg/dL", [50, undefined], [40, undefined], `${ABIM}: low HDL cholesterol is below 50 mg/dL in women and below 40 mg/dL in men`),
-  triglycerides: all("mg/dL", undefined, 150, `${ATP3}: normal triglycerides are below 150 mg/dL, the limit laboratories print for any draw`, true),
+  triglycerides: [
+    { unit: "mg/dL", range: bounds(undefined, 150, true), fasting: true, source: `${ATP3}: normal fasting triglycerides are below 150 mg/dL` },
+    // A draw not known to be fasting takes the looser limit, so a healthy member is never flagged on a guess.
+    { unit: "mg/dL", range: bounds(undefined, 175, true), source: EAS_EFLM },
+  ],
   "non-hdl-cholesterol": all("mg/dL", undefined, 130, `${ATP3}: the non-HDL goal is 30 mg/dL above the LDL goal of 100`, true),
   apob: all("mg/dL", undefined, 90, `${ABIM}: desirable apolipoprotein B is below 90 mg/dL`, true),
   "lipoprotein-a": [
@@ -122,7 +136,7 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
     // Mass and particle concentrations don't convert into each other.
     { unit: "nmol/L", range: bounds(undefined, 75, true), source: EAS },
   ],
-  "hs-crp": all("mg/L", undefined, 3, `${AHA_CDC}; ABIM prints the same categories`),
+  "hs-crp": [{ unit: "mg/L", range: bounds(undefined, 3), named: HIGH_SENSITIVITY, source: `${AHA_CDC}; ABIM prints the same categories` }],
   homocysteine: all("umol/L", 5, 15, ABIM),
   "cholesterol-hdl-ratio": RATIO,
   "vldl-cholesterol-calculated": "Worked out as triglycerides divided by five; the cholesterol guidelines don't grade it.",
@@ -139,8 +153,8 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   hemoglobin: sexed("g/dL", [11.6, 15.0], [13.2, 16.6], CBC),
   hematocrit: sexed("percent", [35.5, 44.9], [38.3, 48.6], CBC),
   "mean-corpuscular-volume": reviewed("biomarker:mean-corpuscular-volume"),
-  "mean-corpuscular-hemoglobin": all("pg", 28, 32, ABIM),
-  "mean-corpuscular-hemoglobin-concentration": all("g/dL", 33, 36, ABIM),
+  "mean-corpuscular-hemoglobin": all("pg", 26.6, 33.0, LABCORP_CBC),
+  "mean-corpuscular-hemoglobin-concentration": all("g/dL", 31.5, 35.7, LABCORP_CBC),
   "red-cell-distribution-width": sexed("percent", [12.2, 16.1], [11.8, 14.5], CBC),
   "platelet-count": sexed("10^3/uL", [157, 371], [135, 317], CBC),
   "mean-platelet-volume": "The platelet size an analyzer reads depends on its method; ABIM's 7–9 fL doesn't fit every analyzer.",
@@ -169,12 +183,13 @@ export const TYPICAL_RANGES: Readonly<Record<string, readonly Typical[] | string
   "thyroid-peroxidase-antibodies": ANTIBODY,
   // Hormones.
   "total-testosterone": sexed("ng/dL", [18, 54], [291, 1100], ABIM),
-  "free-testosterone": sexed("pg/mL", null, [70, 300], `${ABIM}, which gives a male interval only`),
-  estradiol: sexed("pg/mL", null, [20, 50], `${ABIM}. ${PHASE}`),
-  "follicle-stimulating-hormone": sexed(["mIU/mL", "U/L"], null, [1, 7], `${ABIM}. ${PHASE}`),
+  "free-testosterone": "Depends on the assay: equilibrium dialysis, calculated and analog methods print intervals that differ several-fold.",
+  estradiol: sexed("pg/mL", null, [10, 40], `${mayo("Estradiol, Serum", 81816)}. ${PHASE}`),
+  "follicle-stimulating-hormone": sexed(["mIU/mL", "U/L"], null, [1.2, 15.8],
+    `${mayo("Follicle-Stimulating Hormone (FSH), Serum", 8670)}, men over 18. ${PHASE}`),
   "luteinizing-hormone": sexed(["mIU/mL", "U/L"], null, [2, 9], `${ABIM}. ${PHASE}`),
   "sex-hormone-binding-globulin": sexed("nmol/L", [18, 144], [10, 57], `${ABIM} (women not pregnant)`),
-  "dhea-sulfate": sexed("mcg/dL", [44, 332], [89, 457], ABIM),
+  "dhea-sulfate": "Falls steadily with age, so laboratories print an interval for each age band rather than one adult range.",
   prolactin: all("ng/mL", undefined, 20, ABIM, true),
   cortisol: "Depends on the time of day it was drawn: ABIM gives 5–25 µg/dL at 8 AM and below 10 µg/dL at 4 PM.",
   "psa-total": "ABIM: no specific normal or abnormal level.",
@@ -210,19 +225,21 @@ const unitKey = (unit: string | null) => normalizeUnit(unit)?.replace(/^(?:µ|μ
 
 /**
  * Murph's typical range for a result its lab sent without one, in the result's own unit, for this member's sex and
- * the draw's fasting state. None when the key has none, when it can't apply, or when any flag the lab gave
- * disagrees with where the range puts the value: the lab's own word wins.
+ * the draw's fasting state and test name. None when the key has none, when it can't apply, for a member known to be
+ * under 18 at the draw, or when any word the lab gave disagrees with where the range puts the value: the lab's own
+ * word wins.
  */
 export function typicalRange(
   key: string,
-  reading: { value: number; unit: string | null; flag: string | null; fasting: boolean },
-  sex: "female" | "male" | null | undefined,
+  reading: { value: number; unit: string | null; flag: string | null; fasting: boolean; name: string },
+  member: { sex: "female" | "male" | null | undefined; age: number | null | undefined },
 ): LabBounds | undefined {
   const entries = TYPICAL_RANGES[key];
-  if (typeof entries === "string" || !entries) return undefined;
+  if (typeof entries === "string" || !entries || (member.age != null && member.age < 18)) return undefined;
   const unit = unitKey(reading.unit);
-  const entry = entries.find((e) => [e.unit].flat().some((u) => unitKey(u) === unit));
-  if (!entry || (entry.fasting && !reading.fasting)) return undefined;
+  const entry = entries.find((e) => [e.unit].flat().some((u) => unitKey(u) === unit) && (!e.fasting || reading.fasting));
+  if (!entry || (entry.named && !entry.named.test(reading.name))) return undefined;
+  const { sex } = member;
   const range = "female" in entry.range ? (sex ? entry.range[sex] : null) : entry.range;
   if (!range) return undefined;
   const flag = labFlag(reading.value, reading.flag, range);
