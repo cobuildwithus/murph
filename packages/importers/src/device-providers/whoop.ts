@@ -1,3 +1,4 @@
+import { providerReportedRun, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 
 import * as z from "@murphai/contracts/zod-runtime";
@@ -741,8 +742,8 @@ function whoopWorkoutEvidence(workout: PlainObject) {
   const source = asPlainObject(workout.source);
   const declared = typeof workout.source === "string" ? workout.source : source?.provider ?? source?.slug;
   const provider = typeof declared === "string" ? declared.trim().toLowerCase() : undefined;
-  const revoked = !eligibleWorkoutSource(workout) || Boolean(provider && provider !== "unknown" && provider !== "whoop");
-  return { trustedSource: !revoked && provider !== "unknown", revokesWorkout: Boolean(stringId(workout.id) && revoked) };
+  const revoked = !eligibleWorkoutSource(workout) || Boolean(provider && provider !== "unknown" && workoutProviderFamily(provider) !== "whoop");
+  return { trustedSource: !revoked && (provider !== "unknown" || providerReportedRun("whoop", workout.sport_name)), revokesWorkout: Boolean(stringId(workout.id) && revoked) };
 }
 
 function emitWhoopWorkout(

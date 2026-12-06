@@ -486,6 +486,10 @@ async function importJunctionWorkouts(vaultRoot: string, workouts: Record<string
   await importDeviceProviderSnapshot({ provider: "junction", vaultRoot, connectionId: "club-connection", snapshot: {
     accountId: "running-club", importedAt: new Date().toISOString(), summaries: { workouts },
   } }, { corePort });
+  return readTypedWorkouts(vaultRoot);
+}
+
+async function readTypedWorkouts(vaultRoot: string) {
   const replica = await createBrowserVaultReplica({ ...await readBrowserVaultReplicaSource(vaultRoot), sourceBundleHash: "fixture" });
   return replica.entities.flatMap(row => row.attributes.typedWorkout ? [projectedWorkout.parse(row.attributes.typedWorkout)] : []);
 }
@@ -540,38 +544,51 @@ export async function stepWeekRides(auth: HostedNativeMemberAuth, workouts: bool
   expect(run?.kind === "occurrence" && run.standard[1]).toBeGreaterThan(0);
 }
 
-export async function typedRunScenario(auth: HostedNativeMemberAuth) {
+export async function typedRunScenario(auth: HostedNativeMemberAuth, provider: "whoop" | "fitbit") {
   const member = auth.member.id, db = getPrisma(), week = offset(monday,7);
   vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
+  const slug = provider === "whoop" ? "whoop_v2" : "google_health";
   const connection = await db.deviceConnection.create({ data: { id: randomUUID(), userId: member, provider: "junction",
     providerAccountBlindIndex: randomUUID(), connectedAt: noon(monday), sources: { create: { id: randomUUID(),
-      sourceProviderSlug: "whoop_v2", sourceInstanceKey: "fixture-strap", firstSeenAt: noon(monday), lastSeenAt: noon(week) } } } });
+      sourceProviderSlug: slug, sourceInstanceKey: "fixture-strap", firstSeenAt: noon(monday), lastSeenAt: noon(week) } } } });
   const vaultRoot = await mkdtemp(join(tmpdir(), "junction-run-"));
   try {
     await corePort.initializeVault({vaultRoot});
     await db.deviceConnectionSource.create({data:{id:randomUUID(),connectionId:connection.id,sourceInstanceKey:"no-workouts",
-      sourceProviderSlug:"garmin",firstSeenAt:noon(monday),lastSeenAt:noon(week),resourceAvailabilitySummaryJson:{workouts:"unavailable"}}});
+      sourceProviderSlug:"apple",firstSeenAt:noon(monday),lastSeenAt:noon(week),resourceAvailabilitySummaryJson:{workouts:"unavailable"}}});
     await db.deviceConnectionSource.create({data:{id:randomUUID(),connectionId:connection.id,sourceInstanceKey:"null-workouts",
       sourceProviderSlug:"polar",firstSeenAt:noon(monday),lastSeenAt:noon(week),resourceAvailabilitySummaryJson:{workouts:null}}});
+    await db.deviceConnectionSource.create({data:{id:randomUUID(),connectionId:connection.id,sourceInstanceKey:"run-watch",
+      sourceProviderSlug:"garmin",firstSeenAt:noon(monday),lastSeenAt:noon(week)}});
     vi.setSystemTime(noon(week));
     const source = launchInputs(week,false,true);
     const wearable = (day: string, sport: string, hour: string, distance: number) => ({
-      id: day + hour, source: { slug: "whoop_v2", type: "unknown" }, sport: { slug: sport },
-      time_start: day+"T"+hour+":00:00Z", time_end: day+"T"+hour+":30:00Z", moving_time: 1800, distance });
-    source.typedWorkouts = await importJunctionWorkouts(vaultRoot,[wearable(week,"running","09",4280), wearable(week,"running","07",1900), wearable(week,"walking","08",3800)]);
+      id: day + hour, source: { slug, type: "unknown" }, sport: { slug: sport },
+      time_start: day+"T"+hour+":00:00Z", time_end: day+"T"+hour+":30:00Z", distance });
+    source.typedWorkouts = await importJunctionWorkouts(vaultRoot,[wearable(week,"running","09",3218.688),
+      wearable(week,"running","07",3218.687), wearable(week,"walking","08",3800), {...wearable(week,"running","06",4600), edited:true}]);
+    expect(source.typedWorkouts.map(row => row.movingMs)).toEqual([1800000, 1800000]);
     const pub = await publication(member,week,source);
     await reconcileTime(member,pub);
     const pin = storedPin((await readTimeWeek(member,week)).rows)!.pin;
-    expect(pin).toMatchObject({ version: "time-5", lane: "steps", workout_providers: ["app_recorder","whoop"], pace_providers: [] });
+    expect(pin).toMatchObject({ version: "time-5", lane: "steps", workout_providers: ["app_recorder",provider,"garmin"].sort(), pace_providers: [provider,"garmin"].sort() });
     const quote = cardQuote({kind:"running",day:week,dose:30,distanceM:4500}, {pin,book:new PacedWeek(pin)}, {zones:[week],stepCounts:[]}, noon(week));
-    expect(quote).not.toHaveProperty("plannedRun");
+    expect(quote?.amount).toBeGreaterThan(0);
     expect((await readTime(auth)).runLines).toHaveLength(2);
     // An overlapping recorder copy leaves the existing run line intact.
     await recorded(member,"run",week,4200);
     await reconcileTime(member,pub);
     const both = (await readTimeWeek(member,week)).rows.filter(r => r.kind === "occurrence" && r.class === "running");
     expect(both).toHaveLength(2);
-    expect(both.every(row => row.kind === "occurrence" && row.standard[1] === 0)).toBe(true);
+    expect(both.filter(row => row.kind === "occurrence" && row.standard[1] > 0)).toHaveLength(1);
+    const afterRecorder = (await readTimeWeek(member,week)).rows;
+    expect(afterRecorder.filter(row => row.kind === "workout_alias")).toHaveLength(1);
+    const watch = {...wearable(week,"running","09",4400), id: "track-watch", source: {slug: "garmin", type: "watch"}, moving_time: 1740};
+    source.typedWorkouts = await importJunctionWorkouts(vaultRoot,[watch]);
+    await reconcileTime(member,await publication(member,week,source));
+    const afterWatch = (await readTimeWeek(member,week)).rows;
+    expect(afterWatch.filter(row => row.kind === "occurrence" && row.class === "running" && row.standard[1] > 0)).toHaveLength(1);
+    expect(afterWatch.filter(row => row.kind === "workout_alias")).toHaveLength(2);
     const next = offset(week,1);
     vi.setSystemTime(noon(next));
     const second = launchInputs(next,false,true);
@@ -588,7 +605,11 @@ export async function typedRunScenario(auth: HostedNativeMemberAuth) {
     const rows = (await readTimeWeek(member,week)).rows;
     const runs = rows.filter(r => r.kind === "occurrence" && r.class === "running");
     expect(runs).toHaveLength(3);
-    for (const run of runs) expect(run).toMatchObject({ standard: [0,0,0], settlement: { state: { fact: { method: "recorded", mv: [0,0], provider: "whoop" } } } });
+    const below = runs.filter(row => row.kind === "occurrence" && row.standard[1] === 0);
+    expect(below).toMatchObject([{settlement:{state:{fact:{method:"absolute",mv:[30,0],provider}}}}]);
+    for (const run of runs.filter(row => row.kind === "occurrence" && row.standard[1] > 0)) {
+      expect(run).toMatchObject({settlement:{state:{fact:{method:"absolute",mv:[0,30],provider}}}});
+    }
     expect(rows.some(row => row.kind === "occurrence" && row.class === "steps_day" && row.standard[1] > 0)).toBe(true);
     expect(rows.some(r => r.kind === "occurrence" && r.class === "walking")).toBe(false);
     const view = await readTime(auth);
@@ -596,6 +617,30 @@ export async function typedRunScenario(auth: HostedNativeMemberAuth) {
     expect(view.runLines?.some(e => e.effortAmount === 0)).toBe(true);
     expect(view.balance).toBe(replayWeek(pin,rows).balance.standard[1]);
   } finally { await rm(vaultRoot,{recursive:true,force:true}); await db.deviceConnection.delete({ where: { id: connection.id } }); }
+}
+
+export async function nativeWhoopPace(auth: HostedNativeMemberAuth) {
+  const member = auth.member.id, week = offset(monday, 7);
+  await getPrisma().deviceConnection.create({data: {id: randomUUID(), userId: member, provider: "whoop",
+    providerAccountBlindIndex: randomUUID(), connectedAt: noon(monday)}});
+  vi.setSystemTime(noon(week));
+  const vaultRoot = await mkdtemp(join(tmpdir(), "native-run-"));
+  try {
+    await corePort.initializeVault({vaultRoot});
+    const run = {id: "summit-loop", sport_name: "running", start: week+"T07:00:00Z", end: week+"T07:30:00Z", score: {distance_meter: 4100}};
+    const ride = {...run, id: "river-cycle", sport_name: "cycling", start: week+"T09:00:00Z", end: week+"T09:30:00Z"};
+    await importDeviceProviderSnapshot({provider: "whoop", vaultRoot, snapshot: {workouts: [run, ride]}}, {corePort});
+    const source = launchInputs(week, false, true);
+    source.typedWorkouts = await readTypedWorkouts(vaultRoot);
+    expect(source.typedWorkouts).toHaveLength(2);
+    await reconcileTime(member, await publication(member, week, source));
+    const rows = (await readTimeWeek(member, week)).rows;
+    expect(storedPin(rows)?.pin.pace_providers).toEqual(["whoop"]);
+    expect(rows.filter(r => r.kind === "occurrence" && r.sourceKind === "workout")).toMatchObject([
+      {class: "running", settlement: {state: {fact: {method: "absolute", mv: [0,30]}}}},
+    ]);
+    expect(rows.some(r => r.kind === "occurrence" && r.class === "running" && r.standard[1] > 0)).toBe(true);
+  } finally { await rm(vaultRoot, {recursive: true, force: true}); }
 }
 
 export async function lateAliasScenario(auth: HostedNativeMemberAuth) {

@@ -46,21 +46,23 @@ A returning member can open the current week and up to two older weeks whose Mon
 
 New weeks pin the movement lane from baseline evidence. A step-owned week keeps the sessions tariff for eligible non-ambulatory workouts. A separately pinned pace-capable provider can add a typed run premium above the part already covered by steps. A dated movement restriction blocks movement. Arrhythmia and rate-limiting medication block measured and estimated effort. Unanswered questions permit clearance under launch-1. Earlier weeks replay their stored versions and normalized facts.
 
-A private replica workout carries its structured activity, provider event ID, its recording provenance, UTC endpoints and any same-record moving milliseconds and meters. Device attribution belongs to the workout itself. A connection default, title, elapsed duration, average HR or categorical intensity cannot supply a missing field. A later delivery can establish missing recording evidence. An explicit edit, manual entry, partial record, deletion or change to a non-hardware source permanently revokes that workout’s attestation. An unchanged public re-import retains the stored device attestation. Repeating that import adds no event revision. Historical pins replay their admitted facts. Generation 23 readers accept the optional workout attributes. Once a time-5 pin exists, roll forward with a server that can replay time-5.
+A private replica workout carries its structured activity, provider event ID, its recording provenance, UTC endpoints and any same-record moving milliseconds and meters. Device attribution belongs to the workout itself. A connection default, title, average HR or categorical intensity cannot establish hardware attribution. A later delivery can establish missing recording evidence. An explicit edit, manual entry, partial record, deletion or change to a non-hardware source permanently revokes that workout’s attestation. An unchanged public re-import retains the stored device attestation. Repeating that import adds no event revision. Historical pins replay their admitted facts. Generation 23 readers accept the optional workout attributes. Once a time-5 pin exists, roll forward with a server that can replay time-5.
 
 | Source | Evidence available for new weeks |
 | --- | --- |
 | Apple Watch | Junction needs watch hardware and an original Apple Health recording app identifier. A verified typed run with moving time and distance can use pace. HealthKit transport alone cannot attest to the original watch. Per-workout HRR edges and active coverage are unavailable. |
 | Garmin | Device-attributed Junction sport and motion can support pace. Five durations or BPM bounds lack the session's verified method, denominator and active coverage. |
-| WHOOP | A structured Junction run appears on its own line. Its movement earns through daily steps. Native sport and interval identify a potential copy when another recording corroborates them. Native scores and six duration bins do not establish recording provenance, active coverage or contemporaneous settings. |
+| WHOOP | Junction and native typed runs with distance can earn from pace. Other native workouts still require a corroborating recording. |
 | Oura | Native workout-HR capture with a structured activity and interval can identify a recorded run. Native duration is elapsed and intensity is categorical. A qualifying Junction ring workout with moving time and distance can earn from pace. |
-| Fitbit | Junction runs appear on their own lines and earn through daily steps. Active Zone Minutes are weighted and do not establish elapsed minutes in verified zones. |
+| Fitbit | Junction Fitbit and Google Health typed runs with distance can earn from pace. Active Zone Minutes are weighted and do not establish elapsed minutes in verified zones. |
 | Polar | Junction’s workout-specific device ID can establish Polar hardware even when the source type is unknown. Verified moving time and distance can support pace. Zone durations lack the required active coverage and contemporaneous boundaries or denominator. |
 | App recorder | A sealed route summary can identify an occurrence and earn the existing sessions tariff. It lacks the fix and pause evidence for a standalone v2 route-based pace estimate. The first eligible copy supplies the effort evidence. |
 
+Time accepts the provider’s run label for WHOOP and Fitbit. Hand-logged or relabelled runs can therefore earn pace credit unless the payload explicitly disqualifies them. When moving time is absent, these runs use the full elapsed interval.
+
 The first eligible copy settles immediately under its own proof. Measured-zone precedence across copies is deferred until a hosted feed supplies verified zones. No current hosted adapter emits measured HR minutes for typed ambulatory workouts. A verified run at or above 4 mph counts its moving time as vigorous. Below that threshold it earns no pace premium. Walking and hiking require measured vigorous minutes for a premium. A combined week prices the winning daily pair against the same curve and history before applying the caps.
 
-A provider workout ID is assumed unique within its account. Two watches on the same connection reporting that ID describe one workout. The authenticated connection and provider scope revisions when the workout omits its connection ID. The first canonical external reference identifies the copy across revisions. Device evidence establishes trust. A corrected interval reserves its new location for the same owner, including when another provider reports it later.
+A provider workout ID is assumed unique within its account. Two watches on the same connection reporting that ID describe one workout. The authenticated connection and provider scope revisions when the workout omits its connection ID. The first canonical external reference identifies the copy across revisions. A corrected interval reserves its new location for the same owner, including when another provider reports it later.
 
 Each week starts at local Monday midnight in its pin's zone and ends at the next pin's start. During travel, any extra hours before that cutoff belong to the earlier Sunday. Clearance and settlement use that earning day.
 
@@ -69,6 +71,8 @@ The week seal closes financial admission. An open week can admit a workout on re
 A pace card must specify both planned time and speed. Its quote includes the distance and moving-time assumption. Without an explicit pace, a steps-owned card uses the qualified same-day count with its existing freshness check.
 
 ### Rollout boundary
+
+Deploy Web first to pin the expanded pace-provider set for newly opened weeks, then deploy the runtime to publish the eligible run data. Earlier pins keep their provider sets. Before the runtime update, a reported run may settle with zero effort and a later copy cannot reprice it.
 
 The final time-3 Sunday receipt has no reservation interval. A run crossing midnight at the first time-5 Monday can earn once in each week when the recorder and a device report separate copies.
 

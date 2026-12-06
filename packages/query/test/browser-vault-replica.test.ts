@@ -1238,6 +1238,8 @@ test("workout projection preserves same-record evidence and distinguishes a nati
       session("junction","whoop-v2","junction-workout.v2"), session("whoop","whoop","whoop-typed-workout.v1"),
       session("junction","google_health","junction-workout.v2","second-instrument"),
       session("junction","apple_health_kit","junction-workout.v2","third-instrument"),
+      ...["garmin", "oura", "polar"].map(provider => session("junction", provider, "junction-workout.v2", provider+"-watch")),
+      session("junction","whoop","junction-reported-run.v1","old-report"),
       session("oura","oura","oura-workout.v1","removed"),
       session("whoop","whoop","whoop-typed-workout.v1","deleted-strap"),
       createEntity("event","strap-tombstone",{kind:"observation", attributes: { metric:"external-resource-deleted", source:"device",
@@ -1256,9 +1258,13 @@ test("workout projection preserves same-record evidence and distinguishes a nati
   assert.deepEqual(forId("junction"), { ...common, sourceId: key("junction","junction"), movingMs:1770000 });
   assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: key("junction","second-instrument"), movingMs:1770000 });
   assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: key("junction","third-instrument"), movingMs:1770000 });
+  for (const provider of ["garmin", "oura", "polar"]) {
+    assert.deepEqual(forId(provider+"-watch"), {...common, provider, sourceId: key("junction", provider+"-watch"), movingMs: 1770000});
+  }
+  assert.deepEqual(forId("old-report"), {...common, sourceId: key("junction", "old-report"), movingMs: null});
   assert.equal(forId("removed"), undefined);
   assert.equal(forId("deleted-strap"), undefined);
-  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:null, corroborationRequired: true });
+  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:1860000, corroborationRequired: true });
   assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", movingMs:null });
   assert.equal(forId("unverified"), undefined);
 });

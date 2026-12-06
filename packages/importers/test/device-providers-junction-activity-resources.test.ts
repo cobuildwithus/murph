@@ -534,9 +534,24 @@ test("Junction binds typed motion to the workout recording source", () => {
   // Main hashes the provider, hardware type, resolved source instance and provider workout ID.
   assert.equal(original?.externalRef?.resourceId,"workouts-"+createHash("sha256")
     .update(JSON.stringify(["garmin","strap",original.dataOrigin?.sourceInstanceId,workout.id])).digest("hex").slice(0,16));
-  for (const provider of ["whoop", "fitbit"]) {
-    const reported = normalize({ ...workout, source: { provider, type: "unknown" } });
-    assert.equal(reported?.dataOrigin?.normalizerVersion, "junction-reported-run.v1");
+  for (const provider of ["whoop", "fitbit", "google_health"]) {
+    const row = { ...workout, source: { provider, type: "unknown" } };
+    assert.equal(normalize(row)?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+    for (const flags of [{edited: true}, {manual: true}, {isUserEntered: true}, {partial: true}, {deleted: true},
+      {source: {provider, type: "phone"}}, {logType: "manual"}, {manualValuesSpecified: {distance: true}}]) {
+      const refused = normalize({...row, ...flags});
+      assert.notEqual(refused?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+      const detail = refused?.fields?.workout;
+      assert.ok(detail && typeof detail === "object" && "deviceWorkoutRevoked" in detail && detail.deviceWorkoutRevoked === true);
+    }
+    for (const moving_time of [0, -1, "invalid"]) {
+      const detail = normalize({...row, moving_time})?.fields?.workout;
+      assert.ok(detail && typeof detail === "object" && "movingTimeMinutes" in detail && detail.movingTimeMinutes === 0);
+    }
+    for (const sport of ["cycling", "swimming", "strength_training"]) {
+      assert.notEqual(normalize({...row, sport})?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+      assert.equal(normalize({...row, sport, source: {provider, type: "watch"}})?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+    }
   }
   const polar = (device_id?: string) => normalize({ ...workout, source: { provider: "polar", type: "unknown", device_id } });
   assert.notEqual(polar()?.dataOrigin?.normalizerVersion, "junction-workout.v2");
@@ -554,4 +569,25 @@ test("Junction binds typed motion to the workout recording source", () => {
     { source: { provider: "apple-health-kit", type: "watch", app_id: "example.third-party" } }]) {
     assert.notEqual(normalize({ ...workout, ...overrides })?.dataOrigin?.normalizerVersion, "junction-workout.v2");
   }
+});
+
+
+test("a Junction run imported before provider pace upgrades in place at the same revision", async () => {
+  const vaultRoot = await mkdtemp(join(tmpdir(), "junction-run-upgrade-"));
+  try {
+    await coreRuntime.initializeVault({vaultRoot});
+    const input = {provider: "junction", vaultRoot, snapshot: {accountId: "valley",
+      importedAt: WORKOUT_END, summaries: {workouts: [{id: "morning-run", source: {slug: "whoop", type: "unknown"},
+        sport: {slug: "running"}, time_start: START, time_end: WORKOUT_END, updated_at: WORKOUT_END, distance: 6100}]}}};
+    const batch = await prepareDeviceProviderSnapshotImport(input);
+    const [event] = batch.events ?? [];
+    assert.ok(event?.dataOrigin);
+    const previous = await coreRuntime.importDeviceBatch({vaultRoot, provider: batch.provider,
+      evidenceParts: batch.evidenceParts?.map(part => ({...part})),
+      events: [{...event, dataOrigin: {...event.dataOrigin, normalizerVersion: "junction-reported-run.v1"}}]});
+    await importDeviceProviderSnapshot(input, {corePort: coreRuntime});
+    const records = await coreRuntime.readJsonlRecords({vaultRoot, relativePath: previous.eventShardPaths[0]!});
+    assert.deepEqual(records.map(record => record.id), [previous.events[0]!.id, previous.events[0]!.id]);
+    assert.deepEqual(records.at(-1)?.dataOrigin, event.dataOrigin);
+  } finally { await rm(vaultRoot, {recursive: true, force: true}); }
 });

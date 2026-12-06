@@ -2,7 +2,7 @@ import { toLocalDayKey } from "@murphai/contracts";
 import { mondayOf } from "../health-you/commitments/catalog";
 import { offset } from "../health-you/engine/model";
 import * as z from "@murphai/contracts/zod-runtime";
-import { junctionPaceCapability, timeWorkoutKind, workoutFamilies, type TimedWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
+import { providerReportedRun, timeWorkoutKind, workoutFamilies, type TimedWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 import type { TimedCandidate } from "./earning-week";
 import { bounded } from "./types";
@@ -32,12 +32,11 @@ export function sourceCandidate(workout: ProjectedWorkout, earningDay: ReturnTyp
   const start = Date.parse(workout.start), end = Date.parse(workout.end);
   if (!bounded(end-start,60000,480*60000)) return null;
   const id = workout.sourceId, day = earningDay(start);
-  const stepsOnly = workout.kind === "running" && !junctionPaceCapability[workout.provider];
   return { sourceKind: "workout", sourceId: id, observedAt, revision: digest(workout), action: {
     op: "workout", id, kind: workout.kind, day, received: day, interval: [start,end],
     zoneMs: workout.zoneMs,
-    movingMs: stepsOnly ? null : workout.movingMs, distance_m: workout.distance_m, provider: workout.provider, proof: "device",
-    ...(workout.corroborationRequired ? { recorded: true } : { original: !stepsOnly }),
+    movingMs: workout.movingMs, distance_m: workout.distance_m, provider: workout.provider, proof: "device",
+    ...(workout.corroborationRequired ? { recorded: true } : { original: !providerReportedRun(workout.provider, workout.kind) }),
     eligible_on_day: movement.has(day), zones_allowed_on_day: zones.has(day), complete: true, identity_resolved: true,
   } };
 }

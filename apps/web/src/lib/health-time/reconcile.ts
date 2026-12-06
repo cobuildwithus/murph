@@ -20,6 +20,7 @@ import { readTimeWeek } from "./read";
 import type { PacedPin } from "./types";
 import { workoutCandidates, connectedWorkoutProviders, readWorkoutReservations } from "./workout-admission";
 import { workoutCalendar } from "./workout-source";
+import { paceEligible } from "./typed-workout";
 import { datedClearance, buildPin, canPinWeek, dailyVaultFacts, legacyVaultFacts } from "./vault-facts";
 
 type Publication = { inputs: YouInputs; revision: string; time?: ReturnType<typeof datedClearance> };
@@ -77,10 +78,14 @@ function byArrival(left: Candidate, right: Candidate) {
   return Date.parse(left.observedAt) - Date.parse(right.observedAt);
 }
 
-function byWorkoutArrival(left: Candidate, right: Candidate) {
-  const aliasOnly = (candidate: Candidate) => candidate.action.recorded === true ? 1 : 0;
+function aliasOnly({action}: Candidate, pin?: PacedPin) {
+  if (!action.recorded || action.original) return false;
+  return !(pin && action.op === "workout" && action.kind === "running" && paceEligible(pin, action.provider));
+}
+
+function byWorkoutArrival(left: Candidate, right: Candidate, pin?: PacedPin) {
   const start = (candidate: Candidate) => candidate.action.op === "workout" ? candidate.action.interval[0] : Number.MAX_SAFE_INTEGER;
-  return aliasOnly(left) - aliasOnly(right) || byArrival(left,right) ||
+  return Number(aliasOnly(left, pin)) - Number(aliasOnly(right, pin)) || byArrival(left,right) ||
     start(left) - start(right) || left.sourceId.localeCompare(right.sourceId);
 }
 
@@ -105,7 +110,7 @@ async function scanSources(context: Context, pin: PacedPin, zone: string, catalo
   const movement = [...context.workouts,...scan.recordings?.facts ?? []]
     .filter(candidate => candidate.action.day >= from && candidate.action.day <= through);
   const candidates = [...scan.photos?.candidates ?? [],...movement,...inputs ? dailyVaultFacts(inputs,pin,clock,dates) : []];
-  return { ...scan, candidates:candidates.sort(byWorkoutArrival), reservations:await readWorkoutReservations(member,movement,signal) };
+  return { ...scan, candidates:candidates.sort((left, right) => byWorkoutArrival(left, right, pin)), reservations:await readWorkoutReservations(member,movement,signal) };
 }
 
 async function openingPin(c: Context, pin: PacedPin, inputs: YouInputs, games: Awaited<ReturnType<typeof weekGames>> | null) {
@@ -135,7 +140,7 @@ function priceCandidates(pin: PacedPin, rows: OpenedRow[], scan: Awaited<ReturnT
         if (alias !== "reserved") proposals.push(alias);
         continue;
       }
-      if (action.recorded && !action.original || mondayOf(action.day) !== pin.week) continue;
+      if (aliasOnly(candidate, pin) || mondayOf(action.day) !== pin.week) continue;
     }
     const receipt = pay(book,candidate);
     if (receipt && action.op === "workout") scan.reservations?.reserve(sourceId,sourceId,action.day,action.interval);

@@ -1,5 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
-import { junctionPaceCapability, timeWorkoutKind, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { providerReportedRun, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -7803,13 +7803,10 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
 
   const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
   const evidence = resourceContext.workoutEvidence;
-  if (startAt && endAt && sourceWorkoutId && sport && evidence && !evidence.revoked) {
-    const family = workoutProviderFamily(resourceContext.sourceProviderSlug);
-    if (family && !junctionPaceCapability[family] && timeWorkoutKind(sport) === "running") {
-      origin.normalizerVersion = "junction-reported-run.v1";
-    } else if (evidence.recorder === resourceContext.sourceProviderSlug) {
-      origin.normalizerVersion = "junction-workout.v2";
-    }
+  const reportedRun = providerReportedRun(workoutProviderFamily(resourceContext.sourceProviderSlug), sport);
+  if (startAt && endAt && sourceWorkoutId && sport && evidence && !evidence.revoked &&
+      (reportedRun || evidence.recorder === resourceContext.sourceProviderSlug)) {
+    origin.normalizerVersion = "junction-workout.v2";
   }
   context.events.push(stripUndefined({
     kind: "activity_session",
@@ -7835,7 +7832,7 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
         sportName,
         startedAt: startAt ?? (revoked ? undefined : occurredAt),
         endedAt: endAt,
-        movingTimeMinutes,
+        movingTimeMinutes: reportedRun ? movingTimeMinutes : normalizePositiveMinutes(movingTimeMinutes),
         sessionNote: title,
         metrics: workoutMetrics,
         heartRateZones: buildWorkoutHeartRateZones(entry),
@@ -9325,15 +9322,15 @@ function buildWorkoutSessionMetrics(entry: PlainObject): WorkoutSessionMetrics |
 }
 
 function resolveWorkoutMovingTimeMinutes(entry: PlainObject): number | undefined {
-  return normalizePositiveMinutes(
-    firstNumberFromPaths(entry, ["movingTimeMinutes", "moving_time_minutes"]),
-  ) ??
-    normalizePositiveMinutes(
-      secondsToMinutes(firstNumberFromPaths(entry, ["movingTime", "moving_time"])),
-    ) ??
-    normalizePositiveMinutes(
-      millisecondsToMinutes(firstNumberFromPaths(entry, ["movingTimeMillis", "moving_time_millis"])),
-    );
+  let invalid: number | undefined;
+  for (const [path, divisor] of [["movingTimeMinutes", 1], ["moving_time_minutes", 1], ["movingTime", 60],
+    ["moving_time", 60], ["movingTimeMillis", 60000], ["moving_time_millis", 60000]] as const) {
+    if (entry[path] == null) continue;
+    const value = finiteNumber(entry[path]);
+    if (value !== undefined && value > 0) return value / divisor;
+    invalid = 0; // A supplied but unusable duration must not enable the elapsed-time fallback.
+  }
+  return invalid;
 }
 
 function buildWorkoutHeartRateZones(entry: PlainObject): WorkoutHeartRateZone[] | undefined {
