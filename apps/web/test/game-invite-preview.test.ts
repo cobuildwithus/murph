@@ -2,7 +2,17 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as crypto from "@/src/lib/game/crypto";
+import { hostedOnboardingError } from "@/src/lib/hosted-onboarding/errors";
 import * as media from "@/src/lib/game/media";
+
+const { authenticate, quoteTask, consume } = vi.hoisted(() => ({ authenticate: vi.fn(), quoteTask: vi.fn(), consume: vi.fn() }));
+vi.mock("@/src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
+vi.mock("@/src/lib/game/http/auth", async importOriginal => ({
+  ...await importOriginal<typeof import("@/src/lib/game/http/auth")>(), requireGameMemberAuth: authenticate,
+}));
+vi.mock("@/src/lib/health-time/read", async importOriginal => ({
+  ...await importOriginal<typeof import("@/src/lib/health-time/read")>(), quoteTimeTask: quoteTask,
+}));
 
 const db = vi.hoisted(() => ({
   game: { findUnique: vi.fn(), findFirst: vi.fn() },
@@ -53,6 +63,9 @@ async function invite() {
 
 describe("public invite preview privacy", () => {
   beforeEach(() => {
+    consume.mockReset().mockResolvedValue({ allowed: true });
+    authenticate.mockReset();
+    quoteTask.mockReset();
     db.game.findUnique.mockReset();
     db.game.findFirst.mockReset();
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
@@ -111,6 +124,61 @@ describe("public invite preview privacy", () => {
     }
     expect(sign).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])("quotes only the invitee's task and pin (multiplayer header %s)", async multiplayer => {
+    const viewer = { member: { id: "fixture-invite-reader" } };
+    authenticate.mockResolvedValue(viewer);
+    const row = await invite();
+    db.game.findUnique.mockResolvedValue({ ...row, invitees: [{ seat: 1, memberId: viewer.member.id }] });
+    const signedIn = () => {
+      const req = request();
+      req.headers.set("Authorization", "Bearer synthetic-session");
+      if (!multiplayer) req.headers.delete("X-Murph-Game-Multiplayer");
+      return GET(req, props);
+    };
+    const publicPreview = await (await GET(request(), props)).json();
+    expect(publicPreview.preview).not.toHaveProperty("yourTime");
+    expect(quoteTask).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+
+    quoteTask.mockResolvedValueOnce(720).mockResolvedValueOnce(null);
+    const priced = await (await signedIn()).json();
+    expect(priced.preview.yourTime).toEqual({ amount: 720 });
+    expect(quoteTask).toHaveBeenCalledExactlyOnceWith(viewer, tasks[1].text, expect.any(AbortSignal),
+      { schedule: { count: 5 }, lengthDays: 7 });
+    expect((await (await signedIn()).json()).preview).not.toHaveProperty("yourTime");
+
+    authenticate.mockResolvedValue({ member: { id: "fixture-unaddressed" } });
+    expect((await (await signedIn()).json()).preview).not.toHaveProperty("yourTime");
+    expect(quoteTask).toHaveBeenCalledTimes(2);
+  });
+
+  it("omits the price when the viewer's shared quote budget is spent", async () => {
+    const viewer = { member: { id: "fixture-rate-limited-reader" } };
+    authenticate.mockResolvedValue(viewer);
+    db.game.findUnique.mockResolvedValue(await invite());
+    consume.mockResolvedValue({ allowed: false });
+    const req = request();
+    req.headers.set("authorization", "Bearer synthetic-session");
+    const response = await GET(req, props);
+    expect(response.status).toBe(200);
+    expect((await response.json()).preview).not.toHaveProperty("yourTime");
+    expect(consume).toHaveBeenCalledExactlyOnceWith(`health-time-quote:member:${viewer.member.id}`, { max: 60, window: 60 });
+    expect(quoteTask).not.toHaveBeenCalled();
+  });
+
+  it.each([[401, "AUTH_REQUIRED"], [403, "HOSTED_MEMBER_SUSPENDED"]] as const)(
+    "propagates pricing authority failure %s", async (httpStatus, code) => {
+      authenticate.mockResolvedValue({ member: { id: "fixture-invite-reader" } });
+      db.game.findUnique.mockResolvedValue(await invite());
+      quoteTask.mockRejectedValue(hostedOnboardingError({ httpStatus, code, message: "Access denied." }));
+      const req = request();
+      req.headers.set("authorization", "Bearer synthetic-session");
+      const response = await GET(req, props);
+      expect(response.status).toBe(httpStatus);
+      expect(await response.json()).toMatchObject({ error: { code } });
+    },
+  );
 
   it("projects the challenger's earliest Day 1 for a pair invite with no picked start", async () => {
     const row = { ...await invite(), players: [{ ...player, timeZone: "America/New_York" }] };

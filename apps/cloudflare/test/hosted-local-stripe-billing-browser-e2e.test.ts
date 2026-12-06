@@ -1,23 +1,36 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import {
+  buildHostedGroupUsageFundingLocatorForTest,
   HostedBillingBrowserDriver,
   HostedStripeBillingSandbox,
   issueHostedWebInviteForTest,
   readHostedBillingUsageGateForTest,
   readHostedFamilyProjectionForTest,
+  readHostedGroupSponsorshipForTest,
+  readHostedStripeEventReceiptsForTest,
+  resolveHostedBillingUsageGateForTest,
   seedHostedBillingMemberForTest,
+  seedHostedGroupRoomForTest,
   seedHostedLaunchConsentForTest,
+  setHostedUsagePeriodSpentForTest,
   waitForHostedBillingProjectionForTest,
   waitForHostedFamilyProjectionForTest,
+  waitForHostedGroupSponsorshipForTest,
   type HostedAppSessionForTest,
   type HostedBillingBrowserActor,
   type HostedBillingProjectionForTest,
   type HostedBillingRefSeedForTest,
+  type HostedGroupSponsorshipForTest,
   type HostedStripeSubscriptionFixture,
   type HostedStripeSubscriptionTruth,
+  type HostedStripeUsageCreditPaymentTruth,
 } from "#hosted-web-testing";
+import {
+  HOSTED_STRIPE_WEBHOOK_EVENT_TYPES,
+} from "@murphai/hosted-execution/stripe-webhook-events";
 import {
   removeHostedStripeBillingLiveEnvironment,
   resolveHostedStripeBillingLiveConfig,
@@ -28,6 +41,10 @@ import {
   startHostedLocalFullStackScenario,
   type HostedLocalFullStackScenario,
 } from "./helpers/hosted-local-full-stack-scenario.js";
+import {
+  startHostedLocalResendStub,
+  type HostedLocalResendStub,
+} from "./helpers/hosted-local-resend-support.js";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const liveConfigResolution = resolveHostedStripeBillingLiveConfig(process.env);
@@ -39,8 +56,18 @@ const localDatabaseUrl = process.env.DATABASE_URL?.trim() || undefined;
 const streamDevLogs = process.env.MURPH_E2E_STREAM_DEV_LOGS === "1";
 const workerPersistDirOverride = process.env.MURPH_E2E_CF_PERSIST_DIR?.trim() || null;
 const diagnosticsPath = `${repoRoot}/apps/web/playwright-report/hosted-stripe-billing/redacted.json`;
+const stripeCronSecret = `hosted-local-stripe-billing-cron-${runToken}`;
+/** A $5 usage-credit purchase grants $4 of credit. */
+const usageCreditGrantUsdMicros = 4_000_000n;
+/** Matches HOSTED_USAGE_CREDIT_STRIPE_WEBHOOK_GRACE_MS in the recovery sweep. */
+const missedWebhookGraceMs = 2 * 60_000;
+// A large room limit keeps the room "low" (at most 20% left) while credit is
+// added: $1 of included usage left plus credit stays under the $10 threshold.
+const groupRoomLimitUsdMicros = 50_000_000n;
+const groupRoomSpentUsdMicros = 49_000_000n;
 
 let browserDriver: HostedBillingBrowserDriver | null = null;
+let resendStub: HostedLocalResendStub | null = null;
 let sandbox: HostedStripeBillingSandbox | null = null;
 let scenario: HostedLocalFullStackScenario | null = null;
 const actors = new Set<HostedBillingBrowserActor>();
@@ -60,11 +87,20 @@ describe("hosted-local Stripe billing browser matrix", () => {
     removeHostedStripeBillingLiveEnvironment();
     await sandbox.assertCatalogContract();
     const hostedEnvironment = sandbox.buildHostedLocalEnvironment();
+    resendStub = await startHostedLocalResendStub();
     scenario = await startHostedLocalFullStackScenario({
       additionalEnv: {
         ...hostedEnvironment.additionalEnv,
         // Starter activation needs a home line in the isolated fixture database.
         HOSTED_ONBOARDING_LINQ_CONVERSATION_PHONE_NUMBERS: "+12025550174",
+        // The minute Stripe cron charges group refills and pulls missed events.
+        CRON_SECRET: stripeCronSecret,
+        // Production mails operators on each payment and each pulled event; a
+        // receipt whose payment email cannot send is retried, not completed.
+        HOSTED_LINQ_ALERT_EMAIL_FROM: "Murph Alerts <alerts@example.test>",
+        HOSTED_LINQ_ALERT_EMAILS: "billing-alerts@example.test",
+        MURPH_HOSTED_LOCAL_RESEND_API_BASE_URL: resendStub.baseUrl,
+        RESEND_API_KEY: "re_local_billing_matrix",
         MURPH_DEV_SKIP_HEALTH_COMMONS_WATCH: "1",
         MURPH_DEV_TEMPORAL: "disabled",
         MURPH_DEV_WEB_HOST: "localhost",
@@ -74,6 +110,9 @@ describe("hosted-local Stripe billing browser matrix", () => {
       persistDirOverride: workerPersistDirOverride,
       persistDirPrefix: "murph-hosted-local-stripe-billing-",
       requiredRunnerEnvProfile: "assistant",
+      // Each run creates its own empty database, so the schema push needs no
+      // force-reset (which Prisma refuses when an agent runs the lane).
+      resetLocalDatabase: false,
       scenarioLabel: "Hosted-local Stripe billing browser matrix",
       streamLogs: streamDevLogs,
       webProcessEnvOverrides: hostedEnvironment.webProcessEnvOverrides,
@@ -99,6 +138,8 @@ describe("hosted-local Stripe billing browser matrix", () => {
     browserDriver = null;
     await scenario?.stop().catch((error) => cleanupErrors.push(error));
     scenario = null;
+    await resendStub?.stop().catch((error) => cleanupErrors.push(error));
+    resendStub = null;
     await sandbox?.cleanup().catch((error) => cleanupErrors.push(error));
     sandbox = null;
     if (cleanupErrors.length > 0) {
@@ -126,6 +167,12 @@ describe("hosted-local Stripe billing browser matrix", () => {
   it("converts paid individual billing to Family in place", async () => {
     await provePaidIndividualConvertsToFamilyInPlace();
   }, 300_000);
+
+  // Last: the missed-webhook proof freezes the Stripe listener.
+  it("charges group refills to the saved card and grants them by push or by the missed-event pull", async () => {
+    const room = await proveGroupSponsorshipRefillGrantsThroughSubscribedWebhook();
+    await proveMissedRefillWebhookRecoveredByStripeCron(room);
+  }, 600_000);
 });
 
 async function proveStarterUsageStartsPaidPulseThroughCheckout(): Promise<void> {
@@ -507,6 +554,315 @@ async function proveFamilyInviteActivation(input: {
   } finally {
     await closeActor(input.actor);
   }
+}
+
+interface GroupRefillRoom {
+  customerId: string;
+  roomMemberId: string;
+}
+
+/**
+ * Dec 6 2026: a group's automatic $5 refill charged the payer's saved card,
+ * but production never subscribed to payment_intent.succeeded, so the credit
+ * never arrived. The listener here forwards only the code-owned list that
+ * production must subscribe to, so a handled type missing from it fails here.
+ */
+async function proveGroupSponsorshipRefillGrantsThroughSubscribedWebhook(): Promise<GroupRefillRoom> {
+  expect(HOSTED_STRIPE_WEBHOOK_EVENT_TYPES).toContain("payment_intent.succeeded");
+  const payer = await createMember("group_refill_payer");
+  const fixture = await requireSandbox().createPaidSubscription({
+    memberId: payer.memberId,
+    plan: "pulse",
+    scenario: "group-refill",
+  });
+  await bindDirectFixture(payer.memberId, fixture, "paid", "launch_monthly");
+  const roomMemberId = `member_hsb_${runToken}_group_refill_room`;
+  await seedHostedGroupRoomForTest({
+    environment: requireScenario().runtimeEnv,
+    monthlyUsageLimitUsdMicros: groupRoomLimitUsdMicros,
+    ownerMemberId: payer.memberId,
+    roomMemberId,
+  });
+
+  // The payer turns on a monthly sponsorship from the room's funding link.
+  // The first $5 is charged off-session to the saved card, not via Checkout.
+  assertHostedStripeListenerAlive();
+  const locator = await buildHostedGroupUsageFundingLocatorForTest({
+    hostedAppSessionHmacKey: requireScenario().harness.hostedAppSessionHmacKey,
+    runtimeMemberId: roomMemberId,
+  });
+  const webBaseUrl = requireScenario().harness.webBaseUrl;
+  const activation = await fetch(
+    `${webBaseUrl}/api/groups/fund/${encodeURIComponent(locator)}/usage-credit/checkout`,
+    {
+      body: JSON.stringify({
+        clientRequestKey: `group_refill_activation_${runToken}`,
+        monthlyCapMinor: 2_000,
+        offerCode: "usage_5_usd",
+        sponsorshipKind: "monthly",
+      }),
+      headers: {
+        "content-type": "application/json",
+        cookie: `${payer.session.cookieName}=${payer.session.cookieValue}`,
+        origin: webBaseUrl,
+      },
+      method: "POST",
+    },
+  );
+  const activationBody = await activation.json() as { purchaseId?: unknown; url?: unknown };
+  expect(activation.status).toBe(200);
+  expect(activationBody.url).toBeUndefined();
+  const activated = await waitForHostedGroupSponsorshipForTest({
+    environment: requireScenario().runtimeEnv,
+    label: "monthly sponsorship activated by its first saved-card payment",
+    ready: (sponsorship) =>
+      sponsorship.authorizationStatus === "active"
+      && purchaseByOrdinal(sponsorship, 0)?.status === "fulfilled",
+    roomMemberId,
+  });
+  expect(purchaseByOrdinal(activated, 0)?.id).toBe(activationBody.purchaseId);
+  expect(activated.usageCreditBalanceUsdMicros).toBe(usageCreditGrantUsdMicros);
+
+  // The room runs low: the mutating gate admits the next $5 refill.
+  const firstGate = await resolveHostedBillingUsageGateForTest({
+    environment: requireScenario().runtimeEnv,
+    memberId: roomMemberId,
+  });
+  expect(firstGate.allowanceSource).toBe("thread_container");
+  expect(firstGate.limitUsdMicros).toBe(groupRoomLimitUsdMicros);
+  await setHostedUsagePeriodSpentForTest({
+    environment: requireScenario().runtimeEnv,
+    memberId: roomMemberId,
+    periodStart: firstGate.periodStart,
+    spentUsdMicros: groupRoomSpentUsdMicros,
+  });
+  const lowGate = await resolveHostedBillingUsageGateForTest({
+    environment: requireScenario().runtimeEnv,
+    memberId: roomMemberId,
+  });
+  expect(lowGate.allowed).toBe(true);
+  const admitted = await readHostedGroupSponsorshipForTest({
+    environment: requireScenario().runtimeEnv,
+    roomMemberId,
+  });
+  const refill = purchaseByOrdinal(admitted, 1);
+  expect(refill?.status).toBe("created");
+  const refillId = requireNonEmpty(refill?.id ?? null, "admitted group refill");
+
+  // The minute cron charges it; only Stripe's pushed event may grant it.
+  const charged = await requestStripeCron();
+  expect(charged.groupSponsorshipRefills).toMatchObject({ dispatched: 1 });
+  const payment = await requireSandbox().waitForUsageCreditPaymentTruth({
+    customerId: fixture.customerId,
+    label: "group refill saved-card payment succeeded",
+    purchaseId: refillId,
+    ready: (truth) => truth.status === "succeeded" && truth.succeededEvents.length === 1,
+  });
+  const granted = await waitForHostedGroupSponsorshipForTest({
+    environment: requireScenario().runtimeEnv,
+    label: "group refill granted from the pushed payment_intent.succeeded",
+    ready: (sponsorship) => purchaseByOrdinal(sponsorship, 1)?.status === "fulfilled",
+    roomMemberId,
+    // Well inside the recovery grace: only the push can satisfy this.
+    timeoutMs: missedWebhookGraceMs - 30_000,
+  });
+  expect(granted.usageCreditBalanceUsdMicros)
+    .toBe(activated.usageCreditBalanceUsdMicros + usageCreditGrantUsdMicros);
+  expect(granted.authorizationStatus).toBe("active");
+  const [receipt] = await expectOneSettledReceipt(payment);
+  expect(receipt.receivedAt.getTime() - receipt.stripeCreatedAt.getTime())
+    .toBeLessThan(missedWebhookGraceMs);
+  await expectOperatorEmailsForEvent(receipt.eventId, [/^Murph payment received/u]);
+
+  const gateAfter = await readHostedBillingUsageGateForTest({
+    at: new Date(),
+    environment: requireScenario().runtimeEnv,
+    memberId: roomMemberId,
+  });
+  expect(gateAfter.allowed).toBe(true);
+  expect(gateAfter.remainingUsdMicros)
+    .toBe(groupRoomLimitUsdMicros - groupRoomSpentUsdMicros + granted.usageCreditBalanceUsdMicros);
+  assertHostedStripeListenerAlive();
+  return { customerId: fixture.customerId, roomMemberId };
+}
+
+/**
+ * The same refill with Stripe's push withheld, as on Dec 6. The purchase sits
+ * payment_pending until the minute cron, past the grace, pulls Stripe's real
+ * payment_intent.succeeded into the receipt the webhook would have written.
+ */
+async function proveMissedRefillWebhookRecoveredByStripeCron(room: GroupRefillRoom): Promise<void> {
+  const before = await readHostedGroupSponsorshipForTest({
+    environment: requireScenario().runtimeEnv,
+    roomMemberId: room.roomMemberId,
+  });
+  const resumeStripeListener = requireScenario().harness.pauseStripeListenerForTest();
+  try {
+    await resolveHostedBillingUsageGateForTest({
+      environment: requireScenario().runtimeEnv,
+      memberId: room.roomMemberId,
+    });
+    const admitted = await readHostedGroupSponsorshipForTest({
+      environment: requireScenario().runtimeEnv,
+      roomMemberId: room.roomMemberId,
+    });
+    const refillId = requireNonEmpty(
+      purchaseByOrdinal(admitted, 2)?.status === "created"
+        ? purchaseByOrdinal(admitted, 2)?.id ?? null
+        : null,
+      "second admitted group refill",
+    );
+
+    const charged = await requestStripeCron();
+    expect(charged.groupSponsorshipRefills).toMatchObject({ dispatched: 1 });
+    expect(charged.usageCreditEventRecovery).toEqual({ checked: expect.any(Number), recoveredEventIds: [] });
+    const payment = await requireSandbox().waitForUsageCreditPaymentTruth({
+      customerId: room.customerId,
+      label: "withheld group refill saved-card payment succeeded",
+      purchaseId: refillId,
+      ready: (truth) => truth.status === "succeeded" && truth.succeededEvents.length === 1,
+    });
+    const eventId = requireNonEmpty(payment.succeededEvents[0]?.id ?? null, "succeeded event");
+    const eventCreatedAtMs = (payment.succeededEvents[0]?.created ?? 0) * 1_000;
+
+    // The incident state: charged at Stripe, nothing granted, no receipt.
+    const stranded = await readHostedGroupSponsorshipForTest({
+      environment: requireScenario().runtimeEnv,
+      roomMemberId: room.roomMemberId,
+    });
+    expect(purchaseByOrdinal(stranded, 2)?.status).toBe("payment_pending");
+    expect(stranded.usageCreditBalanceUsdMicros).toBe(before.usageCreditBalanceUsdMicros);
+    expect(await readHostedStripeEventReceiptsForTest({
+      environment: requireScenario().runtimeEnv,
+      eventIds: [eventId],
+    })).toEqual([]);
+
+    // Before the grace the cron leaves Stripe's push its chance.
+    const early = await requestStripeCron();
+    expect(early.usageCreditEventRecovery).toMatchObject({ recoveredEventIds: [] });
+
+    const graceEndsAt = Math.max(
+      eventCreatedAtMs,
+      (purchaseByOrdinal(stranded, 2)?.createdAt.getTime() ?? 0),
+    ) + missedWebhookGraceMs + 5_000;
+    await delay(Math.max(0, graceEndsAt - Date.now()));
+    const recovered = await requestStripeCron();
+    expect(recovered.usageCreditEventRecovery).toMatchObject({ recoveredEventIds: [eventId] });
+
+    const granted = await waitForHostedGroupSponsorshipForTest({
+      environment: requireScenario().runtimeEnv,
+      label: "withheld group refill granted from the pulled event",
+      ready: (sponsorship) => purchaseByOrdinal(sponsorship, 2)?.status === "fulfilled",
+      roomMemberId: room.roomMemberId,
+    });
+    expect(granted.usageCreditBalanceUsdMicros)
+      .toBe(before.usageCreditBalanceUsdMicros + usageCreditGrantUsdMicros);
+    expect(granted.authorizationStatus).toBe("active");
+    const [receipt] = await expectOneSettledReceipt(payment);
+    expect(receipt.receivedAt.getTime() - receipt.stripeCreatedAt.getTime())
+      .toBeGreaterThanOrEqual(missedWebhookGraceMs);
+    await expectOperatorEmailsForEvent(eventId, [
+      /^Murph Stripe webhook missed — payment_intent\.succeeded$/u,
+      /^Murph payment received/u,
+    ]);
+
+    // A later cron finds nothing left to pull.
+    const settled = await requestStripeCron();
+    expect(settled.usageCreditEventRecovery).toMatchObject({ recoveredEventIds: [] });
+  } finally {
+    resumeStripeListener();
+  }
+}
+
+/**
+ * One receipt per Stripe event, settled. After the grant, production wakes
+ * the room's runtime through Temporal, which this lane runs disabled, so the
+ * receipt may stay retryable on that wake alone; any other error fails here.
+ */
+async function expectOneSettledReceipt(
+  payment: HostedStripeUsageCreditPaymentTruth,
+): Promise<Awaited<ReturnType<typeof readHostedStripeEventReceiptsForTest>>> {
+  const receipts = await waitForValue({
+    label: "settled payment_intent.succeeded receipt",
+    read: () => readHostedStripeEventReceiptsForTest({
+      environment: requireScenario().runtimeEnv,
+      eventIds: payment.succeededEvents.map((event) => event.id),
+    }),
+    ready: (rows) => rows.length === 1
+      && (rows[0]?.status === "completed" || rows[0]?.status === "failed"),
+  });
+  expect(receipts).toHaveLength(1);
+  expect(receipts[0]).toMatchObject({ type: "payment_intent.succeeded" });
+  if (receipts[0]?.status !== "completed") {
+    expect(receipts[0]).toMatchObject({
+      lastErrorCode: "HOSTED_STRIPE_RUNTIME_RECHECK_PENDING",
+      status: "failed",
+    });
+  }
+  return receipts;
+}
+
+/** Each expected operator email about this Stripe event was sent exactly once. */
+async function expectOperatorEmailsForEvent(
+  eventId: string,
+  expectedSubjects: readonly RegExp[],
+): Promise<void> {
+  const readSubjects = async () => (resendStub?.acceptedRequests ?? [])
+    .map((request) => JSON.parse(request.body) as { subject: string; text: string })
+    .filter((email) => email.text.includes(`Stripe event id: ${eventId}`))
+    .map((email) => email.subject);
+  const subjects = await waitForValue({
+    label: `operator emails for ${eventId}`,
+    read: readSubjects,
+    ready: (value) => expectedSubjects.every((pattern) =>
+      value.some((subject) => pattern.test(subject))
+    ),
+  });
+  for (const pattern of expectedSubjects) {
+    expect(subjects.filter((subject) => pattern.test(subject)), String(pattern))
+      .toHaveLength(1);
+  }
+}
+
+async function requestStripeCron(): Promise<{
+  groupSponsorshipRefills: unknown;
+  usageCreditEventRecovery: unknown;
+}> {
+  const response = await fetch(
+    `${requireScenario().harness.webBaseUrl}/api/internal/hosted-onboarding/stripe/cron`,
+    { headers: { authorization: `Bearer ${stripeCronSecret}` } },
+  );
+  const body = await response.json() as {
+    groupSponsorshipRefills: unknown;
+    usageCreditEventRecovery: unknown;
+  };
+  expect(response.status).toBe(200);
+  return body;
+}
+
+function purchaseByOrdinal(
+  sponsorship: HostedGroupSponsorshipForTest,
+  chargeOrdinal: number,
+): HostedGroupSponsorshipForTest["purchases"][number] | undefined {
+  return sponsorship.purchases.find((purchase) => purchase.chargeOrdinal === chargeOrdinal);
+}
+
+async function waitForValue<T>(input: {
+  label: string;
+  read: () => Promise<T>;
+  ready: (value: T) => boolean;
+  timeoutMs?: number;
+}): Promise<T> {
+  const deadline = Date.now() + (input.timeoutMs ?? 60_000);
+  let value = await input.read();
+  while (!input.ready(value) && Date.now() < deadline) {
+    await delay(500);
+    value = await input.read();
+  }
+  if (!input.ready(value)) {
+    throw new Error(`Timed out waiting for ${input.label}; last read: ${JSON.stringify(value)}.`);
+  }
+  return value;
 }
 
 async function createMember(

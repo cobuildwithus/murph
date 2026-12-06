@@ -40,6 +40,8 @@ import { readYouInputs } from "./inputs";
 import { gameProofs, habitEvidence } from "./game-habits";
 import { buildCurrentViews, buildViews, emptyYou } from "./views";
 import { observeAgeSetup } from "./notice-state";
+import { goalDay } from "./commitments/store";
+import { withRecordedRuns } from "./commitments/recorded-runs";
 import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
 
@@ -65,6 +67,8 @@ const cacheSchema = z.object({
     }).optional(),
   }).optional(),
 });
+// 30: goal facts reconcile watch source dates and retain intervals for every matched copy.
+// 29: goal facts retain timed watch runs for matching phone recordings.
 // 28: a lab result sent with no range carries Murph's typical range, marked as Murph's.
 // 24: weekly goal ideas price lifting, zone minutes and bedtime with no row yet.
 // 23: the bundle holds the daily numbers weekly goals count from; This week has no fixed targets.
@@ -76,7 +80,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 28;
+export const YOU_SCHEMA_VERSION = 30;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
@@ -652,6 +656,20 @@ async function readOwnerProfile(memberId: string, signal: AbortSignal, timing: Y
   return { profile, timeZone: saved?.timeZone };
 }
 
+/** Goals follow the member's current calendar even when the age view is missing or behind. */
+async function liveWeek(ctx: ReadContext, today: string, result: ViewResult | null, requestSignal: AbortSignal) {
+  const { member, clock, signal, timing } = ctx;
+  const facts = result && "commitments" in result.views ? result.views.commitments : null;
+  try {
+    return await timing.measure("thisWeek", () => readThisWeek(member.id, today, clock, signal, facts, timing));
+  } catch (error) {
+    preserveDenial(error);
+    requestSignal.throwIfAborted();
+    if (result && !result.stale && !result.refreshing) throw error;
+    return { thisWeek: [], finished: [], ideas: [], reminders: undefined };
+  }
+}
+
 export async function readPrivateYou(
   auth: HostedNativeMemberAuth,
   kind: ReadKind,
@@ -676,21 +694,12 @@ export async function readPrivateYou(
             return null;
           }),
         ]);
-        if (!result) {
-          if (owner.timeZone) return emptyYou(owner.profile, toLocalDayKey(clock, owner.timeZone));
-          throw unavailable();
-        }
+        if (!owner.timeZone && !result) throw unavailable();
+        const today = goalDay(clock, owner.timeZone);
+        const live = await liveWeek(ctx, today, result, requestSignal);
+        if (!result) return { ...emptyYou(owner.profile, today), ...live };
         const { views, stale, refreshing } = result;
         const you = views.you;
-        // A view rebuilding after midnight still dates from yesterday: live rows are today's.
-        const today = refreshing ? toLocalDayKey(clock, result.timeZone) : you.asOf;
-        const facts = "commitments" in views ? views.commitments : null;
-        const live = await timing.measure("thisWeek", () => readThisWeek(memberId, today, clock, signal, facts, timing)).catch(error => {
-          preserveDenial(error);
-          requestSignal.throwIfAborted();
-          if (!stale && !refreshing) throw error;
-          return null;
-        });
         return {
           ...you,
           questions: questionsForClient(views, headers),
@@ -698,9 +707,7 @@ export async function readPrivateYou(
           stale,
           ...(refreshing && { refreshing }),
           factors: you.factors.map(f => stale ? { ...f, state: "stale" as const } : f),
-          thisWeek: live?.rows ?? [],
-          ideas: live?.ideas ?? [],
-          reminders: live?.reminders,
+          ...live,
         };
       }
       const { views, stale, refreshing } = await computed(ctx, kind, key).catch(error => {
@@ -722,15 +729,24 @@ export async function readPrivateYou(
 }
 
 /** The daily numbers in the member's saved view, for a commitment write or detail. Never starts a model run. */
-export async function readCommitmentFacts(memberId: string, signal: AbortSignal) {
+export async function readCommitmentFacts(memberId: string, signal: AbortSignal, runDay?: string) {
   const row = await getPrisma().healthYouCache.findUnique({ where: { memberId } });
   const saved = row ? await open(row, signal) : null;
-  return saved?.views.commitments ?? null;
+  const facts = saved?.views.commitments ?? null;
+  return runDay ? withRecordedRuns(memberId, runDay, facts, signal) : facts;
 }
 
 /** Profile callers authorize the audience and the selector. The owner still needs vault authority. */
-export async function readYouAgeForPin(memberId: string) {
-  return readDisplayableAge(memberId, AbortSignal.timeout(12000));
+export async function readYouAgeForPin(memberId: string, requestSignal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(12000);
+  const signal = requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;
+  try {
+    return await readDisplayableAge(memberId, signal);
+  } catch (error) {
+    requestSignal?.throwIfAborted();
+    if (timeout.aborted) return null;
+    throw error;
+  }
 }
 
 export async function readDisplayableAge(memberId: string, signal: AbortSignal) {
@@ -771,9 +787,9 @@ async function readCurrentViews(memberId: string, signal: AbortSignal) {
 }
 
 /** Current daily numbers for a weekly text, rebuilding the saved view if it's behind. */
-export async function readCurrentCommitmentFacts(memberId: string, signal: AbortSignal) {
+export async function readCurrentCommitmentFacts(memberId: string, today: string, signal: AbortSignal) {
   const current = await readCurrentViews(memberId, signal);
-  return current && "commitments" in current.views ? current.views.commitments : null;
+  return current ? withRecordedRuns(memberId, today, "commitments" in current.views ? current.views.commitments : null, signal) : null;
 }
 
 /** Read only the owner's existing estimate. A cache miss never starts a model run here. */

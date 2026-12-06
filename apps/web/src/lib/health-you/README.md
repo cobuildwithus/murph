@@ -106,6 +106,16 @@ The scorer orders timestamped lab draws by instant and combines cholesterol comp
 
 For the displayed age, a later out-of-range BMI or waist reading cannot displace an earlier usable reading within the existing window. Conflicting readings on the selected day still withhold the measurement. A cuff pair marked partial on either component cannot supply blood pressure. Where the scorer receives explicit cardiovascular history, the calcium and low-diastolic-pressure adjustments share the existing established-disease exclusions.
 
+## Weekly goals
+
+`POST health/you/commitments` accepts `idea` and an optional integer `lengthWeeks` from 1 through 6. The default is 4. The member's starting Monday week is week one. The inclusive `endsOn` date is its final Sunday and stays fixed through a pause. Older goals with a null database end stay open.
+
+A commitment in `thisWeek` carries `tap`, `doneToday`, and, when available, `easier`, `endsOn` and a formatted `today` for steps or run distance. Goal dates use the game profile’s time zone, falling back to UTC. Run goals read retained private phone recordings alongside published watch workouts. Every pair of timed copies must overlap for at least 80% of the longer interval. Home scans through 28 days ago for offer discovery and skips the scan when neither a run goal nor its offer is visible. Date-only historical counts supply a lower bound when two sources cannot identify individual runs. Zone 2 uses its existing heart-rate evidence.
+
+After the final Sunday the goal leaves the active cap, weekly list and reminders. For the next 14 local dates, `GET health/you` lists it in `finished` with its identity and summary. Its detail carries the same `finished` object. The summary counts recorded units from Monday of the start week through the final Sunday, includes the number of calendar weeks, and uses the final week's watched change. Favorable measured changes add `watch.soFar` to active readings and the same text to `finished.watch` when available. When measured facts are unavailable, the summary omits its total. Reminder opt-in survives an empty week. Settings export retains all terms and their end dates.
+
+Deploy the migration and this Web version before build 147 sends `lengthWeeks`. Once dated terms are in use, the rollback target must understand `endsOn` (this Web version or later). Renewing an expired goal can leave two unstopped rows for one idea, so restoring the old unique index `health_commitment_active_idea_key` can fail.
+
 ## First age notification
 
 The first private You read enrolls the member. An existing ready cache is a silent baseline. Every five minutes, the age text cron checks a bounded batch against the published browser vault replicas. Each member is due every five minutes on the first day and hourly afterward. A check at or after fourteen days retires the notice if the estimate is still unavailable. Wearable and clinical imports and filed lab reports publish through their existing runtime paths, so polling can leave member containers asleep.
