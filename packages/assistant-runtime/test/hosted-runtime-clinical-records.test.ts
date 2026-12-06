@@ -1284,6 +1284,53 @@ describe("hosted clinical records maintenance", () => {
     expect(importer).not.toContain('export * from "./clinical-records/index.js"');
     expect(maintenance).toContain('import("./clinical-records-maintenance.ts")');
   });
+
+  it("pauses between clinical document fetches while foreground admission is open without aborting the run", async () => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    const body = bundle([
+      { resourceType: "DocumentReference", id: "doc-1", status: "current", meta: { lastUpdated: RUN.fetchedAt }, subject: { reference: "Patient/patient-1" }, date: RUN.fetchedAt, content: [{ attachment: { contentType: "text/plain", url: "Binary/doc-1" } }] },
+      { resourceType: "DocumentReference", id: "doc-2", status: "current", meta: { lastUpdated: RUN.fetchedAt }, subject: { reference: "Patient/patient-1" }, date: RUN.fetchedAt, content: [{ attachment: { contentType: "text/plain", url: "Binary/doc-2" } }] },
+    ]);
+    const page = {
+      status: "page" as const,
+      body,
+      nextCursor: null,
+      documents: [
+        { parentPageSha256: hash(body), resourceType: "DocumentReference" as const, resourceId: "doc-1", attachmentIndex: 0, ticket: "ticket-1" },
+        { parentPageSha256: hash(body), resourceType: "DocumentReference" as const, resourceId: "doc-2", attachmentIndex: 0, ticket: "ticket-2" },
+      ],
+    };
+    let admittingForeground = false;
+    const fetchedTickets: string[] = [];
+    const fetchDocument = vi.fn<NonNullable<HostedRuntimeClinicalRecordsPort["fetchDocument"]>>(async (request) => {
+      fetchedTickets.push(request.ticket);
+      if (request.ticket === "ticket-1") {
+        admittingForeground = true;
+      }
+      return documentResponse(`document:${request.ticket}`);
+    });
+    const port = createPort({
+      readRun: async () => ({ status: "ready", run: documentRun() }),
+      fetchPage: async () => page,
+      fetchDocument,
+    });
+
+    const syncPromise = runHostedClinicalRecordsSyncWakeLane({
+      clinicalRecordsPort: port,
+      importSnapshot: vi.fn(importClinicalFhirSnapshot),
+      shouldYieldForegroundAdmission: () => admittingForeground,
+      vaultRoot,
+      wake: WAKE,
+    });
+    await vi.waitFor(() => expect(fetchedTickets).toEqual(["ticket-1"]));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(fetchedTickets).toEqual(["ticket-1"]);
+
+    admittingForeground = false;
+    const result = await syncPromise;
+    expect(fetchedTickets).toEqual(["ticket-1", "ticket-2"]);
+    expect(result.status).toBe("completed");
+  });
 });
 
 async function drainClinicalEnrichment(blockedDigest?: string) {

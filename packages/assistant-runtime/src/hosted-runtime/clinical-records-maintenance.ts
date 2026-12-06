@@ -79,6 +79,7 @@ export async function runHostedClinicalRecordsSyncWakeLane(input: {
   importSnapshot?: ClinicalRecordsVaultModule["importClinicalFhirSnapshot"];
   signal?: AbortSignal | null;
   shouldYieldClinicalRecords?: (() => boolean) | null;
+  shouldYieldForegroundAdmission?: (() => boolean) | null;
   vaultRoot: string;
   wake: HostedExecutionClinicalRecordsSyncRequestedWake;
 }): Promise<HostedClinicalRecordsSyncMetrics> {
@@ -109,6 +110,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
   importSnapshot?: ClinicalRecordsVaultModule["importClinicalFhirSnapshot"];
   signal: AbortSignal | null;
   shouldYieldClinicalRecords?: (() => boolean) | null;
+  shouldYieldForegroundAdmission?: (() => boolean) | null;
   vaultRoot: string;
   wake: HostedExecutionClinicalRecordsSyncRequestedWake;
 }, replayAnchor = false): Promise<HostedClinicalRecordsSyncMetrics> {
@@ -208,10 +210,15 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
   const fail = (errorCode: string) => complete(terminalFailure({
     hasAdmittedPage, checkpointIdentity, counts: checkpointOutcomeCounts(checkpoint, checkpointIdentity), errorCode,
   }));
+  const waitForForegroundAdmission = () => waitWhileClinicalForegroundAdmitting({
+    shouldYield: input.shouldYieldForegroundAdmission,
+    signal: input.signal,
+  });
   const fetchDocuments = () => fetchPendingClinicalDocuments({
     checkpoint, retrievalProtocol: checkpointIdentity.retrievalProtocol, generation: checkpointIdentity.generation, runId: checkpointIdentity.runId, port, signal: input.signal,
     persist,
     throwIfPreempted: () => throwIfPreempted(input),
+    waitForForegroundAdmission,
   });
   const retrievalWork = checkpointIdentity.retrievalSlices;
   const sourceSystem = clinicalSourceSystemSchema.parse(checkpointIdentity.sourceSystem);
@@ -265,6 +272,8 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     } satisfies ClinicalFhirSnapshotImportInput;
   };
   const publishBatch = async (payload: ClinicalPagePayload, pageIndex?: number) => {
+    await waitForForegroundAdmission();
+    throwIfPreempted(input);
     const snapshot = makeSnapshot(payload);
     const writer = input.importSnapshot ?? vaultModule.importClinicalFhirSnapshot;
     const result = await writer(snapshot, pageIndex);
@@ -357,6 +366,8 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     let completed = false;
 
     while (!completed && !checkpoint.authorizationRequired) {
+      throwIfPreempted(input);
+      await waitForForegroundAdmission();
       throwIfPreempted(input);
       if (checkpoint.cursor && checkpoint.seenCursors.includes(checkpoint.cursor)) {
         return await fail("cursor_cycle");
@@ -712,6 +723,28 @@ function throwIfPreempted(input: {
       "CLINICAL_RECORDS_FOREGROUND_PREEMPTED",
       "Hosted clinical records sync yielded to foreground work.",
     );
+  }
+  input.signal?.throwIfAborted();
+}
+
+const CLINICAL_FOREGROUND_ADMISSION_POLL_MS = 25;
+
+async function waitWhileClinicalForegroundAdmitting(input: {
+  shouldYield?: (() => boolean) | null;
+  signal: AbortSignal | null;
+}): Promise<void> {
+  while (input.shouldYield?.() === true) {
+    input.signal?.throwIfAborted();
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, CLINICAL_FOREGROUND_ADMISSION_POLL_MS);
+      timer.unref?.();
+      input.signal?.addEventListener("abort", finish, { once: true });
+    });
   }
   input.signal?.throwIfAborted();
 }
