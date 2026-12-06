@@ -825,6 +825,84 @@ it("reads a move on a lab's range: into what the lab flags is worse, out of it b
   expect(row.bar!.from).toBeCloseTo(row.bar!.labels[0].at + (3.9 - 3.6) / (5.1 - 3.6) * (row.bar!.labels[1].at - row.bar!.labels[0].at), 9);
 });
 
+it("writes a lab's limits as the row writes its value, so a range converted from other units reads short", () => {
+  /** Where a bar's green starts and ends. */
+  const green = (bar: NonNullable<Factor["bar"]>) => {
+    const i = bar.zones.findIndex(zone => zone.tone === "healthy");
+    return [bar.zones[i - 1]?.to ?? 0, bar.zones[i].to];
+  };
+  const glucose = (range: LabBounds) => buildCurrentViews(input({ profile: { age: 55, sex: "male" }, checkins: [{ date, smoking: "never" }],
+    labs: [{ date, marker: "glucose", value: 92, unit: "mg/dL", fasting: true }] }, date, [labDraw("fasting_glucose", 92, "mg/dL", range)]))
+    .you.factors.find(f => f.key === publicFactorKey("fasting_glucose"))!;
+  // Each lab gave its range in SI units (µmol/L, nmol/L, mmol/L), converted as the vault converts it.
+  for (const [row, written] of [
+    [reported("creatinine", "mg/dL", 0.9, { low: 62 / 88.4, high: 106 / 88.4 }), ["0.7", "1.2"]],
+    [glucose({ low: 3.9 * 18.0182, high: 5.5 * 18.0182 }), ["70.3", "99.1"]],
+    [reported("non_hdl", "mg/dL", 120, { high: 3.4 * 38.67 }), ["131"]],
+    [reported("vitamin_d_25oh", "ng/mL", 40, { low: 75 / 2.496, high: 250 / 2.496 }), ["30", "100"]],
+  ] as const) {
+    expect(labels(row)).toEqual(written);
+    // Green still runs exactly to each converted limit, where its label sits.
+    const ends = green(row.bar!), at = row.bar!.labels.map(label => label.at);
+    expect(written.length === 2 ? ends : [ends[1]]).toEqual(at);
+  }
+  // A value that reads like a label it does not equal is told apart by decimals, the label's and the member's both.
+  expect(reported("vitamin_d_25oh", "ng/mL", 100, { low: 75 / 2.496, high: 250 / 2.496 }).bar)
+    .toMatchObject({ youText: "100", labels: [{ text: "30" }, { text: "100.16" }] });
+});
+
+it("keeps a lab's report of a value Murph can work out off a row it works out from a newer draw", () => {
+  const older = "2031-12-01", man = { age: 55, sex: "male" }, checkins = [{ date, smoking: "never" }];
+  const lipids = [{ date, marker: "total_cholesterol", value: 200, unit: "mg/dL", draw_id: "today" },
+    { date, marker: "hdl", value: 50, unit: "mg/dL", draw_id: "today" }];
+  const nonHdl = (labs: Observation[], markers: MarkerInput[]) => buildCurrentViews(input({ profile: man, checkins, labs }, date, markers))
+    .you.factors.find(f => f.key === publicFactorKey("non_hdl"))!;
+  // An older draw reported non-HDL at 150, flagged against under 140. Today's 150 is worked out from today's draw.
+  const report = { date: older, marker: "non_hdl", value: 150, unit: "mg/dL", draw_id: "older" };
+  const worked = nonHdl([report, ...lipids], [labDraw("non_hdl", 150, "mg/dL", undefined, older)]);
+  expect(worked.value).toBe("150");
+  expect(nonHdl([report, ...lipids], [labDraw("non_hdl", 150, "mg/dL", { high: 140 }, older)])).toEqual(worked);
+  // Reported on today's draw, the lab's non-HDL is the reading the row reads, and its range counts.
+  const today = nonHdl([...lipids, { ...report, date, draw_id: "today" }], [labDraw("non_hdl", 150, "mg/dL", { high: 140 })]);
+  expect(labels(today)).toEqual(["140"]);
+  expect(toneAt(today.bar!)).toBe("near");
+  // Insulin resistance worked out from today's glucose and insulin never takes an older report's flag.
+  const homa = (markers: MarkerInput[]) => buildCurrentViews(input({ profile: man, checkins,
+    labs: [{ date, marker: "glucose", value: 90, unit: "mg/dL", fasting: true, panel_id: "draw" },
+      { date, marker: "insulin", value: 9, unit: "uIU/mL", fasting: true, panel_id: "draw" }] }, date, markers))
+    .you.factors.find(f => f.key === "insulinResistance")!;
+  const unflagged = homa([labDraw("homa_ir", 2, "", undefined, older)]);
+  expect(unflagged).toMatchObject({ value: "2", list: "healthy" });
+  expect(homa([labDraw("homa_ir", 2, "", { high: 1.9 }, older)])).toEqual(unflagged);
+});
+
+it("lists a result its lab flags with no range it can read in Needs work, with no bar where the model's green holds it", () => {
+  // A lab whose range could not be read or converted still flags the result, so the model's green cannot hold it.
+  const flagOnly = (marker: string, unit: string, value: number, before: number, flag?: "high" | "low") =>
+    buildViews(input(oneLab(marker, unit, value, "male", before), date, flag ? [{ ...labDraw(marker, value, unit), flag }] : []))
+      .you.factors.find(f => f.key === publicFactorKey(lookup(model.labs, marker)?.[0] ?? marker))!;
+  const unflagged = flagOnly("wbc", "Thousand/uL", 3.6, 5);
+  expect(toneAt(unflagged.bar!)).toBe("healthy");
+  expect(unflagged.change).toMatchObject({ from: "5", direction: "down" });
+  // Its bar goes, and with it the words on how it moved.
+  const wbc = flagOnly("wbc", "Thousand/uL", 3.6, 5, "low");
+  expect(wbc).toMatchObject({ list: "needsWork", gain: null, bar: null });
+  expect(wbc.change ?? null).toBeNull();
+  // Where the model's own bar already puts the dot outside green, the bar stays.
+  const a1c = flagOnly("hba1c", "%", 5.9, 5.8, "high");
+  expect(a1c).toMatchObject({ list: "needsWork", bar: { labels: [{ text: "5.7%" }] } });
+  expect(toneAt(a1c.bar!)).toBe("near");
+});
+
+it("keeps the lab's limit nearer the reading where its two labels would crowd", () => {
+  // At 60 the bar grows so far that 3.8 and 10.8 sit under 0.12 apart: the high limit, beside the reading, stays.
+  const high = reported("wbc", "Thousand/uL", 60, { low: 3.8, high: 10.8 });
+  expect(labels(high)).toEqual(["10.8"]);
+  expect(high.bar!.labels[0].at).toBe(high.bar!.zones[1].to);
+  // Under the low limit the low one stays.
+  expect(labels(reported("hs_crp", "mg/L", 0.05, { low: 0.1, high: 0.3 }))).toEqual(["0.1"]);
+});
+
 it("draws a single value's bar from what the engine charges when its target draws none", () => {
   // ApoB names no better side. At 55 a lone result's cost rounds to no tenth up to 101.32 and to a year from 143.12.
   const [low, over, far] = [80, 110, 150].map(value => rowOf("apob", oneLab("apob", "mg/dL", value)));

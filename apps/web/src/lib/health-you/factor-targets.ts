@@ -326,7 +326,8 @@ function offEdges(band: number[], targetLow: number, targetHigh: number, range: 
  * A lab result's bar where the member's own lab gives a range. Healthy is exactly that range, open to the bar's end
  * on a side the lab leaves open. Outside it is near, and off only past the model's own line for a year or more where
  * that lies on or past the lab's limit on its side. The bar spans the target's range, grown to hold the reading and to give
- * each end zone four percent of it, and never below zero. Its labels are the lab's limits as the lab writes them.
+ * each end zone four percent of it, and never below zero. Its labels are the lab's limits, placed at them. Where the
+ * two would crowd, the one nearer the reading stays.
  */
 function labScale({ low, high, value }: LabLimits & { value: number }, [offBelow, offAbove]: (number | null)[],
   span: number[], labelFor: (value: Scalar) => string): FactorScale {
@@ -345,7 +346,7 @@ function labScale({ low, high, value }: LabLimits & { value: number }, [offBelow
     });
   return {
     lab: true,
-    bar: { stepped: false, zones, labels: barLabels([from, to], at, labelFor) },
+    bar: { stepped: false, zones, labels: barLabels(value - from > to - value ? [to, from] : [from, to], at, labelFor) },
     read(r) {
       if (typeof r.value !== "number") return null;
       const nearest = clamp(r.value, from, to);

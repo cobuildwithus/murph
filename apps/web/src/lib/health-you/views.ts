@@ -184,8 +184,8 @@ function short(v: number, decimals = 1) {
 }
 /** More decimals than the row writes, to tell apart two values that round to the same text. */
 const finer = (more: number) => (v: number, decimals = 1) => fmt(v, decimals + more);
-/** A lab's limit as the lab writes it, with every decimal it gives. */
-const exact = (v: number) => fmt(v, 6);
+/** A lab's limit, written as the row writes its value and whole from 100 like other bar labels: "0.7", "30", "100". */
+const limitText = (v: number, decimals = 1) => short(Math.round(v * 10) >= 1000 ? Math.round(v) : v, decimals);
 /** Two values that still read alike with this many more decimals are one place on any bar. */
 const FINEST = 3;
 function signed(v: number) {
@@ -594,21 +594,21 @@ function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) 
   // What a label asked of the member's own text: more decimals, or the whole number.
   let decimals = 0, cut = false;
   return {
-    /** With `write`, a label keeps its own text, and the member's text alone takes what tells the two apart. */
+    /** `write` writes the label. A label cut to the member's text whole is told apart from it by decimals instead. */
     label(value: Contribution["value"], write = short) {
-      const edge = { ...now, value, quit: undefined }, text = barText(k, edge), wrote = barText(k, edge, undefined, write);
-      if (text !== own || value === now.value || typeof value !== "number") return wrote;
-      if (text !== barText(k, edge, undefined, fmt)) {
+      const edge = { ...now, value, quit: undefined }, text = barText(k, edge, undefined, write);
+      if (text !== own || value === now.value || typeof value !== "number") return text;
+      if (text !== barText(k, edge, undefined, fmt) && text !== whole) {
         cut = true;
-        return wrote;
+        return text;
       }
       for (let more = 1; more <= FINEST; more++) {
         const fine = barText(k, edge, undefined, finer(more));
         if (fine === barText(k, now, saved, finer(more))) continue;
         decimals = Math.max(decimals, more);
-        return write === short ? fine : wrote;
+        return fine;
       }
-      return wrote;
+      return text;
     },
     you(scale: FactorScale) {
       const at = (value: Contribution["value"]) => scale.read({ ...now, value })?.at ?? Infinity;
@@ -619,16 +619,24 @@ function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) 
   };
 }
 
+/** The lab readings the engine works a value out from, by the markers the member's evidence names them. */
+const workedFrom: Record<string, string[]> = {
+  egfr: ["creatinine", "cystatin_c"], homa_ir: ["glucose", "insulin"], non_hdl: ["total_cholesterol", "hdl"],
+};
+
 /**
  * The member's own lab report of the reading a row reads up to a day: the latest draw of the row's marker that
  * holds the row's own value. Both read the value the vault normalized, so a draw holds it exactly. A value Murph
- * works out (eGFR from creatinine, insulin resistance) holds no draw's number, so a flag on another reading of
- * the same marker, such as an eGFR the lab reported, never reaches it.
+ * can work out (eGFR from creatinine, insulin resistance, non-HDL) takes a lab's report of it only when none of the
+ * readings it is worked out from was drawn later, so a value worked out from a newer draw never takes the flag an
+ * older report of the same marker gave a number that happens to match.
  */
-function labReading(k: string, row: Contribution, markers: MarkerInput[], at: string) {
+function labReading(k: string, row: Contribution, { markers, evidence }: YouInputs, at: string) {
   const draws = markers.filter((m) => m.modelKey === k && m.date <= at && m.value === row.value);
-  const date = draws.map((m) => m.date).sort().at(-1);
-  return date ? sameDay(draws.filter((m) => m.date === date)) : null;
+  const date = draws.map((m) => m.date).sort().at(-1), parts = lookup(workedFrom, k) ?? [];
+  // A part drawn later means the engine may have worked the row's value out from it.
+  const later = (r: Observation) => parts.includes(String(r.marker)) && rowDay(r) > String(date) && rowDay(r) <= at;
+  return date && !(evidence.labs ?? []).some(later) ? sameDay(draws.filter((m) => m.date === date)) : null;
 }
 const flagged = (lab: Pick<MarkerInput, "flag"> | null | undefined) => lab?.flag === "high" || lab?.flag === "low";
 
@@ -642,7 +650,7 @@ type Earlier = NonNullable<ReturnType<typeof earlierReading>>;
  */
 function labBar(k: string, input: YouInputs, current: Score, lab: MarkerInput | null) {
   const now = current.rows[k], limits = lab && labLimits(lab), texts = barTexts(k, now, input.answers?.get(k));
-  const scale = limits && factorScale(k, now, current.age, current.sex, (v) => texts.label(v, exact), limits);
+  const scale = limits && factorScale(k, now, current.age, current.sex, (v) => texts.label(v, limitText), limits);
   if (!scale?.lab || !scale.bar) return null;
   return { scale, bar: { ...scale.bar, you: scale.read(now)!.at, youText: texts.you(scale) },
     better: (before: Earlier) => labMove(k, input, scale, now, before, lab!) };
@@ -653,7 +661,7 @@ function labBar(k: string, input: YouInputs, current: Score, lab: MarkerInput | 
  * whatever range each lab gave. Otherwise closer to this lab's range is better, and a move inside it is neither.
  */
 function labMove(k: string, input: YouInputs, scale: FactorScale, now: Contribution, before: Earlier, lab: MarkerInput) {
-  const was = labReading(k, before.row, input.markers, offset(input.asOf, -7 * before.weeks));
+  const was = labReading(k, before.row, input, offset(input.asOf, -7 * before.weeks));
   if (was?.flag === "normal" && flagged(lab)) return false;
   if (flagged(was) && lab.flag === "normal") return true;
   return movedCloser(scale.read(now), scale.read(before.row));
@@ -668,7 +676,7 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
-  const lab = labReading(k, now, input.markers, input.asOf);
+  const lab = labReading(k, now, input, input.asOf);
   // With no age to compare, the row's own years stand in. A reading its lab flags keeps the model's years and gain.
   const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, flagged(lab));
   const better = ({ row }: Earlier) => scale!.priced ? pricedMove(k, input, current, row, kept) : movedCloser(point, scale!.read(row));
