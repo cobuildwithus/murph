@@ -20,6 +20,7 @@ import { isPostedRouteMap, postedRouteMap, type FrozenHealthCard } from "./card-
 import { withCardPicture } from "./pictures";
 import { openHealthCursor, sealHealthCursor, type HealthPagePosition } from "./cursor";
 import type { HealthPostPageQuery } from "./request";
+import { parseStoredCard } from "./stored-cards";
 
 const PAGE_SIZE = 20;
 // Signed links last five minutes, so only the first screen comes signed, in one round beside the
@@ -139,14 +140,8 @@ function readFrozenCards(fields: readonly (string | null)[]): FrozenHealthCard[]
   const cards: FrozenHealthCard[] = [];
   for (const field of fields) {
     if (field === null) return null;
-    let card: FrozenHealthCard;
-    try {
-      card = JSON.parse(field) as FrozenHealthCard;
-    } catch (error) {
-      if (error instanceof SyntaxError) return null;
-      throw error;
-    }
-    if (typeof card?.id !== "string" || typeof card.specRevision !== "string" || !card.spec?.chart) return null;
+    const card = parseStoredCard(field);
+    if (!card) return null;
     cards.push(card);
   }
   return cards;
@@ -291,7 +286,7 @@ export async function readVisibleFrozenCard(viewer: string, postId: string, card
     memberId: post.authorMemberId, table: "health_post" as const, rowId: postId, field: `card:${index}`, value,
   }));
   const opened = await openHealthTexts(fields, signal);
-  const card = opened.map(value => JSON.parse(value) as FrozenHealthCard).find(card => card.id === cardId);
+  const card = readFrozenCards(opened)?.find(card => card.id === cardId);
   if (!card) throw gameNotFound();
   return { spec: card.spec, version: post.version, authorMemberId: post.authorMemberId };
 }
