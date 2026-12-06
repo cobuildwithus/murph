@@ -116,14 +116,20 @@ function weeksFor(input: YouInputs, current: Score | null, offer: Omit<Offer, "w
 }
 
 function watchRuns(input: YouInputs, from: string, asOf: string) {
-  const timed = (input.typedWorkouts ?? []).flatMap((r): TimedRun[] => {
+  const inWindow = (day: string) => day >= from && day <= asOf;
+  const timed = (input.typedWorkouts ?? []).flatMap((r): (TimedRun & { sourceDay: string })[] => {
     if (r.kind !== "running") return [];
     const start = Date.parse(r.start), end = Date.parse(r.end), day = toLocalDayKey(start, input.timeZone);
-    return start < end && day >= from && day <= asOf ? [{ day, interval: [start, end], meters: r.distance_m && r.distance_m > 0 ? r.distance_m : null }] : [];
+    const sourceDay = r.sourceDay ?? r.start.slice(0, 10);
+    if (start >= end || !(inWindow(day) || inWindow(sourceDay))) return [];
+    return [{ day, sourceDay, interval: [start, end], meters: r.distance_m && r.distance_m > 0 ? r.distance_m : null }];
   });
-  const runs = runTotals((input.workouts?.runs ?? []).filter(d => d >= from && d <= asOf), timed);
+  const runs = runTotals((input.workouts?.runs ?? []).filter(inWindow), timed);
+  runs.runs = runs.runs.filter(inWindow);
+  runs.timedRuns = runs.timedRuns.filter(run => inWindow(run.day));
+  for (const day of Object.keys(runs.runMeters)) if (!inWindow(day)) delete runs.runMeters[day];
   for (const { date, km } of input.runDistances ?? []) {
-    if (date >= from && date <= asOf && km > 0 && runs.runs.includes(date)) runs.runMeters[date] ??= km * 1000;
+    if (inWindow(date) && km > 0 && runs.runs.includes(date)) runs.runMeters[date] ??= km * 1000;
   }
   return runs;
 }

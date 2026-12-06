@@ -80,7 +80,7 @@ const lifestylePart = z.object({
     expired: z.boolean(),
   })),
 });
-const finishedGoal = z.object({ total: n, label: s, weeks: n.int().positive(), watch: s.optional() });
+const finishedGoal = z.object({ total: n.optional(), label: s, weeks: n.int().positive(), watch: s.optional() });
 const commitmentRow = z.object({
   kind: z.literal("commitment"),
   id: s,

@@ -1,5 +1,4 @@
 import "server-only";
-import { toLocalDayKey } from "@murphai/contracts";
 import { HOSTED_HEALTH_COMMITMENT_TEXT_KEY_PREFIX } from "@murphai/hosted-execution";
 import { runWithHostedDomainRootUnwrapCache } from "../../hosted-crypto/domain-root-unwrap-cache";
 import { getPrisma } from "../../prisma";
@@ -8,7 +7,7 @@ import { distance, offset } from "../engine/model";
 import { readCurrentCommitmentFacts } from "../read";
 import { goalPhrase, idea, list, mondayOf, progressPhrase, week, type Facts } from "./catalog";
 import type { Commitment } from "./page";
-import { activeOn, memberToday, nextReminder, readCommitments } from "./store";
+import { memberToday, nextReminder, readCommitments } from "./store";
 
 /** A slot missed by more than this waits for the next one. */
 const LATE_MS = 6 * 60 * 60_000;
@@ -37,9 +36,7 @@ export function reminderText(items: Commitment[], facts: Facts | null, today: st
   return behind.length ? `Halfway through the week: ${list(behind)} so far.` : null;
 }
 
-async function remind(memberId: string, slot: Date, next: Date, signal: AbortSignal) {
-  const { timeZone } = await memberToday(memberId);
-  const today = toLocalDayKey(slot, timeZone);
+async function remind(memberId: string, slot: Date, next: Date, today: string, signal: AbortSignal) {
   if (Date.now() - slot.getTime() > LATE_MS) return false;
   const { items } = await readCommitments(memberId, today, signal);
   const live = items.filter((item) => !item.pausedUntil || item.pausedUntil <= today);
@@ -72,15 +69,7 @@ export async function drainCommitmentTexts(requestSignal: AbortSignal) {
   for (const row of due) {
     if (budget.aborted) break;
     try {
-      const { today, timeZone } = await memberToday(row.memberId);
-      const inactive = await db.healthCommitmentReminder.updateMany({
-        where: { memberId: row.memberId, nextAt: row.nextAt, member: { healthCommitments: { none: activeOn(today) } } },
-        data: { nextAt: null },
-      });
-      if (inactive.count) {
-        summary.checked++;
-        continue;
-      }
+      const { today, timeZone } = await memberToday(row.memberId, row.nextAt!);
       const next = nextReminder(new Date(), timeZone);
       const won = await db.healthCommitmentReminder.updateMany({
         where: { memberId: row.memberId, nextAt: row.nextAt },
@@ -89,7 +78,7 @@ export async function drainCommitmentTexts(requestSignal: AbortSignal) {
       if (!won.count) continue;
       summary.checked++;
       if (await runWithHostedDomainRootUnwrapCache(() =>
-        remind(row.memberId, row.nextAt!, next, AbortSignal.any([budget, AbortSignal.timeout(12_000)]))))
+        remind(row.memberId, row.nextAt!, next, today, AbortSignal.any([budget, AbortSignal.timeout(12_000)]))))
         summary.queued++;
     } catch {
       summary.errors++;

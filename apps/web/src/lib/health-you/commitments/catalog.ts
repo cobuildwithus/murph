@@ -207,15 +207,17 @@ export function hint(spec: Spec) {
   return ideas[spec.idea].hint;
 }
 
+export const MAX_LENGTH_WEEKS = 6;
+export const FINISHED_DAYS = 14;
+
 export type DayMark = "done" | "today" | "rest";
 
 /** One week of a commitment: its count and which days counted. */
-export function week(facts: Facts | null, spec: Spec, monday: string, taps: ReadonlySet<string>, startedOn?: string) {
+export function week(facts: Facts | null, spec: Spec, monday: string, taps: ReadonlySet<string>) {
   const counter = ideas[spec.idea].counter;
   let total = 0;
   const done = Array.from({ length: 7 }, (_, n) => {
     const date = offset(monday, n);
-    if (startedOn && date < startedOn) return false;
     if (counter === "tap") return taps.has(date) ? (total++, true) : false;
     if (!facts) return false;
     if (counter === "zone2") {

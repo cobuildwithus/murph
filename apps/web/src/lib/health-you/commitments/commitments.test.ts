@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { offset } from "../engine/model";
-import { clock, easier, mondayOf, stepUp, week, type Facts, type Spec } from "./catalog";
+import { clock, easier, FINISHED_DAYS, MAX_LENGTH_WEEKS, mondayOf, stepUp, week, type Facts, type Spec } from "./catalog";
 import { reminderText } from "./reminders";
 import { commitmentDetail, commitmentIdeas, commitmentRows, type Commitment } from "./page";
 import { nextReminder } from "./store";
@@ -110,7 +110,7 @@ describe("the page", () => {
     expect(quiet.kind === "commitment" && quiet.watch).toBeNull();
   });
 
-  it("uses the final Sunday for the outcome and only counts dates inside the term", () => {
+  it("uses the final Sunday for the outcome and counts whole calendar weeks", () => {
     const start = "2033-05-25", end = "2033-06-12";
     const goal = { ...item({ idea: "runs", goal: 3, threshold: null, weeks: 8 }, start), endsOn: end };
     const f = facts(f => {
@@ -120,7 +120,7 @@ describe("the page", () => {
       set(f.rhr, offset(end, 1), 91);
     });
     const detail = commitmentDetail(goal, f, asOf, "off");
-    expect(detail.finished).toEqual({ total: 3, label: "runs", weeks: 3, watch: "RHR down 4 bpm" });
+    expect(detail.finished).toEqual({ total: 4, label: "runs", weeks: 3, watch: "RHR down 4 bpm" });
     expect(detail.watch?.soFar).toBe(detail.finished?.watch);
     expect(commitmentDetail(goal, f, end, "off").finished).toBeUndefined();
     set(f.rhr, end, 95);
@@ -129,6 +129,41 @@ describe("the page", () => {
     f.rhr.fill(null);
     set(f.rhr, end, 51);
     expect(commitmentDetail(goal, f, asOf, "off").watch).toBeNull();
+  });
+
+  it("fits every finished week within the 63 retained workout dates through day fourteen", () => {
+    expect(MAX_LENGTH_WEEKS * 7 + FINISHED_DAYS).toBeLessThanOrEqual(63);
+    const end = "2033-05-29", start = offset(end, 1 - 7 * MAX_LENGTH_WEEKS);
+    const goal = { ...item({ idea: "zone2", goal: 30, threshold: null, weeks: null }, start), endsOn: end };
+    for (const day of [offset(end, 1), offset(end, FINISHED_DAYS)]) {
+      const f = facts();
+      for (let n = 0; n < MAX_LENGTH_WEEKS; n++) {
+        const monday = offset(start, 7 * n);
+        if (monday >= offset(day, -62)) set(f.zone2, monday, 30);
+      }
+      expect(commitmentDetail(goal, f, day, "off").finished?.total).toBe(30 * MAX_LENGTH_WEEKS);
+    }
+  });
+
+  it("includes a completed final Sunday when comparing steps to baseline", () => {
+    const start = "2033-05-30", end = "2033-06-12";
+    const goal = { ...item({ idea: "steps", goal: 5, threshold: 7000, weeks: null }, start), endsOn: end };
+    const f = facts();
+    for (let i = 1; i <= 14; i++) set(f.steps, offset(start, -i), 6000);
+    for (let i = 1; i <= 6; i++) set(f.steps, offset(end, -i), 6400);
+    set(f.steps, offset(end, -7), 7800);
+    set(f.steps, end, 0);
+    expect(commitmentDetail(goal, f, asOf, "off").watch).toMatchObject({ better: false });
+    expect(commitmentDetail(goal, f, asOf, "off").finished).not.toHaveProperty("watch");
+    expect(commitmentDetail({ ...goal, endsOn: null }, { ...f, asOf: end }, asOf, "off").watch?.better).toBe(false);
+  });
+
+  it("keeps Wednesday's run when a Friday start finishes on Sunday", () => {
+    const end = "2033-06-12", goal = { ...item({ idea: "runs", goal: 1, threshold: null, weeks: null }, "2033-06-10"), endsOn: end };
+    const f = facts(f => { f.runs = ["2033-06-08"]; });
+    expect(commitmentRows([goal], f, end)[0]).toMatchObject({ count: 1 });
+    expect(commitmentDetail(goal, f, offset(end, 1), "off")).toMatchObject({ weeks: [{ count: 1 }], finished: { total: 1 } });
+    expect(commitmentDetail(goal, null, offset(end, 1), "off").finished).not.toHaveProperty("total");
   });
 
   it("shows applicable progress, distance and completion on the weekly rows", () => {

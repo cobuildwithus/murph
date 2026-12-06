@@ -11,7 +11,7 @@ import { hostedOnboardingError } from "../../hosted-onboarding/errors";
 import { readHostedOnboardingJsonObject } from "../../hosted-onboarding/http";
 import { getPrisma } from "../../prisma";
 import { readCommitmentFacts } from "../read";
-import { isIdea } from "./catalog";
+import { isIdea, MAX_LENGTH_WEEKS } from "./catalog";
 import { commitmentDetail } from "./page";
 import {
   actOnCommitment, memberToday, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment, type Action,
@@ -63,7 +63,7 @@ async function detail(auth: HostedNativeMemberAuth, commitmentId: string, signal
 
 /** POST commitments `{ idea, lengthWeeks? }` */
 export const start = route(async (request, auth) => {
-  const { idea, lengthWeeks } = await body(request, z.object({ idea: z.string().refine(isIdea), lengthWeeks: z.number().int().min(1).max(12).optional() }).strict());
+  const { idea, lengthWeeks } = await body(request, z.object({ idea: z.string().refine(isIdea), lengthWeeks: z.number().int().min(1).max(MAX_LENGTH_WEEKS).optional() }).strict());
   if (!isIdea(idea)) throw invalid();
   await assertPrivateHealthAuthority(auth);
   const runDay = idea === "runs" ? (await memberToday(auth.member.id)).today : undefined;

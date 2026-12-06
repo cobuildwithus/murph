@@ -37,10 +37,10 @@ function average(facts: Facts, watch: Watch, end: string, days: number) {
   return values.length >= Math.min(3, days) ? values.reduce((a, b) => a + b, 0) / values.length : null;
 }
 /** The number a commitment watches now, and how it moved since the commitment began. */
-function watched(facts: Facts | null, watch: Watch | null, startedOn: string, asOf = facts?.asOf): CommitmentDetail["watch"] {
+function watched(facts: Facts | null, watch: Watch | null, startedOn: string, today: string, asOf = facts && (facts.asOf < today ? facts.asOf : today)): CommitmentDetail["watch"] {
   if (!facts || !watch || !asOf) return null;
   // Today's steps aren't finished.
-  const now = average(facts, watch, watch === "steps" ? offset(asOf, -1) : asOf, 7);
+  const now = average(facts, watch, watch === "steps" && asOf === today ? offset(asOf, -1) : asOf, 7);
   if (now === null) return null;
   const { name, metric } = watchNames[watch];
   const base = average(facts, watch, offset(startedOn, -1), 14);
@@ -82,7 +82,7 @@ export function commitmentRows(items: Commitment[], facts: Facts | null, today: 
     const softer = easier(spec);
     const progressToday = todayProgress(facts, spec.idea, today);
     const paused = isPaused(item, today);
-    const watch = paused ? null : watched(facts, def.watches, item.startedOn);
+    const watch = paused ? null : watched(facts, def.watches, item.startedOn, today);
     return {
       kind: "commitment" as const,
       id: item.id,
@@ -152,23 +152,23 @@ export function commitmentIdeas(facts: Facts | null, items: Commitment[], later:
     });
 }
 
-export function finishedGoal(item: Commitment, facts: Facts | null, endsOn: string) {
+export function finishedGoal(item: Commitment, facts: Facts | null, endsOn: string, today: string) {
   const first = mondayOf(item.startedOn);
   const weeks = Math.floor(distance(endsOn, first) / 7) + 1;
   let total = 0;
   for (let n = 0; n < weeks; n++) {
-    total += week(facts, item.spec, offset(first, 7 * n), item.taps, item.startedOn).count;
+    total += week(facts, item.spec, offset(first, 7 * n), item.taps).count;
   }
   const def = idea(item.spec.idea);
-  const watch = watched(facts, def.watches, item.startedOn, endsOn)?.soFar;
-  return { total, label: def.unit[total === 1 ? 1 : 0], weeks, ...(watch && { watch }) };
+  const watch = watched(facts, def.watches, item.startedOn, today, endsOn)?.soFar;
+  return { ...(facts || def.counter === "tap" ? { total } : {}), label: def.unit[total === 1 ? 1 : 0], weeks, ...(watch && { watch }) };
 }
 
-function weekHistory(item: Commitment, facts: Facts | null, monday: string, startedOn?: string) {
+function weekHistory(item: Commitment, facts: Facts | null, monday: string) {
   const first = [mondayOf(item.startedOn), offset(monday, -35)].sort().at(-1)!;
   return Array.from({ length: distance(monday, first) / 7 + 1 }, (_, n) => {
     const start = offset(first, 7 * n);
-    return { label: dateLabel(start), count: week(facts, item.spec, start, item.taps, startedOn).count };
+    return { label: dateLabel(start), count: week(facts, item.spec, start, item.taps).count };
   });
 }
 
@@ -178,13 +178,12 @@ export function commitmentDetail(item: Commitment, facts: Facts | null, today: s
   const ended = item.endsOn && item.endsOn < today ? item.endsOn : null;
   const displayDay = ended ?? today;
   const monday = mondayOf(displayDay);
-  const startedOn = ended ? item.startedOn : undefined;
-  const now = week(facts, spec, monday, item.taps, startedOn);
+  const now = week(facts, spec, monday, item.taps);
   const index = distance(displayDay, monday);
   const marks = now.done.map((hit, i) => (hit ? "done" : i === index ? "today" : "rest") as "done" | "today" | "rest");
-  const weeks = weekHistory(item, facts, monday, startedOn);
+  const weeks = weekHistory(item, facts, monday);
   const minutes = def.counter === "zone2";
-  const watch = watched(facts, def.watches, item.startedOn, ended ?? undefined);
+  const watch = watched(facts, def.watches, item.startedOn, today, ended ?? undefined);
   const softer = easier(spec);
   return {
     id: item.id,
@@ -208,7 +207,7 @@ export function commitmentDetail(item: Commitment, facts: Facts | null, today: s
     goal: spec.goal,
     watch,
     ...(item.endsOn && { endsOn: item.endsOn }),
-    ...(ended && { finished: finishedGoal(item, facts, ended) }),
+    ...(ended && { finished: finishedGoal(item, facts, ended, today) }),
     gain: spec.weeks,
     tap: def.counter === "tap",
     doneToday: item.taps.has(today),

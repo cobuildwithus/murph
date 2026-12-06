@@ -119,3 +119,26 @@ it("counts a watch and phone run once at 80 percent overlap in either order, kee
   const separate: TimedRun = { ...phone, interval: [start + 300001, start + 1800001] };
   expect(runTotals([day], watch.timedRuns!, [separate])).toMatchObject({ runs: [day, day], runMeters: { [day]: 9000 } });
 });
+
+it("moves the source-date count to the Paris display date once", () => {
+  const sourceDay = "2034-08-17", day = offset(sourceDay, 1);
+  const input: YouInputs = {
+    asOf: day, historyFrom: sourceDay, timeZone: "Europe/Paris", evidence: { profile: {} }, markers: [],
+    sourceRevision: "synthetic", hasWearableData: true, hasRecentLabReport: false,
+    workouts: { runs: [sourceDay], lifts: [], zone2: [], recent: true },
+    typedWorkouts: [{ provider: "garmin", kind: "running", sourceId: "night-run", sourceDay,
+      start: sourceDay + "T22:40:00Z", end: sourceDay + "T23:20:00Z", movingMs: null, distance_m: 5300 }],
+  };
+  expect(commitmentFacts(input, null)).toMatchObject({ runs: [day], runMeters: { [day]: 5300 } });
+  expect(commitmentFacts({ ...input, asOf: sourceDay }, null).runs).toEqual([]);
+});
+
+it("requires every pair to overlap even when the middle copy comes from the watch", () => {
+  const day = "2034-03-22";
+  const spans = [0, 5, 10].map((minute): TimedRun => ({ day, interval: [minute * 60000, (minute + 30) * 60000], meters: null }));
+  for (const middle of spans) {
+    expect(runTotals([day], [middle], spans.filter(run => run !== middle)).runs).toEqual([day, day]);
+  }
+  const watch = runTotals([day], [spans[1], spans[2]]);
+  expect(runTotals(watch.runs, watch.timedRuns, [spans[0]]).runs).toEqual([day, day]);
+});

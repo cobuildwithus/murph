@@ -40,6 +40,7 @@ import { readYouInputs } from "./inputs";
 import { gameProofs, habitEvidence } from "./game-habits";
 import { buildCurrentViews, buildViews, emptyYou } from "./views";
 import { observeAgeSetup } from "./notice-state";
+import { goalDay } from "./commitments/store";
 import { withRecordedRuns } from "./commitments/recorded-runs";
 import { readThisWeek } from "./this-week";
 import { offset } from "./engine/model";
@@ -66,6 +67,7 @@ const cacheSchema = z.object({
     }).optional(),
   }).optional(),
 });
+// 30: goal facts reconcile watch source dates and retain intervals for every matched copy.
 // 29: goal facts retain timed watch runs for matching phone recordings.
 // 28: a lab result sent with no range carries Murph's typical range, marked as Murph's.
 // 24: weekly goal ideas price lifting, zone minutes and bedtime with no row yet.
@@ -78,7 +80,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 29;
+export const YOU_SCHEMA_VERSION = 30;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }
@@ -692,9 +694,8 @@ export async function readPrivateYou(
             return null;
           }),
         ]);
-        const zone = owner.timeZone ?? result?.timeZone;
-        if (!zone) throw unavailable();
-        const today = toLocalDayKey(clock, zone);
+        if (!owner.timeZone && !result) throw unavailable();
+        const today = goalDay(clock, owner.timeZone);
         const live = await liveWeek(ctx, today, result, requestSignal);
         if (!result) return { ...emptyYou(owner.profile, today), ...live };
         const { views, stale, refreshing } = result;

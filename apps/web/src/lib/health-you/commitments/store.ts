@@ -13,7 +13,7 @@ import { settleHealthReads } from "../../health-wins/input-authority";
 import { getPrisma } from "../../prisma";
 import type { Reminders } from "../contract";
 import { distance, offset } from "../engine/model";
-import { easier, idea, ideaKeys, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
+import { easier, FINISHED_DAYS, idea, ideaKeys, mondayOf, type Facts, type IdeaKey, type Spec } from "./catalog";
 import type { Commitment } from "./page";
 import { binding, day, dbDate, openSpecs } from "./sealed";
 
@@ -25,13 +25,15 @@ function conflict(message: string) {
   return hostedOnboardingError({ code: "HEALTH_COMMITMENT_CONFLICT", httpStatus: 409, message });
 }
 
+export function goalDay(now: Date, profileZone?: string | null) {
+  return toLocalDayKey(now, profileZone ?? "UTC");
+}
+
 export async function memberToday(memberId: string, now = new Date()) {
   const profile = await getPrisma().gameProfile.findUnique({ where: { memberId }, select: { timeZone: true } });
   const timeZone = profile?.timeZone ?? "UTC";
-  return { timeZone, today: toLocalDayKey(now, timeZone) };
+  return { timeZone, today: goalDay(now, timeZone) };
 }
-
-const FINISHED_DAYS = 14;
 
 export function activeOn(today: string): Prisma.HealthCommitmentWhereInput {
   return { stoppedAt: null, OR: [{ endsOn: null }, { endsOn: { gte: dbDate(today) } }] };
@@ -98,7 +100,7 @@ export async function startCommitment(auth: HostedNativeMemberAuth, key: IdeaKey
   try {
     await getPrisma().$transaction(async (tx) => {
       await authorize(auth, tx);
-      const today = toLocalDayKey(new Date(), timeZone);
+      const today = goalDay(new Date(), timeZone);
       const active = await tx.healthCommitment.findMany({ where: { memberId, ...activeOn(today) }, select: { ideaKey: true }, take: MAX_ACTIVE + 1 });
       if (active.some((r) => keys.candidates.includes(r.ideaKey))) throw conflict("That's already on your list.");
       if (active.length >= MAX_ACTIVE) throw conflict("Finish or stop one first.");
@@ -148,7 +150,7 @@ export async function actOnCommitment(auth: HostedNativeMemberAuth, id: string, 
   await db.$transaction(async (tx) => {
     await authorize(auth, tx);
     // Another device's change wins: this one asks again.
-    const where = { id, memberId, ...activeOn(toLocalDayKey(new Date(), timeZone)), specEncrypted: row.specEncrypted };
+    const where = { id, memberId, ...activeOn(goalDay(new Date(), timeZone)), specEncrypted: row.specEncrypted };
     if (change.action === "done" || change.action === "undo") {
       if (!(await tx.healthCommitment.count({ where }))) throw conflict("This changed. Try again.");
       const key = { commitmentId: id, date: dbDate(change.date) };
@@ -174,7 +176,7 @@ export async function snoozeIdea(auth: HostedNativeMemberAuth, key: IdeaKey) {
 
 /** Monday 9:00, or Thursday 9:00 when that comes first, in the member's own time. */
 export function nextReminder(now: Date, timeZone: string) {
-  const today = toLocalDayKey(now, timeZone);
+  const today = goalDay(now, timeZone);
   for (let n = 0; n <= 7; n++) {
     const date = offset(today, n),
       weekday = distance(date, mondayOf(date));

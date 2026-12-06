@@ -45,7 +45,7 @@ export interface YouInputs {
   sourceRevision: string;
   /** This publication proves its selected observations existed by this instant. */
   timeObservedAt?: string;
-  typedWorkouts?: import("../health-time/workout-source").ProjectedWorkout[];
+  typedWorkouts?: (import("../health-time/workout-source").ProjectedWorkout & { sourceDay?: string })[];
   timeRestrictionFrom?: string; // Frozen time-3 eligibility.
   timeRestrictions?: { kind: "movement" | "pulse"; from: string; until?: string }[];
   evidence: MemberEvidence;

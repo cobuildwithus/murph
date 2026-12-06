@@ -327,6 +327,17 @@ describe("private view authority and dependency lifecycle", () => {
     expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ asOf: nextDay, stale: null });
     expect(mocks.consume).toHaveBeenCalledOnce();
   });
+  it("uses Monday UTC for goals when only the vault has a Pacific time zone", async () => {
+    const zone = "America/Los_Angeles", sunday = "2031-04-13";
+    const clock = new Date("2031-04-14T01:30:00Z");
+    vi.setSystemTime(clock);
+    mocks.profile.mockResolvedValue(null);
+    mocks.cache.mockResolvedValue({ memberId, revision: "sunday", viewsEncrypted: "sealed",
+      dependency: dependencyKey(memberId, ref, zone, sunday) });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: zone, views: buildViews(snapshot) })]);
+    await readPrivateYou(auth, "you", signal);
+    expect(mocks.extras.mock.lastCall?.slice(0, 3)).toEqual([memberId, "2031-04-14", clock]);
+  });
   it("keeps the saved age through a compute limit or denied background authority", async () => {
     warm();
     mocks.workspace.mockResolvedValue({ browserVaultReplicaRef: { ...ref, dataVersion: "b".repeat(64) } });

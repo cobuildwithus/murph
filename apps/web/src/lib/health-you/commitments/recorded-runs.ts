@@ -2,7 +2,7 @@ import "server-only";
 import { openRecordedActivitySummaries } from "../../health-wins/recorded-summary";
 import { getPrisma } from "../../prisma";
 import { offset } from "../engine/model";
-import { ideaKeys, stepUp, type Facts } from "./catalog";
+import { FINISHED_DAYS, ideaKeys, MAX_LENGTH_WEEKS, stepUp, type Facts } from "./catalog";
 import { runTotals, type TimedRun } from "./runs";
 
 /** Read retained recorder summaries live, including saves made after the last watch publication. */
@@ -30,21 +30,15 @@ async function readRecordedRuns(memberId: string, from: string, today: string, s
   return recorded;
 }
 
-export async function withRecordedRuns(memberId: string, today: string, saved: Facts | null, signal: AbortSignal) {
-  // Twelve calendar weeks, followed by fourteen days of finished detail.
-  const from = offset(today, -(12 * 7 + 14));
+export async function withRecordedRuns(memberId: string, today: string, saved: Facts | null, signal: AbortSignal, lookback = MAX_LENGTH_WEEKS * 7 + FINISHED_DAYS) {
+  const from = offset(today, -lookback);
   const recorded = await readRecordedRuns(memberId, from, today, signal);
   if (!recorded.length) return saved;
-  const totals = runTotals(saved?.runs ?? [], saved?.timedRuns ?? [], recorded);
+  const totals = runTotals(saved?.runs ?? [], saved?.timedRuns ?? [], recorded, saved?.runMeters);
   const facts: Facts = {
     asOf: today, from, steps: [], rhr: [], sleep: [], hrv: [], zone2: [], bedtime: [], lifts: [], workouts: false, offers: [],
     ...saved, ...totals,
   };
-  // Daily-only watch distance is still usable on days untouched by the recorder.
-  const recordedDays = new Set(recorded.map(run => run.day));
-  for (const [date, meters] of Object.entries(saved?.runMeters ?? {})) {
-    if (!recordedDays.has(date)) totals.runMeters[date] = meters;
-  }
   const offerFacts = { ...facts, asOf: today };
   const previous = facts.offers.find(o => o.idea === "runs");
   const offers = saved ? saved.offers.filter(o => o.idea !== "runs") : ideaKeys.flatMap(key => {

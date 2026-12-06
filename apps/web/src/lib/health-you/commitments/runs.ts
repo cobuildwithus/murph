@@ -1,33 +1,51 @@
 import { sameOccurrence, type Span } from "../../health-time/workout-reservations";
 
 export type TimedRun = { day: string; interval: Span; meters: number | null };
+type WatchRun = TimedRun & { sourceDay?: string };
 
-/** Reconcile timed copies first. Older publications can only attest to a count per day. */
-export function runTotals(dates: string[], timed: TimedRun[], recorded: TimedRun[] = []) {
-  const kept: TimedRun[] = [];
-  // Use the watch's local date for a matched pair, even when a copy crosses midnight.
-  const byStart = (a: TimedRun, b: TimedRun) => a.interval[0] - b.interval[0] || b.interval[1] - a.interval[1];
-  for (const run of [...timed.slice().sort(byStart), ...recorded.slice().sort(byStart)]) {
-    const prior = kept.find(other => sameOccurrence(other.interval, run.interval));
-    if (!prior) kept.push({ ...run });
-    else prior.meters ??= run.meters;
+function byStart(a: TimedRun, b: TimedRun) {
+  return a.interval[0] - b.interval[0] || b.interval[1] - a.interval[1];
+}
+
+/** Keep every interval so a later phone copy must also match every earlier watch copy. */
+function groupRuns(watch: WatchRun[], phone: TimedRun[]) {
+  const groups: WatchRun[][] = [];
+  for (const run of [...watch.slice().sort(byStart), ...phone.slice().sort(byStart)]) {
+    const group = groups.find(copies => copies.every(copy => sameOccurrence(copy.interval, run.interval)));
+    if (group) group.push(run);
+    else groups.push([run]);
   }
+  return groups;
+}
 
+/** Date-only evidence supplies a lower bound. A matched watch chooses the display day and distance. */
+export function runTotals(dates: string[], timed: WatchRun[], recorded: TimedRun[] = [], dailyMeters: Record<string, number> = {}) {
   const counts = new Map<string, number>();
   for (const day of dates) counts.set(day, (counts.get(day) ?? 0) + 1);
-  const runs = kept.map(run => run.day);
-  const meters: Record<string, number> = {};
-  const missingDistance = new Set<string>();
-  for (const run of kept) {
-    counts.set(run.day, (counts.get(run.day) ?? 0) - 1);
-    if (run.meters === null) missingDistance.add(run.day);
-    else meters[run.day] = (meters[run.day] ?? 0) + run.meters;
+  const runs: string[] = [], timedRuns: TimedRun[] = [];
+  const runMeters: Record<string, number> = {};
+  const missing = new Set<string>(), phoneOnly = new Set<string>();
+  const watch = new Set(timed);
+  for (const copies of groupRuns(timed, recorded)) {
+    const day = copies[0].day;
+    runs.push(day);
+    const watchCopies = copies.filter(copy => watch.has(copy));
+    if (!watchCopies.length) phoneOnly.add(day);
+    const sourceDays = new Set(watchCopies.length ? watchCopies.map(copy => copy.sourceDay ?? day) : [day]);
+    for (const date of sourceDays) counts.set(date, (counts.get(date) ?? 0) - 1);
+    for (const { interval, meters } of copies) timedRuns.push({ day, interval, meters });
+    const distance = copies.find(copy => copy.meters !== null)?.meters;
+    if (distance == null) missing.add(day);
+    else runMeters[day] = (runMeters[day] ?? 0) + distance;
   }
   for (const [day, remaining] of counts) {
     if (remaining <= 0) continue;
     runs.push(...Array<string>(remaining).fill(day));
-    missingDistance.add(day);
+    missing.add(day);
   }
-  for (const day of missingDistance) delete meters[day];
-  return { runs, runMeters: meters, timedRuns: kept };
+  for (const day of missing) delete runMeters[day];
+  for (const [day, meters] of Object.entries(dailyMeters)) {
+    if (!phoneOnly.has(day)) runMeters[day] = meters;
+  }
+  return { runs, runMeters, timedRuns };
 }

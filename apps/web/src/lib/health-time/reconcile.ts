@@ -237,6 +237,12 @@ export async function reconcileTime(member: string, published?: Publication, clo
   const db = getPrisma();
   return withInputAuthority(() => assertBrowserVaultMemberAuthority({ memberId: member, prisma: db }), async () => {
     const input = published?.inputs;
+    // The commitment's source date is outside the workout revision used by Time.
+    const typedWorkouts = (input?.typedWorkouts ?? []).map(source => {
+      const workout = { ...source };
+      delete workout.sourceDay;
+      return workout;
+    });
     const admitted: TimeProposal[] = [];
     for (let attempt = 0; attempt < 2; attempt++) {
       signal.throwIfAborted();
@@ -250,7 +256,7 @@ export async function reconcileTime(member: string, published?: Publication, clo
       if (today !== source.asOf) break;
       const { earningDay, weeks } = await workoutRouting(member,today,source.timeZone,clock,signal,input,event);
       const dates = new Set(source.dates), zones = new Set(source.zones);
-      const workouts = workoutCandidates(earningDay,input?.typedWorkouts ?? [],dates,zones,clock,source.observedAt,input?.evidence);
+      const workouts = workoutCandidates(earningDay,typedWorkouts,dates,zones,clock,source.observedAt,input?.evidence);
       const context = { ...source, earningDay, member, inputs:input, clock, signal, workouts,
         legacyDates:new Set(source.legacyDates), zones, dates, event };
       let retry = false;

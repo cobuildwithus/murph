@@ -1,7 +1,7 @@
 import { mondayOf } from "../health-you/commitments/catalog";
 import type { Spec } from "../health-you/commitments/catalog";
 import { commitmentIdeas } from "../health-you/commitments/page";
-import { readCommitments } from "../health-you/commitments/store";
+import { memberToday, readCommitments } from "../health-you/commitments/store";
 import type { readTimePublication } from "../health-you/read";
 import { estimateGoal, occurrenceId, replayWeek, storedPin, type OpenedRow } from "./earning-week";
 import { paceEligible } from "./typed-workout";
@@ -127,7 +127,8 @@ export async function ownerQuotes(member: string, today: string, clock: Date, we
   const facts = published.commitments;
   const pin = books.get(monday)?.pin;
   if (pin && facts && quoteCleared(pin,published,today)) {
-    const mine = await readCommitments(member,today,signal);
+    const calendar = await memberToday(member, clock);
+    const mine = await readCommitments(member, calendar.today, signal);
     for (const idea of commitmentIdeas(facts, mine.items, mine.later)) {
       const offer = facts.offers.find(o => o.idea === idea.key);
       if (!offer) continue;

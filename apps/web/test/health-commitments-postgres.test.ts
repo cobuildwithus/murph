@@ -80,11 +80,22 @@ describe.skipIf(!enabled)("Health commitments", () => {
     const post = (lengthWeeks: unknown) => startRoute(new Request("https://example.test/api/game/v1/health/you/commitments", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idea: "sauna", lengthWeeks }),
     }), { params: Promise.resolve({}) });
-    for (const invalid of [0, 13, 1.5, "3", null]) expect((await post(invalid)).status).toBe(400);
+    for (const invalid of [0, 7, 1.5, "3", null]) expect((await post(invalid)).status).toBe(400);
     const response = await post(1);
     expect(response.status).toBe(200);
     const { id } = await response.json();
     expect((await readCommitment(auth.member.id, id, today(), signal)).item.endsOn).toBe(offset(mondayOf(today()), 6));
+  });
+
+  it("accepts six weeks on the route", async () => {
+    const auth = await member();
+    vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 27).toString("base64url"));
+    requireMember.mockResolvedValue(auth);
+    const response = await startRoute(new Request("https://example.test/api/game/v1/health/you/commitments", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idea: "sauna", lengthWeeks: 6 }),
+    }), { params: Promise.resolve({}) });
+    expect(response.status).toBe(200);
+    expect((await readCommitment(auth.member.id, (await response.json()).id, today(), signal)).item.endsOn).toBe(offset(mondayOf(today()), 41));
   });
 
   it("starts an idea once, seals what it is, and logs taps for today or yesterday only", async () => {
@@ -112,12 +123,12 @@ describe.skipIf(!enabled)("Health commitments", () => {
 
   it("makes it easier, pauses to next week, stops, and can start the same idea again", async () => {
     const auth = await member(), memberId = auth.member.id;
-    const { id } = await startCommitment(auth, "zone2", facts(), signal, 12);
+    const { id } = await startCommitment(auth, "zone2", facts(), signal, 6);
     await actOnCommitment(auth, id, { action: "easier" }, signal);
     expect((await readCommitment(memberId, id, today(), signal)).item.spec).toEqual({ idea: "zone2", goal: 30, threshold: null, weeks: null });
     await actOnCommitment(auth, id, { action: "pause" }, signal);
     expect((await readCommitment(memberId, id, today(), signal)).item.pausedUntil! > today()).toBe(true);
-    expect((await readCommitment(memberId, id, today(), signal)).item.endsOn).toBe(offset(mondayOf(today()), 83));
+    expect((await readCommitment(memberId, id, today(), signal)).item.endsOn).toBe(offset(mondayOf(today()), 41));
     await actOnCommitment(auth, id, { action: "resume" }, signal);
     expect((await readCommitment(memberId, id, today(), signal)).item.pausedUntil).toBeNull();
     await expect(actOnCommitment(auth, id, { action: "done", date: today() }, signal)).rejects.toMatchObject({ httpStatus: 409 });
@@ -151,7 +162,7 @@ describe.skipIf(!enabled)("Health commitments", () => {
     expect((await readCommitments(memberId, today(), signal)).reminders).toBe("off");
   });
 
-  it("keeps a finished term readable for 14 local dates and retires the final reminder slot", async () => {
+  it("keeps a finished term readable for 14 local dates and keeps the reminder opt-in for a new term", async () => {
     const auth = await member(), memberId = auth.member.id, db = getPrisma();
     const end = offset(mondayOf(today()), -1);
     const { id } = await startCommitment(auth, "sauna", null, signal, 1);
@@ -170,10 +181,28 @@ describe.skipIf(!enabled)("Health commitments", () => {
     expect((await readCommitment(memberId, id, offset(end, 14), signal)).item.endsOn).toBe(end);
     await expect(readCommitment(memberId, id, offset(end, 15), signal)).rejects.toMatchObject({ httpStatus: 404 });
     expect((await readCommitments(memberId, offset(end, 15), signal, true)).finished).toEqual([]);
-    await db.healthCommitmentReminder.update({ where: { memberId }, data: { nextAt: new Date(0) } });
+    await db.healthCommitmentReminder.update({ where: { memberId }, data: { nextAt: new Date() } });
     expect(await drainCommitmentTexts(signal)).toMatchObject({ checked: 1, queued: 0, errors: 0 });
     expect(await drainCommitmentTexts(signal)).toMatchObject({ checked: 0 });
-    expect(await (await exportCommitments(memberId))!()).toMatchObject({ goals: [{ endsOn: end, stoppedAt: null }] });
+    expect(await (await exportCommitments(memberId))!()).toMatchObject({ texts: "on", goals: [{ endsOn: end, stoppedAt: null }] });
+    expect((await startCommitment(auth, "sauna", null, signal)).reminders).toBe("on");
+  });
+
+  it("scans only the offer window for discovery and skips the scan when snoozed", async () => {
+    const auth = await member(), memberId = auth.member.id;
+    const scan = vi.spyOn(getPrisma().healthActivity, "findMany");
+    try {
+      await readThisWeek(memberId, today(), new Date(), signal, null, new YouReadTiming());
+      expect(scan).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+        day: { gte: offset(today(), -28), lte: today() },
+      }) }));
+      scan.mockClear();
+      await snoozeIdea(auth, "runs");
+      await readThisWeek(memberId, today(), new Date(), signal, null, new YouReadTiming());
+      expect(scan).not.toHaveBeenCalled();
+    } finally {
+      scan.mockRestore();
+    }
   });
 
   it("counts a previously saved private run live, then reconciles its watch copy", async () => {
@@ -193,6 +222,12 @@ describe.skipIf(!enabled)("Health commitments", () => {
     expect(combined?.runs).toEqual([day]);
     expect(combined?.runMeters).toEqual({ [day]: 4610 });
     expect(combined?.zone2).toEqual(watch.zone2);
+    const [withoutDistance] = await healthCrypto.sealHealthTexts([{ ...activitySummaryTarget(memberId, id),
+      value: JSON.stringify({ id, kind: "run", startedAt: start, elapsedSec: 1800, movingSec: 1800 }) }]);
+    await db.healthActivity.update({ where: { id }, data: { summaryEncrypted: withoutDistance } });
+    watch.timedRuns[0].meters = null;
+    watch.runMeters = { [day]: 4720 };
+    expect(await withRecordedRuns(memberId, today(), watch, signal)).toMatchObject({ runs: [day], runMeters: { [day]: 4720 } });
     await db.healthActivity.update({ where: { id }, data: { deletedAt: new Date() } });
     expect(await readCommitmentFacts(memberId, signal, today())).toBeNull();
   });
