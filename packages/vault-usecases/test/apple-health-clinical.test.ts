@@ -6,7 +6,7 @@ import {
   clinicalRawManifestSchema, hashClinicalFhirBaseUrl, hashClinicalFhirPatientId, isCompleteWholeFamilyClinicalFhirRetrieval,
 } from "@murphai/clinical-records";
 import { archiveClosedEventLedgerShards, importEventBatch, clinicalChangeRunRef, findEventByExternalRef, initializeVault, readCanonicalEventAvailabilityInterruptible, readClinicalPresentationAliases, readClinicalReviewChanges } from "@murphai/core";
-import { importAppleHealthClinicalBatch, importClinicalFhirSnapshot } from "@murphai/vault-usecases/clinical-records";
+import { checkRepeatedClinicalPage, importAppleHealthClinicalBatch, importClinicalFhirSnapshot, type ClinicalFhirSnapshotImportInput } from "@murphai/vault-usecases/clinical-records";
 import { buildJournalView, readMeasurementEntrySource, listCanonicalEntities, listCanonicalEventEntities, listMetricPoints, readVaultRawTolerant, readVaultTolerant, searchVaultRuntime } from "@murphai/query";
 import { createBrowserVaultReplica, readBrowserVaultReplicaSource } from "@murphai/query/browser-replica-server";
 import { createBrowserVaultQueryClient } from "@murphai/query/browser-replica-client";
@@ -163,14 +163,18 @@ describe("Apple Health through the clinical vault importer", () => {
 const slice = { coverage: "whole-family" as const, queryFingerprint: "c".repeat(64), resourceType: "Observation" as const,
   queryScopeId: "vitals", sliceId: "whole" };
 
-function direct(values: unknown[], runId = randomUUID(), patientIdHash = chart.patientIdHash, original = true) {
-  return importClinicalFhirSnapshot({ vaultRoot, connectionId: "synthetic-direct", retrievalJobId: runId + "-batch-0",
+function directInput(values: unknown[], runId = randomUUID(), patientIdHash = chart.patientIdHash, original = true): ClinicalFhirSnapshotImportInput {
+  return { vaultRoot, connectionId: "synthetic-direct", retrievalJobId: runId + "-batch-0",
     batch: { runId, index: 0 }, generation: 1, assertCurrent: async () => {},
     ...(original && { evidenceRepresentation: "original-json-v1" as const }),
     fetchedAt: acceptedAt, fhirBaseUrlHash: chart.fhirBaseUrlHash, patientIdHash, sourceSystem: "epic-fhir",
     retrievalProtocol: "query-slices-v2", requestedScopes: [], grantedScopes: [],
     retrievalSlices: [slice], completedRetrievalSlices: [], pages: [{ ...slice,
-      content: JSON.stringify({ resourceType: "Bundle", entry: values.map(value => ({ resource: value })) }) }] });
+      content: JSON.stringify({ resourceType: "Bundle", entry: values.map(value => ({ resource: value })) }) }] };
+}
+
+function direct(...args: Parameters<typeof directInput>) {
+  return importClinicalFhirSnapshot(directInput(...args));
 }
 
 const correction = { ...resource, valueQuantity: { ...resource.valueQuantity, value: 168 }, meta: { lastUpdated: "2021-03-03T10:00:00Z" } };
@@ -409,15 +413,24 @@ describe("verified cross-source clinical presentation", () => {
   });
 
   it("requires a fresh original-token SMART retrieval to corroborate a historical direct event", async () => {
-    const legacy = await direct([resource], randomUUID(), chart.patientIdHash, false);
+    const legacy = await importClinicalFhirSnapshot(directInput([resource], randomUUID(), chart.patientIdHash, false), 0);
     expect(legacy.receipt.binding).toBeUndefined();
     const apple = (await upload(body([r4(resource)]))).snapshot!;
     expect(apple.receipt.witnesses).toBeUndefined();
     expect((await readVaultTolerant(vaultRoot)).events.length).toBe(2);
-    const fresh = await direct([resource]);
+    const freshInput = { ...directInput([resource]), fetchedAt: "2026-10-11T19:00:00.000Z" };
+    expect(await checkRepeatedClinicalPage(freshInput, 0)).toBeNull();
+    const fresh = await importClinicalFhirSnapshot(freshInput, 0);
     expect(fresh.canonical.createdCount).toBe(0);
     expect(fresh.receipt.witnesses?.length).toBe(1);
-    expect((await readVaultTolerant(vaultRoot)).events.length).toBe(1);
+    const repeat = await checkRepeatedClinicalPage({ ...directInput([resource]), fetchedAt: "2026-10-12T19:00:00.000Z" }, 0);
+    expect(repeat?.counts.rawFileCount).toBe(0);
+    const restored = await mkdtemp(path.join(tmpdir(), "clinical-repeat-restore-"));
+    try {
+      for (const dir of ["ledger", "raw"]) await cp(path.join(vaultRoot, dir), path.join(restored, dir), { recursive: true });
+      expect((await readVaultTolerant(restored)).events.length).toBe(1);
+      expect((await readClinicalPresentationAliases(restored)).size).toBe(1);
+    } finally { await rm(restored, { recursive: true, force: true }); }
   });
 
   it.each([["precision", 2, 0], ["duplicate-key", 2, 0], ["modifier", 1, 1]] as const)(

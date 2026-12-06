@@ -1,4 +1,4 @@
-export { heldAppleClinicalParents, readClinicalPresentationAliases } from "./clinical-presentation.ts";
+export { clinicalUnitPublication, heldAppleClinicalParents, readClinicalPresentationAliases } from "./clinical-presentation.ts";
 export type { ClinicalRetrievalBinding } from "./clinical-proof-types.ts";
 export { readAttestedClinicalManifest, readAttestedClinicalPage, readBoundedClinicalFile } from "./clinical-evidence.ts";
 export { readClinicalReviewChanges, hasClinicalRunChanges, clinicalChangeRunRef, listClinicalChangeReceipts, readClinicalChangeReceipt,

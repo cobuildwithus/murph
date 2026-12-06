@@ -7,8 +7,11 @@ import { MODEL_VERSION, score, targetHeadline } from "./engine";
 import { lookup, model, type MemberEvidence, type Sex } from "./engine/model";
 import { factorScale } from "./factor-targets";
 
-/** The list calls a row Needs work from a tenth of a year. A year or more is far from healthy. */
-export const HEALTHY_YEARS = 0.1, OFF_YEARS = 1;
+/**
+ * The list calls a row Needs work when it costs a tenth of a year, and a cost rounds to a tenth from half of
+ * one. A year or more is far from healthy, and a cost rounds to a year from 0.95.
+ */
+export const HEALTHY_YEARS = 0.05, OFF_YEARS = 0.95;
 /** Healthy from and to, then where a year is lost below and above. Null: not reached on that side. */
 export type ZoneEdges = [number | null, number | null, number | null, number | null];
 export interface ZoneFile {
@@ -37,6 +40,9 @@ const seeds: Record<string, Seed> = {
   lpa_molar: lab("lpa", "nmol/L"),
   // Filtration is worked out from creatinine, and the probe then moves the filtration row itself.
   egfr: () => lab("creatinine", "mg/dL")(1),
+  // Insulin resistance is worked out from a fasting glucose and insulin drawn together, and moved the same way.
+  homa_ir: () => ({ labs: [{ date, marker: "glucose", value: 90, unit: "mg/dL", fasting: true, panel_id: "probe" },
+    { date, marker: "insulin", value: 9, unit: "uIU/mL", fasting: true, panel_id: "probe" }] }),
   waist: value => ({ body: [{ date, height_cm: 172, waist_cm: value }] }),
   thigh_cm: value => ({ body: [{ date, bmi: 23, waist_cm: 88 }], fitness_tests: [{ date, protocol: "murph-combine-v1",
     tape_method: "right_below_gluteal_fold", test: "thigh_cm", unit: "cm", value, free_of_cvd_and_cancer: true }] }),

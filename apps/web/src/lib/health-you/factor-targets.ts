@@ -21,7 +21,7 @@ const targets: Record<string, Target> = model.targets;
 type Position = { at: number; distance: number; nearest: Scalar | null; inRange: boolean | null };
 /** What the engine charges a lone reading, behind a bar the target could not draw. */
 export interface Priced {
-  /** Each value where the cost reaches a tenth of a year or a year, and the way from there that costs more. */
+  /** Each value where the cost rounds to a tenth of a year or to a year, and the way from there that costs more. */
   lines: { value: number; years: number; away: 1 | -1 }[];
   /** The engine prices the reading in steps, so its cost jumps over a line instead of climbing through it. */
   stepped: boolean;
@@ -250,7 +250,7 @@ function withRoom(first: number, last: number, start: number, end: number) {
   return [low, high];
 }
 
-/** Healthy where a lone reading costs under a tenth of a year, off from a year, near between. */
+/** Healthy where a lone reading's cost rounds to no tenth, off where it rounds to a year or more, near between. */
 function pricedBar(edges: Edges, [start, end]: number[], at: (value: number) => number,
   labelFor: (value: Scalar) => string): Geometry {
   const [from, to, offBelow, offAbove] = edges.map((edge, i) => edge ?? (i % 2 ? Infinity : -Infinity));
@@ -262,10 +262,13 @@ function pricedBar(edges: Edges, [start, end]: number[], at: (value: number) => 
     left = right;
     return { to: at(right), tone: mid >= from && mid <= to ? "healthy" : mid >= offBelow && mid <= offAbove ? "near" : "off" };
   });
-  // A band with room for two labels reads as a range. A narrower one is marked once, at its middle.
-  const marks = [from, to].filter(Number.isFinite);
-  const middle = marks.length === 2 && at(to) - at(from) < 0.12 ? [(from + to) / 2] : marks;
-  return { stepped: false, zones, labels: barLabels(middle, at, labelFor) };
+  // From 100 a decimal means nothing to a member, so a label that would read 100 or more is a whole number inside
+  // the healthy band, where that number sits.
+  const whole = (v: number, round: (v: number) => number) => Math.round(v * 10) >= 1000 ? round(v) : v;
+  const marks = [whole(from, Math.ceil), whole(to, Math.floor)].filter(Number.isFinite);
+  // A band with room for two labels where they sit reads as a range. A narrower one is marked once, at its middle.
+  const labels = marks.length === 2 && at(marks[1]) - at(marks[0]) < 0.12 ? [whole((from + to) / 2, Math.round)] : marks;
+  return { stepped: false, zones, labels: barLabels(labels, at, labelFor) };
 }
 
 function pointBand(point: number, start: number, end: number, direction: Target["better_region"]) {
