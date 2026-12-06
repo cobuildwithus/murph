@@ -165,7 +165,10 @@ describe.skipIf(!enabled)("health write transactions", () => {
     const { input, candidate, preview } = labRange(memberId, draw);
     const pick = { candidateId: preview.candidateId, option: "original", specRevision: preview.specRevision };
     const mine = { id: preview.id, specRevision: preview.specRevision, spec: candidate.variants[0].spec };
-    const other = { id: "fixture-steps", specRevision: randomUUID(), spec: { title: "Fixture steps" } };
+    const currentSpec = { ...mine.spec, id: "fixture-other-card" };
+    const oldSpec = { ...currentSpec };
+    if ("measure" in oldSpec) delete oldSpec.measure;
+    const other = { id: "fixture-steps", specRevision: randomUUID(), spec: oldSpec };
     const otherPick = { candidateId: other.id, option: "original" };
     const setRevision = randomUUID(), id = randomUUID();
     const body = { id, setRevision, cards: [otherPick, pick] };
@@ -202,7 +205,7 @@ describe.skipIf(!enabled)("health write transactions", () => {
     await patchHealthPost(owner, second.id, { expectedVersion: 1, removeCardIds: [preview.id] });
     await expect(patchHealthPost(owner, id, { expectedVersion: 2, removeCardIds: [preview.id] })).rejects.toMatchObject({ httpStatus: 400 });
     expect(await stored(id)).toEqual({ cards: [mine], keys: [key(preview.id)] });
-    expect(await stored(second.id)).toEqual({ cards: [other], keys: [key(other.id)] });
+    expect(await stored(second.id)).toEqual({ cards: [{ ...other, spec: currentSpec }], keys: [key(other.id)] });
     expect(state.resolve).not.toHaveBeenCalled();
     expect(state.measure).not.toHaveBeenCalled();
   });
@@ -355,7 +358,7 @@ describe.skipIf(!enabled)("health write transactions", () => {
     const input = { id: randomUUID(), activity, setRevision: randomUUID(), cards: [
       { candidateId: "fixture-walk", option: "original" }, pick, { candidateId: "fixture-rest", option: "original" },
     ] };
-    const winCards = ["fixture-walk", "fixture-rest"].map(id => ({ id, specRevision: randomUUID(), spec: { title: id } }));
+    const winCards = ["fixture-walk", "fixture-rest"].map(id => ({ id, specRevision: randomUUID(), spec: { ...hidden.spec, id } }));
     state.resolve.mockResolvedValue({ day: "2031-03-16", cards: winCards });
 
     vi.stubEnv("MURPH_GAME_ENABLED", "false");

@@ -16,8 +16,12 @@ export interface MarkerInput {
   system: string;
   /** Null only when the lab gave neither a flag nor a readable range. */
   flag: "high" | "low" | "normal" | null;
-  /** The reporting lab's own range, in the value's unit. */
+  /** The reporting lab's own range, in the value's unit, or Murph's typical one where `rangeSource` says so. */
   range?: LabBounds;
+  /** Set when `range` is Murph's typical adult range: no copy of the reading came with a range of its lab's own. */
+  rangeSource?: "murph";
+  /** Murph's typical range for this copy, when its lab printed none and any flag the lab gave agrees with it. */
+  typical?: LabBounds;
   /** The lab marked it abnormal or critical without saying high or low. */
   abnormal?: true;
   modelKey?: string;

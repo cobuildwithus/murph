@@ -65,6 +65,7 @@ const cacheSchema = z.object({
     }).optional(),
   }).optional(),
 });
+// 28: a lab result sent with no range carries Murph's typical range, marked as Murph's.
 // 24: weekly goal ideas price lifting, zone minutes and bedtime with no row yet.
 // 23: the bundle holds the daily numbers weekly goals count from; This week has no fixed targets.
 // 19: R26 selects one lifting frequency across the three evidence sources.
@@ -75,7 +76,7 @@ const cacheSchema = z.object({
 // 14: R25 replays habit answers and adds dated context questions.
 // 13: daily questions keep the day's card and habit factors follow age eligibility
 // (12: blood results carry the lab's flag and range; 11 was the saved age weeks).
-export const YOU_SCHEMA_VERSION = 27;
+export const YOU_SCHEMA_VERSION = 28;
 function binding(memberId: string, revision: string) {
   return { memberId, table: "health_you_cache", rowId: revision, field: "views" } as const;
 }

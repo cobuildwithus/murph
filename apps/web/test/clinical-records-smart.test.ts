@@ -116,6 +116,22 @@ describe("Clinical Records SMART negotiation", () => {
     )).toEqual(["DiagnosticReport"]);
   });
 
+  it("keeps offline access in the grant only with an issued refresh token", async () => {
+    const requestedScopes = [...baseScopes, "offline_access", "patient/Patient.r", "patient/Observation.rs"];
+    const exchange = (refresh: object) => exchangeSmartAuthorizationCode({
+      auth: { method: "public" as const, clientId: "client-id" }, code: "authorization-code", verifier: "verifier",
+      redirectUri: "https://app.example.test/api/clinical-records/oauth/callback",
+      tokenEndpoint: "https://fhir.example.test/oauth2/token", requestedScopes,
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ access_token: "access-token", expires_in: 3600,
+        patient: "patient-1", scope: requestedScopes.join(" "), token_type: "Bearer", ...refresh })),
+    });
+    const oneTime = await exchange({});
+    expect(oneTime.grantedScopes).toEqual(requestedScopes.filter((scope) => scope !== "offline_access"));
+    expect(oneTime).not.toHaveProperty("refreshToken");
+    const persistent = await exchange({ refresh_token: "refresh-token" });
+    expect(persistent).toMatchObject({ grantedScopes: requestedScopes, refreshToken: "refresh-token" });
+  });
+
   it("retains primary document access when the provider withholds Binary read permission", async () => {
     const selection = selectSmartRequestedScopes({
       capabilities: ["permission-v2", "context-standalone-patient"],

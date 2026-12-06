@@ -175,9 +175,9 @@ generates at most one cheer push.
 
 A member can open a partner’s published card with a `measure` to see a private
 card for the same lab analyte or wearable metric. **Hide my numbers** keeps
-the generic milestone title and omits the measure. Cards frozen before
-measure tagging also omit it. The partner receives no signal that the member
-opened the card.
+the generic milestone title and omits the measure. Eligible older cards recover
+the measure from their kind and title label on read. The partner receives no
+signal that the member opened the card.
 
 The response identifies the measure by `key`, display `label` and `source`
 (`labs` or `wearable`). When a card qualifies, `card` holds the viewer’s
@@ -437,6 +437,14 @@ use the original spec. Recording previews are stateless and today's recording
 charts all render natively. A recording ID can retrieve the exact card once
 the member has published it. Until then its picture URL returns 404.
 
+Stored post cards and milestone pin specs pass through `health-wins/stored-cards.ts`
+on read. Its ordered, idempotent upgrades use only the frozen card, never current
+member data, and preserve the stored `specRevision`. Eligible older cards recover
+their measure from the stored title label when it identifies exactly one measure;
+hidden cards and unknown or ambiguous labels stay unchanged. Removing cards from
+a post re-seals the upgraded cards it retains. Add an upgrade and an old card test
+for future format changes; add a version only when shape cannot identify one.
+
 Readable comments include their `id`,
 `postId`, nullable `parentId`, author ID, first name, avatar URL, creation
 time, visibility and body. A private answer from the poster identifies its
@@ -465,8 +473,8 @@ New post and pin candidates use `milestone:<award lookup>` for personal Prizes c
 
 The client offers See yours only on another member’s
 published card with a `measure`. Detector v6 adds that field to eligible
-cards when a daily set regenerates. Previously published cards keep their
-frozen specs.
+cards when a daily set regenerates. Previously published cards retain their frozen
+readings and gain supported format upgrades on read.
 
 Existing Diet offers remain usable until their cached set is replaced. A client that lacks
 the tally chart can still show its update prompt.

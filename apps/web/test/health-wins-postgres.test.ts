@@ -125,17 +125,18 @@ function insulinReading(value: number, today: string): HealthWinsInput {
   };
 }
 
-async function frozenLabPost(author: Person, option = "original") {
+async function frozenLabPost(author: Person, option = "original", legacy = false) {
   const today = new Date().toISOString().slice(0, 10);
   const input = insulinReading(3.4, today);
   const candidates = prepareHealthCandidates(author.id, generateHealthWins(input));
   const cardId = candidates[0].id, postId = randomUUID();
   const [card] = freezeHealthSelections(candidates, [{ candidateId: cardId, option }]);
+  if (legacy && "measure" in card.spec) delete card.spec.measure;
   const cardsEncrypted = await crypto.sealHealthTexts([{
     memberId: author.id, table: "health_post", rowId: postId, field: "card:0", value: JSON.stringify(card),
   }]);
   await db.healthPost.create({ data: { id: postId, authorMemberId: author.id, cardsEncrypted } });
-  return { postId, read(who: Person, selector = cardId) {
+  return { postId, card, cardsEncrypted, read(who: Person, selector = cardId) {
     return seeYours(who.request(`posts/${postId}/see-yours?card=${selector}`), context(postId));
   } };
 }
@@ -372,10 +373,15 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
     expect(load).toHaveBeenCalledOnce();
   });
 
-  it("reads one viewer measure privately, leaving the viewer's suggestions and the post's interactions intact", async () => {
+  it.each([false, true])("reads one viewer measure privately without changing suggestions or interactions (legacy: %s)", async legacy => {
     const author = await person(), viewer = await person();
     await pair(author, viewer);
-    const shared = await frozenLabPost(author);
+    const shared = await frozenLabPost(author, "original", legacy);
+    const expected = { ...shared.card, spec: { ...shared.card.spec, measure: "insulin" } };
+    const page = await feed(viewer.request("feed"));
+    expect(page.status).toBe(200);
+    expect(await page.json()).toMatchObject({ posts: [{ id: shared.postId, cards: [expected] }] });
+    expect(await (await readPost(viewer, shared.postId)).json()).toMatchObject({ post: { cards: [expected] } });
     const input = insulinReading(8.1, new Date().toISOString().slice(0, 10));
     vi.spyOn(inputs, "readHealthWinInputs").mockResolvedValue({
       input: { ...input, sessions: Array.from({ length: 3 }, () => ({ date: input.member.today, type: "walk", minutes: 23 })) },
@@ -412,6 +418,7 @@ describe.skipIf(!enabled)("health routes with native sessions and PostgreSQL", (
       select: { cheerPushClaimedAt: true, _count: { select: { cheers: true, comments: true } } } });
     expect(post).toEqual({ cheerPushClaimedAt: null, _count: { cheers: 0, comments: 0 } });
     expect(deferred).toHaveLength(0);
+    expect((await db.healthPost.findUniqueOrThrow({ where: { id: shared.postId } })).cardsEncrypted).toEqual(shared.cardsEncrypted);
   });
 
   it("says when the viewer's own card for the measure is already in one of their posts", async () => {

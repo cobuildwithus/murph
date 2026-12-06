@@ -238,7 +238,10 @@ export async function exchangeSmartAuthorizationCode(input: {
   assertUsefulScopesGranted(input.requestedScopes, grantedScopes);
   const refreshToken = input.requestedScopes.includes("offline_access") && grantedScopes.includes("offline_access") && body.refresh_token !== undefined
     ? requireBoundedString(body.refresh_token, "SMART refresh token", 65_536) : undefined;
-  return { accessToken, expiresInSeconds, grantedScopes, patientId, ...(refreshToken ? { refreshToken } : {}) };
+  // Offline access exists only with a refresh token. Daily notices and the runner's
+  // repeat check read this scope as a connection that syncs again.
+  return { accessToken, expiresInSeconds, patientId, ...(refreshToken ? { refreshToken } : {}),
+    grantedScopes: refreshToken ? grantedScopes : grantedScopes.filter((scope) => scope !== "offline_access") };
 }
 
 export async function refreshSmartAccessToken(input: {

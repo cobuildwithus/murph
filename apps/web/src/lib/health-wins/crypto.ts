@@ -4,7 +4,7 @@ import {
   openHostedUserSecureBoxStrings,
   sealHostedUserSecureBoxStrings,
 } from "../hosted-crypto/secure-box";
-import type { FrozenHealthCard } from "./card-options";
+import { parseStoredCard } from "./stored-cards";
 
 const scope = "health-post";
 const lane = "hosted-member-private-field";
@@ -71,7 +71,11 @@ export function openHealthPhoto({ memberId, id, value }: { memberId: string; id:
 export async function openHealthPostCards(memberId: string, postId: string, encrypted: readonly string[]) {
   const target = { memberId, table: "health_post", rowId: postId } as const;
   const opened = await openHealthTexts(encrypted.map((value, index) => ({ ...target, field: `card:${index}`, value })));
-  return opened.map(text => JSON.parse(text) as FrozenHealthCard);
+  return opened.map(text => {
+    const card = parseStoredCard(text);
+    if (!card) throw new Error("Invalid stored health card.");
+    return card;
+  });
 }
 
 // A run post's painting, bound to its author and post.

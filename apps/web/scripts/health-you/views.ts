@@ -11,6 +11,7 @@ import { bundleSchema } from "../../src/lib/health-you/contract";
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
 import { buildViews, emptyYou } from "../../src/lib/health-you/views";
 import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
+import { typicalRange } from "../../src/lib/health-you/typical-ranges";
 import { resolveLabResultMetricDefinition } from "@murphai/health-metrics";
 
 const dir = fileURLToPath(new URL("../../test/fixtures/health-you/goldens/", import.meta.url));
@@ -19,7 +20,7 @@ function write(name: string, value: unknown) {
   writeFileSync(path.join(dir, name + ".json"), JSON.stringify(value, null, 2) + "\n");
 }
 const profile = { memberId: "synthetic-member", firstName: "Example" };
-// Made-up reporting-lab ranges. Insulin, homocysteine and hs-CRP come with none.
+// Made-up reporting-lab ranges. Insulin, homocysteine and hs-CRP come with none, so they show Murph's typical range.
 const labRanges: Record<string, LabBounds> = {
   albumin: { low: 3.6, high: 5.1 },
   "alkaline-phosphatase": { low: 36, high: 130 },
@@ -76,10 +77,14 @@ for (const [name, id] of [
   }
   if (name === "paused") evidence.profile = { age: 17, sex: "female" };
   // Keyed as the server keys them, by the lab catalog; a marker it can't name never shows.
+  const { sex, age } = evidence.profile ?? {};
+  const member = { sex: sex === "female" || sex === "male" ? (sex as "female" | "male") : null, age: typeof age === "number" ? age : null };
   const markers: YouInputs["markers"] = (evidence.labs ?? []).flatMap((r) => {
     const key = resolveLabResultMetricDefinition(String(r.marker))?.key;
     if (!key) return [];
     const range = lookup(labRanges, key), value = Number(r.value);
+    const typical = range ? undefined
+      : typicalRange(key, { value, unit: String(r.unit), flag: null, fasting: r.fasting === true, name: String(r.marker) }, member);
     return [{
       date: String(r.date),
       key,
@@ -89,6 +94,7 @@ for (const [name, id] of [
       system: markerSystem(String(r.marker)),
       flag: labFlag(value, null, range),
       ...(range && { range }),
+      ...(typical && { typical }),
       modelKey: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
     }];
   });
@@ -135,6 +141,8 @@ for (const [name, id] of [
     write("commitment", commitmentDetail(started, bundle.commitments, asOf, "on"));
     for (const key of ["age", "week", "sleep", "fitness", "blood", "lifestyle"] as const) write(key, bundle[key]);
     write("marker", bundle.markers["alkaline-phosphatase"]);
+    // A result its lab sent with no range: Murph's typical range, marked as Murph's.
+    write("marker-typical", bundle.markers["hs-crp"]);
   }
   write("you-" + name, bundle.you);
 }
