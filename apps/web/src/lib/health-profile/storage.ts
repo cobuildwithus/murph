@@ -2,6 +2,7 @@ import "server-only";
 import { profileFactorLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import type { FrozenHealthCard } from "../health-wins/card-options";
 import { openHealthTexts } from "../health-wins/crypto";
+import { upgradeStoredSpec } from "../health-wins/stored-cards";
 import { getPrisma } from "../prisma";
 import type { HealthProfilePin } from "@prisma/client";
 import { factors } from "./factors";
@@ -15,7 +16,10 @@ export function readPinRows(memberId: string) {
 
 export async function openPinRows(memberId: string, rows: HealthProfilePin[]) {
   const opened = await openHealthTexts(rows.map(row => ({ ...pinTarget(memberId, row.sourceKey), value: row.specEncrypted })));
-  return rows.map((row, i) => ({ row, stored: JSON.parse(opened[i]) as Selector }));
+  return rows.map((row, i) => {
+    const stored = JSON.parse(opened[i]) as Selector;
+    return { row, stored: stored.kind === "milestone" ? { ...stored, card: upgradeStoredSpec(stored.card) } : stored };
+  });
 }
 
 export async function storedPins(memberId: string) {

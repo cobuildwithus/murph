@@ -2,14 +2,15 @@ import { expect, it, vi } from "vitest";
 import { GET } from "../../../app/api/game/v1/health/posts/[id]/see-yours/route";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
 import type { CardSpec, HealthWinRankResult, HealthWinsInput } from "./engine/types";
+import { sealHealthTexts } from "./crypto";
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(async () => ({ member: { id: "fixture-viewer" } })), frozen: vi.fn(), inputs: vi.fn(),
-  recheck: vi.fn(async () => {}),
+  recheck: vi.fn(async () => {}), query: vi.fn<() => Promise<unknown[]>>(async () => []),
 }));
 vi.mock("../game/http/auth", () => ({ requireGameMemberAuth: mocks.auth }));
 vi.mock("../better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume: async () => ({ allowed: true }) }) }));
-vi.mock("../prisma", () => ({ getPrisma: () => ({ gameProfile: { findUnique: async () => ({ timeZone: "UTC" }) }, $queryRaw: async () => [] }) }));
+vi.mock("../prisma", () => ({ getPrisma: () => ({ gameProfile: { findUnique: async () => ({ timeZone: "UTC" }) }, $queryRaw: mocks.query }) }));
 vi.mock("./read", () => ({ readVisibleFrozenCard: mocks.frozen, assertVisibleFrozenCardCurrent: mocks.recheck }));
 vi.mock("./inputs", () => ({ readMeasureInputs: mocks.inputs }));
 
@@ -84,6 +85,23 @@ it("compares units using their normalized key and returns only the frozen value 
   const different = await openCard({ ...frozenLab, chart: { ...frozenLab.chart, unit: "pmol/L" } }, labInput);
   expect(different.card.kind).toBe("percentile");
   expect(different.friend).toBeNull();
+});
+
+it("accepts a sealed old-format measure card through the real stored-card reader", async () => {
+  const old = { ...frozenLab };
+  delete old.measure;
+  const cardsEncrypted = await sealHealthTexts([{
+    memberId: "fixture-poster", table: "health_post", rowId: postId, field: "card:0",
+    value: JSON.stringify({ id: "fixture-card", specRevision: "stored-selection-revision", spec: old }),
+  }]);
+  const { readVisibleFrozenCard } = await vi.importActual<typeof import("./read")>("./read");
+  mocks.query.mockResolvedValueOnce([{ authorMemberId: "fixture-poster", version: 2, cardsEncrypted }]);
+  mocks.frozen.mockImplementationOnce(readVisibleFrozenCard);
+  mocks.inputs.mockResolvedValueOnce({ input: labInput, observed: true });
+  const response = await requestCard();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ measure: { key: "insulin" }, card: { measure: "insulin" },
+    friend: { value: frozenLab.chart.value, unit: frozenLab.chart.unit } });
 });
 
 it("omits the marker on a viewer's range fallback or a friend's non-percentile card", async () => {
