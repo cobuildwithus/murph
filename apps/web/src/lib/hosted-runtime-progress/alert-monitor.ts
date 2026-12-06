@@ -38,6 +38,14 @@ const RECAP_PROGRESS_DEADLINE_MS = 30 * 60_000;
 export const HOSTED_RUNTIME_PROGRESS_REMINDER_INTERVAL_MS = 6 * 60 * 60_000;
 export const HOSTED_RUNTIME_PROGRESS_ALERT_SAMPLE_LIMIT = 20;
 const HOSTED_RUNTIME_PROGRESS_ALERT_OBSERVATION_BUDGET_MS = 10_000;
+const HOSTED_RUNTIME_FOREGROUND_CHECKPOINT_DEFERRED_SYSTEM_HEAD_KIND_SET: ReadonlySet<string> = new Set([
+  "member.activated",
+  "device-sync.wake",
+  "meal-photo.captured",
+  "clinical-records.sync-requested",
+  "clinical-records.apple-batch",
+  "clinical-records.enrichment-requested",
+]);
 
 const HOSTED_RUNTIME_PROGRESS_MONITOR_ID = "hosted-runtime-progress-monitor:v1";
 const HOSTED_RUNTIME_PROGRESS_MONITOR_KIND = "hosted_runtime_progress_monitor";
@@ -80,6 +88,7 @@ export interface HostedRuntimeProgressHealthRow {
   runtimeKey: string;
   systemMailboxProgressGeneration: bigint | null;
   usageBlocked: boolean;
+  workspaceCanonicalReceiptLogPending?: boolean;
   workspaceCheckpointedAt: Date | null;
   workspaceSystemImportedSeq: bigint | null;
 }
@@ -567,6 +576,11 @@ async function readHostedRuntimeProgressCandidatePage(input: {
           ELSE NULL
         END AS workspace_system_imported_seq,
         workspace.checkpointed_at AS workspace_checkpointed_at,
+        (
+          jsonb_typeof(
+            workspace.redacted_status_json -> 'hostedCanonicalWriteReceiptLogSha256'
+          ) = 'string'
+        ) AS workspace_canonical_receipt_log_pending,
         workspace.next_default_processing_wake_at
           AS workspace_next_default_processing_wake_at,
         workspace.next_default_processing_wake_reason
@@ -618,7 +632,14 @@ async function readHostedRuntimeProgressCandidatePage(input: {
           SELECT candidate.runtime_attempt_id, candidate.phase_breakdown_json
           FROM hosted_ingress_latency_trace AS candidate
           WHERE workspace_evidence.lane = 'system'
-            AND workspace_evidence.head_kind IN ('member.activated', 'device-sync.wake', 'meal-photo.captured')
+            AND workspace_evidence.head_kind IN (
+              'member.activated',
+              'device-sync.wake',
+              'meal-photo.captured',
+              'clinical-records.sync-requested',
+              'clinical-records.apple-batch',
+              'clinical-records.enrichment-requested'
+            )
             AND candidate.user_id = workspace_evidence.user_id
             AND candidate.accepted_at >= workspace_evidence.head_created_at
             AND candidate.accepted_at <= ${input.now}
@@ -676,6 +697,7 @@ async function readHostedRuntimeProgressCandidatePage(input: {
         progress_evidence.lane,
         progress_evidence.pending_count,
         progress_evidence.workspace_checkpointed_at,
+        progress_evidence.workspace_canonical_receipt_log_pending,
         progress_evidence.workspace_next_default_processing_wake_at,
         progress_evidence.workspace_next_default_processing_wake_reason,
         progress_evidence.workspace_next_wake_at,
@@ -745,6 +767,8 @@ async function readHostedRuntimeProgressCandidatePage(input: {
       progress_lane.workspace_system_mailbox_progress_generation
         AS "systemMailboxProgressGeneration",
       progress_lane.usage_blocked AS "usageBlocked",
+      progress_lane.workspace_canonical_receipt_log_pending
+        AS "workspaceCanonicalReceiptLogPending",
       progress_lane.workspace_checkpointed_at AS "workspaceCheckpointedAt",
       progress_lane.workspace_system_imported_seq
         AS "workspaceSystemImportedSeq"
@@ -1024,9 +1048,7 @@ function isSystemWorkAwaitingForegroundCheckpoint(
 ): boolean {
   if (
     row.lane !== "system"
-    || (row.headKind !== "member.activated"
-      && row.headKind !== "device-sync.wake"
-      && row.headKind !== "meal-photo.captured")
+    || !HOSTED_RUNTIME_FOREGROUND_CHECKPOINT_DEFERRED_SYSTEM_HEAD_KIND_SET.has(row.headKind)
     || row.workspaceSystemImportedSeq === null
     || row.workspaceSystemImportedSeq < row.headLaneSeq
     || row.workspaceSystemImportedSeq > row.durableHighWaterSeq
@@ -1034,12 +1056,15 @@ function isSystemWorkAwaitingForegroundCheckpoint(
   ) {
     return false;
   }
-  // Activation, device sync and meal photos publish handling through checkpoints.
-  // Only current-owner foreground evidence may defer their alerts.
+  // Activation, device sync, meal photos and clinical sync/enrichment publish
+  // clean handling through full snapshot checkpoints. Lightweight canonical
+  // receipt-log status commits update checkpointed_at without compacting that
+  // snapshot, so only current-owner foreground evidence may defer their alerts.
   const completedAt = readHostedRuntimeTerminalReplyCommittedAt(row.foregroundCheckpointEvidence)
     ?? readHostedRuntimeTerminalNonReplyCommittedAt(row.foregroundCheckpointEvidence);
   return completedAt !== null
-    && completedAt.getTime() > row.workspaceCheckpointedAt.getTime()
+    && (completedAt.getTime() > row.workspaceCheckpointedAt.getTime()
+      || row.workspaceCanonicalReceiptLogPending === true)
     && isCompletionAwaitingCheckpoint({
       progressOriginAt: row.progressOriginAt,
       checkpointEvidence: row.foregroundCheckpointEvidence,
