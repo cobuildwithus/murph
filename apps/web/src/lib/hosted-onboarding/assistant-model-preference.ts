@@ -96,6 +96,7 @@ export interface HostedMemberAssistantModelResolution {
   hostedAssistantModelOverride?: HostedAssistantModelOverride;
   hostedAssistantPriorityUntil?: string;
   hostedAssistantReasoningEffortOverride?: HostedAssistantReasoningEffortOverride;
+  isThreadContainer?: boolean;
   model: HostedAssistantProductModel;
   reasoningEffort: HostedAssistantReasoningEffort;
   solAvailable: boolean;
@@ -405,6 +406,7 @@ export function resolveHostedMemberAssistantModel(
     ...(reasoningEffortOverride
       ? { hostedAssistantReasoningEffortOverride: reasoningEffortOverride }
       : {}),
+    ...(isThreadContainerMember ? { isThreadContainer: true } : {}),
     model,
     reasoningEffort: storedReasoningEffort,
     solAvailable,

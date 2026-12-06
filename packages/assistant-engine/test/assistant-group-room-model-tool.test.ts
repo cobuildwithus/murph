@@ -579,6 +579,101 @@ describe('authenticated group room-model tool', () => {
     }
     await expect(readFile(pagePath)).resolves.toEqual(priorFile)
   })
+
+  it('patches and appends incremental edits under expectedDigest CAS and rejects ambiguous or identifying edits', async () => {
+    const { parentRoot, vaultRoot } = await createTempVaultContext(
+      'murph-group-room-model-tool-patch-',
+    )
+    cleanupPaths.push(parentRoot)
+    await initializeVault({ vaultRoot })
+
+    const missing = readShowResult(await executeRequest({
+      args: { action: 'show' },
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    }))
+    const initialBody = [
+      '## People',
+      '- Casey likes dry rulings.',
+      '- Jordan brings sparkling water.',
+      '',
+      '## Running bits',
+      '- Friday check-ins.',
+    ].join('\n')
+    const created = await executeRequest({
+      args: {
+        action: 'upsert',
+        body: initialBody,
+        expectedDigest: missing.digest,
+      },
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(created.rpcResult.success).toBe(true)
+    const initialDigest = (JSON.parse(created.rpcResult.contentItems[0]!.text) as { digest: string }).digest
+    expect(created.groupRoomModelDigestPatch).toEqual({ digest: initialDigest })
+
+    const patched = await executeRequest({
+      args: {
+        action: 'patch',
+        expectedDigest: initialDigest,
+        replacements: [{
+          oldText: '- Jordan brings sparkling water.',
+          newText: '- Jordan brings lime sparkling water.',
+        }],
+        append: '## Worn out\n- Combine jokes.',
+      },
+      injectedDigest: initialDigest,
+      scope: createUserActionScope('group'),
+      vaultRoot,
+    })
+    expect(patched.rpcResult.success).toBe(true)
+    const patchedDigest = (JSON.parse(patched.rpcResult.contentItems[0]!.text) as { digest: string }).digest
+    expect(patchedDigest).not.toBe(initialDigest)
+    expect(patched.groupRoomModelDigestPatch).toEqual({ digest: patchedDigest })
+    await expect(readAssistantGroupRoomModelBody({ vaultRoot })).resolves.toBe([
+      '## People',
+      '- Casey likes dry rulings.',
+      '- Jordan brings lime sparkling water.',
+      '',
+      '## Running bits',
+      '- Friday check-ins.',
+      '',
+      '## Worn out',
+      '- Combine jokes.',
+    ].join('\n'))
+
+    // Stale digest, missing target text, ambiguous target text, and raw participant handles are rejected.
+    for (const args of [
+      {
+        action: 'patch',
+        expectedDigest: initialDigest,
+        append: '- Stale write.',
+      },
+      {
+        action: 'patch',
+        expectedDigest: patchedDigest,
+        replacements: [{ oldText: 'not present', newText: 'x' }],
+      },
+      {
+        action: 'patch',
+        expectedDigest: patchedDigest,
+        replacements: [{ oldText: '- ', newText: '* ' }],
+      },
+      {
+        action: 'patch',
+        expectedDigest: patchedDigest,
+        append: '- Casey (+15550000001)',
+      },
+    ]) {
+      const rejected = await executeRequest({
+        args,
+        scope: createUserActionScope('group'),
+        vaultRoot,
+      })
+      expect(rejected.rpcResult.success).toBe(false)
+    }
+  })
 })
 
 function requireGroupRoomModelRequest(args: unknown) {

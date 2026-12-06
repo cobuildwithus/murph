@@ -209,7 +209,10 @@ function projectHostedAssistantModelAuthority(
       ? { hostedAssistantPriorityUntil: configuration.hostedAssistantPriorityUntil }
       : {}),
     hostedAssistantAstraAllowed: configuration?.availableModels.includes(HOSTED_ASSISTANT_ASTRA_MODEL) === true,
-    hostedAssistantSubagentModelOverridesAllowed: configuration?.solAvailable === true,
+    // Group thread containers stay on their route's model and low reasoning
+    // effort so spawned subagents inherit them instead of escalating effort.
+    hostedAssistantSubagentModelOverridesAllowed:
+      configuration?.solAvailable === true && configuration.isThreadContainer !== true,
   };
 }
 

@@ -253,19 +253,28 @@ describe("murph.group dynamic tool", () => {
     expect(GROUP_TOOL_INPUT_PROPERTIES).not.toHaveProperty("messageTemplate");
   });
 
-  it("exposes authorized group data without a discovery round in group conversations", () => {
+  it("exposes authorized group shared reads without a discovery round while keeping group_data mutations deferred", () => {
     const direct = resolveMurphDynamicTools({ groupAvailable: true, progressUpdateMode: "direct" });
     const group = resolveMurphDynamicTools({ groupAvailable: true, progressUpdateMode: "group" });
     const directData = direct.find((tool) => tool.name === "group_data");
     const groupData = group.find((tool) => tool.name === "group_data");
+    const directReadShared = direct.find((tool) => tool.name === "group_read_shared");
+    const groupReadShared = group.find((tool) => tool.name === "group_read_shared");
     expect(directData).toMatchObject({ deferLoading: true });
-    expect(groupData).toMatchObject({ deferLoading: false });
-    expect(groupData?.inputSchema).toBe(directData?.inputSchema);
-    expect(group.map((tool) => tool.name)).toEqual(direct.map((tool) => tool.name));
-    expect(group.filter((tool) => tool.name.startsWith("group_") && tool.name !== "group_data")
+    expect(groupData).toMatchObject({ deferLoading: true });
+    expect(directReadShared).toBeUndefined();
+    expect(groupReadShared).toMatchObject({ deferLoading: false });
+    expect(Object.keys(groupReadShared?.inputSchema.properties ?? {}).sort()).toEqual([
+      "action", "audience", "freshness", "history", "participantId", "projectionScopes",
+    ]);
+    expect(groupData?.inputSchema.properties).not.toHaveProperty("history");
+    expect(groupData?.inputSchema.properties).not.toHaveProperty("freshness");
+    expect(group.filter((tool) => tool.name !== "group_read_shared").map((tool) => tool.name))
+      .toEqual(direct.map((tool) => tool.name));
+    expect(group.filter((tool) => tool.name.startsWith("group_") && tool.name !== "group_read_shared")
       .every((tool) => "deferLoading" in tool && tool.deferLoading === true)).toBe(true);
     expect(resolveMurphDynamicTools({ groupAvailable: false, progressUpdateMode: "group" })
-      .some((tool) => tool.name === "group_data")).toBe(false);
+      .some((tool) => tool.name === "group_data" || tool.name === "group_read_shared")).toBe(false);
   });
 
   it("advertises family-bounded schemas", () => {

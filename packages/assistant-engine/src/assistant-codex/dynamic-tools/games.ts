@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { recapAssetSchema, gameRecapDraftSchema, recapVideoDraftSchema, recapVideoPartSchema, type GameRecapEnvelope, type RecapAsset, type RecapVideoDraft } from '@murphai/contracts/recap-show'
 import { emitHostedExecutionStructuredLog } from '@murphai/hosted-execution'
 import * as z from '@murphai/contracts/zod-runtime'
@@ -68,9 +69,12 @@ export const MURPH_WRITE_RECAP_FILE_TOOL = {
 } as const
 export const MURPH_GAME_LORE_TOOL = {
   namespace: 'murph', name: 'game_lore',
-  description: 'Read or replace game lore when instructed. Returns current lore or save confirmation.',
+  description: 'Read, append, patch, or replace game lore. Prefer append or patch.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['operation'], properties: {
-    operation: { enum: ['read', 'replace'] }, content: { type: 'string' },
+    operation: { enum: ['read', 'append', 'patch', 'replace'] },
+    content: { type: 'string' },
+    oldText: { type: 'string' },
+    newText: { type: 'string' },
   } },
 } as const
 
@@ -124,7 +128,7 @@ export const GAME_GROUP_CHAT_GUIDANCE = [GAME_READ_FACTS_GUIDANCE, GAME_SHARED_S
 /** With several games in one room, a move acts on the one game it can mean, or asks once. */
 export const GAME_SELECTION_GUIDANCE = "Several games are open in this chat, and each update_game or game_photo call acts on exactly one gameId. First work out which games the message can apply to. For marking a day not done: games where the speaker has a post on that date. For counting a day as done: games where that date does not show as posted (a missed day and a day marked not done both show as unposted). For a change: games it would actually change. For a yes or no: the asks waiting on the speaker. For a photo nobody asked you to save: the speaker's games whose task it shows. For a photo they ask you to save: the game they name, or the photo offer waiting on them. Then choose among those only from the speaker's own words: task words in this message or the one they just sent, or their answer to your question. Do not choose by which game came up last, a recent notice, another player's messages, or the newest or first game. If exactly one game fits, act on it. If several fit, make no update_game or game_photo call and ask one short question that names only those games by their tasks, such as \"Which game, steps or plank?\", then act on the answer. The photo rules still decide whether a photo gets any reply or save. Talk about progress one named task at a time. Lore is shared by everyone who plays in this chat."
 /** Stands in for rule blocks an earlier read_game already returned in this provider turn. */
-export const GAME_RULES_REPEAT_POINTER = 'The rules in the earlier read_game result in this turn still apply.'
+export const GAME_RULES_REPEAT_POINTER = 'The rules in the earlier read_game result in this thread still apply.'
 /** What to say after a successful update_game, appended to the result of the call it describes. */
 export const GAME_UPDATE_RESULT_GUIDANCE = {
   created: "The game is created and waiting. Reply with one short invitation that names each task, the prize or dare, the schedule (say \"every day\" when it is every day), the length and the start, and asks each other player to agree for themselves. With no picked date, the yes that starts the game sets the start: that same day when it arrives from 3 AM up to 3 PM, otherwise the next game day. So do not promise a start today. If another player's own message in this chat from the last 24 hours already says yes to these same terms, call update_game approve now with that message's messageRef and expectedTermsVersion set to terms.n, and do not ask them again.",
@@ -169,6 +173,7 @@ export const GAME_REFUSAL_GUIDANCE = {
   DAY_CLOSED: 'If this refusal is for a day off, credit the effort in one brief, kind reply and name the day off and the next game day from the refusal, or say that no game days remain. Do not retry, suggest a way around it in the app, or say the post counted or was saved.',
 } as const
 export const MURPH_UPDATE_GAME_TOOL = {
+  deferLoading: true,
   namespace: 'murph', name: 'update_game',
   description: "Create or change an app game for the referenced message's sender. Call murph.read_game first in the same turn and follow the rules in its result; they cover starting, agreeing, changing, correcting a day, ending early, leaving and reminders. Pass the messageRef of the player whose own words you are acting on, and never act for another player. An ordinary yes or no in conversation counts, so do not ask for special words. Operations: create starts a game. approve accepts an invitation or a waiting ask. decline rejects a waiting change proposal. propose asks for a change in a pair game, and for start_now or call_off in any game. edit_terms asks for a change in a group game. cancel withdraws the speaker's own waiting ask. cancel_game calls off a game. leave takes the speaker out of a group game, only in its own chat when they clearly ask; a joke or a missed day is not that. mark_incomplete and mark_complete uncount or count one of the speaker's own days. set_reminder sets the speaker's own reminder.",
   inputSchema: { type: 'object', additionalProperties: false, properties: {
@@ -232,7 +237,7 @@ const rawUpdateArguments = z.object({ messageRef: z.string().min(1).max(128), op
   }
   return { messageRef, update: parsed.data }
 })
-export type GameDynamicRequest = { action: 'my_game_not_for_me'; operation: 'read' | 'set'; messageRef?: string; activities?: GameActivity[] } | { action: 'my_game_reminders'; operation: 'read' | 'set'; messageRef?: string; after?: string; minutes?: number; gameId?: string; on?: boolean; everyDay?: boolean; text?: boolean; push?: boolean } | { action: 'read_game'; messageRef?: string } | { action: 'update_game'; messageRef: string; update: HostedGameUpdate } | { action: 'game_photo'; messageRef: string; photo: HostedGamePhoto } | { action: 'write_recap'; recap: HostedGameRecap } | { action: 'write_recap_file'; draftPath: string } | { action: 'game_lore'; operation: 'read' | 'replace'; content?: string }
+export type GameDynamicRequest = { action: 'my_game_not_for_me'; operation: 'read' | 'set'; messageRef?: string; activities?: GameActivity[] } | { action: 'my_game_reminders'; operation: 'read' | 'set'; messageRef?: string; after?: string; minutes?: number; gameId?: string; on?: boolean; everyDay?: boolean; text?: boolean; push?: boolean } | { action: 'read_game'; messageRef?: string } | { action: 'update_game'; messageRef: string; update: HostedGameUpdate } | { action: 'game_photo'; messageRef: string; photo: HostedGamePhoto } | { action: 'write_recap'; recap: HostedGameRecap } | { action: 'write_recap_file'; draftPath: string } | { action: 'game_lore'; operation: 'read' } | { action: 'game_lore'; operation: 'append' | 'replace'; content: string } | { action: 'game_lore'; operation: 'patch'; oldText: string; newText: string }
 export function readGameDynamicToolRequest(input: { arguments: unknown; tool: string | null }) {
   if (input.tool === 'my_game_not_for_me') {
     const schema = z.object({ operation: z.enum(['read', 'set']), messageRef: z.string().min(1).max(128).optional(),
@@ -251,9 +256,11 @@ export function readGameDynamicToolRequest(input: { arguments: unknown; tool: st
   if (input.tool === 'game_lore') {
     const schema = z.discriminatedUnion('operation', [
       z.object({ operation: z.literal('read') }).strict(),
+      z.object({ operation: z.literal('append'), content: z.string().min(1).max(40000) }).strict(),
+      z.object({ operation: z.literal('patch'), oldText: z.string().min(1).max(40000), newText: z.string().max(40000) }).strict(),
       z.object({ operation: z.literal('replace'), content: z.string().max(40000) }).strict(),
     ])
-    const parsed = parseDynamicToolArguments({ schema, value: input.arguments, schemaRootKeys: ['operation', 'content'], toolName: 'murph.game_lore' })
+    const parsed = parseDynamicToolArguments({ schema, value: input.arguments, schemaRootKeys: ['operation', 'content', 'oldText', 'newText'], toolName: 'murph.game_lore' })
     return parsed.ok ? { kind: 'game' as const, request: { action: 'game_lore' as const, ...parsed.args } } : { kind: 'invalid-tool-arguments' as const, errorCode: 'invalid_game_arguments', validationDigest: parsed.validationDigest }
   }
   if (input.tool === 'write_recap' && input.arguments && typeof input.arguments === 'object' && 'draftPath' in input.arguments) {
@@ -376,12 +383,34 @@ async function executeGameLoreTool(input: {
   context: AssistantHostedToolContext | null
 }) {
   if (!input.context?.readGameLore || !input.context?.replaceGameLore) return toolTextResult(false, 'Game lore is unavailable for this turn.', 'authority_rejected')
-  if (input.request.operation === 'replace' && input.context.currentGameRecapScope?.()?.loreAccess === 'read') {
+  if (input.request.operation !== 'read' && input.context.currentGameRecapScope?.()?.loreAccess === 'read') {
     return toolTextResult(false, 'Game lore is read-only for this recap.', 'authority_rejected')
   }
   try {
     if (input.request.operation === 'read') return toolTextResult(true, await input.context.readGameLore())
-    await input.context.replaceGameLore(input.request.content ?? '')
+    if (input.request.operation === 'append') {
+      const current = await input.context.readGameLore()
+      const addition = input.request.content.trim()
+      if (!addition) return toolTextResult(false, 'Game lore append requires non-empty content.', 'invalid_input')
+      const separator = current.length === 0 ? '' : current.endsWith('\n') ? '' : '\n'
+      await input.context.replaceGameLore(`${current}${separator}${addition}\n`)
+      return toolTextResult(true, 'ok: game lore appended')
+    }
+    if (input.request.operation === 'patch') {
+      const current = await input.context.readGameLore()
+      const firstIndex = current.indexOf(input.request.oldText)
+      if (firstIndex < 0) return toolTextResult(false, 'Game lore patch target text was not found. Read game_lore and retry.', 'conflict')
+      if (current.indexOf(input.request.oldText, firstIndex + input.request.oldText.length) >= 0) {
+        return toolTextResult(false, 'Game lore patch target text matched more than once. Include more surrounding text.', 'conflict')
+      }
+      const next =
+        current.slice(0, firstIndex)
+        + input.request.newText
+        + current.slice(firstIndex + input.request.oldText.length)
+      await input.context.replaceGameLore(next)
+      return toolTextResult(true, 'ok: game lore patched')
+    }
+    await input.context.replaceGameLore(input.request.content)
     return toolTextResult(true, 'ok: game lore replaced')
   } catch (error) {
     return toolTextResult(false, 'Game lore could not be accessed.', 'handler_exception', error)
@@ -410,7 +439,7 @@ type GameToolResponse = Awaited<ReturnType<NonNullable<AssistantHostedToolContex
 type GameToolResult = GameToolResponse["result"]
 type OrdinaryGameRequest = Extract<GameDynamicRequest, { action: 'read_game' | 'update_game' | 'game_photo' }>
 type ChatGame = HostedGameChatState['games'][number]
-/** The rule blocks read_game has returned in this provider turn, kept on the dynamic tools' per-turn state. */
+/** SHA-256 digests of rule blocks read_game has already returned on this Codex thread. */
 export type GameRulesTurnState = { gameRulesSent?: Set<string> }
 const OPEN_GAME_STATUSES: readonly string[] = ['live', 'negotiating', 'invited']
 
@@ -493,12 +522,22 @@ function gameResultGuidance(payload: GameToolResult, request: OrdinaryGameReques
   return said ? '\n' + said : ''
 }
 
-/** Rule blocks an earlier read in this provider turn returned are replaced by one pointer to it. */
+export function hashGameRuleBlock(rule: string): string {
+  return createHash('sha256').update(rule).digest('hex')
+}
+
+/** Rule blocks an earlier read in this thread returned are replaced by one pointer to it. */
 function unsentGameRules(rules: readonly string[], turnState: GameRulesTurnState | null): readonly string[] {
   if (!turnState) return rules
   const sent = turnState.gameRulesSent ??= new Set()
-  const unsent = rules.filter(rule => !sent.has(rule))
-  for (const rule of unsent) sent.add(rule)
+  const unsent: string[] = []
+  for (const rule of rules) {
+    const digest = hashGameRuleBlock(rule)
+    if (!sent.has(digest)) {
+      sent.add(digest)
+      unsent.push(rule)
+    }
+  }
   return unsent.length < rules.length ? [GAME_RULES_REPEAT_POINTER, ...unsent] : unsent
 }
 

@@ -143,11 +143,23 @@ describe.skipIf(process.env.MURPH_MEASURE_USAGE_INPUT !== '1')('usage efficiency
         expect(body.model).toBe('gpt-6.2-sol')
         expect(capture.json).toContain('functions')
         if (groupAvailable) {
-          const registered = tools.find((tool) => tool.namespace === 'murph' && tool.name === 'group_data')
-          assert.ok(registered, 'The affected fixture must register murph.group_data, not murph.group')
+          const registered =
+            tools.find(
+              (tool) =>
+                tool.namespace === 'murph' &&
+                tool.name === 'group_read_shared' &&
+                tool.deferLoading === false,
+            ) ??
+            (phase === 'base'
+              ? tools.find((tool) => tool.namespace === 'murph' && tool.name === 'group_data')
+              : undefined)
+          assert.ok(
+            registered,
+            `The affected fixture must register an eager murph.group_read_shared${phase === 'base' ? ' (or legacy base murph.group_data)' : ''}, not murph.group`,
+          )
           expect(registered).toMatchObject({ deferLoading: false })
           const observed = readProviderNativeTools(capture.json)
-            .filter((tool) => tool.namespace === 'murph' && tool.name === 'group_data')
+            .filter((tool) => tool.namespace === 'murph' && tool.name === registered.name)
           expect(observed).toHaveLength(1)
           const visible = observed[0]
           assert.ok(visible)

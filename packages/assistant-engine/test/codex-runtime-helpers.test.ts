@@ -4550,3 +4550,191 @@ it('keeps twelve-hour cache writes in the current turn delta and sanitized usage
   expect(extracted).toMatchObject({ cacheWriteTokens: 30,
     rawUsageJson: { cacheWriteInputTokens: 30, cacheWrite12hInputTokens: 10 } })
 })
+
+it('prefers deduplicated rawResponse/completed responseUsages and distinguishes single vs multi-response pricing paths', () => {
+  const providerConfig = normalizeAssistantProviderConfig({
+    provider: 'codex-cli',
+    model: 'gpt-6.2-sol',
+    modelProvider: 'openai',
+    oss: false,
+  })
+  const single = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [],
+    responseUsages: [
+      {
+        responseId: 'resp_1',
+        inputTokens: 120_000,
+        cachedInputTokens: 100_000,
+        cacheWriteInputTokens: 15_000,
+        cacheWrite12hInputTokens: 5_000,
+        outputTokens: 300,
+        reasoningOutputTokens: 50,
+        totalTokens: 120_300,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'turn',
+      },
+      // Duplicate responseId is ignored.
+      {
+        responseId: 'resp_1',
+        inputTokens: 120_000,
+        cachedInputTokens: 100_000,
+        cacheWriteInputTokens: 15_000,
+        cacheWrite12hInputTokens: 5_000,
+        outputTokens: 300,
+        reasoningOutputTokens: 50,
+        totalTokens: 120_300,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'turn',
+      },
+    ],
+  })
+  expect(single).toMatchObject({
+    inputTokens: 120_000,
+    cachedInputTokens: 100_000,
+    cacheWriteTokens: 15_000,
+    outputTokens: 300,
+    reasoningTokens: 50,
+    usageExtractionSourcePath: 'rawResponse.completed.usage',
+    rawUsageJson: {
+      cacheWriteInputTokens: 15_000,
+      cacheWrite12hInputTokens: 5_000,
+    },
+    turnProfileJson: {
+      requests: [{
+        input: 120_000,
+        cachedInput: 100_000,
+        cacheWrite: 15_000,
+        cacheWrite12h: 5_000,
+        output: 300,
+        model: 'gpt-6.2-sol',
+        requestKind: 'turn',
+      }],
+    },
+  })
+
+  // Two responses (e.g., compaction + reply) sum safely with cumulative delta source path
+  // so multi-response sums >272K never falsely trigger long-context pricing.
+  const multi = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [],
+    responseUsages: [
+      {
+        responseId: 'resp_compact',
+        inputTokens: 160_000,
+        cachedInputTokens: 140_000,
+        cacheWriteInputTokens: 10_000,
+        cacheWrite12hInputTokens: 0,
+        outputTokens: 1_200,
+        reasoningOutputTokens: 0,
+        totalTokens: 161_200,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'compaction',
+      },
+      {
+        responseId: 'resp_reply',
+        inputTokens: 140_000,
+        cachedInputTokens: 40_000,
+        cacheWriteInputTokens: 90_000,
+        cacheWrite12hInputTokens: 0,
+        outputTokens: 400,
+        reasoningOutputTokens: 100,
+        totalTokens: 140_400,
+        model: 'gpt-6.2-sol',
+        serviceTier: null,
+        requestKind: 'turn',
+      },
+    ],
+  })
+  expect(multi).toMatchObject({
+    inputTokens: 300_000,
+    cachedInputTokens: 180_000,
+    cacheWriteTokens: 100_000,
+    outputTokens: 1_600,
+    usageExtractionSourcePath: 'rawResponse.completed.tokenUsage.total.delta',
+    turnProfileJson: {
+      requests: [
+        expect.objectContaining({ input: 160_000, requestKind: 'compaction', cacheWrite: 10_000 }),
+        expect.objectContaining({ input: 140_000, requestKind: 'turn', cacheWrite: 90_000 }),
+      ],
+    },
+  })
+})
+
+it('attributes compaction-only turns on fallback thread/tokenUsage/updated and ignores pre-turn total replays', () => {
+  const providerConfig = normalizeAssistantProviderConfig({
+    provider: 'codex-cli',
+    model: 'gpt-6.2-sol',
+    modelProvider: 'openai',
+    oss: false,
+  })
+  const compactOnly = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [
+      { method: 'turn/started', params: { turn: { id: 'turn-compact-only' } } },
+      { method: 'item/completed', params: { item: { id: 'compact-1', type: 'contextCompaction' } } },
+      {
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-compact-only',
+          tokenUsage: {
+            last: {
+              inputTokens: 60_000,
+              cachedInputTokens: 40_000,
+              cacheWriteInputTokens: 10_000,
+              outputTokens: 800,
+              reasoningOutputTokens: 0,
+              totalTokens: 60_800,
+            },
+            total: {
+              inputTokens: 60_000,
+              cachedInputTokens: 40_000,
+              cacheWriteInputTokens: 10_000,
+              outputTokens: 800,
+              reasoningOutputTokens: 0,
+              totalTokens: 60_800,
+            },
+          },
+        },
+      },
+      { method: 'turn/completed', params: { turn: { id: 'turn-compact-only' } } },
+    ],
+  })
+  expect(compactOnly).toMatchObject({
+    inputTokens: 60_000,
+    cachedInputTokens: 40_000,
+    cacheWriteTokens: 10_000,
+    outputTokens: 800,
+  })
+
+  // A pre-turn/started total replay on a failed 0-output turn must not be billed as current-turn usage.
+  const preTurnReplay = extractExactCodexAssistantProviderUsage({
+    providerConfig,
+    rawEvents: [
+      {
+        method: 'thread/tokenUsage/updated',
+        params: {
+          threadId: 'thread-1',
+          tokenUsage: {
+            last: { inputTokens: 80_000, cachedInputTokens: 70_000, outputTokens: 200, totalTokens: 80_200 },
+            total: { inputTokens: 80_000, cachedInputTokens: 70_000, outputTokens: 200, totalTokens: 80_200 },
+          },
+        },
+      },
+      { method: 'turn/started', params: { turn: { id: 'turn-zero-output' } } },
+      { method: 'turn/completed', params: { turn: { id: 'turn-zero-output', status: 'failed' } } },
+    ],
+  })
+  expect(preTurnReplay).toMatchObject({
+    cacheWriteTokens: null,
+    cachedInputTokens: null,
+    inputTokens: null,
+    outputTokens: null,
+    rawUsageJson: null,
+    totalTokens: null,
+  })
+})

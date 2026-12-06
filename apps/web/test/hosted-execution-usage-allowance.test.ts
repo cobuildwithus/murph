@@ -5333,3 +5333,69 @@ it("resolves family sponsorship in memory from preloaded accountGroupMemberships
   expect(fallbackDecision.allowed).toBe(true);
   expect(fallbackFindFirst).toHaveBeenCalledOnce();
 });
+
+it("rejects contradictory token buckets where cached + cache-write exceeds input tokens", () => {
+  expect(() =>
+    priceHostedAiUsageForAllowance({
+      ...BASE_USAGE_RECORD,
+      cachedInputTokens: 90_000,
+      cacheWriteTokens: 30_000,
+      inputTokens: 100_000,
+      outputTokens: 500,
+      requestedModel: "gpt-6.2-sol",
+      servedModel: "gpt-6.2-sol",
+      rawUsageJson: {
+        cachedInputTokens: 90_000,
+        cacheWriteInputTokens: 30_000,
+        inputTokens: 100_000,
+        outputTokens: 500,
+      },
+      usageExtractionSourcePath: "rawResponse.completed.usage",
+    }),
+  ).toThrow(ContractValidationError);
+});
+
+it("keeps operator-funded malformed image generation out of member allowance", async () => {
+  const updateMany = vi.fn().mockResolvedValueOnce({ count: 1 });
+  const base = createAllowanceTx({
+    executeRaw: vi.fn<AllowanceExecuteRaw>(async () => 1),
+    hostedAiUsageUpdateMany: updateMany,
+    spentUsdMicros: 5_000n,
+  });
+  const tx = {
+    ...base,
+    hostedOperatorTask: {
+      findUnique: vi.fn().mockResolvedValue({
+        memberId: "member_123",
+        kind: "diagnostic",
+        status: "completed",
+        createdAt: new Date("2026-03-29T11:59:00Z"),
+        expiresAt: new Date("2026-03-29T12:09:00Z"),
+      }),
+    },
+  };
+  const [malformedImageRecord] = buildMalformedOpenAiImageUsageRecords();
+  expect(malformedImageRecord).toBeDefined();
+  const settled = await settleHostedAiUsageForAllowanceTx({
+    memberId: "member_123",
+    now: new Date("2026-03-29T12:01:00Z"),
+    record: {
+      ...malformedImageRecord!,
+      operatorTaskId: `opt_${"b".repeat(64)}`,
+    },
+    tx: tx as never,
+  });
+  expect(settled.platformAiUsageAllowedAfter).toBe(true);
+  expect(updateMany).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({
+        allowanceCostUsdMicros: 0n,
+        allowanceCounted: false,
+        allowancePricingSnapshotJson: expect.objectContaining({
+          fundingSource: "operator_task",
+        }),
+      }),
+    }),
+  );
+  expect(base.hostedAiUsagePeriod.update).not.toHaveBeenCalled();
+});
