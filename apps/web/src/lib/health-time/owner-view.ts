@@ -28,6 +28,7 @@ export function balanceView() {
     entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
     groups: [] as { key: string; label: string; count: number; amount: number }[] };
   const runLines: { id: string; day: string; label: string; effortAmount: number; method?: string }[] = [];
+  const strengthDays = new Set<string>();
   const groups = new Map<string, typeof result.groups[number]>();
   function group(kind: string) {
     const [key, noun] = label(kind);
@@ -43,7 +44,10 @@ export function balanceView() {
     if (r.day === today) result.today += amount;
     if (r.kind === "occurrence") {
       const g = group(r.class);
-      g.count++;
+      if (r.class === "strength_session") {
+        strengthDays.add(r.day);
+        g.count = strengthDays.size;
+      } else g.count++;
       g.amount += amount;
     } else {
       const split = r.settlement.state.byClass;
@@ -101,6 +105,10 @@ export function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: Return
   return { amount: book.stepCard(plan.kind,plan.dose,plan.day,counts.length === 1 ? counts[0].count : undefined)?.standard[1] ?? null };
 }
 
+export function quoteCleared(pin: PacedPin, publication: Pick<Published,"legacyDates" | "dates">, day: string) {
+  return (pin.version === "time-3" ? publication.legacyDates : publication.dates).includes(day);
+}
+
 export async function ownerQuotes(member: string, today: string, clock: Date, weeks: Map<string, OpenedRow[]>,
   published: Awaited<ReturnType<typeof readTimePublication>>, signal: AbortSignal) {
   const monday = mondayOf(today);
@@ -112,12 +120,12 @@ export async function ownerQuotes(member: string, today: string, clock: Date, we
   const games = await weekGames(member, monday, signal, "cards");
   for (const { gameId, plan } of await games.cards(clock, day => books.get(mondayOf(day))?.catalogVersion)) {
     const current = plan && books.get(mondayOf(plan.day));
-    const priced = plan && current && published.dates.includes(plan.day) ? cardQuote(plan,current,published,clock) : null;
+    const priced = plan && current && quoteCleared(current.pin,published,plan.day) ? cardQuote(plan,current,published,clock) : null;
     cards.push({ gameId, amount: null, ...priced });
   }
   const facts = published.commitments;
   const pin = books.get(monday)?.pin;
-  if (pin && facts && published.dates.includes(today)) {
+  if (pin && facts && quoteCleared(pin,published,today)) {
     const mine = await readCommitments(member,today,signal);
     for (const idea of commitmentIdeas(facts, mine.items, mine.later)) {
       const offer = facts.offers.find(o => o.idea === idea.key);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 
 import {
@@ -1226,7 +1227,7 @@ test("private core keeps selected sleep instants across DST and only projects re
 test("workout projection preserves same-record evidence and distinguishes a native alias", async () => {
   function session(system: string, provider: string, version: string, id = system) {
     return createEntity("event", id, { kind: "activity_session", attributes: {
-      source: "device", activityType: "running", externalRef: { system, resourceType: "workout", resourceId: id, version: "2026-04-20T11:00:00Z" },
+      source: "device", activityType: id === "deleted-strap" ? "cycling" : "running", externalRef: { system, resourceType: "workout", resourceId: id, version: "2026-04-20T11:00:00Z" },
       distanceKm: 4.1, dataOrigin: { normalizerVersion: version, sourceProviderSlug: provider },
       workout: { sport: "running", sourceWorkoutId: "track", startedAt: "2026-04-20T10:00:00Z",
         endedAt: "2026-04-20T10:31:00Z", movingTimeMinutes: 29.5 },
@@ -1249,14 +1250,15 @@ test("workout projection preserves same-record evidence and distinguishes a nati
     ] }) });
   const rows = createBrowserVaultQueryClient(parseBrowserVaultReplica(replica)).entities.list({ kinds: ["activity_session"] });
   const forId = (id: string) => rows.find(r => r.id === id)?.attributes.typedWorkout;
-  const common = { provider: "whoop", kind: "running", sourceId: "track", start: "2026-04-20T10:00:00Z",
-    end: "2026-04-20T10:31:00Z", instrument: null, distance_m: 4100 };
-  assert.deepEqual(forId("junction"), { ...common, sourceId: "junction", moving_s: 1770 });
-  assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: "second-instrument", moving_s: 1770 });
-  assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: "third-instrument", moving_s: 1770 });
+  const key = (system: string,id: string) => createHash("sha256").update(JSON.stringify([system,"workout",id,null])).digest("hex");
+  const common = { provider: "whoop", kind: "running",  start: "2026-04-20T10:00:00Z",
+    end: "2026-04-20T10:31:00Z",  distance_m: 4100 };
+  assert.deepEqual(forId("junction"), { ...common, sourceId: key("junction","junction"), moving_s: 1770 });
+  assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: key("junction","second-instrument"), moving_s: 1770 });
+  assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: key("junction","third-instrument"), moving_s: 1770 });
   assert.equal(forId("removed"), undefined);
   assert.equal(forId("deleted-strap"), undefined);
-  assert.deepEqual(forId("whoop"), { ...common, native: true, moving_s: null, corroborationRequired: true });
-  assert.deepEqual(forId("oura"), { ...common, native: true, provider: "oura", moving_s: null });
+  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), moving_s: null, corroborationRequired: true });
+  assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", moving_s: null });
   assert.equal(forId("unverified"), undefined);
 });

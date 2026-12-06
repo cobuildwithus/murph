@@ -650,7 +650,9 @@ function emitOuraWorkout(
 
   pushEvidencePart(evidenceParts, createEvidencePart(role, `workout-${workoutId}.json`, workout));
 
-  if (occurredAt && startAt && endAt && durationMinutes) {
+  const trustedSource = eligibleWorkoutSource(workout);
+  const revokesWorkout = stringId(workout.id) && !trustedSource;
+  if (occurredAt && ((startAt && endAt && durationMinutes) || revokesWorkout)) {
     events.push(
       stripUndefined({
         kind: "activity_session",
@@ -660,7 +662,7 @@ function emitOuraWorkout(
         source: "device",
         title: trimToLength(`Oura ${activityType}`, 160),
         evidenceRoles: [role],
-        ...(workout.source === "workout_heart_rate" && stringId(workout.id) && typeof workout.activity === "string" && eligibleWorkoutSource(workout) && { dataOrigin: { version: 1 as const,
+        ...(workout.source === "workout_heart_rate" && stringId(workout.id) && typeof workout.activity === "string" && trustedSource && { dataOrigin: { version: 1 as const,
           sourceProviderSlug: "oura", sourceType: "ring", normalizerVersion: "oura-workout.v1" } }),
         externalRef: makeExternalRef("workout", workoutId, version),
         fields: stripUndefined({

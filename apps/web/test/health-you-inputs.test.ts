@@ -14,7 +14,7 @@ import {
   type BrowserVaultReplica,
   type BrowserVaultMetricRow,
 } from "@murphai/query/browser";
-import { buildPin, movementDays, vaultFacts, zoneDays } from "../src/lib/health-time/vault-facts";
+import { buildPin, datedClearance, dailyVaultFacts } from "../src/lib/health-time/vault-facts";
 import { projectYouInputs } from "../src/lib/health-you/inputs";
 import { buildViews, favorableRank } from "../src/lib/health-you/views";
 import { bundleSchema } from "../src/lib/health-you/contract";
@@ -1563,8 +1563,8 @@ it("carries a confirmed dated exercise restriction to the Time adapter", () => {
     status: "active", title: "Exercise restriction", attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
   const input = read(r);
   expect(input.timeRestrictions).toContainEqual({ kind: "movement", from: today });
-  expect(movementDays(input)).not.toContain(today);
-  expect(movementDays(input)).toContain(offset(today,-1));
+  expect(datedClearance(input).dates).not.toContain(today);
+  expect(datedClearance(input).dates).toContain(offset(today,-1));
 });
 
 it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into dated workout clearance", title => {
@@ -1574,8 +1574,8 @@ it.each(["Arrhythmia","Rate limiting medication"])("carries a confirmed %s into 
     status: "active", title, attributes: { assertedOn: today, verificationStatus: "confirmed" } }];
   const input = read(r,clock), prior = offset(today,-1);
   expect(input.timeRestrictions).toContainEqual({ kind: "pulse", from: today });
-  expect(movementDays(input)).toContain(today);
-  expect(zoneDays(input,[prior,today])).toEqual([prior]);
+  expect(datedClearance(input).dates).toContain(today);
+  expect(datedClearance(input).zones.filter(date => date === prior || date === today)).toEqual([prior]);
 });
 
 it("uses the frozen time-3 movement rule after a Tuesday restriction resolves Wednesday", () => {
@@ -1586,8 +1586,8 @@ it("uses the frozen time-3 movement rule after a Tuesday restriction resolves We
     status: "resolved", title: "Exercise restriction", attributes: { verificationStatus: "confirmed", assertedOn: tue, resolvedOn: wed } }];
   const input = read(r);
   expect(input.timeRestrictionFrom).toBe(tue);
-  expect(movementDays(input,true)).not.toContain(thu);
-  expect(movementDays(input)).toContain(thu);
+  expect(datedClearance(input).legacyDates).not.toContain(thu);
+  expect(datedClearance(input).dates).toContain(thu);
 });
 
 it("treats an unknown onset as active on earlier earning dates until resolution", () => {
@@ -1595,10 +1595,10 @@ it("treats an unknown onset as active on earlier earning dates until resolution"
   putAnswer(r,"usual_pace","steady",today);
   r.entities = [{ ...r.entities[0], family: "condition", kind: "condition", id: "undated",
     status: "resolved", title: "Arrhythmia", attributes: { verificationStatus: "confirmed", resolvedOn: today } }];
-  expect(zoneDays(read(r),[offset(today,-3),today])).toEqual([today]);
+  expect(datedClearance(read(r)).zones.filter(date => date === offset(today,-3) || date === today)).toEqual([today]);
 });
 
-it("prices only attributable original wearable sessions from the published projection", () => {
+it("keeps display-only rides and lifts outside time-5 admission", () => {
   const r = replica();
   const day = today;
   r.activitySessions = [
@@ -1606,15 +1606,13 @@ it("prices only attributable original wearable sessions from the published proje
     { date: day, type: "walk", minutes: 22 },
     { date: day, type: "walk", minutes: 23, zones: { first: 1, minutes: [10,10,3], provider: "apple_health" } },
   ];
-  r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, id: "circle", start: day+"T00:00:00Z", zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
-  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25, id: "lift", start: day+"T02:00:00Z" }, { date: day, provider: "manual", minutes: 20 }];
+  r.detailedWorkouts = [{ date: day, type: "cycling", minutes: 28, zones: { first: 1, minutes: [8,9,11], provider: "garmin" } }];
+  r.strengthSessions = [{ date: day, provider: "fitbit", minutes: 25, id: "lift" }, { date: day, provider: "manual", minutes: 20 }];
   const input = read(r);
   const pin = buildPin(input, day)!;
-  const facts = vaultFacts(input,pin,clock,new Set(movementDays(input))).filter(r => r.action.proof === "device");
+  const facts = dailyVaultFacts(input,pin,clock,new Set(datedClearance(input).dates)).filter(fact => fact.action.proof === "device");
   const workouts = facts.filter(r => ["running","walking","strength_session","cycling"].includes(r.action.kind));
-  expect(workouts.map(r => [r.action.kind,r.action.provider,r.action.dose])).toEqual([
-    ["cycling","garmin",28], ["strength_session","fitbit",1],
-  ]);
+  expect(workouts).toEqual([]);
 });
 
 it("overlays accepted demographics edits to unlock a paused biological age before replica refresh", () => {
@@ -1672,9 +1670,9 @@ it("bounds current and historical workout clearance to confirmed restriction int
       status: "stopped", attributes: { substance: "beta blocker", startedOn: first, stoppedOn: prior } },
   ];
   const input = read(r), days = [first,prior,today];
-  expect(movementDays(input)).toContain(prior);
-  expect(movementDays(input)).not.toContain(first);
-  expect(zoneDays(input,days)).toEqual([]);
+  expect(datedClearance(input).dates).toContain(prior);
+  expect(datedClearance(input).dates).not.toContain(first);
+  expect(datedClearance(input).zones.filter(day => days.includes(day))).toEqual([]);
   r.entities = [{ ...r.entities[2], status: "active", attributes: { substance: "beta blocker", startedOn: prior } }];
-  expect(zoneDays(read(r),days)).toEqual([first]);
+  expect(datedClearance(read(r)).zones.filter(day => days.includes(day))).toEqual([first]);
 });

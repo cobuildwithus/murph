@@ -1,3 +1,4 @@
+import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { saunaPopulation } from "../health-you/engine/workouts";
 import { lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { knownSensors, onsetLog } from "../health-you/engine/observations";
@@ -35,7 +36,8 @@ function ruleDose(m: Pin, a: Action, rule: string): Qualified {
   if (gate) return gate;
   if (a.proof === "recorder" || a.proof === "recorder_summary") return recordedDose(m, a);
   if (!m.movement_ok && rule !== "sleep" && rule !== "fibre") return "movement_gate";
-  const device = a.proof === "device" && a.original === true && typeof a.provider === "string" && knownSensors.includes(a.provider);
+  const device = a.proof === "device" && a.original === true && typeof a.provider === "string" &&
+    (a.op === "workout" ? workoutProviderFamily(a.provider) === a.provider : knownSensors.includes(a.provider));
   if (rule === "fibre") return fibreDose(m, a);
   if (lifting) return liftDose(a, device);
   if (!device) return "proof_or_dose";

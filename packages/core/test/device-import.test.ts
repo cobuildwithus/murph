@@ -12108,3 +12108,20 @@ test("a stale workout revocation preserves newer measurements and survives a lat
   assert.equal(updated?.kind === "activity_session" && updated.distanceKm,5);
   assert.notEqual(updated?.dataOrigin?.normalizerVersion,"whoop-typed-workout.v1");
 });
+
+test.each([false,true])("an unscoped correction revokes the earlier Junction resource in either arrival order (correction first %s)", async correctionFirst => {
+  const vaultRoot = await makeTempDirectory("scoped-workout");
+  await initializeVault({vaultRoot});
+  const event = buildJunctionStyleWorkoutEvent();
+  const dataOrigin = {version:1,sourceProviderSlug:"whoop"};
+  const grant = { ...event,dataOrigin:{...dataOrigin,normalizerVersion:"junction-workout.v2"},
+    fields:{...event.fields,workout:{...event.fields.workout,deviceWorkoutKey:"aaaaaaaaaaaaaaaa"}} };
+  const correction = {...event,externalRef:{...event.externalRef,resourceId:"unscoped-session"},dataOrigin,
+    fields:{activityType:"running",workout:{deviceWorkoutRevoked:true,sourceWorkoutId:event.fields.workout.sourceWorkoutId,exercises:[]}}};
+  for (const revision of correctionFirst ? [correction,grant] : [grant,correction,grant]) {
+    await importDeviceBatch({vaultRoot,provider:"junction",events:[revision]});
+  }
+  const saved = await findEventByExternalRef({vaultRoot,...grant.externalRef});
+  assert.ok(saved);
+  assert.notEqual(saved.dataOrigin?.normalizerVersion,"junction-workout.v2");
+});

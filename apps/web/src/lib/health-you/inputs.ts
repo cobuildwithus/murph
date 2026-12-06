@@ -251,7 +251,7 @@ function projectWorkouts(
     const type = workoutType(r.type);
     if (!type || r.date < offset(publication,-62) || r.date > asOf) return [];
     const z = r.zones;
-    return [{date:r.date, minutes:r.minutes, type, id:String(index), timeWorkoutId:r.id, start: r.start, end: r.end, ...(z && {
+    return [{date:r.date, minutes:r.minutes, type, id:String(index), ...(z && {
       provider:z.provider, zone_min: z.first === 0 || (z.provider !== "whoop" && z.first===1) ? z.minutes : undefined,
       zone2_min: z.minutes[2 - z.first],
       reported_at: type !== "strength_training" && z.reportedAt ? toLocalDayKey(z.reportedAt, timeZone) : undefined,

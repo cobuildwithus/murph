@@ -215,6 +215,10 @@ function firstKnownProviderNameSlugFromPaths(source: PlainObject | undefined, pa
   return undefined;
 }
 
+export function junctionSourceAppId(record: PlainObject | undefined) {
+  return firstStringFromPaths(record, SOURCE_APP_ID_PATHS);
+}
+
 function resolveSourceInstanceValues(
   record: PlainObject | undefined,
   fallback: PlainObject | undefined,
@@ -224,8 +228,8 @@ function resolveSourceInstanceValues(
     firstStringFromPaths(fallback, SOURCE_INSTANCE_IDENTITY_PATHS),
     firstStringFromPaths(record, SOURCE_DEVICE_ID_PATHS),
     firstStringFromPaths(fallback, SOURCE_DEVICE_ID_PATHS),
-    firstStringFromPaths(record, SOURCE_APP_ID_PATHS),
-    firstStringFromPaths(fallback, SOURCE_APP_ID_PATHS),
+    junctionSourceAppId(record),
+    junctionSourceAppId(fallback),
   ].filter((value): value is string => Boolean(value));
 }
 

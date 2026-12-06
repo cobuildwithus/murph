@@ -26,7 +26,7 @@ import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboar
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { openHealthTexts, sealHealthTexts } from "../health-wins/crypto";
 import { settleHealthReads, withInputAuthority } from "../health-wins/input-authority";
-import { currentStepCounts, eligibleDay, movementDays, zoneDays } from "../health-time/vault-facts";
+import { currentStepCounts, datedClearance } from "../health-time/vault-facts";
 import { isHealthEnabled } from "../health-wins/flag";
 import { waitForAbortableSettlement } from "../hosted-onboarding/abortable-settlement";
 import { runWithFreshHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
@@ -263,10 +263,10 @@ async function rebuild(
   const dependency = dependencyKey(memberId, ref, inputs.timeZone, inputs.asOf, proofs.revision);
   const revision = randomUUID();
   const weeks = await timing.measure("shownWeeks", () => withShownWeeks(memberId, views, inputs.asOf, signal));
-  const time = { eligible: eligibleDay(inputs, inputs.asOf), dates: movementDays(inputs) };
+  const time = datedClearance(inputs);
   const [viewsEncrypted, ...points] = await timing.measure("seal", () => sealHealthTexts(
     [{ ...binding(memberId, revision), value: JSON.stringify({
-      timeEligible: time.eligible, timeStepCounts: currentStepCounts(inputs), timeLegacyMovementDays: movementDays(inputs,true), timeMovementDays: time.dates, timeZoneDays: zoneDays(inputs, time.dates),
+      timeEligible: time.eligible, timeStepCounts: currentStepCounts(inputs), timeLegacyMovementDays: time.legacyDates, timeMovementDays: time.dates, timeZoneDays: time.zones,
       timeZone: inputs.timeZone, generatedAt: ref.generatedAt, views,
       publication: {
         dataVersion: ref.dataVersion,

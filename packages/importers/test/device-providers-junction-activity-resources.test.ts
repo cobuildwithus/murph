@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -530,6 +531,12 @@ test("Junction binds typed motion to the workout recording source", () => {
     normalizeJunctionSnapshot({ importedAt: WORKOUT_END, summaries: { workouts: [row] } }).events?.[0];
   const original = normalize(workout);
   assert.equal(original?.dataOrigin?.normalizerVersion, "junction-workout.v2");
+  // Main hashes the provider, hardware type, resolved source instance and provider workout ID.
+  assert.equal(original?.externalRef?.resourceId,"workouts-"+createHash("sha256")
+    .update(JSON.stringify(["whoop","strap",original.dataOrigin?.sourceInstanceId,workout.id])).digest("hex").slice(0,16));
+  const incomplete = normalize({ id:workout.id, edited:true, source:{provider:"whoop",type:"strap"} });
+  assert.ok(incomplete);
+  assert.notEqual(incomplete.dataOrigin?.normalizerVersion,"junction-workout.v2");
   const motion = original?.fields?.workout;
   assert.ok(motion && typeof motion === "object" && "movingTimeMinutes" in motion);
   assert.equal(motion.movingTimeMinutes, 1787 / 60);

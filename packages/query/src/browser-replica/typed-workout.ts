@@ -1,14 +1,9 @@
-import { workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { ambulatoryWorkout, timeWorkoutKind, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import type { CanonicalEntity } from "../canonical-entities.ts";
 import { isDeletionSentinelObservation } from "../observation-sentinels.ts";
 import { readWearableExternalRef } from "../wearables/observation.ts";
 
-const typeMap = new Map<string,string>([
-  ...["run","running","trail-run","trail-running","treadmill-run","indoor-running","outdoor-running","virtual-run"].map(k => [k,"running"] as const),
-  ...["walk","walking","outdoor-walking","indoor-walking"].map(k => [k,"walking"] as const),
-  ...["hike","hiking"].map(k => [k,"hiking"] as const),
-]);
-const record = (v: unknown): v is Record<string,unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const record = (value: unknown): value is Record<string,unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 function workoutProvenance(externalRef: unknown, origin: Record<string,unknown>, deletions: ReadonlyMap<string, number>) {
   const ref = readWearableExternalRef(externalRef);
@@ -21,7 +16,7 @@ function workoutProvenance(externalRef: unknown, origin: Record<string,unknown>,
   if (!provider || !ref?.resourceId) return null;
   const deleted = oura || whoop ? deletions.get(JSON.stringify([system,ref.resourceId])) : undefined;
   if (deleted !== undefined && !(Date.parse(ref.version ?? "") > deleted)) return null;
-  return { provider, junction, whoop, resourceId: ref.resourceId };
+  return { provider, junction, whoop, ref };
 }
 
 export function workoutDeletions(entities: readonly CanonicalEntity[]) {
@@ -38,17 +33,31 @@ export function workoutDeletions(entities: readonly CanonicalEntity[]) {
 }
 
 /** Only normalized recording fields cross the private replica boundary. */
-export function projectTypedWorkout(entity: CanonicalEntity, deletions: ReadonlyMap<string, number>) {
-  const a = entity.attributes, w = a.workout, origin = a.dataOrigin;
-  if (entity.kind !== "activity_session" || a.source !== "device" || !record(w) || !record(origin) ||
-    typeof w.sourceWorkoutId !== "string" || !w.sourceWorkoutId || typeof w.startedAt !== "string" || typeof w.endedAt !== "string") return null;
-  const provenance = workoutProvenance(a.externalRef, origin, deletions);
+export async function projectTypedWorkout(entity: CanonicalEntity, deletions: ReadonlyMap<string, number>) {
+  const { workout, dataOrigin, source, externalRef, activityType, distanceKm, durationMinutes } = entity.attributes;
+  if (entity.kind !== "activity_session" || source !== "device" || !record(workout) || !record(dataOrigin) ||
+    !workout.sourceWorkoutId || typeof workout.startedAt !== "string" || typeof workout.endedAt !== "string") return null;
+  const provenance = workoutProvenance(externalRef, dataOrigin, deletions);
   if (!provenance) return null;
-  const { provider, junction, whoop, resourceId } = provenance;
-  const kind = typeMap.get(String(junction ? w.sport : a.activityType).toLowerCase().replaceAll("_","-"));
+  const { provider, junction, whoop, ref } = provenance;
+  const kind = timeWorkoutKind(junction ? workout.sport : activityType);
   if (!kind) return null;
-  return { ...(!junction && { native: true }), ...(whoop && { corroborationRequired: true }), kind, provider, start: w.startedAt, end: w.endedAt, sourceId: junction ? resourceId : w.sourceWorkoutId,
-    instrument: typeof origin.sourceInstanceId === "string" ? origin.sourceInstanceId : null,
-    moving_s: junction && typeof w.movingTimeMinutes === "number" ? w.movingTimeMinutes * 60 : null,
-    distance_m: typeof a.distanceKm === "number" ? a.distanceKm * 1000 : null };
+  const key = JSON.stringify([ref.system,ref.resourceType,ref.resourceId,ref.facet]);
+  const hash = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key));
+  const sourceId = Array.from(new Uint8Array(hash),byte => byte.toString(16).padStart(2,"0")).join("");
+  const bins = ambulatoryWorkout(kind) ? undefined : indexedZoneMinutes(workout.heartRateZones,provider);
+  return { sourceId, provider, kind, start: workout.startedAt, end: workout.endedAt,
+    ...(whoop && { corroborationRequired: true }), ...(bins && { bins }),
+    ...(typeof durationMinutes === "number" && { minutes: durationMinutes }),
+    moving_s: junction && typeof workout.movingTimeMinutes === "number" ? workout.movingTimeMinutes * 60 : null,
+    distance_m: typeof distanceKm === "number" ? distanceKm * 1000 : null };
+}
+
+function indexedZoneMinutes(zones: unknown, provider: string) {
+  if (!Array.isArray(zones) || !zones.length || zones.length > 20 || !zones.every(record)) return;
+  const bins = [...zones].sort((left,right) => Number(left.zone) - Number(right.zone));
+  const first = bins[0]?.zone;
+  if (first !== 0 && !(first === 1 && provider !== "whoop")) return;
+  if (bins.every((bin,index) => bin.zone === first + index && typeof bin.durationMinutes === "number"))
+    return bins.map(bin => bin.durationMinutes);
 }

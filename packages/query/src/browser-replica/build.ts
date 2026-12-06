@@ -90,9 +90,16 @@ async function projectReplica(
 ): Promise<BrowserVaultReplica> {
   const defaultProjectedVault = createDefaultProjectedVault(input.vault);
   const deletions = workoutDeletions(input.vault.entities);
-  const entities = defaultProjectedVault.entities
+  const entities = await Promise.all(defaultProjectedVault.entities
     .filter((entity) => isBrowserVaultIncludedFamily(entity.family))
-    .map((entity) => projectEntity(entity, generatedAt, deletions));
+    .map(async entity => {
+      const projected = projectEntity(entity,generatedAt);
+      if (entity.kind === "activity_session") {
+        const workout = await projectTypedWorkout(entity,deletions);
+        if (workout) projected.attributes.typedWorkout = workout;
+      }
+      return projected;
+    }));
   const timelineRows = buildTimeline(defaultProjectedVault, { limit: TIMELINE_LIMIT })
     .map(projectTimelineRow);
   const weeklySampleSummaries = projectWeeklySampleSummaries(defaultProjectedVault, generatedAt);
@@ -430,10 +437,9 @@ function readStringArray(value: unknown): string[] {
 function projectEntity(
   entity: CanonicalEntity,
   generatedAt: string,
-  deletions: ReadonlyMap<string, number>,
 ): BrowserVaultEntity {
   return {
-    attributes: projectEntityAttributes(entity, generatedAt, deletions),
+    attributes: projectEntityAttributes(entity, generatedAt),
     bodyPreview: projectEntityBodyPreview(entity),
     date: entity.date,
     experimentSlug: entity.experimentSlug,
@@ -494,10 +500,9 @@ function projectEntityBodyPreview(entity: CanonicalEntity): string | null {
 function projectEntityAttributes(
   entity: CanonicalEntity,
   generatedAt: string,
-  deletions: ReadonlyMap<string, number>,
 ): Record<string, unknown> {
   if (entity.family === "event") {
-    return projectSafeEventAttributes(entity, generatedAt, deletions);
+    return projectSafeEventAttributes(entity, generatedAt);
   }
 
   if (entity.family === "assessment") {
@@ -543,7 +548,6 @@ function projectSafeAttributes(entity: CanonicalEntity): Record<string, unknown>
 function projectSafeEventAttributes(
   entity: CanonicalEntity,
   generatedAt: string,
-  deletions: ReadonlyMap<string, number>,
 ): Record<string, unknown> {
   if (entity.family !== "event") {
     return {};
@@ -554,8 +558,6 @@ function projectSafeEventAttributes(
       return projectSafeAttributeKeys(entity, ["mealId", "source", "externalRef"]);
     case "activity_session": {
       const attributes = projectSafeAttributeKeys(entity, ["source"]);
-      const typedWorkout = projectTypedWorkout(entity, deletions);
-      if (typedWorkout) attributes.typedWorkout = typedWorkout;
       const activityKind = resolveAdherenceObservationActivityKind({
         attributes: entity.attributes,
       });

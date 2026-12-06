@@ -13,20 +13,20 @@ export function eligibleDay(input: YouInputs, day: string) {
   return day >= input.historyFrom && day <= input.asOf && !pauseReason(input.evidence, day, input.asOf);
 }
 
-function movementAllowed(input: YouInputs, day: string, legacy = false) {
-  const { profile } = withDatedConditions(input.evidence, day);
-  const restricted = legacy ? input.timeRestrictionFrom && input.timeRestrictionFrom <= day : restrictedOn(input, day, "movement");
-  return !restricted && !restrictions(profile).restricted;
-}
-
-/** Cache only the dated decisions needed by a later photo. Never run the scorer on that path. */
-export function movementDays(input: YouInputs, legacy = false) {
-  if (!eligibleDay(input, input.asOf)) return [];
-  const dates = [];
-  for (let day = input.historyFrom; day <= input.asOf; day = offset(day, 1)) {
-    if (eligibleDay(input, day) && movementAllowed(input, day, legacy)) dates.push(day);
+/** Admission and quotes share the dated decisions sealed with the publication. */
+export function datedClearance(input: YouInputs) {
+  const eligible = eligibleDay(input,input.asOf);
+  const dates: string[] = [], legacyDates: string[] = [], zones: string[] = [];
+  for (let day = input.historyFrom; eligible && day <= input.asOf; day = offset(day,1)) {
+    if (!eligibleDay(input,day)) continue;
+    const limits = restrictions(withDatedConditions(input.evidence,day).profile);
+    if (limits.restricted) continue;
+    if (!input.timeRestrictionFrom || day < input.timeRestrictionFrom) legacyDates.push(day);
+    if (restrictedOn(input,day,"movement")) continue;
+    dates.push(day);
+    if (!limits.pulse && !restrictedOn(input,day,"pulse")) zones.push(day);
   }
-  return dates;
+  return { eligible, dates, legacyDates, zones };
 }
 
 function selectedStream(rows: Rows, kind: string) {
@@ -36,12 +36,6 @@ function selectedStream(rows: Rows, kind: string) {
   if (!Array.isArray(stream) || typeof stream[1] !== "string") return null;
   const provider = stream[1].split("|")[0];
   return knownSensors.includes(provider) ? stream[1] : null;
-}
-
-function movementLane(rows: Rows): PacedPin["lane"] {
-  if (rows.hip_minutes || rows.activity) return "full_day";
-  if (rows.zone_intensity) return rows.steps ? "steps_zones" : "zones";
-  return rows.steps ? "steps" : "sessions";
 }
 
 export function canPinWeek(input: YouInputs, week: string) {
@@ -54,21 +48,9 @@ function restrictedOn(input: YouInputs, day: string, kind: "movement" | "pulse")
   return input.timeRestrictions?.some(period => period.kind === kind && period.from <= day && (!period.until || day < period.until));
 }
 
-function zoneClearance(input: YouInputs, day: string) {
-  if (restrictedOn(input, day, "pulse")) return false;
-  const { profile } = withDatedConditions(input.evidence,day);
-  const { restricted, pulse } = restrictions(profile);
-  return !restricted && !pulse;
-}
-
-export function zoneDays(input: YouInputs, dates: string[]) {
-  return dates.filter(day => zoneClearance(input,day));
-}
-
-function workoutLane(rows: Rows, stepProvider: string | null, zonesOk: boolean, providers: string[]): PacedPin["lane"] {
-  const originalLane = movementLane(rows);
-  return originalLane === "full_day" ? originalLane : stepProvider && rows.steps
-    ? zonesOk && providers.length ? "steps_zones" : "steps" : rows.zone_intensity && zonesOk ? "zones" : "sessions";
+function workoutLane(rows: Rows, stepProvider: string | null, providers: string[]): PacedPin["lane"] {
+  return rows.hip_minutes || rows.activity ? "full_day" : stepProvider && rows.steps
+    ? providers.length ? "steps_zones" : "steps" : rows.zone_intensity ? "zones" : "sessions";
 }
 
 export function buildPin(input: YouInputs, week: string, providers: string[] = [], pace?: string[]): PacedPin | null {
@@ -82,18 +64,14 @@ export function buildPin(input: YouInputs, week: string, providers: string[] = [
   const sleep_stream = rows.sleep_regularity ? null : selectedStream(rows, "sleep");
   const step_provider = step_stream?.split("|")[0] ?? null;
   const sleep_provider = sleep_stream?.split("|")[0] ?? null;
-  const movement_ok = movementAllowed(input, week);
-  const zones_ok = movement_ok && zoneClearance(input,week);
-  const lane = workoutLane(rows,step_provider,zones_ok,providers);
-  const payable = new Set<string>();
-  if (movement_ok) payable.add("lifting");
-  if (movement_ok && ["sessions","steps"].includes(lane)) payable.add("aerobic");
-  if (zones_ok && ["zones","steps_zones"].includes(lane)) payable.add("zone_intensity");
-  if (movement_ok && step_provider) payable.add("steps");
+  const lane = workoutLane(rows,step_provider,providers);
+  const payable = new Set(["lifting"]);
+  if (["sessions","steps"].includes(lane)) payable.add("aerobic");
+  if (["zones","steps_zones"].includes(lane)) payable.add("zone_intensity");
+  if (step_provider) payable.add("steps");
   if (sleep_provider) payable.add("sleep");
   return {
-    week, version: "time-5", workout_providers: providers, pace_providers: pace, zone: input.timeZone, eligible: true, age, sex, lane, movement_ok,
-    zones_ok,
+    week, version: "time-5", workout_providers: providers, pace_providers: pace, zone: input.timeZone, eligible: true, age, sex, lane, movement_ok: true, zones_ok: true,
     food_ok: false, step_provider, step_stream, sleep_provider, sleep_stream,
     step_wear: step_provider && !hasUnknownStepWear(rows) ? "full" : "unknown", timing_owner: null,
     setting: "default", history: {}, reserve: reservedLogs(rows, age, payable), ...legacyRiskAnchor(data, anchor, age, sex),
@@ -125,11 +103,10 @@ function measuredTotal(r: Observation, pin: PacedPin, stepsThrough: string, move
 }
 
 /** Vault evidence remains payable until the week seals. Its measurement day is the kernel receipt day. */
-export function vaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate[] {
+export function dailyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate[] {
   if (!pin.zone || !input.timeObservedAt || !eligibleDay(input,input.asOf)) return [];
   const observed = new Date(input.timeObservedAt);
   if (observed > clock) return [];
-  const received = toLocalDayKey(observed, pin.zone);
   const settled = lastSettledStepDay(observed, input.timeZone);
   const wear = durations(input.evidence, input.asOf);
   const seen = new Map<string, Candidate | null>();
@@ -143,20 +120,20 @@ export function vaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movemen
       main: total.kind === "sleep_duration", complete: true, original: true, eligible_on_day: true, identity_resolved: true };
     seen.set(id, seen.has(id) ? null : { action, observedAt: observed.toISOString(), sourceId: r.timeSourceId, sourceKind: "vault", revision: input.sourceRevision });
   }
-  const workouts = (input.evidence.workouts ?? []).flatMap(row => {
-    if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week, 6) || pin.version === "time-3" && !movement.has(row.date)) return [];
-    const candidate = wearableWorkout(row, row.date, observed.toISOString(), input.sourceRevision, received);
-    if (pin.version === "time-5" && candidate && ["walking","running","hiking"].includes(candidate.action.kind)) return [];
-    if (candidate && pin.version === "time-5") {
-      const id = "timeWorkoutId" in row ? row.timeWorkoutId : row.id;
-      if (typeof row.start !== "string" || typeof id !== "string") return [];
-      const start = Date.parse(row.start) / 1000;
-      const end = typeof row.end === "string" ? Date.parse(row.end) / 1000 : start + Number(row.minutes)*60;
-      if (end*1000 > +clock) return [];
-      candidate.sourceId = id;
-      candidate.action = { ...candidate.action, eligible_on_day: movement.has(row.date), start_s: start, end_s: end, zones_allowed_on_day: zoneClearance(input,row.date) };
-    }
-    return candidate ? [candidate] : [];
-  });
-  return [...seen.values()].filter(v => v !== null).concat(workouts);
+  return [...seen.values()].filter(candidate => candidate !== null);
+}
+
+/** Frozen time-3 projection, also used to reconstruct pre-ledger history. */
+export function legacyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate[] {
+  const daily = dailyVaultFacts(input,pin,clock,movement);
+  if (!pin.zone || !input.timeObservedAt || !eligibleDay(input,input.asOf)) return daily;
+  const observed = new Date(input.timeObservedAt);
+  if (observed > clock) return daily;
+  const publishedDay = toLocalDayKey(observed,pin.zone);
+  for (const row of input.evidence.workouts ?? []) {
+    if (typeof row.date !== "string" || row.date < pin.week || row.date > offset(pin.week,6) || !movement.has(row.date)) continue;
+    const candidate = wearableWorkout(row,row.date,observed.toISOString(),input.sourceRevision,publishedDay);
+    if (candidate) daily.push(candidate);
+  }
+  return daily;
 }

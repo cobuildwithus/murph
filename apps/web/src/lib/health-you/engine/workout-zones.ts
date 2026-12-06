@@ -25,18 +25,18 @@ import { sensorRecord } from "./wear-days";
 import { factor, median, updateLevel } from "./daily";
 import { restrictions } from "./observations";
 
-function zoneBoundaries(r: Observation, data: MemberEvidence, provider: unknown) {
-  let edges = r.zone_lower_hrr;
+export function workoutZoneEdges(workout: Observation, data: MemberEvidence, provider: unknown) {
+  let edges = workout.zone_lower_hrr;
   if (edges == null && provider === "whoop") {
     const confirmed =
-      "whoop_standard_zones" in r
-        ? r.whoop_standard_zones
+      "whoop_standard_zones" in workout
+        ? workout.whoop_standard_zones
         : pick(
             (data.checkins ?? []).filter(
-              (c) =>
-                eligible(c, rowDay(r)) &&
-                effectiveAnswer(c, rowDay(r)) &&
-                typeof c.whoop_standard_zones === "boolean",
+              (checkin) =>
+                eligible(checkin, rowDay(workout)) &&
+                effectiveAnswer(checkin, rowDay(workout)) &&
+                typeof checkin.whoop_standard_zones === "boolean",
             ),
             "whoop_standard_zones",
           );
@@ -72,7 +72,7 @@ function intensity(r: Observation, data: MemberEvidence, at: string) {
   const provider = (isObject(r.devices) ? r.devices.zone_min : null) || r.source || r.provider;
   if (!eligible(r, at) || r.off_body || r.partial || r.pain_or_stop || r.type === "sauna" || isStrengthSession(r.type))
     return null;
-  return measuredZones(r, provider, () => zoneBoundaries(r, data, provider));
+  return measuredZones(r, provider, () => workoutZoneEdges(r, data, provider));
 }
 
 export function measuredZones(r: Observation, provider: unknown, readEdges: () => unknown) {

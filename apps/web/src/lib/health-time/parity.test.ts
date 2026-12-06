@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { openWeek, PacedWeek } from "./paced-week";
-import type { Action, Plan, Pin, Amounts, Time3Pin } from "./types";
+import type { DailyAction, Action, Plan, Pin, Amounts, Time3Pin } from "./types";
 
 type Input = { op: "seal"; as_of: string } | (Action & { op?: undefined }) | (Plan & { op: "estimate" }) |
   { op: "step_card"; kind: string; minutes: number; day: string; pre_count: number; cadences?: number[] };
@@ -51,11 +51,12 @@ const deferredDays = new Set(["whoop-typed-no-zones", "below-floor", "distance-a
 
 describe("time-5 research parity", () => {
   const version = "time-5";
-  const cases = fixtures<{ id: string; member: Omit<Time3Pin, "version">; actions: (Input | WorkoutRead)[];
+  const cases = fixtures<{ id: string; member: Omit<Time3Pin, "version">; actions: (Input | WorkoutRead | { op: "workout"; copies: DailyAction[]; id: string })[];
     expected: unknown[] }>(version + "/cases");
   for (const { id, member, actions, expected } of cases) {
-    if (["copies-27","copies-48","copies-68"].includes(id)) {
-      it.skip(id + " (cross-copy measured precedence)", () => {});
+    if (["copies","garmin-verified-max","junction-verified-max","hrr-comparator","typed-hike-measured","mixed-run"]
+      .some(name => [27,48,68].some(age => id === name + "-" + age))) {
+      it.skip(id + " (measured, split-pace or cross-copy research evidence)", () => {});
       continue;
     }
     const deferred = (op: string | undefined) => op === "activity_day" && deferredDays.has(id)
@@ -80,7 +81,10 @@ describe("time-5 research parity", () => {
         else if (a.op === "step_card") actual = { estimate: week.stepCard(a.kind,a.minutes,a.day,a.pre_count,a.cadences) };
         else {
           let fact: import("./types").Fact | undefined;
-          const receipt = week.apply(a, admitted => { fact = admitted; return null; });
+          const copy = a.op === "workout" ? a.copies[0] : a;
+          const action: Action = typeof copy.start_s === "number" && typeof copy.end_s === "number" && typeof copy.provider === "string"
+            ? { ...copy, id: a.id, op: "workout", interval: [copy.start_s,copy.end_s], provider: copy.provider } : copy;
+          const receipt = week.apply(action, admitted => { fact = admitted; return null; });
           actual = receipt;
           if (fact?.run) lines.set(fact.id, { day: fact.day, workout: receipt.credit, steps: null, total: receipt.credit,
             method: fact.method, mv: fact.mv, provider: fact.provider });

@@ -11,7 +11,7 @@ const week = "2030-01-07";
 const pin: Pin = { version: "time-2", week, zone: "UTC", age: 48, sex: "2", eligible: true, movement_ok: true,
   food_ok: true, zones_ok: true, lane: "sessions", gap: 0, coverage: 0, panel: 0,
   history: {}, reserve: {}, sleep_provider: "apple", step_provider: "apple", step_wear: "full" };
-function action(kind: string, dose: number, more: Partial<Action> = {}): Action {
+function action(kind: string, dose: number, more: Partial<Extract<Action,{ op?: undefined }>> = {}): Action {
   return { id: kind, kind, dose, day: week, received: week, eligible_on_day: true, identity_resolved: true,
     complete: true, proof: "device", original: true, provider: "apple", ...more };
 }

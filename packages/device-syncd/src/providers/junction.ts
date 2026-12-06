@@ -9439,8 +9439,8 @@ interface JunctionImportSnapshotSanitizeOptions {
 
 function sanitizedWorkoutEvidence(record: Record<string,unknown>, options: JunctionImportSnapshotSanitizeOptions) {
   if (!options.workout || options.preparedWorkoutEvidence) return {};
-  const workoutFields = ["sport","time_start","startAt","start_at","start","timeStart"];
-  return workoutFields.some(key => Object.hasOwn(record,key)) ? junctionWorkoutEvidence(record) : {};
+  const workoutFields = ["sport","time_start","startAt","start_at","start","timeStart","id","workoutId","workout_id"];
+  return workoutFields.some(key => Object.hasOwn(record,key)) ? { workoutEvidence: junctionWorkoutEvidence(record) } : {};
 }
 
 function sanitizeJunctionImportSnapshotValue(
@@ -9528,7 +9528,10 @@ function stripJunctionRawSourceIdentityFields(
   const sanitized: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(record)) {
-    if (!options.preparedWorkoutEvidence && (key === "workoutIdentity" || key === "workoutRecorder")) continue;
+    if (key === "workoutEvidence") {
+      if (options.preparedWorkoutEvidence) sanitized[key] = value;
+      continue;
+    }
     if (
       (
         isBlockedJunctionImportSourceIdentityKey(key)

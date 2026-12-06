@@ -1,12 +1,12 @@
 import { expect, it } from "vitest";
 import type { YouInputs } from "../health-you/evidence";
-import { cardQuote } from "./owner-view";
+import { cardQuote, quoteCleared } from "./owner-view";
 import { estimateGoal } from "./earning-week";
 import { workoutCandidates } from "./workout-admission";
 import { WorkoutReservations } from "./workout-reservations";
 import type { ProjectedWorkout } from "./workout-source";
 import { PacedWeek } from "./paced-week";
-import { buildPin, movementDays, vaultFacts, zoneDays } from "./vault-facts";
+import { buildPin, datedClearance, dailyVaultFacts } from "./vault-facts";
 
 const monday = "2031-03-03";
 const clock = new Date("2031-03-04T13:00:00Z");
@@ -24,10 +24,10 @@ it("honors dated restrictions and a reconstructible anchor", () => {
   expect(buildPin(input, monday)?.movement_ok).toBe(true);
   input.evidence = { ...input.evidence, profile: { ...input.evidence.profile, pem: undefined } };
   expect(buildPin(input, monday)?.movement_ok).toBe(true);
-  expect(movementDays(input)).toContain(monday);
+  expect(datedClearance(input).dates).toContain(monday);
   input.evidence = { ...input.evidence, profile: { ...input.evidence.profile, exercise_restriction: true } };
-  expect(buildPin(input, monday)?.movement_ok).toBe(false);
-  expect(movementDays(input)).toEqual([]);
+  expect(buildPin(input, monday)?.movement_ok).toBe(true);
+  expect(datedClearance(input).dates).toEqual([]);
   input.ageHistoryFrom = monday;
   expect(buildPin(input, monday)).toBeNull();
 });
@@ -38,13 +38,13 @@ it("requires one settled observation on the pinned step stream", () => {
   const observation = { date: monday, key: "steps", source: "garmin", series_method: "wrist",
     steps: 8132, timeSourceId: "fixture-steps", timeSummary: true };
   input.evidence.daily = [observation];
-  const days = new Set(movementDays(input));
-  const facts = () => vaultFacts(input, pin, clock, days);
+  const days = new Set(datedClearance(input).dates);
+  const facts = () => dailyVaultFacts(input, pin, clock, days);
   expect(facts().map(row => row.action)).toMatchObject([{ kind: "steps_day", day: monday, received: monday }]);
   expect(new PacedWeek(pin).apply(facts()[0].action).reason).toBe("wear_missing");
   input.evidence.daily = [{ ...observation, worn_min: 1400 }];
   expect(new PacedWeek(pin).apply(facts()[0].action).reason).toBe("ok");
-  expect(vaultFacts(input, pin, clock, new Set())).toEqual([]);
+  expect(dailyVaultFacts(input, pin, clock, new Set())).toEqual([]);
   for (const change of [{ partial: true }, { off_body: true }, { series_method: "phone" },
     { timeSummary: false }, { date: input.asOf }]) {
     input.evidence.daily = [{ ...observation, ...change }];
@@ -58,8 +58,8 @@ it("applies a confirmed restriction starting on its source date", () => {
   const input = source();
   input.timeRestrictions = [{ kind: "movement", from: input.asOf }];
   expect(buildPin(input,monday)?.movement_ok).toBe(true);
-  expect(movementDays(input)).toContain(monday);
-  expect(movementDays(input)).not.toContain(input.asOf);
+  expect(datedClearance(input).dates).toContain(monday);
+  expect(datedClearance(input).dates).not.toContain(input.asOf);
 });
 
 it("prices only the threshold and remaining distinct dates in the offer", () => {
@@ -76,8 +76,12 @@ it("admits a Sunday vault measurement carried by Wednesday's winning publication
   const input = { ...source(), asOf: "2031-03-12", timeObservedAt: later.toISOString() };
   input.evidence.workouts = [{ date: day, type: "cycling", provider: "garmin", id: "ride", start: day+"T07:00:00Z", minutes: 27 }];
   const pin = buildPin(input,monday)!;
-  const [fact] = vaultFacts(input,pin,later,new Set([day]));
+  expect(dailyVaultFacts(input,pin,later,new Set([day]))).toEqual([]);
+  const days = new Set([day]);
+  const [fact] = workoutCandidates(pin.zone!,[{sourceId:"ride",provider:"garmin",kind:"cycling",minutes:32,
+    start: day+"T07:00:00Z",end: day+"T07:32:14Z",moving_s:null,distance_m:null}],[],days,days,later,later.toISOString());
   expect(fact.observedAt).toBe(later.toISOString());
+  expect(fact.action.dose).toBe(32);
   expect(new PacedWeek(pin).apply(fact.action).reason).toBe("ok");
 });
 
@@ -86,8 +90,8 @@ it.each(["rate_limiting_medication", "arrhythmia", "exercise_restriction"])("req
   input.evidence.profile = { age: 41, sex: "male" };
   expect(buildPin(input,monday,["apple"])?.zones_ok).toBe(true);
   input.evidence.profile = { ...input.evidence.profile, [restriction]: true };
-  expect(buildPin(input,monday,["apple"])?.zones_ok).toBe(false);
-  expect(zoneDays(input,[monday])).toEqual([]);
+  expect(buildPin(input,monday,["apple"])?.zones_ok).toBe(true);
+  expect(datedClearance(input).zones.filter(date => date === monday)).toEqual([]);
 });
 
 it("checks every reserved copy across midnight and remembers late aliases by ID", () => {
@@ -107,10 +111,10 @@ it("requires a pace-capable connection and prices the same dose as the chosen pr
   const plan = { day, kind: "running", dose: 30, distanceM: 4200 };
   const book = new PacedWeek(pin), pub = { zones: [day], stepCounts: [] };
   const quote = cardQuote(plan,{ pin,book },pub,clock);
-  const w: ProjectedWorkout = { kind: "running", sourceId: "summit", provider: "garmin", instrument: null,
+  const workout: ProjectedWorkout = { kind: "running", sourceId: "summit", provider: "garmin",
     start: day+"T08:00:00Z", end: day+"T08:30:00Z", moving_s: 1800, distance_m: 4200 };
   const days = new Set([day]);
-  const [candidate] = workoutCandidates(pin,[w],[],days,days,clock,clock.toISOString());
+  const [candidate] = workoutCandidates(pin.zone!,[workout],[],days,days,clock,clock.toISOString());
   expect(quote?.amount).toBeGreaterThan(0);
   expect(book.apply(candidate.action).credit.standard[1]).toBe(quote?.amount);
   const only = { ...pin, workout_providers: ["app_recorder"], pace_providers: [] };
@@ -118,4 +122,21 @@ it("requires a pace-capable connection and prices the same dose as the chosen pr
   expect(cardQuote(plan,current,pub,clock)).toEqual({ amount: null });
   const stepCounts = [{ day, stream: "garmin|wrist", full: true, at: clock.toISOString(), count: 4500 }];
   expect(cardQuote(plan,current,{ ...pub,stepCounts },clock)?.amount).toBeGreaterThan(0);
+});
+
+it("prices a fractional-second run on its cleared Tuesday after a Monday restriction", () => {
+  const input = source(), tuesday = input.asOf;
+  input.timeRestrictions = [{ kind:"movement",from:monday,until:tuesday },{ kind:"pulse",from:monday,until:tuesday }];
+  input.timeRestrictionFrom = monday;
+  const dates = datedClearance(input).dates, zones = datedClearance(input).zones;
+  const pin = {...buildPin(input,monday,["garmin"])!,lane:"steps_zones" as const,step_provider:"garmin"};
+  const publication = { dates, legacyDates:datedClearance(input).legacyDates };
+  expect(quoteCleared(pin,publication,tuesday)).toBe(true);
+  expect(quoteCleared({...pin,version:"time-3"},publication,tuesday)).toBe(false);
+  const run: ProjectedWorkout = {kind:"running",provider:"garmin",sourceId:"track",
+    start:tuesday+"T06:00:00.100Z",end:tuesday+"T06:25:00.600Z",moving_s:1500.5,distance_m:4000};
+  const [candidate] = workoutCandidates(pin.zone!,[run],[],new Set(dates),new Set(zones),clock,clock.toISOString());
+  const receipt = new PacedWeek(pin).apply(candidate.action);
+  expect(receipt.credit.standard[1]).toBeGreaterThan(0);
+  expect(candidate.action).toMatchObject({interval:[Date.parse(run.start)/1000,Date.parse(run.end)/1000]});
 });

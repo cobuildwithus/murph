@@ -509,8 +509,10 @@ export function eligibleWorkoutSource(row: PlainObject): boolean {
   const types = [row.sourceType, row.source_type, source?.type].filter(value => value != null)
     .map(value => String(value).trim().toLowerCase().replaceAll("_", "-"));
   if (new Set(types).size > 1 || types.some(type => ["phone", "manual", "app"].includes(type))) return false;
-  return [row, source ?? {}].every(fields => Object.entries(fields).every(([key, value]) => {
+  return [row, source ?? {}].every(fields => Object.keys(fields).every(key => {
     const flag = key.toLowerCase().replace(/[_-]/gu, "").replace(/^is/u, "");
+    if (flag !== "complete" && flag !== "onbody" && !ineligibleWorkoutFlags.has(flag)) return true;
+    const value = fields[key];
     if (value == null) return true;
     const disabled = ["false", "0"].includes(String(value).trim().toLowerCase());
     if (flag === "complete" || flag === "onbody") return !disabled;

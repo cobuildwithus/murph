@@ -368,14 +368,37 @@ export function normalizeWearableQueryProviderSlug(provider: string): string | n
     : publicProvider;
 }
 
-/** Recording families used by weekly workout pins and private workout evidence. */
-export function workoutProviderFamily(slug: unknown): string | null {
+/** Families and timed classes with a Time tariff. Canonical values are also accepted on input. */
+export const workoutFamilies = ["apple", "garmin", "whoop", "oura", "fitbit", "polar"] as const;
+export type WorkoutFamily = typeof workoutFamilies[number];
+
+export function workoutProviderFamily(slug: unknown): WorkoutFamily | null {
   if (typeof slug !== "string") return null;
   const name = normalizeWearableQueryProviderSlug(slug);
   if (name === "apple-watch" || name === "apple-health" || name === "apple-health-kit") return "apple";
   if (name === "google-health") return "fitbit";
-  return name && ["apple", "garmin", "whoop", "oura", "fitbit", "polar"].includes(name) ? name : null;
+  return workoutFamilies.find(family => family === name) ?? null;
 }
+
+const ambulatoryClasses = {
+  running: ["run", "trail-run", "trail-running", "treadmill-run", "indoor-running", "outdoor-running", "virtual-run"],
+  walking: ["walk", "outdoor-walking", "indoor-walking"], hiking: ["hike"],
+} as const;
+const timedClasses = {
+  ...ambulatoryClasses,
+  cycling: ["cycle", "ride", "bike", "biking", "bicycle", "indoor-cycling", "outdoor-cycling"],
+  swimming: ["swim"], hiit: ["high-intensity-interval-training"], functional_fitness: ["functional-training"],
+  basketball: [], sports: ["sport"], yoga: [], dance: ["dancing"], measured_sport: [],
+  strength_session: ["strength", "weights", "functional-strength-training", "strength-training", "resistance-training", "weightlifting", "weight-training", "traditional-strength-training"],
+} as const;
+export type TimedWorkoutKind = keyof typeof timedClasses;
+const classBySport = new Map<string, TimedWorkoutKind>();
+const sportKey = (sport: string) => sport.toLowerCase().replace(/[^a-z0-9]/gu, "").replace(/^hkworkoutactivitytype/u, "");
+for (const kind of Object.keys(timedClasses) as TimedWorkoutKind[]) {
+  for (const spelling of [kind, ...timedClasses[kind]]) classBySport.set(sportKey(spelling),kind);
+}
+export const timeWorkoutKind = (sport: unknown) => typeof sport === "string" ? classBySport.get(sportKey(sport)) : undefined;
+export const ambulatoryWorkout = (kind: string) => Object.hasOwn(ambulatoryClasses,kind);
 
 export function resolveWearableProviderSourcePriority(
   descriptor: WearableProviderDescriptor,

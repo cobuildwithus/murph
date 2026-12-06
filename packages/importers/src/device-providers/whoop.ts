@@ -760,7 +760,9 @@ function emitWhoopWorkout(
     createEvidencePart(workoutRole, `workout-${workoutId}.json`, workout),
   );
 
-  if (occurredAt && durationMinutes) {
+  const trustedSource = eligibleWorkoutSource(workout);
+  const revokesWorkout = stringId(workout.id) && !trustedSource;
+  if (occurredAt && ((startAt && endAt && durationMinutes) || revokesWorkout)) {
     events.push(
       stripUndefined({
         kind: "activity_session",
@@ -770,7 +772,7 @@ function emitWhoopWorkout(
         source: "device",
         title: trimToLength(`WHOOP ${sportName}`, 160),
         evidenceRoles: [workoutRole],
-        ...(stringId(workout.id) && typeof workout.sport_name === "string" && eligibleWorkoutSource(workout) && {
+        ...(stringId(workout.id) && typeof workout.sport_name === "string" && trustedSource && {
           dataOrigin: { version: 1 as const, sourceProviderSlug: "whoop", normalizerVersion: "whoop-typed-workout.v1" },
         }),
         externalRef: makeExternalRef("workout", workoutId, version),

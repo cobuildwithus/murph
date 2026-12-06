@@ -1,4 +1,5 @@
 import { isObject, day, distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
+import { timeWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
 import { absoluteRun, ambulatory, combined, selectWorkout } from "./typed-workout";
 import { familyYears, pricingProfile } from "./pricing";
 import { qualify, validFactDose, type Rejection } from "./qualification";
@@ -28,7 +29,7 @@ function plannedPace(pin: PacedPin | undefined, plan: Plan): Dose | null {
   const scenario = plan.planned_run;
   if (pin?.version !== "time-5" || !combined(pin) || plan.kind !== "running" || !validSessionMinutes(plan.dose) ||
       "planned_zones" in plan || !isObject(scenario) || !pin.workout_providers?.includes(String(scenario.provider))) return null;
-  const estimate = absoluteRun({ ...plan, moving_s: scenario.moving_s, distance_m: scenario.distance_m, segments: scenario.segments });
+  const estimate = absoluteRun({ ...plan, moving_s: scenario.moving_s, distance_m: scenario.distance_m });
   return pricedPlan(pin,plan,estimate ? [estimate.mod,estimate.vig] : null);
 }
 
@@ -96,8 +97,9 @@ export class Week {
 
   assess(a: Action): Rejection | Fact {
     if (typeof a.id !== "string" || !a.id.trim()) throw new Error("Missing canonical identity");
-    if (this.effort?.version === "time-5" && (a.op === "workout" || ambulatory(a.kind)))
+    if (this.effort?.version === "time-5" && a.op === "workout")
       return this.seen.has(a.id) ? "duplicate" : selectWorkout(this.effort,a);
+    if (this.effort && a.proof !== "photo" && timeWorkoutKind(a.kind)) return "workout_proof";
     const date = localDate(a.day), received = localDate(a.received);
     if (this.seen.has(a.id)) return "duplicate";
     if (!bounded(distance(date, this.pin.week), 0, 6) || !bounded(distance(received, date), 0, 2)) return "outside_window";

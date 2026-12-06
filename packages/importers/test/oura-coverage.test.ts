@@ -454,6 +454,10 @@ test("only complete original Oura workout-HR sessions carry workout provenance",
     start_datetime: "2030-08-12T06:12:00Z", end_datetime: "2030-08-12T06:49:00Z" };
   const stamp = (flags: Record<string, unknown>) =>
     normalizeOuraSnapshot({ workouts: [{ ...run, ...flags }] }).events?.[0]?.dataOrigin?.normalizerVersion;
+  const partial = normalizeOuraSnapshot({ workouts: [{ ...run, partial: true, end_datetime: undefined }] }).events?.[0];
+  assert.ok(partial);
+  assert.equal(partial.externalRef?.resourceId,run.id);
+  assert.equal(partial.dataOrigin?.normalizerVersion,undefined);
   assert.equal(stamp({}), "oura-workout.v1");
   for (const flags of [{ partial: true }, { offBody: true }, { is_edited: true }]) assert.equal(stamp(flags), undefined);
 });

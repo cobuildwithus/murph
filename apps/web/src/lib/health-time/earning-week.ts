@@ -4,10 +4,11 @@ import { MODEL_VERSION } from "../health-you/engine";
 import type { TimeProposal } from "./ledger";
 import { PacedWeek, type Time3Fact } from "./paced-week";
 import type { openTimeReceipts } from "./receipt";
-import { catalog, classes, type Action, type PacedPin } from "./types";
+import { catalog, classes, type Action, type TimedAction, type PacedPin } from "./types";
 
 export type OpenedRow = Awaited<ReturnType<typeof openTimeReceipts>>[number];
 export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder" | "workout"; revision: string };
+export type TimedCandidate = Candidate & { action: TimedAction; sourceKind: "workout" };
 export const isStrength = (kind: string) => ["lift", "bodyweight"].includes(classes.get(kind)?.rule ?? "");
 export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session" : kind;
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
@@ -15,7 +16,7 @@ export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/
 const slot = z.enum(["aerobic", "zone", "lift", "sauna", "steps", "activity", "sleep", "fibre", "onset_week", "sri_week"]);
 export const factSchema = z.object({ slot, dose: z.number(), day: z.iso.date(), id: z.string(), run: z.literal(true).optional(), overlap: z.number().nonnegative().optional(),
   method: z.enum(["hrr","hrmax","absolute","session","recorded"]).optional(), mv: z.tuple([z.number(),z.number()]).optional(),
-  provider: z.string().optional(), copy_id: z.string().optional(), copy_ids: z.array(z.string()).optional(),
+  provider: z.string().optional(),
   interval: z.tuple([z.number(), z.number()]).optional(), schedule_days: z.number().optional() });
 const pinSchema = z.object({
   version: z.enum(["time-3", "time-5"]), workout_providers: z.array(z.string()).optional(), pace_providers: z.array(z.string()).optional(), week: z.iso.date(), zone: z.string(), sex: z.enum(["1", "2"]), age: z.number(),
@@ -86,12 +87,13 @@ export function estimateGoal(pin: PacedPin, rows: OpenedRow[], kind: string, dos
   const book = replayWeek(pin, rows);
   const before = book.funded.standard[1];
   const dates = new Set<string>();
-  let met = 0;
+  const qualifyingDates = new Set<string>();
   for (const row of rows) {
     if (row.kind !== "occurrence" || row.class !== dailyClass(kind)) continue;
     dates.add(row.day);
-    if (kind !== "steps_day" || row.dose >= dose) met++;
+    if (kind !== "steps_day" || row.dose >= dose) qualifyingDates.add(row.day);
   }
+  let met = qualifyingDates.size;
   for (let i = 0; i < 7 && met < count; i++) {
     const day = offset(pin.week, i);
     if (day < today || dates.has(day)) continue;

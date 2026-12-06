@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { replayLegacyOperations, type Operation, type SettlementPin } from "./support/legacy-time-operations";
 import { openWeek } from "../src/lib/health-time/paced-week";
-import type { Action, Time3Pin } from "../src/lib/health-time/types";
+import type { DailyAction as Action, Time3Pin } from "../src/lib/health-time/types";
 import { offset } from "../src/lib/health-you/engine/model";
 
 const monday = "2030-01-07";
@@ -10,7 +10,7 @@ const pin = { version: "time-3", week: monday, zone: "UTC", age: 50, sex: "1", e
   movement_ok: true, food_ok: true, zones_ok: true, lane: "sessions", gap: 0, coverage: 0, panel: 0,
   history: {}, reserve: {}, sleep_provider: "apple", step_provider: "apple", step_wear: "full" } satisfies Time3Pin;
 
-function action(kind: string, n: number, extra: Partial<Action> = {}): Action {
+function action(kind: string, n: number, extra: Partial<Extract<Action,{ op?: undefined }>> = {}): Action {
   const day = offset(monday, n);
   return { kind, dose: 1, id: kind + day, day, received: day, eligible_on_day: true, identity_resolved: true,
     complete: true, proof: "device", original: true, provider: "apple", minutes: 18, ...extra };

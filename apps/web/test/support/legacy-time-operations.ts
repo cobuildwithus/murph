@@ -1,6 +1,6 @@
 import { isValidIanaTimeZone, toLocalDayKey } from "@murphai/contracts";
 import { isDeepStrictEqual } from "node:util";
-import { bounded, type Action, type Fact, type Pin, type Time3Pin } from "../../src/lib/health-time/types";
+import { bounded, type DailyAction as Action, type Fact, type Pin, type Time3Pin } from "../../src/lib/health-time/types";
 import type { Week, Receipt } from "../../src/lib/health-time/week";
 import { openWeek, PacedWeek, type Time3Receipt, type SealReceipt } from "../../src/lib/health-time/paced-week";
 import { isObject } from "../../src/lib/health-you/engine/model";

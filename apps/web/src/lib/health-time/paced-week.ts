@@ -1,4 +1,4 @@
-import { wearables } from "./typed-workout";
+import { workoutFamilies } from "@murphai/health-metrics/wearable-provider-catalog";
 import { distance, isObject } from "../health-you/engine/model";
 import type { Rejection } from "./qualification";
 import { bounded, classes, localDate, supportedCatalog, type Action, type Dose, type Fact, type PacedSlot, type Pin,
@@ -74,16 +74,7 @@ function release(pool: Pool, counts: { before: number; after: number },
 /** Funding is time-2 in each valuation. The paid balances additionally reflect the release schedule. */
 export class PacedWeek {
   readonly version: PacedPin["version"];
-  private readonly copies = new Set<string>();
-  private readonly intervals: [number, number][] = [];
   private readonly member: Week;
-  private overlaps([start, end]: [number, number]) {
-    return this.intervals.some(([s, e]) => s < end && start < e);
-  }
-  rememberInterval(interval: [number, number], copies: string[] = []) {
-    this.intervals.push([...interval]);
-    for (const id of copies) this.copies.add(id);
-  }
   private readonly standard: Week;
   private readonly monday: string;
   private readonly pools: Record<PacedSlot, Pool>;
@@ -97,7 +88,7 @@ export class PacedWeek {
       throw new Error("Invalid frequency schedule");
     const snapshot: Pin = { ...pin, version: "time-2" };
     const effort = pin.version === "time-5" ? structuredClone(pin) : undefined;
-    if (pin.version === "time-5" && pin.workout_providers?.some(p => ![...wearables,"app_recorder"].includes(p))) throw Error("Unsupported workout provider");
+    if (pin.version === "time-5" && pin.workout_providers?.some(provider => ![...workoutFamilies,"app_recorder"].includes(provider))) throw Error("Unsupported workout provider");
     this.member = new Week(snapshot, effort);
     this.standard = new Week({ ...snapshot, age: 48, sex: "2", gap: 0, coverage: 0, panel: 0, reserve: {} }, effort);
     this.monday = pin.week;
@@ -115,7 +106,6 @@ export class PacedWeek {
     if (this.closed) return this.rejection("week_sealed");
     const qualified = this.member.assess(action);
     if (typeof qualified === "string") return this.rejection(qualified);
-    if (qualified.interval && (this.overlaps(qualified.interval) || qualified.copy_ids?.some(id => this.copies.has(id)))) return this.rejection("unresolved_interval");
     const fact = withSchedule(qualified, action);
     if (fact === "invalid_schedule") return this.rejection(fact);
     const rejected = checkFact?.(fact);
@@ -129,7 +119,6 @@ export class PacedWeek {
       throw new Error("Invalid stored fact schedule");
     const counts = paced(fact.slot) ? this.member.dateCounts(fact) : null;
     const funded = { ...this.member.admitFact(fact), standard: this.standard.admitFact(fact).personal };
-    if (fact.interval) this.rememberInterval(fact.interval, fact.copy_ids);
     const credit = counts && paced(fact.slot)
       ? release(this.pools[fact.slot], counts, funded, fact.schedule_days)
       : funded;

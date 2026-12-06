@@ -367,12 +367,18 @@ test("hosted workout admission uses raw hardware evidence and keeps device-scope
   const source = {slug:"garmin",type:"wearable",device_id:"synthetic-hardware-a"};
   const first = await ingest(source), second = await ingest({...source,device_id:"synthetic-hardware-b"});
   assert.equal(first.dataOrigin?.normalizerVersion,"junction-workout.v2");
-  assert.notEqual(first.externalRef?.resourceId,second.externalRef?.resourceId);
+  const deviceKey = (session: typeof first) => {
+    const workout = session.fields?.workout;
+    assert.ok(workout && typeof workout === "object" && "deviceWorkoutKey" in workout);
+    return workout.deviceWorkoutKey;
+  };
+  assert.notEqual(deviceKey(first),deviceKey(second));
   assert.notEqual((await ingest({...source,type:"phone"},{sourceType:"watch"})).dataOrigin?.normalizerVersion,"junction-workout.v2");
   const apple = {slug:"apple-health-kit",type:"watch",app_id:"com.apple.health.00000000-0000-4000-8000-000000000001"};
   const watch = await ingest(apple);
   assert.equal(watch.dataOrigin?.normalizerVersion,"junction-workout.v2");
-  assert.notEqual(watch.externalRef?.resourceId,(await ingest({...apple,app_id:"com.apple.health.00000000-0000-4000-8000-000000000002"})).externalRef?.resourceId);
+  assert.notEqual(deviceKey(watch),deviceKey(await ingest({...apple,app_id:"com.apple.health.00000000-0000-4000-8000-000000000002"})));
+  assert.equal((await ingest({slug:apple.slug,type:"watch"},{app_id:apple.app_id})).dataOrigin?.normalizerVersion,"junction-workout.v2");
 });
 
 function normalizedEvents(snapshot: JunctionSnapshotInput | undefined) {

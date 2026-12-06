@@ -7,7 +7,7 @@ import { factSchema, storedPin, type OpenedRow, type Candidate } from "./earning
 import { weekGames } from "./game-facts";
 import { weekRecordings } from "./recorder-facts";
 import type { PacedPin } from "./types";
-import { vaultFacts } from "./vault-facts";
+import { dailyVaultFacts, legacyVaultFacts } from "./vault-facts";
 import { Week } from "./week";
 
 const frequencies = ["aerobic", "zone", "lift", "sauna"] as const;
@@ -53,7 +53,7 @@ function weeklyDoses(pin: PacedPin, candidates: Candidate[], receipts: OpenedRow
 
 async function historicalSources(member: string, past: PacedPin, pinned: boolean, catalog: string, inputs: YouInputs,
   dates: Set<string>, clock: Date, signal: AbortSignal) {
-  const vault = vaultFacts(inputs,pinned ? past : { ...past, version: "time-3" },clock,dates);
+  const vault = (pinned ? dailyVaultFacts : legacyVaultFacts)(inputs,past,clock,dates);
   const games = await weekGames(member,past.week,signal,"publication");
   const photos = await games.photos(clock,catalog,d => dates.has(d));
   if (pinned) return { candidates: vault.filter(c => c.action.kind === "steps_day"), unresolved: photos.unresolved, guards: [games.unchanged] };

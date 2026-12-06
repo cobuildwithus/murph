@@ -7,12 +7,21 @@ import { dbDate } from "../health-you/commitments/sealed";
 import { getPrisma } from "../prisma";
 import { healthTimeLookupKeys } from "../hosted-onboarding/contact-privacy-core";
 import { openTimeReceipts } from "./receipt";
-import { factSchema, type Candidate } from "./earning-week";
+import { factSchema, type Candidate, type TimedCandidate } from "./earning-week";
 import { WorkoutReservations, type Reservation } from "./workout-reservations";
 import { workoutIdentity } from "./ledger";
-import { digest, sourceCandidate, type ProjectedWorkout } from "./workout-source";
-import { workoutSpan } from "./typed-workout";
-import type { PacedPin } from "./types";
+import { sourceCandidate, type ProjectedWorkout } from "./workout-source";
+
+import type { MemberEvidence } from "../health-you/engine/model";
+import { workoutZoneEdges } from "../health-you/engine/workout-zones";
+
+function workoutAvailable(summary: unknown) {
+  if (!isObject(summary) || summary.workouts == null) return true;
+  const value = summary.workouts;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value > 0;
+  return typeof value === "string" && ["true","1","available","active","connected","ok","supported"].includes(value.trim().toLowerCase());
+}
 
 export async function connectedWorkoutProviders(db: Prisma.TransactionClient, member: string, week: string, zone: string) {
   const connections = await db.deviceConnection.findMany({ where: { userId: member, status: "active" },
@@ -30,7 +39,7 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
     include(c.provider,c.connectedAt);
     for (const s of c.sources) {
       const availability = s.resourceAvailabilitySummaryJson;
-      if (isObject(availability) && availability.workouts === false) continue;
+      if (!workoutAvailable(availability)) continue;
       include(s.sourceProviderSlug,s.firstSeenAt,c.provider === "junction");
     }
   }
@@ -38,23 +47,30 @@ export async function connectedWorkoutProviders(db: Prisma.TransactionClient, me
   return { workouts: [...providers].sort(), pace: [...pace].sort() };
 }
 
-export function workoutCandidates(pin: PacedPin, workouts: ProjectedWorkout[], recordings: Candidate[],
-  dates: Set<string>, zones: Set<string>, clock: Date, observedAt: string) {
-  const device = workouts.filter(w => Date.parse(w.end) <= +clock).map(w => sourceCandidate(w,pin.zone!,dates,zones,observedAt));
-  const ready = new Map<string,Candidate | null>();
-  const from = offset(pin.week,-1), through = offset(pin.week,7);
-  for (const c of [...recordings,...device]) {
-    const sourceId = c.sourceKind === "workout" ? c.sourceId : digest([c.action.provider,c.sourceId]);
-    const action = { ...c.action, id: sourceId, op: "workout", zones_allowed_on_day: zones.has(c.action.day) };
-    if (action.day < from || action.day > through || typeof workoutSpan(pin,action) === "string") continue;
-    const previous = ready.get(sourceId);
-    if (previous === undefined) ready.set(sourceId,{ ...c, action, sourceKind: "workout", sourceId });
-    else if (previous?.revision !== c.revision) ready.set(sourceId,null);
+export function workoutCandidates(zone: string, workouts: ProjectedWorkout[], recordings: Candidate[],
+  dates: Set<string>, zones: Set<string>, clock: Date, observedAt: string, evidence?: MemberEvidence) {
+  const ready = new Map<string,TimedCandidate | null>();
+  function include(candidate: TimedCandidate) {
+    const previous = ready.get(candidate.sourceId);
+    if (previous === undefined) ready.set(candidate.sourceId,candidate);
+    else if (previous?.revision !== candidate.revision) ready.set(candidate.sourceId,null);
   }
-  return [...ready.values()].filter(c => c !== null);
+  for (const recording of recordings) {
+    if (recording.action.op === "workout") include({ ...recording, action: recording.action, sourceKind: "workout" });
+  }
+  for (const workout of workouts) {
+    if (Date.parse(workout.end) > +clock) continue;
+    const candidate = sourceCandidate(workout,zone,dates,zones,observedAt);
+    if (!candidate) continue;
+    if (evidence && workout.bins?.length) {
+      candidate.action.edges = workoutZoneEdges({date:candidate.action.day},evidence,workout.provider);
+    }
+    include(candidate);
+  }
+  return [...ready.values()].filter(candidate => candidate !== null);
 }
 
-export async function knownWorkoutCopies(memberId: string, ids: string[]) {
+async function knownWorkoutCopies(memberId: string, ids: string[]) {
   const known = new Set<string>();
   for (let start = 0; start < ids.length; start += 512) {
     const batch = ids.slice(start,start+512);
@@ -66,14 +82,17 @@ export async function knownWorkoutCopies(memberId: string, ids: string[]) {
   return known;
 }
 
-/** Copy ownership is permanent. Only intervals near this week's dates can intersect it. */
-export async function readWorkoutReservations(memberId: string, week: string, candidates: Candidate[], signal: AbortSignal) {
-  const ids = [...new Set(candidates.filter(c => c.sourceKind === "workout").map(c => c.sourceId))];
-  const known = await knownWorkoutCopies(memberId,ids), spans: Reservation[] = [];
-  if (known.size < ids.length) {
-    const entries = getPrisma().healthTimeEntry;
-    const nearby = await entries.findMany({ where: { memberId, kind: { in: ["workout_alias","occurrence"] },
-      day: { gte: dbDate(offset(week,-2)), lte: dbDate(offset(week,8)) } } });
+/** Receipts own the reservation date, including aliases spanning midnight. */
+export async function readWorkoutReservations(memberId: string, candidates: Candidate[], signal: AbortSignal) {
+  const timed = candidates.filter(candidate => candidate.action.op === "workout");
+  const known = await knownWorkoutCopies(memberId,[...new Set(timed.map(candidate => candidate.sourceId))]);
+  const dates = new Set(timed.filter(candidate => !known.has(candidate.sourceId)).map(candidate => candidate.action.day));
+  const spans: Reservation[] = [];
+  if (dates.size) {
+    // Allow for midnight and a changed pin zone across the international date line.
+    const nearbyDays = new Set([...dates].flatMap(date => [-2,-1,0,1,2].map(delta => offset(date,delta))));
+    const nearby = await getPrisma().healthTimeEntry.findMany({ where: { memberId, kind: { in: ["workout_alias","occurrence"] },
+      day: { in: [...nearbyDays].map(dbDate) } } });
     for (const row of await openTimeReceipts(memberId,nearby,signal)) {
       if (row.kind === "workout_alias") spans.push({ owner: row.occurrenceId, day: row.day, interval: row.interval });
       if (row.kind !== "occurrence" || row.sourceKind !== "workout") continue;

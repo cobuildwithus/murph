@@ -12,13 +12,13 @@ const pin = { version: "time-3", week: monday, zone: "UTC", age: 50, sex: "1", e
   history: {}, reserve: {}, sleep_provider: "apple", step_provider: "apple", step_wear: "full" } satisfies Time3Pin;
 const close = offset(monday, 9);
 
-function action(kind: string, n: number, extra: Partial<Action> = {}): Action {
+function action(kind: string, n: number, extra: Partial<Extract<Action,{ op?: undefined }>> = {}): Action {
   const day = offset(monday, n);
   return { kind, dose: 1, id: kind + day, day, received: day, eligible_on_day: true, identity_resolved: true,
     complete: true, proof: "device", original: true, provider: "apple", minutes: 18, ...extra };
 }
-const lift = (n: number, extra: Partial<Action> = {}) => action("strength_session", n, extra);
-const sauna = (n: number, extra: Partial<Action> = {}) => action("traditional_sauna", n, { traditional: true, ...extra });
+const lift = (index: number, extra: Partial<Extract<Action,{ op?: undefined }>> = {}) => action("strength_session", index, extra);
+const sauna = (index: number, extra: Partial<Extract<Action,{ op?: undefined }>> = {}) => action("traditional_sauna", index, { traditional: true, ...extra });
 
 it("paces the pools independently and reconstructs the seal from admitted facts alone", () => {
   const w = openWeek(pin);
