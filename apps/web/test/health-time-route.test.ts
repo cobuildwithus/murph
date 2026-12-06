@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { GameSchedule } from "../src/lib/game/contract";
 import { POST } from "../app/api/game/v1/health/time/quote/route";
 import { catalogVersion, taskChoices } from "../src/lib/health-time/task-decision";
 import { GET } from "../app/api/game/v1/health/time/route";
@@ -166,26 +167,66 @@ it.each(["missing pin", "stale publication", "restricted", "no dose", "no class"
   },
 );
 
-it("withholds a first strength quote until its weekly frequency is known", async () => {
+it.each([{}, { lengthDays: 5 }])("withholds a first strength quote without a known weekly frequency %j", async terms => {
   setupWeek({});
-  const response = await quote("strength session");
+  const response = await postBody(JSON.stringify({ text: "strength session", ...terms }));
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({ amount: null });
+});
+
+function classifyTaskAs(choice: string) {
+  provider.mockResolvedValue({ answers: [
+    { type: "choice", name: "action", choice, confidence: 1,
+      probabilities: taskChoices.map(c => ({ value: c.value, probability: Number(c.value === choice) })) },
+    { type: "predicate", name: "amount", probability: 1 }, { type: "predicate", name: "single", probability: 1 },
+  ] });
+  cache.createMany.mockImplementation(({ data }) => {
+    cache.findUnique.mockResolvedValue(data);
+    cache.findMany.mockResolvedValue([data]);
+  });
+}
+
+function startGame(text: string, schedule: GameSchedule, lengthDays: number) {
+  games.mockResolvedValue([{ gameId: "fixture-game", seat: 1, joined: new Date(day), leftAt: null, zone: "UTC",
+    first: day, length: lengthDays, status: "live", owner: "fixture-creator",
+    terms: { v: 1, versions: [{ n: 1, fromDay: 0, schedule, stakes: [] }] },
+    encrypted: JSON.stringify({ v: 1, versions: [{ n: 1, stakes: [], tasks: [{ seat: 1, text }] }] }) }]);
+}
+
+it.each<{ schedule: GameSchedule; lengthDays?: number }>([
+  { schedule: { count: 2 }, lengthDays: 5 },
+  { schedule: { count: 2 }, lengthDays: 14 },
+  { schedule: { days: [4, 0] } },
+])("matches the live card for a bodyweight task with setup terms %j", async terms => {
+  setupWeek({});
+  classifyTaskAs("pullups");
+  const text = "Practice a set of eight pullups";
+  const setup = await postBody(JSON.stringify({ text, ...terms }));
+  expect(setup.status).toBe(200);
+  const { amount } = await setup.json();
+  expect(amount).toBeGreaterThan(0);
+
+  expect(cache.createMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ class: "pullups", dose: null }) }));
+  startGame(text, terms.schedule, terms.lengthDays ?? 7);
+  const live = await GET(req);
+  expect(live.status).toBe(200);
+  expect((await live.json()).cards).toEqual([{ gameId: "fixture-game", amount }]);
+});
+
+it.each([
+  { schedule: { count: 6 }, lengthDays: 5 }, { schedule: { count: 8 } }, { schedule: { count: 1.5 } },
+  { schedule: { days: [] } }, { schedule: { days: [1, 1] } }, { schedule: { days: [7] } },
+  { schedule: { days: [2], count: 1 } }, { schedule: null }, { lengthDays: 2 }, { lengthDays: 366 },
+])("rejects invalid game terms before pricing %j", async terms => {
+  expect((await postBody(JSON.stringify({ text: "pullups", ...terms }))).status).toBe(400);
+  expect(published).not.toHaveBeenCalled();
 });
 
 it.each(["Jog around the sundial for 26 minutes", "run for 32 minutes at 5 mph", "strength session"])(
   "prices a task before creation and on its live card with the same pin", async text => {
     setupWeek();
     const logs = captureLogs();
-    provider.mockResolvedValue({ answers: [
-      { type: "choice", name: "action", choice: "running", confidence: 1,
-        probabilities: taskChoices.map(c => ({ value: c.value, probability: Number(c.value === "running") })) },
-      { type: "predicate", name: "amount", probability: 1 }, { type: "predicate", name: "single", probability: 1 },
-    ] });
-    cache.createMany.mockImplementation(({ data }) => {
-      cache.findUnique.mockResolvedValue(data);
-      cache.findMany.mockResolvedValue([data]);
-    });
+    classifyTaskAs("running");
     const before = await quote(text);
     expect(before.status).toBe(200);
     const { amount } = await before.json();
@@ -198,10 +239,7 @@ it.each(["Jog around the sundial for 26 minutes", "run for 32 minutes at 5 mph",
     } else expect(provider).not.toHaveBeenCalled();
     expect(JSON.stringify(logs.map(log => log.mock.calls)).toLowerCase()).not.toContain(text.toLowerCase());
 
-    games.mockResolvedValue([{ gameId: "fixture-game", seat: 1, joined: new Date(day), leftAt: null, zone: "UTC",
-      first: day, length: 7, status: "live", owner: "fixture-creator",
-      terms: { v: 1, versions: [{ n: 1, fromDay: 0, schedule: { count: 2 }, stakes: [] }] },
-      encrypted: JSON.stringify({ v: 1, versions: [{ n: 1, stakes: [], tasks: [{ seat: 1, text }] }] }) }]);
+    startGame(text, { count: 2 }, 7);
     const live = await GET(req);
     expect(live.status).toBe(200);
     expect((await live.json()).cards).toEqual([{ gameId: "fixture-game", amount }]);

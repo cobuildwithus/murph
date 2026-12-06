@@ -47,7 +47,7 @@ async function typedGamePlan(text: string, memberId: string, revision: string, s
   const run = explicitRunPlan(text);
   if (run) return run;
   const task = await lookupTimeTask(text, memberId, revision, signal, "publication");
-  return task && task.dose !== null ? resolvedGamePlan(task, game) : null;
+  return task ? resolvedGamePlan(task, game) : null;
 }
 
 export function quoteTimeTask(auth: HostedNativeMemberAuth, raw: string, signal: AbortSignal,
