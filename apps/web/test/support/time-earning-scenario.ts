@@ -490,6 +490,56 @@ async function importJunctionWorkouts(vaultRoot: string, workouts: Record<string
   return replica.entities.flatMap(row => row.attributes.typedWorkout ? [projectedWorkout.parse(row.attributes.typedWorkout)] : []);
 }
 
+export async function stepWeekRides(auth: HostedNativeMemberAuth, workouts: boolean) {
+  const member = auth.member.id, week = offset(monday, 7);
+  vi.setSystemTime(noon(week));
+  vi.stubEnv("OPENAI_API_KEY", "");
+  vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
+  const name = await sealGameText({table: "game_profile", rowId: member, memberId: member, field: "first_name"}, "Fixture");
+  await getPrisma().gameProfile.create({data: {memberId: member, firstNameEncrypted: name!, timeZone: "UTC"}});
+  await getPrisma().deviceConnection.create({data: {id: randomUUID(), userId: member, provider: "junction",
+    providerAccountBlindIndex: randomUUID(), connectedAt: noon(monday), sources: {create: {id: randomUUID(),
+      sourceProviderSlug: "garmin", sourceInstanceKey: "cycle-watch", firstSeenAt: noon(monday), lastSeenAt: noon(week),
+      resourceAvailabilitySummaryJson: {workouts}}}}});
+  const source = launchInputs(week, false, true);
+  source.typedWorkouts = [];
+  const pub = await publication(member, week, source);
+  await reconcileTime(member, pub);
+  const pin = storedPin((await readTimeWeek(member, week)).rows)!.pin;
+  expect(pin).toMatchObject({version: "time-5", lane: "steps", step_provider: "garmin",
+    workout_providers: workouts ? ["app_recorder", "garmin"] : ["app_recorder"], pace_providers: workouts ? ["garmin"] : []});
+  const ride = await recorded(member, "ride", week, 7500);
+  await saveRecordedActivity(auth, ride);
+  await reconcileTime(member, pub);
+  const legacy = new PacedWeek({...pin, version: "time-3", lane: "steps"});
+  const evidence = {kind: "cycling", id: ride.id, day: week, received: week, original: true, identity_resolved: true,
+    eligible_on_day: true, complete: true};
+  const recordedCredit = legacy.apply({...evidence, dose: 30, proof: "recorder_summary", provider: "app_recorder",
+    elapsed_s: 1800, distance_m: 7500}).credit.standard;
+  expect(recordedCredit[1]).toBeGreaterThan(0);
+  const rides = async () => (await readTimeWeek(member, week)).rows.filter(r => r.kind === "occurrence" && r.class === "cycling");
+  expect(await rides()).toMatchObject([{standard: recordedCredit}]);
+  expect(await reconcileTime(member, pub)).toEqual([]);
+  expect(await rides()).toHaveLength(1);
+  if (!workouts) return;
+
+  const day = offset(week, 1);
+  vi.setSystemTime(noon(day));
+  const next = launchInputs(day, false, true);
+  next.typedWorkouts = [
+    {kind: "cycling", sourceId: "river-ride", provider: "garmin", start: day+"T07:00:00Z", end: day+"T07:40:00Z", movingMs: null, distance_m: null},
+    {kind: "running", sourceId: "track-run", provider: "garmin", start: day+"T08:00:00Z", end: day+"T08:30:00Z", movingMs: 1800000, distance_m: 4500},
+  ];
+  next.evidence.daily = next.evidence.daily?.filter(row => row.date !== week);
+  await reconcileTime(member, await publication(member, day, next));
+  const deviceCredit = legacy.apply({...evidence, id: "river-ride", day, received: day, proof: "device", provider: "garmin", dose: 40}).credit.standard;
+  expect(deviceCredit[1]).toBeGreaterThan(0);
+  expect(await rides()).toMatchObject([{standard: recordedCredit}, {standard: deviceCredit}]);
+  const run = (await readTimeWeek(member, week)).rows.find(r => r.kind === "occurrence" && r.class === "running");
+  expect(run).toMatchObject({sourceId: "track-run", settlement: {state: {fact: {method: "absolute"}}}});
+  expect(run?.kind === "occurrence" && run.standard[1]).toBeGreaterThan(0);
+}
+
 export async function typedRunScenario(auth: HostedNativeMemberAuth) {
   const member = auth.member.id, db = getPrisma(), week = offset(monday,7);
   vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 7).toString("base64url"));
@@ -512,7 +562,7 @@ export async function typedRunScenario(auth: HostedNativeMemberAuth) {
     const pub = await publication(member,week,source);
     await reconcileTime(member,pub);
     const pin = storedPin((await readTimeWeek(member,week)).rows)!.pin;
-    expect(pin).toMatchObject({ version: "time-5", lane: "steps_zones", workout_providers: ["app_recorder","whoop"], pace_providers: [] });
+    expect(pin).toMatchObject({ version: "time-5", lane: "steps", workout_providers: ["app_recorder","whoop"], pace_providers: [] });
     const quote = cardQuote({kind:"running",day:week,dose:30,distanceM:4500}, {pin,book:new PacedWeek(pin)}, {zones:[week],stepCounts:[]}, noon(week));
     expect(quote).not.toHaveProperty("plannedRun");
     expect((await readTime(auth)).runLines).toHaveLength(2);

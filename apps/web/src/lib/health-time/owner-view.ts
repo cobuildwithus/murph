@@ -4,6 +4,7 @@ import { commitmentIdeas } from "../health-you/commitments/page";
 import { readCommitments } from "../health-you/commitments/store";
 import type { readTimePublication } from "../health-you/read";
 import { estimateGoal, occurrenceId, replayWeek, storedPin, type OpenedRow } from "./earning-week";
+import { paceEligible } from "./typed-workout";
 import type { PacedPin } from "./types";
 import { isObject } from "../health-you/engine/model";
 import { weekGames } from "./game-facts";
@@ -94,8 +95,8 @@ export function cardQuote(plan: CardPlan, current: { pin: PacedPin; book: Return
   const target = { ...plan, id: occurrenceId(plan.kind,plan.day), eligible_on_day: true };
   if (plan.kind === "running" && pin.version === "time-3") return null;
   if (plan.kind !== "running" || pin.lane === "sessions") return { amount: book.estimate(target)?.standard[1] ?? null };
-  const provider = pin.pace_providers?.find(p => pin.workout_providers?.includes(p));
-  if (plan.distanceM !== undefined && provider && pub.zones.includes(plan.day) && pin.lane === "steps_zones") {
+  const provider = pin.pace_providers?.find(p => paceEligible(pin, p));
+  if (plan.distanceM !== undefined && provider && pub.zones.includes(plan.day)) {
     const planned_run = { provider, distance_m: plan.distanceM, moving_s: plan.dose*60 };
     const quote = book.estimate({ ...target,planned_run });
     return { amount: quote?.standard[1] ?? null, plannedRun: { movingSeconds: planned_run.moving_s, distanceMeters: plan.distanceM } };

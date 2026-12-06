@@ -9,9 +9,12 @@ const moderateNmPerMs = 1_162_304;
 const vigorousNmPerMs = 1_788_160;
 const maximumKmh = catalog.recorder_kmh.running[1];
 
-export function combined(pin: PacedPin) {
-  return pin.lane === "steps_zones" && pin.zones_ok && Boolean(pin.workout_providers?.length) &&
-    Boolean(pin.step_provider && pin.step_provider !== "research_hip");
+export function paceEligible(pin: PacedPin, provider: string) {
+  const stepOwned = pin.lane === "steps" || pin.lane === "steps_zones";
+  // Earlier combined pins encoded pace eligibility in the workout provider list.
+  const capable = pin.pace_providers?.includes(provider) ?? pin.lane === "steps_zones";
+  return stepOwned && pin.zones_ok && Boolean(pin.step_provider && pin.step_provider !== "research_hip") &&
+    capable && Boolean(pin.workout_providers?.includes(provider));
 }
 
 export function absoluteRun(plan: Plan, elapsedMs = Math.round(plan.dose * 60000)) {
@@ -49,8 +52,8 @@ export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Reject
 }
 
 function eligiblePace(pin: PacedPin, action: TimedAction) {
-  return combined(pin) && action.zones_allowed_on_day !== false && action.proof !== "recorder_summary" &&
-    pin.workout_providers?.includes(action.provider) ? absoluteRun(action,action.interval[1]-action.interval[0]) : null;
+  return action.zones_allowed_on_day !== false && action.proof !== "recorder_summary" &&
+    paceEligible(pin, action.provider) ? absoluteRun(action,action.interval[1]-action.interval[0]) : null;
 }
 
 function ambulatoryFact(pin: PacedPin, action: TimedAction): Fact | Rejection {

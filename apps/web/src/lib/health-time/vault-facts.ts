@@ -49,12 +49,13 @@ function restrictedOn(input: YouInputs, day: string, kind: "movement" | "pulse")
   return input.timeRestrictions?.some(period => period.kind === kind && period.from <= day && (!period.until || day < period.until));
 }
 
-function workoutLane(rows: Rows, stepProvider: string | null, providers: string[]): PacedPin["lane"] {
-  return rows.hip_minutes || rows.activity ? "full_day" : stepProvider && rows.steps
-    ? providers.length ? "steps_zones" : "steps" : rows.zone_intensity ? "zones" : "sessions";
+function movementLane(rows: Rows): PacedPin["lane"] {
+  if (rows.hip_minutes || rows.activity) return "full_day";
+  if (rows.zone_intensity) return rows.steps ? "steps_zones" : "zones";
+  return rows.steps ? "steps" : "sessions";
 }
 
-export function buildPin(input: YouInputs, week: string, providers: string[] = [], pace?: string[]): PacedPin | null {
+export function buildPin(input: YouInputs, week: string, providers: string[] = [], pace: string[] = []): PacedPin | null {
   if (!canPinWeek(input, week)) return null;
   const anchor = offset(week, -1);
   const data = withDatedConditions(input.evidence, anchor);
@@ -65,7 +66,7 @@ export function buildPin(input: YouInputs, week: string, providers: string[] = [
   const sleep_stream = rows.sleep_regularity ? null : selectedStream(rows, "sleep");
   const step_provider = step_stream?.split("|")[0] ?? null;
   const sleep_provider = sleep_stream?.split("|")[0] ?? null;
-  const lane = workoutLane(rows,step_provider,providers);
+  const lane = movementLane(rows);
   const payable = new Set(["lifting"]);
   if (["sessions","steps"].includes(lane)) payable.add("aerobic");
   if (["zones","steps_zones"].includes(lane)) payable.add("zone_intensity");

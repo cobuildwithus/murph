@@ -1,3 +1,6 @@
+import { ambulatoryWorkout, timeWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
+import { offset } from "../health-you/engine/model";
+import { classes } from "./types";
 import { absoluteRun, workoutPricingAction } from "./typed-workout";
 import { workoutCalendar } from "./workout-source";
 import { expect, it } from "vitest";
@@ -107,7 +110,7 @@ it("checks every reserved copy across midnight and remembers late aliases by ID"
 });
 
 it("requires a pace-capable connection and prices the same dose as the chosen proof", () => {
-  const pin = { ...buildPin(source(),monday)!, lane: "steps_zones" as const, step_stream: "garmin|wrist",
+  const pin = { ...buildPin(source(),monday)!, lane: "steps" as const, step_stream: "garmin|wrist",
     step_provider: "garmin", workout_providers: ["app_recorder","garmin"], pace_providers: ["garmin"] };
   const day = source().asOf;
   const plan = { day, kind: "running", dose: 25, distanceM: 2682.24 };
@@ -126,12 +129,49 @@ it("requires a pace-capable connection and prices the same dose as the chosen pr
   expect(cardQuote(plan,current,{ ...pub,stepCounts },clock)?.amount).toBeGreaterThan(0);
 });
 
+const nonAmbulatory = [...classes.keys()].filter(kind => timeWorkoutKind(kind) && !ambulatoryWorkout(kind));
+it.each(nonAmbulatory)("keeps the step week's recorder and device tariffs for %s", kind => {
+  const input = source();
+  input.evidence.daily = Array.from({length: 35}, (_, i) => ({
+    date: offset(monday, i - 35), key: "steps", source: "garmin", series_method: "wrist", steps: 6500,
+  }));
+  const pin = buildPin(input, monday, ["app_recorder", "garmin"], ["garmin"])!;
+  const start = Date.parse(monday + "T08:00:00Z");
+  for (const proof of ["recorder_summary", "device"]) {
+    const evidence = { id: "session", day: monday, received: monday, kind, proof, original: true,
+      provider: proof === "device" ? "garmin" : "app_recorder", complete: true, eligible_on_day: true,
+      identity_resolved: true, moving_s: 1800, elapsed_s: 1800, distance_m: 7200 };
+    const legacy = new PacedWeek({...pin, version: "time-3", lane: "steps"});
+    const expected = legacy.apply({...evidence, minutes: 30, dose: kind === "strength_session" ? 1 : 30});
+    const action = workoutPricingAction({...evidence, op: "workout", interval: [start, start + 1800000]})!;
+    expect(new PacedWeek(pin).apply(action), proof).toEqual(expected);
+  }
+});
+
+it("keeps the combined cap when a step week pays steps and typed pace", () => {
+  const pin = {...buildPin(source(), monday, ["garmin"], ["garmin"])!, lane: "steps" as const, step_provider: "garmin"};
+  const week = new PacedWeek(pin), combined = new PacedWeek({...pin, lane: "steps_zones"});
+  for (let i = 0; i < 7; i++) {
+    const day = offset(monday, i);
+    const steps = {id: day, day, kind: "steps_day", dose: 60000, received: day, proof: "device", provider: "garmin",
+      eligible_on_day: true, original: true, full_wear: true, complete: true, identity_resolved: true};
+    const start = Date.parse(day + "T06:00:00Z");
+    const run = workoutPricingAction({...steps, id: "run-" + day, kind: "running", op: "workout",
+      interval: [start, start + 1800000], movingMs: 1800000, distance_m: 4500})!;
+    for (const action of [steps, run]) {
+      const receipt = week.apply(action);
+      expect(receipt).toEqual(combined.apply(action));
+      if (i === 0) expect(receipt.credit.standard[1]).toBeGreaterThan(0);
+    }
+  }
+});
+
 it("prices a fractional-second run on its cleared Tuesday after a Monday restriction", () => {
   const input = source(), tuesday = input.asOf;
   input.timeRestrictions = [{ kind:"movement",from:monday,until:tuesday },{ kind:"pulse",from:monday,until:tuesday }];
   input.timeRestrictionFrom = monday;
   const dates = datedClearance(input).dates, zones = datedClearance(input).zones;
-  const pin = {...buildPin(input,monday,["garmin"])!,lane:"steps_zones" as const,step_provider:"garmin"};
+  const pin = {...buildPin(input,monday,["garmin"],["garmin"])!,lane:"steps" as const,step_provider:"garmin"};
   const publication = { dates, legacyDates:datedClearance(input).legacyDates };
   expect(quoteCleared(pin,publication,tuesday)).toBe(true);
   expect(quoteCleared({...pin,version:"time-3"},publication,tuesday)).toBe(false);

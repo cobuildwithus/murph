@@ -1,4 +1,4 @@
-import { multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { stepWeekRides, multiweekCard, travelingPins, correctedDeviceWorkout, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -86,6 +86,12 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
     try { await historicalReceiptScenario(await member(65),method); } finally { vi.useRealTimers(); }
   },30000);
+
+  it.each([false, true])("preserves step-week ride tariffs with Garmin workouts available=%s", async available => {
+    vi.useFakeTimers({toFake: ["Date"]});
+    vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
+    try { await stepWeekRides(await member(65), available); } finally { vi.useRealTimers(); }
+  }, 30000);
 
   it("prices typed wearable runs and deduplicates a recorder under the member lock", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

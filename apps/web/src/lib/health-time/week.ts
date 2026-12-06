@@ -1,6 +1,6 @@
 import { isObject, day, distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { timeWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
-import { absoluteRun, combined, selectWorkout } from "./typed-workout";
+import { absoluteRun, paceEligible, selectWorkout } from "./typed-workout";
 import { familyYears, pricingProfile } from "./pricing";
 import { qualify, validFactDose, type Rejection } from "./qualification";
 import { bounded, catalog, classes, localDate, supportedCatalog, validatePin, type Action, type Amounts, type Days,
@@ -27,10 +27,10 @@ function plannedSteps(m: Pin, day: string, dose: number): Dose | null {
 
 function plannedPace(pin: PacedPin | undefined, plan: Plan): Dose | null {
   const scenario = plan.planned_run;
-  if (pin?.version !== "time-5" || !combined(pin) || plan.kind !== "running" || !validSessionMinutes(plan.dose) ||
-      !isObject(scenario) || !pin.workout_providers?.includes(String(scenario.provider))) return null;
+  if (pin?.version !== "time-5" || plan.kind !== "running" || !validSessionMinutes(plan.dose) ||
+      !isObject(scenario) || !paceEligible(pin, String(scenario.provider))) return null;
   const estimate = absoluteRun({ ...plan, moving_s: scenario.moving_s, distance_m: scenario.distance_m });
-  const minutes = pin.zones_ok && estimate?.vig ? estimate.vig : 0;
+  const minutes = estimate?.vig ?? 0;
   return { slot: "zone", day: plan.day, dose: 2 * minutes, overlap: minutes };
 }
 

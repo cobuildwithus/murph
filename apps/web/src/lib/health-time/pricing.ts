@@ -77,7 +77,7 @@ export function familyYears(m: Pin, days: Days, profile: ReturnType<typeof prici
     if (used > cap) for (const slot of slots) logs[slot] *= cap / used;
   }
   const reserve = profile.reserve;
-  if (m.lane === "steps_zones") limit(["steps", "zone"], stepsZoneCap);
+  if (m.lane === "steps_zones" || overlap > 0) limit(["steps", "zone"], stepsZoneCap);
   limit(motion, Math.max(0, model.conditioning_cap - (reserve.motion ?? 0)));
 
   const weight = projectionWeight(m.age);
