@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { clinicalRawManifestV3Schema } from "@murphai/clinical-records";
-import { assertPathWithinVaultOnDisk } from "@murphai/core";
+import { assertPathWithinVaultOnDisk, resolveVaultPathOnDisk } from "@murphai/core";
 import { parseHostedClinicalRecordsRecordOutcomeRequest, type HostedClinicalRecordsRecordOutcomeRequest } from "@murphai/hosted-execution/clinical-records";
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import {
@@ -13,8 +13,16 @@ import {
 
 type Repeat = NonNullable<Awaited<ReturnType<typeof checkRepeatedClinicalPage>>>;
 export type ClinicalPagePayload = Pick<Checkpoint, "pages" | "attachments" | "documentAttachments">;
-type SavedPage = { previous: Repeat["previous"]; attachments: Checkpoint["attachments"] };
+type PageBytes = Pick<ClinicalPagePayload, "pages" | "attachments">;
+type SavedPage = Partial<PageBytes> & { manifestContent?: string; manifestSha256?: string; previous?: Repeat["previous"] };
+const prefixSchema = "clinical-retrieval-prefix.v2";
+export class InvalidClinicalRetrievalPrefix extends Error {}
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+
+function pendingPageDigest(page: Checkpoint["pages"][number]) {
+  const descriptor = [page.queryScopeId, page.sliceId, page.resourceType, page.pageUrlHash];
+  return createHash("sha256").update(JSON.stringify(descriptor)).update(page.content).digest("hex");
+}
 
 async function optionalJson(file: string) {
   try { return JSON.parse(await readFile(file, "utf8")); }
@@ -61,7 +69,6 @@ export class ClinicalRetrievalPrefix {
   private readonly identityHash: string;
   private anchor?: Checkpoint;
   private anchorHash?: string;
-  private dirty = false;
   length = 0;
   publishing = false;
   previous?: Repeat["previous"];
@@ -89,7 +96,7 @@ export class ClinicalRetrievalPrefix {
   }
 
   async discardOwnedPrefix() {
-    const progress = await optionalJson(await this.file("prefix/progress.json"));
+    const progress = await optionalJson(await this.file("prefix/progress.json")).catch(() => null);
     if (progress?.identity === this.identityHash) await rm(await this.file("prefix"), { recursive: true, force: true });
   }
 
@@ -103,25 +110,59 @@ export class ClinicalRetrievalPrefix {
     return hash(JSON.stringify(encodeClinicalFhirRetrievalCheckpoint(normalized, this.identity)));
   }
 
+  /** A null result requests eager replay from the v4 checkpoint. */
   async restore(anchor: Checkpoint) {
-    this.dirty = true;
-    const saved = await optionalJson(await this.file("prefix/progress.json"));
-    if (!saved) return anchor;
-    // An eager runner can advance (or clear) the portable anchor during rollback.
-    if (saved.schema !== "clinical-retrieval-prefix.v1" || saved.identity !== this.identityHash
-      || !anchor.pages.length || saved.anchor !== this.anchorDigest(anchor)) return anchor;
-    const { schema: _schema, identity: _id, identityHash: _hash, ...live } = encodeClinicalFhirRetrievalCheckpoint(saved.live, this.identity);
-    this.length = live.batchIndex - anchor.batchIndex;
-    if (this.length < 1) throw new Error("Invalid clinical prefix length.");
-    this.anchor = anchor;
-    this.anchorHash = saved.anchor;
-    this.publishing = saved.publishing === true;
-    const { previous } = await this.page(this.length - 1);
-    if (hash(previous.manifestContent) !== live.previousBatch?.sha256 || previous.manifestPath !== live.previousBatch.manifestPath) {
-      throw new Error("Clinical prefix predecessor mismatch.");
+    try {
+      const saved = await optionalJson(await this.file("prefix/progress.json"));
+      if (!saved || !anchor.pages.length || saved.identity !== this.identityHash
+        || ![prefixSchema, "clinical-retrieval-prefix.v1"].includes(saved.schema)
+        || saved.anchor !== this.anchorDigest(anchor)) return anchor;
+      // An eager writer can commit the anchor's batch and crash before moving its v4 cursor.
+      const slot = await resolveVaultPathOnDisk(this.vaultRoot, this.manifestPath(anchor.batchIndex));
+      if (saved.publishing !== true && await stat(slot.absolutePath, { throwIfNoEntry: false })) return null;
+      this.anchor = anchor;
+      this.anchorHash = saved.anchor;
+      this.length = saved.live.batchIndex - anchor.batchIndex;
+      if (!Number.isSafeInteger(this.length) || this.length < 1) throw new Error("Invalid clinical prefix length.");
+      this.publishing = saved.publishing === true;
+      const checkpoint = await this.pendingCheckpoint(saved.live, saved.pendingPageSha256);
+      const { schema: _schema, identity: _id, identityHash: _hash, ...live } = encodeClinicalFhirRetrievalCheckpoint(checkpoint, this.identity);
+      const { previous } = await this.page(this.length - 1);
+      if (hash(previous.manifestContent) !== live.previousBatch?.sha256 || previous.manifestPath !== live.previousBatch.manifestPath) {
+        throw new Error("Clinical prefix predecessor mismatch.");
+      }
+      this.previous = previous;
+      return live;
+    } catch {
+      this.finish();
+      return null;
     }
-    this.previous = previous;
-    return live;
+  }
+
+  private async pendingCheckpoint(live: Checkpoint, pendingPageSha256?: string) {
+    if (!pendingPageSha256) {
+      if (live.totalBodyBytes && !live.pages.length) throw new Error("Missing clinical pending page.");
+      return live;
+    }
+    const pending = await this.readSlot(this.length);
+    if (pending.pages?.length !== 1 || pendingPageDigest(pending.pages[0]!) !== pendingPageSha256) {
+      throw new Error("Clinical pending page mismatch.");
+    }
+    // Before progress commits, the slot can contain bytes whose ticket is still pending.
+    const accepted = new Set(live.documentAttachments.flatMap(doc => doc.status === "downloaded" ? [doc.relativePath] : []));
+    return { ...live, pages: pending.pages, attachments: pending.attachments?.filter(file => accepted.has(file.relativePath)) };
+  }
+
+  private manifestPath(batchIndex: number) {
+    return `raw/clinical/fhir/${this.identity.connectionId}/${this.identity.retrievalJobId}-batch-${batchIndex}/manifest.json`;
+  }
+
+  private async readSlot(index: number): Promise<SavedPage> {
+    return JSON.parse(await readFile(await this.file(`prefix/${index}.json`), "utf8"));
+  }
+
+  private async writeSlot(page: SavedPage) {
+    await writeJsonFileAtomic(await this.file(`prefix/${this.length}.json`), page, { mode: 0o600 });
   }
 
   async persist(checkpoint: Checkpoint) {
@@ -130,9 +171,11 @@ export class ClinicalRetrievalPrefix {
       await this.cleanup();
       return;
     }
-    const live = encodeClinicalFhirRetrievalCheckpoint(checkpoint, this.identity);
-    await writeJsonFileAtomic(await this.file("prefix/progress.json"), { schema: "clinical-retrieval-prefix.v1", identity: this.identityHash,
-      anchor: this.anchorHash, publishing: this.publishing, live }, { mode: 0o600 });
+    const { pages, attachments, ...live } = encodeClinicalFhirRetrievalCheckpoint(checkpoint, this.identity);
+    if (pages.length) await this.writeSlot({ pages, attachments });
+    await writeJsonFileAtomic(await this.file("prefix/progress.json"), { schema: prefixSchema, identity: this.identityHash,
+      anchor: this.anchorHash, publishing: this.publishing, live: { ...live, pages: [], attachments: [] },
+      ...(pages.length ? { pendingPageSha256: pendingPageDigest(pages[0]!) } : {}) }, { mode: 0o600 });
   }
 
   async append(checkpoint: Checkpoint, repeated: Repeat) {
@@ -140,10 +183,9 @@ export class ClinicalRetrievalPrefix {
       this.anchor = structuredClone(checkpoint);
       this.anchorHash = this.anchorDigest(checkpoint);
     }
-    this.dirty = true;
-    await writeJsonFileAtomic(await this.file(`prefix/${this.length}.json`), {
-      previous: repeated.previous, attachments: checkpoint.attachments,
-    } satisfies SavedPage, { mode: 0o600 });
+    // Page zero already lives in v4. Later pages keep their bytes at the same ordinal as they move from pending to verified.
+    await this.writeSlot({ ...(this.length ? { pages: checkpoint.pages, attachments: checkpoint.attachments } : {}),
+      manifestContent: repeated.previous.manifestContent, manifestSha256: repeated.manifestSha256 });
     this.length++;
     this.previous = repeated.previous;
     if (this.length === 2 && !this.anchor.errors.length) {
@@ -153,18 +195,28 @@ export class ClinicalRetrievalPrefix {
   }
 
   async page(index: number) {
-    const { previous, attachments }: SavedPage = JSON.parse(await readFile(await this.file(`prefix/${index}.json`), "utf8"));
-    const manifest = clinicalRawManifestV3Schema.parse(JSON.parse(previous.manifestContent));
-    const file = manifest.resourceFiles[0]!;
-    const content = previous.page.content;
-    if (manifest.connectionId !== this.identity.connectionId || manifest.batch?.runId !== this.identity.retrievalJobId
-      || manifest.batch.index !== this.anchor!.batchIndex + index || file.sha256 !== hash(content) || file.relativePath !== previous.page.relativePath) {
-      throw new Error("Clinical prefix page does not match its accepted batch.");
+    try {
+      const saved = await this.readSlot(index);
+      const manifestContent = saved.manifestContent ?? saved.previous?.manifestContent;
+      if (!manifestContent || (saved.manifestContent && hash(manifestContent) !== saved.manifestSha256)) {
+        throw new Error("Invalid clinical prefix manifest.");
+      }
+      const manifest = clinicalRawManifestV3Schema.parse(JSON.parse(manifestContent));
+      const file = manifest.resourceFiles[0]!;
+      const bytes = index === 0 ? this.anchor! : saved;
+      const content = bytes.pages?.[0]?.content ?? saved.previous?.page.content;
+      const batchIndex = this.anchor!.batchIndex + index;
+      if (content === undefined || !bytes.attachments || manifest.connectionId !== this.identity.connectionId || manifest.batch?.runId !== this.identity.retrievalJobId
+        || manifest.batch.index !== batchIndex || file.sha256 !== hash(content)) throw new Error("Clinical prefix page mismatch.");
+      const { queryScopeId, sliceId, resourceType, pageUrlHash } = file;
+      const payload: ClinicalPagePayload = { pages: [{ content, queryScopeId, sliceId, resourceType, pageUrlHash }],
+        attachments: bytes.attachments, documentAttachments: manifest.documentAttachments ?? [] };
+      encodeClinicalFhirRetrievalCheckpoint({ ...this.anchor, ...payload, totalBodyBytes: Buffer.byteLength(content) }, this.identity);
+      const previous = { manifestContent, manifestPath: this.manifestPath(batchIndex), page: { content, relativePath: file.relativePath } };
+      return { previous, payload };
+    } catch (cause) {
+      throw new InvalidClinicalRetrievalPrefix("Unusable staged clinical page.", { cause });
     }
-    const { queryScopeId, sliceId, resourceType, pageUrlHash } = file;
-    const payload: ClinicalPagePayload = { pages: [{ content, queryScopeId, sliceId, resourceType, pageUrlHash }],
-      attachments, documentAttachments: manifest.documentAttachments ?? [] };
-    return { previous, payload };
   }
 
   async beginPublication(checkpoint: Checkpoint) {
@@ -190,7 +242,6 @@ export class ClinicalRetrievalPrefix {
   }
 
   async cleanup() {
-    if (this.dirty) await rm(await this.file("prefix"), { recursive: true, force: true });
-    this.dirty = false;
+    await rm(await this.file("prefix"), { recursive: true, force: true });
   }
 }

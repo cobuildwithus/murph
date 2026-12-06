@@ -146,9 +146,12 @@ landing; record the chosen posture here so the decision is reviewable.
   grow with real changes and conservative fallbacks.
   Under `.runtime/operations/clinical-records/retrieval-resume/`, each connection
   replaces one terminal outcome so a redelivered run returns its original counts.
-  During lookahead, encrypted workspace snapshots also carry one progress file
-  and one payload per verified predecessor in the active slice. Progress records
-  each accepted page and document. A changed suffix can replay those exact bytes.
+  During lookahead, encrypted snapshots carry a progress file and one file per
+  staged page, including a pending page while its documents arrive. The v4
+  checkpoint holds the first page and its downloads. Its staged file holds
+  the manifest and its digest. Each later page keeps its body and downloads in the same file
+  through verification. The progress file records the cursor and accepted
+  document descriptors so a changed suffix can replay those exact bytes.
   The runner removes the staged files after saving the ordinary v4 cursor or
   terminal outcome. Only the latest outcome survives between syncs.
 

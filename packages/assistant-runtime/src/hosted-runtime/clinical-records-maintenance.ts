@@ -36,7 +36,7 @@ import {
   createHostedBackgroundMaintenanceCancellation,
 } from "./background-maintenance-cancellation.ts";
 
-import { ClinicalRetrievalPrefix, readCompletedAuthorizationOutcome, type ClinicalPagePayload } from "./clinical-retrieval-prefix.ts";
+import { ClinicalRetrievalPrefix, InvalidClinicalRetrievalPrefix, readCompletedAuthorizationOutcome, type ClinicalPagePayload } from "./clinical-retrieval-prefix.ts";
 import { fetchPendingClinicalDocuments, stageClinicalPageDocuments } from "./clinical-records-maintenance-documents.ts";
 import { admitHostedClinicalEnrichmentWake } from "./clinical-enrichment-wake.ts";
 
@@ -111,7 +111,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
   shouldYieldClinicalRecords?: (() => boolean) | null;
   vaultRoot: string;
   wake: HostedExecutionClinicalRecordsSyncRequestedWake;
-}): Promise<HostedClinicalRecordsSyncMetrics> {
+}, replayAnchor = false): Promise<HostedClinicalRecordsSyncMetrics> {
   const port = input.clinicalRecordsPort;
   if (!port) {
     throw new HostedClinicalRecordsRuntimeError(
@@ -141,12 +141,14 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
   let checkpointIdentity: ClinicalFhirRetrievalCheckpointIdentity;
   let recoveringAuthorizationRequired = false;
   if (readResponse.status === "unavailable") {
-    const record = await vaultModule.readClinicalFhirRetrievalCheckpointForRun({ identity: input.wake, vaultRoot: input.vaultRoot });
+    const readCheckpoint = () => vaultModule.readClinicalFhirRetrievalCheckpointForRun({ identity: input.wake, vaultRoot: input.vaultRoot });
     if (readResponse.errorCode !== HOSTED_CLINICAL_RECORDS_AUTHORIZATION_REQUIRED_ERROR_CODE) {
+      const record = await readCheckpoint().catch(() => null);
       if (record) await new ClinicalRetrievalPrefix(input.vaultRoot, record.identity).discardOwnedPrefix();
       await vaultModule.clearClinicalFhirRetrievalCheckpoint({ identity: input.wake, vaultRoot: input.vaultRoot });
       return unavailableClinicalRecordsSync();
     }
+    const record = await readCheckpoint();
     if (!record) {
       const outcome = await readCompletedAuthorizationOutcome(input.vaultRoot, input.wake);
       return outcome ? { counts: outcome.counts, status: outcome.status, outcome } : unavailableClinicalRecordsSync();
@@ -195,11 +197,11 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
   };
   const completedOutcome = await prefix.completed();
   if (completedOutcome) {
-    await prefix.discardOwnedPrefix();
     await clear();
     return { counts: completedOutcome.counts, outcome: completedOutcome, status: completedOutcome.status };
   }
-  checkpoint = await prefix.restore(checkpoint);
+  const resumed = await resumeRetrievalCheckpoint(checkpoint, prefix, replayAnchor);
+  checkpoint = resumed.checkpoint;
   let hasAdmittedPage = checkpoint.successfulPageCount > checkpoint.pages.length;
   const persist = () => prefix.persist(checkpoint);
   await persist();
@@ -334,7 +336,7 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
     throwIfPreempted(input);
   };
   try {
-    await flushBatch(resumedPageIndex(checkpoint, prefix));
+    await flushBatch(resumed.pageIndex);
   retrieval: for (
     let resourceIndex = checkpoint.currentResourceIndex;
     resourceIndex < retrievalWork.length;
@@ -484,6 +486,10 @@ async function runHostedClinicalRecordsSyncWakeLaneWithCancellation(input: {
   }
 
   } catch (error) {
+    if (error instanceof InvalidClinicalRetrievalPrefix) {
+      await prefix.cleanup();
+      return runHostedClinicalRecordsSyncWakeLaneWithCancellation(input, true);
+    }
     if (isClinicalFhirSnapshotRejectedError(error)) {
       return await fail("snapshot_rejected");
     }
@@ -532,11 +538,13 @@ async function loadClinicalRecordsVaultModule(): Promise<ClinicalRecordsVaultMod
   );
 }
 
-function resumedPageIndex(checkpoint: ClinicalFhirRetrievalCheckpoint, prefix: ClinicalRetrievalPrefix) {
-  if (prefix.length) return prefix.length;
+async function resumeRetrievalCheckpoint(anchor: ClinicalFhirRetrievalCheckpoint, prefix: ClinicalRetrievalPrefix, replayAnchor: boolean) {
+  const checkpoint = replayAnchor ? null : await prefix.restore(anchor);
+  if (!checkpoint) return { checkpoint: anchor };
+  if (prefix.length) return { checkpoint, pageIndex: prefix.length };
   // A saved continuation from an eager runner already has a physical predecessor.
-  if (checkpoint.seenCursors.length || checkpoint.pages[0]?.pageUrlHash) return undefined;
-  return 0;
+  const continuation = checkpoint.seenCursors.length || checkpoint.pages[0]?.pageUrlHash;
+  return { checkpoint, pageIndex: continuation ? undefined : 0 };
 }
 
 const PAGINATION_REPLAYED = "pagination-replayed";

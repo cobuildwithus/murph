@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -53,6 +53,137 @@ beforeEach(async () => { vaultRoot = await mkdtemp(path.join(tmpdir(), "murph-cl
 afterEach(async () => { vi.useRealTimers(); await rm(vaultRoot, { force: true, recursive: true }); });
 
 describe("hosted clinical records maintenance", () => {
+  it.each(["published anchor", "damaged progress", "damaged first page", "torn append"])(
+    "resumes the second slice after a %s", async fault => {
+      await initializeVault({ vaultRoot, timezone: "UTC" });
+      let run = createQueryRun(["series", "correction"]);
+      let pause = false;
+      const url = (n: number) => `https://ehr.example.test/fhir/Observation?page=${n}`;
+      const port = createPort({ readRun: async () => ({ status: "ready", run }), fetchPage: async request => {
+        const page = Number(request.cursor ?? 0);
+        if (pause && page === 2) throw new Error("Interrupted continuation");
+        const series = request.queryScopeId === "series";
+        const next = series && page < 2 ? String(page + 1) : null;
+        const resource = lab(`${request.queryScopeId}-${page}`);
+        if (!series || (fault === "damaged first page" && page === 2)) {
+          resource.valueQuantity.value += run.generation;
+          resource.meta.lastUpdated = run.fetchedAt;
+        }
+        return { status: "page", body: bundle([resource], next ? url(page + 1) : undefined), nextCursor: next,
+          ...(page ? { pageUrlHash: hash(url(page)) } : {}) };
+      } });
+      const sync = () => runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot,
+        wake: { ...WAKE, runId: run.runId, generation: run.generation } });
+      await sync();
+      run = { ...run, runId: "roll-forward", retrievalJobId: "roll-forward", generation: 2, fetchedAt: "2026-10-02T12:00:00.000Z" };
+      pause = true;
+      await expect(sync()).rejects.toThrow("Interrupted continuation");
+      pause = false;
+      const prefix = path.join(vaultRoot, ".runtime/operations/clinical-records/retrieval-resume", hash(run.connectionId), "prefix");
+      const firstManifest = path.join(vaultRoot, "raw/clinical/fhir", run.connectionId, run.retrievalJobId + "-batch-0/manifest.json");
+      let published;
+      if (fault === "published anchor") {
+        const anchor = (await readClinicalFhirRetrievalCheckpointForRun({ vaultRoot, identity: run }))!.checkpoint;
+        const scope = run.retrievalSlices[0]!;
+        await importClinicalFhirSnapshot({ ...run, retrievalSlices: [scope], vaultRoot, pages: anchor.pages,
+          attachments: anchor.attachments, documentAttachments: anchor.documentAttachments, completedRetrievalSlices: [],
+          retrievalJobId: run.retrievalJobId + "-batch-0", batch: { runId: run.retrievalJobId, index: 0,
+            continuesWith: { queryScopeId: scope.queryScopeId, sliceId: scope.sliceId, pageUrlHash: hash(url(1)) } } });
+        published = await readFile(firstManifest, "utf8");
+      } else if (fault === "torn append") {
+        await copyFile(path.join(prefix, "0.json"), path.join(prefix, "2.json"));
+      } else if (fault === "damaged first page") {
+        const file = path.join(prefix, "0.json");
+        const page = JSON.parse(await readFile(file, "utf8"));
+        page.manifestContent = page.manifestContent.replace('"queryScopeId": "series"', '"queryScopeId": "correction"');
+        await writeFile(file, JSON.stringify(page));
+      } else {
+        await writeFile(path.join(prefix, "progress.json"), "{");
+      }
+      const result = await sync();
+      expect(result.counts.supersededCount).toBe(fault === "damaged first page" ? 2 : 1);
+      expect(result.outcome?.errorCode).toBe(fault === "torn append" ? undefined : "pagination-replayed");
+      if (published) expect(await readFile(firstManifest, "utf8")).toBe(published);
+      if (fault !== "torn append") {
+        const last = JSON.parse(await readFile(firstManifest.replace("-batch-0/", "-batch-3/"), "utf8"));
+        expect(last.retrievalSlices[0].queryScopeId).toBe("correction");
+        expect(last.batch.previous.manifestPath).toContain("-batch-2/");
+      }
+      await expect(stat(prefix)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+  it.each(["{", JSON.stringify({ schema: "future-checkpoint" })])("discards an unreadable obsolete checkpoint", async content => {
+    const root = path.join(vaultRoot, ".runtime/operations/clinical-records");
+    await mkdir(root, { recursive: true });
+    const file = path.join(root, hash(WAKE.runId + "\n" + WAKE.generation) + ".json");
+    await writeFile(file, content);
+    const port = createPort({ readRun: async () => ({ status: "unavailable", retryable: false, errorCode: "run-already-terminal" }) });
+    expect(await run(port, successfulImport())).toMatchObject({ status: "unavailable", outcome: null });
+    await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(port.fetchPage).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("stores each accepted document once and resumes with pending page corruption=%s", async corrupt => {
+    await initializeVault({ vaultRoot, timezone: "UTC" });
+    let descriptor = documentRun();
+    let paused = false;
+    let interruptNext = false;
+    let pauseAfterDownload = true;
+    const url = (p: number) => `https://ehr.example.test/fhir/DocumentReference?page=${p}`;
+    const content = (id: string) => documentResponse(id + "x".repeat(1_000_000));
+    const port = createPort({ readRun: async () => ({ status: "ready", run: descriptor }), fetchPage: async request => {
+      const page = Number(request.cursor ?? 0);
+      if (interruptNext && page === 5) throw new Error("Interrupted at next page");
+      const id = "doc-" + page;
+      const body = bundle([{ resourceType: "DocumentReference", id, status: "current", meta: { lastUpdated: RUN.fetchedAt },
+        subject: { reference: "Patient/patient-1" }, date: RUN.fetchedAt, content: [{ attachment: { contentType: "text/plain", url: "Binary/" + id } }] }],
+        page < 5 ? url(page + 1) : undefined);
+      return { status: "page", body, nextCursor: page < 5 ? String(page + 1) : null, ...(page ? { pageUrlHash: hash(url(page)) } : {}),
+        documents: [{ parentPageSha256: hash(body), resourceType: "DocumentReference", resourceId: id, attachmentIndex: 0, ticket: id }] };
+    }, fetchDocument: async ({ ticket }) => {
+      if (descriptor.generation === 2 && ticket === "doc-4" && pauseAfterDownload) paused = true;
+      return content(ticket);
+    } });
+    const sync = () => runHostedClinicalRecordsSyncWakeLane({ clinicalRecordsPort: port, vaultRoot,
+      wake: { ...WAKE, generation: descriptor.generation, runId: descriptor.runId }, shouldYieldClinicalRecords: () => paused });
+    await sync();
+    await drainClinicalEnrichment();
+    descriptor = { ...descriptor, generation: 2, runId: "doc-repeat", retrievalJobId: "doc-repeat", fetchedAt: "2026-10-02T12:00:00.000Z" };
+    port.fetchDocument.mockClear();
+    expect((await sync()).status).toBe("yielded");
+    const root = path.join(vaultRoot, ".runtime/operations/clinical-records");
+    const anchor = hash("doc-repeat\n2") + ".json";
+    const entries = (await readdir(root, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()
+      && (entry.name === anchor || path.basename(entry.parentPath) === "prefix"));
+    const files = await Promise.all(entries.map(entry => readFile(path.join(entry.parentPath, entry.name), "utf8")));
+    const tickets = Array.from({ length: 6 }, (_, index) => "doc-" + index);
+    const copies = tickets.map(id => files.reduce((n, file) => n + file.split(content(id).contentBase64).length - 1, 0));
+    console.info("Clinical document checkpoint", { files: files.length, bytes: files.reduce((n, f) => n + Buffer.byteLength(f), 0), copies });
+    expect(copies).toEqual([1, 1, 1, 1, 1, 0]);
+    const progress = path.join(root, "retrieval-resume", hash(descriptor.connectionId), "prefix/progress.json");
+    const beforeAppend = await readFile(progress);
+    expect(beforeAppend.includes(content("doc-4").contentBase64)).toBe(false);
+    paused = false;
+    pauseAfterDownload = false;
+    if (corrupt) {
+      const file = path.join(path.dirname(progress), "4.json");
+      const pending = JSON.parse(await readFile(file, "utf8"));
+      pending.pages[0].pageUrlHash = hash("different continuation");
+      await writeFile(file, JSON.stringify(pending));
+      const result = await sync();
+      expect(result).toMatchObject({ status: "partial", outcome: { errorCode: "pagination-replayed" }, counts: { fetchedPageCount: 6 } });
+      expect(result.counts.rawFileCount).toBeGreaterThan(0);
+      return;
+    }
+    interruptNext = true;
+    await expect(sync()).rejects.toThrow("Interrupted at next page");
+    // The verified page is on disk, but its progress update was lost.
+    await writeFile(progress, beforeAppend);
+    interruptNext = false;
+    expect(await sync()).toMatchObject({ status: "completed", counts: { fetchedPageCount: 6, rawFileCount: 0 } });
+    expect(port.fetchDocument.mock.calls.map(([request]) => request.ticket)).toEqual(tickets);
+  });
+
   it.each([true, false])("resumes a pending v4 page or a physical eager continuation (baseline indexed=%s)", async indexed => {
     await initializeVault({ vaultRoot, timezone: "UTC" });
     const nextUrl = "https://ehr.example.test/fhir/Observation?page=two";

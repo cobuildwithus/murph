@@ -1159,9 +1159,13 @@ expire during a document request, the runner returns the counts with
 even if later evidence would change a fresh comparison.
 
 An older runner can resume from the ordinary v4 checkpoint at the first
-pending page and may publish another copy. If the live cursor is unavailable
-after multiple speculative pages, the checkpoint carries a pagination warning
-because the provider may replace URLs Web already counted.
+pending page and may publish another copy. If it commits that page before
+saving its cursor, the upgraded runner replays the occupied batch before
+allocating a slot to another slice. An unreadable comparison also falls back
+to v4. An obsolete wake discards its checkpoint even if its format is newer.
+If the live cursor is unavailable after multiple speculative pages, the
+checkpoint carries a pagination warning because the provider may replace URLs
+Web already counted.
 Original pages, attachments, terminal jobs, change receipts and witnesses remain
 at their published paths. A correction can cost a complete affected slice.
 Repeated unchanged facts use existing canonical idempotency; newer comparable
