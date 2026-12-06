@@ -9,7 +9,7 @@ import { getPrisma } from "../prisma";
 import { occurrenceId, type Candidate } from "./earning-week";
 
 import { timeWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
-import { digest } from "./workout-source";
+import { recorderSourceId } from "./workout-source";
 import { validTimedSummary } from "./qualification";
 type Row = Pick<HealthActivity, "id" | "memberId" | "day" | "createdAt" | "summaryEncrypted">;
 
@@ -30,7 +30,7 @@ function recording(row: Row, summary: Awaited<ReturnType<typeof openRecordedActi
   const received = toLocalDayKey(row.createdAt,zone);
   if (!earningDay) return { observedAt, revision, sourceId:row.id, sourceKind:"recorder",
     action:{...evidence,id:occurrenceId(kind,row.day),day:row.day,received,dose:summary.movingSec/60} };
-  const start = Date.parse(summary.startedAt), day = earningDay(start), id = digest(["app_recorder",row.id]);
+  const start = Date.parse(summary.startedAt), day = earningDay(start), id = recorderSourceId(row.id);
   const action: WorkoutInput = { ...evidence,id,day,received,op:"workout",moving_s:summary.movingSec,interval:[start,start+summary.elapsedSec*1000] };
   return validTimedSummary(action) ? {observedAt,revision,sourceId:id,sourceKind:"workout",action} : null;
 }
