@@ -9,6 +9,6 @@
     "summary": "Health now shows how much time your runs, walks, rides, hikes, strength days, good step days and sleep add to your life, by the age model's estimate, with a running total and your latest entries.",
     "details": "Each kind of habit counts once a day, and every amount uses one standard price for everyone. Workouts count from your watch, ring or band, or a recording in the app, and a strength day can also come from your photo on a strength challenge. A run your wearable logs at 4 mph or faster adds more than its steps alone, and a run that two of your devices send counts once. Friends you play games with can compare weekly and monthly totals in Rankings when you both have health data consent on; they see totals, not the habits behind them. Update to the latest app to see your total.",
     "relevanceTags": ["health", "games", "progress"],
-    "sourcePullRequests": [5670, 5681, 5683, 5686]
+    "sourcePullRequests": [5670, 5681, 5683, 5686, 5689]
   }
 }
