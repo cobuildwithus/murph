@@ -26,7 +26,7 @@ function runEntry(r: OpenedRow, amount: number) {
 
 export function balanceView() {
   const result = { balance: 0, week: 0, today: 0, since: null as string | null,
-    entries: [] as { id: number; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
+    entries: [] as { id: number; runId?: string; label: string; day: string; amount: number; kind: "occurrence" | "week_seal" }[],
     groups: [] as { key: string; label: string; count: number; amount: number }[] };
   const runLines: { id: string; day: string; label: string; effortAmount: number; method?: string }[] = [];
   const strengthDays = new Set<string>();
@@ -52,7 +52,7 @@ export function balanceView() {
       g.amount += amount;
     } else {
       const split = r.settlement.state.byClass;
-      if (split && typeof split === "object" && !Array.isArray(split)) {
+      if (isObject(split)) {
         for (const [kind, value] of Object.entries(split)) if (typeof value === "number" && value > 0) group(kind).amount += value;
       }
     }
@@ -61,7 +61,7 @@ export function balanceView() {
     if (!amount) return;
     if (!result.since || r.day < result.since) result.since = r.day;
     if (result.entries.length < 20) result.entries.push({ id: r.sequence, label: r.kind === "week_seal" ? "Weekly adjustment" : label(r.class)[2],
-      day: r.day, amount, kind: r.kind });
+      day: r.day, amount, kind: r.kind, ...(run && { runId: run.id }) });
   }, finish() {
     result.groups = [...groups.values()].filter(g => g.count > 0).sort((a,b) => b.amount-a.amount || a.key.localeCompare(b.key));
     return { ...result, ...(runLines.length > 0 && { runLines }) };

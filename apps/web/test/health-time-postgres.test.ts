@@ -35,7 +35,7 @@ const versions = { modelVersion: "fixture-model", catalogVersion: "fixture-catal
 function pin(weekStart = monday): TimeProposal {
   return { kind: "week_pin", weekStart, version: 1, state: { fixture: [true, 2, null] } };
 }
-function fact(amount: number, date = today, stableClass = "fixture-class"): TimeProposal {
+function fact(amount: number, date = today, stableClass = "fixture-class"): Extract<TimeProposal, { kind: "occurrence" }> {
   return {
     kind: "occurrence", day: date, settlement: { version: 2, state: { expectedDates: 4 } },
     class: stableClass, dose: 3, unit: "fixture-unit", standard: [0, amount, amount + 6],
@@ -117,6 +117,20 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
       vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));
       try { await scenario(await member(65)); } finally { vi.useRealTimers(); }
     }, 30000);
+
+  it("links each paid run entry to its run line by source ID", async () => {
+    const auth = await member();
+    const runs = [17, 31].map((amount, i) => ({ ...fact(amount, today, "run-" + i),
+      settlement: { version: 3, state: { fact: { run: true } } } }));
+    await admit(auth.member.id, 0, pin(), ...runs, fact(9));
+    const view = await readTime(auth, { today });
+    expect(view.entries[0]).not.toHaveProperty("runId");
+    expect(view.runLines).toHaveLength(2);
+    for (const entry of view.entries.slice(1)) {
+      expect(entry.runId).toEqual(expect.any(String));
+      expect(view.runLines).toContainEqual(expect.objectContaining({ id: entry.runId, effortAmount: entry.amount }));
+    }
+  });
 
   it("keeps twenty positive payouts visible under a newer page of zero-effort runs", async () => {
     const auth = await member(), id = auth.member.id;
