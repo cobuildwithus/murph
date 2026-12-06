@@ -29,6 +29,7 @@ function datedReceipt(proposal: TimeProposal) {
 
 type Identity = Parameters<typeof healthTimeLookupKeys>[1];
 export const workoutIdentity = (id: string) => ["occurrence", "workout/" + id, "occurrence"] as const;
+export const revisedWorkoutIdentity = (id: string, interval: readonly number[]) => ["occurrence","workout-span/" + id,interval.join("/")] as const;
 type Prepared = Pick<HealthTimeEntry, "kind" | "lookup" | "receiptEncrypted"> & {
   identity: Identity; date: string; weekStart: string;
 };
@@ -48,12 +49,13 @@ export async function prepareTimeEntries(memberId: string, expectedSequence: num
     const fact = receipt.kind === "occurrence" && receipt.sourceKind === "workout" && receipt.settlement.state.fact;
     const timedWorkout = fact && typeof fact === "object" && !Array.isArray(fact) && Array.isArray(fact.interval);
     let identity: Identity;
-    if (receipt.kind === "workout_alias") identity = workoutIdentity(receipt.copyId);
+    if (receipt.kind === "workout_alias") identity = receipt.revised ? revisedWorkoutIdentity(receipt.copyId,receipt.interval) : workoutIdentity(receipt.copyId);
     else if (receipt.kind !== "occurrence") identity = [receipt.kind, receipt.weekStart];
     else if (timedWorkout) identity = workoutIdentity(receipt.sourceId);
     else identity = [receipt.kind, receipt.class, date];
     const { current: lookup } = healthTimeLookupKeys(memberId, identity);
-    return { identity, lookup, date, weekStart: receipt.weekStart, kind: receipt.kind, receipt };
+    const weekStart = receipt.kind === "workout_alias" && receipt.ownerDay ? mondayOf(receipt.ownerDay) : receipt.weekStart;
+    return { identity, lookup, date, weekStart, kind: receipt.kind, receipt };
   });
   if (new Set(rows.map(row => row.lookup)).size !== rows.length) throw new Error("Duplicate identity in time batch.");
   const sealed = await sealHealthTexts(rows.map(row => ({

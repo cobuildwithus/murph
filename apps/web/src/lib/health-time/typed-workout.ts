@@ -1,27 +1,39 @@
 import { ambulatoryWorkout as ambulatory } from "@murphai/health-metrics/wearable-provider-catalog";
 import { distance, lookup, model } from "../health-you/engine/model";
 import { qualify, type Rejection } from "./qualification";
-import { bounded, catalog, type Fact, type PacedPin, type Plan, type TimedAction } from "./types";
+import { bounded, catalog, type Fact, type PacedPin, type Plan, type TimedAction, type WorkoutInput } from "./types";
 
 export { ambulatory };
 // Time-5 SPEC § Classify effort before pricing. The running floors are 2.6 and 4 mph.
-const moderateMetresPerSecond = 2.6 * 0.44704;
-const vigorousMetresPerSecond = 4 * 0.44704;
-const maximumMetresPerSecond = catalog.recorder_kmh.running[1] / 3.6;
+const moderateNmPerMs = 1_162_304;
+const vigorousNmPerMs = 1_788_160;
+const maximumKmh = catalog.recorder_kmh.running[1];
 
 export function combined(pin: PacedPin) {
   return pin.lane === "steps_zones" && pin.zones_ok && Boolean(pin.workout_providers?.length) &&
     Boolean(pin.step_provider && pin.step_provider !== "research_hip");
 }
 
-export function absoluteRun(plan: Plan) {
+export function absoluteRun(plan: Plan, elapsedMs = Math.round(plan.dose * 60000)) {
   const moving = plan.moving_s, metres = plan.distance_m;
-  if (plan.kind !== "running" || !bounded(moving,1,plan.dose * 60 + 1e-6) ||
-    !bounded(metres,0,maximumMetresPerSecond * moving)) return null;
-  const speed = metres / moving;
-  return { method: "absolute" as const,
-    mod: speed >= moderateMetresPerSecond && speed < vigorousMetresPerSecond ? moving / 60 : 0,
-    vig: speed >= vigorousMetresPerSecond ? moving / 60 : 0 };
+  if (plan.kind !== "running" || !bounded(moving,1,28800) || !bounded(metres,0,1e6)) return null;
+  const movingMs = Math.round(moving * 1000), distanceNm = Math.round(metres * 1e9);
+  if (movingMs > elapsedMs || distanceNm * 36 > maximumKmh * movingMs * 10_000_000) return null;
+  const vigorous = distanceNm >= vigorousNmPerMs * movingMs;
+  const moderate = distanceNm >= moderateNmPerMs * movingMs;
+  return { method: "absolute" as const, mod: moderate && !vigorous ? movingMs / 60000 : 0,
+    vig: vigorous ? movingMs / 60000 : 0 };
+}
+
+/** Convert authenticated durations to tariff units at the entrance to pricing. */
+export function workoutPricingAction(input: WorkoutInput): TimedAction | null {
+  const elapsedMs = input.interval[1] - input.interval[0];
+  const minutes = Math.round(elapsedMs / 60000);
+  if (!bounded(elapsedMs,60000,480*60000)) return null;
+  const movingMs = input.proof === "recorder_summary" && typeof input.moving_s === "number" ? input.moving_s * 1000 : elapsedMs;
+  const dose = input.kind === "strength_session" ? 1 : ambulatory(input.kind) || input.proof === "recorder_summary" ? movingMs/60000 : minutes;
+  return { ...input, dose, minutes, moving_s: input.movingMs != null ? input.movingMs / 1000 : input.moving_s,
+    bins:input.zoneMs?.map(duration => duration / 60000) ?? input.bins };
 }
 
 export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Rejection {
@@ -29,7 +41,7 @@ export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Reject
   if (!pin.eligible || !action.eligible_on_day) return "profile";
   const { day, id, interval, provider } = action;
   if (!ambulatory(action.kind)) {
-    const qualified = qualify({ ...pin, version: "time-2" },action);
+    const qualified = qualify(pin,action);
     if (typeof qualified === "string") return qualified;
     return qualified.dose ? { ...qualified, day, id, interval, provider, method: "session" } : "other_owner";
   }
@@ -38,7 +50,7 @@ export function selectWorkout(pin: PacedPin, action: TimedAction): Fact | Reject
 
 function eligiblePace(pin: PacedPin, action: TimedAction) {
   return combined(pin) && action.zones_allowed_on_day !== false && action.proof !== "recorder_summary" &&
-    pin.workout_providers?.includes(action.provider) ? absoluteRun(action) : null;
+    pin.workout_providers?.includes(action.provider) ? absoluteRun(action,action.interval[1]-action.interval[0]) : null;
 }
 
 function ambulatoryFact(pin: PacedPin, action: TimedAction): Fact | Rejection {

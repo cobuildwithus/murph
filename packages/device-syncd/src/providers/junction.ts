@@ -29,7 +29,7 @@ import {
   buildJunctionDailyTimeseriesAggregateResourceId,
   canNormalizeJunctionSleepCycleRecordToCompactStages,
   classifyJunctionSummaryNormalizationEvidence,
-  junctionWorkoutEvidence,
+  junctionWorkoutEvidence, junctionWorkoutId,
   countAcceptedJunctionDailyTimeseriesProviderRecords,
   identifyJunctionBloodPressureProviderRecords,
   normalizeJunctionCanonicalBodyTimestamp,
@@ -9439,8 +9439,7 @@ interface JunctionImportSnapshotSanitizeOptions {
 
 function sanitizedWorkoutEvidence(record: Record<string,unknown>, options: JunctionImportSnapshotSanitizeOptions) {
   if (!options.workout || options.preparedWorkoutEvidence) return {};
-  const workoutFields = ["sport","time_start","startAt","start_at","start","timeStart","id","workoutId","workout_id"];
-  return workoutFields.some(key => Object.hasOwn(record,key)) ? { workoutEvidence: junctionWorkoutEvidence(record) } : {};
+  return junctionWorkoutId(record) ? { workoutEvidence: junctionWorkoutEvidence(record) } : {};
 }
 
 function sanitizeJunctionImportSnapshotValue(

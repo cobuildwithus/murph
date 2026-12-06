@@ -1,3 +1,4 @@
+import { isJunctionProviderName } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 
 import { stripUndefined } from "../shared.ts";
@@ -43,43 +44,7 @@ const PROVIDER_NAME_SOURCE_PROVIDER_SLUG_PATHS = Object.freeze([
   "provider.name",
 ] as const);
 
-const KNOWN_JUNCTION_PROVIDER_NAME_SLUGS = new Set([
-  "abbott-libreview",
-  "accuchek-ble",
-  "apple-health-kit",
-  "beurer-api",
-  "contour-ble",
-  "cronometer",
-  "dexcom",
-  "dexcom-v3",
-  "eight-sleep",
-  "fitbit",
-  "freestyle-libre",
-  "freestyle-libre-ble",
-  "garmin",
-  "google-fit",
-  "google-health",
-  "hammerhead",
-  "health-connect",
-  "ihealth",
-  "kardia",
-  "map-my-fitness",
-  "omron",
-  "onetouch-ble",
-  "oura",
-  "peloton",
-  "polar",
-  "renpho",
-  "runkeeper",
-  "samsung-health",
-  "strava",
-  "tandem-source",
-  "ultrahuman",
-  "wahoo",
-  "whoop",
-  "withings",
-  "zwift",
-]);
+
 
 const SOURCE_TYPE_PATHS = Object.freeze([
   "sourceType",
@@ -172,7 +137,7 @@ export function normalizeKnownJunctionSourceProviderSlug(
   value: unknown,
 ): string | undefined {
   const slug = normalizeJunctionSourceProviderSlug(value);
-  return slug && KNOWN_JUNCTION_PROVIDER_NAME_SLUGS.has(slug) ? slug : undefined;
+  return slug && isJunctionProviderName(slug) ? slug : undefined;
 }
 
 export function readJunctionSourceProviderSlug(
@@ -215,7 +180,12 @@ function firstKnownProviderNameSlugFromPaths(source: PlainObject | undefined, pa
   return undefined;
 }
 
-export function junctionSourceAppId(record: PlainObject | undefined) {
+export function attestedJunctionAppId(record: PlainObject) {
+  const values = SOURCE_APP_ID_PATHS.map(path => readPath(record,path)).filter(value => value != null && value !== "");
+  return values.every(value => value === values[0]) && typeof values[0] === "string" ? values[0] : undefined;
+}
+
+function junctionSourceAppId(record: PlainObject | undefined) {
   return firstStringFromPaths(record, SOURCE_APP_ID_PATHS);
 }
 

@@ -4711,6 +4711,11 @@ test("WHOOP flags exclude ineligible workout evidence across naming conventions"
   const stamp = (flags: Record<string, unknown>) =>
     normalizeWhoopSnapshot({ workouts: [{ ...run, ...flags }] }).events?.[0]?.dataOrigin?.normalizerVersion;
   assert.equal(stamp({}), "whoop-typed-workout.v1");
+  assert.equal(stamp({source:{provider:"other-recorder"}}),undefined);
+  const correction = normalizeWhoopSnapshot({workouts:[{...run,end:undefined,source:"manual"}]}).events?.[0];
+  assert.ok(correction);
+  assert.equal(correction.externalRef?.resourceId,run.id);
+  assert.equal(correction.dataOrigin?.normalizerVersion,undefined);
   for (const flags of [{ offBody: true }, { is_partial: true }, { userEntered: true },
     { sourceType: "watch", source: { type: "phone" } }]) assert.equal(stamp(flags), undefined);
 });

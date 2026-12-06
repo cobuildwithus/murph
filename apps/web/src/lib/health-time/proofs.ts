@@ -2,7 +2,7 @@ import { isWritableIsoDateTime } from "@murphai/contracts";
 import { day, isObject, lookup, model, validSessionMinutes, contrast, distance, offset } from "../health-you/engine/model";
 import { onset, onsetDeviation } from "../health-you/engine/daily";
 import { onsetLog } from "../health-you/engine/observations";
-import { bounded, catalog, type Action, type Pin } from "./types";
+import { bounded, catalog, type Action, type QualificationPin } from "./types";
 
 const maxGap = 30;
 
@@ -96,7 +96,7 @@ function validSleepTimestamp(value: unknown) {
     isWritableIsoDateTime(value.replace(/(T\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})$/i, "$1:00$2"));
 }
 
-export function timingDose(m: Pin, a: Action) {
+export function timingDose(m: QualificationPin, a: Action) {
   if (a.kind !== m.timing_owner || !m.sleep_provider || a.provider !== m.sleep_provider ||
     a.proof !== "device" || a.original !== true || a.week_sealed !== true || a.stream_verified !== true ||
     a.day !== offset(m.week, 6) || a.received <= a.day || a.dose !== 1) return null;
@@ -111,7 +111,7 @@ function sriDose(a: Action) {
   return sriLogBenefit(200 * same / paired - 100);
 }
 
-function onsetDose(m: Pin, a: Action) {
+function onsetDose(m: QualificationPin, a: Action) {
   if (m.shift_worker !== false || !Array.isArray(a.nights) || a.nights.length > 7) return null;
   const nights = new Map<string, number>();
   for (const night of a.nights) {

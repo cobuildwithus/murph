@@ -380,6 +380,10 @@
               "type": "boolean",
               "const": true
             },
+            "workoutAccountKey": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{16}$"
+            },
             "deviceWorkoutKey": {
               "type": "string",
               "pattern": "^[a-f0-9]{16}$"
@@ -776,6 +780,10 @@
         "deviceWorkoutRevoked": {
           "type": "boolean",
           "const": true
+        },
+        "workoutAccountKey": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{16}$"
         },
         "deviceWorkoutKey": {
           "type": "string",

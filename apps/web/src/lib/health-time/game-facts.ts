@@ -74,11 +74,11 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
   }
   function schedule(g: Game, idx: number) {
     const { schedule } = termsForDay(g.terms, idx);
-    if ("days" in schedule) return schedule.days.length;
+    if ("days" in schedule) return { schedule_days:schedule.days.length };
     // A count over a multi-week game does not prescribe a weekly frequency.
-    return g.length <= 7 ? schedule.count : undefined;
+    return g.length <= 7 ? {schedule_days:schedule.count} : {};
   }
-  async function scheduledTask(g: Game, date: string, catalogVersion: string) {
+  async function scheduledTask(g: Game, date: string, catalogVersion: string): Promise<{ kind:string; idx:number; dose:number; schedule_days?:number; distanceM?:number } | null | undefined> {
     const idx = distance(date, g.first);
     if (idx < 0 || idx >= g.length || date < gameLocalDate(g.joined, g.zone)) return null;
     if (termsForDay(g.terms,idx).checkInKind === "heart_rate") return null;
@@ -92,7 +92,9 @@ export async function weekGames(member: string, week: string, signal: AbortSigna
     }
     const resolved = await task(g, idx, catalogVersion);
     if (resolved === undefined) return undefined;
-    if (resolved && isStrength(resolved.class)) return { kind: resolved.class, idx, dose: 1, schedule_days: schedule(g, idx) };
+    if (resolved && isStrength(resolved.class)) {
+      return { kind: resolved.class, idx, dose: 1, ...schedule(g,idx) };
+    }
     if (mode === "cards" && resolved?.class === "running" && resolved.dose !== null)
       return { kind: resolved.class, idx, dose: resolved.dose };
     return null;

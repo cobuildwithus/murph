@@ -1,4 +1,4 @@
-import { correctedDeviceRide, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
+import { multiweekCard, travelingPins, correctedDeviceRide, datedWorkoutGoals, legacyRecorderOrder, historicalReceiptScenario, reversedWorkoutScenario, openLegacyRestrictionScenario, lateAliasScenario, workoutHistoryScenario, typedRunScenario, earningScenario, freshRecorderScenario, gameCalendarScenario, launchScenario } from "./support/time-earning-scenario";
 import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostedNativeMemberAuth } from "../src/lib/better-auth/native-auth";
@@ -99,7 +99,7 @@ describe.skipIf(!enabled)("Time ledger on Postgres", () => {
     try { await reversedWorkoutScenario(await member(65),kind); } finally { vi.useRealTimers(); }
   },30000);
 
-  it.each([["a moved Garmin ride keeps its permanent reservation across kinds",correctedDeviceRide],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
+  it.each([["multiweek strength card on both pins",multiweekCard],["nonstop recorder across two pin zones",travelingPins],["a moved Garmin ride keeps its permanent reservation across kinds",correctedDeviceRide],["time-3 recorder order",legacyRecorderOrder],["distinct strength days and traveling recorder",datedWorkoutGoals],["open time-3 restriction on publication and event",openLegacyRestrictionScenario], ["arrival, seal and moved secondary",lateAliasScenario], ["four full-wear weeks of run history",workoutHistoryScenario]] as const)(
     "%s", async (_label, scenario) => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(new Date("2030-06-30T12:00:00Z"));

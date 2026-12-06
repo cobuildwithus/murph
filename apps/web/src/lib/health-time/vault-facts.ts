@@ -1,3 +1,4 @@
+import type { DailyAction } from "./types";
 import { toLocalDayKey } from "@murphai/contracts";
 import { lastSettledStepDay } from "../settled-step-day";
 import type { YouInputs } from "../health-you/evidence";
@@ -103,13 +104,13 @@ function measuredTotal(r: Observation, pin: PacedPin, stepsThrough: string, move
 }
 
 /** Vault evidence remains payable until the week seals. Its measurement day is the kernel receipt day. */
-export function dailyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate[] {
+export function dailyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate<DailyAction>[] {
   if (!pin.zone || !input.timeObservedAt || !eligibleDay(input,input.asOf)) return [];
   const observed = new Date(input.timeObservedAt);
   if (observed > clock) return [];
   const settled = lastSettledStepDay(observed, input.timeZone);
   const wear = durations(input.evidence, input.asOf);
-  const seen = new Map<string, Candidate | null>();
+  const seen = new Map<string, Candidate<DailyAction> | null>();
   const metrics = [...input.evidence.daily ?? [], ...input.evidence.sleep_sessions ?? []];
   for (const r of metrics) {
     if (typeof r.date !== "string" || r.date < pin.week || r.date > offset(pin.week, 6) || !eligibleDay(input,r.date)) continue;
@@ -124,7 +125,7 @@ export function dailyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, mo
 }
 
 /** Frozen time-3 projection, also used to reconstruct pre-ledger history. */
-export function legacyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate[] {
+export function legacyVaultFacts(input: YouInputs, pin: PacedPin, clock: Date, movement: Set<string>): Candidate<DailyAction>[] {
   const daily = dailyVaultFacts(input,pin,clock,movement);
   if (!pin.zone || !input.timeObservedAt || !eligibleDay(input,input.asOf)) return daily;
   const observed = new Date(input.timeObservedAt);

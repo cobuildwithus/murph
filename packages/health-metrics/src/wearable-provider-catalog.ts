@@ -380,6 +380,41 @@ export function workoutProviderFamily(slug: unknown): WorkoutFamily | null {
   return workoutFamilies.find(family => family === name) ?? null;
 }
 
+const KNOWN_JUNCTION_PROVIDER_NAME_SLUGS = new Set([
+  "abbott-libreview",
+  "accuchek-ble",
+  "beurer-api",
+  "contour-ble",
+  "cronometer",
+  "dexcom",
+  "dexcom-v3",
+  "eight-sleep",
+  "freestyle-libre",
+  "freestyle-libre-ble",
+  "google-fit",
+  "hammerhead",
+  "health-connect",
+  "ihealth",
+  "kardia",
+  "map-my-fitness",
+  "omron",
+  "onetouch-ble",
+  "peloton",
+  "renpho",
+  "runkeeper",
+  "samsung-health",
+  "strava",
+  "tandem-source",
+  "ultrahuman",
+  "wahoo",
+  "withings",
+  "zwift",
+]);
+
+export function isJunctionProviderName(slug: string) {
+  return workoutProviderFamily(slug) !== null || KNOWN_JUNCTION_PROVIDER_NAME_SLUGS.has(slug);
+}
+
 const ambulatoryClasses = {
   running: ["run", "trail-run", "trail-running", "treadmill-run", "indoor-running", "outdoor-running", "virtual-run"],
   walking: ["walk", "outdoor-walking", "indoor-walking"], hiking: ["hike"],

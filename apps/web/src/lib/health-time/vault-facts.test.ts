@@ -1,3 +1,5 @@
+import { absoluteRun, workoutPricingAction } from "./typed-workout";
+import { workoutCalendar } from "./workout-source";
 import { expect, it } from "vitest";
 import type { YouInputs } from "../health-you/evidence";
 import { cardQuote, quoteCleared } from "./owner-view";
@@ -78,11 +80,11 @@ it("admits a Sunday vault measurement carried by Wednesday's winning publication
   const pin = buildPin(input,monday)!;
   expect(dailyVaultFacts(input,pin,later,new Set([day]))).toEqual([]);
   const days = new Set([day]);
-  const [fact] = workoutCandidates(pin.zone!,[{sourceId:"ride",provider:"garmin",kind:"cycling",minutes:32,
-    start: day+"T07:00:00Z",end: day+"T07:32:14Z",moving_s:null,distance_m:null}],[],days,days,later,later.toISOString());
+  const [fact] = workoutCandidates(workoutCalendar(pin.zone!),[{sourceId:"ride",provider:"garmin",kind:"cycling",
+    start: day+"T07:00:00Z",end: day+"T07:32:14Z",movingMs:null,distance_m:null}],days,days,later,later.toISOString());
   expect(fact.observedAt).toBe(later.toISOString());
-  expect(fact.action.dose).toBe(32);
-  expect(new PacedWeek(pin).apply(fact.action).reason).toBe("ok");
+  expect(workoutPricingAction(fact.action)?.dose).toBe(32);
+  expect(new PacedWeek(pin).apply(workoutPricingAction(fact.action)!).reason).toBe("ok");
 });
 
 it.each(["rate_limiting_medication", "arrhythmia", "exercise_restriction"])("requires usable pulse evidence with %s", restriction => {
@@ -108,15 +110,15 @@ it("requires a pace-capable connection and prices the same dose as the chosen pr
   const pin = { ...buildPin(source(),monday)!, lane: "steps_zones" as const, step_stream: "garmin|wrist",
     step_provider: "garmin", workout_providers: ["app_recorder","garmin"], pace_providers: ["garmin"] };
   const day = source().asOf;
-  const plan = { day, kind: "running", dose: 30, distanceM: 4200 };
+  const plan = { day, kind: "running", dose: 25, distanceM: 2682.24 };
   const book = new PacedWeek(pin), pub = { zones: [day], stepCounts: [] };
   const quote = cardQuote(plan,{ pin,book },pub,clock);
   const workout: ProjectedWorkout = { kind: "running", sourceId: "summit", provider: "garmin",
-    start: day+"T08:00:00Z", end: day+"T08:30:00Z", moving_s: 1800, distance_m: 4200 };
+    start: day+"T08:00:00Z", end: day+"T08:25:00Z", movingMs:1500000, distance_m: 2682.24 };
   const days = new Set([day]);
-  const [candidate] = workoutCandidates(pin.zone!,[workout],[],days,days,clock,clock.toISOString());
+  const [candidate] = workoutCandidates(workoutCalendar(pin.zone!),[workout],days,days,clock,clock.toISOString());
   expect(quote?.amount).toBeGreaterThan(0);
-  expect(book.apply(candidate.action).credit.standard[1]).toBe(quote?.amount);
+  expect(book.apply(workoutPricingAction(candidate.action)!).credit.standard[1]).toBe(quote?.amount);
   const only = { ...pin, workout_providers: ["app_recorder"], pace_providers: [] };
   const current = { pin: only, book: new PacedWeek(only) };
   expect(cardQuote(plan,current,pub,clock)).toEqual({ amount: null });
@@ -134,9 +136,47 @@ it("prices a fractional-second run on its cleared Tuesday after a Monday restric
   expect(quoteCleared(pin,publication,tuesday)).toBe(true);
   expect(quoteCleared({...pin,version:"time-3"},publication,tuesday)).toBe(false);
   const run: ProjectedWorkout = {kind:"running",provider:"garmin",sourceId:"track",
-    start:tuesday+"T06:00:00.100Z",end:tuesday+"T06:25:00.600Z",moving_s:1500.5,distance_m:4000};
-  const [candidate] = workoutCandidates(pin.zone!,[run],[],new Set(dates),new Set(zones),clock,clock.toISOString());
-  const receipt = new PacedWeek(pin).apply(candidate.action);
+    start:tuesday+"T06:00:00.100Z",end:tuesday+"T06:25:00.600Z",movingMs:1500500,distance_m:4000};
+  const [candidate] = workoutCandidates(workoutCalendar(pin.zone!),[run],new Set(dates),new Set(zones),clock,clock.toISOString());
+  const receipt = new PacedWeek(pin).apply(workoutPricingAction(candidate.action)!);
   expect(receipt.credit.standard[1]).toBeGreaterThan(0);
-  expect(candidate.action).toMatchObject({interval:[Date.parse(run.start)/1000,Date.parse(run.end)/1000]});
+  expect(candidate.action).toMatchObject({interval:[Date.parse(run.start),Date.parse(run.end)]});
+});
+
+it("prices the exact moderate floor and rejects a sub-vigorous pace", () => {
+  const plan = {kind:"running",day:monday,dose:25,moving_s:1500};
+  expect(absoluteRun({...plan,distance_m:1743.456})?.mod).toBe(25);
+  expect(absoluteRun({...plan,distance_m:2682.239})?.vig).toBe(0);
+});
+
+it("aliases an exact 80 percent overlap in epoch milliseconds", () => {
+  const ledger = new WorkoutReservations();
+  const start = Date.parse(monday+"T07:00:00.001Z");
+  ledger.reserve("ridge","ridge",monday,[start,start+1800005]);
+  expect(ledger.alias("trail",[start+360001,start+2160006])).toMatchObject({occurrenceId:"ridge",copyId:"trail"});
+});
+
+it("prices authenticated 36m12s zone coverage on a 36-minute tariff", () => {
+  const pin = {...buildPin(source(),monday,["whoop"])!,lane:"zones" as const};
+  const day = source().asOf, days = new Set([day]);
+  const ride: ProjectedWorkout = {sourceId:"hill",kind:"cycling",provider:"whoop",start:day+"T06:00:00Z",
+    end:day+"T06:36:12Z",zoneMs:[0,0,0,0,0,2172000],movingMs:null,distance_m:null};
+  const [candidate] = workoutCandidates(workoutCalendar("UTC"),[ride],days,days,clock,clock.toISOString());
+  const priced = workoutPricingAction(candidate.action)!;
+  expect(priced.dose).toBe(36);
+  expect(new PacedWeek(pin).apply({...priced,standard:true}).credit.standard[1]).toBeGreaterThan(0);
+  expect(new PacedWeek(pin).apply({...priced,standard:true,bins:[0,0,0,0,0,36.21]}).reason).toBe("zones_missing");
+});
+
+it("assigns travel gaps and overlaps at the later pin's local midnight", () => {
+  const next = "2031-03-10";
+  for (const [earlier,later,cutoff] of [
+    ["America/New_York","America/Los_Angeles","07:00:00"],
+    ["America/Los_Angeles","America/New_York","04:00:00"],
+  ]) {
+    const day = workoutCalendar(later,new Map([[monday,earlier],[next,later]]));
+    const boundary = Date.parse(next+"T"+cutoff+"Z");
+    expect(day(boundary-1)).toBe("2031-03-09");
+    expect(day(boundary)).toBe(next);
+  }
 });

@@ -36,6 +36,7 @@ function weeklyDoses(pin: PacedPin, candidates: Candidate[], receipts: OpenedRow
   }
   for (const candidate of candidates) {
     if (candidate.sourceKind !== "vault" && toLocalDayKey(new Date(candidate.observedAt),zone) >= before) continue;
+    if (candidate.action.op === "workout") continue; // Pinned workouts enter history through their receipts.
     const fact = kernel.assess(candidate.action);
     if (typeof fact === "string") continue;
     if (fact.slot === "steps" && candidate.action.full_wear === true) fullWearDates.add(fact.day);

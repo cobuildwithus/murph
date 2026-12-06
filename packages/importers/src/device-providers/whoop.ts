@@ -760,7 +760,7 @@ function emitWhoopWorkout(
     createEvidencePart(workoutRole, `workout-${workoutId}.json`, workout),
   );
 
-  const trustedSource = eligibleWorkoutSource(workout);
+  const trustedSource = eligibleWorkoutSource(workout,"whoop");
   const revokesWorkout = stringId(workout.id) && !trustedSource;
   if (occurredAt && ((startAt && endAt && durationMinutes) || revokesWorkout)) {
     events.push(

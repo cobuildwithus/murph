@@ -504,8 +504,11 @@ export function pushDeletionObservation(
 
 const ineligibleWorkoutFlags = new Set(["manual", "userentered", "edited", "deleted", "partial", "offbody", "incomplete", "painorstop"]);
 
-export function eligibleWorkoutSource(row: PlainObject): boolean {
+export function eligibleWorkoutSource(row: PlainObject, nativeProvider?: string): boolean {
   const source = asPlainObject(row.source);
+  const declaredProvider = typeof row.source === "string" ? row.source : source?.provider ?? source?.slug;
+  if (nativeProvider && typeof declaredProvider === "string" && declaredProvider.trim().toLowerCase() !== nativeProvider) return false;
+  if (typeof row.source === "string" && ["manual","app","phone"].includes(row.source.trim().toLowerCase())) return false;
   const types = [row.sourceType, row.source_type, source?.type].filter(value => value != null)
     .map(value => String(value).trim().toLowerCase().replaceAll("_", "-"));
   if (new Set(types).size > 1 || types.some(type => ["phone", "manual", "app"].includes(type))) return false;

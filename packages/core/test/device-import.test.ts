@@ -12121,7 +12121,26 @@ test.each([false,true])("an unscoped correction revokes the earlier Junction res
   for (const revision of correctionFirst ? [correction,grant] : [grant,correction,grant]) {
     await importDeviceBatch({vaultRoot,provider:"junction",events:[revision]});
   }
-  const saved = await findEventByExternalRef({vaultRoot,...grant.externalRef});
+  const saved = await findEventByExternalRef({vaultRoot,...(correctionFirst ? correction : grant).externalRef});
   assert.ok(saved);
   assert.notEqual(saved.dataOrigin?.normalizerVersion,"junction-workout.v2");
+});
+
+test("Junction preserves its first canonical reference for a moved workout within one account", async () => {
+  const vaultRoot = await makeTempDirectory("account-workout");
+  await initializeVault({vaultRoot});
+  const base = buildJunctionStyleWorkoutEvent();
+  const event = { ...base, dataOrigin:{ version:1,sourceProviderSlug:"garmin",normalizerVersion:"junction-workout.v2" } };
+  const first = {...event, fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa",deviceWorkoutKey:"bbbbbbbbbbbbbbbb"}}};
+  const changed = {...event,occurredAt:"2034-04-11T08:45:00Z",externalRef:{...event.externalRef,resourceId:"changed-scope",version:"2034-04-11T10:00:00Z"},
+    fields:{...event.fields,workout:{...event.fields.workout,workoutAccountKey:"aaaaaaaaaaaaaaaa"}}};
+  await importDeviceBatch({vaultRoot,provider:"junction",events:[first]});
+  await importDeviceBatch({vaultRoot,provider:"junction",events:[changed]});
+  const saved = await findEventByExternalRef({vaultRoot,...first.externalRef});
+  assert.equal(saved?.occurredAt,new Date(changed.occurredAt).toISOString());
+  assert.equal(saved?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  assert.ok(!await findEventByExternalRef({vaultRoot,...changed.externalRef}));
+  const separate = {...changed,fields:{...changed.fields,workout:{...changed.fields.workout,workoutAccountKey:"cccccccccccccccc"}}};
+  await importDeviceBatch({vaultRoot,provider:"junction",events:[separate]});
+  assert.ok(await findEventByExternalRef({vaultRoot,...separate.externalRef}));
 });

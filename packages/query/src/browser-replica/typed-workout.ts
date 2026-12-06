@@ -34,7 +34,7 @@ export function workoutDeletions(entities: readonly CanonicalEntity[]) {
 
 /** Only normalized recording fields cross the private replica boundary. */
 export async function projectTypedWorkout(entity: CanonicalEntity, deletions: ReadonlyMap<string, number>) {
-  const { workout, dataOrigin, source, externalRef, activityType, distanceKm, durationMinutes } = entity.attributes;
+  const { workout, dataOrigin, source, externalRef, activityType, distanceKm } = entity.attributes;
   if (entity.kind !== "activity_session" || source !== "device" || !record(workout) || !record(dataOrigin) ||
     !workout.sourceWorkoutId || typeof workout.startedAt !== "string" || typeof workout.endedAt !== "string") return null;
   const provenance = workoutProvenance(externalRef, dataOrigin, deletions);
@@ -45,19 +45,18 @@ export async function projectTypedWorkout(entity: CanonicalEntity, deletions: Re
   const key = JSON.stringify([ref.system,ref.resourceType,ref.resourceId,ref.facet]);
   const hash = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(key));
   const sourceId = Array.from(new Uint8Array(hash),byte => byte.toString(16).padStart(2,"0")).join("");
-  const bins = ambulatoryWorkout(kind) ? undefined : indexedZoneMinutes(workout.heartRateZones,provider);
+  const zoneMs = ambulatoryWorkout(kind) ? undefined : indexedZoneMilliseconds(workout.heartRateZones,provider);
   return { sourceId, provider, kind, start: workout.startedAt, end: workout.endedAt,
-    ...(whoop && { corroborationRequired: true }), ...(bins && { bins }),
-    ...(typeof durationMinutes === "number" && { minutes: durationMinutes }),
-    moving_s: junction && typeof workout.movingTimeMinutes === "number" ? workout.movingTimeMinutes * 60 : null,
+    ...(whoop && { corroborationRequired: true }), ...(zoneMs && { zoneMs }),
+    movingMs: junction && typeof workout.movingTimeMinutes === "number" ? Math.round(workout.movingTimeMinutes * 60000) : null,
     distance_m: typeof distanceKm === "number" ? distanceKm * 1000 : null };
 }
 
-function indexedZoneMinutes(zones: unknown, provider: string) {
+function indexedZoneMilliseconds(zones: unknown, provider: string) {
   if (!Array.isArray(zones) || !zones.length || zones.length > 20 || !zones.every(record)) return;
   const bins = [...zones].sort((left,right) => Number(left.zone) - Number(right.zone));
   const first = bins[0]?.zone;
   if (first !== 0 && !(first === 1 && provider !== "whoop")) return;
   if (bins.every((bin,index) => bin.zone === first + index && typeof bin.durationMinutes === "number"))
-    return bins.map(bin => bin.durationMinutes);
+    return bins.map(bin => Math.round(Number(bin.durationMinutes) * 60000));
 }

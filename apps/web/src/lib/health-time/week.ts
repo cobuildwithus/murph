@@ -1,6 +1,6 @@
 import { isObject, day, distance, lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { timeWorkoutKind } from "@murphai/health-metrics/wearable-provider-catalog";
-import { absoluteRun, ambulatory, combined, selectWorkout } from "./typed-workout";
+import { absoluteRun, combined, selectWorkout } from "./typed-workout";
 import { familyYears, pricingProfile } from "./pricing";
 import { qualify, validFactDose, type Rejection } from "./qualification";
 import { bounded, catalog, classes, localDate, supportedCatalog, validatePin, type Action, type Amounts, type Days,
@@ -28,18 +28,10 @@ function plannedSteps(m: Pin, day: string, dose: number): Dose | null {
 function plannedPace(pin: PacedPin | undefined, plan: Plan): Dose | null {
   const scenario = plan.planned_run;
   if (pin?.version !== "time-5" || !combined(pin) || plan.kind !== "running" || !validSessionMinutes(plan.dose) ||
-      "planned_zones" in plan || !isObject(scenario) || !pin.workout_providers?.includes(String(scenario.provider))) return null;
+      !isObject(scenario) || !pin.workout_providers?.includes(String(scenario.provider))) return null;
   const estimate = absoluteRun({ ...plan, moving_s: scenario.moving_s, distance_m: scenario.distance_m });
-  return pricedPlan(pin,plan,estimate ? [estimate.mod,estimate.vig] : null);
-}
-
-function pricedPlan(pin: PacedPin,plan: Plan,pair: unknown): Dose | null {
-  const full = pin.lane === "zones";
-  const zero: Dose = { slot: "zone", day: plan.day, dose: 0 };
-  if (!pin.zones_ok || !(full || combined(pin)) || pair === null) return zero;
-  if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(v => bounded(v,0,plan.dose)) || pair[0]+pair[1] > plan.dose+1e-6) return null;
-  const [mod,vig] = pair;
-  return { ...zero, dose: full || vig ? mod+2*vig : 0, overlap: full || !vig ? 0 : mod+vig };
+  const minutes = pin.zones_ok && estimate?.vig ? estimate.vig : 0;
+  return { slot: "zone", day: plan.day, dose: 2 * minutes, overlap: minutes };
 }
 
 interface State {
@@ -181,8 +173,7 @@ export class Week {
 
   private planSession(plan: Plan): Dose | "step_card" | null {
     const m = this.pin, { kind, dose } = plan;
-    if (this.effort && ambulatory(kind) && m.lane !== "sessions" && (kind === "running" || "planned_zones" in plan))
-      return pricedPlan(this.effort,plan,plan.planned_zones);
+    if (this.effort && kind === "running" && m.lane !== "sessions") return null;
     if ((m.lane === "steps" || m.lane === "steps_zones") && lookup(catalog.preview_steps_per_minute, kind))
       return "step_card";
     if (m.lane !== "sessions" && m.lane !== "steps") return null;

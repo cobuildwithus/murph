@@ -354,7 +354,7 @@ async function importResource(input: {
   return snapshots;
 }
 
-test("hosted workout admission uses raw hardware evidence and keeps device-scoped identities", async () => {
+test("hosted workout admission uses raw hardware evidence and keeps hardware evidence separate from the canonical reference", async () => {
   const row = SUMMARY_FIXTURES.workouts!.record;
   const ingest = async (source: Record<string,unknown>, extra = {}) => {
     const [snapshot] = await importResource({category:"summary",resource:"workouts",inlineRecord:{...row,...extra,source}});
@@ -375,10 +375,45 @@ test("hosted workout admission uses raw hardware evidence and keeps device-scope
   assert.notEqual(deviceKey(first),deviceKey(second));
   assert.notEqual((await ingest({...source,type:"phone"},{sourceType:"watch"})).dataOrigin?.normalizerVersion,"junction-workout.v2");
   const apple = {slug:"apple-health-kit",type:"watch",app_id:"com.apple.health.00000000-0000-4000-8000-000000000001"};
+  assert.notEqual((await ingest(apple,{sourceAppId:"synthetic.conflict"})).dataOrigin?.normalizerVersion,"junction-workout.v2");
+  const [snapshot] = await importResource({category:"summary",resource:"workouts",
+    inlineRecord:{providerWorkoutId:"trail-lap",edited:true,source:{slug:"garmin",type:"watch"}}});
+  const correction = normalizeJunctionSnapshot(snapshot!).events?.find(event => event.kind === "activity_session");
+  assert.ok(correction);
+  assert.notEqual(correction.dataOrigin?.normalizerVersion,"junction-workout.v2");
   const watch = await ingest(apple);
   assert.equal(watch.dataOrigin?.normalizerVersion,"junction-workout.v2");
   assert.notEqual(deviceKey(watch),deviceKey(await ingest({...apple,app_id:"com.apple.health.00000000-0000-4000-8000-000000000002"})));
   assert.equal((await ingest({slug:apple.slug,type:"watch"},{app_id:apple.app_id})).dataOrigin?.normalizerVersion,"junction-workout.v2");
+});
+
+test("hosted workout revisions retain the first reference when optional device metadata disappears", async () => {
+  const vaultRoot = await makeTempDirectory("hosted-workout-revisions");
+  const core = await import("@murphai/core");
+  const source = {slug:"garmin",type:"watch"};
+  async function ingest(record: Record<string,unknown>) {
+    const [snapshot] = await importResource({category:"summary",resource:"workouts",inlineRecord:record});
+    assert.ok(snapshot);
+    const batch = normalizeJunctionSnapshot(snapshot);
+    const session = batch.events?.find(event => event.kind === "activity_session");
+    assert.ok(session?.externalRef);
+    await importDeviceProviderSnapshot({vaultRoot,provider:"junction",snapshot},{corePort:core});
+    return session.externalRef;
+  }
+  try {
+    await initializeVault({vaultRoot});
+    const original = {...SUMMARY_FIXTURES.workouts!.record,providerWorkoutId:"lake-ride",connectionId:"lake-account"};
+    const ref = await ingest({...original,source:{...source,device_id:"lake-watch"},updated_at:"2026-04-03T12:00:00Z"});
+    const moved = {...original,source,time_start:"2026-04-09T07:00:00Z",time_end:"2026-04-09T07:45:00Z",updated_at:"2026-04-09T13:00:00Z"};
+    const revised = await ingest(moved);
+    const lookup = () => core.findEventByExternalRef({vaultRoot,...ref});
+    assert.equal((await lookup())?.occurredAt,"2026-04-09T07:00:00.000Z");
+    assert.equal((await lookup())?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+    if (revised.resourceId !== ref.resourceId) assert.ok(!await core.findEventByExternalRef({vaultRoot,...revised}));
+    await ingest({providerWorkoutId:original.providerWorkoutId,connectionId:original.connectionId,source,
+      edited:true,updated_at:"2026-04-10T13:00:00Z"});
+    assert.notEqual((await lookup())?.dataOrigin?.normalizerVersion,"junction-workout.v2");
+  } finally { await rm(vaultRoot,{recursive:true,force:true}); }
 });
 
 function normalizedEvents(snapshot: JunctionSnapshotInput | undefined) {

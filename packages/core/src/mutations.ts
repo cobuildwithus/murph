@@ -2276,7 +2276,7 @@ function orderEventImportDecisionsBySourceVersion(
 
 interface EventExternalRefIndex {
   revokedWorkoutRefs: Set<string>;
-  junctionWorkoutRefs: Map<string, Set<string>>;
+  junctionWorkoutRefs: Map<string, ExternalRef>;
   entriesById: Map<string, EventExternalRefIndexState>;
   matchesByRefKey: Map<string, IndexedEventExternalRefMatch[]>;
   shardRowCounts: Map<string, number>;
@@ -4748,52 +4748,37 @@ function buildDeviceProviderRevisionEntries(input: {
   return { providerEntry, memberEntry };
 }
 
+// Match provider revisions within the account. The first mainline external reference
+// remains the canonical resource, even if later source metadata changes its spelling.
 function junctionWorkoutGroup(record: EventRecord) {
-  const ref = record.externalRef;
-  if (record.kind !== "activity_session" || ref?.system !== "junction" || !record.workout?.sourceWorkoutId) return null;
-  return JSON.stringify(["junction-workout",ref.resourceType,record.dataOrigin?.sourceProviderSlug,record.workout.sourceWorkoutId]);
+  if (record.kind !== "activity_session" || record.externalRef?.system !== "junction" || !record.workout?.sourceWorkoutId) return;
+  if (!workoutAttestation(record) && !record.workout.deviceWorkoutRevoked) return;
+  return JSON.stringify([record.workout.workoutAccountKey ?? record.dataOrigin?.sourceProviderSlug,record.workout.sourceWorkoutId]);
 }
 
 function indexWorkoutRevision(index: EventExternalRefIndex, record: EventRecord) {
-  const workoutGroup = junctionWorkoutGroup(record);
-  if (workoutGroup && record.externalRef) {
-    const refs = index.junctionWorkoutRefs.get(workoutGroup) ?? new Set<string>();
-    refs.add(eventExternalRefKey(record.externalRef));
-    index.junctionWorkoutRefs.set(workoutGroup,refs);
-  }
-  rememberWorkoutRevocation(index.revokedWorkoutRefs, record);
+  const group = junctionWorkoutGroup(record), ref = record.externalRef;
+  if (group && ref && !index.junctionWorkoutRefs.has(group)) index.junctionWorkoutRefs.set(group,ref);
+  if (record.kind === "activity_session" && ref && !workoutAttestation(record)) index.revokedWorkoutRefs.add(eventExternalRefKey(ref));
 }
 
-function rememberWorkoutRevocation(revoked: Set<string>, record: EventRecord) {
-  if (record.kind !== "activity_session" || !record.externalRef || workoutAttestation(record)) return;
-  revoked.add(eventExternalRefKey(record.externalRef));
-  const group = junctionWorkoutGroup(record);
-  if (group && record.workout?.deviceWorkoutRevoked && !record.workout.deviceWorkoutKey) revoked.add(group);
-}
-
-// Fold trust independently of source ordering. A stale delivery can remove trust
-// without replacing the newer measurements or their source revision.
 function applyWorkoutRevocations(entries: PreparedDeviceEventEntry[], index: EventExternalRefIndex) {
+  const firstRefs = new Map<string,ExternalRef>();
   const revoked = new Set<string>();
-  for (const { record } of entries) rememberWorkoutRevocation(revoked,record);
-  // An unscoped correction with a known provider ID can revoke an earlier scoped resource.
-  // Keep both mainline references intact, even when the correction arrived first.
-  const incoming = new Set(entries.flatMap(entry => entry.record.externalRef ? [eventExternalRefKey(entry.record.externalRef)] : []));
-  const corrections = [];
-  for (const group of revoked) {
-    for (const key of index.junctionWorkoutRefs.get(group) ?? []) {
-      const current = index.latestByRefKey.get(key);
-      if (current && !incoming.has(key) && workoutAttestation(current.record)) {
-        corrections.push({ relativePath: current.relativePath, legacyExternalRefs: [], record: withoutWorkoutAttestation(current.record) });
-      }
-    }
-  }
-  return [...entries,...corrections].map(entry => {
+  const canonical = entries.map(entry => {
+    const { record } = entry, group = junctionWorkoutGroup(record);
+    if (!record.externalRef || record.kind !== "activity_session") return entry;
+    const first = group && (index.junctionWorkoutRefs.get(group) ?? firstRefs.get(group));
+    const ref = first ? { ...record.externalRef, resourceId:first.resourceId } : record.externalRef;
+    if (group && !first) firstRefs.set(group,ref);
+    if (!workoutAttestation(record)) revoked.add(eventExternalRefKey(ref));
+    return ref === record.externalRef ? entry : { ...entry, record:{...record,externalRef:ref} };
+  });
+  return canonical.map(entry => {
     const { record } = entry, ref = record.externalRef;
     if (record.kind !== "activity_session" || !ref) return entry;
     const key = eventExternalRefKey(ref);
-    const keys = [key,junctionWorkoutGroup(record)];
-    if (!keys.some(identity => identity && (revoked.has(identity) || index.revokedWorkoutRefs.has(identity)))) return entry;
+    if (!revoked.has(key) && !index.revokedWorkoutRefs.has(key)) return entry;
     const current = index.latestByRefKey.get(key);
     if (current && workoutAttestation(current.record) && current.record.externalRef &&
       (compareIncomingExternalRefVersion(current.record.externalRef,ref) ?? 1) <= 0) {

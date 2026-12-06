@@ -4,7 +4,7 @@ import { lookup, model, validSessionMinutes } from "../health-you/engine/model";
 import { knownSensors, onsetLog } from "../health-you/engine/observations";
 import { measuredZones, zoneMinuteTolerance } from "../health-you/engine/workout-zones";
 import { recorderMinutes, sriLogBenefit, timingDose } from "./proofs";
-import { bounded, catalog, classes, supportedCatalog, type Pin, type Action, type Dose } from "./types";
+import { bounded, catalog, classes, supportedCatalog, type WorkoutInput, type QualificationPin, type Action, type Dose } from "./types";
 
 export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_identity" | "timing_proof" |
   "other_owner" | "exposure_mismatch" | "photo_proof" | "route_proof" | "movement_gate" | "zones_missing" |
@@ -12,10 +12,10 @@ export type Rejection = "unpriced" | "profile" | "incomplete" | "unresolved_iden
   "wear_missing" | "photo_identity" | "workout_proof" | "unresolved_interval";
 
 type Qualified = Rejection | Pick<Dose, "slot" | "dose">;
-const stepsOwn = (m: Pin) => m.lane === "steps" || m.lane === "steps_zones";
-const zonesOwn = (m: Pin) => m.lane === "zones" || m.lane === "steps_zones";
+const stepsOwn = (m: QualificationPin) => m.lane === "steps" || m.lane === "steps_zones";
+const zonesOwn = (m: QualificationPin) => m.lane === "zones" || m.lane === "steps_zones";
 
-export function qualify(m: Pin, a: Action): Qualified {
+export function qualify(m: QualificationPin, a: Action): Qualified {
   const rule = classes.get(a.kind)?.rule;
   if (!supportedCatalog(a) || !rule || rule === "none") return "unpriced";
   if (!m.eligible || a.eligible_on_day !== true) return "profile";
@@ -30,7 +30,7 @@ export function qualify(m: Pin, a: Action): Qualified {
 }
 
 /** The checks keep the reference order: the first one that fails names the reason. */
-function ruleDose(m: Pin, a: Action, rule: string): Qualified {
+function ruleDose(m: QualificationPin, a: Action, rule: string): Qualified {
   const lifting = rule === "bodyweight" || rule === "lift";
   const gate = lifting ? strengthGate(rule, a) : null;
   if (gate) return gate;
@@ -56,15 +56,24 @@ function strengthGate(rule: string, a: Action): Rejection | null {
   return null;
 }
 
+export function validTimedSummary(a: WorkoutInput) {
+  const bounds = lookup(catalog.recorder_kmh, a.kind);
+  const moving = a.moving_s, elapsed = a.elapsed_s, metres = a.distance_m;
+  return !!bounds && a.provider === "app_recorder" && a.original === true && bounded(elapsed,60,28800) &&
+    bounded(moving,60,elapsed) && bounded(metres,100,1e6) &&
+    metres * 36 >= bounds[0] * moving * 10 && metres * 36 <= bounds[1] * moving * 10;
+}
+
 /** Launch-1 accepts a sealed first-party summary. The full route proof retains its own stricter checks. */
 export function summaryMinutes(a: Action) {
   const bounds = lookup(catalog.recorder_kmh, a.kind);
+  if (a.op === "workout") return validTimedSummary(a) && typeof a.moving_s === "number" ? a.moving_s / 60 : null;
   if (!bounds || a.provider !== "app_recorder" || a.original !== true || !validSessionMinutes(a.dose) ||
     (typeof a.elapsed_s !== "number" || !validSessionMinutes(a.elapsed_s / 60) || a.elapsed_s < a.dose * 60) || !bounded(a.distance_m, 100, 1e6)) return null;
   return bounded(a.distance_m * 0.06 / a.dose, bounds[0], bounds[1]) ? a.dose : null;
 }
 
-function recordedDose(m: Pin, a: Action): Qualified {
+function recordedDose(m: QualificationPin, a: Action): Qualified {
   const proxy = lookup(model.daily.workout_proxy, a.kind);
   const minutes = a.proof === "recorder_summary" ? summaryMinutes(a) : recorderMinutes(a);
   if (minutes === null || proxy === undefined) return "route_proof";
@@ -74,7 +83,7 @@ function recordedDose(m: Pin, a: Action): Qualified {
   return { slot: "aerobic", dose: minutes * proxy };
 }
 
-function fibreDose(m: Pin, a: Action): Qualified {
+function fibreDose(m: QualificationPin, a: Action): Qualified {
   const { dose } = a;
   return m.food_ok && a.proof === "whole_day" && bounded(dose, 0, model.policy.protocol.max_meal_fibre)
     ? { slot: "fibre", dose } : "proof_or_dose";
@@ -86,27 +95,27 @@ function liftDose(a: Action, device: boolean): Qualified {
   return dose === 1 && (photo || (device && validSessionMinutes(a.minutes))) ? { slot: "lift", dose } : "proof_or_dose";
 }
 
-function saunaDose(m: Pin, a: Action): Qualified {
+function saunaDose(m: QualificationPin, a: Action): Qualified {
   const { dose } = a;
   if (dose !== 1 || a.traditional !== true || !validSessionMinutes(a.minutes)) return "proof_or_dose";
   return saunaPopulation(m.age, m.sex) ? { slot: "sauna", dose } : "population";
 }
 
-function sleepDose(m: Pin, a: Action): Qualified {
+function sleepDose(m: QualificationPin, a: Action): Qualified {
   const { dose } = a;
   const [lo, hi] = model.policy.protocol.sleep_bounds;
   return a.provider === m.sleep_provider && a.main === true && bounded(dose, lo, hi)
     ? { slot: "sleep", dose } : "proof_or_dose";
 }
 
-function stepsDose(m: Pin, a: Action): Qualified {
+function stepsDose(m: QualificationPin, a: Action): Qualified {
   const { dose } = a;
   if (!stepsOwn(m)) return "other_owner";
   return a.provider === m.step_provider && a.provider !== "research_hip" && Number.isInteger(dose) && bounded(dose, 1, model.policy.protocol.max_steps)
     ? { slot: "steps", dose } : "proof_or_dose";
 }
 
-function activityDose(m: Pin, a: Action): Qualified {
+function activityDose(m: QualificationPin, a: Action): Qualified {
   const { dose } = a;
   if (m.lane !== "full_day") return "other_owner";
   return a.provider === "research_hip" && a.full_wear === true && bounded(dose, 0, model.policy.protocol.max_equivalent_minutes)
@@ -115,11 +124,12 @@ function activityDose(m: Pin, a: Action): Qualified {
 
 export function actionZones(a: Action) {
   if (a.zones_allowed_on_day === false) return null;
-  return measuredZones({ minutes: a.dose, zone_min: a.bins, type: a.kind }, a.provider,
-      () => a.edges ?? (a.provider === "whoop" && a.standard === true ? model.projection.whoop_default_hrr : null));
+  return measuredZones({ minutes: a.op === "workout" ? (a.interval[1] - a.interval[0]) / 60000 : a.dose, zone_min: a.bins, type: a.kind }, a.provider,
+      () => a.edges ?? (a.provider === "whoop" && a.standard === true ? model.projection.whoop_default_hrr : null),
+      a.op === "workout" ? a.interval[1]-a.interval[0] : undefined);
 }
 
-function sessionDose(m: Pin, a: Action): Qualified {
+function sessionDose(m: QualificationPin, a: Action): Qualified {
   const { dose } = a;
   if (!validSessionMinutes(dose)) return "proof_or_dose";
   if (m.lane === "full_day" || (stepsOwn(m) && !model.daily.nonstep.includes(a.kind))) return "other_owner";

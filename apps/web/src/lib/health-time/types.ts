@@ -36,6 +36,7 @@ export interface Pin {
   setting?: "conservative" | "default" | "generous";
 }
 
+export type QualificationPin = Omit<Pin,"version">;
 export type PacedSlot = "lift" | "sauna";
 export interface PacedPin extends Omit<Pin, "version"> {
   version: "time-3" | "time-5";
@@ -62,7 +63,6 @@ export interface Plan {
   pre_count?: unknown;
   cadences?: unknown;
   planned_run?: unknown;
-  planned_zones?: unknown;
   moving_s?: unknown;
   distance_m?: unknown;
   kind: string;
@@ -86,9 +86,10 @@ interface EvidenceAction extends Plan, Partial<Record<ProofField,unknown>> {
 export interface DailyAction extends EvidenceAction { op?: undefined; [proofField: string]: unknown }
 export interface TimedAction extends EvidenceAction {
   op: "workout";
-  interval: [startSeconds: number, endSeconds: number];
+  interval: [startMs: number, endMs: number];
   provider: string;
 }
+export type WorkoutInput = Omit<TimedAction,"dose"> & { dose?: number; movingMs?: number | null; zoneMs?: number[] };
 export type Action = DailyAction | TimedAction;
 export type WorkoutMethod = "hrr" | "hrmax" | "absolute" | "session" | "recorded";
 export interface Fact {

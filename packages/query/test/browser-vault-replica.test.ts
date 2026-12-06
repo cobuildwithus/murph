@@ -1253,12 +1253,12 @@ test("workout projection preserves same-record evidence and distinguishes a nati
   const key = (system: string,id: string) => createHash("sha256").update(JSON.stringify([system,"workout",id,null])).digest("hex");
   const common = { provider: "whoop", kind: "running",  start: "2026-04-20T10:00:00Z",
     end: "2026-04-20T10:31:00Z",  distance_m: 4100 };
-  assert.deepEqual(forId("junction"), { ...common, sourceId: key("junction","junction"), moving_s: 1770 });
-  assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: key("junction","second-instrument"), moving_s: 1770 });
-  assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: key("junction","third-instrument"), moving_s: 1770 });
+  assert.deepEqual(forId("junction"), { ...common, sourceId: key("junction","junction"), movingMs:1770000 });
+  assert.deepEqual(forId("second-instrument"), { ...common, provider: "fitbit", sourceId: key("junction","second-instrument"), movingMs:1770000 });
+  assert.deepEqual(forId("third-instrument"), { ...common, provider: "apple", sourceId: key("junction","third-instrument"), movingMs:1770000 });
   assert.equal(forId("removed"), undefined);
   assert.equal(forId("deleted-strap"), undefined);
-  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), moving_s: null, corroborationRequired: true });
-  assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", moving_s: null });
+  assert.deepEqual(forId("whoop"), { ...common, sourceId: key("whoop","whoop"), movingMs:null, corroborationRequired: true });
+  assert.deepEqual(forId("oura"), { ...common, sourceId: key("oura","oura"), provider: "oura", movingMs:null });
   assert.equal(forId("unverified"), undefined);
 });

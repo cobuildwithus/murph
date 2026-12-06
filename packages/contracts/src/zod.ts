@@ -684,6 +684,7 @@ export const workoutSessionSchema = z
     sourceApp: patternedString(SLUG_PATTERN).optional(),
     sourceWorkoutId: boundedString(1, 200).optional(),
     deviceWorkoutRevoked: z.literal(true).optional(),
+    workoutAccountKey: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
     deviceWorkoutKey: z.string().regex(/^[a-f0-9]{16}$/u).optional(),
     sport: patternedString(SLUG_PATTERN, 1, 80).optional(),
     sportName: boundedString(1, 160).optional(),

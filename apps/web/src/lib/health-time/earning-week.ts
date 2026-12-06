@@ -1,14 +1,16 @@
+import { workoutPricingAction } from "./typed-workout";
+import type { WorkoutInput } from "./types";
 import * as z from "@murphai/contracts/zod-runtime";
 import { offset } from "../health-you/engine/model";
 import { MODEL_VERSION } from "../health-you/engine";
 import type { TimeProposal } from "./ledger";
 import { PacedWeek, type Time3Fact } from "./paced-week";
 import type { openTimeReceipts } from "./receipt";
-import { catalog, classes, type Action, type TimedAction, type PacedPin } from "./types";
+import { catalog, classes, type Action, type PacedPin } from "./types";
 
 export type OpenedRow = Awaited<ReturnType<typeof openTimeReceipts>>[number];
-export type Candidate = { action: Action; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder" | "workout"; revision: string };
-export type TimedCandidate = Candidate & { action: TimedAction; sourceKind: "workout" };
+export type Candidate<Input extends Action | WorkoutInput = Action | WorkoutInput> = { action: Input; observedAt: string; sourceId: string; sourceKind: "game_photo" | "vault" | "recorder" | "workout"; revision: string };
+export type TimedCandidate = Candidate<WorkoutInput> & { sourceKind: "workout" };
 export const isStrength = (kind: string) => ["lift", "bodyweight"].includes(classes.get(kind)?.rule ?? "");
 export const dailyClass = (kind: string) => isStrength(kind) ? "strength_session" : kind;
 export const occurrenceId = (kind: string, day: string) => dailyClass(kind) + "/" + day;
@@ -61,7 +63,9 @@ export function storedPin(rows: readonly OpenedRow[]) {
   return { pin, catalogVersion: row.state.catalogVersion };
 }
 
-export function pay(week: PacedWeek, { action, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
+export function pay(week: PacedWeek, { action: input, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
+  const action = input.op === "workout" ? workoutPricingAction(input) : input;
+  if (!action) return null;
   const admitted: { fact?: Time3Fact } = {};
   const receipt = week.apply(action, qualified => {
     admitted.fact = qualified;

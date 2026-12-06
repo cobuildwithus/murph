@@ -83,7 +83,7 @@ describe("time-5 research parity", () => {
           let fact: import("./types").Fact | undefined;
           const copy = a.op === "workout" ? a.copies[0] : a;
           const action: Action = typeof copy.start_s === "number" && typeof copy.end_s === "number" && typeof copy.provider === "string"
-            ? { ...copy, id: a.id, op: "workout", interval: [copy.start_s,copy.end_s], provider: copy.provider } : copy;
+            ? { ...copy, id: a.id, op: "workout", interval: [copy.start_s*1000,copy.end_s*1000], provider: copy.provider } : copy;
           const receipt = week.apply(action, admitted => { fact = admitted; return null; });
           actual = receipt;
           if (fact?.run) lines.set(fact.id, { day: fact.day, workout: receipt.credit, steps: null, total: receipt.credit,
