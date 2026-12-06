@@ -8,11 +8,12 @@ import { barAgrees, factorList, factorScale, severityAgrees } from "./factor-tar
 import { youLabel } from "./labels";
 import { lookup, model, offset, sumYears, type Contribution, type MemberEvidence, type Observation } from "./engine/model";
 import { buildCurrentViews, buildViews, publicFactorKey } from "./views";
+import { labFlag, type LabBounds, type MarkerInput } from "./evidence";
 
 const date = "2032-04-12";
 const profile = { age: 54, sex: "female" };
-function input(evidence: MemberEvidence, asOf = date) {
-  return { evidence, asOf, historyFrom: evidence.joined ?? asOf, timeZone: "UTC", markers: [],
+function input(evidence: MemberEvidence, asOf = date, markers: MarkerInput[] = []) {
+  return { evidence, asOf, historyFrom: evidence.joined ?? asOf, timeZone: "UTC", markers,
     sourceRevision: "synthetic", hasWearableData: false, hasRecentLabReport: false };
 }
 
@@ -693,6 +694,58 @@ function rowOf(key: string, evidence: MemberEvidence, history = false) {
   return (history ? buildViews(input(evidence)) : buildCurrentViews(input(evidence))).you.factors.find(f => f.key === key)!;
 }
 const tones = (row: Factor) => row.bar?.zones.map(zone => zone.tone);
+
+/** The member's own lab report of a draw: its range when it gives one, and the flag that range gives. */
+function labDraw(marker: string, value: number, unit: string, range?: LabBounds, day = date): MarkerInput {
+  const modelKey = lookup(model.labs, marker)?.[0] ?? marker;
+  return { date: day, key: marker, label: youLabel(modelKey)!, value, unit, system: "Blood",
+    flag: range ? labFlag(value, null, range) : null, ...(range && { range }), modelKey };
+}
+/** One lab result's row, read beside the lab's own report of it. */
+function reported(marker: string, unit: string, value: number, range?: LabBounds) {
+  const markers = [labDraw(marker, value, unit, range)];
+  return buildCurrentViews(input(oneLab(marker, unit, value), date, markers)).you.factors
+    .find(f => f.key === publicFactorKey(markers[0].modelKey!))!;
+}
+
+it("lists a result its own lab flags high or low in Needs work with the model's years and gain, and sends no bar whose dot is green", () => {
+  // White cells and globulin are healthy anywhere under a reference, so a result under the lab's low edge sits at the green end.
+  // Albumin is healthy anywhere over one, so a result over the lab's high edge sits at the other.
+  for (const [marker, unit, value, range] of [["wbc", "Thousand/uL", 3.6, { low: 3.8, high: 10.8 }],
+    ["globulin", "g/dL", 1.6, { low: 2, high: 3.5 }], ["albumin", "g/dL", 5.3, { low: 3.6, high: 5.1 }]] as const) {
+    const unflagged = reported(marker, unit, value);
+    expect(unflagged).toMatchObject({ list: "healthy", gain: null });
+    expect(barAgrees(unflagged.bar!, unflagged.bar!.you, "healthy")).toBe(true);
+    expect(reported(marker, unit, value, range)).toEqual({ ...unflagged, list: "needsWork", bar: null });
+  }
+  // A result the lab calls normal is untouched, and so is one the model already lists in Needs work.
+  const normal = reported("wbc", "Thousand/uL", 5, { low: 3.8, high: 10.8 });
+  expect(normal).toEqual(reported("wbc", "Thousand/uL", 5));
+  expect(normal).toMatchObject({ list: "healthy", bar: { zones: expect.any(Array) } });
+  const high = reported("wbc", "Thousand/uL", 12.5, { low: 3.8, high: 10.8 });
+  expect(high).toEqual(reported("wbc", "Thousand/uL", 12.5));
+  expect(high).toMatchObject({ list: "needsWork", gain: expect.any(Number), bar: { zones: expect.any(Array) } });
+});
+
+it("takes a lab's flag only for the draw a row reads, so an eGFR worked out from creatinine keeps its own list", () => {
+  const rate = "mL/min/1.73m2", earlier = "2032-02-01";
+  const creatinine = { date, marker: "creatinine", value: 0.6, unit: "mg/dL" };
+  const own = labDraw("creatinine", 0.6, "mg/dL", { low: 0.5, high: 1.05 });
+  const read = (labs: Observation[], markers: MarkerInput[]) => buildCurrentViews(input({ profile,
+    checkins: [{ date, smoking: "never" }], labs: [creatinine, ...labs] }, date, markers)).you.factors.find(f => f.key === "egfr")!;
+  // The lab's own eGFR is from an earlier draw, so the row works the rate out from today's creatinine.
+  const older = { date: earlier, marker: "egfr", value: 52, unit: rate };
+  const worked = read([older], [own, labDraw("egfr", 52, rate, undefined, earlier)]);
+  expect(worked).toMatchObject({ list: "healthy" });
+  expect(Number(worked.value)).toBeGreaterThan(100);
+  expect(read([older], [own, labDraw("egfr", 52, rate, { low: 60 }, earlier)])).toEqual(worked);
+  // Reported with today's creatinine, the lab's own eGFR is the reading the row reads, and its flag counts.
+  const same = { date, marker: "egfr", value: 115, unit: rate };
+  const reportedRate = read([same], [own, labDraw("egfr", 115, rate)]);
+  expect(reportedRate).toMatchObject({ value: "115", list: "healthy" });
+  expect(read([same], [own, labDraw("egfr", 115, rate, { low: 60, high: 110 })]))
+    .toEqual({ ...reportedRate, list: "needsWork", bar: null });
+});
 
 it("draws a single value's bar from what the engine charges when its target draws none", () => {
   // ApoB names no better side. At 55 a lone result's cost rounds to no tenth up to 101.32 and to a year from 143.12.

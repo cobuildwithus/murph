@@ -612,6 +612,22 @@ function barTexts(k: string, now: Contribution, saved: SavedChoice | undefined) 
   };
 }
 
+/**
+ * The member's own lab report of the reading a row reads up to a day: the latest draw of the row's marker that
+ * holds the row's own value. Both read the value the vault normalized, so a draw holds it exactly. A value Murph
+ * works out (eGFR from creatinine, insulin resistance) holds no draw's number, so a flag on another reading of
+ * the same marker, such as an eGFR the lab reported, never reaches it.
+ */
+function labReading(k: string, row: Contribution, markers: MarkerInput[], at: string) {
+  const draws = markers.filter((m) => m.modelKey === k && m.date <= at && m.value === row.value);
+  const date = draws.map((m) => m.date).sort().at(-1);
+  return date ? sameDay(draws.filter((m) => m.date === date)) : null;
+}
+function labFlagged(k: string, row: Contribution, input: YouInputs) {
+  const flag = labReading(k, row, input.markers, input.asOf)?.flag;
+  return flag === "high" || flag === "low";
+}
+
 /** Compare against the same model ID before any rows acquire shared public keys. */
 function listFields(k: string, input: YouInputs, current: Score, tenths: number, weeks: Week[], showAge: boolean,
   kept: DateReadings) {
@@ -621,8 +637,8 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const point = scale?.read(now, displayValue(k, now, saved).value);
   const gain = showAge && point && !point.inRange && point.distance > 0 && point.nearest !== null
     ? gainAtTarget(input, current, k, point.nearest, kept) : null;
-  // With no age to compare, the row's own years stand in.
-  const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths);
+  // With no age to compare, the row's own years stand in. A reading its lab flags keeps the model's years and gain.
+  const list = factorList(point, showAge ? gain !== null : tenths > 0, tenths, labFlagged(k, now, input));
   const bar = drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
     priced => ownLines(k, input, current, priced, Number(point!.nearest), kept));
   const fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };

@@ -37,10 +37,11 @@ type PricedEdges = { edges: Edges; stepped: boolean };
 
 /**
  * A range decides by position. A single point is healthy on its better side; past it, the member is in
- * Needs work only when that costs them years.
+ * Needs work only when that costs them years. A reading the member's own lab flags high or low is never healthy,
+ * whatever the model charges for it.
  */
-export function factorList(point: Position | null | undefined, costs: boolean, tenths: number) {
-  const healthy = point ? (point.inRange ?? (point.distance === 0 || !costs)) : tenths <= 0;
+export function factorList(point: Position | null | undefined, costs: boolean, tenths: number, flagged = false) {
+  const healthy = !flagged && (point ? (point.inRange ?? (point.distance === 0 || !costs)) : tenths <= 0);
   return healthy ? "healthy" : "needsWork";
 }
 
