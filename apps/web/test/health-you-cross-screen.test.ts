@@ -32,7 +32,7 @@ const KNOWN: Record<string, string> = {
   "results.missing:no-comparable-value": "The same, with no older draw to show.",
   "results.stale:unit-not-listed": "A unit outside inputs.ts sourceLabUnits (a (calc) suffix, ng/dL, mIU/mL, million/uL) hides the newest draw.",
   "results.missing:unit-not-listed": "The same, so the result never lists (red cells, testosterone, free T4).",
-  "results.missing:same-day-conflict": "Two copies of the newest draw disagree, and views.ts bloodViews drops the whole result, older draws too.",
+  "results.missing:same-day-conflict": "Copies disagree on every day a result was drawn, so no value can be told and views.ts bloodViews lists none.",
   "page.flagged-on-limit": "A value on an exclusive limit (HbA1c 5.7 against <5.7) is flagged, but labRange drops `exclusive`, so the band holds the dot.",
   // A row against its result page.
   "row.value-worked-out": "eGFR (or non-HDL) worked out from a newer creatinine (or cholesterol) on the row; the page shows the lab's older value.",
@@ -71,6 +71,7 @@ const BY_DESIGN: Record<string, string> = {
   "rows.needs-work-costs-nothing:lab-flagged": "A result its lab flags lists Needs work whatever the model charges.",
   "results.missing:text": "A text result (a screen, a pattern) has no number to list.",
   "results.missing:no-unit": "A result printed with no unit cannot be placed.",
+  "results.stale:same-day-conflict": "Copies of the newest draw disagree, so the latest day that tells one value stands.",
 };
 
 const seen = new Map<string, Violation[]>();

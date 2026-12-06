@@ -463,6 +463,10 @@ describe("dated private replica projections", () => {
       expect(marker(rows)).toMatchObject({ flag: "normal", labRange: null });
     }
     expect(marker([row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }])).toBeUndefined();
+    // Copies of the newest day that disagree leave the latest day that tells one value standing.
+    const earlier = { ...ranged, id: "ast-earlier", drawId: "draw-g", date: offset(today, -30), value: 24, normalizedValue: 24 };
+    expect(marker([earlier, row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }]))
+      .toMatchObject({ value: 24, flag: "normal", history: [{ date: offset(today, -30), value: 24 }] });
   });
   it("reads a result its lab sent with no range on Murph's typical range, never over the lab's own word", () => {
     const r = replica();

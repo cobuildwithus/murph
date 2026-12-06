@@ -291,7 +291,8 @@ function bloodViews(input: YouInputs, factors: Factor[], notCounted: YouView["no
   for (const [key, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
     const dates = [...new Set(group.map((r) => r.date))].sort();
     const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
-    const last = daily.at(-1);
+    // A day whose copies disagree says nothing, so the latest day that tells one value stands.
+    const last = daily.filter((r): r is MarkerInput => r !== null).at(-1);
     if (!last) continue;
     latest = !latest || latest < last.date ? last.date : latest;
     const f = factors.find((r) => r.markerKey === key);
