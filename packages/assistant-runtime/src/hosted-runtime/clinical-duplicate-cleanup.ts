@@ -23,8 +23,8 @@ import {
 
 export type HostedClinicalDuplicateCleanupMode = "off" | "dry-run" | "apply";
 
-/** Deploys in dry-run (aggregate logging only); a follow-up flips this to "apply". */
-export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE: HostedClinicalDuplicateCleanupMode = "dry-run";
+/** Retires at the conversation idle checkpoint; "dry-run" logs the aggregate counts only. */
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE: HostedClinicalDuplicateCleanupMode = "apply";
 
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-raw-retirement-pass.v1";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA = "murph.clinical-raw-retirement-attempt.v1";
@@ -201,19 +201,44 @@ async function isWithinAttemptBackoff(vaultRoot: string, nowMs: number): Promise
   }
 }
 
+async function writeAttemptMarker(vaultRoot: string, nowMs: number): Promise<void> {
+  await writeJsonFileAtomic(
+    resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot),
+    {
+      schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA,
+      attemptedAt: new Date(nowMs).toISOString(),
+    },
+    { mode: 0o600 },
+  );
+}
+
 async function writeAttemptMarkerBestEffort(vaultRoot: string, nowMs: number): Promise<void> {
+  // Best-effort backoff marker must never fail the normal idle checkpoint.
+  await writeAttemptMarker(vaultRoot, nowMs).catch(() => undefined);
+}
+
+/**
+ * Publishes the pre-cleanup snapshot with an attempt marker in it, then removes the
+ * local copy. Retirement commits only append receipts, so a crash during one cold-restores
+ * this snapshot and backs off for 20 h instead of retrying at every idle checkpoint. A
+ * pass that ends normally publishes its own snapshot without the marker; one that stops
+ * before its first commit reuses this snapshot, which at worst delays the next pass.
+ */
+async function publishPreCleanupSnapshotWithAttemptMarker(
+  input: RunHostedClinicalDuplicateCleanupInput,
+  nowMs: number,
+  progress: CleanupPassProgress,
+): Promise<void> {
+  await writeAttemptMarker(input.vaultRoot, nowMs);
+  progress.publishingPreCleanupSnapshot = true;
   try {
-    await writeJsonFileAtomic(
-      resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot),
-      {
-        schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA,
-        attemptedAt: new Date(nowMs).toISOString(),
-      },
-      { mode: 0o600 },
-    );
-  } catch {
-    // Best-effort backoff marker must never fail the normal idle checkpoint.
+    await input.publishPreCleanupSnapshot();
+  } finally {
+    await rm(resolveClinicalDuplicateCleanupAttemptMarkerPath(input.vaultRoot), { force: true })
+      .catch(() => undefined);
   }
+  progress.publishingPreCleanupSnapshot = false;
+  progress.preCleanupSnapshotPublished = true;
 }
 
 /** Once complete, removes this pass's dry-run and attempt markers and the earlier whole-run pass's markers. */
@@ -504,10 +529,7 @@ async function applyClinicalRawRetirement(params: {
 
   // Publish and acknowledge the pre-cleanup snapshot before any delete, so a cold
   // restore still has every file. Its failures keep normal checkpoint semantics.
-  progress.publishingPreCleanupSnapshot = true;
-  await input.publishPreCleanupSnapshot();
-  progress.publishingPreCleanupSnapshot = false;
-  progress.preCleanupSnapshotPublished = true;
+  await publishPreCleanupSnapshotWithAttemptMarker(input, now(), progress);
 
   const executor = input.executeRetirement ?? retireClinicalRawBatches;
   const deadlineAt = now() + (input.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS);

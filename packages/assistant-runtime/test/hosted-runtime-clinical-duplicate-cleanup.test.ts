@@ -127,6 +127,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
+const chunkSpy = vi.hoisted(() => ({ oneBatchPerCommit: false }));
+vi.mock("@murphai/vault-usecases/clinical-duplicate-cleanup", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@murphai/vault-usecases/clinical-duplicate-cleanup")>();
+  return {
+    ...actual,
+    chunkClinicalRawRetirement: (batches: Parameters<typeof actual.chunkClinicalRawRetirement>[0]) =>
+      chunkSpy.oneBatchPerCommit ? batches.map((batch) => [batch]) : actual.chunkClinicalRawRetirement(batches),
+  };
+});
+
 const tempRoots: string[] = [];
 
 async function createTempDir(prefix: string): Promise<string> {
@@ -138,6 +148,7 @@ async function createTempDir(prefix: string): Promise<string> {
 afterEach(async () => {
   fsSpy.onReadPath = null;
   fsSpy.onWriteFile = null;
+  chunkSpy.oneBatchPerCommit = false;
   vi.restoreAllMocks();
   while (tempRoots.length > 0) {
     await rm(tempRoots.pop()!, { recursive: true, force: true });
@@ -183,7 +194,7 @@ function makeDocBundle(): string {
   });
 }
 
-async function seedThreeGenerationVault(vaultRoot: string) {
+async function seedThreeGenerationVault(vaultRoot: string, extraUnboundRuns = 0) {
   await initializeVault({ vaultRoot, timezone: "UTC", createdAt: "2020-01-01T00:00:00.000Z" });
   const htmlBytes = Buffer.from("<html><body><p>Synthetic clinical note: Heart rate 72 bpm.</p></body></html>");
   const htmlSha = sha256(htmlBytes);
@@ -229,6 +240,10 @@ async function seedThreeGenerationVault(vaultRoot: string) {
   const gen1 = await importGen("run_hosted_1", 1, "2026-12-01T01:00:00.000Z", false);
   // Gen 2 predates receipt binding, so nothing names its page or attachment.
   const gen2 = await importGen("run_hosted_2", 2, "2026-12-02T01:00:00.000Z", false, false);
+  // More unbound copies before the cutoff, each a retirable batch of its own.
+  for (let index = 0; index < extraUnboundRuns; index += 1) {
+    await importGen(`run_hosted_extra_${index}`, 3 + index, `2026-12-0${3 + index}T01:00:00.000Z`, false, false);
+  }
   const gen7 = await importGen("run_hosted_7", 7, "2026-12-07T01:00:00.000Z", true);
   const gen2Directory = path.posix.dirname(gen2.manifestPath);
   return { gen1, gen2, gen7, gen2Attachment: `${gen2Directory}/${relPath}`, gen2RetiredRecord: `${gen2Directory}/retired.json` };
@@ -469,6 +484,24 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     // Clean-checkpoint marker was cleared.
     const cleanMarkerPath = path.join(path.dirname(path.resolve(workVaultRoot)), ".murph-clean-checkpoint-marker.json");
     await expect(stat(cleanMarkerPath)).rejects.toThrow();
+
+    // The pre-cleanup snapshot carries the attempt marker, so the cold restore after the
+    // crash backs off instead of failing the same commit at every idle checkpoint.
+    const coldParent = await createTempDir("murph-rb-cold-");
+    const coldVaultRoot = path.join(coldParent, "vault");
+    await mkdir(coldVaultRoot, { recursive: true });
+    await restoreHostedWorkspaceRuntimeJobWorkspace({ platform, vaultRoot: coldVaultRoot, workspace: latestWorkspace });
+    await expect(stat(resolveClinicalDuplicateCleanupAttemptMarkerPath(coldVaultRoot))).resolves.toBeDefined();
+    expect(await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+      vaultRoot: coldVaultRoot,
+      userId: "member_synthetic_rb",
+      mode: "apply",
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async (write) => await write(),
+    })).toEqual({ status: "skipped", reason: "attempt_backoff" });
   }, 30_000);
 
   it("handles pre-commit cancellation as non-fatal and post-commit cancellation/outcome-unknown as fatal", async () => {
@@ -629,8 +662,8 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
     expect((await validateVault({ vaultRoot: preCommitCopy })).issues).toEqual([]);
   });
 
-  it("dry-run defaults as compiled mode, writes only its own marker, never mutates raw, and emits one aggregate log", async () => {
-    expect(HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE).toBe("dry-run");
+  it("dry-run writes only its own marker, never mutates raw, and emits one aggregate log", async () => {
+    expect(HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE).toBe("apply");
     const vaultRoot = await createTempDir("murph-dry-run-");
     const { gen2Attachment } = await seedThreeGenerationVault(vaultRoot);
     const dryRunMarkerPath = path.join(
@@ -651,6 +684,7 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
       outcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
         vaultRoot,
         userId: "member_synthetic_dry",
+        mode: "dry-run",
         idleCheckpointTrigger: "idle_window",
         runtimeOwnerHandoffRequested: false,
         canonicalWriteReceiptRecoveryFailed: false,
@@ -692,7 +726,7 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
 
     // Dry-run logs once per vault; apply still runs afterwards.
     const boundary = {
-      vaultRoot, userId: "member_synthetic_dry", idleCheckpointTrigger: "idle_window" as const,
+      vaultRoot, userId: "member_synthetic_dry", mode: "dry-run" as const, idleCheckpointTrigger: "idle_window" as const,
       runtimeOwnerHandoffRequested: false, canonicalWriteReceiptRecoveryFailed: false,
       publishPreCleanupSnapshot: async () => {}, persistCanonicalCleanupRun: async <T>(write: () => Promise<T>) => await write(),
     };
@@ -826,6 +860,54 @@ describe("hosted runtime clinical raw retirement: restore, faults, dry-run, and 
       persistCanonicalCleanupRun: async (write) => await write(),
     });
     expect(skippedOutcome).toEqual({ status: "skipped", reason: "already_completed" });
+  });
+
+  it("commits batch by batch, stops at its deadline after the first commit without a marker, and finishes on later passes", async () => {
+    chunkSpy.oneBatchPerCommit = true;
+    const boundary = (vaultRoot: string, deadlineMs?: number) => ({
+      vaultRoot,
+      userId: "member_synthetic_chunks",
+      mode: "apply" as const,
+      ...(deadlineMs === undefined ? {} : { deadlineMs }),
+      idleCheckpointTrigger: "idle_window",
+      runtimeOwnerHandoffRequested: false,
+      canonicalWriteReceiptRecoveryFailed: false,
+      publishPreCleanupSnapshot: async () => {},
+      persistCanonicalCleanupRun: async <T>(write: () => Promise<T>) => await write(),
+    });
+
+    // Without a deadline, one pass makes one commit per batch and completes.
+    const wholeRoot = await createTempDir("murph-chunks-whole-");
+    await seedThreeGenerationVault(wholeRoot, 2);
+    const whole = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary(boundary(wholeRoot));
+    if (whole.status !== "applied") throw new Error("Expected an applied pass.");
+    const batchCount = whole.classification.retirableBatches.length;
+    expect(batchCount).toBeGreaterThanOrEqual(3);
+    expect(whole).toMatchObject({ completed: true, stoppedEarly: false, retiredCommits: batchCount });
+    expect(whole.retiredFiles).toBe(whole.classification.retirableFileCount);
+    await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(wholeRoot))).resolves.toBeDefined();
+
+    // A spent deadline still allows the first commit, then stops with no marker, so the
+    // next idle checkpoint carries on until the last batch completes the pass.
+    const timedRoot = await createTempDir("murph-chunks-deadline-");
+    await seedThreeGenerationVault(timedRoot, 2);
+    const passes = [];
+    for (let pass = 0; pass < batchCount; pass += 1) {
+      passes.push(await runHostedClinicalDuplicateCleanupAtQuiescentBoundary(boundary(timedRoot, 0)));
+      if (pass < batchCount - 1) {
+        await expect(stat(resolveClinicalDuplicateCleanupAttemptMarkerPath(timedRoot))).rejects.toThrow();
+        await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(timedRoot))).rejects.toThrow();
+      }
+    }
+    expect(passes.map((outcome) => outcome.status === "applied"
+      ? { retiredCommits: outcome.retiredCommits, stoppedEarly: outcome.stoppedEarly, completed: outcome.completed }
+      : outcome.status)).toEqual([
+      ...Array.from({ length: batchCount - 1 }, () => ({ retiredCommits: 1, stoppedEarly: true, completed: false })),
+      { retiredCommits: 1, stoppedEarly: false, completed: true },
+    ]);
+    await expect(stat(resolveClinicalDuplicateCleanupMarkerPath(timedRoot))).resolves.toBeDefined();
+    const validation = await validateVault({ vaultRoot: timedRoot });
+    expect(validation.issues).toEqual([]);
   });
 
   it("yields mid-keeper-index without writing any marker, publishes the normal snapshot, and completes on a later pass", async () => {
