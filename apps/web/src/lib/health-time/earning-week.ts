@@ -55,7 +55,7 @@ export function replayWeek(pin: PacedPin, rows: readonly OpenedRow[]) {
 export function storedPin(rows: readonly OpenedRow[]) {
   const row = rows.find(r => r.kind === "week_pin");
   if (!row) return null;
-  if (row.version !== 3) return null;
+  if (row.version !== 3 && row.version !== 4) return null;
   if (row.state.catalogVersion !== earningVersions.catalogVersion)
     throw Error("Unsupported stored time pricing version.");
   const pin = pinSchema.parse(row.state.pin);
@@ -63,8 +63,8 @@ export function storedPin(rows: readonly OpenedRow[]) {
   return { pin, catalogVersion: row.state.catalogVersion };
 }
 
-export function pay(week: PacedWeek, { action: input, sourceId, sourceKind, revision }: Candidate): Extract<TimeProposal, { kind: "occurrence" }> | null {
-  const action = input.op === "workout" ? workoutPricingAction(input) : input;
+export function pay(week: PacedWeek, { action: input, sourceId, sourceKind, revision }: Candidate, pinReceiptVersion: number): Extract<TimeProposal, { kind: "occurrence" }> | null {
+  const action = input.op === "workout" ? workoutPricingAction(input, pinReceiptVersion) : input;
   if (!action) return null;
   const admitted: { fact?: Time3Fact } = {};
   const receipt = week.apply(action, qualified => {
