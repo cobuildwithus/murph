@@ -31,9 +31,9 @@ function appRow(provider: ClinicalProviderSearchResultContract, discovery: boole
 
 /**
  * The app's Find search: grouped portal rows and nearby doctors. A provider id
- * that still names a portal returns just that row, so a link from Murph opens
- * on it; any other id leaves the query to search as usual. An empty query
- * lists hospitals near the device cell or the network's city.
+ * returns that portal's row or nothing, so a link from Murph opens the place it
+ * named or plain Find, never a neighbor. An empty query lists hospitals near
+ * the device cell or the network's city.
  */
 export async function searchCompanionProviders(input: {
   locality?: DirectoryLocality | null;
@@ -43,9 +43,9 @@ export async function searchCompanionProviders(input: {
 }, memberId: string) {
   // The app projection carries no vendor field, so it accepts every server-enabled source.
   const sourceSystems = ALL_DOCTOR_SOURCE_SYSTEMS;
-  if (input.providerId) {
+  if (input.providerId !== undefined) {
     const { providers } = await searchClinicalProviderDirectory({ providerId: input.providerId }, memberId, sourceSystems);
-    if (providers.length) return { doctors: [], providers: providers.map(provider => appRow(provider, false)) };
+    return { doctors: [], providers: providers.map(provider => appRow(provider, false)) };
   }
   const discovery = !input.query.trim();
   if (discovery && !input.near && !input.locality) return { doctors: [], providers: [] };

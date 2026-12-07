@@ -102,11 +102,11 @@ describe("companion hospital discovery", () => {
     else expect(result.providers[0].matchedFacility).not.toHaveProperty("approximateDistanceMiles");
   });
 
-  it("opens a link's place from its provider id alone, and lists nearby hospitals when the id is gone", async () => {
+  it("opens a link's place from its provider id alone, and finds nothing nearby when the id is gone", async () => {
     const linked = await post({ providerId: "epic-grove" }, geo("New%20York", "NY"));
     expect(await linked.json()).toMatchObject({ doctors: [], providers: [{ id: "epic-grove", name: "Grove" }] });
     const gone = await post({ providerId: "epic-gone" }, geo("New%20York", "NY"));
-    expect(await gone.json()).toMatchObject({ doctors: [], providers: [{ name: "Rill", place: "New York, NY" }] });
+    expect(await gone.json()).toEqual({ doctors: [], providers: [] });
     expect(searchClinicalDoctors).not.toHaveBeenCalled();
   });
 

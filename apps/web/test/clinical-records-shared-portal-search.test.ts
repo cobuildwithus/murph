@@ -201,8 +201,9 @@ describe("a provider id from a Murph link", () => {
     });
   });
 
-  it.each(["epic-retired", "oracle-00000000000000000000", "Not an id"])("leaves the query to search when the id %s is gone or off", async providerId => {
+  // The app opens a place on a single row, so a neighbor in its place would open the wrong one.
+  it.each(["epic-retired", "oracle-00000000000000000000", "Not an id", ""])("finds nothing, not the query's matches, when the id %s is gone or off", async providerId => {
     findMany.mockResolvedValue([]);
-    expect((await companion({ query: "Alder", providerId })).providers).toMatchObject([{ id: "epic-alder", sharedPlaces: ["Birch"] }]);
+    expect(await companion({ query: "Alder", providerId })).toEqual({ doctors: [], providers: [] });
   });
 });

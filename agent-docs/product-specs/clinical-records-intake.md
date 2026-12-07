@@ -95,7 +95,7 @@ The iOS app uses bearer authentication under `/api/clinical-records/companion`.
 | Method and path | Body | Response |
 | --- | --- | --- |
 | GET `sources` | — | `{ sources, canAdd, messageMode? }` |
-| POST `providers/search` | `{ query?, near?: { lat, lon }, providerId? }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each; an absent `query` is empty; a `providerId` that still names a portal returns only its grouped row and no doctors, otherwise `query` searches as usual |
+| POST `providers/search` | `{ query?, near?: { lat, lon }, providerId? }` | `{ providers: [{ id, name, place, logoPath?, matchedFacility?, sharedPlaces?, possiblyIncludedThrough? }], doctors }`, up to 20 each; an absent `query` is empty; a `providerId` returns only that portal's grouped row and no doctors, or nothing when the id is unknown, gone or off for this member; `query` is then not searched |
 | POST `providers/doctor-lookup` | `{ query, city?, state?, near? }` | `{ ok: true, status, doctors, fallback }` |
 | POST `providers/office-requests` | `{ doctorDisplayName, matchSource, npi?, practiceName?, city?, state?, postalCode?, websiteUrl? }` | `{ ok: true, requestId, alreadyRequested, requestedAt }` |
 | POST `start` | `{ providerId, appReturn }` | `{ authorizationUrl, completionProof }` |
@@ -802,7 +802,8 @@ id and nothing about the member. A doctor names a hospital (`recordsFrom`) and g
 link only through a high-confidence portal match; a hospital where the doctor merely
 has privileges may not hold their records. Places the member already connected are not
 marked; the app's Find shows that. The app reads `provider` and sends companion
-`providers/search` `{ providerId }`; a gone id falls back to the nearby list. Builds that
+`providers/search` `{ providerId }`; a gone id finds nothing and the app opens plain Find,
+since it opens a place on a single row and a neighbor could be the wrong one. Builds that
 do not read `provider` yet open the records screen without the place. The AASA
 `/connect/?*` claim covers the path. In a browser the static
 `app/connect/medical-records` page serves the preview: `og:title` is "Connect <place> to
