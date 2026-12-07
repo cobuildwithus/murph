@@ -45,6 +45,7 @@ const parserManifestSchema = z.object({
 
 const MAX_ROUTING_IMAGE_BYTES = 50 * 1024 * 1024
 const MAX_ROUTING_IMAGE_TOTAL_BYTES = 200 * 1024 * 1024
+const MAX_GROUP_INLINE_ROUTING_IMAGES = 6
 const MAX_DERIVED_TEXT_BYTES = 16 * 1024 * 1024
 const MAX_DERIVED_TEXT_TOTAL_BYTES = 32 * 1024 * 1024
 const MAX_PARSER_MANIFEST_BYTES = 1024 * 1024
@@ -221,6 +222,7 @@ export function hasAssistantInputAttachmentEvidenceCandidate(
 export async function prepareAssistantInputMultimodalUserMessageContent(input: {
   attachmentSources: readonly AssistantInputAttachmentPromptBundleSource[]
   fallbackContextLabel?: string
+  groupConversation?: boolean
   materializeWorkspaceArtifacts?: AssistantWorkspaceArtifactMaterializer | null
   onEvidenceReadFailure?: (failure: AssistantInputAttachmentEvidenceReadFailure) => void
   prompt: string
@@ -244,10 +246,14 @@ export async function prepareAssistantInputMultimodalUserMessageContent(input: {
     }
   }
 
+  const maxInlineImages = input.groupConversation === true
+    ? MAX_GROUP_INLINE_ROUTING_IMAGES
+    : undefined
   const routingEvidence = await readPreparedRoutingEvidence({
     attachmentSources,
     fallbackContextLabel: input.fallbackContextLabel,
     materializeWorkspaceArtifacts: input.materializeWorkspaceArtifacts,
+    ...(maxInlineImages !== undefined ? { maxInlineImages } : {}),
     onEvidenceReadFailure: input.onEvidenceReadFailure,
     vaultRoot: input.vaultRoot,
   })
@@ -262,9 +268,12 @@ export async function prepareAssistantInputMultimodalUserMessageContent(input: {
     }
   }
 
-  // Preserve fine visual evidence for one image without multiplying gallery cost.
+  // Group chats downscale photos and stay at high detail to avoid multi-thousand-token
+  // original-detail image inflation; private direct turns keep original for one image.
   const imageDetail: AssistantModelImageDetail =
-    routingEvidence.evidence.length === 1 ? 'original' : 'high'
+    input.groupConversation !== true && routingEvidence.evidence.length === 1
+      ? 'original'
+      : 'high'
   const content: AssistantUserMessageContentPart[] = [
     {
       type: 'text',
@@ -276,6 +285,12 @@ export async function prepareAssistantInputMultimodalUserMessageContent(input: {
     content.push({
       type: 'text',
       text: 'Some image attachments could not be loaded; only available image evidence was attached.',
+    })
+  }
+  if (routingEvidence.omittedForBudgetCount > 0) {
+    content.push({
+      type: 'text',
+      text: `${routingEvidence.omittedForBudgetCount} additional group image attachment(s) were omitted from inline context to stay within the per-turn image budget; inspect specific stored paths only if needed.`,
     })
   }
 
@@ -627,21 +642,28 @@ async function readPreparedRoutingEvidence(input: {
   attachmentSources: readonly NormalizedAssistantInputAttachmentPromptBundleSource[]
   fallbackContextLabel?: string
   materializeWorkspaceArtifacts?: AssistantWorkspaceArtifactMaterializer | null
+  maxInlineImages?: number
   onEvidenceReadFailure?: (failure: AssistantInputAttachmentEvidenceReadFailure) => void
   vaultRoot: string
 }): Promise<{
   error: string | null
   evidence: PreparedRoutingEvidence[]
+  omittedForBudgetCount: number
   unavailableImageCount: number
 }> {
   const evidence: PreparedRoutingEvidence[] = []
   const errors: string[] = []
+  let omittedForBudgetCount = 0
   let totalImageBytes = 0
 
   for (const source of input.attachmentSources) {
     const attachment = source.bundle
     const rawPath = normalizeAssistantInputRawArtifactPath(attachment.storedPath ?? null)
     if (!attachment.routingImage.eligible || !rawPath) {
+      continue
+    }
+    if (isRoutingImageOverBudget(evidence.length, input.maxInlineImages)) {
+      omittedForBudgetCount += 1
       continue
     }
 
@@ -691,12 +713,31 @@ async function readPreparedRoutingEvidence(input: {
 
   return {
     evidence,
-    error:
-      evidence.length === 0 && errors.length > 0
-        ? `Falling back to text-only ${input.fallbackContextLabel ?? 'input'} because rich evidence could not be loaded (${errors.join('; ')}).`
-        : null,
+    error: buildPreparedRoutingEvidenceFallbackError({
+      errors,
+      evidenceCount: evidence.length,
+      fallbackContextLabel: input.fallbackContextLabel,
+    }),
+    omittedForBudgetCount,
     unavailableImageCount: errors.length,
   }
+}
+
+function buildPreparedRoutingEvidenceFallbackError(input: {
+  errors: readonly string[]
+  evidenceCount: number
+  fallbackContextLabel?: string
+}): string | null {
+  return input.evidenceCount === 0 && input.errors.length > 0
+    ? `Falling back to text-only ${input.fallbackContextLabel ?? 'input'} because rich evidence could not be loaded (${input.errors.join('; ')}).`
+    : null
+}
+
+function isRoutingImageOverBudget(
+  loadedCount: number,
+  maxInlineImages: number | undefined,
+): boolean {
+  return maxInlineImages !== undefined && loadedCount >= maxInlineImages
 }
 
 function getAttachmentEvidenceRoutingImageEligibility(input: {

@@ -958,10 +958,36 @@ const groupArgumentsSchema = z.discriminatedUnion('action', [
     .strict(),
 ])
 
+const GROUP_PARSER_TOOL_NAMES = new Set<string>([
+  MURPH_GROUP_TOOL_NAME,
+  'group_consult',
+  'group_data',
+  'group_read_shared',
+  'group_membership',
+  'group_usage',
+  'group_chat',
+  'group_email',
+])
+
+function isGroupParserToolName(tool: string | null): tool is GroupParserToolName {
+  return tool !== null && GROUP_PARSER_TOOL_NAMES.has(tool)
+}
+
 type GroupArguments = z.infer<typeof groupArgumentsSchema>
 
 type GroupToolFamilyName = keyof typeof MURPH_GROUP_TOOL_FAMILY_ACTIONS
-type GroupParserToolName = typeof MURPH_GROUP_TOOL_NAME | GroupToolFamilyName
+type GroupParserToolName =
+  | typeof MURPH_GROUP_TOOL_NAME
+  | GroupToolFamilyName
+  | 'group_read_shared'
+
+function readAcceptedGroupToolActions(
+  toolName: Exclude<GroupParserToolName, typeof MURPH_GROUP_TOOL_NAME>,
+): readonly GroupArguments['action'][] {
+  return toolName === 'group_read_shared'
+    ? ['read_shared']
+    : MURPH_GROUP_TOOL_FAMILY_ACTIONS[toolName]
+}
 
 const sendVaultFileArgumentsSchema = z
   .object({
@@ -1307,6 +1333,7 @@ export interface MurphDynamicToolExecutionResult {
   responseCardTextFallbackPatch?: {
     card: CompactTableWorkoutResponseCardV1
   }
+  groupRoomModelDigestPatch?: { digest: string | null }
   rpcResult: MurphDynamicToolRpcResult
   // Specific runtime issues a tool wants recorded off-path via the assistant
   // runtime's existing issue owner (e.g. a generated-media delivery failure).
@@ -1725,6 +1752,25 @@ function readSleepCardDynamicToolRequest(request: { tool: string | null; argumen
   return { kind: 'attach-sleep-card', date: parsed.data.date }
 }
 
+function parseGroupDynamicToolRequest(
+  request: ParsedDynamicToolCallRequest,
+  toolName: GroupParserToolName,
+): MurphDynamicToolRequest {
+  const parsed = parseGroupArguments(request.arguments, toolName)
+  if (!parsed.ok) {
+    return {
+      kind: 'invalid-tool-arguments',
+      errorCode: 'invalid_group_arguments',
+      validationDigest: parsed.validationDigest,
+    }
+  }
+  return {
+    kind: 'group',
+    request: parsed.request,
+    ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}),
+  }
+}
+
 export function readMurphDynamicToolRequest(
   message: CodexRpcMessage,
   input?: {
@@ -1743,6 +1789,10 @@ export function readMurphDynamicToolRequest(
       namespace: request.namespace,
       tool: request.tool,
     }
+  }
+
+  if (isGroupParserToolName(request.tool)) {
+    return parseGroupDynamicToolRequest(request, request.tool)
   }
 
   const automationRequest = readAutomationDynamicToolRequest({
@@ -2054,27 +2104,6 @@ export function readMurphDynamicToolRequest(
       return {
         kind: 'assistant-configuration',
         request: parsed.request,
-      }
-    }
-    case MURPH_GROUP_TOOL_NAME:
-    case 'group_consult':
-    case 'group_data':
-    case 'group_membership':
-    case 'group_usage':
-    case 'group_chat':
-    case 'group_email': {
-      const parsed = parseGroupArguments(request.arguments, request.tool)
-      if (!parsed.ok) {
-        return {
-          kind: 'invalid-tool-arguments',
-          errorCode: 'invalid_group_arguments',
-          validationDigest: parsed.validationDigest,
-        }
-      }
-      return {
-        kind: 'group',
-        request: parsed.request,
-        ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}),
       }
     }
     case MURPH_FINISH_WITHOUT_REPLY_TOOL.name: {
@@ -8017,11 +8046,7 @@ function parseGroupArguments(
     toolName === MURPH_GROUP_TOOL_NAME
       ? groupArgumentsSchema
       : groupArgumentsSchema.refine(
-          (request) => {
-            const acceptedActions: readonly GroupArguments["action"][] =
-              MURPH_GROUP_TOOL_FAMILY_ACTIONS[toolName];
-            return acceptedActions.includes(request.action);
-          },
+          (request) => readAcceptedGroupToolActions(toolName).includes(request.action),
           {
             message: "Action is not accepted by this group tool family.",
             path: ["action"],
@@ -8893,7 +8918,7 @@ async function executeSongToolRequest(input: ExecuteMurphDynamicToolRequestInput
     try {
       const args = input.request.args
       if (!('draftPath' in args) || !input.hostedToolContext?.readGameRecapDraft) return toolTextResult(false, 'Use the draft path and voice to generate recap music.', 'invalid_input')
-      const result = await executeGenerateRecapSongFile({ draft: await input.hostedToolContext.readGameRecapDraft(args.draftPath), voice: args.voice,
+      const result = await executeGenerateRecapSongFile({ hasTime: !!input.hostedToolContext.currentRecapTime?.(), draft: await input.hostedToolContext.readGameRecapDraft(args.draftPath), voice: args.voice,
         env: input.env, abortSignal: input.abortSignal, fileRuntime: await prepare({ kind: 'song', args }, input.fetchImpl) })
       return { ...toolTextResult(result.rpcSuccess, result.rpcText), ...toolFailureMetadata(result) }
     } catch (error) {

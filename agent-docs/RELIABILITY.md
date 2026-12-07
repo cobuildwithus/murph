@@ -3003,15 +3003,17 @@ Current product admission, delivery and native runtime safety rules remain.
   retrieve/expire, binding, or account-deletion finalization; an exact canceled
   saved-card PaymentIntent may release from its explicit terminal owner. A
   saved-card release fallback, recoverable provider state, and ordinary local
-  expiry remain reserved. The migration backfill marks only rows whose durable
-  references plus terminal reconciliation prove those same provider-final
-  cases, excludes automatic-refill ordinals from reference-free proof, and
-  leaves every other historical null-marker row conservatively reserved. Every
-  create retry during the first 30 minutes uses the same purchase-derived
-  Stripe idempotency key, leaving at least 60 minutes on the frozen Session
-  expiry. An ambiguous response must not mint a replacement purchase or create
-  a second payable Session. The member may begin another purchase only after
-  the existing one is terminal.
+  expiry remain reserved until the minute Stripe cron, an hour after the frozen
+  expiry, runs the account-deletion absence proof on a reference-free row and
+  releases it when Stripe holds no Session. The migration backfill marks only
+  rows whose durable references plus terminal reconciliation prove those same
+  provider-final cases, excludes automatic-refill ordinals from reference-free
+  proof, and leaves every other historical null-marker row conservatively
+  reserved. Every create retry during the first 30 minutes uses the same
+  purchase-derived Stripe idempotency key, leaving at least 60 minutes on the
+  frozen Session expiry. An ambiguous response must not mint a replacement
+  purchase or create a second payable Session. The member may begin another
+  purchase only after the existing one is terminal.
 - The beneficiary row lock is the sole serialization point for usage-credit
   grants, purchase reservations, debits, projection adjustments, and relevant
   checkout/refill admission. A beneficiary may have at most 32 occupied grant

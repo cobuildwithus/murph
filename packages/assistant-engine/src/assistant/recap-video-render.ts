@@ -83,9 +83,9 @@ async function buildInput(input: {
   const generationId = /^recap\/([a-f0-9]{32})\//u.exec(song.storageKey)?.[1] ?? '0'.repeat(32)
   const photoIds = new Set(input.material.entries.filter(entry => entry.kind === 'photo' && entry.visibleToBoth).map(entry => entry.entryId))
   const presented = presentGameRecap({
-    stored: { version: 1, generationId, story: input.story, acceptedAt: new Date().toISOString(), assets: [...input.assets],
+    stored: { version: 1, generationId, story: input.story, time: input.material.time, acceptedAt: new Date().toISOString(), assets: [...input.assets],
       preview: { token: '0'.repeat(32), expiresAt: new Date().toISOString() } },
-    permittedPhotoIds: photoIds, mediaUrl: () => '', mediaVisible: true,
+    permittedPhotoIds: photoIds, mediaUrl: () => '', mediaVisible: true, timeVisible: true,
   }).show
   if (!presented?.score) return 'score'
   const files = hostFiles(input.directory, id => input.fetchReference(id, input.signal))

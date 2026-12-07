@@ -80,8 +80,11 @@ export async function fetchPendingClinicalDocuments(input: {
   runId: string;
   signal: AbortSignal | null;
   throwIfPreempted: () => void;
+  waitForForegroundAdmission?: () => Promise<void>;
 }): Promise<void> {
   while (input.checkpoint.pendingDocuments.length > 0) {
+    input.throwIfPreempted();
+    await input.waitForForegroundAdmission?.();
     input.throwIfPreempted();
     const document = input.checkpoint.pendingDocuments[0]!;
     const { ticket, errorCode, ...identity } = document;

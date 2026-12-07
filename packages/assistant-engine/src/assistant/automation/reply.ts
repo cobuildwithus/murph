@@ -5786,10 +5786,21 @@ function buildTrustedHostedImageCompletionEffectRestriction(
     const completion = event ? readTrustedHostedImageCompletion(event) : null
     return event && completion ? [{ completion, event }] : []
   })
-  const trustedCompletion = trustedCompletions.at(0)
-  if (trustedCompletions.length !== 1 || !trustedCompletion) {
+  if (trustedCompletions.length === 0) {
     return null
   }
+  if (trustedCompletions.length > 1) {
+    // Keep batched trusted system completions restricted at effect time while
+    // preserving the foreground provider tool contract so multiple completions
+    // do not drop style/personalization tools and rotate the Codex thread.
+    const lastCompletion = trustedCompletions.at(-1)!
+    return {
+      authorizedOriginAssistantInputId: null,
+      completionAssistantInputId: lastCompletion.event.inputId,
+      exactMedia: null,
+    }
+  }
+  const trustedCompletion = trustedCompletions[0]!
   const { completion, event } = trustedCompletion
   return {
     authorizedOriginAssistantInputId:

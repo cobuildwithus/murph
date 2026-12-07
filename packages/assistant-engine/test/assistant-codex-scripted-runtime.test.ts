@@ -8555,7 +8555,7 @@ text(JSON.stringify(result));
     const turnInput = {
       ...scenario.turnInput,
       env: { ...scenario.turnInput.env, MURPH_HOSTED_RUNTIME_PROCESS: '1' },
-      groupConversation: true,
+      groupConversation: false,
     }
     const replyRequest = {
       requestIncludes: ['"prompt_cache_options":{"ttl":"12h"}'],
@@ -8611,7 +8611,7 @@ text(JSON.stringify(result));
     })).toMatchObject({ cacheWriteTokens: 30_000, rawUsageJson: { cacheWrite12hInputTokens: 20_000 } })
 
     // Reusing the process and thread must not opt an unmarked cron/notification in.
-    scenario.stub.queue({ requestExcludes: ['prompt_cache_options'], text: 'RETENTION_DEFAULT_OK', usageInputTokens: 50_000 })
+    scenario.stub.queue({ requestExcludes: ['prompt_cache_options'], text: 'RETENTION_DEFAULT_OK', usageInputTokens: 90_000 })
     const later = await executeCodexAppServerTurn({
       ...turnInput, prompt: 'Reply exactly RETENTION_DEFAULT_OK.', resumeSessionId: reply.sessionId,
     })

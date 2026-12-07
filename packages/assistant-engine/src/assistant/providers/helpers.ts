@@ -3,6 +3,9 @@ import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 
 import { getAssistantBindingContextLines } from '../bindings.js'
+import type {
+  CodexTurnResponseUsage,
+} from '../../assistant-codex/compaction-usage.js'
 import {
   readCodexNonEmptyString,
   readCodexRecord,
@@ -197,6 +200,7 @@ export function resolveAssistantProviderPrompt(
 export function extractCodexAssistantProviderUsage(input: {
   providerConfig: AssistantProviderConfig
   rawEvents: readonly unknown[]
+  responseUsages?: readonly CodexTurnResponseUsage[]
   serviceTier?: AssistantProviderServiceTier | null
 }): AssistantProviderUsage {
   const completion = findAssistantCodexCompletionEvent(input.rawEvents)
@@ -204,14 +208,17 @@ export function extractCodexAssistantProviderUsage(input: {
     ? readCodexRecord(completion.params.turn)
     : null
   const turnId = readCodexNonEmptyString(completionTurn?.id)
-  const usageSource = findAssistantCodexThreadTokenUsageSource({
+  const dedupedResponseUsages = dedupeCodexTurnResponseUsages(input.responseUsages)
+  const usageSource = resolveAssistantCodexUsageSource({
     rawEvents: input.rawEvents,
+    responseUsages: dedupedResponseUsages,
     turnId,
   })
   const usage = usageSource?.record ?? null
   const sanitizedRawUsageJson = usage ? sanitizeCodexUsage(usage) : null
   const turnProfileJson = buildAssistantCodexTurnProfileJson({
     rawEvents: input.rawEvents,
+    responseUsages: dedupedResponseUsages,
     turnId,
   })
   const providerName = resolveAssistantCodexUsageProviderName(
@@ -309,6 +316,79 @@ interface AssistantCodexTokenUsageEvent {
   turnId: string
 }
 
+function dedupeCodexTurnResponseUsages(
+  responseUsages: readonly CodexTurnResponseUsage[] | undefined,
+): readonly CodexTurnResponseUsage[] | undefined {
+  if (!responseUsages || responseUsages.length <= 1) {
+    return responseUsages
+  }
+  const seenIds = new Set<string>()
+  const deduped: CodexTurnResponseUsage[] = []
+  for (const response of responseUsages) {
+    if (seenIds.has(response.responseId)) {
+      continue
+    }
+    seenIds.add(response.responseId)
+    deduped.push(response)
+  }
+  return deduped
+}
+
+function resolveAssistantCodexUsageSource(input: {
+  rawEvents: readonly unknown[]
+  responseUsages: readonly CodexTurnResponseUsage[] | undefined
+  turnId: string | null
+}): { record: CodexTokenUsageBreakdown; sourcePath: string } | null {
+  return resolveAssistantCodexResponseUsageSource(input.responseUsages)
+    ?? findAssistantCodexThreadTokenUsageSource({
+      rawEvents: input.rawEvents,
+      turnId: input.turnId,
+    })
+}
+
+function resolveAssistantCodexResponseUsageSource(
+  responseUsages: readonly CodexTurnResponseUsage[] | undefined,
+): { record: CodexTokenUsageBreakdown; sourcePath: string } | null {
+  if (!responseUsages || responseUsages.length === 0) {
+    return null
+  }
+
+  let cacheWriteInputTokens = 0
+  let cacheWrite12hInputTokens = 0
+  let cachedInputTokens = 0
+  let inputTokens = 0
+  let outputTokens = 0
+  let reasoningOutputTokens = 0
+  let totalTokens = 0
+
+  for (const response of responseUsages) {
+    cacheWriteInputTokens += response.cacheWriteInputTokens
+    cacheWrite12hInputTokens += response.cacheWrite12hInputTokens ?? 0
+    cachedInputTokens += response.cachedInputTokens
+    inputTokens += response.inputTokens
+    outputTokens += response.outputTokens
+    reasoningOutputTokens += response.reasoningOutputTokens
+    totalTokens += response.totalTokens
+  }
+
+  return {
+    record: {
+      cacheWriteInputTokens,
+      ...(cacheWrite12hInputTokens > 0 ? { cacheWrite12hInputTokens } : {}),
+      cachedInputTokens,
+      inputTokens,
+      outputTokens,
+      reasoningOutputTokens,
+      totalTokens,
+    },
+    // Multi-response sums end with `tokenUsage.total.delta` so both old and new
+    // Web allowance readers treat them as cumulative (never >272K single-call).
+    sourcePath: responseUsages.length === 1
+      ? 'rawResponse.completed.usage'
+      : 'rawResponse.completed.tokenUsage.total.delta',
+  }
+}
+
 function findAssistantCodexThreadTokenUsageSource(input: {
   rawEvents: readonly unknown[]
   turnId: string | null
@@ -344,27 +424,50 @@ function readAssistantCodexThreadTokenUsageEvents(input: {
       turnStartedEventIndex,
     })
 
-  const events = input.rawEvents.flatMap((rawEvent, index) => {
-    const pair = readAssistantCodexTokenUsagePairFromEvent(rawEvent)
-    if (
-      !pair ||
-      (input.turnId !== null && pair.turnId !== input.turnId) ||
-      (turnStartedEventIndex !== null && index < turnStartedEventIndex)
-    ) {
-      return []
+  const preStartTotals = new Set<string>()
+  const events: AssistantCodexTokenUsageEvent[] = []
+  for (let index = 0; index < input.rawEvents.length; index += 1) {
+    const pair = readAssistantCodexTokenUsagePairFromEvent(input.rawEvents[index])
+    if (!pair) {
+      continue
     }
-
-    return [{ index, ...pair }]
-  })
+    if (turnStartedEventIndex !== null && index < turnStartedEventIndex) {
+      preStartTotals.add(serializeCodexTokenUsageKey(pair.total))
+      continue
+    }
+    if (input.turnId !== null && pair.turnId !== input.turnId) {
+      continue
+    }
+    events.push({ index, ...pair })
+  }
 
   if (currentTurnOutputEventIndex === null) {
-    return events
+    // Drop pure pre-start replays when the turn produced no output at all.
+    return events.filter(
+      (event) => !preStartTotals.has(serializeCodexTokenUsageKey(event.total)),
+    )
   }
 
   const postOutputEvents = events.filter(
     (event) => event.index >= currentTurnOutputEventIndex,
   )
-  return postOutputEvents.length > 0 ? postOutputEvents : events
+  return postOutputEvents.length > 0
+    ? postOutputEvents
+    : events.filter(
+        (event) => !preStartTotals.has(serializeCodexTokenUsageKey(event.total)),
+      )
+}
+
+function serializeCodexTokenUsageKey(usage: CodexTokenUsageBreakdown): string {
+  return [
+    usage.inputTokens,
+    usage.cachedInputTokens,
+    usage.cacheWriteInputTokens,
+    usage.cacheWrite12hInputTokens ?? 0,
+    usage.outputTokens,
+    usage.reasoningOutputTokens,
+    usage.totalTokens,
+  ].join(':')
 }
 
 function sanitizeCodexUsage(
@@ -422,14 +525,36 @@ function readAssistantCliTiming(input: { rawEvents: readonly unknown[]; turnId: 
 // totals so the profile always reconciles with the row's token deltas.
 export function buildAssistantCodexTurnProfileJson(input: {
   rawEvents: readonly unknown[]
+  responseUsages?: readonly CodexTurnResponseUsage[]
   turnId: string | null
 }): Record<string, unknown> | null {
   const tokenUsageEvents = readAssistantCodexThreadTokenUsageEvents(input)
-  const requests = tokenUsageEvents.map((event) => ({
-    cachedInput: event.last.cachedInputTokens,
-    input: event.last.inputTokens,
-    output: event.last.outputTokens,
-  }))
+  const requests = input.responseUsages && input.responseUsages.length > 0
+    ? input.responseUsages.map((response) => ({
+        cachedInput: response.cachedInputTokens,
+        input: response.inputTokens,
+        output: response.outputTokens,
+        ...(response.cacheWriteInputTokens > 0
+          ? { cacheWrite: response.cacheWriteInputTokens }
+          : {}),
+        ...(response.cacheWrite12hInputTokens
+          ? { cacheWrite12h: response.cacheWrite12hInputTokens }
+          : {}),
+        ...(response.model ? { model: response.model } : {}),
+        ...(response.serviceTier ? { serviceTier: response.serviceTier } : {}),
+        requestKind: response.requestKind,
+      }))
+    : tokenUsageEvents.map((event) => ({
+        cachedInput: event.last.cachedInputTokens,
+        input: event.last.inputTokens,
+        output: event.last.outputTokens,
+        ...(event.last.cacheWriteInputTokens > 0
+          ? { cacheWrite: event.last.cacheWriteInputTokens }
+          : {}),
+        ...(event.last.cacheWrite12hInputTokens
+          ? { cacheWrite12h: event.last.cacheWrite12hInputTokens }
+          : {}),
+      }))
   const modelContextWindow = tokenUsageEvents.at(-1)?.tokenUsage.modelContextWindow
     ?? null
 
@@ -843,12 +968,15 @@ function isAssistantCodexCurrentTurnOutputNotification(
     readCodexRecord(notification.params.item)?.type,
   )
   return itemType === 'agentMessage' ||
+    itemType === 'collabAgentToolCall' ||
+    itemType === 'commandExecution' ||
+    itemType === 'contextCompaction' ||
+    itemType === 'dynamicToolCall' ||
+    itemType === 'fileChange' ||
+    itemType === 'imageView' ||
+    itemType === 'mcpToolCall' ||
     itemType === 'plan' ||
     itemType === 'reasoning' ||
-    itemType === 'commandExecution' ||
-    itemType === 'fileChange' ||
-    itemType === 'mcpToolCall' ||
-    itemType === 'dynamicToolCall' ||
     itemType === 'webSearch'
 }
 

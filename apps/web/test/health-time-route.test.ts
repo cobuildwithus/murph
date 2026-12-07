@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { GameSchedule } from "../src/lib/game/contract";
+import type { PacedPin } from "../src/lib/health-time/types";
 import { POST } from "../app/api/game/v1/health/time/quote/route";
 import { catalogVersion, taskChoices } from "../src/lib/health-time/task-decision";
 import { GET } from "../app/api/game/v1/health/time/route";
@@ -82,13 +83,13 @@ it("withholds a loaded balance when consent is withdrawn during the read", async
 });
 
 const day = "2032-05-03";
-function setupWeek(schedule: { lift?: number } = { lift: 4 }) {
+function setupWeek(schedule: { lift?: number } = { lift: 4 }, overrides: Partial<PacedPin> = {}, receiptVersion = 3) {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(day + "T12:00:00Z"));
   const pin = { version: "time-5", week: day, zone: "UTC", age: 48, sex: "2", lane: "sessions", eligible: true,
     movement_ok: true, zones_ok: false, food_ok: false, gap: 0, coverage: 0, panel: 0, step_provider: null,
-    sleep_provider: null, reserve: {}, history: {}, schedule, step_wear: "unknown" };
-  const receipt = { kind: "week_pin", version: 3, weekStart: day, state: { pin, catalogVersion } };
+    sleep_provider: null, reserve: {}, history: {}, schedule, step_wear: "unknown", ...overrides };
+  const receipt = { kind: "week_pin", version: receiptVersion, weekStart: day, state: { pin, catalogVersion } };
   read.mockResolvedValue([{ kind: receipt.kind, day: new Date(day), sequence: 1, receiptEncrypted: JSON.stringify(receipt) }]);
   published.mockResolvedValue({ eligible: true, asOf: day, timeZone: "UTC", dates: [day], zones: [], stepCounts: [] });
   fresh.mockResolvedValue(true);
@@ -207,6 +208,29 @@ function startGame(text: string, schedule: GameSchedule, lengthDays: number) {
     terms: { v: 1, versions: [{ n: 1, fromDay: 0, schedule, stakes: [] }] },
     encrypted: JSON.stringify({ v: 1, versions: [{ n: 1, stakes: [], tasks: [{ seat: 1, text }] }] }) }]);
 }
+
+it.each([
+  ...["app_recorder", "whoop", "fitbit"].flatMap(source => [
+    { source, version: 3, pace: [] }, { source, version: 4, pace: [source] },
+  ]),
+  { source: "garmin", version: 3, pace: ["garmin"] },
+  { source: "whoop", version: 4, pace: [] },
+])("prices setup and live runs for $source with frozen pace list $pace on v$version", async ({ source, version, pace }) => {
+  setupWeek({}, { lane: "steps", step_provider: "garmin", zones_ok: true,
+    workout_providers: [source], pace_providers: pace }, version);
+  published.mockResolvedValue({ eligible: true, asOf: day, timeZone: "UTC", dates: [day], zones: [day], stepCounts: [] });
+  const text = "run for 30 minutes at 5 mph";
+  const setup = await quote(text);
+  expect(setup.status).toBe(200);
+  const { amount } = await setup.json();
+  expect(amount).toBe(pace.includes(source) ? 8278 : null);
+
+  startGame(text, { count: 2 }, 7);
+  const live = await GET(req);
+  expect(live.status).toBe(200);
+  expect((await live.json()).cards).toMatchObject([{ gameId: "fixture-game", amount }]);
+  expect(provider).not.toHaveBeenCalled();
+});
 
 it.each<{ schedule: GameSchedule; lengthDays?: number }>([
   { schedule: { count: 2 }, lengthDays: 5 },

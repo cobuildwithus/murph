@@ -86,6 +86,7 @@ const lifestylePart = z.object({
     expired: z.boolean(),
   })),
 });
+const finishedGoal = z.object({ total: n.optional(), label: s, weeks: n.int().positive(), watch: s.optional() });
 const commitmentRow = z.object({
   kind: z.literal("commitment"),
   id: s,
@@ -99,8 +100,13 @@ const commitmentRow = z.object({
   text: s,
   progress: n.min(0).max(1),
   paused: z.boolean(),
+  tap: z.boolean().optional(),
+  easier: s.optional(),
+  endsOn: date.optional(),
+  today: s.optional(),
+  doneToday: z.boolean().optional(),
   /** Shown only once the watched number has moved the right way: "Resting heart rate 59", "down from 61 on Nov 10". */
-  watch: maybe(z.object({ text: s, words: s })),
+  watch: maybe(z.object({ text: s, words: s, soFar: s.optional() })),
 });
 const weekRow = z.discriminatedUnion("kind", [
   z.object({
@@ -154,7 +160,10 @@ export const commitmentDetailSchema = z.object({
     value: s,
     words: s,
     better: z.boolean().nullable(),
+    soFar: s.optional(),
   }).nullable(),
+  endsOn: date.optional(),
+  finished: finishedGoal.optional(),
   gain: n.int().positive().nullable(),
   /** Counted by tapping Done. */
   tap: z.boolean(),
@@ -177,6 +186,8 @@ export const commitmentFactsSchema = z.object({
   zone2: series,
   bedtime: series,
   runs: z.array(date).max(2000),
+  timedRuns: z.array(z.object({ day: date, interval: z.tuple([n, n]), meters: n.nullable() })).max(2000).optional(),
+  runMeters: z.record(date, n).optional(),
   lifts: z.array(date).max(400),
   workouts: z.boolean(),
   offers: z.array(z.object({ idea: z.enum(ideaKeys as [IdeaKey, ...IdeaKey[]]), goal: n, threshold: n.nullable(), weeks: n.nullable(), last: n.nullable() })).max(20),
@@ -197,6 +208,7 @@ export const youViewSchema = z.object({
   ),
   // Live rows only: a view saved before commitments may hold rows no reader shows any more.
   thisWeek: z.array(weekRow).catch([]),
+  finished: z.array(z.object({ id: s, idea: s, title: s, icon: s, endsOn: date, finished: finishedGoal })).optional(),
   ideas: z.array(idea).default([]),
   reminders: reminders.optional(),
   factors: z.array(factor),

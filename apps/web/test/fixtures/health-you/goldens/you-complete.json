@@ -50,6 +50,9 @@
       "text": "2 of 4",
       "progress": 0.5,
       "paused": false,
+      "tap": true,
+      "doneToday": true,
+      "easier": "Red light glasses on 3 nights",
       "watch": null
     }
   ],

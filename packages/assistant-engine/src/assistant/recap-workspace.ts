@@ -74,8 +74,9 @@ export async function materializeRecapWorkspace(input: {
       }
     },
   )
+  const { time: _time, ...writerMaterial } = material
   const manifest = { directory: relativeRoot, instructions: RECAP_SHOW_CRAFT, files: {
-    game: await write('game.json', JSON.stringify({ ...material, game: modelVisibleGame(material.game), references }, null, 1)),
+    game: await write('game.json', JSON.stringify({ ...writerMaterial, game: modelVisibleGame(material.game), references }, null, 1)),
     chat: await write('chat.jsonl', chat.map(message => `${JSON.stringify(message)}\n`).join('')),
     lore: await write('lore.md', input.lore),
   }, coverage: { retainedSince, throughConversationLaneSeq: through, incomplete: incomplete || replies.incomplete } }

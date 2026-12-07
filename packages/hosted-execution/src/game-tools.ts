@@ -69,6 +69,7 @@ export const hostedGameToolRequestSchema = z.discriminatedUnion("action", [
     minutes: z.number().int().min(0).max(1439).optional(), gameId: gameId.optional(), on: z.boolean().optional(),
     everyDay: z.boolean().optional(), text: z.boolean().optional(), push: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("read_game"), origin: z.union([acceptedInputOrigin, gameRecapOrigin, automationOccurrenceOrigin]), includePlayers: z.literal(true).optional(),
+    includeRecapTime: z.literal(true).optional(),
     recapRead: z.discriminatedUnion("kind", [
       // `video` asks for the accepted video's identity. Only a runtime that reads `recapVideo` sends it.
       z.object({ kind: z.literal("recover"), failed: z.literal(true).optional(), video: z.literal(true).optional() }).strict(),
@@ -83,6 +84,7 @@ export const hostedGameToolRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("game_photo"), origin: acceptedInputOrigin, photo: hostedGamePhotoSchema }).strict(),
   z.object({ action: z.literal("update_game"), origin: acceptedInputOrigin, update: hostedGameUpdateSchema }).strict(),
   z.object({ action: z.literal("write_recap"), origin: gameRecapOrigin, recap: z.union([recapShowStorySchema, gameRecapWriterSchema]),
+    timeAmount: z.number().int().positive().optional(),
     assets: z.array(recapAssetSchema).max(5).optional(),
     // A candidate recap video (`recapVideoDraftSchema`), present only from a runtime that reads `recapVideo`
     // in the result. Left unparsed here: the video is optional, so a candidate Web cannot read costs

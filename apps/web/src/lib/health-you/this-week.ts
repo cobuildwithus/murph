@@ -19,8 +19,9 @@ import { getPrisma } from "../prisma";
 import type { YouReadTiming } from "./read-timing";
 import type { ThisWeekRow } from "./contract";
 import { distance, offset } from "./engine/model";
-import type { Facts } from "./commitments/catalog";
-import { commitmentIdeas, commitmentRows } from "./commitments/page";
+import { idea, rowTitle, stepUp, type Facts } from "./commitments/catalog";
+import { commitmentIdeas, commitmentRows, finishedGoal } from "./commitments/page";
+import { withRecordedRuns } from "./commitments/recorded-runs";
 import { readCommitments } from "./commitments/store";
 
 /** Friend games first, then the member's own commitments; and what Murph suggests next. */
@@ -29,15 +30,24 @@ export async function readThisWeek(
   today: string,
   clock: Date,
   signal: AbortSignal,
-  facts: Facts | null,
+  saved: Facts | null,
   timing: YouReadTiming,
 ) {
   const [challenges, mine] = await settleHealthReads([
     timing.measure("challenges", () => readChallenges(memberId, today, clock, signal)),
-    timing.measure("commitments", () => readCommitments(memberId, today, signal)),
+    timing.measure("commitments", () => readCommitments(memberId, today, signal, true)),
   ]);
+  const hasRunGoal = [...mine.items, ...mine.finished].some(item => item.spec.idea === "runs");
+  const canOfferRuns = !mine.later.has("runs") && (!saved || stepUp("runs", { ...saved, asOf: today, workouts: true }));
+  const facts = hasRunGoal || canOfferRuns
+    ? await withRecordedRuns(memberId, today, saved, signal, hasRunGoal ? undefined : 28)
+    : saved;
   return {
-    rows: [...challenges, ...commitmentRows(mine.items, facts, today)],
+    thisWeek: [...challenges, ...commitmentRows(mine.items, facts, today)],
+    finished: mine.finished.map(item => ({
+      id: item.id, idea: item.spec.idea, title: rowTitle(item.spec), icon: idea(item.spec.idea).icon,
+      endsOn: item.endsOn!, finished: finishedGoal(item, item.spec.idea === "runs" ? facts : saved, item.endsOn!, today),
+    })),
     ideas: commitmentIdeas(facts, mine.items, mine.later),
     reminders: mine.reminders,
   };

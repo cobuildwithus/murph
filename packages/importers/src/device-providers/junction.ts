@@ -1,5 +1,5 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
-import { junctionPaceCapability, timeWorkoutKind, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
+import { providerReportedRun, workoutProviderFamily } from "@murphai/health-metrics/wearable-provider-catalog";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -7689,6 +7689,14 @@ function hasWorkoutHardware(entry: PlainObject, type: string | undefined, family
     (family === "polar" && device && (!type || type === "unknown"));
 }
 
+function reportedRunStamp(entry: PlainObject, provider: string | undefined, sport: string | undefined) {
+  const family = workoutProviderFamily(provider);
+  if (!providerReportedRun(family, sport)) return;
+  const manual = family === "fitbit" && (entry.logType === "manual" || entry.log_type === "manual" ||
+    [entry.manualValuesSpecified, entry.manual_values_specified].some(values => Object.values(asPlainObject(values) ?? {}).includes(true)));
+  return manual ? "junction-reported-run.v1" : "junction-workout.v2";
+}
+
 /** Evaluated at the hosted ingestion boundary before raw device and app fields are removed. */
 export function junctionWorkoutEvidence(entry: PlainObject, ingestionConnection?: string) {
   const origin = resolveJunctionOrigin(entry);
@@ -7752,6 +7760,13 @@ function junctionWorkoutTiming(
   return { occurredAt, workoutTimestamp, startAt, endAt, durationMinutes, movingTimeMinutes, revoked };
 }
 
+function reportedRunMinutes(entry: PlainObject, timing: NonNullable<ReturnType<typeof junctionWorkoutTiming>>) {
+  if (timing.movingTimeMinutes !== undefined) return timing.movingTimeMinutes;
+  const supplied = ["movingTimeMinutes", "moving_time_minutes", "movingTime", "moving_time", "movingTimeMillis", "moving_time_millis"]
+    .some(key => Object.hasOwn(entry, key));
+  return supplied ? 0 : exactPositiveMinutesBetween(timing.startAt, timing.endAt);
+}
+
 function junctionWorkoutAccount(resource: ResourceContext, context: NormalizationContext) {
   return context.workoutAccount ? shortHash([context.workoutAccount, resource.sourceProviderSlug]) : resource.workoutEvidence?.accountKey;
 }
@@ -7803,13 +7818,10 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
 
   const origin = buildDataOrigin(entry, resourceContext, workoutTimestamp);
   const evidence = resourceContext.workoutEvidence;
-  if (startAt && endAt && sourceWorkoutId && sport && evidence && !evidence.revoked) {
-    const family = workoutProviderFamily(resourceContext.sourceProviderSlug);
-    if (family && !junctionPaceCapability[family] && timeWorkoutKind(sport) === "running") {
-      origin.normalizerVersion = "junction-reported-run.v1";
-    } else if (evidence.recorder === resourceContext.sourceProviderSlug) {
-      origin.normalizerVersion = "junction-workout.v2";
-    }
+  const runStamp = reportedRunStamp(entry, resourceContext.sourceProviderSlug, sport);
+  if (startAt && endAt && sourceWorkoutId && sport && evidence && !revoked &&
+      (runStamp || evidence.recorder === resourceContext.sourceProviderSlug)) {
+    origin.normalizerVersion = runStamp ?? "junction-workout.v2";
   }
   context.events.push(stripUndefined({
     kind: "activity_session",
@@ -7835,7 +7847,7 @@ function pushWorkoutSummary(entry: PlainObject, resourceContext: ResourceContext
         sportName,
         startedAt: startAt ?? (revoked ? undefined : occurredAt),
         endedAt: endAt,
-        movingTimeMinutes,
+        movingTimeMinutes: runStamp === "junction-workout.v2" ? reportedRunMinutes(entry, timing) : movingTimeMinutes,
         sessionNote: title,
         metrics: workoutMetrics,
         heartRateZones: buildWorkoutHeartRateZones(entry),

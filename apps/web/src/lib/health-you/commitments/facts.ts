@@ -1,3 +1,5 @@
+import { toLocalDayKey } from "@murphai/contracts";
+import { runTotals, type TimedRun } from "./runs";
 import { score, targetHeadline } from "../engine";
 import { number, offset, rowDay, type FactorSwap, type Observation } from "../engine/model";
 import type { YouInputs } from "../evidence";
@@ -113,6 +115,25 @@ function weeksFor(input: YouInputs, current: Score | null, offer: Omit<Offer, "w
   }
 }
 
+function watchRuns(input: YouInputs, from: string, asOf: string) {
+  const inWindow = (day: string) => day >= from && day <= asOf;
+  const timed = (input.typedWorkouts ?? []).flatMap((r): (TimedRun & { sourceDay: string })[] => {
+    if (r.kind !== "running") return [];
+    const start = Date.parse(r.start), end = Date.parse(r.end), day = toLocalDayKey(start, input.timeZone);
+    const sourceDay = r.sourceDay ?? r.start.slice(0, 10);
+    if (start >= end || !(inWindow(day) || inWindow(sourceDay))) return [];
+    return [{ day, sourceDay, interval: [start, end], meters: r.distance_m && r.distance_m > 0 ? r.distance_m : null }];
+  });
+  const runs = runTotals((input.workouts?.runs ?? []).filter(inWindow), timed);
+  runs.runs = runs.runs.filter(inWindow);
+  runs.timedRuns = runs.timedRuns.filter(run => inWindow(run.day));
+  for (const day of Object.keys(runs.runMeters)) if (!inWindow(day)) delete runs.runMeters[day];
+  for (const { date, km } of input.runDistances ?? []) {
+    if (inWindow(date) && km > 0 && runs.runs.includes(date)) runs.runMeters[date] ??= km * 1000;
+  }
+  return runs;
+}
+
 /** The daily numbers weekly goals count from, and each idea's step up for this week. */
 export function commitmentFacts(input: YouInputs, current: Score | null): Facts {
   const { asOf, evidence } = input;
@@ -128,7 +149,7 @@ export function commitmentFacts(input: YouInputs, current: Score | null): Facts 
     zone2: dated(workouts?.zone2, from, asOf, (r) => [r.date, r.minutes]),
     // Minutes after noon, so a later night is always a larger number.
     bedtime: dated(input.bedtimes, from, asOf, (r) => [r.date, (r.minute + 720) % 1440]),
-    runs: (workouts?.runs ?? []).filter((d) => d >= from && d <= asOf),
+    ...watchRuns(input, from, asOf),
     lifts: (workouts?.lifts ?? input.lifts ?? []).filter((d) => d >= from && d <= asOf),
     workouts: !!workouts?.recent,
     offers: [],

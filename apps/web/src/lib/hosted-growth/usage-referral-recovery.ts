@@ -27,6 +27,19 @@ import {
 export const HOSTED_USAGE_REFERRAL_RECOVERY_BATCH_SIZE = 50;
 const HOSTED_USAGE_REFERRAL_NOTIFICATION_DEDUPE_PREFIX =
   "assistant.notification.requested:usage-referral-reward:";
+const HOSTED_USAGE_REFERRAL_RECOVERY_WHERE: Prisma.HostedUsageReferralWhereInput =
+  {
+    OR: [
+      {
+        qualifiedAt: { not: null },
+        status: "target_bound",
+      },
+      {
+        celebrationQueuedAt: null,
+        status: "rewarded",
+      },
+    ],
+  };
 
 export interface HostedUsageReferralRecoveryHead {
   id: string;
@@ -65,21 +78,22 @@ export async function recoverPendingHostedUsageReferrals(input: {
         policyVersion: true,
       },
       take: HOSTED_USAGE_REFERRAL_RECOVERY_BATCH_SIZE,
-      where: {
-        OR: [
-          {
-            qualifiedAt: { not: null },
-            status: "target_bound",
-          },
-          {
-            celebrationQueuedAt: null,
-            status: "rewarded",
-          },
-        ],
-      },
+      where: HOSTED_USAGE_REFERRAL_RECOVERY_WHERE,
     }),
     readHostedUsageReferralRecoveryHeads({ now, prisma }),
   ]);
+  if (referrals.length > 0) {
+    // updatedAt is this sweep's last-attempt cursor. Stamping every attempted
+    // row sends one that cannot progress behind newer candidates, so a full
+    // batch of them cannot starve the rest.
+    await prisma.hostedUsageReferral.updateMany({
+      data: { updatedAt: now },
+      where: {
+        ...HOSTED_USAGE_REFERRAL_RECOVERY_WHERE,
+        id: { in: referrals.map(({ id }) => id) },
+      },
+    });
+  }
 
   let failed = signupRewards.failed;
   let pending = 0;

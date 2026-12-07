@@ -130,14 +130,18 @@ export async function readHostedWorkspaceStartPayload(input: {
       });
     }),
   ]);
+  const resolvedMemberState = await memberRead.catch(() => undefined);
   const customConnections = includeCustomConnections
-    ? resolvePreloadedCustomConnections(await memberRead.catch(() => undefined))
+    ? resolvePreloadedCustomConnections(resolvedMemberState)
     : undefined;
 
   const workspaceRead = parseHostedWorkspaceReadResponse({
     ...(customConnections === undefined ? {} : { customConnections }),
     fetchedAt: new Date().toISOString(),
-    ...projectHostedAssistantModelAuthority(assistantConfiguration),
+    ...projectHostedAssistantModelAuthority(
+      assistantConfiguration,
+      Boolean(resolvedMemberState?.threadContainer),
+    ),
     ...(assistantConfiguration?.hostedAssistantModelOverride
       ? { hostedAssistantModelOverride: assistantConfiguration.hostedAssistantModelOverride }
       : {}),
@@ -203,13 +207,19 @@ function resolvePreloadedCustomConnections(
 
 function projectHostedAssistantModelAuthority(
   configuration: HostedMemberAssistantModelResolution | null,
+  isThreadContainer: boolean,
 ) {
   return {
     ...(configuration?.hostedAssistantPriorityUntil
       ? { hostedAssistantPriorityUntil: configuration.hostedAssistantPriorityUntil }
       : {}),
     hostedAssistantAstraAllowed: configuration?.availableModels.includes(HOSTED_ASSISTANT_ASTRA_MODEL) === true,
-    hostedAssistantSubagentModelOverridesAllowed: configuration?.solAvailable === true,
+    // Group thread containers stay on their route's model and low reasoning
+    // effort so spawned subagents inherit them instead of escalating effort.
+    hostedAssistantSubagentModelOverridesAllowed:
+      configuration?.solAvailable === true &&
+      !isThreadContainer &&
+      configuration.availableReasoningEfforts?.length !== 1,
   };
 }
 
