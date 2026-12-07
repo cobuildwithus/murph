@@ -1169,8 +1169,7 @@ export class RunnerContainer extends Container {
     // an ambiguous invocation; reconciliation inspects this exact target.
     if (receipts.register(identity, { workspaceVersion: request.workspaceVersion,
       platformAiUsageAllowed: authority.owner.platformAiUsageAllowed }) === "existing") return { accepted: true };
-    this.authorizeBoundUser(parsed.userId);
-    const result = this.invokeParsed(parsed);
+    const result = this.invoke(payload);
     this.ctx.waitUntil(result.then(async () => {
       if (!receipts.complete(identity)) return;
       const recorded = await recordHostedRuntimeOwnerCompletion({
@@ -1287,12 +1286,9 @@ export class RunnerContainer extends Container {
     payload: HostedExecutionContainerInvokeRequest,
   ): Promise<HostedExecutionRunnerJobResult> {
     this.authorizeBoundUser(payload.userId);
-    return this.invokeParsed(parseHostedExecutionContainerInvokeInput(payload));
-  }
-
-  private async invokeParsed(input: HostedExecutionContainerInvokeInput): Promise<HostedExecutionRunnerJobResult> {
     this.noteContainerInteraction();
     const invocationInteractionGeneration = this.containerInteractionGeneration;
+    const input = parseHostedExecutionContainerInvokeInput(payload);
     const routeUserId = readHostedExecutionRunnerJobUserId(input.job);
     if (
       this.workspaceInvocationNoPointerAbort

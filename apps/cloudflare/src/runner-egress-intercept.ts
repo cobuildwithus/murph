@@ -844,14 +844,13 @@ async function maybeHandleHostedTranscribeRequest(input: {
   // Workers AI bills the audio minutes for every completed run, so meter
   // before transcript validation: empty or malformed transcripts still cost
   // money, and a 502 below must not drop the usage row.
-  const usageRecording = settleUsageAfterNativeReceipt(input.ctx, (onUsageReceiptPersisted) => recordHostedTranscribeUsage({
-    onUsageReceiptPersisted,
+  const usageRecording = recordHostedTranscribeUsage({
     audioBytes: audio.byteLength,
     authorization,
     durationMs: readHostedTranscribeOutputDurationMs(output),
     env: input.env,
     occurredAt: new Date(upstreamStartedAt).toISOString(),
-  }));
+  });
 
   let response: Response;
   try {
@@ -887,30 +886,22 @@ async function maybeHandleHostedTranscribeRequest(input: {
     });
   }
 
-  await usageRecording;
-  return response;
-}
-
-async function settleUsageAfterNativeReceipt(
-  ctx: HostedRunnerOutboundContext | undefined,
-  record: (onPersisted: () => void) => Promise<void>,
-): Promise<void> {
-  let receiptPersisted!: () => void;
-  const pending = new Promise<void>((resolve) => { receiptPersisted = resolve; });
-  const work = record(receiptPersisted);
-  if (scheduleHostedRunnerBackgroundWork(ctx, work)) {
-    // A preparation failure completes the failure-isolated work without a receipt.
-    await Promise.race([pending, work]);
+  // Production containers proxy through a ctx without waitUntil, where a
+  // floating promise may be canceled with the invocation; await the
+  // failure-isolated recording there (same shape as the OpenAI cache
+  // diagnostic above).
+  if (typeof input.ctx?.waitUntil === "function") {
+    input.ctx.waitUntil(usageRecording);
   } else {
-    await work;
+    await usageRecording;
   }
+  return response;
 }
 
 // Failure-isolated hosted_ai_usage recording for the Workers AI transcription
 // spend. The returned promise never rejects and must never fail the transcript
 // response; failures only emit a structured warn log.
 function recordHostedTranscribeUsage(input: {
-  onUsageReceiptPersisted?: () => void;
   audioBytes: number;
   authorization: HostedProviderEgressAuthorization;
   durationMs: number | null;
@@ -928,7 +919,6 @@ function recordHostedTranscribeUsage(input: {
     });
     await recordHostedDirectRuntimeUsage({
       caller: input.authorization.caller,
-      onUsageReceiptPersisted: input.onUsageReceiptPersisted,
       env: input.env,
       record,
       writeFence,
@@ -948,7 +938,6 @@ function recordHostedTranscribeUsage(input: {
 }
 
 async function recordHostedDirectRuntimeUsage(input: {
-  onUsageReceiptPersisted?: () => void;
   caller?: RuntimeProviderCaller;
   env: RunnerOutboundEnvironmentSource;
   record: AssistantUsageRecord;
@@ -959,7 +948,7 @@ async function recordHostedDirectRuntimeUsage(input: {
   writeRunnerRuntimeWriteFenceHeaders(headers, { attemptId: input.writeFence.attemptId, leaseGeneration: input.writeFence.leaseGeneration, workspaceVersion: input.writeFence.workspaceVersion });
   const response = await handleRunnerOutboundRequest(new Request(`${CLOUDFLARE_HOSTED_RUNTIME_BASE_URLS.webControlPlane}${HOSTED_RUNNER_WEB_CONTROL_ROUTES.usageRecording.path}`, {
     method: "POST", headers, body: JSON.stringify({ usage: input.record }),
-  }), input.env, input.writeFence.userId, input.caller, input.onUsageReceiptPersisted);
+  }), input.env, input.writeFence.userId, input.caller);
   if (!response.ok) throw new Error(`Runtime usage recording returned HTTP ${response.status}.`);
   return parseHostedRuntimeUsageRecordResponse(await response.json());
 }
@@ -1398,10 +1387,9 @@ async function maybeHandleElevenLabsRequest(input: {
     url: input.url,
   });
   if (response.ok) {
-    await settleUsageAfterNativeReceipt(input.ctx, (onUsageReceiptPersisted) => providerRequest.kind === "tts"
+    const usageRecording = providerRequest.kind === "tts"
       ? recordHostedElevenLabsTtsUsage({
           authorization,
-          onUsageReceiptPersisted,
           characterCount: providerRequest.characterCount,
           env: input.env,
           model: providerRequest.modelId,
@@ -1409,19 +1397,22 @@ async function maybeHandleElevenLabsRequest(input: {
         })
       : recordHostedElevenLabsMusicUsage({
           authorization,
-          onUsageReceiptPersisted,
           durationMs: providerRequest.durationMs,
           env: input.env,
           model: providerRequest.modelId,
           occurredAt: new Date(providerRequestStartedAt).toISOString(),
           providerRequestId: response.headers.get("request-id"),
-        }));
+        });
+    if (typeof input.ctx?.waitUntil === "function") {
+      input.ctx.waitUntil(usageRecording);
+    } else {
+      await usageRecording;
+    }
   }
   return response;
 }
 
 function recordHostedElevenLabsTtsUsage(input: {
-  onUsageReceiptPersisted?: () => void;
   authorization: HostedProviderEgressAuthorization;
   characterCount: number;
   env: RunnerOutboundEnvironmentSource;
@@ -1438,7 +1429,6 @@ function recordHostedElevenLabsTtsUsage(input: {
     });
     await recordHostedDirectRuntimeUsage({
       caller: input.authorization.caller,
-      onUsageReceiptPersisted: input.onUsageReceiptPersisted,
       env: input.env,
       record,
       writeFence,
@@ -1458,7 +1448,6 @@ function recordHostedElevenLabsTtsUsage(input: {
 }
 
 function recordHostedElevenLabsMusicUsage(input: {
-  onUsageReceiptPersisted?: () => void;
   authorization: HostedProviderEgressAuthorization;
   durationMs: number;
   env: RunnerOutboundEnvironmentSource;
@@ -1477,7 +1466,6 @@ function recordHostedElevenLabsMusicUsage(input: {
     });
     await recordHostedDirectRuntimeUsage({
       caller: input.authorization.caller,
-      onUsageReceiptPersisted: input.onUsageReceiptPersisted,
       env: input.env,
       record,
       writeFence,

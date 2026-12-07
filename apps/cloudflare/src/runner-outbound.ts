@@ -166,7 +166,6 @@ export async function handleRunnerOutboundRequest(
   env: RunnerOutboundEnvironmentSource,
   userId: string,
   caller?: RuntimeProviderCaller,
-  onUsageReceiptPersisted?: () => void,
 ): Promise<Response> {
   try {
     const url = new URL(request.url);
@@ -186,7 +185,6 @@ export async function handleRunnerOutboundRequest(
     if (url.hostname === CLOUDFLARE_HOSTED_RUNTIME_HOSTS.webControlPlane) {
       return handleRunnerWebControlRequest({
         caller,
-        onUsageReceiptPersisted,
         env,
         environment,
         request,

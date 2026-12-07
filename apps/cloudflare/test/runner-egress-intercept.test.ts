@@ -6305,7 +6305,7 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     );
   });
 
-  it("registers usage settlement with the invocation when the context lacks waitUntil", async () => {
+  it("awaits usage recording before responding when the context lacks waitUntil", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () =>
       Response.json({
         platformAiUsageAllowedAfter: true,
@@ -6335,12 +6335,69 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     );
 
     expect(response.status).toBe(200);
-    await settleWaitUntilForTest();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       "https://web.example.test/api/internal/hosted-execution/usage/record?runtimeAuthority=1&runtimeAttempt=attempt_provider_egress_credential&runtimeGeneration=7&runtimeWorkspaceVersion=4",
     );
     expect(revokeActiveRuntimePlatformAiUsage).not.toHaveBeenCalled();
+  });
+
+  it("completes sequential audio transcriptions without hitting pending usage settlement when waitUntil is absent", async () => {
+    let releaseFirstUsageRecord!: () => void;
+    let usageRecordCalls = 0;
+    const firstUsageRecordStarted = new Promise<void>((resolveStarted) => {
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        usageRecordCalls += 1;
+        if (usageRecordCalls === 1) {
+          resolveStarted();
+          await new Promise<void>((resolve) => {
+            releaseFirstUsageRecord = resolve;
+          });
+        }
+        return Response.json({
+          platformAiUsageAllowedAfter: true,
+          recorded: true,
+          usageId: `usage_${usageRecordCalls}`,
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+    });
+    const aiRun = vi.fn()
+      .mockResolvedValueOnce({ text: "first attachment", transcription_info: { duration: 1.2, language: "en" } })
+      .mockResolvedValueOnce({ text: "second attachment", transcription_info: { duration: 2.4, language: "en" } });
+    const env = createTranscribeInterceptEnv({
+      AI: { run: aiRun },
+      trackUsageSettlement: true,
+    });
+    const productionCtx = { className: "RunnerContainer", containerId: "opaque-container-id" };
+
+    let firstSettled = false;
+    const firstPromise = hostedRunnerIntercept(
+      await createAuthorizedTranscribeRequest({ body: "wav-1", method: "POST" }),
+      env,
+      productionCtx,
+    ).then((response) => {
+      firstSettled = true;
+      return response;
+    });
+
+    await firstUsageRecordStarted;
+    await Promise.resolve();
+    expect(firstSettled).toBe(false);
+
+    releaseFirstUsageRecord();
+    const firstResponse = await firstPromise;
+    expect(firstResponse.status).toBe(200);
+    await expect(firstResponse.json()).resolves.toMatchObject({ text: "first attachment" });
+
+    const secondResponse = await hostedRunnerIntercept(
+      await createAuthorizedTranscribeRequest({ body: "wav-2", method: "POST" }),
+      env,
+      productionCtx,
+    );
+    expect(secondResponse.status).toBe(200);
+    await expect(secondResponse.json()).resolves.toMatchObject({ text: "second attachment" });
+    expect(aiRun).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -6405,7 +6462,6 @@ describe("maybeHandleHostedTranscribeRequest", () => {
     );
 
     expect(transcriptResponse.status).toBe(200);
-    await settleWaitUntilForTest();
     expect(revokeActiveRuntimePlatformAiUsage).toHaveBeenCalledExactlyOnceWith({
       attemptId: "attempt_provider_egress_credential",
       generation: "7",
@@ -6792,6 +6848,7 @@ function createInterceptEnv(input: {
   }) => Promise<boolean>;
   providerContext?: (input: { userId: string }) => Promise<TestProviderContext>;
   settlementPending?: boolean;
+  trackUsageSettlement?: boolean;
   retiring?: boolean;
   XAI_API_KEY?: string;
 }): RunnerOutboundEnvironmentSource {
@@ -6816,11 +6873,20 @@ function createInterceptEnv(input: {
     OPENAI_API_KEY: input.OPENAI_API_KEY,
     OPENAI_AUTHORIZATION_ALERT_MONITOR:
       input.OPENAI_AUTHORIZATION_ALERT_MONITOR,
-    RUNNER_CONTAINER: {
+    RUNNER_CONTAINER: (() => {
+      let activeUsageSettlements = 0;
+      const beginRuntimeUsageSettlement = async () => {
+        if (input.trackUsageSettlement) activeUsageSettlements += 1;
+        return true;
+      };
+      const finishRuntimeUsageSettlement = async () => {
+        if (input.trackUsageSettlement) activeUsageSettlements = Math.max(0, activeUsageSettlements - 1);
+      };
+      return {
       get: () => ({
         consumeRecapMediaRequest: input.consumeRecapMediaRequest,
-        beginRuntimeUsageSettlement: async () => true,
-        finishRuntimeUsageSettlement: async () => {},
+        beginRuntimeUsageSettlement,
+        finishRuntimeUsageSettlement,
         readProviderAuthority: async () => {
           const state = interceptControl.get(env)!;
           const userId = "member_123";
@@ -6833,7 +6899,7 @@ function createInterceptEnv(input: {
             platformAiUsageAllowed: !state.revoked && (!("platformAiUsageAllowed" in validation) || validation.platformAiUsageAllowed !== false) };
           state.owner = owner;
           return { ...owner, attemptId: validation.attemptId, workspaceVersion: validation.workspaceVersion,
-            recapMediaScoped: input.recapMediaScoped, settlementPending: input.settlementPending ?? false, retiring: input.retiring ?? false };
+            recapMediaScoped: input.recapMediaScoped, settlementPending: (input.settlementPending ?? false) || activeUsageSettlements > 0, retiring: input.retiring ?? false };
         },
         readActiveRuntimeUserFence:
           input.readActiveRuntimeUserFence
@@ -6847,15 +6913,16 @@ function createInterceptEnv(input: {
         readActiveRuntimeUserFence:
           input.readActiveRuntimeUserFence
           ?? (async () => ({ active: false, reason: "no_active_runtime" })),
-        beginRuntimeUsageSettlement: async () => true,
-        finishRuntimeUsageSettlement: async () => {},
-        runtimeUsageSettlementAllowsProviders: async () => true,
+        beginRuntimeUsageSettlement,
+        finishRuntimeUsageSettlement,
+        runtimeUsageSettlementAllowsProviders: async () => activeUsageSettlements === 0,
         smokeHealth: async () => {
           throw new Error("Runner container smoke should not run in provider egress tests.");
         },
       }),
       idFromString: (id: string) => id,
-    },
+    };
+    })(),
     ...(input.readDeploySmokeLiveModelTurnFence
       ? {
           RUNNER_CONTAINER_SMOKE: {

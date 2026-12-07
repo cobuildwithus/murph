@@ -72,7 +72,6 @@ import {
 
 export async function handleRunnerWebControlRequest(input: {
   caller?: RuntimeProviderCaller;
-  onUsageReceiptPersisted?: () => void;
   env: RunnerOutboundEnvironmentSource;
   environment: ReturnType<typeof readHostedExecutionEnvironment>;
   request: Request;
@@ -230,7 +229,6 @@ export async function handleRunnerWebControlRequest(input: {
   const forwardStartedAt = performance.now();
   const webControlTiming: { prepareMs?: number; fetchHeadersMs?: number } = {};
   const response = await forwardWithRuntimeUsageSettlement({
-    onUsageReceiptPersisted: input.onUsageReceiptPersisted,
     caller: input.caller, env: input.env, userId: input.userId, writeAuthority, body, usageRecord: isUsageRecordRequest,
     forward: () => fetchHostedExecutionWebControlPlaneResponse({
       ...(input.environment.hostedWebAllowHttpHosts
@@ -320,7 +318,6 @@ function readMailboxFetchCorrelationDetails(
 }
 
 async function forwardWithRuntimeUsageSettlement(input: {
-  onUsageReceiptPersisted?: () => void;
   caller?: RuntimeProviderCaller;
   env: RunnerOutboundEnvironmentSource; userId: string; writeAuthority: RunnerRuntimeWriteFenceHeaders;
   body: string | undefined; usageRecord: boolean; forward: () => Promise<Response>;
@@ -332,7 +329,6 @@ async function forwardWithRuntimeUsageSettlement(input: {
   if (!isHostedRunnerRecord(payload) || typeof payload.usage.usageId !== "string") return jsonError("Usage identity is required.", 400);
   const receipt = await beginHostedRuntimeUsageSettlement({ caller: input.caller, env: input.env, userId: input.userId,
     authority: input.writeAuthority, reportId: payload.usage.usageId });
-  input.onUsageReceiptPersisted?.();
   let response: Response;
   try {
     response = await input.forward();

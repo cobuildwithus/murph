@@ -49,7 +49,9 @@ export function committedHostedMailboxWake(item: HostedMailboxItem, expectedUser
   return {
     expectedUserId,
     mailboxItemId: item.id,
-    knownCheckpoint: { lane: item.lane, laneSeq: item.laneSeq, userId: item.userId, ensureWorkspace: true as const },
+    ...(item.lane && item.laneSeq !== undefined && item.userId
+      ? { knownCheckpoint: { lane: item.lane, laneSeq: item.laneSeq, userId: item.userId, ensureWorkspace: true as const } }
+      : {}),
   };
 }
 
