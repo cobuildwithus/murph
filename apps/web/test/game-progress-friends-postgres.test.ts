@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { gameRecapEnvelopeSchema } from "@murphai/contracts/recap-show";
 import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -348,6 +350,59 @@ describe.skipIf(!enabled)("Friends Time on PostgreSQL", () => {
     return response.json();
   };
   const board = async (query: string) => friendsSchema.parse(await rawBoard(query));
+
+  it.each([false, true])("sums the two local windows and rechecks consent after decrypt (receipt failure %s)", async failed => {
+    const { viewer, peer } = await pair();
+    const windows = [
+      { memberId: viewer, from: "2026-11-16", to: "2026-11-17" },
+      { memberId: peer, from: "2026-11-15", to: "2026-11-16" },
+    ];
+    expect(await friendTime.readRecapTime(windows)).toEqual({ memberIds: [viewer, peer], amount: 26794 });
+    expect(await friendTime.readRecapTime(windows.slice(1))).toBeUndefined();
+    const open = receipts.openTimeReceipts;
+    vi.spyOn(receipts, "openTimeReceipts").mockImplementationOnce(async (...args) => {
+      const opened = await open(...args);
+      await revokeHostedConsentScope({ memberId: viewer, scope: "launch.health-data", prisma: db });
+      if (failed) throw new Error("Receipt unavailable");
+      return opened;
+    });
+    expect(await friendTime.readRecapTime(windows)).toBeUndefined();
+    expect(await friendTime.recapTimeVisible([viewer, peer])).toBe(false);
+  });
+
+  it("withdraws a settled page, video parts and chat video together on loss of the Time audience", async () => {
+    const { viewer, peer, shared, room } = await pair();
+    const { readGame } = await import("../src/lib/game/service");
+    const { isRecapVideoCurrent, readAuthorizedRecapAsset } = await import("../src/lib/game/recap-asset-access");
+    const stored = gameRecapEnvelopeSchema.parse(JSON.parse(await readFile(
+      new URL("../../../packages/contracts/fixtures/recap-show/envelope-video.json", import.meta.url), "utf8")));
+    const time = await friendTime.readRecapTime([viewer, peer].map(memberId => ({ memberId, from: "2026-11-16", to: "2026-11-16" })));
+    expect(time?.amount).toBe(24094);
+    const video = { ...stored.video!, references: [] };
+    const recapEncrypted = await sealGameText({ memberId: viewer, table: "game", rowId: shared, field: "recap" },
+      JSON.stringify({ ...stored, time, video }));
+    await db.game.update({ where: { id: shared }, data: { status: "settled", settledAt: new Date(), recapEncrypted } });
+    const show = async () => (await readGame(shared, viewer))?.recap?.show;
+    const identity = { gameId: shared, generationId: stored.generationId, hash: video.hash };
+    expect((await show())?.pages.find(page => page.kind === "time")).toMatchObject(time!);
+    expect(await isRecapVideoCurrent(identity)).toBe(true);
+    await db.hostedThreadContainerParticipant.updateMany({ where: { containerMemberId: room, participantMemberId: peer },
+      data: { removedAt: new Date() } });
+    const hidden = await show();
+    expect(hidden?.pages.at(-1)?.kind).toBe("result");
+    expect(hidden?.pages.some(page => page.kind === "time")).toBe(false);
+    expect(hidden?.video).toBeUndefined();
+    expect(await isRecapVideoCurrent(identity)).toBe(false);
+    expect(await readAuthorizedRecapAsset({ ...identity, memberId: viewer, slot: "video-0" })).toBeNull();
+  });
+
+  it("withholds the pair total when either seat has no visible earnings", async () => {
+    const { viewer, peer } = await pair({ emptyPeer: true });
+    const seats = [viewer, peer].map(memberId => ({ memberId, from: "2026-11-16", to: "2026-11-16" }));
+    expect(await friendTime.readRecapTime(seats)).toBeUndefined();
+    expect(await friendTime.readRecapTime(seats.reverse())).toBeUndefined();
+    expect(await friendTime.readRecapTime(seats.map(seat => ({ ...seat, to: "2026-11-19", from: "2026-11-19" })))).toBeUndefined();
+  });
 
   it("opens only standard daily sums for a pair without grants and ranks each calendar window", async () => {
     const { viewer, peer, daily } = await pair();

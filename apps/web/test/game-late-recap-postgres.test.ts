@@ -89,6 +89,24 @@ describe.skipIf(!enabled)("late settled-game recap PostgreSQL proof", () => {
     await getPrisma().hostedMember.deleteMany({ where: { id: { in: members.splice(0) } } });
   });
 
+  it.each([
+    { schedule: { count: 3 }, settledAt: "2030-01-07T23:00:00Z", ends: ["2030-01-08", "2030-01-07"] },
+    { schedule: { days: [0, 1, 2, 3, 4] }, settledAt: "2030-01-13T20:00:00Z", ends: ["2030-01-11", "2030-01-11"] },
+  ])("ends each Time window on its own last game date for $schedule", async ({ schedule, settledAt, ends }) => {
+    vi.stubEnv("MURPH_GAME_RECAP_SHOW_ENABLED", "true");
+    try {
+      const { db, gameId, room, players } = await fixture();
+      const from = "2030-01-07"; // Monday
+      await db.game.update({ where: { id: gameId }, data: { lengthDays: 7, settledAt: new Date(settledAt),
+        terms: { v: 1, versions: [{ n: 1, fromDay: 0, schedule, stakes: [] }] },
+        players: { update: ["Asia/Tokyo", "America/Los_Angeles"].map((timeZone, seat) => ({
+          where: { gameId_seat: { gameId, seat } }, data: { dayOne: new Date(from), timeZone },
+        })) } } });
+      const material = await readGameRecapMaterial(gameId, room, players);
+      expect(material?.validation.timeWindows).toEqual(players.map((memberId, seat) => ({ memberId, from, to: ends[seat] })));
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("reads weekend days as off and seals an older game once while the newer live game stays untouched", async () => {
     const { db, gameId, newerId, players, room, eventId, sealInput } = await fixture();
     const material = await readGameRecapMaterial(gameId, room, players);

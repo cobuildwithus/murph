@@ -74,7 +74,7 @@ describe('recap workspace material', () => {
     for (const game of [material.game, { ...material.game, poster }]) {
       const vault = await mkdtemp(path.join(os.tmpdir(), 'recap-poster-')); roots.push(vault)
       const exported = await materializeRecapWorkspace({ vault, eventId: 'game-recap:game_synthetic', gameId: 'game_synthetic', sessionId,
-        material: { ...material, game }, lore: '', tool: { request: async () => transcript } })
+        material: { ...material, game, ...("poster" in game ? { time: { amount: 100800, memberIds: ["player-a", "player-b"] } } : {}) }, lore: '', tool: { request: async () => transcript } })
       const manifest = z.object({ files: z.object({ game: z.string() }) }).parse(exported.manifest)
       files.push({ game: await readFile(path.join(vault, manifest.files.game), 'utf8'), manifest: exported.manifest, material: exported.material })
     }
@@ -82,7 +82,7 @@ describe('recap workspace material', () => {
     expect(files[1]!.game).not.toContain('poster')
     expect(files[1]!.manifest).toEqual(files[0]!.manifest)
     // The host still holds it, to draw the last screen.
-    expect(files[1]!.material).toMatchObject({ game: { poster } })
+    expect(files[1]!.material).toMatchObject({ game: { poster }, time: { amount: 100800 } })
   })
   it('exports over 100 ordered player messages and committed Murph replies with coverage gaps', async () => {
     const vault = await mkdtemp(path.join(os.tmpdir(), 'recap-inputs-')); roots.push(vault)

@@ -1,9 +1,11 @@
+import { logHostedOnboardingWarning } from "../hosted-onboarding/logging";
+import { readRecapTime, type RecapTimeWindow } from "../health-time/friends";
 import { uploadRecapMedia, uploadRecapVideoPart } from './recap-media';
 import { retireGameRecapGenerationTx } from './recap-witness';
 import { buildRecapFallback } from './recap-fallback';
 import { readRecapTranscriptPage } from "./recap-transcript";
 import { readRecapSourceReferences, readRecapReferenceBytes, publicRecapReferences } from "./recap-inputs";
-import { recapMusicPageKinds, recapSongLines, recapScorePageCount, gameRecapWriterSchema, recapShowWriterSchema } from "@murphai/contracts/recap-show";
+import { recapHasRoomForTime, recapMusicPageKinds, recapSongLines, recapScorePageCount, gameRecapWriterSchema, recapShowWriterSchema } from "@murphai/contracts/recap-show";
 import "server-only";
 
 import { isGameMemberSet } from "./roster";
@@ -317,7 +319,7 @@ export function recapShowWriteError(request: Extract<HostedGameToolRequest, { ac
   const invalidSlot = new Set(assets.map(asset => asset.slot)).size !== assets.length || assets.some(asset => asset.slot === 'song'
     ? asset.kind !== 'song' || !request.recap.song
     : asset.kind !== 'image' || !/^scene-[0-6]$/u.test(asset.slot) || !request.recap.pages[Number(asset.slot.slice(6))]?.blocks.some(block => block.kind === 'scene'));
-  const musicPages = recapMusicPageKinds(request.recap).length;
+  const musicPages = recapMusicPageKinds(request.recap, request.timeAmount !== undefined).length;
   if (assets.some(asset => asset.songStartMs !== undefined && recapScorePageCount(asset.durationMs ?? 0) !== musicPages)) return 'The song was made for different pages, lyrics or style. Generate it again from this draft, or remove it from files and submit without a song.';
   const invalidTiming = assets.some(asset => asset.wordsTimestamps && (asset.slot !== 'song' || !asset.durationMs || !request.recap.song
     || !recapSongLines(request.recap.song.lyrics, asset, musicPages * 5000)));
@@ -325,6 +327,13 @@ export function recapShowWriteError(request: Extract<HostedGameToolRequest, { ac
   if (!parsed.success || invalidPhoto || invalidCard || invalidSlot) return !parsed.success ? parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')
       : 'Use this game’s visible photo IDs and player IDs, and select one image per scene slot or the song slot.';
   return null;
+}
+
+function optionalRecapTime(windows: readonly RecapTimeWindow[]) {
+  return readRecapTime(windows).catch(() => {
+    logHostedOnboardingWarning("game.recap.time-unavailable");
+    return undefined;
+  });
 }
 
 async function handleAuthorizedRecapWrite(input: RecapToolInput & { request: Extract<RecapToolInput['request'], { action: 'write_recap' }> }, context: RecapToolContext): Promise<HostedGameToolResponse> {
@@ -352,8 +361,11 @@ async function handleAuthorizedRecapWrite(input: RecapToolInput & { request: Ext
     if (errors.length) return { action: 'write_recap', result: { status: 'rejected', recapOutcome: gameRecapToolResult(errors) } };
   }
   if (!await refreshGameChatAudience({ ...input, audience }, players)) return { action: "write_recap", result: { status: "unavailable", error: "recap_authority_unavailable" } };
+  const time = material.validation.timeWindows && input.request.timeAmount !== undefined && recapHasRoomForTime(input.request.recap)
+    ? await optionalRecapTime(material.validation.timeWindows) : undefined;
   const saved = await acceptGameRecap({ beforeMutationTx: authorizeMutation, containerMemberId: input.memberId, eventId, gameId, playerMemberIds: players, assets: material.validation.show ? input.request.assets ?? [] : undefined, recap: material.validation.show ? input.request.recap : withValidGameSuperlatives(input.request.recap, material.validation.result.map(player => player.memberId), material.validation.group),
-    ...(material.validation.show && input.request.video !== undefined ? { video: { draft: input.request.video, material } } : {}) });
+    time,
+    ...(material.validation.show && input.request.video !== undefined && input.request.timeAmount === time?.amount ? { video: { draft: input.request.video, material } } : {}) });
   return saved ? accepted(saved) : unavailable();
 }
 
@@ -470,8 +482,10 @@ async function readRecapForWriter(input: {
     const bytes = reference ? await readRecapReferenceBytes(reference) : null;
     return { action: "read_game", result: bytes ? { status: "ok", recapGame: bytes } : { status: "unavailable", error: "recap_reference_revoked" } };
   }
+  const time = input.request.includeRecapTime && input.material.validation.timeWindows
+    ? await optionalRecapTime(input.material.validation.timeWindows) : undefined;
   return { action: "read_game", result: { status: "ok", recapGame: { ...input.material.game,
-    material: { game: input.material.game, players: input.material.players, entries: input.material.entries,
+    material: { ...(time ? { time } : {}), game: input.material.game, players: input.material.players, entries: input.material.entries,
       result: input.material.validation.result, startedAt: input.material.validation.startedAt.toISOString(),
       settledAt: input.material.validation.settledAt.toISOString(), references: publicRecapReferences(references, input.material) },
   } } };

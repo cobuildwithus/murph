@@ -1,5 +1,7 @@
 import * as z from "./zod-runtime.ts";
 
+import { recapTimeSchema } from "./recap-show.ts";
+
 const ref = z.string().min(1).max(128);
 export const recapReferenceSchema = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -26,7 +28,7 @@ export const recapTranscriptPageSchema = z.object({
 export type RecapTranscriptPage = z.infer<typeof recapTranscriptPageSchema>;
 
 export const recapMaterialSchema = z.object({
-  game: z.unknown(),
+  game: z.unknown(), time: recapTimeSchema.optional(),
   players: z.array(z.string().min(1).max(200)).length(2),
   entries: z.array(z.object({
     entryId: ref, kind: z.string(), playerName: z.string(), text: z.string().nullable(), visibleToBoth: z.boolean(),

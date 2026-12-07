@@ -386,6 +386,14 @@ exports[`every shape a recap can take > draws stat-paper 1`] = `
 ]
 `;
 
+exports[`every shape a recap can take > draws time-pair 1`] = `
+[
+  "faces 133,300 136x72",
+  "half-sun 180,383 42x40",
+  "stat 20,428 362x150.1",
+]
+`;
+
 exports[`every shape a recap can take > draws words-alone-paper 1`] = `
 [
   "setup 14,341.6 374x57",
