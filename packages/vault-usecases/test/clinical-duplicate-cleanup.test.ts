@@ -25,10 +25,11 @@ import {
   listMetricPoints,
   readVaultTolerant,
 } from "@murphai/query";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO,
+  ClinicalDuplicateCleanupYieldedError,
   classifyClinicalDuplicateRuns,
   countClinicalRecordsRuntimeSubdirs,
   executeClinicalDuplicateRunCleanup,
@@ -45,6 +46,55 @@ import {
 } from "../src/clinical-records.ts";
 import * as clinicalEnrichment from "../src/clinical-enrichment.ts";
 
+const fsSpy = vi.hoisted(() => ({
+  onReadPath: null as null | ((filePath: string) => void),
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    createReadStream: (...args: Parameters<typeof actual.createReadStream>) => {
+      if (fsSpy.onReadPath && typeof args[0] === "string") {
+        fsSpy.onReadPath(args[0]);
+      }
+      return actual.createReadStream(...args);
+    },
+    promises: {
+      ...actual.promises,
+      readFile: (...args: Parameters<typeof actual.promises.readFile>) => {
+        if (fsSpy.onReadPath && typeof args[0] === "string") {
+          fsSpy.onReadPath(args[0]);
+        }
+        return actual.promises.readFile(...args);
+      },
+      open: (...args: Parameters<typeof actual.promises.open>) => {
+        if (fsSpy.onReadPath && typeof args[0] === "string") {
+          fsSpy.onReadPath(args[0]);
+        }
+        return actual.promises.open(...args);
+      },
+    },
+  };
+});
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: (...args: Parameters<typeof actual.readFile>) => {
+      if (fsSpy.onReadPath && typeof args[0] === "string") {
+        fsSpy.onReadPath(args[0]);
+      }
+      return actual.readFile(...args);
+    },
+    open: (...args: Parameters<typeof actual.open>) => {
+      if (fsSpy.onReadPath && typeof args[0] === "string") {
+        fsSpy.onReadPath(args[0]);
+      }
+      return actual.open(...args);
+    },
+  };
+});
+
 const tempRoots: string[] = [];
 
 async function createVault(createdAt = "2020-01-01T00:00:00.000Z"): Promise<string> {
@@ -55,6 +105,7 @@ async function createVault(createdAt = "2020-01-01T00:00:00.000Z"): Promise<stri
 }
 
 afterEach(async () => {
+  fsSpy.onReadPath = null;
   while (tempRoots.length > 0) {
     await rm(tempRoots.pop()!, { recursive: true, force: true });
   }
@@ -476,8 +527,7 @@ describe("clinical duplicate raw cleanup — core retire, parity, repeat-elision
     for (const eligible of classification.eligibleRuns) {
       const res = await executeClinicalDuplicateRunCleanup({
         vaultRoot,
-        connectionId: eligible.connectionId,
-        runId: eligible.runId,
+        run: eligible,
       });
       expect(res.deleted).toBe(true);
       expect(res.deletedFileCount).toBe(eligible.fileCount);
@@ -1125,7 +1175,7 @@ describe("member-deletion fixture extended through duplicate cleanup (Dispositio
     // Cleanup retires Gen 2 (both raw batch and zero-effect receipt shard). Gen 1 stays pinned by deleted event rawRef; Gen 7 stays >= cutoff.
     const cls = await classifyClinicalDuplicateRuns({ vaultRoot });
     expect(cls.eligibleRuns.map((r) => r.runId)).toEqual(["run_gen_2"]);
-    const cleaned = await executeClinicalDuplicateRunCleanup({ vaultRoot, connectionId: CONNECTION_1, runId: "run_gen_2" });
+    const cleaned = await executeClinicalDuplicateRunCleanup({ vaultRoot, run: cls.eligibleRuns[0]! });
     expect(cleaned.deleted).toBe(true);
     expect((await validateVault({ vaultRoot })).valid).toBe(true);
 
@@ -1141,5 +1191,153 @@ describe("member-deletion fixture extended through duplicate cleanup (Dispositio
     });
     expect(offlineReplayAfterCleanup[0]!.canonical.applied).toBe(true);
     expect(offlineReplayAfterCleanup[0]!.canonical.createdCount).toBe(1);
+  });
+});
+
+describe("Fix 1 cost & robustness: prompt abort/yield and O(run) locked recheck", () => {
+  it("aborts promptly mid-keeper-index on AbortSignal and shouldYield without reading remaining keeper pages", async () => {
+    const vaultRoot = await createVault();
+    const lab = labObservation();
+    const vital = vitalObservation("obs-v1", 172, "2026-06-01T10:00:00.000Z");
+    const doc = documentReference("doc-1", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+    const html = Buffer.from("<html><body><p>Synthetic clinical note.</p></body></html>");
+    const pages: BatchPageSpec[] = [
+      { slice: OBS_SLICE_WHOLE, content: searchBundle([lab]) },
+      { slice: VITALS_SLICE_WHOLE, content: searchBundle([vital]) },
+      {
+        slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+        content: searchBundle([doc]),
+        attachments: [{ resourceType: "DocumentReference", resourceId: "doc-1", mediaType: "text/html", bytes: html }],
+      },
+    ];
+    await setupBaselineWithCandidate(vaultRoot, pages, pages);
+
+    // 1. AbortSignal fired on the very first keeper page read during buildPermanentKeeperIndex.
+    const abortController = new AbortController();
+    const keeperPagesRead: string[] = [];
+    fsSpy.onReadPath = (filePath) => {
+      if (
+        (filePath.includes("/run_gen_1-batch-") || filePath.includes("/run_gen_7-batch-"))
+        && /\/page-\d+\.json$/u.test(filePath)
+      ) {
+        keeperPagesRead.push(filePath);
+        abortController.abort(new Error("mid-keeper-index abort"));
+      }
+    };
+    await expect(
+      classifyClinicalDuplicateRuns({ vaultRoot, signal: abortController.signal }),
+    ).rejects.toThrow("mid-keeper-index abort");
+    // Stopped immediately after the first keeper page read rather than scanning all 6 keeper pages!
+    expect(keeperPagesRead.length).toBe(1);
+
+    // 2. Cooperative shouldYield fired mid-keeper-index throws ClinicalDuplicateCleanupYieldedError.
+    let shouldYieldNow = false;
+    const yieldedPagesRead: string[] = [];
+    fsSpy.onReadPath = (filePath) => {
+      if (
+        (filePath.includes("/run_gen_1-batch-") || filePath.includes("/run_gen_7-batch-"))
+        && /\/page-\d+\.json$/u.test(filePath)
+      ) {
+        yieldedPagesRead.push(filePath);
+        shouldYieldNow = true;
+      }
+    };
+    await expect(
+      classifyClinicalDuplicateRuns({ vaultRoot, shouldYield: () => shouldYieldNow }),
+    ).rejects.toBeInstanceOf(ClinicalDuplicateCleanupYieldedError);
+    expect(yieldedPagesRead.length).toBe(1);
+  });
+
+  it("rechecks a classified run under locks in O(run) without re-reading keeper pages or attachments while still enforcing pins, deferrals, and preimage hashes", async () => {
+    const vaultRoot = await createVault();
+    const lab = labObservation();
+    const doc = documentReference("doc-recheck-1", "text/html", { lastUpdated: "2026-06-01T10:00:00.000Z" });
+    const html = Buffer.from("<html><body><p>Synthetic clinical note for recheck.</p></body></html>");
+    const pages: BatchPageSpec[] = [
+      { slice: OBS_SLICE_WHOLE, content: searchBundle([lab]) },
+      {
+        slice: DOC_CLINICAL_NOTE_SLICE_WHOLE,
+        content: searchBundle([doc]),
+        attachments: [{ resourceType: "DocumentReference", resourceId: "doc-recheck-1", mediaType: "text/html", bytes: html }],
+      },
+    ];
+    await importBatchedRun({ vaultRoot, runId: "run_gen_1", generation: 1, fetchedAt: "2026-12-01T01:00:00.000Z", pages });
+    const gen2 = await importBatchedRun({ vaultRoot, runId: "run_gen_2", generation: 2, fetchedAt: "2026-12-02T01:00:00.000Z", pages });
+    await importBatchedRun({ vaultRoot, runId: "run_gen_3", generation: 3, fetchedAt: "2026-12-03T01:00:00.000Z", pages });
+    await importBatchedRun({
+      vaultRoot,
+      runId: "run_gen_7",
+      generation: 7,
+      fetchedAt: "2026-12-07T01:00:00.000Z",
+      pages: pages.map((page) => ({ ...page, rememberLocator: true })),
+    });
+
+    const classification = await classifyClinicalDuplicateRuns({ vaultRoot });
+    expect(classification.eligibleRuns.map((r) => r.runId)).toEqual(["run_gen_2", "run_gen_3"]);
+    const verifiedGen2 = classification.eligibleRuns[0]!;
+    const verifiedGen3 = classification.eligibleRuns[1]!;
+
+    const keeperArtifactReads: string[] = [];
+    const trackKeeperReads = () => {
+      keeperArtifactReads.length = 0;
+      fsSpy.onReadPath = (filePath) => {
+        if (
+          (filePath.includes("/run_gen_1-batch-") || filePath.includes("/run_gen_7-batch-"))
+          && (/\/page-\d+\.json$/u.test(filePath) || filePath.includes("/attachments/"))
+        ) {
+          keeperArtifactReads.push(filePath);
+        }
+      };
+    };
+
+    // 1. Newly enqueued pending enrichment job on gen 2 is caught by fast recheck with 0 keeper reads.
+    await clinicalEnrichment.enqueueClinicalEnrichment({
+      vaultRoot,
+      manifestPath: gen2[1]!.manifestPath,
+      manifestSha256: gen2[1]!.manifestSha256,
+    });
+    trackKeeperReads();
+    const deferredByJob = await executeClinicalDuplicateRunCleanup({
+      vaultRoot,
+      run: verifiedGen2,
+    });
+    expect(deferredByJob).toMatchObject({ deleted: false, skippedReason: "pending_enrichment_job" });
+    expect(keeperArtifactReads).toEqual([]);
+    await rm(path.join(vaultRoot, ".runtime/operations/clinical-records/enrichment"), { recursive: true, force: true });
+
+    // 2. Mutated candidate page preimage is caught before onCommitStart with 0 keeper reads.
+    const gen2PageRel = Object.keys(verifiedGen2.expectedSha256ByPath).find((rel) => rel.endsWith("/page-0001.json"))!;
+    const gen2PageAbs = path.join(vaultRoot, gen2PageRel);
+    const originalPageBytes = await readFile(gen2PageAbs);
+    await writeFile(gen2PageAbs, Buffer.concat([originalPageBytes, Buffer.from(" ")]));
+    let commitStarted = false;
+    trackKeeperReads();
+    await expect(
+      executeClinicalDuplicateRunCleanup({
+        vaultRoot,
+        run: verifiedGen2,
+        onCommitStart: () => {
+          commitStarted = true;
+        },
+      }),
+    ).rejects.toThrow("Clinical raw preimage changed before cleanup commit.");
+    expect(commitStarted).toBe(false);
+    expect(keeperArtifactReads).toEqual([]);
+    await writeFile(gen2PageAbs, originalPageBytes);
+
+    // 3. Retiring both gen 2 and gen 3 from this pass's classification succeeds with ZERO keeper page/attachment reads.
+    trackKeeperReads();
+    const res2 = await executeClinicalDuplicateRunCleanup({
+      vaultRoot,
+      run: verifiedGen2,
+    });
+    const res3 = await executeClinicalDuplicateRunCleanup({
+      vaultRoot,
+      run: verifiedGen3,
+    });
+    expect(res2.deleted).toBe(true);
+    expect(res3.deleted).toBe(true);
+    expect(keeperArtifactReads).toEqual([]);
+    expect((await validateVault({ vaultRoot })).valid).toBe(true);
   });
 });

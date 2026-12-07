@@ -443,8 +443,7 @@ describe("Epic fidelity fixture with real Epic retrieval planner", () => {
     for (const run of classification.eligibleRuns) {
       const cleaned = await executeClinicalDuplicateRunCleanup({
         vaultRoot,
-        connectionId: run.connectionId,
-        runId: run.runId,
+        run,
       });
       expect(cleaned.deleted).toBe(true);
     }

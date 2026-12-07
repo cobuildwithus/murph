@@ -8042,6 +8042,10 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
               checkpointWakeInterruption.takeNotification();
           }
         } catch (error) {
+          // Intentionally skip workspaceSystemWork.resume() for both post-commit
+          // cleanup faults and HostedCanonicalWriteOutcomeUnknownError (including on
+          // the normal checkpoint path): durable write outcome is unknown, so force
+          // cold restore rather than resuming workers on uncertain local state.
           if (isFatalClinicalCleanupError(error)) {
             throw error;
           }

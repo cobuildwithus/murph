@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -365,5 +366,78 @@ describe("WriteBatch guarded clinical receipt shard delete policy", () => {
         }),
       ).rejects.toThrow();
     }
+  });
+
+  it("invokes onBeforeCommit only after staging succeeds and right before commit deletes the target", async () => {
+    const vaultRoot = await createTempVault();
+    const runId = "run_on_before_commit";
+    const runRef = clinicalChangeRunRef(runId);
+    const shardRelativePath = `ledger/clinical-change-receipts/${runRef}.jsonl`;
+
+    await runCanonicalWrite({
+      vaultRoot,
+      operationType: "test_clinical_receipt",
+      summary: "Create receipt shard for onBeforeCommit test",
+      mutate: async ({ batch }) => {
+        await stageClinicalChangeReceipt(
+          batch,
+          baseIdentity({ runId }),
+          [],
+          [],
+          { binding: baseBinding(runId), presentation: zeroPresentation() },
+        );
+      },
+    });
+
+    // 1. Staging error (policy rejection during stageDelete) must NOT invoke onBeforeCommit.
+    let beforeCommitCalls = 0;
+    const auditRelativePath = "audit/2026/2026-01.jsonl";
+    await mkdir(path.dirname(path.join(vaultRoot, auditRelativePath)), { recursive: true });
+    await writeFile(path.join(vaultRoot, auditRelativePath), '{"synthetic":true}\n', "utf8");
+    const auditBytes = await readFile(path.join(vaultRoot, auditRelativePath));
+    await expect(
+      applyCanonicalWriteBatch({
+        vaultRoot,
+        operationType: "clinical_duplicate_raw_cleanup",
+        summary: "Invalid staging target",
+        audit: { action: "vault_repair", commandName: "test", summary: "Invalid staging target" },
+        onBeforeCommit: () => {
+          beforeCommitCalls += 1;
+        },
+        deletes: [
+          {
+            relativePath: auditRelativePath,
+            expectedTargetReceipt: { sha256: sha256(auditBytes.toString("utf8")), byteLength: auditBytes.length },
+          },
+        ],
+      }),
+    ).rejects.toThrow();
+    expect(beforeCommitCalls).toBe(0);
+
+    // 2. Valid delete invokes onBeforeCommit once, while the target file is still intact on disk.
+    const hashed = await safeStatAndHashVaultFile(vaultRoot, shardRelativePath);
+    expect(hashed.kind).toBe("ok");
+    if (hashed.kind !== "ok") throw new Error("Expected shard file to exist");
+
+    let targetStillPresentAtCallback = false;
+    await applyCanonicalWriteBatch({
+      vaultRoot,
+      operationType: "clinical_duplicate_raw_cleanup",
+      summary: "Valid guarded shard delete",
+      audit: { action: "vault_repair", commandName: "test", summary: "Valid guarded shard delete" },
+      onBeforeCommit: () => {
+        beforeCommitCalls += 1;
+        targetStillPresentAtCallback = existsSync(path.join(vaultRoot, shardRelativePath));
+      },
+      deletes: [
+        {
+          relativePath: shardRelativePath,
+          expectedTargetReceipt: { sha256: hashed.integrity.sha256, byteLength: hashed.integrity.byteSize },
+        },
+      ],
+    });
+    expect(beforeCommitCalls).toBe(1);
+    expect(targetStillPresentAtCallback).toBe(true);
+    expect(await safeStatAndHashVaultFile(vaultRoot, shardRelativePath)).toEqual({ kind: "missing" });
   });
 });

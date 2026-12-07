@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { HostedCanonicalWriteOutcomeUnknownError } from "@murphai/core";
@@ -10,9 +10,11 @@ import {
 import { resolveRuntimePaths, writeJsonFileAtomic } from "@murphai/runtime-state/node";
 import { resolveAssistantStatePaths } from "@murphai/runtime-state/node/assistant-state-fs";
 import {
+  CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
   CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO,
   CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
   CLINICAL_DUPLICATE_CLEANUP_MARKER_FILENAME,
+  ClinicalDuplicateCleanupYieldedError,
   classifyClinicalDuplicateRuns,
   countClinicalRecordsRuntimeSubdirs,
   executeClinicalDuplicateRunCleanup,
@@ -30,6 +32,8 @@ export type HostedClinicalDuplicateCleanupMode = "off" | "dry-run" | "apply";
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE: HostedClinicalDuplicateCleanupMode = "dry-run";
 
 export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA = "murph.clinical-duplicate-cleanup.v1";
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA = "murph.clinical-duplicate-cleanup-attempt.v1";
+export const HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS = 20 * 60 * 60 * 1000;
 
 const DEFAULT_CLEANUP_DEADLINE_MS = 15_000;
 
@@ -47,6 +51,11 @@ export class HostedClinicalDuplicateCleanupFatalError extends Error {
   }
 }
 
+/**
+ * Errors that must bypass `workspaceSystemWork.resume()` and force cold restore.
+ * Keeping `HostedCanonicalWriteOutcomeUnknownError` here is intentional across both
+ * cleanup and normal checkpoint paths because durable write state is unknown.
+ */
 export function isFatalClinicalCleanupError(error: unknown): boolean {
   return (
     error instanceof HostedClinicalDuplicateCleanupFatalError
@@ -73,6 +82,7 @@ export async function finalizeClinicalDuplicateCleanupSnapshot<TCheckpoint>(
     && outcome.preCleanupSnapshotPublished
     && outcome.deletedRuns === 0
     && !outcome.completed
+    && !outcome.attemptMarkerWritten
     && preCleanupCheckpoint !== null
   ) {
     return preCleanupCheckpoint;
@@ -86,6 +96,7 @@ export interface RunHostedClinicalDuplicateCleanupInput {
   mode?: HostedClinicalDuplicateCleanupMode;
   cutoffIso?: string;
   deadlineMs?: number;
+  now?: () => number;
   idleCheckpointTrigger: string;
   runtimeOwnerHandoffRequested: boolean;
   canonicalWriteReceiptRecoveryFailed: boolean;
@@ -100,9 +111,16 @@ export interface RunHostedClinicalDuplicateCleanupInput {
 export type HostedClinicalDuplicateCleanupOutcome =
   | {
       status: "skipped";
-      reason: "mode_off" | "ineligible_boundary" | "already_completed" | "no_clinical_raw";
+      reason: "mode_off" | "ineligible_boundary" | "already_completed" | "attempt_backoff" | "no_clinical_raw";
     }
   | { status: "yielded" }
+  | {
+      status: "failed_non_fatal";
+      preCleanupSnapshotPublished: boolean;
+      deletedRuns: number;
+      errorName: string;
+      errorCode: string | null;
+    }
   | {
       status: "dry_run";
       classification: ClinicalDuplicateCleanupClassification;
@@ -111,6 +129,7 @@ export type HostedClinicalDuplicateCleanupOutcome =
   | {
       status: "applied";
       completed: boolean;
+      attemptMarkerWritten: boolean;
       preCleanupSnapshotPublished: boolean;
       stoppedEarly: boolean;
       deletedRuns: number;
@@ -125,6 +144,21 @@ function isMissingFileError(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
+function isCheckpointWakeInterruptionError(error: unknown): boolean {
+  return error instanceof Error && error.name === "HostedRuntimeCheckpointInterruptedByWakeError";
+}
+
+function isAbortOrYieldError(error: unknown, signal?: AbortSignal | null): boolean {
+  return error instanceof ClinicalDuplicateCleanupYieldedError || signal?.aborted === true;
+}
+
+function readSafeErrorNameAndCode(error: unknown): { errorName: string; errorCode: string | null } {
+  const errorName = error instanceof Error && error.name ? error.name : typeof error;
+  const rawCode = error && typeof error === "object" ? Reflect.get(error, "code") : undefined;
+  const errorCode = typeof rawCode === "string" && /^[A-Za-z0-9._-]{1,80}$/u.test(rawCode) ? rawCode : null;
+  return { errorName, errorCode };
+}
+
 export function resolveClinicalDuplicateCleanupMarkerPath(vaultRoot: string): string {
   return path.join(
     resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot,
@@ -134,7 +168,17 @@ export function resolveClinicalDuplicateCleanupMarkerPath(vaultRoot: string): st
 
 /** Dry-run logs once per vault, so later idle checkpoints don't rescan raw evidence. */
 function resolveClinicalDuplicateCleanupDryRunMarkerPath(vaultRoot: string): string {
-  return path.join(resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot, CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME);
+  return path.join(
+    resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot,
+    CLINICAL_DUPLICATE_CLEANUP_DRY_RUN_MARKER_FILENAME,
+  );
+}
+
+export function resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot: string): string {
+  return path.join(
+    resolveRuntimePaths(vaultRoot).clinicalRecordsRuntimeRoot,
+    CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_FILENAME,
+  );
 }
 
 async function pathExists(targetPath: string): Promise<boolean> {
@@ -145,6 +189,46 @@ async function pathExists(targetPath: string): Promise<boolean> {
     if (isMissingFileError(error)) return false;
     throw error;
   }
+}
+
+async function isWithinAttemptBackoff(vaultRoot: string, nowMs: number): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await readFile(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot), "utf8");
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return false;
+    const attemptedAt = Reflect.get(parsed, "attemptedAt");
+    if (typeof attemptedAt !== "string") return false;
+    const attemptedMs = Date.parse(attemptedAt);
+    const elapsed = nowMs - attemptedMs;
+    return Number.isFinite(attemptedMs) && elapsed >= 0 && elapsed < HOSTED_CLINICAL_DUPLICATE_CLEANUP_RETRY_BACKOFF_MS;
+  } catch {
+    return false;
+  }
+}
+
+async function writeAttemptMarkerBestEffort(vaultRoot: string, nowMs: number): Promise<void> {
+  try {
+    await writeJsonFileAtomic(
+      resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot),
+      {
+        schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_ATTEMPT_MARKER_SCHEMA,
+        attemptedAt: new Date(nowMs).toISOString(),
+      },
+      { mode: 0o600 },
+    );
+  } catch {
+    // Best-effort backoff marker must never fail the normal idle checkpoint.
+  }
+}
+
+async function clearAttemptMarkerBestEffort(vaultRoot: string): Promise<void> {
+  await rm(resolveClinicalDuplicateCleanupAttemptMarkerPath(vaultRoot), { force: true }).catch(() => undefined);
 }
 
 async function collectMailboxDeferrals(
@@ -273,6 +357,7 @@ function emitCleanupSummaryLog(input: {
   runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
   applied?: {
     completed: boolean;
+    attemptMarkerWritten: boolean;
     stoppedEarly: boolean;
     deletedRuns: number;
     deletedFiles: number;
@@ -304,6 +389,7 @@ function emitCleanupSummaryLog(input: {
       ...(input.applied
         ? {
             clinicalDuplicateCleanupCompleted: input.applied.completed,
+            clinicalDuplicateCleanupAttemptMarkerWritten: input.applied.attemptMarkerWritten,
             clinicalDuplicateCleanupStoppedEarly: input.applied.stoppedEarly,
             clinicalDuplicateCleanupDeletedRuns: input.applied.deletedRuns,
             clinicalDuplicateCleanupDeletedFiles: input.applied.deletedFiles,
@@ -315,12 +401,63 @@ function emitCleanupSummaryLog(input: {
   });
 }
 
+function emitNonFatalCleanupErrorLog(input: {
+  userId: string;
+  mode: "dry-run" | "apply";
+  errorName: string;
+  errorCode: string | null;
+  deletedRuns: number;
+}): void {
+  emitHostedExecutionStructuredLog({
+    component: "runtime",
+    level: "warn",
+    phase: "checkpoint",
+    userId: input.userId,
+    message: "Hosted clinical duplicate raw cleanup failed before commit; backing off.",
+    details: {
+      clinicalDuplicateCleanupMode: input.mode,
+      clinicalDuplicateCleanupErrorName: input.errorName,
+      clinicalDuplicateCleanupErrorCode: input.errorCode,
+      clinicalDuplicateCleanupDeletedRuns: input.deletedRuns,
+    },
+  });
+}
+
 async function writeCompletionMarker(vaultRoot: string, cutoffIso: string): Promise<void> {
   await writeJsonFileAtomic(
     resolveClinicalDuplicateCleanupMarkerPath(vaultRoot),
     { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, cutoffIso },
     { mode: 0o600 },
   );
+  await clearAttemptMarkerBestEffort(vaultRoot);
+}
+
+async function checkCleanupFastSkips(
+  input: RunHostedClinicalDuplicateCleanupInput,
+  mode: HostedClinicalDuplicateCleanupMode,
+  nowMs: number,
+): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "skipped" }> | null> {
+  if (mode === "off") return { status: "skipped", reason: "mode_off" };
+  if (
+    input.idleCheckpointTrigger === "shutdown_signal"
+    || input.runtimeOwnerHandoffRequested
+    || input.canonicalWriteReceiptRecoveryFailed
+  ) {
+    return { status: "skipped", reason: "ineligible_boundary" };
+  }
+  if (
+    await pathExists(resolveClinicalDuplicateCleanupMarkerPath(input.vaultRoot))
+    || (mode === "dry-run" && await pathExists(resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot)))
+  ) {
+    return { status: "skipped", reason: "already_completed" };
+  }
+  if (await isWithinAttemptBackoff(input.vaultRoot, nowMs)) {
+    return { status: "skipped", reason: "attempt_backoff" };
+  }
+  if (!(await pathExists(path.join(input.vaultRoot, "raw/clinical/fhir")))) {
+    return { status: "skipped", reason: "no_clinical_raw" };
+  }
+  return null;
 }
 
 /**
@@ -331,103 +468,159 @@ export async function runHostedClinicalDuplicateCleanupAtQuiescentBoundary(
   input: RunHostedClinicalDuplicateCleanupInput,
 ): Promise<HostedClinicalDuplicateCleanupOutcome> {
   const mode = input.mode ?? HOSTED_CLINICAL_DUPLICATE_CLEANUP_MODE;
-  if (mode === "off") return { status: "skipped", reason: "mode_off" };
-  if (
-    input.idleCheckpointTrigger === "shutdown_signal"
-    || input.runtimeOwnerHandoffRequested
-    || input.canonicalWriteReceiptRecoveryFailed
-  ) {
-    return { status: "skipped", reason: "ineligible_boundary" };
-  }
-  if (await pathExists(resolveClinicalDuplicateCleanupMarkerPath(input.vaultRoot))
-    || (mode === "dry-run" && await pathExists(resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot)))) {
-    return { status: "skipped", reason: "already_completed" };
-  }
-  if (!(await pathExists(path.join(input.vaultRoot, "raw/clinical/fhir")))) {
-    return { status: "skipped", reason: "no_clinical_raw" };
-  }
-  input.signal?.throwIfAborted();
-  if (input.shouldYield?.()) return { status: "yielded" };
+  const now = input.now ?? Date.now;
+  const progress = { preCleanupSnapshotPublished: false, deletedRuns: 0 };
 
-  const cutoffIso = input.cutoffIso ?? CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO;
-  const classification = await classifyClinicalDuplicateRuns({
-    vaultRoot: input.vaultRoot,
-    cutoffIso,
-    readExternalDeferrals: readHostedClinicalDuplicateExternalDeferrals,
-    signal: input.signal,
-  });
-  const runtimeOtherSubdirFileCounts = await countClinicalRecordsRuntimeSubdirs(input.vaultRoot);
+  try {
+    const skipped = await checkCleanupFastSkips(input, mode, now());
+    if (skipped) return skipped;
+    input.signal?.throwIfAborted();
+    if (input.shouldYield?.()) return { status: "yielded" };
 
-  if (mode === "dry-run") {
-    emitCleanupSummaryLog({
-      userId: input.userId,
-      mode: "dry-run",
+    const cutoffIso = input.cutoffIso ?? CLINICAL_DUPLICATE_CLEANUP_CUTOFF_ISO;
+    const classification = await classifyClinicalDuplicateRuns({
+      vaultRoot: input.vaultRoot,
+      cutoffIso,
+      readExternalDeferrals: readHostedClinicalDuplicateExternalDeferrals,
+      signal: input.signal,
+      shouldYield: input.shouldYield,
+    });
+    const runtimeOtherSubdirFileCounts = await countClinicalRecordsRuntimeSubdirs(input.vaultRoot);
+
+    if (mode === "dry-run") {
+      emitCleanupSummaryLog({
+        userId: input.userId,
+        mode: "dry-run",
+        classification,
+        runtimeOtherSubdirFileCounts,
+      });
+      await writeJsonFileAtomic(
+        resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot),
+        { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, cutoffIso },
+        { mode: 0o600 },
+      );
+      return { status: "dry_run", classification, runtimeOtherSubdirFileCounts };
+    }
+
+    if (classification.eligibleRuns.length === 0) {
+      return await finishZeroEligibleApplyPass({
+        input,
+        cutoffIso,
+        nowMs: now(),
+        classification,
+        runtimeOtherSubdirFileCounts,
+      });
+    }
+
+    return await applyEligibleClinicalDuplicateRuns({
+      input,
+      cutoffIso,
+      now,
       classification,
       runtimeOtherSubdirFileCounts,
+      progress,
     });
-    await writeJsonFileAtomic(resolveClinicalDuplicateCleanupDryRunMarkerPath(input.vaultRoot),
-      { schema: HOSTED_CLINICAL_DUPLICATE_CLEANUP_MARKER_SCHEMA, cutoffIso }, { mode: 0o600 });
-    return { status: "dry_run", classification, runtimeOtherSubdirFileCounts };
-  }
-
-  if (classification.eligibleRuns.length === 0) {
-    await pruneEmptyClinicalDuplicateBatchDirectories(input.vaultRoot);
-    const completed = classification.deferredRuns.length === 0;
-    if (completed) await writeCompletionMarker(input.vaultRoot, cutoffIso);
-    emitCleanupSummaryLog({
-      userId: input.userId,
-      mode: "apply",
-      classification,
-      runtimeOtherSubdirFileCounts,
-      applied: { completed, stoppedEarly: false, deletedRuns: 0, deletedFiles: 0, deletedBytes: 0, recheckSkipped: 0 },
-    });
+  } catch (error) {
+    if (
+      isFatalClinicalCleanupError(error)
+      || isCheckpointWakeInterruptionError(error)
+      || input.signal?.aborted === true
+    ) {
+      throw error;
+    }
+    if (error instanceof ClinicalDuplicateCleanupYieldedError) {
+      return { status: "yielded" };
+    }
+    const { errorName, errorCode } = readSafeErrorNameAndCode(error);
+    if (mode !== "off") {
+      emitNonFatalCleanupErrorLog({
+        userId: input.userId,
+        mode,
+        errorName,
+        errorCode,
+        deletedRuns: progress.deletedRuns,
+      });
+      await writeAttemptMarkerBestEffort(input.vaultRoot, now());
+    }
     return {
-      status: "applied",
+      status: "failed_non_fatal",
+      preCleanupSnapshotPublished: progress.preCleanupSnapshotPublished,
+      deletedRuns: progress.deletedRuns,
+      errorName,
+      errorCode,
+    };
+  }
+}
+
+async function finishZeroEligibleApplyPass(params: {
+  input: RunHostedClinicalDuplicateCleanupInput;
+  cutoffIso: string;
+  nowMs: number;
+  classification: ClinicalDuplicateCleanupClassification;
+  runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
+}): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" }>> {
+  const { input, cutoffIso, nowMs, classification, runtimeOtherSubdirFileCounts } = params;
+  await pruneEmptyClinicalDuplicateBatchDirectories(input.vaultRoot);
+  const completed = classification.deferredRuns.length === 0;
+  let attemptMarkerWritten = false;
+  if (completed) {
+    await writeCompletionMarker(input.vaultRoot, cutoffIso);
+  } else {
+    await writeAttemptMarkerBestEffort(input.vaultRoot, nowMs);
+    attemptMarkerWritten = true;
+  }
+  emitCleanupSummaryLog({
+    userId: input.userId,
+    mode: "apply",
+    classification,
+    runtimeOtherSubdirFileCounts,
+    applied: {
       completed,
-      preCleanupSnapshotPublished: false,
+      attemptMarkerWritten,
       stoppedEarly: false,
       deletedRuns: 0,
       deletedFiles: 0,
       deletedBytes: 0,
       recheckSkipped: 0,
-      classification,
-      runtimeOtherSubdirFileCounts,
-    };
-  }
-
-  return await applyEligibleClinicalDuplicateRuns({
-    input,
-    cutoffIso,
+    },
+  });
+  return {
+    status: "applied",
+    completed,
+    attemptMarkerWritten,
+    preCleanupSnapshotPublished: false,
+    stoppedEarly: false,
+    deletedRuns: 0,
+    deletedFiles: 0,
+    deletedBytes: 0,
+    recheckSkipped: 0,
     classification,
     runtimeOtherSubdirFileCounts,
-  });
+  };
 }
 
 async function executeOneEligibleRun(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
   runExecutor: typeof executeClinicalDuplicateRunCleanup;
-  cutoffIso: string;
   run: ClinicalDuplicateCleanupClassification["eligibleRuns"][number];
-  deletedRunsSoFar: number;
 }): Promise<
   | { kind: "deleted"; fileCount: number; byteCount: number }
   | { kind: "recheck_skipped" }
-  | { kind: "aborted_after_progress" }
+  | { kind: "aborted" }
 > {
-  const { input, runExecutor, cutoffIso, run, deletedRunsSoFar } = params;
+  const { input, runExecutor, run } = params;
   let commitStarted = false;
   try {
     const result = await input.persistCanonicalCleanupRun(() =>
       runExecutor({
         vaultRoot: input.vaultRoot,
-        connectionId: run.connectionId,
-        runId: run.runId,
-        cutoffIso,
+        run,
         readExternalDeferrals: readHostedClinicalDuplicateExternalDeferrals,
         onCommitStart: () => {
           commitStarted = true;
         },
         signal: input.signal,
+        shouldYield: input.shouldYield,
       }),
     );
     return result.deleted
@@ -442,8 +635,8 @@ async function executeOneEligibleRun(params: {
         { cause: error },
       );
     }
-    if (input.signal?.aborted && deletedRunsSoFar > 0) {
-      return { kind: "aborted_after_progress" };
+    if (isAbortOrYieldError(error, input.signal)) {
+      return { kind: "aborted" };
     }
     throw error;
   }
@@ -452,52 +645,36 @@ async function executeOneEligibleRun(params: {
 async function applyEligibleClinicalDuplicateRuns(params: {
   input: RunHostedClinicalDuplicateCleanupInput;
   cutoffIso: string;
+  now: () => number;
   classification: ClinicalDuplicateCleanupClassification;
   runtimeOtherSubdirFileCounts: ClinicalRecordsRuntimeSubdirFileCounts;
-}): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" }>> {
-  const { input, cutoffIso, classification, runtimeOtherSubdirFileCounts } = params;
-  input.signal?.throwIfAborted();
-  if (input.shouldYield?.()) {
-    return {
-      status: "applied",
-      completed: false,
-      preCleanupSnapshotPublished: false,
-      stoppedEarly: true,
-      deletedRuns: 0,
-      deletedFiles: 0,
-      deletedBytes: 0,
-      recheckSkipped: 0,
-      classification,
-      runtimeOtherSubdirFileCounts,
-    };
+  progress: { preCleanupSnapshotPublished: boolean; deletedRuns: number };
+}): Promise<Extract<HostedClinicalDuplicateCleanupOutcome, { status: "applied" | "yielded" }>> {
+  const { input, cutoffIso, now, classification, runtimeOtherSubdirFileCounts, progress } = params;
+  if (input.signal?.aborted || input.shouldYield?.()) {
+    return { status: "yielded" };
   }
 
   // Disposition 1: publish and acknowledge the pre-cleanup snapshot before any
   // destructive delete so terminal enrichment/index state survives cold restore.
   await input.publishPreCleanupSnapshot();
+  progress.preCleanupSnapshotPublished = true;
 
   const runExecutor = input.executeRunCleanup ?? executeClinicalDuplicateRunCleanup;
-  const deadlineAt = Date.now() + (input.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS);
-  let deletedRuns = 0;
+  const deadlineAt = now() + (input.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS);
   let deletedFiles = 0;
   let deletedBytes = 0;
   let recheckSkipped = 0;
   let stoppedEarly = false;
 
   for (const run of classification.eligibleRuns) {
-    if (Date.now() >= deadlineAt || input.signal?.aborted || input.shouldYield?.()) {
+    if (now() >= deadlineAt || input.signal?.aborted || input.shouldYield?.()) {
       stoppedEarly = true;
       break;
     }
-    const step = await executeOneEligibleRun({
-      input,
-      runExecutor,
-      cutoffIso,
-      run,
-      deletedRunsSoFar: deletedRuns,
-    });
+    const step = await executeOneEligibleRun({ input, runExecutor, run });
     if (step.kind === "deleted") {
-      deletedRuns += 1;
+      progress.deletedRuns += 1;
       deletedFiles += step.fileCount;
       deletedBytes += step.byteCount;
     } else if (step.kind === "recheck_skipped") {
@@ -510,22 +687,37 @@ async function applyEligibleClinicalDuplicateRuns(params: {
 
   await pruneEmptyClinicalDuplicateBatchDirectories(input.vaultRoot);
   const completed = !stoppedEarly && classification.deferredRuns.length === 0 && recheckSkipped === 0;
-  if (completed) await writeCompletionMarker(input.vaultRoot, cutoffIso);
+  let attemptMarkerWritten = false;
+  if (completed) {
+    await writeCompletionMarker(input.vaultRoot, cutoffIso);
+  } else if (!stoppedEarly) {
+    await writeAttemptMarkerBestEffort(input.vaultRoot, now());
+    attemptMarkerWritten = true;
+  }
 
   emitCleanupSummaryLog({
     userId: input.userId,
     mode: "apply",
     classification,
     runtimeOtherSubdirFileCounts,
-    applied: { completed, stoppedEarly, deletedRuns, deletedFiles, deletedBytes, recheckSkipped },
+    applied: {
+      completed,
+      attemptMarkerWritten,
+      stoppedEarly,
+      deletedRuns: progress.deletedRuns,
+      deletedFiles,
+      deletedBytes,
+      recheckSkipped,
+    },
   });
 
   return {
     status: "applied",
     completed,
+    attemptMarkerWritten,
     preCleanupSnapshotPublished: true,
     stoppedEarly,
-    deletedRuns,
+    deletedRuns: progress.deletedRuns,
     deletedFiles,
     deletedBytes,
     recheckSkipped,
