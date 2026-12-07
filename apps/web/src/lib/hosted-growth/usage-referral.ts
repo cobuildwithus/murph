@@ -21,6 +21,7 @@ import { appendHostedMailboxEnvelopeTx } from "../hosted-mailbox/store";
 import {
   lookupHostedGroupParticipantMemberByHandle,
 } from "../hosted-groups/participant-member";
+import { signalHostedAllowanceRuntimeRecheck } from "../hosted-orchestration/signal-runtime";
 import { hasHostedRuntimeActiveAccess } from "../hosted-mailbox/runtime-access";
 import {
   appendHostedUsageCreditGrantTx,
@@ -951,7 +952,7 @@ export async function reconcileHostedUsageReferralRewardAfterCommit(input: {
       return null;
     }
     if (discovered.status === "rewarded") {
-      return { beneficiaryMemberId: discovered.beneficiaryMemberId };
+      return { beneficiaryMemberId: discovered.beneficiaryMemberId, credited: false };
     }
     if (
       discovered.status !== "target_bound"
@@ -980,7 +981,7 @@ export async function reconcileHostedUsageReferralRewardAfterCommit(input: {
       return null;
     }
     if (referral.status === "rewarded") {
-      return { beneficiaryMemberId: referral.beneficiaryMemberId };
+      return { beneficiaryMemberId: referral.beneficiaryMemberId, credited: false };
     }
     if (
       referral.status !== "target_bound"
@@ -1021,7 +1022,7 @@ export async function reconcileHostedUsageReferralRewardAfterCommit(input: {
       }
     }
 
-    await appendHostedUsageCreditGrantTx({
+    const { granted } = await appendHostedUsageCreditGrantTx({
       effectiveAt: now,
       grantUsdMicros: referral.rewardUsdMicros,
       lockedBeneficiary,
@@ -1040,11 +1041,23 @@ export async function reconcileHostedUsageReferralRewardAfterCommit(input: {
         terminalReason: null,
       },
     });
-    return { beneficiaryMemberId: referral.beneficiaryMemberId };
+    return { beneficiaryMemberId: referral.beneficiaryMemberId, credited: granted };
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
 
   if (!reward) {
     return null;
+  }
+  // Only the call that committed the credit wakes the member and the game
+  // rooms borrowing its balance. It runs before the celebration, so a missing
+  // or failed celebration cannot skip it; a failed wake leaves the credit.
+  if (reward.credited) {
+    try {
+      await signalHostedAllowanceRuntimeRecheck({ prisma, userId: reward.beneficiaryMemberId });
+    } catch (error) {
+      console.error("Hosted usage referral credit wake failed.", {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
   }
   return appendHostedUsageReferralCelebration({
     beneficiaryMemberId: reward.beneficiaryMemberId,

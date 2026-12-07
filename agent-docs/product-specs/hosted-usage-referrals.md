@@ -344,6 +344,12 @@ failure semantics remain independent. Each bounded pass:
    cursor. Live-row filtering skips retention-old or expired prefixes. That head
    may be an earlier non-referral item; ordinary lane order remains authoritative.
 
+Only the call that commits an ordinary mission's grant rechecks the beneficiary
+and each game room borrowing its balance, once, before the celebration, so a
+missing or failed celebration cannot skip it. The recheck is best effort: a
+failure leaves the credit in place, and held work then waits for the next
+message or period like any other unwoken room.
+
 Referral notification producers carry the destination owner's validated
 external-route authority. A direct Linq source conversation remains an explicit
 delivery target so it cannot fall back to a different home conversation, and
