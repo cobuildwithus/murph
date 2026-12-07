@@ -88,8 +88,11 @@ vi.mock("@/src/lib/device-sync/companion", () => ({
 }));
 
 vi.mock("@/src/lib/device-sync/meal-photo-capture", () => ({
-  assertCurrentManualMealPhotoUploadAuthorityTx: vi.fn(async () => undefined),
   readAndValidateManualMealPhotoUpload: vi.fn(async () => ({ captureId: "capture_1" })),
+}));
+
+vi.mock("@/src/lib/device-sync/companion-upload-request", () => ({
+  assertCurrentCompanionUploadAuthorityTx: vi.fn(async () => undefined),
 }));
 
 vi.mock("@/src/lib/device-sync/meal-photo-ingestion", () => ({

@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-06",
+  "order": 100,
+  "item": {
+    "id": "add-lab-results-from-the-app",
+    "kind": "feature",
+    "priority": 3,
+    "title": "Send your lab results to Murph from the app",
+    "summary": "In Medical records, you can send Murph a lab report PDF or a photo of paper results. Murph reads it and replies in your usual chat.",
+    "details": "Each file can be up to 4 MB, and you can send up to 20 files an hour. For a bigger file, text it to Murph instead. Murph needs iMessage, Telegram or email connected so it can reply. If your connection drops and the app sends the same file again, Murph gets it only once.",
+    "relevanceTags": ["medical-records", "labs"],
+    "sourcePullRequests": []
+  }
+}
