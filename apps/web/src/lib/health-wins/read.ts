@@ -37,6 +37,7 @@ interface PostAttachments {
   photoImageKey?: string | null; paintingImageKey?: string | null;
 }
 interface PostRow extends Identity, HealthPagePosition, Partial<PostAttachments> {
+  activityId?: string | null;
   receiptOnly: boolean;
   version: number; captionEncrypted: string | null; cardsEncrypted: string[]; cheered: boolean;
 }
@@ -68,7 +69,7 @@ async function names(rows: readonly Identity[]) {
   }]));
 }
 
-interface PostFilter { author?: string; postId?: string; cursor?: HealthPagePosition; signed?: boolean }
+interface PostFilter { author?: string; postId?: string; cursor?: HealthPagePosition; signed?: boolean; recordings?: boolean }
 interface HealthPostReceipt { id: string; createdAt: string; version: number }
 export interface PublishedHealthPost extends HealthPostReceipt {
   time?: { amount: number };
@@ -95,6 +96,11 @@ function imageKeysSql(viewer: string) {
     CASE WHEN ${healthMemberAccessSql(Prisma.sql`${viewer}::text`)} THEN painting.image_key END AS "paintingImageKey"`;
 }
 
+function ownActivityJoin(viewer: string) {
+  return Prisma.sql`LEFT JOIN health_activity activity ON activity.post_id = p.id
+      AND activity.member_id = p.author_member_id AND p.author_member_id = ${viewer} AND activity.deleted_at IS NULL`;
+}
+
 export function healthPostPageSql(viewerId: string, filter: PostFilter) {
   const seek = cursorWhere(filter.cursor, Prisma.sql`(p.created_at, p.id)`);
   const limit = PAGE_SIZE + 1;
@@ -113,12 +119,14 @@ export function healthPostPageSql(viewerId: string, filter: PostFilter) {
     ) recent ORDER BY recent.created_at DESC, recent.id DESC LIMIT ${limit}`;
   return Prisma.sql`WITH page AS MATERIALIZED (${page})
     SELECT p.id, p.author_member_id AS "authorMemberId", p.created_at AS "createdAt", p.version, ${ownerReceiptOnlySql(viewerId)} AS "receiptOnly",
+      ${filter.recordings ? Prisma.sql`activity.id AS "activityId",` : Prisma.empty}
       p.caption_encrypted AS "captionEncrypted", p.cards_encrypted AS "cardsEncrypted",
       profile.first_name_encrypted AS "firstNameEncrypted", profile.photo_key AS "photoKey",
       ${filter.signed ? Prisma.sql`${attachmentIds}, ${imageKeysSql(viewerId)},` : Prisma.empty}
       EXISTS (SELECT 1 FROM health_post_cheer cheer WHERE cheer.post_id = p.id AND cheer.member_id = ${viewerId}) AS cheered
     FROM page picked JOIN health_post p ON p.id = picked.id
     LEFT JOIN game_profile profile ON profile.member_id = p.author_member_id
+    ${filter.recordings ? ownActivityJoin(viewerId) : Prisma.empty}
     ${filter.signed ? publishedAttachments : Prisma.empty}
     ORDER BY p.created_at DESC, p.id DESC`;
 }
@@ -166,7 +174,7 @@ function postImages(row: PostRow): PostImage[] {
 async function signedInTime(image: PostImage) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>(resolve => { timer = setTimeout(resolve, SIGNING_DEADLINE_MS, null); });
-  const signing = signedPrivateImage(image.memberId, image.imageKey, "photo").catch(() => null);
+  const signing = signedPrivateImage(image.memberId, image.imageKey, "photo", SIGNING_DEADLINE_MS).catch(() => null);
   return Promise.race([signing, late]).finally(() => clearTimeout(timer));
 }
 
@@ -190,9 +198,9 @@ function currentDelivery(
   }
 }
 
-async function preparePosts(db: Db, viewer: string, filter: PostFilter, timing?: GameRequestTiming) {
+async function preparePosts(db: Db, viewer: string, filter: Omit<PostFilter, "recordings">, timing?: GameRequestTiming, auth?: Auth) {
   const measure = <T>(phase: string, work: () => Promise<T>) => timing ? timing.measure(phase, work) : work();
-  const fetched = await measure("page", () => db.$queryRaw<PostRow[]>(healthPostPageSql(viewer, filter)));
+  const fetched = await measure("page", () => db.$queryRaw<PostRow[]>(healthPostPageSql(viewer, { ...filter, recordings: Boolean(auth) })));
   const rows = fetched.slice(0, PAGE_SIZE);
   const readable = rows.filter(row => !row.receiptOnly);
   const fields = readable.flatMap(row => {
@@ -201,10 +209,13 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter, timing?:
     if (row.captionEncrypted !== null) entries.unshift({ ...target, field: "caption", value: row.captionEncrypted });
     return entries;
   });
+  const recordings = new Map(readable.flatMap(row => row.authorMemberId === viewer && row.activityId ? [[row.id, row.activityId] as const] : []));
   const signing = measure("sign", () => signPostImages(readable.slice(0, SIGNED_POSTS).flatMap(postImages)));
-  const [identities, content, nextCursor] = await measure("texts", () => settleHealthReads([names(readable),
+  const [identities, content, nextCursor, amounts, signed] = await measure("texts", () => settleHealthReads([names(readable),
     filter.postId ? openHealthTexts(fields) : openHealthPostPageTexts(fields),
     sealHealthCursor(viewer, filter.author ? `profile:${filter.author}` : "feed", fetched.length > PAGE_SIZE ? rows.at(-1) : undefined),
+    auth && recordings.size ? readRecordingAmounts(auth, [...recordings.values()]) : undefined,
+    signing,
   ]));
   let index = 0;
   const posts = rows.map(row => {
@@ -227,14 +238,15 @@ async function preparePosts(db: Db, viewer: string, filter: PostFilter, timing?:
   if (available.length < rows.length) {
     console.warn("Unreadable health posts omitted from page.", { count: rows.length - available.length });
   }
-  return { posts: available, nextCursor, signed: await signing };
+  return { posts: available, nextCursor, signed, amounts, recordings };
 }
 
 type PreparedPosts = Awaited<ReturnType<typeof preparePosts>>;
 
 /** Reject edits, deletion, revoked consent and changed relationships after all slow work. */
-async function currentPostRows(db: Db, viewer: string, page: PreparedPosts, recordings = false) {
+async function currentPostRows(db: Db, viewer: string, page: PreparedPosts) {
   if (!page.posts.length) return [];
+  const recordings = page.recordings.size > 0;
   const ids = page.posts.map(({ receipt }) => Prisma.sql`${receipt.id}::uuid`);
   return db.$queryRaw<CurrentPostRow[]>`
     SELECT p.id, p.author_member_id AS "authorMemberId", p.version, ${ownerReceiptOnlySql(viewer)} AS "receiptOnly",
@@ -242,12 +254,11 @@ async function currentPostRows(db: Db, viewer: string, page: PreparedPosts, reco
       ${attachmentIds}, ${page.signed.size ? Prisma.sql`${imageKeysSql(viewer)},` : Prisma.empty}
       (painting.id IS NOT NULL OR p.painting_encrypted IS NOT NULL OR p.created_at > now() - interval '5 minutes') AS painted
     FROM health_post p ${publishedAttachments}
-    ${recordings ? Prisma.sql`LEFT JOIN health_activity activity ON activity.post_id = p.id
-      AND activity.member_id = p.author_member_id AND p.author_member_id = ${viewer} AND activity.deleted_at IS NULL` : Prisma.empty}
+    ${recordings ? ownActivityJoin(viewer) : Prisma.empty}
     WHERE p.id IN (${Prisma.join(ids)}) AND ${visibleHealthPostSql(viewer, "includeOwnerReceipt")}`;
 }
 
-function finishPosts(viewer: string, page: PreparedPosts, rows: CurrentPostRow[], amounts?: ReadonlyMap<string, number>) {
+function finishPosts(viewer: string, page: PreparedPosts, rows: CurrentPostRow[]) {
   const current = new Map(rows.map(row => [row.id, row]));
   const posts = page.posts.flatMap<HealthPostReceipt | PublishedHealthPost>(({ receipt, post }) => {
     const row = current.get(receipt.id);
@@ -260,7 +271,7 @@ function finishPosts(viewer: string, page: PreparedPosts, rows: CurrentPostRow[]
     const cards = post.cards.map(card => ({
       ...card, spec: withCardPicture(withRoutePainting(card.spec, painting, paintingDelivery), card.id, receipt.id),
     }));
-    const amount = post.authorMemberId === viewer && row.authorMemberId === viewer && row.activityId && amounts?.get(row.activityId);
+    const amount = post.authorMemberId === viewer && row.authorMemberId === viewer && row.activityId && page.recordings.get(row.id) === row.activityId && page.amounts?.get(row.activityId);
     return [{ ...post, ...(amount && { time: { amount } }), attachmentId: row.attachmentId, ...(photoDelivery && { photoDelivery }), cards } satisfies PublishedHealthPost];
   });
   return { posts, nextCursor: page.nextCursor };
@@ -274,18 +285,9 @@ export async function warmHealthFeed() {
 export async function readHealthFeed(auth: Auth, query: HealthPostPageQuery = {}) {
   const db = getPrisma(), viewer = auth.member.id, timing = new GameRequestTiming("game.health.feed.read.timing");
   const cursor = await timing.measure("cursor", () => openHealthCursor(viewer, "feed", query.cursor));
-  const page = await preparePosts(db, viewer, { cursor, signed: query.delivery === "signed" }, timing);
-  const feed = await timing.measure("finish", async () => {
-    const current = () => finishRead(auth, tx => currentPostRows(tx, viewer, page, true));
-    const rows = await current();
-    const published = new Map(page.posts.map(({ receipt, post }) => [receipt.id, post]));
-    const recordings = rows.flatMap(row => row.authorMemberId === viewer && !row.receiptOnly &&
-      row.activityId && published.get(row.id)?.version === row.version ? [row.activityId] : []);
-    if (!recordings.length) return finishPosts(viewer, page, rows);
-    const amounts = await readRecordingAmounts(auth, recordings);
-    // Receipt decryption can outlast an edit, deletion or withdrawal.
-    return finishPosts(viewer, page, await current(), amounts);
-  });
+  const page = await preparePosts(db, viewer, { cursor, signed: query.delivery === "signed" }, timing, auth);
+  const feed = await timing.measure("finish", () => finishRead(auth, async tx =>
+    finishPosts(viewer, page, await currentPostRows(tx, viewer, page))));
   timing.log({ posts: feed.posts.length, signed: page.signed.size, next: Boolean(query.cursor) });
   return feed;
 }
@@ -457,7 +459,7 @@ export async function readHealthComments(auth: Auth, postId: string, cursor?: st
 }
 
 async function profileIdentity(db: Db, viewer: string, memberId: string) {
-  const rows = await db.$queryRaw<Identity[]>`SELECT person.id AS "authorMemberId",
+  const rows = await db.$queryRaw<(Identity & { allowed: boolean })[]>`SELECT (${visibleHealthPersonSql(viewer, Prisma.sql`person.id`)}) AS allowed, person.id AS "authorMemberId",
       profile.first_name_encrypted AS "firstNameEncrypted", profile.photo_key AS "photoKey"
     FROM hosted_member person LEFT JOIN game_profile profile ON profile.member_id = person.id
     WHERE person.id = ${memberId} AND ${visibleHealthPersonSql(viewer, Prisma.sql`person.id`, "includeOwnerReceipt")}`;
@@ -478,15 +480,14 @@ async function profileNumbers(viewer: string, memberId: string) {
 
 export async function readHealthProfile(auth: Auth, memberId: string, query: HealthPostPageQuery = {}, signal = AbortSignal.timeout(15000)) {
   const db = getPrisma(), viewer = auth.member.id;
-  const identity = await profileIdentity(db, viewer, memberId);
-  const position = await openHealthCursor(viewer, `profile:${memberId}`, query.cursor);
-  const [opened, prepared] = await settleHealthReads([names([identity]), preparePosts(db, viewer, {
-    author: memberId, cursor: position, signed: query.delivery === "signed",
-  })]);
-  const [allowed] = await db.$queryRaw<{ allowed: boolean }[]>`
-    SELECT (${visibleHealthPersonSql(viewer, Prisma.sql`${memberId}::text`)}) AS allowed`;
-  const finishProfile = allowed?.allowed ? await prepareExtendedProfile(auth, memberId, signal) : null;
-  const fallback = finishProfile ? null : await profileNumbers(viewer, memberId);
+  const [identity, position] = await settleHealthReads([
+    profileIdentity(db, viewer, memberId), openHealthCursor(viewer, `profile:${memberId}`, query.cursor),
+  ]);
+  const [opened, prepared, finishProfile, fallback] = await settleHealthReads([
+    names([identity]), preparePosts(db, viewer, { author: memberId, cursor: position, signed: query.delivery === "signed" }),
+    identity.allowed ? prepareExtendedProfile(auth, memberId, signal) : null,
+    identity.allowed ? null : profileNumbers(viewer, memberId),
+  ]);
   const [page, extended] = await db.$transaction(async tx => {
     const page = finishPosts(viewer, prepared, await currentPostRows(tx, viewer, prepared));
     if (finishProfile) return [page, await finishProfile(tx)] as const;

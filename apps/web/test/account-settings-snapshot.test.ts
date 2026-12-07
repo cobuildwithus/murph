@@ -341,7 +341,7 @@ describe("hosted account settings snapshot", () => {
       select: expect.any(Object),
       where: { id: "member_missing" },
     });
-    expect(mocks.runWithHostedDomainRootUnwrapCache).not.toHaveBeenCalled();
+    expect(mocks.readHostedMemberBillingPrivateState).not.toHaveBeenCalled();
     expect(mocks.getPrisma).not.toHaveBeenCalled();
   });
 

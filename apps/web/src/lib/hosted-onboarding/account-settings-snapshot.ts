@@ -10,7 +10,7 @@ import {
 import type {
   HostedAssistantProductModel,
 } from "@murphai/hosted-execution/assistant-model";
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { Prisma, type HostedMemberEmailAuthorization, type PrismaClient } from "@prisma/client";
 
 import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { getPrisma } from "../prisma";
@@ -80,6 +80,52 @@ export interface HostedAccountSettingsRouting {
   pendingLinqRecipientPhone: string | null;
 }
 
+const contactSelect = Prisma.validator<Prisma.HostedMemberSelect>()({
+  emailAuthorization: {
+    select: {
+      memberId: true,
+      verifiedEmailAddressEncrypted: true,
+      verifiedEmailLookupKey: true,
+      verifiedEmailVerifiedAt: true,
+    },
+  },
+  identity: {
+    select: {
+      memberId: true,
+      phoneNumberEncrypted: true,
+      phoneNumberVerifiedAt: true,
+    },
+  },
+  routing: {
+    select: {
+      linqRecipientPhoneEncrypted: true,
+      memberId: true,
+      pendingLinqRecipientPhoneEncrypted: true,
+      replyAliasLookupKey: true,
+      telegramUserIdEncrypted: true,
+    },
+  },
+});
+
+type VerifiedContactRow = Prisma.HostedMemberGetPayload<{ select: typeof contactSelect }>;
+type CheckoutEmail = Pick<HostedMemberEmailAuthorization,
+  "stripeCheckoutEmailAddressEncrypted" | "stripeCheckoutEmailCollectedAt">;
+type ContactRow = Omit<VerifiedContactRow, "emailAuthorization"> & {
+  emailAuthorization: (NonNullable<VerifiedContactRow["emailAuthorization"]> & Partial<CheckoutEmail>) | null;
+};
+export type HostedContactSnapshot = {
+  account: Pick<HostedAccountSettingsSnapshot, "email" | "phone" | "telegram">;
+  routing: HostedAccountSettingsRouting | null;
+};
+
+export async function readHostedVerifiedContactSnapshot(input: {
+  memberId: string;
+  prisma: PrismaClient;
+}): Promise<HostedContactSnapshot> {
+  const member = await input.prisma.hostedMember.findUnique({ select: contactSelect, where: { id: input.memberId } });
+  return runWithHostedDomainRootUnwrapCache(() => projectContactSnapshot(member, input.prisma, true));
+}
+
 const hostedAccountSettingsMemberSelect =
   Prisma.validator<Prisma.HostedMemberSelect>()({
     ...HOSTED_MEMBER_ASSISTANT_MODEL_SELECT,
@@ -102,32 +148,12 @@ const hostedAccountSettingsMemberSelect =
         stripeSubscriptionIdEncrypted: true,
       },
     },
-    emailAuthorization: {
-      select: {
-        memberId: true,
-        stripeCheckoutEmailAddressEncrypted: true,
-        stripeCheckoutEmailCollectedAt: true,
-        verifiedEmailAddressEncrypted: true,
-        verifiedEmailLookupKey: true,
-        verifiedEmailVerifiedAt: true,
-      },
-    },
-    identity: {
-      select: {
-        memberId: true,
-        phoneNumberEncrypted: true,
-        phoneNumberVerifiedAt: true,
-      },
-    },
-    routing: {
-      select: {
-        linqRecipientPhoneEncrypted: true,
-        memberId: true,
-        pendingLinqRecipientPhoneEncrypted: true,
-        replyAliasLookupKey: true,
-        telegramUserIdEncrypted: true,
-      },
-    },
+    ...contactSelect,
+    emailAuthorization: { select: {
+      ...contactSelect.emailAuthorization.select,
+      stripeCheckoutEmailAddressEncrypted: true,
+      stripeCheckoutEmailCollectedAt: true,
+    } },
   });
 
 export async function readHostedAccountSettingsSnapshot(input: {
@@ -161,55 +187,10 @@ export async function readHostedAccountSettingsPageSnapshot(input: {
     voice: projectedAssistantPreferences.voice,
   };
   const assistantModel = resolveHostedMemberAssistantModel(member);
-  const privateSettings = member
-    ? await runWithHostedDomainRootUnwrapCache(async () => {
-        const [billingPrivate, emailAuthorization, phoneNumber, routingPrivate] =
-          await Promise.all([
-            member.billingRef
-              ? readHostedMemberBillingPrivateState(member.billingRef, prisma)
-              : null,
-            member.emailAuthorization
-              ? projectHostedMemberEmailAuthorizationState(
-                  {
-                    ...member.emailAuthorization,
-                    directPublicSenderAddressEncrypted: null,
-                    directPublicSenderAuthorizedAt: null,
-                    directPublicSenderLookupKey: null,
-                  },
-                  prisma,
-                )
-              : null,
-            member.identity
-              ? readHostedMemberIdentityPhoneNumber(member.identity, prisma)
-              : null,
-            member.routing
-              ? readHostedMemberRoutingPrivateState(
-                  {
-                    ...member.routing,
-                    linqChatIdEncrypted: null,
-                    pendingLinqChatIdEncrypted: null,
-                    pendingLinqParticipantContactEncrypted: null,
-                  },
-                  prisma,
-                )
-              : null,
-          ]);
-
-        return {
-          billingPrivate,
-          emailAuthorization,
-          phoneNumber,
-          routingPrivate,
-        };
-      })
-    : null;
-  const verifiedEmail = privateSettings?.emailAuthorization?.verifiedEmail ?? null;
-  const murphEmailRoute = verifiedEmail
-    ? await createHostedMemberReplyAliasRouteFromLookupKey({
-        replyAliasLookupKey: member?.routing?.replyAliasLookupKey,
-      })
-    : null;
-  const telegramUserId = privateSettings?.routingPrivate?.telegramUserId ?? null;
+  const [contacts, billingPrivate] = await runWithHostedDomainRootUnwrapCache(() => Promise.all([
+    projectContactSnapshot(member, prisma, false),
+    member?.billingRef ? readHostedMemberBillingPrivateState(member.billingRef, prisma) : null,
+  ]));
 
   return {
     account: {
@@ -221,21 +202,8 @@ export async function readHostedAccountSettingsPageSnapshot(input: {
         solAvailable: assistantModel.solAvailable,
         ...assistantPreferences,
       },
-      email: {
-        address: verifiedEmail?.address
-          ?? privateSettings?.emailAuthorization?.stripeCheckoutEmail?.address
-          ?? null,
-        murphEmailAddress: murphEmailRoute?.address ?? null,
-        verifiedAt: verifiedEmail?.verifiedAt.toISOString() ?? null,
-      },
-      phone: {
-        number: privateSettings?.phoneNumber ?? null,
-        verifiedAt: member?.identity?.phoneNumberVerifiedAt?.toISOString() ?? null,
-      },
+      ...contacts.account,
       referralIdentityKey: input.memberId,
-      telegram: {
-        telegramUserId,
-      },
     },
     billingRef: member?.billingRef
       ? {
@@ -245,17 +213,59 @@ export async function readHostedAccountSettingsPageSnapshot(input: {
           currentPeriodEnd: member.billingRef.currentPeriodEnd,
           scheduledBillingEffectiveAt: member.billingRef.scheduledBillingEffectiveAt,
           scheduledBillingPlanCode: member.billingRef.scheduledBillingPlanCode,
-          stripeCustomerId: privateSettings?.billingPrivate?.stripeCustomerId ?? null,
+          stripeCustomerId: billingPrivate?.stripeCustomerId ?? null,
           stripeSubscriptionId:
-            privateSettings?.billingPrivate?.stripeSubscriptionId ?? null,
+            billingPrivate?.stripeSubscriptionId ?? null,
         }
       : null,
+    routing: contacts.routing,
+  };
+}
+
+async function projectContactSnapshot(member: ContactRow | null, prisma: PrismaClient, verifiedOnly: boolean): Promise<HostedContactSnapshot> {
+  const [emailAuthorization, phoneNumber, routingPrivate] = await Promise.all([
+    member?.emailAuthorization ? projectHostedMemberEmailAuthorizationState({
+      ...member.emailAuthorization,
+      stripeCheckoutEmailAddressEncrypted: member.emailAuthorization.stripeCheckoutEmailAddressEncrypted ?? null,
+      stripeCheckoutEmailCollectedAt: member.emailAuthorization.stripeCheckoutEmailCollectedAt ?? null,
+      directPublicSenderAddressEncrypted: null,
+      directPublicSenderAuthorizedAt: null,
+      directPublicSenderLookupKey: null,
+    }, prisma) : null,
+    member?.identity && (!verifiedOnly || member.identity.phoneNumberVerifiedAt)
+      ? readHostedMemberIdentityPhoneNumber(member.identity, prisma) : null,
+    member?.routing ? readHostedMemberRoutingPrivateState({
+      ...member.routing,
+      linqChatIdEncrypted: null,
+      pendingLinqChatIdEncrypted: null,
+      pendingLinqParticipantContactEncrypted: null,
+    }, prisma) : null,
+  ]);
+  const verifiedEmail = emailAuthorization?.verifiedEmail;
+  const murphEmailRoute = verifiedEmail ? await createHostedMemberReplyAliasRouteFromLookupKey({
+    replyAliasLookupKey: member?.routing?.replyAliasLookupKey,
+  }) : null;
+  return {
+    account: {
+      email: {
+        address: verifiedEmail?.address
+          ?? emailAuthorization?.stripeCheckoutEmail?.address
+          ?? null,
+        murphEmailAddress: murphEmailRoute?.address ?? null,
+        verifiedAt: verifiedEmail?.verifiedAt.toISOString() ?? null,
+      },
+      phone: {
+        number: phoneNumber ?? null,
+        verifiedAt: member?.identity?.phoneNumberVerifiedAt?.toISOString() ?? null,
+      },
+      telegram: { telegramUserId: routingPrivate?.telegramUserId ?? null },
+    },
     routing: member?.routing
       ? {
           linqRecipientPhone:
-            privateSettings?.routingPrivate?.linqRecipientPhone ?? null,
+            routingPrivate?.linqRecipientPhone ?? null,
           pendingLinqRecipientPhone:
-            privateSettings?.routingPrivate?.pendingLinqRecipientPhone ?? null,
+            routingPrivate?.pendingLinqRecipientPhone ?? null,
         }
       : null,
   };

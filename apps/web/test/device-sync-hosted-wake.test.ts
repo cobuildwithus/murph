@@ -7120,12 +7120,12 @@ describe("hosted device-sync wakes", () => {
       provider: "junction",
       setupPhase: "source_confirmed",
     });
-    mocks.listConnectionsForUser.mockResolvedValue([connection]);
+    mocks.listMemberConnectionStatuses.mockResolvedValue([connection]);
     mockConnectionForAdmission(connection);
 
     await acceptTestCompanionHrvRmssdObservation();
 
-    expect(mocks.listConnectionsForUser).toHaveBeenCalledWith("user-123");
+    expect(mocks.listMemberConnectionStatuses).toHaveBeenCalledWith({ userId: "user-123", provider: "junction", status: "all" });
     expect(mocks.inspectCompanionHrvNightReceipt).toHaveBeenCalledWith({
       connectionIds: ["dsc_junction_123"],
       nightDate: "2026-07-10",
@@ -7240,7 +7240,7 @@ describe("hosted device-sync wakes", () => {
       provider: "junction",
       setupPhase: "source_confirmed",
     });
-    mocks.listConnectionsForUser.mockResolvedValue([connection]);
+    mocks.listMemberConnectionStatuses.mockResolvedValue([connection]);
     mockConnectionForAdmission(connection);
 
     await expect(acceptTestCompanionHrvRmssdObservation({
@@ -7264,9 +7264,9 @@ describe("hosted device-sync wakes", () => {
       setupPhase: "source_confirmed",
     });
     const connectedSource = buildHostedConnectionSource(connection.id, "whoop_v2");
-    mocks.listConnectionsForUser.mockResolvedValue([connection]);
+    mocks.listMemberConnectionStatuses.mockResolvedValue([connection]);
     mockConnectionForAdmission(connection);
-    mocks.listConnectionSources.mockResolvedValueOnce([connectedSource]);
+    mocks.listBoundedConnectionSourcesForConnections.mockResolvedValueOnce([connectedSource]);
     mocks.resolveConnectionSourceAdmissionCandidate.mockResolvedValueOnce({
       ...connectedSource,
       lastErrorCode: "SOURCE_USER_DISCONNECTED",
@@ -7284,7 +7284,7 @@ describe("hosted device-sync wakes", () => {
   });
 
   it("accepts a retained exact HRV retry before freshness and connection-liveness gates", async () => {
-    mocks.listConnectionsForUser.mockResolvedValue([
+    mocks.listMemberConnectionStatuses.mockResolvedValue([
       buildHostedConnection({
         id: "dsc_junction_disconnected",
         provider: "junction",
@@ -7304,7 +7304,7 @@ describe("hosted device-sync wakes", () => {
   });
 
   it("rejects changed retained HRV content before freshness and connection-liveness gates", async () => {
-    mocks.listConnectionsForUser.mockResolvedValue([
+    mocks.listMemberConnectionStatuses.mockResolvedValue([
       buildHostedConnection({
         id: "dsc_junction_disconnected",
         provider: "junction",
@@ -7338,7 +7338,7 @@ describe("hosted device-sync wakes", () => {
       provider: "junction",
       setupPhase: "source_confirmed",
     });
-    mocks.listConnectionsForUser.mockResolvedValue([connection]);
+    mocks.listMemberConnectionStatuses.mockResolvedValue([connection]);
 
     await expect(acceptTestCompanionHrvRmssdObservation({
       observation: {
@@ -7376,7 +7376,7 @@ describe("hosted device-sync wakes", () => {
       status: "reauthorization_required",
     })],
   ])("does not establish or stage HRV over %s", async (_label, connection) => {
-    mocks.listConnectionsForUser.mockResolvedValue([connection]);
+    mocks.listMemberConnectionStatuses.mockResolvedValue([connection]);
 
     await expect(acceptTestCompanionHrvRmssdObservation()).rejects.toMatchObject({
       code: "COMPANION_HRV_CONNECTION_REQUIRED",
@@ -7397,7 +7397,7 @@ describe("hosted device-sync wakes", () => {
     ["failed", "failed"],
     ["missing", null],
   ] as const)("does not stage HRV over an active Junction lane with %s setup", async (_label, setupPhase) => {
-    mocks.listConnectionsForUser.mockResolvedValue([
+    mocks.listMemberConnectionStatuses.mockResolvedValue([
       buildHostedConnection({
         id: "dsc_junction_unconfirmed",
         provider: "junction",
@@ -7422,7 +7422,7 @@ describe("hosted device-sync wakes", () => {
       provider: "junction",
       setupPhase: "source_confirmed",
     });
-    mocks.listConnectionsForUser.mockResolvedValue([
+    mocks.listMemberConnectionStatuses.mockResolvedValue([
       buildHostedConnection({
         id: "dsc_junction_pending",
         provider: "junction",
@@ -7445,7 +7445,7 @@ describe("hosted device-sync wakes", () => {
       provider: "junction",
       setupPhase: "source_confirmed",
     });
-    mocks.listConnectionsForUser.mockResolvedValue([establishedConnection]);
+    mocks.listMemberConnectionStatuses.mockResolvedValue([establishedConnection]);
     mockConnectionForAdmission(buildHostedConnection({
       id: "dsc_junction_123",
       provider: "junction",
@@ -7469,7 +7469,7 @@ describe("hosted device-sync wakes", () => {
   });
 
   it("rejects ambiguous established Junction lanes without staging HRV", async () => {
-    mocks.listConnectionsForUser.mockResolvedValue([
+    mocks.listMemberConnectionStatuses.mockResolvedValue([
       buildHostedConnection({
         id: "dsc_junction_1",
         provider: "junction",

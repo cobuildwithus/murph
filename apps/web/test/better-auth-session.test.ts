@@ -3,13 +3,18 @@ import { Prisma, type HostedAuthRecord } from "@prisma/client";
 import { APIError } from "better-auth/api";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHostedBetterAuth } from "../src/lib/better-auth/auth";
+import { AuthRecordChangedError, hostedAuthAdapter } from "../src/lib/better-auth/adapter";
 import { sealAuthRecord } from "../src/lib/better-auth/record-crypto";
+import { withJsonError as deviceRoute } from "../src/lib/device-sync/settings-http";
+import { withJsonError as hostedRoute } from "../src/lib/hosted-onboarding/http";
+import { getHostedDomainRootUnwrapCache } from "../src/lib/hosted-crypto/domain-root-unwrap-cache";
 import { readHostedAuthSession } from "../src/lib/better-auth/session";
 
 // Keep the installed Better Auth, adapter, record validation and session owner.
 // setup-env's existing secure-box codec and these database ports are synthetic.
 const db = {
-  hostedAuthRecord: { findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
+  $transaction: vi.fn(),
+  hostedAuthRecord: { findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn() },
   hostedMember: { findUnique: vi.fn(), updateManyAndReturn: vi.fn() },
 };
 // The exercised owners use only these explicit synthetic database methods.
@@ -112,6 +117,50 @@ function browserCredential(headers: Headers) {
   if (!cookie) throw new Error("Expected the installed library to issue a browser cookie.");
   return cookie.split(";")[0].slice(prefix.length);
 }
+
+it.each([deviceRoute, hostedRoute])("keeps bearer lookup and handler in a single scope that expires at response", async wrap => {
+  await seedSession();
+  const scopes = new Set();
+  let resume = () => {};
+  let detached: Promise<unknown> | undefined;
+  const handler = wrap(async (_request: Request) => {
+    const scope = getHostedDomainRootUnwrapCache();
+    expect(scope).toBeDefined();
+    expect(scopes.has(scope)).toBe(false);
+    scopes.add(scope);
+    const original = db.hostedAuthRecord.findUnique.getMockImplementation()!;
+    db.hostedAuthRecord.findUnique.mockImplementationOnce(async (...args) => {
+      expect(getHostedDomainRootUnwrapCache()).toBe(scope);
+      return original(...args);
+    });
+    expect((await read()).session?.sessionId).toBe(sessionId);
+    expect(getHostedDomainRootUnwrapCache()).toBe(scope);
+    detached = new Promise<void>(resolve => { resume = resolve; }).then(getHostedDomainRootUnwrapCache);
+    return new Response();
+  });
+  for (let request = 0; request < 2; request++) {
+    expect((await handler(new Request("https://example.test/api/session"))).status).toBe(200);
+    expect(getHostedDomainRootUnwrapCache()).toBeUndefined();
+    resume();
+    await expect(detached).resolves.toBeUndefined();
+  }
+  expect(scopes.size).toBe(2);
+});
+
+it.each([1, 2])("invalidates sessions in one exact-row delete and detects a changed selection (%i matches)", async matches => {
+  const now = new Date(), expiresAt = new Date(now.getTime() + day);
+  const rows = await Promise.all(["d", "e"].map(key => sealAuthRecord("session", {
+    id: `session-${key}`, token: key.repeat(32), userId: memberId, expiresAt, createdAt: now, updatedAt: now,
+  }, prisma)));
+  db.hostedAuthRecord.findMany.mockResolvedValue(rows);
+  db.$transaction.mockImplementation(run => run(db));
+  db.hostedAuthRecord.deleteMany.mockResolvedValue({ count: matches });
+  const deletion = hostedAuthAdapter(prisma)({}).deleteMany({ model: "session", where: [{ field: "userId", value: memberId }] });
+  if (matches === rows.length) await expect(deletion).resolves.toBe(matches);
+  else await expect(deletion).rejects.toBeInstanceOf(AuthRecordChangedError);
+  expect(db.$transaction).toHaveBeenCalledOnce();
+  expect(db.hostedAuthRecord.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { OR: rows } });
+});
 
 describe("session failure observations before Better Auth masking", () => {
   const databaseCases = [

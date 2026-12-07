@@ -133,7 +133,7 @@ function readStoredScopes(value: Prisma.JsonValue | null): string[] {
     .filter((entry): entry is string => Boolean(entry));
 }
 
-function readStoredMetadata(value: Prisma.JsonValue | null): Record<string, unknown> {
+export function readStoredMetadata(value: Prisma.JsonValue | null): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return {};
   }

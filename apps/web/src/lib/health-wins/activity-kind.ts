@@ -81,8 +81,10 @@ export async function decideHealthActivityKind({ name, memberId, signal }: {
     if (!budget.allowed) return fallback;
     const answer = await ask(name, apiKey, signal);
     if (!answer) return fallback;
-    await db.healthActivityKindDecision.createMany({ data: { key, ...answer }, skipDuplicates: true });
-    stored = await db.healthActivityKindDecision.findUnique(query);
+    const [inserted] = await db.healthActivityKindDecision.createManyAndReturn({
+      data: { key, ...answer }, select: query.select, skipDuplicates: true,
+    });
+    stored = inserted ?? await db.healthActivityKindDecision.findUnique(query);
   }
   if (!stored || signal.aborted) return fallback;
   const closest = kindSchema.parse(stored.kind);

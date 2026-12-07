@@ -9,7 +9,8 @@ import { recordCompanionHeartbeat, readRuntimeCompanionPresence } from "@/src/li
 
 describe("companion contact evidence", () => {
   it("rejects a sponsored thread target after runtime and access checks", async () => {
-    const tx = { $queryRaw: vi.fn().mockResolvedValue([]), hostedThreadContainer: { findUnique: vi.fn().mockResolvedValue({ memberId: "hbm_room_synthetic" }) } };
+    m.access.mockResolvedValue({ threadContainer: { memberId: "fixture-room" } });
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]) };
     m.prisma.mockReturnValue({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) });
     await expect(readRuntimeCompanionPresence("hbm_room_synthetic", { userId: "hbm_room_synthetic", attemptId: "run_synthetic", generation: "1" }))
       .rejects.toMatchObject({ code: "INVALID_REQUEST", httpStatus: 400, message: "Companion access requires a private member conversation." });
@@ -18,7 +19,7 @@ describe("companion contact evidence", () => {
     expect(m.consent).not.toHaveBeenCalled();
   });
 
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => { vi.resetAllMocks(); m.access.mockResolvedValue({ threadContainer: null }); });
   it("keeps missing, expired, future and background contact separate from foreground evidence", () => {
     const now = new Date("2026-10-01T12:00:00.000Z");
     expect(companionPresence(null, null, now).status).toBe("unknown");
@@ -29,7 +30,7 @@ describe("companion contact evidence", () => {
     expect(companionHeartbeatSchema.safeParse({ state: "foreground", observedAt: now.toISOString() }).success).toBe(false);
   });
   it("uses server receipt time under member authority and preserves foreground evidence on background contact", async () => {
-    const tx = { $queryRaw: vi.fn().mockResolvedValue([]), hostedThreadContainer: { findUnique: vi.fn().mockResolvedValue(null) },
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]),
       hostedMember: { update: vi.fn().mockResolvedValue({ runtimeDormantAt: null }), findUniqueOrThrow: vi.fn().mockResolvedValue({ companionLastContactAt: null, companionLastForegroundAt: null }) } };
     m.prisma.mockReturnValue({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) });
     await recordCompanionHeartbeat("synthetic", "foreground");
@@ -44,7 +45,7 @@ describe("companion contact evidence", () => {
     expect(tx.hostedMember.update).not.toHaveBeenCalled();
   });
   it("writes client info in the contact update, preserves it for legacy heartbeats, and clears absent optional values", async () => {
-    const tx = { $queryRaw: vi.fn().mockResolvedValue([]), hostedThreadContainer: { findUnique: vi.fn().mockResolvedValue(null) },
+    const tx = { $queryRaw: vi.fn().mockResolvedValue([]),
       hostedMember: { update: vi.fn().mockResolvedValue({ runtimeDormantAt: null }) } };
     m.prisma.mockReturnValue({ $transaction: async (run: (tx: unknown) => Promise<unknown>) => run(tx) });
     const clientInfo = { platform: "ios" as const, version: "1.1.22", build: "109", osVersion: "18.1.0", deviceModel: "iPhone16,2" };

@@ -1,3 +1,4 @@
+import { readCompanionMessagingProjection, type CompanionMessagingSetup, type CompanionContactAction } from "@/src/lib/hosted-onboarding/companion-messaging-projection";
 import {
   assistantBasePersonaOptions,
   assistantVoiceOptions,
@@ -5,17 +6,6 @@ import {
 } from "@murphai/contracts";
 
 import {
-  signalHostedMailboxAppendRuntime,
-} from "@/src/lib/hosted-orchestration/signal-runtime";
-import {
-  createHostedPostCommitDeadline,
-  waitForHostedPostCommitOperation,
-} from "@/src/lib/hosted-onboarding/bounded-post-commit";
-import {
-  readHostedMurphContactContextForMember,
-} from "@/src/lib/hosted-onboarding/hosted-contact-context";
-import {
-  completeHostedInitialOnboardingTx,
   COMPANION_INITIAL_ONBOARDING_SCHEMA,
   parseHostedInitialOnboardingCompletionRequest,
   readHostedInitialOnboardingState,
@@ -25,16 +15,7 @@ import {
 import {
   requireActiveHostedMemberAuthFromBearerToken,
 } from "@/src/lib/hosted-onboarding/request-auth";
-import { isHostedAuthReviewMember } from "@/src/lib/better-auth/review-account";
-import {
-  readHostedMemberMessagingSetupState,
-} from "@/src/lib/hosted-onboarding/hosted-member-store";
-import {
-  isHostedMemberMessagingSetupRequired,
-  resolveHostedMemberMessagingState,
-} from "@/src/lib/hosted-onboarding/messaging-state";
-import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from
-  "@/src/lib/hosted-onboarding/shared";
+import { completeHostedInitialOnboarding } from "@/src/lib/hosted-onboarding/initial-onboarding-completion";
 import {
   jsonOk,
   withJsonError,
@@ -45,32 +26,22 @@ import {
   DEFAULT_MURPH_CONTACT_AVATAR_ID,
   MURPH_CONTACT_AVATAR_OPTIONS,
 } from "@/src/lib/murph-contact-avatars";
-import {
-  resolveMurphContactOptions,
-  type MurphContactOption,
-} from "@/src/lib/murph-contact-routing";
 import { getPrisma } from "@/src/lib/prisma";
 
 const INITIAL_ONBOARDING_BODY_LIMIT_BYTES = 1_024;
-const INITIAL_MESSAGE = {
-  body: "Hey Murph, do your thing",
-  subject: "Hey Murph, do your thing",
-};
-
 export const GET = withJsonError(async (request: Request) => {
   const prisma = getPrisma();
   const auth = await requireActiveHostedMemberAuthFromBearerToken(request, prisma);
-  const [state, messaging] = await Promise.all([
+  const [state, { contactAction, ...messaging }] = await Promise.all([
     readHostedInitialOnboardingState({
       memberId: auth.member.id,
       prisma,
     }),
-    readCompanionMessagingSetup({
+    readCompanionMessagingProjection({
       memberId: auth.member.id,
       prisma,
     }),
   ]);
-  const contactAction = await readCompanionContactAction({ memberId: auth.member.id, prisma });
   if (state.status === "completed") {
     return jsonOk(projectCompletedState(state, messaging, contactAction));
   }
@@ -91,34 +62,16 @@ export const POST = withJsonError(async (request: Request) => {
       limitBytes: INITIAL_ONBOARDING_BODY_LIMIT_BYTES,
     }),
   );
-  const result = await prisma.$transaction(
-    (tx) => completeHostedInitialOnboardingTx({
-      memberId: auth.member.id,
-      now: new Date(),
-      prisma: tx,
-      request: completion,
-    }),
-    HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
-  );
+  const result = await completeHostedInitialOnboarding(prisma, auth.member.id, completion);
 
-  if (result.dispatch) {
-    await signalHostedMailboxAppendBestEffort({
-      expectedUserId: auth.member.id,
-      mailboxItemId: result.dispatch.mailboxItemId,
-    });
-  }
-
-  const [messaging, contactAction] = await Promise.all([
-    readCompanionMessagingSetup({ memberId: auth.member.id, prisma }),
-    readCompanionContactAction({ memberId: auth.member.id, prisma }),
-  ]);
+  const { contactAction, ...messaging } = await readCompanionMessagingProjection({ memberId: auth.member.id, prisma });
   return jsonOk(projectCompletedState(result, messaging, contactAction));
 });
 
 function projectCompletedState(
   state: HostedInitialOnboardingState | HostedInitialOnboardingCompletionResult,
   messaging: CompanionMessagingSetup,
-  contactAction: MurphContactOption | null,
+  contactAction: CompanionContactAction | null,
 ) {
   return {
     schema: COMPANION_INITIAL_ONBOARDING_SCHEMA,
@@ -130,14 +83,12 @@ function projectCompletedState(
     preferences: state.preferences,
     catalog: null,
     contactCard: null,
-    contactAction: contactAction
-      ? { href: contactAction.href, kind: contactAction.kind, label: contactAction.label }
-      : null,
+    contactAction,
   };
 }
 
 function projectPendingState(input: {
-  contactAction: MurphContactOption | null;
+  contactAction: CompanionContactAction | null;
   messaging: CompanionMessagingSetup;
   origin: string;
   state: HostedInitialOnboardingState;
@@ -190,70 +141,6 @@ function projectPendingState(input: {
           defaultAvatarId: DEFAULT_MURPH_CONTACT_AVATAR_ID,
         }
       : null,
-    contactAction: input.contactAction
-      ? {
-          href: input.contactAction.href,
-          kind: input.contactAction.kind,
-          label: input.contactAction.label,
-        }
-      : null,
+    contactAction: input.contactAction,
   };
-}
-
-async function readCompanionContactAction(input: {
-  memberId: string;
-  prisma: Parameters<typeof readHostedMurphContactContextForMember>[0]["prisma"];
-}): Promise<MurphContactOption | null> {
-  try {
-    const contactContext = await readHostedMurphContactContextForMember({
-      memberId: input.memberId,
-      prisma: input.prisma,
-    });
-    return resolveMurphContactOptions({
-      contactChannels: contactContext.initialContactChannels,
-      message: INITIAL_MESSAGE,
-      murphEmailAddress: contactContext.murphEmailAddress,
-      murphPhoneNumber: contactContext.murphPhoneNumber,
-    })[0] ?? null;
-  } catch {
-    // Contact-card setup is optional. Never let unavailable encrypted contact
-    // context block the canonical onboarding choices or Health continuation.
-    console.warn("Companion initial onboarding contact projection unavailable.");
-    return null;
-  }
-}
-
-type CompanionMessagingSetup = { messagingSetupRequired: boolean; telegramAwaitingInbound: boolean };
-
-async function readCompanionMessagingSetup(input: {
-  memberId: string;
-  prisma: Parameters<typeof readHostedMemberMessagingSetupState>[0]["prisma"];
-}): Promise<CompanionMessagingSetup> {
-  const state = await readHostedMemberMessagingSetupState(input);
-  const messaging = { identity: state?.identity ?? null, routing: state?.routing ?? null };
-  const resolved = resolveHostedMemberMessagingState(messaging);
-  return {
-    messagingSetupRequired: isHostedMemberMessagingSetupRequired(messaging)
-      && !(await isHostedAuthReviewMember(input)),
-    // The native say-hi step must not block an already usable phone/direct route.
-    telegramAwaitingInbound: !resolved.hasDirectMessagingChannel && resolved.telegramAwaitingInbound,
-  };
-}
-
-async function signalHostedMailboxAppendBestEffort(input: {
-  expectedUserId: string;
-  mailboxItemId: string;
-}): Promise<void> {
-  const deadlineMs = createHostedPostCommitDeadline(undefined);
-  try {
-    await waitForHostedPostCommitOperation({
-      deadlineMs,
-      operation: (abortSignal) => signalHostedMailboxAppendRuntime({
-        ...input,
-        abortSignal,
-      }),
-    });
-  } catch {
-    // Completion is durable even when the best-effort runtime wake is unavailable.
-  }
 }

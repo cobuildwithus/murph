@@ -683,7 +683,7 @@ async function unwrapActiveHostedDomainRootForWeb(
       const concrete = getHostedDomainRootUnwrapCache()?.get(concreteCacheKey);
       const rootKey = concrete
         ? Uint8Array.from((await concrete).rootKey)
-        : await unwrapEnvelopeForWeb({ envelope, signal: input.signal });
+        : await decryptVerifiedEnvelopeForWeb({ envelope, signal: input.signal });
       return { envelope, rootKey };
     },
     input.retainFailureInScopedCache,
@@ -711,7 +711,7 @@ export async function unwrapHostedDomainRootForWebByRootKeyId(input: {
     `${input.userId}|${input.domain}|${input.rootKeyId}`,
     async () => {
       const envelope = await readHostedDomainRootEnvelopeByRootKeyIdOrThrow(input);
-      const rootKey = await unwrapEnvelopeForWeb({ envelope, signal: input.signal });
+      const rootKey = await decryptVerifiedEnvelopeForWeb({ envelope, signal: input.signal });
       return { envelope, rootKey };
     },
   );
@@ -829,7 +829,7 @@ export async function unwrapHostedDomainRootsForWebByRootKeyIds(input: {
             cacheKey,
             async () => ({
               envelope,
-              rootKey: await unwrapEnvelopeForWeb({
+              rootKey: await decryptVerifiedEnvelopeForWeb({
                 envelope,
                 signal: input.signal,
               }),
@@ -1474,6 +1474,13 @@ async function unwrapEnvelopeForWeb(input: {
   input.signal?.throwIfAborted();
   const config = getHostedWebCryptoConfig();
   await verifyEnvelopeAuthoritySignature(input.envelope, config);
+  return decryptVerifiedEnvelopeForWeb(input, config);
+}
+
+async function decryptVerifiedEnvelopeForWeb(input: {
+  envelope: HostedDomainRootKeyEnvelopeV1;
+  signal?: AbortSignal;
+}, config = getHostedWebCryptoConfig()): Promise<Uint8Array> {
   const recipient = kmsRecipientForDomain(input.envelope.domain);
   if (!recipient) {
     throw new Error(

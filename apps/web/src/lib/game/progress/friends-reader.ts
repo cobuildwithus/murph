@@ -204,7 +204,7 @@ function sharingAudience(people: FriendSeries[], rooms: FriendRoom[]): Friends["
   });
 }
 
-export async function setProgressFriendSharing(auth: HostedNativeMemberAuth, body: SetSharingBody, signal: AbortSignal) {
+export async function setProgressFriendSharing(auth: HostedNativeMemberAuth, body: SetSharingBody) {
   try {
     const cohort = await readFriendCohort(auth.member.id);
     const current = await friendCohortIds(auth.member.id, getPrisma());
@@ -213,7 +213,7 @@ export async function setProgressFriendSharing(auth: HostedNativeMemberAuth, bod
     const rooms = await readFriendRooms(auth.member.id, people.filter(person => !person.me).map(person => person.memberId));
     const audience = sharingAudience(people, rooms);
     await assertGameMemberAuthCurrentTx(auth, getPrisma());
-    return await shareWithFriends({ auth, body, rooms, audience, signal });
+    return await shareWithFriends({ auth, body, rooms, audience });
   } catch (error) {
     if (isHostedOnboardingError(error)) throw error;
     throw hostedOnboardingError({ code: "PROGRESS_SHARING_UNAVAILABLE", httpStatus: 503, retryable: true,

@@ -345,11 +345,11 @@ export async function startCompanionConnectedApp(input: {
 }) {
   const toolkit = assertHostedConnectedAppToolkit(readHostedConnectedAppsConfig(), input.toolkit);
   const prisma = getPrisma();
-  const { claim } = await createHostedConnectedAppIntent({
+  const { claim, intent } = await createHostedConnectedAppIntent({
     alias: null, memberId: input.memberId, prisma, source: "companion", toolkit,
   });
-  const { redirectUrl } = await startHostedConnectedAppConnection({
-    appReturn: input.appReturn, claim, memberId: input.memberId, prisma,
+  const { redirectUrl } = await startClaimedConnection({
+    appReturn: input.appReturn, claim, intent, memberId: input.memberId, prisma,
   });
   return { authorizationUrl: redirectUrl };
 }
@@ -361,20 +361,21 @@ export async function startHostedConnectedAppConnection(input: {
   memberId: string;
   prisma?: PrismaClient;
 }): Promise<{ redirectUrl: string }> {
-  const config = readHostedConnectedAppsConfig();
-  const client = createComposioConnectedAppsClient({
-    config,
-    fetchImpl: input.fetchImpl,
-  });
   const prisma = input.prisma ?? getPrisma();
-  const intent = await claimHostedConnectedAppIntent({
-    claim: input.claim,
-    memberId: input.memberId,
-    prisma,
-  });
+  const intent = await claimHostedConnectedAppIntent({ claim: input.claim, memberId: input.memberId, prisma });
+  return startClaimedConnection({ ...input, prisma, intent });
+}
+
+async function startClaimedConnection(input: {
+  appReturn?: DeviceSyncAppConnectReturn; claim: string; memberId: string; prisma: PrismaClient;
+  fetchImpl?: typeof fetch; intent: HostedConnectedAppIntent;
+}): Promise<{ redirectUrl: string }> {
+  const { intent, prisma } = input;
   let providerLinkAttempted = false;
 
   try {
+    const config = readHostedConnectedAppsConfig();
+    const client = createComposioConnectedAppsClient({ config, fetchImpl: input.fetchImpl });
     const sessionId = await ensureHostedConnectedAppsSession({
       client,
       config,
@@ -645,29 +646,17 @@ async function readConnectedAppCompletionTimes(input: {
   if (input.accountIds.length === 0) {
     return new Map();
   }
-  const completions = await input.prisma.hostedConnectedAppConnectIntent.findMany({
-    orderBy: { completedAt: "desc" },
-    select: { completedAt: true, connectedAccountId: true },
+  const completions = await input.prisma.hostedConnectedAppConnectIntent.groupBy({
+    by: ["connectedAccountId"],
+    _max: { completedAt: true },
     where: {
       completedAt: { not: null },
       connectedAccountId: { in: [...input.accountIds] },
       memberId: input.memberId,
     },
   });
-  const byAccount = new Map<string, string>();
-  for (const completion of completions) {
-    if (
-      completion.connectedAccountId &&
-      completion.completedAt &&
-      !byAccount.has(completion.connectedAccountId)
-    ) {
-      byAccount.set(
-        completion.connectedAccountId,
-        completion.completedAt.toISOString(),
-      );
-    }
-  }
-  return byAccount;
+  return new Map(completions.flatMap(row => row.connectedAccountId && row._max.completedAt
+    ? [[row.connectedAccountId, row._max.completedAt.toISOString()] as const] : []));
 }
 
 async function ensureHostedConnectedAppsSession(input: {
@@ -708,9 +697,7 @@ async function createHostedConnectedAppIntent(input: {
   memberId: string;
   prisma: PrismaClient;
   toolkit: string;
-}): Promise<{ claim: string; connectUrl: string; expiresAt: string }> {
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + CONNECTED_APP_INTENT_TTL_MS);
+}) {
   const claim = `${CONNECTED_APP_INTENT_PREFIX}${randomBytes(CONNECTED_APP_INTENT_BYTES).toString("base64url")}`;
   const claimHash = hashConnectedAppClaim(claim);
   const baseUrl = resolveHostedPublicBaseUrl();
@@ -723,7 +710,7 @@ async function createHostedConnectedAppIntent(input: {
     });
   }
 
-  await input.prisma.$transaction(async (tx) => {
+  const intent = await input.prisma.$transaction(async (tx) => {
     await assertHostedConnectedAppsMemberActiveTx({
       memberId: input.memberId,
       prisma: tx,
@@ -742,11 +729,13 @@ async function createHostedConnectedAppIntent(input: {
         });
       }
     }
-    await tx.hostedConnectedAppConnectIntent.create({
+    const now = new Date();
+    return tx.hostedConnectedAppConnectIntent.create({
       data: {
         alias: input.alias,
+        ...(input.source === "companion" && { startedAt: now }),
         claimHash,
-        expiresAt,
+        expiresAt: new Date(now.getTime() + CONNECTED_APP_INTENT_TTL_MS),
         memberId: input.memberId,
         toolkit: input.toolkit,
       },
@@ -754,12 +743,12 @@ async function createHostedConnectedAppIntent(input: {
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
 
   return {
-    claim,
+    claim, intent,
     connectUrl: new URL(
       `/integrations/connect/${encodeURIComponent(claim)}`,
       `${baseUrl}/`,
     ).toString(),
-    expiresAt: expiresAt.toISOString(),
+    expiresAt: intent.expiresAt.toISOString(),
   };
 }
 

@@ -1,13 +1,6 @@
 import { getPrisma } from "@/src/lib/prisma";
-import {
-  signalHostedMailboxAppendRuntime,
-} from "@/src/lib/hosted-orchestration/signal-runtime";
 import { requireActiveHostedAppSessionFromRequest } from
   "@/src/lib/hosted-onboarding/app-session";
-import {
-  createHostedPostCommitDeadline,
-  waitForHostedPostCommitOperation,
-} from "@/src/lib/hosted-onboarding/bounded-post-commit";
 import { assertHostedOnboardingMutationOrigin } from
   "@/src/lib/hosted-onboarding/csrf";
 import { assertHostedMemberNotSuspended } from
@@ -18,11 +11,9 @@ import {
   withJsonError,
 } from "@/src/lib/hosted-onboarding/http";
 import {
-  completeHostedInitialOnboardingTx,
   parseHostedInitialOnboardingCompletionRequest,
 } from "@/src/lib/hosted-onboarding/initial-onboarding";
-import { HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from
-  "@/src/lib/hosted-onboarding/shared";
+import { completeHostedInitialOnboarding } from "@/src/lib/hosted-onboarding/initial-onboarding-completion";
 
 const INITIAL_ONBOARDING_BODY_LIMIT_BYTES = 1_024;
 
@@ -38,22 +29,7 @@ export const POST = withJsonError(async (request: Request) => {
     }),
   );
   const prisma = getPrisma();
-  const result = await prisma.$transaction(
-    (tx) => completeHostedInitialOnboardingTx({
-      memberId: auth.member.id,
-      now: new Date(),
-      prisma: tx,
-      request: completion,
-    }),
-    HOSTED_ONBOARDING_TRANSACTION_OPTIONS,
-  );
-
-  if (result.dispatch) {
-    await signalHostedMailboxAppendBestEffort({
-      expectedUserId: auth.member.id,
-      mailboxItemId: result.dispatch.mailboxItemId,
-    });
-  }
+  const result = await completeHostedInitialOnboarding(prisma, auth.member.id, completion);
 
   return jsonOk({
     completedNow: result.completedNow,
@@ -61,21 +37,3 @@ export const POST = withJsonError(async (request: Request) => {
     status: result.status,
   });
 });
-
-async function signalHostedMailboxAppendBestEffort(input: {
-  expectedUserId: string;
-  mailboxItemId: string;
-}): Promise<void> {
-  const deadlineMs = createHostedPostCommitDeadline(undefined);
-  try {
-    await waitForHostedPostCommitOperation({
-      deadlineMs,
-      operation: (abortSignal) => signalHostedMailboxAppendRuntime({
-        ...input,
-        abortSignal,
-      }),
-    });
-  } catch {
-    // Completion is durable even when the best-effort runtime wake is unavailable.
-  }
-}

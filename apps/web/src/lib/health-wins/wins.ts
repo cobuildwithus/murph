@@ -73,9 +73,10 @@ async function openSet(row: HealthWinSet, signal?: AbortSignal) {
 
 interface WinReadOptions { signal: AbortSignal; refresh?: boolean; includePostedMilestones?: boolean; units?: ClientUnits }
 
-async function present(auth: HostedNativeMemberAuth, row: HealthWinSet, { signal, units, includePostedMilestones }: WinReadOptions) {
+async function present(auth: HostedNativeMemberAuth, row: HealthWinSet, { signal, units, includePostedMilestones }: WinReadOptions,
+  fresh?: CachedHealthCandidate[]) {
   signal.throwIfAborted();
-  const cached = await openSet(row, signal);
+  const cached = fresh ? fresh.map(withDistanceTrendUnits) : await openSet(row, signal);
   const memberId = auth.member.id;
   const textEnabled = isHealthEnabled();
   const eligible = cached.flatMap(({ id, achievement }) => achievement ? [{ id, achievement }] : []);
@@ -135,6 +136,45 @@ async function priorOfferTimes(previous: HealthWinSet | null, signal: AbortSigna
   return times;
 }
 
+function matchingPublishedCandidates(
+  published: HealthWinSet,
+  replacement: HealthWinSet | null,
+  candidates: CachedHealthCandidate[] | undefined,
+) {
+  return replacement
+    && published.revision === replacement.revision
+    && published.candidatesEncrypted === replacement.candidatesEncrypted
+    ? candidates
+    : undefined;
+}
+
+async function buildReplacementHealthWinSet(input: {
+  memberId: string;
+  today: string;
+  sourceRevision: string;
+  now: Date;
+  observed: HealthWinSet | null;
+  source: NonNullable<Awaited<ReturnType<typeof readHealthWinDetection>>>;
+  checkAuthority: () => Promise<void>;
+  signal: AbortSignal;
+}) {
+  const { memberId, today, sourceRevision, now, observed, source, checkAuthority, signal } = input;
+  const { selected, achievements } = source.detect();
+  if (!selected.length && !source.milestones.length && !source.complete && observed) return null;
+  await checkAuthority();
+  const ranked = await rankHealthCards(selected, signal);
+  const nudge = isHealthEnabled() ? { achievements, complete: source.complete } : undefined;
+  const readyAt = await priorOfferTimes(observed, signal);
+  const candidates = prepareHealthCandidates(memberId, [...ranked, ...source.milestones], source.distanceArtUrl, nudge)
+    .map(candidate => ({ ...candidate, readyAt: readyAt.get(candidate.id) ?? now.toISOString() }));
+  const revision = randomUUID();
+  const [candidatesEncrypted] = await sealHealthTexts([{ ...cipherTarget(memberId, revision), value: JSON.stringify(candidates) }], signal);
+  return {
+    candidates,
+    replacement: { memberId, day: today, sourceRevision, revision, candidatesEncrypted, createdAt: now, checkedAt: now },
+  };
+}
+
 export async function readHealthWins(auth: HostedNativeMemberAuth, options: WinReadOptions) {
   const db = getPrisma(), memberId = auth.member.id;
   const { today, row: observed } = await readCurrent(auth);
@@ -158,21 +198,15 @@ export async function readHealthWins(auth: HostedNativeMemberAuth, options: WinR
   }
   const sourceRevision = createHostedOpaqueIdentifier("health-win-source", JSON.stringify([memberId, DETECTOR_VERSION, source.sourceRevision]))!;
   const keep = observed?.day === today && observed.sourceRevision === sourceRevision && !options.refresh;
+  let candidates: CachedHealthCandidate[] | undefined;
   let replacement: HealthWinSet | null = null;
   if (!keep) {
-    const { selected, achievements } = source.detect();
-    if (!selected.length && !source.milestones.length && !source.complete && observed) return present(auth, observed, options);
-    await checkAuthority();
-    const ranked = await rankHealthCards(selected, options.signal);
-    const nudge = isHealthEnabled() ? { achievements, complete: source.complete } : undefined;
-    const milestones = source.milestones;
-    const readyAt = await priorOfferTimes(observed, options.signal);
-    const cards = [...ranked, ...milestones];
-    const candidates = prepareHealthCandidates(memberId, cards, source.distanceArtUrl, nudge)
-      .map(candidate => ({ ...candidate, readyAt: readyAt.get(candidate.id) ?? now.toISOString() }));
-    const revision = randomUUID();
-    const [candidatesEncrypted] = await sealHealthTexts([{ ...cipherTarget(memberId, revision), value: JSON.stringify(candidates) }], options.signal);
-    replacement = { memberId, day: today, sourceRevision, revision, candidatesEncrypted, createdAt: now, checkedAt: now };
+    const built = await buildReplacementHealthWinSet({
+      memberId, today, sourceRevision, now, observed, source, checkAuthority, signal: options.signal,
+    });
+    if (!built) return present(auth, observed!, options);
+    candidates = built.candidates;
+    replacement = built.replacement;
   }
   options.signal.throwIfAborted();
 
@@ -203,7 +237,7 @@ export async function readHealthWins(auth: HostedNativeMemberAuth, options: WinR
     `;
     return stored;
   });
-  return present(auth, published, options);
+  return present(auth, published, options, matchingPublishedCandidates(published, replacement, candidates));
 }
 
 async function openSelectedSet(auth: HostedNativeMemberAuth, expectedRevision: string | undefined, signal?: AbortSignal) {

@@ -216,10 +216,10 @@ describe.skipIf(!enabled)("game consent against PostgreSQL", () => {
     let markPrepared!: () => void, release!: () => void;
     const prepared = new Promise<void>(resolve => { markPrepared = resolve; });
     const released = new Promise<void>(resolve => { release = resolve; });
-    const seal = gameCrypto.sealGameText;
-    vi.spyOn(gameCrypto, "sealGameText").mockImplementation(async (target, value) => {
-      const encrypted = await seal(target, value);
-      if (target.rowId === entry.entryId && target.field === "payload") {
+    const seal = gameCrypto.sealGameTexts;
+    vi.spyOn(gameCrypto, "sealGameTexts").mockImplementation(async (memberId, fields) => {
+      const encrypted = await seal(memberId, fields);
+      if (fields.some(field => field.rowId === entry.entryId && field.field === "payload")) {
         markPrepared();
         await released;
       }
