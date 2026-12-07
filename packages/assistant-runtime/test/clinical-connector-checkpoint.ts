@@ -20,7 +20,7 @@ export async function checkpointClinicalMailboxItem(input: ClinicalCheckpointInp
     payloadSchema: "murph.hosted-mailbox-payload.v1", requestId: null,
   } } });
   const runtime = { commitTimeoutMs: null, forwardedEnv: {}, platformEnv: {}, userEnv: {},
-    resolvedConfig: createHostedRuntimeResolvedConfig(), platform: { clinicalRecordsPort: port,
+    resolvedConfig: createHostedRuntimeResolvedConfig(), platform: { clinicalRecordsPort: { ...port, searchDirectory: neverSearches },
       artifactStore: createHostedRuntimeArtifactStoreStub().artifactStore, effectsPort: createHostedRuntimeEffectsPortStub() } };
   const prepared = await prepareHostedSystemMailboxItemForCheckpoint({
     executionContext: null, runtime, runtimeEnv: {}, vaultRoot, allowedRouteActions: ["run-clinical-records-sync"],
@@ -43,4 +43,8 @@ export async function checkpointClinicalMailboxItem(input: ClinicalCheckpointInp
   }
   const result = await recordHostedSystemMailboxItemAfterCheckpoint({ runtime, vaultRoot: restoredRoot, item: restored.item });
   if (result.failed || !result.recorded) throw new Error("Clinical checkpoint outcome was not accepted.");
+}
+
+async function neverSearches(): Promise<never> {
+  throw new Error("A clinical records sync never searches the directory.");
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash, randomInt } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -12,6 +12,7 @@ import { test } from 'vitest'
 import { createEmptyMemoryDocument, memoryDocumentRelativePath, renderMemoryDocument, upsertMemoryRecord } from '@murphai/contracts'
 import { CLI_TIMING_MAX_REPORT_BYTES, normalizeCliTiming, type CliTiming, type CliTimingParseRejection, type CliValidationDiagnostic } from '@murphai/runtime-state/cli-timing'
 import { syntheticOats } from './fixtures/food-label-response.ts'
+import { bindCliTimingReceiver } from './fixtures/cli-timing-receiver.ts'
 
 const root = fileURLToPath(new URL('../../..', import.meta.url))
 const childFile = fileURLToPath(new URL('./fixtures/cli-timing-child.ts', import.meta.url))
@@ -40,13 +41,10 @@ async function isolated(run: (directory: string, invoke: (
     await run(directory, async (argv, expectedRequests = 0, timed = true) => {
       const before = await tree(directory) // Include any synthetic fixture seeded before this invocation.
       const socket = createSocket('udp4')
-      const port = randomInt(49_152, 65_536)
       const messages: string[] = []
       socket.on('message', (message) => messages.push(message.toString('utf8')))
       try {
-        const listening = once(socket, 'listening')
-        socket.bind(port, '127.0.0.1')
-        await listening
+        const port = await bindCliTimingReceiver(socket)
         const child = spawn(process.execPath, ['--no-warnings', '--import', tsx,
           childFile, String(expectedRequests), ...argv], {
           cwd: directory,

@@ -188,9 +188,13 @@
   },
   "health-records": {
     "skills": [
+      "connected-apps",
       "food-journal"
     ],
-    "tools": []
+    "tools": [
+      "murph.search_clinical_records_directory",
+      "murph.send_vault_file"
+    ]
   },
   "hosted-low-usage": {
     "skills": [
@@ -281,7 +285,9 @@
     "tools": []
   },
   "pdf": {
-    "skills": [],
+    "skills": [
+      "health-records"
+    ],
     "tools": [
       "murph.send_vault_file"
     ]

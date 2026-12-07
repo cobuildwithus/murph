@@ -7,6 +7,7 @@ import {
   isHostedEmailConversationMessageWake,
   isHostedLinqConversationMessageWake,
   isHostedTelegramConversationMessageWake,
+  readHostedExecutionDirectRouteTarget,
   readHostedLinqConversationMessageAccountLookupKey,
   type HostedExecutionConversationMessageWake,
   type HostedExecutionEmailConversationMessagePayload,
@@ -111,6 +112,11 @@ export function readHostedConversationAssistantIdentifierSecret(
   }
 
   if (wake.message.channel === "voice") return wake.message.callId;
+  if (wake.message.channel === "companion") {
+    // A Linq upload is keyed like a texted Linq message, so both share one conversation.
+    return wake.message.contactLookupKey
+      ?? readHostedExecutionDirectRouteTarget(wake.message.directRoute);
+  }
 
   return wake.eventId;
 }

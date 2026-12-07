@@ -21,16 +21,19 @@ describe("hosted meal photo store", () => {
     const first = await store.stageMealPhoto({
       bytes,
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256,
     });
     const retry = await store.stageMealPhoto({
       bytes,
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256,
     });
     const distinctCapture = await store.stageMealPhoto({
       bytes,
       captureId: "d".repeat(64),
+      contentType: "image/jpeg",
       sha256,
     });
 
@@ -66,6 +69,24 @@ describe("hosted meal photo store", () => {
     await expect(store.readMealPhoto(distinctCapture.mealPhotoKey)).resolves.toEqual(bytes);
   });
 
+  it("stages a PDF the member sends Murph from the app", async () => {
+    const store = createHostedMealPhotoStore({
+      bucket: new MemoryEncryptedR2Bucket(),
+      rootKey: createTestRootKey(74),
+      rootKeyId: "ingress-root-current",
+      userId: "user_123",
+    });
+    const pdf = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n%%EOF\n");
+    const staged = await store.stageMealPhoto({
+      bytes: pdf,
+      captureId: "e".repeat(64),
+      contentType: "application/pdf",
+      sha256: await sha256Hex(pdf),
+    });
+
+    await expect(store.readMealPhoto(staged.mealPhotoKey)).resolves.toEqual(pdf);
+  });
+
   it("keeps meal-photo ownership bound to the user storage namespace", async () => {
     const bucket = new MemoryEncryptedR2Bucket();
     const rootKey = createTestRootKey(72);
@@ -85,6 +106,7 @@ describe("hosted meal photo store", () => {
     const staged = await ownerStore.stageMealPhoto({
       bytes,
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: await sha256Hex(bytes),
     });
 
@@ -105,18 +127,28 @@ describe("hosted meal photo store", () => {
     await expect(store.stageMealPhoto({
       bytes: new Uint8Array(HOSTED_MEAL_PHOTO_MAX_BYTES + 1),
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: "0".repeat(64),
     })).rejects.toThrow("Hosted meal photo must contain between 1");
     await expect(store.stageMealPhoto({
       bytes: Uint8Array.from([0x01, 0x02, 0x03, 0x04]),
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: "0".repeat(64),
-    })).rejects.toThrow("Hosted meal photo must be a complete JPEG image.");
+    })).rejects.toThrow("Hosted staged bytes must be a complete image/jpeg file.");
     await expect(store.stageMealPhoto({
       bytes: createJpegBytes(3),
       captureId: "c".repeat(64),
+      contentType: "image/jpeg",
       sha256: "0".repeat(64),
-    })).rejects.toThrow("Hosted meal photo sha256 must match the JPEG bytes.");
+    })).rejects.toThrow("Hosted meal photo sha256 must match the staged bytes.");
+    const pdf = new TextEncoder().encode("%PDF-1.7\n%%EOF\n");
+    await expect(store.stageMealPhoto({
+      bytes: pdf,
+      captureId: "c".repeat(64),
+      contentType: "image/jpeg",
+      sha256: await sha256Hex(pdf),
+    })).rejects.toThrow("Hosted staged bytes must be a complete image/jpeg file.");
     expect(bucket.objects.size).toBe(0);
   });
 });

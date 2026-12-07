@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { sampleLabs } from "./medical-summary-fixture.ts";
 
 import type { ExperimentOutcome } from "@murphai/contracts";
 import { test } from "vitest";
@@ -62,6 +63,17 @@ test("legacy Patterns payloads are ignored without losing Journal data", async (
   });
   assert.equal("personalPatterns" in parsedCore, false);
   assert.deepEqual(parsedCore.journal, replica.journal);
+});
+
+test("an unreadable summary leaves the other lab rows available in both replica formats", async () => {
+  const replica = createReplica();
+  replica.labResultRows = sampleLabs();
+  const { labs } = await splitBrowserVaultReplica(replica);
+  const medicalSummary = { sections: [{ heading: "Future section" }] };
+  for (const parsed of [parseBrowserVaultReplica({ ...replica, medicalSummary }), parseBrowserVaultLabsShard({ ...labs, medicalSummary })]) {
+    assert.equal("medicalSummary" in parsed, false);
+    assert.deepEqual(parsed.labResultRows, replica.labResultRows);
+  }
 });
 
 test("browser vault replicas split into independently parseable core, metrics index, buckets, and labs shards", async () => {

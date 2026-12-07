@@ -28,6 +28,7 @@ import {
   buildHostedUsageCreditInvariantError,
   decryptHostedUsageCreditPurchaseStripeField,
   HOSTED_USAGE_CREDIT_PURCHASE_STRIPE_PRIVATE_FIELDS,
+  isHostedUsageCreditCheckoutFinalNoPayment,
   projectHostedUsageCreditStripeSessionState,
   requireHostedUsageCreditPurchasePayerMemberId,
   retrieveAndExpireHostedUsageCreditStripeSession,
@@ -469,9 +470,11 @@ export async function expireHostedUsageCreditCheckout(input: {
     }
     if (current.grantSlotReleasedAt !== null) {
       if (
-        current.status !== HostedUsageCreditPurchaseStatus.expired ||
         current.paidAt !== null ||
-        providerState !== "expired"
+        !isHostedUsageCreditCheckoutFinalNoPayment({
+          session,
+          status: current.status,
+        })
       ) {
         throw buildHostedUsageCreditInvariantError(
           "checkout_release_state_invalid",

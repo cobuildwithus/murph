@@ -32,6 +32,9 @@ import type {
 import type {
   HostedExecutionLogLevel,
 } from "./observability.ts";
+import type { HostedCompanionFile } from "./companion-file.ts";
+
+export * from "./companion-file.ts";
 
 export const HOSTED_EXECUTION_DEFAULT_RUNNER_IDLE_TTL_MS = 10 * 60 * 1_000;
 
@@ -644,6 +647,11 @@ export type HostedExecutionDirectRoute =
 export type HostedExecutionDirectRouteChannel =
   HostedExecutionDirectRoute["channel"];
 
+/** Where a direct route delivers: the member's thread, or their verified email. */
+export function readHostedExecutionDirectRouteTarget(route: HostedExecutionDirectRoute): string {
+  return route.channel === "email" ? route.deliveryTarget : route.threadId;
+}
+
 export interface HostedExecutionPlainRuntimeControlRequestedEvent
   extends HostedExecutionBaseEvent {
   kind: HostedExecutionPlainRuntimeControlWakeKind;
@@ -835,11 +843,35 @@ export interface HostedExecutionVoiceConversationMessagePayload {
   text: string;
 }
 
+/**
+ * A file the member sent from the app, with a short line in their voice.
+ * Murph handles it as a message on their direct route and replies there.
+ */
+export interface HostedExecutionCompanionConversationMessagePayload {
+  channel: "companion";
+  /**
+   * Linq routes only: the member's contact lookup key, which keys their texted
+   * Linq conversation, so the upload joins that conversation.
+   */
+  contactLookupKey?: string;
+  directRoute: HostedExecutionDirectRoute;
+  file: HostedCompanionFile;
+  text: string;
+}
+
 export type HostedExecutionConversationMessagePayload =
+  | HostedExecutionCompanionConversationMessagePayload
   | HostedExecutionLinqConversationMessagePayload
   | HostedExecutionTelegramConversationMessagePayload
   | HostedExecutionEmailConversationMessagePayload
   | HostedExecutionVoiceConversationMessagePayload;
+
+/** The channel Murph replies on: an app upload is answered on its direct route. */
+export function readHostedConversationMessageReplyChannel(
+  payload: HostedExecutionConversationMessagePayload,
+): HostedExecutionConversationMessageChannel {
+  return payload.channel === "companion" ? payload.directRoute.channel : payload.channel;
+}
 
 /**
  * Returns only the human-authored text represented by a conversation wake.
@@ -856,7 +888,7 @@ export function readHostedExecutionConversationMessageText(
       .join("\n")
     : payload.channel === "telegram"
       ? payload.telegramMessage.text ?? ""
-      : payload.channel === "voice" ? payload.text : "";
+      : payload.channel === "voice" || payload.channel === "companion" ? payload.text : "";
   const normalized = text.trim();
   return normalized.length > 0 ? normalized : null;
 }
@@ -994,8 +1026,6 @@ export interface HostedExecutionGroupJournalFactRecordedWake
   journalFact: HostedExecutionGroupJournalFactPayload;
   kind: "journal.group-fact.recorded";
 }
-
-export const HOSTED_EXECUTION_MEAL_PHOTO_MAX_BYTES = 4 * 1024 * 1024;
 
 export interface HostedExecutionMealPhotoCapturedPayload {
   uploadId?: string;

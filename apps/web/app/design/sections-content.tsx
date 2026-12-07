@@ -51,6 +51,7 @@ import {
 import { DataExportFlowStudy } from "./data-export-study";
 import { FamilyInviteJoinStudy } from "./family-invite-join-study";
 import { ConnectLinkStudy } from "./connect-link-study";
+import { MedicalRecordsLinkStudy } from "./medical-records-link-study";
 import { GameInviteStudy } from "./game-invite-study";
 import { GroupJoinStudy } from "./group-join-study";
 import { GroupStartStudy } from "./group-start-study";
@@ -613,6 +614,12 @@ export function SectionsContent({
 
           <StudySection title="Connect a wearable link">
             <WearableConnectLinkStudy />
+          </StudySection>
+
+          <Separator />
+
+          <StudySection title="Medical records link: a place, no place, and the link previews">
+            <MedicalRecordsLinkStudy />
           </StudySection>
 
           <Separator />

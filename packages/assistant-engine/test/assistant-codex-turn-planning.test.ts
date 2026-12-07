@@ -3602,7 +3602,7 @@ describe('assistant Codex turn planning', () => {
       ...createHostedToolContext(),
       assistantConfigurationTool: { request: vi.fn() },
       automationTool: { request: vi.fn() },
-      clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+      clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
       connectedApps: { request: vi.fn() },
       familyPlanTool: { request: vi.fn() },
       groupTool: { request: vi.fn() },
@@ -3715,6 +3715,7 @@ describe('assistant Codex turn planning', () => {
       'computer_open',
       'connected_apps_manage',
       'create_clinical_records_connect_link',
+      'search_clinical_records_directory',
       'family_plan',
       'labs',
       'pending_vault_files',
@@ -3823,12 +3824,12 @@ describe('assistant Codex turn planning', () => {
     ['initial', false],
     ['system', false],
   ] as const)(
-    'gates Clinical Records connect links on eligible current-turn %s input',
+    'gates Clinical Records connect links and directory search on eligible current-turn %s input',
     async (source, expectedAvailable) => {
       mockOrdinaryPromptContext()
       const hostedToolContext: AssistantHostedToolContext = {
         ...createHostedToolContext(),
-        clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+        clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
       }
 
       const plan = await planTurn({
@@ -3851,6 +3852,9 @@ describe('assistant Codex turn planning', () => {
 
       expect(plan.dynamicTools.some((tool) =>
         tool.name === 'create_clinical_records_connect_link'
+      )).toBe(expectedAvailable)
+      expect(plan.dynamicTools.some((tool) =>
+        tool.name === 'search_clinical_records_directory'
       )).toBe(expectedAvailable)
     },
   )
@@ -4176,7 +4180,7 @@ describe('assistant Codex turn planning', () => {
         },
         hostedToolContext: {
           ...createHostedToolContext(),
-          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
           personalizationTool: { request: vi.fn() },
           phoneCalls: { start: vi.fn(), status: vi.fn(), stop: vi.fn() },
           physicalNotes: { send: vi.fn() },
@@ -4296,7 +4300,7 @@ describe('assistant Codex turn planning', () => {
         },
         hostedToolContext: {
           ...createHostedToolContext(),
-          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
           phoneCalls: { start: vi.fn(), status: vi.fn(), stop: vi.fn() },
           pollTool: { request: vi.fn() },
         },

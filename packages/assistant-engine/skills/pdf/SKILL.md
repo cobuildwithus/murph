@@ -7,6 +7,8 @@ description: Create polished PDF documents with the installed Typst CLI; not for
 
 Create a readable, polished PDF that satisfies the user's requested content and can be checked before delivery. Use this skill when the user asks for a PDF or when a substantial health-relevant report is best delivered as a document.
 
+For a PDF of the member’s medical summary or records, use the health-records skill for export and delivery.
+
 ## Outcome
 
 Finish with:

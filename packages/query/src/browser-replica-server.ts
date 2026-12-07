@@ -1,3 +1,4 @@
+export { readMedicalSummary, readMedicalSummaryIdentity } from "./medical-summary-source.ts";
 export { createBrowserVaultReplica } from "./browser-replica/build.ts";
 export { stringifyJsonCooperatively } from "./browser-replica/json.ts";
 export {

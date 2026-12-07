@@ -32,6 +32,8 @@ import type {
 import type {
   HostedClinicalRecordsConnectLinkRequest,
   HostedClinicalRecordsConnectLinkResponse,
+  HostedClinicalRecordsDirectorySearchRequest,
+  HostedClinicalRecordsDirectorySearchResponse,
 } from '@murphai/hosted-execution/clinical-records'
 import type {
   HostedRuntimeAssistantPersonalizationToolAuthority,
@@ -403,6 +405,7 @@ export interface AssistantHostedSubscriptionTool {
   ): Promise<HostedRuntimeSubscriptionToolResponse>
 }
 
+/** Links that connect the member's medical records: the general one, or one per place a directory search finds. */
 export interface AssistantHostedClinicalRecordsConnectLinkTool {
   createConnectLink(
     options?: {
@@ -410,6 +413,10 @@ export interface AssistantHostedClinicalRecordsConnectLinkTool {
       signal?: AbortSignal | null
     },
   ): Promise<HostedClinicalRecordsConnectLinkResponse>
+  searchDirectory(
+    request: HostedClinicalRecordsDirectorySearchRequest,
+    options?: { signal?: AbortSignal | null },
+  ): Promise<HostedClinicalRecordsDirectorySearchResponse>
 }
 
 export interface AssistantHostedPersonalizationTool {
@@ -1040,12 +1047,13 @@ function normalizeAssistantConnectedAppsPort(
 function normalizeAssistantClinicalRecordsConnectLinkTool(
   input: AssistantHostedExecutionContext['clinicalRecordsConnectLinkTool'] | undefined,
 ): AssistantHostedClinicalRecordsConnectLinkTool | undefined {
-  if (!input || typeof input.createConnectLink !== 'function') {
+  if (!input || typeof input.createConnectLink !== 'function' || typeof input.searchDirectory !== 'function') {
     return undefined
   }
 
   return {
     createConnectLink: input.createConnectLink.bind(input),
+    searchDirectory: input.searchDirectory.bind(input),
   }
 }
 
