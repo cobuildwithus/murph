@@ -40,9 +40,4 @@ Not applicable for individual and group conversations. The directory supplies no
 - Convergence proof: The importer validates the committed shape.
 - Post-deploy checks: Verify a public facility resolves in provider search.
 
-## Changelog
-
-- Changelog: not applicable
-- Reason: Routine source-data refresh within the existing search feature.
-
 ReviewGPT context sensitivity: sensitive

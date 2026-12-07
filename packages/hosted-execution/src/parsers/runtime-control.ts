@@ -214,7 +214,6 @@ import {
   requirePositiveInteger,
   requireNumber,
   requireObject,
-  readOptionalStringArray,
   requireString,
   readNullableString,
   readOptionalNullableString,
@@ -598,6 +597,8 @@ export function parseHostedRuntimeProductFeedbackRecordRequest(
   );
   assertAllowedObjectKeys(
     feedback,
+    // Runners from before the changelog was removed still send
+    // relatedChangelogItemIds; it is accepted and dropped until they are gone.
     new Set(["idempotencyKey", "kind", "relatedChangelogItemIds", "summary"]),
     "Hosted runtime product feedback request feedback",
   );
@@ -612,22 +613,10 @@ export function parseHostedRuntimeProductFeedbackRecordRequest(
   }
   const kind = parseHostedProductFeedbackKind(feedback.kind);
   const summary = parseHostedProductFeedbackSummary(feedback.summary);
-  const relatedChangelogItemIds = parseHostedProductFeedbackSlugArray(
-    readOptionalStringArray(
-      feedback.relatedChangelogItemIds,
-      "Hosted runtime product feedback relatedChangelogItemIds",
-    ) ?? [],
-    {
-      itemLabel: "Hosted runtime product feedback related changelog item id",
-      label: "Hosted runtime product feedback relatedChangelogItemIds",
-      maxLength: 120,
-    },
-  );
   return {
     feedback: {
       idempotencyKey,
       kind,
-      relatedChangelogItemIds,
       summary,
     },
   };
@@ -5829,32 +5818,6 @@ function parseHostedProductFeedbackSummary(value: unknown): string {
     );
   }
   return summary;
-}
-
-function parseHostedProductFeedbackSlugArray(
-  value: readonly string[],
-  options: {
-    itemLabel: string;
-    label: string;
-    maxLength: number;
-  },
-): string[] {
-  const entries = value.map((entry, index) => {
-    const slug = requireString(entry, `${options.itemLabel}[${index}]`);
-    if (
-      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(slug) ||
-      slug.length > options.maxLength
-    ) {
-      throw new ContractValidationError(`${options.itemLabel} must be a lowercase slug.`);
-    }
-    return slug;
-  });
-  if (entries.length > 7 || new Set(entries).size !== entries.length) {
-    throw new ContractValidationError(
-      `${options.label} must contain at most seven unique items.`,
-    );
-  }
-  return entries;
 }
 
 function parseHostedRuntimeFamilyPlanStatusResponse(

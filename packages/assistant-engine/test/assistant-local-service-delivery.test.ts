@@ -233,7 +233,6 @@ test('sendAssistantMessageLocal hands off product feedback only after durable re
   const productFeedbackCandidate: HostedRuntimeProductFeedbackRecord = {
     idempotencyKey: 'feedback-after-reply',
     kind: 'feature_request',
-    relatedChangelogItemIds: [],
     summary: 'Speculative: support the missing Murph path.',
   }
   const acceptProductFeedbackCandidate = vi.fn(() => {

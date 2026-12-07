@@ -29,16 +29,14 @@ alone does not authorize a narrower product or another state owner.
    code and unjustified scope. Run `pnpm complexity:diff` for authored JS/TS;
    otherwise record why the metric does not apply. Review reported hotspots
    rather than treating the metric as a design verdict.
-3. Make the changelog decision. Use `.agents/skills/write-changelog/SKILL.md`
-   for a member-visible outcome; internal-only changes record a concrete reason.
-   Write the complete PR body using the contract below.
+3. Write the complete PR body using the contract below.
 4. Commit and push the candidate; open the PR as draft. Close the plan in the
    candidate commit with `scripts/finish-task`, which expands directory
    arguments and archives the plan, so no closeout push follows. Keep the plan
    active only for an intermediate commit that is not yet the candidate;
    `scripts/committer` makes that commit, takes explicit files, and rejects
-   directories. Push anything that needs the PR number, such as a changelog
-   item's `sourcePullRequests`, while the PR is still draft. A PR with known
+   directories. Push anything that needs the PR number while the PR is still
+   draft. A PR with known
    edits still needed stays draft. The author owns Draft and Ready. Before
    every later push to the PR, follow the verification guide's
    Draft-before-push sequence, because every push to a Ready PR costs a full
@@ -149,7 +147,6 @@ fields; use a concrete not-applicable reason instead of an empty checklist.
 | Murph initial provider input impact | Applicable complete-input measurement below, or a reason for both individual and group runtimes. |
 | Deployment concerns | Exactly one section and disposition, using one of the examples below. |
 | Change-shape breakdown | Added/deleted lines for source, tests/fixtures, docs, config/tooling, generated/other, plus total; state classification and binary files. |
-| Changelog | Exactly one section with item IDs or a concrete internal-only reason. |
 
 Add `## Design proof` for user-facing hosted Web UI: `Design page`, `Evidence`,
 and `Coverage`. Use a reviewer-openable absolute anchored URL to the real
@@ -159,11 +156,10 @@ You verify origin, currentness, reachability, and representation; the guard
 validates shape only. Add a representation only when one does not already cover
 the changed state. Refresh inaccessible previews.
 
-Content-only changelog entries/edition metadata follow the no-preview route in
-`apps/web/changelog/README.md`. Existing page/layout metadata-only changes are
-exempt only when the guard proves the unreferenced static metadata export is the
-sole runtime change and contains no viewport or theme metadata. Renderer,
-component, style, and interaction changes need ordinary design proof.
+Existing page/layout metadata-only changes are exempt only when the guard
+proves the unreferenced static metadata export is the sole runtime change and
+contains no viewport or theme metadata. Renderer, component, style, and
+interaction changes need ordinary design proof.
 
 The optional `ReviewGPT context sensitivity` line is explained in
 `pr-reviewgpt-loop.md` § Run A Round. PR-body content never blocks or
@@ -190,20 +186,6 @@ already covered. Do not repeat the work plan or every possible review lens.
 - **Deployment:** fill every field in the applicable example below at current
   scale. Consider Web/Worker and Worker/warm-container skew. A current/current
   test alone does not prove mixed-version compatibility.
-
-### Changelog examples
-
-```markdown
-## Changelog
-- Changelog: updated
-- Items: 2026-08-09 · stable-item-id
-```
-
-```markdown
-## Changelog
-- Changelog: not applicable
-- Reason: Internal workflow and review tooling only.
-```
 
 ### Deployment examples
 

@@ -52,7 +52,7 @@ const target = createAssistantModelTarget({ provider: 'codex-cli', model: 'gpt-6
 if (!target) throw new Error('Expected test target')
 const candidate: HostedRuntimeProductFeedbackRecord = {
   kind: 'feature_request', summary: 'Usage optimization audit: Repeated broad reads dominate usage. Prefer bounded results.',
-  relatedChangelogItemIds: [], idempotencyKey: 'synthetic-usage-review-occurrence',
+  idempotencyKey: 'synthetic-usage-review-occurrence',
 }
 let decision: 'skip' | 'send_message'
 let failAt: 'provider' | 'commit' | 'delivery' | 'finalize' | 'cancel' | null
@@ -149,7 +149,7 @@ describe('cron notification product feedback commit boundary', () => {
         const request = readMurphDynamicToolRequest({ id: 1, method: 'item/tool/call', params: {
           namespace: 'murph', tool: 'submit_product_feedback',
           threadId: 'synthetic-thread', turnId: 'synthetic-turn', callId: 'synthetic-call',
-          arguments: { kind: candidate.kind, relatedChangelogItemIds: [], summary: candidate.summary },
+          arguments: { kind: candidate.kind, summary: candidate.summary },
         } })
         if (!request) throw new Error('Expected the parsed audit request')
         expect(request.kind).toBe('submit-product-feedback')

@@ -278,7 +278,6 @@ describe("hosted product feedback digest", () => {
     expect(Object.keys(querySelect)).toEqual(["kind", "memberId", "summary"]);
     expect(querySelect).not.toHaveProperty("id");
     expect(querySelect).not.toHaveProperty("member");
-    expect(querySelect).not.toHaveProperty("relatedChangelogItemIdsJson");
 
     const sendEmail = vi.fn(async () => ({ providerMessageId: "email_1" }));
     await runHostedProductFeedbackDigest({

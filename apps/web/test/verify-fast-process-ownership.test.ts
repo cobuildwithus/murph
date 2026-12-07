@@ -49,9 +49,6 @@ describe("apps/web verify process ownership", () => {
     )
     expect(source).toContain("MURPH_REQUIRE_HEALTH_COMMONS_ROUTE_TRACES=1")
     expect(source).toContain("apps/web/test/instrumentation.test.ts")
-    expect(source).toContain(
-      'run_timed_step "changelog generated artifacts" pnpm changelog:generate',
-    )
     expect(
       source.indexOf('if [[ "$hosted_web_verify_lane" == "test-shard" ]]'),
     ).toBeLessThan(

@@ -409,9 +409,6 @@ fi
 next_build_completed=0
 smoke_completed=0
 if [[ "$hosted_web_verify_lane" == "build" ]]; then
-  # Parent acceptance previously left this ignored source artifact in the same
-  # checkout; an isolated build lane must recreate it before Next compiles.
-  run_timed_step "changelog generated artifacts" pnpm changelog:generate
   verify_log "run next build before the trace assertion because both must observe one checkout"
   run_timed_step "next build" run_next_build
   next_build_completed=1

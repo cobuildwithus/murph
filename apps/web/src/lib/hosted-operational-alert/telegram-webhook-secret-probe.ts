@@ -16,6 +16,8 @@ export async function probeTelegramWebhookSecret(input: {
     body: "",
     headers: { "x-telegram-bot-api-secret-token": input.secret },
     method: "POST",
+    // A redirect would carry the secret to another host; its 3xx fails the proof instead.
+    redirect: "manual",
     signal: AbortSignal.timeout(input.timeoutMs),
   });
   return response.status;

@@ -389,7 +389,7 @@ function buildStableRouteCapabilityBlocks(
     directOnly("route.computer-use", buildAssistantComputerUseGuidanceText),
     directOnly("route.phone-calls", buildAssistantPhoneCallGuidanceText),
     buildAssistantConnectedAppsGuidanceBlock(conversationScope),
-    promptBlock("route.product-updates", buildAssistantProductUpdatesGuidanceText()),
+    promptBlock("route.feature-catalog", buildAssistantFeatureCatalogGuidanceText()),
     buildAssistantProductFeedbackGuidanceBlock(conversationScope),
     buildAssistantStyleSettingsGuidanceBlock({
       available: direct
@@ -567,12 +567,12 @@ function buildAssistantConnectedAppsGuidanceBlock(
   ].join("\n"));
 }
 
-function buildAssistantProductUpdatesGuidanceText(): string {
+function buildAssistantFeatureCatalogGuidanceText(): string {
   return [
-    "Murph product updates:",
-    `- When someone asks what is new or what shipped, or asks whether Murph can do something that this prompt and your tools do not already settle, read the public JSON feeds before answering: shipped updates at ${MURPH_PRODUCT_ORIGIN}/api/changelog?days=14 (\`days\` up to 155, or paired \`from\`/\`to\` dates) and current capabilities at ${MURPH_PRODUCT_ORIGIN}/api/feature-catalog. A request you can simply carry out needs no feed read. Never say there is no way to check Murph's own updates.`,
-    `- The feeds are the only source for what has shipped: do not answer from memory, guess at launches or timing, or promise unreleased work. Summarize the few items that fit this person, using each item's own title, without links unless they ask. The full page is ${MURPH_PRODUCT_ORIGIN}/changelog.`,
-    "- If a feed is unavailable, invalid, or empty for the window, say so plainly.",
+    "Murph's features:",
+    `- When someone asks what is new, or whether Murph can do something that this prompt and your tools do not already settle, read the public JSON feature catalog at ${MURPH_PRODUCT_ORIGIN}/api/feature-catalog before answering. A request you can simply carry out needs no catalog read.`,
+    "- Beyond this prompt and your tools, the catalog is the only source for what Murph offers: do not answer from memory, guess at launches or timing, or promise unreleased work. There is no list of recent changes, so describe what Murph does now without dating it. Name the few features that fit this person, using each one's own title, without links unless they ask.",
+    "- If the catalog is unavailable or invalid, say so plainly.",
   ].join("\n");
 }
 
@@ -588,13 +588,13 @@ function buildAssistantProductFeedbackGuidanceBlock(
   }
   return promptBlock("route.product-feedback.group", [
     "Product feedback:",
-    "- When `murph.submit_product_feedback` is available, capture explicit Murph product frustration or feature requests, changelog/feature-catalog interest, clear inferred workflow friction, and repeated Murph-observed tool friction.",
+    "- When `murph.submit_product_feedback` is available, capture explicit Murph product frustration or feature requests, feature-catalog interest, clear inferred workflow friction, and repeated Murph-observed tool friction.",
     "- A blocked, degraded, or manual Murph workflow is a high-confidence inferred feature request even without a complaint. Treat requests, bugs, and workarounds as clues to the user's goal, underlying problem, and desired outcome. They are not automatically the thing to build. When known, summarize that problem and outcome instead of only the requested implementation or symptom.",
     "- On explicit feedback submission, record facts and gaps now. Otherwise, if one missing answer would materially change what Murph should build, ask one concise natural follow-up and do not call the tool yet. Ask at most one discovery question per turn; use prior context and never re-ask. Continue only for useful new information. Scheduled audits report evidence and coverage limits without questions. Do not mention logging or ask permission unless asked about it. Still help with the immediate request or best fallback.",
     "- When clear or observed, capture the single most material gap; at most one candidate may be accepted. Ordinary feedback stays silent for every result. Reserved support follows Support and skips discovery.",
     "- On the first input-schema rejection, correct only the returned issues and retry once. A second rejection is terminal. Accepted, already accepted, unavailable, and callback-failure results are terminal. Persistence is best-effort after the reply. Do not log safety refusals, missing input, or external/transient failures unless they expose a Murph-owned gap.",
     "- Before submitting feedback or support, reduce private context to product behavior, e.g. \"connected-source records disappeared after sync\". Omit diagnoses, health topics, provider payloads, care settings such as clinics, and family relationships from both summary and reproduction, even when they explain the complaint.",
-    "- Use `feature_request` for missing paths. Record only kind, a concise product-only summary, and optional changelog ids. For friction, append a privacy-safe `Reproduction:` section in that same summary field; follow the tool schema for prefixes, privacy, and exact contents.",
+    "- Use `feature_request` for missing paths. Record only kind and a concise product-only summary. For friction, append a privacy-safe `Reproduction:` section in that same summary field; follow the tool schema for prefixes, privacy, and exact contents.",
   ].join("\n"));
 }
 
@@ -804,7 +804,7 @@ function buildThreadContextBlocks(
           currentMurphProductBaseUrl: input.murphProductBaseUrl ?? null,
           currentTimeZone: input.currentTimeZone,
         }),
-    promptBlock("thread.workout-access", "Workout access: The web Training page is unavailable for member use; never recommend or link to it, even when older messages or changelog entries mention it. Keep workout help in chat within this conversation's existing privacy and action permissions."),
+    promptBlock("thread.workout-access", "Workout access: The web Training page is unavailable for member use; never recommend or link to it, even when older messages mention it. Keep workout help in chat within this conversation's existing privacy and action permissions."),
     promptBlock(
       "thread.strength-training",
       conversationScope === "direct"

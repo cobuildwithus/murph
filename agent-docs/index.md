@@ -108,7 +108,7 @@ table, for the contract. Completed plans live in git history, not here.
 | --- | --- | --- |
 | `agent-docs/operations/agent-workflow-routing.md` | Task scope, authority, member outreach, checkouts and commits. | 2026-11-14 |
 | `agent-docs/operations/verification-and-runtime.md` | Which checks to run, where, and what they mean. | 2026-11-27 |
-| `agent-docs/operations/completion-workflow.md` | Finishing: evidence, review, PR, changelog and ReviewGPT eligibility. | 2026-11-14 |
+| `agent-docs/operations/completion-workflow.md` | Finishing: evidence, review, PR and ReviewGPT eligibility. | 2026-11-14 |
 | `agent-docs/operations/pr-reviewgpt-loop.md` | Running and resolving a ReviewGPT round. | 2026-11-14 |
 | `agent-docs/operations/product-ux.md` | Product UX workflow. | 2026-08-31 |
 | `agent-docs/operations/imessage-deliverability.md` | Phone-number messaging policy. | 2026-11-26 |

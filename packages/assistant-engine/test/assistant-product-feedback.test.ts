@@ -17,22 +17,14 @@ import {
 } from "../src/assistant/turn-progress.js";
 
 describe("assistant product feedback", () => {
-  it("is stable across related-item ordering and summary wording, and scoped to accepted input", () => {
+  it("is stable across summary wording, and scoped to accepted input", () => {
     const feedback = {
       kind: "feature_interest" as const,
-      relatedChangelogItemIds: ["beta", "alpha"],
       summary: "Interested in the beta and alpha updates.",
     };
     const first = buildAssistantProductFeedbackIdempotencyKey({
       acceptedInputIds: ["assistant_input_1"],
       feedback,
-    });
-    const reordered = buildAssistantProductFeedbackIdempotencyKey({
-      acceptedInputIds: ["assistant_input_1"],
-      feedback: {
-        ...feedback,
-        relatedChangelogItemIds: ["alpha", "beta"],
-      },
     });
     const reworded = buildAssistantProductFeedbackIdempotencyKey({
       acceptedInputIds: ["assistant_input_1"],
@@ -51,7 +43,6 @@ describe("assistant product feedback", () => {
     });
 
     expect(first).toMatch(/^[a-f0-9]{64}$/u);
-    expect(reordered).toBe(first);
     expect(reworded).toBe(first);
     expect(nextInput).not.toBe(first);
     expect(liveSteeredInput).toBe(nextInput);
@@ -102,7 +93,6 @@ describe("assistant product feedback", () => {
     acceptedInputIds = ["assistant_input_1", "assistant_input_2"];
     const feedback = {
       kind: "feature_interest" as const,
-      relatedChangelogItemIds: [],
       summary: "Interested in live steering.",
     };
 
@@ -118,13 +108,12 @@ describe("assistant product feedback", () => {
     });
   });
 
-  it("advertises value-free schema issues and optional changelog metadata", () => {
+  it("advertises value-free schema issues", () => {
     const schema = JSON.stringify(MURPH_SUBMIT_PRODUCT_FEEDBACK_TOOL.inputSchema);
     expect(MURPH_SUBMIT_PRODUCT_FEEDBACK_TOOL.inputSchema.required).toEqual(["kind", "summary"]);
     expect(
       MURPH_SUBMIT_PRODUCT_FEEDBACK_TOOL.inputSchema.properties.summary.maxLength,
     ).toBe(HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH);
-    expect(schema).toContain('"minItems":0');
     expect(schema).toContain('"feature_interest"');
     expect(schema).toContain('"summary"');
     expect(schema).not.toContain('"supportArea"');
@@ -143,7 +132,6 @@ describe("assistant product feedback", () => {
       params: {
         arguments: {
           kind: "feature_interest",
-          relatedChangelogItemIds: ["native-message-formatting"],
           summary: "Interested in native message formatting.",
         },
         namespace: "murph",
@@ -154,7 +142,6 @@ describe("assistant product feedback", () => {
     expect(request).toEqual({
       feedback: {
         kind: "feature_interest",
-        relatedChangelogItemIds: ["native-message-formatting"],
         summary: "Interested in native message formatting.",
       },
       kind: "submit-product-feedback",
@@ -181,12 +168,10 @@ describe("assistant product feedback", () => {
         acceptedInputIds: ["assistant_input_1"],
         feedback: {
           kind: "feature_interest",
-          relatedChangelogItemIds: ["native-message-formatting"],
           summary: "Interested in native message formatting.",
         },
       }),
       kind: "feature_interest",
-      relatedChangelogItemIds: ["native-message-formatting"],
       summary: "Interested in native message formatting.",
     });
     expect(result.rpcResult).toEqual({
@@ -253,12 +238,6 @@ describe("assistant product feedback", () => {
       },
       {
         kind: "frustration",
-        relatedChangelogItemIds: ["native-message-formatting"],
-        summary:
-          "Support escalation: a connected source reports success but Murph does not finish the connection.",
-      },
-      {
-        kind: "frustration",
         summary:
           "Support escalation: a connected source reports success but Murph does not finish the connection.",
         supportArea: "connected_source",
@@ -308,7 +287,6 @@ describe("assistant product feedback", () => {
       params: {
         arguments: {
           kind: "frustration",
-          relatedChangelogItemIds: [],
           summary: `Support escalation: ${"x".repeat(summaryMaxLength)}${privateMarker}`,
         },
         namespace: "murph",
@@ -360,7 +338,6 @@ describe("assistant product feedback", () => {
       params: {
         arguments: {
           kind: "frustration",
-          relatedChangelogItemIds: [],
           summary: [
             "Support escalation: a synthetic profile preference could not be applied for account-linked support.",
             "Reproduction: in a private conversation, request support after a profile-setting action fails; expected the escalation to be recorded, but the first tool input exceeded its summary limit.",
@@ -597,7 +574,7 @@ describe("assistant product feedback", () => {
     expect(failingDelivery).toHaveBeenCalledOnce();
   });
 
-  it("parses generalized feature-request feedback without changelog ids", () => {
+  it("parses generalized feature-request feedback", () => {
     expect(readTestMurphDynamicToolRequest({
       method: "item/tool/call",
       params: {
@@ -611,7 +588,6 @@ describe("assistant product feedback", () => {
     })).toEqual({
       feedback: {
         kind: "feature_interest",
-        relatedChangelogItemIds: [],
         summary: "Interested in generated song reminders.",
       },
       kind: "submit-product-feedback",
@@ -632,7 +608,6 @@ describe("assistant product feedback", () => {
     expect(request).toEqual({
       feedback: {
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "Wants Strava integration support.",
       },
       kind: "submit-product-feedback",
@@ -654,7 +629,6 @@ describe("assistant product feedback", () => {
     })).toEqual({
       feedback: {
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "Email [redacted], call [redacted], token [redacted].",
       },
       kind: "submit-product-feedback",
@@ -663,7 +637,7 @@ describe("assistant product feedback", () => {
 
   it.each([
     { summary: "Extra details" },
-    { summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY, relatedChangelogItemIds: ["example"] },
+    { summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY, topic: "example" },
   ])("rejects added context on a moderation flag", (extra) => {
     expect(readTestMurphDynamicToolRequest({
       method: "item/tool/call", params: {
