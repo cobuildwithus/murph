@@ -3157,18 +3157,9 @@ function resolveClinicalRecordsConnectLinkAuthority(
 
 async function executeClinicalRecordsConnectLinkDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
-  request: Extract<MurphDynamicToolRequest, { kind: 'create-clinical-records-connect-link' }>,
+  hostedToolContext: AssistantHostedToolContext,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
 ): Promise<MurphDynamicToolExecutionResult> {
-  const hostedToolContext = input.hostedToolContext ?? null
-  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
-  if (!hostedToolContext || !connectLinkTool) {
-    return toolTextResult(
-      false,
-      'Clinical Records connection links are unavailable without hosted transport',
-      'unavailable',
-    )
-  }
-
   const authority = resolveClinicalRecordsConnectLinkAuthority(hostedToolContext)
   if (authority === null) {
     return toolTextResult(
@@ -3195,13 +3186,10 @@ async function executeClinicalRecordsConnectLinkDynamicTool(
 async function executeClinicalRecordsDirectorySearchDynamicTool(
   input: ExecuteMurphDynamicToolRequestInput,
   request: Extract<MurphDynamicToolRequest, { kind: 'search-clinical-records-directory' }>,
+  connectLinkTool: NonNullable<AssistantHostedToolContext['clinicalRecordsConnectLinkTool']>,
 ): Promise<MurphDynamicToolExecutionResult> {
-  const directoryTool = input.hostedToolContext?.clinicalRecordsDirectoryTool ?? null
-  if (!directoryTool) {
-    return toolTextResult(false, 'the medical records directory is unavailable without hosted transport', 'unavailable')
-  }
   try {
-    const { matches } = await directoryTool.search({ query: request.query }, { signal: input.abortSignal ?? null })
+    const { matches } = await connectLinkTool.searchDirectory({ query: request.query }, { signal: input.abortSignal ?? null })
     return toolTextResult(true, safeToolPayloadText({ matches }))
   } catch (error) {
     return toolTextResult(false, 'the medical records directory search failed', 'handler_exception', error)
@@ -3728,13 +3716,18 @@ function isClinicalRecordsToolRequest(request: MurphDynamicToolRequest): request
   return ['create-clinical-records-connect-link', 'search-clinical-records-directory'].includes(request.kind)
 }
 
-function executeClinicalRecordsTool(
+async function executeClinicalRecordsTool(
   input: ExecuteMurphDynamicToolRequestInput,
   request: ClinicalRecordsToolRequest,
 ): Promise<MurphDynamicToolExecutionResult> {
+  const hostedToolContext = input.hostedToolContext ?? null
+  const connectLinkTool = hostedToolContext?.clinicalRecordsConnectLinkTool ?? null
+  if (!hostedToolContext || !connectLinkTool) {
+    return toolTextResult(false, 'Clinical Records connection links are unavailable without hosted transport', 'unavailable')
+  }
   return request.kind === 'search-clinical-records-directory'
-    ? executeClinicalRecordsDirectorySearchDynamicTool(input, request)
-    : executeClinicalRecordsConnectLinkDynamicTool(input, request)
+    ? executeClinicalRecordsDirectorySearchDynamicTool(input, request, connectLinkTool)
+    : executeClinicalRecordsConnectLinkDynamicTool(input, hostedToolContext, connectLinkTool)
 }
 
 async function dispatchMurphDynamicToolRequest(

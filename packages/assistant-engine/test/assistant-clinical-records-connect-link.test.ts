@@ -232,7 +232,7 @@ describe('assistant Clinical Records directory search tool', () => {
       { kind: 'hospital' as const, name: 'Lakeview Health', place: 'Fairmont, OR', connectUrl: CONNECT_URL },
       { kind: 'doctor' as const, name: 'Rowan Ashby', specialty: 'Pediatrics', place: 'Fairmont, OR' },
     ]
-    const search = vi.fn(async () => ({ matches, ok: true as const }))
+    const searchDirectory = vi.fn(async () => ({ matches, ok: true as const }))
     const request = readDirectorySearchRequest({ query: 'Lakeview' })
     if (request?.kind !== 'search-clinical-records-directory') throw new Error('Expected a directory search request.')
 
@@ -240,13 +240,13 @@ describe('assistant Clinical Records directory search tool', () => {
       abortSignal: controller.signal,
       env: {},
       fetchImpl: fetch,
-      hostedToolContext: { ...createHostedToolContext({ createConnectLink: vi.fn() }), clinicalRecordsDirectoryTool: { search } },
+      hostedToolContext: createHostedToolContext({ createConnectLink: vi.fn(), searchDirectory }),
       nextUsageOrdinal: () => 0,
       progressDelivery: null,
       request,
     })
 
-    expect(search).toHaveBeenCalledWith({ query: 'Lakeview' }, { signal: controller.signal })
+    expect(searchDirectory).toHaveBeenCalledWith({ query: 'Lakeview' }, { signal: controller.signal })
     expect(result.rpcResult.success).toBe(true)
     expect(JSON.parse(result.rpcResult.contentItems[0]!.text)).toEqual({ matches })
   })
@@ -254,11 +254,11 @@ describe('assistant Clinical Records directory search tool', () => {
   it('fails closed without transport and hides transport errors', async () => {
     const request = readDirectorySearchRequest({ query: 'Lakeview' })
     if (request?.kind !== 'search-clinical-records-directory') throw new Error('Expected a directory search request.')
-    const run = (clinicalRecordsDirectoryTool: AssistantHostedToolContext['clinicalRecordsDirectoryTool']) =>
+    const run = (clinicalRecordsConnectLinkTool: AssistantHostedToolContext['clinicalRecordsConnectLinkTool']) =>
       executeMurphDynamicToolRequest({
         env: {},
         fetchImpl: fetch,
-        hostedToolContext: { ...createHostedToolContext({ createConnectLink: vi.fn() }), clinicalRecordsDirectoryTool },
+        hostedToolContext: { ...createHostedToolContext({ createConnectLink: vi.fn() }), clinicalRecordsConnectLinkTool },
         nextUsageOrdinal: () => 0,
         progressDelivery: null,
         request,
@@ -266,9 +266,12 @@ describe('assistant Clinical Records directory search tool', () => {
 
     const missing = await run(null)
     expect(missing.rpcResult.success).toBe(false)
-    expect(missing.rpcResult.contentItems[0]?.text).toBe('the medical records directory is unavailable without hosted transport')
+    expect(missing.rpcResult.contentItems[0]?.text).toBe('Clinical Records connection links are unavailable without hosted transport')
 
-    const failed = await run({ search: vi.fn(async () => { throw new Error('upstream said Lakeview 500') }) })
+    const failed = await run({
+      createConnectLink: vi.fn(),
+      searchDirectory: vi.fn(async () => { throw new Error('upstream said Lakeview 500') }),
+    })
     expect(failed.rpcResult.success).toBe(false)
     expect(failed.rpcResult.contentItems[0]?.text).toBe('the medical records directory search failed')
   })
@@ -296,11 +299,15 @@ function createHostedToolContext(input: {
   createConnectLink: NonNullable<
     AssistantHostedToolContext['clinicalRecordsConnectLinkTool']
   >['createConnectLink']
+  searchDirectory?: NonNullable<
+    AssistantHostedToolContext['clinicalRecordsConnectLinkTool']
+  >['searchDirectory']
   userActionScope?: AssistantHostedUserActionScope | null
 }): AssistantHostedToolContext {
   return {
     clinicalRecordsConnectLinkTool: {
       createConnectLink: input.createConnectLink,
+      searchDirectory: input.searchDirectory ?? vi.fn(),
     },
     computerToolsAvailable: false,
     currentHostedDeliveryContext: () => null,

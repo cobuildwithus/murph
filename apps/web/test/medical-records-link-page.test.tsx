@@ -22,7 +22,8 @@ vi.mock("@/src/lib/clinical-records/provider-directory.v2.json", async () => {
     schema: "murph.clinical-provider-directory.v2", version: "sample", sourceBundleSha256: "0".repeat(64),
     generatedAt: "2026-12-01T00:00:00.000Z", policies: [EPIC_ACQUISITION_POLICY],
     entries: [{
-      id: "epic-harbor-valley", brandName: "Harbor Valley Health", aliases: [],
+      // Spelled in capitals, as some directory names are; the link reads the way Murph's text does.
+      id: "epic-harbor-valley", brandName: "HARBOR VALLEY HEALTH", aliases: [],
       fhirBaseUrl: "https://epic-harbor-valley.example.test/r4",
       policyId: EPIC_ACQUISITION_POLICY_ID, clientIdEnvironmentKey: "EPIC_SMART_CLIENT_ID",
       locations: [[null, "Cove", "ME", null, ["12 Pine Road"], [], [44.1, -70.2]]],
@@ -34,9 +35,9 @@ const { default: MedicalRecordsLinkPage, generateMetadata } = await import("@/ap
 const { GET: card } = await import("@/app/connect/medical-records/card/route");
 
 const props = (provider?: string | string[]) => ({ searchParams: Promise.resolve(provider === undefined ? {} : { provider }) });
+const cardResponse = (query: string) => card(new Request(`https://www.withmurph.ai/connect/medical-records/card${query}`));
 const cardText = async (query: string) =>
-  (await (await card(new Request(`https://www.withmurph.ai/connect/medical-records/card${query}`))).text())
-    .replace(/<[^>]+>/gu, " ").replace(/&#x27;/gu, "'");
+  (await (await cardResponse(query)).text()).replace(/<[^>]+>/gu, " ").replace(/&#x27;/gu, "'");
 
 describe("the medical records link page", () => {
   it("previews the linked place with its own card", async () => {
@@ -64,11 +65,21 @@ describe("the medical records link page", () => {
     expect(place).toContain("Harbor Valley Health");
     expect(place).toContain("Connect your medical records.");
     expect(place).not.toContain("From your doctor or hospital.");
-    const plain = await cardText("?provider=epic-gone");
+    const plain = await cardText("");
     expect(plain).not.toContain("Harbor Valley Health");
     expect(plain).toContain("Connect your\nmedical records.");
     expect(plain).toContain("From your doctor or hospital.");
-    expect(await cardText("")).toBe(plain);
+  });
+
+  it.each([
+    ["?provider=epic-gone", "/connect/medical-records/card"],
+    ["?provider=", "/connect/medical-records/card"],
+    ["?provider=EPIC-HARBOR-VALLEY", "/connect/medical-records/card?provider=epic-harbor-valley"],
+    ["?provider=epic-harbor-valley&v=2", "/connect/medical-records/card?provider=epic-harbor-valley"],
+  ])("sends every other card address to the card's one address (%s)", async (query, address) => {
+    const response = await cardResponse(query);
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe(`https://www.withmurph.ai${address}`);
   });
 
   it("offers the app without it, and the website's records page for someone who cannot use it", async () => {

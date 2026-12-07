@@ -63,10 +63,10 @@ export const MURPH_SEARCH_CLINICAL_RECORDS_DIRECTORY_TOOL = {
   namespace: 'murph',
   name: 'search_clinical_records_directory',
   description: [
-    'Search the doctors and hospitals whose medical records the member can connect in the Murph app, by name, city or ZIP.',
+    'Search the doctors and hospitals whose medical records the member can connect in Murph. A city or ZIP lists hospitals; doctors match by name only.',
     'Use it in a private conversation to find or confirm the place the member means; when they cannot name it, read health-records first.',
     'Returns up to five hospitals and five doctors with kind, name and place; a doctor also has specialty, practice and recordsFrom, the hospital that holds their records.',
-    'connectUrl opens the app on that place to connect it, and is missing when the place cannot connect yet. Put it in the reply unchanged.',
+    'connectUrl is a link to connect that place in Murph, missing when the place cannot connect yet. Put it in the reply unchanged.',
     'No match does not mean the place does not exist. After an error, never make up a link.',
   ].join(' '),
   inputSchema: z.toJSONSchema(directorySearchArgumentsSchema, { io: 'input' }),

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 
 import { LinkPageFrame } from "@/src/components/link-page/link-page-shell";
-import { MEDICAL_RECORDS_LINK_PATH, medicalRecordsLinkPlace } from "@/src/lib/clinical-records/medical-records-link";
+import { medicalRecordsCardPath, medicalRecordsLinkPlace } from "@/src/lib/clinical-records/medical-records-link";
 import {
   createMurphOgImageRef,
   createMurphPageMetadata,
@@ -25,8 +25,7 @@ async function readPlace(props: MedicalRecordsLinkPageProps) {
 export async function generateMetadata(props: MedicalRecordsLinkPageProps): Promise<Metadata> {
   const place = await readPlace(props);
   const title = place ? `Connect ${place.name} to Murph` : "Connect medical records | Murph";
-  const card = `${MEDICAL_RECORDS_LINK_PATH}/card${place ? `?provider=${encodeURIComponent(place.id)}` : ""}`;
-  const image = createMurphOgImageRef({ alt: title, url: card });
+  const image = createMurphOgImageRef({ alt: title, url: medicalRecordsCardPath(place) });
   return {
     ...createMurphPageMetadata({
       description: "Open this on your iPhone to connect your medical records in the Murph app.",

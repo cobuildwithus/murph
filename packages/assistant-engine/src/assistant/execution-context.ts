@@ -405,6 +405,7 @@ export interface AssistantHostedSubscriptionTool {
   ): Promise<HostedRuntimeSubscriptionToolResponse>
 }
 
+/** Links that connect the member's medical records: the general one, or one per place a directory search finds. */
 export interface AssistantHostedClinicalRecordsConnectLinkTool {
   createConnectLink(
     options?: {
@@ -412,10 +413,7 @@ export interface AssistantHostedClinicalRecordsConnectLinkTool {
       signal?: AbortSignal | null
     },
   ): Promise<HostedClinicalRecordsConnectLinkResponse>
-}
-
-export interface AssistantHostedClinicalRecordsDirectoryTool {
-  search(
+  searchDirectory(
     request: HostedClinicalRecordsDirectorySearchRequest,
     options?: { signal?: AbortSignal | null },
   ): Promise<HostedClinicalRecordsDirectorySearchResponse>
@@ -656,7 +654,6 @@ export interface AssistantHostedExecutionContext {
   connectedApps?: AssistantConnectedAppsPort | null
   preparedJournal?: import('./journal-connected-context-prepare.js').PreparedJournalContext | null
   clinicalRecordsConnectLinkTool?: AssistantHostedClinicalRecordsConnectLinkTool | null
-  clinicalRecordsDirectoryTool?: AssistantHostedClinicalRecordsDirectoryTool | null
   defaultTarget?: AssistantModelTarget | null
   deviceConnectProviders?: readonly AssistantHostedDeviceConnectProvider[]
   deviceTool?: AssistantHostedDeviceTool | null
@@ -790,9 +787,6 @@ export function normalizeAssistantExecutionContext(
   const clinicalRecordsConnectLinkTool = normalizeAssistantClinicalRecordsConnectLinkTool(
     hosted.clinicalRecordsConnectLinkTool,
   )
-  const clinicalRecordsDirectoryTool = normalizeAssistantClinicalRecordsDirectoryTool(
-    hosted.clinicalRecordsDirectoryTool,
-  )
   const defaultTarget = normalizeAssistantBackendTarget(hosted.defaultTarget ?? null)
   const channelTypingDependencies = normalizeAssistantChannelTypingDependencies(
     hosted.channelTypingDependencies,
@@ -875,7 +869,6 @@ export function normalizeAssistantExecutionContext(
       ...optionalHostedField('connectedApps', connectedApps),
       ...optionalHostedField('preparedJournal', hosted.preparedJournal),
       ...optionalHostedField('clinicalRecordsConnectLinkTool', clinicalRecordsConnectLinkTool),
-      ...optionalHostedField('clinicalRecordsDirectoryTool', clinicalRecordsDirectoryTool),
       ...(hosted.imageGenerationLauncher
         ? { imageGenerationLauncher: hosted.imageGenerationLauncher }
         : {}),
@@ -1054,21 +1047,14 @@ function normalizeAssistantConnectedAppsPort(
 function normalizeAssistantClinicalRecordsConnectLinkTool(
   input: AssistantHostedExecutionContext['clinicalRecordsConnectLinkTool'] | undefined,
 ): AssistantHostedClinicalRecordsConnectLinkTool | undefined {
-  if (!input || typeof input.createConnectLink !== 'function') {
+  if (!input || typeof input.createConnectLink !== 'function' || typeof input.searchDirectory !== 'function') {
     return undefined
   }
 
   return {
     createConnectLink: input.createConnectLink.bind(input),
+    searchDirectory: input.searchDirectory.bind(input),
   }
-}
-
-function normalizeAssistantClinicalRecordsDirectoryTool(
-  input: AssistantHostedExecutionContext['clinicalRecordsDirectoryTool'] | undefined,
-): AssistantHostedClinicalRecordsDirectoryTool | undefined {
-  return input && typeof input.search === 'function'
-    ? { search: input.search.bind(input) }
-    : undefined
 }
 
 function normalizeAssistantPhoneCallPort(

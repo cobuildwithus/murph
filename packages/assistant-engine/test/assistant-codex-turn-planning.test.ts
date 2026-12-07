@@ -3584,7 +3584,7 @@ describe('assistant Codex turn planning', () => {
       ...createHostedToolContext(),
       assistantConfigurationTool: { request: vi.fn() },
       automationTool: { request: vi.fn() },
-      clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+      clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
       connectedApps: { request: vi.fn() },
       familyPlanTool: { request: vi.fn() },
       groupTool: { request: vi.fn() },
@@ -3811,7 +3811,7 @@ describe('assistant Codex turn planning', () => {
       mockOrdinaryPromptContext()
       const hostedToolContext: AssistantHostedToolContext = {
         ...createHostedToolContext(),
-        clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+        clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
       }
 
       const plan = await planTurn({
@@ -4162,7 +4162,7 @@ describe('assistant Codex turn planning', () => {
         },
         hostedToolContext: {
           ...createHostedToolContext(),
-          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
           personalizationTool: { request: vi.fn() },
           phoneCalls: { start: vi.fn(), status: vi.fn(), stop: vi.fn() },
           physicalNotes: { send: vi.fn() },
@@ -4282,7 +4282,7 @@ describe('assistant Codex turn planning', () => {
         },
         hostedToolContext: {
           ...createHostedToolContext(),
-          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn() },
+          clinicalRecordsConnectLinkTool: { createConnectLink: vi.fn(), searchDirectory: vi.fn() },
           phoneCalls: { start: vi.fn(), status: vi.fn(), stop: vi.fn() },
           pollTool: { request: vi.fn() },
         },

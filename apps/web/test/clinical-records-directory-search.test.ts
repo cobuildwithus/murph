@@ -48,13 +48,13 @@ function search(body: unknown, headers: Record<string, string> = FENCE) {
   }));
 }
 
-function doctor(displayName: string, portals: { id: string; name: string }[], extra: Record<string, string | null> = {}) {
+function doctor(displayName: string, portals: { id: string; name: string; confidence?: string }[], extra: Record<string, string | null> = {}) {
   return {
     id: `cms-${displayName.toLowerCase().replace(/\W+/gu, "-")}`, source: "cms", officeRequestedAt: null, npi: null,
     displayName, credentials: null, primarySpecialty: null, practiceName: null, street: [], city: "Cove", state: "ME",
     postalCode: null, approximateDistanceMiles: null, status: portals.length ? "matched" : "unsupported_office",
-    portals: portals.map(portal => ({ ...portal, place: "Cove, ME", logoPath: null, sourceSystem: "epic-fhir",
-      possiblyIncludedThrough: null, matchBasis: "practice_location", confidence: "high" })),
+    portals: portals.map(portal => ({ place: "Cove, ME", logoPath: null, sourceSystem: "epic-fhir",
+      possiblyIncludedThrough: null, matchBasis: "practice_location", confidence: "high", ...portal })),
     ...extra,
   };
 }
@@ -65,18 +65,20 @@ beforeEach(() => {
 });
 
 describe("Murph's records directory search", () => {
-  it.each(["Harbor Valley", "Cove", "04210"])("finds a hospital by name, city or ZIP with a link that opens the app on it (%s)", async query => {
+  it.each(["Harbor Valley", "Cove", "04210"])("finds a hospital by name, city or ZIP with a link to connect it (%s)", async query => {
     const response = await search({ query });
     expect(response.status).toBe(200);
     const body = hostedClinicalRecordsDirectorySearchResponseSchema.parse(await response.json());
     expect(body.matches[0]).toEqual({ kind: "hospital", name: "Harbor Valley Health", place: "Cove, ME", connectUrl: HARBOR_URL });
   });
 
-  it("names the hospital that holds a doctor's records, and gives no link while the office cannot connect", async () => {
+  it("names the hospital that holds a doctor's records, and gives no link for one that may not", async () => {
     mocks.searchClinicalDoctors.mockResolvedValue([
       doctor("Rowan Ashby", [{ id: "epic-harbor-valley", name: "Harbor Valley Health" }],
         { primarySpecialty: "Pediatrics", practiceName: "Cove Pediatric Group" }),
-      doctor("Quill Ashby", [], { city: "Brookline Falls", primarySpecialty: "" }),
+      // A hospital the doctor only works at may not hold their records.
+      doctor("Quill Ashby", [{ id: "epic-harbor-valley", name: "Harbor Valley Health", confidence: "medium" }],
+        { city: "Brookline Falls", primarySpecialty: "" }),
     ]);
     const body = hostedClinicalRecordsDirectorySearchResponseSchema.parse(await (await search({ query: "Ashby" })).json());
     expect(body.matches).toEqual([

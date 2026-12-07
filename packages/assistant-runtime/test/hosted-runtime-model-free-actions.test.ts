@@ -119,7 +119,9 @@ test.each([false, true])("AI-denied actions and clinical import checkpoint and r
             },
           }),
           usageRecordPort: { recordUsage },
-          clinicalRecordsPort: { fetchPage, readRun: async () => ({ status: "ready", run }), recordOutcome: recordClinicalOutcome },
+          clinicalRecordsPort: {
+            fetchPage, readRun: async () => ({ status: "ready", run }), recordOutcome: recordClinicalOutcome, searchDirectory: vi.fn(),
+          },
         },
       });
     };

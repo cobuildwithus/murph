@@ -793,17 +793,25 @@ automatic transport replay because it creates the live single-use claim.
 
 `murph.search_clinical_records_directory` runs the app's Find search for the fenced
 member through `/api/internal/clinical-records/directory-search` and returns up to five
-hospitals and five doctors. It is offered exactly when the connect-link tool is, and is
-read-only, so the transport replays it once. Each place that can connect carries
+hospitals and five doctors. The runtime port's `searchDirectory` rides on the same
+context tool as `createConnectLink`, so the search is offered exactly when the connect
+link is and can always run when offered. It is read-only, so the transport replays it
+once. Each place that can connect carries
 `https://www.withmurph.ai/connect/medical-records?provider=<id>`, the public directory
-id and nothing about the member. The app reads `provider` and sends companion
-`providers/search` `{ providerId }`; a gone id falls back to the nearby list. The AASA
+id and nothing about the member. A doctor names a hospital (`recordsFrom`) and gets its
+link only through a high-confidence portal match; a hospital where the doctor merely
+has privileges may not hold their records. Places the member already connected are not
+marked; the app's Find shows that. The app reads `provider` and sends companion
+`providers/search` `{ providerId }`; a gone id falls back to the nearby list. Builds that
+do not read `provider` yet open the records screen without the place. The AASA
 `/connect/?*` claim covers the path. In a browser the static
 `app/connect/medical-records` page serves the preview: `og:title` is "Connect <place> to
-Murph" and the image is `/connect/medical-records/card?provider=<id>`, the place's name
-over "Connect your medical records." in the Murph share frame. A missing id, or one the
-public directory does not list without a member (athenahealth and preview ids), gets
-"Connect medical records | Murph" and the plain card. The page offers the iPhone app,
+Murph", with the name written the way Murph texts it, and the image is
+`/connect/medical-records/card?provider=<id>`, the place's name over "Connect your
+medical records." in the Murph share frame. A missing id, or one the public directory
+does not list without a member (athenahealth and preview ids), gets "Connect medical
+records | Murph" and the plain card. Any other card address, an unknown id included,
+redirects to the card's one address, so every rendered card is a real place. The page offers the iPhone app,
 and the website's records launcher for someone who cannot use it; web records
 retirement must remove that link. The `health-records` skill owns the conversation for a
 member who cannot name the place.

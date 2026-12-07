@@ -73,7 +73,8 @@ export async function searchClinicalRecordsDirectoryForAssistant(query: string, 
       connectUrl: medicalRecordsConnectUrl(provider.id),
     })),
     ...doctors.slice(0, ASSISTANT_MATCHES_PER_KIND).map(doctor => {
-      const portal = doctor.portals[0];
+      // Only a sure match holds their records; a hospital they merely work at may not.
+      const portal = doctor.portals.find(candidate => candidate.confidence === "high");
       return {
         kind: "doctor" as const,
         name: doctor.displayName,

@@ -1,7 +1,8 @@
 import { MURPH_PUBLIC_SITE_URL } from "../site-metadata";
+import { cleanProviderName } from "./provider-display";
 import { resolveClinicalProviderDirectoryEntry } from "./provider-directory-store";
 
-export const MEDICAL_RECORDS_LINK_PATH = "/connect/medical-records";
+const MEDICAL_RECORDS_LINK_PATH = "/connect/medical-records";
 
 /**
  * The link Murph texts for a place: the app opens Find on it, and a browser
@@ -14,8 +15,13 @@ export function medicalRecordsConnectUrl(providerId: string): string {
   return url.toString();
 }
 
-/** The place a link names, as the public directory lists it; none for a missing or unknown id. */
+/** The place a link names, written the way Murph texts it; none for a missing or unknown id. */
 export function medicalRecordsLinkPlace(providerId: unknown): { id: string; name: string } | null {
   const entry = typeof providerId === "string" ? resolveClinicalProviderDirectoryEntry(providerId) : null;
-  return entry && { id: entry.id, name: entry.brandName };
+  return entry && { id: entry.id, name: cleanProviderName(entry.brandName) };
+}
+
+/** The one address of a link's preview card: the place's own, or the plain card for none. */
+export function medicalRecordsCardPath(place: { id: string } | null): string {
+  return `${MEDICAL_RECORDS_LINK_PATH}/card${place ? `?provider=${encodeURIComponent(place.id)}` : ""}`;
 }

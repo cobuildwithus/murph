@@ -637,7 +637,7 @@ export interface HostedRuntimeClinicalRecordsPort {
       signal?: AbortSignal | null
     },
   ): Promise<HostedClinicalRecordsConnectLinkResponse>;
-  searchDirectory?(
+  searchDirectory(
     request: HostedClinicalRecordsDirectorySearchRequest,
     options?: { signal?: AbortSignal | null },
   ): Promise<HostedClinicalRecordsDirectorySearchResponse>;
