@@ -1,0 +1,14 @@
+{
+  "publishedOn": "2026-12-06",
+  "order": 100,
+  "item": {
+    "id": "recap-time-together",
+    "kind": "improvement",
+    "priority": 3,
+    "title": "Challenge recaps show the time you added together",
+    "summary": "When a two-person challenge ends, its recap now has a page with both of your faces and the time you both added to your lives during it.",
+    "details": "The page shows only when you both share your time with each other on Friends and you both added some. It shows one combined number, never either person's on their own.",
+    "relevanceTags": ["challenges", "health"],
+    "sourcePullRequests": [5704]
+  }
+}

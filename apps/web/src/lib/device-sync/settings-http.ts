@@ -1,3 +1,4 @@
+import { withPublicApiCryptoScope } from "../hosted-web/request-crypto-scope";
 import {
   isDeviceSyncError,
   type DeviceSyncError,
@@ -126,4 +127,6 @@ const hostedDeviceSyncSettingsJsonRouteHelpers = createJsonRouteHelpers({
 
 export const jsonOk = hostedDeviceSyncSettingsJsonRouteHelpers.jsonOk;
 export const jsonError = hostedDeviceSyncSettingsJsonRouteHelpers.jsonError;
-export const withJsonError = hostedDeviceSyncSettingsJsonRouteHelpers.withJsonError;
+export function withJsonError<TArgs extends unknown[]>(handler: (...args: TArgs) => Promise<Response>) {
+  return hostedDeviceSyncSettingsJsonRouteHelpers.withJsonError(withPublicApiCryptoScope(handler));
+}

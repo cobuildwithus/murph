@@ -7,7 +7,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 import { readHostedRuntimeIngressCryptoContextForWorker } from "@/src/lib/hosted-crypto/domain-root-store";
 
 import {
-  requireHostedCloudflareCallbackRequest,
+  requireHostedCloudflareCallbackJsonRequest,
 } from "@/src/lib/hosted-execution/cloudflare-callback-auth";
 import {
   requireHostedRuntimeMailboxActiveAccess,
@@ -25,7 +25,7 @@ import {
   resolveHostedRuntimeAiUsageGate,
   hostedRuntimeUsageMemberSelect,
 } from "@/src/lib/hosted-orchestration/runtime-usage-decision";
-import { readOptionalJsonObject } from "@/src/lib/http";
+import { requireJsonObject } from "@/src/lib/http";
 import { jsonOk, withJsonError } from "@/src/lib/hosted-onboarding/http";
 import { getPrisma } from "@/src/lib/prisma";
 import { requireHostedRuntimeCallbackTx } from "@/src/lib/hosted-execution/runtime-owner";
@@ -38,14 +38,14 @@ const HOSTED_MAILBOX_FETCH_CALLBACK_BODY_LIMIT_BYTES = 16 * 1024;
 export async function POST(request: Request): Promise<Response> {
   let serverTiming = "";
   const handle = withJsonError(async (request: Request) => runWithHostedMailboxFetchTiming(request, async (timing) => {
-    const userId = await requireHostedCloudflareCallbackRequest(request, {
+    const { payload, userId } = await requireHostedCloudflareCallbackJsonRequest(request, {
       runtimeAuthority: "caller_transaction",
       maxBodyBytes: HOSTED_MAILBOX_FETCH_CALLBACK_BODY_LIMIT_BYTES,
     });
     timing.authenticated();
     timing.start("parse");
     const prisma = getPrisma();
-    const rawBody = await readOptionalJsonObject(request);
+    const rawBody = requireJsonObject(payload);
     const body = parseInput(rawBody, parseHostedMailboxFetchRequest);
     const authority = readHostedRuntimeCallbackAuthority(request);
     timing.start("transaction_acquire");

@@ -19,7 +19,7 @@ vi.mock("@/src/lib/hosted-onboarding/member-access", () => ({
   readActiveHostedMemberAccess: mocks.active,
 }));
 vi.mock("@/src/lib/prisma", () => ({
-  getPrisma: () => ({ hostedConnectedAppConnectIntent: { findMany: mocks.completions } }),
+  getPrisma: () => ({ hostedConnectedAppConnectIntent: { groupBy: mocks.completions } }),
 }));
 
 const bearer = { authorization: `Bearer murph_auth_v1.${"b".repeat(32)}` };
@@ -88,7 +88,7 @@ beforeEach(() => {
   vi.stubEnv("COMPOSIO_CONNECTED_APP_TOOLKITS", "notion,gmail");
   vi.stubEnv("COMPOSIO_MAX_ACCOUNTS_PER_TOOLKIT", "2");
   mocks.session.mockResolvedValue({ session: { member: { id: memberId, billingStatus: "canceled" } } });
-  mocks.completions.mockResolvedValue([{ connectedAccountId: "ca_later", completedAt: new Date("2026-06-02") }]);
+  mocks.completions.mockResolvedValue([{ connectedAccountId: "ca_later", _max: { completedAt: new Date("2026-06-02") } }]);
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 

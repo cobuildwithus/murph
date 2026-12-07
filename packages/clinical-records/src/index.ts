@@ -1161,4 +1161,9 @@ function isExpectedEpicPatientNotice(issue: object): boolean {
 
 export { selectClinicalFhirResource, clinicalFhirResourceText, clinicalFhirResourceExtractionText, indexClinicalFhirResources } from "./enrichment.ts";
 
-export { clinicalSearchPageComparison, indexOriginalClinicalResources } from "./original-fhir.ts";
+export {
+  clinicalBoundedWindowEntries,
+  clinicalSearchPageComparison,
+  indexClinicalSearchEntries,
+  indexOriginalClinicalResources,
+} from "./original-fhir.ts";

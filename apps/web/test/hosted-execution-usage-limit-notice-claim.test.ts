@@ -6,8 +6,14 @@ const claimMocks = vi.hoisted(() => ({
   assertHostedThreadRouteEgressAuthority: vi.fn(),
   lockHostedMemberRoutingStateTx: vi.fn(),
   lockHostedThreadRouteByThreadIdentityTx: vi.fn(),
+  readHostedGroupSponsorshipRefillSettlesAt: vi.fn(),
   readHostedMemberRoutingState: vi.fn(),
   startHostedAiUsageLimitNoticeDispatchTx: vi.fn(),
+}));
+
+vi.mock("@/src/lib/hosted-groups/group-sponsorship-authorization", () => ({
+  readHostedGroupSponsorshipRefillSettlesAt:
+    claimMocks.readHostedGroupSponsorshipRefillSettlesAt,
 }));
 
 vi.mock("@/src/lib/hosted-onboarding/member-access", () => ({
@@ -53,13 +59,17 @@ const prisma = {
   $transaction: vi.fn(async (
     operation: (tx: typeof transaction) => Promise<unknown>,
   ) => await operation(transaction)),
+  // The refill hold reads outside the serializable claim.
+  hostedAiUsage: { findFirst: vi.fn() },
 };
 
 describe("hosted usage-limit notice claim authority", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     transaction.hostedAiUsage.findFirst.mockResolvedValue(null);
+    prisma.hostedAiUsage.findFirst.mockImplementation(transaction.hostedAiUsage.findFirst);
     claimMocks.readGameChatAllowanceBeneficiary.mockResolvedValue(null);
+    claimMocks.readHostedGroupSponsorshipRefillSettlesAt.mockResolvedValue(null);
     claimMocks.lockHostedMemberRoutingStateTx.mockResolvedValue(undefined);
     claimMocks.lockHostedThreadRouteByThreadIdentityTx.mockResolvedValue(undefined);
     claimMocks.assertHostedThreadRouteEgressAuthority.mockResolvedValue({});
@@ -89,7 +99,13 @@ describe("hosted usage-limit notice claim authority", () => {
       }, periodStart, prisma: prisma as never, source: "hosted_runtime_ai_usage_limit_notice",
       sourceRef: "stored_game_usage", targetKind: "thread", usageCreditLedgerVersion: 4n,
     })).resolves.toMatchObject({ status: "claimed" });
-    expect(claimMocks.readGameChatAllowanceBeneficiary).toHaveBeenCalledOnce();
+    // Once for the refill hold, once inside the claim.
+    expect(claimMocks.readGameChatAllowanceBeneficiary).toHaveBeenCalledTimes(2);
+    expect(claimMocks.readHostedGroupSponsorshipRefillSettlesAt).toHaveBeenCalledWith({
+      beneficiaryMemberId: "primary_game_room",
+      now: attemptedAt,
+      prisma,
+    });
     expect(claimMocks.readHostedMemberRoutingState).toHaveBeenCalledWith({ memberId: "alternate_game_room", prisma: transaction });
     expect(transaction.$queryRaw.mock.calls.every(call => call.slice(1).includes("primary_game_room"))).toBe(true);
     expect(claimMocks.startHostedAiUsageLimitNoticeDispatchTx).toHaveBeenCalledWith(expect.objectContaining({
@@ -106,6 +122,29 @@ describe("hosted usage-limit notice claim authority", () => {
       sourceRef: "stored_game_usage", targetKind: "thread", usageCreditLedgerVersion: 4n,
     })).resolves.toMatchObject({ status: "already_notified" });
     expect(transaction.$queryRaw).not.toHaveBeenCalled();
+    expect(claimMocks.readHostedGroupSponsorshipRefillSettlesAt).not.toHaveBeenCalled();
+  });
+
+  it("holds a room's pause notice while its automatic refill is still settling", async () => {
+    const settlesAt = new Date(attemptedAt.getTime() + 2 * 60_000);
+    claimMocks.readHostedGroupSponsorshipRefillSettlesAt.mockResolvedValue(settlesAt);
+    transaction.hostedAiUsage.findFirst.mockResolvedValue({ allowanceBeneficiaryMemberId: null });
+
+    await expect(startAuthorizedHostedAiUsageLimitNoticeDispatchTx({
+      attemptedAt, memberId: "group_room", noticeDeliveryTarget: {
+        channel: "linq", target: "group_room_chat", routeAuthority: null, replyToMessageId: "room_message",
+      }, periodStart, prisma: prisma as never, source: "hosted_runtime_ai_usage_limit_notice",
+      sourceRef: "room_usage", targetKind: "thread", usageCreditLedgerVersion: 4n,
+    })).resolves.toEqual({ retryAt: settlesAt, status: "in_flight" });
+
+    expect(claimMocks.readHostedGroupSponsorshipRefillSettlesAt).toHaveBeenCalledWith({
+      beneficiaryMemberId: "group_room",
+      now: attemptedAt,
+      prisma,
+    });
+    // Nothing is claimed, so the retry after the hold starts clean.
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(claimMocks.startHostedAiUsageLimitNoticeDispatchTx).not.toHaveBeenCalled();
   });
 
   it("locks and claims an exact personal Linq target in one transaction", async () => {

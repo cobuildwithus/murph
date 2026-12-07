@@ -4,6 +4,7 @@ import {
 } from "@murphai/clinical-records/retrieval-limits";
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import "server-only";
+import { runWithHostedDomainRootUnwrapCache } from "../hosted-crypto/domain-root-unwrap-cache";
 import { hasClinicalProcessorApprovals } from "./processor-registry";
 
 import { renewClinicalAccess, CLEAR_CLINICAL_PERSISTENT_ACCESS, clinicalCredentialsAfterCheck } from "./persistent-access";
@@ -480,12 +481,12 @@ async function finishClinicalRetrievalPage(input: {
 }): Promise<HostedClinicalRecordsFetchPageResponse> {
   const sanitized = await sanitizeClinicalPageResponse(input);
   const nextCursor = await sealClinicalContinuationCursor({ ...input, nextUrl: sanitized.nextUrl });
-  const documents = await issueClinicalDocumentTickets({
+  const documents = await runWithHostedDomainRootUnwrapCache(() => issueClinicalDocumentTickets({
     body: sanitized.body, fhirBaseUrl: input.fhirBaseUrl, patientId: requireFhirPatientId(input.openedPatientId),
     memberId: input.input.memberId, runId: input.run.id, generation: input.run.generation,
     queryScopeId: input.retrievalSlice.queryScopeId, sliceId: input.retrievalSlice.sliceId,
     queryFingerprint: input.retrievalSlice.queryFingerprint,
-  });
+  }));
   const accounted = await completeRetrievalPageRequest({ bodyBytes: sanitized.bodyBytes, receivedBytes: sanitized.receivedBytes,
     claimVersion: input.claimed.claimVersion, isFirstCompletion: input.claimed.isFirstCompletion,
     requestRowId: input.claimed.requestRowId, run: input.run });

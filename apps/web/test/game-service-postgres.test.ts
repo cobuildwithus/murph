@@ -1,8 +1,9 @@
+import { gameRecapEnvelopeSchema } from "@murphai/contracts/recap-show";
 import { RequestInputError } from "@murphai/hosted-execution/request-input";
 import { jsonError } from "@/src/lib/hosted-onboarding/http";
 import { cleanupGameFixtures } from "./support/game-fixture-cleanup";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -353,6 +354,39 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     expect((await readHome(holder)).wallet.held).toHaveLength(open.length - 1);
   });
 
+  it("checks Time once per presented pair and skips wallet-only recaps", async () => {
+    const { runWithPrismaOperationTimings } = await import("../src/lib/prisma-operation-timing");
+    const viewer = await member("Viewer", "UTC"), peer = await member("Peer", "UTC"), older = await member("Earlier", "UTC");
+    const db = getPrisma();
+    const envelope = gameRecapEnvelopeSchema.parse(JSON.parse(await readFile(new URL("../../../packages/contracts/fixtures/recap-show/envelope-video.json", import.meta.url), "utf8")));
+    const games: Array<{ gameId: string; encrypted: string | null }> = [];
+    for (const [index, other] of [older, peer, peer, peer].entries()) {
+      const { gameId } = await seedSettledGame({ challenger: viewer, opponent: other, settledAt: new Date(Date.now() - (4 - index) * 60000) });
+      const memberIds = index % 2 ? [viewer, other] : [other, viewer];
+      const encrypted = await sealGameText({ table: "game", field: "recap", rowId: gameId, memberId: viewer },
+        JSON.stringify({ ...envelope, time: { memberIds, amount: 9000 } }));
+      games.push({ gameId, encrypted });
+    }
+    const oldest = games[0]!;
+    await db.gameTicket.create({ data: { id: randomUUID(), gameId: oldest.gameId, stakeKey: "prize", owedBySeats: [1], owedToSeats: [0] } });
+    const audienceQueries = async () => {
+      const ops: import("../src/lib/prisma-operation-timing").PrismaOperationTiming[] = [];
+      const home = await runWithPrismaOperationTimings(ops, () => readHome(viewer));
+      expect(home.games.map(game => game.id).sort()).toEqual(games.slice(1).map(game => game.gameId).sort());
+      expect(home.wallet.held).toHaveLength(1);
+      // Each Friends audience snapshot queries the latest departure once.
+      return ops.filter(op => op.key === "GamePlayer.findFirst").length;
+    };
+    const baseline = await audienceQueries();
+    await db.game.update({ where: { id: oldest.gameId }, data: { recapEncrypted: oldest.encrypted } });
+    expect(await audienceQueries()).toBe(baseline);
+    for (const { gameId, encrypted } of games.slice(1)) {
+      await db.game.update({ where: { id: gameId }, data: { recapEncrypted: encrypted } });
+    }
+    expect(await audienceQueries()).toBe(baseline + 1);
+    expect(await audienceQueries()).toBe(baseline + 1);
+  });
+
   it("batch reads distinct verified ticket debtors once for Home and skips the read with no eligible tickets", async () => {
     const db = getPrisma();
     const holder = await member("Holder", "UTC");
@@ -373,19 +407,30 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     const identityRead = vi.spyOn(db.hostedMemberIdentity, "findMany");
     const singleIdentityRead = vi.spyOn(db.hostedMemberIdentity, "findUnique");
     const phoneBatch = vi.spyOn(identityCodecs, "readHostedMemberIdentityPhoneNumberBatch");
+    const debtorIdentityCalls = (viewerId: string) => identityRead.mock.calls.filter(([args]) => {
+      const memberFilter = args?.where?.memberId;
+      const ids = typeof memberFilter === "object" && memberFilter && "in" in memberFilter ? memberFilter.in : null;
+      return !(Array.isArray(ids) && ids.length === 1 && ids[0] === viewerId);
+    });
     const home = await readHome(holder);
-    expect(identityRead).toHaveBeenCalledTimes(1);
+    expect(identityRead).toHaveBeenCalledTimes(2);
     expect(identityRead).toHaveBeenCalledWith({
+      where: { memberId: { in: [holder] }, phoneNumberVerifiedAt: { not: null } },
+      select: { memberId: true, phoneNumberEncrypted: true },
+    });
+    const debtorCalls = debtorIdentityCalls(holder);
+    expect(debtorCalls).toHaveLength(1);
+    expect(debtorCalls[0][0]).toEqual({
       where: { memberId: { in: expect.arrayContaining(debtors) }, phoneNumberVerifiedAt: { not: null } },
       select: { memberId: true, phoneNumberEncrypted: true },
     });
-    const memberFilter = identityRead.mock.calls[0][0]?.where?.memberId;
+    const memberFilter = debtorCalls[0][0]?.where?.memberId;
     expect(typeof memberFilter === "object" && memberFilter?.in).toHaveLength(3);
-    // The existing self area-code read is the only scalar identity read.
-    expect(singleIdentityRead).toHaveBeenCalledTimes(1);
-    expect(singleIdentityRead).toHaveBeenCalledWith({ where: { memberId: holder } });
-    expect(phoneBatch).toHaveBeenCalledTimes(1);
-    expect(phoneBatch.mock.calls[0][0].map(identity => identity.memberId).sort()).toEqual(debtors.slice(0, 2).sort());
+    const nonEmptyPhoneBatches = () => phoneBatch.mock.calls.filter(([identities]) => identities.length > 0);
+    // Self area-code now uses the narrow verified-phone projection instead of reading the full identity row.
+    expect(singleIdentityRead).not.toHaveBeenCalled();
+    expect(nonEmptyPhoneBatches()).toHaveLength(1);
+    expect(nonEmptyPhoneBatches()[0][0].map(identity => identity.memberId).sort()).toEqual(debtors.slice(0, 2).sort());
     expect(home.wallet.held).toHaveLength(6);
     for (const ticket of home.wallet.held) {
       const index = debtors.indexOf(ticket.owedByMemberId);
@@ -396,13 +441,15 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     identityRead.mockClear();
     phoneBatch.mockClear();
     expect((await readHome(debtors[0])).wallet.owed.every(ticket => !("owedByPhone" in ticket))).toBe(true);
-    expect(identityRead).not.toHaveBeenCalled();
+    expect(debtorIdentityCalls(debtors[0])).toHaveLength(0);
     await db.gameTicket.updateMany({ where: { gameId: { in: games } }, data: { status: "redeemed", redeemedAt: new Date() } });
+    identityRead.mockClear();
+    phoneBatch.mockClear();
     const redeemed = await readHome(holder);
     expect(redeemed.wallet.redeemed).toHaveLength(6);
     expect(redeemed.wallet.redeemed.every(ticket => !("owedByPhone" in ticket))).toBe(true);
-    expect(identityRead).not.toHaveBeenCalled();
-    expect(phoneBatch).not.toHaveBeenCalled();
+    expect(debtorIdentityCalls(holder)).toHaveLength(0);
+    expect(nonEmptyPhoneBatches()).toHaveLength(0);
   });
 
   it.each(["left", "blocked", "hidden", "group"] as const)("does not read ticket phones for %s games", async scenario => {
@@ -422,7 +469,12 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     const identityRead = vi.spyOn(db.hostedMemberIdentity, "findMany");
     const home = await readHome(holder, true);
     expect(home.wallet.held.every(ticket => !("owedByPhone" in ticket))).toBe(true);
-    expect(identityRead).not.toHaveBeenCalled();
+    const debtorCalls = identityRead.mock.calls.filter(([args]) => {
+      const memberFilter = args?.where?.memberId;
+      const ids = typeof memberFilter === "object" && memberFilter && "in" in memberFilter ? memberFilter.in : null;
+      return !(Array.isArray(ids) && ids.length === 1 && ids[0] === holder);
+    });
+    expect(debtorCalls).toHaveLength(0);
   });
 
   describe("invite recovery after install", () => {
@@ -2965,7 +3017,7 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
         sample.kmsCalls = kms.mock.calls.length;
         expect(sample.authQueries).toBe(5);
         expect(sample.readQueries).toBe(9);
-        expect(sample.signingQueries).toBe(4);
+        expect(sample.signingQueries).toBe(1);
         expect(sample.kmsCalls).toBe(5);
         sample.decryptFields = open.mock.calls.flatMap(([entries]) => entries.filter(entry => entry.value)).length;
         if (run > 0) samples.push(sample);

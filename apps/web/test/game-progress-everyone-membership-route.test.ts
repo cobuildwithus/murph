@@ -1,8 +1,8 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { hostedOnboardingError } from "../src/lib/hosted-onboarding/errors";
 
-const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), profile: vi.fn(), command: vi.fn() }));
-vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: mocks.auth, assertGameMemberAuthCurrentTx: mocks.current }));
+const mocks = vi.hoisted(() => ({ auth: vi.fn(), current: vi.fn(), currentRead: vi.fn(), profile: vi.fn(), command: vi.fn() }));
+vi.mock("@/src/lib/game/http/auth", () => ({ requireGameMemberAuth: mocks.auth, assertGameMemberAuthCurrentForRead: mocks.currentRead, assertGameMemberAuthCurrentTx: mocks.current }));
 vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => ({ gameProfile: { findUnique: mocks.profile } }) }));
 vi.mock("@/src/lib/game/service", () => ({ runGameCommand: mocks.command }));
 import { GET, PUT } from "../app/api/game/v1/progress/everyone/route";
@@ -25,7 +25,7 @@ it.each([
   expect(await response.json()).toEqual(expected);
   expect(mocks.profile).toHaveBeenCalledExactlyOnceWith({ where: { memberId: "member-viewer" },
     select: { everyoneJoinedAt: true, everyonePhotoHidden: true } });
-  expect(mocks.current).toHaveBeenCalledExactlyOnceWith(auth, expect.anything());
+  expect(mocks.currentRead).toHaveBeenCalledExactlyOnceWith(auth, expect.anything());
 });
 
 it.each([{}, { joined: null }, { joined: "true" }, { joined: 1 }, { joined: true, memberId: "member-other" }, { joined: false, firstName: "Maren" },
@@ -60,7 +60,7 @@ it.each<[{ joined: boolean; photo?: boolean }, Record<string, unknown>]>([
 it("preserves command refusal and revoked-session errors", async () => {
   mocks.command.mockResolvedValue({ ok: false, status: 409, error: { code: "PROFILE_REQUIRED", message: "Create a profile first." } });
   expect((await put({ joined: true })).status).toBe(409);
-  mocks.current.mockRejectedValue(hostedOnboardingError({ code: "UNAUTHENTICATED", httpStatus: 401, message: "Sign in.", retryable: false }));
+  mocks.currentRead.mockRejectedValue(hostedOnboardingError({ code: "UNAUTHENTICATED", httpStatus: 401, message: "Sign in.", retryable: false }));
   mocks.profile.mockResolvedValue({ everyoneJoinedAt: new Date() });
   const response = await GET(new Request(url));
   expect(response.status).toBe(401);

@@ -1,5 +1,5 @@
 import { formatMaskedPhoneNumber } from "@/src/components/settings/hosted-settings-utils";
-import type { HostedAccountSettingsPageSnapshot } from "@/src/lib/hosted-onboarding/account-settings-snapshot";
+import type { HostedContactSnapshot } from "@/src/lib/hosted-onboarding/account-settings-snapshot";
 import { normalizePhoneNumber } from "@/src/lib/hosted-onboarding/phone";
 import {
   buildMurphEmailHref,
@@ -8,7 +8,7 @@ import {
   MURPH_TELEGRAM_URL,
 } from "@/src/lib/murph-contact-routing";
 
-export function projectCompanionContactMethods({ account, routing }: HostedAccountSettingsPageSnapshot) {
+export function projectCompanionContactMethods({ account, routing }: HostedContactSnapshot) {
   const phone = account.phone.verifiedAt ? account.phone.number : null;
   const murphNumber = normalizePhoneNumber(routing?.linqRecipientPhone ?? routing?.pendingLinqRecipientPhone);
   const email = account.email.verifiedAt ? account.email.address : null;

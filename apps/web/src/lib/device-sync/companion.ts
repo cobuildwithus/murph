@@ -189,6 +189,19 @@ export interface CompanionAdmissionV1Request {
   timeZone: string | null;
 }
 
+export interface CompanionAdmissionV2Response {
+  ok: true;
+  messagingSetupRequired: boolean;
+  contactAction: import("../hosted-onboarding/companion-messaging-projection").CompanionContactAction | null;
+}
+
+export function companionAdmissionVersion(headers: Headers): 1 | 2 {
+  const version = headers.get("X-Murph-Companion-Admission-Version");
+  if (version === null || version === "1") return 1;
+  if (version === "2") return 2;
+  throw companionRequestInvalid("Unsupported companion admission version.");
+}
+
 export interface CompanionAdmissionV1Response {
   ok: true;
 }
@@ -343,26 +356,35 @@ export function assertCompanionHrvRmssdObservationFresh(
   }
 }
 
+function groupConnectionSources<T extends { connectionId: string }>(projectedSources: T[]) {
+  const sourcesByConnectionId = new Map<string, typeof projectedSources>();
+  for (const source of projectedSources) {
+    const sources = sourcesByConnectionId.get(source.connectionId) ?? [];
+    sources.push(source);
+    sourcesByConnectionId.set(source.connectionId, sources);
+  }
+  return sourcesByConnectionId;
+}
+
 export async function resolveCompanionHrvRmssdConnection(input: {
-  connections?: readonly PublicDeviceSyncAccount[];
+  connections?: readonly Pick<PublicDeviceSyncAccount, "id" | "provider" | "setupPhase" | "status">[];
   memberId: string;
   store: PrismaDeviceSyncControlPlaneStore;
 }): Promise<{ id: string; provider: string }> {
   const connections = input.connections
-    ?? await input.store.listConnectionsForUser(input.memberId);
-  const activeConnections: PublicDeviceSyncAccount[] = [];
-  for (const connection of connections) {
-    if (
-      connection.provider !== COMPANION_DEVICE_SYNC_PROVIDER
-      || !isEstablishedDeviceSyncConnection(connection)
-    ) {
-      continue;
-    }
-    const sources = await input.store.listConnectionSources(connection.id);
-    if (isHostedConnectionSourceAdmitted(sources, COMPANION_HRV_SOURCE_PROVIDER)) {
-      activeConnections.push(connection);
-    }
-  }
+    ? input.connections.filter(connection => connection.provider === COMPANION_DEVICE_SYNC_PROVIDER)
+    : await input.store.listMemberConnectionStatuses({
+        userId: input.memberId, provider: COMPANION_DEVICE_SYNC_PROVIDER, status: "active",
+      });
+  const candidates = connections.filter(isEstablishedDeviceSyncConnection);
+  const sources = await input.store.listBoundedConnectionSourcesForConnections({
+    connectionIds: candidates.map(connection => connection.id),
+    sourceProviderSlugs: [COMPANION_HRV_SOURCE_PROVIDER],
+    excludeDisconnected: false,
+  });
+  const groups = groupConnectionSources(sources);
+  const activeConnections = candidates.filter(connection =>
+    isHostedConnectionSourceAdmitted(groups.get(connection.id) ?? [], COMPANION_HRV_SOURCE_PROVIDER));
 
   if (activeConnections.length === 0) {
     throw deviceSyncError({
@@ -381,7 +403,7 @@ export async function resolveCompanionHrvRmssdConnection(input: {
     });
   }
 
-  return activeConnections[0]!;
+  return { id: activeConnections[0]!.id, provider: COMPANION_DEVICE_SYNC_PROVIDER };
 }
 
 /**
@@ -437,13 +459,22 @@ export async function resolveCompanionHealthMetadataConnection(input: {
   memberId: string;
   store: PrismaDeviceSyncControlPlaneStore;
 }): Promise<{ id: string; provider: string }> {
-  const activeConnections = (await input.store.listConnectionsForUser(input.memberId)).filter(
-    (connection) =>
-      connection.provider === COMPANION_DEVICE_SYNC_PROVIDER
-      && connection.status === "active",
-  );
-
-  if (activeConnections.length === 0) {
+  const activeConnections = await input.store.listMemberConnectionStatuses({
+    userId: input.memberId, provider: COMPANION_DEVICE_SYNC_PROVIDER, status: "active",
+  });
+  const sources = await input.store.listBoundedConnectionSourcesForConnections({
+    connectionIds: activeConnections.map(connection => connection.id),
+    sourceProviderSlugs: [COMPANION_APPLE_HEALTH_SOURCE_PROVIDER],
+    excludeDisconnected: false,
+  });
+  const groups = groupConnectionSources(sources);
+  const appleHealthConnections = activeConnections.filter(connection => {
+    const rows = groups.get(connection.id) ?? [];
+    if (activeConnections.length === 1) return isHostedConnectionSourceAdmitted(rows, COMPANION_APPLE_HEALTH_SOURCE_PROVIDER);
+    return rows.some(source => source.sourceProviderSlug === COMPANION_APPLE_HEALTH_SOURCE_PROVIDER
+      && source.status === "connected" && !isHostedSourceDisconnectFenced(source));
+  });
+  if (!appleHealthConnections.length && activeConnections.length <= 1) {
     throw deviceSyncError({
       code: "COMPANION_HEALTH_CONNECTION_REQUIRED",
       message: "Connect Apple Health in the companion before syncing supplemental metadata.",
@@ -451,33 +482,8 @@ export async function resolveCompanionHealthMetadataConnection(input: {
       httpStatus: 409,
     });
   }
-  if (activeConnections.length === 1) {
-    const connection = activeConnections[0]!;
-    const sources = await input.store.listConnectionSources(connection.id);
-    if (isHostedConnectionSourceAdmitted(sources, COMPANION_APPLE_HEALTH_SOURCE_PROVIDER)) {
-      return connection;
-    }
-    throw deviceSyncError({
-      code: "COMPANION_HEALTH_CONNECTION_REQUIRED",
-      message: "Connect Apple Health in the companion before syncing supplemental metadata.",
-      retryable: false,
-      httpStatus: 409,
-    });
-  }
-  const appleHealthConnections: typeof activeConnections = [];
-  for (const connection of activeConnections) {
-    const sources = await input.store.listConnectionSources(connection.id);
-    if (sources.some((source) =>
-      source.sourceProviderSlug === COMPANION_APPLE_HEALTH_SOURCE_PROVIDER
-      && source.status === "connected"
-      && !isHostedSourceDisconnectFenced(source)
-    )) {
-      appleHealthConnections.push(connection);
-    }
-  }
-
   if (appleHealthConnections.length === 1) {
-    return appleHealthConnections[0]!;
+    return { id: appleHealthConnections[0]!.id, provider: COMPANION_DEVICE_SYNC_PROVIDER };
   }
 
   throw deviceSyncError({
@@ -606,20 +612,23 @@ export async function readCompanionDeviceSyncStatus(input: {
     status: sourceProviderSlug === null ? "not_disconnected" : "active",
     userId: input.memberId,
   });
-  const projectedSources = await input.store.listBoundedConnectionSourcesForConnections({
-    connectionIds: connections.map((connection) => connection.id),
-    excludeDisconnected: false,
-    limitPerConnection: sourceProviderSlug === null
-      ? HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_CONNECTION_SOURCE_LIMIT
-      : COMPANION_DEVICE_SYNC_STATUS_CONNECTION_LIMIT,
-    sourceProviderSlugs: sourceProviderSlug === null ? null : [sourceProviderSlug],
-  });
-  const sourcesByConnectionId = new Map<string, typeof projectedSources>();
-  for (const source of projectedSources) {
-    const sources = sourcesByConnectionId.get(source.connectionId) ?? [];
-    sources.push(source);
-    sourcesByConnectionId.set(source.connectionId, sources);
-  }
+  const connectionIds = connections.map(connection => connection.id);
+  const [projectedSources, signals] = await Promise.all([
+    input.store.listBoundedConnectionSourcesForConnections({
+      connectionIds,
+      excludeDisconnected: false,
+      limitPerConnection: sourceProviderSlug === null
+        ? HOSTED_EXECUTION_DEVICE_SYNC_RUNTIME_CONNECTION_SOURCE_LIMIT
+        : COMPANION_DEVICE_SYNC_STATUS_CONNECTION_LIMIT,
+      sourceProviderSlugs: sourceProviderSlug === null ? null : [sourceProviderSlug],
+    }),
+    connectionIds.length ? input.store.listRecentConnectionStatusSignals({
+      userId: input.memberId,
+      connectionIds,
+      ...(sourceProviderSlug ? { sourceProviderSlug } : {}),
+    }) : [],
+  ]);
+  const sourcesByConnectionId = groupConnectionSources(projectedSources);
 
   const resources: Record<string, CompanionDeviceSyncResourceStatus> = {};
   const sourceReceiptCutoffs = new Map<string, string | null>();
@@ -684,42 +693,30 @@ export async function readCompanionDeviceSyncStatus(input: {
 
   let lastDataReceivedAt: string | null = null;
 
-  if (connections.length > 0) {
-    const signals = await input.store.listRecentConnectionStatusSignals({
-      userId: input.memberId,
-      connectionIds: connections.map((connection) => connection.id),
-      ...(sourceProviderSlug ? { sourceProviderSlug } : {}),
-    });
-
-    for (const signal of signals) {
-      const receivedAt = signal.kind === "canonical_import"
-        ? signal.occurredAt ?? signal.createdAt
-        : signal.createdAt;
-      if (sourceProviderSlug !== null) {
-        const connectionId = signal.connectionId;
-        if (!connectionId || !sourceReceiptCutoffs.has(connectionId)) {
-          continue;
-        }
-
-        const cutoff = sourceReceiptCutoffs.get(connectionId) ?? null;
-        if (
-          cutoff
-          && Date.parse(receivedAt) <= Date.parse(cutoff)
-        ) {
-          continue;
-        }
-      }
-
-      const resource = readCompanionReceiptResource(signal);
-
-      if (!resource) {
+  for (const signal of signals) {
+    const receivedAt = signal.kind === "canonical_import"
+      ? signal.occurredAt ?? signal.createdAt
+      : signal.createdAt;
+    if (sourceProviderSlug !== null) {
+      const connectionId = signal.connectionId;
+      if (!connectionId || !sourceReceiptCutoffs.has(connectionId)) {
         continue;
       }
-
-      const entry = (resources[resource] ??= { lastReceivedAt: null });
-      entry.lastReceivedAt = maxIsoTimestamp(entry.lastReceivedAt, receivedAt);
-      lastDataReceivedAt = maxIsoTimestamp(lastDataReceivedAt, receivedAt);
+      const cutoff = sourceReceiptCutoffs.get(connectionId) ?? null;
+      if (
+        cutoff
+        && Date.parse(receivedAt) <= Date.parse(cutoff)
+      ) {
+        continue;
+      }
     }
+    const resource = readCompanionReceiptResource(signal);
+    if (!resource) {
+      continue;
+    }
+    const entry = (resources[resource] ??= { lastReceivedAt: null });
+    entry.lastReceivedAt = maxIsoTimestamp(entry.lastReceivedAt, receivedAt);
+    lastDataReceivedAt = maxIsoTimestamp(lastDataReceivedAt, receivedAt);
   }
 
   return {

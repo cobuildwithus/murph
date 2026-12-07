@@ -1,3 +1,4 @@
+import type { FoodUpsertInput } from './food.js'
 import type {
   EventSource,
   ExperimentFrontmatter,
@@ -1152,9 +1153,7 @@ export interface CoreWriteServices extends HealthCoreServiceMethods {
   ): Promise<RecipeUpsertResult>
   scaffoldFood(input: CommandContext): Promise<FoodScaffoldResult>
   upsertFood(
-    input: CommandContext & {
-      inputFile: string
-    },
+    input: CommandContext & FoodUpsertInput,
   ): Promise<FoodUpsertResult>
   renameFood(
     input: CommandContext & {

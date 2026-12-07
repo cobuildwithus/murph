@@ -495,13 +495,15 @@ async function writeAssistantTurnReceiptAtPath(
     sanitizeAssistantTurnReceiptForPersistence(receipt),
   )
   await writeJsonFileAtomic(receiptPath, safeReceipt)
+  // The canonical receipt owns the successful turn timeline. Keep the failure journal for diagnostics.
+  if (safeReceipt.status !== 'failed') return
   await appendAssistantRuntimeEventAtPaths(paths, {
     at: safeReceipt.updatedAt,
     component: 'turns',
     entityId: safeReceipt.turnId,
     entityType: 'turn-receipt',
     kind: 'turn.receipt.upserted',
-    level: safeReceipt.status === 'failed' ? 'warn' : 'info',
+    level: 'warn',
     message: `Assistant turn receipt ${safeReceipt.turnId} was persisted with status ${safeReceipt.status}.`,
     data: {
       deliveryDisposition: safeReceipt.deliveryDisposition,

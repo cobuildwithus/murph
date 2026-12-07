@@ -95,7 +95,8 @@ vi.mock("@/src/lib/hosted-execution/control", () => ({
     mocks.readHostedExecutionControlClientIfConfigured,
 }));
 
-vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", () => ({
+vi.mock("@/src/lib/hosted-crypto/domain-root-unwrap-cache", async original => ({
+  ...await original<typeof import("@/src/lib/hosted-crypto/domain-root-unwrap-cache")>(),
   runWithHostedDomainRootProviderCallsDisabled:
     mocks.runWithHostedDomainRootProviderCallsDisabled,
   runWithFreshHostedDomainRootUnwrapCache:

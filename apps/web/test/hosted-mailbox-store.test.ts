@@ -502,7 +502,7 @@ describe("readHostedMailboxConversationWakeByAssistantInputId", () => {
       },
     ];
     const findMany = vi.fn(async (args: {
-      select: { id: true };
+      select: Record<string, boolean>;
       take: number;
       where: {
         assistantInputLookupKey: { in: string[] };
@@ -526,8 +526,7 @@ describe("readHostedMailboxConversationWakeByAssistantInputId", () => {
           || candidate.expiresAt > args.where.OR[1].expiresAt.gt
         )
       ))
-      .slice(0, args.take)
-      .map(({ id }) => ({ id })));
+      .slice(0, args.take));
     const prisma = {
       hostedMailboxItem: { findMany },
     } as never;
@@ -546,7 +545,23 @@ describe("readHostedMailboxConversationWakeByAssistantInputId", () => {
     })).resolves.toBeNull();
 
     expect(findMany).toHaveBeenNthCalledWith(1, {
-      select: { id: true },
+      select: {
+        consumedAt: true,
+        createdAt: true,
+        dedupeKey: true,
+        expiresAt: true,
+        id: true,
+        kind: true,
+        lane: true,
+        laneSeq: true,
+        occurredAt: true,
+        payloadBytes: true,
+        payloadInlineCiphertext: true,
+        payloadRef: true,
+        payloadSchema: true,
+        updatedAt: true,
+        userId: true,
+      },
       take: 2,
       where: expectLiveHostedMailboxWhere({
         assistantInputLookupKey: {

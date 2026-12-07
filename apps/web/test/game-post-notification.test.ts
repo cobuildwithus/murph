@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "@/src/lib/primitives";
 import type { RuleEntry, RuleState } from "@/src/lib/game/rules";
 
-const m = vi.hoisted(() => ({ replyAccess: vi.fn(), routes: vi.fn(), route: vi.fn(), claims: vi.fn(), previous: vi.fn(), blocks: vi.fn(), game: vi.fn(), report: vi.fn(), update: vi.fn(), send: vi.fn(), forget: vi.fn(),
+const m = vi.hoisted(() => ({ replyAccess: vi.fn(), routes: vi.fn(), route: vi.fn(), claims: vi.fn(), postClaims: vi.fn(), previous: vi.fn(), blocks: vi.fn(), game: vi.fn(), report: vi.fn(), update: vi.fn(), send: vi.fn(), forget: vi.fn(),
   profiles: vi.fn(), labels: vi.fn(), open: vi.fn() }));
 vi.mock("@/src/lib/apple-push/send", async original => ({ ...await original<typeof import("@/src/lib/apple-push/send")>(), prepareApplePushProviderToken: async () => ({ issuedAt: Date.now(), value: "test-provider-token" }), sendApplePush: m.send }));
 vi.mock("@/src/lib/companion/push-route", async original => ({ ...await original<typeof import("@/src/lib/companion/push-route")>(), forgetCompanionPushRoute: m.forget }));
@@ -26,7 +26,7 @@ function stored(s: RuleState) {
   return { id: s.game.id, status: s.game.status, maxPlayers: s.game.seats, createdBy: s.game.createdBy, lengthDays: s.game.lengthDays, startsOn: null, inviteExpiresAt: null, devClockOffsetMs: 0n,
     terms: s.game.terms, invitees: s.game.invitees, entries: s.entries, players: s.players.map(player => ({ ...player, entries: s.entries.filter(entry => entry.memberId === player.memberId), dayOne: player.dayOne ? new Date(`${player.dayOne}T00:00:00Z`) : null })) };
 }
-const tx = { companionPushRoute: { findMany: m.routes }, gameEvent: { findMany: m.previous, createMany: m.claims }, gameBlock: { findMany: m.blocks } };
+const tx = { companionPushRoute: { findMany: m.routes }, gameEvent: { findMany: m.previous, createMany: m.claims, createManyAndReturn: m.postClaims }, gameBlock: { findMany: m.blocks } };
 const NAMES: Record<string, string> = { p0: "Kat", p1: "Zach", p2: "Ava", owner: "Owen", replier: "Rae" };
 function namesReadable() {
   m.profiles.mockImplementation(async ({ where }: { where: { memberId: { in: string[] } } }) =>
@@ -45,15 +45,24 @@ describe("one daily game notifier", () => {
     vi.resetAllMocks(); vi.useFakeTimers(); vi.setSystemTime(clock);
     vi.stubEnv("MURPH_GAME_ENABLED", "true");
     m.previous.mockResolvedValue([]); m.blocks.mockResolvedValue([]); m.report.mockResolvedValue(null);
-    m.claims.mockImplementation(async ({ data }) => ({ count: data.length }));
+    m.postClaims.mockImplementation(async ({ data }) => data);
     m.route.mockImplementation(async ({ where }) => [{ userId: where.OR[1].userId }]);
     m.send.mockResolvedValue("sent"); m.update.mockResolvedValue({ count: 1 });
     namesReadable();
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
+  it("delivers only recipients whose claims all won the single insert", async () => {
+    m.postClaims.mockImplementationOnce(async ({ data }: { data: { payload: { recipientMemberId: string } }[] }) =>
+      data.filter(row => row.payload.recipientMemberId === "p2"));
+    const notifications = await claim(state(4));
+    expect(m.postClaims).toHaveBeenCalledOnce();
+    expect(notifications.map(n => n.memberId)).toEqual(["p2"]);
+  });
+
   it("claims coinciding slots once and names the poster in pair copy", async () => {
     const notifications = await claim();
+    expect(m.postClaims).toHaveBeenCalledOnce();
     expect(notifications).toHaveLength(1);
     expect(notifications[0].claims.map(claim => claim.slot)).toEqual(["first", "completion"]);
     // Nothing is opened under the game lock; the name arrives at delivery.
@@ -108,7 +117,7 @@ describe("one daily game notifier", () => {
   it("treats a legacy receipt as both slots consumed and handles competing claims", async () => {
     const key = `game-post:${sha256Hex(JSON.stringify(["game-a", "p1", "2026-10-21"]))}`;
     m.previous.mockResolvedValue([{ commandKey: key }]); expect(await claim()).toEqual([]);
-    m.previous.mockResolvedValue([]); m.claims.mockResolvedValue({ count: 0 }); expect(await claim()).toEqual([]);
+    m.previous.mockResolvedValue([]); m.postClaims.mockResolvedValue([]); expect(await claim()).toEqual([]);
   });
   it("keys real local 03:00 days independently of entry days and handles DST", async () => {
     const first = (await claim(state(), new Date("2026-10-21T06:59:59Z")))[0];
@@ -120,7 +129,7 @@ describe("one daily game notifier", () => {
   });
   it.each(["retake", "excuse", "withdrawn"])("does not claim for %s", async reason => {
     const s = state(); s.entries[0] = post("p0", reason === "retake" ? { attempt: 2 } : reason === "excuse" ? { kind: "excuse", attempt: 0 } : { withdrawnAt: clock });
-    expect(await claim(s)).toEqual([]); expect(m.claims).not.toHaveBeenCalled();
+    expect(await claim(s)).toEqual([]); expect(m.postClaims).not.toHaveBeenCalled();
   });
   it("excludes left and future-eligible peers and never names blocked activity", async () => {
     const s = state(4); s.players[2].leftAt = clock; s.players[3].joinedAt = new Date("2026-10-22T12:00:00Z");

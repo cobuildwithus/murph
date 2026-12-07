@@ -45,13 +45,14 @@ function readyWins(cached: Awaited<ReturnType<typeof openCachedHealthCandidates>
 
 export async function ownEvents(memberId: string, zone: string, from: Date, now: Date, signal: AbortSignal, units: ClientUnits, countOnly: boolean) {
   const db = getPrisma(), today = toLocalDayKey(now, zone);
-  const [set, awards, age] = await Promise.all([
+  const [set, selectedAwards, age] = await Promise.all([
     db.healthWinSet.findFirst({ where: { memberId, day: { lte: today }, createdAt: { gte: from } }, orderBy: { day: "desc" } }),
     db.gameProgressAward.findMany({ where: { memberId, subjectMemberId: null,
       earnedOn: { gte: new Date(toLocalDayKey(from, zone)), lte: new Date(today) } },
       orderBy: [{ earnedOn: "desc" }, { createdAt: "desc" }, { lookup: "desc" }], take: 99 }),
     cachedAgeChange(memberId, signal),
   ]);
+  const awards = countOnly ? selectedAwards.filter(row => row.seenAt === null) : selectedAwards;
   const [cached, opened] = await Promise.all([
     set ? openCachedHealthCandidates(set, signal) : [],
     openProgressMany<Candidate>(awards.map(row => ({ memberId, table: "game_progress_award", rowId: row.lookup,

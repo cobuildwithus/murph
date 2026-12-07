@@ -407,7 +407,7 @@ export function mergeJsonHeaders(
   return merged;
 }
 
-function requireJsonObject(body: unknown): Record<string, unknown> {
+export function requireJsonObject(body: unknown): Record<string, unknown> {
   if (!isRecord(body)) {
     throw new InvalidJsonObjectBodyError();
   }

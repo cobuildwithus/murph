@@ -845,6 +845,7 @@ export interface HostedRuntimeWorkspaceSnapshotPort {
     ref: HostedWorkspaceSnapshotV2Ref;
   }): Promise<HostedRuntimeWorkspaceSnapshotSessionCompleteResult>;
   putSnapshotObjectDirect(input: {
+    encryptedMd5: string;
     encryptedByteSize: number;
     encryptedObjectSha256: string;
     objectKey: string;

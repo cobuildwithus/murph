@@ -25,9 +25,6 @@ import {
   readAssistantCliSurfaceBootstrapContext,
   scopeAssistantCliSurfaceContractForAssistant,
 } from '../cli-surface-bootstrap.js'
-import {
-  refreshAssistantContextSnapshotBestEffort,
-} from '../context-snapshot.js'
 import { readAssistantCurrentStatePrompt } from '../current-state.js'
 import {
   assistantRouteSupportsGroupRoomModel,
@@ -66,8 +63,9 @@ import {
 } from '../conversation-persistence.js'
 import {
   listAssistantTranscriptEntries,
+  listAssistantTranscriptTailEntries,
 } from '../store.js'
-import { findEntriesAfterBookmark, readTranscriptBoundary } from '../transcript-bookmark.js'
+import { findEntriesAfterBookmark, readTranscriptBoundary, readTranscriptTailAtBookmark } from '../transcript-bookmark.js'
 import {
   ASSISTANT_TRANSCRIPT_AUDIT_RETENTION_LIMIT,
 } from '../store/persistence.js'
@@ -146,7 +144,6 @@ import {
   type AssistantPromptTimeContext,
 } from '../prompt-time.js'
 
-const ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS = 64
 
 export interface AssistantRouteTurnPlan {
   customConnections?: readonly HostedCustomConnectionManifestEntry[]
@@ -1036,7 +1033,11 @@ export async function resolveAssistantRouteTurnPlan(
     input.profile.promptProfile === 'conversation' && privateInteractiveAudience
 
   const routePlanSettled = await Promise.allSettled([
-    readRouteTranscript(input.input.vault, input.session.sessionId),
+    readRouteTranscript(
+      input.input.vault,
+      input.session.sessionId,
+      resolveRouteTranscriptBookmark(input, resumeBinding),
+    ),
     measureRoutePlanningAsync(
       routePlanningSpans,
       'followUpContextElapsedMs',
@@ -1067,37 +1068,13 @@ export async function resolveAssistantRouteTurnPlan(
           () => readAssistantCliSurfaceBootstrapContext(),
         )
       : Promise.resolve(null),
-    (async () => {
-      if (privateInteractiveProviderTurn) {
-        // A small vault can repair its navigation snapshot before provider start.
-        // Larger vaults yield to the degraded prompt instead of delaying the turn.
-        let remainingRefreshSteps =
-          ASSISTANT_CONTEXT_SNAPSHOT_FOREGROUND_REFRESH_MAX_STEPS
-        await measureRoutePlanningAsync(
-          routePlanningSpans,
-          'assistantContextSnapshotRefreshElapsedMs',
-          () => refreshAssistantContextSnapshotBestEffort({
-            shouldYield: () => {
-              if (remainingRefreshSteps <= 0) {
-                return true
-              }
-              remainingRefreshSteps -= 1
-              return false
-            },
-            vaultRoot: input.input.vault,
-          }),
-        )
-      }
-      return maintenanceTurn || systemNotificationTurn || !privateInteractiveAudience
-        ? undefined
-        : await measureRoutePlanningAsync(
-            routePlanningSpans,
-            'assistantContextSnapshotElapsedMs',
-            () => readAssistantCurrentStatePrompt({
-              vaultRoot: input.input.vault,
-            }),
-          )
-    })(),
+    readOptionalAssistantContextSnapshot({
+      maintenanceTurn,
+      privateInteractiveAudience,
+      routePlanningSpans,
+      systemNotificationTurn,
+      vaultRoot: input.input.vault,
+    }),
   ])
   const unwrapSettled = <T,>(result: PromiseSettledResult<T>): T => {
     if (result.status === 'rejected') {
@@ -1105,7 +1082,7 @@ export async function resolveAssistantRouteTurnPlan(
     }
     return result.value
   }
-  const routeTranscript = unwrapSettled(routePlanSettled[0])
+  let routeTranscript = unwrapSettled(routePlanSettled[0])
   const { followUp, customConnections } = unwrapSettled(routePlanSettled[1])
   const gameLoreGuidance = unwrapSettled(routePlanSettled[2])
   const groupRoomModel = unwrapSettled(routePlanSettled[3])
@@ -1492,6 +1469,11 @@ export async function resolveAssistantRouteTurnPlan(
     threadStartDeveloperInstructions,
     dynamicTools,
   })
+  routeTranscript = await ensureFullRouteTranscriptIfFreshThread(
+    input,
+    resumeCodexThreadId,
+    routeTranscript,
+  )
   assertRecapContinuationCompatible(input, resumeCodexThreadId)
   const groupRoomModelReusedFromResumedThread =
     resumeCodexThreadId !== null && canReuseGroupRoomModelFromResume
@@ -1621,14 +1603,53 @@ type TranscriptHistoryCandidate = {
   userPromptKey: string | null
 }
 
-// Reads the transcript once per plan. An unread transcript is not an empty
-// one, so it gives no boundary and no bookmark is saved from this turn.
-async function readRouteTranscript(vault: string, sessionId: string): Promise<{
+function resolveRouteTranscriptBookmark(
+  input: AssistantRouteTurnPlanInput,
+  resumeBinding: ReturnType<typeof resolveAssistantRouteResumeBinding>,
+): TranscriptSeenThrough | undefined {
+  if (input.profile.threadScope === 'session-thread' || input.executionContext?.hosted?.gameRecapScope?.show) {
+    return resumeBinding?.transcriptSeenThrough
+  }
+  return undefined
+}
+
+function readOptionalAssistantContextSnapshot(input: {
+  maintenanceTurn: boolean
+  privateInteractiveAudience: boolean
+  routePlanningSpans: AssistantRoutePlanningSpanMetrics
+  systemNotificationTurn: boolean
+  vaultRoot: string
+}) {
+  if (input.maintenanceTurn || input.systemNotificationTurn || !input.privateInteractiveAudience) return undefined
+  return measureRoutePlanningAsync(
+    input.routePlanningSpans,
+    'assistantContextSnapshotElapsedMs',
+    () => readAssistantCurrentStatePrompt({ vaultRoot: input.vaultRoot }),
+  )
+}
+
+async function ensureFullRouteTranscriptIfFreshThread(
+  input: AssistantRouteTurnPlanInput,
+  resumeCodexThreadId: string | null,
+  routeTranscript: Awaited<ReturnType<typeof readRouteTranscript>>,
+) {
+  if (!resumeCodexThreadId && routeTranscript.tailOnly) {
+    return readRouteTranscript(input.input.vault, input.session.sessionId)
+  }
+  return routeTranscript
+}
+
+async function readRouteTranscript(vault: string, sessionId: string, bookmark?: TranscriptSeenThrough): Promise<{
   boundary: TranscriptSeenThrough | undefined
   entries: readonly AssistantTranscriptEntry[] | null
+  tailOnly: boolean
 }> {
-  const entries = await listAssistantTranscriptEntries(vault, sessionId).catch(() => null)
+  const tail = await readTranscriptTailAtBookmark(bookmark, (maxBytes) =>
+    listAssistantTranscriptTailEntries(vault, sessionId, { maxBytes }),
+  )
+  const entries = tail ?? await listAssistantTranscriptEntries(vault, sessionId).catch(() => null)
   return {
+    tailOnly: tail !== null,
     boundary: entries === null ? undefined : readTranscriptBoundary(entries),
     entries,
   }

@@ -78,6 +78,9 @@
       "@murphai/hosted-execution/auth": [
         "./packages/hosted-execution/src/auth.ts"
       ],
+      "@murphai/hosted-execution/stripe-webhook-events": [
+        "./packages/hosted-execution/src/stripe-webhook-events.ts"
+      ],
       "@murphai/hosted-execution/assistant-identifiers": [
         "./packages/hosted-execution/src/assistant-identifiers.ts"
       ],

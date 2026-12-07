@@ -801,8 +801,8 @@ describe("weekly game routes", () => {
       }) };
       const result = await (await routes.history.GET(new Request(`${BASE}/history`))).json();
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledTimes(300);
-      expect(mocks.authorizeMediaReads).toHaveBeenCalledTimes(50);
-      expect(mocks.authorizeMediaReads.mock.calls.every(([, keys]) => keys.length <= 6)).toBe(true);
+      expect(mocks.authorizeMediaReads).toHaveBeenCalledOnce();
+      expect(mocks.authorizeMediaReads.mock.calls[0][1]).toHaveLength(300);
       expect(peak).toBe(6);
       expect(active).toBe(0);
       expect(result.people.every((person: GameHistoryView["people"][number]) =>
@@ -822,7 +822,7 @@ describe("weekly game routes", () => {
       vi.stubEnv("VERCEL_ENV", "production");
       mocks.control = { gameImageDelivery: vi.fn(async () => delivery) };
       mocks.runGameCommand.mockResolvedValue({ game: posted, ok: true });
-      mocks.authorizeMediaRead.mockResolvedValue(true);
+      mocks.authorizeMediaReads.mockResolvedValue(new Set([leoKey]));
       const body = { entryId: "entry_ava", kind: "photo", mediaKeys: [avaKey] };
       const post = async (query: string) => (await routes.entries.POST(
         writeRequest("POST", `/games/${GAME_ID}/entries${query}`, body), params({ id: GAME_ID }))).json();
@@ -834,15 +834,15 @@ describe("weekly game routes", () => {
       const signed = (await post("?delivery=signed")).game as GameView;
       expect(signed.days[0].others[0].entry).toEqual({ ...posted.days[0].others[0].entry, delivery });
       expect(signed.days[0].mine).toEqual(posted.days[0].mine);
-      expect(mocks.authorizeMediaRead).toHaveBeenCalledExactlyOnceWith(AVA, leoKey, false);
+      expect(mocks.authorizeMediaReads).toHaveBeenCalledExactlyOnceWith(AVA, [leoKey], false);
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledExactlyOnceWith({
         mediaId: leoKey.slice(leoKey.lastIndexOf("/") + 1), userId: LEO, variant: "photo",
       });
 
       // Not authorized, or not signable: the app asks for it as before.
-      mocks.authorizeMediaRead.mockResolvedValue(false);
+      mocks.authorizeMediaReads.mockResolvedValue(new Set());
       expect((await post("?delivery=signed")).game).toEqual(posted);
-      mocks.authorizeMediaRead.mockResolvedValue(true);
+      mocks.authorizeMediaReads.mockResolvedValue(new Set([leoKey]));
       mocks.control.gameImageDelivery.mockRejectedValueOnce(new Error("synthetic signing outage"));
       expect((await post("?delivery=signed")).game).toEqual(posted);
       expect(mocks.control.gameImageDelivery).toHaveBeenCalledTimes(2);
@@ -882,6 +882,16 @@ describe("weekly game routes", () => {
       expect((await read("?delivery=signed")).games).toEqual([game]);
       mocks.control.gameImageDelivery.mockRejectedValueOnce(new Error("synthetic signing outage"));
       expect((await read("?delivery=signed")).games).toEqual([game]);
+
+      vi.useFakeTimers();
+      try {
+        mocks.control.gameImageDelivery.mockImplementationOnce(() => new Promise(() => {}));
+        const pending = read("?delivery=signed");
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect((await pending).games).toEqual([game]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("answers 404 for a game the member can't see", async () => {

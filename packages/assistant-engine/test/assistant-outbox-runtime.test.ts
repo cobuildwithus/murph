@@ -12,6 +12,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
+import * as runtimeState from '@murphai/runtime-state/node'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -85,6 +86,7 @@ import {
   deliverAssistantOutboxReaction,
   deliverAssistantOutboxMessage,
   listAssistantOutboxIntentsForAutoReplyRoute,
+  listAssistantOutboxIntentsForTurns,
   listAssistantOutboxIntentsLocal,
   markAssistantOutboxMessageVolumeReceiptRecorded,
   rescheduleAssistantOutboxMessageVolumeReceipt,
@@ -312,6 +314,23 @@ describe('assistant outbox runtime', () => {
     expect(onPersistenceTiming.mock.calls[1]?.[0]).not.toHaveProperty('turnTimingOutboxDiagnosticMs')
     expect(await readAssistantOutboxIntent(vaultRoot, intent.intentId))
       .toMatchObject({ intentId: intent.intentId, status: 'pending' })
+  })
+
+  it('does no filesystem work for an empty turn and leaves unrelated intent files unread', async () => {
+    const { paths, vaultRoot } = await createAssistantVault('assistant-outbox-turn-boundary-')
+    await expect(listAssistantOutboxIntentsForTurns(path.join(vaultRoot, 'never-opened'), [])).resolves.toEqual([])
+    await expect(access(path.join(vaultRoot, 'never-opened'))).rejects.toMatchObject({ code: 'ENOENT' })
+    const intent = await createIntent(vaultRoot, { channel: 'telegram', explicitTarget: 'fixture-room' })
+    const sibling = await saveAssistantOutboxIntent(vaultRoot, { ...intent, intentId: 'outbox_turn_sibling' })
+    const unrelated = await saveAssistantOutboxIntent(vaultRoot, {
+      ...intent, intentId: 'outbox_other_turn', turnId: 'turn_other',
+    })
+    const unrelatedPath = path.join(paths.outboxDirectory, `${unrelated.intentId}.json`)
+    await writeFile(unrelatedPath, '{invalid-json')
+    const boundary = await listAssistantOutboxIntentsForTurns(vaultRoot, [sibling.intentId])
+    expect(boundary.map(row => row.intentId).sort()).toEqual([intent.intentId, sibling.intentId].sort())
+    // Reading malformed intent JSON quarantines the file.
+    await expect(access(unrelatedPath)).resolves.toBeUndefined()
   })
 
   it('prepares only outbox and projection state for empty foreground reads and projection recovery', async () => {
@@ -1172,6 +1191,7 @@ describe('assistant outbox runtime', () => {
       'outbox_auto_reply_route_bound_100',
     )
 
+    const openDatabase = vi.spyOn(runtimeState, 'openSqliteRuntimeDatabase')
     const groupedNativeReplyHistory =
       await listAssistantOutboxIntentsForAutoReplyRoute({
         actorId: sent.actorId,
@@ -1185,6 +1205,7 @@ describe('assistant outbox runtime', () => {
         threadId: sent.threadId,
         vault: vaultRoot,
       })
+    expect(openDatabase).toHaveBeenCalledTimes(1)
     expect(groupedNativeReplyHistory).toHaveLength(100)
     expect(groupedNativeReplyHistory.slice(0, 2).map((intent) =>
       intent.intentId

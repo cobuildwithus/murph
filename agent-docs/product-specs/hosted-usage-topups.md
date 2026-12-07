@@ -229,8 +229,11 @@ count, or automatic refill events. The exact payer privately sees the current
 period's fulfilled and pending amounts, maximum, period end, status, and
 management controls. Automatic refill fulfillment does not send a near-cap
 notice. The room is notified only when the existing usage gate actually pauses
-work. Every exhausted room receives the ordinary pause copy and the current
-first-party funding link. The message does not branch on or expose the current
+work. While an automatic refill admitted in the last three minutes is still
+created or payment-pending, the pause notice is held until three minutes after
+that admission; a landed grant changes the capacity epoch and retires the held
+notice, and otherwise the retry sends it. Every exhausted room receives the
+ordinary pause copy and the current first-party funding link. The message does not branch on or expose the current
 funding setup; the funding page separately preserves any active automatic
 sponsor and the single-sponsor billing invariant.
 
@@ -1071,6 +1074,16 @@ Relevant events include:
 - `charge.dispute.created`, `charge.dispute.updated`,
   `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated`, and
   `charge.dispute.closed`.
+
+Production must subscribe to every one of them; the code-owned list in
+`packages/hosted-execution/src/stripe-webhook-events.ts` is the source of
+truth, checked hourly against the live endpoint. Because a missed push would
+otherwise leave a paid purchase pending forever, the minute Stripe cron pulls
+the real Stripe event for a purchase still open or pending two minutes after
+Stripe settled it, records it in the same receipt and alerts the operator.
+In live mode the cron also backfills any handled event type Murph never
+received, and an operator alert fires when a purchase or receipt stays stuck
+past its bound.
 
 The event is a nudge, not the grant payload. Checkout reconciliation re-fetches
 live Stripe state and, before granting, verifies all of these against the

@@ -19,6 +19,9 @@ const STRIPE_POLL_TIMEOUT_MS = 120_000;
 const STRIPE_FIXTURE_TIMEOUT_MS = 120_000;
 const STRIPE_FIXTURE_OUTPUT_LIMIT_BYTES = 8_192;
 const CLEANUP_PAGE_LIMIT = 100;
+/** The pre-provisioned $5 usage-credit price, found by its stable lookup key. */
+export const HOSTED_STRIPE_BILLING_USAGE_CREDIT_5_USD_LOOKUP_KEY =
+  "murph_usage_credit_5_usd_v1";
 const CHECKOUT_FIXTURE_PATH = fileURLToPath(new URL(
   "../fixtures/stripe/complete-checkout-session.json",
   import.meta.url,
@@ -67,6 +70,12 @@ export interface HostedStripeSubscriptionTruth {
   trialStartedAt: Date | null;
 }
 
+export interface HostedStripeUsageCreditPaymentTruth {
+  paymentIntentId: string;
+  status: Stripe.PaymentIntent.Status;
+  succeededEvents: readonly { created: number; id: string }[];
+}
+
 export interface HostedStripeScheduleTruth {
   currentPriceIds: readonly string[];
   nextPhasePriceIds: readonly string[];
@@ -104,6 +113,7 @@ export class HostedStripeBillingSandbox {
   readonly priceIds: HostedStripeBillingCatalog["priceIds"];
 
   private readonly secretKey: string;
+  private usageCreditPriceId: string | null = null;
   private readonly tracked: TrackedStripeResources = {
     checkoutSessionIds: new Set(),
     customerIds: new Set(),
@@ -143,6 +153,8 @@ export class HostedStripeBillingSandbox {
           this.priceIds.familyPulse,
         HOSTED_ONBOARDING_STRIPE_PRICE_ID_LAUNCH_MONTHLY:
           this.priceIds.pulse,
+        HOSTED_ONBOARDING_STRIPE_PRICE_ID_USAGE_CREDIT_5_USD:
+          this.requireUsageCreditPriceId(),
         MURPH_DEV_SKIP_STRIPE_LISTEN: "0",
         // The live configuration secret is present only in the Vitest process.
         // Blank it before the full-stack harness derives any child environment.
@@ -201,6 +213,8 @@ export class HostedStripeBillingSandbox {
         priceId: this.priceIds.familyMax,
       }),
     ]);
+
+    this.usageCreditPriceId = await this.resolveUsageCreditPrice();
 
     const configuration = await this.callStripe(
       "billing_portal.configuration.retrieve",
@@ -273,6 +287,61 @@ export class HostedStripeBillingSandbox {
       subscriptionId: subscription.id,
       testClockId: testClock?.id ?? null,
     };
+  }
+
+  /**
+   * Stripe's own record of a usage-credit purchase's saved-card payment: the
+   * PaymentIntent Murph created for it and every payment_intent.succeeded
+   * event Stripe emitted for that intent.
+   */
+  async readUsageCreditPaymentTruth(input: {
+    customerId: string;
+    purchaseId: string;
+  }): Promise<HostedStripeUsageCreditPaymentTruth | null> {
+    const paymentIntents = await this.callStripe("payment_intent.list.usage-credit", () =>
+      this.stripe.paymentIntents.list({ customer: input.customerId, limit: 100 })
+    );
+    const paymentIntent = paymentIntents.data.find((candidate) =>
+      candidate.metadata?.purchaseId === input.purchaseId
+    );
+    if (!paymentIntent) {
+      return null;
+    }
+    const events = await this.callStripe("event.list.usage-credit", () =>
+      this.stripe.events.list({
+        created: { gte: paymentIntent.created - 60 },
+        limit: 100,
+        type: "payment_intent.succeeded",
+      })
+    );
+    return {
+      paymentIntentId: paymentIntent.id,
+      status: paymentIntent.status,
+      succeededEvents: events.data
+        .filter((event) =>
+          (event.data.object as { id?: unknown }).id === paymentIntent.id
+        )
+        .map((event) => ({ created: event.created, id: event.id })),
+    };
+  }
+
+  async waitForUsageCreditPaymentTruth(input: {
+    customerId: string;
+    label: string;
+    purchaseId: string;
+    ready: (truth: HostedStripeUsageCreditPaymentTruth) => boolean;
+  }): Promise<HostedStripeUsageCreditPaymentTruth> {
+    const truth = await this.pollStripe({
+      label: input.label,
+      read: () => this.readUsageCreditPaymentTruth(input),
+      ready: (candidate) => candidate !== null && input.ready(candidate),
+    });
+    if (!truth) {
+      throw new HostedStripeBillingLiveError(
+        `Stripe usage-credit payment was not found: ${input.label}.`,
+      );
+    }
+    return truth;
   }
 
   async createTestClock(scenario: string): Promise<Stripe.TestHelpers.TestClock> {
@@ -671,6 +740,47 @@ export class HostedStripeBillingSandbox {
     if (scheduleId) {
       this.tracked.scheduleIds.add(scheduleId);
     }
+  }
+
+  private requireUsageCreditPriceId(): string {
+    if (!this.usageCreditPriceId) {
+      throw new HostedStripeBillingLiveError(
+        "Run assertCatalogContract before building the hosted-local environment.",
+      );
+    }
+    return this.usageCreditPriceId;
+  }
+
+  /**
+   * The $5 one-time price production sells as a usage-credit refill. CI has
+   * no variable for it: the sandbox keeps it under a stable lookup key.
+   */
+  private async resolveUsageCreditPrice(): Promise<string> {
+    const prices = await this.callStripe("price.list.usage-credit", () =>
+      this.stripe.prices.list({
+        active: true,
+        expand: ["data.currency_options"],
+        lookup_keys: [HOSTED_STRIPE_BILLING_USAGE_CREDIT_5_USD_LOOKUP_KEY],
+      })
+    );
+    const [price] = prices.data;
+    if (
+      prices.data.length !== 1
+      || !price
+      || price.livemode
+      || price.type !== "one_time"
+      || price.billing_scheme !== "per_unit"
+      || price.currency !== "usd"
+      || price.unit_amount !== 500
+      || price.custom_unit_amount !== null
+      || price.transform_quantity !== null
+      || Object.keys(price.currency_options ?? {}).some((currency) => currency !== "usd")
+    ) {
+      throw new HostedStripeBillingLiveError(
+        "The $5 usage-credit Stripe price does not match the pre-provisioned one-time USD test contract.",
+      );
+    }
+    return price.id;
   }
 
   private async assertRecurringPrice(input: {

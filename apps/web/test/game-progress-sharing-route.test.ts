@@ -28,12 +28,12 @@ it("passes the exact approved audience once and returns only committed recipient
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("private, no-store");
   expect(await response.json()).toEqual({ ok: true, sharedWith });
-  expect(mocks.share).toHaveBeenCalledExactlyOnceWith({ member: { id: "ava" } }, body, expect.any(AbortSignal));
+  expect(mocks.share).toHaveBeenCalledExactlyOnceWith({ member: { id: "ava" } }, body);
 });
 
 it("accepts the per-recipient revisions from the Friends preview", async () => {
   const body = { metrics: ["sleep"], share: true, audience: ["nora"], expectedSharingRevisions: { nora: "a".repeat(64) } };
   mocks.share.mockResolvedValueOnce({ ok: true, sharedWith: [] });
   expect((await PUT(request(body))).status).toBe(200);
-  expect(mocks.share).toHaveBeenCalledWith(expect.anything(), body, expect.any(AbortSignal));
+  expect(mocks.share).toHaveBeenCalledWith(expect.anything(), body);
 });

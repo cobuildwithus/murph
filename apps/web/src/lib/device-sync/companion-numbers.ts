@@ -1,4 +1,5 @@
 import "server-only";
+import { assertActiveHostedMemberAccessAllowed } from "../hosted-onboarding/member-access";
 
 import { isCloudflareHostedControlBrowserVaultReplicaNotFoundError } from "@murphai/cloudflare-hosted-control/client";
 import { addDaysToIsoDate, toLocalDayKey } from "@murphai/contracts";
@@ -14,7 +15,7 @@ import { assertBrowserVaultMemberAuthority } from "../browser-vault/authority";
 import { decodeReadyBrowserVaultSession, parseBrowserVaultSessionResponse } from "../browser-vault/loader";
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
 import { hostedOnboardingError, isHostedOnboardingError } from "../hosted-onboarding/errors";
-import { requireActiveHostedMemberAuthFromBearerToken } from "../hosted-onboarding/request-auth";
+import { requireHostedMemberAuthFromBearerToken } from "../hosted-onboarding/request-auth";
 import { readHostedBrowserVaultReplicaState } from "../hosted-workspace/store";
 import { getPrisma } from "../prisma";
 import { browserVaultReplicaRefsMatch } from "../browser-vault/ref";
@@ -50,8 +51,9 @@ function numbersUnavailable(stage: string) {
 
 export async function readCompanionNumbers(request: Request) {
   const prisma = getPrisma();
-  const auth = await requireActiveHostedMemberAuthFromBearerToken(request, prisma);
+  const auth = await requireHostedMemberAuthFromBearerToken(request, prisma);
   if (new URL(request.url).searchParams.size !== 0) {
+    await assertActiveHostedMemberAccessAllowed({ memberId: auth.member.id, prisma });
     throw hostedOnboardingError({
       code: "NUMBERS_INVALID_REQUEST", httpStatus: 400,
       message: "Numbers does not accept query parameters.",

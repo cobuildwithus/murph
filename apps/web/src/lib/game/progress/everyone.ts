@@ -5,7 +5,6 @@ import type { HostedNativeMemberAuth } from "../../better-auth/native-auth";
 import type { ClientUnits } from "../../companion/client-info";
 import { hostedOnboardingError, isHostedOnboardingError } from "../../hosted-onboarding/errors";
 import { getPrisma } from "../../prisma";
-import { isHiddenBy, readGameBlocks } from "../blocks";
 import { openGameTexts } from "../crypto";
 import { assertGameMemberAuthCurrentForRead } from "../http/auth";
 import { gameNotFound } from "../http/errors";
@@ -16,7 +15,7 @@ import { friendPills } from "./friend-pills";
 import { friendDaily, friendRank, friendSeriesPeriod, friendsView, isEveryoneMeasure, orderFriends, type FriendSeries } from "./friends";
 import { ProgressReadTiming } from "./read-timing";
 
-type Db = Pick<Prisma.TransactionClient, "gameProfile" | "gameBlock">;
+type Db = Pick<Prisma.TransactionClient, "gameProfile">;
 const COHORT_PAGE = 500;
 /** Fewer ranked people than this make a percentage meaningless. */
 const EVERYONE_TOP_MIN = 10;
@@ -41,14 +40,13 @@ export async function everyoneCohortIds(memberId: string, db: Db, signal?: Abort
   for (;;) {
     const page = await db.gameProfile.findMany({
       where: { everyoneJoinedAt: { not: null }, member: { suspendedAt: null },
+        blocksMade: { none: { blockedMemberId: memberId } },
+        blocksReceived: { none: { blockerMemberId: memberId } },
         memberId: { ...(subjects && { in: [...new Set([...subjects, memberId])] }), ...(after && { gt: after }) } },
       select: { memberId: true, everyonePhotoHidden: true }, orderBy: { memberId: "asc" }, take: COHORT_PAGE,
     });
     signal?.throwIfAborted();
-    const blocks = await readGameBlocks(db, memberId, page.map(profile => profile.memberId));
-    signal?.throwIfAborted();
     for (const profile of page) {
-      if (isHiddenBy(blocks, profile.memberId)) continue;
       ids.push(profile.memberId);
       if (profile.everyonePhotoHidden) photoHidden.add(profile.memberId);
     }

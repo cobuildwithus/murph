@@ -6403,6 +6403,7 @@ describe("hosted workspace runtime entrypoint", () => {test("reads workspace, im
           compression: HOSTED_WORKSPACE_SNAPSHOT_COMPRESSION,
           encryptedByteSize: encryptedBytes.byteLength,
           encryptedFilePath,
+          encryptedMd5: "0".repeat(32),
           encryptedObjectSha256: sha256HostedBundleHex(encryptedBytes),
           fileCount: snapshotFiles.size,
           plaintextArchiveSha256: sha256HostedBundleHex(manifestBytes),

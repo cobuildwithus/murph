@@ -31,6 +31,22 @@ export async function openProgress<T>(target: ProgressSealTarget, value: string,
   return opened;
 }
 
+/** Isolate unreadable individual picture records. A provider failure can affect only some roots. */
+export async function openNullableProgressMany<T>(entries: readonly (ProgressSealTarget & { value: string })[]): Promise<(T | null)[]> {
+  try {
+    const values = await openHostedUserSecureBoxStrings({ lane, invalidValue: "return-null", retainFailureInScopedCache: true,
+      entries: entries.map(target => ({ aad: aad(target), scope, userId: target.memberId, value: target.value })),
+    });
+    return values.map(value => {
+      try { return value === null ? null : JSON.parse(value) as T; } catch { return null; }
+    });
+  } catch {
+    const values: (T | null)[] = [];
+    for (const entry of entries) values.push(await openProgress<T>(entry, entry.value).catch(() => null));
+    return values;
+  }
+}
+
 /** Batch one owner's fields so sealing unwraps one root, outside transactions. */
 export async function sealProgressMany(memberId: string, entries: readonly (Omit<ProgressSealTarget, "memberId"> & { value: object })[]): Promise<string[]> {
   return sealHostedUserSecureBoxStrings({ lane, userId: memberId,
