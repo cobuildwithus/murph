@@ -1,6 +1,6 @@
 # One thing per result and row across the You tab
 
-Status: active
+Status: completed
 Created: 2026-12-06
 Updated: 2026-12-06
 
@@ -50,9 +50,17 @@ Updated: 2026-12-06
 - A value exactly on an exclusive limit draws no band: the band cannot show it outside.
 - A comparator result is listed and paged; the engine still leaves it out, so a row priced from an older draw
   stays a known class until pricing changes.
+- A worked-out value is read against the newest same-unit lab report of the same test, with its flag worked
+  out fresh from the worked-out value; with no such report it carries no range.
+- A flagged dot never sits on Healthy's edge: a model bar that would put it there is not sent.
+- A row whose years round to nothing and that has nothing to gain lists Healthy, which drops its bar under the
+  existing agreement rule. Lab-flagged rows stay in Needs work.
+- Rows below target but better than average (Needs work with negative years) are the owner's call and recorded
+  as by design in the checker.
 
 ## Verification
 
 - Commands to run: the cross-screen suite (default and all personas), health-you and health-wins suites,
   typecheck, lint, `pnpm complexity:diff`, changelog and PR-body checks, the local vault run.
 - Expected outcomes: all pass; vault classes remaining listed in the PR handoff by key only.
+Completed: 2026-12-06
