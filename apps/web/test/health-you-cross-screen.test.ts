@@ -36,9 +36,9 @@ const KNOWN: Record<string, string> = {
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, priced from an older draw (see row.reads-older-draw), lists Healthy.",
   "row.lab-normal-needs-work-no-gain": "A lab-normal result in green lists Needs work with no gain: factorList ignores the cost when the model's band says out.",
   // Years against lists, and what the app adds up.
-  "ios.flagged-keeping-you-young": "A result its lab flags lists Needs work but keeps the model's negative years; YouFactorSide.split puts it under Keeping you young.",
-  "ios.flagged-years-green": "The same row's years print green (youYears colours by sign).",
-  "ios.needs-work-keeping-you-young": "Any Needs work blood row with negative years sits under Keeping you young on the blood sheet.",
+  "ios.flagged-keeping-you-young:older-draw": "The page's newest draw is flagged while the row reads an older one the engine can price (see row.reads-older-draw), so the row carries no labFlag.",
+  "ios.flagged-years-green:older-draw": "The same row's years print green.",
+  "ios.needs-work-keeping-you-young": "A Needs work blood row with negative years and no lab flag (rows.needs-work-but-young, by design) sits under Keeping you young on the blood sheet.",
   "ios.healthy-aging-you": "A Healthy blood row with positive years (low-normal HbA1c) sits under Aging you on the blood sheet.",
   "rows.needs-work-but-young": "Model design: zones measure against the target, years against an average person, so below target but above average lists Needs work with negative years.",
   "rows.needs-work-but-young:lab": "The same, for a lab row.",

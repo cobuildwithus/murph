@@ -689,10 +689,10 @@ describe("dated private replica projections", () => {
     expect(JSON.stringify(typical.age)).toBe(JSON.stringify(none.age));
     const priced = (all: Map<string, Factor>) => [...all].map(([at, f]) => [at, f.years, f.yearsText, f.gain]);
     expect(JSON.stringify(priced(withRows))).toBe(JSON.stringify(priced(noneRows)));
-    // A row moves only where its lab printed no range, and then only its bar, its list and how its move reads.
+    // A row moves only where its lab printed no range, and then only its bar, its list, its lab flag and how its move reads.
     const moved = [...withRows].filter(([at, f]) => JSON.stringify(f) !== JSON.stringify(noneRows.get(at)));
     expect(moved.length).toBeGreaterThan(0);
-    const unmoved = (f: Factor) => JSON.stringify({ ...f, bar: null, list: null, change: null });
+    const unmoved = (f: Factor) => JSON.stringify({ ...f, bar: null, list: null, change: null, labFlag: undefined });
     for (const [at, f] of moved) {
       expect(unranged.has(String(f.markerKey)), at).toBe(true);
       expect(unmoved(f), at).toBe(unmoved(noneRows.get(at)!));

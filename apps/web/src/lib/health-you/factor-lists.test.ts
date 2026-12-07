@@ -726,7 +726,8 @@ it("lists a result its own lab flags high or low in Needs work with the model's 
     const unflagged = reported(marker, unit, value), row = reported(marker, unit, value, range);
     expect(unflagged).toMatchObject({ list: "healthy", gain: null });
     expect(toneAt(unflagged.bar!)).toContain("healthy");
-    expect(row).toEqual({ ...unflagged, list: "needsWork", bar: row.bar });
+    // The row says its lab flags it, so the app keeps it out of what keeps the member young.
+    expect(row).toEqual({ ...unflagged, list: "needsWork", labFlag: value < range.low ? "low" : "high", bar: row.bar });
     expect(tones(row)).toEqual(drawn);
     // Healthy runs exactly between the lab's two limits, each labelled where it sits.
     expect(labels(row)).toEqual([String(range.low), String(range.high)]);
@@ -764,7 +765,7 @@ it("reads an eGFR worked out from newer creatinine against its lab's own range, 
   const reportedRate = read([same], [own, labDraw("egfr", 115, rate)]);
   expect(reportedRate).toMatchObject({ value: "115", list: "healthy" });
   const flagged = read([same], [own, labDraw("egfr", 115, rate, { low: 60, high: 110 })]);
-  expect(flagged).toEqual({ ...reportedRate, list: "needsWork", bar: flagged.bar });
+  expect(flagged).toEqual({ ...reportedRate, list: "needsWork", labFlag: "high", bar: flagged.bar });
   expect(labels(flagged)).toEqual(["60", "110"]);
   expect(toneAt(flagged.bar!)).toBe("near");
 });

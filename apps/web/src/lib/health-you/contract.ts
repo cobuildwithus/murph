@@ -48,6 +48,12 @@ const factor = z.object({
   years: n,
   yearsText: s,
   list: z.enum(["needsWork", "healthy"]).optional(),
+  /**
+   * The member's own lab flags the reading this row reads high or low. The row is in Needs work and its years stay
+   * the model's, which can say it keeps the member young, so the app keeps it out of what keeps them young and
+   * mutes its years. Absent otherwise.
+   */
+  labFlag: z.enum(["high", "low"]).optional(),
   gain: n.positive().nullable().optional(),
   bar: factorBar.nullable().optional(),
   lifestyle: z.literal(true).optional(),

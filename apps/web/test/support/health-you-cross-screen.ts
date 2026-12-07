@@ -411,13 +411,18 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       const labFlagged = rowFlag === "high" || rowFlag === "low";
       labFlaggedRow = labFlagged;
       if (labFlagged && f.list !== "needsWork") add("row.flagged-listed-healthy", f.key);
+      // The row says its lab flags it, so the app can keep it out of what keeps the member young.
+      if ((f.labFlag ?? null) !== (labFlagged ? rowFlag : null)) add("row.lab-flag-field", f.key, `${f.labFlag} / ${rowFlag}`);
       if (flagged(page) && !labFlagged && f.list === "healthy") add("row.page-flagged-row-healthy", f.key, `${page.flag}`);
       if (labFlagged && dotGreen) add("row.flagged-dot-in-green", f.key);
       if (labFlagged && f.bar && !dotGreen && dot.includes("healthy")) add("row.flagged-dot-on-green-edge", f.key);
-      if ((labFlagged || flagged(page)) && side === "young")
-        add("ios.flagged-keeping-you-young", f.key, `${page.flag}, years ${f.yearsText}`);
-      if ((labFlagged || flagged(page)) && f.years < 0 && iosYearsColour(f.years) === "sage")
-        add("ios.flagged-years-green", f.key, f.yearsText);
+      // With `labFlag` the app keeps the row out of Keeping you young and mutes its years. A page flagged past the
+      // draw the row reads gives the row none.
+      const unflaggedRow = labFlagged ? "" : ":older-draw";
+      if ((labFlagged || flagged(page)) && !f.labFlag && side === "young")
+        add("ios.flagged-keeping-you-young" + unflaggedRow, f.key, `${page.flag}, years ${f.yearsText}`);
+      if ((labFlagged || flagged(page)) && !f.labFlag && f.years < 0 && iosYearsColour(f.years) === "sage")
+        add("ios.flagged-years-green" + unflaggedRow, f.key, f.yearsText);
       // A lab-normal result with a range: green is the lab's range and the dot is in it.
       if (sameDraw && rowFlag === "normal" && page.labRange) {
         if (!f.bar) add("row.lab-range-no-bar", f.key, page.labRange.source ?? "lab");
@@ -478,7 +483,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
   const sideTenths = sheet.reduce((s, f) => s + (iosSide(f) === "neither" ? 0 : tenths(f.years)), 0);
   if (sideTenths !== tenths(blood.years)) add("ios.blood-sides-differ-from-total", "blood", `${sideTenths / 10} vs ${blood.years}`);
   for (const f of sheet) {
-    if (f.list === "needsWork" && iosSide(f) === "young") add("ios.needs-work-keeping-you-young", f.key, f.yearsText);
+    if (f.list === "needsWork" && !f.labFlag && iosSide(f) === "young") add("ios.needs-work-keeping-you-young", f.key, f.yearsText);
     if (f.list === "healthy" && iosSide(f) === "aging") add("ios.healthy-aging-you", f.key, f.yearsText);
   }
   return out;

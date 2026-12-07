@@ -713,6 +713,8 @@ function workedOut(k: string, parts: string[], row: Contribution, { markers, evi
     ...(range && { range }), ...(!report.range && typical && { rangeSource: "murph" as const }), workedOut: true };
 }
 const flagged = (lab: Pick<MarkerInput, "flag"> | null | undefined) => lab?.flag === "high" || lab?.flag === "low";
+/** A row's lab flag, for the app to keep a flagged reading out of what keeps a member young. */
+const flagOf = (lab: MarkerInput | null) => lab?.flag === "high" || lab?.flag === "low" ? { labFlag: lab.flag } : {};
 
 /** A comparable earlier reading, and how many weeks back the row read it. */
 type Earlier = NonNullable<ReturnType<typeof earlierReading>>;
@@ -755,7 +757,8 @@ function listFields(k: string, input: YouInputs, current: Score, tenths: number,
   const better = ({ row }: Earlier) => scale!.priced ? pricedMove(k, input, current, row, kept) : movedCloser(point, scale!.read(row));
   const shown = labBar(k, input, current, lab) ?? { scale, better, bar: drawnBar(scale, point?.at, list, gain ?? tenths / 10, texts,
     priced => ownLines(k, input, current, priced, Number(point!.nearest), kept), flagged(lab)) };
-  const bar: Factor["bar"] = shown.bar, fields: Pick<Factor, "list" | "bar" | "gain" | "change"> = { list, bar, gain };
+  const bar: Factor["bar"] = shown.bar;
+  const fields: Pick<Factor, "list" | "labFlag" | "bar" | "gain" | "change"> = { list, ...flagOf(lab), bar, gain };
   // A row says how it moved only beside the bar that shows where healthy is.
   const before = bar && earlierReading(k, now, weeks);
   if (!bar || !shown.scale || !before) return fields;
