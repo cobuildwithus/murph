@@ -12,17 +12,17 @@ function entity(family: "experiment" | "event", kind: string, date: string, attr
   };
 }
 
-function experiment(modality: string, month: string, targetSessions: number) {
+function experiment(modality: string, month: string, targetSessions: number,
+  baselineStart = month + "-01", analysisPlan = { primaryBiomarkerKey: "biomarker:resting-heart-rate", desiredDirection: "decrease" }) {
   const slug = modality.toLowerCase();
-  const runPlan = { modality, baselineStart: month + "-01", baselineEnd: month + "-04",
+  const runPlan = { modality, baselineStart, baselineEnd: month + "-04",
     interventionStart: month + "-05", interventionEnd: month + "-23", targetSessions,
     schedule: { kind: "dailyLocal", localTime: "08:30", timeZone: "UTC" } };
   const row = entity("experiment", "experiment", runPlan.baselineStart, {});
   row.experimentSlug = slug;
   row.status = "completed";
   row.attributes = { docType: "experiment", schemaVersion: "murph.frontmatter.experiment.v1", experimentId: row.entityId,
-    title: modality, slug, status: row.status, startedOn: runPlan.baselineStart, runPlan,
-    analysisPlan: { primaryBiomarkerKey: "biomarker:resting-heart-rate", desiredDirection: "decrease" } };
+    title: modality, slug, status: row.status, startedOn: runPlan.baselineStart, runPlan, analysisPlan };
   return row;
 }
 
@@ -46,9 +46,25 @@ export async function experimentReplica() {
       entity("event", "observation", month + "-" + day, { dayKey: month + "-" + day, metric: "resting_heart_rate",
         unit: "bpm", value: day === "02" ? 66 : 61, source: "device" }))),
   ];
+  return buildReplica(entities, ["meditation", "running"], "2025-05-27");
+}
+
+export function nightlySleepReplica() {
+  const trial = experiment("Stretching", "2025-04", 12, "2025-03-01",
+    { primaryBiomarkerKey: "biomarker:total-sleep-minutes", desiredDirection: "increase" });
+  const sleep = (date: string, hours: number) => entity("event", "observation", date, {
+    dayKey: date, metric: "total-sleep-minutes", unit: "hours", value: hours, source: "device",
+  });
+  // Reverse the input order and leave gaps in both windows.
+  const march = Array.from({ length: 31 }, (_, i) => sleep("2025-03-" + String(i + 1).padStart(2, "0"), (360 + i) / 60));
+  return buildReplica([trial, sleep("2025-04-24", 10), sleep("2025-04-23", 8), sleep("2025-04-15", 7.5),
+    sleep("2025-04-05", 7), sleep("2025-04-04", 6.75), ...march.reverse(), sleep("2025-02-28", 5)],
+    ["stretching"], "2025-04-25");
+}
+
+function buildReplica(entities: CanonicalEntity[], slugs: string[], asOf: string) {
   const vault = createVaultReadModel({ vaultRoot: "/virtual/experiment-logs", entities, metadata: { timezone: "UTC" } });
-  const asOf = "2025-05-27";
   const { metricPoints } = buildMetricProjection(vault);
-  const experimentOutcomes = ["meditation", "running"].map(slug => analyzeExperimentOutcome(vault, slug, { asOf, metricPoints }));
+  const experimentOutcomes = slugs.map(slug => analyzeExperimentOutcome(vault, slug, { asOf, metricPoints }));
   return createBrowserVaultReplica({ vault, metricPoints, experimentOutcomes, generatedAt: asOf + "T12:00:00Z", sourceBundleHash: "a".repeat(64) });
 }
