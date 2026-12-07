@@ -23,9 +23,9 @@ const factorBar = z.object({
   you: position,
   /**
    * The member's value as the bar writes it, short enough to print under the dot: "6.9k", "36.3%", "8h 4m",
-   * or the first question's answer of a joint one. `labels` are written the same way. Where the short text
-   * would read as another value's label, the value is written whole: "10,960" beside "11k", or the whole
-   * joint answer. Two numbers that round to one text are both written with the decimals that tell them
+   * or a joint answer whole ("Every day, living alone"), whose end labels are its first question's answers.
+   * `labels` are written the same way. Where the short text would read as another value's label, the value is
+   * written whole: "10,960" beside "11k". Two numbers that round to one text are both written with the decimals that tell them
    * apart: "25.04" beside "25", "4.23" beside "4.21". A view saved before this field has none, and the
    * row's `value` stands in.
    */
@@ -48,6 +48,12 @@ const factor = z.object({
   years: n,
   yearsText: s,
   list: z.enum(["needsWork", "healthy"]).optional(),
+  /**
+   * The member's own lab flags the reading this row reads high or low. The row is in Needs work and its years stay
+   * the model's, which can say it keeps the member young, so the app keeps it out of what keeps them young and
+   * mutes its years. Absent otherwise.
+   */
+  labFlag: z.enum(["high", "low"]).optional(),
   gain: n.positive().nullable().optional(),
   bar: factorBar.nullable().optional(),
   lifestyle: z.literal(true).optional(),
@@ -243,7 +249,19 @@ const section = z.object({
 });
 // Normal is inside the lab's range; null means the lab gave no range to read.
 const labFlag = z.enum(["high", "low", "normal"]).nullable();
-const markerSummary = z.object({ key: s, label: s, value: n, unit: s, flag: labFlag });
+/** The lab printed the result past `value`: "<0.2" is a value below 0.2. Absent for an exact result. */
+const comparator = z.enum(["<", "<=", ">", ">="]).optional();
+/**
+ * Murph worked `value` out from other results, such as eGFR from a newer creatinine, and the row that opens the
+ * result shows the same value. No lab printed it; its flag and range are the latest lab report's range for that test.
+ */
+const workedOut = z.literal(true).optional();
+/**
+ * The value as every screen writes it, its comparator included: "0.85", "250", "<0.2". The row that opens the
+ * result writes its value the same way. Absent on a view saved before it.
+ */
+const valueText = s.optional();
+const markerSummary = z.object({ key: s, label: s, value: n, valueText, unit: s, flag: labFlag, comparator, workedOut });
 const blood = z.object({
   latest: maybe(date),
   years: n,
@@ -261,9 +279,12 @@ const marker = z.object({
   key: s,
   label: s,
   value: n,
+  valueText,
   unit: s,
   // Defaults let a cache written before these fields still say the view was ready.
   flag: labFlag.default(null),
+  comparator,
+  workedOut,
   /**
    * The reporting lab's own range for the latest reading, in its unit; one side can be open. `source: "murph"`
    * marks Murph's typical adult range, sent when the lab gave none: an app labels it as typical, not the lab's.

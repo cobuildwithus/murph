@@ -37,7 +37,7 @@ import { assessmentInputs, localPressureTime, pressureInputs, type AcceptedAnswe
 import { projectedWorkout } from "../health-time/workout-source";
 import { overlayPendingDemographics } from "../member-actions/pending";
 import type { AcceptedDemographicsPatch, ProjectedDemographics } from "./accepted-answers";
-import { labFlag, type MarkerInput, type YouInputs } from "./evidence";
+import { labFlag, printedDecimals, type MarkerInput, type YouInputs } from "./evidence";
 import { labReferenceBounds } from "../health-wins/lab-inputs";
 import { typicalRange } from "./typical-ranges";
 
@@ -555,21 +555,19 @@ function recordMetric(
 
 // Source-unit catalog entries may retain an arbitrary reporting unit. Only publish a unit the catalog can name.
 function markerReading(row: BrowserVaultLabResultRow, unit: string | null, canonical: string | null) {
-  if (
-    row.comparator !== null ||
-    row.normalizedValue === null ||
-    !Number.isFinite(row.normalizedValue) ||
-    !unit
-  )
-    return null;
+  if (row.normalizedValue === null || !Number.isFinite(row.normalizedValue) || !unit) return null;
   if (!isKnownLabUnit(unit) && normalizeUnit(canonical) !== unit) return null;
   // An unreadable range is no range: the lab's own flag still counts.
   const range = labReferenceBounds(row) ?? undefined;
+  const { comparator } = row;
   return {
     value: row.normalizedValue,
+    // A value the vault converted from other units carries no printed precision.
+    ...(row.value === row.normalizedValue && { decimals: printedDecimals(row.value) }),
     unit: unit === "percent" ? "%" : unit,
-    flag: labFlag(row.normalizedValue, row.flag, range),
+    flag: labFlag(row.normalizedValue, row.flag, range, comparator ?? undefined),
     ...(range && { range }),
+    ...(comparator && { comparator }),
     ...((row.flag === "abnormal" || row.flag === "critical") && { abnormal: true as const }),
   };
 }
@@ -620,7 +618,10 @@ function displayReading(
   canonical: string | null,
 ) {
   const bounds = fields[modelKey] ?? lookup(model.candidates, modelKey) ?? lookup(model.lipids, modelKey);
-  const reading = row.parentResultStatus !== "pending" && markerReading(row, unit, canonical);
+  const reading =
+    row.parentResultStatus !== "pending" &&
+    comparableLabSpecimen(modelKey, row.specimenKind) &&
+    markerReading(row, unit, canonical);
   const valid =
     reading &&
     !(
@@ -676,11 +677,12 @@ function urinalysisRow(row: BrowserVaultLabResultRow, key: string, readable: boo
 type LabCandidate = { row: BrowserVaultLabResultRow; key: string; reading: ReturnType<typeof displayReading> };
 /**
  * One day's reading a lab printed in two units, one of them the unit Murph reads it in: the copy converted from the
- * other unit goes when it agrees to within 1% with a printed copy Murph can read (released, final, exact, in a unit it
- * reads and from a specimen that counts), so its rounding never contradicts the printed copy.
+ * other unit goes when it agrees to within 1% with a printed copy Murph can read (released, final, exact or past the
+ * same limit as it, in a unit it reads and from a specimen that counts), so its rounding never contradicts the
+ * printed copy.
  */
 function convertedCopies(candidates: LabCandidate[]) {
-  const slot = ({ row, key }: LabCandidate) => [key, row.date, row.normalizedUnit].join("|");
+  const slot = ({ row, key }: LabCandidate) => [key, row.date, row.normalizedUnit, row.comparator ?? ""].join("|");
   const converted = (row: BrowserVaultLabResultRow) =>
     row.unit !== null && normalizeUnit(row.unit) !== normalizeUnit(row.normalizedUnit);
   const printed = new Map<string, number[]>();
@@ -726,9 +728,11 @@ function addLabDraw(entry: LabEntry, byMarker: Map<string, LabDraw[]>, display: 
   display.set(draw, {
     date: row.date,
     key,
+    analyte: labs[marker]?.[0] ?? marker,
     label: youLabel(marker) ?? youLabel(key)!,
     ...reading,
     ...(typical && { typical }),
+    ...(draw.collected && { collected: draw.collected }),
     system: markerSystem(marker),
     modelKey,
   });
@@ -759,9 +763,7 @@ function readLabs(
     // Keep the existing scoring and marker horizon, independently of report recency.
     if (!def || row.date < from) continue;
     const modelKey = labFactorKey(marker, unit, row);
-    const reading = comparableLabSpecimen(modelKey, row.specimenKind)
-      ? displayReading(row, modelKey, unit, def.canonicalUnit ?? null)
-      : null;
+    const reading = displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
     if (!urinalysisRow(row, def.key, reading !== null))
       candidates.push({ row, key: def.key, reading, marker, unit, observation, modelKey });
   }

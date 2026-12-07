@@ -9,7 +9,10 @@ export interface LabBounds {
 }
 export interface MarkerInput {
   date: string;
+  /** The lab catalog's key for the result, as its report named it. */
   key: string;
+  /** What the result measures, the same under every catalog key it arrives under: eGFR and eGFR CKD-EPI are one. */
+  analyte: string;
   label: string;
   value: number;
   unit: string;
@@ -24,20 +27,37 @@ export interface MarkerInput {
   typical?: LabBounds;
   /** The lab marked it abnormal or critical without saying high or low. */
   abnormal?: true;
+  /** The result was printed past `value`, such as "<0.2". The age never reads it. */
+  comparator?: "<" | "<=" | ">" | ">=";
+  /** Murph worked the value out from other results (eGFR from creatinine): no lab printed it. */
+  workedOut?: true;
+  /** How many decimals the lab printed, up to two. Absent for a value converted from other units. */
+  decimals?: number;
+  /** When the sample was collected, where the report says: a day's latest draw is that day's reading. */
+  collected?: string;
   modelKey?: string;
 }
 /**
  * The lab's own high, low or normal wins. Otherwise the value against the lab's
  * range decides, except that a range never clears a result the lab marked abnormal.
+ * A result printed past its value ("<0.2") takes the value's flag only when every
+ * value past it has the same one: below a low limit is low, and below a value in
+ * range is in range only with no low limit.
  */
-export function labFlag(value: number, labFlag: string | null, range: LabBounds | undefined): MarkerInput["flag"] {
+export function labFlag(value: number, labFlag: string | null, range: LabBounds | undefined,
+  comparator?: MarkerInput["comparator"]): MarkerInput["flag"] {
   if (labFlag === "high" || labFlag === "low" || labFlag === "normal") return labFlag;
   if (!range || (range.low === undefined && range.high === undefined)) return null;
   const past = (bound: number | undefined, side: 1 | -1) =>
     bound !== undefined && ((value - bound) * side > 0 || (range.exclusive === true && value === bound));
   const flag = past(range.low, -1) ? "low" : past(range.high, 1) ? "high" : "normal";
-  return flag === "normal" && labFlag !== null && labFlag !== "unknown" ? null : flag;
+  if (flag === "normal" && labFlag !== null && labFlag !== "unknown") return null;
+  if (!comparator) return flag;
+  const below = comparator.startsWith("<");
+  return flag === (below ? "low" : "high") || (flag === "normal" && (below ? range.low : range.high) === undefined) ? flag : null;
 }
+/** How many decimals a lab printed a value with, up to two. */
+export const printedDecimals = (value: number) => Math.min(String(value).split(".")[1]?.length ?? 0, 2);
 export type SavedChoice = { value: string | number; date?: string; expired: boolean };
 export interface YouInputs {
   asOf: string;

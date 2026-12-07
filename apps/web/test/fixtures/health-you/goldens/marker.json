@@ -2,6 +2,7 @@
   "key": "alkaline-phosphatase",
   "label": "Alkaline phosphatase",
   "value": 66,
+  "valueText": "66",
   "unit": "U/L",
   "flag": "normal",
   "labRange": {

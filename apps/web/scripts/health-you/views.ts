@@ -10,7 +10,7 @@ import { bundleSchema } from "../../src/lib/health-you/contract";
 
 import { markerSystem, youLabel } from "../../src/lib/health-you/labels";
 import { buildViews, emptyYou } from "../../src/lib/health-you/views";
-import { labFlag, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
+import { labFlag, printedDecimals, type LabBounds, type YouInputs } from "../../src/lib/health-you/evidence";
 import { typicalRange } from "../../src/lib/health-you/typical-ranges";
 import { resolveLabResultMetricDefinition } from "@murphai/health-metrics";
 
@@ -91,11 +91,13 @@ for (const [name, id] of [
       label: youLabel(String(r.marker))!,
       unit: String(r.unit),
       value,
+      decimals: printedDecimals(value),
       system: markerSystem(String(r.marker)),
       flag: labFlag(value, null, range),
       ...(range && { range }),
       ...(typical && { typical }),
       modelKey: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
+      analyte: lookup(model.labs, r.marker)?.[0] ?? String(r.marker),
     }];
   });
   const bundle = bundleSchema.parse(

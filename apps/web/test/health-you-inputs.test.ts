@@ -532,6 +532,26 @@ describe("dated private replica projections", () => {
         expect([markers.albumin?.value, markers.creatinine?.value, markers.glucose?.value]).toEqual([4.2, 0.9002, 90.091]);
       }
   });
+  it("keeps an exact reading converted from another unit beside a printed copy that only gives a limit", () => {
+    const r = replica();
+    r.metricRows = [];
+    const row: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "limit", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "creatinine", biomarkerKey: null, analyte: "Creatinine",
+      sourceLabel: null, labName: null, textValue: null, comparator: "<", drawId: "draw-c",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: null, unit: "mg/dL", value: 0.9, normalizedUnit: "mg/dL", normalizedValue: 0.9,
+    };
+    const exact = { ...row, id: "exact", comparator: null, unit: "µmol/L", value: 79.6, normalizedValue: 0.9002 };
+    for (const rows of [[row, exact], [exact, row]]) {
+      r.labResultRows = rows;
+      // "<0.9" says only that the value is below 0.9, so it cannot stand in for the exact reading the age reads.
+      expect(engineLabs(read(r), "creatinine")).toContainEqual([today, 0.9002, "mg/dL"]);
+    }
+    // Two copies past the same limit are one reading: the converted one goes.
+    r.labResultRows = [row, { ...exact, id: "limit-converted", comparator: "<" }];
+    expect(read(r).markers.filter((m) => m.key === "creatinine").map((m) => [m.value, m.comparator])).toEqual([[0.9, "<"]]);
+  });
   it("reads each marker's flag and range from the reporting lab, in the unit it shows", () => {
     const r = replica();
     r.metricRows = [];
@@ -587,7 +607,8 @@ describe("dated private replica projections", () => {
       labRange: { low: 70.271, high: 99.1001, unit: "mg/dL" },
     });
     expect(markers.glucose.whatRaisesIt).toBeTruthy();
-    expect(markers.apob.labRange).toEqual({ low: null, high: 90, unit: "mg/dL" });
+    // On a limit its lab leaves out, 90 is high, and a band would draw it on Healthy's edge.
+    expect(markers.apob.labRange).toBeNull();
     // The lab's Normal with no range of its own stands on Murph's typical range, marked as Murph's.
     expect(markers.albumin.labRange).toEqual({ low: 3.5, high: 5, unit: "g/dL", source: "murph" });
     // The lab's High inside its own range stands, with no band to contradict it.
@@ -632,6 +653,159 @@ describe("dated private replica projections", () => {
       expect(marker(rows)).toMatchObject({ flag: "normal", labRange: null });
     }
     expect(marker([row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }])).toBeUndefined();
+    // Copies of the newest day that disagree leave the latest day that tells one value standing.
+    const earlier = { ...ranged, id: "ast-earlier", drawId: "draw-g", date: offset(today, -30), value: 24, normalizedValue: 24 };
+    expect(marker([earlier, row, { ...row, id: "ast-other", drawId: "draw-e", value: 31, normalizedValue: 31 }]))
+      .toMatchObject({ value: 24, flag: "normal", history: [{ date: offset(today, -30), value: 24 }] });
+  });
+  it("lists one result for a test whatever catalog key each report names it by, and opens it from its row", () => {
+    const r = replica();
+    r.metricRows = [];
+    const older: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "egfr-old", date: offset(today, -90),
+      observedAt: offset(today, -90) + "T09:00:00Z", metricKey: "egfr", biomarkerKey: null, analyte: "eGFR",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-old",
+      fastingStatus: "unknown", parentResultStatus: "abnormal", flag: "low", specimenKind: "serum",
+      referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 55, normalizedUnit: "mL/min/1.73m^2", normalizedValue: 55,
+    };
+    const newer = { ...older, id: "egfr-new", date: today, observedAt: today + "T09:00:00Z", metricKey: "egfr-ckd-epi",
+      drawId: "draw-new", parentResultStatus: "normal" as const, flag: "normal" as const, value: 82, normalizedValue: 82 };
+    r.labResultRows = [older, newer];
+    const views = buildViews(read(r));
+    // One result, at its newest draw, with both draws in its history; the older low no longer sits in Worth a look.
+    expect(Object.keys(views.markers)).toEqual(["egfr-ckd-epi"]);
+    expect(views.markers["egfr-ckd-epi"]).toMatchObject({ value: 82, flag: "normal",
+      history: [{ date: offset(today, -90), value: 55 }, { date: today, value: 82 }] });
+    expect(views.blood.worthALook).toEqual([]);
+    expect(views.blood.all.total).toBe(1);
+    const row = views.you.factors.find(f => f.key === "egfr");
+    expect(row).toMatchObject({ detail: "marker", markerKey: "egfr-ckd-epi" });
+  });
+  it("reads a day's latest draw of a test under any catalog key, and sets aside one draw's names that disagree", () => {
+    const r = replica();
+    r.metricRows = [];
+    const at = (day: string, time: string) => ({ date: day, observedAt: `${day}T${time}:00Z`, collectedAt: `${day}T${time}:00Z` });
+    const earlier: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "egfr-earlier", ...at(offset(today, -60), "09:00"),
+      metricKey: "egfr", biomarkerKey: null, analyte: "eGFR", sourceLabel: null, labName: null, textValue: null,
+      comparator: null, drawId: "draw-earlier", fastingStatus: "unknown", parentResultStatus: "normal", flag: "normal",
+      specimenKind: "serum", referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 94,
+      normalizedUnit: "mL/min/1.73m^2", normalizedValue: 94,
+    };
+    const morning = { ...earlier, id: "egfr-morning", ...at(today, "09:00"), drawId: "draw-morning", value: 91, normalizedValue: 91 };
+    const afternoon = { ...morning, id: "egfr-afternoon", ...at(today, "15:00"), metricKey: "egfr-ckd-epi",
+      drawId: "draw-afternoon", parentResultStatus: "abnormal" as const, flag: "low" as const, value: 41, normalizedValue: 41 };
+    for (const rows of [[earlier, morning, afternoon], [earlier, afternoon, morning]]) {
+      r.labResultRows = rows;
+      const views = buildViews(read(r));
+      expect(Object.keys(views.markers)).toEqual(["egfr-ckd-epi"]);
+      expect(views.markers["egfr-ckd-epi"]).toMatchObject({ value: 41, flag: "low",
+        history: [{ date: offset(today, -60), value: 94 }, { date: today, value: 41 }] });
+      expect(views.blood.worthALook.map(m => m.key)).toEqual(["egfr-ckd-epi"]);
+      expect(views.you.factors.find(f => f.key === "egfr")).toMatchObject({ value: "41", markerKey: "egfr-ckd-epi" });
+    }
+    // One draw printed under two names with two values tells nothing that day; the latest day that tells one stands.
+    r.labResultRows = [earlier, morning, { ...afternoon, ...at(today, "09:00"), drawId: "draw-morning" }];
+    expect(buildViews(read(r)).markers.egfr).toMatchObject({ value: 94, flag: "normal" });
+  });
+  it("shows a value worked out from a newer result on its result page, as the row shows it", () => {
+    const r = replica();
+    r.metricRows = [];
+    const egfr: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "egfr-lab", date: offset(today, -120),
+      observedAt: offset(today, -120) + "T09:00:00Z", metricKey: "egfr", biomarkerKey: null, analyte: "eGFR",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-old",
+      fastingStatus: "unknown", parentResultStatus: "normal", flag: "normal", specimenKind: "serum",
+      referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 88, normalizedUnit: "mL/min/1.73m^2", normalizedValue: 88,
+    };
+    const creatinine = { ...egfr, id: "creatinine-new", date: today, observedAt: today + "T09:00:00Z", metricKey: "creatinine",
+      analyte: "Creatinine", drawId: "draw-new", referenceRange: { low: 0.7, high: 1.3 }, unit: "mg/dL", value: 1.9,
+      normalizedUnit: "mg/dL", normalizedValue: 1.9, flag: "high" as const };
+    r.labResultRows = [egfr, creatinine];
+    const input = read(r), views = buildViews(input);
+    const worked = Number(score(input.evidence, today)!.rows.egfr.value);
+    expect(worked).toBeLessThan(60);
+    const page = views.markers.egfr;
+    // The page's newest point is the row's worked-out value, read against the lab's eGFR range.
+    expect(page).toMatchObject({ value: worked, workedOut: true, flag: "low", labRange: { low: 60, high: null },
+      history: [{ date: offset(today, -120), value: 88 }, { date: today, value: worked }] });
+    expect(views.blood.worthALook.map(m => m.key)).toContain("egfr");
+    expect(views.you.factors.find(f => f.key === "egfr")).toMatchObject({ markerKey: "egfr", list: "needsWork" });
+  });
+  it("opens a fasting glucose row on its fasting draws alone, and lists glucose once", () => {
+    const r = replica();
+    r.metricRows = [];
+    const fasting: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "glucose-fasting", date: offset(today, -30),
+      observedAt: offset(today, -30) + "T08:00:00Z", metricKey: "glucose", biomarkerKey: null, analyte: "Glucose",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-fasting",
+      fastingStatus: "fasting", parentResultStatus: "normal", flag: "normal", specimenKind: "serum",
+      referenceRange: { low: 65, high: 99 }, unit: "mg/dL", value: 92, normalizedUnit: "mg/dL", normalizedValue: 92,
+    };
+    const after = { ...fasting, id: "glucose-after", date: today, observedAt: today + "T13:00:00Z", drawId: "draw-after",
+      fastingStatus: "non_fasting" as const, flag: "high" as const, value: 131, normalizedValue: 131 };
+    r.labResultRows = [fasting, after];
+    const views = buildViews(read(r));
+    expect(views.markers.glucose).toMatchObject({ value: 131, flag: "high" });
+    expect(views.markers["fasting-glucose"]).toMatchObject({ value: 92, flag: "normal", label: youLabel("fasting_glucose"),
+      history: [{ date: offset(today, -30), value: 92 }] });
+    // The list holds glucose once; the fasting result is the row's alone.
+    expect(views.blood.all.systems.flatMap(s => s.markers).map(m => m.key)).toEqual(["glucose"]);
+    expect(views.blood.all.total).toBe(1);
+    expect(views.you.factors.find(f => f.key === "fastingGlucose")).toMatchObject({ value: "92", markerKey: "fasting-glucose" });
+  });
+  it("lists a result printed past a value as the newest, flagged only where every value past it is", () => {
+    const r = replica();
+    r.metricRows = [];
+    const exact: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "crp-exact", date: offset(today, -60),
+      observedAt: offset(today, -60) + "T09:00:00Z", metricKey: "hs-crp", biomarkerKey: null, analyte: "hs-CRP",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-exact",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: { high: 3 }, unit: "mg/L", value: 1.4, normalizedUnit: "mg/L", normalizedValue: 1.4,
+    };
+    const past = (comparator: "<" | ">", value: number, referenceRange: { low?: number; high?: number }) => ({ ...exact,
+      id: "crp-past", date: today, observedAt: today + "T09:00:00Z", drawId: "draw-past", comparator, value,
+      normalizedValue: value, referenceRange });
+    const marker = (newer: typeof exact) => {
+      r.labResultRows = [exact, newer];
+      return buildViews(read(r)).markers["hs-crp"];
+    };
+    // Below a value in range, with no low limit, is in range, and the older exact draw is history, not the latest.
+    expect(marker(past("<", 0.2, { high: 3 }))).toMatchObject({ value: 0.2, comparator: "<", flag: "normal",
+      labRange: { high: 3 }, history: [{ value: 1.4 }, { value: 0.2 }] });
+    // Below a value already under the low limit is low; above one over the high limit is high.
+    expect(marker(past("<", 0.5, { low: 1, high: 3 }))).toMatchObject({ comparator: "<", flag: "low" });
+    expect(marker(past(">", 10, { high: 3 }))).toMatchObject({ comparator: ">", flag: "high" });
+    // Below a value inside a range with a low limit could be either side of it: no flag, and no band to contradict.
+    expect(marker(past("<", 2, { low: 1, high: 3 }))).toMatchObject({ comparator: "<", flag: null, labRange: null });
+    // The lab's own word stands.
+    expect(marker({ ...past("<", 2, { low: 1, high: 3 }), flag: "normal" })).toMatchObject({ flag: "normal" });
+    // The age never reads it.
+    expect(read(r).evidence.labs?.find(row => row.date === today)?.comparator).toBe("<");
+  });
+  it("writes a lab result one way on its row, its bar and its result: as its lab printed it, up to two decimals", () => {
+    const r = replica();
+    r.metricRows = [];
+    const printed: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "creatinine", date: today,
+      observedAt: today + "T09:00:00Z", metricKey: "creatinine", biomarkerKey: null, analyte: "Creatinine",
+      sourceLabel: null, labName: null, textValue: null, comparator: null, drawId: "draw-c",
+      fastingStatus: "unknown", parentResultStatus: "unknown", flag: null, specimenKind: "serum",
+      referenceRange: { low: 0.57, high: 1.05 }, unit: "mg/dL", value: 0.85, normalizedUnit: "mg/dL", normalizedValue: 0.85,
+    };
+    const shown = (row: typeof printed) => {
+      r.labResultRows = [row];
+      const views = buildViews(read(r)), factor = views.you.factors.find(f => f.key === "creatinine");
+      return { page: views.markers.creatinine.valueText, row: factor?.value, bar: factor?.bar?.youText,
+        labels: factor?.bar?.labels.map(label => label.text) };
+    };
+    expect(shown(printed)).toEqual({ page: "0.85", row: "0.85", bar: "0.85", labels: ["0.57", "1.05"] });
+    // Converted from µmol/L, the value has no printed precision, so every screen writes one decimal.
+    expect(shown({ ...printed, value: 75, unit: "µmol/L", normalizedValue: 75 / 88.4 }))
+      .toMatchObject({ page: "0.8", row: "0.8", bar: "0.8" });
+    // A result printed past a value carries its comparator.
+    expect(shown({ ...printed, comparator: "<", value: 0.3, normalizedValue: 0.3, referenceRange: { high: 1.05 } }).page).toBe("<0.3");
   });
   it("reads a result its lab sent with no range on Murph's typical range, never over the lab's own word", () => {
     const r = replica();
@@ -795,10 +969,10 @@ describe("dated private replica projections", () => {
     expect(JSON.stringify(typical.age)).toBe(JSON.stringify(none.age));
     const priced = (all: Map<string, Factor>) => [...all].map(([at, f]) => [at, f.years, f.yearsText, f.gain]);
     expect(JSON.stringify(priced(withRows))).toBe(JSON.stringify(priced(noneRows)));
-    // A row moves only where its lab printed no range, and then only its bar, its list and how its move reads.
+    // A row moves only where its lab printed no range, and then only its bar, its list, its lab flag and how its move reads.
     const moved = [...withRows].filter(([at, f]) => JSON.stringify(f) !== JSON.stringify(noneRows.get(at)));
     expect(moved.length).toBeGreaterThan(0);
-    const unmoved = (f: Factor) => JSON.stringify({ ...f, bar: null, list: null, change: null });
+    const unmoved = (f: Factor) => JSON.stringify({ ...f, bar: null, list: null, change: null, labFlag: undefined });
     for (const [at, f] of moved) {
       expect(unranged.has(String(f.markerKey)), at).toBe(true);
       expect(unmoved(f), at).toBe(unmoved(noneRows.get(at)!));
@@ -1612,7 +1786,7 @@ describe("private age views", () => {
   it("keeps a marker the age never prices on the blood page alone, with no years or advice", () => {
     const input = read(addPulse(replica()));
     input.evidence.labs = [{ date: today, marker: "b12", value: 480, unit: "pg/mL" }];
-    input.markers = [{ date: today, key: "b12", modelKey: "b12", label: "Vitamin B12",
+    input.markers = [{ date: today, key: "b12", analyte: "b12", modelKey: "b12", label: "Vitamin B12",
       value: 480, unit: "pg/mL", flag: "normal", range: { low: 200, high: 900 }, system: "Other markers" }];
     const views = buildViews(input);
     expect(score(input.evidence, today)?.rows.b12?.years).toBe(0);
