@@ -2129,6 +2129,9 @@ describe("hostedRunnerIntercept", () => {
     vi.setSystemTime(new Date(PROVIDER_REQUEST_STARTED_AT));
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: true, reason: "allowed" });
+      }
       if (url.startsWith("https://api.elevenlabs.io/")) {
         return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
           headers: {
@@ -2170,7 +2173,15 @@ describe("hostedRunnerIntercept", () => {
     expect(await forwardedRequest.clone().json()).toEqual(body);
 
     await Promise.all(waitUntilPromises);
-    const usageCall = findFetchCall(fetchMock, "web.example.test");
+    const accessCall = fetchMock.mock.calls.find((call) =>
+      readFetchTargetUrl(call[0]).includes("/api/internal/hosted-execution/image-generation/access")
+    );
+    expect(Boolean(accessCall)).toBe(!score);
+    const usageCall = fetchMock.mock.calls.find((call) => {
+      const target = new URL(readFetchTargetUrl(call[0]));
+      return target.hostname === "web.example.test"
+        && !target.pathname.includes("/image-generation/access");
+    });
     expect(usageCall).toBeDefined();
     const usageBody = JSON.parse(String(usageCall?.[1]?.body)) as {
       usage: Record<string, unknown>;
@@ -2193,6 +2204,115 @@ describe("hostedRunnerIntercept", () => {
       usageExtractionVersion: "elevenlabs-music-v1",
     });
     expect(usageBody.usage.turnId).toMatch(/^turn_elevenlabs_music_[0-9a-f]{32}$/u);
+  });
+
+  it("denies non-recap ElevenLabs music for Starter accounts without calling ElevenLabs", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: false, reason: "subscription_required" });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toMatchObject({
+      detail: {
+        code: "MURPH_MUSIC_SUBSCRIPTION_REQUIRED",
+        status: "subscription_required",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
+  it("maps authoritative usage_unavailable to non-retryable 402 for ElevenLabs music", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return Response.json({ allowed: false, reason: "usage_unavailable" }, { status: 200 });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(402);
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "HOSTED_PLATFORM_AI_USAGE_DENIED",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
+  });
+
+  it("fails closed with 503 when paid-media access confirmation fails for ElevenLabs music", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("/api/internal/hosted-execution/image-generation/access")) {
+        return new Response("upstream error", { status: 500 });
+      }
+      throw new Error(`Unexpected upstream call: ${target}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await hostedRunnerIntercept(
+      createElevenLabsRequest({
+        url: "https://api.elevenlabs.io/v1/music?output_format=mp3_48000_192",
+        body: {
+          force_instrumental: false,
+          model_id: "music_v2_5",
+          music_length_ms: 30_000,
+          prompt: "Upbeat morning walk song",
+        },
+      }),
+      createInterceptEnv({
+        ELEVENLABS_API_KEY: "elevenlabs-worker-secret",
+        validateRuntimeWriteFence: async () => true,
+      }),
+      createWaitUntilCollector("member_123--v-version_1").context,
+    );
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toMatchObject({
+      detail: {
+        code: "MURPH_MUSIC_ACCESS_UNAVAILABLE",
+      },
+    });
+    expect(findFetchCall(fetchMock, "api.elevenlabs.io")).toBeUndefined();
   });
 
   it("rejects ElevenLabs music egress with the wrong output_format or model", async () => {

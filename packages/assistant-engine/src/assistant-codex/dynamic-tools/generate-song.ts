@@ -82,6 +82,7 @@ export function parseGenerateSongArguments(
 export async function executeGenerateSongDynamicTool(input: {
   abortSignal?: AbortSignal | null
   args: GenerateSongToolArgs
+  conversationScope?: 'direct' | 'group' | 'unverified-external' | null
   env?: NodeJS.ProcessEnv
   currentResponseMedia?: readonly AssistantResponseMedia[] | null
   recordPhaseTiming?: VoiceMemoPhaseTimingRecorder | null
@@ -91,6 +92,7 @@ export async function executeGenerateSongDynamicTool(input: {
     await executeGenerateSongTool({
       abortSignal: input.abortSignal ?? null,
       args: input.args,
+      conversationScope: input.conversationScope ?? null,
       env: input.env,
       currentResponseMedia: input.currentResponseMedia ?? [],
       recordPhaseTiming: input.recordPhaseTiming ?? null,
