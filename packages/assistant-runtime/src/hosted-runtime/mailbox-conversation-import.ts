@@ -22,6 +22,7 @@ import {
 import {
   parseHostedEmailThreadTarget,
   redactHostedGroupEmailPromptText,
+  serializeHostedEmailThreadTarget,
 } from "@murphai/runtime-state";
 import type {
   HostedRuntimeLatencyTraceStagedMilestones,
@@ -2032,7 +2033,11 @@ function createHostedConversationAssistantInputReplyTarget(
   }
   if (wake.message.channel === "companion") {
     const route = wake.message.directRoute;
-    return { channel: route.channel, messageId: null, threadId: readHostedExecutionDirectRouteTarget(route) };
+    // Email delivery needs a serialized thread target; with no prior message, the reply starts a new email.
+    const threadId = route.channel === "email"
+      ? serializeHostedEmailThreadTarget({ to: [route.deliveryTarget] })
+      : route.threadId;
+    return { channel: route.channel, messageId: null, threadId };
   }
   if (isHostedLinqConversationMessageWake(wake)) {
     return {
