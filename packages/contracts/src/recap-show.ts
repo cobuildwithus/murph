@@ -40,12 +40,21 @@ export const gameRecapWriterSchema = z.object({
 }).strict();
 export type GameRecapStory = z.infer<typeof gameRecapWriterSchema>;
 
+const timeMembers = z.tuple([ref, ref]).refine(([first, second]) => first !== second);
+export const recapTimeSchema = z.object({ amount: z.number().int().positive(), memberIds: timeMembers }).strict();
+export type RecapTime = z.infer<typeof recapTimeSchema>;
+
+const MAX_STORY_PAGES = 7;
+export function recapHasRoomForTime(story: Pick<GameRecapStory, "pages">) {
+  return story.pages.length < MAX_STORY_PAGES;
+}
+
 /** The ordered pages the band plays under, before the sung part and result. */
-export function recapMusicPageKinds(story: Pick<GameRecapStory, "pages" | "superlatives">): Array<"cover" | "scene" | "print" | "text" | "superlative"> {
+export function recapMusicPageKinds(story: Pick<GameRecapStory, "pages" | "superlatives">, hasTime = false): Array<"cover" | "scene" | "print" | "text" | "superlative" | "time"> {
   return [...story.pages.map((page, index) => index === 0 ? "cover" as const
     : page.blocks.some(block => block.kind === "scene") ? "scene" as const
     : page.blocks.some(block => ["photo", "photoPair", "contactSheet"].includes(block.kind)) ? "print" as const : "text" as const),
-  ...(story.superlatives ?? []).map(() => "superlative" as const)];
+  ...(story.superlatives ?? []).map(() => "superlative" as const), ...(hasTime && recapHasRoomForTime(story) ? ["time" as const] : [])];
 }
 
 /** Raw provider words only: directions with zero duration are not singing. */
@@ -86,7 +95,7 @@ function recapSongCueMs({ songStartMs, wordsTimestamps }: RecapAsset, sungStartM
 /** Local selections carry paths; the host owns hashes, bytes and source lineage. */
 export const recapShowStorySchema = gameRecapWriterSchema.extend({
   treatment: z.string().trim().min(1).optional(),
-  pages: z.array(gameRecapWriterSchema.shape.pages.element.extend({ blocks: z.array(recapBlockSchema).min(1).max(4) })).min(1).max(7),
+  pages: z.array(gameRecapWriterSchema.shape.pages.element.extend({ blocks: z.array(recapBlockSchema).min(1).max(4) })).min(1).max(MAX_STORY_PAGES),
   superlatives: showSuperlatives.max(2).refine(cards => new Set(cards.map(card => card.memberId)).size === cards.length).optional(),
   song: z.object({ title: z.string().trim().min(1).max(200), style: z.string().trim().min(1).max(2000), lyrics: z.array(z.string().trim().min(1).max(500)).min(1).max(20) }).strict().optional(),
   chatLine: z.string().trim().min(1).max(1000),
@@ -190,7 +199,7 @@ export type RecapVideoIdentity = z.infer<typeof recapVideoIdentitySchema>;
 
 export const gameRecapEnvelopeSchema = z.object({
   version: z.literal(1), generationId: ref, story: recapShowWriterSchema.extend({ song: recapShowWriterSchema.shape.song.catch(undefined) }),
-  acceptedAt: instant,
+  acceptedAt: instant, time: recapTimeSchema.optional(),
   assets: z.array(recapAssetSchema).max(5),
   video: recapVideoSchema.optional(),
   preview: z.object({ token: z.string().min(32).max(128), expiresAt: instant }).strict(),
@@ -236,7 +245,8 @@ const displayMedia = z.discriminatedUnion("status", [
   }).strict(),
 ]);
 export const recapShowPageSchema = z.object({
-  id: ref, kind: z.enum(["cover", "scene", "print", "text", "superlative", "song", "result"]),
+  id: ref, kind: z.enum(["cover", "scene", "print", "text", "superlative", "song", "result", "time"]),
+  amount: recapTimeSchema.shape.amount.optional(), text: z.literal("more life together").optional(), memberIds: timeMembers.optional(),
   background: z.enum(["night", "paper", "sage", "sienna", "slate"]),
   blocks: z.array(legacyRecapBlockSchema),
   // Insert the generated image at this zero-based position among blocks.
@@ -246,13 +256,23 @@ export const recapShowPageSchema = z.object({
   fallback: z.object({ kind: z.enum(["photo", "text"]), entryIds: z.array(ref).max(1) }).strict().optional(),
   card: z.object({ memberId: ref, title: z.string(), line: z.string() }).strict().optional(),
   song: z.object({ title: z.string(), lyrics: z.array(z.string()), lines: songLinesSchema.optional() }).strict().optional(),
-}).strict();
+}).strict().refine(page => page.kind === "time"
+  ? page.amount !== undefined && page.text !== undefined && page.memberIds !== undefined && page.blocks.length === 0
+    && page.id === "time" && !page.card && !page.song && !page.media && !page.fallback && page.imageIndex === undefined
+  : page.amount === undefined && page.text === undefined && page.memberIds === undefined,
+"Only the time page carries a combined amount, both members and the time caption.");
 export const gameRecapPresentationSchema = z.object({
   pages: z.array(z.object({ background: z.enum(["night", "paper", "sage", "sienna", "slate"]), blocks: z.array(legacyRecapBlockSchema) }).strict()),
   superlatives: recapSuperlatives.optional(), scoreLine: z.string().optional(), chatLine: z.string(),
   show: z.object({ version: z.literal(1), generationId: ref, treatment: z.string(),
     acceptedAt: instant,
-    pages: z.array(recapShowPageSchema).max(11),
+    pages: z.array(recapShowPageSchema).max(11).refine(pages => {
+      const index = pages.findIndex(page => page.kind === "time");
+      if (index < 0) return true;
+      const closing = pages.slice(index + 1).map(page => page.kind).join(",");
+      return index > 0 && (closing === "result" || closing === "song,result")
+        && pages.slice(0, index).filter(page => page.kind !== "superlative").length < MAX_STORY_PAGES;
+    }, "The time page fits within the story and comes just before the closing pages."),
     score: z.object({ media: displayMedia }).strict().optional(),
     // One file: download the parts in order and join them.
     video: z.object({ mediaType: z.literal("video/mp4"), byteLength: videoBytes,
@@ -268,7 +288,7 @@ export type RecapShowPage = z.infer<typeof recapShowPageSchema>;
 export function presentGameRecap(input: {
   stored: GameRecapStory | GameRecapEnvelope;
   permittedPhotoIds: ReadonlySet<string>; mediaUrl: (slot: string, generationId: string) => string;
-  mediaVisible?: boolean;
+  mediaVisible?: boolean; timeVisible?: boolean;
 }): GameRecapPresentation {
   const envelope = "version" in input.stored ? input.stored : null;
   const story = "version" in input.stored ? input.stored.story : input.stored;
@@ -285,7 +305,8 @@ export function presentGameRecap(input: {
     ...(!envelope && story.superlatives ? { superlatives: story.superlatives } : {}),
   };
   if (!envelope) return legacy;
-  const musicKinds = recapMusicPageKinds(story);
+  const time = envelope.time;
+  const musicKinds = recapMusicPageKinds(story, !!time);
   const media = (slot: string): z.infer<typeof displayMedia> => {
     const asset = envelope.assets.find(item => item.slot === (slot === "score" ? "song" : slot));
     if (input.mediaVisible === false || !asset) return { status: "failed" };
@@ -308,24 +329,27 @@ export function presentGameRecap(input: {
     };
   });
   for (const card of story.superlatives ?? []) pages.push({ id: `card-${card.memberId}`, kind: "superlative", background: "paper", blocks: [], card });
-  const songMedia = media("song");
-  let score: { media: z.infer<typeof displayMedia> } | undefined;
-  if (story.song && songMedia.status === "ready") {
-    const asset = envelope.assets.find(item => item.slot === "song")!;
-    const sungStartMs = musicKinds.length * 5000;
-    const lines = recapSongLines(story.song.lyrics, asset, sungStartMs);
-    const cueMs = recapSongCueMs(asset, sungStartMs);
-    if (cueMs !== undefined) {
-      score = { media: media("score") };
-      pages.forEach((page, index) => { page.cueMs = index * 5000; });
-    }
-    pages.push({ id: "song", kind: "song", background: "night", blocks: [], media: songMedia,
-      ...(cueMs === undefined ? {} : { cueMs }),
-      song: { title: story.song.title, lyrics: story.song.lyrics, ...(lines ? { lines } : {}) } });
-  }
+  if (time && input.timeVisible && recapHasRoomForTime(story)) pages.push({ id: "time", kind: "time", background: "paper", blocks: [], ...time, text: "more life together" });
+  const score = appendRecapSong(pages, story.song, envelope.assets, musicKinds.length, media);
   pages.push({ id: "result", kind: "result", background: "paper", blocks: [] });
-  const video = input.mediaVisible === false ? undefined : envelope.video;
+  const video = input.mediaVisible === false || (envelope.time && !input.timeVisible) ? undefined : envelope.video;
   return { ...legacy, show: { version: 1, generationId: envelope.generationId, treatment: (story.treatment ?? "").replace(/[\s.,;:]+$/u, ""), acceptedAt: envelope.acceptedAt, pages, ...(score ? { score } : {}),
     ...(video ? { video: { mediaType: "video/mp4" as const, byteLength: video.byteLength, durationMs: video.durationMs, width: video.width, height: video.height,
       parts: video.parts.map((part, index) => ({ url: input.mediaUrl(`video-${index}`, envelope.generationId), byteLength: part.byteLength })) } } : {}) } };
+}
+
+function appendRecapSong(pages: RecapShowPage[], song: GameRecapStory["song"], assets: RecapAsset[],
+  musicPageCount: number, media: (slot: string) => z.infer<typeof displayMedia>) {
+  const songMedia = media("song");
+  if (!song || songMedia.status !== "ready") return;
+  const asset = assets.find(item => item.slot === "song")!;
+  const recordedCount = asset.songStartMs === undefined ? undefined : recapScorePageCount(asset.durationMs ?? 0);
+  const sungStartMs = (recordedCount ?? musicPageCount) * 5000;
+  const lines = recapSongLines(song.lyrics, asset, sungStartMs);
+  const cueMs = recordedCount === pages.length ? recapSongCueMs(asset, sungStartMs) : undefined;
+  if (cueMs !== undefined) pages.forEach((page, index) => { page.cueMs = index * 5000; });
+  pages.push({ id: "song", kind: "song", background: "night", blocks: [], media: songMedia,
+    ...(cueMs === undefined ? {} : { cueMs }),
+    song: { title: song.title, lyrics: song.lyrics, ...(lines ? { lines } : {}) } });
+  return cueMs === undefined ? undefined : { media: media("score") };
 }

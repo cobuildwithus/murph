@@ -10,6 +10,8 @@ vi.mock("next/server", () => ({
 
 import {
   buildHostedStripeOperationCorrelationId,
+  sendHostedStripeMissedWebhookAlert,
+  sendHostedStripeWebhookSubscriptionAlert,
   sendHostedStripeOperationFailureAlert,
   sendHostedStripePaymentFailureEventAlert,
   sendHostedStripeReconciliationFailureAlert,
@@ -247,6 +249,89 @@ describe("hosted Stripe alert email", () => {
       "error code: HOSTED_STRIPE_EVENT_RETRIEVE_RETRY_REQUIRED",
     );
     expect(sendEmail.mock.calls[0]?.[0].text).toContain("mode: test");
+  });
+
+  it("tells the operator a payment event was pulled because its webhook never arrived", async () => {
+    const sendEmail = createSendEmailMock();
+
+    await expect(sendHostedStripeMissedWebhookAlert({
+      env: ALERT_ENV,
+      eventId: "evt_missed_123",
+      eventType: "payment_intent.succeeded",
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("sent");
+
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({
+      idempotencyKey: expect.stringMatching(/^hosted-stripe-alert\/missed-webhook\/[a-f0-9]{64}$/u),
+      subject: "Murph Stripe webhook missed — payment_intent.succeeded",
+      to: ["operator@example.com"],
+    }));
+    const text = sendEmail.mock.calls[0]?.[0].text ?? "";
+    expect(text).toContain("Stripe event id: evt_missed_123");
+    expect(text).toContain("mode: live");
+    expect(text).toContain("subscribes to this event type");
+    await expect(sendHostedStripeMissedWebhookAlert({
+      env: {},
+      eventId: "evt_missed_123",
+      eventType: "payment_intent.succeeded",
+      livemode: true,
+      sendEmail,
+    })).resolves.toBe("not_configured");
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("lists missing webhook subscriptions once per day for each distinct gap", async () => {
+    const sendEmail = createSendEmailMock();
+    const input = {
+      checkedOn: "2026-12-06",
+      endpointFound: true,
+      env: ALERT_ENV,
+      livemode: true,
+      missingEventTypes: ["payment_intent.succeeded", "payment_intent.canceled"],
+      sendEmail,
+    };
+
+    await expect(sendHostedStripeWebhookSubscriptionAlert(input)).resolves.toBe("sent");
+    await sendHostedStripeWebhookSubscriptionAlert({ ...input, checkedOn: "2026-12-07" });
+
+    const [first, second] = sendEmail.mock.calls.map((call) => call[0]);
+    expect(first).toMatchObject({
+      idempotencyKey: expect.stringMatching(/^hosted-stripe-alert\/webhook-subscription\/[a-f0-9]{64}$/u),
+      subject: "Murph Stripe webhook is missing 2 event types",
+      to: ["operator@example.com"],
+    });
+    expect(first?.text).toContain("- payment_intent.canceled\n- payment_intent.succeeded");
+    expect(second?.idempotencyKey).not.toBe(first?.idempotencyKey);
+
+    await sendHostedStripeWebhookSubscriptionAlert({
+      ...input,
+      endpointFound: false,
+      missingEventTypes: ["invoice.paid"],
+    });
+    expect(sendEmail.mock.calls[2]?.[0].subject).toBe("Murph Stripe webhook endpoint is missing");
+  });
+
+  it("sends a separate final alert when a receipt is abandoned after retries", async () => {
+    const sendEmail = createSendEmailMock();
+    const input = {
+      env: ALERT_ENV,
+      errorCode: "HOSTED_STRIPE_EVENT_FAILED",
+      eventId: "evt_reconcile_123",
+      eventType: "customer.subscription.deleted",
+      livemode: true,
+      sendEmail,
+    };
+
+    await sendHostedStripeReconciliationFailureAlert(input);
+    await sendHostedStripeReconciliationFailureAlert({ ...input, abandoned: true });
+
+    const [first, final] = sendEmail.mock.calls.map((call) => call[0]);
+    expect(final?.idempotencyKey).not.toBe(first?.idempotencyKey);
+    expect(final?.subject).toBe(
+      "Murph Stripe event abandoned after retries — customer.subscription.deleted",
+    );
+    expect(final?.text).toContain("nothing will retry it");
   });
 
   it("does not send when the shared operational email channel is unconfigured", async () => {

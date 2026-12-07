@@ -274,9 +274,13 @@ export async function prepareAssistantAutoReplyInput(
   )
   const attachmentSources = buildPreparedAttachmentSources(preparedInputs)
 
+  const groupConversation = preparedInputs.some(
+    (entry) => entry.conversation?.threadIsDirect === false,
+  )
   const preparedMultimodalInput =
     await prepareAssistantInputMultimodalUserMessageContent({
       attachmentSources,
+      groupConversation,
       materializeWorkspaceArtifacts: options.materializeWorkspaceArtifacts,
       onEvidenceReadFailure(failure) {
         options.onEvent?.({

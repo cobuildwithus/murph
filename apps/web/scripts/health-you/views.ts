@@ -78,7 +78,7 @@ for (const [name, id] of [
   if (name === "paused") evidence.profile = { age: 17, sex: "female" };
   // Keyed as the server keys them, by the lab catalog; a marker it can't name never shows.
   const { sex, age } = evidence.profile ?? {};
-  const member = { sex: sex === "female" || sex === "male" ? (sex as "female" | "male") : null, age: typeof age === "number" ? age : null };
+  const member = { sex: sex === "female" || sex === "male" ? (sex as "female" | "male") : null, age: typeof age === "number" ? age : null, birthYearExact: true };
   const markers: YouInputs["markers"] = (evidence.labs ?? []).flatMap((r) => {
     const key = resolveLabResultMetricDefinition(String(r.marker))?.key;
     if (!key) return [];
@@ -132,6 +132,7 @@ for (const [name, id] of [
       id: "synthetic-commitment",
       spec: { idea: "glasses", goal: 4, threshold: null, weeks: null },
       startedOn: offset(asOf, -9),
+      endsOn: null,
       pausedUntil: null,
       taps: new Set([offset(asOf, -1), asOf]),
     };

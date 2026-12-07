@@ -83,14 +83,14 @@ def echo_context(params):
         result["sandbox"] = {"type": "workspaceWrite"}
     return result
 
-def complete(turn_id, text):
+def complete(turn_id, text, status="completed"):
     if text is not None:
         send({"method": "item/completed", "params": {"completedAtMs": 1, "item": {
             "id": "assistant-" + turn_id, "memoryCitation": None, "phase": "final_answer",
             "text": text, "type": "agentMessage"}, "threadId": THREAD_ID, "turnId": turn_id}})
     send({"method": "turn/completed", "params": {"threadId": THREAD_ID, "turn": {
         "completedAt": 1, "durationMs": 1, "error": None, "id": turn_id, "items": [],
-        "itemsView": "full", "startedAt": 0, "status": "completed"}}})
+        "itemsView": "full", "startedAt": 0, "status": status}}})
 
 for line in sys.stdin:
     request = json.loads(line)
@@ -101,6 +101,15 @@ for line in sys.stdin:
         pending_tool = None
         log("request_completed", followup=False)
         complete(turn_id, None)
+        continue
+    if method == "turn/interrupt":
+        send({"id": request.get("id"), "result": {}})
+        if pending_tool:
+            turn_id = pending_tool
+            pending_tool = None
+            log("turn_interrupted", followup=False)
+            log("request_completed", followup=False)
+            complete(turn_id, None, status="interrupted")
         continue
     if method == "initialize":
         send({"id": request.get("id"), "result": {}})
@@ -375,7 +384,14 @@ test.each([
   const windowMs = requestOneStart.t - requestZeroDone.t;
   assert.ok(windowMs >= 3_500 && windowMs <= 6_500, outcome);
   if (scenario.mode === "no_reply") {
-    assert.ok(result.providerEvents.some((event) => event.ev === "tool_result" && event.success === true), outcome);
+    assert.ok(
+      result.providerEvents.some(
+        (event) =>
+          (event.ev === "tool_result" && event.success === true) ||
+          event.ev === "turn_interrupted",
+      ),
+      outcome,
+    );
   }
   assert.ok(result.providerEvents.some((event) => event.ev === "thread_resume"), outcome);
   assert.equal(result.providerEvents.filter((event) => event.ev === "turn_start").length, 2, outcome);

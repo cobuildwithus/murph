@@ -4,6 +4,7 @@ import { adapt } from "../engine/feeds";
 import { offset, type Observation } from "../engine/model";
 import { buildViews } from "../views";
 import type { YouInputs } from "../evidence";
+import { runTotals, type TimedRun } from "./runs";
 import { commitmentFacts } from "./facts";
 
 /** The weeks between two kept doses of one row, the way goal pricing compares them. */
@@ -99,4 +100,45 @@ it("prices cardio through the row the age already counts it in, never over it", 
   const offer = facts.offers.find((o) => o.idea === "zone2")!;
   expect(offer.weeks).toBeGreaterThanOrEqual(1);
   expect(offer.weeks).toBe(weeksMoving(whoop, asOf, "zone_intensity", row, row + (offer.goal - offer.last!) / 7));
+});
+
+it("counts a watch and phone run once at 80 percent overlap in either order, keeping separate runs", () => {
+  const day = "2032-09-18";
+  const start = Date.parse(day + "T15:00:00Z");
+  const input: YouInputs = {
+    asOf: day, historyFrom: day, timeZone: "UTC", evidence: { profile: {} }, markers: [], sourceRevision: "synthetic",
+    hasWearableData: true, hasRecentLabReport: false, workouts: { runs: [day], lifts: [], zone2: [], recent: true },
+    typedWorkouts: [{ provider: "garmin", kind: "running", sourceId: "example-run",
+      start: new Date(start).toISOString(), end: new Date(start + 1500000).toISOString(), movingMs: null, distance_m: 4500 }],
+  };
+  const watch = commitmentFacts(input, null);
+  const phone: TimedRun = { day, interval: [start + 300000, start + 1800000], meters: 4500 };
+  for (const [first, second] of [[watch.timedRuns!, [phone]], [[phone], watch.timedRuns!]]) {
+    expect(runTotals([day], first, second)).toMatchObject({ runs: [day], runMeters: { [day]: 4500 } });
+  }
+  const separate: TimedRun = { ...phone, interval: [start + 300001, start + 1800001] };
+  expect(runTotals([day], watch.timedRuns!, [separate])).toMatchObject({ runs: [day, day], runMeters: { [day]: 9000 } });
+});
+
+it("moves the source-date count to the Paris display date once", () => {
+  const sourceDay = "2034-08-17", day = offset(sourceDay, 1);
+  const input: YouInputs = {
+    asOf: day, historyFrom: sourceDay, timeZone: "Europe/Paris", evidence: { profile: {} }, markers: [],
+    sourceRevision: "synthetic", hasWearableData: true, hasRecentLabReport: false,
+    workouts: { runs: [sourceDay], lifts: [], zone2: [], recent: true },
+    typedWorkouts: [{ provider: "garmin", kind: "running", sourceId: "night-run", sourceDay,
+      start: sourceDay + "T22:40:00Z", end: sourceDay + "T23:20:00Z", movingMs: null, distance_m: 5300 }],
+  };
+  expect(commitmentFacts(input, null)).toMatchObject({ runs: [day], runMeters: { [day]: 5300 } });
+  expect(commitmentFacts({ ...input, asOf: sourceDay }, null).runs).toEqual([]);
+});
+
+it("requires every pair to overlap even when the middle copy comes from the watch", () => {
+  const day = "2034-03-22";
+  const spans = [0, 5, 10].map((minute): TimedRun => ({ day, interval: [minute * 60000, (minute + 30) * 60000], meters: null }));
+  for (const middle of spans) {
+    expect(runTotals([day], [middle], spans.filter(run => run !== middle)).runs).toEqual([day, day]);
+  }
+  const watch = runTotals([day], [spans[1], spans[2]]);
+  expect(runTotals(watch.runs, watch.timedRuns, [spans[0]]).runs).toEqual([day, day]);
 });

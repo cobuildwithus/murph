@@ -1618,12 +1618,15 @@ with a compatible build. No production activation or rollback is implied by a PR
   cron visibly. The latency path has no Linq/iMessage fallback.
 - The same `RESEND_API_KEY`, `HOSTED_LINQ_ALERT_EMAIL_FROM`, and
   `HOSTED_LINQ_ALERT_EMAILS` configuration enables Stripe failure alerts and
-  positive-payment notifications. No time-zone setting is required. Confirm
-  that the Stripe webhook endpoint subscribes to positive `invoice.paid`,
-  `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
-  and `payment_intent.succeeded` events as well as
-  `checkout.session.async_payment_failed`, `payment_intent.payment_failed`,
-  `invoice.payment_failed`, and `invoice.finalization_failed`. Positive
+  positive-payment notifications. No time-zone setting is required. The
+  production Stripe webhook endpoint is configured by hand and must subscribe
+  to every type in `HOSTED_STRIPE_WEBHOOK_EVENT_TYPES`
+  (`packages/hosted-execution/src/stripe-webhook-events.ts`), the same list the
+  local `stripe listen --events` listener forwards. A static test fails when
+  code handles a type the list omits. The minute Stripe cron compares the live
+  endpoint with the list once an hour and emails the operator about any missing
+  type, and it pulls a usage-credit purchase's missed payment or Checkout event
+  from Stripe after a two-minute grace, emailing that the webhook was missed. Positive
   `invoice.paid` events with `billing_reason: subscription_cycle` still drive
   billing reconciliation but intentionally do not send a positive-payment
   notification. Checkout action owners cover mandatory

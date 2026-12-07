@@ -132,7 +132,7 @@ beforeEach(() => {
   mocks.accepted.mockResolvedValue({ answers: [], demographics: [], hasSettledDemographics: false });
   mocks.profileName.mockResolvedValue(["Example"]);
   mocks.proofs.mockResolvedValue({ rows: [], revision: "" });
-  mocks.extras.mockResolvedValue([]);
+  mocks.extras.mockResolvedValue({ thisWeek: [], finished: [], ideas: [] });
   mocks.claim.mockResolvedValue({ count: 1 });
   mocks.weeks.mockResolvedValue([]);
   mocks.priorWeek.mockResolvedValue({ modelVersion: MODEL_VERSION });
@@ -326,6 +326,17 @@ describe("private view authority and dependency lifecycle", () => {
     await finishRefresh();
     expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ asOf: nextDay, stale: null });
     expect(mocks.consume).toHaveBeenCalledOnce();
+  });
+  it("uses Monday UTC for goals when only the vault has a Pacific time zone", async () => {
+    const zone = "America/Los_Angeles", sunday = "2031-04-13";
+    const clock = new Date("2031-04-14T01:30:00Z");
+    vi.setSystemTime(clock);
+    mocks.profile.mockResolvedValue(null);
+    mocks.cache.mockResolvedValue({ memberId, revision: "sunday", viewsEncrypted: "sealed",
+      dependency: dependencyKey(memberId, ref, zone, sunday) });
+    mocks.decrypt.mockResolvedValue([JSON.stringify({ timeZone: zone, views: buildViews(snapshot) })]);
+    await readPrivateYou(auth, "you", signal);
+    expect(mocks.extras.mock.lastCall?.slice(0, 3)).toEqual([memberId, "2031-04-14", clock]);
   });
   it("keeps the saved age through a compute limit or denied background authority", async () => {
     warm();
@@ -872,6 +883,14 @@ describe("private view authority and dependency lifecycle", () => {
     for (const headers of [typed, undefined]) {
       expect(await readPrivateYou(auth, "you", signal, undefined, headers)).toMatchObject({ questions: [{ key: "tv_hours" }] });
     }
+  });
+  it("keeps completed goals on You when the age publication is unavailable", async () => {
+    mocks.inputs.mockRejectedValue(new Error("Source unavailable"));
+    const finished = [{ id: "goal-example", idea: "glasses", title: "Red light glasses", icon: "glasses",
+      endsOn: "2031-04-06", finished: { total: 9, label: "nights", weeks: 3 } }];
+    mocks.extras.mockResolvedValue({ thisWeek: [], finished, ideas: [] });
+    expect(await readPrivateYou(auth, "you", signal)).toMatchObject({ state: "unavailable", finished });
+    expect(mocks.extras).toHaveBeenCalledWith(memberId, asOf, now, expect.any(AbortSignal), null, expect.anything());
   });
   it("rejects the previous model's cache for the same member, publication and day", async () => {
     warm();

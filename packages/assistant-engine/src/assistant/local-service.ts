@@ -232,6 +232,8 @@ function applyAssistantProviderTurnResumeInMemory(input: {
       input.providerResult.assistantContractFingerprint,
     codexRolloutRelativePath: input.providerResult.codexRolloutRelativePath,
     codexThreadId: input.providerResult.codexThreadId,
+    gameRuleDigests: input.providerResult.gameRuleDigestsInContext,
+    groupRoomModelDigest: input.providerResult.groupRoomModelDigestInContext,
     routeFingerprint: readCodexThreadRouteFingerprint(input.providerResult.route),
     threadCompatibilityFingerprint:
       readCodexThreadCompatibilityFingerprint(input.providerResult.route),
@@ -1745,8 +1747,12 @@ export async function sendAssistantMessageLocal(
               kind: 'provider-result'
               providerResult: ExecutedAssistantProviderTurnResult
             }
-        const runCurrentProviderRequest = async (requestInput: {
+        const runCurrentProviderRequest = async ({
+          allowFailedNoReplyRecovery,
+          providerInput,
+        }: {
           allowFailedNoReplyRecovery: boolean
+          providerInput: AssistantMessageInput
         }): Promise<CurrentProviderRequestResult> => {
           // Reserve the primary before streamed children can settle. Every
           // request and late child in this turn shares this ordinal owner.
@@ -1782,7 +1788,7 @@ export async function sendAssistantMessageLocal(
             askGrokTurnState,
             analyzeVideoTurnState,
             authorizeAcceptedMessageTarget,
-            input: currentInput,
+            input: providerInput,
             onFinishWithoutReplyAccepted: async (event) => {
               onFirstAssistantResponseCompleted()
               const deliveryContextOrdinal =
@@ -1960,7 +1966,7 @@ export async function sendAssistantMessageLocal(
                 : null
             if (
               recoverableNoReplyDeliveryContextOrdinal === null ||
-              !requestInput.allowFailedNoReplyRecovery
+              !allowFailedNoReplyRecovery
             ) {
               await drainLiveSteeredActiveTurnInputs({
                 continuation: providerOutcome.codexContinuation,
@@ -1974,7 +1980,7 @@ export async function sendAssistantMessageLocal(
               providerRequestOutcome: providerOutcome.providerRequestOutcome,
             })
             if (
-              requestInput.allowFailedNoReplyRecovery &&
+              allowFailedNoReplyRecovery &&
               recoverableNoReplyDeliveryContextOrdinal !== null
             ) {
               await executionContext?.hosted?.assertTurnCommitAuthority?.({
@@ -1994,7 +2000,7 @@ export async function sendAssistantMessageLocal(
               vault: input.vault,
             })
             if (
-              requestInput.allowFailedNoReplyRecovery &&
+              allowFailedNoReplyRecovery &&
               recoverableNoReplyDeliveryContextOrdinal !== null
             ) {
               turnInputController.close()
@@ -2196,15 +2202,17 @@ export async function sendAssistantMessageLocal(
                 providerResult: heldProviderResult,
                 session: currentSession,
               })
-              currentInput = {
-                ...currentInput,
-                turnContext: appendAssistantTurnContext(
-                  currentInput.turnContext,
-                  ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
-                ),
-              }
+              const reconsiderationProviderInput =
+                buildGroupDraftReconsiderationProviderInput({
+                  acceptedInput: draftWindowOutcome.acceptedInput ?? null,
+                  currentInput,
+                  resumingHeldCodexThread: Boolean(
+                    currentSession.codexResume?.threadId,
+                  ),
+                })
               const reconsiderationRequest = await runCurrentProviderRequest({
                 allowFailedNoReplyRecovery: false,
+                providerInput: reconsiderationProviderInput,
               })
               if (reconsiderationRequest.kind === 'completed') {
                 throw new VaultCliError(
@@ -2241,6 +2249,7 @@ export async function sendAssistantMessageLocal(
 
         const firstRequest = await runCurrentProviderRequest({
           allowFailedNoReplyRecovery: !holdGroupReplyDraft,
+          providerInput: currentInput,
         })
         if (firstRequest.kind === 'completed') {
           return firstRequest.result
@@ -3440,6 +3449,38 @@ function buildActiveTurnInput(input: {
       input.acceptedInput.userMessageContent === undefined
         ? input.input.userMessageContent
         : input.acceptedInput.userMessageContent,
+  }
+}
+
+function buildGroupDraftReconsiderationProviderInput(input: {
+  acceptedInput: Extract<
+    AssistantActiveTurnInputAdmissionResult,
+    { kind: 'accepted' }
+  > | null
+  currentInput: AssistantMessageInput
+  resumingHeldCodexThread: boolean
+}): AssistantMessageInput {
+  const turnContext = appendAssistantTurnContext(
+    input.currentInput.turnContext,
+    ASSISTANT_GROUP_REPLY_RECONSIDERATION_INSTRUCTION,
+  )
+  if (!input.resumingHeldCodexThread) {
+    return {
+      ...input.currentInput,
+      turnContext,
+    }
+  }
+  // Request 1 resumes Request 0's Codex thread, which already holds Request 0's
+  // initial prompt, images, and any live-steered inputs. Send only the newly
+  // joined delta prompt/media (or a compact trigger if all inputs arrived via
+  // live steer) while keeping `currentInput` holding the full logical turn.
+  return {
+    ...input.currentInput,
+    prompt: input.acceptedInput
+      ? input.acceptedInput.prompt
+      : 'Reconsider the unsent draft across every accepted message already in this turn.',
+    turnContext,
+    userMessageContent: input.acceptedInput?.userMessageContent ?? [],
   }
 }
 

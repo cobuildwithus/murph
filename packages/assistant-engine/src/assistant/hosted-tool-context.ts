@@ -218,6 +218,7 @@ export interface AssistantHostedToolContext {
   currentGameRecapScope?(): NonNullable<AssistantHostedExecutionContext['gameRecapScope']> | null
   prepareRecapMedia?(request: { kind: 'image'; args: GenerateImageToolArgs } | { kind: 'song'; args: GenerateRecapSongToolArgs }, fetchImpl: typeof fetch): Promise<GeneratedMediaFileRuntime>
   prepareGameRecapInputs?(material: unknown): Promise<unknown>
+  currentRecapTime?(): GameRecapEnvelope['time']
   readGameRecapDraft?(draftPath: string): Promise<unknown>
   readGameRecapMedia?(file: string, story?: GameRecapStory): Promise<{ bytes: string; referenceIds: string[]; mediaType: 'image/jpeg' | 'audio/mpeg'; wordsTimestamps?: SongWordTimestamp[]; songStartMs?: number }>
   /** The show as one video, for a wake that asked for one. `media` holds the verified files by slot. Never fails the recap. */
@@ -649,6 +650,7 @@ export function createAssistantHostedToolContext(input: {
     currentDeviceActivityOccurrence: readCurrentDeviceActivityOccurrence,
     currentUserActionScope: readCurrentUserActionScope,
     currentGameRecapScope: () => executionContext?.gameRecapScope ?? null,
+    currentRecapTime: () => recapWorkspace?.material.time,
     readGameRecapDraft: async draftPath => {
       if (!executionContext?.gameRecapScope?.show || !recapWorkspace) throw new Error('Read recap material first.')
       return readRecapDraftFile({ vault: input.messageInput.vault, relativeRoot: path.relative(input.messageInput.vault, recapWorkspace.root), draftPath })
@@ -658,7 +660,7 @@ export function createAssistantHostedToolContext(input: {
       const bytes = await readRecapFile({ vault: input.messageInput.vault, relativeRoot: path.relative(input.messageInput.vault, recapWorkspace.root), file, maxBytes: 2 * 1024 * 1024 })
       const source = recapSources.get(createHash('sha256').update(bytes).digest('hex'))
       if (!source) throw new Error('Select a file returned by generate_image or generate_song.')
-      if (story && source.mediaType === 'audio/mpeg' && source.signature !== recapScoreSignature(story)) throw new Error(RECAP_SCORE_MISMATCH)
+      if (story && source.mediaType === 'audio/mpeg' && source.signature !== recapScoreSignature(story, !!recapWorkspace.material.time)) throw new Error(RECAP_SCORE_MISMATCH)
       const { signature: _signature, ...media } = source
       return { bytes: bytes.toString('base64'), ...media }
     },

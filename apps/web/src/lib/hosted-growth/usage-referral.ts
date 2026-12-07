@@ -1090,10 +1090,6 @@ async function appendHostedUsageReferralCelebration(input: {
       )
     : null;
   if (personalSource && !sourceConversation) {
-    await rotateHostedUsageReferralCelebrationRetry({
-      prisma: input.prisma,
-      referralId: input.referralId,
-    });
     return null;
   }
   const destination = await resolveHostedAssistantNotificationDestination({
@@ -1113,10 +1109,6 @@ async function appendHostedUsageReferralCelebration(input: {
       })
     )
   ) {
-    await rotateHostedUsageReferralCelebrationRetry({
-      prisma: input.prisma,
-      referralId: input.referralId,
-    });
     return null;
   }
 
@@ -1307,20 +1299,6 @@ function readHostedUsageReferralSourceConversation(
 
 function isHostedUsageReferralBlindedLocator(value: string): boolean {
   return /^hid_[a-f0-9]{32}$/u.test(value);
-}
-
-async function rotateHostedUsageReferralCelebrationRetry(input: {
-  prisma: PrismaClient;
-  referralId: string;
-}): Promise<void> {
-  await input.prisma.hostedUsageReferral.updateMany({
-    data: { updatedAt: new Date() },
-    where: {
-      celebrationQueuedAt: null,
-      id: input.referralId,
-      status: "rewarded",
-    },
-  });
 }
 
 async function referralStillQualifiesTx(input: {

@@ -7,6 +7,7 @@ import type { MurphDynamicToolExecutionResult } from '../dynamic-tools.js'
 
 const argumentsSchema = z.object({ reason: hostedLeaveGroupReasonSchema, messageRef: z.string().min(1).max(128) }).strict()
 export const MURPH_LEAVE_GROUP_TOOL = {
+  deferLoading: true,
   namespace: 'murph', name: 'leave_group',
   description: 'Leave this group silently when it is clearly bots replying to each other, spam, has no real people, or a current participant asks you to leave. Pass a current messageRef. Success ends your turn without a goodbye or private message. A group with any game history cannot be left. If unavailable, explain why once when answering a person; do not retry.',
   inputSchema: z.toJSONSchema(argumentsSchema),

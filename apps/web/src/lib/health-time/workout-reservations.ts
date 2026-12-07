@@ -1,7 +1,7 @@
 import type { TimeProposal } from "./ledger";
 
 // Time-5 SPEC § One occurrence and one payment. Every pair must cover 80% of the longer interval.
-function sameOccurrence(left: Span, right: Span) {
+export function sameOccurrence(left: Span, right: Span) {
   const overlap = Math.min(left[1],right[1]) - Math.max(left[0],right[0]);
   return 5 * overlap >= 4 * Math.max(left[1]-left[0],right[1]-right[0]);
 }

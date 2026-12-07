@@ -12,7 +12,7 @@ const POSTER_MIN_MS = 5000;
 const frameAt = (ms: number): number => Math.ceil(ms * RECAP_VIDEO_FPS / 1000 - 1e-6);
 const frameMs = (frame: number): number => frame * 1000 / RECAP_VIDEO_FPS;
 
-export type RecapVideoEntryKind = "cover" | "scene" | "print" | "text" | "superlative" | "song" | "poster";
+export type RecapVideoEntryKind = "cover" | "scene" | "print" | "text" | "superlative" | "time" | "song" | "poster";
 
 export interface RecapVideoEntry {
   kind: RecapVideoEntryKind;
@@ -27,7 +27,7 @@ export interface RecapVideoTimeline {
   frameCount: number;
 }
 
-const STORY_KINDS = new Set(["cover", "scene", "print", "text", "superlative"]);
+const STORY_KINDS = new Set(["cover", "scene", "print", "text", "superlative", "time"]);
 
 /** When each lyric word starts, in milliseconds into the song, one list per line. */
 export function lyricWordStarts(song: NonNullable<RecapVideoPage["song"]>, songMs: number): number[][] {
