@@ -517,7 +517,7 @@ export async function runEstimateSettlement(auth: HostedNativeMemberAuth, minute
   const receipt = (await readTimeWeek(member, week)).rows.find(row => row.kind === "occurrence" && row.sourceId === digest(["app_recorder", run.id]));
   expect(receipt).toMatchObject({ standard: [0, point ? held!.amount : expect.any(Number), expect.any(Number)],
     settlement: { state: { fact: { method: "absolute" } } } });
-  if (!point) expect(receipt!.standard[1]).toBeLessThanOrEqual(held!.amount);
+  if (!point) expect((receipt as { standard: [number, number, number] }).standard[1]).toBeLessThanOrEqual(held!.amount);
 }
 
 export async function recorderFirstPace(auth: HostedNativeMemberAuth) {
