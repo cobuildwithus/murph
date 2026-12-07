@@ -301,6 +301,12 @@
       "@murphai/vault-usecases/clinical-records": [
         "../../packages/vault-usecases/src/clinical-records.ts"
       ],
+      "@murphai/vault-usecases/clinical-enrichment": [
+        "../../packages/vault-usecases/src/clinical-enrichment.ts"
+      ],
+      "@murphai/vault-usecases/clinical-duplicate-cleanup": [
+        "../../packages/vault-usecases/src/clinical-duplicate-cleanup.ts"
+      ],
       "@murphai/core": [
         "../../packages/core/src/index.ts"
       ],

@@ -59,6 +59,16 @@ export const WRITE_OPERATION_SCHEMA_VERSION = "murph.write-operation.v1";
 export const WRITE_OPERATION_DIRECTORY = ".runtime/operations";
 export const TERMINAL_WRITE_OPERATION_PRUNE_MIN_RETAINED_COUNT = 0;
 export const TERMINAL_WRITE_OPERATION_PRUNE_RETENTION_MS = 0;
+const CLINICAL_CHANGE_RECEIPT_SHARD_PATTERN =
+  /^ledger\/clinical-change-receipts\/[a-f0-9]{64}\.jsonl$/u;
+
+function isGuardedClinicalReceiptShardDelete(
+  targetRelativePath: string,
+  expectedTargetReceipt: CommittedPayloadReceipt | undefined,
+): boolean {
+  return expectedTargetReceipt !== undefined
+    && CLINICAL_CHANGE_RECEIPT_SHARD_PATTERN.test(normalizeRelativeVaultPath(targetRelativePath));
+}
 
 type WriteOperationStatus = "staged" | "committing" | "committed" | "rolled_back" | "failed";
 type WriteOperationActionState = "staged" | "applied" | "reused" | "rolled_back";
@@ -209,11 +219,18 @@ interface CreateWriteBatchInput {
 
 interface RunCanonicalWriteInput<TResult> extends CreateWriteBatchInput {
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
   mutate: (context: { batch: WriteBatch; vaultRoot: string }) => Promise<TResult>;
 }
 
 interface CommitWriteBatchOptions {
   assertCanContinue?: (() => void) | null;
+  onBeforeCommit?: (() => void) | null;
+}
+
+/** Runs after staging and validation, immediately before the first durable commit write. */
+function invokeBeforeCommit(options: CommitWriteBatchOptions): void {
+  options.onBeforeCommit?.();
 }
 
 interface StageTextWriteOptions {
@@ -1952,6 +1969,7 @@ export async function runCanonicalWrite<TResult>({
   hostedCanonicalWritePort,
   hostedCanonicalWriteReceiptDirectory,
   assertCanContinue,
+  onBeforeCommit,
   mutate,
 }: RunCanonicalWriteInput<TResult>): Promise<TResult> {
   assertCanContinue?.();
@@ -1988,7 +2006,7 @@ export async function runCanonicalWrite<TResult>({
     );
   }
 
-  await batch.commit({ assertCanContinue });
+  await batch.commit({ assertCanContinue, onBeforeCommit });
   return result;
 }
 
@@ -2325,7 +2343,10 @@ export class WriteBatch {
     const normalizedTarget = normalizeRelativeVaultPath(targetRelativePath);
     await assertWriteTargetPolicyForVault(this.vaultRoot, normalizedTarget, {
       kind: "delete",
-      allowAppendOnlyJsonl: options.allowAppendOnlyJsonl,
+      allowAppendOnlyJsonl: isGuardedClinicalReceiptShardDelete(
+        normalizedTarget,
+        options.expectedTargetReceipt,
+      ),
       allowRaw: options.allowRaw,
       messages: {
         appendOnlyDisallowed: "Use stageJsonlAppend for ledger and audit shards.",
@@ -2358,6 +2379,7 @@ export class WriteBatch {
     let hostedCanonicalWriteReceipt: HostedCanonicalWriteReceipt | null = null;
 
     try {
+      invokeBeforeCommit(options);
       try {
         const localWriteStartedAt = this.startDiagnosticTiming();
         this.record.status = "committing";
@@ -3738,6 +3760,10 @@ export class WriteBatch {
       prepareTarget: async () =>
         await prepareVerifiedDeleteTarget(this.vaultRoot, action.targetRelativePath, {
           kind: "delete",
+          allowAppendOnlyJsonl: isGuardedClinicalReceiptShardDelete(
+            action.targetRelativePath,
+            action.expectedTargetReceipt,
+          ),
           allowRaw: action.allowRaw,
         }),
     });

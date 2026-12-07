@@ -63,6 +63,10 @@
       "types": "./dist/clinical-enrichment.d.ts",
       "default": "./dist/clinical-enrichment.js"
     },
+    "./clinical-duplicate-cleanup": {
+      "types": "./dist/clinical-duplicate-cleanup.d.ts",
+      "default": "./dist/clinical-duplicate-cleanup.js"
+    },
     "./workouts": {
       "types": "./dist/workouts.d.ts",
       "default": "./dist/workouts.js"
