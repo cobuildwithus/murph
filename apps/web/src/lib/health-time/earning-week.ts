@@ -60,7 +60,7 @@ export function storedPin(rows: readonly OpenedRow[]) {
     throw Error("Unsupported stored time pricing version.");
   const pin = pinSchema.parse(row.state.pin);
   if (pin.week !== row.weekStart) throw Error("Time pin date mismatch.");
-  return { pin, catalogVersion: row.state.catalogVersion };
+  return { pin, receiptVersion: row.version, catalogVersion: row.state.catalogVersion };
 }
 
 export function pay(week: PacedWeek, { action: input, sourceId, sourceKind, revision }: Candidate, pinReceiptVersion: number): Extract<TimeProposal, { kind: "occurrence" }> | null {

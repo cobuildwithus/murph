@@ -17,6 +17,9 @@ export function paceEligible(pin: PacedPin, provider: string) {
     capable && Boolean(pin.workout_providers?.includes(provider));
 }
 
+/** Distance in metres at the same vigorous floor used to classify the saved run. */
+export const runFloorMeters = (movingSeconds: number) => vigorousNmPerMs * movingSeconds / 1e6;
+
 export function absoluteRun(plan: Plan, elapsedMs = Math.round(plan.dose * 60000)) {
   const moving = plan.moving_s, metres = plan.distance_m;
   if (plan.kind !== "running" || !bounded(moving,1,28800) || !bounded(metres,0,1e6)) return null;

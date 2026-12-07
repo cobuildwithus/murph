@@ -157,6 +157,13 @@ export class PacedWeek {
       : funded;
   }
 
+  /** Price a single qualifying run against the current maxima without consuming its identity or dose. */
+  standardRunCredit(action: Action) {
+    if (this.closed || action.kind !== "running") return 0;
+    const fact = this.member.assess(action);
+    return typeof fact === "string" ? 0 : this.standard.previewFact(fact).personal[1];
+  }
+
   /** Advance a disposable quote book with a planned dose. No observation or ledger row is created. */
   projectPlan(plan: Plan & { id: string }) {
     if (this.closed) return false;
