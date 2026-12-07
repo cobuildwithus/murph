@@ -839,6 +839,7 @@ describe("hosted execution coverage gaps", () => {
       "./runtime-resources",
       "./side-effects",
       "./storage-paths",
+      "./stripe-webhook-events",
       "./subscription",
       "./temporal-env",
       "./usage-diagnostics",

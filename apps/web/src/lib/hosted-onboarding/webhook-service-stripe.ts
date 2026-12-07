@@ -12,6 +12,7 @@ import {
   recordHostedStripeEvent,
 } from "./stripe-event-receipt";
 import { scheduleHostedStripePaymentFailureEventAlert } from "./stripe-alert-email";
+import { readHostedUsageCreditSavedCardPurchaseId } from "./usage-credit-stripe-payment-proof";
 import type { HostedStripeWebhookResponse } from "./webhook-service-types";
 
 export async function handleHostedStripeWebhook(input: {
@@ -51,11 +52,13 @@ export async function handleHostedStripeWebhook(input: {
   });
 
   if (!recorded.duplicate) {
-    scheduleHostedStripePaymentFailureEventAlert({
-      eventId: event.id,
-      eventType: event.type,
-      livemode: event.livemode,
-    });
+    if (isOperatorPaymentFailureEvent(event)) {
+      scheduleHostedStripePaymentFailureEventAlert({
+        eventId: event.id,
+        eventType: event.type,
+        livemode: event.livemode,
+      });
+    }
     // The receipt and minute sweep own retries. The pointer workflow provides
     // execution time for billing operations that can outlive this request.
     after(async () => {
@@ -69,6 +72,18 @@ export async function handleHostedStripeWebhook(input: {
     ok: true,
     type: recorded.type,
   };
+}
+
+/**
+ * Renewal failures already alert through invoice.payment_failed and a declined
+ * Checkout card is shown to the member, so the only PaymentIntent failure the
+ * operator hears about is a saved-card top-up Murph charged on its own.
+ */
+function isOperatorPaymentFailureEvent(event: Stripe.Event): boolean {
+  return event.type !== "payment_intent.payment_failed" ||
+    readHostedUsageCreditSavedCardPurchaseId(
+      (event.data.object as Stripe.PaymentIntent).metadata,
+    ) !== null;
 }
 
 function constructStripeWebhookEvent(input: {
