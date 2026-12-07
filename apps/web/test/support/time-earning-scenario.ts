@@ -504,16 +504,20 @@ export async function runEstimateSettlement(auth: HostedNativeMemberAuth, minute
   expect(storedPin(before.rows)?.pin.pace_providers).toContain("app_recorder");
 
   const points = await readRunEstimate(auth, new AbortController().signal);
-  const amount = points?.find(point => point.movingSeconds === movingSec)?.amount;
-  expect(amount).toBeGreaterThan(0);
+  // Past the peak the points end and the app holds the last one; the receipt settles at or below it.
+  const point = points?.find(candidate => candidate.movingSeconds === movingSec), held = point ?? points?.at(-1);
+  expect(held?.amount).toBeGreaterThan(0);
+  if (!point) expect(held!.movingSeconds).toBeLessThan(movingSec);
   expect((await readTimeWeek(member, week)).lastSequence).toBe(before.lastSequence);
 
   const elapsedSec = movingSec + 120, savedAt = new Date(+noon(week) + elapsedSec * 1000);
   vi.setSystemTime(savedAt);
   const run = await recorded(member, "run", week, mph * 1609.344 * minutes / 60, "12:00", week, { movingSec, elapsedSec, savedAt });
   await timeEvent.reconcileTimeAfterEvent(member, { kind: "recording", recordingId: run.id });
-  expect((await readTimeWeek(member, week)).rows.find(row => row.kind === "occurrence" && row.sourceId === digest(["app_recorder", run.id])))
-    .toMatchObject({ standard: [0, amount, expect.any(Number)], settlement: { state: { fact: { method: "absolute" } } } });
+  const receipt = (await readTimeWeek(member, week)).rows.find(row => row.kind === "occurrence" && row.sourceId === digest(["app_recorder", run.id]));
+  expect(receipt).toMatchObject({ standard: [0, point ? held!.amount : expect.any(Number), expect.any(Number)],
+    settlement: { state: { fact: { method: "absolute" } } } });
+  if (!point) expect(receipt!.standard[1]).toBeLessThanOrEqual(held!.amount);
 }
 
 export async function recorderFirstPace(auth: HostedNativeMemberAuth) {

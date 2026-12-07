@@ -14,14 +14,14 @@ function week(overrides: Partial<PacedPin> = {}, receiptVersion = 4) {
   return { pin: frozen, receiptVersion, book: new PacedWeek(frozen) };
 }
 
-it("prices growing recorder effort and the long-run overlap on an expanded steps pin", () => {
+it("prices growing recorder effort on an expanded steps pin and ends at the run's peak", () => {
   const current = week();
   const points = runEstimatePoints(current, day, start, true)!;
   expect(points[0]).toEqual({ movingSeconds: 60, amount: 275 });
   expect(points[29]).toEqual({ movingSeconds: 1800, amount: 8278 });
-  expect(points[59]).toEqual({ movingSeconds: 3600, amount: 12032 });
-  expect(points[89]).toEqual({ movingSeconds: 5400, amount: 7030 });
-  expect(points.at(-1)).toEqual({ movingSeconds: 10080, amount: 0 });
+  // Past 56 minutes more of the run counts in steps (60 settles at 12,032 and 90 at 7,030), so the points end there.
+  expect(points.at(-1)).toEqual({ movingSeconds: 3360, amount: 12094 });
+  points.slice(1).forEach((point, index) => expect(point.amount).toBeGreaterThanOrEqual(points[index]!.amount));
   expect(current.book.balance.standard).toEqual([0, 0, 0]);
 });
 

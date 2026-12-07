@@ -20,5 +20,8 @@ export function runEstimatePoints({ pin, book, receiptVersion }: QuoteBook, day:
       : validTimedSummary(timed) && workoutPricingAction(timed, receiptVersion);
     points.push({ movingSeconds, amount: action ? book.standardRunCredit(action) : 0 });
   }
-  return points.some(point => point.amount > 0) ? points : null;
+  // Past its peak a pace run's own amount shrinks as steps cover more of it, though the run still counts in
+  // steps. The live readout never falls: end at the peak and the app holds the last point.
+  const peak = points.reduce((best, point, index) => point.amount >= points[best]!.amount ? index : best, 0);
+  return points[peak]!.amount > 0 ? points.slice(0, peak + 1) : null;
 }
