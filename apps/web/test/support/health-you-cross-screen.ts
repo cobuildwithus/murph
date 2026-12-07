@@ -14,6 +14,7 @@ import type { Bundle, Factor } from "../../src/lib/health-you/contract";
 import { score } from "../../src/lib/health-you/engine";
 import { fields, lookup, model, offset, type Contribution, type Observation } from "../../src/lib/health-you/engine/model";
 import { comparableLabSpecimen } from "../../src/lib/health-you/engine/lab-draws";
+import { derivedFrom } from "../../src/lib/health-you/engine/clinical-markers";
 import { publicFactorKey } from "../../src/lib/health-you/views";
 import { labFlag, type LabBounds, type MarkerInput, type YouInputs } from "../../src/lib/health-you/evidence";
 
@@ -259,6 +260,13 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
   const add = (cls: string, key: string, note?: string) => out.push({ cls, key, ...(note !== undefined && { note }) });
   const { markers, blood } = bundle;
   const factors = bundle.you.factors;
+  // A reading and the value worked out from it show their gain once, on the larger (views.ts viewFactors).
+  const gainOnPartner = (key: string) => Object.entries(derivedFrom).some(([worked, read]) => {
+    const pair = [publicFactorKey(worked), publicFactorKey(read)];
+    return pair.includes(key) && factors.some((g) => g.key !== key && pair.includes(g.key) && !!g.gain);
+  });
+  // With no age shown, a row's own years stand in for its gain.
+  const gainOf = (f: Factor) => !!f.gain || gainOnPartner(f.key) || (bundle.you.state !== "ready" && tenths(f.years) > 0);
   const shownDate = (key: string) => markers[key]?.history.at(-1)?.date;
 
   // ---- The blood results list and its result pages -----------------------------------------------------------
@@ -437,7 +445,7 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       // A lab-normal draw in green on its lab's range. The number a Needs work row shows is its gain: with one, the
       // model charges a little (accepted); without, the row asks for work that buys nothing.
       if (rowFlag === "normal" && f.bar && f.list === "needsWork" && dot.includes("healthy"))
-        add(f.gain ? "known.lab-normal-needs-work" : "row.lab-normal-needs-work-no-gain", f.key, `${f.yearsText}, gain ${f.gain}`);
+        add(gainOf(f) ? "known.lab-normal-needs-work" : "row.lab-normal-needs-work-no-gain", f.key, `${f.yearsText}, gain ${f.gain}`);
       if (sameDraw && !rowFlag && f.list === "needsWork" && dotGreen) add("row.unrated-needs-work-green-dot", f.key);
     }
 
@@ -448,14 +456,15 @@ export function crossScreenViolations({ bundle, input, labRows }: CrossScreenInp
       // Lab-normal results on their lab's range that the model still charges are counted above.
       const knownLab = !healthy && dot.includes("healthy") && out.some((v) => v.key === f.key && v.cls.includes("lab-normal-needs-work"));
       if (!agrees && !knownLab) add("bar.dot-vs-list", f.key, `${f.list}, dot ${dot.join("/")}`);
-      if (dotOff && t === 0 && !f.gain) add("rows.off-dot-costs-nothing" + (f.markerKey ? ":lab" : ""), f.key, `${f.list}, ${f.yearsText}`);
+      if (dotOff && t === 0 && !gainOf(f))
+        add("rows.off-dot-costs-nothing" + (labFlaggedRow ? ":lab-flagged" : f.markerKey ? ":lab" : ""), f.key, `${f.list}, ${f.yearsText}`);
       if (dotGreen && t > 0 && healthy) add("rows.green-dot-costs-years", f.key, f.yearsText);
     }
     // A row its lab flags lists Needs work whatever the model charges, by design; the rest list by the bar.
     const why = labFlaggedRow ? ":lab-flagged" : f.markerKey ? ":lab" : "";
     if (f.list === "needsWork" && t < 0) add("rows.needs-work-but-young" + why, f.key, `${f.yearsText}, dot ${dot.join("/") || "no bar"}`);
     if (f.list === "healthy" && t > 0) add("rows.healthy-but-aging" + why, f.key, `${f.yearsText}, dot ${dot.join("/") || "no bar"}`);
-    if (f.list === "needsWork" && t === 0 && !f.gain) add("rows.needs-work-costs-nothing" + why, f.key, `dot ${dot.join("/") || "no bar"}`);
+    if (f.list === "needsWork" && t === 0 && !gainOf(f)) add("rows.needs-work-costs-nothing" + why, f.key, `dot ${dot.join("/") || "no bar"}`);
     if (f.list === "needsWork" && f.gain === undefined) add("rows.needs-work-no-gain-field", f.key);
   }
 

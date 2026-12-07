@@ -34,11 +34,11 @@ const KNOWN: Record<string, string> = {
   "row.reads-older-draw:comparator": "The engine never prices a result printed with < or > (pricing it changes ages), so the row reads the draw before the one its page shows.",
   "row.shows-other-value:comparator": "The same, in the values the row and the page write.",
   "row.page-flagged-row-healthy": "The page flags the newest draw high or low while the row, priced from an older draw (see row.reads-older-draw), lists Healthy.",
-  "row.lab-normal-needs-work-no-gain": "A lab-normal result in green lists Needs work with no gain: factorList ignores the cost when the model's band says out.",
   // Years against lists, and what the app adds up.
   "ios.flagged-keeping-you-young:older-draw": "The page's newest draw is flagged while the row reads an older one the engine can price (see row.reads-older-draw), so the row carries no labFlag.",
   "ios.flagged-years-green:older-draw": "The same row's years print green.",
   "ios.needs-work-keeping-you-young": "A Needs work blood row with negative years and no lab flag (rows.needs-work-but-young, by design) sits under Keeping you young on the blood sheet.",
+  "rows.off-dot-costs-nothing:lab-flagged": "A result its lab flags past the model's off line, whose cost another reading carries (a creatinine beside a reported eGFR): the lab bar's off zone is a lone reading's.",
   "ios.healthy-aging-you": "A Healthy blood row with positive years (low-normal HbA1c) sits under Aging you on the blood sheet.",
   "rows.needs-work-but-young": "Model design: zones measure against the target, years against an average person, so below target but above average lists Needs work with negative years.",
   "rows.needs-work-but-young:lab": "The same, for a lab row.",
@@ -46,10 +46,6 @@ const KNOWN: Record<string, string> = {
   "rows.healthy-but-aging": "Model design, the other way: in the target band yet worse than average (former smoker, sleep).",
   "rows.healthy-but-aging:lab": "The same, for a lab row (low-normal HbA1c).",
   "rows.green-dot-costs-years": "The same rows: a green dot beside positive years.",
-  "rows.needs-work-costs-nothing": "Needs work with no years and no gain: factorList lists by the band alone (sleep, salt, fruit juice).",
-  "rows.needs-work-costs-nothing:lab": "The same, for a lab row.",
-  "rows.off-dot-costs-nothing": "The same rows with the dot in the off zone.",
-  "rows.off-dot-costs-nothing:lab": "The same, for a lab row.",
   "bar.same-text-two-places": "A joint answer's bar writes only its first question's answer (views.ts barTexts you), the same word as an end label at another step.",
 };
 /** Accepted by the owner, or not a contradiction. */

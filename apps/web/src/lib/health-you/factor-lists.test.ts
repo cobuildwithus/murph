@@ -100,6 +100,20 @@ it("keeps zero bonus doses healthy, including the running target from the resear
   expect(scale.bar?.zones).toEqual([{ to: 1, tone: "healthy" }]);
 });
 
+it("lists a row Healthy whose years round to nothing and that has nothing to gain, with no red dot", () => {
+  const { source, protocol, unit } = model.evidence.factors.table_salt;
+  const salt = (value: string) => buildCurrentViews(input({ profile: { age: 61, sex: "male" }, checkins: [{ date, smoking: "never" }],
+    extensions: [{ key: "table_salt", value, date, source, protocol, unit }] })).you.factors.find(f => f.key === "table_salt")!;
+  // Salting most meals sits past the target's off tick, but at this age it costs under a twentieth of a year.
+  const usually = { value: "usually", unit: "category" } as Contribution;
+  const point = factorScale("table_salt", usually, 61, "1", String)!.read(usually)!;
+  expect(point.inRange).toBe(false);
+  expect(salt("usually")).toMatchObject({ list: "healthy", years: 0, gain: null, bar: null });
+  // A row that costs a tenth, has a gain or is flagged by its lab still asks for work.
+  expect(salt("always")).toMatchObject({ list: "needsWork", years: 0.2, gain: 0.2 });
+  expect([factorList(point, true, 0), factorList(point, false, 1), factorList(point, false, 0, true)]).toEqual(Array(3).fill("needsWork"));
+});
+
 it("preserves earlier doses when today's resolved value already equals its point", () => {
   const view = buildCurrentViews(input({ profile, checkins: [
     { date: offset(date, -4), habitual_fibre_g_day: 5 },
@@ -1277,7 +1291,9 @@ it.each(histories)("classifies and re-scores the rows of $case", sample => {
         else expect(Math.abs(headline(value) - base - years), key).toBeLessThanOrEqual(0.15 * years + 0.005);
       }
     }
-    if ("choices" in target && target.role !== "history") {
+    // A choice row draws a step for each choice, unless its choice is outside Healthy and costs this member nothing:
+    // then it lists Healthy with no bar to put its dot outside.
+    if ("choices" in target && target.role !== "history" && !(row.list === "healthy" && position?.inRange === false)) {
       expect(row.bar?.stepped, key).toBe(true);
       expect(row.bar?.zones, key).toHaveLength(target.choices.length);
     }
