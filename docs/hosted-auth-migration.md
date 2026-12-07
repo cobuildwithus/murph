@@ -611,8 +611,8 @@ their current leases, cursors and retry owner. The deletion response retains
 `vendorAccounts.privyUser` as a fixed `skipped_no_record` result for already-open
 browser tabs that read that key after deletion commits. This compatibility field
 is valid only after actual provider obligations are resolved; it never turns
-missing provider configuration into a successful deletion. Historical migrations,
-changelogs and secret-deny rules remain as evidence and privacy protection.
+missing provider configuration into a successful deletion. Historical migrations
+and secret-deny rules remain as evidence and privacy protection.
 
 The App Review helper prepares product access for an existing first-party
 account. The reviewer must first use the existing first-party review-account sign-in;

@@ -58,10 +58,7 @@ export function createHostedRuntimeProductFeedbackPort(input: {
 }
 
 export function resolveHostedProductFeedbackRecordTimeoutMs(input: {
-  feedback: Pick<
-    HostedRuntimeProductFeedbackRecord,
-    "kind" | "relatedChangelogItemIds" | "summary"
-  >;
+  feedback: Pick<HostedRuntimeProductFeedbackRecord, "kind" | "summary">;
   timeoutMs: number;
 }): number {
   const operationTimeoutMs = isHostedProductSupportEscalationFeedback(input.feedback)

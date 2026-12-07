@@ -19,7 +19,6 @@ coverage/
 .next-smoke/
 .next-smoke*/
 apps/web/next-env.d.ts
-apps/web/src/lib/changelog-fragments.generated.ts
 **/.agents/
 !/.agents/
 /.agents/*
@@ -34,7 +33,6 @@ apps/web/src/lib/changelog-fragments.generated.ts
 !/.agents/skills/murph-exercise-images/
 !/.agents/skills/research-supplements/
 !/.agents/skills/verify-murph-assistant/
-!/.agents/skills/write-changelog/
 .claude/
 .windsurf/
 /skills/

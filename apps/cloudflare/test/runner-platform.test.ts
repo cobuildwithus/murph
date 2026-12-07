@@ -6592,7 +6592,6 @@ describe("buildHostedExecutionRuntimePlatform", () => {
     await platform.productFeedbackPort!.recordProductFeedback({
       idempotencyKey: "a".repeat(64),
       kind: "feature_interest",
-      relatedChangelogItemIds: ["native-message-formatting"],
       summary: "Interested in native message formatting.",
     });
     await expect(platform.effectsPort.controlOperatorTask!({

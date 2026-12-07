@@ -32,16 +32,13 @@ describe("recordHostedProductFeedback", () => {
 
   it("accepts only a fixed review marker bound to a person", async () => {
     const feedback = makeFeedback({
-      kind: "moderation_review", summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY, relatedChangelogItemIds: [],
+      kind: "moderation_review", summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY,
     });
     const memberId = "synthetic-private-account";
     const error = { code: "HOSTED_PRODUCT_FEEDBACK_REJECTED" };
     await expect(recordHostedProductFeedback({ feedback })).rejects.toMatchObject(error);
     await expect(recordHostedProductFeedback({
       memberId, feedback: { ...feedback, summary: "An untrusted explanation" },
-    })).rejects.toMatchObject(error);
-    await expect(recordHostedProductFeedback({
-      memberId, feedback: { ...feedback, relatedChangelogItemIds: ["example"] },
     })).rejects.toMatchObject(error);
     prismaMocks.findThreadContainer.mockResolvedValueOnce({ memberId });
     await expect(recordHostedProductFeedback({ memberId, feedback })).rejects.toMatchObject(error);
@@ -50,7 +47,7 @@ describe("recordHostedProductFeedback", () => {
     await expect(recordHostedProductFeedback({ memberId, feedback })).resolves.toMatchObject({ recorded: true });
     expect(prismaMocks.createMany).toHaveBeenCalledExactlyOnceWith({
       data: [{ id: expect.any(String), memberId, kind: "moderation_review",
-        summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY, relatedChangelogItemIdsJson: [] }],
+        summary: HOSTED_ROLEPLAY_REVIEW_SUMMARY }],
       skipDuplicates: true,
     });
   });
@@ -60,7 +57,7 @@ describe("recordHostedProductFeedback", () => {
     const result = await recordHostedProductFeedback({
       memberId: "synthetic-member",
       env: { HOSTED_APP_SESSION_HMAC_KEY: Buffer.alloc(32, 7).toString("base64url") },
-      feedback: makeFeedback({ kind: "feature_request", relatedChangelogItemIds: [],
+      feedback: makeFeedback({ kind: "feature_request",
         summary: "Usage optimization audit: Repeated large tool outputs increased context cost." }),
     });
     expect(result.recorded).toBe(true);
@@ -77,7 +74,7 @@ describe("recordHostedProductFeedback", () => {
       stored.add(id);
       return { count };
     });
-    const feedback = makeFeedback({ kind: "feature_request", relatedChangelogItemIds: [],
+    const feedback = makeFeedback({ kind: "feature_request",
       summary: "Usage optimization audit: Compact large tool outputs." });
     const input = { feedback, memberId: "synthetic-member",
       env: { HOSTED_APP_SESSION_HMAC_KEY: Buffer.alloc(32, 7).toString("base64url") } };
@@ -132,7 +129,6 @@ describe("recordHostedProductFeedback", () => {
       data: [
         expect.objectContaining({
           memberId: null,
-          relatedChangelogItemIdsJson: ["native-message-formatting"],
           summary: "Interested in native message formatting.",
         }),
       ],
@@ -208,12 +204,11 @@ describe("recordHostedProductFeedback", () => {
     }));
   });
 
-  it("accepts product feedback without changelog ids", async () => {
+  it("stores feature interest and feature requests with their kind and summary", async () => {
     prismaMocks.createMany.mockResolvedValue({ count: 1 });
 
     const interest = await recordHostedProductFeedback({
       feedback: makeFeedback({
-        relatedChangelogItemIds: [],
         summary: "Interested in generated song reminders.",
       }),
     });
@@ -221,7 +216,6 @@ describe("recordHostedProductFeedback", () => {
       feedback: makeFeedback({
         idempotencyKey: "d".repeat(64),
         kind: "feature_request",
-        relatedChangelogItemIds: [],
         summary: "Wants Strava integration support.",
       }),
     });
@@ -232,7 +226,6 @@ describe("recordHostedProductFeedback", () => {
       data: [
         expect.objectContaining({
           kind: "feature_interest",
-          relatedChangelogItemIdsJson: [],
           summary: "Interested in generated song reminders.",
         }),
       ],
@@ -241,7 +234,6 @@ describe("recordHostedProductFeedback", () => {
       data: [
         expect.objectContaining({
           kind: "feature_request",
-          relatedChangelogItemIdsJson: [],
           summary: "Wants Strava integration support.",
         }),
       ],
@@ -249,7 +241,6 @@ describe("recordHostedProductFeedback", () => {
   });
 
   it.each([
-    ["unknown changelog ids", makeFeedback({ relatedChangelogItemIds: ["not-a-real-item"] })],
     ["empty summary", makeFeedback({ summary: " \n\t " })],
     ["oversized summary", makeFeedback({ summary: "x".repeat(HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH + 1) })],
   ])("rejects %s before persistence", async (_label, feedback) => {
@@ -264,45 +255,29 @@ describe("recordHostedProductFeedback", () => {
 });
 
 describe("normalizeHostedProductFeedback", () => {
-  it("accepts canonical changelog feature interest", async () => {
-    expect(await normalizeHostedProductFeedback(makeFeedback())).toEqual(makeFeedback());
+  it("accepts canonical feature interest", () => {
+    expect(normalizeHostedProductFeedback(makeFeedback())).toEqual(makeFeedback());
   });
 
-  it("accepts a newly published changelog id while rejecting unknown ids", async () => {
-    const feedback = makeFeedback({
-      relatedChangelogItemIds: ["ask-grok-x-research"],
-      summary: "Interested in asking Grok about X.",
-    });
-
-    expect(await normalizeHostedProductFeedback(feedback)).toEqual(feedback);
-    await expect(
-      normalizeHostedProductFeedback(makeFeedback({
-        relatedChangelogItemIds: ["not-a-real-item"],
-      })),
-    ).rejects.toThrow(HostedOnboardingError);
-  });
-
-  it("normalizes bounded summary text", async () => {
-    expect((await normalizeHostedProductFeedback(makeFeedback({
+  it("normalizes bounded summary text", () => {
+    expect(normalizeHostedProductFeedback(makeFeedback({
       summary: "  Wants   better message formatting.  ",
-    }))).summary).toBe("Wants better message formatting.");
+    })).summary).toBe("Wants better message formatting.");
   });
 
-  it("redacts high-confidence contact details and secret-shaped tokens", async () => {
-    expect((await normalizeHostedProductFeedback(makeFeedback({
+  it("redacts high-confidence contact details and secret-shaped tokens", () => {
+    expect(normalizeHostedProductFeedback(makeFeedback({
       kind: "feature_request",
-      relatedChangelogItemIds: [],
       summary:
         "Email user@example.com, call 415-555-1212, token sk_test_abcdefghijklmnopqrstuvwxyz.",
-    }))).summary).toBe(
+    })).summary).toBe(
       "Email [redacted], call [redacted], token [redacted].",
     );
   });
 
-  it("redacts account identifiers, handles, network addresses, and exact health values", async () => {
-    expect((await normalizeHostedProductFeedback(makeFeedback({
+  it("redacts account identifiers, handles, network addresses, and exact health values", () => {
+    expect(normalizeHostedProductFeedback(makeFeedback({
       kind: "frustration",
-      relatedChangelogItemIds: [],
       summary: [
         "Handle @private_person",
         "member_abcdef123",
@@ -312,18 +287,17 @@ describe("normalizeHostedProductFeedback", () => {
         "72 bpm",
         "120 mg/dL",
       ].join(", "),
-    }))).summary).toBe(
+    })).summary).toBe(
       "Handle [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted]",
     );
   });
 
-  it("redacts compound blood-pressure readings without leaving either component", async () => {
+  it("redacts compound blood-pressure readings without leaving either component", () => {
     for (const reading of ["120/80 mmHg", "120 / 80 mmHg"]) {
-      const summary = (await normalizeHostedProductFeedback(makeFeedback({
+      const summary = normalizeHostedProductFeedback(makeFeedback({
         kind: "frustration",
-        relatedChangelogItemIds: [],
         summary: `Blood pressure was ${reading} and the cuff sync failed.`,
-      }))).summary;
+      })).summary;
       expect(summary).toBe(
         "Blood pressure was [redacted] and the cuff sync failed.",
       );
@@ -332,26 +306,20 @@ describe("normalizeHostedProductFeedback", () => {
     }
   });
 
-  it("throws the hosted onboarding error type for rejected content", async () => {
-    await expect(
-      normalizeHostedProductFeedback(
-        makeFeedback({ relatedChangelogItemIds: ["not-a-real-item"] }),
-      ),
-    ).rejects.toThrow(HostedOnboardingError);
+  it("throws the hosted onboarding error type for rejected content", () => {
+    expect(() => normalizeHostedProductFeedback(makeFeedback({ summary: " \n\t " })))
+      .toThrow(HostedOnboardingError);
   });
 });
 
 function makeFeedback(input: {
   idempotencyKey?: string;
   kind?: HostedProductFeedbackKind;
-  relatedChangelogItemIds?: string[];
   summary?: string;
 } = {}) {
   return {
     idempotencyKey: input.idempotencyKey ?? "c".repeat(64),
     kind: input.kind ?? "feature_interest",
-    relatedChangelogItemIds:
-      input.relatedChangelogItemIds ?? ["native-message-formatting"],
     summary: input.summary ?? "Interested in native message formatting.",
   };
 }

@@ -1028,17 +1028,11 @@ const submitProductFeedbackArgumentsSchema = z
       .min(1)
       .transform(sanitizeHostedProductFeedbackSummary)
       .pipe(z.string().min(1).max(HOSTED_PRODUCT_FEEDBACK_SUMMARY_MAX_LENGTH)),
-    relatedChangelogItemIds: z
-      .array(z.string().trim().max(120).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u))
-      .max(7)
-      .default([]),
   })
   .strict()
   .superRefine((value, context) => {
-    if (value.kind === 'moderation_review' && (
-      value.summary !== HOSTED_ROLEPLAY_REVIEW_SUMMARY || value.relatedChangelogItemIds.length > 0
-    )) {
-      context.addIssue({ code: 'custom', message: 'moderation review requires the fixed summary and no changelog ids' })
+    if (value.kind === 'moderation_review' && value.summary !== HOSTED_ROLEPLAY_REVIEW_SUMMARY) {
+      context.addIssue({ code: 'custom', message: 'moderation review requires the fixed summary' })
       return
     }
     if (value.summary === 'Support escalation' || value.summary === HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX) {
@@ -1049,14 +1043,8 @@ const submitProductFeedbackArgumentsSchema = z
       return
     }
     if (value.summary.startsWith(HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX)) {
-      if (
-        value.kind !== 'frustration'
-        || value.relatedChangelogItemIds.length > 0
-      ) {
-        context.addIssue({
-          code: 'custom',
-          message: 'support escalation requires kind frustration and no changelog ids',
-        })
+      if (value.kind !== 'frustration') {
+        context.addIssue({ code: 'custom', message: 'support escalation requires kind frustration' })
       }
     }
   })
@@ -4252,7 +4240,7 @@ async function executeSubmitProductFeedbackTool(input: {
     if (!isHostedProductSupportEscalationFeedback(input.feedback)) {
       return toolTextResult(
         false,
-        `support escalation rejected: a summary beginning "${HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX}" is reserved and requires kind "frustration", empty relatedChangelogItemIds, and a non-empty de-identified explanation after the prefix`,
+        `support escalation rejected: a summary beginning "${HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX}" is reserved and requires kind "frustration" and a non-empty de-identified explanation after the prefix`,
         'invalid_input',
       )
     }

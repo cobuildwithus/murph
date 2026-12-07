@@ -3,7 +3,6 @@ import type { BeforeSendEvent as VercelAnalyticsBeforeSendEvent } from "@vercel/
 export const VERCEL_TELEMETRY_PATHNAMES = [
   "/",
   "/about",
-  "/changelog",
   "/clubs",
   "/compare",
   "/connect",

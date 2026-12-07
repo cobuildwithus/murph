@@ -263,7 +263,7 @@ const ALLOWLISTED_WEB_CONTROL_CASES = [
     path: HOSTED_RUNTIME_USAGE_DIAGNOSTICS_PATH,
   },
   {
-    body: { feedback: { idempotencyKey: "a".repeat(64), kind: "feature_request", relatedChangelogItemIds: [],
+    body: { feedback: { idempotencyKey: "a".repeat(64), kind: "feature_request",
       summary: "Usage optimization audit: Reduce repeated large output." } },
     name: "hosted anonymous usage feedback",
     path: HOSTED_RUNTIME_USAGE_FEEDBACK_RECORD_PATH,
@@ -399,7 +399,6 @@ const ALLOWLISTED_WEB_CONTROL_CASES = [
       feedback: {
         idempotencyKey: "a".repeat(64),
         kind: "feature_interest",
-        relatedChangelogItemIds: ["native-message-formatting"],
         summary: "Interested in native message formatting.",
       },
     },

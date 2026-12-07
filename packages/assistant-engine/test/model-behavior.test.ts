@@ -236,7 +236,7 @@ describe('assistant system prompt layers', () => {
         'route.low-usage',
         'route.capability-offers',
         'route.message-reactions',
-        'route.product-updates',
+        'route.feature-catalog',
         'route.automation',
       ] as const) {
         expect(regularIds).toContain(id)

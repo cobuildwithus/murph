@@ -12,7 +12,7 @@ about it.
 ## What to record
 
 - A complaint about Murph, or a request for something Murph cannot do.
-- Interest in the changelog or in a feature Murph already has.
+- Interest in a feature Murph already has.
 - A Murph workflow that was blocked, degraded or had to be done by hand, even
   when the member did not complain. Record it as a feature request.
 - Annoyance aimed at Murph after Murph repeated itself, went in circles or
@@ -32,9 +32,8 @@ failure, unless it exposes a gap in Murph.
 
 In a verified private conversation, a current request for Murph to take part in
 sexually explicit roleplay has its own moderation review kind. Use the fixed
-summary in the tool description and leave changelog ids empty. Omit all chat
-details. A feature suggestion, a quotation or a sexual-health question alone
-does not qualify.
+summary in the tool description. Omit all chat details. A feature suggestion,
+a quotation or a sexual-health question alone does not qualify.
 
 ## How to record it
 
@@ -47,7 +46,7 @@ does not qualify.
 - Submit one item per turn, the gap that matters most. Say nothing to the
   member about the submission or its result.
 - A request for human support uses the tool's support mode: kind
-  `frustration`, no changelog ids, and a summary that begins
+  `frustration` and a summary that begins
   `Support escalation:`. Send it right away without a discovery question, and
   follow the tool description for what to tell the member.
 - If the tool rejects the input, fix only the issues it returned and retry
@@ -62,7 +61,7 @@ topics, provider payloads, care settings such as clinics, and family
 relationships, in both the summary and the reproduction, even when they
 explain the complaint.
 
-Use `feature_request` for a missing path. Record the kind, a short
-product-only summary and any related changelog ids. For friction, add a
+Use `feature_request` for a missing path. Record the kind and a short
+product-only summary. For friction, add a
 privacy-safe `Reproduction:` section to that same summary field. The tool
 schema gives the prefixes and the exact contents.

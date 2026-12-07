@@ -114,7 +114,6 @@ describe("hosted product support escalation", () => {
           id: feedbackId,
           kind: "frustration",
           memberId: MEMBER_ID,
-          relatedChangelogItemIdsJson: [],
           summary: HOSTED_PRODUCT_SUPPORT_ESCALATION_RECORD_SUMMARY,
         }),
         expect.objectContaining({
@@ -122,7 +121,6 @@ describe("hosted product support escalation", () => {
           id: buildHostedProductSupportDetailFeedbackId(feedbackId),
           kind: "frustration",
           memberId: null,
-          relatedChangelogItemIdsJson: [],
           summary: ISSUE_SUMMARY,
         }),
       ],
@@ -531,10 +529,6 @@ describe("hosted product support escalation", () => {
       ...feedback,
       kind: "feature_request",
     })).toBe(false);
-    expect(isHostedProductSupportEscalationFeedback({
-      ...feedback,
-      relatedChangelogItemIds: ["native-message-formatting"],
-    })).toBe(false);
   });
 });
 
@@ -545,7 +539,6 @@ function makeSupportFeedback(input: {
   return {
     idempotencyKey: input.idempotencyKey ?? "c".repeat(64),
     kind: "frustration" as const,
-    relatedChangelogItemIds: [],
     summary: `${HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX} ${input.issueSummary ?? ISSUE_SUMMARY}`,
   };
 }
@@ -561,7 +554,6 @@ function makeStoredSupportFeedbackRows(input: {
       id: input.feedbackId,
       kind: input.feedback.kind,
       memberId: MEMBER_ID,
-      relatedChangelogItemIdsJson: [],
       summary: HOSTED_PRODUCT_SUPPORT_ESCALATION_RECORD_SUMMARY,
     },
     {
@@ -569,7 +561,6 @@ function makeStoredSupportFeedbackRows(input: {
       id: buildHostedProductSupportDetailFeedbackId(input.feedbackId),
       kind: input.feedback.kind,
       memberId: null,
-      relatedChangelogItemIdsJson: [],
       summary: input.detailSummary ?? input.feedback.summary
         .slice(HOSTED_PRODUCT_SUPPORT_ESCALATION_PREFIX.length)
         .trim(),

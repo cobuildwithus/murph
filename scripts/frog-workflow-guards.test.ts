@@ -14,7 +14,6 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { validatePrChangelog } from "./check-pr-changelog.mjs";
 import {
   normalizeFrogPullRequestBody,
   renderFrogChangeShape,
@@ -31,21 +30,6 @@ function actionRefs(workflow: string): string[] {
     const match = /^\s*-?\s*uses:\s+[^@\s]+@([^\s#]+)/u.exec(line);
     return match?.[1] ? [match[1]] : [];
   });
-}
-
-function renderPlainFooterDeclaration(
-  body: string,
-  heading: "Changelog",
-): string {
-  const items = new RegExp(`^## ${heading}\\n\\n(?<items>(?:- .+\\n?)+)`, "mu")
-    .exec(body)?.groups?.items.trim().split("\n");
-  expect(items).toBeDefined();
-  return [
-    `<h2>${heading}</h2>`,
-    "<ul>",
-    ...(items ?? []).map((item) => `<li>${item.replace(/^- /u, "")}</li>`),
-    "</ul>",
-  ].join("\n");
 }
 
 describe("Frog workflow guards", () => {
@@ -365,11 +349,5 @@ fi
     expect(
       normalizedBody.match(/<!-- murph:frog-pr-context:end -->/gu),
     ).toHaveLength(1);
-    expect(
-      validatePrChangelog({
-        changedPaths: [".agents/friction-log/example.md"],
-        prBodyHtml: renderPlainFooterDeclaration(normalizedBody, "Changelog"),
-      }),
-    ).toEqual([]);
   });
 });

@@ -361,8 +361,8 @@ describe.skipIf(!runPostgresConcurrencyProof)(
           if (lockHolder === "foreign-key insert") {
             await holder.query(
               `INSERT INTO hosted_product_feedback
-                (id, member_id, kind, related_changelog_item_ids_json)
-                VALUES ($1, $2, 'synthetic-lock-proof', '[]'::jsonb)`,
+                (id, member_id, kind)
+                VALUES ($1, $2, 'synthetic-lock-proof')`,
               [feedbackId, memberId],
             );
           } else if (lockHolder === "runtime callback") {
