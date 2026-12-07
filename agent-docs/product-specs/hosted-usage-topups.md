@@ -1091,7 +1091,8 @@ Relevant events include:
 
 Production must subscribe to every one of them; the code-owned list in
 `packages/hosted-execution/src/provider-webhook-events.ts` is the source of
-truth, checked every five minutes against the live endpoint. Because a missed push would
+truth: every five minutes the alert cron adds any listed type the live
+endpoint lacks and alerts only on what it cannot fix. Because a missed push would
 otherwise leave a paid purchase pending forever, the minute Stripe cron pulls
 the real Stripe event for a purchase still open or pending two minutes after
 Stripe settled it, records it in the same receipt and alerts the operator.

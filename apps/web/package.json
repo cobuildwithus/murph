@@ -34,7 +34,6 @@
     "clinical-records:doctors:fetch": "node --import tsx scripts/fetch-cms-clinical-doctors.ts",
     "clinical-records:doctors:import": "node --conditions=react-server --import tsx scripts/import-cms-clinical-doctors.ts",
     "linq:sync-lines": "pnpm --dir ../.. exec tsx --tsconfig apps/web/tsconfig.json apps/web/scripts/sync-hosted-linq-lines.ts",
-    "provider-webhooks:sync": "node --conditions=react-server --import tsx scripts/sync-provider-webhooks.ts",
     "game:ideas-eval": "pnpm --dir ../.. exec tsx --tsconfig apps/web/tsconfig.json apps/web/scripts/game-ideas-eval.ts",
     "linq:ack-reaction-eval": "pnpm --dir ../.. exec tsx --tsconfig apps/web/tsconfig.json apps/web/scripts/linq-ack-reaction-eval.ts",
     "linq:production-canary": "pnpm --dir ../.. exec tsx --tsconfig apps/web/tsconfig.json apps/web/scripts/run-production-conversation-canary.ts",
