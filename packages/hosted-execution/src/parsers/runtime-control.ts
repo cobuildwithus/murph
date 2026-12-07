@@ -597,9 +597,7 @@ export function parseHostedRuntimeProductFeedbackRecordRequest(
   );
   assertAllowedObjectKeys(
     feedback,
-    // Runners from before the changelog was removed still send
-    // relatedChangelogItemIds; it is accepted and dropped until they are gone.
-    new Set(["idempotencyKey", "kind", "relatedChangelogItemIds", "summary"]),
+    new Set(["idempotencyKey", "kind", "summary"]),
     "Hosted runtime product feedback request feedback",
   );
   const idempotencyKey = requireString(
