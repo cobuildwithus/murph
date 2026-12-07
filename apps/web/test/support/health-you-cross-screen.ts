@@ -205,7 +205,8 @@ function sameDayFlag(copies: MarkerInput[]) {
   return { ...first, flag, range: ranged.every((r) => same(r, ranged[0])) ? ranged[0] : undefined };
 }
 function rowDraw(k: string, row: Contribution, input: YouInputs) {
-  const draws = input.markers.filter((m) => m.modelKey === k && m.date <= input.asOf && m.value === row.value);
+  // A result printed past a value is never priced, so the row cannot be reading it.
+  const draws = input.markers.filter((m) => m.modelKey === k && !m.comparator && m.date <= input.asOf && m.value === row.value);
   const date = draws.map((m) => m.date).sort().at(-1);
   // The newest displayed draw holding the row's value, whether or not `labReading` takes its report.
   const match = date ? sameDayFlag(draws.filter((m) => m.date === date)) ?? draws.find((m) => m.date === date)! : null;
