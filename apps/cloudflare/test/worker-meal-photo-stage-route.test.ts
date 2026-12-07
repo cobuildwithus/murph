@@ -158,7 +158,11 @@ describe("worker meal-photo staging route", () => {
   it("rejects unsupported media and oversized bodies before crypto access", async () => {
     const wrongType = await createRouteContext({
       bytes: createJpegBytes(),
-      contentType: "image/png",
+      contentType: "text/plain",
+    });
+    const mislabeled = await createRouteContext({
+      bytes: createJpegBytes(),
+      contentType: "application/pdf",
     });
     const oversized = await createRouteContext({
       bytes: createJpegBytes(),
@@ -167,6 +171,9 @@ describe("worker meal-photo staging route", () => {
 
     await expect(handleMealPhotoStageRoute(wrongType, "user_123")).resolves.toMatchObject({
       status: 415,
+    });
+    await expect(handleMealPhotoStageRoute(mislabeled, "user_123")).resolves.toMatchObject({
+      status: 400,
     });
     await expect(handleMealPhotoStageRoute(oversized, "user_123")).resolves.toMatchObject({
       status: 413,

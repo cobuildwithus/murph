@@ -64,6 +64,7 @@ export async function ingestCompanionMealPhoto(input: {
   const staged = await control.stageMealPhoto({
     bytes: input.upload.bytes,
     captureId: input.upload.captureId,
+    contentType: "image/jpeg",
     sha256: input.upload.sha256,
     userId: input.memberId,
   });

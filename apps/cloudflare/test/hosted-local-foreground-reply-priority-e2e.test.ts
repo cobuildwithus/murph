@@ -3293,6 +3293,7 @@ async function stageMealPhotoForProbe(identity: ProbeIdentity): Promise<{
   }).stageMealPhoto({
     bytes,
     captureId,
+    contentType: "image/jpeg",
     sha256,
     userId: identity.userId,
   });
