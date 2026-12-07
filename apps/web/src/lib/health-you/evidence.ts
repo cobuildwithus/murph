@@ -33,6 +33,8 @@ export interface MarkerInput {
   workedOut?: true;
   /** How many decimals the lab printed, up to two. Absent for a value converted from other units. */
   decimals?: number;
+  /** When the sample was collected, where the report says: a day's latest draw is that day's reading. */
+  collected?: string;
   modelKey?: string;
 }
 /**

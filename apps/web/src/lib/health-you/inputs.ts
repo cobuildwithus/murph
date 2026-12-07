@@ -642,7 +642,10 @@ function displayReading(
   canonical: string | null,
 ) {
   const bounds = fields[modelKey] ?? lookup(model.candidates, modelKey) ?? lookup(model.lipids, modelKey);
-  const reading = row.parentResultStatus !== "pending" && markerReading(row, unit, canonical);
+  const reading =
+    row.parentResultStatus !== "pending" &&
+    comparableLabSpecimen(modelKey, row.specimenKind) &&
+    markerReading(row, unit, canonical);
   const valid =
     reading &&
     !(
@@ -716,9 +719,7 @@ function readLabs(
     if (!def || row.date < from) continue;
     labRows.push(observation);
     const modelKey = labFactorKey(marker, unit, row);
-    const reading = comparableLabSpecimen(modelKey, row.specimenKind)
-      ? displayReading(row, modelKey, unit, def.canonicalUnit ?? null)
-      : null;
+    const reading = displayReading(row, modelKey, unit, def.canonicalUnit ?? null);
     const draw = labDraw({ ...observation, panel_id: row.drawId }, reading ? reading.value : null);
     const group = byMarker.get(def.key) ?? [];
     group.push(draw);
@@ -732,6 +733,7 @@ function readLabs(
       label: youLabel(marker) ?? youLabel(def.key)!,
       ...reading,
       ...(typical && { typical }),
+      ...(draw.collected && { collected: draw.collected }),
       system: markerSystem(marker),
       modelKey,
     });

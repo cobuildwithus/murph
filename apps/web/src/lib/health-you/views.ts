@@ -301,10 +301,15 @@ function labRange(last: MarkerInput) {
 const ownResults: Record<string, string> = { fasting_glucose: "fasting-glucose" };
 /**
  * The member's lab results of the last year, one for each analyte whatever catalog key or alias each report gave
- * it, and keyed by its newest draw's. A day whose copies disagree says nothing, so the latest day that tells one
- * value stands. A fasting glucose row's result holds the fasting draws alone, under its own key, and is not listed.
+ * it, and keyed by its newest draw's. A day's reading is its latest draw under any of those keys; a day whose copies
+ * of it disagree says nothing, so the latest day that tells one value stands. A fasting glucose row's result holds
+ * the fasting draws alone, under its own key, and is not listed.
  */
 function labResults(input: YouInputs) {
+  const reading = (day: MarkerInput[]) => {
+    const latest = day.map((r) => r.collected ?? "").sort().at(-1);
+    return sameDay(day.filter((r) => (r.collected ?? "") === latest));
+  };
   const groups = new Map<string, { reads?: string; group: MarkerInput[] }>();
   const add = (id: string, row: MarkerInput, reads?: string) =>
     groups.set(id, { reads, group: [...(groups.get(id)?.group ?? []), row] });
@@ -316,7 +321,7 @@ function labResults(input: YouInputs) {
     }
   return [...groups].flatMap(([id, { reads, group }]) => {
     const dates = [...new Set(group.map((r) => r.date))].sort();
-    const daily = dates.map((date) => sameDay(group.filter((r) => r.date === date)));
+    const daily = dates.map((date) => reading(group.filter((r) => r.date === date)));
     const last = daily.filter((r): r is MarkerInput => r !== null).at(-1);
     if (!last) return [];
     return [{ key: reads ? id : last.key, reads, last: reads ? { ...last, label: youLabel(reads) ?? last.label } : last, daily, group }];

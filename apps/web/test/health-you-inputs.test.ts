@@ -492,6 +492,33 @@ describe("dated private replica projections", () => {
     const row = views.you.factors.find(f => f.key === "egfr");
     expect(row).toMatchObject({ detail: "marker", markerKey: "egfr-ckd-epi" });
   });
+  it("reads a day's latest draw of a test under any catalog key, and sets aside one draw's names that disagree", () => {
+    const r = replica();
+    r.metricRows = [];
+    const at = (day: string, time: string) => ({ date: day, observedAt: `${day}T${time}:00Z`, collectedAt: `${day}T${time}:00Z` });
+    const earlier: BrowserVaultReplica["labResultRows"][number] = {
+      rowSchema: "murph.browser-vault.lab-result-row.v1", id: "egfr-earlier", ...at(offset(today, -60), "09:00"),
+      metricKey: "egfr", biomarkerKey: null, analyte: "eGFR", sourceLabel: null, labName: null, textValue: null,
+      comparator: null, drawId: "draw-earlier", fastingStatus: "unknown", parentResultStatus: "normal", flag: "normal",
+      specimenKind: "serum", referenceRange: { low: 60 }, unit: "mL/min/1.73m2", value: 94,
+      normalizedUnit: "mL/min/1.73m^2", normalizedValue: 94,
+    };
+    const morning = { ...earlier, id: "egfr-morning", ...at(today, "09:00"), drawId: "draw-morning", value: 91, normalizedValue: 91 };
+    const afternoon = { ...morning, id: "egfr-afternoon", ...at(today, "15:00"), metricKey: "egfr-ckd-epi",
+      drawId: "draw-afternoon", parentResultStatus: "abnormal" as const, flag: "low" as const, value: 41, normalizedValue: 41 };
+    for (const rows of [[earlier, morning, afternoon], [earlier, afternoon, morning]]) {
+      r.labResultRows = rows;
+      const views = buildViews(read(r));
+      expect(Object.keys(views.markers)).toEqual(["egfr-ckd-epi"]);
+      expect(views.markers["egfr-ckd-epi"]).toMatchObject({ value: 41, flag: "low",
+        history: [{ date: offset(today, -60), value: 94 }, { date: today, value: 41 }] });
+      expect(views.blood.worthALook.map(m => m.key)).toEqual(["egfr-ckd-epi"]);
+      expect(views.you.factors.find(f => f.key === "egfr")).toMatchObject({ value: "41", markerKey: "egfr-ckd-epi" });
+    }
+    // One draw printed under two names with two values tells nothing that day; the latest day that tells one stands.
+    r.labResultRows = [earlier, morning, { ...afternoon, ...at(today, "09:00"), drawId: "draw-morning" }];
+    expect(buildViews(read(r)).markers.egfr).toMatchObject({ value: 94, flag: "normal" });
+  });
   it("shows a value worked out from a newer result on its result page, as the row shows it", () => {
     const r = replica();
     r.metricRows = [];
