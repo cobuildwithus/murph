@@ -37,18 +37,20 @@ const KNOWN: Record<string, string> = {
   // Years against lists, and what the app adds up.
   "ios.flagged-keeping-you-young:older-draw": "The page's newest draw is flagged while the row reads an older one the engine can price (see row.reads-older-draw), so the row carries no labFlag.",
   "ios.flagged-years-green:older-draw": "The same row's years print green.",
-  "ios.needs-work-keeping-you-young": "A Needs work blood row with negative years and no lab flag (rows.needs-work-but-young, by design) sits under Keeping you young on the blood sheet.",
   "rows.off-dot-costs-nothing:lab-flagged": "A result its lab flags past the model's off line, whose cost another reading carries (a creatinine beside a reported eGFR): the lab bar's off zone is a lone reading's.",
   "ios.healthy-aging-you": "A Healthy blood row with positive years (low-normal HbA1c) sits under Aging you on the blood sheet.",
-  "rows.needs-work-but-young": "Model design: zones measure against the target, years against an average person, so below target but above average lists Needs work with negative years.",
-  "rows.needs-work-but-young:lab": "The same, for a lab row.",
-  "rows.needs-work-but-young:lab-flagged": "A flagged result keeps the model's negative years (views.ts listFields).",
   "rows.healthy-but-aging": "Model design, the other way: in the target band yet worse than average (former smoker, sleep).",
   "rows.healthy-but-aging:lab": "The same, for a lab row (low-normal HbA1c).",
   "rows.green-dot-costs-years": "The same rows: a green dot beside positive years.",
 };
 /** Accepted by the owner, or not a contradiction. */
 const BY_DESIGN: Record<string, string> = {
+  // The owner's call: a row's zones measure it against its target, its years against an average person of the
+  // member's age and sex, so a reading below target but better than average lists Needs work with negative years.
+  "rows.needs-work-but-young": "Below target but better than average: Needs work with negative years (steps, sleep).",
+  "rows.needs-work-but-young:lab": "The same, for a lab row.",
+  "rows.needs-work-but-young:lab-flagged": "A result its lab flags lists Needs work and keeps the model's years, which may be negative; its labFlag lets the app keep it out of Keeping you young.",
+  "ios.needs-work-keeping-you-young": "The same rows on the blood sheet, which sorts by the years' sign: a Needs work row with negative years and no lab flag sits under Keeping you young.",
   "known.lab-normal-needs-work":
     "A lab-normal result sits in green on its lab's range while the model charges a little, so the row lists Needs work.",
   "rows.needs-work-costs-nothing:lab-flagged": "A result its lab flags lists Needs work whatever the model charges.",
