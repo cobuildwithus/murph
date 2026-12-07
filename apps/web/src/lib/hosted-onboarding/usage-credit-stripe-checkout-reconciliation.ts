@@ -33,7 +33,10 @@ import {
   lockHostedUsageCreditPurchaseReservationOwnersTx,
   readHostedUsageCreditPurchaseMemberLockOrder,
 } from "./usage-credit-purchase-reservation-lock";
-import { requireHostedUsageCreditPurchasePayerMemberId } from "./usage-credit-purchase-stripe";
+import {
+  isHostedUsageCreditCheckoutFinalNoPayment,
+  requireHostedUsageCreditPurchasePayerMemberId,
+} from "./usage-credit-purchase-stripe";
 
 export type HostedUsageCreditPreparedCheckoutEvent = {
   chargeId: string | null;
@@ -209,9 +212,10 @@ export async function reconcileHostedUsageCreditCheckoutEventTx(input: {
   const reconciledAt = new Date();
   if (input.purchase.grantSlotReleasedAt !== null) {
     if (
-      input.purchase.status !== HostedUsageCreditPurchaseStatus.expired ||
-      session.status !== "expired" ||
-      session.payment_status !== "unpaid"
+      !isHostedUsageCreditCheckoutFinalNoPayment({
+        session,
+        status: input.purchase.status,
+      })
     ) {
       throw new Error(
         "Provider-final usage-credit Checkout release contradicted live Stripe state.",
@@ -265,15 +269,25 @@ export async function reconcileHostedUsageCreditCheckoutEventTx(input: {
     );
   }
 
-  if (input.event.type === "checkout.session.expired") {
-    // Stripe's live `expired` Session state is terminal for this exact Checkout
-    // authority. Payment failure alone is recoverable and never writes release.
+  if (isHostedUsageCreditCheckoutReleaseEvent(input.event.type)) {
+    // Expiry, and the failure of a delayed payment on a complete Session, are
+    // Stripe's final no-payment answers for this exact Session: it can never
+    // take payment again, and only a merchant confirm could retry the failed
+    // PaymentIntent, which Murph never issues for Checkout. A card decline on
+    // an open Session raises neither event.
+    const status = input.event.type === "checkout.session.expired"
+      ? HostedUsageCreditPurchaseStatus.expired
+      : HostedUsageCreditPurchaseStatus.payment_failed;
     if (
-      session.status !== "expired" ||
-      session.payment_status !== "unpaid"
+      !isHostedUsageCreditCheckoutFinalNoPayment({ session, status }) ||
+      (
+        status === HostedUsageCreditPurchaseStatus.payment_failed &&
+        paymentIntent?.status !== "requires_payment_method" &&
+        paymentIntent?.status !== "canceled"
+      )
     ) {
       throw new Error(
-        "Stripe reported Checkout expiry without provider-final unpaid state.",
+        "Stripe reported a final Checkout outcome without provider-final unpaid state.",
       );
     }
     await lockHostedUsageCreditPurchaseReservationOwnersTx({
@@ -296,7 +310,7 @@ export async function reconcileHostedUsageCreditCheckoutEventTx(input: {
       lastReconciledAt: reconciledAt,
       privateReferences,
       purchaseId: input.purchase.id,
-      status: HostedUsageCreditPurchaseStatus.expired,
+      status,
       terminalAt: deriveStripeEventAt(input.event),
       tx: input.tx,
     });
@@ -310,24 +324,6 @@ export async function reconcileHostedUsageCreditCheckoutEventTx(input: {
       lastReconciledAt: reconciledAt,
       privateReferences,
       purchaseId: input.purchase.id,
-      tx: input.tx,
-    });
-    return { granted: false, wakeRequired: false };
-  }
-
-  if (input.event.type === "checkout.session.async_payment_failed") {
-    if (paymentIntent?.status === "succeeded") {
-      throw new Error(
-        "Stripe reported asynchronous payment failure for a succeeded PaymentIntent.",
-      );
-    }
-    await transitionHostedUsageCreditCheckoutTx({
-      expectedReconciliationVersion: input.expectedReconciliationVersion,
-      lastReconciledAt: reconciledAt,
-      privateReferences,
-      purchaseId: input.purchase.id,
-      status: HostedUsageCreditPurchaseStatus.payment_failed,
-      terminalAt: deriveStripeEventAt(input.event),
       tx: input.tx,
     });
     return { granted: false, wakeRequired: false };
@@ -400,6 +396,12 @@ function deriveStripeEventAt(event: Stripe.Event): Date {
   return Number.isFinite(event.created)
     ? new Date(event.created * 1000)
     : new Date();
+}
+
+/** Checkout events whose reconciliation releases the purchase's grant slot. */
+export function isHostedUsageCreditCheckoutReleaseEvent(type: string): boolean {
+  return type === "checkout.session.expired" ||
+    type === "checkout.session.async_payment_failed";
 }
 
 export function isHostedUsageCreditCheckoutEvent(type: string): boolean {

@@ -29,6 +29,7 @@ import {
   encryptHostedUsageCreditPurchaseStripeField,
   HOSTED_USAGE_CREDIT_PURCHASE_STRIPE_PRIVATE_FIELDS,
   isDefinitiveHostedUsageCreditStripeRequestRejection,
+  isHostedUsageCreditCheckoutFinalNoPayment,
   projectHostedUsageCreditStripeSessionState,
   reconstructHostedUsageCreditStripeCheckoutRequest,
   requireHostedUsageCreditEncryptedValue,
@@ -140,7 +141,7 @@ export async function closeHostedUsageCreditPurchasesForAccountDeletion(input: {
           purchase,
           session: resolution.session,
         })
-      : await persistHostedUsageCreditAccountDeletionNoSessionProof({
+      : await releaseProvenAbsentHostedUsageCreditReservation({
           now,
           prisma,
           purchase,
@@ -155,6 +156,7 @@ export async function closeHostedUsageCreditPurchasesForAccountDeletion(input: {
   }
 }
 
+const STRIPE_CHECKOUT_SESSION_MAX_LIFETIME_MS = 24 * 60 * 60 * 1_000;
 const HOSTED_USAGE_CREDIT_UNBOUND_RESERVATION_RELEASE_LIMIT = 5;
 // Stripe's own `checkout.session.expired` event settles a Session whose create
 // response was lost; prove absence only after that delivery has had an hour.
@@ -253,6 +255,11 @@ export async function releaseUnboundHostedUsageCreditReservations(input: {
   return { attempted: purchases.length, released };
 }
 
+/**
+ * Stripe proved no Session exists for this reference-free purchase, so it can
+ * take no money: free its slot. Account deletion and the minute sweep share
+ * this one release.
+ */
 async function releaseProvenAbsentHostedUsageCreditReservation(input: {
   now: Date;
   prisma: PrismaClient;
@@ -271,6 +278,22 @@ async function releaseProvenAbsentHostedUsageCreditReservation(input: {
       payerMemberId,
       tx,
     });
+    const current = await tx.hostedUsageCreditPurchase.findUnique({
+      where: { id: purchase.id },
+    });
+    if (
+      !current ||
+      current.payerMemberId !== payerMemberId ||
+      current.beneficiaryMemberId !== purchase.beneficiaryMemberId
+    ) {
+      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
+    }
+    if (
+      isHostedUsageCreditPurchaseSafeForAccountDeletion(current) ||
+      current.status === HostedUsageCreditPurchaseStatus.payment_pending
+    ) {
+      return current;
+    }
     const released = await tx.hostedUsageCreditPurchase.updateMany({
       data: {
         grantSlotReleasedAt: now,
@@ -278,7 +301,7 @@ async function releaseProvenAbsentHostedUsageCreditReservation(input: {
         reconciliationVersion: { increment: 1n },
         // An expired or failed row keeps its status: a refill failure still
         // drives its recovery notice, and recovery reacquires capacity.
-        ...(purchase.status === HostedUsageCreditPurchaseStatus.created
+        ...(current.status === HostedUsageCreditPurchaseStatus.created
           ? {
               status: HostedUsageCreditPurchaseStatus.expired,
               terminalAt: now,
@@ -288,22 +311,19 @@ async function releaseProvenAbsentHostedUsageCreditReservation(input: {
       },
       where: {
         ...unboundHostedUsageCreditReservation,
-        id: purchase.id,
+        id: current.id,
+        payerMemberId,
         reconciliationVersion: purchase.reconciliationVersion,
       },
     });
     if (released.count !== 1) {
-      throw buildHostedUsageCreditInvariantError(
-        "unbound_reservation_release_failed",
-      );
+      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
     }
     const reconciled = await tx.hostedUsageCreditPurchase.findUnique({
-      where: { id: purchase.id },
+      where: { id: current.id },
     });
     if (!reconciled) {
-      throw buildHostedUsageCreditInvariantError(
-        "unbound_reservation_release_failed",
-      );
+      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
     }
     return reconciled;
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
@@ -446,8 +466,18 @@ async function resolveHostedUsageCreditStripeSessionForAccountDeletion(input: {
         idempotencyKey: buildHostedUsageCreditCheckoutIdempotencyKey(input.purchase.id),
       });
     } catch (error) {
+      // Stripe ends a Session within 24 hours of creating it. Once the frozen
+      // expiry has passed, or while it still lies beyond that lifetime (an
+      // automatic refill freezes its period end), no Session for these exact
+      // parameters can be open or still being created, so a definitive
+      // rejection is final and the Customer's Session list settles absence.
+      const expiresInMs =
+        input.purchase.checkoutExpiresAt.getTime() - input.now.getTime();
       if (
-        input.now.getTime() >= input.purchase.checkoutExpiresAt.getTime() &&
+        (
+          expiresInMs <= 0 ||
+          expiresInMs > STRIPE_CHECKOUT_SESSION_MAX_LIFETIME_MS
+        ) &&
         isDefinitiveHostedUsageCreditStripeRequestRejection(error)
       ) {
         // Expired-checkout recovery absorbs this rejection, so record it here.
@@ -674,9 +704,11 @@ async function persistHostedUsageCreditAccountDeletionSessionState(input: {
     if (
       current.grantSlotReleasedAt !== null &&
       (
-        current.status !== HostedUsageCreditPurchaseStatus.expired ||
         current.paidAt !== null ||
-        providerState !== "expired"
+        !isHostedUsageCreditCheckoutFinalNoPayment({
+          session: input.session,
+          status: current.status,
+        })
       )
     ) {
       throw buildHostedUsageCreditInvariantError(
@@ -759,96 +791,6 @@ async function persistHostedUsageCreditAccountDeletionSessionState(input: {
   }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
 }
 
-async function persistHostedUsageCreditAccountDeletionNoSessionProof(input: {
-  now: Date;
-  prisma: PrismaClient;
-  purchase: HostedUsageCreditPurchase;
-}): Promise<HostedUsageCreditPurchase> {
-  if (
-    input.purchase.stripeCheckoutSessionIdEncrypted ||
-    input.purchase.stripeCheckoutSessionLookupKey
-  ) {
-    throw buildHostedUsageCreditInvariantError("checkout_session_identity_invalid");
-  }
-
-  return input.prisma.$transaction(async (tx) => {
-    const payerMemberId = requireHostedUsageCreditPurchasePayerMemberId(
-      input.purchase,
-    );
-    await lockHostedUsageCreditPurchaseReservationOwnersTx({
-      beneficiaryMemberId: input.purchase.beneficiaryMemberId,
-      memberLockOrder:
-        await readHostedUsageCreditPurchaseMemberLockOrder({
-          beneficiaryMemberId: input.purchase.beneficiaryMemberId,
-          prisma: tx,
-          payerMemberId,
-        }),
-      payerMemberId,
-      tx,
-    });
-    const current = await tx.hostedUsageCreditPurchase.findUnique({
-      where: { id: input.purchase.id },
-    });
-    if (
-      !current ||
-      current.payerMemberId !== payerMemberId ||
-      current.beneficiaryMemberId !== input.purchase.beneficiaryMemberId
-    ) {
-      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
-    }
-    if (isHostedUsageCreditPurchaseSafeForAccountDeletion(current)) {
-      return current;
-    }
-    if (current.status === HostedUsageCreditPurchaseStatus.payment_pending) {
-      return current;
-    }
-    if (
-      current.reconciliationVersion !== input.purchase.reconciliationVersion ||
-      current.stripeCheckoutSessionIdEncrypted !== null ||
-      current.stripeCheckoutSessionLookupKey !== null
-    ) {
-      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
-    }
-
-    const updated = await tx.hostedUsageCreditPurchase.updateMany({
-      data: {
-        grantSlotReleasedAt: input.now,
-        lastReconciledAt: input.now,
-        reconciliationVersion: { increment: 1n },
-        status: HostedUsageCreditPurchaseStatus.expired,
-        stripeCheckoutUrlEncrypted: null,
-        terminalAt: input.now,
-        updatedAt: input.now,
-      },
-      where: {
-        id: current.id,
-        grantSlotReleasedAt: null,
-        paidAt: null,
-        payerMemberId: current.payerMemberId,
-        reconciliationVersion: input.purchase.reconciliationVersion,
-        status: {
-          in: [
-            HostedUsageCreditPurchaseStatus.created,
-            HostedUsageCreditPurchaseStatus.expired,
-          ],
-        },
-        stripeCheckoutSessionIdEncrypted: null,
-        stripeCheckoutSessionLookupKey: null,
-      },
-    });
-    if (updated.count !== 1) {
-      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
-    }
-    const reconciled = await tx.hostedUsageCreditPurchase.findUnique({
-      where: { id: current.id },
-    });
-    if (!reconciled) {
-      throw buildHostedUsageCreditAccountDeletionUnresolvedError();
-    }
-    return reconciled;
-  }, HOSTED_ONBOARDING_TRANSACTION_OPTIONS);
-}
-
 function buildHostedUsageCreditAccountDeletionScope(
   memberIds: readonly string[],
 ): Prisma.HostedUsageCreditPurchaseWhereInput {
@@ -902,8 +844,8 @@ function isHostedUsageCreditPurchaseSafeForAccountDeletion(input: Pick<
     return false;
   }
 
+  // Read only by the payment_failed arms below.
   const isTerminalUnboundAutomaticRefillFailure =
-    input.status === HostedUsageCreditPurchaseStatus.payment_failed &&
     input.groupSponsorshipAuthorizationId !== null &&
     input.groupSponsorshipChargeOrdinal !== null &&
     input.groupSponsorshipChargeOrdinal > 0 &&
@@ -961,7 +903,13 @@ function isHostedUsageCreditPurchaseSafeForAccountDeletion(input: Pick<
     case HostedUsageCreditPurchaseStatus.expired:
       return input.grantSlotReleasedAt !== null && input.paidAt === null;
     case HostedUsageCreditPurchaseStatus.payment_failed:
-      return hasSessionProof || isTerminalUnboundAutomaticRefillFailure;
+      // A Checkout failure releases its slot as it fails. A refill failure has
+      // no provider event left, so deletion proves absence and releases it
+      // while the payer's keys still exist; it is never detached holding one.
+      return hasSessionProof || (
+        isTerminalUnboundAutomaticRefillFailure &&
+        input.grantSlotReleasedAt !== null
+      );
     case HostedUsageCreditPurchaseStatus.fulfilled:
       return Boolean(
         (hasSessionProof || hasNoSessionProof) &&
