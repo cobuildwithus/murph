@@ -295,6 +295,9 @@
       "@murphai/query/browser-replica-server": [
         "../../packages/query/src/browser-replica-server.ts"
       ],
+      "@murphai/query/medical-summary-pdf": [
+        "../../packages/query/src/medical-summary-pdf.ts"
+      ],
       "@murphai/vault-usecases/clinical-records": [
         "../../packages/vault-usecases/src/clinical-records.ts"
       ],
