@@ -67,24 +67,6 @@ export function createClinicalDuplicateCleanupSignal(
     : runtimeAbortSignal;
 }
 
-export async function finalizeClinicalDuplicateCleanupSnapshot<TCheckpoint>(
-  outcome: HostedClinicalDuplicateCleanupOutcome,
-  preCleanupCheckpoint: TCheckpoint | null,
-  publishFinalSnapshot: () => Promise<TCheckpoint>,
-): Promise<TCheckpoint> {
-  if (
-    outcome.status === "applied"
-    && outcome.preCleanupSnapshotPublished
-    && outcome.retiredCommits === 0
-    && !outcome.completed
-    && !outcome.attemptMarkerWritten
-    && preCleanupCheckpoint !== null
-  ) {
-    return preCleanupCheckpoint;
-  }
-  return await publishFinalSnapshot();
-}
-
 export interface RunHostedClinicalDuplicateCleanupInput {
   vaultRoot: string;
   userId: string;
@@ -220,9 +202,8 @@ async function writeAttemptMarkerBestEffort(vaultRoot: string, nowMs: number): P
 /**
  * Publishes the pre-cleanup snapshot with an attempt marker in it, then removes the
  * local copy. Retirement commits only append receipts, so a crash during one cold-restores
- * this snapshot and backs off for 20 h instead of retrying at every idle checkpoint. A
- * pass that ends normally publishes its own snapshot without the marker; one that stops
- * before its first commit reuses this snapshot, which at worst delays the next pass.
+ * this snapshot and backs off for 20 h instead of retrying at every idle checkpoint. The
+ * idle checkpoint publishes a final snapshot after every pass, which drops the marker.
  */
 async function publishPreCleanupSnapshotWithAttemptMarker(
   input: RunHostedClinicalDuplicateCleanupInput,

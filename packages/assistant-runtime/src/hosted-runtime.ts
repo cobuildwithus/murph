@@ -1,7 +1,6 @@
 import { ContractValidationError } from "@murphai/contracts/validation-error";
 import {
   createClinicalDuplicateCleanupSignal,
-  finalizeClinicalDuplicateCleanupSnapshot,
   isFatalClinicalCleanupError,
   runHostedClinicalDuplicateCleanupAtQuiescentBoundary,
   type HostedClinicalDuplicateCleanupMode,
@@ -7986,19 +7985,11 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
           }
           return persisted.result;
         };
-        try {
-          latestCheckpointSnapshotCleanForWarmReuse = false;
+        /** Runs the one-time raw retirement pass. Once its pre-cleanup snapshot is published, a final snapshot is owed. */
+        const runClinicalDuplicateCleanupPass = async (): Promise<void> => {
+          let preCleanupSnapshotPublished = false;
           try {
-            await raceHostedRuntimeCancellation(
-              Promise.all([
-                workspaceSystemWork.quiesce(),
-                pauseDetachedAssistantAskBeforeWorkspaceBoundary(),
-              ]),
-              checkpointSignal,
-            );
-            checkpointWakeInterruption.signal?.throwIfAborted();
-            let preCleanupCheckpoint: HostedWorkspaceCheckpointResponse | null = null;
-            const cleanupOutcome = await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
+            await runHostedClinicalDuplicateCleanupAtQuiescentBoundary({
               vaultRoot: restored.vaultRoot,
               userId: input.request.userId,
               mode: options.clinicalDuplicateCleanupMode,
@@ -8015,7 +8006,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                 || runtimeOwnerHandoffRequested
                 || clinicalReceiptCapacityExhausted(),
               publishPreCleanupSnapshot: async () => {
-                preCleanupCheckpoint = await publishQuiescentSnapshot();
+                const preCleanupCheckpoint = await publishQuiescentSnapshot();
                 preCleanupDurableCheckpointEffectCount += pendingDurableCheckpointEffects.length;
                 readyDurableCheckpointEffects.push(...pendingDurableCheckpointEffects.splice(0));
                 rebaseCommittedWorkspace(preCleanupCheckpoint.workspace);
@@ -8024,6 +8015,7 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                 runtimeStateDirty = false;
                 durableCheckpointFollowUpPending = false;
                 latestCheckpointSnapshotCleanForWarmReuse = false;
+                preCleanupSnapshotPublished = true;
               },
               persistCanonicalCleanupRun: persistClinicalDuplicateCleanupRun,
               onFatalBeforeThrow: async () => {
@@ -8031,11 +8023,29 @@ async function runHostedWorkspaceRuntimeJobInProcessImpl(
                 await clearHostedWorkspaceCleanCheckpointMarkerBestEffort(restored.vaultRoot);
               },
             });
-            checkpoint = await finalizeClinicalDuplicateCleanupSnapshot(
-              cleanupOutcome,
-              preCleanupCheckpoint,
-              publishQuiescentSnapshot,
+          } finally {
+            // Local state moves on after the pre-cleanup snapshot (its attempt marker goes
+            // and commits may follow), so a final snapshot stays owed until one commits,
+            // including when a wake interrupts the final snapshot.
+            if (preCleanupSnapshotPublished) {
+              runtimeStateDirty = true;
+              ensureIdleCheckpointTimerAfterDirtyWork();
+            }
+          }
+        };
+        try {
+          latestCheckpointSnapshotCleanForWarmReuse = false;
+          try {
+            await raceHostedRuntimeCancellation(
+              Promise.all([
+                workspaceSystemWork.quiesce(),
+                pauseDetachedAssistantAskBeforeWorkspaceBoundary(),
+              ]),
+              checkpointSignal,
             );
+            checkpointWakeInterruption.signal?.throwIfAborted();
+            await runClinicalDuplicateCleanupPass();
+            checkpoint = await publishQuiescentSnapshot();
           } finally {
             await checkpointWakeInterruption.dispose();
             checkpointWakeNotificationAfterCommit =
