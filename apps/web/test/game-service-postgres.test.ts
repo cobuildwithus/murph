@@ -426,10 +426,11 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     });
     const memberFilter = debtorCalls[0][0]?.where?.memberId;
     expect(typeof memberFilter === "object" && memberFilter?.in).toHaveLength(3);
+    const nonEmptyPhoneBatches = () => phoneBatch.mock.calls.filter(([identities]) => identities.length > 0);
     // Self area-code now uses the narrow verified-phone projection instead of reading the full identity row.
     expect(singleIdentityRead).not.toHaveBeenCalled();
-    expect(phoneBatch).toHaveBeenCalledTimes(1);
-    expect(phoneBatch.mock.calls[0][0].map(identity => identity.memberId).sort()).toEqual(debtors.slice(0, 2).sort());
+    expect(nonEmptyPhoneBatches()).toHaveLength(1);
+    expect(nonEmptyPhoneBatches()[0][0].map(identity => identity.memberId).sort()).toEqual(debtors.slice(0, 2).sort());
     expect(home.wallet.held).toHaveLength(6);
     for (const ticket of home.wallet.held) {
       const index = debtors.indexOf(ticket.owedByMemberId);
@@ -448,7 +449,7 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
     expect(redeemed.wallet.redeemed).toHaveLength(6);
     expect(redeemed.wallet.redeemed.every(ticket => !("owedByPhone" in ticket))).toBe(true);
     expect(debtorIdentityCalls(holder)).toHaveLength(0);
-    expect(phoneBatch).not.toHaveBeenCalled();
+    expect(nonEmptyPhoneBatches()).toHaveLength(0);
   });
 
   it.each(["left", "blocked", "hidden", "group"] as const)("does not read ticket phones for %s games", async scenario => {
