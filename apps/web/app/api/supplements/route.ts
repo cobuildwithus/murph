@@ -1,5 +1,6 @@
 import {
   getSupplementById,
+  getSupplementByIds,
   getSupplementByUpc,
   searchSupplements,
   toCompactSupplementSearchItem,
@@ -12,6 +13,7 @@ export const dynamic = "force-dynamic";
 
 const handlers = createProductLabelsRouteHandlers({
   getById: getSupplementById,
+  getByIds: getSupplementByIds,
   getByUpc: getSupplementByUpc,
   projectCompactItem: toCompactSupplementSearchItem,
   search: searchSupplements,

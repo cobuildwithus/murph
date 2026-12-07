@@ -14,7 +14,7 @@ vi.mock("@/src/lib/prisma", () => ({ getPrisma: () => mocks.prisma }));
 vi.mock("@/src/lib/better-auth/config", () => ({ requireHostedBetterAuthConfig: () => ({}) }));
 vi.mock("@/src/lib/better-auth/session", () => ({ readHostedAuthSession: mocks.readSession }));
 vi.mock("@/src/lib/hosted-onboarding/account-settings-snapshot", () => ({
-  readHostedAccountSettingsPageSnapshot: mocks.readSnapshot,
+  readHostedVerifiedContactSnapshot: mocks.readSnapshot,
 }));
 
 const memberId = "synthetic-contact-member";

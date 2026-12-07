@@ -48,18 +48,22 @@ function commitment(row: Row, spec: Spec): Commitment {
   };
 }
 
+export async function readCommitmentReminders(memberId: string): Promise<Reminders> {
+  const reminder = await getPrisma().healthCommitmentReminder.findUnique({ where: { memberId }, select: { nextAt: true } });
+  return !reminder ? "unasked" : reminder.nextAt ? "on" : "off";
+}
+
 /** Everything the Health page needs about commitments, read live so a change shows at once. */
 export async function readCommitments(memberId: string, today: string, signal: AbortSignal) {
   const db = getPrisma();
-  const [rows, snoozes, reminder] = await settleHealthReads([
+  const [rows, snoozes, reminders] = await settleHealthReads([
     activeRows(memberId, today),
     db.healthIdeaSnooze.findMany({ where: { memberId, until: { gt: dbDate(today) } }, take: 50, select: { ideaKey: true } }),
-    db.healthCommitmentReminder.findUnique({ where: { memberId }, select: { nextAt: true } }),
+    readCommitmentReminders(memberId),
   ]);
   const specs = await openSpecs(memberId, rows, signal);
   const snoozed = new Set(snoozes.map((s) => s.ideaKey));
   const later = new Set(ideaKeys.filter((key) => healthIdeaLookupKeys(memberId, key).candidates.some((c) => snoozed.has(c))));
-  const reminders: Reminders = !reminder ? "unasked" : reminder.nextAt ? "on" : "off";
   return { items: rows.map((row, i) => commitment(row, specs[i])), later, reminders };
 }
 
@@ -97,8 +101,7 @@ export async function startCommitment(auth: HostedNativeMemberAuth, key: IdeaKey
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw conflict("That's already on your list.");
     throw error;
   }
-  const reminder = await getPrisma().healthCommitmentReminder.findUnique({ where: { memberId }, select: { nextAt: true } });
-  return { id, reminders: (!reminder ? "unasked" : reminder.nextAt ? "on" : "off") as Reminders };
+  return { id, reminders: await readCommitmentReminders(memberId) };
 }
 
 export type Action = { action: "done" | "undo"; date: string } | { action: "easier" | "pause" | "resume" | "stop" };

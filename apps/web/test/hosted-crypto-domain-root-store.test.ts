@@ -2483,11 +2483,12 @@ test("a 500-payload dirty page unwraps each root once and preserves payload auth
 });
 
 test("domain root unwraps are memoized inside the scoped cache and wiped at scope end", async () => {
-  const { tx } = await createHostedWebCryptoTransactionFixture();
+  const { decryptMetrics, tx } = await createHostedWebCryptoTransactionFixture();
   const {
     provisionActiveHostedDomainRootEnvelopeForUserOnly,
     unwrapHostedDomainRootForWeb,
   } = await import("../src/lib/hosted-crypto/domain-root-store");
+  const { withJsonError } = await import("../src/lib/device-sync/settings-http");
   const { runWithHostedDomainRootUnwrapCache } = await import(
     "../src/lib/hosted-crypto/domain-root-unwrap-cache"
   );
@@ -2500,13 +2501,15 @@ test("domain root unwraps are memoized inside the scoped cache and wiped at scop
   });
 
   const counting = createEnvelopeReadCountingClient(tx.prisma);
+  resetLocalKmsDecryptMetrics(decryptMetrics);
+  const verify = vi.spyOn(crypto.subtle, "verify");
   const keys: Uint8Array[] = [];
-  await runWithHostedDomainRootUnwrapCache(async () => {
-    const first = await unwrapHostedDomainRootForWeb({
+  await withJsonError(async (_request: Request) => {
+    const first = await runWithHostedDomainRootUnwrapCache(() => unwrapHostedDomainRootForWeb({
       domain: "control",
       prisma: counting.client,
       userId: "member-test-memo",
-    });
+    }));
     const readsAfterFirst = counting.readCount();
     assert.ok(readsAfterFirst > 0);
 
@@ -2524,8 +2527,12 @@ test("domain root unwraps are memoized inside the scoped cache and wiped at scop
     first.rootKey.fill(0);
     assert.ok(second.rootKey.some((byte) => byte !== 0));
     keys.push(second.rootKey);
-  });
+    return new Response();
+  })(new Request("https://example.test/api/fixture"));
   assert.ok(keys[0]);
+  expect(verify.mock.calls.filter(([algorithm]) => algorithm === "ML-DSA-65")).toHaveLength(1);
+  expect(decryptMetrics.calls).toHaveLength(1);
+  verify.mockRestore();
 
   // Outside a scope every unwrap re-reads (no ambient caching).
   const outside = createEnvelopeReadCountingClient(tx.prisma);
@@ -2541,6 +2548,52 @@ test("domain root unwraps are memoized inside the scoped cache and wiped at scop
     userId: "member-test-memo",
   });
   assert.ok(outside.readCount() > outsideFirst);
+});
+
+test("a bearer request opens its auth rows and route payload with one control root read and one KMS decrypt", async () => {
+  const { decryptMetrics, tx } = await createHostedWebCryptoTransactionFixture();
+  const { provisionActiveHostedDomainRootEnvelopeForUserOnly } = await import("../src/lib/hosted-crypto/domain-root-store");
+  const { sealAuthRecord, openAuthRecord } = await import("../src/lib/better-auth/record-crypto");
+  const { readHostedNativeMemberAuth } = await import("../src/lib/better-auth/native-auth");
+  const { serializeHostedNativeSessionToken } = await import("../src/lib/better-auth/transport");
+  const { withJsonError } = await import("../src/lib/device-sync/settings-http");
+  const { getPrisma } = await import("../src/lib/prisma");
+  const id = "member-crypto-route", token = "c".repeat(32);
+  const createdAt = new Date(), expiresAt = new Date(createdAt.getTime() + 3_600_000);
+  const member = { id, createdAt, updatedAt: createdAt, suspendedAt: null, billingStatus: "active" };
+  vi.stubEnv("HOSTED_AUTH_STORAGE_KEY", Buffer.alloc(32, 43).toString("base64url"));
+  vi.stubEnv("HOSTED_BETTER_AUTH_SECRET", Buffer.alloc(32, 44).toString("base64url"));
+  vi.stubEnv("HOSTED_ONBOARDING_PUBLIC_BASE_URL", "https://crypto.example.test");
+  await provisionActiveHostedDomainRootEnvelopeForUserOnly({ domain: "control", prisma: tx.prisma, reason: "test.seed", userId: id });
+  const user = await sealAuthRecord("user", { id, email: "member@example.test", emailVerified: true, name: "", createdAt, updatedAt: createdAt }, tx.prisma);
+  const session = await sealAuthRecord("session", { id: "crypto-route-session", token, userId: id, expiresAt, createdAt, updatedAt: createdAt }, tx.prisma);
+  const counting = createEnvelopeReadCountingClient(tx.prisma);
+  const prisma = new Proxy(getPrisma(), {
+    get(target, property, receiver) {
+      if (property === "hostedMember") return { findUnique: async () => member };
+      if (property === "hostedAuthRecord") return {
+        findUnique: async () => session,
+        findMany: async ({ where }: { where: { model: string } }) => [where.model === "session" ? session : user],
+      };
+      if (property in counting.client) return Reflect.get(counting.client, property);
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  resetLocalKmsDecryptMetrics(decryptMetrics);
+  const handler = withJsonError(async (request: Request) => {
+    const auth = await readHostedNativeMemberAuth(request, prisma);
+    expect(auth.member.id).toBe(id);
+    await openAuthRecord(user, prisma);
+    return new Response();
+  });
+  for (let requests = 1; requests <= 2; requests++) {
+    const response = await handler(new Request("https://crypto.example.test/api/companion/session", {
+      headers: { authorization: `Bearer ${serializeHostedNativeSessionToken(token)}` },
+    }));
+    expect(response.status).toBe(200);
+    expect(counting.readCount()).toBe(requests);
+    expect(decryptMetrics.calls).toHaveLength(requests);
+  }
 });
 
 test("a prepared-only root scope rejects cache misses before KMS", async () => {

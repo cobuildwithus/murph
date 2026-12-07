@@ -2965,7 +2965,7 @@ describe.skipIf(!runPostgresProof)("weekly game service against PostgreSQL", () 
         sample.kmsCalls = kms.mock.calls.length;
         expect(sample.authQueries).toBe(5);
         expect(sample.readQueries).toBe(9);
-        expect(sample.signingQueries).toBe(4);
+        expect(sample.signingQueries).toBe(1);
         expect(sample.kmsCalls).toBe(5);
         sample.decryptFields = open.mock.calls.flatMap(([entries]) => entries.filter(entry => entry.value)).length;
         if (run > 0) samples.push(sample);

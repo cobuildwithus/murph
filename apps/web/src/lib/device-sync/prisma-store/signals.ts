@@ -50,7 +50,7 @@ export class PrismaHostedSignalStore {
     connectionIds: readonly string[];
     sourceProviderSlug?: string | null;
     limit?: number;
-  }): Promise<HostedSignalRecord[]> {
+  }) {
     if (input.connectionIds.length === 0) {
       return [];
     }
@@ -63,22 +63,13 @@ export class PrismaHostedSignalStore {
       // Walks the (userId, sourceProviderSlug, id) index. Receipt time is the
       // same one companion status reads: an import's completion, else when
       // Murph accepted the row.
-      const records = await this.prisma.$queryRaw<HostedSignalPrismaRecord[]>(Prisma.sql`
+      const records = await this.prisma.$queryRaw<Pick<HostedSignalPrismaRecord, keyof typeof statusSignalSelect>[]>(Prisma.sql`
         SELECT DISTINCT ON (connection_id, kind, event_type)
-          id,
-          user_id AS "userId",
           connection_id AS "connectionId",
-          provider,
           kind,
           occurred_at AS "occurredAt",
-          trace_id AS "traceId",
           event_type AS "eventType",
-          resource_category AS "resourceCategory",
           source_provider_slug AS "sourceProviderSlug",
-          reason,
-          next_reconcile_at AS "nextReconcileAt",
-          revoke_warning_code AS "revokeWarningCode",
-          revoke_warning_message AS "revokeWarningMessage",
           created_at AS "createdAt"
         FROM device_sync_signal
         WHERE user_id = ${input.userId}
@@ -95,7 +86,7 @@ export class PrismaHostedSignalStore {
         LIMIT ${limit}
       `);
 
-      return records.map(mapHostedSignalRecord);
+      return records.map(statusSignal);
     }
 
     // userId is required both as an ownership guard and so the newest-first
@@ -106,12 +97,18 @@ export class PrismaHostedSignalStore {
         connectionId: { in: [...input.connectionIds] },
         kind: { in: [...STATUS_SIGNAL_KINDS] },
       },
+      select: statusSignalSelect,
       orderBy: { id: "desc" },
       take: limit,
     });
 
-    return records.map(mapHostedSignalRecord);
+    return records.map(statusSignal);
   }
+}
+
+const statusSignalSelect = { connectionId: true, kind: true, eventType: true, sourceProviderSlug: true, occurredAt: true, createdAt: true } as const;
+function statusSignal(row: Pick<HostedSignalPrismaRecord, keyof typeof statusSignalSelect>) {
+  return { ...row, occurredAt: row.occurredAt?.toISOString() ?? null, createdAt: row.createdAt.toISOString() };
 }
 
 const STATUS_SIGNAL_KINDS = ["webhook_hint", "canonical_import"] as const;

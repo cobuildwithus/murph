@@ -13,7 +13,7 @@ import { readCommitmentFacts } from "../read";
 import { isIdea } from "./catalog";
 import { commitmentDetail } from "./page";
 import {
-  actOnCommitment, memberToday, readCommitment, readCommitments, setReminders, snoozeIdea, startCommitment, type Action,
+  actOnCommitment, memberToday, readCommitment, readCommitmentReminders, setReminders, snoozeIdea, startCommitment, type Action,
 } from "./store";
 
 type Context = { params: Promise<Record<string, string | undefined>> };
@@ -52,10 +52,10 @@ const action = z.union([
 async function detail(auth: HostedNativeMemberAuth, commitmentId: string, signal: AbortSignal) {
   const memberId = auth.member.id;
   const { today } = await memberToday(memberId);
-  const [{ item }, facts, { reminders }] = await Promise.all([
+  const [{ item }, facts, reminders] = await Promise.all([
     readCommitment(memberId, commitmentId, today, signal),
     readCommitmentFacts(memberId, signal),
-    readCommitments(memberId, today, signal),
+    readCommitmentReminders(memberId),
   ]);
   return commitmentDetail(item, facts, today, reminders);
 }

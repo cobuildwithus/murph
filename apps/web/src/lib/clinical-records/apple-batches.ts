@@ -5,7 +5,7 @@ import { hostedAppleClinicalObjectKey } from "@murphai/hosted-execution/storage-
 import { appleClinicalOutcomeSchema } from "@murphai/hosted-execution/clinical-records";
 import { Prisma, type AppleClinicalBatch } from "@prisma/client";
 import { assertHostedNativeMemberAuthCurrentTx, type HostedNativeMemberAuth } from "../better-auth/native-auth";
-import { unwrapHostedDomainRootForWeb, unwrapHostedDomainRootForWebByRootKeyId } from "../hosted-crypto/domain-root-store";
+import { readActiveHostedDomainRootEnvelopeOrThrow, unwrapHostedDomainRootForWebByRootKeyId } from "../hosted-crypto/domain-root-store";
 import { readHostedExecutionControlClientIfConfigured } from "../hosted-execution/control";
 import { appendHostedMailboxEnvelopeWithPreparedCryptoTx, runWithPreparedHostedMailboxItemAppendCrypto } from "../hosted-mailbox/store";
 import { lockHostedMemberRow, HOSTED_ONBOARDING_TRANSACTION_OPTIONS } from "../hosted-onboarding/shared";
@@ -30,11 +30,11 @@ export async function enrollAppleClinical(auth: HostedNativeMemberAuth) {
   const memberId = auth.member.id;
   await assertAppleClinicalAuthority(prisma, memberId);
   requireAppleClinicalRollout();
-  const root = await unwrapHostedDomainRootForWeb({ userId: memberId, domain: "ingress", prisma });
+  const root = await readActiveHostedDomainRootEnvelopeOrThrow({ userId: memberId, domain: "ingress", prisma });
   return prisma.$transaction(async tx => {
     await lockAppleClinicalNativeAuthority(tx, auth);
     return tx.appleClinicalEnrollment.upsert({ where: { memberId }, update: {},
-      create: { memberId, enrollmentId: randomUUID(), digestKeyId: root.envelope.rootKeyId }, select: { enrollmentId: true } });
+      create: { memberId, enrollmentId: randomUUID(), digestKeyId: root.rootKeyId }, select: { enrollmentId: true } });
   });
 }
 

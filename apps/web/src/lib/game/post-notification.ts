@@ -32,7 +32,7 @@ interface ClaimedPostNotification {
 
 type NotificationTx = {
   companionPushRoute: Pick<Prisma.TransactionClient["companionPushRoute"], "findMany">;
-  gameEvent: Pick<Prisma.TransactionClient["gameEvent"], "findMany" | "createMany">;
+  gameEvent: Pick<Prisma.TransactionClient["gameEvent"], "findMany" | "createManyAndReturn">;
   gameBlock: Pick<Prisma.TransactionClient["gameBlock"], "findMany">;
 };
 
@@ -82,11 +82,6 @@ export async function claimGamePostNotification(tx: NotificationTx, input: {
       .map(slot => ({ slot, commandKey: item.keys[slot] }));
     if (!claims.length) continue;
     const completion = claims.some(claim => claim.slot === "completion");
-    const claimed = await tx.gameEvent.createMany({ skipDuplicates: true, data: claims.map(claim => ({
-      gameId: state.game.id, actor: "system", type: "post_notification", commandKey: claim.commandKey,
-      payload: { v: 2, recipientMemberId: item.recipient.memberId, day: item.day, slot: claim.slot, outcome: "claimed" },
-    })) });
-    if (claimed.count !== claims.length) continue;
     const wording = { completion, everyone: item.progress.everyone, copy: { pair: state.game.seats === 2,
       unlocked: hasUnlockedDay(state.entries, item.recipient.memberId, dayIndex), photo: candidate.kind === "photo" } };
     notifications.push({ claims, gameId: state.game.id, actor, entryId: input.entryId, dayIndex,
@@ -99,7 +94,15 @@ export async function claimGamePostNotification(tx: NotificationTx, input: {
       },
     });
   }
-  return notifications;
+  if (!notifications.length) return [];
+  const inserted = await tx.gameEvent.createManyAndReturn({ skipDuplicates: true, select: { commandKey: true },
+    data: notifications.flatMap(n => n.claims.map(claim => ({
+      gameId: n.gameId, actor: "system", type: "post_notification", commandKey: claim.commandKey,
+      payload: { v: 2, recipientMemberId: n.memberId, day: n.day, slot: claim.slot, outcome: "claimed" },
+    }))),
+  });
+  const claimed = new Set(inserted.map(row => row.commandKey));
+  return notifications.filter(n => n.claims.every(claim => claimed.has(claim.commandKey)));
 }
 
 /** One recipient's push, naming the poster as the recipient knows them but never the content.

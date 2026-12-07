@@ -102,22 +102,23 @@ interface FakePrisma {
       data: {
         alias: string | null;
         claimHash: string;
+        startedAt?: Date;
         expiresAt: Date;
         memberId: string;
         toolkit: string;
       };
     }) => Promise<IntentRow>;
     deleteMany: (input: { where?: IntentWhere }) => Promise<{ count: number }>;
-    findMany: (input: {
-      orderBy: { completedAt: "desc" };
-      select: { completedAt: true; connectedAccountId: true };
+    groupBy: (input: {
+      by: ["connectedAccountId"];
+      _max: { completedAt: true };
       where: {
         completedAt: { not: null };
         connectedAccountId: { in: string[] };
         memberId: string;
       };
     }) => Promise<Array<{
-      completedAt: Date | null;
+      _max: { completedAt: Date | null };
       connectedAccountId: string | null;
     }>>;
     findUnique: (input: { where: { claimHash: string } }) => Promise<IntentRow | null>;
@@ -186,7 +187,7 @@ class ConnectedAppsPrismaHarness {
             connectedAccountId: null,
             expiresAt: data.expiresAt,
             memberId: data.memberId,
-            startedAt: null,
+            startedAt: data.startedAt ?? null,
             toolkit: data.toolkit,
           };
           this.intents.set(row.claimHash, row);
@@ -203,7 +204,7 @@ class ConnectedAppsPrismaHarness {
           }
           return { count };
         }),
-        findMany: vi.fn(async ({ where }) =>
+        groupBy: vi.fn(async ({ where }) =>
           [...this.intents.values()]
             .filter((row) =>
               row.memberId === where.memberId &&
@@ -215,8 +216,9 @@ class ConnectedAppsPrismaHarness {
               (right.completedAt?.getTime() ?? 0) -
               (left.completedAt?.getTime() ?? 0)
             )
+            .filter((row, index, rows) => rows.findIndex(r => r.connectedAccountId === row.connectedAccountId) === index)
             .map((row) => ({
-              completedAt: row.completedAt,
+              _max: { completedAt: row.completedAt },
               connectedAccountId: row.connectedAccountId,
             }))),
         findUnique: vi.fn(async ({ where }) =>

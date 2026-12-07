@@ -20,7 +20,7 @@ vi.mock("../src/lib/browser-vault/authority", () => ({ assertBrowserVaultMemberA
 vi.mock("../src/lib/better-auth/rate-limit", () => ({ hostedAuthRateLimitStorage: () => ({ consume }) }));
 vi.mock("../src/lib/prisma", () => ({ getPrisma: () => ({
   $queryRaw: games, healthTimeTaskDecision: cache,
-  $transaction: (work: (tx: object) => unknown) => work({}), healthTimeEntry: { findMany: read },
+  $transaction: (work: (tx: object) => unknown) => work({}), healthTimeEntry: { findMany: read, findFirst: vi.fn().mockResolvedValue(null) },
 }) }));
 
 const req = new Request("https://unit.example.test/api/game/v1/health/time");

@@ -60,14 +60,17 @@ export async function prepareFriendTimeDays(auth: HostedNativeMemberAuth, reques
   });
   const prepared = new Map<string, Days>();
   const failures = new Map<string, unknown>();
-  for (const { id, healthTimeEntries } of owners) {
-    try {
-      prepared.set(id, await sumDays(id, healthTimeEntries, signal));
-    } catch (error) {
-      signal.throwIfAborted();
-      failures.set(id, error);
-    }
+  for (let i = 0; i < owners.length; i += 4) {
+    signal.throwIfAborted();
+    await Promise.all(owners.slice(i, i + 4).map(async ({ id, healthTimeEntries }) => {
+      try {
+        prepared.set(id, await sumDays(id, healthTimeEntries, signal));
+      } catch (error) {
+        failures.set(id, error);
+      }
+    }));
   }
+  signal.throwIfAborted();
   return async function disclose() {
     const { allowed: current, cohort } = await timeAudience(auth, requested);
     signal.throwIfAborted();

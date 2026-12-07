@@ -7,6 +7,7 @@
  */
 
 import type {
+  GameProfileCoverView,
   GameDayOtherStatus,
   GameDayView,
   GameEntryView,
@@ -72,6 +73,11 @@ export function pendingInviteeLabel(value: Prisma.JsonValue | null) {
 
 const GAME_MEDIA_PATH = "/api/game/v1/media/";
 export const GAME_HISTORY_PREVIEW_LIMIT = 6;
+
+export function gameProfileCover(profile: { coverKind: string; coverArt: string | null; coverPhotoKey: string | null } | null): GameProfileCoverView | null {
+  if (profile?.coverKind === "photo" && profile.coverPhotoKey) return { kind: "photo", url: gameMediaUrl(profile.coverPhotoKey) };
+  return profile?.coverKind === "art" && profile.coverArt ? { kind: "art", key: profile.coverArt } : null;
+}
 
 export function gameMediaUrl(key: string): string {
   return `${GAME_MEDIA_PATH}${encodeURIComponent(key)}`;

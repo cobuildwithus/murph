@@ -36,7 +36,7 @@ async function alreadyShared(viewer: string, cardId: string): Promise<boolean> {
   if (!key) return false;
   const rows = await getPrisma().$queryRaw<{ found: number }[]>`
     SELECT 1 AS found FROM health_post
-    WHERE author_member_id = ${viewer} AND deleted_at IS NULL AND ${key} = ANY(posted_card_keys)
+    WHERE author_member_id = ${viewer} AND deleted_at IS NULL AND posted_card_keys && ARRAY[${key}]::text[]
     LIMIT 1`;
   return rows.length > 0;
 }

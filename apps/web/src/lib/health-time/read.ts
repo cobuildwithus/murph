@@ -71,7 +71,7 @@ export function quoteTimeTask(auth: HostedNativeMemberAuth, raw: string, signal:
     const published = await currentPublication(memberId, signal, clock);
     if (!published?.eligible || published.asOf !== toLocalDayKey(clock, published.timeZone)) return null;
     const day = published.asOf;
-    const rows = await weekRows(memberId, mondayOf(day));
+    const rows = await weekRows(memberId, mondayOf(day), false);
     const current = openQuoteBook(await openTimeReceipts(memberId, rows, signal));
     if (!current || !quoteCleared(current.pin, published, day)) return null;
     const plan = await typedGamePlan(text, memberId, current.catalogVersion, signal, checkAuthority, game);
@@ -93,12 +93,16 @@ function quoteWeeks(today: string, range: TimeRange, published: Awaited<ReturnTy
 }
 
 async function readBalance(memberId: string, range: TimeRange, signal: AbortSignal) {
-  const rows = await getPrisma().healthTimeEntry.findMany({
-    where: { memberId, day: { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) } },
+  const entries = getPrisma().healthTimeEntry;
+  const dayRange = { gte: range.from && dbDate(range.from), lte: range.through && dbDate(range.through) };
+  const rows = await entries.findMany({
+    where: { memberId, kind: { not: "workout_alias" }, day: dayRange },
     orderBy: { sequence: "desc" },
   });
   const balance = balanceView(), clock = new Date();
-  if (!rows.length) return { ...balance.finish(), cards: [], ideas: {} };
+  if (!rows.length && !await entries.findFirst({ where: { memberId, day: dayRange, kind: "workout_alias" }, select: { sequence: true } })) {
+    return { ...balance.finish(), cards: [], ideas: {} };
+  }
   const published = await currentPublication(memberId, signal, clock);
   const today = range.today ?? (published ? toLocalDayKey(clock, published.timeZone) : await memberTimeDay(memberId, signal));
   const monday = mondayOf(today), weeks = quoteWeeks(today,range,published);
@@ -115,9 +119,9 @@ async function readBalance(memberId: string, range: TimeRange, signal: AbortSign
   return { ...balance.finish(), ...quotes };
 }
 
-function weekRows(memberId: string, weekStart: string) {
+function weekRows(memberId: string, weekStart: string, includeAliases = true) {
   return getPrisma().healthTimeEntry.findMany({
-    where: { memberId, day: { gte: dbDate(weekStart), lte: dbDate(addDaysToIsoDate(weekStart, 6)) } },
+    where: { memberId, ...(!includeAliases && { kind: { not: "workout_alias" } }), day: { gte: dbDate(weekStart), lte: dbDate(addDaysToIsoDate(weekStart, 6)) } },
     orderBy: { sequence: "asc" },
   });
 }
