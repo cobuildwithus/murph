@@ -849,8 +849,9 @@ same effective state whether or not a period row exists.
 
 After commit, the existing Stripe-event retry owner sends an idempotent runtime
 recheck for an active beneficiary and for each game room that currently borrows
-its balance. A borrowing room that lost access before its signal is skipped.
-A signal failure keeps the Stripe event retryable; no second wake queue exists. A delayed payment that settles after
+its balance. The beneficiary's own recheck runs even when a borrowing room's
+signal fails, and any signal failure keeps the Stripe event retryable; no
+second wake queue exists. A delayed payment that settles after
 cancellation or suspension still grants the purchased credit, but an inactive
 beneficiary does not require a runtime wake. Entitlement reactivation performs
 the later recheck. The browser return is never the wake or fulfillment

@@ -27,7 +27,6 @@ import {
 } from "../hosted-mailbox/runtime-access";
 import {
   hostedOnboardingError,
-  isHostedOnboardingError,
 } from "../hosted-onboarding/errors";
 import {
   readGameChatAllowanceBorrowers,
@@ -259,21 +258,25 @@ export async function signalHostedRuntimeRecheckRuntime(
 }
 
 /** A committed billing or allowance change for this member. Game rooms that
- * borrow its balance hold work on it too, so each is rechecked once first.
- * The member's own recheck runs last and its errors reach the caller as before. */
+ * borrow its balance hold work on it too, so each is rechecked once first. The
+ * funding read already admitted them, so their access is not read again. The
+ * member's own recheck always runs, and its errors reach the caller as before;
+ * a borrower failure is rethrown after it, so the caller can retry. */
 export async function signalHostedAllowanceRuntimeRecheck(
   input: SignalHostedRuntimeControlInput,
 ): Promise<HostedRuntimeSignalResult> {
   const prisma = input.prisma ?? getPrisma();
-  for (const userId of await readGameChatAllowanceBorrowers({ beneficiaryMemberId: input.userId, prisma })) {
-    try {
-      await signalHostedRuntimeRecheckRuntime({ ...input, prisma, userId });
-    } catch (error) {
-      // It lost runtime access after the read, so it has no held work to reopen.
-      if (!isHostedOnboardingError(error) || error.code !== "HOSTED_RUNTIME_USER_INACTIVE") throw error;
+  let borrowerFailure: { error: unknown } | null = null;
+  try {
+    for (const userId of await readGameChatAllowanceBorrowers({ beneficiaryMemberId: input.userId, prisma })) {
+      await signalHostedRetentionRuntimeRecheck({ ...input, prisma, userId });
     }
+  } catch (error) {
+    borrowerFailure = { error };
   }
-  return await signalHostedRuntimeRecheckRuntime({ ...input, prisma });
+  const result = await signalHostedRuntimeRecheckRuntime({ ...input, prisma });
+  if (borrowerFailure) throw borrowerFailure.error;
+  return result;
 }
 
 export async function signalHostedRuntimeOwnerReleasedRuntime(

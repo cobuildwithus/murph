@@ -403,10 +403,9 @@ describe("hosted runtime Temporal signaling", () => {
     expect(mocks.ensureHostedWorkspace).not.toHaveBeenCalled();
   });
 
-  it("skips a borrowing room that lost access, and still reports the member's own inactive access", async () => {
-    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_gone", "room_borrow_a"]);
-    mocks.hostedMemberFindUnique.mockImplementation(async ({ where }: { where: { id: string } }) =>
-      where.id === "room_borrow_a" ? buildActiveMemberRecord() : null);
+  it("rechecks borrowing rooms without rereading their access, and still reports the member's own inactive access", async () => {
+    mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a"]);
+    mocks.hostedMemberFindUnique.mockResolvedValue(null);
 
     await expect(signalHostedAllowanceRuntimeRecheck({
       client: buildClient(),
@@ -414,9 +413,10 @@ describe("hosted runtime Temporal signaling", () => {
     })).rejects.toMatchObject({ code: "HOSTED_RUNTIME_USER_INACTIVE" });
 
     expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:room_borrow_a"]);
+    expect(mocks.hostedMemberFindUnique).toHaveBeenCalledOnce();
   });
 
-  it("keeps a borrowing room's failed signal retryable", async () => {
+  it("still rechecks the member when a borrowing room fails, then keeps that failure retryable", async () => {
     mocks.readGameChatAllowanceBorrowers.mockResolvedValue(["room_borrow_a"]);
     mocks.signalWithStart.mockRejectedValueOnce(new Error("Temporal unavailable"));
 
@@ -424,8 +424,15 @@ describe("hosted runtime Temporal signaling", () => {
       client: buildClient(),
       userId: "member_123",
     })).rejects.toThrow("Temporal unavailable");
+    expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:room_borrow_a", "hosted-user-runtime:member_123"]);
 
-    expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:room_borrow_a"]);
+    mocks.signalWithStart.mockClear();
+    mocks.readGameChatAllowanceBorrowers.mockRejectedValueOnce(new Error("Database unavailable"));
+    await expect(signalHostedAllowanceRuntimeRecheck({
+      client: buildClient(),
+      userId: "member_123",
+    })).rejects.toThrow("Database unavailable");
+    expect(signaledWorkflowIds()).toEqual(["hosted-user-runtime:member_123"]);
   });
 
   it("signals exact runtime owner releases without upserting workspace", async () => {

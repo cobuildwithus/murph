@@ -22,6 +22,10 @@ import {
   lookupHostedGroupParticipantMemberByHandle,
 } from "../hosted-groups/participant-member";
 import { signalHostedAllowanceRuntimeRecheck } from "../hosted-orchestration/signal-runtime";
+import {
+  createHostedPostCommitDeadline,
+  waitForHostedPostCommitOperation,
+} from "../hosted-onboarding/bounded-post-commit";
 import { hasHostedRuntimeActiveAccess } from "../hosted-mailbox/runtime-access";
 import {
   appendHostedUsageCreditGrantTx,
@@ -1049,10 +1053,14 @@ export async function reconcileHostedUsageReferralRewardAfterCommit(input: {
   }
   // Only the call that committed the credit wakes the member and the game
   // rooms borrowing its balance. It runs before the celebration, so a missing
-  // or failed celebration cannot skip it; a failed wake leaves the credit.
+  // or failed celebration cannot skip it; a failed or timed-out wake leaves the credit.
   if (reward.credited) {
     try {
-      await signalHostedAllowanceRuntimeRecheck({ prisma, userId: reward.beneficiaryMemberId });
+      await waitForHostedPostCommitOperation({
+        deadlineMs: createHostedPostCommitDeadline(undefined),
+        operation: (abortSignal) =>
+          signalHostedAllowanceRuntimeRecheck({ abortSignal, prisma, userId: reward.beneficiaryMemberId }),
+      });
     } catch (error) {
       console.error("Hosted usage referral credit wake failed.", {
         errorName: error instanceof Error ? error.name : typeof error,

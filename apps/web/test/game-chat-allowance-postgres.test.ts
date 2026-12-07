@@ -202,18 +202,19 @@ describe.skipIf(!enabled)("shared game allowance PostgreSQL", () => {
   });
 });
 
-/** Two players share an announcement room and two borrowing rooms. The same
- * pair also has a room its paying owner funds, and another game has its own
- * rooms. The announcement room starts out of allowance. */
+/** Two players share an announcement room and two borrowing rooms, plus a
+ * three-person room whose own pair game for them borrows the same primary. The
+ * same pair also has a room its paying owner funds, and another game has its
+ * own rooms. The announcement room starts out of allowance. */
 async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deliverable: boolean }) {
   const suffix = randomUUID();
   const id = (role: string) => `wake_${role}_${suffix}`;
-  const [first, second, third, fourth, payer] = ["first", "second", "third", "fourth", "payer"].map(id);
-  const [primary, borrowOne, borrowTwo, paid, otherPrimary, otherBorrow, target] =
-    ["primary", "borrow_one", "borrow_two", "paid", "other_primary", "other_borrow", "target"].map(id);
-  const people = [first, second, third, fourth, payer];
-  const rooms = [primary, borrowOne, borrowTwo, paid, otherPrimary, otherBorrow, target];
-  const gameIds = [id("game"), id("other_game")];
+  const [first, second, third, fourth, payer, guest] = ["first", "second", "third", "fourth", "payer", "guest"].map(id);
+  const [primary, borrowOne, borrowTwo, crowd, paid, otherPrimary, otherBorrow, target] =
+    ["primary", "borrow_one", "borrow_two", "crowd", "paid", "other_primary", "other_borrow", "target"].map(id);
+  const people = [first, second, third, fourth, payer, guest];
+  const rooms = [primary, borrowOne, borrowTwo, crowd, paid, otherPrimary, otherBorrow, target];
+  const gameIds = [id("game"), id("other_game"), id("crowd_game")];
   const now = new Date();
   const signaled: string[] = [];
   const client: HostedRuntimeTemporalSignalClient = {
@@ -259,6 +260,7 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
         threadLookupKey: `synthetic_${memberId}`, threadIdentityLookupKey: `synthetic_${memberId}` } });
     };
     for (const memberId of [primary, borrowOne, borrowTwo]) await room(memberId, first, [first, second]);
+    await room(crowd, first, [first, second, guest]);
     // Same pair, but its paying owner gives it its own balance.
     await room(paid, payer, [first, second]);
     for (const memberId of [otherPrimary, otherBorrow]) await room(memberId, third, [third, fourth]);
@@ -267,8 +269,9 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
     await prisma.gameProfile.createMany({ data: [first, second, third, fourth].map(memberId => ({
       memberId, firstNameEncrypted: "synthetic-sealed", timeZone: "UTC",
     })) });
+    // The crowd room's game is created last, so the pair's primary stays the first game's room.
     for (const [gameId, chatContainerMemberId, pair] of [
-      [gameIds[0], primary, [first, second]], [gameIds[1], otherPrimary, [third, fourth]],
+      [gameIds[0], primary, [first, second]], [gameIds[1], otherPrimary, [third, fourth]], [gameIds[2], crowd, [first, second]],
     ] as const) {
       await prisma.game.create({ data: { id: gameId, createdBy: pair[0], wordsOwnerMemberId: pair[0], status: "live",
         chatContainerMemberId, terms: { v: 1, versions: [] }, termsWordsEncrypted: "synthetic-sealed",
@@ -277,7 +280,7 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
     }
     // The paid room is funded by the game too; only its own access stops it borrowing.
     expect(Object.fromEntries(await readGameChatFundingRooms({ memberIds: rooms, now, prisma }))).toEqual({
-      [primary]: primary, [borrowOne]: primary, [borrowTwo]: primary, [paid]: primary,
+      [primary]: primary, [borrowOne]: primary, [borrowTwo]: primary, [crowd]: primary, [paid]: primary,
       [otherPrimary]: otherPrimary, [otherBorrow]: otherPrimary,
     });
 
@@ -292,7 +295,7 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
     throw error;
   }
   const expectHeld = async (held: boolean) => {
-    for (const memberId of [primary, borrowOne, borrowTwo]) {
+    for (const memberId of [primary, borrowOne, borrowTwo, crowd]) {
       await expect(readHostedAiUsageGate({ memberId, now, prisma })).resolves.toMatchObject(
         held ? { allowed: false, reason: "ai_usage_limit_exceeded" } : { allowed: true },
       );
@@ -303,9 +306,9 @@ async function seedExhaustedAnnouncementRoom(prisma: PrismaClient, input: { deli
     cleanup, client, first, now, primary, suffix, target, expectHeld,
     /** Each borrower once, then the announcement room; never the paid or unrelated rooms. */
     expectEachWokenOnce() {
-      expect(signaled).toHaveLength(3);
+      expect(signaled).toHaveLength(4);
       expect(signaled.at(-1)).toBe(`hosted-user-runtime:${primary}`);
-      expect(signaled.slice(0, -1).sort()).toEqual([borrowOne, borrowTwo].sort().map(memberId => `hosted-user-runtime:${memberId}`));
+      expect(signaled.slice(0, -1).sort()).toEqual([borrowOne, borrowTwo, crowd].sort().map(memberId => `hosted-user-runtime:${memberId}`));
     },
   };
 }
