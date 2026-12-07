@@ -1,6 +1,6 @@
 import "server-only";
 
-import { HOSTED_STRIPE_WEBHOOK_EVENT_TYPES } from "@murphai/hosted-execution/stripe-webhook-events";
+import { HOSTED_STRIPE_WEBHOOK_EVENT_TYPES } from "@murphai/hosted-execution/provider-webhook-events";
 import type { PrismaClient } from "@prisma/client";
 import type Stripe from "stripe";
 

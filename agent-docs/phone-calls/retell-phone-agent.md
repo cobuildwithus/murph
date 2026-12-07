@@ -27,8 +27,8 @@ retries are disabled, so audience needs no persisted state or schema change.
 Configure one custom function named `ask_murph` that posts signed raw-body requests to
 `{{murph_public_base_url}}/api/retell/functions/ask-murph` with args-only payloads
 disabled, plus the built-in `press_digit`, `transfer_call`, and `end_call` tools. The LLM
-default for `murph_public_base_url` must be the production web origin, and local/dev calls
-override it per call. The transfer destination is the server-resolved `transfer_number`
+default for `murph_public_base_url` should be the production web origin; every created call
+sets it per call from the same origin as its webhook URL. The transfer destination is the server-resolved `transfer_number`
 dynamic variable and may be empty when transfer is not allowed or no verified member phone
 is available. When transfer is allowed and needed, use Retell's `transfer_call` tool with
 that destination; do not say, spell, or ask for the transfer number on the call.

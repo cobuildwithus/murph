@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 
+import { HOSTED_LINQ_WEBHOOK_EVENT_TYPES } from "@murphai/hosted-execution/provider-webhook-events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HostedLocalDevConfig } from "../../src/dev-hosted-local/types.ts";
@@ -18,15 +19,7 @@ type LinqWebhookSubscriptionResult = {
   updatedAt: string | null;
 };
 
-const HOSTED_LOCAL_LINQ_WEBHOOK_EVENTS = [
-  "message.edited",
-  "message.sent",
-  "message.received",
-  "participant.added",
-  "participant.removed",
-  "reaction.added",
-  "reaction.removed",
-] as const;
+const HOSTED_LOCAL_LINQ_WEBHOOK_EVENTS = HOSTED_LINQ_WEBHOOK_EVENT_TYPES;
 
 const createLinqWebhookSubscription = vi.fn<
   (

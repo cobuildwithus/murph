@@ -1,4 +1,8 @@
 import {
+  HOSTED_RETELL_WEBHOOK_EVENT_TYPES,
+  HOSTED_RETELL_WEBHOOK_PATH,
+} from "@murphai/hosted-execution/provider-webhook-events";
+import {
   Retell,
   UnprocessableEntityError,
 } from "retell-sdk";
@@ -18,6 +22,7 @@ import type {
 import { readRetellTerminalProviderUsage } from "./usage";
 import { markPhoneCallRuntimeNoActiveEffect } from "./types";
 import { hostedOnboardingError } from "../hosted-onboarding/errors";
+import { resolveHostedPublicOrigin } from "../hosted-web/public-url";
 import {
   hasRetellBasicAttributesOnlyStorage,
   readRetellTransferEndAt,
@@ -27,9 +32,7 @@ import {
 const RETELL_API_BASE_URL = "https://api.retellai.com";
 const RETELL_START_TIMEOUT_MS = 15_000;
 const RETELL_BASIC_ATTRIBUTES_ONLY_STORAGE_SETTING = "basic_attributes_only";
-const RETELL_WEBHOOK_PATH = "/api/retell/webhook";
 const RETELL_PUBLIC_BASE_DYNAMIC_VARIABLE = "murph_public_base_url";
-const RETELL_WEBHOOK_EVENTS = ["call_ended", "call_analyzed", "transfer_ended"] as const;
 const RETELL_MISSING_ASSET_MESSAGE =
   "Cannot find requested asset under given api key.";
 
@@ -342,33 +345,51 @@ function buildRetellCreatePhoneCallRequest(call: HostedPhoneCallRuntimeRecord): 
 
 type RetellAgentOverride = NonNullable<CallCreatePhoneCallParams["agent_override"]>;
 
-function buildRetellAgentOverride(publicBaseOrigin: string | null): RetellAgentOverride {
-  const override: RetellAgentOverride = {
+function buildRetellAgentOverride(publicBaseOrigin: string): RetellAgentOverride {
+  return {
+    agent: {
+      webhook_events: [...HOSTED_RETELL_WEBHOOK_EVENT_TYPES],
+      webhook_url: buildRetellCallbackUrl(publicBaseOrigin, HOSTED_RETELL_WEBHOOK_PATH),
+    },
     retell_llm: {
       start_speaker: "agent",
       begin_message: "Hey",
     },
   };
-  if (publicBaseOrigin) {
-    override.agent = {
-      webhook_events: [...RETELL_WEBHOOK_EVENTS],
-      webhook_url: buildRetellCallbackUrl(publicBaseOrigin, RETELL_WEBHOOK_PATH),
-    };
-  }
-  return override;
 }
 
-function readRetellPublicBaseOrigin(): string | null {
-  const value = process.env.RETELL_WEBHOOK_PUBLIC_BASE_URL?.trim();
-  if (!value) {
-    return null;
+/**
+ * The HTTPS origin Retell calls back for this call's webhooks and `ask_murph`:
+ * a tunnel from `RETELL_WEBHOOK_PUBLIC_BASE_URL`, otherwise this app's own
+ * public origin. Retell cannot reach a plain-HTTP origin, so a call with
+ * neither a tunnel nor an HTTPS origin fails before it is placed.
+ */
+function readRetellPublicBaseOrigin(): string {
+  const tunnel = process.env.RETELL_WEBHOOK_PUBLIC_BASE_URL?.trim();
+  if (tunnel) {
+    const origin = readHttpsOrigin(tunnel);
+    if (!origin) {
+      throw new TypeError("RETELL_WEBHOOK_PUBLIC_BASE_URL must be a valid HTTPS origin.");
+    }
+    return origin;
   }
 
+  const appOrigin = resolveHostedPublicOrigin();
+  const origin = appOrigin ? readHttpsOrigin(appOrigin) : null;
+  if (!origin) {
+    throw new TypeError(
+      "Retell phone calls need a public HTTPS origin: set HOSTED_ONBOARDING_PUBLIC_BASE_URL, or RETELL_WEBHOOK_PUBLIC_BASE_URL for a local tunnel.",
+    );
+  }
+  return origin;
+}
+
+function readHttpsOrigin(value: string): string | null {
   let parsed: URL;
   try {
     parsed = new URL(value);
   } catch {
-    throw new TypeError("RETELL_WEBHOOK_PUBLIC_BASE_URL must be a valid HTTPS origin.");
+    return null;
   }
 
   if (
@@ -379,7 +400,7 @@ function readRetellPublicBaseOrigin(): string | null {
     || parsed.hash
     || (parsed.pathname !== "" && parsed.pathname !== "/")
   ) {
-    throw new TypeError("RETELL_WEBHOOK_PUBLIC_BASE_URL must be a valid HTTPS origin.");
+    return null;
   }
 
   return parsed.origin;
@@ -408,18 +429,14 @@ function assertRetellAgentDataStorageSetting(): void {
 
 function buildRetellDynamicVariables(
   call: HostedPhoneCallRuntimeRecord,
-  publicBaseOrigin: string | null,
+  publicBaseOrigin: string,
 ): Record<string, string> {
   const brief = call.brief;
   return {
     call_audience: call.callAudience,
     call_brief: JSON.stringify(brief),
     murph_timezone: brief.timeZone,
-    ...(publicBaseOrigin
-      ? {
-        [RETELL_PUBLIC_BASE_DYNAMIC_VARIABLE]: publicBaseOrigin,
-      }
-      : {}),
+    [RETELL_PUBLIC_BASE_DYNAMIC_VARIABLE]: publicBaseOrigin,
     transfer_number: brief.allowTransferToUser
       ? call.transferNumber ?? ""
       : "",

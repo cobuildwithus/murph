@@ -147,6 +147,8 @@ const LINQ_WEBHOOK_EVENT_TYPES = [
   'message.edited',
   'reaction.added',
   'reaction.removed',
+  'poll.vote.added',
+  'poll.vote.removed',
   'participant.added',
   'participant.removed',
   'chat.created',
